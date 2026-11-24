@@ -283,6 +283,7 @@ export {
   RUN_USAGE_STEP_EVENT_TYPES,
   USAGE_DOCS_URL,
   USAGE_ROW_TYPE_LABELS,
+  USAGE_UNAVAILABLE,
   usageEntityOfEventType,
   usageRows,
   usageSpanLabel,

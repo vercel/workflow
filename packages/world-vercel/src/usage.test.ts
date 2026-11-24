@@ -214,7 +214,8 @@ describe('getRunUsage', () => {
   it('reads asOf as UTC, with or without a zone, and rejects one that is not a time', async () => {
     respond({ ...run, usage: { ...usage, asOf: '2026-11-20 17:10:00.000' } });
     expect((await getRunUsage(RUN_ID)).asOf).toBe('2026-11-20T17:10:00.000Z');
-    for (const asOf of ['', 'soon']) {
+    // `null`, `0` and `true` would coerce to 1970 if anything but a string passed.
+    for (const asOf of ['', 'soon', null, 0, true]) {
       expect(
         AnalyticsRunWithUsageSchema.safeParse({
           ...run,
@@ -222,6 +223,23 @@ describe('getRunUsage', () => {
         }).success
       ).toBe(false);
     }
+  });
+
+  it('accepts a fractional retention but not a zero one', () => {
+    const withRetention = (retentionMonths: number) => ({
+      ...run,
+      usage: { ...usage, dataRetained: { byteMonths: 1, retentionMonths } },
+    });
+    // A retention of days is a fraction of a month (7 days is about 0.23).
+    expect(
+      AnalyticsRunWithUsageSchema.safeParse(withRetention(0.23)).success
+    ).toBe(true);
+    expect(
+      AnalyticsRunWithUsageSchema.safeParse(withRetention(0)).success
+    ).toBe(false);
+    expect(
+      AnalyticsRunWithUsageSchema.safeParse(withRetention(-1)).success
+    ).toBe(false);
   });
 
   it('accepts a response without dataRetained', async () => {

@@ -21,7 +21,11 @@ import {
   PaginatedResponseSchema,
   type PaginationOptions,
   type RunUsage,
+  USAGE_UNAVAILABLE,
 } from '@workflow/world';
+
+export { USAGE_UNAVAILABLE };
+
 import type { APIConfig } from './utils.js';
 import { makeRequest } from './utils.js';
 
@@ -321,12 +325,6 @@ function appendAttributeListParams(
     ANALYTICS_PAGE_LIMIT
   );
 }
-
-/**
- * Error code for a backend that has the run but returns no usage for it:
- * one that predates `include=usage`. Not retryable.
- */
-export const USAGE_UNAVAILABLE = 'USAGE_UNAVAILABLE';
 
 /**
  * A run's usage (`world.experimental_usage.getRun`), built from the per-run

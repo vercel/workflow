@@ -253,7 +253,7 @@ What a snapshot contains, and how it is protected:
 
 - Default: disabled
 - Set `1` or `true` (case-insensitive) to read a run's [usage](/docs/observability/usage) from the Vercel backend, for `workflow inspect run <id> --usage --backend vercel`. Any other value leaves it disabled. Experimental: it needs backend support, and its output may change.
-- It also turns on the web UI's Usage page for Vercel runs, which shows the same counts and the pricing link, without the time they were taken.
+- With `workflow web --backend vercel --localUi`, it also turns on the local web UI's Usage page for Vercel runs, which shows the same counts and the pricing link, without the time they were taken. Without `--localUi`, `workflow web` opens the Vercel dashboard.
 
 ## Compression and tracing
 

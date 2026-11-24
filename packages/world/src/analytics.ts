@@ -92,7 +92,14 @@ const UsageAmountSchema = z.preprocess(
  */
 export const AnalyticsRunUsageSchema = z
   .object({
-    asOf: UTCDateSchema,
+    // A time string only: `z.coerce.date()` alone would read `null`, `0` or
+    // `true` as 1970. A naive string is UTC, as in `UTCDateSchema`.
+    asOf: z
+      .string()
+      .transform((value) =>
+        NAIVE_DATETIME.test(value) ? `${value.replace(' ', 'T')}Z` : value
+      )
+      .pipe(z.coerce.date()),
     eventGroups: z.array(
       z.object({
         eventType: z.string().refine((type) => !type.startsWith('step_'), {
@@ -126,7 +133,11 @@ export const AnalyticsRunUsageSchema = z
     dataRetained: z
       .object({
         byteMonths: UsageAmountSchema,
-        retentionMonths: UsageAmountSchema,
+        // Positive, and not necessarily whole: a retention of days is a
+        // fraction of a month.
+        retentionMonths: UsageAmountSchema.refine((months) => months > 0, {
+          message: 'retentionMonths must be greater than 0',
+        }),
       })
       .nullish()
       .transform((value) => value ?? null),

@@ -29,6 +29,13 @@ import { isTerminalWorkflowRunStatus } from './runs.js';
 export const WORKFLOW_PRICING_DOCS_URL =
   'https://vercel.com/docs/workflows/pricing';
 
+/**
+ * Error code a World's `experimental_usage.getRun` rejects with when its
+ * backend has the run but returns no usage for it (a backend without usage
+ * support yet). Not retryable: surfaces treat it as "no usage".
+ */
+export const USAGE_UNAVAILABLE = 'USAGE_UNAVAILABLE';
+
 /** The docs page on a run's usage: what it counts, and how. */
 export const USAGE_DOCS_URL =
   'https://workflow-sdk.dev/docs/observability/usage';

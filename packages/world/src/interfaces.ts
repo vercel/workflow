@@ -689,13 +689,15 @@ export interface Storage {
    * is absent.
    *
    * Implementations must count the run's whole log, not a page of it, and
-   * must not read every event to do so.
+   * must not read every event to do so. One that reads analytics, which can
+   * lag behind the log, sets `RunUsage.asOf` to when its counts were taken.
    */
   experimental_usage?: {
     /**
-     * Usage of one run, read from one consistent view of its log.
-     * Rejects with `WorkflowRunNotFoundError` for a run this World does not
-     * see.
+     * Usage of one run, read from one consistent view of its log (or, from
+     * analytics, as of `RunUsage.asOf`). Rejects with
+     * `WorkflowRunNotFoundError` for a run this World does not see, and with
+     * a `USAGE_UNAVAILABLE` error when its backend has no usage for the run.
      */
     getRun(runId: string): Promise<RunUsage>;
   };

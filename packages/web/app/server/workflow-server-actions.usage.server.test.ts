@@ -6,16 +6,35 @@ import { SPEC_VERSION_CURRENT, type World } from '@workflow/world';
 import { decode, encode } from 'cbor-x';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ withoutUsage: false }));
+const state = vi.hoisted(() => ({
+  withoutUsage: false,
+  unavailable: false,
+}));
 
 // The real Local World, optionally without `experimental_usage`, to stand in
 // for a backend that does not count usage.
 vi.mock('@workflow/world-local', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@workflow/world-local')>();
+  const { WorkflowWorldError } = await import('@workflow/errors');
+  const { USAGE_UNAVAILABLE } = await import('@workflow/world');
   return {
     ...actual,
     createWorld: (...args: Parameters<typeof actual.createWorld>) => {
       const world = actual.createWorld(...args);
+      // A World with usage whose backend has none for the run yet.
+      if (state.unavailable) {
+        return {
+          ...world,
+          experimental_usage: {
+            getRun: async () => {
+              throw new WorkflowWorldError(
+                "Run usage isn't available from this backend yet.",
+                { code: USAGE_UNAVAILABLE }
+              );
+            },
+          },
+        };
+      }
       if (!state.withoutUsage) return world;
       const { experimental_usage: _omit, ...rest } = world;
       return rest;
@@ -181,6 +200,21 @@ describe('the web UI reads run usage from the World', () => {
         expect(result).toEqual({ success: true, data: null });
       } finally {
         state.withoutUsage = false;
+      }
+    }
+  );
+
+  it(
+    'returns null when the backend has no usage for the run yet, so the page stops asking',
+    { timeout: 20_000 },
+    async () => {
+      state.unavailable = true;
+      vi.stubEnv('WORKFLOW_USAGE_TEST_CACHE_BUST', '2');
+      try {
+        const result = await actions.fetchRunUsage({}, runId);
+        expect(result).toEqual({ success: true, data: null });
+      } finally {
+        state.unavailable = false;
       }
     }
   );
