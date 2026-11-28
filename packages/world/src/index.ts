@@ -37,6 +37,10 @@ export {
   validateAttributeEventDataSize,
 } from './attributes.js';
 export {
+  parseWorldCapabilities,
+  WorldCapabilitiesSchema,
+} from './capabilities.js';
+export {
   _resetEnvWarnCacheForTests,
   type EnvNumberOptions,
   envFlag,
@@ -64,12 +68,14 @@ export {
   isChildEntityCreationEventType,
   isHookEventRequiringExistence,
   isHookLifecycleEventType,
+  isRateEventType,
   isRunEventType,
   isSealedNoopEvent,
   isStepEventType,
   isTerminalRunEventType,
   isTerminalStepEventType,
   isWaitEventType,
+  RATE_EVENT_TYPES,
   RUN_ENTITY_KEY,
   RUN_EVENT_TYPES,
   STEP_EVENT_TYPES,
@@ -106,17 +112,47 @@ export {
   getQueueTopicPrefix,
   getRunQueueNamespace,
   HealthCheckPayloadSchema,
+  isIntermediateWaitHop,
+  isSingleOrchestratorMessage,
   MessageId,
+  messageRunSpecVersion,
+  orchestratorRunIdOf,
   parseQueueName,
   parseQueueRoute,
+  QUEUE_MIN_STEP_KEY_DEDUPE_WINDOW_MS,
+  QUEUE_MIN_STEP_REDELIVERY_SPAN_MS,
   QueuePayloadSchema,
   QueuePrefix,
   RunInputSchema,
   resolveQueueNamespace,
+  SINGLE_ORCHESTRATOR_CONTINUATION_FIELDS,
+  singleOrchestratorContinuationPayload,
+  singleOrchestratorRunIdOf,
   ValidQueueName,
   WORKFLOW_FLOW_ROUTE,
   WorkflowInvokePayloadSchema,
 } from './queue.js';
+export {
+  assertRateLimitKeyAllowed,
+  decideRateLimit,
+  decideRateWake,
+  MAX_RATE_KEY_BYTES,
+  MAX_RATE_PERIOD_MS,
+  MAX_RATE_WAIT_MS,
+  RATE_GRACE_FLOOR_MS,
+  RATE_GRACE_MAX_DOUBLING,
+  RATE_GRACE_MAX_MS,
+  RATE_GRACE_PERIOD_SHARE,
+  RATE_MAX_LATE_WAKES,
+  type RateLimitDecision,
+  type RateWakeDecision,
+  RESERVED_RATE_LIMIT_KEY_PREFIX,
+  rateGraceMs,
+  rateLateAdmitMaxMs,
+  rateLimitIntervalUs,
+  rateLimitToleranceUs,
+  validateRateLimitCall,
+} from './rate-limits.js';
 export { reenqueueActiveRuns } from './recovery.js';
 export type * from './runs.js';
 export {
@@ -124,6 +160,10 @@ export {
   BulkCancelWorkflowRunResultSchema,
   BulkCancelWorkflowRunsRequestSchema,
   BulkCancelWorkflowRunsResultSchema,
+  DELETE_RUNS_DATA_MAX_RUN_IDS,
+  DeleteRunDataResultSchema,
+  DeleteRunsDataRequestSchema,
+  DeleteRunsDataResultSchema,
   isTerminalWorkflowRunStatus,
   TERMINAL_WORKFLOW_RUN_STATUSES,
   TerminalWorkflowRunStatusSchema,
@@ -153,6 +193,7 @@ export {
   EVENT_ID_PREFIX,
   eventIdToSlot,
   FIRST_EVENT_SLOT,
+  isRunCreationEvent,
   isSlotBody,
   isSlotEventId,
   MAX_EVENT_SLOT,
@@ -166,7 +207,10 @@ export {
   SNAPSHOT_FORMAT_VERSION,
   SnapshotMetadataSchema,
 } from './snapshots.js';
-export type { SpecVersion } from './spec-version.js';
+export type {
+  MintedSpecVersionOptions,
+  SpecVersion,
+} from './spec-version.js';
 export {
   CAPABILITY_ONLY_SPEC_VERSIONS,
   crossesStructuralSpecVersion,
@@ -175,8 +219,14 @@ export {
   requiresNewerWorld,
   SEALED_LOG_ENV_VAR,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_DEFAULT_MINTED,
+  SPEC_VERSION_DEFAULT_MINTED_FENCED,
+  SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS,
+  SPEC_VERSION_ENV_VAR,
   SPEC_VERSION_LEGACY,
   SPEC_VERSION_MAX_SUPPORTED,
+  SPEC_VERSION_RATE_LIMITS,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_ATTRIBUTES,
   SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT,
   SPEC_VERSION_SUPPORTS_COMPRESSION,
@@ -186,6 +236,15 @@ export {
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   STRUCTURAL_SPEC_VERSIONS,
 } from './spec-version.js';
+export type * from './start-hook.js';
+export {
+  isStartHookId,
+  START_HOOK_ADMISSION_REJECTED_CODE,
+  START_HOOK_CANDIDATE_MAX_AGE_MS,
+  START_HOOK_WIRE_CODES,
+  StartHookSchema,
+  startHookId,
+} from './start-hook.js';
 export type * from './steps.js';
 export {
   isTerminalStepStatus,
@@ -203,5 +262,28 @@ export {
   validateUlidTimestamp,
   workflowRunIdSchema,
 } from './ulid.js';
+export type * from './usage.js';
+export {
+  buildRunUsage,
+  formatCount,
+  formatDataPurgedNote,
+  formatDataWrittenHeading,
+  formatLocalDataWrittenNote,
+  formatOtherSteps,
+  formatRunEventsLine,
+  formatUsageBytes,
+  formatUsageEvents,
+  formatUsageFooter,
+  formatUsageShare,
+  RUN_USAGE_ENTITIES,
+  RUN_USAGE_RUN_EVENT_TYPES,
+  RUN_USAGE_STEP_EVENT_TYPES,
+  USAGE_DOCS_URL,
+  USAGE_ROW_TYPE_LABELS,
+  usageEntityOfEventType,
+  usageRows,
+  usageSpanLabel,
+  WORKFLOW_PRICING_DOCS_URL,
+} from './usage.js';
 export type * from './waits.js';
 export { WaitSchema, WaitStatusSchema } from './waits.js';

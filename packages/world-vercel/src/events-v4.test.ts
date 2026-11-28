@@ -2107,6 +2107,56 @@ describe('v4 POST frame meta forwards every field the splitter produces', () => 
     expect(wireMeta.encryptionPublicKey).toBe(key);
   });
 
+  it('carries a rate limit call, burst included, on rate_created', async () => {
+    const { meta, wireMeta } = await postAndCaptureMeta({
+      eventType: 'rate_created',
+      specVersion: 10,
+      correlationId: 'rate_01M7TV42E3D71ZYRJNTZ91XWA1',
+      eventData: {
+        key: 'openai',
+        limit: 60,
+        periodMs: 60_000,
+        burst: 60,
+        expiresAt: new Date('2026-12-01T00:00:00.000Z'),
+      },
+    } as unknown as Parameters<typeof splitEventDataForV4>[0]);
+
+    expect(meta).toMatchObject({
+      rateKey: 'openai',
+      rateLimit: 60,
+      ratePeriodMs: 60_000,
+      rateBurst: 60,
+    });
+    expect(wireMeta).toMatchObject({
+      rateKey: 'openai',
+      rateLimit: 60,
+      ratePeriodMs: 60_000,
+      rateBurst: 60,
+    });
+  });
+
+  it('carries the reserved-key opt-in on rate_created, and nothing without it', async () => {
+    const request = (extra: Record<string, unknown>) =>
+      ({
+        eventType: 'rate_created',
+        specVersion: 10,
+        correlationId: 'rate_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: {
+          key: '$sdk.internal',
+          limit: 1,
+          periodMs: 1_000,
+          expiresAt: new Date('2026-12-01T00:00:00.000Z'),
+          ...extra,
+        },
+      }) as unknown as Parameters<typeof splitEventDataForV4>[0];
+    const allowed = await postAndCaptureMeta(
+      request({ allowReservedKey: true })
+    );
+    expect(allowed.wireMeta).toMatchObject({ rateAllowReservedKey: true });
+    const plain = await postAndCaptureMeta(request({}));
+    expect(plain.wireMeta).not.toHaveProperty('rateAllowReservedKey');
+  });
+
   // Generic guard: whatever the splitter decides belongs in the frame meta must
   // actually reach the wire. This fails for ANY field a future change adds to
   // the splitter but forgets in buildPostFrameMeta, not just this one.
@@ -2647,5 +2697,43 @@ describe('throttled (429) event-log reads', () => {
     const urls = requestedUrls();
     expect(urls[0]).toContain('/events/run_started');
     expect(urls.slice(1).every((url) => url.includes('cursor='))).toBe(true);
+  });
+});
+
+describe('resolved hook delivery endpoint', () => {
+  it.each([
+    8, 9,
+  ])('uses the spec %s deduplicated endpoint without falling back after refusal', async (specVersion) => {
+    const agent = new MockAgent();
+    agent.disableNetConnect();
+    const origin =
+      WORKFLOW_SERVER_URL_OVERRIDE || 'https://vercel-workflow.com';
+    agent
+      .get(origin)
+      .intercept({
+        path: `/api/v${specVersion >= 9 ? 5 : 4}/runs/wrun_1/events/hook_received/resolved`,
+        method: 'POST',
+      })
+      .reply(404, JSON.stringify({ error: { message: 'Not found' } }));
+    try {
+      await expect(
+        createWorkflowRunEventV4(
+          {
+            runId: 'wrun_1',
+            eventType: 'hook_received',
+            specVersion,
+            correlationId: 'hook_1',
+            payload: new Uint8Array([1, 2, 3]),
+            requireHookResumeDedup: true,
+            resumeId: 'resume_1',
+            resumePayloadDigest: 'a'.repeat(64),
+          },
+          { token: 'test-token', dispatcher: agent }
+        )
+      ).rejects.toThrow();
+      agent.assertNoPendingInterceptors();
+    } finally {
+      await agent.close();
+    }
   });
 });
