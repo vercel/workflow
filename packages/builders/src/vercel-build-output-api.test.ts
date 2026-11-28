@@ -241,6 +241,47 @@ export async function orderWorkflow(): Promise<string[]> {
   );
 
   it(
+    'shares app modules between the instrumentation module and steps',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'src/reporter.ts'),
+        `let configuredBy: string | undefined;
+export function configure(by: string): void {
+  configuredBy = by;
+}
+export function configuredFrom(): string | undefined {
+  return configuredBy;
+}
+`
+      );
+      await write(
+        join(workingDir, 'src/instrumentation.ts'),
+        `import { configure } from './reporter';
+configure('instrumentation');
+`
+      );
+      await write(
+        join(workingDir, 'src/workflows/report.ts'),
+        `import { configuredFrom } from '../reporter';
+
+export async function reporterState(): Promise<string> {
+  'use step';
+  return configuredFrom() ?? 'not configured';
+}
+`
+      );
+
+      await createBuilder(workingDir, {
+        instrumentation: './src/instrumentation.ts',
+      }).build();
+
+      expect(executeStep(workingDir, 'reporterState')).toBe('instrumentation');
+    }
+  );
+
+  it(
     'fails the build when the instrumentation module does not exist',
     { timeout: BUILD_TIMEOUT },
     async () => {

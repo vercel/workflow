@@ -942,7 +942,14 @@ export const __steps_registered = ${stepsRegistered};
     tsconfigPath,
     discoveredEntries,
     skipEsmRequireBanner = false,
+    instrumentationFile,
   }: {
+    /**
+     * Absolute path of a module the steps bundle imports before the step
+     * files. It shares this bundle's module graph, so app modules it
+     * configures are the same instances the steps import.
+     */
+    instrumentationFile?: string;
     tsconfigPath?: string;
     inputFiles: string[];
     outfile: string;
@@ -1118,7 +1125,12 @@ export const __steps_registered = ${stepsRegistered};
     // Include serde-only files for class registration side effects
     const serdeImports = buildImports(serdeOnlyFiles);
 
+    const instrumentationImport = instrumentationFile
+      ? `import ${JSON.stringify(instrumentationFile.replace(/\\/g, '/'))};`
+      : '';
     const entryContent = `
+    // Instrumentation, before any step module
+    ${instrumentationImport}
     // Built in steps
     import '${builtInSteps}';
     // User steps
@@ -1707,9 +1719,9 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
   }: {
     inputFiles: string[];
     /**
-     * Absolute path of a module the route file imports before anything else,
-     * so it runs once per function instance ahead of the runtime and the step
-     * modules.
+     * Absolute path of a module that runs once per function instance, ahead
+     * of the runtime and the step modules. It is imported first in the steps
+     * bundle, which the route file imports first.
      */
     instrumentationFile?: string;
     /** Output path for the step registrations bundle (side effects only) */
@@ -1763,6 +1775,7 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
         // the outer esbuild pass will inline this bundle and add its own
         // banner. Emitting it twice declares __createRequire twice.
         skipEsmRequireBanner: bundleFinalOutput,
+        instrumentationFile,
       });
 
     // 2. Build workflow VM code
@@ -1797,12 +1810,9 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
       routeModuleBodyStartedAt: 'workflowRouteModuleBodyStartedAt',
     });
 
-    const instrumentationImport = instrumentationFile
-      ? `import ${JSON.stringify(instrumentationFile.replace(/\\/g, '/'))};\n`
-      : '';
     const combinedFunctionCode = `// biome-ignore-all lint: generated file
 /* eslint-disable */
-${instrumentationImport}import { __steps_registered } from '${stepsRelativePath}';
+import { __steps_registered } from '${stepsRelativePath}';
 import { workflowEntrypoint } from 'workflow/runtime';
 
 const workflowRouteModuleBodyStartedAt = Date.now();
