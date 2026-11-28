@@ -22,7 +22,10 @@ function getFlowFuncDir(workingDir: string): string {
   );
 }
 
-function createBuilder(workingDir: string): VercelBuildOutputAPIBuilder {
+function createBuilder(
+  workingDir: string,
+  overrides: Partial<VercelBuildOutputConfig> = {}
+): VercelBuildOutputAPIBuilder {
   const config: VercelBuildOutputConfig = {
     buildTarget: 'vercel-build-output-api',
     workingDir,
@@ -31,6 +34,7 @@ function createBuilder(workingDir: string): VercelBuildOutputAPIBuilder {
     workflowsBundlePath: join(workingDir, 'unused-workflows.mjs'),
     webhookBundlePath: join(workingDir, 'unused-webhook.mjs'),
     suppressCreateManifestLogs: true,
+    ...overrides,
   };
   return new VercelBuildOutputAPIBuilder(config);
 }
@@ -187,6 +191,74 @@ export async function gaxWorkflow(): Promise<string> {
       expect(
         webhookBundle.match(/var __dirname = __pathDirname\(__filename\);/g)
       ).toHaveLength(1);
+    }
+  );
+
+  it(
+    'runs the instrumentation module before the runtime and step modules',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'node_modules/workflow/runtime.js'),
+        `(globalThis.__loadOrder ??= []).push('runtime');
+export function workflowEntrypoint() { return async function POST() { return new Response(null, { status: 204 }); }; }
+`
+      );
+      await write(
+        join(workingDir, 'src/instrumentation.ts'),
+        `(globalThis as any).__loadOrder ??= [];
+(globalThis as any).__loadOrder.push('instrumentation');
+`
+      );
+      await write(
+        join(workingDir, 'src/workflows/order.ts'),
+        `(globalThis as any).__loadOrder ??= [];
+(globalThis as any).__loadOrder.push('step-module');
+
+export async function loadOrder(): Promise<string[]> {
+  'use step';
+  return (globalThis as any).__loadOrder;
+}
+
+export async function orderWorkflow(): Promise<string[]> {
+  'use workflow';
+  return loadOrder();
+}
+`
+      );
+
+      await createBuilder(workingDir, {
+        instrumentation: './src/instrumentation.ts',
+      }).build();
+
+      const order = executeStep(workingDir, 'loadOrder') as unknown as string[];
+      expect(order[0]).toBe('instrumentation');
+      expect(order.filter((m) => m === 'instrumentation')).toHaveLength(1);
+      expect(order).toContain('runtime');
+      expect(order).toContain('step-module');
+    }
+  );
+
+  it(
+    'fails the build when the instrumentation module does not exist',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'src/workflows/noop.ts'),
+        `export async function noop(): Promise<string> {
+  'use step';
+  return 'ok';
+}
+`
+      );
+
+      await expect(
+        createBuilder(workingDir, {
+          instrumentation: './src/missing-instrumentation.ts',
+        }).build()
+      ).rejects.toThrow(/missing-instrumentation/);
     }
   );
 });

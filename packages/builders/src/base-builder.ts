@@ -1703,8 +1703,15 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
     bundleTransitiveLocalStepDependencies,
     sourceStepRegistrationImports,
     discoveredEntries,
+    instrumentationFile,
   }: {
     inputFiles: string[];
+    /**
+     * Absolute path of a module the route file imports before anything else,
+     * so it runs once per function instance ahead of the runtime and the step
+     * modules.
+     */
+    instrumentationFile?: string;
     /** Output path for the step registrations bundle (side effects only) */
     stepsOutfile: string;
     /** Output path for the combined route file */
@@ -1790,9 +1797,12 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
       routeModuleBodyStartedAt: 'workflowRouteModuleBodyStartedAt',
     });
 
+    const instrumentationImport = instrumentationFile
+      ? `import ${JSON.stringify(instrumentationFile.replace(/\\/g, '/'))};\n`
+      : '';
     const combinedFunctionCode = `// biome-ignore-all lint: generated file
 /* eslint-disable */
-import { __steps_registered } from '${stepsRelativePath}';
+${instrumentationImport}import { __steps_registered } from '${stepsRelativePath}';
 import { workflowEntrypoint } from 'workflow/runtime';
 
 const workflowRouteModuleBodyStartedAt = Date.now();
