@@ -157,15 +157,8 @@ describe('workflowPlugin', () => {
     expect(mocks.build).not.toHaveBeenCalled();
   });
 
-  it('keeps the SDK in the server bundle for builds only', async () => {
-    mocks.loadConfig.mockResolvedValue({
-      config: {},
-      configFilePath: join(workingDir, 'vite.config.ts'),
-      configSource: 'vite',
-    });
-
-    const [pending] = workflowPlugin();
-    const plugin = (await pending).find(
+  it('keeps the SDK in the server bundle for builds only', () => {
+    const plugin = (workflowPlugin() as Plugin[]).find(
       (candidate) => candidate.name === 'workflow:sveltekit'
     );
     const config = plugin?.config as (
