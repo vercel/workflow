@@ -88,6 +88,8 @@ overrides:
   '@vercel/speed-insights>@sveltejs/kit': '-'
   '@vercel/agent-readability>@sveltejs/kit': '-'
   nitro>srvx: 0.11.21
+  '@workflow/builders>workflow': workspace:*
+  '@workflow/next>workflow': workspace:*
 
 importers:
 
@@ -427,6 +429,9 @@ importers:
       tinyglobby:
         specifier: 0.2.17
         version: 0.2.17
+      workflow:
+        specifier: workspace:*
+        version: link:../workflow
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -784,6 +789,9 @@ importers:
       watchpack:
         specifier: 2.6.4
         version: 2.6.4
+      workflow:
+        specifier: workspace:*
+        version: link:../workflow
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
