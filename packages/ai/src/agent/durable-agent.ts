@@ -1322,9 +1322,12 @@ export class DurableAgent<TBaseTools extends ToolSet = ToolSet> {
 
           result = await iterator.next(toolResults);
         } else {
-          // Final step with no tool calls - reset tracking
-          lastStepToolCalls = [];
-          lastStepToolResults = [];
+          // Final step with no tool calls - reset tracking. A yield without
+          // a step only carries the last step's tool outputs, so keep them.
+          if (step) {
+            lastStepToolCalls = [];
+            lastStepToolResults = [];
+          }
           result = await iterator.next([]);
         }
       }
