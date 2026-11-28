@@ -1153,6 +1153,7 @@ export const __steps_registered = ${stepsRegistered};
       ? await withRealpaths(entriesToBundle)
       : undefined;
     const normalizedSideEffectEntries = await withRealpaths([
+      ...(instrumentationFile ? [instrumentationFile] : []),
       ...stepFiles,
       ...serdeOnlyFiles,
       ...(resolvedBuiltInSteps ? [resolvedBuiltInSteps] : []),

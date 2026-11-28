@@ -282,6 +282,39 @@ export async function reporterState(): Promise<string> {
   );
 
   it(
+    'runs an instrumentation module from a package marked sideEffects: false',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      // A shared telemetry package in a monorepo, which declares itself free
+      // of side effects so its other exports tree-shake.
+      await write(
+        join(workingDir, 'libs/telemetry/package.json'),
+        JSON.stringify({ name: 'telemetry', sideEffects: false })
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/setup.ts'),
+        `(globalThis as any).__instrumented = true;
+`
+      );
+      await write(
+        join(workingDir, 'src/workflows/check.ts'),
+        `export async function instrumented(): Promise<boolean> {
+  'use step';
+  return (globalThis as any).__instrumented === true;
+}
+`
+      );
+
+      await createBuilder(workingDir, {
+        instrumentation: './libs/telemetry/setup.ts',
+      }).build();
+
+      expect(executeStep(workingDir, 'instrumented')).toBe(true);
+    }
+  );
+
+  it(
     'fails the build when the instrumentation module does not exist',
     { timeout: BUILD_TIMEOUT },
     async () => {
