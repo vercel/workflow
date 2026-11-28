@@ -1,5 +1,18 @@
 # @workflow/world-vercel
 
+Resolved hook resumes use `/api/v4/runs/:runId/events/hook_received/resolved`.
+This HTTP-only endpoint requires atomic resume deduplication, including when
+the normal event transport uses WebSockets. Older servers and the dedup kill
+switch reject before writing. Definite 400/404 refusals are preserved so core
+can look up the token and fall back to ordinary delivery. The adapter retries
+429 and explicit 503 `run-spec-version-changed` / `start-hook-run-pending`
+admission refusals, using the same resume identity and bounded wait budgets.
+It never re-sends after an uncertain transport failure: a lost response must not
+become a safe-looking rejection after a backend rollback.
+
+Core traces expose `workflow.hook.resume_route` (`lookup`, `resolved`, or
+`resolved_fallback`) and `workflow.hook.resolved_refusal_status` on fallback.
+
 Production workflow backend for Vercel platform deployments.
 
 Integrates with Vercel's infrastructure for storage, queuing, and authentication. Handles workflow persistence and scaling in production environments.
@@ -62,9 +75,16 @@ Stream writes upgrade to a WebSocket by default; set
 write groups go over HTTP while the socket opens in the background, and a writer
 whose upgrade the server declines stays on HTTP.
 
-Releasing a writer after its writes drain retires its socket without closing
-the shared stream. Reacquiring that handle continues over HTTP; a new step's
-writer can upgrade independently. Released writers do not keep idle WebSockets or reconnect them in the background.
+Releasing a writer after its writes drain hands its socket, without closing the
+shared stream, to the next writer of the same run and stream in the process,
+which then writes its first group over it with no handshake. An idle socket
+keeps its invocation open (`waitUntil`) and is closed after 2 seconds, or as
+soon as the server drains or closes it. Reacquiring the released handle
+continues over HTTP, and released writers never reconnect in the background.
+The backend attributes every request on a connection to the `writerId` in the
+URL it was opened with, which on a reused socket is the earlier writer's; the
+client's write spans carry both (`workflow.stream.ws.writer_id`,
+`workflow.stream.ws.connection_writer_id`).
 
 Step-local `getWritable()` handles release their transport at step completion,
 not between acquire/write/release cycles within the step. External

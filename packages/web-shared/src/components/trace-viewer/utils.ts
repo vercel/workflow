@@ -1,3 +1,4 @@
+import { isRunCreationEvent } from '@workflow/world';
 import type { Span, SpanEvent } from './types';
 import {
   formatDuration,
@@ -51,6 +52,12 @@ export function isSpanCancelled(span: Span): boolean {
   const workflowStatus = (span.attributes.data as Record<string, unknown>)
     ?.status as string | undefined;
   return workflowStatus === 'cancelled';
+}
+
+export function getSpanState(span: Span): 'failed' | 'cancelled' | undefined {
+  if (isSpanErrored(span)) return 'failed';
+  if (isSpanCancelled(span)) return 'cancelled';
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -282,47 +289,6 @@ export function computeSpanDelta(
 }
 
 // ---------------------------------------------------------------------------
-// Resource colors
-// ---------------------------------------------------------------------------
-
-export const RESOURCE_CLASS_NAMES: Record<
-  string,
-  {
-    className: string;
-    errorClassName?: string;
-  }
-> = {
-  run: {
-    className: 'border-blue-500 bg-blue-200',
-    errorClassName: 'border-red-500 bg-red-200',
-  },
-  step: {
-    className: 'border-green-500 bg-green-200',
-    errorClassName: 'border-red-500 bg-red-200',
-  },
-  // Passive spans (hooks) stay gray; matches event-list icons and the minimap.
-  hook: {
-    className: 'border-gray-500 bg-gray-200',
-    errorClassName: 'border-red-500 bg-red-200',
-  },
-  sleep: {
-    className: 'border-purple-500 bg-purple-200',
-    errorClassName: 'border-red-500 bg-red-200',
-  },
-  default: {
-    className: 'border-gray-500 bg-gray-200',
-    errorClassName: 'border-red-500 bg-red-200',
-  },
-};
-
-export function getResourceClassNames(resource: string): {
-  className: string;
-  errorClassName?: string;
-} {
-  return RESOURCE_CLASS_NAMES[resource] ?? RESOURCE_CLASS_NAMES.default;
-}
-
-// ---------------------------------------------------------------------------
 // Span segments: split a timeline bar into colored sections by event state
 // ---------------------------------------------------------------------------
 
@@ -336,8 +302,7 @@ export type SegmentStatus =
   | 'retrying'
   | 'succeeded'
   | 'waiting'
-  | 'sleeping'
-  | 'received';
+  | 'sleeping';
 
 export interface Segment {
   startFraction: number;
@@ -512,13 +477,24 @@ function computeRunSegmentsFromSpan(
   if (duration <= 0) return segments;
 
   const sorted = [...events]
-    .map((e) => ({ name: e.name, time: getHighResInMs(e.timestamp) }))
+    .map((e) => ({
+      name: e.name,
+      eventId: e.attributes?.eventId,
+      time: getHighResInMs(e.timestamp),
+    }))
     .sort((a, b) => a.time - b.time);
 
   const runData = attributes?.data as Record<string, unknown> | undefined;
   const runStatus = runData?.status as string | undefined;
 
-  const hasRunCreated = sorted.some((e) => e.name === 'run_created');
+  // The run's creation: its `run_created`, or on spec >= 9 the `run_started`
+  // that created the run at the first slot (no `run_created` in the log).
+  const hasRunCreated = sorted.some(
+    (e) =>
+      e.name === 'run_created' ||
+      (typeof e.eventId === 'string' &&
+        isRunCreationEvent({ eventType: e.name, eventId: e.eventId }))
+  );
 
   if (!hasRunCreated) {
     return computeV1RunSegments(startMs, duration, activeStartMs, runStatus);

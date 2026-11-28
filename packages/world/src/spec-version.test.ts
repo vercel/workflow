@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { _resetEnvWarnCacheForTests } from './env-config.js';
 import * as specVersions from './spec-version.js';
 import {
   CAPABILITY_ONLY_SPEC_VERSIONS,
@@ -6,10 +7,14 @@ import {
   isLegacySpecVersion,
   mintedSpecVersion,
   requiresNewerWorld,
-  SEALED_LOG_ENV_VAR,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_DEFAULT_MINTED,
+  SPEC_VERSION_DEFAULT_MINTED_FENCED,
+  SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS,
   SPEC_VERSION_LEGACY,
   SPEC_VERSION_MAX_SUPPORTED,
+  SPEC_VERSION_RATE_LIMITS,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_ATTRIBUTES,
   SPEC_VERSION_SUPPORTS_COMPRESSION,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
@@ -19,8 +24,11 @@ import {
 } from './spec-version.js';
 
 describe('spec version classification', () => {
-  const versionConstants = Object.entries(specVersions).filter(([name]) =>
-    name.startsWith('SPEC_VERSION_SUPPORTS_')
+  const versionConstants = Object.entries(specVersions).filter(
+    ([name]) =>
+      name.startsWith('SPEC_VERSION_SUPPORTS_') ||
+      name === 'SPEC_VERSION_SINGLE_ORCHESTRATOR' ||
+      name === 'SPEC_VERSION_RATE_LIMITS'
   ) as [string, number][];
 
   it.each(
@@ -40,6 +48,30 @@ describe('spec version classification', () => {
     expect(crossesStructuralSpecVersion(5, 6)).toBe(true);
     expect(crossesStructuralSpecVersion(6, 7)).toBe(true);
     expect(crossesStructuralSpecVersion(3, 8)).toBe(true);
+  });
+
+  it('treats the single-orchestrator version as structural', () => {
+    expect(STRUCTURAL_SPEC_VERSIONS.has(SPEC_VERSION_SINGLE_ORCHESTRATOR)).toBe(
+      true
+    );
+    expect(
+      crossesStructuralSpecVersion(
+        SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
+        SPEC_VERSION_SINGLE_ORCHESTRATOR
+      )
+    ).toBe(true);
+  });
+
+  it('lets a spec 9 run be raised to rate limits', () => {
+    expect(CAPABILITY_ONLY_SPEC_VERSIONS.has(SPEC_VERSION_RATE_LIMITS)).toBe(
+      true
+    );
+    expect(
+      crossesStructuralSpecVersion(
+        SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        SPEC_VERSION_RATE_LIMITS
+      )
+    ).toBe(false);
   });
 
   it('lets capability-only versions be crossed', () => {
@@ -63,39 +95,217 @@ describe('spec version constants', () => {
     expect(SPEC_VERSION_SUPPORTS_SLOT_IDENTITY).toBe(6);
     expect(SPEC_VERSION_SUPPORTS_SEALED_LOG).toBe(7);
     expect(SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM).toBe(8);
+    expect(SPEC_VERSION_SINGLE_ORCHESTRATOR).toBe(9);
     expect(SPEC_VERSION_CURRENT).toBe(SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM);
+    expect(SPEC_VERSION_DEFAULT_MINTED).toBe(SPEC_VERSION_CURRENT);
+    expect(SPEC_VERSION_DEFAULT_MINTED_FENCED).toBe(
+      SPEC_VERSION_SINGLE_ORCHESTRATOR
+    );
+    expect(SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS).toBe(
+      SPEC_VERSION_RATE_LIMITS
+    );
+    // Spec 9 is structural, so the version assumed for a run that reports
+    // none stays below it; only a fenced World mints it.
+    expect(SPEC_VERSION_CURRENT).toBeLessThan(SPEC_VERSION_SINGLE_ORCHESTRATOR);
   });
 
   describe('mintedSpecVersion', () => {
-    it('stamps the current version by default', () => {
+    it('stamps the current version by default for a World without the fence', () => {
       expect(mintedSpecVersion({})).toBe(SPEC_VERSION_CURRENT);
+      expect(mintedSpecVersion({}, { inBandFence: false })).toBe(
+        SPEC_VERSION_CURRENT
+      );
       expect(mintedSpecVersion({})).toBeGreaterThanOrEqual(
         SPEC_VERSION_SUPPORTS_SEALED_LOG
       );
     });
 
-    it('falls back to slot identity when switched off', () => {
-      for (const off of ['0', 'false']) {
-        expect(mintedSpecVersion({ [SEALED_LOG_ENV_VAR]: off })).toBe(
-          SPEC_VERSION_SUPPORTS_SLOT_IDENTITY
+    it('stamps the rate limits version by default for a World with the fence and rate limits', () => {
+      const full = { inBandFence: true, rateLimits: true };
+      expect(mintedSpecVersion({}, full)).toBe(SPEC_VERSION_RATE_LIMITS);
+      expect(mintedSpecVersion({ WORKFLOW_SPEC_VERSION: ' ' }, full)).toBe(
+        SPEC_VERSION_RATE_LIMITS
+      );
+      // Spec 9 and spec 8 stay one setting away.
+      for (const v of [
+        SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
+      ]) {
+        expect(
+          mintedSpecVersion({ WORKFLOW_SPEC_VERSION: String(v) }, full)
+        ).toBe(v);
+      }
+      // Rate limits without the fence can't mint spec 9 or later.
+      expect(mintedSpecVersion({}, { rateLimits: true })).toBe(
+        SPEC_VERSION_DEFAULT_MINTED
+      );
+    });
+
+    it('stamps the single-orchestrator version by default for a fenced World without rate limits', () => {
+      const fenced = { inBandFence: true };
+      expect(mintedSpecVersion({}, fenced)).toBe(
+        SPEC_VERSION_SINGLE_ORCHESTRATOR
+      );
+      expect(mintedSpecVersion({ WORKFLOW_SPEC_VERSION: '' }, fenced)).toBe(
+        SPEC_VERSION_SINGLE_ORCHESTRATOR
+      );
+      // Spec 8 stays one setting away.
+      expect(
+        mintedSpecVersion(
+          {
+            WORKFLOW_SPEC_VERSION: String(
+              SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM
+            ),
+          },
+          fenced
+        )
+      ).toBe(SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM);
+    });
+
+    it('stamps any supported version WORKFLOW_SPEC_VERSION names', () => {
+      const fenced = { inBandFence: true, rateLimits: true };
+      for (
+        let v = SPEC_VERSION_SUPPORTS_SLOT_IDENTITY;
+        v <= SPEC_VERSION_MAX_SUPPORTED;
+        v++
+      ) {
+        expect(
+          mintedSpecVersion({ WORKFLOW_SPEC_VERSION: String(v) }, fenced)
+        ).toBe(v);
+        expect(
+          mintedSpecVersion({ WORKFLOW_SPEC_VERSION: ` ${v}\n` }, fenced)
+        ).toBe(v);
+      }
+      expect(
+        mintedSpecVersion({
+          WORKFLOW_SPEC_VERSION: String(SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM),
+        })
+      ).toBe(SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM);
+    });
+
+    it('stamps spec 10 only for a World that reserves rate limit slots', () => {
+      _resetEnvWarnCacheForTests();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const env = { WORKFLOW_SPEC_VERSION: String(SPEC_VERSION_RATE_LIMITS) };
+        expect(
+          mintedSpecVersion(env, { inBandFence: true, rateLimits: true })
+        ).toBe(SPEC_VERSION_RATE_LIMITS);
+        // Fenced but no reservations: the closest it can do is spec 9.
+        expect(mintedSpecVersion(env, { inBandFence: true })).toBe(
+          SPEC_VERSION_SINGLE_ORCHESTRATOR
         );
+        // No fence at all: the default, as for spec 9.
+        expect(mintedSpecVersion(env, { rateLimits: true })).toBe(
+          SPEC_VERSION_DEFAULT_MINTED
+        );
+        expect(warn).toHaveBeenCalledTimes(2);
+      } finally {
+        warn.mockRestore();
+        _resetEnvWarnCacheForTests();
       }
     });
 
-    it('stays on by default for an unset or malformed value', () => {
-      // A flag is an escape hatch, not a hard requirement: a typo must not
-      // silently move a deployment onto the older identity scheme.
-      for (const raw of ['', '1', 'true', 'yes-please']) {
-        expect(mintedSpecVersion({ [SEALED_LOG_ENV_VAR]: raw })).toBe(
+    it('ignores an unrecognised WORKFLOW_SPEC_VERSION, and warns once per value', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const unsupported = [
+          String(SPEC_VERSION_SUPPORTS_SLOT_IDENTITY - 1),
+          String(SPEC_VERSION_MAX_SUPPORTED + 1),
+          'eight',
+          '8.5',
+          '-8',
+        ];
+        for (const raw of unsupported) {
+          expect(mintedSpecVersion({ WORKFLOW_SPEC_VERSION: raw })).toBe(
+            SPEC_VERSION_CURRENT
+          );
+          expect(mintedSpecVersion({ WORKFLOW_SPEC_VERSION: raw })).toBe(
+            SPEC_VERSION_CURRENT
+          );
+        }
+        expect(warn).toHaveBeenCalledTimes(unsupported.length);
+        expect(String(warn.mock.calls[0]?.[0])).toContain(
+          'Ignoring WORKFLOW_SPEC_VERSION'
+        );
+        expect(mintedSpecVersion({ WORKFLOW_SPEC_VERSION: '' })).toBe(
           SPEC_VERSION_CURRENT
         );
+      } finally {
+        warn.mockRestore();
       }
+    });
+
+    it('falls back to spec 8 on a fenced World when the value is set but not understood', () => {
+      // The variable is usually set to opt out of spec 9 during a rolling
+      // upgrade, so a typo in it must not create spec 9 runs.
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const fenced = { inBandFence: true, rateLimits: true };
+        const typos = ['8.0', 'v8', 'spec8', 'eight-fenced', '99'];
+        for (const raw of typos) {
+          expect(
+            mintedSpecVersion({ WORKFLOW_SPEC_VERSION: raw }, fenced)
+          ).toBe(SPEC_VERSION_DEFAULT_MINTED);
+        }
+        expect(warn).toHaveBeenCalledTimes(typos.length);
+        for (const [message] of warn.mock.calls) {
+          expect(String(message)).toContain(
+            `so new runs use spec ${SPEC_VERSION_DEFAULT_MINTED}`
+          );
+        }
+        // Unset or empty still takes the fenced default.
+        expect(mintedSpecVersion({}, fenced)).toBe(
+          SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS
+        );
+        expect(mintedSpecVersion({ WORKFLOW_SPEC_VERSION: ' ' }, fenced)).toBe(
+          SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('stamps the single-orchestrator version only for a fenced World', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const env = {
+          WORKFLOW_SPEC_VERSION: String(SPEC_VERSION_SINGLE_ORCHESTRATOR),
+        };
+        expect(mintedSpecVersion(env, { inBandFence: true })).toBe(
+          SPEC_VERSION_SINGLE_ORCHESTRATOR
+        );
+        // A World written to the earlier guide passes no options: it keeps
+        // creating spec 8 runs, and the ignored setting warns once.
+        expect(mintedSpecVersion(env)).toBe(SPEC_VERSION_DEFAULT_MINTED);
+        expect(mintedSpecVersion(env, { inBandFence: false })).toBe(
+          SPEC_VERSION_DEFAULT_MINTED
+        );
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0]?.[0])).toContain(
+          'capabilities.inBandFence'
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('never stamps the single-orchestrator version for a World without the fence', () => {
+      expect(mintedSpecVersion({})).toBeLessThan(
+        SPEC_VERSION_SINGLE_ORCHESTRATOR
+      );
     });
 
     it('never stamps a version this build cannot read back', () => {
       expect(mintedSpecVersion({})).toBeLessThanOrEqual(
         SPEC_VERSION_MAX_SUPPORTED
       );
+      expect(mintedSpecVersion({}, { inBandFence: true })).toBeLessThanOrEqual(
+        SPEC_VERSION_MAX_SUPPORTED
+      );
+      expect(
+        mintedSpecVersion({}, { inBandFence: true, rateLimits: true })
+      ).toBeLessThanOrEqual(SPEC_VERSION_MAX_SUPPORTED);
     });
   });
 
@@ -103,9 +313,7 @@ describe('spec version constants', () => {
     // "What do we write?" and "what can we still read?" are separate dials,
     // and the ceiling must never sit below the default: an SDK that stamps a
     // version it cannot read back would reject its own runs.
-    expect(SPEC_VERSION_MAX_SUPPORTED).toBe(
-      SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM
-    );
+    expect(SPEC_VERSION_MAX_SUPPORTED).toBe(SPEC_VERSION_RATE_LIMITS);
     expect(SPEC_VERSION_MAX_SUPPORTED).toBeGreaterThanOrEqual(
       SPEC_VERSION_CURRENT
     );
