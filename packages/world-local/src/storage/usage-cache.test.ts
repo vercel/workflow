@@ -534,6 +534,7 @@ describe('remembered usage counts', () => {
     }
     const yields: Record<string, number[]> = {};
     const reader = createUsageStorage(db, undefined, {
+      batchTargetMs: Number.POSITIVE_INFINITY,
       onBatch: (runId, countedSeq) => {
         yields[runId] = [...(yields[runId] ?? []), countedSeq];
       },

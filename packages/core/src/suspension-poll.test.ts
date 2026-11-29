@@ -70,8 +70,7 @@ describe('scheduleWorkflowSuspension', () => {
     scheduleWorkflowSuspension(ctx);
     // Let it poll a few times.
     const polling = vi.spyOn(globalThis, 'setTimeout');
-    await elapse(20);
-    expect(polling).toHaveBeenCalled();
+    while (polling.mock.calls.length < 3) await tick();
     polling.mockRestore();
     ctx.suspensionGeneration++;
     // One more poll observes the new generation and stops.
