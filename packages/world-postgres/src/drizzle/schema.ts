@@ -199,7 +199,12 @@ export const runs = schema.table(
       wakePending?: boolean;
     }
   >,
-  (tb) => [index().on(tb.workflowName), index().on(tb.status)]
+  (tb) => [
+    index().on(tb.workflowName),
+    index().on(tb.status),
+    // `runs.list({ attributes })` matches with `attributes @> ...`.
+    index().using('gin', tb.attributes.op('jsonb_path_ops')),
+  ]
 );
 
 export const events = schema.table(

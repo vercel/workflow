@@ -535,10 +535,11 @@ if (process.platform === 'win32') {
 
         // Only the partial index whose predicate reads `responded_at` is
         // rebuilt; tables and every other index keep their storage. Later
-        // migrations only add relations.
+        // migrations only add relations (0034 the runs' attributes index).
         const after = await storageFiles(pool);
         expect(Object.keys(after).filter((name) => !(name in before))).toEqual([
           'workflow_hooks_token_claim_unique',
+          'workflow_runs_attributes_index',
         ]);
         expect(Object.keys(after)).toEqual(
           expect.arrayContaining(Object.keys(before))

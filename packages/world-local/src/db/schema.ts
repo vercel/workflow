@@ -136,6 +136,23 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (tag, key)
   ) WITHOUT ROWID;
   `,
+  `
+  -- A run's attributes, one row per key, so runs.list({ attributes }) finds
+  -- runs by value. Kept equal to the run document's attributes by
+  -- Store.insertRun / Store.updateRun, and deleted with the run.
+  CREATE TABLE run_attributes (
+    run_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (run_id, key)
+  ) WITHOUT ROWID;
+  CREATE INDEX run_attributes_by_value ON run_attributes (key, value);
+
+  INSERT INTO run_attributes (run_id, key, value)
+  SELECT runs.run_id, attr.key, attr.value
+  FROM runs, json_each(runs.doc, '$.attributes') AS attr
+  WHERE attr.type = 'text';
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

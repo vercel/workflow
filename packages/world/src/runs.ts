@@ -245,8 +245,34 @@ export interface ListWorkflowRunsParams {
    * behaviour is unchanged from single-status callers.
    */
   status?: WorkflowRunStatus | WorkflowRunStatus[];
+  /**
+   * Only runs whose attributes hold every listed key with exactly the listed
+   * value: keys are ANDed, values compared as exact strings. Combines with
+   * `workflowName`, `status` and pagination, which page over the matching
+   * runs only.
+   *
+   * `attributes: {}` is no filter, the same as omitting the field.
+   *
+   * Requires `WorldCapabilities.runAttributeFilter`. A World without it
+   * refuses a non-empty filter with a `WorkflowWorldError`
+   * (`code: 'INVALID_ARGUMENT'`, `field: 'attributes'`) and never ignores it.
+   *
+   * Only runs the World still stores are found: a run removed by retention
+   * or cleanup is not, whatever attributes it had.
+   */
+  attributes?: Record<string, string>;
   pagination?: PaginationOptions;
   resolveData?: ResolveData;
+}
+
+/**
+ * Whether `attributes` asks `runs.list` to filter (`{}` and `undefined` do
+ * not).
+ */
+export function hasRunAttributeFilter(
+  attributes: Record<string, string> | undefined
+): attributes is Record<string, string> {
+  return attributes !== undefined && Object.keys(attributes).length > 0;
 }
 
 export interface CancelWorkflowRunParams {
