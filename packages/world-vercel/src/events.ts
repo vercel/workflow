@@ -36,6 +36,7 @@ import {
   HookNotFoundError,
   IN_BAND_SUPERSEDED_CODE,
   InBandSupersededError,
+  START_HOOK_ADMISSION_REJECTED,
   WorkflowWorldError,
 } from '@workflow/errors';
 import {
@@ -54,11 +55,13 @@ import {
   type GetEventParams,
   getEventDataPayloadField,
   isHookEventRequiringExistence,
+  isRunCreationEvent,
   type ListEventsByCorrelationIdParams,
   type ListEventsParams,
   mintedSpecVersion,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
+  type StartHook,
   validateUlidTimestamp,
   type WorkflowRun,
 } from '@workflow/world';
@@ -195,6 +198,12 @@ interface SplitEventData {
     /** Ref key of dynamic workflow code uploaded ahead of the write, for
      *  definitions too large to send inline. */
     dynamicWorkflowCodeRef?: string;
+    /**
+     * Atomic start Hook admission (run_created / resilient run_started).
+     * Nested as `{ token, tokenRetentionUntil? }`; the retention is a Date
+     * (CBOR tag 1). See `start-hook.ts` in @workflow/world for the contract.
+     */
+    startHook?: StartHook;
     /** Client-measured time-to-first-step ms (step_completed / step_failed). */
     ttfs?: number;
     /** Client-measured step-to-step overhead ms (step_completed / step_failed). */
@@ -212,9 +221,23 @@ interface SplitEventData {
     optimizations?: string[];
     /** step_created: the step's execution mode (spec >= 9). */
     inline?: boolean;
-    /** step_created / wait_created: the creating orchestrator delivery's
-     *  queue message id (spec >= 9). */
+    /** step_created / wait_created / rate_created: the creating
+     *  orchestrator delivery's queue message id (spec >= 9). */
     creatorMessageId?: string;
+    /** rate_created: the rate-limited key. */
+    rateKey?: string;
+    /** rate_created: how many calls the key admits per `ratePeriodMs`. */
+    rateLimit?: number;
+    ratePeriodMs?: number;
+    /** rate_created: how many calls may go at once. Absent for no burst. */
+    rateBurst?: number;
+    /** rate_created: the call's deadline. */
+    rateExpiresAt?: Date;
+    /** rate_acquired after a wait: the log slot of the call's rate_created. */
+    rateCreatedSlot?: number;
+    /** rate_created: the call opted in to a key in the reserved `$`
+     *  namespace. */
+    rateAllowReservedKey?: boolean;
   };
 }
 
@@ -256,6 +279,7 @@ type MetaSourceField =
   | 'encryptionPublicKey'
   | 'dynamicWorkflowCode'
   | 'dynamicWorkflowCodeRef'
+  | 'startHook'
   | 'ttfs'
   | 'stso'
   | 'stepCount'
@@ -264,7 +288,24 @@ type MetaSourceField =
   | 'finalSchedulingReplay'
   | 'optimizations'
   | 'inline'
-  | 'creatorMessageId';
+  | 'creatorMessageId'
+  // Rate limit calls (spec >= 10), renamed on the wire: `key` → `rateKey`,
+  // `limit` → `rateLimit`, `periodMs` → `ratePeriodMs`, `burst` →
+  // `rateBurst`, `expiresAt` → `rateExpiresAt`, `createdSlot` →
+  // `rateCreatedSlot`, `allowReservedKey` → `rateAllowReservedKey`.
+  | 'key'
+  | 'limit'
+  | 'periodMs'
+  | 'burst'
+  | 'expiresAt'
+  | 'createdSlot'
+  | 'allowReservedKey'
+  // World-written on the committed rate event (never sent by the SDK): the
+  // reserved slot, and the late wakes of a call reserved again. Listed so the
+  // exhaustiveness guard knows they are accounted for; `splitEventDataForV4`
+  // never puts them on the wire.
+  | 'acquireAt'
+  | 'lateWakes';
 
 /**
  * Compile-time guard that the v4 `eventData` wire allowlist is exhaustive
@@ -438,6 +479,28 @@ export function splitEventDataForV4(data: AnyEventRequest): SplitEventData {
   if (typeof eventData.dynamicWorkflowCodeRef === 'string') {
     meta.dynamicWorkflowCodeRef = eventData.dynamicWorkflowCodeRef;
   }
+  // Atomic start Hook admission. The server drops meta keys it does not
+  // know, so this adapter only advertises `atomicStartHook` once the backend
+  // admits it (see `index.ts`); otherwise the start Hook would vanish here
+  // without an error and the run would start without it.
+  if (
+    eventData.startHook !== undefined &&
+    eventData.startHook !== null &&
+    typeof eventData.startHook === 'object'
+  ) {
+    const startHook = eventData.startHook as StartHook;
+    meta.startHook = {
+      token: startHook.token,
+      ...(startHook.tokenRetentionUntil instanceof Date
+        ? { tokenRetentionUntil: startHook.tokenRetentionUntil }
+        : {}),
+      // The serialized metadata bytes, exactly what `hook_created` would
+      // carry as its payload; a CBOR byte string in the meta.
+      ...(startHook.metadata instanceof Uint8Array
+        ? { metadata: startHook.metadata }
+        : {}),
+    };
+  }
   // Client-measured latency telemetry on step terminal events (TTFS / STSO).
   // The server consumes these for metrics; they are not read back.
   if (typeof eventData.ttfs === 'number') {
@@ -480,6 +543,27 @@ export function splitEventDataForV4(data: AnyEventRequest): SplitEventData {
   }
   if (typeof eventData.creatorMessageId === 'string') {
     meta.creatorMessageId = eventData.creatorMessageId;
+  }
+  // Rate limit calls (spec >= 10). Only these two event types carry them:
+  // `key`, `limit` and the rest are generic names.
+  if (data.eventType === 'rate_created') {
+    meta.rateKey = eventData.key as string;
+    meta.rateLimit = eventData.limit as number;
+    meta.ratePeriodMs = eventData.periodMs as number;
+    if (typeof eventData.burst === 'number') {
+      meta.rateBurst = eventData.burst;
+    }
+    if (eventData.allowReservedKey === true) {
+      meta.rateAllowReservedKey = true;
+    }
+    const expiresAt = eventData.expiresAt;
+    meta.rateExpiresAt =
+      expiresAt instanceof Date ? expiresAt : new Date(expiresAt as string);
+  } else if (
+    data.eventType === 'rate_acquired' &&
+    typeof eventData.createdSlot === 'number'
+  ) {
+    meta.rateCreatedSlot = eventData.createdSlot;
   }
 
   let payload: Uint8Array | undefined;
@@ -583,6 +667,8 @@ export async function getWorkflowRunEvents(
     // The in-band fence's counters, read before the listing, when the
     // backend reports them (see `capabilities.inBandFence` in index.ts).
     ...(result.snapshot ? { snapshot: result.snapshot } : {}),
+    // The run's event ceiling, when the backend reports it on a list.
+    ...(result.maxEvents !== undefined ? { maxEvents: result.maxEvents } : {}),
   };
 }
 
@@ -792,12 +878,16 @@ export async function createWorkflowRunEvent<T extends AnyEventRequest>(
         // The atomic lazy-resume shape is deduplicated server-side by the
         // (runId, resumeId) claim, so its POST is idempotent-on-retry even
         // though plain hook_received is not; see EVENT_RETRY_ELIGIBILITY.
+        // Resolved-route writes run once: a rollback after a lost response
+        // must not turn a committed first attempt into a seemingly safe 404.
         idempotentHookResume:
           data.eventType === 'hook_received' &&
+          params?.requireHookResumeDedup !== true &&
           params?.resumeId !== undefined &&
           params?.resumePayloadDigest !== undefined,
         afterStepBody: params?.afterStepBody === true,
         inBand: params?.inBand === true,
+        resolvedHookResume: params?.requireHookResumeDedup === true,
       }
     );
     if (data.eventType === 'run_created' && !result.run) {
@@ -833,6 +923,7 @@ export async function createWorkflowRunEvent<T extends AnyEventRequest>(
     // older backend, or a wrong base URL), and saying the hook does not
     // exist would hide that.
     if (
+      params?.requireHookResumeDedup !== true &&
       isHookEventRequiringExistence(data.eventType) &&
       WorkflowWorldError.is(err) &&
       err.status === 404 &&
@@ -906,6 +997,17 @@ async function createWorkflowRunEventInner(
   if (data.eventType === 'run_created') {
     const validationError = validateWorkflowRunIdTimestamp(id);
     if (validationError) {
+      // A `start({ experimental_hook })` candidate gets the answer the backend gives it
+      // (a permanent admission rejection), so its queued copy stops retrying.
+      if ((data.eventData as { startHook?: unknown }).startHook) {
+        throw new WorkflowWorldError(validationError, {
+          status: 400,
+          code: START_HOOK_ADMISSION_REJECTED,
+          reason: validationError.includes('in the past')
+            ? 'expired'
+            : 'invalid',
+        });
+      }
       throw new WorkflowWorldError(validationError, { status: 400 });
     }
   }
@@ -949,6 +1051,7 @@ async function createWorkflowRunEventInner(
       ? { expectedSeqInBand: params.expectedSeqInBand }
       : {}),
     replayDivergenceCount: params?.replayDivergenceCount,
+    replayDivergenceEventIds: params?.replayDivergenceEventIds,
     // In-band writer fence. The backend refuses a stale in-band write with
     // 412 `in-band-superseded` (InBandSupersededError).
     ...(params?.inBand !== undefined ? { inBand: params.inBand } : {}),
@@ -968,6 +1071,7 @@ async function createWorkflowRunEventInner(
     ...(params?.resumePayloadDigest
       ? { resumePayloadDigest: params.resumePayloadDigest }
       : {}),
+    ...(params?.requireHookResumeDedup ? { requireHookResumeDedup: true } : {}),
     // Resilient step dispatch re-ensure marker (step_created only).
     // Advisory: the server MAY refuse it with 410 → RunExpiredError as
     // defense-in-depth when it recorded a 412 rejection for this correlation
@@ -1075,17 +1179,35 @@ async function createWorkflowRunEventInner(
 
 /**
  * Reconstruct the run entity from a streamed replay log: identity and input
- * from `run_created`, start time from `run_started`, later `attr_set` events
- * folded into `attributes`/`updatedAt`. Returns undefined when reconstruction
+ * from the run's creation (`run_created`, or a creating `run_started`), start
+ * time from `run_started`, later `attr_set` events folded into
+ * `attributes`/`updatedAt`. Returns undefined when reconstruction
  * is incomplete so each caller can choose whether that is fatal. The
  * reconstructed status is always `running`: a terminal event
  * committed concurrently still rides in the log itself, and the runtime's
  * replay-time terminal detection handles it.
  */
+type RunCreatedEventData = Extract<
+  Event,
+  { eventType: 'run_created' }
+>['eventData'];
+
 function reconstructRunFromReplayEvents(events: Event[]) {
-  const runCreated = events.find((event) => event.eventType === 'run_created');
+  // The run's creation: its `run_created`, or on spec >= 9 the `run_started`
+  // that created the run at the first slot, which carries the same fields.
+  const creation = events.find(isRunCreationEvent);
   const runStarted = events.find((event) => event.eventType === 'run_started');
-  if (!runCreated || !runStarted) return;
+  if (!creation || !runStarted) return;
+  const creationData = (
+    'eventData' in creation ? creation.eventData : undefined
+  ) as Partial<RunCreatedEventData> | undefined;
+  if (!creationData?.deploymentId || !creationData.workflowName) return;
+  const runCreated = {
+    runId: creation.runId,
+    specVersion: creation.specVersion,
+    createdAt: creation.createdAt,
+    eventData: creationData as RunCreatedEventData,
+  };
 
   let attributes = runCreated.eventData.attributes ?? {};
   let updatedAt = runStarted.createdAt;
@@ -1108,6 +1230,11 @@ function reconstructRunFromReplayEvents(events: Event[]) {
       input: runCreated.eventData.input,
       attributes,
       encryptionPublicKey: runCreated.eventData.encryptionPublicKey,
+      // The start Hook echo (`start({ experimental_hook })`): the backend keeps it on
+      // `run_created`, without its metadata.
+      ...(runCreated.eventData.startHook
+        ? { startHook: runCreated.eventData.startHook }
+        : {}),
       startedAt: runStarted.createdAt,
       createdAt: runCreated.createdAt,
       updatedAt,

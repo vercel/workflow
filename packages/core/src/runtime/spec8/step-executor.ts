@@ -31,6 +31,14 @@ import { runtimeLogger, stepLogger } from '../../logger.js';
 import { getStepFunction } from '../../private.js';
 import type { PayloadKey } from '../../serialization/encryption.js';
 import { formatSerializationError } from '../../serialization/errors.js';
+import { WorkflowStateRecoveryError } from '../../serialization/state-recovery.js';
+import {
+  type StateContext,
+  stateContextForData,
+  stateDehydrateAttributes,
+  stateHydrateAttributes,
+  stateWriteCounts,
+} from '../../serialization/state-refs.js';
 import {
   cancelAbortReaders,
   dehydrateStepError,
@@ -51,7 +59,7 @@ import {
   promoteAbortErrorToFatal,
   toPlainError,
 } from '../../types.js';
-import { COMPUTE_INSTANCE_ID } from '../compute-instance.js';
+import { getComputeInstanceId } from '../compute-instance.js';
 import {
   DEFAULT_STEP_MAX_RETRIES,
   isOptimisticInlineStartExplicitlyDisabled,
@@ -129,9 +137,17 @@ export interface StepExecutorParams {
    * surfaces as `EntityConflictError` → `{ type: 'skipped' }`, so a handler
    * that did not win the create never runs the body. Omitted on every other
    * path, where the step already has a `step_created` and `step_started`
-   * carries no payload (the legacy contract).
+   * carries no payload (the legacy contract). See
+   * `./lazy-inline-step-start.md`.
    */
   lazyStepInput?: SerializedData;
+  /**
+   * The replay's frozen state context, for an inline step: its input's
+   * references resolve against it, and its output's changes are encoded
+   * against it. Absent elsewhere; the input's own binding or a recovery
+   * from the run's log is used instead.
+   */
+  stateContext?: StateContext;
   /**
    * Pre-claimed inline start: the suspension handler committed (or lost) this
    * step's `step_created` + `step_started` pair inside its batched fan-out
@@ -187,6 +203,13 @@ export interface StepExecutorParams {
    * meaningful together with `lazyStepInput` (a brand-new lazy step).
    */
   forceOptimisticStart?: boolean;
+  /**
+   * Called once this execution's `step_started` claim has settled, won or
+   * lost (immediately for a pre-claimed start). Not called when the execution
+   * returns before sending a claim; callers treat the execution settling as
+   * the claim settling too.
+   */
+  onStartSettled?: () => void;
   /**
    * Turbo mode only: a promise that resolves once the backgrounded
    * `run_started` has landed. When set, the lazy/optimistic `step_started` is
@@ -354,7 +377,7 @@ export async function executeStep(
   // requestId as analytics `vercelId`, while computeInstanceId identifies the
   // worker that executed the step.
   const stepStartedEventParams: CreateEventParams = {
-    computeInstanceId: COMPUTE_INSTANCE_ID,
+    computeInstanceId: getComputeInstanceId(),
     ...(params.requestId ? { requestId: params.requestId } : {}),
   };
 
@@ -703,6 +726,7 @@ export async function executeStep(
       step = params.preclaimedStart.step;
       stepStartPostSentAtMs = params.preclaimedStart.batchPostSentAtMs;
       stepClaimCompletedAtMs = params.preclaimedStart.claimCompletedAtMs;
+      params.onStartSettled?.();
     } else if (optimisticStart) {
       // Chain the lazy `step_started` on the run-ready barrier (turbo mode):
       // the step can't be created before its run exists, but the body below
@@ -741,6 +765,9 @@ export async function executeStep(
         () => ({ ok: true as const }),
         (err) => ({ ok: false as const, err })
       );
+      if (params.onStartSettled) {
+        void optimisticStartSettled.then(params.onStartSettled);
+      }
       const now = new Date();
       step = {
         runId: workflowRunId,
@@ -808,6 +835,7 @@ export async function executeStep(
           startEventParams
         );
         stepClaimCompletedAtMs = Date.now();
+        params.onStartSettled?.();
 
         // A spec 8 run keeps a step entity, and its World returns it from
         // the start; only a single-orchestrator run's start comes back
@@ -819,6 +847,7 @@ export async function executeStep(
         }
         step = startResult.step;
       } catch (err) {
+        params.onStartSettled?.();
         const mapped = startErrorToResult(err);
         if (mapped) return mapped;
         throw err;
@@ -956,6 +985,7 @@ export async function executeStep(
       // Use the provided encryption key when available, otherwise resolve
       // through the memoized accessor declared at the top of this trace.
       const encryptionKey = params.encryptionKey ?? (await getEncryptionKey());
+      let stateContext = params.stateContext ?? stateContextForData(step.input);
       const hydratedInput = await trace(
         'step.hydrate',
         {},
@@ -972,10 +1002,15 @@ export async function executeStep(
             streamStates,
             // A workflow-created writable passed into an optimistic step can
             // emit chunks before run_started lands, just like getWritable().
-            optimisticStart ? params.runReadyBarrier : undefined
+            optimisticStart ? params.runReadyBarrier : undefined,
+            stateContext
           );
+          // The step writes its output through the layer the hydrated input
+          // is bound to, not the context shared with other inline steps.
+          stateContext = stateContextForData(hydrated) ?? stateContext;
           const durationMs = Date.now() - startTime;
           hydrateSpan?.setAttributes({
+            ...stateHydrateAttributes(stateContext),
             ...Attribute.StepArgumentsCount(hydrated.args.length),
             ...Attribute.QueueDeserializeTimeMs(durationMs),
           });
@@ -1097,6 +1132,7 @@ export async function executeStep(
                 stepId,
                 stepStartedAt: new Date(+stepStartedAt),
                 attempt,
+                maxAttempts: maxRetries + 1,
               },
               workflowMetadata: {
                 workflowName,
@@ -1181,6 +1217,7 @@ export async function executeStep(
 
       result = await trace('step.dehydrate', {}, async (dehydrateSpan) => {
         const startTime = Date.now();
+        const stateBefore = stateWriteCounts(stateContext);
         const dehydrated = await dehydrateStepReturnValue(
           result,
           workflowRunId,
@@ -1195,10 +1232,12 @@ export async function executeStep(
           // write on the run-ready barrier. Undefined on the await path.
           optimisticStart ? params.runReadyBarrier : undefined,
           ops,
-          true
+          true,
+          stateContext
         );
         const durationMs = Date.now() - startTime;
         dehydrateSpan?.setAttributes({
+          ...stateDehydrateAttributes(stateContext, stateBefore),
           ...Attribute.QueueSerializeTimeMs(durationMs),
           ...Attribute.StepResultType(typeof dehydrated),
         });
@@ -1280,6 +1319,9 @@ export async function executeStep(
         await Promise.all(preCompletionOps).catch(() => {});
       }
     } catch (err: unknown) {
+      // The run's log could not be read to rebuild this step's frozen state
+      // input: retry the delivery, not the user's step (its body has not run).
+      if (WorkflowStateRecoveryError.is(err)) throw err;
       // Optimistic start: the body threw before `step_started` was confirmed.
       // Reconcile first: if we lost the create-claim (or the run is
       // gone/throttled) the body error is moot; discard it and don't write a

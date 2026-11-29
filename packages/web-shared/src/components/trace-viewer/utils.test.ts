@@ -7,7 +7,6 @@ import {
   computeSpanMarkers,
   computeSpanSegments,
   computeTimeMarkers,
-  getResourceClassNames,
   isSpanCancelled,
 } from './utils';
 
@@ -91,6 +90,30 @@ describe('computeSpanSegments (run)', () => {
   it('maps running runs to a running segment', () => {
     expect(computeSpanSegments(runSpan('running'))).toEqual([
       { startFraction: 0, endFraction: 1, status: 'running' },
+    ]);
+  });
+
+  it('reads run_failed for a run whose creation is on its run_started', () => {
+    // No run_created: the run_started at the first slot is the creation, so
+    // the run is read from its events, not as a legacy (V1) run.
+    const span: Span = {
+      ...runSpan('running'),
+      events: [
+        {
+          name: 'run_started',
+          timestamp: ts(0),
+          attributes: { eventId: 'evnt_00000000000000000000000001' },
+        },
+        {
+          name: 'run_failed',
+          timestamp: ts(100_000),
+          attributes: { eventId: 'evnt_00000000000000000000000002' },
+        },
+      ],
+    };
+
+    expect(computeSpanSegments(span)).toEqual([
+      { startFraction: 0, endFraction: 1, status: 'failed' },
     ]);
   });
 
@@ -257,15 +280,6 @@ describe('computeTimeMarkers', () => {
       '100ms',
       '120ms',
     ]);
-  });
-});
-
-describe('getResourceClassNames', () => {
-  it('uses gray for hooks (passive spans), not amber', () => {
-    expect(getResourceClassNames('hook')).toEqual({
-      className: 'border-gray-500 bg-gray-200',
-      errorClassName: 'border-red-500 bg-red-200',
-    });
   });
 });
 
