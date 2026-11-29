@@ -109,16 +109,28 @@ function readResumeHookOptions(
   return arg as ResumeHookOptions;
 }
 
+/** A caller's key and its payload, checked once per `resumeHook()` call. */
+interface KeyedResumeInput {
+  key: string;
+  /** SHA-256 of the payload serialized without encryption or compression. */
+  payloadDigest: Uint8Array;
+}
+
 /**
- * The identity of a keyed resume. `resumeId` is
- * `rk_<key hash>_<payload hash>`: the key half (`prefix`) finds an earlier
+ * The identity of a keyed resume of one hook. `resumeId` is
+ * `rk_<key tag>_<payload tag>`: the key half (`prefix`) finds an earlier
  * resume under the same key, and the payload half tells a repeat (same
  * payload) from a conflict (different payload).
  *
- * The payload half hashes the payload serialized WITHOUT encryption or
+ * The payload half compares the payload serialized WITHOUT encryption or
  * compression. The bytes the World stores cannot be compared across calls:
  * encryption draws a fresh nonce (or a fresh ephemeral key when sealing) on
  * every call, and world-postgres checks a write's digest against those bytes.
+ * It is an HMAC keyed by the caller's key, not a bare hash: `resumeId` is
+ * stored in clear, and a bare hash of a small payload could be confirmed by
+ * guessing it without the run's encryption key.
+ *
+ * Both halves bind the hook, so a key is scoped to one hook of the run.
  */
 interface KeyedResume {
   key: string;
@@ -128,10 +140,10 @@ interface KeyedResume {
 
 const IDEMPOTENCY_KEY_NAMESPACE = 'workflow.resumeHook.idempotencyKey.v1';
 
-async function keyedResume(
+async function readKeyedResumeInput(
   key: unknown,
   payload: unknown
-): Promise<KeyedResume> {
+): Promise<KeyedResumeInput> {
   if (typeof key !== 'string' || key.length === 0) {
     throw new WorkflowRuntimeError(
       'resumeHook() idempotencyKey must be a non-empty string'
@@ -148,15 +160,47 @@ async function keyedResume(
       { cause }
     );
   }
-  const encoder = new TextEncoder();
-  const keyHash = (
-    await computeResumePayloadDigest(
-      encoder.encode(`${IDEMPOTENCY_KEY_NAMESPACE}\0${key}`)
+  const payloadDigest = new Uint8Array(
+    await crypto.subtle.digest('SHA-256', plain)
+  );
+  return { key, payloadDigest };
+}
+
+function toHex(bytes: ArrayBuffer): string {
+  return Array.from(new Uint8Array(bytes), (b) =>
+    b.toString(16).padStart(2, '0')
+  ).join('');
+}
+
+async function keyedResumeFor(
+  input: KeyedResumeInput,
+  hookId: string
+): Promise<KeyedResume> {
+  const secret = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(
+      `${IDEMPOTENCY_KEY_NAMESPACE}\0${hookId}\0${input.key}`
     )
-  ).slice(0, 32);
-  const payloadHash = (await computeResumePayloadDigest(plain)).slice(0, 32);
-  const prefix = `rk_${keyHash}_`;
-  return { key, prefix, resumeId: `${prefix}${payloadHash}` };
+  );
+  const hmacKey = await crypto.subtle.importKey(
+    'raw',
+    secret,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sign = async (label: string, data: Uint8Array) => {
+    const message = new Uint8Array(label.length + data.length);
+    message.set(new TextEncoder().encode(label), 0);
+    message.set(data, label.length);
+    return toHex(await crypto.subtle.sign('HMAC', hmacKey, message)).slice(
+      0,
+      32
+    );
+  };
+  const prefix = `rk_${await sign('key', new Uint8Array())}_`;
+  const payloadTag = await sign('payload', input.payloadDigest);
+  return { key: input.key, prefix, resumeId: `${prefix}${payloadTag}` };
 }
 
 /**
@@ -691,10 +735,10 @@ async function resumeHookImpl<T = any>(
 ): Promise<ResumedHook> {
   // Validated (and the payload compared) before anything is looked up or
   // written.
-  const keyed =
+  const keyedInput =
     idempotencyKey === undefined
       ? undefined
-      : await keyedResume(idempotencyKey, payload);
+      : await readKeyedResumeInput(idempotencyKey, payload);
   return await waitedUntil(() => {
     return trace('hook.resume', async (span) => {
       const world = worldOverride ?? (await getWorldLazy());
@@ -743,8 +787,9 @@ async function resumeHookImpl<T = any>(
       // One logical resume, one resumeId, whichever run it ends up in. The
       // per-run (runId, resumeId) claim then dedups a retry of the redirected
       // write exactly as it dedups a retry of a plain one. A caller's key
-      // names the resume instead, so separate calls share it.
-      const resumeId = keyed?.resumeId ?? generateResumeId();
+      // replaces it in each attempt with an id derived from the key and the
+      // hook (see `keyedResumeFor`), so separate calls share it.
+      const resumeId = generateResumeId();
       const routeState = { resolvedFallback: false };
       const assertResendable = (cause: unknown): void => {
         if (
@@ -775,7 +820,7 @@ async function resumeHookImpl<T = any>(
             webhookOnly,
             redirects > 0,
             routeState,
-            keyed
+            keyedInput
           );
         } catch (err) {
           if (
@@ -980,7 +1025,7 @@ async function resumeHookAttempt<T = any>(
   /** Whether a takeover redirected this resume to the token's new owner. */
   redirected = false,
   routeState = { resolvedFallback: false },
-  keyed?: KeyedResume
+  keyedInput?: KeyedResumeInput
 ): Promise<ResumedHook> {
   try {
     const suppliedToken = typeof tokenOrHook === 'string';
@@ -1045,6 +1090,11 @@ async function resumeHookAttempt<T = any>(
     if (info.run && isTerminalWorkflowRunStatus(info.run.status)) {
       throw new HookNotFoundError(hook.token);
     }
+
+    const keyed = keyedInput
+      ? await keyedResumeFor(keyedInput, hook.hookId)
+      : undefined;
+    if (keyed) logicalResumeId = keyed.resumeId;
 
     // Whether the backend deduplicates `(runId, resumeId)`; see the dispatch
     // comment below.
@@ -1464,7 +1514,7 @@ async function resumeHookAttempt<T = any>(
             webhookOnly,
             redirected,
             routeState,
-            keyed
+            keyedInput
           );
         }
         hook = fresh;

@@ -49,8 +49,14 @@ attempt (below).
 
 `resumeHook(token, payload, { idempotencyKey })` names the resume, so separate
 calls share one `resumeId` instead of minting one each:
-`rk_<sha256(namespace, key)[:32]>_<sha256(payload)[:32]>`. The payload half
-hashes the payload serialized without encryption or compression. The stored
+`rk_<HMAC(k, "key")[:32]>_<HMAC(k, "payload" ‖ sha256(payload))[:32]>`, with
+`k = sha256(namespace ‖ hookId ‖ key)`. Binding the hook scopes a key to one
+hook, so a key reused on another hook of the same run is a separate resume
+(the pre-check only lists one hook's events). The payload half covers the
+payload serialized without encryption or compression, keyed by the caller's
+key because `resumeId` is stored in clear: a bare hash of a small payload
+could be confirmed by guessing, without the run's encryption key. That
+protection is only as strong as the key is hard to guess. The stored
 bytes cannot be compared across calls: `encr` draws a fresh nonce and `encp` a
 fresh ephemeral key per call, and world-postgres checks a write's
 `resumePayloadDigest` against the bytes it stores. So the write itself still
@@ -74,10 +80,8 @@ A keyed attempt, after the hook lookup and before serializing:
    invoke mailbox 409), look again, and resolve as repeats.
 
 Concurrent calls with one key and *different* payloads write different
-`resumeId`s and are not detected; sequential ones are. The key is scoped to
-the run, like the `(runId, resumeId)` constraint: a force-claim redirect
-carries the key to the new owner, where the pre-check runs again against that
-run. Payloads with streams or a `Request` are refused, since their serialized
+`resumeId`s and are not detected; sequential ones are. A force-claim redirect
+carries the key to the new owner's hook, where the pre-check runs again. Payloads with streams or a `Request` are refused, since their serialized
 form names fresh streams on every call. Calls without a key do none of this.
 
 ## Behavior change: resumes against an ended run

@@ -453,7 +453,7 @@ export async function POST(request: Request) {
 }
 ```
 
-A repeat with the same key and payload resolves with `deduplicated: true`. The same key with a different payload throws [`HookResumeConflictError`](/docs/api-reference/workflow-errors/hook-resume-conflict-error).
+A key is scoped to one hook. A repeat with the same key and payload resolves with `deduplicated: true`. The same key with a different payload throws [`HookResumeConflictError`](/docs/api-reference/workflow-errors/hook-resume-conflict-error).
 
 ## Related docs
 

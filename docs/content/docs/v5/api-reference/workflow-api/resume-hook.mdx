@@ -125,8 +125,8 @@ have committed. Do not implement fallback yourself.
 
 ### Retry safely with an idempotency key
 
-Pass `idempotencyKey` to name the resume. Calls with the same key and the same
-payload record one `hook_received` in the hook's run: a repeat resolves with
+Pass `idempotencyKey` to name the resume. Calls to the same hook with the same
+key and the same payload record one `hook_received`: a repeat resolves with
 `deduplicated: true` and delivers nothing new. Use a key that identifies the
 request, such as the step ID of the step that calls `resumeHook()` or an
 `Idempotency-Key` header your route receives.
@@ -146,9 +146,12 @@ export async function approve(token: string, approved: boolean) {
 
 - The same key with a different payload throws `HookResumeConflictError`.
   Payloads are compared after serialization, before encryption.
-- A key is scoped to the hook's run. If the token moves to another run (a new
-  run takes it over, or the run ends and another one registers it), the same
-  key can deliver once to the new run.
+- A key is scoped to one hook. If the token moves to another hook (a new run
+  takes it over, or the run ends and another one registers it), the same key
+  can deliver once to the new hook.
+- The run's event metadata stores a value derived from the key and the
+  payload. If payloads are sensitive and easy to guess, use a key that is hard
+  to guess too, such as a random request ID.
 - The payload cannot contain streams or a `Request` when you pass a key.
 - On a World that cannot deduplicate resumes, a call with a key throws before
   delivering anything.

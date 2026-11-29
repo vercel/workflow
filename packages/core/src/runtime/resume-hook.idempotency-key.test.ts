@@ -151,6 +151,43 @@ describe('resumeHook({ idempotencyKey })', () => {
     expect(await received()).toHaveLength(2);
   });
 
+  it('scopes a key to one hook of the run', async () => {
+    const { local, runId, received } = await setup();
+    await local.events.create(runId, {
+      eventType: 'hook_created',
+      specVersion: SPEC_VERSION_CURRENT,
+      correlationId: 'hook_2',
+      eventData: { token: 'approval:2' },
+    } as never);
+
+    await resumeHook(TOKEN, { approved: true }, { idempotencyKey: 'req-1' });
+    const other = await resumeHook(
+      'approval:2',
+      { approved: true },
+      { idempotencyKey: 'req-1' }
+    );
+
+    expect(other.deduplicated).toBeUndefined();
+    expect(await received()).toHaveLength(2);
+  });
+
+  it('does not store a bare hash of the payload in the resumeId', async () => {
+    const { received } = await setup();
+
+    await resumeHook(TOKEN, { approved: true }, { idempotencyKey: 'req-1' });
+
+    const { serialize } = await import('../serialization/step.js');
+    const plain = (await serialize({ approved: true }, undefined, {
+      global: globalThis,
+    })) as Uint8Array;
+    const bare = Buffer.from(
+      await crypto.subtle.digest('SHA-256', plain)
+    ).toString('hex');
+    const [event] = await received();
+    expect(event?.resumeId).toMatch(/^rk_[0-9a-f]{32}_[0-9a-f]{32}$/);
+    expect(event?.resumeId).not.toContain(bare.slice(0, 32));
+  });
+
   it('records two events for two calls without a key, as before', async () => {
     const { received, create } = await setup();
 
