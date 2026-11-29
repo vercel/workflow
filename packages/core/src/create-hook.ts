@@ -79,6 +79,37 @@ export interface Hook<T = any> extends AsyncIterable<T>, Thenable<T> {
   dispose(): void;
 
   /**
+   * Stops the hook from accepting new payloads, then lets the workflow drain
+   * the ones it already received.
+   *
+   * Like `dispose()`, this releases the token: once the disposal is recorded,
+   * `resumeHook()` with this token throws `HookNotFoundError`. Unlike
+   * `dispose()`, every payload received before that point is still delivered,
+   * in the order it was received:
+   *
+   * - `for await (const payload of hook)` yields each one, then ends.
+   * - `await hook` resolves each one, then rejects with an error named
+   *   `HookClosedError`.
+   *
+   * Use it when a workflow is about to return and must not drop a payload
+   * that was acknowledged to its sender.
+   *
+   * @example
+   * ```ts
+   * const hook = createHook<{ message: string }>({ token: 'my-token' });
+   *
+   * for await (const payload of hook) {
+   *   if (payload.message === 'done') break;
+   * }
+   * hook.close();
+   * for await (const payload of hook) {
+   *   await handle(payload); // payloads that arrived before close()
+   * }
+   * ```
+   */
+  close(): void;
+
+  /**
    * Implements the TC39 Explicit Resource Management proposal.
    * Called automatically when using the `using` keyword.
    *

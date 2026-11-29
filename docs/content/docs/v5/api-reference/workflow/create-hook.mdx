@@ -331,6 +331,37 @@ export async function handoffWorkflow(channelId: string) {
 
 After calling `dispose()`, the hook will no longer receive events and its token becomes available for other workflows to use.
 
+### Closing a hook before returning
+
+`close()` stops the hook from accepting new payloads but keeps delivering the ones it already received. Use it before a workflow returns so a payload that arrived after the last `await hook` is handled instead of dropped:
+
+```typescript lineNumbers
+import { createHook } from "workflow"
+
+export async function drainWorkflow(channelId: string) {
+  "use workflow";
+
+  const hook = createHook<{ message: string; done?: boolean }>({
+    token: `channel:${channelId}`
+  });
+
+  const messages: string[] = [];
+  for await (const payload of hook) {
+    messages.push(payload.message);
+    if (payload.done) break;
+  }
+
+  hook.close(); // [!code highlight] Stop accepting new payloads
+  for await (const payload of hook) { // [!code highlight]
+    messages.push(payload.message); // Payloads received before the close
+  }
+
+  return messages;
+}
+```
+
+Like `dispose()`, `close()` releases the token. Unlike `dispose()`, every payload received before the disposal is recorded is still delivered: `for await...of` yields each one and then ends, and `await hook` resolves each one and then rejects with an error named `HookClosedError`.
+
 ### Automatic disposal with `using`
 
 Hooks implement the [TC39 Explicit Resource Management](https://github.com/tc39/proposal-explicit-resource-management) proposal, allowing automatic disposal with the `using` keyword:

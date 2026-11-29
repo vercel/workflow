@@ -625,6 +625,60 @@ describe.each([
     );
   });
 
+  describe('hook close', () => {
+    const CLOSE_WORKFLOW = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+      async function workflow(token) {
+        const hook = createHook({ token });
+        const first = await hook;
+        hook.close();
+        const out = [first.value];
+        for await (const payload of hook) out.push(payload.value);
+        return out.join(",");
+      }${transform('workflow')}`;
+
+    it('drains the resumes received before the close, ends, and replays the same', async () => {
+      const { world, runId } = await setup(CLOSE_WORKFLOW, [TOKEN]);
+      await world.runUntilIdle();
+      expect(eventsOf(world, 'hook_created')).toHaveLength(1);
+
+      await resumeHook(TOKEN, { value: 'a' });
+      await resumeHook(TOKEN, { value: 'b' });
+      await resumeHook(TOKEN, { value: 'c' });
+      await world.runUntilIdle();
+
+      expect(await output(world, runId)).toBe('a,b,c');
+      expect(eventsOf(world, 'hook_disposed')).toHaveLength(1);
+      expect(await coldReplay(world, runId, CLOSE_WORKFLOW)).toBe('a,b,c');
+    });
+
+    it('delivers a resume that commits between the close and the hook_disposed write', async () => {
+      let racing = true;
+      const { world, runId } = await setup(
+        CLOSE_WORKFLOW,
+        [TOKEN],
+        {},
+        async (event) => {
+          if (event.eventType === 'hook_disposed' && racing) {
+            racing = false;
+            await resumeHook(TOKEN, { value: 'raced' });
+          }
+        }
+      );
+      await world.runUntilIdle();
+      await resumeHook(TOKEN, { value: 'a' });
+      await world.runUntilIdle();
+
+      expect(await output(world, runId)).toBe('a,raced');
+      const types = world.events
+        .filter((e) => e.correlationId?.startsWith('hook_'))
+        .map((e) => e.eventType);
+      expect(types.lastIndexOf('hook_received')).toBeLessThan(
+        types.indexOf('hook_disposed')
+      );
+      expect(await coldReplay(world, runId, CLOSE_WORKFLOW)).toBe('a,raced');
+    });
+  });
+
   describe('sleep', () => {
     it('completes an elapsed wait on its timer delivery and runs the rest of the workflow', async () => {
       const clock = offsetClock();
