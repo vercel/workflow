@@ -42,8 +42,43 @@ error is ambiguous only in *dispatch*, never in durability: a wake failure
 after the write leaves the event committed, and any later wake of the run
 (from any source) delivers it. A fresh `resumeHook()` invocation mints a new
 `resumeId`, so blindly retrying a failed call can append a second
-`hook_received`; callers that need at-most-once behavior across separate
-invocations must deduplicate on their own request key.
+`hook_received`, unless the caller passes the same `idempotencyKey` on every
+attempt (below).
+
+## Caller idempotency keys
+
+`resumeHook(token, payload, { idempotencyKey })` names the resume, so separate
+calls share one `resumeId` instead of minting one each:
+`rk_<sha256(namespace, key)[:32]>_<sha256(payload)[:32]>`. The payload half
+hashes the payload serialized without encryption or compression. The stored
+bytes cannot be compared across calls: `encr` draws a fresh nonce and `encp` a
+fresh ephemeral key per call, and world-postgres checks a write's
+`resumePayloadDigest` against the bytes it stores. So the write itself still
+carries the byte digest, exactly as an unkeyed write does, and payload
+identity lives in the `resumeId`.
+
+A keyed attempt, after the hook lookup and before serializing:
+
+1. Refuses (before writing) unless the backend deduplicates resumes: the same
+   attestation as `canClaimResume`, or on the invoke path the static
+   `hookResumeDedup` capability, which is what makes the executor attach the
+   resumeId.
+2. Lists the hook's events and looks for a `hook_received` whose `resumeId`
+   has the key's prefix. Same `resumeId`: a repeat, so it re-publishes the wake
+   (in case the earlier call stopped between its write and its wake) and
+   resolves with `deduplicated: true`. Different payload half:
+   `HookResumeConflictError`.
+3. Otherwise delivers as usual. Concurrent calls with one key and one payload
+   race to the same `resumeId` with different bytes; the losers are refused as
+   a resumeId reuse (world-local `EntityConflictError`, world-postgres 422, the
+   invoke mailbox 409), look again, and resolve as repeats.
+
+Concurrent calls with one key and *different* payloads write different
+`resumeId`s and are not detected; sequential ones are. The key is scoped to
+the run, like the `(runId, resumeId)` constraint: a force-claim redirect
+carries the key to the new owner, where the pre-check runs again against that
+run. Payloads with streams or a `Request` are refused, since their serialized
+form names fresh streams on every call. Calls without a key do none of this.
 
 ## Behavior change: resumes against an ended run
 

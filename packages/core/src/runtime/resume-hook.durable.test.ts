@@ -113,6 +113,7 @@ describe('resumeHook durable resume', () => {
       queue?: ReturnType<typeof vi.fn>;
       getByToken?: ReturnType<typeof vi.fn>;
       invoke?: ReturnType<typeof vi.fn>;
+      listByCorrelationId?: ReturnType<typeof vi.fn>;
     } = {},
     capabilities: World['capabilities'] = { hookResumeDedup: true }
   ) => {
@@ -124,7 +125,12 @@ describe('resumeHook durable resume', () => {
       capabilities,
       hooks: { getByToken },
       runs: { get: vi.fn() },
-      events: { create: createEvent },
+      events: {
+        create: createEvent,
+        listByCorrelationId:
+          overrides.listByCorrelationId ??
+          vi.fn().mockResolvedValue({ data: [], hasMore: false, cursor: null }),
+      },
       getEncryptionKeyForRun: vi.fn().mockResolvedValue(undefined),
       queue,
       invoke: overrides.invoke,
@@ -315,6 +321,56 @@ describe('resumeHook durable resume', () => {
     expect(invoke).not.toHaveBeenCalled();
     expect(createEvent).toHaveBeenCalledOnce();
     expect(queue).toHaveBeenCalledOnce();
+  });
+
+  it('names a keyed invocation by the key-derived resumeId', async () => {
+    const hook = { ...baseHook, resumeContext: currentContext };
+    const invoke = vi.fn().mockResolvedValue({ status: 'accepted' });
+    makeWorld(hook, { invoke }, { invoke: true, hookResumeDedup: true });
+    await resumeHook(hook.token, { value: 1 }, { idempotencyKey: 'req-1' });
+    await resumeHook(hook.token, { value: 1 }, { idempotencyKey: 'req-1' });
+    const [first, second] = invoke.mock.calls.map(([, , options]) => options);
+    expect(first.idempotencyKey).toMatch(/^rk_[0-9a-f]{32}_[0-9a-f]{32}$/);
+    expect(second).toEqual(first);
+  });
+
+  it('answers a keyed invocation already recorded without invoking', async () => {
+    const hook = { ...baseHook, resumeContext: currentContext };
+    const invoke = vi.fn().mockResolvedValue({ status: 'accepted' });
+    makeWorld(hook, { invoke }, { invoke: true, hookResumeDedup: true });
+    await resumeHook(hook.token, { value: 1 }, { idempotencyKey: 'req-1' });
+    const resumeId = invoke.mock.calls[0]![2].idempotencyKey;
+
+    const listByCorrelationId = vi.fn().mockResolvedValue({
+      data: [{ eventId: 'evnt_1', eventType: 'hook_received', resumeId }],
+      hasMore: false,
+      cursor: null,
+    });
+    const { queue } = makeWorld(
+      hook,
+      { invoke, listByCorrelationId },
+      { invoke: true, hookResumeDedup: true }
+    );
+    const result = await resumeHook(
+      hook.token,
+      { value: 1 },
+      {
+        idempotencyKey: 'req-1',
+      }
+    );
+    expect(result.deduplicated).toBe(true);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(queue).not.toHaveBeenCalled();
+  });
+
+  it('refuses a keyed invocation when the executor would not deduplicate it', async () => {
+    const hook = { ...baseHook, resumeContext: currentContext };
+    const invoke = vi.fn();
+    makeWorld(hook, { invoke }, { invoke: true });
+    await expect(
+      resumeHook(hook.token, { value: 1 }, { idempotencyKey: 'req-1' })
+    ).rejects.toThrow(/idempotencyKey/);
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it('does not bypass executor rejection or an ambiguous invoke failure', async () => {
