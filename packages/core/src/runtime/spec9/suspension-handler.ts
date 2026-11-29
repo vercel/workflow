@@ -102,6 +102,8 @@ export interface SuspensionHandlerResult {
    * Correlation ids of the hooks this suspension committed a `hook_created`
    * for while a `hook.getConflict()` awaiter was waiting on it — the events
    * that resolve those awaiters on the next pass.
+   * Also `<hookId>:hook_disposed` for each `hook_disposed` this suspension
+   * committed while a closed hook's awaiter waited on it (`hook.close()`).
    *
    * Reported by id, not just counted, so a caller that continues in this
    * process can tell a continuation that got somewhere from one that is

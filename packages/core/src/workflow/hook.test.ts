@@ -1940,6 +1940,36 @@ describe('hook.close()', () => {
     expect(await waiting).toBe('HookClosedError');
   });
 
+  it('ends a `for await` loop that was already waiting when close() is called', async () => {
+    const ctx = setupWorkflowContext([created(), disposed()]);
+    const hook = createCreateHook(ctx)<{ message: string }>({
+      token: 'test-token',
+    });
+    const looping = collect(hook);
+    await settleTimers();
+    hook.close();
+    const r = await looping.then(
+      (v) => ['ok', v],
+      (e) => ['err', e?.name]
+    );
+    expect(r).toEqual(['ok', []]);
+  });
+
+  it('flags an awaiter registered before close() as waiting for the disposal', async () => {
+    const ctx = setupWorkflowContext([created()]);
+    const hook = createCreateHook(ctx)<{ message: string }>({
+      token: 'test-token',
+    });
+    void hook.then(
+      () => undefined,
+      () => undefined
+    );
+    await settleTimers();
+    hook.close();
+    const item = ctx.invocationsQueue.get(HOOK);
+    expect(item?.type === 'hook' && item.hasCloseAwaiter).toBe(true);
+  });
+
   it('makes `await hook` reject with HookClosedError once the backlog is drained', async () => {
     const ctx = setupWorkflowContext([
       created(),

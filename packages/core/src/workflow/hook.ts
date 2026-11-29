@@ -783,10 +783,7 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
         return resolvers.promise;
       }
       if (isClosed) {
-        const queueItem = ctx.invocationsQueue.get(correlationId);
-        if (queueItem && queueItem.type === 'hook') {
-          queueItem.hasCloseAwaiter = true;
-        }
+        flagCloseAwaiter();
       }
 
       if (eventLogEmpty) {
@@ -876,6 +873,15 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       }
     }
 
+    // The awaiter of a closed hook waits for its `hook_disposed` (see
+    // `hasCloseAwaiter`).
+    function flagCloseAwaiter(): void {
+      const queueItem = ctx.invocationsQueue.get(correlationId);
+      if (queueItem && queueItem.type === 'hook') {
+        queueItem.hasCloseAwaiter = true;
+      }
+    }
+
     function closeHook(): void {
       if (isDisposed || isClosed) {
         return;
@@ -887,6 +893,9 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       markDisposed();
       if (hasDisposedEvent) {
         settleClosedAwaiter();
+      } else if (pending) {
+        // An awaiter from before the close now waits for the disposal too.
+        flagCloseAwaiter();
       }
       webhookLogger.debug('Hook closed', { correlationId, token });
     }
@@ -938,15 +947,12 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       // `dispose()` it stops at the next turn.
       async *[Symbol.asyncIterator]() {
         while (!isDisposed) {
-          if (!isClosed) {
-            yield await this;
-            continue;
-          }
           let payload: T;
           try {
             payload = await this;
           } catch (error) {
-            if (isHookClosedError(error)) return;
+            // `close()` may come while this await is already waiting.
+            if (isClosed && isHookClosedError(error)) return;
             throw error;
           }
           yield payload;

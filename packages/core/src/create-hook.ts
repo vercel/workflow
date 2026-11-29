@@ -99,11 +99,9 @@ export interface Hook<T = any> extends AsyncIterable<T>, Thenable<T> {
    * const hook = createHook<{ message: string }>({ token: 'my-token' });
    *
    * for await (const payload of hook) {
-   *   if (payload.message === 'done') break;
-   * }
-   * hook.close();
-   * for await (const payload of hook) {
-   *   await handle(payload); // payloads that arrived before close()
+   *   await handle(payload);
+   *   // Stop accepting; the loop still yields what already arrived, then ends
+   *   if (payload.message === 'done') hook.close();
    * }
    * ```
    */

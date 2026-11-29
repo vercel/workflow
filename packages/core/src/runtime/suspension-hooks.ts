@@ -339,8 +339,12 @@ export async function startSuspensionHookWrites({
         await disposeHook(queueItem);
         // A closed hook's awaiter ends only on this `hook_disposed`, so the
         // caller continues the workflow over it like an awaited creation.
+        // Keyed apart from the hook id: a `getConflict()` continuation over
+        // this hook's `hook_created` in the same delivery must not use it up.
         if (queueItem.hasCloseAwaiter) {
-          awaitedHookCorrelationIds.push(queueItem.correlationId);
+          awaitedHookCorrelationIds.push(
+            `${queueItem.correlationId}:hook_disposed`
+          );
         }
       }
     }

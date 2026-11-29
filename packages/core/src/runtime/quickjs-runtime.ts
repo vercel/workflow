@@ -1102,6 +1102,8 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
     if (isDisposed || hookState.closed) return;
     hookState.closed = true;
     pushDisposeOp();
+    // An awaiter from before the close now waits for the disposal too.
+    if (disposeOp && globalThis.__resolvers[correlationId]) disposeOp.hasCloseAwaiter = true;
     var buf = globalThis.__hookPayloadBuffer[correlationId];
     if (hookState.disposedSeen && globalThis.__resolvers[correlationId] && !(buf && buf.length > 0)) {
       globalThis.__resolvers[correlationId].reject(globalThis.__hookClosedError(token));

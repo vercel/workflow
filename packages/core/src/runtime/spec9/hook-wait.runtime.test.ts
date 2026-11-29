@@ -651,6 +651,60 @@ describe.each([
       expect(await coldReplay(world, runId, CLOSE_WORKFLOW)).toBe('a,b,c');
     });
 
+    it('drains the backlog in the same loop that calls close()', async () => {
+      const code = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+        async function workflow(token) {
+          const hook = createHook({ token });
+          const out = [];
+          for await (const payload of hook) {
+            out.push(payload.value);
+            if (payload.value === "done") hook.close();
+          }
+          return out.join(",");
+        }${transform('workflow')}`;
+      const { world, runId } = await setup(code, [TOKEN]);
+      await world.runUntilIdle();
+      await resumeHook(TOKEN, { value: 'a' });
+      await resumeHook(TOKEN, { value: 'done' });
+      await resumeHook(TOKEN, { value: 'b' });
+      await world.runUntilIdle();
+      expect(await output(world, runId)).toBe('a,done,b');
+      expect(await coldReplay(world, runId, code)).toBe('a,done,b');
+    });
+
+    it('ends an awaiter that was waiting before the close', async () => {
+      const code = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+        async function workflow(token) {
+          const hook = createHook({ token });
+          const first = await hook;
+          const waiting = hook.then((p) => p.value, (e) => e.name);
+          hook.close();
+          return first.value + ":" + (await waiting);
+        }${transform('workflow')}`;
+      const { world, runId } = await setup(code, [TOKEN]);
+      await world.runUntilIdle();
+      await resumeHook(TOKEN, { value: 'a' });
+      await world.runUntilIdle();
+      expect(await output(world, runId)).toBe('a:HookClosedError');
+    });
+
+    it('drains a closed hook in the same delivery that awaited its getConflict()', async () => {
+      const code = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+        async function workflow(token) {
+          const hook = createHook({ token });
+          const conflict = await hook.getConflict();
+          hook.close();
+          const out = [];
+          for await (const payload of hook) out.push(payload.value);
+          return String(conflict) + ":" + out.length;
+        }${transform('workflow')}`;
+      const { world, runId } = await setup(code, [TOKEN]);
+      await world.runUntilIdle();
+      expect(await output(world, runId)).toBe('null:0');
+      // One delivery: it continues over both of its own hook writes.
+      expect(world.deliveries).toHaveLength(1);
+    });
+
     it('delivers a resume that commits between the close and the hook_disposed write', async () => {
       let racing = true;
       const { world, runId } = await setup(

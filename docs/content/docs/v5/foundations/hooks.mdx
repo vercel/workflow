@@ -294,19 +294,16 @@ export async function inboxWorkflow(channelId: string) {
   const messages: string[] = [];
   for await (const payload of hook) {
     messages.push(payload.message);
-    if (payload.done) break;
-  }
-
-  hook.close(); // Stop accepting, keep what already arrived
-  for await (const payload of hook) {
-    messages.push(payload.message);
+    if (payload.done) {
+      hook.close(); // Stop accepting; the loop still yields what already arrived
+    }
   }
 
   return messages;
 }
 ```
 
-`close()` releases the token like `dispose()`: once the disposal is recorded, `resumeHook()` with the token throws `HookNotFoundError`. Every payload received before that point is still delivered, in order. After `close()`, `for await...of` ends once those payloads are drained, and `await hook` rejects with an error named `HookClosedError`.
+`close()` releases the token like `dispose()`: once the disposal is recorded, `resumeHook()` with the token throws `HookNotFoundError`. Every payload received before that point is still delivered, in order. After `close()`, `for await...of` ends once those payloads are drained, and `await hook` rejects with an error named `HookClosedError`. Call `close()` inside the loop rather than after a `break`: leaving a `for await...of` loop early can dispose the hook, which drops the backlog.
 
 ### Taking over a token from another run
 

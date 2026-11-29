@@ -348,19 +348,17 @@ export async function drainWorkflow(channelId: string) {
   const messages: string[] = [];
   for await (const payload of hook) {
     messages.push(payload.message);
-    if (payload.done) break;
+    if (payload.done) {
+      hook.close(); // [!code highlight] Stop accepting new payloads
+    }
   }
 
-  hook.close(); // [!code highlight] Stop accepting new payloads
-  for await (const payload of hook) { // [!code highlight]
-    messages.push(payload.message); // Payloads received before the close
-  }
-
+  // The loop ended after the payloads received before close()
   return messages;
 }
 ```
 
-Like `dispose()`, `close()` releases the token. Unlike `dispose()`, every payload received before the disposal is recorded is still delivered: `for await...of` yields each one and then ends, and `await hook` resolves each one and then rejects with an error named `HookClosedError`.
+Like `dispose()`, `close()` releases the token. Unlike `dispose()`, every payload received before the disposal is recorded is still delivered: `for await...of` yields each one and then ends, and `await hook` resolves each one and then rejects with an error named `HookClosedError`. Call `close()` inside the loop rather than after a `break`, since leaving a `for await...of` loop early can dispose the hook.
 
 ### Automatic disposal with `using`
 
