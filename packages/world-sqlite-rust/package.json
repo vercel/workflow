@@ -18,6 +18,7 @@
   "devDependencies": {
     "@napi-rs/cli": "3.10.12",
     "@workflow/core": "workspace:*",
+    "@workflow/world-local": "workspace:*",
     "vitest": "catalog:"
   }
 }

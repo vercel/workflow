@@ -2,10 +2,13 @@ use std::{error, fmt, io};
 
 use rusqlite::ErrorCode;
 
+use crate::schema::SCHEMA_VERSION;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A failed World operation. It displays and chains to the underlying
-/// filesystem or SQLite error, whose type remains an implementation detail.
+/// filesystem or SQLite error, whose type remains an implementation detail, or
+/// refuses a database whose schema this release does not know.
 #[derive(Debug)]
 pub struct Error(Kind);
 
@@ -13,9 +16,14 @@ pub struct Error(Kind);
 enum Kind {
     Io(io::Error),
     Sqlite(rusqlite::Error),
+    UnknownSchema(i32),
 }
 
 impl Error {
+    pub(crate) fn unknown_schema(version: i32) -> Self {
+        Self(Kind::UnknownSchema(version))
+    }
+
     /// Whether the database was busy: another connection held its lock
     /// (`SQLITE_BUSY`) or a table was locked (`SQLITE_LOCKED`), as the TS local
     /// World's `isBusyError` detects from the message.
@@ -35,6 +43,12 @@ impl fmt::Display for Error {
         match &self.0 {
             Kind::Io(error) => error.fmt(f),
             Kind::Sqlite(error) => error.fmt(f),
+            Kind::UnknownSchema(version) => write!(
+                f,
+                "the workflow database has schema {version}, which this release does not know \
+                 (it knows schema {SCHEMA_VERSION}); upgrade, or delete the data directory to \
+                 start over"
+            ),
         }
     }
 }
@@ -44,6 +58,7 @@ impl error::Error for Error {
         match &self.0 {
             Kind::Io(error) => error.source(),
             Kind::Sqlite(error) => error.source(),
+            Kind::UnknownSchema(_) => None,
         }
     }
 }

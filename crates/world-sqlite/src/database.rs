@@ -6,7 +6,7 @@ use std::{
 
 use rusqlite::Connection;
 
-use crate::Result;
+use crate::{Result, schema};
 
 /// The data directory's database file, as in the TS local World.
 pub(crate) const DATABASE_FILE_NAME: &str = "world.db";
@@ -39,13 +39,13 @@ impl Database {
     }
 }
 
-/// Opens a connection and applies the TS local World's connection settings.
-/// No World schema is installed yet.
+/// Opens a connection, applies the TS local World's connection settings and
+/// brings the database to its schema.
 fn open(file: &Path) -> Result<Connection> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let connection = Connection::open(file)?;
+    let mut connection = Connection::open(file)?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
     // Reassigning even the current mode takes a write lock, so skip it on
     // configured files to let readers open while another process writes.
@@ -67,6 +67,7 @@ fn open(file: &Path) -> Result<Connection> {
     connection.pragma_update(None, "synchronous", "NORMAL")?;
     connection.pragma_update(None, "secure_delete", "ON")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
+    retry_while_busy(|| schema::migrate(&mut connection))?;
     Ok(connection)
 }
 
@@ -109,7 +110,6 @@ mod tests {
                 ("secure_delete", 1),
                 ("foreign_keys", 1),
                 ("busy_timeout", 30_000),
-                ("user_version", 0),
             ] {
                 let value: i64 = connection.pragma_query_value(None, pragma, |row| row.get(0))?;
                 assert_eq!(value, expected, "{pragma}");

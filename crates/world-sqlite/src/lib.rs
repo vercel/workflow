@@ -1,11 +1,12 @@
 //! The SQLite World, ported from the TS local World (`@workflow/world-local`).
 //!
 //! Operations are synchronous and need no async runtime; host adapters decide
-//! which thread calls them. No World schema or storage operation exists yet.
+//! which thread calls them. No storage operation exists yet.
 
 mod config;
 mod database;
 mod error;
+mod schema;
 
 use database::Database;
 
