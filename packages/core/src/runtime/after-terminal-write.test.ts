@@ -1,7 +1,9 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { runtimeLogger } from '../logger.js';
+import { getAbortStreamId, getWorkflowRunStreamId } from '../util.js';
 import {
   afterRunCancelled,
   afterRunCompleted,
@@ -21,7 +23,7 @@ vi.mock('./child-run-completion-notify.js', () => ({
   notifyParentOfRunCompletion: vi.fn().mockResolvedValue(undefined),
 }));
 
-const world = {} as any;
+const world = { streams: { list: async () => [] } } as any;
 const run = { runId: 'wrun_child', executionContext: {} };
 
 describe('after a terminal write', () => {
@@ -58,6 +60,96 @@ describe('after a terminal write', () => {
       run,
       'cancelled'
     );
+  });
+});
+
+describe("closing a finished run's streams", () => {
+  const runId = 'wrun_01ABC';
+  const userStream = getWorkflowRunStreamId(runId);
+  const namespaced = getWorkflowRunStreamId(runId, 'logs');
+  const ended = getWorkflowRunStreamId(runId, 'done');
+  // Piped by its producer (a returned stream), which ends it itself.
+  const piped = 'strm_01PIPED';
+  const abort = getAbortStreamId('01XYZ');
+
+  function streamsWorld(
+    overrides: Partial<Record<'list' | 'getInfo' | 'close', any>> = {}
+  ) {
+    const streams = {
+      list: vi.fn(async () => [userStream, namespaced, ended, piped, abort]),
+      getInfo: vi.fn(async (_runId: string, name: string) => ({
+        tailIndex: 0,
+        done: name === ended,
+      })),
+      close: vi.fn(async () => {}),
+      ...overrides,
+    };
+    return { world: { streams } as any, streams };
+  }
+
+  beforeEach(() => {
+    vi.mocked(notifyParentOfRunCompletion).mockClear();
+  });
+
+  it.each([
+    ['completed', (w: any) => afterRunCompleted(w, runId, 'wf')],
+    [
+      'failed',
+      (w: any) => afterRunFailed(w, runId, 'wf', 'bytes', undefined, 'E'),
+    ],
+    ['cancelled', (w: any) => afterRunCancelled(w, runId)],
+  ])("%s: closes the run's open getWritable() streams", async (_status, after) => {
+    const { world, streams } = streamsWorld();
+    await after(world);
+    expect(streams.list).toHaveBeenCalledWith(runId);
+    expect(streams.close.mock.calls.map(([, name]) => name).sort()).toEqual(
+      [namespaced, userStream].sort()
+    );
+    for (const [id] of streams.close.mock.calls) expect(id).toBe(runId);
+  });
+
+  it('leaves a stream that already ended alone', async () => {
+    const { world, streams } = streamsWorld();
+    await afterRunCompleted(world, runId, 'wf');
+    expect(streams.close).not.toHaveBeenCalledWith(runId, ended);
+  });
+
+  it('a failed list does not fail the terminal path', async () => {
+    const warn = vi.spyOn(runtimeLogger, 'warn').mockImplementation(() => {});
+    const { world, streams } = streamsWorld({
+      list: vi.fn(async () => {
+        throw new Error('list down');
+      }),
+    });
+    await expect(afterRunCompleted(world, runId, 'wf')).resolves.toBe(
+      undefined
+    );
+    expect(streams.close).not.toHaveBeenCalled();
+    expect(notifyParentOfRunCompletion).toHaveBeenCalledWith(
+      world,
+      runId,
+      'completed'
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it('a failed close does not fail the terminal path or stop the other closes', async () => {
+    const warn = vi.spyOn(runtimeLogger, 'warn').mockImplementation(() => {});
+    const { world, streams } = streamsWorld({
+      close: vi.fn(async (_runId: string, name: string) => {
+        if (name === userStream) throw new Error('close down');
+      }),
+    });
+    await expect(afterRunCancelled(world, runId)).resolves.toBe(undefined);
+    expect(streams.close).toHaveBeenCalledWith(runId, namespaced);
+    expect(notifyParentOfRunCompletion).toHaveBeenCalledWith(
+      world,
+      runId,
+      'cancelled'
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
   });
 });
 

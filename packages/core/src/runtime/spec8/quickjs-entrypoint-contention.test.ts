@@ -68,6 +68,7 @@ it('quietly joins a fresh inline step from an overlapping QuickJS invocation unt
       }),
     },
     runs: { get: async () => workflowRun },
+    streams: { list: async () => [] },
     getEncryptionKeyForRun: async () => undefined,
   } as unknown as World);
 
