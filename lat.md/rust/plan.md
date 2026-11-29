@@ -35,7 +35,7 @@ Language SDKs retain compilation, workflow replay and step execution. Rust imple
 
 The shared boundary is the World contract, with backend-specific storage and transport below it and host-language integration above it. SQLite implementation details must not become requirements of the remote or Postgres backends.
 
-[[packages/world/src/interfaces.ts#World]] combines [[packages/world/src/interfaces.ts#Storage]], [[packages/world/src/queue.ts#Queue]] and [[packages/world/src/interfaces.ts#Streamer]]. [[packages/world/src/interfaces.ts#WorldCapabilities]] describes optional behavior. Rust types can express this contract idiomatically while preserving observable ordering, values, errors and retry semantics.
+[[packages/world/src/interfaces.ts#World]] combines [[packages/world/src/interfaces.ts#Storage]], [[packages/world/src/queue.ts#Queue]] and [[packages/world/src/interfaces.ts#Streamer]]. [[packages/world/src/interfaces.ts#WorldCapabilities]] describes optional behavior. Rust expresses this contract in its own form, as [[rust#Design conventions#Behavior from TS, form from Rust]] describes, while preserving observable ordering, values, errors and retry semantics.
 
 Keep host objects, binding runtimes and presentation concerns out of reusable Rust code. Share protocol models and behavior where consumers demonstrate the same requirement; keep database drivers, platform authentication and backend delivery mechanisms with their implementations. Vercel is a client of platform services, while SQLite and Postgres own database operations.
 

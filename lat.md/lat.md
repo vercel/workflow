@@ -10,4 +10,4 @@ Workflow SDK makes JavaScript and TypeScript functions durable by recording exec
 - [[documentation]] — Public documentation, maintainer knowledge and publishing rules.
 - [[pull-requests]] — Review requirements and docs or observability preview procedures.
 - [[releases]] — Release branches, changesets, backports and npm tags.
-- [[rust]] — Rust workspace conventions, the Rust Worlds plan and implemented Rust World components.
+- [[rust]] — Rust workspace and design conventions, the Rust Worlds plan and implemented Rust World components.
