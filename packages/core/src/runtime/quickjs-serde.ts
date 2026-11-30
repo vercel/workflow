@@ -138,6 +138,10 @@ const BRANDED_SAMPLES = `({
     : {}),
 })`;
 
+/** The range `vm.newBigInt` builds exactly. */
+const INT64_MIN = -(2n ** 63n);
+const INT64_MAX = 2n ** 63n - 1n;
+
 /**
  * Intrinsics needed for reading and building, captured from the guest realm
  * at serde creation (which the runtime does right after evaluating the
@@ -172,6 +176,7 @@ const CAPTURE_INTRINSICS = `(() => {
     booleanValueOf: Boolean.prototype.valueOf,
     bigIntValueOf: BigInt.prototype.valueOf,
     bigIntToString: BigInt.prototype.toString,
+    BigInt: BigInt,
     setForEach: Set.prototype.forEach,
     mapForEach: Map.prototype.forEach,
     headersForEach: g.Headers ? g.Headers.prototype.forEach : undefined,
@@ -444,6 +449,8 @@ export function createQuickJSSerde(
     writableStreamPrototype: optional('writableStreamPrototype'),
     urlPrototype: optional('urlPrototype'),
     urlSearchParamsPrototype: optional('urlSearchParamsPrototype'),
+    // Optional: a snapshot taken before this capture has no `BigInt` here.
+    BigInt: optional('BigInt'),
     Date: at('Date'),
     RegExp: at('RegExp'),
     Set: at('Set'),
@@ -789,6 +796,26 @@ export function createQuickJSSerde(
   const guestBigInt = (handle: JSValueHandle): bigint =>
     BigInt(call(i.bigIntToString, handle).consume((h) => h.toString()));
 
+  /**
+   * Build a guest bigint. `vm.newBigInt` wraps values outside int64
+   * (vercel-labs/quickjs-wasi#68), so larger values go through the guest's
+   * boot-captured `BigInt` with their decimal string.
+   */
+  const newGuestBigInt = (value: bigint): JSValueHandle => {
+    if (value >= INT64_MIN && value <= INT64_MAX) return vm.newBigInt(value);
+    if (i.BigInt) {
+      const argument = vm.newString(value.toString());
+      try {
+        return invoke(i.BigInt, argument);
+      } finally {
+        argument.dispose();
+      }
+    }
+    // A snapshot taken before `BigInt` was captured: user code cannot
+    // intercept a bigint literal.
+    return vm.evalCode(`${value}n`);
+  };
+
   // --- hybrid stringify operations ---
   // Handles take the introspection path; host values (reducer outputs)
   // fall back to devalue's defaults.
@@ -799,7 +826,12 @@ export function createQuickJSSerde(
     identify: (value) => {
       if (!isHandle(value)) return d.identify(value);
       const pointer = value.identity;
-      if (pointer === 0 || value.isString) return primitiveOf(value);
+      // Numbers are checked too: quickjs-wasi gives doubles a non-zero
+      // identity (vercel-labs/quickjs-wasi#68), and doubles that shared one
+      // would be deduplicated into back-references.
+      if (pointer === 0 || value.isString || value.isNumber) {
+        return primitiveOf(value);
+      }
       return identityOf(pointer);
     },
     typeOf: (value) => {
@@ -1563,7 +1595,9 @@ export function createQuickJSSerde(
 
   const parseOperations: ParseOperations = {
     fromPrimitive: (value) =>
-      typeof value === 'bigint' ? vm.newBigInt(value) : vm.hostToHandle(value),
+      typeof value === 'bigint'
+        ? newGuestBigInt(value)
+        : vm.hostToHandle(value),
     fromISOString: (iso) => {
       const argument =
         iso === '' ? vm.newNumber(Number.NaN) : vm.newString(iso);
@@ -1840,7 +1874,7 @@ export function createQuickJSSerde(
           .buffer as ArrayBuffer
       ),
     BigInt: (value: string | JSValueHandle) =>
-      vm.newBigInt(BigInt(isHandle(value) ? value.toString() : value)),
+      newGuestBigInt(BigInt(isHandle(value) ? value.toString() : value)),
     BigInt64Array: (value: string | JSValueHandle) =>
       buildTypedArray('BigInt64Array', value),
     BigUint64Array: (value: string | JSValueHandle) =>

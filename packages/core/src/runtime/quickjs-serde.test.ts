@@ -32,7 +32,11 @@ import {
   deserialize as referenceDeserialize,
   serialize as referenceSerialize,
 } from '../serialization/workflow-vm.js';
-import { createQuickJSSerde, type QuickJSSerde } from './quickjs-serde.js';
+import {
+  captureSerdeRoot,
+  createQuickJSSerde,
+  type QuickJSSerde,
+} from './quickjs-serde.js';
 
 const require = createRequire(import.meta.url);
 
@@ -91,6 +95,24 @@ describe('wire parity: guest serialize matches the reference codec', () => {
       'bigint',
       '123456789012345678901234567890n',
       () => 123456789012345678901234567890n,
+    ],
+    // Doubles whose low 32 bits match (0.1 and 0.2, 8104.4 and 30925.6)
+    // must stay distinct values, not devalue back-references (#5774).
+    ['doubles sharing low words', '[0.1, 0.2]', () => [0.1, 0.2]],
+    [
+      'repeated doubles sharing low words',
+      '[31260, 8104.4, 16056, 30925.6, 4400]',
+      () => [31260, 8104.4, 16056, 30925.6, 4400],
+    ],
+    [
+      'integers held as doubles',
+      '[2 ** 32 + 1, 1, 2 ** 53]',
+      () => [2 ** 32 + 1, 1, 2 ** 53],
+    ],
+    [
+      'doubles next to objects',
+      '[{a: 1}, 1.5, {b: 2}, 2.5, [3.5]]',
+      () => [{ a: 1 }, 1.5, { b: 2 }, 2.5, [3.5]],
     ],
     [
       'plain object',
@@ -387,6 +409,68 @@ describe('wire parity: reference-codec bytes revive correctly in the VM', () => 
 });
 
 describe('full round trip through the host serde only', () => {
+  // vm.newBigInt wraps values outside int64 (#5774).
+  it('revives bigints outside int64 exactly', () => {
+    const values = [
+      2n ** 70n,
+      -(2n ** 70n),
+      2n ** 63n,
+      -(2n ** 63n) - 1n,
+      123456789012345678901234567890n,
+      42n,
+    ];
+    const check = `function (v) {
+      return v.map((x) => typeof x + ":" + x.toString());
+    }`;
+    const expected = values.map((x) => `bigint:${x}`);
+    // Reference-codec bytes, then the host serde's own round trip.
+    expect(checkInGuest(referenceSerialize(values), check)).toEqual(expected);
+    expect(
+      checkInGuest(
+        serializeGuest(`[${values.map((x) => `${x}n`).join(', ')}]`),
+        check
+      )
+    ).toEqual(expected);
+    // Boxed BigInt objects take the BigInt reviver.
+    expect(
+      checkInGuest(
+        referenceSerialize([Object(2n ** 70n)]),
+        `function (v) { return typeof v[0] + ":" + v[0].valueOf(); }`
+      )
+    ).toBe(`object:${2n ** 70n}`);
+  });
+
+  it('revives bigints outside int64 with a root captured before BigInt', () => {
+    // A restored snapshot can hold a capture root from before `BigInt` was
+    // captured; the serde then falls back to a bigint literal.
+    const root = captureSerdeRoot(vm);
+    const strip = vm.evalCode('(root) => { delete root.intrinsics.BigInt; }');
+    vm.callFunction(strip, vm.undefined, root).dispose();
+    strip.dispose();
+    const legacy = createQuickJSSerde(vm, root);
+    try {
+      const value = legacy.deserialize(
+        referenceSerialize([2n ** 70n, -(2n ** 70n)])
+      );
+      const checker = vm.evalCode(
+        '(v) => v.map((x) => typeof x + ":" + x.toString())'
+      );
+      try {
+        const result = vm.callFunction(checker, vm.undefined, value);
+        expect(vm.dump(result)).toEqual([
+          `bigint:${2n ** 70n}`,
+          `bigint:${-(2n ** 70n)}`,
+        ]);
+        result.dispose();
+      } finally {
+        checker.dispose();
+        value.dispose();
+      }
+    } finally {
+      legacy.dispose();
+    }
+  });
+
   it('guest → bytes → guest preserves values and identity', () => {
     const bytes = serializeGuest(
       `(() => {
