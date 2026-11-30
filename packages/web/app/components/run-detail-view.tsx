@@ -69,7 +69,6 @@ import {
 import { useServerConfig } from '~/lib/world-config-context';
 import type { RunUsageOutletContext } from '~/routes/run-usage';
 import { CopyableText } from './display-utils/copyable-text';
-import { LiveStatus } from './display-utils/live-status';
 import { RelativeTime } from './display-utils/relative-time';
 import { StatusBadge } from './display-utils/status-badge';
 import { WorkflowGraphExecutionViewer } from './flow-graph/workflow-graph-execution-viewer';
@@ -526,11 +525,6 @@ export function RunDetailView({
 
   const workflowName = parseWorkflowName(run.workflowName)?.shortName;
 
-  // At this point, we've already returned if there was an error
-  // So hasError is always false here
-  const hasError = false;
-  const errorMessage = '';
-
   return (
     <>
       {/* Cancel Confirmation Dialog */}
@@ -629,7 +623,6 @@ export function RunDetailView({
               </div>
 
               <div className="flex items-center justify-between gap-2">
-                <LiveStatus hasError={hasError} errorMessage={errorMessage} />
                 <RunActionsButtons
                   env={env}
                   runId={runId}
@@ -889,19 +882,22 @@ export function RunDetailView({
                           </div>
                         ) : (
                           streams.map((streamId) => (
-                            <button
-                              key={streamId}
-                              type="button"
-                              onClick={() => setSelectedStreamId(streamId)}
-                              className={`flex h-10 min-h-10 w-full min-w-0 items-center truncate pl-4 pr-2 text-left text-label-14 transition-colors ${
-                                selectedStreamId === streamId
-                                  ? 'bg-gray-100 text-gray-1000 hover:bg-gray-200 active:bg-gray-200'
-                                  : 'bg-transparent text-gray-900 hover:bg-gray-100 hover:text-gray-1000 focus-visible:bg-gray-100 focus-visible:text-gray-1000'
-                              }`}
-                              title={streamId}
-                            >
-                              {streamId}
-                            </button>
+                            <Tooltip key={streamId}>
+                              <TooltipTrigger asChild>
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedStreamId(streamId)}
+                                  className={`flex h-10 min-h-10 w-full min-w-0 items-center truncate pl-4 pr-2 text-left text-label-14 transition-colors ${
+                                    selectedStreamId === streamId
+                                      ? 'bg-gray-100 text-gray-1000 hover:bg-gray-200 active:bg-gray-200'
+                                      : 'bg-transparent text-gray-900 hover:bg-gray-100 hover:text-gray-1000 focus-visible:bg-gray-100 focus-visible:text-gray-1000'
+                                  }`}
+                                >
+                                  {streamId}
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent>{streamId}</TooltipContent>
+                            </Tooltip>
                           ))
                         )}
                       </div>
