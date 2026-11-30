@@ -12,6 +12,7 @@ import { runtimeLogger } from '../../logger.js';
 import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
 import { dehydrateStepReturnValue } from '../../serialization.js';
+import { contextStorage } from '../../step/context-storage.js';
 import { getStepMetadata } from '../../step/get-step-metadata.js';
 import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import {
@@ -52,6 +53,29 @@ registerStepFunction('lo_effect', async (n: number) => {
   noteBody();
   return n + 1;
 });
+
+// Commits a payload for the inbox hook of its own run before it returns.
+// `countsAsOwnWrite` records it as `resumeHook()` does when a step resumes a
+// hook of its own run; without it the payload is another process's.
+registerStepFunction(
+  'lo_poke',
+  async (countsAsOwnWrite: false | 'resume' | 'abort') => {
+    noteBody();
+    const world = currentWorld!;
+    const written = resumeInbox(world, world.events[0]!.runId, 'poke');
+    const context = contextStorage.getStore();
+    // A step-initiated abort leaves its hook resume to be awaited before
+    // the step completes.
+    if (countsAsOwnWrite === 'abort') {
+      context?.preCompletionOps.push(written.then(() => {}));
+      return;
+    }
+    await written;
+    if (countsAsOwnWrite === 'resume' && context?.ownRunWrites) {
+      context.ownRunWrites.count++;
+    }
+  }
+);
 
 /** What a step adds once its signal fired, against 1 before. */
 const ABORTED_INCREMENT = 100;
@@ -465,6 +489,68 @@ describe('run-ahead beside an awaited hook, with consumedThrough (node engine)',
     expect(n).toBeGreaterThanOrEqual(stepsBefore);
     const started = eventsOf(cold, 'step_created').map((e) => e.correlationId);
     expect(new Set(started).size).toBe(started.length);
+  });
+
+  // A payload that commits while a step's body runs. Whether the workflow
+  // sees it before the step's result depends on who wrote it.
+  describe('a payload committed during a step', () => {
+    const pokeWorkflow = `const warm = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("lo_effect");
+  const poke = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("lo_poke");
+  const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+  async function workflow(countsAsOwnWrite) {
+    const hook = createHook({ token: ${JSON.stringify(TOKEN)} });
+    let seen = 0;
+    (async () => { for await (const _ of hook) seen++; })();
+    let n = 0;
+    for (let i = 0; i < 3; i++) n = await warm(n);
+    await poke(countsAsOwnWrite);
+    return seen;
+  }${registerWorkflow()}`;
+
+    async function run(
+      countsAsOwnWrite: false | 'resume' | 'abort',
+      options: { consumedThrough?: boolean } = {}
+    ) {
+      const { world } = await setupOrchestratorRun(
+        pokeWorkflow,
+        [countsAsOwnWrite],
+        {
+          ...options,
+          async beforeCreate(data: { eventType: string }) {
+            if (data.eventType === 'step_completed') {
+              await new Promise((r) => setTimeout(r, WRITE_MS));
+            }
+          },
+        }
+      );
+      currentWorld = world;
+      await world.runUntilIdle();
+      const live = await runResult(world);
+      const cold = await coldReplay(world, pokeWorkflow, options);
+      expect(eventsOf(cold, 'run_failed')).toHaveLength(0);
+      expect(await runResult(cold)).toEqual(live);
+      return live;
+    }
+
+    it.each([
+      'resume',
+      'abort',
+    ] as const)('written by the step itself (%s), it is consumed before the step result', async (how) => {
+      // `resumeHook()` on a hook of the step's own run, or a step-initiated
+      // abort: the outcome goes the awaited way.
+      expect(await run(how)).toBe(1);
+    });
+
+    it('written by another process, it is consumed after the step result', async () => {
+      // The orchestrator handed the result to the workflow when the body
+      // returned, before it could know of the payload. A replay agrees.
+      expect(await run(false)).toBe(0);
+    });
+
+    it('written by another process on a World without the capability, it is consumed first', async () => {
+      // The outcome waits for its commit, whose report names the payload.
+      expect(await run(false, { consumedThrough: false })).toBe(1);
+    });
   });
 
   it('does not run ahead beside an awaited hook on a World without the capability', async () => {

@@ -333,7 +333,7 @@ the orchestrator never runs ahead of its writes, and the runtime ignores this se
 
 On a World that records how far the workflow had consumed the event log with each run-ahead write (the Local World and the Vercel World), the orchestrator also runs ahead while the workflow awaits a hook or holds an open `AbortController`. A hook payload that arrives in the meantime is handed to the workflow after the step results it had already seen, and every replay hands it over at the same point. Set to `0` to make those boundaries wait for their writes again. Node.js VM engine only.
 
-Where a hook and an inline step race, the workflow then sees them in the order the orchestrator did: a payload that commits while the step is running can be seen after the step's result.
+The workflow then sees a hook payload and a step's result in the order the orchestrator learned of them: a payload that commits while a step is running can be seen after that step's result, even when the step caused it through another service. An abort or a `resumeHook()` call the step makes itself, on its own run, is still seen before the step's result.
 
 <Spec8Note>
 the orchestrator never runs ahead of its writes, and the runtime ignores this setting.

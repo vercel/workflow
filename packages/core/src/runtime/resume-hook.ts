@@ -36,6 +36,7 @@ import {
   SerializationFormat,
   sealTo,
 } from '../serialization.js';
+import { contextStorage } from '../step/context-storage.js';
 import { WEBHOOK_RESPONSE_WRITABLE } from '../symbols.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { linkToTraceCarrier, trace } from '../telemetry.js';
@@ -507,6 +508,36 @@ async function resumeHookImpl<T = any>(
   resumeRequestedAtMs: number,
   webhookOnly = false,
   worldOverride?: World
+): Promise<ResumedHook> {
+  // A step that resumes a hook of its own run wrote an event the workflow
+  // must consume before the step's outcome (see `StepContext.ownRunWrites`).
+  const stepContext = contextStorage.getStore();
+  const resumed = await resumeHookOnce(
+    tokenOrHook,
+    payload,
+    encryptionKeyOverride,
+    hookFreshlyLookedUp,
+    resumeRequestedAtMs,
+    webhookOnly,
+    worldOverride
+  );
+  if (
+    stepContext?.ownRunWrites &&
+    resumed.runId === stepContext.workflowMetadata.workflowRunId
+  ) {
+    stepContext.ownRunWrites.count++;
+  }
+  return resumed;
+}
+
+async function resumeHookOnce<T = any>(
+  tokenOrHook: string | ResumableHook,
+  payload: T,
+  encryptionKeyOverride: PayloadKey | undefined,
+  hookFreshlyLookedUp: boolean,
+  resumeRequestedAtMs: number,
+  webhookOnly: boolean,
+  worldOverride: World | undefined
 ): Promise<ResumedHook> {
   return await waitedUntil(() => {
     return trace('hook.resume', async (span) => {

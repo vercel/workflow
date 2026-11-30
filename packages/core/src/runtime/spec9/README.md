@@ -505,7 +505,9 @@ Why the order is stable for the writer: an event it appends lands at the end of 
 
 What still makes a boundary wait: a step running elsewhere, and a wait due within the allowance. Both could be ordered the same way and are not enabled.
 
-What changes for workflow code: where a hook payload and an inline step's outcome race, the workflow sees them in the order the orchestrator did. A payload that commits while the step's body runs, and that the live feed has not pushed by the time the body returns, is consumed after the step's outcome, although its slot is lower. Without the capability the outcome waits for its commit and the payload is consumed first.
+What changes for workflow code: the workflow sees a hook payload and an inline step's result in the order the orchestrator learned of them, not the order they committed in. A payload that commits while the step's body runs, and that the live feed has not pushed by the time the body returns, is consumed after the step's result, although its slot is lower. Without the capability the outcome waits for its commit and the payload is consumed first. That holds even when the step caused the payload through another process (it called a service that resumed the hook, and waited for the answer): the orchestrator cannot know of it when the body returns.
+
+One case keeps the old order, because the orchestrator can know: an event the step's body wrote to its own run's log itself, which is a step-initiated `AbortController.abort()` or `resumeHook()` on a hook of the step's own run (`StepContext.preCompletionOps`, `StepContext.ownRunWrites`). That step's outcome is written on the awaited path, its write reports the event, and the workflow consumes the event first. After `await abortingStep(controller)`, `controller.signal.aborted` is true as before.
 
 #### Where a speculative event is placed
 
@@ -573,7 +575,7 @@ QuickJS runs ahead with the same writer, classification, depth and hazard rules,
 - **Speculative creation.** A turn's new inline steps go out as one speculative batch when the boundary is inert, no step left by an earlier delivery runs in the same turn, the batch fits 16 events and 512 KiB, none declares `maxRetries: 0`, and `WORKFLOW_OPTIMISTIC_INLINE_START` is not `0`; under turbo it also waits for `run_started` to commit. Other steps are created on the awaited path, and their outcomes still run ahead.
 - **Only while the latest boundary is inert.** A body that settles after a later boundary was found not inert writes its outcome on the awaited path.
 - **Snapshots.** A VM snapshot is taken only once no speculative event is unconfirmed.
-- **No `consumedThrough`.** QuickJS writes no marks and feeds its VM in slot order, so open hooks make its boundaries path-changing on every World. A run keeps its engine for its whole life, so a QuickJS replay never meets a marked log.
+- **No `consumedThrough`.** QuickJS writes no marks and feeds its VM in slot order, so open hooks make its boundaries path-changing on every World. It cannot replay a log that holds marks: see [Known limitations](#known-limitations).
 
 #### Replay divergence
 
@@ -2082,6 +2084,8 @@ A run that ran ahead beside an open hook can hold an event another writer commit
 ### Live order covers hooks only, on the node engine, on Worlds that store the mark
 
 world-postgres stores no `consumedThrough` (its events table has no column for it) and does not declare the capability, QuickJS writes no marks, and a step running elsewhere or a wait about to come due still makes a boundary wait. Each keeps the behaviour it had.
+
+QuickJS also does not read marks. A run's engine is the one stamped on it at `start()`, or, for a run with no stamp, whatever `WORKFLOW_VM` says on the handler. A run with no stamp that ran ahead beside a hook on the node engine, and is then replayed by a handler switched to `WORKFLOW_VM=quickjs`, is replayed in slot order and diverges. Not handled: QuickJS has to consume in `consumptionOrder` too, or refuse such a log.
 
 ### Spec detection rests on the payload stamp
 

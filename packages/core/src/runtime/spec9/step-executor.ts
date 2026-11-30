@@ -120,6 +120,13 @@ export interface StepExecutorParams {
   stateContext?: StateContext;
   /** Writes this step's events. See {@link StepEventWriter}. */
   createEvent: StepEventWriter;
+  /**
+   * Called before the step's outcome is written, when its body wrote an
+   * event to this run's log itself (a step-initiated abort, or `resumeHook()`
+   * on a hook of this run). That event committed before the body returned,
+   * so the workflow must consume it before the outcome.
+   */
+  onOwnRunWrite?: () => void;
   workflowRunId: string;
   /** Deployment that owns the workflow run, for forwarded writable streams. */
   workflowDeploymentId?: string;
@@ -718,6 +725,8 @@ export async function executeStep(
     // step-initiated abort's hook_received event). See StepContext. Declared
     // outside the try so the failure path below can also drain them.
     const preCompletionOps: Promise<void>[] = [];
+    // Events the body itself wrote to this run's log (`StepContext`).
+    const ownRunWrites = { count: 0 };
     const ops: Promise<void>[] = [];
     const streamStates: FlushableStreamState[] = [];
     let opsSettled = true;
@@ -864,6 +873,7 @@ export async function executeStep(
               rootRunId: params.rootRunId,
               ops,
               preCompletionOps,
+              ownRunWrites,
               streamStates,
               closureVars: hydratedInput.closureVars,
               encryptionKey,
@@ -988,12 +998,18 @@ export async function executeStep(
       if (preCompletionOps.length > 0) {
         await Promise.all(preCompletionOps).catch(() => {});
       }
+      if (preCompletionOps.length > 0 || ownRunWrites.count > 0) {
+        params.onOwnRunWrite?.();
+      }
     } catch (err: unknown) {
       // The run's log could not be read to rebuild this step's frozen state
       // input: retry the delivery, not the user's step (its body has not run).
       if (WorkflowStateRecoveryError.is(err)) throw err;
       if (preCompletionOps.length > 0) {
         await Promise.all(preCompletionOps).catch(() => {});
+      }
+      if (preCompletionOps.length > 0 || ownRunWrites.count > 0) {
+        params.onOwnRunWrite?.();
       }
 
       const effectiveErr = promoteAbortErrorToFatal(err);
