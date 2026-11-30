@@ -453,9 +453,13 @@
       }
     }
   },
-  "notes": [
-    "The fan-out and resume benchmarks ran as three back-to-back sweeps of 10, 10 and 5 runs, and the 1,020-step run as five sweeps of one run, each with all three versions at once.",
-    "v4.8.18 takes longer to finish the agent stream and the 1,020-step run, so most of its runs of those two finished after the v5 versions had.",
-    "In the fan-out, the first branch started after more than 1 s in 8 of 25 runs on v5.2.0, 5 on v5.8.0 and 1 on v4.8.18; on v5.2.0 those runs set the p75."
-  ]
+  "notes": {
+    "runs": [
+      "The fan-out and resume benchmarks ran as three back-to-back sweeps of 10, 10 and 5 runs, and the 1,020-step run as five sweeps of one run, each with all three versions at once.",
+      "v4.8.18 takes longer to finish the agent stream and the 1,020-step run, so most of its runs of those two finished after the v5 versions had."
+    ],
+    "fanout": [
+      "The first branch started after more than 1 s in 1 of 25 runs on v4.8.18, 8 on v5.2.0 and 5 on v5.8.0. On v5.2.0 those runs are more than a quarter of the 25, so they set its p75."
+    ]
+  }
 }

@@ -58,19 +58,19 @@ const THEMES: Record<'light' | 'dark', Theme> = {
     ink: '#0a0a0a',
     ink2: '#5e5e5e',
     grid: '#e6e6e6',
-    series: { oldest: '#ffffff', previous: '#8f8f8f', latest: '#0a0a0a' },
+    series: { oldest: '#ffffff', previous: '#8f8f8f', latest: '#0068d6' },
   },
   dark: {
     bg: '#000000',
     ink: '#ededed',
     ink2: '#a1a1a1',
     grid: '#2e2e2e',
-    series: { oldest: '#000000', previous: '#7d7d7d', latest: '#ededed' },
+    series: { oldest: '#000000', previous: '#7d7d7d', latest: '#52a8ff' },
   },
 };
 const BAR = {
-  light: { oldest: '#c2c2c2', previous: '#8f8f8f', latest: '#0a0a0a' },
-  dark: { oldest: '#4a4a4a', previous: '#8a8a8a', latest: '#ededed' },
+  light: { oldest: '#c2c2c2', previous: '#8f8f8f', latest: '#0068d6' },
+  dark: { oldest: '#4a4a4a', previous: '#8a8a8a', latest: '#52a8ff' },
 };
 
 const esc = (s: string) =>
@@ -108,6 +108,17 @@ function niceTicks(
   const ticks: number[] = [];
   for (let v = 0; v <= top + step / 2; v += step) ticks.push(v);
   return { top, ticks };
+}
+
+/** Ticks at 1, 2 and 5 times each power of ten, from at or below `lo` to at or above `hi`. */
+function logTicks(lo: number, hi: number): number[] {
+  const steps = [1, 2, 5];
+  const all: number[] = [];
+  for (let e = Math.floor(Math.log10(lo)); e <= Math.ceil(Math.log10(hi)); e++)
+    for (const m of steps) all.push(m * 10 ** e);
+  const start = all.findLastIndex((v) => v <= lo);
+  const end = all.findIndex((v) => v >= hi);
+  return all.slice(start, end + 1);
 }
 
 const tickLabel = (v: number, unit: 'ms' | 's' | 'min') => {
@@ -154,6 +165,48 @@ const dot = (
     ? `<circle cx="${x}" cy="${y}" r="${r - 1}" fill="${t.bg}" stroke="${t.ink}" stroke-width="2.5"/>`
     : `<circle cx="${x}" cy="${y}" r="${r}" fill="${t.series[which]}"${which === 'previous' ? ` stroke="${t.bg}" stroke-width="1.5"` : ''}/>`;
 
+/**
+ * The overview's marker for "the latest version against `base`": a square, so it never
+ * reads as a version marker, filled the way `base`'s version marker is.
+ */
+const square = (
+  x: number,
+  y: number,
+  base: 'oldest' | 'previous',
+  t: Theme,
+  r = 7
+) =>
+  base === 'oldest'
+    ? `<rect x="${x - r + 1}" y="${y - r + 1}" width="${2 * r - 2}" height="${2 * r - 2}" fill="${t.bg}" stroke="${t.ink}" stroke-width="2.5"/>`
+    : `<rect x="${x - r}" y="${y - r}" width="${2 * r}" height="${2 * r}" fill="${t.series.previous}" stroke="${t.bg}" stroke-width="1.5"/>`;
+
+/**
+ * Vertical offsets for markers on one row, so a marker that lands on another one (two
+ * versions within a few ms) sits beside it instead of hiding it. Markers closer than `gap`
+ * px form a cluster, spread `step` px apart in input order; the rest stay on the row.
+ */
+function spread(xs: number[], gap = 14, step = 12): number[] {
+  const byX = xs.map((_, i) => i).sort((a, b) => xs[a] - xs[b]);
+  const offsets = xs.map(() => 0);
+  let cluster = [byX[0]];
+  const place = () => {
+    cluster
+      .sort((a, b) => a - b)
+      .forEach((i, j) => {
+        offsets[i] = (j - (cluster.length - 1) / 2) * step;
+      });
+  };
+  for (const i of byX.slice(1)) {
+    if (xs[i] - xs[cluster.at(-1) as number] < gap) cluster.push(i);
+    else {
+      place();
+      cluster = [i];
+    }
+  }
+  place();
+  return offsets;
+}
+
 /** Comparison text for the value column: the change from the previous version. */
 const changeHead = (v: Trio<number>) => {
   const c = change(v.previous, v.latest);
@@ -182,8 +235,11 @@ function dumbbells(
   rows.forEach((r, i) => {
     const y = first + i * rowH;
     const xs = ORDER.map((k) => x(r.values[k]));
+    const dy = spread(xs);
     svg += `<line x1="${Math.min(...xs)}" x2="${Math.max(...xs)}" y1="${y}" y2="${y}" stroke="${t.ink}" stroke-width="2.5"/>`;
-    for (const k of ORDER) svg += dot(x(r.values[k]), y, k, t);
+    ORDER.forEach((k, i) => {
+      svg += dot(xs[i], y + dy[i], k, t);
+    });
     svg += label(y + 8, r.title, r.sub);
     svg += value(y + 8, changeHead(r.values), path3(r.values, fmt));
   });
@@ -279,9 +335,9 @@ const p75Rows: {
   fmt: (n: number) => string;
 }[] = [
   {
-    title: 'Step overhead late in a long run',
-    sub: 'Steps 1,001 to 1,020 of 1,020, p75',
-    values: pick(D, (l) => l.late.p75),
+    title: 'Time to first step',
+    sub: 'start() to the first step running, p75',
+    values: pick(T, (l) => l.ttfs.p75),
     fmt: ms,
   },
   {
@@ -291,27 +347,9 @@ const p75Rows: {
     fmt: ms,
   },
   {
-    title: 'Time to first step',
-    sub: 'start() to the first step running, p75',
-    values: pick(T, (l) => l.ttfs.p75),
-    fmt: ms,
-  },
-  {
-    title: `Delivering a ${Math.round(recording.ms / 1000)} s agent stream`,
-    sub: 'Wall time, median run',
-    values: pick(S, (l) => l.wall.p50),
-    fmt: sec,
-  },
-  {
-    title: 'Stream chunk trip time',
-    sub: 'Writer to reader, p75',
-    values: pick(S, (l) => l.ctt.p75),
-    fmt: ms,
-  },
-  {
-    title: 'Resume after 1 s idle',
-    sub: 'Resume call to the next step, p75',
-    values: pick(R, (l) => l.ttr.p75),
+    title: 'Step overhead late in a long run',
+    sub: 'Steps 1,001 to 1,020 of 1,020, p75',
+    values: pick(D, (l) => l.late.p75),
     fmt: ms,
   },
   {
@@ -333,6 +371,24 @@ const p75Rows: {
     fmt: ms,
   },
   {
+    title: 'Resume after 1 s idle',
+    sub: 'Resume call to the next step, p75',
+    values: pick(R, (l) => l.ttr.p75),
+    fmt: ms,
+  },
+  {
+    title: `Delivering a ${Math.round(recording.ms / 1000)} s agent stream`,
+    sub: 'Wall time, median run',
+    values: pick(S, (l) => l.wall.p50),
+    fmt: sec,
+  },
+  {
+    title: 'Stream chunk trip time',
+    sub: 'Writer to reader, p75',
+    values: pick(S, (l) => l.ctt.p75),
+    fmt: ms,
+  },
+  {
     title: 'Agent loop, streaming tokens',
     sub: 'Overhead of 5 turns, p75',
     values: pick(AL, (l) => l.stream.overhead.p75),
@@ -346,6 +402,13 @@ const p75Rows: {
   },
 ];
 
+/** "37.1×" for the overview's value columns; "≈ 1×" within 5%, as the table's "No change". */
+const multiple = (older: number, newer: number) => {
+  if (isSame(older, newer)) return '≈ 1×';
+  const r = ratio(older, newer);
+  return `${r.toFixed(r < 1 ? 2 : 1)}×`;
+};
+
 const verdict = (base: 'previous' | 'oldest') => {
   const slower = p75Rows.filter((r) =>
     isSlower(r.values[base], r.values.latest)
@@ -358,20 +421,18 @@ const verdict = (base: 'previous' | 'oldest') => {
 };
 
 function overview(t: Theme) {
-  const rows = [...p75Rows].sort(
-    (a, b) =>
-      ratio(b.values.previous, b.values.latest) -
-      ratio(a.values.previous, a.values.latest)
+  const rows = p75Rows;
+  const bases = ['oldest', 'previous'] as const;
+  const all = rows.flatMap((r) =>
+    bases.map((b) => ratio(r.values[b], r.values.latest))
   );
-  const all = rows.flatMap((r) => [
-    ratio(r.values.previous, r.values.latest),
-    ratio(r.values.oldest, r.values.latest),
-  ]);
   const lo = Math.min(0.5, 2 ** Math.floor(Math.log2(Math.min(...all))));
   const hi = 2 ** Math.ceil(Math.log2(Math.max(...all)));
   const x = (v: number) =>
     PLOT_X +
     ((Math.log2(v) - Math.log2(lo)) / (Math.log2(hi) - Math.log2(lo))) * PLOT_W;
+  // The value column splits in two, one per earlier version, oldest first.
+  const colX = { oldest: VALUE_X, previous: VALUE_X + 110 };
   const y0 = 100;
   const rowH = 74;
   const first = y0 + 46;
@@ -383,36 +444,37 @@ function overview(t: Theme) {
   }
   rows.forEach((r, i) => {
     const y = first + i * rowH;
-    const vsPrev = ratio(r.values.previous, r.values.latest);
-    const vsOld = ratio(r.values.oldest, r.values.latest);
-    svg += `<line x1="${x(Math.min(1, vsPrev, vsOld))}" x2="${x(Math.max(1, vsPrev, vsOld))}" y1="${y}" y2="${y}" stroke="${t.ink}" stroke-width="2.5"/>`;
-    svg += dot(x(vsOld), y, 'oldest', t);
-    svg += dot(x(vsPrev), y, 'latest', t);
+    const xs = bases.map((b) => x(ratio(r.values[b], r.values.latest)));
+    const dy = spread(xs);
+    svg += `<line x1="${Math.min(x(1), ...xs)}" x2="${Math.max(x(1), ...xs)}" y1="${y}" y2="${y}" stroke="${t.ink}" stroke-width="2.5"/>`;
+    bases.forEach((b, j) => {
+      svg += square(xs[j], y + dy[j], b, t);
+    });
     svg += label(y + 6, r.title, r.sub);
-    svg += value(
-      y + 6,
-      `${change(r.values.previous, r.values.latest)} · ${change(r.values.oldest, r.values.latest)}`,
-      path3(r.values, r.fmt)
-    );
+    for (const b of bases)
+      svg += `<text x="${colX[b]}" y="${y + 4}" class="row">${esc(multiple(r.values[b], r.values.latest))}</text>`;
+    svg += `<text x="${VALUE_X}" y="${y + 24}" class="sub">${esc(path3(r.values, r.fmt))}</text>`;
   });
-  // Legend: what each marker compares.
+  // Legend: what each marker compares, and the value columns' headings.
   const ly = 20;
-  svg +=
-    dot(PLOT_X + 6, ly, 'latest', t, 6) +
-    `<text x="${PLOT_X + 20}" y="${ly + 4}" class="legend">${NEW} against ${PREV}</text>`;
-  svg +=
-    dot(PLOT_X + 196, ly, 'oldest', t, 6) +
-    `<text x="${PLOT_X + 210}" y="${ly + 4}" class="legend">${NEW} against ${OLD}</text>`;
-  svg += `<text x="${VALUE_X}" y="${ly + 4}" class="legend">vs ${PREV} · vs ${OLD}</text>`;
+  let lx = PLOT_X + 6;
+  for (const b of bases) {
+    svg +=
+      square(lx, ly, b, t, 6) +
+      `<text x="${lx + 14}" y="${ly + 4}" class="legend">${NEW} against ${NAMES[b]}</text>`;
+    lx += 190;
+  }
+  for (const b of bases)
+    svg += `<text x="${colX[b]}" y="${ly + 4}" class="legend">vs ${NAMES[b]}</text>`;
   return page(
     (() => {
       const a = verdict('previous');
       const b = verdict('oldest');
       const both = a.replace(PREV, `${PREV} and ${OLD}`);
-      return `At p75, ${NEW} is ${both === b.replace(OLD, `${PREV} and ${OLD}`) ? both : `${a}, and ${b}`}`;
+      return `${NEW} is ${both === b.replace(OLD, `${PREV} and ${OLD}`) ? both : `${a}, and ${b}`}`;
     })(),
     [{ svg, h }],
-    `Each marker is how many times faster ${NEW} is at p75, on a log scale, so equal distances are equal multiples. Values run ${OLD} → ${PREV} → ${NEW}. Vercel production, \`iad1\`, ${runRange()} runs per version.`,
+    `Each marker and value is how many times faster ${NEW} is than an earlier version, at the percentile under each benchmark's name, on a log scale, so equal distances are equal multiples. Values below each row run ${OLD} → ${PREV} → ${NEW}. Vercel production, \`iad1\`, ${runRange()} runs per version.`,
     t
   );
 }
@@ -466,14 +528,24 @@ function sequential(t: Theme, theme: 'light' | 'dark') {
   const max = Math.max(
     ...ORDER.flatMap((k) => windows.map((w) => D[k][w].p75))
   );
-  const { top: ymax, ticks } = niceTicks(max * 1.1, 4);
+  // Log scale: the versions differ by two orders of magnitude, and a linear axis flattens
+  // the v5 lines onto the bottom of the chart.
+  const lowest = Math.min(
+    ...ORDER.flatMap((k) => windows.map((w) => D[k][w].p75))
+  );
+  const ticks = logTicks(lowest, max * 1.15);
+  const [ymin, ymax] = [ticks[0], ticks.at(-1) as number];
   const cx0 = PAD + 110;
   const cx1 = WIDTH - PAD - 80;
   const cy0 = 70;
   const cy1 = 360;
   const X = (i: number) => cx0 + (i / 2) * (cx1 - cx0);
-  const Y = (v: number) => cy1 - (v / ymax) * (cy1 - cy0);
-  let line = `<text x="${PAD}" y="${cy0 - 30}" class="row">p75</text>`;
+  const Y = (v: number) =>
+    cy1 -
+    ((Math.log10(v) - Math.log10(ymin)) /
+      (Math.log10(ymax) - Math.log10(ymin))) *
+      (cy1 - cy0);
+  let line = `<text x="${PAD}" y="${cy0 - 30}" class="row">p75, log scale</text>`;
   for (const v of ticks) {
     line += `<line x1="${PAD + 40}" x2="${WIDTH - PAD}" y1="${Y(v)}" y2="${Y(v)}" stroke="${t.grid}"/><text x="${PAD + 32}" y="${Y(v) + 4}" text-anchor="end" class="tick">${tickLabel(v, 'ms')}</text>`;
   }
@@ -483,7 +555,7 @@ function sequential(t: Theme, theme: 'light' | 'dark') {
   // Label each point; put the lowest series' labels below its points so they don't collide.
   for (const k of ORDER) {
     const pts = windows.map((w, i) => [X(i), Y(D[k][w].p75)] as const);
-    line += `<polyline points="${pts.map((p) => p.join(',')).join(' ')}" fill="none" stroke="${k === 'previous' ? t.series.previous : t.ink}" stroke-width="2"${k === 'oldest' ? ' stroke-dasharray="6 5"' : ''}/>`;
+    line += `<polyline points="${pts.map((p) => p.join(',')).join(' ')}" fill="none" stroke="${k === 'oldest' ? t.ink : t.series[k]}" stroke-width="2"${k === 'oldest' ? ' stroke-dasharray="6 5"' : ''}/>`;
     windows.forEach((w, i) => {
       const v = D[k][w].p75;
       const below = k === 'latest';

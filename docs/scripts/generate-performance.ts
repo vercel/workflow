@@ -54,9 +54,12 @@ const list = (items: string[]) =>
     ? items.join('')
     : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;
 
-/** "X on the latest, Y on the previous and Z on the oldest version". */
+/**
+ * "X on the oldest, Y on the previous and Z on the latest version". The prose lists the
+ * versions oldest first, the same order as the table's columns and the figures' values.
+ */
 const across = (t: Trio<number>, fmt: Format = ms) =>
-  `${fmt(t.latest)} on ${NEW}, ${fmt(t.previous)} on ${PREV} and ${fmt(t.oldest)} on ${OLD}`;
+  `${fmt(t.oldest)} on ${OLD}, ${fmt(t.previous)} on ${PREV} and ${fmt(t.latest)} on ${NEW}`;
 
 /** "N unit", or "A, B and C unit" (oldest first) when the versions differ. */
 const samples = (t: Trio<number>, unit: string) => {
@@ -117,7 +120,7 @@ const vsOld = verdict('oldest', OLD);
 // When both comparisons read the same, name both versions in one clause.
 const together = vsPrev.replace(PREV, `${PREV} and ${OLD}`);
 const headline = [
-  `At p75, ${NEW} is ${together === vsOld.replace(OLD, `${PREV} and ${OLD}`) ? together : `${vsPrev}, and ${vsOld}`}.`,
+  `At p75 (the median for stream delivery), ${NEW} is ${together === vsOld.replace(OLD, `${PREV} and ${OLD}`) ? together : `${vsPrev}, and ${vsOld}`}.`,
   `The largest change from ${PREV} is in ${largest.name}: ${across(largest.values, largest.fmt)}.`,
 ].join(' ');
 
@@ -141,6 +144,7 @@ const fanout = [
   isSlower(p99.fanoutLast.previous, p99.fanoutLast.latest)
     ? `At p99, the slowest branch starts later on ${NEW} than on ${PREV}: ${ms(p99.fanoutLast.latest)} against ${ms(p99.fanoutLast.previous)}.`
     : '',
+  ...metrics.notes.fanout,
 ]
   .filter(Boolean)
   .join(' ');
@@ -175,8 +179,8 @@ const streams = [
     .filter(Boolean)
     .join(' '),
   `At p75, a chunk reaches the reader in ${across(pick(S, (l) => l.ctt.p75))}. A chunk was delayed by over 1 s in ${list(
-    [S.latest, S.previous, S.oldest].map(
-      (l, i) => `${l.stalledRuns} of ${l.runs} runs on ${[NEW, PREV, OLD][i]}`
+    streamLanes.map(
+      (v) => `${v.lane.stalledRuns} of ${v.lane.runs} runs on ${v.name}`
     )
   )}.`,
 ].join('\n\n');
@@ -185,7 +189,7 @@ const streams = [
 
 const agentLoop = [
   `The loop runs on a benchmark app of its own, deployed once per version, and each version ran it ${AL.latest.stream.runs} times with streaming and ${AL.latest.noStream.runs} times without.`,
-  `At p75, the five-turn loop that streams its tokens adds ${across(pick(AL, (l) => l.stream.overhead.p75))}. Without streaming, ${NEW} adds ${ms(AL.latest.noStream.overhead.p75)}, of which ${ms(AL.latest.noStream.firstStep.p75)} is the time to reach the first step (at p75), against ${ms(AL.previous.noStream.overhead.p75)} on ${PREV} and ${ms(AL.oldest.noStream.overhead.p75)} on ${OLD}.`,
+  `At p75, the five-turn loop that streams its tokens adds ${across(pick(AL, (l) => l.stream.overhead.p75))}. Without streaming, it adds ${across(pick(AL, (l) => l.noStream.overhead.p75))}, of which ${ms(AL.latest.noStream.firstStep.p75)} on ${NEW} is the time to reach the first step (at p75).`,
   `On ${NEW}, the streaming loop waits after each model step until its last tokens are stored: the tools start ${ms(AL.latest.stream.modelToTools.p75)} after the model step at p75, against ${ms(AL.latest.noStream.modelToTools.p75)} without streaming.`,
 ].join('\n\n');
 
@@ -449,7 +453,7 @@ function pick3(t: typeof AL, mode: 'stream' | 'noStream') {
 
 const caveats = [
   'All three versions ran at the same time and shared the platform.',
-  ...metrics.notes,
+  ...metrics.notes.runs,
   runsPerVersion,
 ].join(' ');
 
