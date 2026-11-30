@@ -1163,11 +1163,25 @@ describe.each([
     expect(cold.result).toEqual(live);
   });
 
-  it('drains with an AbortController open', async () => {
-    const { world } = await run(withAbortSignal, [STEPS]);
+  // An open `AbortController` hook, or a hook the workflow waits on, makes a
+  // boundary path-changing only where a replay has slot order alone to go
+  // by. A World that stores `consumedThrough` lets a replay consume a hook
+  // event where the live run did, and the node engine then runs ahead.
+  const drainsBesideHooks = { ...slowOutcomes, consumedThrough: false };
+  const runsAheadBesideHooks = vm === 'node';
+
+  it('drains with an AbortController open on a World without consumedThrough', async () => {
+    const { world } = await run(withAbortSignal, [STEPS], drainsBesideHooks);
     await world.runUntilIdle();
     expect(await runResult(world)).toBe(STEPS);
     expect(unconfirmedAtStart.every((n) => n === 0)).toBe(true);
+  });
+
+  it('runs ahead with an AbortController open on a World that stores consumedThrough', async () => {
+    const { world } = await run(withAbortSignal, [STEPS]);
+    await world.runUntilIdle();
+    expect(await runResult(world)).toBe(STEPS);
+    expect(Math.max(...unconfirmedAtStart) > 0).toBe(runsAheadBesideHooks);
   });
 
   // Why the parent can keep its completion hook open between waits
@@ -1180,11 +1194,22 @@ describe.each([
     expect(Math.max(...unconfirmedAtStart)).toBeGreaterThan(0);
   });
 
-  it('drains while something waits on the child-run completion hook', async () => {
-    const { world } = await run(withCompletionHook(true), [STEPS]);
+  it('drains while something waits on the child-run completion hook on a World without consumedThrough', async () => {
+    const { world } = await run(
+      withCompletionHook(true),
+      [STEPS],
+      drainsBesideHooks
+    );
     await world.runUntilIdle();
     expect(await runResult(world)).toBe(STEPS);
     expect(unconfirmedAtStart.every((n) => n === 0)).toBe(true);
+  });
+
+  it('runs ahead while something waits on the child-run completion hook on a World that stores consumedThrough', async () => {
+    const { world } = await run(withCompletionHook(true), [STEPS]);
+    await world.runUntilIdle();
+    expect(await runResult(world)).toBe(STEPS);
+    expect(Math.max(...unconfirmedAtStart) > 0).toBe(runsAheadBesideHooks);
   });
 
   it('treats an inline step retried on its own message as another writer, so the run replays to its own result', async () => {

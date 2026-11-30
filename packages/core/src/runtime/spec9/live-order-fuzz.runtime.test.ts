@@ -1,0 +1,336 @@
+// Randomized runs of an agent-shaped workflow on a World that stores
+// `consumedThrough` (`./consumption-order.ts`): a pump awaits an inbox hook
+// for the whole run and aborts a controller on payloads, while the main loop
+// runs steps, fan-outs, races, sleeps and at-most-once steps. Another writer
+// resumes the hook at random times. Each run is compared with a cold replay
+// of its committed log: same result (which records when the workflow saw
+// each payload and what its clock read), no body run twice, none unrecorded.
+//
+// `FUZZ_ROUNDS` and `FUZZ_SEED` widen it; `FUZZ_SUMMARY` names a file that
+// gets one line of totals per run.
+import { appendFileSync } from 'node:fs';
+import type { Event } from '@workflow/world';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runtimeLogger } from '../../logger.js';
+import { registerStepFunction } from '../../private.js';
+import { workflowEntrypoint } from '../../runtime.js';
+import { dehydrateStepReturnValue } from '../../serialization.js';
+import { getStepMetadata } from '../../step/get-step-metadata.js';
+import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
+import {
+  dataOf,
+  eventsOf,
+  ORCHESTRATOR_QUEUE,
+  registerWorkflow,
+  runResult,
+  setupOrchestratorRun,
+} from '../../test-support/orchestrator-harness.js';
+import { setWorld } from '../world.js';
+
+vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
+
+const TOKEN = 'fz-inbox';
+const ROUNDS = Number(process.env.FUZZ_ROUNDS ?? 40);
+const SEED = Number(process.env.FUZZ_SEED ?? 1);
+
+let bodies: string[] = [];
+registerStepFunction(
+  'fz_step',
+  async (n: number, ms: number, signal: AbortSignal) => {
+    bodies.push(getStepMetadata().stepId);
+    if (ms > 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        const stop = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        signal.addEventListener('abort', stop);
+        if (signal.aborted) stop();
+      });
+    }
+    return n + 1;
+  }
+);
+
+registerStepFunction(
+  'fz_once',
+  Object.assign(
+    async (n: number) => {
+      bodies.push(getStepMetadata().stepId);
+      return n + 1;
+    },
+    { maxRetries: 0 }
+  )
+);
+
+// `plan` is a list of ops. The trace records, after every op, how many
+// payloads the workflow had seen and what its clock read, so a replay that
+// hands it a payload at another point returns something else.
+const source = `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("fz_step");
+  const once = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("fz_once");
+  const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
+  const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+  async function workflow(plan, stopAfter, abortEach) {
+    const hook = createHook({ token: ${JSON.stringify(TOKEN)} });
+    let controller = new AbortController();
+    let stop = false;
+    const got = [];
+    const trace = [];
+    const waiters = [];
+    (async () => {
+      for await (const payload of hook) {
+        got.push(payload.id);
+        for (const wake of waiters.splice(0)) wake();
+        if (abortEach) { controller.abort(); controller = new AbortController(); }
+        if (got.length >= stopAfter) { stop = true; controller.abort(); }
+      }
+    })();
+    let n = 0;
+    for (const op of plan) {
+      if (stop) break;
+      if (op.t === 'step') {
+        n = await step(n, op.ms, controller.signal);
+      } else if (op.t === 'par') {
+        const r = await Promise.all(op.ms.map((ms, i) => step(n + i, ms, controller.signal)));
+        n = Math.max(...r);
+      } else if (op.t === 'sleep') {
+        await sleep(op.ms);
+      } else if (op.t === 'once') {
+        n = await once(n);
+      } else if (op.t === 'race') {
+        const r = await Promise.race([
+          step(n, op.ms, controller.signal).then((v) => ['step', v]),
+          new Promise((resolve) => { const at = n; waiters.push(() => resolve(['hook', at])); }),
+        ]);
+        n = r[1];
+        trace.push(r[0]);
+      }
+      trace.push(got.length, Date.now());
+    }
+    return [n, got, trace];
+  }${registerWorkflow()}`;
+
+function rng(seed: number) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 0x100000000;
+  };
+}
+
+async function coldReplay(world: AppendOnlyWorld) {
+  const cold = new AppendOnlyWorld();
+  const run = await world.asWorld().runs.get(world.events[0]!.runId);
+  const terminal = world.events.findIndex(
+    (event) => event.eventType === 'run_completed'
+  );
+  cold.seedLog({ ...run, status: 'running' }, world.events.slice(0, terminal));
+  setWorld(cold.asWorld());
+  await workflowEntrypoint(source)(new Request('https://example.test'));
+  await cold.deliver(cold.enqueue(ORCHESTRATOR_QUEUE, { runId: run.runId }));
+  await cold.runUntilIdle();
+  return cold;
+}
+
+beforeEach(() => {
+  bodies = [];
+  vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+  vi.stubEnv('VERCEL_URL', 'live-order-fuzz.example.test');
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  setWorld(undefined);
+});
+
+describe('live-order fuzz', () => {
+  it(`agrees with a cold replay over ${ROUNDS} random runs`, async () => {
+    const random = rng(SEED);
+    const pick = (n: number) => Math.floor(random() * n);
+    const summary = {
+      rounds: 0,
+      payloadsConsumed: 0,
+      marked: 0,
+      moved: 0,
+      stops: 0,
+    };
+    const failures: unknown[] = [];
+    for (let round = 0; round < ROUNDS; round++) {
+      bodies = [];
+      const info = vi.spyOn(runtimeLogger, 'info');
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const plan = Array.from({ length: 6 + pick(14) }, () => {
+        const kind = pick(12);
+        if (kind < 7) return { t: 'step', ms: pick(3) === 0 ? pick(25) : 0 };
+        if (kind < 9) {
+          return {
+            t: 'par',
+            ms: Array.from({ length: 2 + pick(2) }, () => pick(15)),
+          };
+        }
+        if (kind === 9) return { t: 'race', ms: pick(30) };
+        if (kind === 10) return { t: 'sleep', ms: 5 + pick(25) };
+        return { t: 'once' };
+      });
+      const payloads = 1 + pick(5);
+      const stopAfter = pick(3) === 0 ? 99 : 1 + pick(payloads);
+      const abortEach = pick(2) === 0;
+      const writeMs = pick(25);
+      const subscribe = pick(3) !== 0;
+      const subscribeDelayMs =
+        subscribe && pick(2) === 0 ? pick(20) : undefined;
+      const config = {
+        round,
+        plan,
+        payloads,
+        stopAfter,
+        abortEach,
+        writeMs,
+        subscribe,
+        subscribeDelayMs,
+      };
+      const { world, runId } = await setupOrchestratorRun(
+        source,
+        [plan, stopAfter, abortEach],
+        {
+          ...(subscribe ? { subscribe: true } : {}),
+          ...(subscribeDelayMs !== undefined ? { subscribeDelayMs } : {}),
+          async beforeCreate(data: { eventType: string }) {
+            if (writeMs > 0 && data.eventType.startsWith('step_')) {
+              await new Promise((r) => setTimeout(r, pick(writeMs + 1)));
+            }
+          },
+        }
+      );
+      const hookId = () =>
+        eventsOf(world, 'hook_created').find((e) => dataOf(e)?.token === TOKEN)
+          ?.correlationId;
+      let done = false;
+      const injector = (async () => {
+        for (let i = 0; i < payloads && !done; i++) {
+          await new Promise((r) => setTimeout(r, 2 + pick(40)));
+          if (done || !hookId()) continue;
+          if (eventsOf(world, 'run_completed').length > 0) break;
+          try {
+            world.appendOutOfBand({
+              eventType: 'hook_received',
+              runId,
+              correlationId: hookId(),
+              eventData: {
+                token: TOKEN,
+                payload: await dehydrateStepReturnValue(
+                  { id: `m${i}` },
+                  runId,
+                  undefined
+                ),
+              },
+            } as unknown as Partial<Event>);
+            if (!subscribe) world.enqueue(ORCHESTRATOR_QUEUE, { runId });
+          } catch {
+            // The run ended.
+          }
+        }
+      })();
+      await world.runUntilIdle();
+      // A payload that lands after the last delivery parked wakes the run.
+      for (let i = 0; i < 20; i++) {
+        if (eventsOf(world, 'run_completed').length > 0) break;
+        if (eventsOf(world, 'run_failed').length > 0) break;
+        await new Promise((r) => setTimeout(r, 10));
+        world.enqueue(ORCHESTRATOR_QUEUE, { runId });
+        await world.runUntilIdle();
+      }
+      done = true;
+      await injector;
+      const liveFailed = eventsOf(world, 'run_failed').length;
+      const completed = eventsOf(world, 'run_completed').length;
+      const live = completed ? await runResult(world) : undefined;
+      const started = eventsOf(world, 'step_started').map(
+        (e) => e.correlationId
+      );
+      const stops = info.mock.calls.filter(([m]) =>
+        String(m).includes('Run-ahead stopped')
+      ).length;
+      const corruption = error.mock.calls.filter((call) =>
+        call.some((part) => String(part).includes('possibleLogCorruption'))
+      ).length;
+      const liveBodies = bodies.length;
+      const slot = (e: Event) => Number(e.eventId.slice(5));
+      const moved = world.events.filter(
+        (e, index) =>
+          e.eventType === 'hook_received' &&
+          world.events
+            .slice(index + 1)
+            .some(
+              (later) =>
+                later.consumedThrough !== undefined &&
+                later.consumedThrough < slot(e)
+            )
+      ).length;
+      let cold: AppendOnlyWorld | undefined;
+      let coldResult: unknown;
+      let coldFailed = 0;
+      if (completed) {
+        cold = await coldReplay(world);
+        coldFailed = eventsOf(cold, 'run_failed').length;
+        coldResult =
+          eventsOf(cold, 'run_completed').length > 0
+            ? await runResult(cold)
+            : undefined;
+      }
+      summary.rounds++;
+      summary.payloadsConsumed += Array.isArray(live)
+        ? (live[1] as unknown[]).length
+        : 0;
+      summary.marked += world.events.filter(
+        (e) => e.consumedThrough !== undefined
+      ).length;
+      summary.moved += moved;
+      summary.stops += stops;
+      const bad =
+        liveFailed > 0 ||
+        !completed ||
+        coldFailed > 0 ||
+        JSON.stringify(coldResult) !== JSON.stringify(live) ||
+        corruption > 0 ||
+        new Set(started).size !== started.length ||
+        liveBodies !== new Set(started).size ||
+        bodies.length !== liveBodies;
+      if (bad) {
+        failures.push({
+          config,
+          liveFailed,
+          completed,
+          coldFailed,
+          live,
+          coldResult,
+          corruption,
+          stops,
+          starts: started.length,
+          uniqueStarts: new Set(started).size,
+          liveBodies,
+          bodiesAfterCold: bodies.length,
+          log: world.events.map(
+            (e) =>
+              `${slot(e)}:${e.eventType}${e.consumedThrough !== undefined ? `@${e.consumedThrough}` : ''}`
+          ),
+        });
+      }
+      info.mockRestore();
+      error.mockRestore();
+      setWorld(undefined);
+    }
+    if (process.env.FUZZ_SUMMARY) {
+      appendFileSync(
+        process.env.FUZZ_SUMMARY,
+        `${JSON.stringify({ seed: SEED, ...summary, failed: failures.length })}\n`
+      );
+    }
+    if (failures.length > 0) {
+      // biome-ignore lint/suspicious/noConsole: the failing cases, to reproduce
+      console.log(JSON.stringify(failures.slice(0, 2), null, 1));
+    }
+    expect(failures).toHaveLength(0);
+  }, 600_000);
+});

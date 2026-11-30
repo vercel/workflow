@@ -133,13 +133,17 @@ const slowOutcomes = {
 
 async function run(
   body: string,
-  { untilSteps = false, holdMs = RUN_AHEAD_HOLD_MS } = {}
+  {
+    untilSteps = false,
+    holdMs = RUN_AHEAD_HOLD_MS,
+    consumedThrough = true,
+  } = {}
 ) {
   outcomeHoldMs = holdMs;
   const setup = await setupOrchestratorRun(
     workflowCode(body),
     [STEPS],
-    slowOutcomes,
+    { ...slowOutcomes, consumedThrough },
     'node'
   );
   currentWorld = setup.world;
@@ -201,18 +205,31 @@ describe('spec 9 run-ahead beside a child run (node engine)', () => {
     expect(unconfirmed).toEqual(RAN_AHEAD);
   });
 
-  it('drains while the workflow is actually waiting on the child', async () => {
-    // The child's completion schedules `readReturnValue` at whichever
-    // boundary it lands on, so every boundary of the wait is path-changing.
-    await run(
-      `
+  const waitingOnChild = `
       const id = await startChild();
       const [n] = await Promise.all([loop(steps), returnValue(id)]);
       return n;
-    `,
-      { untilSteps: true, holdMs: DRAIN_HOLD_MS }
-    );
+    `;
+
+  it('drains while the workflow is actually waiting on the child, on a World without consumedThrough', async () => {
+    // The child's completion schedules `readReturnValue` at whichever
+    // boundary it lands on, so every boundary of the wait is path-changing
+    // where a replay has only slot order to go by.
+    await run(waitingOnChild, {
+      untilSteps: true,
+      holdMs: DRAIN_HOLD_MS,
+      consumedThrough: false,
+    });
     expect(unconfirmed).toEqual(DRAINED);
+  });
+
+  it('runs ahead while the workflow is waiting on the child, on a World that stores consumedThrough', async () => {
+    // A replay consumes the child's completion where the live run did
+    // (`./consumption-order.ts`), so the boundary runs ahead.
+    await run(waitingOnChild, { untilSteps: true });
+    // The first boundary also starts the wait on the child, so not every
+    // body starts ahead; the loop's later ones do.
+    expect(Math.max(...unconfirmed)).toBeGreaterThan(0);
   });
 });
 

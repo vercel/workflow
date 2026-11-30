@@ -228,8 +228,20 @@ afterEach(() => {
  * draw the correlation id of its next step, and a replay of the committed
  * log, which reads `a1`'s outcome first, gives that id to branch A.
  */
-describe('run-ahead beside an outcome on the awaited path (node engine)', () => {
-  it('consumes the awaited outcome first when another writer takes the slot it was expected at', async () => {
+// On a World that stores `consumedThrough`, `b1`'s outcome carries how far
+// the workflow had consumed the log when it was placed, which is below
+// `a1`'s outcome: the workflow consumes `b1`'s first, and so does every
+// replay (`./consumption-order.ts`). Without it, slot order is the only
+// order a replay has, and `a1`'s comes first.
+describe.each([
+  { consumedThrough: true, first: 'ao_b2', second: 'ao_a2' },
+  { consumedThrough: false, first: 'ao_a2', second: 'ao_b2' },
+])('run-ahead beside an outcome on the awaited path, consumedThrough $consumedThrough (node engine)', ({
+  consumedThrough,
+  first,
+  second,
+}) => {
+  it(`draws ${first} first when another writer takes the slot the awaited outcome was expected at, live and on replay`, async () => {
     const a1WriteSent = withResolvers<void>();
     const a1WriteRelease = withResolvers<void>();
     const readHeld = withResolvers<void>();
@@ -241,6 +253,7 @@ describe('run-ahead beside an outcome on the awaited path (node engine)', () => 
       [],
       {
         subscribe: true,
+        consumedThrough,
         async beforeCreate(data) {
           const a1Started = eventsOf(world, 'step_started').find(
             (event) => dataOf(event)?.stepName === 'ao_a1'
@@ -338,14 +351,15 @@ describe('run-ahead beside an outcome on the awaited path (node engine)', () => 
     expect(a1Done).toBeLessThan(
       slotOf(stepEvent(world, 'step_completed', 'ao_b1'))
     );
-    // So branch A drew its next step's correlation id before branch B did.
+    // The branch whose outcome the workflow consumed first drew its next
+    // step's correlation id first.
     const drawOrder = ['ao_b2', 'ao_a2']
       .map((name) => ({
         name,
         id: stepEvent(world, 'step_started', name).correlationId ?? '',
       }))
       .sort((a, b) => a.id.localeCompare(b.id));
-    expect(drawOrder.map(({ name }) => name)).toEqual(['ao_a2', 'ao_b2']);
+    expect(drawOrder.map(({ name }) => name)).toEqual([first, second]);
 
     // The committed log decides the same way from cold.
     const cold = await coldReplay(world, runId, twoBranches);

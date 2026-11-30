@@ -121,8 +121,17 @@ export function runAheadContextFor(input: {
   }[];
   observedHookIds: ReadonlySet<string> | undefined;
   selfStepIds: ReadonlySet<string>;
+  /**
+   * The boundary's writes carry `consumedThrough`, so a replay consumes a
+   * hook event that lands below them where the live run did
+   * (`./consumption-order.ts`): no hook is sensitive.
+   */
+  replayFollowsLiveOrder?: boolean;
 }): RunAheadContext {
   const sensitiveHookIds = new Set<string>();
+  if (input.replayFollowsLiveOrder) {
+    return { sensitiveHookIds, selfStepIds: input.selfStepIds };
+  }
   for (const hook of input.hookItems) {
     if (hook.disposed) continue;
     if (
@@ -157,4 +166,25 @@ export function isRunAheadDisabledFor(world: World): boolean {
 
 export function disableRunAheadFor(world: World): void {
   disabled.worlds.add(world);
+}
+
+// On `globalThis`, as above: a World found not to return the
+// `consumedThrough` it was sent stays excluded process-wide.
+const liveOrderDisabled = globalSingleton(
+  '@workflow/core//runAheadLiveOrderDisabledWorlds',
+  1,
+  () => ({ worlds: new WeakSet<object>() })
+);
+
+/**
+ * Whether `world` declares `capabilities.consumedThrough` but answered an
+ * in-band write without the `consumedThrough` it was sent. A replay of that
+ * log would consume in slot order, so no boundary may count on the mark.
+ */
+export function isRunAheadLiveOrderDisabledFor(world: World): boolean {
+  return liveOrderDisabled.worlds.has(world);
+}
+
+export function disableRunAheadLiveOrderFor(world: World): void {
+  liveOrderDisabled.worlds.add(world);
 }

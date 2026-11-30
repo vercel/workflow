@@ -285,6 +285,13 @@ export class AppendOnlyWorld {
        */
       rateEventsInBatch?: boolean;
       /**
+       * Whether the World declares `capabilities.consumedThrough` and stores
+       * an in-band write's `consumedThrough` on its event. On unless `false`.
+       * `'declared-only'` declares the capability and stores nothing, as a
+       * World that drops the field would.
+       */
+      consumedThrough?: boolean | 'declared-only';
+      /**
        * Refuses a rate event in a batch before deciding it, reserving
        * nothing, when this returns a refusal: as the backend answers one it
        * had no time to decide (503 `rate-batch-deferred`), or one too early
@@ -523,6 +530,23 @@ export class AppendOnlyWorld {
         );
       }
     }
+  }
+
+  /**
+   * The event as stored: with the `consumedThrough` of the in-band write
+   * that carries one, when the World declares the capability.
+   */
+  private withConsumedThrough<T extends Partial<Event>>(
+    event: T,
+    params: CreateEventParams | undefined,
+    consumedThrough: number | undefined
+  ): T {
+    return this.options.consumedThrough !== false &&
+      this.options.consumedThrough !== 'declared-only' &&
+      params?.inBand === true &&
+      consumedThrough !== undefined
+      ? { ...event, consumedThrough }
+      : event;
   }
 
   private append(
@@ -1205,7 +1229,15 @@ export class AppendOnlyWorld {
             });
           }
         }
-        const event = this.append(committed, undefined, occurredAt(index));
+        const event = this.append(
+          this.withConsumedThrough(
+            committed,
+            params as CreateEventParams | undefined,
+            batch[index]?.consumedThrough
+          ),
+          undefined,
+          occurredAt(index)
+        );
         this.creates.push({ event, params: params as CreateEventParams });
         return { status: 200 as const, event: this.responseEvent(event) };
       }),
@@ -1234,7 +1266,7 @@ export class AppendOnlyWorld {
         // Only a write the fence accepted reserves its slot.
         rate.reserve?.();
         const event = self.append(
-          rate.event,
+          self.withConsumedThrough(rate.event, params, params?.consumedThrough),
           undefined,
           params?.inBand === true && params.occurredAt
             ? new Date(params.occurredAt)
@@ -1489,6 +1521,9 @@ export class AppendOnlyWorld {
       },
       capabilities: {
         inBandFence: true,
+        ...(self.options.consumedThrough !== false
+          ? { consumedThrough: true }
+          : {}),
         ...(self.options.rateEventsInBatch ? { rateEventsInBatch: true } : {}),
       },
       async getDeploymentId() {

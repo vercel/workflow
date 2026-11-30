@@ -218,7 +218,9 @@ export const events = schema.table(
     resumePayloadDigest: varchar('resume_payload_digest'),
   } satisfies DrizzlishOfType<
     Cborized<
-      Omit<Event, 'occurredAt'> & {
+      // `consumedThrough` has no column: this World does not declare
+      // `capabilities.consumedThrough`, so no write carries one.
+      Omit<Event, 'occurredAt' | 'consumedThrough'> & {
         eventData?: undefined;
         resumePayloadDigest?: string;
       },

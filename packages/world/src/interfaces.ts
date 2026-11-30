@@ -826,6 +826,21 @@ export interface WorldCapabilities {
   inBandFence?: boolean;
 
   /**
+   * The World stores `consumedThrough` of an in-band write
+   * (`CreateEventParams.consumedThrough`, and per item of a batch) on the
+   * event and returns it unchanged on every path that returns the event: the
+   * write's answer, its skipped-slot report, a list page, and
+   * `events.subscribe`. It requires {@link inBandFence}.
+   *
+   * With it the runtime runs ahead at boundaries where another writer's
+   * event (a hook payload, a background step's outcome) can land below its
+   * writes in flight, because a replay can then consume that event where the
+   * live run did. Without it the runtime runs ahead only where no such event
+   * can change a decision.
+   */
+  consumedThrough?: boolean;
+
+  /**
    * The World reserves rate limit slots for `experimental_rateLimit()`, and
    * so may mint runs at `SPEC_VERSION_RATE_LIMITS` (pass it to
    * `mintedSpecVersion`, which then creates spec 10 runs by default). It

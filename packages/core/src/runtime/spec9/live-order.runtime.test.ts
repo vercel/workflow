@@ -1,0 +1,520 @@
+// Run-ahead at boundaries where another writer's event can land below the
+// writes in flight, on a World that stores `consumedThrough`
+// (`./consumption-order.ts`).
+//
+// The workflow has the shape of an agent session: a pump keeps awaiting an
+// inbox hook and aborts a controller on every payload, while the main loop
+// runs steps. Another writer resumes the hook while speculative step writes
+// are in flight. Every case replays the committed log from cold and compares.
+import { type Event, eventIdToSlot } from '@workflow/world';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runtimeLogger } from '../../logger.js';
+import { registerStepFunction } from '../../private.js';
+import { workflowEntrypoint } from '../../runtime.js';
+import { dehydrateStepReturnValue } from '../../serialization.js';
+import { getStepMetadata } from '../../step/get-step-metadata.js';
+import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
+import {
+  dataOf,
+  eventsOf,
+  ORCHESTRATOR_QUEUE,
+  registerWorkflow,
+  runResult,
+  setupOrchestratorRun,
+} from '../../test-support/orchestrator-harness.js';
+import { setWorld } from '../world.js';
+import { consumptionOrder } from './consumption-order.js';
+
+vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
+
+const TOKEN = 'lo-inbox';
+const SLOW_STEP_MS = 400;
+/** A remote World's round trip, so consecutive writes overlap. */
+const WRITE_MS = 20;
+
+let currentWorld: AppendOnlyWorld | undefined;
+/** Step ids whose body ran. */
+let bodies: string[] = [];
+/** Per body start: earlier outcomes not committed yet. */
+let unconfirmedAtStart: number[] = [];
+
+function noteBody(): void {
+  bodies.push(getStepMetadata().stepId);
+  const world = currentWorld;
+  if (world) {
+    unconfirmedAtStart.push(
+      bodies.length - 1 - eventsOf(world, 'step_completed').length
+    );
+  }
+}
+
+registerStepFunction('lo_effect', async (n: number) => {
+  noteBody();
+  return n + 1;
+});
+
+/** What a step adds once its signal fired, against 1 before. */
+const ABORTED_INCREMENT = 100;
+/** Per `lo_slow` body: how long it ran, and whether its signal fired. */
+let slowRuns: { ms: number; aborted: boolean }[] = [];
+registerStepFunction('lo_slow', async (n: number, signal: AbortSignal) => {
+  noteBody();
+  const startedAt = Date.now();
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, SLOW_STEP_MS);
+    const stop = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener('abort', stop);
+    if (signal.aborted) stop();
+  });
+  slowRuns.push({ ms: Date.now() - startedAt, aborted: signal.aborted });
+  return n + (signal.aborted ? ABORTED_INCREMENT : 1);
+});
+
+// The pump never stops awaiting the hook. A payload stops the main loop and
+// aborts the controller whose signal every step holds, so both an awaited
+// user hook and an `AbortController` hook are open at every boundary.
+const pumpWorkflow = (
+  stepName: string
+) => `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")](${JSON.stringify(stepName)});
+  const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+  async function workflow(limit, stopAfter) {
+    const hook = createHook({ token: ${JSON.stringify(TOKEN)} });
+    const controller = new AbortController();
+    let stop = false;
+    const got = [];
+    (async () => {
+      for await (const payload of hook) {
+        got.push(payload.id);
+        if (got.length >= stopAfter) {
+          stop = true;
+          controller.abort();
+        }
+      }
+    })();
+    let n = 0;
+    while (!stop && n < limit) n = await step(n, controller.signal);
+    return [n, got];
+  }${registerWorkflow()}`;
+
+/**
+ * Replays the run's committed log, up to `until` (its terminal event by
+ * default), in a fresh World and a fresh VM, and returns that World.
+ */
+async function coldReplay(
+  world: AppendOnlyWorld,
+  code: string,
+  options: {
+    until?: number;
+    map?: (event: Event) => Event;
+    consumedThrough?: boolean;
+  } = {}
+) {
+  const cold = new AppendOnlyWorld(
+    options.consumedThrough === false ? { consumedThrough: false } : {}
+  );
+  const run = await world.asWorld().runs.get(world.events[0]!.runId);
+  const terminal = world.events.findIndex(
+    (event) => event.eventType === 'run_completed'
+  );
+  const events = world.events
+    .slice(0, options.until ?? terminal)
+    .map((event) => (options.map ? options.map(event) : event));
+  cold.seedLog({ ...run, status: 'running' }, events);
+  setWorld(cold.asWorld());
+  currentWorld = cold;
+  await workflowEntrypoint(code)(new Request('https://example.test'));
+  await cold.deliver(cold.enqueue(ORCHESTRATOR_QUEUE, { runId: run.runId }));
+  await cold.runUntilIdle();
+  return cold;
+}
+
+const inboxHookId = (world: AppendOnlyWorld) =>
+  eventsOf(world, 'hook_created').find((e) => dataOf(e)?.token === TOKEN)
+    ?.correlationId;
+
+async function resumeInbox(world: AppendOnlyWorld, runId: string, id: string) {
+  return world.appendOutOfBand({
+    eventType: 'hook_received',
+    runId,
+    correlationId: inboxHookId(world),
+    eventData: {
+      token: TOKEN,
+      payload: await dehydrateStepReturnValue({ id }, runId, undefined),
+    },
+  } as unknown as Partial<Event>);
+}
+
+const slotOf = (event: Event): number => eventIdToSlot(event.eventId) ?? -1;
+
+/** What the log and the process logs say about one finished run. */
+function facts(
+  world: AppendOnlyWorld,
+  info: { mock: { calls: unknown[][] } },
+  error: { mock: { calls: unknown[][] } }
+) {
+  const hookId = inboxHookId(world);
+  const payloads = world.events.filter(
+    (e) => e.eventType === 'hook_received' && e.correlationId === hookId
+  );
+  const started = eventsOf(world, 'step_started').map((e) => e.correlationId);
+  const consumed = consumptionOrder(world.events);
+  const firstPayload = payloads[0];
+  return {
+    payloads: payloads.length,
+    marked: world.events.filter((e) => e.consumedThrough !== undefined).length,
+    // Events at a higher slot than the payload that the workflow consumed
+    // before it: decided without the payload, and replayed that way.
+    consumedBeforePayload: firstPayload
+      ? consumed
+          .slice(0, consumed.indexOf(firstPayload))
+          .filter((e) => slotOf(e) > slotOf(firstPayload)).length
+      : 0,
+    bodies: bodies.length,
+    recordedSteps: new Set(started).size,
+    duplicateStarts: started.length - new Set(started).size,
+    unrecordedBodies: bodies.filter((id) => !started.includes(id)).length,
+    ranAhead: Math.max(0, ...unconfirmedAtStart),
+    stops: info.mock.calls.filter(([m]) =>
+      String(m).includes('Run-ahead stopped')
+    ).length,
+    corruption: error.mock.calls.filter((call) =>
+      call.some((part) => String(part).includes('possibleLogCorruption'))
+    ).length,
+  };
+}
+
+beforeEach(() => {
+  bodies = [];
+  unconfirmedAtStart = [];
+  slowRuns = [];
+  vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+  vi.stubEnv('VERCEL_URL', 'live-order.example.test');
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  setWorld(undefined);
+  currentWorld = undefined;
+});
+
+describe('run-ahead beside an awaited hook, with consumedThrough (node engine)', () => {
+  it.each([
+    2, 3, 5,
+  ])('a payload that lands below speculative writes after outcome %i is consumed after them, live and on replay', async (at) => {
+    const info = vi.spyOn(runtimeLogger, 'info');
+    const error = vi.spyOn(console, 'error');
+    const source = pumpWorkflow('lo_effect');
+    let injected = false;
+    const { world, runId } = await setupOrchestratorRun(source, [50, 1], {
+      async beforeCreate(data: { eventType: string }) {
+        if (data.eventType !== 'step_completed') return;
+        await new Promise((r) => setTimeout(r, WRITE_MS));
+        if (!injected && eventsOf(world, 'step_completed').length >= at) {
+          injected = true;
+          await resumeInbox(world, runId, 'm1');
+        }
+      },
+    });
+    currentWorld = world;
+    await world.runUntilIdle();
+    const live = (await runResult(world)) as [number, string[]];
+    const f = facts(world, info, error);
+    const liveBodies = bodies.length;
+    const cold = await coldReplay(world, source);
+
+    expect(eventsOf(world, 'run_failed')).toHaveLength(0);
+    expect(live[1]).toEqual(['m1']);
+    // The hook was awaited the whole time, and the loop still ran ahead.
+    expect(f.ranAhead).toBeGreaterThan(0);
+    expect(f.marked).toBeGreaterThan(0);
+    // The payload sits below events the workflow consumed before it.
+    expect(f.consumedBeforePayload).toBeGreaterThan(0);
+    // Nothing was stopped, discarded or run twice.
+    expect(f.stops).toBe(0);
+    expect(f.corruption).toBe(0);
+    expect(f.unrecordedBodies).toBe(0);
+    expect(f.duplicateStarts).toBe(0);
+    expect(f.bodies).toBe(f.recordedSteps);
+    expect(live[0]).toBe(f.recordedSteps);
+    // A cold replay of the committed log decides the same, and runs no body.
+    expect(eventsOf(cold, 'run_failed')).toHaveLength(0);
+    expect(await runResult(cold)).toEqual(live);
+    expect(bodies.length).toBe(liveBodies);
+    expect(eventsOf(cold, 'step_created')).toHaveLength(
+      eventsOf(world, 'step_created').length
+    );
+  });
+
+  it('a replay that ignores the marks decides differently from the log', async () => {
+    const source = pumpWorkflow('lo_effect');
+    let injected = false;
+    const { world, runId } = await setupOrchestratorRun(source, [50, 1], {
+      async beforeCreate(data: { eventType: string }) {
+        if (data.eventType !== 'step_completed') return;
+        await new Promise((r) => setTimeout(r, WRITE_MS));
+        if (!injected && eventsOf(world, 'step_completed').length >= 3) {
+          injected = true;
+          await resumeInbox(world, runId, 'm1');
+        }
+      },
+    });
+    currentWorld = world;
+    await world.runUntilIdle();
+    const live = await runResult(world);
+    vi.stubEnv('WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES', '0');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const cold = await coldReplay(world, source, {
+      map: ({ consumedThrough: _, ...event }) => event as Event,
+    });
+    // In slot order the payload stops the loop before steps the log already
+    // holds, which a replay cannot place.
+    const failed = eventsOf(cold, 'run_failed');
+    const result = failed.length === 0 ? await runResult(cold) : undefined;
+    expect(
+      failed.length > 0 || JSON.stringify(result) !== JSON.stringify(live)
+    ).toBe(true);
+    error.mockRestore();
+  });
+
+  it('aborts the step in flight when a payload arrives, and a replay agrees', async () => {
+    const info = vi.spyOn(runtimeLogger, 'info');
+    const error = vi.spyOn(console, 'error');
+    const source = pumpWorkflow('lo_slow');
+    const { world, runId } = await setupOrchestratorRun(source, [6, 1], {
+      subscribe: true,
+      async beforeCreate(data: { eventType: string }) {
+        if (data.eventType === 'step_completed') {
+          await new Promise((r) => setTimeout(r, WRITE_MS));
+        }
+      },
+    });
+    currentWorld = world;
+    // Another writer resumes the hook while the third body is running.
+    const resumed = (async () => {
+      const deadline = Date.now() + 10_000;
+      while (bodies.length < 3 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      await resumeInbox(world, runId, 'steer');
+    })();
+    await world.runUntilIdle();
+    await resumed;
+    const live = (await runResult(world)) as [number, string[]];
+    const f = facts(world, info, error);
+    const cold = await coldReplay(world, source);
+
+    expect(live[1]).toEqual(['steer']);
+    // The body in flight saw the abort and returned early.
+    const last = slowRuns.at(-1)!;
+    expect(last.aborted).toBe(true);
+    expect(last.ms).toBeLessThan(SLOW_STEP_MS - 100);
+    expect(f.ranAhead).toBeGreaterThan(0);
+    expect(
+      f.stops + f.corruption + f.unrecordedBodies + f.duplicateStarts
+    ).toBe(0);
+    expect(await runResult(cold)).toEqual(live);
+  }, 20_000);
+
+  it('consumes two payloads that land back to back in order', async () => {
+    const info = vi.spyOn(runtimeLogger, 'info');
+    const error = vi.spyOn(console, 'error');
+    const source = pumpWorkflow('lo_effect');
+    let injected = false;
+    const { world, runId } = await setupOrchestratorRun(source, [50, 2], {
+      async beforeCreate(data: { eventType: string }) {
+        if (data.eventType !== 'step_completed') return;
+        await new Promise((r) => setTimeout(r, WRITE_MS));
+        if (!injected && eventsOf(world, 'step_completed').length >= 3) {
+          injected = true;
+          await resumeInbox(world, runId, 'm1');
+          await resumeInbox(world, runId, 'm2');
+        }
+      },
+    });
+    currentWorld = world;
+    await world.runUntilIdle();
+    const live = (await runResult(world)) as [number, string[]];
+    const f = facts(world, info, error);
+    const cold = await coldReplay(world, source);
+    expect(live[1]).toEqual(['m1', 'm2']);
+    expect(
+      f.stops + f.corruption + f.unrecordedBodies + f.duplicateStarts
+    ).toBe(0);
+    expect(await runResult(cold)).toEqual(live);
+  });
+
+  it('keeps running ahead after a payload that does not stop the loop', async () => {
+    const info = vi.spyOn(runtimeLogger, 'info');
+    const error = vi.spyOn(console, 'error');
+    const source = pumpWorkflow('lo_effect');
+    const LIMIT = 40;
+    let injected = 0;
+    const { world, runId } = await setupOrchestratorRun(source, [LIMIT, 99], {
+      async beforeCreate(data: { eventType: string }) {
+        if (data.eventType !== 'step_completed') return;
+        await new Promise((r) => setTimeout(r, WRITE_MS));
+        // A payload every few outcomes, for the whole run.
+        const done = eventsOf(world, 'step_completed').length;
+        if (done >= (injected + 1) * 4 && injected < 5) {
+          injected++;
+          await resumeInbox(world, runId, `m${injected}`);
+        }
+      },
+    });
+    currentWorld = world;
+    await world.runUntilIdle();
+    const live = (await runResult(world)) as [number, string[]];
+    const f = facts(world, info, error);
+    const starts = [...unconfirmedAtStart];
+    const cold = await coldReplay(world, source);
+    expect(live).toEqual([LIMIT, ['m1', 'm2', 'm3', 'm4', 'm5']]);
+    expect(f.bodies).toBe(LIMIT);
+    expect(
+      f.stops + f.corruption + f.unrecordedBodies + f.duplicateStarts
+    ).toBe(0);
+    // Bodies still start ahead of unconfirmed outcomes after the last payload.
+    const lastPayload = world.events.findLast(
+      (e) => e.eventType === 'hook_received'
+    )!;
+    const startedAfter = eventsOf(world, 'step_started').filter(
+      (e) => slotOf(e) > slotOf(lastPayload)
+    ).length;
+    expect(startedAfter).toBeGreaterThan(2);
+    expect(Math.max(...starts.slice(-startedAfter + 1))).toBeGreaterThan(0);
+    expect(await runResult(cold)).toEqual(live);
+  });
+
+  it('leaves a payload that lands after the workflow returned unconsumed, live and on replay', async () => {
+    const info = vi.spyOn(runtimeLogger, 'info');
+    const error = vi.spyOn(console, 'error');
+    const source = pumpWorkflow('lo_effect');
+    const LIMIT = 12;
+    let injected = false;
+    const { world, runId } = await setupOrchestratorRun(source, [LIMIT, 1], {
+      async beforeCreate(data: { eventType: string }) {
+        if (data.eventType !== 'step_completed') return;
+        await new Promise((r) => setTimeout(r, WRITE_MS));
+        // The workflow is ahead of its writes by then: it has consumed the
+        // last outcome and returned.
+        if (
+          !injected &&
+          eventsOf(world, 'step_completed').length >= LIMIT - 3
+        ) {
+          injected = true;
+          await resumeInbox(world, runId, 'late');
+        }
+      },
+    });
+    currentWorld = world;
+    await world.runUntilIdle();
+    const live = (await runResult(world)) as [number, string[]];
+    const f = facts(world, info, error);
+    const cold = await coldReplay(world, source);
+    expect(eventsOf(world, 'run_failed')).toHaveLength(0);
+    expect(live).toEqual([LIMIT, []]);
+    expect(f.payloads).toBe(1);
+    expect(
+      f.stops + f.corruption + f.unrecordedBodies + f.duplicateStarts
+    ).toBe(0);
+    expect(eventsOf(cold, 'run_failed')).toHaveLength(0);
+    expect(await runResult(cold)).toEqual(live);
+  });
+
+  it('a delivery that takes over after the payload landed consumes it after the marked events', async () => {
+    const source = pumpWorkflow('lo_effect');
+    let injected = false;
+    const { world, runId } = await setupOrchestratorRun(source, [50, 1], {
+      async beforeCreate(data: { eventType: string }) {
+        if (data.eventType !== 'step_completed') return;
+        await new Promise((r) => setTimeout(r, WRITE_MS));
+        if (!injected && eventsOf(world, 'step_completed').length >= 3) {
+          injected = true;
+          await resumeInbox(world, runId, 'm1');
+        }
+      },
+    });
+    currentWorld = world;
+    await world.runUntilIdle();
+    const payload = world.events.find((e) => e.eventType === 'hook_received')!;
+    // The log as it stood when the last event decided without the payload
+    // committed: the first orchestrator dies there, having consumed the
+    // payload in its VM at most.
+    const decidedWithout = world.events.filter(
+      (e) =>
+        e.consumedThrough !== undefined &&
+        e.consumedThrough < slotOf(payload) &&
+        slotOf(e) > slotOf(payload)
+    );
+    expect(decidedWithout.length).toBeGreaterThan(0);
+    const until =
+      world.events.indexOf(decidedWithout[decidedWithout.length - 1]!) + 1;
+    const stepsBefore = world.events
+      .slice(0, until)
+      .filter((e) => e.eventType === 'step_created').length;
+    bodies = [];
+    const cold = await coldReplay(world, source, { until });
+    expect(eventsOf(cold, 'run_failed')).toHaveLength(0);
+    const [n, got] = (await runResult(cold)) as [number, string[]];
+    expect(got).toEqual(['m1']);
+    // It goes on from the steps the log holds and creates none of them
+    // again. A step whose outcome had not committed runs again, as after
+    // any crash.
+    expect(n).toBeGreaterThanOrEqual(stepsBefore);
+    const started = eventsOf(cold, 'step_created').map((e) => e.correlationId);
+    expect(new Set(started).size).toBe(started.length);
+  });
+
+  it('does not run ahead beside an awaited hook on a World without the capability', async () => {
+    const info = vi.spyOn(runtimeLogger, 'info');
+    const error = vi.spyOn(console, 'error');
+    const source = pumpWorkflow('lo_effect');
+    let injected = false;
+    const { world, runId } = await setupOrchestratorRun(source, [50, 1], {
+      consumedThrough: false,
+      async beforeCreate(data: { eventType: string }) {
+        if (data.eventType !== 'step_completed') return;
+        await new Promise((r) => setTimeout(r, WRITE_MS));
+        if (!injected && eventsOf(world, 'step_completed').length >= 3) {
+          injected = true;
+          await resumeInbox(world, runId, 'm1');
+        }
+      },
+    });
+    currentWorld = world;
+    await world.runUntilIdle();
+    const live = (await runResult(world)) as [number, string[]];
+    const f = facts(world, info, error);
+    const cold = await coldReplay(world, source, { consumedThrough: false });
+    expect(live[1]).toEqual(['m1']);
+    expect(f.ranAhead).toBe(0);
+    expect(f.marked).toBe(0);
+    expect(f.stops + f.corruption).toBe(0);
+    expect(await runResult(cold)).toEqual(live);
+  });
+
+  it('turns itself off for a World that declares the capability and drops the mark', async () => {
+    const info = vi.spyOn(runtimeLogger, 'info');
+    const error = vi.spyOn(console, 'error');
+    const source = pumpWorkflow('lo_effect');
+    const { world } = await setupOrchestratorRun(source, [8, 1], {
+      async beforeCreate(data: { eventType: string }) {
+        if (data.eventType === 'step_completed') {
+          await new Promise((r) => setTimeout(r, WRITE_MS));
+        }
+      },
+      consumedThrough: 'declared-only',
+    });
+    currentWorld = world;
+    await world.runUntilIdle();
+    const f = facts(world, info, error);
+    // The first marked write stops the delivery, which starts again from the
+    // log with run-ahead off; later deliveries in this process never mark.
+    expect(f.stops).toBe(1);
+    expect(f.corruption).toBe(0);
+    expect(((await runResult(world)) as [number, string[]])[0]).toBe(8);
+  });
+});

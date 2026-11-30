@@ -202,6 +202,13 @@ export function observeOutOfBandWriters(input: {
   selfExecutedStepIds: ReadonlySet<string>;
   /** Whether an open wait is due within run-ahead's wait window (`getRunAheadWaitWindowEndMs`). */
   waitDue: boolean;
+  /**
+   * Replay consumes another writer's event where the live run did
+   * (`spec9/consumption-order.ts`), so a hook event landing below writes in
+   * flight changes no decision already taken: open hooks do not make the
+   * boundary path-changing, whoever awaits them.
+   */
+  replayFollowsLiveOrder?: boolean;
 }): OutOfBandObservation {
   let observedHookCount = 0;
   let unobservedHookCount = 0;
@@ -240,9 +247,10 @@ export function observeOutOfBandWriters(input: {
     externalStepCount,
     waitDue: input.waitDue,
     inert:
-      observedHookCount === 0 &&
-      unknownHookCount === 0 &&
-      abortSignalHookCount === 0 &&
+      (input.replayFollowsLiveOrder === true ||
+        (observedHookCount === 0 &&
+          unknownHookCount === 0 &&
+          abortSignalHookCount === 0)) &&
       externalStepCount === 0 &&
       !input.waitDue,
   };

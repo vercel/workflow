@@ -311,6 +311,13 @@ interface CreateEventV4InputBase {
   stepCreatedAt?: number;
   /** Client-side time at which the event occurred. */
   occurredAt?: Date;
+  /**
+   * An in-band write the workflow consumed before it committed: the highest
+   * slot of a committed event the workflow had consumed by then. The backend
+   * stores it with the event (in `eventData`) and returns it on every read;
+   * see `CreateEventParams.consumedThrough` in @workflow/world.
+   */
+  consumedThrough?: number;
   remoteRefBehavior?: 'resolve' | 'lazy';
   /** How the event-log page this POST returns (a replay preload or a
    *  `sinceCursor` delta) resolves its payloads; `remoteRefBehavior` covers
@@ -510,13 +517,28 @@ export interface PreconditionFailureDetails {
  * responses with the same omitted-payload tolerance the v4 sites use.
  */
 const OMITTED_EVENT_PAYLOAD = Symbol('omitted event payload');
+function withConsumedThroughLifted(
+  event: Record<string, unknown>
+): Record<string, unknown> {
+  const stored = event.eventData as Record<string, unknown> | undefined;
+  return event.consumedThrough === undefined &&
+    typeof stored === 'object' &&
+    stored !== null &&
+    !Array.isArray(stored) &&
+    typeof stored.consumedThrough === 'number'
+    ? { ...event, consumedThrough: stored.consumedThrough }
+    : event;
+}
 export const VercelEventWireSchema = z
-  .preprocess((value) => {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-      return value;
+  .preprocess((wire) => {
+    if (typeof wire !== 'object' || wire === null || Array.isArray(wire)) {
+      return wire;
     }
 
-    const event = value as Record<string, unknown>;
+    // The backend keeps `consumedThrough` in the event's stored `eventData`;
+    // the World's `Event` carries it at the top level.
+    const value = withConsumedThroughLifted(wire as Record<string, unknown>);
+    const event = value;
     const payloadField =
       typeof event.eventType === 'string'
         ? getEventDataPayloadField(event.eventType)
@@ -801,6 +823,9 @@ function buildPostFrameMeta(
     meta.stepCreatedAt = input.stepCreatedAt;
   }
   if (input.occurredAt !== undefined) meta.occurredAt = input.occurredAt;
+  if (input.consumedThrough !== undefined) {
+    meta.consumedThrough = input.consumedThrough;
+  }
   if (input.remoteRefBehavior !== undefined) {
     meta.remoteRefBehavior = input.remoteRefBehavior;
   }

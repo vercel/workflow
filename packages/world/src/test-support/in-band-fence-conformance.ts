@@ -520,5 +520,96 @@ export function inBandFenceConformance(
       expect(input).toBeDefined();
       expect([...new Uint8Array(input as Uint8Array)]).toEqual([7, 8]);
     });
+
+    // `capabilities.consumedThrough`: a replay orders the log by this field
+    // (`consumptionOrder` in `@workflow/core`), so a World that declares the
+    // capability and loses the value on any read path corrupts replays.
+    describe('consumedThrough', () => {
+      const stepWith = (
+        stepId: string,
+        eventType: 'step_started' | 'step_completed'
+      ) =>
+        ({
+          eventType,
+          correlationId: stepId,
+          specVersion: SPEC,
+          eventData:
+            eventType === 'step_started'
+              ? {
+                  stepName: 'add',
+                  workflowName: 'fenceConformance',
+                  input: new Uint8Array([7]),
+                  inline: true,
+                  attempt: 1,
+                }
+              : { stepName: 'add', result: new Uint8Array([9]) },
+        }) as AnyEventRequest;
+
+      test.runIf(options.capabilities()?.consumedThrough === true)(
+        "stores an in-band write's consumedThrough and returns it on the answer and on a list",
+        async () => {
+          const events = options.events();
+          const runId = await createRun(events);
+          const stepId = uniqueId('step');
+          const started = await (events.create as CreateAny)(
+            runId,
+            stepWith(stepId, 'step_started'),
+            {
+              inBand: true,
+              expectedSeqInBand: atRunCreation,
+              eventCount: 1,
+              consumedThrough: 1,
+            }
+          );
+          expect(started.event?.consumedThrough).toBe(1);
+          // Another writer's event lands below the outcome.
+          await (events.create as CreateAny)(runId, attrSet('a'), {
+            inBand: false,
+          });
+          const completed = await (events.create as CreateAny)(
+            runId,
+            stepWith(stepId, 'step_completed'),
+            {
+              inBand: true,
+              expectedSeqInBand: atRunCreation + 1,
+              eventCount: 2,
+              consumedThrough: 2,
+            }
+          );
+          expect(completed.event?.consumedThrough).toBe(2);
+          const page = await events.list({ runId });
+          expect(
+            page.data.map((event) => [event.eventType, event.consumedThrough])
+          ).toEqual([
+            ['run_created', undefined],
+            ['step_started', 1],
+            ['attr_set', undefined],
+            ['step_completed', 2],
+          ]);
+        }
+      );
+
+      test.runIf(options.capabilities()?.consumedThrough === true)(
+        'stores no consumedThrough for a write that sends none, or that is not in-band',
+        async () => {
+          const events = options.events();
+          const runId = await createRun(events);
+          await (events.create as CreateAny)(runId, runStarted, {
+            inBand: true,
+            expectedSeqInBand: atRunCreation,
+          });
+          await (events.create as CreateAny)(runId, attrSet('a'), {
+            inBand: false,
+            consumedThrough: 1,
+          } as never);
+          const page = await events.list({ runId });
+          expect(page.data.map((event) => event.consumedThrough)).toEqual([
+            undefined,
+            undefined,
+            undefined,
+          ]);
+        }
+      );
+    });
   });
 }

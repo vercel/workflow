@@ -42,7 +42,7 @@ import { version } from './version.js';
  * Prefer `VERCEL_WORKFLOW_SERVER_URL` for deployment-time configuration.
  */
 // biome-ignore format: External CI replaces only this line with a deployment URL that may exceed the formatter width.
-export const WORKFLOW_SERVER_URL_OVERRIDE = '';
+export const WORKFLOW_SERVER_URL_OVERRIDE = 'https://workflow-server-git-peter-consumed-through.vercel.sh'; // TEMPORARY: backend preview that stores consumedThrough (vercel/workflow-server PR 1467); revert to '' before merge
 
 /**
  * HTTP methods that are safe to transparently re-issue inside the adapter.

@@ -87,6 +87,7 @@ import {
   getMaxInlineSteps,
   getReplayDivergenceMaxRetries,
   getRunAheadDepth,
+  isRunAheadLiveOrderEnabled,
   getRunAheadWaitWindowEndMs,
   isOptimisticInlineStartExplicitlyDisabled,
   isTurboEnabled,
@@ -163,6 +164,7 @@ import {
   recordConsumedPosition,
   recordTerminalRun,
 } from './consumed-position.js';
+import { consumptionOrder } from './consumption-order.js';
 import {
   chainTimersBeforeCompletion,
   invocationResends,
@@ -223,6 +225,8 @@ import {
   isRunAheadDisabledFor,
   type RunAheadContext,
   RunAheadStopError,
+  disableRunAheadLiveOrderFor,
+  isRunAheadLiveOrderDisabledFor,
   runAheadContextFor,
   runAheadHazard,
 } from './run-ahead.js';
@@ -2633,6 +2637,51 @@ async function runDelivery(
       isRunAheadDisabledFor(world) || runAheadRestarts > 0
         ? 0
         : getRunAheadDepth();
+    /**
+     * Whether this delivery's run-ahead writes carry
+     * `consumedThrough`: the World stores it, so a replay
+     * consumes another writer's event that lands below them
+     * where this delivery did (`./consumption-order.ts`). A
+     * boundary with open hooks then runs ahead too.
+     */
+    const liveOrder = (): boolean =>
+      world.capabilities?.consumedThrough === true &&
+      isRunAheadLiveOrderEnabled() &&
+      !isRunAheadLiveOrderDisabledFor(world);
+    /**
+     * The `consumedThrough` of a write the workflow consumes
+     * now, ahead of its commit: the highest slot this delivery
+     * holds every committed event up to, in its log or in an
+     * answer it folds before the next pass. All of them
+     * precede the write in the consumption order. Whatever
+     * commits above it and below the slot the write takes
+     * (another writer's event, or a write of this delivery
+     * still unanswered) the workflow consumes afterwards.
+     */
+    const consumedThroughNow = (): { consumedThrough?: number } =>
+      liveOrder()
+        ? {
+            consumedThrough: Math.max(
+              writer.confirmedThrough,
+              slotSnapshot().eventCount ?? 0
+            ),
+          }
+        : {};
+    /**
+     * Stops a delivery whose World answered a marked write
+     * without its mark: a replay of that log would consume in
+     * slot order. Never again in this process for this World.
+     */
+    const checkConsumedThrough = (
+      committed: Event,
+      sent: number | undefined
+    ): void => {
+      if (sent === undefined || committed.consumedThrough === sent) return;
+      disableRunAheadLiveOrderFor(world);
+      throw new RunAheadStopError(
+        'the World does not return the consumedThrough of an in-band write'
+      );
+    };
     /** A speculative write in flight, by the slot it holds. */
     type Speculation = {
       event: Event;
@@ -3093,11 +3142,13 @@ async function runDelivery(
     ): EventResult {
       const occurredAt = new Date();
       const slot = nextSpeculativeSlot();
+      const mark = consumedThroughNow();
       const event = {
         ...data,
         runId,
         eventId: slotToEventId(slot),
         createdAt: occurredAt,
+        ...mark,
       } as Event;
       speculativeSlots.add(slot);
       speculativeEvents.add(event);
@@ -3110,6 +3161,7 @@ async function runDelivery(
           ...slotSnapshot(),
           resolveData: REPLAY_RESOLVE_DATA,
           occurredAt,
+          ...mark,
         },
         (result) => {
           const committed = result.event;
@@ -3126,6 +3178,7 @@ async function runDelivery(
               'the World does not record an in-band write at its occurredAt'
             );
           }
+          checkConsumedThrough(committed, mark.consumedThrough);
           if (eventIdToSlot(committed.eventId) !== slot) {
             repairAliases.set(event.eventId, committed.eventId);
             markRunAheadRepair('outcome');
@@ -3174,6 +3227,7 @@ async function runDelivery(
       assert(log, 'The event log is loaded to run ahead');
       const occurredAt = new Date();
       const first = nextSpeculativeSlot();
+      const mark = consumedThroughNow();
       const speculative = events.map(
         (data, index) =>
           ({
@@ -3181,6 +3235,7 @@ async function runDelivery(
             runId,
             eventId: slotToEventId(first + index),
             createdAt: occurredAt,
+            ...mark,
           }) as Event
       );
       const releaseContext = noteRunAheadContext(context);
@@ -3208,6 +3263,7 @@ async function runDelivery(
               'the World does not record an in-band write at its occurredAt'
             );
           }
+          checkConsumedThrough(item.event, mark.consumedThrough);
           if (eventIdToSlot(item.event.eventId) !== first + index) {
             const predicted = speculative[index];
             if (predicted) {
@@ -3221,6 +3277,7 @@ async function runDelivery(
         events.map((event) => ({
           event,
           occurredAt,
+          ...mark,
           ...(event.eventType === 'step_started'
             ? { computeInstanceId: getComputeInstanceId() }
             : {}),
@@ -3705,8 +3762,12 @@ async function runDelivery(
           passConsumedSlot = indexOf(log.events).maxSlot() ?? 0;
           const rebase = pendingRebase;
           pendingRebase = undefined;
+          // The workflow consumes the log in the order the
+          // run consumed it, which a run-ahead write's
+          // `consumedThrough` can place apart from slot order.
+          const consumed = consumptionOrder(log.events);
           let workflowResult: WorkflowResumeResult = session
-            ? await resumeWorkflow(session, log.events, rebase)
+            ? await resumeWorkflow(session, consumed, rebase)
             : { type: 'replay' };
           if (rebase && workflowResult.type !== 'replay') {
             runAheadStats.repairsRetained++;
@@ -3724,7 +3785,7 @@ async function runDelivery(
             workflowResult = await replayWorkflow({
               workflowCode: effectiveWorkflowCode,
               workflowRun,
-              events: log.events,
+              events: consumed,
               encryptionKey: await encryptionKey.value,
               replayPayloadCache,
               ...((compiled ?? dynamicWorkflowScripts)
@@ -3983,10 +4044,12 @@ async function runDelivery(
         Date.now(),
         inlineDeadlineMs
       );
+      const replayFollowsLiveOrder = liveOrder();
       const observation = observeOutOfBandWriters({
         items: suspension.items,
         observedHookIds: suspension.observedHookIds,
         selfExecutedStepIds: selfStepIds,
+        replayFollowsLiveOrder,
         waitDue:
           openWaits(replayedEvents).some(
             (wait) => wait.resumeAtMs <= waitWindowEndMs
@@ -4028,6 +4091,7 @@ async function runDelivery(
             ),
             observedHookIds: suspension.observedHookIds,
             selfStepIds,
+            replayFollowsLiveOrder,
           });
         } else if (runAheadDepth > 0) {
           runAheadStats.drained++;

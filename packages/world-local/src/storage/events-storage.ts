@@ -830,6 +830,12 @@ export function createEventsStorage(
       ...(data.eventType === 'hook_received' && params?.resumeId
         ? { resumeId: params.resumeId }
         : {}),
+      // How far the workflow had consumed the log when it consumed this
+      // event ahead of its commit; replay reads it back
+      // (`capabilities.consumedThrough`).
+      ...(params?.inBand === true && params.consumedThrough !== undefined
+        ? { consumedThrough: params.consumedThrough }
+        : {}),
     } as Event;
     // run_started's eventData bootstraps the resilient path above; the
     // canonical copy lives on run_created.

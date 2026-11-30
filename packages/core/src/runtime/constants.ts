@@ -471,6 +471,21 @@ export function getDeploymentMismatchMaxRetries(): number {
   );
 }
 
+/**
+ * Whether the orchestrator may run ahead at a boundary where another
+ * writer's event can land below its writes in flight (an awaited hook's
+ * payload, an `AbortController` receipt), on a World that stores
+ * `consumedThrough` (`WorldCapabilities.consumedThrough`). Each run-ahead
+ * write then records how far the workflow had consumed the log, and a replay
+ * consumes the other writer's event where the live run did
+ * (`spec9/consumption-order.ts`). `WORKFLOW_RUN_AHEAD_LIVE_ORDER=0` turns it
+ * off: such a boundary then waits for its writes, as on a World without the
+ * capability. Logs already written with marks replay by them either way.
+ */
+export function isRunAheadLiveOrderEnabled(): boolean {
+  return process.env.WORKFLOW_RUN_AHEAD_LIVE_ORDER !== '0';
+}
+
 /** Default {@link getRunAheadDepth}. */
 export const RUN_AHEAD_DEPTH = 10;
 /** Upper bound of {@link getRunAheadDepth}. */
