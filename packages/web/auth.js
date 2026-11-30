@@ -1458,7 +1458,7 @@ async function createOidcAuth(config, fetchImpl) {
       config.sessionMaxAge
     );
     console.info(
-      `[workflow-web] signed in ${context.email ?? context.subject} with ${decision.access} access`
+      `[workflow-web] signed in ${context.subject} with ${decision.access} access`
     );
     const headers = new Headers();
     headers.append('set-cookie', clear(loginCookie));

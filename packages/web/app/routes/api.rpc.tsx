@@ -7,7 +7,12 @@
  */
 
 import { decode, encode } from 'cbor-x';
-import { rpcAccessError, rpcAuditLine } from '~/lib/rpc-access';
+import {
+  isRpcMethod,
+  redactForAccess,
+  rpcAccessError,
+  rpcAuditLine,
+} from '~/lib/rpc-access';
 import {
   bulkCancelRuns,
   cancelRun,
@@ -99,13 +104,19 @@ export async function action({ request, context }: Route.ActionArgs) {
     );
   }
 
-  const { method, params } = body;
+  const { method, params } = body ?? {};
 
-  if (!method || !(method in handlers)) {
+  // An own key of `handlers`, as a string: anything else (an array that
+  // coerces to a method name, an inherited key such as `constructor`) would
+  // reach a handler without the access check below seeing the same name.
+  if (!isRpcMethod(method, handlers)) {
     return cborResponse(
       {
         success: false,
-        error: { message: `Unknown method: ${method}`, layer: 'server' },
+        error: {
+          message: `Unknown method: ${String(method).slice(0, 100)}`,
+          layer: 'server',
+        },
       },
       400
     );
@@ -124,7 +135,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   try {
     const result = await handlers[method as RpcMethod](params ?? {});
-    return cborResponse(result);
+    return cborResponse(redactForAccess(result, context?.auth));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return cborResponse(

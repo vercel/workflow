@@ -51,7 +51,7 @@ These settings apply to the server whichever way it is reached:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `WORKFLOW_WEB_AUTH` | unset: loopback clients only | `jwt`, `oidc` or `none` |
-| `WORKFLOW_WEB_READ_ONLY` | `false` | `true` or `1`: refuse cancel, bulk cancel, recreate, re-enqueue, wake up and resume hook, and reading hook tokens, with a `403`. The buttons stay visible and show the error. |
+| `WORKFLOW_WEB_READ_ONLY` | `false` | `true` or `1`: refuse cancel, bulk cancel, recreate, re-enqueue, wake up and resume hook, and reading hook tokens, with a `403`, and leave hook tokens out of hooks and events. The buttons stay visible and show the error. |
 | `WORKFLOW_WEB_ALLOWED_HOSTS` | none | Host names the UI is reached by, comma-separated, besides loopback names and IP addresses. `.example.com` matches the domain and its subdomains. Cross-origin `POST`s are refused unless their origin is listed. |
 | `WORKFLOW_WEB_BASENAME` | `/` | Path to serve the UI under, such as `/workflows` |
 | `PORT` | `3000` | Port to listen on |

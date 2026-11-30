@@ -34,6 +34,50 @@ export const WRITE_RPC_METHODS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Whether `method` names one of `handlers`' own methods. Only a string that is
+ * an own key passes, so the access check and the dispatch see the same name.
+ */
+export function isRpcMethod<H extends object>(
+  method: unknown,
+  handlers: H
+): method is Extract<keyof H, string> {
+  return typeof method === 'string' && Object.hasOwn(handlers, method);
+}
+
+const MAX_REDACT_DEPTH = 32;
+
+/**
+ * The value a read-only caller receives: a copy without any `token` property,
+ * at any depth of plain objects and arrays. Hooks carry their token, and
+ * `hook_created` events carry it in their data, and a token is enough to
+ * resume the hook through the application's webhook route. Serialized
+ * payloads (byte arrays) and other non-plain values are kept as they are.
+ * Write access gets the value unchanged.
+ */
+export function redactForAccess<T>(
+  value: T,
+  auth: WebAuthContext | undefined
+): T {
+  if (auth?.access !== 'read') return value;
+  return redactTokens(value, 0) as T;
+}
+
+function redactTokens(value: unknown, depth: number): unknown {
+  if (depth > MAX_REDACT_DEPTH || value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((v) => redactTokens(v, depth + 1));
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(value)) {
+    if (key === 'token') continue;
+    out[key] = redactTokens(v, depth + 1);
+  }
+  return out;
+}
+
+/**
  * Returns an error message when `auth` may not call `method`, or undefined
  * when it may. Without an auth decision (the package's own `react-router dev`
  * server), every method is allowed.
@@ -50,7 +94,8 @@ export function rpcAccessError(
 
 /**
  * The audit line for an authenticated write, or undefined when there is no
- * one to attribute it to (no authentication, or not a write).
+ * one to attribute it to (no authentication, or not a write). It names the
+ * caller by the `sub` claim only: no email addresses in logs.
  */
 export function rpcAuditLine(
   method: string,
@@ -59,7 +104,7 @@ export function rpcAuditLine(
 ): string | undefined {
   if (!auth || !WRITE_RPC_METHODS.has(method)) return undefined;
   if (auth.mode !== 'jwt' && auth.mode !== 'oidc') return undefined;
-  const who = auth.email ?? auth.subject ?? 'unknown subject';
+  const who = auth.subject ?? 'unknown subject';
   const target =
     typeof params?.runId === 'string'
       ? ` runId=${params.runId}`

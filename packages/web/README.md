@@ -79,7 +79,7 @@ The UI's browser code calls `<basename>/api/rpc` and `<basename>/api/stream/:id`
 | Variable | Modes | Default | Meaning |
 | --- | --- | --- | --- |
 | `WORKFLOW_WEB_AUTH` | | unset: loopback clients only | `jwt`, `oidc` or `none` |
-| `WORKFLOW_WEB_READ_ONLY` | all | `false` | `1`/`true`: refuse cancel, bulk cancel, recreate, re-enqueue, wake up, resume hook, and reading hook tokens |
+| `WORKFLOW_WEB_READ_ONLY` | all | `false` | `1`/`true`: refuse cancel, bulk cancel, recreate, re-enqueue, wake up, resume hook and reading hook tokens, and leave hook tokens out of every response |
 | `WORKFLOW_WEB_ALLOWED_HOSTS` | all | none | Host names besides loopback and IPs (see above) |
 | `WORKFLOW_WEB_BASENAME` | all | `/` | Mount path of `server.js` |
 | `WORKFLOW_WEB_AUTH_ISSUER` | jwt, oidc | required | Expected `iss`; in `oidc`, also where discovery is read from |
