@@ -1297,6 +1297,10 @@ describe.each([
     }
   );
 
+  // On a World that does not refuse the write (`AppendOnlyWorld` applies no
+  // such rule, and neither does world-vercel; world-local and world-postgres
+  // do). The stop comes after the steps decided without the abort committed,
+  // which is why it is reported as possible log corruption.
   it.runIf(vm === 'node')(
     "reports another writer's hook_received on an in-band-only abort hook as a hazard",
     async () => {
@@ -1332,6 +1336,11 @@ describe.each([
           ([line]) =>
             String(line).includes('Run-ahead stopped: an event') &&
             String(line).includes('hook_received')
+        )
+      ).toBe(true);
+      expect(
+        errors.mock.calls.some(([line]) =>
+          String(line).includes('possibleLogCorruption')
         )
       ).toBe(true);
       errors.mockRestore();

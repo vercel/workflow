@@ -471,7 +471,7 @@ export async function workflow() {
 }
 ```
 
-Passing the controller created in this way to a step throws a `SerializationError`. Under [`WORKFLOW_VM=quickjs`](/docs/configuration/runtime-tuning#workflow_vm) the option has no effect: the controller can be passed to a step, and an open one stops run-ahead.
+Passing the controller created in this way to a step throws a `SerializationError`. Nothing outside the workflow may abort it either: [`resumeHook()`](/docs/api-reference/workflow-api/resume-hook) refuses the controller's hook, and so do the Local and Postgres Worlds. The Vercel World does not, so there a resume from an older SDK version, or a tool built on one, still lands and can leave the run with a result computed without the abort. Under [`WORKFLOW_VM=quickjs`](/docs/configuration/runtime-tuning#workflow_vm) the option has no effect: the controller can be passed to a step, and an open one stops run-ahead.
 
 ## Related documentation
 

@@ -5,6 +5,12 @@ export interface WorkflowAbortControllerOptions {
    * `signal`. An open in-band-only controller doesn't stop run-ahead, and
    * passing the controller itself to a step throws a `SerializationError`.
    * Ignored under `WORKFLOW_VM=quickjs`.
+   *
+   * Nothing else may resume the controller's hook: `resumeHook()` refuses
+   * it, and so do the Local and Postgres Worlds. The Vercel World does not,
+   * so there a resume from an older SDK version, or a tool built on one,
+   * still lands and can leave the run with step inputs and a result computed
+   * without the abort.
    */
   inBandOnly?: boolean;
 }
