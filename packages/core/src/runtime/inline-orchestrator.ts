@@ -1,7 +1,8 @@
 /**
  * Running a run's orchestrator delivery in the process that sent it, with no
- * queue hop: what `start()` and `resumeHook()` do by default on a World that
- * can hold a message for its sender (`capabilities.experimental_queueHold`).
+ * queue hop: enabled by `WORKFLOW_INLINE_DELIVERY=1` on a World that can hold
+ * a message for its sender (`capabilities.experimental_queueHold`).
+ * See `inline-delivery.md` for the build and delivery boundaries.
  *
  * The orchestrator message is sent with `experimental_hold` (see
  * `QueueOptions.experimental_hold` in `@workflow/world`). When the queue holds
@@ -43,8 +44,9 @@ import { isQuickJSEngineRegistered } from './quickjs-loader.js';
 import { safeWaitUntil } from './wait-until.js';
 
 /**
- * Kill switch: `WORKFLOW_INLINE_DELIVERY=0` turns every orchestrator send back
- * into the plain queued send, and stops this process loading the flow entry.
+ * Opt-in, required at build time and runtime. Without exactly `1`, sends
+ * stay queued and this process never loads an inline entry. Setting `0` at
+ * runtime also disables inline delivery in a build that opted in.
  */
 export const INLINE_ENV = 'WORKFLOW_INLINE_DELIVERY';
 
@@ -53,7 +55,7 @@ export const INLINE_ENV = 'WORKFLOW_INLINE_DELIVERY';
  * be a span attribute value.
  */
 export type InlineSkipReason =
-  /** `WORKFLOW_INLINE_DELIVERY=0`. */
+  /** `WORKFLOW_INLINE_DELIVERY` is not `1`. */
   | 'disabled'
   /** The World does not declare `capabilities.experimental_queueHold`. */
   | 'no_capability'
@@ -205,7 +207,7 @@ export function resetInlineOrchestratorsForTests(): void {
  * a step never load the flow entry.
  */
 export function inlineGate(world: World): InlineSkipReason | undefined {
-  if (process.env[INLINE_ENV] === '0') return 'disabled';
+  if (process.env[INLINE_ENV] !== '1') return 'disabled';
   if (world.capabilities?.experimental_queueHold !== true) {
     return 'no_capability';
   }
@@ -386,7 +388,7 @@ export type InlineDecision =
  * the queued one. Call {@link loadInlineEntry} first where {@link mayInline}.
  */
 export function decideInline(request: InlineRequest): InlineDecision {
-  if (process.env[INLINE_ENV] === '0') {
+  if (process.env[INLINE_ENV] !== '1') {
     return { inline: false, reason: 'disabled' };
   }
   if (request.unsupported) {

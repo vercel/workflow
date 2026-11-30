@@ -147,7 +147,8 @@ single-writer guarantee, and a scenario forces an overlap with
 suite in `src/in-band-fence.test.ts`.
 
 **Send-and-hold:** with `ScenarioSpec.queueHold` the World declares
-`capabilities.experimental_queueHold`, as world-vercel does, so `start()` and
+`capabilities.experimental_queueHold`, as world-vercel does. Set
+`env: { WORKFLOW_INLINE_DELIVERY: '1' }` on the scenario so `start()` and
 the scenario's hook deliveries hold their orchestrator message and run it in
 the sending call (inline delivery) instead of leaving it to the loop. A held
 single-orchestrator message takes its run's lease, or comes back `not_held` /

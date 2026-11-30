@@ -357,7 +357,11 @@ export default {
       // Nitro bundles into the server anyway; elsewhere it keeps core's empty
       // default and runs are queued. Dev loads `workflows.mjs` from disk, so
       // it stays out of the bundle graph there; worker presets have no Node.
-      if (!nitro.options.dev && nitro.options.node !== false) {
+      if (
+        process.env.WORKFLOW_INLINE_DELIVERY === '1' &&
+        !nitro.options.dev &&
+        nitro.options.node !== false
+      ) {
         nitro.options.alias = {
           ...nitro.options.alias,
           '@workflow/core/inline-entry': join(

@@ -132,7 +132,7 @@ export interface ScenarioSpec {
   /**
    * Run on a World that can hold queue messages for their sender
    * (`capabilities.experimental_queueHold`, as on Vercel): `start()` and the
-   * scenario's hook deliveries then run the run's orchestrator delivery in
+   * scenario's hook deliveries, with `env.WORKFLOW_INLINE_DELIVERY: '1'`, run the orchestrator delivery in
    * the sending call, through a held send, instead of a delivery from the
    * loop. A held delivery's resume is not attributed to the scenario: its
    * inline delivery is the run's orchestrator, and must stay a call point.

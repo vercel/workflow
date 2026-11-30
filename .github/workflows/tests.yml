@@ -568,13 +568,10 @@ jobs:
     # queue feature, the same for every framework, so one app is enough.
     # packages/core/e2e/e2e-inline-start.test.ts drives the workbench's
     # inline-start routes: `start` / `resumeHook` run the held orchestrator
-    # delivery in the API route by default on Vercel.
+    # delivery in the API route on the explicitly opted-in workbench.
     #
-    # Until send-and-hold is on for the target, every send comes back
-    # `not_held` and the suite proves only the fallback (the queue delivers
-    # the message). Set the repository variable
-    # WORKFLOW_E2E_EXPECT_QUEUE_HOLD=1 once it is on, so a send that is not
-    # held fails the job.
+    # Require an actual hold and inline execution: a passing fallback must
+    # not hide a build that forgot the opt-in or an unavailable hold path.
     name: E2E Vercel Queue Hold Tests (nextjs-turbopack)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -632,7 +629,7 @@ jobs:
           WORKFLOW_VERCEL_TEAM: ${{ env.VERCEL_TEAM_ID }}
           WORKFLOW_VERCEL_PROJECT: ${{ env.VERCEL_PROJECT_ID }}
           WORKFLOW_VERCEL_PROJECT_SLUG: ${{ fromJSON(needs.ci-scope.outputs.vercel-projects)['nextjs-turbopack']['project-slug'] }}
-          WORKFLOW_E2E_EXPECT_QUEUE_HOLD: ${{ vars.WORKFLOW_E2E_EXPECT_QUEUE_HOLD }}
+          WORKFLOW_E2E_EXPECT_QUEUE_HOLD: '1'
           # See the note on e2e-vercel-prod.
           VERCEL_WORKFLOW_SERVER_URL: ${{ steps.deployment.outputs.environment == 'preview' && secrets.VERCEL_WORKFLOW_SERVER_URL || '' }}
 
@@ -1939,7 +1936,7 @@ jobs:
   e2e-required-check:
     name: E2E Required Check
     runs-on: ubuntu-latest
-    needs: [ci-scope, unit, e2e-package-build, e2e-vercel-prod, e2e-vercel-ws-transport, e2e-vercel-http-transport, e2e-vercel-spec8, e2e-local-dev, e2e-local-prod, e2e-local-spec8, e2e-local-dynamic, e2e-local-postgres, e2e-windows, e2e-cloudflare]
+    needs: [ci-scope, unit, e2e-package-build, e2e-vercel-prod, e2e-vercel-ws-transport, e2e-vercel-http-transport, e2e-vercel-queue-hold, e2e-vercel-spec8, e2e-local-dev, e2e-local-prod, e2e-local-spec8, e2e-local-dynamic, e2e-local-postgres, e2e-windows, e2e-cloudflare]
     if: always()
     timeout-minutes: 5
 
@@ -1951,6 +1948,7 @@ jobs:
           VERCEL_STATUS: ${{ needs.e2e-vercel-prod.result }}
           VERCEL_WS_STATUS: ${{ needs.e2e-vercel-ws-transport.result }}
           VERCEL_HTTP_STATUS: ${{ needs.e2e-vercel-http-transport.result }}
+          VERCEL_QUEUE_HOLD_STATUS: ${{ needs.e2e-vercel-queue-hold.result }}
           VERCEL_SPEC8_STATUS: ${{ needs.e2e-vercel-spec8.result }}
           LOCAL_DEV_STATUS: ${{ needs.e2e-local-dev.result }}
           LOCAL_PROD_STATUS: ${{ needs.e2e-local-prod.result }}
@@ -1973,6 +1971,8 @@ jobs:
             echo "Docs/UI-only change detected - no runtime E2E lanes are required."
             exit 0
           fi
+
+          [[ "$VERCEL_QUEUE_HOLD_STATUS" == "success" ]] || FAILED_JOBS+=("e2e-vercel-queue-hold ($VERCEL_QUEUE_HOLD_STATUS)")
 
           # When workflow-server-test label is present, only check vercel-prod (others should be skipped)
           # Otherwise, all jobs must succeed
