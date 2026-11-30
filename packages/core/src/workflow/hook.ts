@@ -17,6 +17,7 @@ import { EventConsumerResult } from '../events-consumer.js';
 import { webhookLogger } from '../logger.js';
 import {
   awaitEarlierDeliveries,
+  type DeliveryBarrier,
   registerDeliveryBarrier,
   scheduleWorkflowSuspension,
   type WorkflowOrchestratorContext,
@@ -275,7 +276,7 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
     // The takeover's delivery barrier. Registered unarmed when nothing awaits
     // the hook yet, and armed by the first await after it, like a buffered
     // payload's: an unawaited takeover must not hold back later step results.
-    let forceClaimBarrier: { arm: () => void } | undefined;
+    let forceClaimBarrier: DeliveryBarrier | undefined;
     // The conflicting run handle, shared by every `getConflict` await so
     // repeated awaits observe the same instance deterministically.
     let conflictRunRef: Run<unknown> | null = null;
@@ -683,10 +684,10 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
           // Without this, an earlier step_completed whose resolve is deferred
           // off the queue can be overtaken on a cold replay, and the replay
           // takes a different branch than the run that wrote the log.
-          const eventIndex = ctx.eventsConsumer.eventIndex;
           //
           // `deliveredAt: null`: a takeover has never moved the workflow
           // clock, and recorded histories may branch on `Date.now()`.
+          const eventIndex = ctx.eventsConsumer.eventIndex;
           const barrier = registerDeliveryBarrier(ctx, eventIndex, 'hook', {
             armed:
               pendingPayload !== undefined ||
