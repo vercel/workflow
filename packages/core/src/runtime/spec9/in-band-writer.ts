@@ -254,15 +254,6 @@ export class InBandWriter {
     return this.expected !== undefined;
   }
 
-  /**
-   * The highest slot at or below which every event has reached this writer:
-   * a full load, or an accepted write's complete skipped-slot report. Each of
-   * those events joins the delivery's log before its next pass.
-   */
-  get confirmedThrough(): number {
-    return this.completeThrough;
-  }
-
   /** Whether a refusal or an unknown allocation stopped this writer. */
   get isStopped(): boolean {
     return this.stopped;

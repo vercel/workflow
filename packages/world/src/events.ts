@@ -911,8 +911,8 @@ export const EventSchema = AllEventsSchema.and(
     resumeId: z.string().optional(),
     /**
      * On an event the run's orchestrator wrote while running ahead: the
-     * highest slot of a committed event the workflow had consumed when it
-     * consumed this one. Mirrors {@link CreateEventParams.consumedThrough};
+     * highest slot the orchestrator held a committed event at when the
+     * workflow consumed this one. Mirrors {@link CreateEventParams.consumedThrough};
      * see there for what a replay does with it. Absent on every other event.
      */
     consumedThrough: z.number().int().nonnegative().optional(),
@@ -1144,8 +1144,8 @@ export interface CreateEventParams {
   occurredAt?: Date;
   /**
    * Sent with an in-band write the workflow consumed before it committed (a
-   * run-ahead write): the highest slot of a committed event the workflow had
-   * consumed at that point. A World that declares
+   * run-ahead write): the highest slot the orchestrator held a committed
+   * event at when the workflow consumed the write. A World that declares
    * `WorldCapabilities.consumedThrough` stores it on the event and returns it
    * unchanged wherever it returns the event; it gives the value no meaning.
    *

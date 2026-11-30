@@ -9,12 +9,20 @@
 // `FUZZ_ROUNDS` and `FUZZ_SEED` widen it; `FUZZ_SUMMARY` names a file that
 // gets one line of totals per run.
 import { appendFileSync } from 'node:fs';
-import type { Event } from '@workflow/world';
+import {
+  type Event,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  type WorkflowRun,
+} from '@workflow/world';
+import { ulid } from 'ulid';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runtimeLogger } from '../../logger.js';
 import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
-import { dehydrateStepReturnValue } from '../../serialization.js';
+import {
+  dehydrateStepReturnValue,
+  dehydrateWorkflowArguments,
+} from '../../serialization.js';
 import { getStepMetadata } from '../../step/get-step-metadata.js';
 import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import {
@@ -23,9 +31,9 @@ import {
   ORCHESTRATOR_QUEUE,
   registerWorkflow,
   runResult,
-  setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
 import { setWorld } from '../world.js';
+import { consumptionOrder } from './consumption-order.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
@@ -111,6 +119,81 @@ const source = `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("fz_ste
     return [n, got, trace];
   }${registerWorkflow()}`;
 
+/**
+ * What must hold of any log's consumption order, whatever the workflow:
+ * marks never decrease and sit below their event's slot, a step's creation
+ * precedes its outcome, and a hook's creation precedes its payloads.
+ */
+function orderViolations(events: Event[]): string[] {
+  const slot = (e: Event) => Number(e.eventId.slice(5));
+  const out: string[] = [];
+  let mark = -1;
+  for (const e of events) {
+    if (e.consumedThrough === undefined) continue;
+    if (e.consumedThrough < mark) out.push(`mark decreases at ${slot(e)}`);
+    if (e.consumedThrough >= slot(e)) out.push(`mark not below ${slot(e)}`);
+    mark = e.consumedThrough;
+  }
+  const seen = new Set<string>();
+  for (const e of consumptionOrder(events)) {
+    const id = e.correlationId;
+    if (!id) continue;
+    const first = !seen.has(id);
+    seen.add(id);
+    if (
+      first &&
+      ['step_completed', 'step_failed', 'hook_received'].includes(e.eventType)
+    ) {
+      out.push(`${e.eventType} at ${slot(e)} precedes its creation`);
+    }
+  }
+  return out;
+}
+
+/**
+ * A run as `start()` leaves it, with a ULID run id as `start()` mints
+ * (replay's clock and correlation ids derive from its timestamp). With
+ * `turbo` the first message carries the run's input.
+ */
+async function setupRun(
+  code: string,
+  args: unknown[],
+  options: ConstructorParameters<typeof AppendOnlyWorld>[0],
+  turbo: boolean
+) {
+  const runId = `wrun_${ulid()}`;
+  const world = new AppendOnlyWorld(options);
+  const input = await dehydrateWorkflowArguments(args, runId, undefined, []);
+  world.seedRun({
+    runId,
+    workflowName: 'workflow',
+    deploymentId: 'dpl_test',
+    status: 'pending',
+    executionContext: { workflowVm: 'node' },
+    input,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  } as unknown as WorkflowRun);
+  setWorld(world.asWorld());
+  await workflowEntrypoint(code)(new Request('https://example.test'));
+  world.enqueue(ORCHESTRATOR_QUEUE, {
+    runId,
+    requestedAt: new Date(),
+    ...(turbo
+      ? {
+          runInput: {
+            input,
+            deploymentId: 'dpl_test',
+            workflowName: 'workflow',
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            executionContext: { workflowVm: 'node' },
+          },
+        }
+      : {}),
+  });
+  return { world, runId };
+}
+
 function rng(seed: number) {
   let s = seed >>> 0;
   return () => {
@@ -180,7 +263,12 @@ describe('live-order fuzz', () => {
       const subscribe = pick(3) !== 0;
       const subscribeDelayMs =
         subscribe && pick(2) === 0 ? pick(20) : undefined;
+      // A first delivery as `start()` leaves it: the message carries the
+      // run's input, and the delivery starts bodies before `run_started`
+      // and their creations commit (turbo).
+      const turbo = pick(3) === 0;
       const config = {
+        turbo,
         round,
         plan,
         payloads,
@@ -190,7 +278,7 @@ describe('live-order fuzz', () => {
         subscribe,
         subscribeDelayMs,
       };
-      const { world, runId } = await setupOrchestratorRun(
+      const { world, runId } = await setupRun(
         source,
         [plan, stopAfter, abortEach],
         {
@@ -201,7 +289,8 @@ describe('live-order fuzz', () => {
               await new Promise((r) => setTimeout(r, pick(writeMs + 1)));
             }
           },
-        }
+        },
+        turbo
       );
       const hookId = () =>
         eventsOf(world, 'hook_created').find((e) => dataOf(e)?.token === TOKEN)
@@ -288,7 +377,9 @@ describe('live-order fuzz', () => {
       ).length;
       summary.moved += moved;
       summary.stops += stops;
+      const violations = orderViolations(world.events);
       const bad =
+        violations.length > 0 ||
         liveFailed > 0 ||
         !completed ||
         coldFailed > 0 ||
@@ -300,6 +391,7 @@ describe('live-order fuzz', () => {
       if (bad) {
         failures.push({
           config,
+          violations,
           liveFailed,
           completed,
           coldFailed,

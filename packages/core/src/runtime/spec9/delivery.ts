@@ -87,9 +87,9 @@ import {
   getMaxInlineSteps,
   getReplayDivergenceMaxRetries,
   getRunAheadDepth,
-  isRunAheadLiveOrderEnabled,
   getRunAheadWaitWindowEndMs,
   isOptimisticInlineStartExplicitlyDisabled,
+  isRunAheadLiveOrderEnabled,
   isTurboEnabled,
   isTurboFirstDeliveryAgeAdmitted,
   MAX_BATCH_EVENTS,
@@ -222,11 +222,11 @@ import {
 import {
   admitBelowSpeculation,
   disableRunAheadFor,
+  disableRunAheadLiveOrderFor,
   isRunAheadDisabledFor,
+  isRunAheadLiveOrderDisabledFor,
   type RunAheadContext,
   RunAheadStopError,
-  disableRunAheadLiveOrderFor,
-  isRunAheadLiveOrderDisabledFor,
   runAheadContextFor,
   runAheadHazard,
 } from './run-ahead.js';
@@ -2648,25 +2648,52 @@ async function runDelivery(
       world.capabilities?.consumedThrough === true &&
       isRunAheadLiveOrderEnabled() &&
       !isRunAheadLiveOrderDisabledFor(world);
+    /** The last `consumedThrough` sent: marks never decrease. */
+    let lastConsumedThrough = 0;
     /**
      * The `consumedThrough` of a write the workflow consumes
-     * now, ahead of its commit: the highest slot this delivery
-     * holds every committed event up to, in its log or in an
-     * answer it folds before the next pass. All of them
-     * precede the write in the consumption order. Whatever
-     * commits above it and below the slot the write takes
-     * (another writer's event, or a write of this delivery
-     * still unanswered) the workflow consumes afterwards.
+     * now, ahead of its commit: the highest slot the log holds
+     * a committed event at. Every one of those precedes the
+     * write in the consumption order, and each is in the log
+     * before the pass that hands the write to the workflow.
+     * Whatever commits above it and below the slot the write
+     * takes (another writer's event, or a write of this
+     * delivery whose answer has not been folded in) the
+     * workflow consumes afterwards.
+     *
+     * Read from the log, not from the writer's own count of
+     * what it was answered: an answer reaches the log a few
+     * turns of the event loop after the writer has it, and a
+     * mark that named it could cover an event the workflow has
+     * not been handed yet.
+     *
+     * `atLeast` raises it to an event the write depends on
+     * that is committed but not folded in yet: a step's outcome
+     * names its own start, so no replay consumes the outcome
+     * before the step's creation.
      */
-    const consumedThroughNow = (): { consumedThrough?: number } =>
-      liveOrder()
-        ? {
-            consumedThrough: Math.max(
-              writer.confirmedThrough,
-              slotSnapshot().eventCount ?? 0
-            ),
-          }
-        : {};
+    const consumedThroughNow = (atLeast = 0): { consumedThrough?: number } => {
+      if (!liveOrder()) return {};
+      lastConsumedThrough = Math.max(
+        lastConsumedThrough,
+        slotSnapshot().eventCount ?? 0,
+        atLeast
+      );
+      return { consumedThrough: lastConsumedThrough };
+    };
+    /**
+     * The slot of an event of step `correlationId` that
+     * committed and still waits to be folded into the log.
+     */
+    const unfoldedSlotOf = (correlationId: string | undefined): number => {
+      if (correlationId === undefined) return 0;
+      let slot = 0;
+      for (const write of [...pendingAbsorbs, ...repairWrites]) {
+        if (write.event?.correlationId !== correlationId) continue;
+        slot = Math.max(slot, eventIdToSlot(write.event.eventId) ?? 0);
+      }
+      return slot;
+    };
     /**
      * Stops a delivery whose World answered a marked write
      * without its mark: a replay of that log would consume in
@@ -3142,7 +3169,7 @@ async function runDelivery(
     ): EventResult {
       const occurredAt = new Date();
       const slot = nextSpeculativeSlot();
-      const mark = consumedThroughNow();
+      const mark = consumedThroughNow(unfoldedSlotOf(data.correlationId));
       const event = {
         ...data,
         runId,

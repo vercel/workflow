@@ -395,15 +395,13 @@ describe('run-ahead beside an awaited hook, with consumedThrough (node engine)',
     const LIMIT = 12;
     let injected = false;
     const { world, runId } = await setupOrchestratorRun(source, [LIMIT, 1], {
-      async beforeCreate(data: { eventType: string }) {
+      async beforeCreate(data: { eventType: string; correlationId?: string }) {
         if (data.eventType !== 'step_completed') return;
         await new Promise((r) => setTimeout(r, WRITE_MS));
-        // The workflow is ahead of its writes by then: it has consumed the
-        // last outcome and returned.
-        if (
-          !injected &&
-          eventsOf(world, 'step_completed').length >= LIMIT - 3
-        ) {
+        // The last step's outcome is about to be sent. The workflow was
+        // handed it when the body returned, a round trip ago, and has
+        // returned; the payload commits below the outcome all the same.
+        if (!injected && data.correlationId === bodies[LIMIT - 1]) {
           injected = true;
           await resumeInbox(world, runId, 'late');
         }
@@ -417,6 +415,7 @@ describe('run-ahead beside an awaited hook, with consumedThrough (node engine)',
     expect(eventsOf(world, 'run_failed')).toHaveLength(0);
     expect(live).toEqual([LIMIT, []]);
     expect(f.payloads).toBe(1);
+    expect(f.consumedBeforePayload).toBeGreaterThan(0);
     expect(
       f.stops + f.corruption + f.unrecordedBodies + f.duplicateStarts
     ).toBe(0);

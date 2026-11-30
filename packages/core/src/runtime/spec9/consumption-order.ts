@@ -12,10 +12,11 @@ import { type Event, eventIdToSlot } from '@workflow/world';
  * what the run already wrote.
  *
  * Each run-ahead write therefore carries `consumedThrough`: the highest slot
- * of a committed event the workflow had consumed when it consumed that write
- * (`consumedThroughNow` in `./delivery.ts`). An event that has no `consumedThrough`,
- * and sits above the mark of an event at a higher slot, was not consumed
- * before that event, so it is moved behind it:
+ * the orchestrator's log held a committed event at when the workflow
+ * consumed that write (`consumedThroughNow` in `./delivery.ts`). An event
+ * with no `consumedThrough` is consumed before the first marked event whose
+ * mark is at or above its slot, and after every marked event before that
+ * one:
  *
  * ```
  * slot             1  2  3  4  5  6  7
@@ -32,13 +33,23 @@ import { type Event, eventIdToSlot } from '@workflow/world';
  * marked event above it is consumed last, which is where the live run
  * consumes it too if it has not yet.
  *
+ * What the writer guarantees of its marks, and this order rests on:
+ *
+ * - a mark is below its event's slot, and marks never decrease along the
+ *   log, so whether an unmarked event precedes a marked one depends on
+ *   those two events alone. Adding events to a log therefore never changes
+ *   the relative order of two it already held;
+ * - a mark names only events the log held, so an event that reaches the
+ *   orchestrator later sits after every marked event the workflow already
+ *   consumed;
+ * - a step's outcome names at least the step's own creation.
+ *
  * The result is a pure function of the committed log, so every replay of it
- * agrees. It is also stable for the orchestrator that writes the marks: an
- * event it appends lands at the end of this order, because the mark it sends
- * names every committed event the order already holds. A log another
- * orchestrator extends can reorder what a session consumed, which the
- * session detects as a log that does not extend its own and replays from
- * cold (`WorkflowSession.resume`).
+ * agrees, and it only ever grows at its end for the orchestrator that
+ * writes it. For another orchestrator, a marked event that commits later
+ * can sit before unmarked events its session already consumed; the session
+ * detects a log that does not extend its own and replays from cold
+ * (`WorkflowSession.resume`), and its writes are fenced.
  *
  * Returns `events` itself when nothing is reordered.
  */
