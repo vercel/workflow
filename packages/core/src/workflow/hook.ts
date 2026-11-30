@@ -669,11 +669,29 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
           pending = undefined;
           const pendingGetConflictPromises = getConflictPromises.slice();
           getConflictPromises.length = 0;
+          // The rejection decides branches (a race against a step, a
+          // try/catch around the await), so order it by log position like a
+          // payload delivery: behind every earlier step/wait/hook delivery.
+          // Without this, an earlier step_completed whose resolve is deferred
+          // off the queue can be overtaken on a cold replay, and the replay
+          // takes a different branch than the run that wrote the log.
+          const eventIndex = ctx.eventsConsumer.eventIndex;
+          const barrier = registerDeliveryBarrier(ctx, eventIndex, 'hook', {
+            deliveredAt: +event.createdAt,
+          });
+          const earlierDelivered = awaitEarlierDeliveries(
+            ctx,
+            eventIndex,
+            'hook'
+          );
           ctx.promiseQueue = ctx.promiseQueue.then(() => {
-            pendingPayload?.reject(error);
-            for (const resolver of pendingGetConflictPromises) {
-              resolver.resolve(null);
-            }
+            void earlierDelivered.then(() => {
+              barrier.markDelivered();
+              pendingPayload?.reject(error);
+              for (const resolver of pendingGetConflictPromises) {
+                resolver.resolve(null);
+              }
+            });
           });
           webhookLogger.debug('Hook force-claimed by another run', {
             correlationId,
