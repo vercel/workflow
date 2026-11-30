@@ -13,7 +13,7 @@ related:
 
 Every time a workflow resumes, it re-executes from the top and replays its [event log](/docs/how-it-works/event-sourcing) to get back to where it left off. That takes milliseconds for most runs. For agents, chat sessions, and loops that run for days, the log keeps growing, so each resume gets slower and the run eventually fails with [`MAX_EVENTS_EXCEEDED`](/docs/errors/max-events-exceeded) or [`REPLAY_TIMEOUT`](/docs/errors/replay-timeout).
 
-The QuickJS runtime fixes this. It runs your workflow functions in a [QuickJS](https://github.com/quickjs-ng/quickjs) VM compiled to WebAssembly (via [`quickjs-wasi`](https://github.com/vercel-labs/quickjs-wasi)) instead of the default [`node:vm`](https://nodejs.org/api/vm.html) context and, once a run has processed 1,000 events, saves the VM's memory when the run suspends. The next resume restores that snapshot and replays only the events recorded since, so resume cost stays roughly flat however long the run gets. Runs on the QuickJS runtime with snapshotting are also exempt from the default per-run event limit on the Local and Vercel Worlds. QuickJS also runs on platforms that do not implement `node:vm`.
+The QuickJS runtime fixes this. It runs your workflow functions in a [QuickJS](https://github.com/quickjs-ng/quickjs) VM compiled to WebAssembly (via [`quickjs-wasi`](https://github.com/vercel-labs/quickjs-wasi)) instead of the default [`node:vm`](https://nodejs.org/api/vm.html) context and, once a run has processed 1,000 events, saves the VM's memory when the run suspends. The next resume restores that snapshot and replays only the events recorded since, so resume cost stays roughly flat however long the run gets. Runs on the QuickJS runtime with snapshotting are also exempt from the default per-run event limit. QuickJS also runs on platforms that do not implement `node:vm`.
 
 Step functions are not affected. They always run with full Node.js access.
 
@@ -31,7 +31,7 @@ On the Vercel World, snapshotting is on by default under QuickJS, so that is the
 The exemption from the per-run event limit needs `workflow` 5.2.3 or later. Earlier versions snapshot the same way, but only record the snapshot policy on the run when you also set `WORKFLOW_SNAPSHOT_THRESHOLD`.
 </Callout>
 
-Only runs started after the change use the QuickJS runtime. The engine is stamped into the run's `executionContext` when it starts, so a run keeps the VM and snapshot policy it started with even if the deployment's `WORKFLOW_VM` changes: runs already in progress are not changed, and a run that already failed is not revived. Start it again. Runs without a stamped engine use the handler's `WORKFLOW_VM` value.
+Only runs started after the change use the QuickJS runtime. The engine and snapshot policy are stamped into the run's `executionContext` when it starts, so a run keeps them even if the deployment's `WORKFLOW_VM` changes. Runs already in progress are not changed, and a run that already failed is not revived; start it again. Runs without a stamped engine use the handler's `WORKFLOW_VM` value.
 
 The setting applies to every workflow the process starts.
 
@@ -84,15 +84,15 @@ A restore costs roughly the same regardless of log length (tens of milliseconds 
 
 By default ([`WORKFLOW_QUICKJS_BASELINE_SNAPSHOT`](/docs/configuration/runtime-tuning#workflow_quickjs_baseline_snapshot)), the runtime evaluates the workflow bundle once per function instance, snapshots the resulting VM, and restores that snapshot at the start of every invocation instead of re-evaluating the bundle. This is the dominant share of QuickJS VM startup: roughly 77 ms to 3 ms to first suspension for a 1.3 MB bundle.
 
-A bundle whose module scope consumes randomness, reads the clock, or replaces a serialization intrinsic cannot be snapshotted safely. The runtime detects these cases when preparing the snapshot and falls back to per-invocation evaluation.
+A bundle whose module scope consumes randomness or reads the clock cannot be snapshotted safely. The runtime detects these cases when preparing the snapshot and falls back to per-invocation evaluation. Patching a built-in at module scope, such as a polyfill for `Date.prototype.toISOString`, does not prevent the snapshot.
 
 ## What a snapshot contains
 
 - A snapshot is the workflow VM's memory: the workflow's code and in-memory state, including step results and hook payloads it holds, and the copy of `process.env` the VM exposes. It is executable state, so write access to snapshot storage is equivalent to running code in the workflow VM.
 - Snapshots are compressed and then encrypted with the run's encryption key. The encryption also authenticates the snapshot: on restore, the runtime rejects any snapshot that isn't encrypted with the run's key, or whose stored metadata doesn't match the metadata sealed inside it.
-- By default, runs without an encryption key are never snapshotted. world-local and world-postgres provide no run encryption keys. Set `WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED=1` on the workflow handler to snapshot those runs anyway. Their snapshots are stored in plaintext (in `.workflow-data/snapshots/` or the `workflow_snapshots` table) and are not authenticated. Because a snapshot holds the VM's copy of `process.env`, anyone who can read snapshot storage can read the handler's environment variables, including credentials your workflows never use. Only enable this where snapshot storage is as trusted as the deployment's environment.
+- By default, runs without an encryption key are never snapshotted. world-local and world-postgres provide no run encryption keys. Set `WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED=1` on the workflow handler to snapshot those runs anyway. Their snapshots are stored in plaintext (in the Local World's `world.db` or the `workflow_snapshots` table) and are not authenticated. Because a snapshot holds the VM's copy of `process.env`, anyone who can read snapshot storage can read the handler's environment variables, including credentials your workflows never use. Only enable this where snapshot storage is as trusted as the deployment's environment.
 - A restored run sees `process.env` as of the current invocation, the same as a full replay.
-- Snapshots are deleted after the run reaches a terminal state. world-local and world-postgres have no separate retention for them, so a snapshot of a run that ends without any invocation observing it (for example, one cancelled externally) stays until you remove it.
+- Snapshots are deleted after the run reaches a terminal state. world-local and world-postgres have no separate retention for them, so a snapshot of a run that ends without any invocation observing it (for example, one cancelled externally) stays until you remove it. The exception is a run started with [`experimental_retention: 0`](/docs/api-reference/workflow-api/start): when it finishes, the World deletes its data, snapshot included.
 
 ## Upgrading
 
