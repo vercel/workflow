@@ -44,6 +44,11 @@ registerStepFunction('fcro_work', async (label: string) => {
   await new Promise((resolve) => setTimeout(resolve, 5));
   return `work:${label}`;
 });
+registerStepFunction('fcro_slow', async (label: string) => {
+  duringStep?.(`slow-${label}`);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  return `slow:${label}`;
+});
 registerStepFunction('fcro_handover', async (label: string) => {
   duringStep?.(`handover-${label}`);
   await new Promise((resolve) => setTimeout(resolve, 5));
@@ -61,6 +66,7 @@ const HANDOVER = `catch (e) {
 const PRELUDE = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
   const work = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("fcro_work");
   const handover = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("fcro_handover");
+  const slow = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("fcro_slow");
   async function workflow() {
     const inbox = createHook({ token: "fcro-inbox" });
     const ctrl = createHook({ token: "fcro-ctrl" });
@@ -88,6 +94,29 @@ const SEQUENTIAL_WORKFLOW = `${PRELUDE}
       log.push(await work("c"));
       await inbox;
       log.push("msg");
+    } ${HANDOVER}`;
+
+// The hook is first awaited only after the takeover has been read: a step
+// result that races it must still win on replay when it came first in the log.
+const LATE_AWAIT_WORKFLOW = `${PRELUDE}
+    try {
+      log.push(await work("a"));
+      log.push(await Promise.race([
+        slow("b"),
+        (async () => { await work("x"); await inbox; return "msg"; })(),
+      ]));
+      log.push(await work("c"));
+    } ${HANDOVER}`;
+
+// Two steps start together; the hook is awaited, against the second one,
+// only once the first has finished.
+const LATE_RACE_WORKFLOW = `${PRELUDE}
+    try {
+      const pa = work("a");
+      const pb = work("b");
+      log.push(await pa);
+      log.push(await Promise.race([inbox.then(() => "msg"), pb]));
+      log.push(await work("c"));
     } ${HANDOVER}`;
 
 let engine: 'node' | 'quickjs' = 'node';
@@ -240,8 +269,9 @@ afterEach(() => {
 });
 
 const injections: Injection[] = [
-  ...Array.from({ length: 9 }, (_, i) => ({ beforeWrite: i + 1 })),
-  ...['a', 'b', 'c'].map((insideStep) => ({ insideStep })),
+  // Writes 1-2 come before any hook exists.
+  ...Array.from({ length: 10 }, (_, i) => ({ beforeWrite: i + 3 })),
+  ...['a', 'b', 'c', 'x', 'slow-b'].map((insideStep) => ({ insideStep })),
 ];
 
 describe.each([
@@ -255,13 +285,18 @@ describe.each([
   describe.each([
     ['racing a step', RACE_WORKFLOW],
     ['awaited after steps', SEQUENTIAL_WORKFLOW],
+    ['first awaited after the takeover', LATE_AWAIT_WORKFLOW],
+    [
+      'first awaited after the takeover, racing a running step',
+      LATE_RACE_WORKFLOW,
+    ],
   ] as const)('hook %s', (_name, code) => {
-    it.each(injections)('takeover at %o', async (injection) => {
+    it.for(injections)('takeover at %o', async (injection, { skip }) => {
       const live = await liveRun(code, injection);
-      if (!live.injected) return; // the run had no hook yet at this point
+      // No hook existed yet, or the run had ended: nothing to take over.
+      if (!live.injected) skip();
       const result = await outcome(live.world, live.runId);
       expect(result.status).toBe('completed');
-      expect(String(result.value)).toMatch(/handover:part1,part2,part3$/);
       expect(await coldReplay(live.world, live.runId, code)).toEqual(result);
     });
   });

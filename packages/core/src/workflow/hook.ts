@@ -268,6 +268,14 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
     // the log's `hook_disposed` names it. Payloads received before the
     // takeover are still delivered; every await after them rejects with this.
     let forceClaimedErrorRef: HookForceClaimedError | null = null;
+    // Settles once the takeover's rejection has been delivered in log order.
+    // An await made after the takeover was consumed rejects behind it, so it
+    // cannot overtake an earlier step result either.
+    let forceClaimDelivered: Promise<void> = Promise.resolve();
+    // The takeover's delivery barrier. Registered unarmed when nothing awaits
+    // the hook yet, and armed by the first await after it, like a buffered
+    // payload's: an unawaited takeover must not hold back later step results.
+    let forceClaimBarrier: { arm: () => void } | undefined;
     // The conflicting run handle, shared by every `getConflict` await so
     // repeated awaits observe the same instance deterministically.
     let conflictRunRef: Run<unknown> | null = null;
@@ -676,23 +684,32 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
           // off the queue can be overtaken on a cold replay, and the replay
           // takes a different branch than the run that wrote the log.
           const eventIndex = ctx.eventsConsumer.eventIndex;
+          //
+          // `deliveredAt: null`: a takeover has never moved the workflow
+          // clock, and recorded histories may branch on `Date.now()`.
           const barrier = registerDeliveryBarrier(ctx, eventIndex, 'hook', {
-            deliveredAt: +event.createdAt,
+            armed:
+              pendingPayload !== undefined ||
+              pendingGetConflictPromises.length > 0,
+            deliveredAt: null,
           });
+          forceClaimBarrier = barrier;
           const earlierDelivered = awaitEarlierDeliveries(
             ctx,
             eventIndex,
             'hook'
           );
-          ctx.promiseQueue = ctx.promiseQueue.then(() => {
-            void earlierDelivered.then(() => {
+          // Never await the gate inside promiseQueue: earlier deliveries need
+          // that queue to drain in order to finish (see deliverRegistration).
+          forceClaimDelivered = ctx.promiseQueue
+            .then(() => earlierDelivered)
+            .then(() => {
               barrier.markDelivered();
               pendingPayload?.reject(error);
               for (const resolver of pendingGetConflictPromises) {
                 resolver.resolve(null);
               }
             });
-          });
           webhookLogger.debug('Hook force-claimed by another run', {
             correlationId,
             token,
@@ -756,9 +773,11 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       // takeover. With none left, nothing can ever arrive for this hook again.
       if (forceClaimedErrorRef) {
         const error = forceClaimedErrorRef;
+        forceClaimBarrier?.arm();
+        const delivered = forceClaimDelivered;
         const resolvers = withResolvers<T>();
         ctx.promiseQueue = ctx.promiseQueue.then(() => {
-          resolvers.reject(error);
+          void delivered.then(() => resolvers.reject(error));
         });
         return resolvers.promise;
       }
