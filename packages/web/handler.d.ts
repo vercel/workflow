@@ -1,3 +1,10 @@
+import type { WorkflowWebAuth } from './auth-options.js';
+
+export type {
+  WorkflowWebAuth,
+  WorkflowWebAuthOptions,
+} from './auth-options.js';
+
 /**
  * Options for {@link createWorkflowWebHandler}.
  */
@@ -16,6 +23,18 @@ export interface CreateWorkflowWebHandlerOptions {
    * `WORKFLOW_WEB_ALLOWED_HOSTS`.
    */
   allowedHosts?: string | string[] | true;
+  /**
+   * Authentication for every request under `basename`. Defaults to the
+   * `WORKFLOW_WEB_AUTH*` environment variables; without them, only loopback
+   * clients are served. An invalid configuration makes
+   * `createWorkflowWebHandler` reject.
+   */
+  auth?: WorkflowWebAuth;
+  /**
+   * Refuse every change to runs and hooks (cancel, recreate, re-enqueue, wake
+   * up, resume, reading hook tokens). Defaults to `WORKFLOW_WEB_READ_ONLY`.
+   */
+  readOnly?: boolean;
 }
 
 /**
@@ -24,7 +43,7 @@ export interface CreateWorkflowWebHandlerOptions {
  * in-process, suitable for mounting inside another server under `basename`.
  *
  * Requires `@workflow/web` to have been built (`build/` must exist); throws
- * otherwise.
+ * otherwise, and for an invalid `auth` configuration.
  */
 export function createWorkflowWebHandler(
   options?: CreateWorkflowWebHandlerOptions

@@ -7,6 +7,7 @@
  */
 
 import { decode, encode } from 'cbor-x';
+import { rpcAccessError, rpcAuditLine } from '~/lib/rpc-access';
 import {
   bulkCancelRuns,
   cancelRun,
@@ -77,7 +78,7 @@ function cborResponse(data: unknown, status = 200): Response {
   });
 }
 
-export async function action({ request }: Route.ActionArgs) {
+export async function action({ request, context }: Route.ActionArgs) {
   // Decode request body — accept both CBOR and JSON
   let body: { method: string; params: any };
   const contentType = request.headers.get('content-type') || '';
@@ -109,6 +110,17 @@ export async function action({ request }: Route.ActionArgs) {
       400
     );
   }
+
+  // `auth` is set by the authentication layer in front of the UI (auth.js).
+  const accessError = rpcAccessError(method, context?.auth);
+  if (accessError) {
+    return cborResponse(
+      { success: false, error: { message: accessError, layer: 'server' } },
+      403
+    );
+  }
+  const audit = rpcAuditLine(method, params, context?.auth);
+  if (audit) console.info(audit);
 
   try {
     const result = await handlers[method as RpcMethod](params ?? {});

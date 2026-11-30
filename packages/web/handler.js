@@ -19,6 +19,7 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createAuth } from './auth.js';
 import { checkRequest, normalizeAllowedHosts } from './host-guard.js';
 import { recordDashboard } from './registry.js';
 import { createStaticHandler } from './static.js';
@@ -39,11 +40,12 @@ function normalizeBasename(basename) {
 const handlerCache = new Map();
 
 /**
- * @param {{ basename?: string, allowedHosts?: string | string[] | true }} [options]
+ * @param {import('./handler.js').CreateWorkflowWebHandlerOptions} [options]
  *   `allowedHosts`: host names, besides `localhost`, `*.localhost` and IP
  *   literals, that requests may address the dashboard by (see `host-guard.js`).
  *   Defaults to `WORKFLOW_WEB_ALLOWED_HOSTS`; `true` or `"*"` disables the
- *   check.
+ *   check. `auth` and `readOnly`: see `auth.js`; they default to the
+ *   `WORKFLOW_WEB_AUTH*` variables and `WORKFLOW_WEB_READ_ONLY`.
  * @returns {Promise<(request: Request) => Promise<Response>>}
  */
 export async function createWorkflowWebHandler(options = {}) {
@@ -51,6 +53,16 @@ export async function createWorkflowWebHandler(options = {}) {
   const allowedHosts = normalizeAllowedHosts(
     options.allowedHosts ?? process.env.WORKFLOW_WEB_ALLOWED_HOSTS
   );
+  // Throws for an invalid configuration, so the host never serves the
+  // dashboard with less protection than it was configured with.
+  const auth = await createAuth({
+    auth: options.auth,
+    readOnly: options.readOnly,
+    basename,
+  });
+  if (auth.config.mode !== 'local') {
+    console.info(`[workflow-web] ${basename || '/'}: ${auth.describe}`);
+  }
   let promise = handlerCache.get(basename);
   if (!promise) {
     promise = buildHandler(basename).catch((err) => {
@@ -62,10 +74,16 @@ export async function createWorkflowWebHandler(options = {}) {
   const handler = await promise;
   // The host server owns the connection and usually listens on every
   // interface without validating `Host` itself, so the dashboard applies the
-  // same guard as the standalone server. It runs before the registry records
-  // the request's origin, so a rejected request never advertises its host.
-  return async (request) =>
-    checkRequest(request, allowedHosts) ?? handler(request);
+  // same guard and authentication as the standalone server. Both run before
+  // the registry records the request's origin, so a rejected request never
+  // advertises its host.
+  return async (request) => {
+    const rejection = checkRequest(request, allowedHosts);
+    if (rejection) return rejection;
+    const result = await auth.handle(request, { allowedHosts });
+    if ('response' in result) return result.response;
+    return handler(request, result.context);
+  };
 }
 
 async function buildHandler(basename) {
@@ -94,7 +112,7 @@ async function buildHandler(basename) {
     compress: false,
   });
 
-  return async (request) => {
+  return async (request, authContext) => {
     // Advertise this dashboard so the CLI can defer to it (best-effort, once).
     // Done on first request because that's when the public origin is known.
     try {
@@ -112,6 +130,6 @@ async function buildHandler(basename) {
 
     const staticResponse = await serveStatic(request);
     if (staticResponse) return staticResponse;
-    return ssr(request);
+    return ssr(request, { auth: authContext });
   };
 }

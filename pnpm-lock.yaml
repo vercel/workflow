@@ -1064,6 +1064,9 @@ importers:
       '@workflow/world-local':
         specifier: workspace:*
         version: link:../world-local
+      jose:
+        specifier: ^5.10.0
+        version: 5.10.0
       srvx:
         specifier: ^0.12.4
         version: 0.12.8
