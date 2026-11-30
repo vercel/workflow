@@ -442,6 +442,8 @@ const attributeToDisplayFn: Record<
   resumeContext: (_value: unknown) => null,
   resumeId: (_value: unknown) => null,
   resumeCapabilities: (_value: unknown) => null,
+  // Replay ordering of a run-ahead write, not surfaced in the UI
+  consumedThrough: (_value: unknown) => null,
   // Event details
   eventType: (value: unknown) => String(value),
   correlationId: (value: unknown) => String(value),
