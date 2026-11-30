@@ -831,8 +831,11 @@ function loginCookieName(name) {
 }
 
 /**
- * The client's socket address, when the server exposes it: srvx's `ip`, which
- * the standalone server and srvx-based hosts set. Never a forwarded header.
+ * The client's address, when the server exposes it: srvx's `ip`, which the
+ * standalone server and srvx-based hosts set. It is the socket's address,
+ * unless the host server configures srvx's `trustProxy`, in which case it is
+ * the client a trusted proxy forwarded for. The UI never reads a forwarded
+ * header itself.
  *
  * @param {Request} request
  * @returns {string | undefined}
