@@ -1,10 +1,9 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from 'dotenv';
-import { drizzle } from 'drizzle-orm/node-postgres';
-import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { makeWorkerUtils } from 'graphile-worker';
 import { Pool } from 'pg';
+import { migrate } from './migrator.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -23,7 +22,6 @@ async function setupDatabase() {
   );
 
   const pool = new Pool({ connectionString, max: 1 });
-  const db = drizzle(pool);
 
   try {
     // Read the migration SQL file
@@ -38,12 +36,12 @@ async function setupDatabase() {
     );
     console.log(`📂 Running migrations from: ${migrationsFolder}`);
 
-    // Execute the migration
-    await migrate(db, {
-      migrationsFolder,
-      migrationsTable: 'workflow_migrations',
-      migrationsSchema: 'workflow_drizzle',
-    });
+    const { applied } = await migrate(pool, { migrationsFolder });
+    console.log(
+      applied.length === 0
+        ? '📂 No migrations to apply'
+        : `📂 Applied ${applied.length} migration(s): ${applied.join(', ')}`
+    );
 
     // Also bootstrap the graphile-worker schema. Without this, the first
     // process to call `world.start()` against a fresh DB is responsible
