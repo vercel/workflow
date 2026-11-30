@@ -403,6 +403,11 @@ interface PendingFence {
    * ahead of the write has already read (see `Storage.events`).
    */
   occurredAt?: Date;
+  /**
+   * The write's `consumedThrough`, stored with the event it fences and
+   * returned with it on every read (`capabilities.consumedThrough`).
+   */
+  consumedThrough?: number;
   /** Set once the fenced insert committed; later inserts are unfenced. */
   consumed: boolean;
 }
@@ -461,6 +466,9 @@ async function fencedInsertAttempt(
       .values({
         ...values,
         ...(fence.occurredAt ? { createdAt: fence.occurredAt } : {}),
+        ...(fence.consumedThrough !== undefined
+          ? { consumedThrough: fence.consumedThrough }
+          : {}),
         eventId: sql<string>`(select ${values.eventId} from ${advanced})`,
       } as unknown as typeof Schema.events.$inferInsert)
       .onConflictDoNothing({
@@ -1774,15 +1782,35 @@ export function createEventsStorage(
         params?.occurredAt !== undefined
           ? new Date(params.occurredAt)
           : undefined;
-      return pendingFence.run(
-        {
-          runId,
-          expected,
-          consumed: false,
-          ...(occurredAt && !Number.isNaN(+occurredAt) ? { occurredAt } : {}),
-        },
-        () => inTransaction(runId, data, params)
+      const consumedThrough = params?.consumedThrough;
+      const fence: PendingFence = {
+        runId,
+        expected,
+        consumed: false,
+        ...(occurredAt && !Number.isNaN(+occurredAt) ? { occurredAt } : {}),
+        ...(consumedThrough !== undefined &&
+        Number.isSafeInteger(consumedThrough) &&
+        consumedThrough >= 0
+          ? { consumedThrough }
+          : {}),
+      };
+      const written = await pendingFence.run(fence, () =>
+        inTransaction(runId, data, params)
       );
+      // The fenced insert stored the mark on the write's own event; the
+      // answer carries it as a read of that row would. A write that inserted
+      // nothing (it converged on an event that exists) stored none.
+      if (
+        fence.consumed &&
+        fence.consumedThrough !== undefined &&
+        written.event
+      ) {
+        return {
+          ...written,
+          event: { ...written.event, consumedThrough: fence.consumedThrough },
+        } as EventResult;
+      }
+      return written;
     }, SLOT_INSERT_TRANSACTION);
     // The terminal write has committed: purge, then announce, on the pool,
     // as an unfenced terminal write does (see `DeferredTerminal`).

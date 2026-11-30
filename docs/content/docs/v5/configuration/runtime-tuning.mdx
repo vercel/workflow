@@ -241,7 +241,7 @@ Unlike an in-process restart, which re-reads immediately, a re-invocation only h
 | [`WORKFLOW_OPTIMISTIC_BACKGROUND_START`](#workflow_optimistic_background_start) | unset | Starts background step bodies before `step_started` commits |
 | [`WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS`](#workflow_inline_step_deadline_margin_ms) | `60000` ms | When the orchestrator stops starting inline steps |
 | [`WORKFLOW_RUN_AHEAD_DEPTH`](#workflow_run_ahead_depth) | `10` | Unconfirmed inline step outcomes allowed at once |
-| [`WORKFLOW_RUN_AHEAD_LIVE_ORDER`](#workflow_run_ahead_live_order) | enabled | `0` makes the orchestrator wait for its writes while a hook is awaited |
+| [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`](#workflow_allow_speculative_decisions) | unset | `1` lets steps start ahead of their writes while any hook is awaited (recommended) |
 | [`WORKFLOW_RETAINED_VM`](#workflow_retained_vm) | enabled | Keeps the Node.js workflow VM alive across inline steps |
 | [`WORKFLOW_INLINE_OWNERSHIP_LEASE_SECONDS`](#workflow_inline_ownership_lease_seconds) | `860` s | How long an inline step's owner is assumed to still be running it |
 
@@ -327,13 +327,21 @@ When no other writer could change what the workflow does next (no awaited hook, 
 the orchestrator never runs ahead of its writes, and the runtime ignores this setting.
 </Spec8Note>
 
-### `WORKFLOW_RUN_AHEAD_LIVE_ORDER`
+### `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`
 
-- Default: enabled
+- Default: unset
 
-On a World that records how far the workflow had consumed the event log with each run-ahead write (the Local World and the Vercel World), the orchestrator also runs ahead while the workflow awaits a hook or holds an open `AbortController`. A hook payload that arrives in the meantime is handed to the workflow after the step results it had already seen, and every replay hands it over at the same point. Set to `0` to make those boundaries wait for their writes again. Node.js VM engine only.
+Controls which hooks let the orchestrator start steps ahead of its event writes while the workflow awaits them.
 
-The workflow then sees a hook payload and a step's result in the order the orchestrator learned of them: a payload that commits while a step is running can be seen after that step's result, even when the step caused it through another service. An abort or a `resumeHook()` call the step makes itself, on its own run, is still seen before the step's result.
+- Unset: only hooks created with [`allowSpeculativeDecisions: true`](/docs/foundations/hooks#speculative-decisions).
+- `1`: every hook, including the ones behind `AbortController`.
+- `0`: no hook, whatever `createHook()` was given.
+
+<Callout type="info">
+We strongly recommend setting this to `1`. A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.9.0. Read [what you give up](/docs/foundations/hooks#what-you-give-up) first: in a rare failure a step can run without being recorded.
+</Callout>
+
+Takes effect on the Local, Postgres and Vercel Worlds, on the Node.js VM engine.
 
 <Spec8Note>
 the orchestrator never runs ahead of its writes, and the runtime ignores this setting.

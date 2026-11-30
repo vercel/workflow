@@ -475,6 +475,17 @@ function stormInput(token: string) {
   };
 }
 
+/** Runs started so far; see {@link start}. */
+let startedRuns = 0;
+
+/**
+ * Starts a run. Every other run sets `speculative` on its input, which the
+ * repro workflows pass to `createHook({ allowSpeculativeDecisions })`: the
+ * orchestrator then runs ahead of its writes while those hooks are awaited,
+ * and replay orders the log by `consumedThrough`. Alternating gives each
+ * scenario runs of both behaviours in every lane. A workflow that reads no
+ * such field, and a spec 8 run, ignore it.
+ */
 async function start(
   scenario: Scenario,
   workflowFile: string,
@@ -482,7 +493,15 @@ async function start(
   workflow: { workflowId: string },
   args: unknown[]
 ): Promise<Run<unknown>> {
-  const run = await rawStart(workflow, args);
+  const speculative = startedRuns++ % 2 === 1;
+  const run = await rawStart(
+    workflow,
+    args.map((arg) =>
+      typeof arg === 'object' && arg !== null && !Array.isArray(arg)
+        ? { ...arg, speculative }
+        : arg
+    )
+  );
   trackRun(run, {
     testName: `event-log-race-repro:${scenario}`,
     workflowFile,

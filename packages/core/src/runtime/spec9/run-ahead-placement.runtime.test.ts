@@ -228,20 +228,21 @@ afterEach(() => {
  * draw the correlation id of its next step, and a replay of the committed
  * log, which reads `a1`'s outcome first, gives that id to branch A.
  */
-// On a World that stores `consumedThrough`, `b1`'s outcome carries how far
-// the workflow had consumed the log when it was placed, which is below
-// `a1`'s outcome: the workflow consumes `b1`'s first, and so does every
-// replay (`./consumption-order.ts`). Without it, slot order is the only
-// order a replay has, and `a1`'s comes first.
+// Where the app allows speculative decisions, `b1`'s outcome carries how far
+// the orchestrator's log reached when it was placed (`consumedThrough`),
+// which is below `a1`'s outcome: the workflow consumes `b1`'s first, and so
+// does every replay (`./consumption-order.ts`). Otherwise slot order is the
+// only order a replay has, and `a1`'s comes first.
 describe.each([
-  { consumedThrough: true, first: 'ao_b2', second: 'ao_a2' },
-  { consumedThrough: false, first: 'ao_a2', second: 'ao_b2' },
-])('run-ahead beside an outcome on the awaited path, consumedThrough $consumedThrough (node engine)', ({
-  consumedThrough,
+  { speculative: true, first: 'ao_b2', second: 'ao_a2' },
+  { speculative: false, first: 'ao_a2', second: 'ao_b2' },
+])('run-ahead beside an outcome on the awaited path, speculative decisions $speculative (node engine)', ({
+  speculative,
   first,
   second,
 }) => {
   it(`draws ${first} first when another writer takes the slot the awaited outcome was expected at, live and on replay`, async () => {
+    if (speculative) vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
     const a1WriteSent = withResolvers<void>();
     const a1WriteRelease = withResolvers<void>();
     const readHeld = withResolvers<void>();
@@ -253,7 +254,6 @@ describe.each([
       [],
       {
         subscribe: true,
-        consumedThrough,
         async beforeCreate(data) {
           const a1Started = eventsOf(world, 'step_started').find(
             (event) => dataOf(event)?.stepName === 'ao_a1'

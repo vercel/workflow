@@ -226,6 +226,41 @@ export interface HookOptions {
   experimental_force?: boolean;
 
   /**
+   * Lets the workflow keep making decisions ahead of its event writes while
+   * it awaits this hook.
+   *
+   * Without it, a workflow that is awaiting a hook waits for each step's
+   * events to be written before it starts the next step, because a payload
+   * for the hook could arrive in between. With it, steps start as soon as
+   * the previous one returns, and a payload that arrives meanwhile is handed
+   * to the workflow after the step results it had already seen. Every replay
+   * hands it over at the same point.
+   *
+   * The trade-off: if writing a step's events fails (an outage of the event
+   * store) after its body already started, and a payload for this hook is
+   * recorded in the meantime, the retry can take the branch the payload
+   * selects and never record that step. Its side effects then happened
+   * without a trace in the run. Steps with `maxRetries: 0` never start
+   * before their events are written.
+   *
+   * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=1` sets this for every hook of an
+   * app. It has an effect on the Local, Postgres and Vercel Worlds, on the
+   * Node.js VM engine.
+   *
+   * @default false
+   *
+   * @example
+   *
+   * ```ts
+   * const inbox = createHook<Message>({
+   *   token: `inbox:${sessionId}`,
+   *   allowSpeculativeDecisions: true,
+   * });
+   * ```
+   */
+  allowSpeculativeDecisions?: boolean;
+
+  /**
    * Additional user-defined data to include with the hook payload.
    *
    * Read it back outside the workflow with `getHookByToken()`, where

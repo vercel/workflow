@@ -216,11 +216,15 @@ export const events = schema.table(
     specVersion: integer('spec_version'),
     resumeId: varchar('resume_id'),
     resumePayloadDigest: varchar('resume_payload_digest'),
+    /**
+     * An in-band write's `consumedThrough` (`CreateEventParams`), returned
+     * with the event on every read: a replay orders the log by it. NULL on
+     * every other event.
+     */
+    consumedThrough: integer('consumed_through'),
   } satisfies DrizzlishOfType<
     Cborized<
-      // `consumedThrough` has no column: this World does not declare
-      // `capabilities.consumedThrough`, so no write carries one.
-      Omit<Event, 'occurredAt' | 'consumedThrough'> & {
+      Omit<Event, 'occurredAt'> & {
         eventData?: undefined;
         resumePayloadDigest?: string;
       },

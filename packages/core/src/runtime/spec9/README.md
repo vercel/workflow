@@ -170,7 +170,7 @@ Settings that exist only for spec 9 runs:
 - Default: `10`
 - Clamp: `0` to `16`
 - Node.js VM engine only. When no other writer could change what the workflow does next (no awaited hook, no `AbortController`, no step running elsewhere, no wait due), an inline step's outcome reaches the workflow when its body returns, before its write commits, and at most this many outcomes are unconfirmed at once. Writes still land in order. See [Run-ahead](#run-ahead).
-- On a World that stores `consumedThrough` (world-local, world-vercel), open hooks do not count: the orchestrator runs ahead beside an awaited hook and an `AbortController` too, and a replay consumes a hook event that landed below its writes where the live run did. `WORKFLOW_RUN_AHEAD_LIVE_ORDER=0` turns that off. See [Run-ahead beside open hooks](#run-ahead-beside-open-hooks).
+- A hook created with `allowSpeculativeDecisions: true` does not count on a World that stores `consumedThrough` (world-local, world-postgres, world-vercel): the orchestrator runs ahead while it is awaited, and a replay consumes a hook event that landed below its writes where the live run did. `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=1` does the same for every hook and every `AbortController`; `0` turns it off for all. See [Run-ahead beside open hooks](#run-ahead-beside-open-hooks).
 - A refused or failed write stops the delivery's decisions; it reloads the log and replays from cold with run-ahead off. A path-changing event landing below a speculative write is detected the same way but may already have been decided around: it is logged at error level with `possibleLogCorruption: true` and counted in `workflow.run_ahead.hazard_stops`. Report one with the workflow's code.
 - `0` disables run-ahead.
 
@@ -426,7 +426,7 @@ The report names slot 5 whatever the live feed did (the feed passes on only a ga
 
 Had the orchestrator handed `step_completed` to the VM when the body returned, the race would settle to the step's value and the workflow act on it, while the next cold replay settles to `"hook"` and diverges from what the run already wrote. The same holds for a `run_cancelled` below a `wait_completed`: consumed in commit order, the run stops before the sleep's continuation runs.
 
-On a World that stores `consumedThrough` this boundary runs ahead on the node engine: the outcome is handed over when the body returns, carries the position the workflow had consumed (slot 4), and every replay consumes it before slot 5 as well. The race settles to the step's value, live and on replay (see [Run-ahead beside open hooks](#run-ahead-beside-open-hooks)).
+Where the hook allows speculative decisions this boundary runs ahead on the node engine: the outcome is handed over when the body returns, carries the position the workflow had consumed (slot 4), and every replay consumes it before slot 5 as well. The race settles to the step's value, live and on replay (see [Run-ahead beside open hooks](#run-ahead-beside-open-hooks)).
 
 #### Other orderings the rule covers
 
@@ -466,7 +466,7 @@ At each suspension that schedules inline steps, the delivery classifies who else
 flowchart TD
     A["Boundary schedules inline steps"] --> B{"Depth above 0, and run-ahead not off for this World or delivery?"}
     B -->|"no"| AW["Awaited writes"]
-    B -->|"yes"| C{"A step running elsewhere, a wait due within the allowance (30 s, at least 1 s), or, on a World without consumedThrough, an awaited or unknown hook or an abort-signal hook?"}
+    B -->|"yes"| C{"A step running elsewhere, a wait due within the allowance (30 s, at least 1 s), or an awaited or unknown hook or an abort-signal hook that does not allow speculative decisions?"}
     C -->|"yes"| DR["Not inert: drain speculative writes, fold what landed below, then decide"]
     C -->|"no"| G["Inert: run ahead"]
     G --> H{"All new steps inline, no wait, World has createBatch, at most 16 events, none with maxRetries 0?"}
@@ -480,7 +480,7 @@ A hook the workflow created but does not await is inert on node:vm: its payload 
 
 A replay consumes the log in slot order. While the orchestrator runs ahead, the workflow has consumed events whose writes are still in flight, and another writer's event can commit below them. The workflow consumes that event afterwards; a replay in slot order would hand it over first. For an event that can change the path (a payload for a hook the workflow awaits, a receipt on an `AbortController` hook), that is a replay deciding differently from what the run already wrote, which is why such a hook makes a boundary not inert.
 
-A World that declares `capabilities.consumedThrough` removes the difference instead. Every run-ahead write (`writeOutcomeAhead`, `writeCreationAhead`) carries `consumedThrough`: the highest slot the delivery's log holds a committed event at when the workflow consumes the write (`consumedThroughNow`). It never decreases from one write to the next, it is below the slot the write takes, and a step's outcome names at least its own start. The World stores it on the event. `consumptionOrder` (`consumption-order.ts`) then gives the order the workflow consumes a log in, live and on every replay:
+A hook that allows speculative decisions, on a World that declares `capabilities.consumedThrough`, removes the difference instead. A hook allows them when it was created with `allowSpeculativeDecisions: true`, or when the app sets `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=1`, which covers every hook and every `AbortController` (`0` covers none; `getSpeculativeDecisionsMode`). There is no option on `AbortController` itself. Every run-ahead write (`writeOutcomeAhead`, `writeCreationAhead`) carries `consumedThrough`: the highest slot the delivery's log holds a committed event at when the workflow consumes the write (`consumedThroughNow`). It never decreases from one write to the next, it is below the slot the write takes, and a step's outcome names at least its own start. The World stores it on the event. `consumptionOrder` (`consumption-order.ts`) then gives the order the workflow consumes a log in, live and on every replay:
 
 - events are consumed in slot order, except that
 - an event without `consumedThrough` that sits above the mark of an event at a higher slot is consumed after that event, before the first marked event whose mark covers it, or last.
@@ -493,9 +493,10 @@ consumed as      1  2  3  4  6  5  7
 
 Slot 5 committed while the write that took slot 6 was in flight. Nothing is discarded and no step body runs twice: the events decided without the payload stay, and the payload is consumed after them.
 
-With the capability, and unless `WORKFLOW_RUN_AHEAD_LIVE_ORDER=0`:
+For those hooks:
 
-- open hooks do not make a boundary path-changing (`observeOutOfBandWriters({ replayFollowsLiveOrder })`), and no hook is sensitive for the hazard check;
+- an open one does not make a boundary path-changing (`observeOutOfBandWriters({ allowsSpeculativeDecisions })`, counted as `speculativeHookCount`), and is not sensitive for the hazard check;
+- marks are written from the first boundary that runs ahead beside such a hook, and for the rest of the delivery; under the app-wide default, from the start. That boundary first lets the speculative writes in flight settle: they carry no mark, and an unmarked speculative event has no real slot to be ordered by beside marked ones. A delivery that never meets such a hook writes no marks, and its log replays in slot order as before;
 - the delivery hands the workflow `consumptionOrder(log.events)`, not the log; everything else it derives from the log (open waits, step state, the hole check) reads slot order as before;
 - a displaced speculative write is still a repair, and the retained session then takes the reordered log as an extension: the payload sits after the events the session consumed, so it needs no admission below them.
 
@@ -1472,7 +1473,7 @@ On world-postgres the feed ends at a resume instead of delivering it, so the res
 
 #### Run-ahead and awaited hooks
 
-The orchestrator runs ahead only at an inert boundary. On a World that stores `consumedThrough`, open hooks leave a boundary inert on the node engine, because a replay consumes a hook event where the live run did (see [Run-ahead beside open hooks](#run-ahead-beside-open-hooks)). Elsewhere, a boundary is not inert while any open hook is awaited by workflow code, has unknown observation, or is a system (abort) hook. An unawaited hook is inert: on the node engine its payload is buffered and moves neither step results nor `Date.now()`, so its `hook_received` may land anywhere below speculative writes. The first `then()` on the hook marks it observed, and from that boundary on, the delivery drains its speculative writes before writing more. See [Run-ahead](#run-ahead).
+The orchestrator runs ahead only at an inert boundary. A hook that allows speculative decisions leaves a boundary inert on the node engine, because a replay consumes its events where the live run did (see [Run-ahead beside open hooks](#run-ahead-beside-open-hooks)). Otherwise a boundary is not inert while any open hook is awaited by workflow code, has unknown observation, or is a system (abort) hook. An unawaited hook is inert: on the node engine its payload is buffered and moves neither step results nor `Date.now()`, so its `hook_received` may land anywhere below speculative writes. The first `then()` on the hook marks it observed, and from that boundary on, the delivery drains its speculative writes before writing more. See [Run-ahead](#run-ahead).
 
 #### Hook conflicts
 
@@ -2079,11 +2080,15 @@ When a hazard stops run-ahead, a step whose body started ahead of its creation, 
 
 ### An SDK without `consumptionOrder` cannot replay a log with marks
 
-A run that ran ahead beside an open hook can hold an event another writer committed below marked events. An SDK from before `consumedThrough` replays that log in slot order and decides differently from what the log holds, which ends in `CORRUPTED_EVENT_LOG`. Runs on Vercel stay on the deployment that created them, so this needs a rollback of the deployment's own SDK, or a World without that pinning serving one run from two SDK versions. Nothing stamps the run for it: marks are written whenever the World declares the capability, at the run's existing spec version. Shipping this needs a spec version of its own, so that an older SDK refuses the run instead of replaying it.
+A run that ran ahead beside an open hook can hold an event another writer committed below marked events. An SDK from before `consumedThrough` replays that log in slot order and decides differently from what the log holds, which ends in `CORRUPTED_EVENT_LOG`. Runs on Vercel stay on the deployment that created them, so this needs a rollback of the deployment's own SDK, or a World without that pinning serving one run from two SDK versions. Nothing stamps the run for it: marks are written at the run's existing spec version, by any delivery that runs ahead beside a hook that allows speculative decisions. Shipping this needs a spec version of its own, so that an older SDK refuses the run instead of replaying it.
 
-### Live order covers hooks only, on the node engine, on Worlds that store the mark
+### A step can run and never be recorded, beside a hook that allows speculative decisions
 
-world-postgres stores no `consumedThrough` (its events table has no column for it) and does not declare the capability, QuickJS writes no marks, and a step running elsewhere or a wait about to come due still makes a boundary wait. Each keeps the behaviour it had.
+A step's body starts before its creation commits. If that write is lost (the World is unavailable) and a payload for the hook commits in the meantime, the redelivery replays the payload before the point the step was decided at, and may take another branch: the step that ran is in no log, and nothing retries or compensates it. Beside a hook that does not allow speculative decisions the creation is awaited, so a lost write starts nothing. A `maxRetries: 0` step never starts ahead. This is why the behaviour is opt-in (`live-order.runtime.test.ts` reproduces it).
+
+### Live order covers hooks only, on the node engine
+
+QuickJS writes no marks, and a step running elsewhere or a wait about to come due still makes a boundary wait. Each keeps the behaviour it had.
 
 QuickJS also does not read marks. A run's engine is the one stamped on it at `start()`, or, for a run with no stamp, whatever `WORKFLOW_VM` says on the handler. A run with no stamp that ran ahead beside a hook on the node engine, and is then replayed by a handler switched to `WORKFLOW_VM=quickjs`, is replayed in slot order and diverges. Not handled: QuickJS has to consume in `consumptionOrder` too, or refuse such a log.
 

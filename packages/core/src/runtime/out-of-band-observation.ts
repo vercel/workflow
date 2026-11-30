@@ -152,6 +152,13 @@ export interface OutOfBandObservation {
   /** Open `AbortController` system hooks: always path-changing. */
   abortSignalHookCount: number;
   /**
+   * Open hooks that would be path-changing (awaited, of unknown observation,
+   * or an `AbortController`'s) and allow speculative decisions: counted in
+   * none of the three counts above. A boundary that is inert with one of
+   * these open relies on `consumedThrough`.
+   */
+  speculativeHookCount: number;
+  /**
    * Open SDK-internal hooks of any kind (`AbortController` signals and the
    * child-run completion hook), for telemetry. A superset of
    * {@link abortSignalHookCount}. The completion hook is path-changing only
@@ -203,18 +210,20 @@ export function observeOutOfBandWriters(input: {
   /** Whether an open wait is due within run-ahead's wait window (`getRunAheadWaitWindowEndMs`). */
   waitDue: boolean;
   /**
-   * Replay consumes another writer's event where the live run did
-   * (`spec9/consumption-order.ts`), so a hook event landing below writes in
-   * flight changes no decision already taken: open hooks do not make the
-   * boundary path-changing, whoever awaits them.
+   * Hooks that allow speculative decisions (`allowSpeculativeDecisions`, or
+   * the app-wide default), where the run's writes carry `consumedThrough`:
+   * a replay consumes such a hook's event where the live run did
+   * (`spec9/consumption-order.ts`), so it does not make the boundary
+   * path-changing, whoever awaits it.
    */
-  replayFollowsLiveOrder?: boolean;
+  allowsSpeculativeDecisions?: (hook: QueueItem & { type: 'hook' }) => boolean;
 }): OutOfBandObservation {
   let observedHookCount = 0;
   let unobservedHookCount = 0;
   let unknownHookCount = 0;
   let abortSignalHookCount = 0;
   let systemHookCount = 0;
+  let speculativeHookCount = 0;
   let externalStepCount = 0;
   for (const item of input.items) {
     if (item.type === 'step') {
@@ -226,7 +235,13 @@ export function observeOutOfBandWriters(input: {
     // A hook this suspension disposes is closed by its own write.
     if (item.type !== 'hook' || item.disposed) continue;
     if (item.isSystem) systemHookCount++;
-    if (isAlwaysObservedHook(item)) {
+    const pathChanging =
+      isAlwaysObservedHook(item) ||
+      input.observedHookIds === undefined ||
+      input.observedHookIds.has(item.correlationId);
+    if (pathChanging && input.allowsSpeculativeDecisions?.(item) === true) {
+      speculativeHookCount++;
+    } else if (isAlwaysObservedHook(item)) {
       // An `AbortController` hook: `signal.aborted` and abort listeners are
       // read synchronously, with no `then` to observe.
       abortSignalHookCount++;
@@ -246,11 +261,11 @@ export function observeOutOfBandWriters(input: {
     systemHookCount,
     externalStepCount,
     waitDue: input.waitDue,
+    speculativeHookCount,
     inert:
-      (input.replayFollowsLiveOrder === true ||
-        (observedHookCount === 0 &&
-          unknownHookCount === 0 &&
-          abortSignalHookCount === 0)) &&
+      observedHookCount === 0 &&
+      unknownHookCount === 0 &&
+      abortSignalHookCount === 0 &&
       externalStepCount === 0 &&
       !input.waitDue,
   };

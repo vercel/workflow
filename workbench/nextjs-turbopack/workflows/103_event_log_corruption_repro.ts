@@ -35,6 +35,11 @@ import {
 
 interface StormInput {
   token: string;
+  /** Whether the run's hooks allow speculative decisions
+   *  (`allowSpeculativeDecisions`): the orchestrator then runs ahead of its
+   *  writes while they are awaited. The harness sets it on every other run,
+   *  so each scenario races both behaviours. */
+  speculative?: boolean;
   rounds?: number;
   width?: number;
   watchdogMs?: number;
@@ -221,7 +226,10 @@ export async function stepStormReproWorkflow(
   // `hook_received` events written with no snapshot behind them — the
   // out-of-band write the guard was built for, and the same shape as a sandbox
   // callback arriving after its watchdog already fired.
-  const pokeHook = createHook<WakePayload>({ token: `${input.token}:poke` });
+  const pokeHook = createHook<WakePayload>({
+    token: `${input.token}:poke`,
+    allowSpeculativeDecisions: input.speculative === true,
+  });
 
   try {
     for (let round = 0; round < config.rounds; round += 1) {
@@ -344,6 +352,7 @@ export async function hookStormReproWorkflow(
     const hooks = Array.from({ length: config.width }, (_, index) =>
       createHook<WakePayload>({
         token: `${input.token}:${round}:${index}`,
+        allowSpeculativeDecisions: input.speculative === true,
       })
     );
 
@@ -467,6 +476,7 @@ export async function blockedBranchReproWorkflow(
     const hooks = Array.from({ length: config.width }, (_, index) =>
       createHook<WakePayload>({
         token: `${input.token}:${round}:${index}`,
+        allowSpeculativeDecisions: input.speculative === true,
       })
     );
 
@@ -571,6 +581,11 @@ export async function blockedBranchReproWorkflow(
 
 interface WakeLoopInput {
   token: string;
+  /** Whether the run's hooks allow speculative decisions
+   *  (`allowSpeculativeDecisions`): the orchestrator then runs ahead of its
+   *  writes while they are awaited. The harness sets it on every other run,
+   *  so each scenario races both behaviours. */
+  speculative?: boolean;
   /** Wakes carrying `fresh: true` to process before returning. */
   wakes?: number;
   /** The heartbeat sleep raced against the hook read. */
@@ -738,8 +753,14 @@ export async function wakeLoopReproWorkflow(
 
   // A second hook the workflow never reads, as the production run had: it
   // keeps a live consumer with no waiter in the replay.
-  const abortHook = createHook<unknown>({ token: `${input.token}:abort` });
-  const wake = createHook<WakeLoopPayload>({ token: input.token });
+  const abortHook = createHook<unknown>({
+    token: `${input.token}:abort`,
+    allowSpeculativeDecisions: input.speculative === true,
+  });
+  const wake = createHook<WakeLoopPayload>({
+    token: input.token,
+    allowSpeculativeDecisions: input.speculative === true,
+  });
   const iterator = wake[Symbol.asyncIterator]();
 
   const cycle = async (cause: WakeLoopCause): Promise<boolean> => {
@@ -825,6 +846,11 @@ export async function wakeLoopReproWorkflow(
 
 interface DagRunnerInput {
   token: string;
+  /** Whether the run's hooks allow speculative decisions
+   *  (`allowSpeculativeDecisions`): the orchestrator then runs ahead of its
+   *  writes while they are awaited. The harness sets it on every other run,
+   *  so each scenario races both behaviours. */
+  speculative?: boolean;
   /** Nodes in the DAG. Every node runs the same four-step chain. */
   nodes?: number;
   /** Ready-set width: how many nodes are in flight at once. Above the inline
@@ -1011,6 +1037,7 @@ export async function dagRunnerReproWorkflow(
   const bind = async (name: string) => {
     const hook = createHook<WorkerCallbackPayload>({
       token: `${input.token}:${name}`,
+      allowSpeculativeDecisions: input.speculative === true,
     });
     hooks.push(hook);
     const conflict = await hook.getConflict();

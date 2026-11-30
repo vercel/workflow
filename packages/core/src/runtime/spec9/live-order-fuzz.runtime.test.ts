@@ -220,6 +220,8 @@ beforeEach(() => {
   bodies = [];
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   vi.stubEnv('VERCEL_URL', 'live-order-fuzz.example.test');
+  // The workflow keeps an `AbortController` open, so the app-wide default.
+  vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
 });
 afterEach(() => {
   vi.unstubAllEnvs();

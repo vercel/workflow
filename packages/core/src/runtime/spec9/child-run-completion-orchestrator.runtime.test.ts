@@ -133,17 +133,13 @@ const slowOutcomes = {
 
 async function run(
   body: string,
-  {
-    untilSteps = false,
-    holdMs = RUN_AHEAD_HOLD_MS,
-    consumedThrough = true,
-  } = {}
+  { untilSteps = false, holdMs = RUN_AHEAD_HOLD_MS } = {}
 ) {
   outcomeHoldMs = holdMs;
   const setup = await setupOrchestratorRun(
     workflowCode(body),
     [STEPS],
-    { ...slowOutcomes, consumedThrough },
+    slowOutcomes,
     'node'
   );
   currentWorld = setup.world;
@@ -211,21 +207,17 @@ describe('spec 9 run-ahead beside a child run (node engine)', () => {
       return n;
     `;
 
-  it('drains while the workflow is actually waiting on the child, on a World without consumedThrough', async () => {
+  it('drains while the workflow is actually waiting on the child', async () => {
     // The child's completion schedules `readReturnValue` at whichever
-    // boundary it lands on, so every boundary of the wait is path-changing
-    // where a replay has only slot order to go by.
-    await run(waitingOnChild, {
-      untilSteps: true,
-      holdMs: DRAIN_HOLD_MS,
-      consumedThrough: false,
-    });
+    // boundary it lands on, so every boundary of the wait is path-changing.
+    await run(waitingOnChild, { untilSteps: true, holdMs: DRAIN_HOLD_MS });
     expect(unconfirmed).toEqual(DRAINED);
   });
 
-  it('runs ahead while the workflow is waiting on the child, on a World that stores consumedThrough', async () => {
+  it('runs ahead while the workflow is waiting on the child, where the app allows speculative decisions', async () => {
     // A replay consumes the child's completion where the live run did
     // (`./consumption-order.ts`), so the boundary runs ahead.
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
     await run(waitingOnChild, { untilSteps: true });
     // The first boundary also starts the wait on the child, so not every
     // body starts ahead; the loop's later ones do.

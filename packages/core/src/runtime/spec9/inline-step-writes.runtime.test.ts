@@ -377,22 +377,23 @@ describe.each([
     expect(stepMessagesOf(world)).toEqual([]);
   });
 
-  // On a World that stores `consumedThrough` the node engine runs ahead
+  // Where the app allows speculative decisions the node engine runs ahead
   // beside an awaited hook: the workflow consumes the step's outcome when the
   // body returns, before it can know of the payload, and every replay
-  // consumes the two in that order too (`./consumption-order.ts`). Without
-  // it the outcome waits for its commit, and slot order decides.
+  // consumes the two in that order too (`./consumption-order.ts`). Otherwise
+  // the outcome waits for its commit, and slot order decides.
   it.each([
-    { consumedThrough: false, winner: 'hook' },
-    { consumedThrough: true, winner: engine === 'node' ? 'step' : 'hook' },
-  ])('consumes an out-of-band event that landed below an inline outcome in the order every replay does (consumedThrough $consumedThrough)', async ({
-    consumedThrough,
+    { speculative: false, winner: 'hook' },
+    { speculative: true, winner: engine === 'node' ? 'step' : 'hook' },
+  ])('consumes an out-of-band event that landed below an inline outcome in the order every replay does (speculative decisions $speculative)', async ({
+    speculative,
     winner,
   }) => {
+    if (speculative) vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
     const { world, runId, start } = await setupOrchestratorRun(
       hookRaceWorkflow,
       [],
-      { consumedThrough },
+      {},
       engine
     );
     vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
@@ -426,7 +427,7 @@ describe.each([
     expect(calls.iw_gated).toBe(1);
 
     // A cold replay of the committed log settles the race the same way.
-    const cold = new AppendOnlyWorld({ consumedThrough });
+    const cold = new AppendOnlyWorld();
     const run = await world.asWorld().runs.get(runId);
     cold.seedLog(
       { ...run, status: 'running' },

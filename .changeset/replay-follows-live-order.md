@@ -2,7 +2,8 @@
 '@workflow/core': patch
 '@workflow/world': patch
 '@workflow/world-local': patch
+'@workflow/world-postgres': patch
 '@workflow/world-vercel': patch
 ---
 
-Run inline steps ahead of their writes while a workflow awaits a hook or holds an open `AbortController`, on Worlds that store `consumedThrough`.
+Add `allowSpeculativeDecisions` to `createHook()` and `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`, which let steps start ahead of their event writes while a workflow awaits a hook.

@@ -279,6 +279,26 @@ Senders on an older SDK release are not redirected. A `resumeHook()` from a depl
 Webhook requests are not redirected either. [`resumeWebhook()`](/docs/api-reference/workflow-api/resume-webhook) streams the request body once, and buffering a copy of every webhook body on the chance that its token is being taken over at that moment would be a cost paid by everyone who never uses this option. A webhook delivery that lands inside the handoff window fails with a retryable error naming the takeover; nothing is delivered anywhere, and the sender's retry reaches the new owner. A forced `createHook()` can take over a token that a webhook holds, but the token then belongs to a Hook that is not a webhook, so `resumeWebhook()` answers every later request for it as not found, exactly as it does for any `createHook()` token, and never redirects one into it.
 </Callout>
 
+### Keep starting steps while the hook is awaited
+
+By default, a workflow that is awaiting a hook waits for each step's events to be written before it starts the next step. `allowSpeculativeDecisions` removes that wait for this hook. Read [Speculative decisions](/docs/foundations/hooks#speculative-decisions) for how a payload is then ordered and for [what you give up](/docs/foundations/hooks#what-you-give-up).
+
+```typescript lineNumbers
+import { createHook } from "workflow";
+
+export async function sessionWorkflow(sessionId: string) {
+  "use workflow";
+
+  const inbox = createHook<{ text: string }>({
+    token: `inbox:${sessionId}`,
+    allowSpeculativeDecisions: true, // [!code highlight]
+  });
+
+  const first = await inbox;
+  return first.text;
+}
+```
+
 ### Waiting for multiple payloads
 
 You can also wait for multiple payloads by using the `for await...of` syntax.

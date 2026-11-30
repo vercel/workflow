@@ -77,6 +77,18 @@ registerStepFunction(
   }
 );
 
+/** The branch steps whose body ran, in order. */
+let branchBodies: string[] = [];
+for (const [name, value] of [
+  ['lo_branch_a', 'a'],
+  ['lo_branch_b', 'b'],
+] as const) {
+  registerStepFunction(name, async () => {
+    branchBodies.push(name);
+    return value;
+  });
+}
+
 /** What a step adds once its signal fired, against 1 before. */
 const ABORTED_INCREMENT = 100;
 /** Per `lo_slow` body: how long it ran, and whether its signal fired. */
@@ -212,6 +224,7 @@ function facts(
 
 beforeEach(() => {
   bodies = [];
+  branchBodies = [];
   unconfirmedAtStart = [];
   slowRuns = [];
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
@@ -224,7 +237,216 @@ afterEach(() => {
   currentWorld = undefined;
 });
 
+// A workflow that awaits its inbox hook for the whole run, with no
+// `AbortController`. `flagged` sets `allowSpeculativeDecisions` on the hook;
+// `warmup` steps run before the hook exists.
+const inboxWorkflow = `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("lo_effect");
+  const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+  async function workflow(limit, flagged, warmup, withController) {
+    let n = 0;
+    for (let i = 0; i < warmup; i++) n = await step(n);
+    const hook = createHook({ token: ${JSON.stringify(TOKEN)}, allowSpeculativeDecisions: flagged });
+    const controller = withController ? new AbortController() : undefined;
+    let stop = false;
+    const got = [];
+    (async () => {
+      for await (const payload of hook) { got.push(payload.id); stop = true; }
+    })();
+    while (!stop && n < limit) n = await step(n);
+    return [n, got, controller ? controller.signal.aborted : null];
+  }${registerWorkflow()}`;
+
+describe('allowSpeculativeDecisions on a hook (node engine)', () => {
+  async function run(
+    args: [
+      limit: number,
+      flagged: boolean,
+      warmup: number,
+      controller: boolean,
+    ],
+    injectAfter: number
+  ) {
+    const info = vi.spyOn(runtimeLogger, 'info');
+    const error = vi.spyOn(console, 'error');
+    let injected = false;
+    const { world, runId } = await setupOrchestratorRun(inboxWorkflow, args, {
+      async beforeCreate(data: { eventType: string }) {
+        if (data.eventType !== 'step_completed') return;
+        await new Promise((r) => setTimeout(r, WRITE_MS));
+        if (
+          !injected &&
+          inboxHookId(world) !== undefined &&
+          eventsOf(world, 'step_completed').length >= injectAfter
+        ) {
+          injected = true;
+          await resumeInbox(world, runId, 'm1');
+        }
+      },
+    });
+    currentWorld = world;
+    await world.runUntilIdle();
+    const live = (await runResult(world)) as [number, string[], unknown];
+    const f = facts(world, info, error);
+    // Bodies that started ahead of an unconfirmed outcome once the hook was
+    // open.
+    const hookAt = world.events.findIndex(
+      (e) => e.eventType === 'hook_created'
+    );
+    const stepsBeforeHook = world.events
+      .slice(0, hookAt)
+      .filter((e) => e.eventType === 'step_started').length;
+    const aheadBesideHook = Math.max(
+      0,
+      ...unconfirmedAtStart.slice(stepsBeforeHook + 1)
+    );
+    const firstMark = world.events.findIndex(
+      (e) => e.consumedThrough !== undefined
+    );
+    const cold = await coldReplay(world, inboxWorkflow);
+    expect(eventsOf(world, 'run_failed')).toHaveLength(0);
+    expect(eventsOf(cold, 'run_failed')).toHaveLength(0);
+    expect(await runResult(cold)).toEqual(live);
+    expect(
+      f.stops + f.corruption + f.unrecordedBodies + f.duplicateStarts
+    ).toBe(0);
+    return { live, f, aheadBesideHook, firstMark, hookAt };
+  }
+
+  it('runs ahead beside a hook that allows it, and replays a payload where the live run saw it', async () => {
+    const { live, f, aheadBesideHook } = await run([50, true, 0, false], 3);
+    expect(live[1]).toEqual(['m1']);
+    expect(aheadBesideHook).toBeGreaterThan(0);
+    expect(f.marked).toBeGreaterThan(0);
+    expect(f.consumedBeforePayload).toBeGreaterThan(0);
+  });
+
+  it('waits for its writes beside a hook that does not, and writes no marks', async () => {
+    const { live, f, aheadBesideHook } = await run([50, false, 0, false], 3);
+    expect(live[1]).toEqual(['m1']);
+    expect(aheadBesideHook).toBe(0);
+    expect(f.marked).toBe(0);
+  });
+
+  it('starts writing marks at the first boundary beside the hook, after the writes in flight settled', async () => {
+    // The warm-up steps run ahead with no hook open, unmarked as on a run
+    // that never opts in. No unmarked run-ahead event may be in flight once
+    // marked ones are.
+    const WARMUP = 6;
+    const { live, f, aheadBesideHook, firstMark, hookAt } = await run(
+      [50, true, WARMUP, false],
+      WARMUP + 3
+    );
+    expect(live[1]).toEqual(['m1']);
+    expect(aheadBesideHook).toBeGreaterThan(0);
+    expect(f.marked).toBeGreaterThan(0);
+    expect(firstMark).toBeGreaterThan(hookAt);
+    expect(Math.max(...unconfirmedAtStart.slice(0, WARMUP))).toBeGreaterThan(0);
+  });
+
+  it('waits beside an open AbortController, which the hook option does not cover', async () => {
+    const { aheadBesideHook, f } = await run([50, true, 0, true], 3);
+    expect(aheadBesideHook).toBe(0);
+    expect(f.marked).toBe(0);
+  });
+
+  it('runs ahead beside every hook and controller under the app-wide default', async () => {
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+    const { aheadBesideHook, f } = await run([50, false, 0, true], 3);
+    expect(aheadBesideHook).toBeGreaterThan(0);
+    expect(f.marked).toBeGreaterThan(0);
+  });
+
+  it('waits beside a hook that allows it when the app turns the option off', async () => {
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '0');
+    const { aheadBesideHook, f } = await run([50, true, 0, false], 3);
+    expect(aheadBesideHook).toBe(0);
+    expect(f.marked).toBe(0);
+  });
+});
+
+// The cost of the option. A step's body starts before its creation commits;
+// if that write is lost and a payload is recorded meanwhile, the retry takes
+// the branch the payload selects, and the step that ran is in no log.
+describe('a step whose creation is lost beside a payload (node engine)', () => {
+  const branchWorkflow = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
+  const warm = useStep("lo_effect"), a = useStep("lo_branch_a"), b = useStep("lo_branch_b");
+  const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+  async function workflow(flagged) {
+    const hook = createHook({ token: ${JSON.stringify(TOKEN)}, allowSpeculativeDecisions: flagged });
+    let foo = false;
+    hook.then(() => { foo = true; });
+    let n = 0;
+    for (let i = 0; i < 2; i++) n = await warm(n);
+    return foo ? ["b", await b(n)] : ["a", await a(n)];
+  }${registerWorkflow()}`;
+
+  async function run(flagged: boolean) {
+    let outage = true;
+    const { world, runId, start } = await setupOrchestratorRun(
+      branchWorkflow,
+      [flagged],
+      {
+        async beforeCreate(data: {
+          eventType: string;
+          eventData?: { stepName?: string };
+        }) {
+          if (data.eventType === 'step_completed') {
+            await new Promise((r) => setTimeout(r, WRITE_MS));
+          }
+          // The write that creates step A is lost, and a payload for the
+          // hook is recorded in the meantime.
+          if (
+            outage &&
+            data.eventType === 'step_started' &&
+            data.eventData?.stepName === 'lo_branch_a'
+          ) {
+            outage = false;
+            await resumeInbox(world, runId, 'm1');
+            throw new Error('event store unavailable');
+          }
+        },
+      }
+    );
+    currentWorld = world;
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await world.deliver(start).catch(() => {});
+    if (!world.held.some((held) => held.messageId === start.messageId)) {
+      world.held.push({ ...start, deliveryCount: 2 });
+    }
+    await world.runUntilIdle();
+    error.mockRestore();
+    const recorded = new Set(
+      eventsOf(world, 'step_started').map((e) => dataOf(e)?.stepName)
+    );
+    return { result: await runResult(world), recorded };
+  }
+
+  it('runs and never records it where the hook allows speculative decisions', async () => {
+    const { result, recorded } = await run(true);
+    expect(result).toEqual(['b', 'b']);
+    expect(branchBodies).toEqual(['lo_branch_a', 'lo_branch_b']);
+    expect(recorded.has('lo_branch_a')).toBe(false);
+  });
+
+  it('runs no step it does not record where the hook does not', async () => {
+    // The body waits for its creation, so the lost write started nothing.
+    // The retry creates the step again and runs it once. (The payload
+    // committed after the step result the branch depends on, so the branch
+    // is still A.)
+    const { result, recorded } = await run(false);
+    expect(result).toEqual(['a', 'a']);
+    expect(branchBodies).toEqual(['lo_branch_a']);
+    expect(recorded.has('lo_branch_a')).toBe(true);
+  });
+});
+
 describe('run-ahead beside an awaited hook, with consumedThrough (node engine)', () => {
+  // The pump's `AbortController` is open at every boundary, so these run
+  // under the app-wide default.
+  beforeEach(() => {
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+  });
+
   it.each([
     2, 3, 5,
   ])('a payload that lands below speculative writes after outcome %i is consumed after them, live and on replay', async (at) => {

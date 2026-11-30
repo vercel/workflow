@@ -472,18 +472,24 @@ export function getDeploymentMismatchMaxRetries(): number {
 }
 
 /**
- * Whether the orchestrator may run ahead at a boundary where another
- * writer's event can land below its writes in flight (an awaited hook's
- * payload, an `AbortController` receipt), on a World that stores
- * `consumedThrough` (`WorldCapabilities.consumedThrough`). Each run-ahead
- * write then records how far the workflow had consumed the log, and a replay
- * consumes the other writer's event where the live run did
- * (`spec9/consumption-order.ts`). `WORKFLOW_RUN_AHEAD_LIVE_ORDER=0` turns it
- * off: such a boundary then waits for its writes, as on a World without the
- * capability. Logs already written with marks replay by them either way.
+ * Which hooks let the orchestrator make decisions ahead of its writes while
+ * they are open (`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`):
+ *
+ * - unset: the hooks created with `allowSpeculativeDecisions: true`;
+ * - `1` or `true`: every hook, and every `AbortController`;
+ * - `0` or `false`: none, whatever a hook asks for.
+ *
+ * It applies on a World that stores `consumedThrough`
+ * (`WorldCapabilities.consumedThrough`): each run-ahead write then records
+ * how far the orchestrator's log reached, and a replay consumes another
+ * writer's event where the live run did (`spec9/consumption-order.ts`).
+ * Logs already written with marks replay by them whatever this says.
  */
-export function isRunAheadLiveOrderEnabled(): boolean {
-  return process.env.WORKFLOW_RUN_AHEAD_LIVE_ORDER !== '0';
+export function getSpeculativeDecisionsMode(): 'per-hook' | 'all' | 'none' {
+  const raw = process.env.WORKFLOW_ALLOW_SPECULATIVE_DECISIONS;
+  if (raw === '1' || raw === 'true') return 'all';
+  if (raw === '0' || raw === 'false') return 'none';
+  return 'per-hook';
 }
 
 /** Default {@link getRunAheadDepth}. */

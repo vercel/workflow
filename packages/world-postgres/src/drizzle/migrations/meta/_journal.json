@@ -239,6 +239,13 @@
       "when": 1790553600000,
       "tag": "0033_add_rate_limits",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1790640000000,
+      "tag": "0034_add_event_consumed_through",
+      "breakpoints": true
     }
   ]
 }

@@ -88,8 +88,8 @@ import {
   getReplayDivergenceMaxRetries,
   getRunAheadDepth,
   getRunAheadWaitWindowEndMs,
+  getSpeculativeDecisionsMode,
   isOptimisticInlineStartExplicitlyDisabled,
-  isRunAheadLiveOrderEnabled,
   isTurboEnabled,
   isTurboFirstDeliveryAgeAdmitted,
   MAX_BATCH_EVENTS,
@@ -2638,16 +2638,45 @@ async function runDelivery(
         ? 0
         : getRunAheadDepth();
     /**
-     * Whether this delivery's run-ahead writes carry
-     * `consumedThrough`: the World stores it, so a replay
-     * consumes another writer's event that lands below them
-     * where this delivery did (`./consumption-order.ts`). A
-     * boundary with open hooks then runs ahead too.
+     * Which hooks allow speculative decisions in this app
+     * (`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`), read once per
+     * delivery.
      */
-    const liveOrder = (): boolean =>
+    const speculativeDecisionsMode = getSpeculativeDecisionsMode();
+    /**
+     * Whether this delivery may order its log by
+     * `consumedThrough`: the World stores it, so a replay
+     * consumes another writer's event that lands below
+     * run-ahead writes where this delivery did
+     * (`./consumption-order.ts`).
+     */
+    const liveOrderAvailable = (): boolean =>
       world.capabilities?.consumedThrough === true &&
-      isRunAheadLiveOrderEnabled() &&
+      speculativeDecisionsMode !== 'none' &&
       !isRunAheadLiveOrderDisabledFor(world);
+    /**
+     * Whether an open hook lets a boundary run ahead although
+     * its events can change the workflow's path: every hook
+     * under the app-wide default, otherwise one created with
+     * `allowSpeculativeDecisions`.
+     */
+    const allowsSpeculativeDecisions = (hook: {
+      allowSpeculativeDecisions?: boolean;
+    }): boolean =>
+      liveOrderAvailable() &&
+      (speculativeDecisionsMode === 'all' ||
+        hook.allowSpeculativeDecisions === true);
+    /**
+     * Whether this delivery's run-ahead writes carry
+     * `consumedThrough`. On from the start under the app-wide
+     * default; otherwise from the first boundary that runs
+     * ahead beside a hook that allows it, which first lets
+     * the speculative writes in flight settle: a log must not
+     * hold an unmarked speculative event beside marked ones
+     * (the unmarked one has no real slot to be ordered by).
+     * A delivery that never meets such a hook writes no marks.
+     */
+    let marksOn = liveOrderAvailable() && speculativeDecisionsMode === 'all';
     /**
      * Inline steps whose body wrote an event to this run's log
      * itself: a step-initiated abort, or `resumeHook()` on a
@@ -2681,7 +2710,7 @@ async function runDelivery(
      * before the step's creation.
      */
     const consumedThroughNow = (atLeast = 0): { consumedThrough?: number } => {
-      if (!liveOrder()) return {};
+      if (!marksOn) return {};
       lastConsumedThrough = Math.max(
         lastConsumedThrough,
         slotSnapshot().eventCount ?? 0,
@@ -4079,12 +4108,11 @@ async function runDelivery(
         Date.now(),
         inlineDeadlineMs
       );
-      const replayFollowsLiveOrder = liveOrder();
       const observation = observeOutOfBandWriters({
         items: suspension.items,
         observedHookIds: suspension.observedHookIds,
         selfExecutedStepIds: selfStepIds,
-        replayFollowsLiveOrder,
+        allowsSpeculativeDecisions,
         waitDue:
           openWaits(replayedEvents).some(
             (wait) => wait.resumeAtMs <= waitWindowEndMs
@@ -4126,15 +4154,23 @@ async function runDelivery(
             ),
             observedHookIds: suspension.observedHookIds,
             selfStepIds,
-            replayFollowsLiveOrder,
+            allowsSpeculativeDecisions,
           });
         } else if (runAheadDepth > 0) {
           runAheadStats.drained++;
         }
         recordRunAheadSpan();
       }
+      // The first boundary that is inert only because a hook
+      // allows speculative decisions turns the marks on. The
+      // writes in flight carry none, so they settle first,
+      // like at a boundary that is not inert.
+      const turnsMarksOn =
+        boundaryRunAhead !== undefined &&
+        observation.speculativeHookCount > 0 &&
+        !marksOn;
       if (
-        !observation.inert &&
+        (!observation.inert || turnsMarksOn) &&
         (speculationsBySlot.size > 0 || runAheadRepair)
       ) {
         if ((await drainRunAhead()) === 'repair') {
@@ -4148,6 +4184,10 @@ async function runDelivery(
           return { type: 'continue', retainSession: true };
         }
       }
+      // No write is in flight here, and none is made before
+      // this boundary's own: every run-ahead write from now on
+      // carries a mark.
+      if (turnsMarksOn) marksOn = true;
       let hookResult: Awaited<ReturnType<typeof handleSuspension>> | undefined;
       if (otherItems.length > 0) {
         try {
