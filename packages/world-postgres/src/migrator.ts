@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { readMigrationFiles } from 'drizzle-orm/migrator';
-import type { Pool } from 'pg';
+import { type MigrationMeta, readMigrationFiles } from 'drizzle-orm/migrator';
+import type { Pool, PoolClient } from 'pg';
 
 /** Where drizzle-kit and every earlier release recorded applied migrations. */
 export const MIGRATIONS_SCHEMA = 'workflow_drizzle';
@@ -51,45 +51,21 @@ export async function migrate(
   const journal: { entries: { tag: string; when: number }[] } = JSON.parse(
     readFileSync(join(migrationsFolder, 'meta', '_journal.json'), 'utf8')
   );
-  const table = `"${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}"`;
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     try {
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
-        `${MIGRATIONS_SCHEMA}.${MIGRATIONS_TABLE}`,
-      ]);
-      await client.query(`CREATE SCHEMA IF NOT EXISTS "${MIGRATIONS_SCHEMA}"`);
-      await client.query(
-        `CREATE TABLE IF NOT EXISTS ${table} (
-          id SERIAL PRIMARY KEY,
-          hash text NOT NULL,
-          created_at bigint
-        )`
-      );
-      const { rows } = await client.query<{ created_at: string | null }>(
-        `SELECT created_at FROM ${table}`
-      );
-      const recorded = new Set(rows.map((row) => Number(row.created_at)));
-
+      const recorded = await lockAndReadRecorded(client);
       const applied: string[] = [];
       for (const [index, migration] of migrations.entries()) {
         if (recorded.has(migration.folderMillis)) continue;
-        for (const statement of migration.sql) {
-          if (statement.trim() === '') continue;
-          await client.query(statement);
-        }
-        await client.query(
-          `INSERT INTO ${table} (hash, created_at) VALUES ($1, $2)`,
-          [migration.hash, migration.folderMillis]
-        );
+        const name =
+          journal.entries[index]?.tag ?? String(migration.folderMillis);
+        await apply(client, migration, name);
         recorded.add(migration.folderMillis);
-        applied.push(
-          journal.entries[index]?.tag ?? String(migration.folderMillis)
-        );
+        applied.push(name);
       }
-
       await client.query('COMMIT');
       return { applied };
     } catch (error) {
@@ -99,4 +75,51 @@ export async function migrate(
   } finally {
     client.release();
   }
+}
+
+const TABLE = `"${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}"`;
+
+/**
+ * Takes the migration lock, creates the migrations table if this is a new
+ * database, and returns the `created_at` of every recorded migration.
+ */
+async function lockAndReadRecorded(client: PoolClient): Promise<Set<number>> {
+  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+    `${MIGRATIONS_SCHEMA}.${MIGRATIONS_TABLE}`,
+  ]);
+  await client.query(`CREATE SCHEMA IF NOT EXISTS "${MIGRATIONS_SCHEMA}"`);
+  await client.query(
+    `CREATE TABLE IF NOT EXISTS ${TABLE} (
+      id SERIAL PRIMARY KEY,
+      hash text NOT NULL,
+      created_at bigint
+    )`
+  );
+  const { rows } = await client.query<{ created_at: string | null }>(
+    `SELECT created_at FROM ${TABLE}`
+  );
+  return new Set(rows.map((row) => Number(row.created_at)));
+}
+
+/** Runs one migration's statements and records it the way drizzle does. */
+async function apply(
+  client: PoolClient,
+  migration: MigrationMeta,
+  name: string
+): Promise<void> {
+  for (const statement of migration.sql) {
+    if (statement.trim() === '') continue;
+    try {
+      await client.query(statement);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Migration ${name} failed: ${message}`, {
+        cause: error,
+      });
+    }
+  }
+  await client.query(
+    `INSERT INTO ${TABLE} (hash, created_at) VALUES ($1, $2)`,
+    [migration.hash, migration.folderMillis]
+  );
 }
