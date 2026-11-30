@@ -2,23 +2,24 @@
 title: Self-hosting the web UI
 description: Run the observability web UI next to a self-hosted World, and protect it with a JWT from your proxy or an OpenID Connect sign-in.
 type: guide
-summary: Deploy @workflow/web as a container or Kubernetes Deployment and configure its authentication.
-prerequisites:
-  - /worlds/postgres
+summary: Deploy @workflow/web as a server or an embedded handler and configure its authentication.
 related:
   - /docs/observability
   - /docs/configuration/cli-and-web-ui
+  - /worlds/postgres
 ---
 
-The [observability](/docs/observability) web UI ships as `@workflow/web`. On a self-hosted World such as the [Postgres World](/worlds/postgres), you run it yourself: a server process that reads the same database as your application, and serves the UI to browsers.
+The [observability](/docs/observability) web UI ships as `@workflow/web`. With a self-hosted World, you run it yourself: a server process that reads the same storage as your application through its World, and serves the UI to browsers.
 
-Anyone the UI lets in can read every run, including inputs and outputs, and can cancel, recreate, re-enqueue and wake runs and resume hooks unless it is read-only. The Postgres World stores that data unencrypted (see [Data at rest](/worlds/postgres#data-at-rest)). Every user acts with the server's own database credentials.
+Anyone the UI lets in can read every run, including inputs and outputs, and can cancel, recreate, re-enqueue and wake runs and resume hooks unless it is read-only. Every user acts with the server's own World credentials.
+
+For the Postgres World and its Helm chart, see [Postgres World and Kubernetes](#postgres-world-and-kubernetes) at the end of this page.
 
 ## Who can reach it
 
-Without configuration, the UI serves **loopback clients only**. The client's socket address must be loopback, and the `Host` header must name `localhost`, a `*.localhost` name, `127.0.0.1` or `[::1]`. A browser on the same machine and `kubectl port-forward` work; any other client gets a `403`.
+Without configuration, the UI serves **loopback clients only**. The client's socket address must be loopback, and the `Host` header must name `localhost`, a `*.localhost` name, `127.0.0.1` or `[::1]`. A browser on the same machine and port forwarding into it (an SSH tunnel, `kubectl port-forward`) work; any other client gets a `403`.
 
-In a container, a published port reaches the server from the container network's gateway address, not from loopback, so `docker run -p 3456:3456` answers `403` too; run `kubectl port-forward` or `docker exec` from inside, or configure authentication.
+In a container, a published port reaches the server from the container network's gateway address, not from loopback, so `docker run -p 3456:3456` answers `403` too; forward a port into the container, or configure authentication.
 
 To serve other clients, set `WORKFLOW_WEB_AUTH`:
 
@@ -32,19 +33,17 @@ The server refuses to start when the configuration is incomplete or invalid: an 
 
 ## Running the server
 
-The UI needs `@workflow/web` and your World's package installed in the same project, and the World's environment variables:
+The UI needs `@workflow/web` and your World's package installed in the same project, `WORKFLOW_TARGET_WORLD` naming that package, and the World's own environment variables:
 
 ```bash
-npm i @workflow/web @workflow/world-postgres
+npm i @workflow/web <your World package>
 
-WORKFLOW_TARGET_WORLD=@workflow/world-postgres \
-WORKFLOW_POSTGRES_URL=postgres://user:password@db:5432/app \
-WORKFLOW_POSTGRES_SKIP_WORKERS=1 \
+WORKFLOW_TARGET_WORLD=<your World package> \
 PORT=3456 \
 node node_modules/@workflow/web/server.js
 ```
 
-`WORKFLOW_POSTGRES_SKIP_WORKERS=1` keeps the UI's process from claiming work; your application's processes run it. Use the same [`WORKFLOW_POSTGRES_JOB_PREFIX`](/worlds/postgres#workflow_postgres_job_prefix) as your application, so the runs the UI wakes up or re-enqueues reach its workers.
+The UI's process creates its own World instance. Configure it so that it doesn't run workers of its own, if your World has them, and so that the runs the UI wakes up or re-enqueues reach your application's workers.
 
 These settings apply to the server whichever way it is reached:
 
@@ -56,7 +55,7 @@ These settings apply to the server whichever way it is reached:
 | `WORKFLOW_WEB_BASENAME` | `/` | Path to serve the UI under, such as `/workflows` |
 | `PORT` | `3000` | Port to listen on |
 
-In your own server, `createWorkflowWebHandler()` from `@workflow/web/handler` serves the same UI as a `Request` to `Response` handler under a `basename`. It takes `allowedHosts`, `readOnly`, `auth` and `world`. `auth` takes every setting below in camelCase (`issuer`, `jwksUrl`, `allowedEmails`, ...) and replaces the variables. `world` is your application's World instance, or a function returning one, for a World that environment variables can't configure, such as a Postgres pool with rotating credentials; every dashboard in a process shares it.
+In your own server, `createWorkflowWebHandler()` from `@workflow/web/handler` serves the same UI as a `Request` to `Response` handler under a `basename`. It takes `allowedHosts`, `readOnly`, `auth` and `world`. `auth` takes every setting below in camelCase (`issuer`, `jwksUrl`, `allowedEmails`, ...) and replaces the variables. `world` is your application's World instance, or a function returning one, for a World that environment variables can't configure, such as one whose credentials rotate; every dashboard in a process shares it.
 
 ## JWT from a proxy
 
@@ -174,9 +173,33 @@ Required claims must all match. With several allowlists, matching any one of the
 
 `WORKFLOW_WEB_READ_ONLY` gives everyone read access, whatever the allowlists say. With `createWorkflowWebHandler()` or `startServer()`, an `authorize(claims, { access })` function in `auth` has the last word: it returns `false` to refuse, `'read'` or `'write'` to set the access, or `true` to keep it.
 
-## Kubernetes
+## Postgres World and Kubernetes
 
-The Postgres World's Helm chart runs the UI as an optional Deployment and Service, `<serviceName>-web`, next to your application. By default it runs your application's image with `node node_modules/@workflow/web/server.js`, so add `@workflow/web` to your application's dependencies, or set `web.image` to an image of its own. It gets the release's `env` and `envFrom`, the job prefix and `WORKFLOW_POSTGRES_SKIP_WORKERS=1`, and then its own `web.env` and `web.envFrom`.
+Everything above applies to the [Postgres World](/worlds/postgres). This section covers what is specific to it.
+
+The Postgres World stores run data unencrypted (see [Data at rest](/worlds/postgres#data-at-rest)), so everyone the UI lets in reads it in the clear.
+
+### Running the server
+
+```bash
+npm i @workflow/web @workflow/world-postgres
+
+WORKFLOW_TARGET_WORLD=@workflow/world-postgres \
+WORKFLOW_POSTGRES_URL=postgres://user:password@db:5432/app \
+WORKFLOW_POSTGRES_JOB_PREFIX=billing_ \
+WORKFLOW_POSTGRES_SKIP_WORKERS=1 \
+PORT=3456 \
+node node_modules/@workflow/web/server.js
+```
+
+- [`WORKFLOW_POSTGRES_SKIP_WORKERS=1`](/worlds/postgres#workflow_postgres_skip_workers) keeps the UI's process from claiming work; your application's processes run it.
+- Use the same [`WORKFLOW_POSTGRES_JOB_PREFIX`](/worlds/postgres#workflow_postgres_job_prefix) as your application, so the runs the UI wakes up or re-enqueues reach its workers.
+- The UI's process needs no [`WORKFLOW_POSTGRES_DEPLOYMENT_ID`](/worlds/postgres#workflow_postgres_deployment_id): a run it recreates keeps the deployment ID of the run it copies.
+- To mount the UI in your application instead, pass your World to `createWorkflowWebHandler({ world })`, for example when its pool authenticates with rotating credentials that `WORKFLOW_POSTGRES_URL` can't express.
+
+### Helm chart
+
+The Postgres World's Helm chart runs the UI as an optional Deployment and Service, `<serviceName>-web`, next to your application. By default it runs your application's image with `node node_modules/@workflow/web/server.js`, so add `@workflow/web` to your application's dependencies, or set `web.image` to an image of its own. It gets the release's `env` and `envFrom`, the job prefix and `WORKFLOW_POSTGRES_SKIP_WORKERS=1`, and then its own `web.env` and `web.envFrom`. Its `web.allowedHosts` and `web.basename` set `WORKFLOW_WEB_ALLOWED_HOSTS` and `WORKFLOW_WEB_BASENAME`.
 
 ```yaml title="values.yaml"
 web:
@@ -222,4 +245,4 @@ kubectl port-forward deployment/billing-web 3456
 # then open http://localhost:3456
 ```
 
-Outside the chart, the UI is one container with the same command and variables, and a TCP probe: every HTTP path answers `401` once authentication is configured.
+Outside the chart, the UI is one container with the same command and variables. Give it a TCP probe: every HTTP path answers `401` once authentication is configured.

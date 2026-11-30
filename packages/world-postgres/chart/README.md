@@ -198,7 +198,7 @@ web:
     - secretRef: { name: workflow-web-auth } # secrets, such as an OIDC client secret
 ```
 
-Its probes are TCP checks, because every HTTP path answers `401` once authentication is configured. See [Self-hosting the web UI](https://workflow-sdk.dev/worlds/self-hosted-web-ui) for every setting.
+Its probes are TCP checks, because every HTTP path answers `401` once authentication is configured. See [Self-hosting the web UI with the Postgres World](https://workflow-sdk.dev/worlds/self-hosted-web-ui#postgres-world-and-kubernetes); the same page lists every authentication setting.
 
 ## Uninstalling
 

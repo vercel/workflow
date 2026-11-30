@@ -112,7 +112,7 @@ In `oidc` mode the UI serves `<basename>/_auth/login`, `<basename>/_auth/callbac
 
 Read-only access refuses changes on the server with a `403`; the buttons stay visible and show the error when used.
 
-See [Self-hosting the web UI](https://workflow-sdk.dev/worlds/self-hosted-web-ui) for Docker, Kubernetes and reverse-proxy examples.
+See [Self-hosting the web UI](https://workflow-sdk.dev/worlds/self-hosted-web-ui) for every setting, a reverse-proxy example, and the Postgres World's Kubernetes setup.
 
 ### Configuration (environment variables)
 

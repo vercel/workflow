@@ -104,9 +104,9 @@ you set `WORKFLOW_WEB_AUTH`:
 - `none`: no authentication, behind access control of your own.
 
 `WORKFLOW_WEB_READ_ONLY=1` refuses every change. See
-[Self-hosting the web UI](https://workflow-sdk.dev/worlds/self-hosted-web-ui)
-for every variable, a container and a Kubernetes example, and the
-reverse-proxy setup. The Helm chart runs it with its `web` values (see
+[Self-hosting the web UI with the Postgres World](https://workflow-sdk.dev/worlds/self-hosted-web-ui#postgres-world-and-kubernetes)
+for running it against this World, with a Kubernetes example; the same page
+lists every variable and the reverse-proxy setup. The Helm chart runs it with its `web` values (see
 [Kubernetes](#kubernetes)).
 
 ## Installation
