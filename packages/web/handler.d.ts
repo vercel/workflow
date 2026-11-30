@@ -35,6 +35,15 @@ export interface CreateWorkflowWebHandlerOptions {
    * up, resume, reading hook tokens). Defaults to `WORKFLOW_WEB_READ_ONLY`.
    */
   readOnly?: boolean;
+  /**
+   * The World the dashboard reads and acts on: an instance, or a function
+   * returning one (called on first use). By default the dashboard builds its
+   * own from `WORKFLOW_TARGET_WORLD` and the World's env vars. Pass your
+   * application's World when env vars can't configure it, for example a
+   * Postgres pool with rotating credentials. One World per process: every
+   * dashboard in it shares it, and providing a different one throws.
+   */
+  world?: object | (() => object | Promise<object>);
 }
 
 /**

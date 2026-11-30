@@ -319,6 +319,13 @@ describe('resolveAuthConfig', () => {
       [AUTH_ENV.sessionSecret]: SESSION_SECRET,
     });
 
+    it('accepts an algorithm restriction for ID tokens', () => {
+      expect(
+        resolved({ env: { ...oidcEnv(), [AUTH_ENV.algorithms]: 'ES256' } })
+          .algorithms
+      ).toEqual(['ES256']);
+    });
+
     it('derives discovery, scopes and cookie settings', () => {
       const config = resolveAuthConfig({ env: oidcEnv() });
       expect(config).toMatchObject({
@@ -744,6 +751,14 @@ describe('authorizeClaims', () => {
 
 describe('sanitizeReturnTo', () => {
   it.each([
+    ['/.//evil.example.com'],
+    ['/a/..//evil.example.com'],
+    ['//evil.example.com'],
+  ])('keeps %s on this origin with the root basename', (raw) => {
+    expect(sanitizeReturnTo(raw, '')).toBe('/');
+  });
+
+  it.each([
     ['/run/wrun_1?tab=events', '', '/run/wrun_1?tab=events'],
     ['/workflows/run/wrun_1', '/workflows', '/workflows/run/wrun_1'],
     ['/workflows', '/workflows', '/workflows'],
@@ -753,6 +768,9 @@ describe('sanitizeReturnTo', () => {
 
   it.each([
     ['//evil.example.com/'],
+    ['/.//evil.example.com'],
+    ['/./\\evil.example.com'],
+    ['/workflows/..//evil.example.com'],
     ['https://evil.example.com/'],
     ['/\\evil.example.com'],
     ['\\\\evil.example.com'],

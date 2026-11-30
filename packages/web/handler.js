@@ -63,6 +63,7 @@ export async function createWorkflowWebHandler(options = {}) {
   if (auth.config.mode !== 'local') {
     console.info(`[workflow-web] ${basename || '/'}: ${auth.describe}`);
   }
+  if (options.world !== undefined) provideWorld(options.world);
   let promise = handlerCache.get(basename);
   if (!promise) {
     promise = buildHandler(basename).catch((err) => {
@@ -84,6 +85,36 @@ export async function createWorkflowWebHandler(options = {}) {
     if ('response' in result) return result.response;
     return handler(request, result.context);
   };
+}
+
+/**
+ * Read by `getWorldFromEnv` in the server build
+ * (`app/server/workflow-server-actions.server.ts`).
+ */
+const PROVIDED_WORLD_KEY = Symbol.for('@workflow/web//world');
+
+/**
+ * Register the World every dashboard in this process reads. The server build
+ * keeps its data access in module scope, so there is one per process.
+ *
+ * @param {object | (() => object | Promise<object>)} world
+ */
+function provideWorld(world) {
+  if (
+    (typeof world !== 'object' && typeof world !== 'function') ||
+    world === null
+  ) {
+    throw new TypeError(
+      'createWorkflowWebHandler: `world` must be a World or a function returning one'
+    );
+  }
+  const current = globalThis[PROVIDED_WORLD_KEY];
+  if (current !== undefined && current !== world) {
+    throw new Error(
+      'createWorkflowWebHandler: a different `world` was already provided in this process; every dashboard in a process shares one World'
+    );
+  }
+  globalThis[PROVIDED_WORLD_KEY] = world;
 }
 
 async function buildHandler(basename) {

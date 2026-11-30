@@ -116,7 +116,7 @@ export const AUTH_ENV = Object.freeze({
 /** Read access for everyone, in every mode. */
 export const READ_ONLY_ENV = 'WORKFLOW_WEB_READ_ONLY';
 
-const JWT_ONLY = ['jwksUrl', 'algorithms', 'tokenHeader', 'tokenCookie'];
+const JWT_ONLY = ['jwksUrl', 'tokenHeader', 'tokenCookie'];
 const OIDC_ONLY = [
   'discoveryUrl',
   'clientId',
@@ -874,6 +874,10 @@ export function sanitizeReturnTo(raw, basename) {
   }
   if (url.origin !== sentinel) return fallback;
   const path = url.pathname;
+  // Dot segments normalize away (`/.//evil.example.com` becomes
+  // `//evil.example.com`), so the normalized path is checked again: a
+  // `Location` starting with `//` is another origin.
+  if (path.startsWith('//')) return fallback;
   if (basename && path !== basename && !path.startsWith(`${basename}/`))
     return fallback;
   if (path.startsWith(`${basename}/_auth/`)) return fallback;

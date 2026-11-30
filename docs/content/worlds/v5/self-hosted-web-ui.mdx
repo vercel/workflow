@@ -56,7 +56,7 @@ These settings apply to the server whichever way it is reached:
 | `WORKFLOW_WEB_BASENAME` | `/` | Path to serve the UI under, such as `/workflows` |
 | `PORT` | `3000` | Port to listen on |
 
-In your own server, `createWorkflowWebHandler()` from `@workflow/web/handler` serves the same UI as a `Request` to `Response` handler under a `basename`. It takes `allowedHosts`, `readOnly` and `auth`; `auth` takes every setting below in camelCase (`issuer`, `jwksUrl`, `allowedEmails`, ...) and replaces the variables.
+In your own server, `createWorkflowWebHandler()` from `@workflow/web/handler` serves the same UI as a `Request` to `Response` handler under a `basename`. It takes `allowedHosts`, `readOnly`, `auth` and `world`. `auth` takes every setting below in camelCase (`issuer`, `jwksUrl`, `allowedEmails`, ...) and replaces the variables. `world` is your application's World instance, or a function returning one, for a World that environment variables can't configure, such as a Postgres pool with rotating credentials; every dashboard in a process shares it.
 
 ## JWT from a proxy
 

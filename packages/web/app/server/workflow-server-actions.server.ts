@@ -14,7 +14,10 @@ import {
   type HealthCheckResult,
   healthCheck,
 } from '@workflow/core/runtime/helpers';
-import { resumeHook as resumeHookRuntime } from '@workflow/core/runtime/resume-hook';
+import {
+  resumeHookOnWorld,
+  resumeHook as resumeHookRuntime,
+} from '@workflow/core/runtime/resume-hook';
 
 import { WorkflowRunNotFoundError, WorkflowWorldError } from '@workflow/errors';
 import { findWorkflowDataDir } from '@workflow/utils/check-data-dir';
@@ -421,11 +424,39 @@ function getPageInfo(result: unknown): AnalyticsPageInfo | undefined {
 const worldCache = new Map<string, World>();
 
 /**
+ * The World the embedding application handed `createWorkflowWebHandler({
+ * world })` (`handler.js`), which registers it under this key: an instance,
+ * or a function returning one. It replaces the World built from env vars, for
+ * applications whose World needs configuration env vars can't carry, such as
+ * a pool with rotating credentials.
+ */
+const PROVIDED_WORLD_KEY = Symbol.for('@workflow/web//world');
+let providedWorld: { source: unknown; world: Promise<World> } | undefined;
+
+function getProvidedWorld(): Promise<World> | undefined {
+  const source = (globalThis as Record<symbol, unknown>)[PROVIDED_WORLD_KEY];
+  if (source === undefined) return undefined;
+  if (providedWorld?.source !== source) {
+    const world = Promise.resolve(
+      typeof source === 'function' ? source() : source
+    ) as Promise<World>;
+    providedWorld = { source, world };
+    // A failed factory is retried on the next call.
+    world.catch(() => {
+      if (providedWorld?.world === world) providedWorld = undefined;
+    });
+  }
+  return providedWorld.world;
+}
+
+/**
  * Get or create a World instance based on configuration.
  *
  * The @workflow/web UI should always pass `{}` for envMap.
  */
 async function getWorldFromEnv(userEnvMap: EnvMap): Promise<World> {
+  const provided = await getProvidedWorld();
+  if (provided) return provided;
   const backendId = getEffectiveBackendId();
   const isVercelWorld = ['vercel', '@workflow/world-vercel'].includes(
     backendId
@@ -1139,9 +1170,11 @@ export async function resumeHook(
 ): Promise<ServerActionResult<ResumeHookResult>> {
   try {
     // Initialize the world so resumeHookRuntime can access it
-    await getWorldFromEnv({ ...worldEnv });
+    const world = await getWorldFromEnv({ ...worldEnv });
 
-    const hook = await resumeHookRuntime(token, payload);
+    const hook = getProvidedWorld()
+      ? await resumeHookOnWorld(world, token, payload)
+      : await resumeHookRuntime(token, payload);
 
     return createResponse({
       hookId: hook.hookId,

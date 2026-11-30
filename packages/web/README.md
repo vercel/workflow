@@ -68,6 +68,8 @@ const handler = await createWorkflowWebHandler({
 // handler: (request: Request) => Promise<Response>, for every path under /workflows
 ```
 
+By default the handler builds its own World from `WORKFLOW_TARGET_WORLD` and that World's variables. Pass `world` (an instance, or a function returning one) to use your application's World instead, for example one whose Postgres pool authenticates with rotating credentials. A process has one: every dashboard in it shares it.
+
 The UI's browser code calls `<basename>/api/rpc` and `<basename>/api/stream/:id` on the origin it was loaded from, so a proxy in front of it must forward every path under the basename, and attach its token to each request.
 
 ### Authentication settings
