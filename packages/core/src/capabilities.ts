@@ -47,6 +47,10 @@
  *   `hookResumeInputVersion` execution-context marker (mirrored onto the
  *   hook's resumeContext by the server); older producers gate their lazy path
  *   on that marker.
+ * - Step argument versions (frozen step arguments that later payloads refer
+ *   to): not tracked here either. The run's creating deployment stamps
+ *   `stepArgumentVersions` into its execution context (see
+ *   `STEP_ARGUMENT_VERSIONS` in `serialization/state-refs.ts`).
  */
 
 import semver from 'semver';

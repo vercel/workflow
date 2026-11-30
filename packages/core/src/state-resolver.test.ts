@@ -178,4 +178,47 @@ describe('createStateResolver', () => {
     };
     expect(after.outer.byId.get('a')).toEqual({ n: 1 });
   });
+  it('rebuilds state that later payloads refer to as an earlier step argument', () => {
+    const body = new StateContext();
+    body.tracksStepArguments = true;
+    const writeInput = (correlationId: string, history: readonly Message[]) =>
+      workflow.serialize(
+        { args: [history] },
+        {
+          stateContext: body,
+          stateInput: true,
+          stateInputRoots: body.stepArgumentVersions(correlationId, [history]),
+        }
+      );
+    const first = Object.freeze([
+      Object.freeze({ role: 'user', content: 'hello' }),
+    ]);
+    const second = Object.freeze([
+      ...first,
+      Object.freeze({ role: 'assistant', content: 'hi' }),
+    ]);
+    const input1 = writeInput('step_1', first);
+    const input2 = writeInput('step_2', second);
+    const output2 = workflow.serialize(
+      { history: second },
+      { stateContext: body }
+    );
+    const revivers = { ...observabilityRevivers };
+
+    // Given the step outputs only, the values stay placeholders.
+    const outputsOnly = createStateResolver(revivers);
+    outputsOnly.add(output2);
+    expect(
+      hydrateData(output2, { ...revivers, ...outputsOnly.revivers })
+    ).toEqual({ history: expect.stringMatching(/^<state /) });
+
+    const resolver = createStateResolver(revivers);
+    resolver.addStepInput(input1);
+    resolver.addStepInput(input2);
+    resolver.add(output2);
+    const all = { ...revivers, ...resolver.revivers };
+    expect(hydrateData(input2, all)).toEqual({ args: [second] });
+    expect(hydrateData(output2, all)).toEqual({ history: second });
+    expect(resolver.unresolved).toBe(0);
+  });
 });

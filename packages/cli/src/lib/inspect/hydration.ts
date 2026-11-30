@@ -542,10 +542,12 @@ async function readRunHistory(
   const rawKey = keyResolver ? await keyResolver(runId) : undefined;
   const { deriveRunPayloadKeys } = await import('@workflow/core/serialization');
   const key = rawKey ? await deriveRunPayloadKeys(rawKey) : undefined;
-  const add = async (value: unknown, source?: string) => {
+  const add = async (value: unknown, source?: string, stepInput = false) => {
     if (value === undefined || value === null) return;
     try {
-      state.resolver.add((await prepareReplayPayload(value, key)).data, source);
+      const data = (await prepareReplayPayload(value, key)).data;
+      if (stepInput) state.resolver.addStepInput(data);
+      else state.resolver.add(data, source);
     } catch {
       // An unreadable payload (still encrypted, say) leaves its values as
       // placeholders.
@@ -564,18 +566,25 @@ async function readRunHistory(
   for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
     const events = await world.events.list({
       runId,
-      resolveData: 'skip-step-inputs',
+      // With the step inputs: later state may refer to a frozen value where
+      // it was passed to a step.
+      resolveData: 'all',
       pagination: { cursor: state.cursor, sortOrder: 'asc', limit: 1000 },
     });
     for (const event of events.data) {
       if (state.seen.has(event.eventId)) continue;
       state.seen.add(event.eventId);
       const data = event.eventData as
-        | { payload?: unknown; result?: unknown }
+        | { payload?: unknown; result?: unknown; input?: unknown }
         | undefined;
       if (event.eventType === 'hook_received')
         await add(data?.payload, stateSourceId(event));
       else if (event.eventType === 'step_completed') await add(data?.result);
+      else if (
+        event.eventType === 'step_created' ||
+        event.eventType === 'step_started'
+      )
+        await add(data?.input, undefined, true);
     }
     if (events.cursor) state.cursor = events.cursor;
     if (!events.hasMore || !events.cursor || cursors.has(events.cursor)) return;

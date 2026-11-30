@@ -374,3 +374,55 @@ export async function stateRefsWorkflowEdits() {
   }
   return { fan, turns: chat.turns, length: chat.history.length };
 }
+
+/** A message long enough that a conversation of them is worth storing by reference. */
+const line = (i: number): Msg =>
+  Object.freeze({
+    role: 'user',
+    content: `line ${i}: ${'the quick brown fox jumps over the lazy dog '.repeat(6)}`,
+  });
+
+async function count(lines: readonly Msg[]) {
+  'use step';
+  return lines.length;
+}
+
+async function countFailingOnce(lines: readonly Msg[]) {
+  'use step';
+  // The retry runs in a new invocation and rebuilds its input from the log.
+  if (getStepMetadata().attempt < 2) throw new Error('transient');
+  return lines.length;
+}
+
+async function lastOf(lines: readonly Msg[], i: number) {
+  'use step';
+  // Step code gets objects of its own realm, also for state made in the
+  // workflow VM.
+  const last = lines.at(-1);
+  return `${i}:${lines instanceof Array}:${last instanceof Object}:${last?.content.slice(0, 8)}`;
+}
+
+async function unchanged(lines: readonly Msg[]) {
+  'use step';
+  return lines;
+}
+
+/**
+ * State that only workflow code grows and no step returns: each step input
+ * is stored as the change since the input before it, across a replay, a
+ * retry in a new invocation and steps that run queued.
+ */
+export async function stateRefsWorkflowOwned(turns: number, width: number) {
+  'use workflow';
+  let lines: readonly Msg[] = Object.freeze([line(0)]);
+  const counts: number[] = [];
+  for (let i = 1; i <= turns; i++) {
+    counts.push(i === 3 ? await countFailingOnce(lines) : await count(lines));
+    if (i === 4) await sleep('1s'); // the next turn replays from the log
+    lines = Object.freeze([...lines, line(i)]);
+  }
+  const fan = await Promise.all(
+    Array.from({ length: width }, (_, i) => lastOf(lines, i))
+  );
+  return { counts, fan, same: (await unchanged(lines)) === lines };
+}

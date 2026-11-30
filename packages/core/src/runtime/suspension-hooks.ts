@@ -189,7 +189,10 @@ export async function startSuspensionHookWrites({
         suspension.globalThis,
         false,
         compression,
-        stats
+        stats,
+        context.source === 'step_input' && context.correlationId !== undefined
+          ? { correlationId: context.correlationId }
+          : undefined
       )) as SerializedData;
     } finally {
       blockers.count += stats.totalExecutions ?? stats.executions.length;

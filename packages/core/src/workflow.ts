@@ -36,6 +36,7 @@ import type { PayloadKey } from './serialization/encryption.js';
 import {
   bindStateContext,
   registerStateSource,
+  STEP_ARGUMENT_VERSIONS,
   StateContext,
   stateSourceId,
 } from './serialization/state-refs.js';
@@ -482,6 +483,9 @@ async function createWorkflowSessionInner(
   // Each replay rebuilds frozen state versions from the log it reads, and
   // inline steps resolve their inputs against the same context.
   replayPayloadCache.stateContext = new StateContext();
+  replayPayloadCache.stateContext.tracksStepArguments =
+    (workflowRun.executionContext?.stepArgumentVersions ?? 0) >=
+    STEP_ARGUMENT_VERSIONS;
   bindStateContext(vmGlobalThis, replayPayloadCache.stateContext);
 
   const initialInterruption = withResolvers<never>();

@@ -9,14 +9,14 @@ related:
   - /docs/foundations/serialization
 ---
 
-Deeply frozen values passed between steps are stored by reference: a step input that holds one is written as a reference to an earlier step's output, and a step output as its change from the value it was made from. See [Serialization](/docs/foundations/serialization). Workflow rebuilds them during replay, so your code always receives whole values. An inspection tool reading the stored payloads directly has to rebuild them too, from the run's earlier records.
+Deeply frozen values passed between steps are stored by reference: a step input that holds one is written as a reference to an earlier step's output, or as its change from the value an earlier step was given, and a step output as its change from the value it was made from. See [Serialization](/docs/foundations/serialization). Workflow rebuilds them during replay, so your code always receives whole values. An inspection tool reading the stored payloads directly has to rebuild them too, from the run's earlier records.
 
 Create one resolver per run, feed it the run's persisted payloads once, in event-log order, and merge its revivers over the ones you hydrate with:
 
 ```typescript lineNumbers
 import { createStateResolver, hydrateData, observabilityRevivers, stateSourceId } from "workflow/observability"; // [!code highlight]
 declare const runInput: unknown; // @setup
-declare const events: { eventId: string; eventType: string; eventData?: { payload?: unknown; result?: unknown } }[]; // @setup
+declare const events: { eventId: string; eventType: string; eventData?: { payload?: unknown; result?: unknown; input?: unknown } }[]; // @setup
 declare const stepInput: unknown; // @setup
 
 const resolver = createStateResolver(observabilityRevivers); // [!code highlight]
@@ -24,12 +24,13 @@ resolver.add(runInput, stateSourceId("run-input"));
 for (const event of events) {
   if (event.eventType === "hook_received") resolver.add(event.eventData?.payload, stateSourceId(event));
   if (event.eventType === "step_completed") resolver.add(event.eventData?.result);
+  if (event.eventType === "step_created" || event.eventType === "step_started") resolver.addStepInput(event.eventData?.input); // [!code highlight]
 }
 
 const input = hydrateData(stepInput, { ...observabilityRevivers, ...resolver.revivers }); // [!code highlight]
 ```
 
-Pass decrypted payloads. Keep the resolver for the run and reuse it across inspections, so the history is read once.
+Pass decrypted payloads. Read the events with their step inputs (`resolveData: "all"`): a value that refers to an argument of an earlier step stays a placeholder without them. Keep the resolver for the run and reuse it across inspections, so the history is read once.
 
 A web inspector built on `@workflow/web-shared` can use `createRunStateHydrator()` instead. It reads the run's history through loaders you give it, only as far as the inspected value needs, and handles encrypted and compressed payloads. The Workflow web UI uses it for its span details, and `workflow inspect` rebuilds values the same way.
 
@@ -48,6 +49,7 @@ A `StateResolver`:
 | Property | Type | Description |
 |----------|------|-------------|
 | `add(data, source?)` | `(data: unknown, source?: string) => void` | Reads one persisted payload. Pass `stateSourceId(event)` for a `hook_received` payload and `stateSourceId("run-input")` for the run input, so state can refer to their strings. A step output with no state records is skipped. |
+| `addStepInput(data)` | `(data: unknown) => void` | Reads one persisted step input: the `input` of a `step_created` event, or of a `step_started` event that has one. Later state can refer to a frozen value where it was passed to a step as an argument. |
 | `revivers` | `Revivers` | Revivers that rebuild state records from what has been added. Merge them over your own. |
 | `unresolved` | `number` | How many records referred to history that hasn't been added yet. Those show as `<state …>` placeholders; add more of the history and hydrate again. |
 

@@ -20,9 +20,10 @@ import {
  * Readers rebuild values from the run's own log, so nothing refers outside it.
  *
  * Only versions a reader of the log can see are referenceable: step outputs,
- * and the hook payloads and run input registered with `addSource`. Step inputs
- * are never read back (replay and recovery skip them), so the versions a step
- * input carries are not remembered on either side.
+ * the hook payloads and run input registered with `addSource`, and the frozen
+ * values passed directly as a step's arguments (see `inputVersionId`). Replay
+ * does not read step inputs back, so the other versions a step input carries
+ * are not remembered on either side.
  *
  * Hook payloads and run inputs keep their usual format. Each reader knows the
  * event a payload came from and registers its strings under that event's id
@@ -87,6 +88,33 @@ export class WorkflowStateMissingError extends Error {
  */
 export const STATE_REFS_FIELD = 'stateRefs';
 
+/**
+ * Stamped as `executionContext.stepArgumentVersions` on a run whose every
+ * step input records its frozen arguments under an `inputVersionId`. A replay
+ * registers those versions without reading the inputs, so it does so only
+ * for a run that carries the marker: the inputs that an earlier version of
+ * this module wrote do not hold them.
+ */
+export const STEP_ARGUMENT_VERSIONS = 1;
+
+const INPUT_VERSION_PREFIX = 'in:';
+
+/**
+ * The version of a frozen value passed directly as a step's argument: the
+ * step's correlation id and the argument's position. Unlike the random id of
+ * any other version, a replay can tell it without reading the step's input:
+ * it runs the workflow code again, which passes the same value at the same
+ * position (see `StateContext.registerStepArguments`). So a later payload may
+ * refer to the value where it was first passed to a step.
+ */
+export function inputVersionId(correlationId: string, index: number): string {
+  return `${INPUT_VERSION_PREFIX}${correlationId}:${index}`;
+}
+
+function isInputVersion(version: string): boolean {
+  return version.startsWith(INPUT_VERSION_PREFIX);
+}
+
 /** The id a reader registers a payload's strings under (see `addSource`). */
 export function stateSourceId(
   event: { eventType: string; eventId?: string } | 'run-input'
@@ -131,6 +159,8 @@ export class StateSourceRef {
     readonly path: readonly (string | number)[]
   ) {}
 }
+
+const NO_ROOTS: ReadonlyMap<object, string> = new Map();
 
 const OPAQUE = Symbol.for('@workflow/core//state-refs-opaque');
 /**
@@ -200,6 +230,57 @@ function deepFreeze(value: unknown): void {
   if (ArrayBuffer.isView(value)) return;
   Object.freeze(value);
   for (const key of Object.keys(value)) deepFreeze((value as Dict)[key]);
+}
+
+/**
+ * A value with the plain objects and arrays of another realm (those workflow
+ * code made in its VM) replaced by frozen copies of this realm, so that step
+ * code gets objects with its own `Object.prototype` and `Array.prototype`.
+ * Objects of this realm are kept, and `memo` holds what was already read, so
+ * a value that grows is read once. Dates, maps, sets and byte arrays are
+ * kept as they are.
+ */
+function toHostRealm(value: unknown, memo: WeakMap<object, unknown>): unknown {
+  if (value === null || typeof value !== 'object' || isTrustedLeaf(value))
+    return value;
+  if (memo.has(value)) return memo.get(value);
+  const isArray = Array.isArray(value);
+  const prototype: unknown = Object.getPrototypeOf(value);
+  let changed =
+    prototype !== null &&
+    prototype !== (isArray ? Array.prototype : Object.prototype);
+  let copy: unknown;
+  if (isArray) {
+    const items: unknown[] = [];
+    for (let index = 0; index < value.length; index++) {
+      // A sparse array keeps its holes.
+      if (!(index in value)) {
+        items.length = index + 1;
+        continue;
+      }
+      const item = toHostRealm(value[index], memo);
+      if (item !== value[index]) changed = true;
+      items[index] = item;
+    }
+    copy = items;
+  } else {
+    const fields: Dict = prototype === null ? Object.create(null) : {};
+    for (const key of Object.keys(value)) {
+      const field = toHostRealm((value as Dict)[key], memo);
+      if (field !== (value as Dict)[key]) changed = true;
+      // Defined, not assigned: `__proto__` is a key like any other here.
+      Object.defineProperty(fields, key, {
+        value: field,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    copy = fields;
+  }
+  const result = changed ? Object.freeze(copy) : value;
+  memo.set(value, result);
+  return result;
 }
 
 function shallowCopy(value: unknown): unknown {
@@ -412,6 +493,14 @@ export class StateContext {
   private readonly order = new Map<string, number>();
   /** Objects inside a record being written, which are not records themselves. */
   private inside = new WeakSet<object>();
+  /** The step arguments in the payload being written, and their versions. */
+  private inputRoots: ReadonlyMap<object, string> = NO_ROOTS;
+  /** Whether this context reads a step's input (see `forStepInput`). */
+  private readsForStep = false;
+  /** Copies `toHostRealm` made, shared with the layers made from this context. */
+  private hostCopies = new WeakMap<object, unknown>();
+  /** Versions registered by a `forInput` context, for `adopt`. */
+  private pending: [string, Version][] | undefined;
   /**
    * Payloads read without this run's log (run inputs and return values, hook
    * payloads) are written as plain values, so any reader can read them.
@@ -430,6 +519,14 @@ export class StateContext {
   writesRecords = true;
 
   /**
+   * Whether step arguments get versions that later payloads can refer to
+   * (see `inputVersionId`). Set for the replay of a run whose inputs all
+   * record them (see `STEP_ARGUMENT_VERSIONS`). Reading such versions always
+   * works.
+   */
+  tracksStepArguments = false;
+
+  /**
    * A context for writing one step's output. It sees every version this
    * context knows, but the versions the step writes stay its own: they join
    * this context only when replay reads the step's committed `step_completed`.
@@ -440,15 +537,47 @@ export class StateContext {
     const child = new StateContext();
     child.parent = this;
     child.registrations = this.registrations;
+    child.hostCopies = this.hostCopies;
     child.sources = this.sources;
     child.strings = this.strings;
     child.recentInputs = [...this.recentInputs];
     child.standalone = this.standalone;
     child.writesSourceRefs = this.writesSourceRefs;
     child.writesRecords = this.writesRecords;
+    child.tracksStepArguments = this.tracksStepArguments;
     // What reading the step's input cost, for its span.
     Object.assign(child.stats, this.stats);
     return child;
+  }
+
+  /**
+   * A context for reading one step's input and then writing its output (see
+   * `forStep`). What it reads from this context reaches step code, so it is
+   * read through `toHostRealm`.
+   */
+  forStepInput(): StateContext {
+    const child = this.forStep();
+    child.readsForStep = true;
+    return child;
+  }
+
+  /**
+   * The version a record being read refers to. A step reads the versions of
+   * the replay it runs beside, and those can hold objects that workflow code
+   * made: a step argument is registered as workflow code passed it. Step code
+   * gets a copy made of this realm's objects instead, registered in the
+   * step's own layer so that its output can refer to it.
+   */
+  private readable(id: string): Version | undefined {
+    const own = this.versions.get(id);
+    if (own !== undefined || !this.readsForStep) return own ?? this.version(id);
+    const inherited = this.parent?.version(id);
+    if (inherited === undefined) return undefined;
+    const value = toHostRealm(inherited.value, this.hostCopies);
+    if (value === inherited.value) return inherited;
+    const entry = { ...inherited, value };
+    this.register(id, entry);
+    return entry;
   }
 
   private version(id: string): Version | undefined {
@@ -503,9 +632,86 @@ export class StateContext {
     recoveryMs: 0,
   };
 
-  /** Starts writing one payload: what counted as inside its records is forgotten. */
-  beginWrite(): void {
+  /**
+   * Starts writing one payload: what counted as inside its records is
+   * forgotten. `inputRoots` are the step arguments the payload is the input
+   * of (see `stepArgumentVersions`).
+   */
+  beginWrite(inputRoots: ReadonlyMap<object, string> = NO_ROOTS): void {
     this.inside = new WeakSet();
+    this.inputRoots = inputRoots;
+  }
+
+  /**
+   * A context for writing one step's input. The versions it registers join
+   * this context with `adopt`, once the input is written: an input that
+   * fails to serialize part-way is never stored, and a later payload must not
+   * refer to its versions.
+   */
+  forInput(): StateContext {
+    const child = this.forStep();
+    child.pending = [];
+    return child;
+  }
+
+  /** Takes over the versions that a `forInput` context registered. */
+  adopt(input: StateContext): void {
+    for (const [version, entry] of input.pending ?? [])
+      if (this.version(version) === undefined) this.register(version, entry);
+    Object.assign(this.stats, input.stats);
+  }
+
+  /**
+   * The frozen values among a step's arguments, with the version each has as
+   * that step's input. A value passed twice has the version of its first
+   * position. Empty when this context does not track step arguments.
+   */
+  stepArgumentVersions(
+    correlationId: string,
+    args: unknown
+  ): Map<object, string> {
+    const roots = new Map<object, string>();
+    if (
+      !this.tracksStepArguments ||
+      this.standalone ||
+      !this.writesRecords ||
+      !stateRefsEnabled() ||
+      !Array.isArray(args)
+    )
+      return roots;
+    for (let index = 0; index < args.length; index++) {
+      const arg: unknown = args[index];
+      if (
+        arg !== null &&
+        typeof arg === 'object' &&
+        !roots.has(arg) &&
+        isFrozenState(arg)
+      )
+        roots.set(arg, inputVersionId(correlationId, index));
+    }
+    return roots;
+  }
+
+  /**
+   * Replay: registers the frozen values that workflow code passed to a step
+   * whose input is already in the log, under the versions that input gave
+   * them. Later payloads in the log may refer to those versions.
+   */
+  registerStepArguments(correlationId: string, args: unknown): void {
+    for (const [value, version] of this.stepArgumentVersions(
+      correlationId,
+      args
+    )) {
+      if (this.version(version) !== undefined) continue;
+      // What the value was written as a change of is not known here. The
+      // counters only decide when a later version is written whole.
+      this.register(version, {
+        logId: version,
+        value,
+        bytesSinceFull: 0,
+        recordsSinceFull: 0,
+      });
+    }
   }
 
   /** devalue reducer: returns a record for tracked values, `false` otherwise. */
@@ -534,7 +740,92 @@ export class StateContext {
       !isFrozenState(value)
     )
       return false;
-    return this.reduceTracked(value, register);
+    const inputVersion = this.inputRoots.get(value);
+    return inputVersion === undefined
+      ? this.reduceTracked(value, register)
+      : this.reduceStepArgument(value, inputVersion);
+  }
+
+  /**
+   * Writes a step argument under its input version. Always a record of its
+   * own, also when the value is a known version: a replay registers the input
+   * version whatever else it knows by then, so the log must hold it.
+   */
+  private reduceStepArgument(value: object, version: string): unknown {
+    // Already registered when the same input is serialized again. The first
+    // write may not have reached the log, so this one holds the value whole.
+    if (this.version(version) === undefined) {
+      const written = this.reduceStepArgumentChange(value, version);
+      if (written !== undefined) return written;
+      this.register(version, {
+        logId: version,
+        value,
+        bytesSinceFull: 0,
+        recordsSinceFull: 0,
+      });
+    }
+    this.stats.full++;
+    this.markInside(value);
+    return { kind: 'full', logId: version, version, value: shallowCopy(value) };
+  }
+
+  /** A step argument as a change of a known version, when that is smaller. */
+  private reduceStepArgumentChange(
+    value: object,
+    version: string
+  ): unknown | undefined {
+    const known = this.versionOfValue(value);
+    const baseVersion =
+      known !== undefined && this.version(known) !== undefined
+        ? known
+        : this.findBase(value);
+    const base =
+      baseVersion === undefined ? undefined : this.version(baseVersion);
+    if (baseVersion !== undefined && base !== undefined) {
+      if (baseVersion === known) {
+        // The known version under another name: nothing changed, so nothing
+        // counts toward writing the value whole.
+        this.register(version, { ...base, logId: version, value });
+        this.stats.refs++;
+        return {
+          kind: 'patch',
+          logId: base.logId,
+          base: baseVersion,
+          version,
+          ops: [],
+        };
+      }
+      const ops = diffState(base.value, value);
+      const bytesSinceFull = base.bytesSinceFull + opsBytes(ops);
+      const recordsSinceFull = base.recordsSinceFull + 1;
+      const rule = this.snapshotRule(value, bytesSinceFull, base.measured);
+      const replacesWhole = ops.some(
+        (op) => op.op === 'set' && op.path.length === 0
+      );
+      if (
+        !rule.snapshot &&
+        !replacesWhole &&
+        recordsSinceFull < SNAPSHOT_MAX_RECORDS
+      ) {
+        this.register(version, {
+          logId: version,
+          value,
+          bytesSinceFull,
+          recordsSinceFull,
+          measured: rule.measured,
+        });
+        this.stats.patches++;
+        this.markOps(ops);
+        return {
+          kind: 'patch',
+          logId: base.logId,
+          base: baseVersion,
+          version,
+          ops: this.withSourceRefs(ops),
+        };
+      }
+    }
+    return undefined;
   }
 
   /** Marks a value's children as part of the record being written. */
@@ -544,7 +835,11 @@ export class StateContext {
       ? value
       : Object.keys(value).map((key) => (value as Dict)[key]);
     for (const child of children)
-      if (child !== null && typeof child === 'object' && !this.isKnown(child))
+      if (
+        child !== null &&
+        typeof child === 'object' &&
+        !this.isOwnRecord(child)
+      )
         this.inside.add(child);
   }
 
@@ -554,13 +849,26 @@ export class StateContext {
     return version !== undefined && this.version(version) !== undefined;
   }
 
+  /**
+   * Whether a value inside a record is written as a record of its own: a
+   * known version, as a reference, and a step argument, under its input
+   * version, wherever in the payload it is first met.
+   */
+  private isOwnRecord(value: object): boolean {
+    return this.isKnown(value) || this.inputRoots.has(value);
+  }
+
   /** Marks the values a change carries as part of the record being written. */
   private markOps(ops: readonly StateOp[]): void {
     for (const op of ops) {
       const carried =
         op.op === 'set' ? [op.value] : op.op === 'append' ? op.items : [];
       for (const value of carried)
-        if (value !== null && typeof value === 'object' && !this.isKnown(value))
+        if (
+          value !== null &&
+          typeof value === 'object' &&
+          !this.isOwnRecord(value)
+        )
           this.inside.add(value);
     }
   }
@@ -626,6 +934,7 @@ export class StateContext {
 
   /** Remembers a version, its value, and which objects it holds. */
   private register(version: string, entry: Version): void {
+    this.pending?.push([version, entry]);
     this.versions.set(version, entry);
     this.order.set(version, ++this.registrations.count);
     const { value } = entry;
@@ -776,23 +1085,32 @@ export class StateContext {
     };
   }
 
+  /** Remembers a known version that a step input was just read as. */
+  private readAsInput(version: string): void {
+    this.recentInputs = [
+      version,
+      ...this.recentInputs.filter((v) => v !== version),
+    ].slice(0, MAX_RECENT_INPUTS);
+  }
+
   private reviveTracked(d: Dict, register: boolean): unknown {
     const logId = checkedId(d.logId, 'workflow state log');
     const version = checkedId(d.version, 'workflow state version');
-    const known = this.version(version);
+    // A step argument's version is remembered wherever it is read: later
+    // payloads may refer to it. It starts a log of its own, since a replay
+    // registers it without knowing what it was written as a change of.
+    const isInput = isInputVersion(version);
+    const known = this.readable(version);
     if (d.kind === 'ref') {
       if (known?.logId !== logId)
         throw new WorkflowStateMissingError(
           `Missing workflow state version ${logId}:${version}`
         );
-      if (!register) {
-        this.recentInputs = [
-          version,
-          ...this.recentInputs.filter((v) => v !== version),
-        ].slice(0, MAX_RECENT_INPUTS);
-      }
+      if (!register) this.readAsInput(version);
       return known.value;
     }
+    // A step's output is usually made from its argument (see `recentInputs`).
+    if (isInput && !register) this.readAsInput(version);
     if (known !== undefined) return known.value;
     let value: unknown;
     let fresh: unknown;
@@ -804,7 +1122,7 @@ export class StateContext {
       this.assertKnownTypes(value);
     } else {
       const base =
-        typeof d.base === 'string' ? this.version(d.base) : undefined;
+        typeof d.base === 'string' ? this.readable(d.base) : undefined;
       if (base?.logId !== logId)
         throw new WorkflowStateMissingError(
           `Missing workflow state base ${logId}:${String(d.base)}`
@@ -826,9 +1144,9 @@ export class StateContext {
     if (this.placeholders.size > 0 && this.holdsPlaceholder(fresh))
       return value;
     deepFreeze(value);
-    if (register)
+    if (register || isInput)
       this.register(version, {
-        logId,
+        logId: isInput ? version : logId,
         value,
         bytesSinceFull,
         recordsSinceFull,
@@ -1032,7 +1350,9 @@ export class StateContext {
   ingest(
     payload: Uint8Array,
     common: Record<string, (value: any) => unknown> = {},
-    source?: string
+    source?: string,
+    /** The payload is a step input: only its step arguments are remembered. */
+    stepInput = false
   ): void {
     const text = new TextDecoder().decode(payload);
     if (source === undefined && !text.includes(STATE_REF_REDUCER)) return;
@@ -1046,7 +1366,9 @@ export class StateContext {
       typeof key !== 'string'
         ? undefined
         : key === STATE_REF_REDUCER
-          ? this.revive
+          ? stepInput
+            ? this.reviveInput
+            : this.revive
           : key === STATE_SOURCE_REDUCER
             ? this.reviveSourceRef
             : Object.hasOwn(common, key)

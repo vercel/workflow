@@ -40,6 +40,34 @@ function stored() {
   return { output, input };
 }
 
+/** Two step inputs of state that workflow code grew, and an output returning the second. */
+function storedArguments() {
+  const replay = new StateContext();
+  replay.tracksStepArguments = true;
+  const writeInput = (correlationId: string, history: readonly Message[]) =>
+    workflow.serialize(
+      { args: [history] },
+      {
+        stateContext: replay,
+        stateInput: true,
+        stateInputRoots: replay.stepArgumentVersions(correlationId, [history]),
+      }
+    );
+  const first = Object.freeze([Object.freeze({ role: 'user', content: 'hi' })]);
+  const second = Object.freeze([
+    ...first,
+    Object.freeze({ role: 'assistant', content: 'hello' }),
+  ]);
+  const input1 = writeInput('step_1', first);
+  const input2 = writeInput('step_2', second);
+  const output2 = workflow.serialize(
+    { history: second },
+    { stateContext: replay }
+  );
+  const input3 = writeInput('step_3', second);
+  return { input1, input2, output2, input3, second };
+}
+
 describe('recoverStateContext', () => {
   beforeEach(() => {
     world.runs.get.mockReset();
@@ -65,6 +93,79 @@ describe('recoverStateContext', () => {
     expect(
       workflow.deserialize(input, { stateContext: context, stateInput: true })
     ).toEqual({ history: [{ role: 'user', content: 'hi' }] });
+  });
+
+  describe('an input that refers to a value passed to an earlier step', () => {
+    /** Serves the log, without the step inputs unless they are asked for. */
+    function serve(events: { eventType: string; eventData: object }[]) {
+      world.runs.get.mockResolvedValue({ input: undefined });
+      world.events.list.mockImplementation(
+        async ({ resolveData }: { resolveData: string }) => ({
+          data: events.map((event, index) => ({
+            eventId: `e${index}`,
+            eventType: event.eventType,
+            eventData:
+              resolveData === 'all' || !('input' in event.eventData)
+                ? event.eventData
+                : {},
+          })),
+          hasMore: false,
+        })
+      );
+    }
+    const resolveDataOfReads = () =>
+      world.events.list.mock.calls.map(([params]) => params.resolveData);
+
+    it('reads the step inputs, after a read without them was not enough', async () => {
+      const { input1, input2, second } = storedArguments();
+      serve([
+        { eventType: 'step_created', eventData: { input: input1 } },
+        { eventType: 'step_started', eventData: { input: input2 } },
+      ]);
+
+      const context = await recoverStateContext('wrun_1', undefined, input2);
+
+      expect(resolveDataOfReads()).toEqual(['skip-step-inputs', 'all']);
+      expect(context?.stats.recoveryFetches).toBe(2);
+      expect(
+        workflow.deserialize(input2, {
+          stateContext: context,
+          stateInput: true,
+        })
+      ).toEqual({ args: [second] });
+    });
+
+    it('reads the step inputs when a step output refers to one', async () => {
+      const { input1, input2, output2, input3, second } = storedArguments();
+      serve([
+        { eventType: 'step_created', eventData: { input: input1 } },
+        { eventType: 'step_created', eventData: { input: input2 } },
+        { eventType: 'step_completed', eventData: { result: output2 } },
+      ]);
+
+      const context = await recoverStateContext('wrun_1', undefined, input3);
+
+      expect(resolveDataOfReads()).toEqual(['skip-step-inputs', 'all']);
+      expect(
+        workflow.deserialize(input3, {
+          stateContext: context,
+          stateInput: true,
+        })
+      ).toEqual({ args: [second] });
+    });
+
+    it('does not read the step inputs for an input that needs none', async () => {
+      const { output, input } = stored();
+      const { input1 } = storedArguments();
+      serve([
+        { eventType: 'step_created', eventData: { input: input1 } },
+        { eventType: 'step_completed', eventData: { result: output } },
+      ]);
+
+      await recoverStateContext('wrun_1', undefined, input);
+
+      expect(resolveDataOfReads()).toEqual(['skip-step-inputs']);
+    });
   });
 
   it('reports a World read failure as retryable infrastructure, not a step failure', async () => {

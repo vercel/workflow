@@ -12,7 +12,25 @@ import {
 import { replayPayloadEventKey } from './replay-payload-cache.js';
 import type { Serializable } from './schemas.js';
 import { markUseStepClosureFn } from './serialization/hardened.js';
+import { stateContextForGlobal } from './serialization/state-refs.js';
 import { hydrateStepError, hydrateStepReturnValue } from './serialization.js';
+
+/**
+ * The step's input is in the log: later payloads may refer to the frozen
+ * values among its arguments by the versions that input gave them. Replay
+ * does not read step inputs, so the versions are registered from the
+ * arguments that workflow code passed again.
+ */
+function registerStepArguments(
+  ctx: WorkflowOrchestratorContext,
+  correlationId: string,
+  args: unknown[]
+): void {
+  stateContextForGlobal(ctx.globalThis)?.registerStepArguments(
+    correlationId,
+    args
+  );
+}
 
 export function createUseStep(ctx: WorkflowOrchestratorContext) {
   return function useStep<Args extends Serializable[], Result>(
@@ -124,6 +142,7 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
             return EventConsumerResult.Finished;
           }
           queueItem.hasCreatedEvent = true;
+          registerStepArguments(ctx, correlationId, args);
           // Continue waiting for step_started/step_completed/step_failed events
           return EventConsumerResult.Consumed;
         }
@@ -148,6 +167,7 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
             // Without this the suspension handler would treat the step as
             // never created and write a `step_created` for it.
             queueItem.hasCreatedEvent = true;
+            registerStepArguments(ctx, correlationId, args);
             const ownerMessageId =
               'eventData' in event &&
               event.eventData &&

@@ -76,6 +76,14 @@ export async function deserialize(
     options.stateContext = await options.recoverStateContext(decrypted);
   }
 
+  // A step reads its input in a layer of its own: what it reads from the
+  // replay it runs beside reaches step code, and its output is written
+  // against the same layer (see `StateContext.forStepInput`).
+  if (options?.stateInput)
+    options.stateContext = (
+      options.stateContext ?? new StateContext()
+    ).forStepInput();
+
   if (!(decrypted instanceof Uint8Array)) {
     if (devalueCodec.deserializeLegacy) {
       return devalueCodec.deserializeLegacy(decrypted, 'step', options);

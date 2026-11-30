@@ -159,7 +159,7 @@ export const devalueCodec: Codec = {
     // Where workflow code must run (getters, proxies, custom serializers),
     // the execution is recorded into `options.guestCodeStats`.
     const state = stateContextFor(options);
-    state.beginWrite();
+    state.beginWrite(options?.stateInputRoots);
     reducers[STATE_REF_REDUCER] = options?.stateInput
       ? state.reduceInput
       : state.reduce;

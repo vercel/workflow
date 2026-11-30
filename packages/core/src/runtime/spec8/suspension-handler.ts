@@ -696,12 +696,14 @@ export async function handleSuspension({
     // make `workflow inspect steps` show "no arguments" for the one step
     // whose entire problem was its arguments.
     const placeholderInput = (await dehydrateStepArguments(
-      unserializableStepInputPlaceholder(),
+      unserializableStepInputPlaceholder(queueItem.args),
       runId,
       encryptionKey,
       suspension.globalThis,
       false,
-      compression
+      compression,
+      undefined,
+      { correlationId: queueItem.correlationId, args: queueItem.args }
     )) as SerializedData;
     try {
       await createGuarded(

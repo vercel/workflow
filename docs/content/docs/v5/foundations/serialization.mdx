@@ -130,6 +130,23 @@ State that grows across steps, such as a conversation history passed into every 
 
 - A step input that holds a value Workflow already stored is written as a reference to it, about 80 bytes.
 - A step output is written as its change from the stored value it was made from, for example "the previous history plus two messages".
+- A frozen value you pass directly as a step argument is stored with that step's input, so later steps can build on it too. State that only your workflow code changes, and no step returns, is stored once and then as the change between one step's argument and the next:
+
+```typescript lineNumbers
+type Message = { role: "user" | "assistant"; content: string };
+declare function answer(history: readonly Message[]): Promise<string>; // @setup
+declare const questions: AsyncIterable<string>; // @setup
+
+export async function chat() {
+  "use workflow";
+  let history: readonly Message[] = Object.freeze([]);
+  for await (const question of questions) {
+    history = Object.freeze([...history, Object.freeze({ role: "user" as const, content: question })]);
+    const reply = await answer(history); // stored as the messages added since the last call
+    history = Object.freeze([...history, Object.freeze({ role: "assistant" as const, content: reply })]);
+  }
+}
+```
 
 Workflow finds what changed by identity. A frozen object can't change, so an object that appears in both versions is unchanged and needs no comparison.
 
@@ -180,7 +197,9 @@ const next = Object.freeze([
 - **Keep immer's auto-freeze on.** immer freezes what `produce` returns by default. With `setAutoFreeze(false)` its results aren't frozen, so they're stored in full every time: still correct, but the savings are gone. Turning it off is also how to opt a codebase out of storing values by reference.
 - **A new value is linked by the objects it shares.** A value whose objects are all new, for example one made only of numbers and strings, is stored in full each time. That's fine for small values.
 - **Some payloads are always stored in full:** run inputs, including values passed to another run through `start()`, workflow return values (so `run.returnValue` reads them as usual), and hook payloads.
-- **Parallel steps.** Passing a frozen value to several parallel steps writes, in each step's input, a small reference if a step returned it unchanged, or only its change if you made the next version in workflow code with `produce` or `Object.freeze`. A frozen value built entirely in workflow code, sharing no objects with a step's output, is written in full to each input, because one step's input can't refer to another's.
+- **Only a direct argument is stored for later steps.** `step(history)` stores `history` with that step's input, so the next version you pass to a step is written as its change. A frozen value inside another argument, such as `step({ history })`, a closure variable or `this`, is still written as a reference or a change where it builds on a step's output, but later steps can't build on it.
+- **Parallel steps.** Passing a frozen value to several parallel steps writes, in each step's input, a small reference if a step returned it or an earlier step was given it, or only its change if you made the next version in workflow code with `produce` or `Object.freeze`. A frozen value that no earlier step was given or returned is written in full to each of the parallel inputs: steps started together can't refer to each other's input.
+- **Runs that an earlier version of Workflow started, or that another deployment started,** store step arguments as before, for the whole run: a reference or a change where the value builds on a step's output, and whole otherwise.
 - **A value is written whole again from time to time:** once its changes since the last whole copy pass half its size (for growing state, each time it doubles), or after 1,000 changes. That bounds how much a replay has to apply to about the value's own size.
 - With `WORKFLOW_VM=quickjs`, values are stored in full, because that VM can't read references yet.
 
