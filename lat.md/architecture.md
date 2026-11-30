@@ -60,12 +60,6 @@ These notes describe shared runtime state, observability data and trace propagat
 
 The `executionContext` field on workflow runs is a flexible JSONB/CBOR object that can store arbitrary data without schema changes. It flows through all worlds (local, postgres, vercel).
 
-### world-postgres migrations
-
-`bootstrap` applies the Postgres World's drizzle-kit migrations with its own runner, [[packages/world-postgres/src/migrator.ts#migrate|`migrate`]], not drizzle's migrator.
-
-It applies every journal entry whose `when` the migrations table has not recorded, in journal order, in one transaction behind an advisory lock. Drizzle's migrator applies only entries newer than the newest recorded row, which skipped the migrations the 4.3 and 4.4 releases left out when they shipped 0015 and 0027 early. The hash is not used either, because shipped migration files have been edited. A migration that 4.x shipped in an older form (0027) counts as applied, so a later migration (0034) finishes what that form left out. [[packages/world-postgres/test/migrator.test.ts|`test/migrator.test.ts`]] upgrades databases shaped like each earlier release and compares their schema with a fresh one.
-
 ### Observability data hydration
 
 [[packages/core/src/serialization-format.ts|`packages/core/src/serialization-format.ts`]] contains [[packages/core/src/serialization-format.ts#hydrateResourceIO|`hydrateResourceIO`]] which strips certain fields (like `executionContext`) before UI display. If you need to display data from stripped fields, extract it before the stripping occurs.

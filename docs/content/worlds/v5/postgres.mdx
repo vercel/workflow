@@ -504,10 +504,6 @@ at most 10 seconds for its locks; if a long transaction holds them,
 `bootstrap` fails and can be run again.
 </Callout>
 
-### From 4.x
-
-`bootstrap` applies every migration the database has not recorded, in order, whichever release set the database up, so one `bootstrap` run upgrades a 4.x database. The 4.3 and 4.4 releases shipped some later migrations early, and `bootstrap` from `@workflow/world-postgres` 5.5.1 and earlier skips the migrations they left out: on a database that 4.3 set up it fails with `column ... does not exist`, and on one that 4.4 set up it reports success without them, so the app later fails on a missing column or table. If you ran either against such a database, run `bootstrap` from a current version; it applies the skipped migrations.
-
 ### Start Hooks
 
 Migration `0028_add_start_hook_admissions` adds [`start({ experimental_hook })`](/docs/api-reference/workflow-api/start#prevent-duplicate-starts) support. It is required for every Postgres World on this version, because every Hook insert writes its `claims_token` column. It takes table locks on `workflow_hooks` and then `workflow_runs` (building the new unique index scans `workflow_hooks` first), and gives up after 10 seconds (unless the session sets its own `lock_timeout`), leaving the migration to retry, rather than stall traffic. Apply it with the rest of the migrations before deploying this version.
