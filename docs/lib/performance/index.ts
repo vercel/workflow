@@ -2,7 +2,9 @@
 //
 // `results.json` holds the latest campaign: every workload measured on each version in
 // `versions` (oldest first), with each lane's pooled percentiles. `measuredOn` is the date
-// of the campaign and `notes` lists anything that ran differently from the methodology.
+// of the campaign. `notes` lists anything that ran differently from the methodology:
+// `notes.runs` goes with the run counts under All results, and `notes.fanout` into the
+// Fan-out section.
 //
 // To publish new results: replace `results.json`, render the release figures into
 // public/performance/v<latest version>/ (`pnpm --filter docs render:performance-figures`),

@@ -48,7 +48,7 @@ Every step uses the default retry settings. A model step marked [`maxRetries = 0
 
 - **Platform**: Each version runs the same benchmark app on Vercel production in `iad1`, against the managed [Vercel World](/worlds/vercel), on its own deployment. The versions are measured at the same time. Before each sweep of a benchmark, every deployment runs one warm-up that is not counted: a five-step workflow before the 1,020-step run, and one run of the benchmark otherwise. The agent loop runs on a separate app, deployed the same way once per version, which runs one loop with and one without streaming before measuring.
 - **Workload**: Every step takes 1 KB of JSON in and out and does 100 ms of simulated work, which the overhead measurements exclude.
-- **Runs**: Each version runs every benchmark several times, and each result pools the samples from all of its runs. The run counts are listed with the latest results.
+- **Runs**: Each version runs every benchmark several times, and each result pools the samples from all of its runs. The run counts are listed with [all results](#all-results).
 - **Percentiles**: Each percentile pools every sample across a version's runs and uses the nearest-rank method. Half of the samples are at or below the p50 (the median), three quarters at or below the p75, and all but the slowest 1% at or below the p99. With 100 or fewer samples, a p99 is the slowest sample.
 
 ### Limits
@@ -69,42 +69,36 @@ Every step uses the default retry settings. A model step marked [`maxRetries = 0
 
 {/* generated:performance headline */}
 
-At p75, v5.8.0 is as fast as or faster than v5.2.0 on every benchmark, and faster than v4.8.18 on every benchmark. The largest change from v5.2.0 is in step-to-step overhead: 7 ms on v5.8.0, 260 ms on v5.2.0 and 818 ms on v4.8.18.
+At p75 (the median for stream delivery), v5.8.0 is as fast as or faster than v5.2.0 on every benchmark, and faster than v4.8.18 on every benchmark. The largest change from v5.2.0 is in step-to-step overhead: 818 ms on v4.8.18, 260 ms on v5.2.0 and 7 ms on v5.8.0.
 
 {/* end generated:performance headline */}
-
-{/* generated:performance caveats */}
-
-All three versions ran at the same time and shared the platform. The fan-out and resume benchmarks ran as three back-to-back sweeps of 10, 10 and 5 runs, and the 1,020-step run as five sweeps of one run, each with all three versions at once. v4.8.18 takes longer to finish the agent stream and the 1,020-step run, so most of its runs of those two finished after the v5 versions had. In the fan-out, the first branch started after more than 1 s in 8 of 25 runs on v5.2.0, 5 on v5.8.0 and 1 on v4.8.18; on v5.2.0 those runs set the p75. Each version ran the sequential workflow 10 times, the agent stream 10 times, the fan-out 25 times, the resume benchmark 25 times, the 1,020-step run 5 times, and the agent loop 15 times with streaming and 15 times without.
-
-{/* end generated:performance caveats */}
 
 <Image
   srcLight="/performance/v5.8.0/01-overview-light.png"
   srcDark="/performance/v5.8.0/01-overview-dark.png"
-  alt="Dot plot of how many times faster the latest version is than each earlier one at p75 on each benchmark, on a log scale. The full values are in the results table below."
+  alt="Dot plot of how many times faster the latest version is than each earlier one on each benchmark, on a log scale. The full values are in the results table below."
   width={2016}
-  height={2250}
+  height={2204}
 />
 
 ### Steps and long runs
 
 {/* generated:performance sequential */}
 
-At p75, a five-step workflow reaches its first step in 197 ms on v5.8.0, 189 ms on v5.2.0 and 662 ms on v4.8.18. Between steps, it adds 7 ms on v5.8.0, 260 ms on v5.2.0 and 818 ms on v4.8.18.
+At p75, a five-step workflow reaches its first step in 662 ms on v4.8.18, 189 ms on v5.2.0 and 197 ms on v5.8.0. Between steps, it adds 818 ms on v4.8.18, 260 ms on v5.2.0 and 7 ms on v5.8.0.
 
 {/* end generated:performance sequential */}
 
 {/* generated:performance long-run */}
 
-Through a 1,020-step run, from steps 1 to 20 to steps 1,001 to 1,020, step-to-step overhead at p75 grows from 828 ms to 1,933 ms on v4.8.18, falls from 144 ms to 73 ms on v5.2.0, and falls from 10 ms to 9 ms on v5.8.0. The median run takes 1.8 min on v5.8.0, 3.0 min on v5.2.0 and 21.8 min on v4.8.18.
+Through a 1,020-step run, from steps 1 to 20 to steps 1,001 to 1,020, step-to-step overhead at p75 grows from 828 ms to 1,933 ms on v4.8.18, falls from 144 ms to 73 ms on v5.2.0, and falls from 10 ms to 9 ms on v5.8.0. The median run takes 21.8 min on v4.8.18, 3.0 min on v5.2.0 and 1.8 min on v5.8.0.
 
 {/* end generated:performance long-run */}
 
 <Image
   srcLight="/performance/v5.8.0/02-sequential-light.png"
   srcDark="/performance/v5.8.0/02-sequential-dark.png"
-  alt="Three charts comparing the three versions: time to first step and step-to-step overhead for a five-step workflow, step-to-step overhead through a 1,020-step run at p75, and the time to finish all 1,020 steps. The full values are in the results table below."
+  alt="Three charts comparing the three versions: time to first step and step-to-step overhead for a five-step workflow, step-to-step overhead through a 1,020-step run at p75 on a log scale, and the time to finish all 1,020 steps. The full values are in the results table below."
   width={2016}
   height={2746}
 />
@@ -113,7 +107,7 @@ Through a 1,020-step run, from steps 1 to 20 to steps 1,001 to 1,020, step-to-st
 
 {/* generated:performance fanout */}
 
-At p75, the first of 64 branches starts in 226 ms on v5.8.0, 1,914 ms on v5.2.0 and 706 ms on v4.8.18. The slowest branch starts in 1,400 ms on v5.8.0, 3,282 ms on v5.2.0 and 1,781 ms on v4.8.18, and the join takes 264 ms on v5.8.0, 717 ms on v5.2.0 and 702 ms on v4.8.18.
+At p75, the first of 64 branches starts in 706 ms on v4.8.18, 1,914 ms on v5.2.0 and 226 ms on v5.8.0. The slowest branch starts in 1,781 ms on v4.8.18, 3,282 ms on v5.2.0 and 1,400 ms on v5.8.0, and the join takes 702 ms on v4.8.18, 717 ms on v5.2.0 and 264 ms on v5.8.0. The first branch started after more than 1 s in 1 of 25 runs on v4.8.18, 8 on v5.2.0 and 5 on v5.8.0. On v5.2.0 those runs are more than a quarter of the 25, so they set its p75.
 
 {/* end generated:performance fanout */}
 
@@ -129,7 +123,7 @@ At p75, the first of 64 branches starts in 226 ms on v5.8.0, 1,914 ms on v5.2.0 
 
 {/* generated:performance resume */}
 
-At p75, a workflow waiting on a hook resumes in 220 ms on v5.8.0, 562 ms on v5.2.0 and 953 ms on v4.8.18.
+At p75, a workflow waiting on a hook resumes in 953 ms on v4.8.18, 562 ms on v5.2.0 and 220 ms on v5.8.0.
 
 {/* end generated:performance resume */}
 
@@ -147,7 +141,7 @@ At p75, a workflow waiting on a hook resumes in 220 ms on v5.8.0, 562 ms on v5.2
 
 The agent produced its 2,593-chunk response over 52.4 s. On v4.8.18 the writer step manages about 12 chunks per second, so the response takes 215.1 s to reach the reader. v5.2.0 and v5.8.0 write streams over a WebSocket by default, keep up at about 49 chunks per second, and deliver the response in 54.1 s on v5.2.0 and 53.5 s on v5.8.0.
 
-At p75, a chunk reaches the reader in 93 ms on v5.8.0, 94 ms on v5.2.0 and 160 ms on v4.8.18. A chunk was delayed by over 1 s in 0 of 10 runs on v5.8.0, 0 of 10 runs on v5.2.0 and 6 of 10 runs on v4.8.18.
+At p75, a chunk reaches the reader in 160 ms on v4.8.18, 94 ms on v5.2.0 and 93 ms on v5.8.0. A chunk was delayed by over 1 s in 6 of 10 runs on v4.8.18, 0 of 10 runs on v5.2.0 and 0 of 10 runs on v5.8.0.
 
 {/* end generated:performance streams */}
 
@@ -167,7 +161,7 @@ On the Vercel World, [`WORKFLOW_STREAMS_TRANSPORT`](/docs/configuration/worlds#w
 
 The loop runs on a benchmark app of its own, deployed once per version, and each version ran it 15 times with streaming and 15 times without.
 
-At p75, the five-turn loop that streams its tokens adds 892 ms on v5.8.0, 3,394 ms on v5.2.0 and 9,814 ms on v4.8.18. Without streaming, v5.8.0 adds 366 ms, of which 198 ms is the time to reach the first step (at p75), against 2,252 ms on v5.2.0 and 7,078 ms on v4.8.18.
+At p75, the five-turn loop that streams its tokens adds 9,814 ms on v4.8.18, 3,394 ms on v5.2.0 and 892 ms on v5.8.0. Without streaming, it adds 7,078 ms on v4.8.18, 2,252 ms on v5.2.0 and 366 ms on v5.8.0, of which 198 ms on v5.8.0 is the time to reach the first step (at p75).
 
 On v5.8.0, the streaming loop waits after each model step until its last tokens are stored: the tools start 130 ms after the model step at p75, against 7 ms without streaming.
 
@@ -185,6 +179,12 @@ On v5.8.0, the streaming loop waits after each model step until its last tokens 
 ### All results
 
 Every measured value from the latest results. Percentiles follow the [methodology](#methodology) above.
+
+{/* generated:performance caveats */}
+
+All three versions ran at the same time and shared the platform. The fan-out and resume benchmarks ran as three back-to-back sweeps of 10, 10 and 5 runs, and the 1,020-step run as five sweeps of one run, each with all three versions at once. v4.8.18 takes longer to finish the agent stream and the 1,020-step run, so most of its runs of those two finished after the v5 versions had. Each version ran the sequential workflow 10 times, the agent stream 10 times, the fan-out 25 times, the resume benchmark 25 times, the 1,020-step run 5 times, and the agent loop 15 times with streaming and 15 times without.
+
+{/* end generated:performance caveats */}
 
 {/* generated:performance table */}
 
