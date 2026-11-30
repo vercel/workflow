@@ -124,6 +124,14 @@ export class Store {
       run.createdAt.getTime(),
       encode(run)
     );
+    for (const [key, value] of Object.entries(run.attributes ?? {})) {
+      this.db.run(
+        'INSERT INTO run_attributes (run_id, key, value) VALUES (?, ?, ?)',
+        run.runId,
+        key,
+        value
+      );
+    }
   }
 
   updateRun(run: WorkflowRun): void {
@@ -133,6 +141,44 @@ export class Store {
       encode(run),
       run.runId
     );
+    this.syncRunAttributes(run.runId, run.attributes ?? {});
+  }
+
+  /**
+   * Brings `run_attributes` to `attributes`, writing only the keys that
+   * changed: most run updates change none.
+   */
+  private syncRunAttributes(
+    runId: string,
+    attributes: Record<string, string>
+  ): void {
+    const stored = new Map(
+      this.db
+        .all<{ key: string; value: string }>(
+          'SELECT key, value FROM run_attributes WHERE run_id = ?',
+          runId
+        )
+        .map((row) => [row.key, row.value])
+    );
+    for (const key of stored.keys()) {
+      if (!Object.hasOwn(attributes, key)) {
+        this.db.run(
+          'DELETE FROM run_attributes WHERE run_id = ? AND key = ?',
+          runId,
+          key
+        );
+      }
+    }
+    for (const [key, value] of Object.entries(attributes)) {
+      if (stored.get(key) === value) continue;
+      this.db.run(
+        `INSERT INTO run_attributes (run_id, key, value) VALUES (?, ?, ?)
+         ON CONFLICT (run_id, key) DO UPDATE SET value = excluded.value`,
+        runId,
+        key,
+        value
+      );
+    }
   }
 
   advanceInBand(runId: string): void {

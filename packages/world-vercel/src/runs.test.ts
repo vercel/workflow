@@ -29,6 +29,43 @@ describe('listWorkflowRuns', () => {
     // "not mocked" error, so reaching here means no request was made.
     agent.assertNoPendingInterceptors();
   });
+
+  it('rejects an attribute filter client-side without issuing a request', async () => {
+    const agent = new MockAgent();
+    agent.disableNetConnect();
+
+    const error = await listWorkflowRuns(
+      { attributes: { orderId: '7' } },
+      { token: 'test-token', dispatcher: agent }
+    ).catch((e: unknown) => e);
+
+    expect(WorkflowWorldError.is(error)).toBe(true);
+    expect(error).toMatchObject({
+      code: 'INVALID_ARGUMENT',
+      field: 'attributes',
+    });
+    agent.assertNoPendingInterceptors();
+  });
+
+  it('treats an empty attribute filter as no filter', async () => {
+    const agent = new MockAgent();
+    agent.disableNetConnect();
+    agent
+      .get(ORIGIN)
+      .intercept({
+        path: '/api/v2/runs?remoteRefBehavior=resolve',
+        method: 'GET',
+      })
+      .reply(200, { data: [], cursor: null, hasMore: false });
+
+    await expect(
+      listWorkflowRuns(
+        { attributes: {} },
+        { token: 'test-token', dispatcher: agent }
+      )
+    ).resolves.toMatchObject({ data: [], hasMore: false });
+    agent.assertNoPendingInterceptors();
+  });
 });
 
 describe('getWorkflowRuns', () => {

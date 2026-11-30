@@ -34,6 +34,7 @@ import {
   entityResolveData,
   type Hook,
   type HookResumeContext,
+  hasRunAttributeFilter,
   IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
   isHookEventRequiringExistence,
@@ -1126,9 +1127,17 @@ export function createSimStore(options: SimStoreOptions): SimStore {
       async list(params?: {
         workflowName?: string;
         status?: WorkflowRun['status'] | WorkflowRun['status'][];
+        attributes?: Record<string, string>;
         pagination?: PaginationOptions;
         resolveData?: ResolveData;
       }) {
+        // The sim World does not declare `runAttributeFilter`.
+        if (hasRunAttributeFilter(params?.attributes)) {
+          throw new WorkflowWorldError(
+            'world-sim: runs.list does not support filtering by attributes',
+            { code: 'INVALID_ARGUMENT', field: 'attributes' }
+          );
+        }
         let items = [...runs.values()];
         if (params?.workflowName) {
           items = items.filter((r) => r.workflowName === params.workflowName);

@@ -14,6 +14,7 @@ import {
   type DeleteRunsDataResult,
   type ExperimentalSetAttributesResult,
   type GetWorkflowRunParams,
+  hasRunAttributeFilter,
   type ListWorkflowRunsParams,
   type PaginatedResponse,
   PaginatedResponseSchema,
@@ -143,9 +144,20 @@ export async function listWorkflowRuns(
   const {
     workflowName,
     status,
+    attributes,
     pagination,
     resolveData = DEFAULT_RESOLVE_DATA_OPTION,
   } = params;
+
+  if (hasRunAttributeFilter(attributes)) {
+    // TODO: pass the filter through once `/v2/runs` supports it, then declare
+    // `capabilities.runAttributeFilter`. Until then refuse rather than list
+    // every run as if it matched.
+    throw new WorkflowWorldError(
+      'listWorkflowRuns: filtering by attributes is not supported on world-vercel yet',
+      { code: 'INVALID_ARGUMENT', field: 'attributes' }
+    );
+  }
 
   const searchParams = new URLSearchParams();
 

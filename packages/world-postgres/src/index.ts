@@ -143,6 +143,9 @@ export function createWorld(
     maxConcurrency: true,
     // Required by the runtime; see in-band-fence.test.ts for conformance.
     inBandFence: true,
+    // `runs.list({ attributes })`: a containment match on the runs table's
+    // `attributes` column, served by its GIN index (migration 0034).
+    runAttributeFilter: true,
     // `experimental_rateLimit()`: each key's next free slot is a row of
     // `workflow_rate_limits`, reserved under its lock in the fenced
     // `rate_created` write's transaction (see `reserveRateSlot` in
