@@ -41,6 +41,7 @@ import {
 import { checkInvariants } from './invariants.js';
 import type { SimHoldAnswer } from './queue.js';
 import { verifyReplay } from './replay.js';
+import { inRequest, installRequestContext } from './request-context.js';
 import { createTempo, ScenarioAborted } from './tempo.js';
 import type {
   InvariantViolation,
@@ -288,6 +289,14 @@ export async function runScenario(
 
   const restoreEnv = applyEnv(spec.env);
   let uninstallClock = clock.install();
+  let restoreRequestContext: () => void;
+  try {
+    restoreRequestContext = installRequestContext();
+  } catch (error) {
+    uninstallClock();
+    restoreEnv();
+    throw error;
+  }
   const wallStart = performanceNow();
 
   world.registerHandler(WORKFLOW_QUEUE_PREFIX, options.handler);
@@ -308,15 +317,17 @@ export async function runScenario(
       // script that delivers a hook while holding a writer cannot trip one of
       // its own holds.
       if (spec.queueHold) {
-        await resumeHook(token, payload);
+        await inRequest(() => resumeHook(token, payload));
         return;
       }
-      await world.asExternal(() => resumeHook(token, payload));
+      await world.asExternal(() => inRequest(() => resumeHook(token, payload)));
     },
     async beginHookDelivery(token, payload) {
       return {
         async commit() {
-          await world.asExternal(() => resumeHook(token, payload));
+          await world.asExternal(() =>
+            inRequest(() => resumeHook(token, payload))
+          );
         },
       };
     },
@@ -436,10 +447,12 @@ export async function runScenario(
   try {
     let run: Awaited<ReturnType<typeof start>> | undefined;
     try {
-      run = await start(
-        { workflowId },
-        (spec.input ?? []) as unknown[],
-        spec.startOptions
+      run = await inRequest(() =>
+        start(
+          { workflowId },
+          (spec.input ?? []) as unknown[],
+          spec.startOptions
+        )
       );
     } catch (error) {
       // `start()` waited on its held delivery (it skipped `run_created`, so
@@ -576,6 +589,7 @@ export async function runScenario(
     world.streamer.abortOpenReaders();
     setWorld(undefined);
     uninstallClock();
+    restoreRequestContext();
   }
 
   const wallMs = performanceNow() - wallStart;

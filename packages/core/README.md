@@ -6,7 +6,14 @@ Core runtime package for [Workflow SDK](https://workflow-sdk.dev).
 `start()` and `resumeHook()` orchestrator deliveries in the calling route,
 using a queue hold as the crash backstop. It requires a supporting framework
 build and World. Without the opt-in, sends stay queued and no inline entry is
-loaded. See the [runtime configuration](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_inline_delivery).
+loaded. Each originating request has at most one eligible inline delivery
+attempt, shared across starts and hook resumes. The first eligible call to claim
+it wins; `Promise.all()` order does not choose the winner. Later calls queue even
+if the hold is refused or fails, or the delivery finishes. Calls from steps,
+orchestrator deliveries or lifecycle callbacks, and calls without a stable host
+request context, queue.
+This keeps request-level observability tied to one `workflowRunId`. See the
+[runtime configuration](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_inline_delivery).
 
 Pass the Hook returned by `getHookByToken()` to `resumeHook()` to reuse its
 immutable resume context without another token lookup. JSON, object spreads,

@@ -240,12 +240,28 @@ import { onboardUser } from "@/workflows/onboard-user";
 
 export async function POST(request: Request) {
   const { email } = await request.json();
-  const run = await start(onboardUser, [email]); // runs its first delivery here, after returning
+  const run = await start(onboardUser, [email]); // may run its first delivery in this request
   return Response.json({ runId: run.runId });
 }
 ```
 
 The route returns as soon as the run is accepted. The delivery keeps running under `waitUntil`, with the same semantics as a queue delivery: steps run inline until the workflow suspends, and longer work continues on the queue. [`resumeHook()`](/docs/api-reference/workflow-api/resume-hook) wakes a run the same way.
+
+Each request can attempt at most one inline delivery across all `start()` and
+`resumeHook()` calls. Concurrent calls compete for that attempt; their order in
+`Promise.all()` does not determine which one claims it. Later calls queue even
+if the claimed attempt's hold is refused or fails, or its delivery finishes.
+Calls that are ineligible for inline delivery do not use the attempt. This
+limit keeps request-level observability tied to one `workflowRunId`.
+
+{/* @skip-typecheck: depends on an app's workflow module */}
+```typescript
+const runs = await Promise.all([
+  start(onboardUser, ["ada@example.com"]),
+  start(onboardUser, ["grace@example.com"]),
+]);
+// At most one eligible call attempts inline delivery; all other calls queue.
+```
 
 The run is queued for the flow route instead when any of these is true:
 
@@ -253,7 +269,8 @@ The run is queued for the flow route instead when any of these is true:
 * The route can't load the workflow's code. With Next.js, a route that imports the workflow it starts or resumes can; a route that only has its ID (or a `defineHook()` module) can't, and queues. Nitro (v3, Node.js presets) loads the whole flow entry. SvelteKit, Astro, Nuxt, Nest and standalone builds queue every run for now.
 * A step the workflow can call isn't registered in the route's process, or the run uses the QuickJS engine (`WORKFLOW_VM=quickjs`) and the route doesn't bundle it. With Next.js, a route that imports a workflow has its steps; QuickJS stays in the flow route.
 * The run targets another deployment (`deploymentId`), or its data lives in a region other than the route's.
-* `start()` runs inside a workflow, a step or another orchestrator delivery, or it's a dynamic workflow, an `experimental_hook` start, or passes its own `world`.
+* The request has already claimed its inline delivery attempt, or the platform cannot provide a stable request context.
+* `start()` runs inside a workflow, a step or another orchestrator delivery (including a lifecycle callback), or it's a dynamic workflow, an `experimental_hook` start, or passes its own `world`.
 * `WORKFLOW_INLINE_DELIVERY` is unset or has any value other than `1`. Setting it to `0` at runtime disables inline delivery in an opted-in build; rebuild without the opt-in to remove the extra bundled code.
 
 Things to know:

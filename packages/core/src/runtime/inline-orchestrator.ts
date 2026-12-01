@@ -74,14 +74,18 @@ export type InlineSkipReason =
    * function's (`VERCEL_REGION`) is unknown, so locality can't be proven.
    */
   | 'unknown_region'
-  /** Called from inside a step (a child run started by a workflow). */
+  /** Called inside a step or orchestrator delivery, including lifecycle hooks. */
   | 'in_step'
   /** A start shape this proposal does not inline (start Hook, dynamic). */
   | 'unsupported_start'
   /** A per-workflow entry whose steps are not all registered here. */
   | 'missing_steps'
   /** A QuickJS run where the engine is not bundled. */
-  | 'no_engine';
+  | 'no_engine'
+  /** The host cannot identify the originating request with a stable object. */
+  | 'no_request_context'
+  /** This originating request already attempted an inline delivery. */
+  | 'request_already_used';
 
 /** What an inline request came to; the `workflow.inline.outcome` value. */
 export type InlineOutcome =
@@ -176,6 +180,45 @@ const registry = globalSingleton(
   })
 );
 
+// Shared by bundled SDK copies, without retaining completed requests. The
+// allowance belongs to the originating HTTP request, across starts and resumes,
+// and is never refunded after an eligible attempt.
+const inlineRequestClaims = globalSingleton(
+  '@workflow/core//inlineRequestClaims',
+  1,
+  () => ({ requests: new WeakSet<object>() })
+);
+const REQUEST_CONTEXT = Symbol.for('@vercel/request-context');
+
+function currentRequestContext(): object | undefined {
+  try {
+    const provider = (globalThis as Record<symbol, unknown>)[REQUEST_CONTEXT] as
+      | { get?: () => unknown }
+      | undefined;
+    if (typeof provider?.get !== 'function') return;
+    const context = provider.get();
+    // The runtime exposes its request AsyncLocalStorage object. A provider
+    // returning fresh wrappers cannot enforce a request-wide allowance.
+    if (
+      context === null ||
+      typeof context !== 'object' ||
+      provider.get() !== context
+    ) {
+      return;
+    }
+    return context;
+  } catch {
+    return;
+  }
+}
+
+function requestInlineGate(): InlineSkipReason | undefined {
+  const context = currentRequestContext();
+  if (!context) return 'no_request_context';
+  if (inlineRequestClaims.requests.has(context)) return 'request_already_used';
+  return;
+}
+
 /**
  * Where a framework integration registers per-workflow inline entries: a
  * `Map` from workflow name (its `workflowId`) to a function importing the
@@ -242,16 +285,16 @@ export function inlineGate(world: World): InlineSkipReason | undefined {
   if (world.capabilities?.experimental_queueHold !== true) {
     return 'no_capability';
   }
-  // Inside a step, or anywhere else in an orchestrator delivery (a lifecycle
-  // hook): an inline child would share that invocation's budget and outlive
-  // it under `waitUntil`. The queue runs it instead.
+  // Until request/run correlation supports many-to-many relationships, a child
+  // delivery must not mix its attribution with its parent's invocation. This
+  // includes lifecycle hooks outside the step context; the queue runs it instead.
   if (
     contextStorage.getStore() !== undefined ||
     orchestratorDeliveryStorage.getStore() === true
   ) {
     return 'in_step';
   }
-  return undefined;
+  return requestInlineGate();
 }
 
 /** Whether a send from this call could run inline at all (see {@link inlineGate}). */
@@ -349,8 +392,8 @@ export function loadInlineEntry(
 /**
  * Set while this process runs an orchestrator delivery (the flow route's, or
  * an inline one): a `start()` or `resumeHook()` made from inside it (a step,
- * a lifecycle hook) is queued, so a child run never shares the parent
- * delivery's invocation budget.
+ * a lifecycle hook) is queued. This temporarily keeps parent and child run
+ * attribution separate until request/run correlation supports many-to-many.
  */
 const orchestratorDeliveryStorage = globalSingleton(
   '@workflow/core//orchestratorDeliveryStorage',
@@ -428,10 +471,13 @@ export function decideInline(request: InlineRequest): InlineDecision {
   if (request.world.capabilities?.experimental_queueHold !== true) {
     return { inline: false, reason: 'no_capability' };
   }
-  // A step's process is a flow route already running a delivery of another
-  // run: an inline child would share that invocation's budget and outlive
-  // the step under `waitUntil`. The queue runs it instead.
-  if (contextStorage.getStore() !== undefined) {
+  // The current invocation already belongs to a parent delivery. Keep child
+  // attribution separate until request/run correlation supports many-to-many,
+  // including lifecycle callbacks that have no step context.
+  if (
+    contextStorage.getStore() !== undefined ||
+    orchestratorDeliveryStorage.getStore() === true
+  ) {
     return { inline: false, reason: 'in_step' };
   }
   if (!request.sameDeployment) {
@@ -478,9 +524,19 @@ export function decideInline(request: InlineRequest): InlineDecision {
     return { inline: false, reason: 'no_engine' };
   }
   try {
+    const handler = handlerFor(entry, request.world);
+    const context = currentRequestContext();
+    if (!context) return { inline: false, reason: 'no_request_context' };
+    if (inlineRequestClaims.requests.has(context)) {
+      return { inline: false, reason: 'request_already_used' };
+    }
+    // No await between checking and claiming. Concurrent calls can pass the
+    // earlier read-only gate while loading entries, but only one can get here
+    // before the request is marked, before speculation or a held queue send.
+    inlineRequestClaims.requests.add(context);
     return {
       inline: true,
-      handler: handlerFor(entry, request.world),
+      handler,
       ...(entry.prewarm && { prewarm: entry.prewarm }),
     };
   } catch (error) {

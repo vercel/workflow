@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   EntityConflictError,
   InBandSupersededError,
@@ -12,6 +13,7 @@ import {
   type QueueHandler,
   type QueueHoldResult,
   SPEC_VERSION_CURRENT,
+  type ValidQueueName,
   type World,
 } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,17 +21,20 @@ import { registerStepFunction } from '../private.js';
 import { contextStorage } from '../step/context-storage.js';
 import { getMaxInlineDurationMs } from './delivery.js';
 import {
+  decideInline,
   INLINE_ENV,
   INLINE_HANDOFF_MARGIN_MS,
   INLINE_SKIP_RUN_CREATED_ENV,
   INLINE_SPECULATION_ENV,
   INLINE_WORKFLOW_LOADERS_KEY,
   inlineBudgetMs,
+  inlineGate,
   loadInlineEntry,
   noteInlineRunStarted,
   noteInlineStepStarted,
   registerInlineOrchestrator,
   resetInlineOrchestratorsForTests,
+  runAsOrchestratorDelivery,
 } from './inline-orchestrator.js';
 import { registerQuickJSEngine } from './quickjs-loader.js';
 import { resumeHook } from './resume-hook.js';
@@ -81,6 +86,11 @@ vi.mock('../telemetry.js', async (importOriginal) => ({
 const DEPLOYMENT = 'dpl_current';
 const WORKFLOW = { workflowId: 'workflow//./src/inline//greet' };
 const PREFIX = '__wkf_workflow_';
+const REQUEST_CONTEXT = Symbol.for('@vercel/request-context');
+const requestContexts = new AsyncLocalStorage<object>();
+const requestGlobals = globalThis as Record<symbol, unknown>;
+let defaultRequestContext: object;
+let previousRequestProvider: unknown;
 
 /** Lets every `waitUntil`ed promise (the inline delivery) settle. */
 async function drainWaitUntil(): Promise<void> {
@@ -95,7 +105,9 @@ interface FakeWorldOptions {
   /** `capabilities.experimental_queueHold`. */
   hold?: boolean;
   /** What a held send answers. Default: held. */
-  holdResult?: (consume: HeldQueueMessage['consume']) => QueueHoldResult;
+  holdResult?: (
+    consume: HeldQueueMessage['consume']
+  ) => QueueHoldResult | undefined;
   /** A held send throws this. */
   holdThrows?: Error;
   /** A held send answers only once this settles. */
@@ -125,16 +137,18 @@ function heldMessage(
 function fakeWorld(options: FakeWorldOptions = {}) {
   /** Every held message's payload, handed to `consume`'s handler. */
   const consumed: { message: unknown; meta: Record<string, unknown> }[] = [];
-  const consume = vi.fn(async function (this: unknown, handler: QueueHandler) {
-    const sent = queue.mock.calls.at(-1);
+  const consume = vi.fn(async function (
+    this: { name: string; payload: unknown },
+    handler: QueueHandler
+  ) {
     const meta = {
       attempt: 1,
       deliveryCount: 1,
-      queueName: sent?.[0],
+      queueName: this.name,
       messageId: 'msg_held',
     } as Parameters<QueueHandler>[1];
-    consumed.push({ message: sent?.[1], meta });
-    await handler(sent?.[1], meta);
+    consumed.push({ message: this.payload, meta });
+    await handler(this.payload, meta);
   });
   const queue = vi.fn(
     async (
@@ -143,13 +157,15 @@ function fakeWorld(options: FakeWorldOptions = {}) {
       opts?: Record<string, unknown>
     ) => {
       if (opts?.experimental_hold) {
+        const consumeMessage: HeldQueueMessage['consume'] = (handler) =>
+          consume.call({ name: _name, payload: _payload }, handler);
         await options.holdGate;
         if (options.holdThrows) throw options.holdThrows;
         return {
           messageId: 'msg_held',
           experimental_hold: options.holdResult
-            ? options.holdResult(consume)
-            : heldMessage(consume),
+            ? options.holdResult(consumeMessage)
+            : heldMessage(consumeMessage),
         };
       }
       return { messageId: 'msg_plain' };
@@ -203,6 +219,11 @@ function deferred<T = void>() {
 }
 
 beforeEach(() => {
+  previousRequestProvider = requestGlobals[REQUEST_CONTEXT];
+  defaultRequestContext = {};
+  requestGlobals[REQUEST_CONTEXT] = {
+    get: () => requestContexts.getStore() ?? defaultRequestContext,
+  };
   vi.stubEnv(INLINE_ENV, '1');
   for (const key of Object.keys(spanAttributes)) delete spanAttributes[key];
   waitUntilPromises.length = 0;
@@ -215,6 +236,11 @@ afterEach(async () => {
   setWorld(undefined);
   vi.unstubAllEnvs();
   vi.clearAllMocks();
+  if (previousRequestProvider === undefined) {
+    delete requestGlobals[REQUEST_CONTEXT];
+  } else {
+    requestGlobals[REQUEST_CONTEXT] = previousRequestProvider;
+  }
 });
 
 describe('start() inline delivery (opted in on a World that can hold)', () => {
@@ -1169,6 +1195,59 @@ describe('skipping run_created for a held start (WORKFLOW_INLINE_SKIP_RUN_CREATE
     expect(spanAttributes).not.toHaveProperty('workflow.start.run_creation');
   });
 
+  it.each([
+    'parallel',
+    'sequential',
+  ] as const)('writes run_created for the queued sibling when starts are %s in one request', async (mode) => {
+    const { world, queue, consume, consumed } = fakeWorld({
+      runStartedCreatesRun: true,
+    });
+    setWorld(world);
+    const creation = deferred<unknown>();
+    const handler = registerCreatingHandler(() => creation.promise);
+    let runs: Awaited<ReturnType<typeof start>>[];
+    if (mode === 'parallel') {
+      const pending = Promise.all([start(WORKFLOW, [1]), start(WORKFLOW, [2])]);
+      try {
+        await vi.waitFor(() => {
+          expect(queue).toHaveBeenCalledTimes(2);
+          // The held run is still waiting on run_started. Only its queued
+          // sibling writes an explicit creation event.
+          expect(createCalls(world)).toHaveLength(1);
+        });
+      } finally {
+        creation.resolve({});
+      }
+      runs = await pending;
+    } else {
+      creation.resolve({});
+      const first = await start(WORKFLOW, [1]);
+      expect(createCalls(world)).toHaveLength(0);
+      runs = [first, await start(WORKFLOW, [2])];
+    }
+    await drainWaitUntil();
+
+    const held = queue.mock.calls.filter((call) => call[2]?.experimental_hold);
+    const queued = queue.mock.calls.filter(
+      (call) => !call[2]?.experimental_hold
+    );
+    expect(held).toHaveLength(1);
+    expect(queued).toHaveLength(1);
+    expect(consume).toHaveBeenCalledTimes(1);
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(consumed[0].message).toBe(held[0][1]);
+    const heldRunId = (held[0][1] as { runId: string }).runId;
+    const queuedRunId = (queued[0][1] as { runId: string }).runId;
+    expect(heldRunId).not.toBe(queuedRunId);
+    expect(new Set(runs.map((run) => run.runId))).toEqual(
+      new Set([heldRunId, queuedRunId])
+    );
+    expect(
+      createCalls(world).map((call) => [call[0], call[1].eventType])
+    ).toEqual([[queuedRunId, 'run_created']]);
+    expect(runs.map(resilientOf)).toEqual([false, false]);
+  });
+
   it('ignores a run_started reported outside an inline delivery', () => {
     noteInlineRunStarted('wrun_x', Promise.resolve());
   });
@@ -1314,6 +1393,295 @@ describe('per-workflow inline entries', () => {
       await drainWaitUntil();
 
       expect(handler).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe('one inline attempt per originating request', () => {
+  function setup(options: FakeWorldOptions = {}) {
+    const fake = fakeWorld(options);
+    const hooks = ['a', 'b'].map(
+      (suffix) =>
+        ({
+          runId: `wrun_resumed_${suffix}`,
+          hookId: `hook_${suffix}`,
+          token: `approval:${suffix}`,
+          ownerId: 'owner',
+          projectId: 'project',
+          environment: 'production',
+          createdAt: new Date(),
+          specVersion: SPEC_VERSION_CURRENT,
+          resumeContext: {
+            deploymentId: DEPLOYMENT,
+            workflowName: WORKFLOW.workflowId,
+            runSpecVersion: SPEC_VERSION_CURRENT,
+          },
+        }) as Hook
+    );
+    const create = vi.fn(async (runId: string, event: { eventType: string }) =>
+      event.eventType === 'run_created'
+        ? { run: { runId, status: 'pending' } }
+        : undefined
+    );
+    Object.assign(fake.world, {
+      hooks: {
+        getByToken: vi.fn(async (token: string) =>
+          hooks.find((hook) => hook.token === token)
+        ),
+      },
+      runs: { get: vi.fn() },
+      events: { create },
+    });
+    setWorld(fake.world);
+    const handler = registerHandler();
+    return { ...fake, hooks, create, handler };
+  }
+
+  it.each([
+    'starts',
+    'resumes',
+    'mixed',
+  ] as const)('claims synchronously when concurrent %s pass the early gate', async (kind) => {
+    const gate = deferred();
+    const { queue, consumed, consume, hooks, create } = setup({
+      holdGate: gate.promise,
+    });
+    const operations =
+      kind === 'starts'
+        ? [() => start(WORKFLOW, [1]), () => start(WORKFLOW, [2])]
+        : kind === 'resumes'
+          ? hooks.map((hook) => () => resumeHook(hook.token, { ok: true }))
+          : [
+              () => start(WORKFLOW, [1]),
+              () => resumeHook(hooks[0].token, { ok: true }),
+            ];
+    const pending = Promise.all(operations.map((operation) => operation()));
+    try {
+      await vi.waitFor(() => expect(queue).toHaveBeenCalledTimes(2));
+      expect(
+        queue.mock.calls.filter((call) => call[2]?.experimental_hold)
+      ).toHaveLength(1);
+      expect(consume).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve();
+    }
+    await pending;
+    await drainWaitUntil();
+
+    const held = queue.mock.calls.find((call) => call[2]?.experimental_hold);
+    expect(consume).toHaveBeenCalledTimes(1);
+    expect(consumed[0].message).toBe(held?.[1]);
+    expect(new Set(queue.mock.calls.map((call) => call[1].runId)).size).toBe(2);
+    expect(
+      create.mock.calls.filter((call) => call[1].eventType === 'hook_received')
+    ).toHaveLength(kind === 'starts' ? 0 : kind === 'resumes' ? 2 : 1);
+  });
+
+  it.each([
+    false,
+    true,
+  ])('keeps a completed start claimed before later starts and resumes (same run: %s)', async (sameRun) => {
+    const { queue, consume, hooks } = setup();
+    const first = await start(WORKFLOW, [1]);
+    await drainWaitUntil();
+    if (sameRun) hooks[0].runId = first.runId;
+    await resumeHook(hooks[0].token, { ok: true });
+    await start(WORKFLOW, [2]);
+    await drainWaitUntil();
+
+    expect(queue).toHaveBeenCalledTimes(3);
+    expect(queue.mock.calls[0][2]).toHaveProperty('experimental_hold', true);
+    expect(
+      queue.mock.calls.slice(1).every((call) => !call[2]?.experimental_hold)
+    ).toBe(true);
+    expect(consume).toHaveBeenCalledTimes(1);
+    expect(spanAttributes['workflow.inline.skip_reason']).toBe(
+      'request_already_used'
+    );
+  });
+
+  it('shares the allowance when a resume precedes a start and another resume', async () => {
+    const { queue, consume, hooks } = setup();
+    await resumeHook(hooks[0].token, { ok: true });
+    await drainWaitUntil();
+    await start(WORKFLOW, []);
+    await resumeHook(hooks[1].token, { ok: true });
+    await drainWaitUntil();
+    expect(queue).toHaveBeenCalledTimes(3);
+    expect(
+      queue.mock.calls.filter((call) => call[2]?.experimental_hold)
+    ).toHaveLength(1);
+    expect(consume).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {
+      name: 'refused',
+      holdResult: () => ({
+        status: 'not_held' as const,
+        reason: 'lost' as const,
+      }),
+    },
+    { name: 'throwing', holdThrows: new Error('hold failed') },
+    { name: 'missing hold result', holdResult: () => undefined },
+  ])('does not refund a $name attempt before a later start and resume', async (options) => {
+    const gate = deferred();
+    const { queue, consume, hooks, create } = setup({
+      ...options,
+      holdGate: gate.promise,
+    });
+    const pending = Promise.all([start(WORKFLOW, [1]), start(WORKFLOW, [2])]);
+    try {
+      await vi.waitFor(() => expect(queue).toHaveBeenCalledTimes(2));
+      expect(
+        queue.mock.calls.filter((call) => call[2]?.experimental_hold)
+      ).toHaveLength(1);
+    } finally {
+      gate.resolve();
+    }
+    await pending;
+    await resumeHook(hooks[0].token, { ok: true });
+    await drainWaitUntil();
+    expect(
+      queue.mock.calls.filter((call) => call[2]?.experimental_hold)
+    ).toHaveLength(1);
+    expect(queue).toHaveBeenCalledTimes(options.name === 'throwing' ? 4 : 3);
+    expect(
+      queue.mock.calls.slice(1).every((call) => !call[2]?.experimental_hold)
+    ).toBe(true);
+    expect(consume).not.toHaveBeenCalled();
+    expect(
+      create.mock.calls.filter((call) => call[1].eventType === 'hook_received')
+    ).toHaveLength(1);
+  });
+
+  it('keeps independent requests eligible across async work and waitUntil', async () => {
+    const { queue, consume } = setup();
+    const contexts = [{}, {}];
+    const observed: object[] = [];
+    registerHandler(async () => {
+      await Promise.resolve();
+      observed.push(requestContexts.getStore() as object);
+    });
+    await Promise.all(
+      contexts.map((context) =>
+        requestContexts.run(context, async () => {
+          await start(WORKFLOW, [1]);
+          await Promise.resolve();
+          await start(WORKFLOW, [2]);
+        })
+      )
+    );
+    await drainWaitUntil();
+    expect(queue).toHaveBeenCalledTimes(4);
+    expect(
+      queue.mock.calls.filter((call) => call[2]?.experimental_hold)
+    ).toHaveLength(2);
+    expect(consume).toHaveBeenCalledTimes(2);
+    expect(new Set(observed)).toEqual(new Set(contexts));
+  });
+
+  it('does not claim an ineligible call', async () => {
+    const { queue, consume } = setup();
+    await start(WORKFLOW, [], { deploymentId: 'dpl_other' } as never);
+    await start(WORKFLOW, []);
+    await drainWaitUntil();
+    expect(queue.mock.calls[0][2]).not.toHaveProperty('experimental_hold');
+    expect(queue.mock.calls[1][2]).toHaveProperty('experimental_hold', true);
+    expect(consume).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    'step',
+    'lifecycle',
+  ] as const)('always queues child starts and resumes in a %s, without claiming', async (kind) => {
+    const { world, queue, consume, hooks } = setup();
+    const child = async () => {
+      expect(
+        decideInline({
+          world,
+          runId: 'wrun_child',
+          queueName: `${PREFIX}${WORKFLOW.workflowId}` as ValidQueueName,
+          sameDeployment: true,
+        })
+      ).toEqual({ inline: false, reason: 'in_step' });
+      await start(WORKFLOW, []);
+      await resumeHook(hooks[0].token, { ok: true });
+    };
+    await (kind === 'step'
+      ? contextStorage.run({} as never, child)
+      : runAsOrchestratorDelivery(child));
+    expect(queue.mock.calls.every((call) => !call[2]?.experimental_hold)).toBe(
+      true
+    );
+    await start(WORKFLOW, []);
+    await drainWaitUntil();
+    expect(queue).toHaveBeenCalledTimes(3);
+    expect(
+      queue.mock.calls.filter((call) => call[2]?.experimental_hold)
+    ).toHaveLength(1);
+    expect(consume).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { name: 'missing provider', provider: undefined },
+    { name: 'missing getter', provider: {} },
+    { name: 'missing context', provider: { get: () => undefined } },
+    { name: 'null context', provider: { get: () => null } },
+    { name: 'non-object context', provider: { get: () => 'request' } },
+    { name: 'fresh wrappers', provider: { get: () => ({}) } },
+    {
+      name: 'throwing getter',
+      provider: {
+        get: () => {
+          throw new Error('context unavailable');
+        },
+      },
+    },
+  ])('queues starts and resumes with $name', async ({ provider }) => {
+    const { queue, consume, hooks } = setup();
+    if (provider === undefined) delete requestGlobals[REQUEST_CONTEXT];
+    else requestGlobals[REQUEST_CONTEXT] = provider;
+    await start(WORKFLOW, []);
+    await resumeHook(hooks[0].token, { ok: true });
+    await drainWaitUntil();
+    expect(queue).toHaveBeenCalledTimes(2);
+    expect(queue.mock.calls.every((call) => !call[2]?.experimental_hold)).toBe(
+      true
+    );
+    expect(consume).not.toHaveBeenCalled();
+    expect(spanAttributes['workflow.inline.skip_reason']).toBe(
+      'no_request_context'
+    );
+  });
+
+  it('claims frozen request contexts without mutating them', async () => {
+    defaultRequestContext = Object.freeze({});
+    const { queue } = setup();
+    await start(WORKFLOW, []);
+    await start(WORKFLOW, []);
+    expect(
+      queue.mock.calls.filter((call) => call[2]?.experimental_hold)
+    ).toHaveLength(1);
+    expect(Reflect.ownKeys(defaultRequestContext)).toEqual([]);
+  });
+
+  it('shares the claim across module copies while early gates remain read-only', async () => {
+    const { world } = setup();
+    const request = {
+      world,
+      runId: 'wrun_first',
+      queueName: `${PREFIX}${WORKFLOW.workflowId}` as ValidQueueName,
+      sameDeployment: true,
+    };
+    expect(inlineGate(world)).toBeUndefined();
+    expect(inlineGate(world)).toBeUndefined();
+    expect(decideInline(request).inline).toBe(true);
+    vi.resetModules();
+    const other = await import('./inline-orchestrator.js');
+    expect(other.decideInline({ ...request, runId: 'wrun_second' })).toEqual({
+      inline: false,
+      reason: 'request_already_used',
     });
   });
 });

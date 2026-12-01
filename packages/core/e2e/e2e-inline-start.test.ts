@@ -52,6 +52,7 @@ interface StepReport {
   at: number;
   attempt: number;
   instance: string;
+  requestId: string | null;
 }
 
 interface StartAnswer {
@@ -251,6 +252,45 @@ describe
         const { answer, read, value } = await startTiming(false);
         expect(value.steps[0]?.instance).not.toBe(answer.instance);
         expectEachStepOnce(eventLog(read), value.steps);
+      }
+    );
+
+    test.each([
+      ['parallel', false],
+      ['sequential', true],
+    ])(
+      'only one of two %s starts can execute in the originating request',
+      { timeout: 240_000 },
+      async (_label, sequential) => {
+        const answer = await post<{
+          runIds: string[];
+          instance: string;
+          requestId: string | null;
+        }>('/api/inline-start/siblings', { sequential });
+        expect(answer.runIds).toHaveLength(2);
+        expect(new Set(answer.runIds).size).toBe(2);
+        expect(answer.requestId).toBeTruthy();
+
+        const reads = await Promise.all(
+          answer.runIds.map((runId) => readRun<TimingValue>(runId))
+        );
+        const values = reads.map((read) => read.returnValue as TimingValue);
+        const inline = values.filter(
+          (value) => value.steps[0]?.requestId === answer.requestId
+        );
+        expect(inline.length).toBeLessThanOrEqual(1);
+        if (expectInline) expect(inline).toHaveLength(1);
+        for (const [index, value] of values.entries()) {
+          expectEachStepOnce(eventLog(reads[index]), value.steps);
+          // Identify the HTTP request as well as the process: Fluid can reuse
+          // a process for different queued requests.
+          const firstRequest = value.steps[0]?.requestId;
+          expect(firstRequest).toBeTruthy();
+          expect(value.steps[1]?.requestId).toBe(firstRequest);
+          if (firstRequest === answer.requestId) {
+            expect(value.steps[0]?.instance).toBe(answer.instance);
+          }
+        }
       }
     );
 

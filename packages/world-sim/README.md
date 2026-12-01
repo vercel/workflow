@@ -150,7 +150,9 @@ suite in `src/in-band-fence.test.ts`.
 `capabilities.experimental_queueHold`, as world-vercel does. Set
 `env: { WORKFLOW_INLINE_DELIVERY: '1' }` on the scenario so `start()` and
 the scenario's hook deliveries hold their orchestrator message and run it in
-the sending call (inline delivery) instead of leaving it to the loop. A held
+the sending call (inline delivery) instead of leaving it to the loop. The
+start and each external hook resume have separate simulated HTTP request
+contexts; calls within one request share its inline-attempt allowance. A held
 single-orchestrator message takes its run's lease, or comes back `not_held` /
 `lost` when the lease is taken. `sim.lapseHeldDeliveries()` lets a hold lapse
 while its sender keeps running (the message is pending again, and the fence

@@ -619,6 +619,8 @@ export const WorkflowInlineSkipReason = SemanticConvention<
   | 'unsupported_start'
   | 'missing_steps'
   | 'no_engine'
+  | 'no_request_context'
+  | 'request_already_used'
 >('workflow.inline.skip_reason');
 
 /** **Experimental.** The queue's `not_held` reason for an inline request. */
