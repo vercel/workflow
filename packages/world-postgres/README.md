@@ -89,6 +89,26 @@ from this one can opt in by implementing that single method (see
 which is the recommended route if your workflows carry sensitive data. Until
 then, protect the database, its credentials, and its backups accordingly.
 
+### The web UI
+
+The observability UI (`@workflow/web`) reads every run in the database, and can
+cancel, recreate and wake runs and resume hooks. Self-hosted, it serves only
+loopback clients (a browser on the same machine, `kubectl port-forward`) until
+you set `WORKFLOW_WEB_AUTH`:
+
+- `jwt`: verify a token on every request against your JWKS, issuer and
+  audience, for a reverse proxy or another application's server that attaches
+  its own signed token (for example an OIDC token from your hosting or CI
+  platform);
+- `oidc`: sign people in with your OpenID Connect provider;
+- `none`: no authentication, behind access control of your own.
+
+`WORKFLOW_WEB_READ_ONLY=1` refuses every change. See
+[Self-hosting the web UI with the Postgres World](https://workflow-sdk.dev/worlds/self-hosted-web-ui#postgres-world-and-kubernetes)
+for running it against this World, with a Kubernetes example; the same page
+lists every variable and the reverse-proxy setup. The Helm chart runs it with its `web` values (see
+[Kubernetes](#kubernetes)).
+
 ## Installation
 
 ```bash
@@ -328,7 +348,7 @@ and its token can be reused. If the token is never reused, the expired
 
 The package includes a Helm chart for Kubernetes in its `chart` directory, as an optional way for production deployments into Kubernetes clusters. It works by pinning each run to its image tag, and by keeping around older releases' worker pods until their runs finish. It's scale-to-zero and supports pruning.
 
-World postgres comes with optional Kubernetes support. See [`chart/README.md`](./chart/README.md) for more information.
+World postgres comes with optional Kubernetes support. See [`chart/README.md`](./chart/README.md) for more information, including the optional web UI Deployment.
 
 ## Features
 
