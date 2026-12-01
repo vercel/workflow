@@ -7310,26 +7310,9 @@ describe.concurrent('e2e', () => {
             }
           );
 
-          // The purge races the caller's own read of the result and generally
-          // wins, so `returnValue` resolves after the data is already gone.
-          // What it must NOT do is hand back the expired-data placeholder as
-          // though the workflow had returned it — that is indistinguishable
-          // from a real result. It throws instead, carrying whatever metadata
-          // outlived the payloads so a caller can still tell success from
-          // failure.
-          //
-          // Accepting either outcome would make this assertion worthless, so it
-          // insists on the throw. If the client ever starts winning the race
-          // this test fails loudly, which is the right way to find out.
-          await expect(run.returnValue).rejects.toMatchObject({
-            name: 'RunExpiredError',
-            runId: run.runId,
-            runStatus: 'completed',
-          });
-
-          // That same race is why nothing is asserted about the payloads
-          // *before* the purge: there is no reliable window in which to read
-          // them.
+          // Wait for durable evidence that the payload is gone before reading
+          // returnValue. The first read can legitimately win the race with
+          // terminal cleanup; the expired-data contract applies after purge.
           const afterPurge = await cliInspectJsonUntil(
             `runs ${run.runId} --withData`,
             (json) => json?.output === EXPIRED_DATA_JSON,
@@ -7342,6 +7325,14 @@ describe.concurrent('e2e', () => {
             // Only user data goes. The run itself survives on the World's
             // default retention so it stays listable in observability.
             status: 'completed',
+          });
+
+          // A purged result must throw with the surviving run metadata,
+          // rather than return the expired-data placeholder as user data.
+          await expect(run.returnValue).rejects.toMatchObject({
+            name: 'RunExpiredError',
+            runId: run.runId,
+            runStatus: 'completed',
           });
 
           // Step payloads go with it, not just the run's own input/output.
