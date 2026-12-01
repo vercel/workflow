@@ -3144,11 +3144,13 @@ async function runQuickJSDelivery(
           inFlight: inFlightInline.size,
           speculative: speculationsBySlot.size,
         });
+        // Not charged to the replay budget, which already stays paused while
+        // any inline body runs (see `launchInline`).
         budget.pause();
         try {
           await writer.drain(settleRunAhead);
         } finally {
-          budget.resume();
+          if (inFlightInline.size === 0) budget.resume();
         }
         parentSpan?.setAttributes(
           worldErrorSpanAttributes(writer.worldErrorStats)

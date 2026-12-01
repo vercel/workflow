@@ -1179,6 +1179,27 @@ describe('a write whose outcome the World left unknown', () => {
     expect(world.events).toHaveLength(1);
   });
 
+  it('is not sent again when its backoff timer fires past the window', async () => {
+    const { writer, attempts } = await flaky({
+      failures: Number.POSITIVE_INFINITY,
+      resend: { windowMs: 300 },
+    });
+    // A body that blocks the event loop holds the backoff timer past the
+    // window.
+    setTimeout(() => {
+      const until = Date.now() + 400;
+      while (Date.now() < until) {
+        // busy
+      }
+    }, 10);
+
+    await expect(writer.create(waitCreated('a'))).rejects.toThrow(
+      'unavailable'
+    );
+    expect(attempts()).toBe(1);
+    expect(writer.isStopped).toBe(true);
+  });
+
   it('is not sent again past the deadline, nor without a policy', async () => {
     for (const resend of [
       { windowMs: 60_000, deadlineMs: Date.now() },

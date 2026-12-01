@@ -380,8 +380,11 @@ export class InBandWriter {
         status: (error as { status?: unknown }).status,
       });
       await new Promise((resolve) => setTimeout(resolve, delayMs));
-      // Stopped meanwhile (`halt`): nothing more goes out.
-      if (this.stopped) break;
+      // Stopped meanwhile (`halt`), or the timer fired late (a busy event
+      // loop) past the window or the deadline: nothing more goes out.
+      if (this.stopped || !this.mayResendAt(Date.now(), firstFailureAtMs)) {
+        break;
+      }
       try {
         const result = await call();
         this.worldErrorStats.recovered++;
@@ -429,12 +432,17 @@ export class InBandWriter {
       typeof retryAfter === 'number' && retryAfter > 0
         ? Math.max(backoffMs, retryAfter * 1000)
         : backoffMs;
-    const sendAtMs = Date.now() + delayMs;
-    if (sendAtMs > firstFailureAtMs + policy.windowMs) return undefined;
-    if (policy.deadlineMs !== undefined && sendAtMs >= policy.deadlineMs) {
-      return undefined;
-    }
-    return delayMs;
+    return this.mayResendAt(Date.now() + delayMs, firstFailureAtMs)
+      ? delayMs
+      : undefined;
+  }
+
+  /** Whether the resend policy lets an attempt go out at `sendAtMs`. */
+  private mayResendAt(sendAtMs: number, firstFailureAtMs: number): boolean {
+    const policy = this.options.resend;
+    if (!policy) return false;
+    if (sendAtMs > firstFailureAtMs + policy.windowMs) return false;
+    return policy.deadlineMs === undefined || sendAtMs < policy.deadlineMs;
   }
 
   private accepted(event: Event | undefined): void {
