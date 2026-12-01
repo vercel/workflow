@@ -1,5 +1,17 @@
 # @workflow/web
 
+## 5.5.0
+
+### Minor Changes
+
+- [#5786](https://github.com/vercel/workflow/pull/5786) [`ce719c8`](https://github.com/vercel/workflow/commit/ce719c8e293d0372a7bce0c8948fa405305ad187) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add JWT and OIDC authentication to the self-hosted web UI, which serves only loopback clients until it is configured
+
+### Patch Changes
+
+- [#5543](https://github.com/vercel/workflow/pull/5543) [`34e790c`](https://github.com/vercel/workflow/commit/34e790c0ab6ef3afcfa8f8d08039ae1ad3b8af0f) Thanks [@mitul-s](https://github.com/mitul-s)! - Remove unused components, hooks, server actions, styles and dependencies.
+
+- [#5399](https://github.com/vercel/workflow/pull/5399) [`2a1f643`](https://github.com/vercel/workflow/commit/2a1f643cebeb42e81011453e4da3904f924549ef) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add `vercelApiUrl` to the Vercel World config: the Vercel REST API base URL, `https://api.vercel.com` by default. Point it at an API proxy that authenticates requests itself, such as Vercel CLI's extension API proxy; `token` is then optional. The web UI takes it from `WORKFLOW_VERCEL_API_URL`.
+
 ## 5.4.0
 
 ### Patch Changes
