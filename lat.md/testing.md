@@ -85,3 +85,5 @@ Request-scope validation checks that [[packages/core/src/runtime/inline-orchestr
 The [[packages/core/src/runtime/inline-orchestrator.test.ts|inline eligibility tests]] cover request identity, claim lifetime and nested step/lifecycle queueing guards.
 
 The [[packages/core/e2e/route-bundle-isolation.test.ts|route isolation suite]] builds with the opt-in disabled and enabled. The [[packages/core/e2e/e2e-inline-start.test.ts|Vercel hold suite]] requires actual held deliveries in CI and exercises parallel and sequential top-level callers through real HTTP requests, using host request IDs to verify the request boundary. The [[packages/core/e2e/inline-status-route.test.ts|status-route checks]] run after package builds because they import the workbench's public Workflow entry points.
+
+The start and hook-resume fixture routes are pinned to the same region in [[workbench/nextjs-turbopack/vercel.json|the workbench configuration]]. This makes the strict resume test exercise inline delivery; the eligibility tests cover the queued fallback for another region.
