@@ -532,26 +532,34 @@ describe('remembered usage counts', () => {
         eventData: { result: bytes(300_000) },
       });
     }
-    const yields: Record<string, number[]> = {};
-    const reader = createUsageStorage(db, undefined, {
-      onBatch: (runId, countedSeq) => {
-        yields[runId] = [...(yields[runId] ?? []), countedSeq];
-      },
-    });
-    await reader.getRun(small.runId);
-    // The small run's batches did grow well past the first size.
-    const smallYields = yields[small.runId] ?? [];
-    const smallSizes = smallYields.map(
-      (seq, i) => seq - (smallYields[i - 1] ?? 0)
-    );
-    expect(Math.max(...smallSizes)).toBeGreaterThan(64);
+    // Keep batch growth independent of runner load: each counted batch
+    // takes 1ms of the 10ms budget, so its row limit doubles predictably.
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now++);
+    try {
+      const yields: Record<string, number[]> = {};
+      const reader = createUsageStorage(db, undefined, {
+        onBatch: (runId, countedSeq) => {
+          yields[runId] = [...(yields[runId] ?? []), countedSeq];
+        },
+      });
+      await reader.getRun(small.runId);
+      // The small run's batches did grow well past the first size.
+      const smallYields = yields[small.runId] ?? [];
+      const smallSizes = smallYields.map(
+        (seq, i) => seq - (smallYields[i - 1] ?? 0)
+      );
+      expect(Math.max(...smallSizes)).toBeGreaterThan(64);
 
-    const usage = await reader.getRun(large.runId);
-    const largeYields = yields[large.runId] ?? [];
-    // It yields, and its first batch is the first size, not the small run's.
-    expect(largeYields.length).toBeGreaterThan(1);
-    expect(largeYields[0]).toBeLessThanOrEqual(4);
-    expect(usage).toEqual(await recount(large.runId));
+      const usage = await reader.getRun(large.runId);
+      const largeYields = yields[large.runId] ?? [];
+      // It yields, and its first batch is the first size, not the small run's.
+      expect(largeYields.length).toBeGreaterThan(1);
+      expect(largeYields[0]).toBeLessThanOrEqual(4);
+      expect(usage).toEqual(await recount(large.runId));
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('is what the World uses', async () => {
