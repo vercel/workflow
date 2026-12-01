@@ -108,14 +108,22 @@ const ABORTED_INCREMENT = 100;
 const QUICK_BODIES = 2;
 /** How long that body waits for its signal before it gives up. */
 const ABORT_WAIT_MS = 10_000;
+/** The same, where the signal is expected not to come while the body runs. */
+const SHORT_ABORT_WAIT_MS = 300;
+let abortWaitMs = ABORT_WAIT_MS;
+/** Called once, when a `lo_slow` body starts waiting for its signal. */
+let onWaitingBody: (() => void) | undefined;
 /** Per waiting `lo_slow` body: what ended its wait. */
 let slowRuns: ('abort' | 'timeout')[] = [];
 registerStepFunction('lo_slow', async (n: number, signal: AbortSignal) => {
   noteBody();
   if (n < QUICK_BODIES) return n + 1;
+  const waiting = onWaitingBody;
+  onWaitingBody = undefined;
+  waiting?.();
   slowRuns.push(
     await new Promise<'abort' | 'timeout'>((resolve) => {
-      const timer = setTimeout(() => resolve('timeout'), ABORT_WAIT_MS);
+      const timer = setTimeout(() => resolve('timeout'), abortWaitMs);
       const stop = () => {
         clearTimeout(timer);
         resolve('abort');
@@ -256,6 +264,8 @@ beforeEach(() => {
   branchBodies = [];
   unconfirmedAtStart = [];
   slowRuns = [];
+  abortWaitMs = ABORT_WAIT_MS;
+  onWaitingBody = undefined;
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   vi.stubEnv('VERCEL_URL', 'live-order.example.test');
 });
@@ -673,43 +683,96 @@ describe('run-ahead beside an awaited hook, with consumedThrough (node engine)',
     error.mockRestore();
   });
 
-  it('aborts the step in flight when a payload arrives, and a replay agrees', async () => {
+  // A payload for a step that is already running. `lands` is when another
+  // writer commits it: as the body starts, while the delivery's writes for
+  // the steps before it are in flight (so it takes a position the log holds
+  // a speculative event at), or once those writes have settled.
+  const LANDS = [
+    'while writes are in flight',
+    'once the writes settled',
+  ] as const;
+  async function steerRunningStep(
+    engine: 'node' | 'quickjs',
+    lands: (typeof LANDS)[number]
+  ) {
     const info = vi.spyOn(runtimeLogger, 'info');
     const error = vi.spyOn(console, 'error');
     const source = pumpWorkflow('lo_slow');
-    const { world, runId } = await setupOrchestratorRun(source, [6, 1], {
-      subscribe: true,
-      async beforeCreate(data: { eventType: string }) {
-        if (data.eventType === 'step_completed') {
-          await new Promise((r) => setTimeout(r, WRITE_MS));
-        }
+    const { world, runId } = await setupOrchestratorRun(
+      source,
+      [6, 1],
+      {
+        subscribe: true,
+        async beforeCreate(data: { eventType: string }) {
+          if (data.eventType === 'step_completed') {
+            await new Promise((r) => setTimeout(r, WRITE_MS));
+          }
+        },
       },
-    });
+      engine
+    );
     currentWorld = world;
-    // Another writer resumes the hook while a body waits for its signal.
-    const resumed = (async () => {
-      await vi.waitFor(
-        () => expect(bodies.length).toBeGreaterThan(QUICK_BODIES),
-        {
-          timeout: ABORT_WAIT_MS,
-        }
-      );
-      await resumeInbox(world, runId, 'steer');
-    })();
+    let inFlightAtResume = -1;
+    const resumed = new Promise<void>((resolve, reject) => {
+      onWaitingBody = () => {
+        (async () => {
+          if (lands === 'once the writes settled') {
+            await vi.waitFor(
+              () =>
+                expect(eventsOf(world, 'step_completed')).toHaveLength(
+                  QUICK_BODIES
+                ),
+              { timeout: ABORT_WAIT_MS }
+            );
+          }
+          inFlightAtResume =
+            QUICK_BODIES - eventsOf(world, 'step_completed').length;
+          await resumeInbox(world, runId, 'steer');
+        })().then(resolve, reject);
+      };
+    });
     await world.runUntilIdle();
     await resumed;
     const live = (await runResult(world)) as [number, string[]];
     const f = facts(world, info, error);
     const cold = await coldReplay(world, source);
-
     expect(live[1]).toEqual(['steer']);
+    expect(f.corruption + f.unrecordedBodies + f.duplicateStarts).toBe(0);
+    expect(await runResult(cold)).toEqual(live);
+    return { f, inFlightAtResume };
+  }
+
+  it.each(
+    LANDS
+  )('aborts the step in flight when a payload arrives %s, and a replay agrees', async (lands) => {
+    const { f, inFlightAtResume } = await steerRunningStep('node', lands);
     // The body in flight saw the abort and returned on it.
     expect(slowRuns).toEqual(['abort']);
     expect(f.ranAhead).toBeGreaterThan(0);
-    expect(
-      f.stops + f.corruption + f.unrecordedBodies + f.duplicateStarts
-    ).toBe(0);
-    expect(await runResult(cold)).toEqual(live);
+    expect(f.stops).toBe(0);
+    if (lands === 'while writes are in flight') {
+      expect(inFlightAtResume).toBeGreaterThan(0);
+    } else {
+      expect(inFlightAtResume).toBe(0);
+    }
+  }, 20_000);
+
+  it('on QuickJS, aborts the step in flight when a payload arrives once the writes settled', async () => {
+    await steerRunningStep('quickjs', 'once the writes settled');
+    expect(slowRuns).toEqual(['abort']);
+  }, 20_000);
+
+  // QuickJS restarts the delivery when another writer's event takes the
+  // position of a write in flight, and a restart waits for the bodies that
+  // are running. The payload reaches the workflow when the step returns.
+  it('on QuickJS, a payload that arrives while writes are in flight reaches the workflow after the running step', async () => {
+    abortWaitMs = SHORT_ABORT_WAIT_MS;
+    const { inFlightAtResume } = await steerRunningStep(
+      'quickjs',
+      'while writes are in flight'
+    );
+    expect(inFlightAtResume).toBeGreaterThan(0);
+    expect(slowRuns).toEqual(['timeout']);
   }, 20_000);
 
   it('consumes two payloads that land back to back in order', async () => {

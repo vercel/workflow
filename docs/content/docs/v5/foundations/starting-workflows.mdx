@@ -349,6 +349,8 @@ The run stays consistent: its event log and every replay agree on `stepB`. What 
 
 **Events are seen in arrival order, not write order.** The workflow sees a hook payload, the result of a step that ran in another invocation, and the result of its own inline steps in the order the runtime learned of them. A payload written while a step is running can be seen after that step's result, even when the step caused it through another service. An abort or a `resumeHook()` call that the step makes itself, on its own run, is still seen before the step's result.
 
+On the [QuickJS engine](/docs/configuration/runtime-tuning#workflow_vm), an event that arrives just after a step started, while the events of the step before it are still being written, does not interrupt that step: an abort it would trigger takes effect once the step returns. The default engine interrupts the step in both cases.
+
 A run whose log was written this way can only be replayed by a version of the SDK that knows the option (v5.9.0 or later). Keep that in mind before rolling an app back to an older version while such runs are in flight.
 
 ## Next steps
