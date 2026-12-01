@@ -440,6 +440,15 @@ async function getWorldFromEnv(userEnvMap: EnvMap): Promise<World> {
       token:
         userEnvMap.WORKFLOW_VERCEL_AUTH_TOKEN ||
         process.env.WORKFLOW_VERCEL_AUTH_TOKEN,
+      // Set by the CLI when run as `vercel workflow`: Vercel CLI's API proxy,
+      // which authenticates requests itself. Taken only from the server's own
+      // environment, never from the client-provided env map, and only when no
+      // token was given, since the proxy would replace it.
+      vercelApiUrl:
+        userEnvMap.WORKFLOW_VERCEL_AUTH_TOKEN ||
+        process.env.WORKFLOW_VERCEL_AUTH_TOKEN
+          ? undefined
+          : process.env.WORKFLOW_VERCEL_API_URL || undefined,
       projectConfig: {
         environment:
           userEnvMap.WORKFLOW_VERCEL_ENV || process.env.WORKFLOW_VERCEL_ENV,
@@ -1151,30 +1160,6 @@ export async function resumeHook(
     return createServerActionError<ResumeHookResult>(error, 'resumeHook', {
       token,
     });
-  }
-}
-
-export async function readStreamServerAction(
-  env: EnvMap,
-  streamId: string,
-  startIndex: number | undefined,
-  runId: string
-): Promise<ReadableStream<Uint8Array> | ServerActionError> {
-  try {
-    const world = await getWorldFromEnv(env);
-    // Return the raw binary stream — deserialization and decryption
-    // happen entirely client-side.
-    return await world.streams.get(runId, streamId, startIndex);
-  } catch (error) {
-    const actionError = createServerActionError(error, 'world.streams.get', {
-      streamId,
-      startIndex,
-    });
-    if (!actionError.success) {
-      return actionError.error;
-    }
-    // Shouldn't happen, this is just a type guard
-    throw new Error();
   }
 }
 

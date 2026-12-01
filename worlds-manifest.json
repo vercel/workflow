@@ -439,6 +439,117 @@
       "services": [],
       "requiresCredentials": true,
       "credentialsNote": "Requires AWS credentials, a DynamoDB table and two SQS queues (or LocalStack)"
+    },
+    {
+      "id": "brickkit-redis",
+      "type": "community",
+      "package": "@brickkit/redis-world",
+      "name": "Redis (brickkit)",
+      "description": "Plain Redis World with a reliable list queue and durable storage for runs, steps, hooks and streams.",
+      "repository": "https://github.com/get-brickkit/brick",
+      "docs": "https://github.com/get-brickkit/brick/tree/main/packages/redis-world#readme",
+      "features": [],
+      "env": {
+        "WORKFLOW_TARGET_WORLD": "@brickkit/redis-world",
+        "WORKFLOW_REDIS_URL": "redis://localhost:6379"
+      },
+      "services": [
+        {
+          "name": "redis",
+          "image": "redis:7-alpine",
+          "ports": ["6379:6379"],
+          "healthCheck": {
+            "cmd": "redis-cli ping",
+            "interval": "10s",
+            "timeout": "5s",
+            "retries": 5
+          }
+        }
+      ]
+    },
+    {
+      "id": "brickkit-bullmq",
+      "type": "community",
+      "package": "@brickkit/bullmq-world",
+      "name": "Redis + BullMQ (brickkit)",
+      "description": "Redis World that delivers queue messages through BullMQ, built on the brickkit Redis World's storage.",
+      "repository": "https://github.com/get-brickkit/brick",
+      "docs": "https://github.com/get-brickkit/brick/tree/main/packages/bullmq-world#readme",
+      "features": [],
+      "env": {
+        "WORKFLOW_TARGET_WORLD": "@brickkit/bullmq-world",
+        "WORKFLOW_REDIS_URL": "redis://localhost:6379"
+      },
+      "services": [
+        {
+          "name": "redis",
+          "image": "redis:7-alpine",
+          "ports": ["6379:6379"],
+          "healthCheck": {
+            "cmd": "redis-cli ping",
+            "interval": "10s",
+            "timeout": "5s",
+            "retries": 5
+          }
+        }
+      ]
+    },
+    {
+      "id": "celld",
+      "type": "community",
+      "package": "@ewhauser/world-celld",
+      "name": "celld",
+      "description": "Self-hosted World on celld: runs, hooks and streams in celld cells, with work delivered through celld Queues.",
+      "repository": "https://github.com/ewhauser/world-celld",
+      "docs": "https://github.com/ewhauser/world-celld#readme",
+      "features": [],
+      "env": {
+        "WORKFLOW_TARGET_WORLD": "@ewhauser/world-celld",
+        "CELLD_FLEET_URL": "",
+        "CELLD_WORLD_SECRET": "",
+        "CELLD_CALLBACK_SECRET": "",
+        "WORKFLOW_BASE_URL": ""
+      },
+      "services": [],
+      "requiresDeployment": true,
+      "requiresCredentials": true,
+      "credentialsNote": "Requires a deployed celld fleet running the world-celld worker, and its shared secrets"
+    },
+    {
+      "id": "eden-cloudflare",
+      "type": "community",
+      "package": "@moinulmoin/eden-world-cloudflare",
+      "name": "Eden (Cloudflare)",
+      "description": "Cloudflare Durable Object SQLite World for running eve agents on your own Cloudflare account.",
+      "repository": "https://github.com/moinulmoin/eden",
+      "docs": "https://github.com/moinulmoin/eden#readme",
+      "features": [],
+      "env": {
+        "WORKFLOW_TARGET_WORLD": "@moinulmoin/eden-world-cloudflare",
+        "EDEN_WORLD_URL": "",
+        "EDEN_WORLD_TOKEN": ""
+      },
+      "services": [],
+      "requiresDeployment": true,
+      "requiresCredentials": true,
+      "credentialsNote": "Requires the Eden Worker deployed to a Cloudflare account, and its access token"
+    },
+    {
+      "id": "better-supabase",
+      "type": "community",
+      "package": "better-supabase",
+      "name": "Supabase (better-supabase)",
+      "description": "World over Supabase Postgres, built on the Postgres World, with delivery through Supabase Queues, pg_net or Vercel Queues.",
+      "repository": "https://github.com/ScaleDockHQ/better-supabase",
+      "docs": "https://bettersupabase.com/docs/blocks/workflow-sdk",
+      "features": [],
+      "env": {
+        "WORKFLOW_TARGET_WORLD": "better-supabase/workflow-sdk/world",
+        "SUPABASE_DB_URL": ""
+      },
+      "services": [],
+      "requiresCredentials": true,
+      "credentialsNote": "Requires a Supabase project with the better-supabase workflow-sdk and jobs blocks installed (Postgres, Supabase Queues, Vault)"
     }
   ]
 }
