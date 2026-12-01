@@ -48,12 +48,13 @@ type Dict = Record<string, unknown>;
 const MAX_PAGES = 1000;
 
 /**
- * The payload of an event that frozen state values can build on, and the
- * id later state refers to its strings by (hook payloads only).
+ * The payload of an event that frozen state values can build on, the id
+ * later state refers to its strings by (hook payloads only), and whether it
+ * is a step input.
  */
 function stateSourceOf(
   event: unknown
-): { value: unknown; source?: string } | undefined {
+): { value: unknown; source?: string; stepInput?: boolean } | undefined {
   if (event === null || typeof event !== 'object') return undefined;
   const { eventType, eventData, eventId } = event as Dict;
   if (eventData === null || typeof eventData !== 'object') return undefined;
@@ -67,6 +68,9 @@ function stateSourceOf(
     };
   if (eventType === 'step_completed')
     return { value: (eventData as Dict).result };
+  // Later state may refer to a frozen value where it was passed to a step.
+  if (eventType === 'step_created' || eventType === 'step_started')
+    return { value: (eventData as Dict).input, stepInput: true };
   return undefined;
 }
 
@@ -109,11 +113,14 @@ export function createRunStateHydrator(
     resolver: StateResolver,
     value: unknown,
     key: Awaited<ReturnType<typeof deriveRunPayloadKeys>> | undefined,
-    source?: string
+    source?: string,
+    stepInput = false
   ) => {
     if (value === undefined || value === null) return;
     try {
-      resolver.add(await decodePayloadWithKey(value, key), source);
+      const data = await decodePayloadWithKey(value, key);
+      if (stepInput) resolver.addStepInput(data);
+      else resolver.add(data, source);
     } catch {
       // A payload that cannot be read leaves the values built on it as
       // placeholders.
@@ -157,7 +164,13 @@ export function createRunStateHydrator(
         }
         const payload = stateSourceOf(event);
         if (payload)
-          await add(current.resolver, payload.value, key, payload.source);
+          await add(
+            current.resolver,
+            payload.value,
+            key,
+            payload.source,
+            payload.stepInput
+          );
       }
       if (page.cursor) current.cursor = page.cursor;
       if (!page.hasMore) current.complete = true;

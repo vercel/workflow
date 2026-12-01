@@ -51,9 +51,16 @@ export interface CodecOptions {
 
   /**
    * The payload is a step input. Its frozen state versions are written and
-   * read without being remembered, because no reader reads step inputs back.
+   * read without being remembered, because replay does not read step inputs
+   * back; except those of `stateInputRoots`.
    */
   stateInput?: boolean;
+
+  /**
+   * The frozen values passed directly as the step's arguments, and the
+   * version each is written under (see `stepArgumentVersions`).
+   */
+  stateInputRoots?: ReadonlyMap<object, string>;
 
   /**
    * Rebuilds a state context from the run's log when a step input refers to

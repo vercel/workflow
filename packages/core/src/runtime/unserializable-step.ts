@@ -1,3 +1,5 @@
+import { isFrozenState } from '../serialization/state-refs.js';
+
 /**
  * Shared shape for finalizing a step whose arguments failed to serialize
  * (used by both the node:vm suspension handler and the QuickJS entrypoint).
@@ -20,6 +22,9 @@ export const UNSERIALIZABLE_STEP_INPUT_MARKER =
  */
 const UNSERIALIZABLE_FLAG = '__workflowUnserializableStepInput';
 
+/** The step's frozen arguments, kept in the placeholder (see below). */
+const STATE_ARGUMENTS_FIELD = '__workflowStateArguments';
+
 /**
  * The placeholder value serialized into the failed step's `step_created`
  * input. Matches the `{ args, closureVars, thisVal }` triple
@@ -28,12 +33,22 @@ const UNSERIALIZABLE_FLAG = '__workflowUnserializableStepInput';
  * step executor checks before running user code (see
  * {@link isUnserializableStepInputPlaceholder}).
  */
-export function unserializableStepInputPlaceholder(): Record<string, unknown> {
+export function unserializableStepInputPlaceholder(
+  args?: unknown
+): Record<string, unknown> {
+  const frozenArguments = Array.isArray(args)
+    ? args.filter((arg) => isFrozenState(arg))
+    : [];
   return {
     args: [UNSERIALIZABLE_STEP_INPUT_MARKER],
     closureVars: [],
     thisVal: undefined,
     [UNSERIALIZABLE_FLAG]: true,
+    // A replay registers the step's frozen arguments as versions of this
+    // input without reading it, so the placeholder holds them too.
+    ...(frozenArguments.length > 0
+      ? { [STATE_ARGUMENTS_FIELD]: frozenArguments }
+      : {}),
   };
 }
 

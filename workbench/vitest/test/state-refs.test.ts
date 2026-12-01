@@ -13,11 +13,13 @@ import {
   stateRefsClassInState,
   stateRefsFanOut,
   stateRefsLongChain,
+  stateRefsNestedArguments,
   stateRefsOverwrites,
   stateRefsRichValues,
   stateRefsShapes,
   stateRefsSiblings,
   stateRefsWorkflowEdits,
+  stateRefsWorkflowOwned,
 } from '../workflows/state-refs.js';
 
 /**
@@ -81,7 +83,11 @@ const inputs = (log: Stored[]) =>
 const outputs = (log: Stored[]) =>
   log.filter((e) => e.type === 'step_completed');
 
-/** With references on, state inputs are refs and outputs patches; off, nothing is a record. */
+/**
+ * With references on, a state input names the value as a version of that
+ * input, without storing it whole, and outputs are patches; off, nothing is a
+ * record.
+ */
 function expectStorage(log: Stored[], { patches = true } = {}) {
   if (!refs) {
     for (const e of log) expect(e.text).not.toContain('StateRefV1');
@@ -89,8 +95,8 @@ function expectStorage(log: Stored[], { patches = true } = {}) {
   }
   const stateInputs = inputs(log).filter((e) => kinds(e).length > 0);
   expect(stateInputs.length).toBeGreaterThan(0);
-  for (const e of stateInputs) expect(kinds(e)).not.toContain('patch');
-  expect(stateInputs.some((e) => kinds(e).includes('ref'))).toBe(true);
+  for (const e of stateInputs) expect(kinds(e)).not.toContain('full');
+  expect(stateInputs.some((e) => e.text.includes('"in:step_'))).toBe(true);
   if (patches)
     expect(outputs(log).some((e) => kinds(e).includes('patch'))).toBe(true);
 }
@@ -310,5 +316,40 @@ describe(`frozen state stored by reference (${refs ? 'node' : 'quickjs: stored w
     const later = replies.slice(2);
     expect(later.length).toBeGreaterThan(0);
     for (const e of later) expect(kinds(e)).toEqual(['patch']);
+  }, 60_000);
+  // No step returns this state, so a later input can only be a change of an
+  // earlier input: the version the state had as that step's argument.
+  it('state that only workflow code grows is stored as the change between step inputs', async () => {
+    const turns = 8;
+    const width = 6;
+    const run = await start(stateRefsWorkflowOwned, [turns, width]);
+    await expect(run.returnValue).resolves.toEqual({
+      counts: Array.from({ length: turns }, (_, i) => i + 1),
+      fan: Array.from(
+        { length: width },
+        (_, i) => `${i}:true:true:line ${turns}: `
+      ),
+      // A step that returns its argument returns the value that was passed.
+      same: refs,
+    });
+    if (!refs) return;
+    const log = await stored(run.runId);
+    const counted = inputs(log).filter((e) => /\/\/count/.test(e.step));
+    expect(counted).toHaveLength(turns);
+    // The first input holds the state whole. Each later one holds the line
+    // added since, also after the replay and for the retried step.
+    expect(kinds(counted[0])).toEqual(['full']);
+    for (const e of counted.slice(1)) {
+      expect(kinds(e)).toEqual(['patch']);
+      expect(e.bytes).toBeLessThan(counted[0].bytes * 2);
+    }
+    for (const e of inputs(log).filter((e) => e.step.endsWith('lastOf')))
+      expect(kinds(e)).toEqual(['patch']);
+    const returned = outputs(log).filter((e) => e.step.endsWith('unchanged'));
+    expect(returned.map(kinds)).toEqual([['ref']]);
+  }, 90_000);
+  it('an argument held by another argument of the same step, read by a retry', async () => {
+    const run = await start(stateRefsNestedArguments, []);
+    await expect(run.returnValue).resolves.toBe('alice:true:1');
   }, 60_000);
 });

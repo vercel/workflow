@@ -60,6 +60,14 @@ These notes describe shared runtime state, observability data and trace propagat
 
 The `executionContext` field on workflow runs is a flexible JSONB/CBOR object that can store arbitrary data without schema changes. It flows through all worlds (local, postgres, vercel).
 
+### Frozen state versions
+
+Deeply frozen values that cross step boundaries are stored as references and changes, which each reader of the log rebuilds from the versions it has read.
+
+A version is a step output, or a frozen value passed directly as a step argument. An argument's id comes from the step's correlation id and the argument's position ([[packages/core/src/serialization/state-refs.ts#inputVersionId|`inputVersionId`]]), and it is registered when the step's creation is seen in the log, never before ([[packages/core/src/serialization/state-refs.ts#StateContext#registerStepArguments|`registerStepArguments`]]). A replay does not read step inputs, so it registers the version from the arguments that workflow code passes again. An argument that is a version already, such as a value a step returned, keeps that version for later payloads, so runs that only pass step outputs on never depend on a step input. Every step input of a run must record its arguments for that to hold, so it applies only to runs stamped with `executionContext.stepArgumentVersions` ([[packages/core/src/serialization/state-refs.ts#STEP_ARGUMENT_VERSIONS|`STEP_ARGUMENT_VERSIONS`]]) by the deployment that created them.
+
+A step that runs without the replay rebuilds the versions from the log ([[packages/core/src/serialization/state-recovery.ts#recoverStateContext|`recoverStateContext`]]): from the step outputs first, and with the step inputs only when its input refers to an argument of an earlier step. Inspection tools feed a [[packages/core/src/state-resolver.ts#createStateResolver|`createStateResolver`]] the same payloads.
+
 ### Observability data hydration
 
 [[packages/core/src/serialization-format.ts|`packages/core/src/serialization-format.ts`]] contains [[packages/core/src/serialization-format.ts#hydrateResourceIO|`hydrateResourceIO`]] which strips certain fields (like `executionContext`) before UI display. If you need to display data from stripped fields, extract it before the stripping occurs.

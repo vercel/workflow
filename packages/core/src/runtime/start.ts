@@ -58,6 +58,7 @@ import {
   deriveRunKeyPair,
 } from '../sealed-box.js';
 import type { CompressionMode } from '../serialization/compression.js';
+import { STEP_ARGUMENT_VERSIONS } from '../serialization/state-refs.js';
 import {
   dehydrateDynamicWorkflowCode,
   dehydrateStepArguments,
@@ -1084,6 +1085,11 @@ export async function start<TArgs extends unknown[], TResult>(
       // guessed: a child that never resumes it would leave the parent waiting
       // forever. Unknown (no probe answer) means no, and the parent polls.
       let targetNotifiesParent: boolean;
+      // Whether every step input of the run will record its frozen arguments
+      // under versions later payloads can refer to (see
+      // `STEP_ARGUMENT_VERSIONS`). Only this process's own deployment is
+      // known to: another one is not asked, and its runs go without.
+      const targetStepArgumentVersions = !crossDeployment;
       // The spec version of the runtime that will execute this run: this
       // process for a same-deployment start, the target (as reported by the
       // probe) otherwise. See `resolveCrossDeploymentSpecVersion`.
@@ -1406,6 +1412,9 @@ export async function start<TArgs extends unknown[], TResult>(
         features: { encryption: !!encryptionKey },
         ...(targetHookResumeInputVersion !== undefined
           ? { hookResumeInputVersion: targetHookResumeInputVersion }
+          : {}),
+        ...(targetStepArgumentVersions
+          ? { stepArgumentVersions: STEP_ARGUMENT_VERSIONS }
           : {}),
         ...(workflowVm ? { workflowVm } : {}),
         ...(snapshotThreshold !== undefined ? { snapshotThreshold } : {}),

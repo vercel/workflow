@@ -4343,7 +4343,13 @@ export async function dehydrateStepArguments(
   v1Compat = false,
   compression: CompressionMode = false,
   /** See `dehydrateWorkflowReturnValue`. */
-  guestCodeStatsOut?: GuestCodeStats
+  guestCodeStatsOut?: GuestCodeStats,
+  /**
+   * The step this is the input of. Its frozen arguments are written under
+   * versions that later payloads can refer to (see `inputVersionId`). `args`
+   * are the step's arguments when `value` does not hold them itself.
+   */
+  stepInput?: { correlationId: string; args?: unknown }
 ): Promise<Uint8Array | unknown> {
   if (v1Compat) {
     const str = stringify(value, getWorkflowReducers(global));
@@ -4361,9 +4367,26 @@ export async function dehydrateStepArguments(
       stateContextForGlobal(global) !== undefined
         ? markedStepInvocation(value)
         : undefined;
+    const replayContext = stateContextForGlobal(global);
+    const stateInputRoots =
+      stepInput !== undefined && replayContext !== undefined
+        ? replayContext.stepArgumentVersions(
+            stepInput.correlationId,
+            stepInput.args ?? (value as { args?: unknown } | null)?.args
+          )
+        : undefined;
+    // What the arguments are written as is kept by the replay's context once
+    // the input is serialized, and registered when the step's creation is
+    // seen in the log (see `StateContext.registerStepArguments`).
+    const inputContext =
+      stateInputRoots !== undefined && stateInputRoots.size > 0
+        ? replayContext?.forInput()
+        : undefined;
     const result = await stepModule.serialize(envelope ?? value, key, {
       global,
       stateInput: true,
+      stateInputRoots,
+      stateContext: inputContext,
       extraReducers: getStreamAndRequestReducers(getWorkflowReducers(global)),
       compression,
       compressionStats,
@@ -4371,7 +4394,8 @@ export async function dehydrateStepArguments(
     });
     // An inline step hydrates this input in the same invocation; give it the
     // replay's state context so its references resolve without recovery.
-    bindStateContextData(result, stateContextForGlobal(global));
+    if (inputContext !== undefined) replayContext?.hold(inputContext);
+    bindStateContextData(result, replayContext);
     await recordCompression(compressionStats, 'serialize');
     await recordGuestCodeExecutions(guestCodeStats);
     return result;
@@ -4444,13 +4468,13 @@ export async function hydrateStepArguments(
     compressionStats,
   };
   const result = await stepModule.deserialize(value, key, options);
-  // The step's output is encoded against the same context (possibly just
-  // recovered) so a state change can refer to the version it builds on, but
-  // through its own layer: an inline step shares the replay's context with the
-  // steps beside it, and none may build on another's uncommitted output (see
-  // `StateContext.forStep`). A step whose input needed none still writes its
-  // output into the run's log.
-  const outputContext = (options.stateContext ?? new StateContext()).forStep();
+  // The step's output is encoded against the layer its input was read in
+  // (over the replay's context, or one just recovered) so a state change can
+  // refer to the version it builds on. The layer is the step's own: an inline
+  // step shares the replay's context with the steps beside it, and none may
+  // build on another's uncommitted output (see `StateContext.forStepInput`).
+  // A step whose input needed none still writes its output into the run's log.
+  const outputContext = options.stateContext ?? new StateContext().forStep();
   // Only a workflow that reads state records gets them back: a QuickJS run's
   // inputs don't carry the field (see `STATE_REFS_FIELD`).
   if ((result as Record<string, unknown> | null)?.[STATE_REFS_FIELD] !== 1)

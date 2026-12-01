@@ -214,7 +214,8 @@ export async function planStepsAndWaits(
           suspension.globalThis,
           false,
           compression,
-          stats
+          stats,
+          { correlationId: item.correlationId }
         )) as SerializedData;
         return { item, input };
       } catch (error) {
@@ -638,12 +639,14 @@ async function finalizeUnserializableStep(
     }
   );
   const placeholderInput = (await dehydrateStepArguments(
-    unserializableStepInputPlaceholder(),
+    unserializableStepInputPlaceholder(item.args),
     run.runId,
     encryptionKey,
     suspension.globalThis,
     false,
-    compression
+    compression,
+    undefined,
+    { correlationId: item.correlationId, args: item.args }
   )) as SerializedData;
   await writer.create({
     eventType: 'step_created',
