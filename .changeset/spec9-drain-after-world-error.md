@@ -2,4 +2,4 @@
 "@workflow/core": patch
 ---
 
-Reduce repeated step executions on spec 9 runs during brief Vercel World outages
+Reduce repeated step executions runs using spec 9 (or above) during World unavailability
