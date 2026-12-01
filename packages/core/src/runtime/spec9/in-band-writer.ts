@@ -254,6 +254,27 @@ export class InBandWriter {
     return this.expected !== undefined;
   }
 
+  /**
+   * The highest slot this writer knows is allocated: the load's, and those
+   * of its own writes that were answered.
+   */
+  get highestKnownSlot(): number {
+    return this.knownMaxSlot;
+  }
+
+  /**
+   * Positions held by writes that are queued or in flight on the awaited
+   * path: every write but the run-ahead ones ({@link createAhead},
+   * {@link createBatchAhead}). The workflow consumes such a write's event
+   * only once it committed. An engine that feeds its VM in slot order must
+   * not hand the VM a run-ahead event made while one of these is
+   * unanswered: that event's `consumedThrough` cannot name it, so a replay
+   * would consume the two in the other order.
+   */
+  get awaitedWritesInFlight(): number {
+    return this.pendingPositions - this.aheadPositions;
+  }
+
   /** Whether a refusal or an unknown allocation stopped this writer. */
   get isStopped(): boolean {
     return this.stopped;
@@ -643,7 +664,11 @@ export class InBandWriter {
     params: CreateEventParams,
     verify: (result: EventResult) => void
   ): Promise<EventResult> {
-    if (!this.supportsBatch) return this.createRequired(data, params, verify);
+    if (!this.supportsBatch) {
+      return this.countedAhead(1, () =>
+        this.createRequired(data, params, verify)
+      );
+    }
     return this.enqueueAhead({
       kind: 'single',
       events: [
@@ -675,7 +700,9 @@ export class InBandWriter {
     verify: (result: EventBatchResult) => void
   ): Promise<EventBatchResult> {
     if (!this.supportsBatch) {
-      return this.createBatchRequired(events, params, verify);
+      return this.countedAhead(events.length, () =>
+        this.createBatchRequired(events, params, verify)
+      );
     }
     return this.enqueueAhead({
       kind: 'batch',
@@ -685,12 +712,24 @@ export class InBandWriter {
     }) as Promise<EventBatchResult>;
   }
 
+  /** A run-ahead write a World without `createBatch` takes one by one. */
+  private countedAhead<T>(
+    positions: number,
+    write: () => Promise<T>
+  ): Promise<T> {
+    this.aheadPositions += positions;
+    return write().finally(() => {
+      this.aheadPositions -= positions;
+    });
+  }
+
   private enqueueAhead(
     write: Omit<AheadWrite, 'resolve' | 'reject'>
   ): Promise<EventResult | EventBatchResult> {
     return new Promise((resolve, reject) => {
       const member: AheadWrite = { ...write, resolve, reject };
       this.pendingPositions += member.events.length;
+      this.aheadPositions += member.events.length;
       if (
         this.openGroup &&
         // Never behind a rate limit call's write (see writeRate).
@@ -911,6 +950,10 @@ export class InBandWriter {
       }
     } finally {
       this.pendingPositions -= total;
+      this.aheadPositions -= all.reduce(
+        (sum, write) => sum + (write.own === true ? 0 : write.events.length),
+        0
+      );
       this.sending = undefined;
     }
   }
@@ -1171,6 +1214,8 @@ export class InBandWriter {
 
   /** Positions of the writes queued in this writer and not yet settled. */
   private pendingPositions = 0;
+  /** The part of {@link pendingPositions} that run-ahead writes hold. */
+  private aheadPositions = 0;
 
   private serialize<T>(positions: number, fn: () => Promise<T>): Promise<T> {
     // A write queued behind an open group of run-ahead writes closes it: a

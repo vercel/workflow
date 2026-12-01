@@ -497,6 +497,8 @@ For such a run:
 
 - no boundary is path-changing (`observeOutOfBandWriters({ speculativeDecisions })`): not for an open hook, a step running elsewhere, or a wait about to come due. Nothing below a speculative write is a hazard;
 - every run-ahead write of a delivery carries a mark, and no write of a run that does not allow speculative decisions does: an unmarked speculative event has no real slot to be ordered by beside marked ones, so a delivery never mixes the two. A run that never opts in writes no marks, and its log replays in slot order as before;
+- no outcome is written ahead while a write on the awaited path is unanswered (`InBandWriter.awaitedWritesInFlight`): the workflow consumes that write's event when it commits, which can be before a pass hands it an outcome made meanwhile, and that outcome's mark could not name it. Such an outcome is written on the awaited path instead;
+- a step's outcome names at least the step's own creation and start, when those were written on the awaited path;
 - a wait that is due is completed from a confirmed log: the pass first lets the speculative writes in flight settle, then writes `wait_completed` as on any other run. Only the wait for a sleep *about* to come due is gone;
 - the delivery hands the workflow `consumptionOrder(log.events)`, not the log; everything else it derives from the log (open waits, step state, the hole check) reads slot order as before;
 - a displaced speculative write is still a repair, and the retained session then takes the reordered log as an extension: the other writer's event sits after the events the session consumed, so it needs no admission below them.
@@ -575,7 +577,7 @@ QuickJS runs ahead with the same writer, classification, depth and hazard rules,
 - **Speculative creation.** A turn's new inline steps go out as one speculative batch when the boundary is inert, no step left by an earlier delivery runs in the same turn, the batch fits 16 events and 512 KiB, none declares `maxRetries: 0`, and `WORKFLOW_OPTIMISTIC_INLINE_START` is not `0`; under turbo it also waits for `run_started` to commit. Other steps are created on the awaited path, and their outcomes still run ahead.
 - **Only while the latest boundary is inert.** A body that settles after a later boundary was found not inert writes its outcome on the awaited path.
 - **Snapshots.** A VM snapshot is taken only once no speculative event is unconfirmed.
-- **`consumedThrough`.** QuickJS writes no marks and feeds its live VM in slot order, so its boundaries are classified the same whatever the run allows. It hands a loaded log to the VM in `consumptionOrder`, so it replays a log a node-engine orchestrator wrote with marks.
+- **Speculative decisions.** On a run that allows them, QuickJS runs ahead at every boundary and marks its run-ahead writes, like the node engine, and the clock gate is off (a replay feeds the same events in the same order, so its clock reads the same). Because its live VM is fed in slot order, it keeps the order the marks describe equal to slot order: a mark is the highest committed position below every speculative event not yet confirmed where it was placed; no run-ahead write is made while a write on the awaited path is unanswered; and another writer's event below a speculative one still restarts the delivery, whose fresh load is handed to the VM in `consumptionOrder`.
 
 #### Replay divergence
 
@@ -2085,9 +2087,9 @@ A run that allows speculative decisions can hold an event another writer committ
 
 A step's body starts before its creation commits. If that write is lost (the World is unavailable) and another writer's event commits in the meantime (a hook payload, a background step's outcome), the redelivery replays that event before the point the step was decided at, and may take another branch: the step that ran is in no log, and nothing retries or compensates it. On a run that does not allow speculative decisions the creation is awaited in that situation, so a lost write starts nothing. A `maxRetries: 0` step never starts ahead. This is why the behaviour is opt-in (`live-order.runtime.test.ts` reproduces it).
 
-### QuickJS reads marks and writes none
+### On QuickJS, another writer's event costs a delivery restart
 
-The QuickJS engine hands its VM a loaded log in `consumptionOrder`, so a log a node-engine orchestrator wrote with marks replays on it as it was lived (a run with no stamped engine, on a handler since switched to `WORKFLOW_VM=quickjs`). It does not run ahead beside other writers itself, whatever the run allows: its live VM is fed strictly in slot order and cannot take an event back, so it has no way to consume another writer's event after one it already fed. Its boundaries are classified as before.
+The QuickJS engine runs ahead on a run that allows speculative decisions, with marks, as the node engine does. Its live VM is fed strictly in slot order and cannot take an event back, so when another writer's event lands below speculative writes it does not take the event in place: once the writes in flight settle, the delivery restarts from a fresh load, with run-ahead off for the rest of it (one restart per delivery). The load is handed to the VM in `consumptionOrder`, so what the delivery had written stays right. An agent turn that receives a message therefore finishes that delivery without run-ahead on QuickJS.
 
 ### Spec detection rests on the payload stamp
 

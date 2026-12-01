@@ -172,6 +172,7 @@ import {
 } from './read-deadline.js';
 import {
   disableRunAheadFor,
+  disableRunAheadLiveOrderFor,
   type RunAheadContext,
   RunAheadStopError,
   runAheadContextFor,
@@ -465,6 +466,14 @@ async function runQuickJSDelivery(
      * before their writes commit. Absent or 0, or without a `writer`: off.
      */
     runAheadDepth?: number;
+    /**
+     * The run allows speculative decisions on a World that stores
+     * `consumedThrough` (`allowsSpeculativeDecisions`): every boundary runs
+     * ahead, whatever another writer could still append, and each run-ahead
+     * write carries a mark a replay orders the log by
+     * (`./consumption-order.ts`).
+     */
+    speculativeDecisions?: boolean;
     /**
      * Queue namespace resolved at route registration (runtime.ts). Must be
      * threaded into every message publish: the builders bake the namespace
@@ -1925,6 +1934,66 @@ async function runQuickJSDelivery(
   // the writer's further decisions first, as on the node engine.
   const writer = params.writer;
   const runAheadDepth = writer ? Math.max(0, params.runAheadDepth ?? 0) : 0;
+  // Speculative decisions (see the parameter). This engine feeds its live VM
+  // in slot order and cannot take an event back, so it keeps the order the
+  // marks describe equal to slot order, in three ways:
+  //
+  // - A mark is the highest position the view or the writer knows is
+  //   committed, below every speculative event not confirmed where it was
+  //   placed. A speculative event is fed only once every position below it
+  //   is, so the VM has consumed everything a mark names, as what
+  //   committed there, before the marked event.
+  // - No run-ahead write is made while a write on the awaited path is
+  //   unanswered (`InBandWriter.awaitedWritesInFlight`): that write's event
+  //   would sit below the marked one, above its mark, and a replay would
+  //   consume the marked one first.
+  // - Another writer's event below a speculative one still displaces it, and
+  //   the delivery restarts from a fresh load, as before. That load is
+  //   handed to the VM in consumption order, which puts the other writer's
+  //   event after the marked events decided without it: what this delivery
+  //   had already written stays right, whatever the event is.
+  const speculativeDecisions =
+    runAheadDepth > 0 && params.speculativeDecisions === true;
+  /** The last `consumedThrough` sent: marks never decrease. */
+  let lastConsumedThrough = 0;
+  const consumedThroughNow = (): { consumedThrough?: number } => {
+    if (!speculativeDecisions) return {};
+    // The writer knows of an answered write a few turns of the event loop
+    // before the view has absorbed it.
+    let known = Math.max(
+      logView.highestKnownSlot ?? 0,
+      writer?.highestKnownSlot ?? 0
+    );
+    // Not at or past a speculative event no write has confirmed where it
+    // was placed: the VM consumed that position as the speculative event,
+    // and what is known to have committed there may be another writer's.
+    for (const slot of placedBySlot.keys()) {
+      if (slot <= known) known = slot - 1;
+    }
+    lastConsumedThrough = Math.max(lastConsumedThrough, known);
+    return { consumedThrough: lastConsumedThrough };
+  };
+  /** Stops a delivery whose World answered a marked write without its mark. */
+  const checkConsumedThrough = (
+    committed: Event,
+    sent: number | undefined
+  ): void => {
+    if (sent === undefined || committed.consumedThrough === sent) return;
+    disableRunAheadLiveOrderFor(world);
+    throw new RunAheadStopError(
+      'the World does not return the consumedThrough of an in-band write'
+    );
+  };
+  /** Whether a run-ahead write may be made now (see above). */
+  const mayWriteAhead = (): boolean =>
+    !speculativeDecisions || (writer?.awaitedWritesInFlight ?? 0) === 0;
+  /**
+   * Inline steps whose body wrote an event to this run's log itself (a
+   * step-initiated abort, or `resumeHook()` on a hook of this run): the
+   * event committed before the body returned, so the step's outcome is
+   * written on the awaited path, behind it.
+   */
+  const wroteToOwnRun = new Set<string>();
   type Speculation = { event: Event; settled: Promise<void> };
   /** Speculative writes in flight, by the position each event holds. */
   const speculationsBySlot = new Map<number, Speculation>();
@@ -2101,6 +2170,9 @@ async function runQuickJSDelivery(
    */
   const checkRunAheadHazard = (event: Event, source: string): void => {
     if (placedBySlot.size === 0) return;
+    // The writes carry `consumedThrough`: a replay consumes whatever landed
+    // below them after them, so it changes nothing already decided.
+    if (speculativeDecisions) return;
     if (hazardEventIds.has(event.eventId)) return;
     const slot = eventIdToSlot(event.eventId);
     if (slot === null || slot > Math.max(...placedBySlot.keys())) return;
@@ -2273,7 +2345,7 @@ async function runQuickJSDelivery(
     eventParams: CreateEventParams | undefined,
     context: RunAheadContext
   ): EventResult | undefined => {
-    if (!writer) return undefined;
+    if (!writer || !mayWriteAhead()) return undefined;
     const occurredAt = new Date();
     const slot = writer.predictNextSlot();
     const placed = {
@@ -2283,6 +2355,7 @@ async function runQuickJSDelivery(
       createdAt: occurredAt,
     } as Event;
     if (!logView.queueSpeculative([placed])) return undefined;
+    const mark = consumedThroughNow();
     placedBySlot.set(slot, placed);
     noteRunAheadContext(context);
     const commit = writer.createAhead(
@@ -2292,6 +2365,7 @@ async function runQuickJSDelivery(
         ...logView.snapshotParams(),
         resolveData: REPLAY_RESOLVE_DATA,
         occurredAt,
+        ...mark,
       },
       (result) => {
         screenWritten(result.events, 'skipped-slot report');
@@ -2306,6 +2380,7 @@ async function runQuickJSDelivery(
             'the World does not record an in-band write at its occurredAt'
           );
         }
+        checkConsumedThrough(committed, mark.consumedThrough);
         if (eventIdToSlot(committed.eventId) !== slot && result.hasMore) {
           stopRunAhead(
             'a speculative write was displaced by events the World did not report',
@@ -2331,7 +2406,9 @@ async function runQuickJSDelivery(
     creations: readonly { step: PendingStep; input: SerializedData }[],
     context: RunAheadContext
   ): Map<string, CallerStart> | undefined => {
-    if (!writer || !withinRunAheadDepth()) return undefined;
+    if (!writer || !withinRunAheadDepth() || !mayWriteAhead()) {
+      return undefined;
+    }
     const events = creations.map(({ step, input }) =>
       inlineCreationEvent(step, input)
     );
@@ -2347,6 +2424,7 @@ async function runQuickJSDelivery(
         }) as Event
     );
     if (!logView.queueSpeculative(placed)) return undefined;
+    const mark = consumedThroughNow();
     placed.forEach((event, index) => {
       placedBySlot.set(first + index, event);
     });
@@ -2356,6 +2434,7 @@ async function runQuickJSDelivery(
       events.map((event) => ({
         event,
         occurredAt,
+        ...mark,
         computeInstanceId: getComputeInstanceId(),
       })),
       {
@@ -2381,6 +2460,11 @@ async function runQuickJSDelivery(
           }
           if (item.event.correlationId) {
             committedStarts.add(item.event.correlationId);
+          }
+          try {
+            checkConsumedThrough(item.event, mark.consumedThrough);
+          } catch (error) {
+            refusal ??= error as RunAheadStopError;
           }
           if (
             eventIdToSlot(item.event.eventId) !== first + index &&
@@ -2461,6 +2545,7 @@ async function runQuickJSDelivery(
       observedHookIds,
       selfExecutedStepIds: selfStepIds,
       waitDue,
+      speculativeDecisions,
     });
     wfdiag('run_ahead_boundary', {
       inert: observation.inert,
@@ -2475,6 +2560,7 @@ async function runQuickJSDelivery(
       hookItems: hooks,
       observedHookIds,
       selfStepIds,
+      speculativeDecisions,
     });
   };
 
@@ -2625,6 +2711,7 @@ async function runQuickJSDelivery(
             }
             if (
               runAhead &&
+              !wroteToOwnRun.has(step.correlationId) &&
               (data.eventType === 'step_completed' ||
                 data.eventType === 'step_failed')
             ) {
@@ -2672,6 +2759,7 @@ async function runQuickJSDelivery(
             }
             return written;
           },
+          onOwnRunWrite: () => wroteToOwnRun.add(step.correlationId),
           workflowRunId: runId,
           workflowDeploymentId: workflowRun.deploymentId,
           workflowName: workflowRun.workflowName,
@@ -3219,7 +3307,9 @@ async function runQuickJSDelivery(
         }
         // Code that read the clock past an unconfirmed speculative event
         // decides only from a confirmed log (see `clockReadOnSpeculation`).
-        const clockGated = clockReadOnSpeculation;
+        // Not where the writes carry `consumedThrough`: a replay then feeds
+        // the same events in the same order, so its clock reads the same.
+        const clockGated = clockReadOnSpeculation && !speculativeDecisions;
         if (clockGated) runAheadStats.clockDrained++;
         boundaryRunAhead =
           runEndSeen || clockGated

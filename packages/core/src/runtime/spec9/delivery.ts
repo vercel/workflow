@@ -606,6 +606,12 @@ async function runDelivery(
   const ownOpenWaits = new Map<string, Event>();
   /** Each step's creation this delivery committed, by step. */
   const ownCreationEventIds = new Map<string, string>();
+  /**
+   * For each step, the highest slot of a `step_created` or `step_started`
+   * this delivery's writer had accepted: what the step's outcome must be
+   * consumed after (see `consumedThroughNow`).
+   */
+  const ownStepStartSlots = new Map<string, number>();
   /** Waits whose timer message this delivery sent. */
   const timedWaits = new Set<string>();
   /**
@@ -627,6 +633,15 @@ async function runDelivery(
     const creation = stepCreationOf(event);
     if (creation && !ownCreationEventIds.has(id)) {
       ownCreationEventIds.set(id, event.eventId);
+    }
+    if (
+      event.eventType === 'step_created' ||
+      event.eventType === 'step_started'
+    ) {
+      const slot = eventIdToSlot(event.eventId);
+      if (slot !== null && slot > (ownStepStartSlots.get(id) ?? 0)) {
+        ownStepStartSlots.set(id, slot);
+      }
     }
     if (event.eventType === 'step_created' && creation && !creation.inline) {
       unsentStepMessages.set(id, {
@@ -2324,6 +2339,15 @@ async function runDelivery(
             isRunAheadDisabledFor(world) || runAheadRestarts > 0
               ? 0
               : getRunAheadDepth(),
+          // As on the node engine below.
+          speculativeDecisions:
+            world.capabilities?.consumedThrough === true &&
+            !isRunAheadLiveOrderDisabledFor(world) &&
+            allowsSpeculativeDecisions(
+              workflowRun.executionContext as
+                | Record<string, unknown>
+                | undefined
+            ),
           onStepMessageSent: noteStepMessageSent,
           onWaitTimerSent: (correlationId) => timedWaits.add(correlationId),
           completedWaits,
@@ -2698,18 +2722,23 @@ async function runDelivery(
       return { consumedThrough: lastConsumedThrough };
     };
     /**
-     * The slot of an event of step `correlationId` that
-     * committed and still waits to be folded into the log.
+     * Steps whose creation this delivery wrote ahead: that
+     * event carries a mark of its own, so it precedes the
+     * step's outcome by its slot.
      */
-    const unfoldedSlotOf = (correlationId: string | undefined): number => {
-      if (correlationId === undefined) return 0;
-      let slot = 0;
-      for (const write of [...pendingAbsorbs, ...repairWrites]) {
-        if (write.event?.correlationId !== correlationId) continue;
-        slot = Math.max(slot, eventIdToSlot(write.event.eventId) ?? 0);
-      }
-      return slot;
-    };
+    const createdAhead = new Set<string>();
+    /**
+     * What a step's outcome names at least: the slot of the
+     * step's own creation and start, written on the awaited
+     * path and answered. They committed before the outcome
+     * was made, and their answer joins the log before the
+     * next pass, so no replay consumes the outcome before
+     * them.
+     */
+    const ownStartSlotOf = (correlationId: string | undefined): number =>
+      correlationId === undefined || createdAhead.has(correlationId)
+        ? 0
+        : (ownStepStartSlots.get(correlationId) ?? 0);
     /**
      * Stops a delivery whose World answered a marked write
      * without its mark: a replay of that log would consume in
@@ -3189,7 +3218,7 @@ async function runDelivery(
     ): EventResult {
       const occurredAt = new Date();
       const slot = nextSpeculativeSlot();
-      const mark = consumedThroughNow(unfoldedSlotOf(data.correlationId));
+      const mark = consumedThroughNow(ownStartSlotOf(data.correlationId));
       const event = {
         ...data,
         runId,
@@ -3285,6 +3314,9 @@ async function runDelivery(
             ...mark,
           }) as Event
       );
+      for (const event of events) {
+        if (event.correlationId) createdAhead.add(event.correlationId);
+      }
       const releaseContext = noteRunAheadContext(context);
       const postSentAtMs = Date.now();
       const verifyCreation = (result: EventBatchResult) => {
@@ -4880,6 +4912,15 @@ async function runDelivery(
                     // reports that event, and the workflow
                     // consumes it first.
                     !wroteToOwnRun.has(step.correlationId) &&
+                    // So does one made while a write on the
+                    // awaited path is unanswered (a sleep's
+                    // completion, a creation batch): the workflow
+                    // consumes that write's event when it commits,
+                    // before a pass hands it this outcome, and a
+                    // mark made now could not name it.
+                    !(
+                      speculativeDecisions && writer.awaitedWritesInFlight > 0
+                    ) &&
                     (data.eventType === 'step_completed' ||
                       data.eventType === 'step_failed')
                   ) {

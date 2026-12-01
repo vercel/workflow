@@ -613,8 +613,7 @@ export interface StartOptionsBase {
    *
    * Defaults to `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS` on the process that
    * calls `start()`, and otherwise to that variable on the process that runs
-   * the workflow. It has an effect on the Local, Postgres and Vercel Worlds,
-   * on the Node.js VM engine.
+   * the workflow. It has an effect on the Local, Postgres and Vercel Worlds.
    */
   allowSpeculativeDecisions?: boolean;
 

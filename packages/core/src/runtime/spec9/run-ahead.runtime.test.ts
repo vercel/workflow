@@ -1166,8 +1166,7 @@ describe.each([
   // An open `AbortController` hook, or a hook the workflow waits on, makes a
   // boundary path-changing, unless the app allows speculative decisions on a
   // World that stores `consumedThrough`: a replay then consumes a hook event
-  // where the live run did, and the node engine runs ahead.
-  const runsAheadBesideHooks = vm === 'node';
+  // where the live run did, and both engines run ahead.
 
   it('drains with an AbortController open', async () => {
     const { world } = await run(withAbortSignal, [STEPS]);
@@ -1181,7 +1180,7 @@ describe.each([
     const { world } = await run(withAbortSignal, [STEPS]);
     await world.runUntilIdle();
     expect(await runResult(world)).toBe(STEPS);
-    expect(Math.max(...unconfirmedAtStart) > 0).toBe(runsAheadBesideHooks);
+    expect(Math.max(...unconfirmedAtStart)).toBeGreaterThan(0);
   });
 
   it('drains with an AbortController open on a World without consumedThrough, whatever the app allows', async () => {
@@ -1217,7 +1216,7 @@ describe.each([
     const { world } = await run(withCompletionHook(true), [STEPS]);
     await world.runUntilIdle();
     expect(await runResult(world)).toBe(STEPS);
-    expect(Math.max(...unconfirmedAtStart) > 0).toBe(runsAheadBesideHooks);
+    expect(Math.max(...unconfirmedAtStart)).toBeGreaterThan(0);
   });
 
   it('treats an inline step retried on its own message as another writer, so the run replays to its own result', async () => {

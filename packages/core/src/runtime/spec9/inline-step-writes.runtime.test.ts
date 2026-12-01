@@ -377,14 +377,14 @@ describe.each([
     expect(stepMessagesOf(world)).toEqual([]);
   });
 
-  // Where the app allows speculative decisions the node engine runs ahead
-  // beside an awaited hook: the workflow consumes the step's outcome when the
-  // body returns, before it can know of the payload, and every replay
-  // consumes the two in that order too (`./consumption-order.ts`). Otherwise
-  // the outcome waits for its commit, and slot order decides.
+  // Where the app allows speculative decisions the orchestrator runs ahead
+  // beside an awaited hook: the step's outcome is made when the body
+  // returns, before the orchestrator can know of the payload, and every
+  // replay consumes the two in that order (`./consumption-order.ts`).
+  // Otherwise the outcome waits for its commit, and slot order decides.
   it.each([
     { speculative: false, winner: 'hook' },
-    { speculative: true, winner: engine === 'node' ? 'step' : 'hook' },
+    { speculative: true, winner: 'step' },
   ])('consumes an out-of-band event that landed below an inline outcome in the order every replay does (speculative decisions $speculative)', async ({
     speculative,
     winner,

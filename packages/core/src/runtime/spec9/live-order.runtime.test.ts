@@ -35,6 +35,9 @@ const SLOW_STEP_MS = 400;
 const WRITE_MS = 20;
 /** A sleep that ends while a loop of steps with slow writes still runs. */
 const SLEEP_MS = 150;
+/** A sleep raced against a step that takes {@link RACE_STEP_MS}. */
+const RACE_SLEEP_MS = 40;
+const RACE_STEP_MS = 120;
 
 let currentWorld: AppendOnlyWorld | undefined;
 /** Step ids whose body ran. */
@@ -79,6 +82,12 @@ registerStepFunction(
     }
   }
 );
+
+registerStepFunction('lo_slow_plain', async () => {
+  noteBody();
+  await new Promise((r) => setTimeout(r, RACE_STEP_MS));
+  return 'slow';
+});
 
 /** The branch steps whose body ran, in order. */
 let branchBodies: string[] = [];
@@ -252,7 +261,13 @@ afterEach(() => {
 });
 
 // How a run comes to allow speculative decisions, and what that covers.
-describe('a run that allows speculative decisions (node engine)', () => {
+// Both engines run ahead. When another writer's event lands below writes in
+// flight, the node engine takes it in place; QuickJS restarts the delivery
+// from a fresh load, once, and both replay to what the run already wrote.
+describe.each([
+  'node',
+  'quickjs',
+] as const)('a run that allows speculative decisions (%s engine)', (engine) => {
   /** A step whose outcome another invocation writes. */
   const BACKGROUND = 'lo_background';
   registerStepFunction(BACKGROUND, async () => 'background');
@@ -287,7 +302,7 @@ describe('a run that allows speculative decisions (node engine)', () => {
 
   async function run(
     kind: 'hook' | 'background' | 'sleep',
-    options: { stamp?: boolean; replayOn?: 'quickjs' } = {}
+    options: { stamp?: boolean; replayOn?: 'node' | 'quickjs' } = {}
   ) {
     const info = vi.spyOn(runtimeLogger, 'info');
     const error = vi.spyOn(console, 'error');
@@ -335,7 +350,8 @@ describe('a run that allows speculative decisions (node engine)', () => {
             }
           }
         },
-      }
+      },
+      engine
     );
     // As `start({ allowSpeculativeDecisions })` stamps the run.
     if (options.stamp !== undefined) {
@@ -366,9 +382,9 @@ describe('a run that allows speculative decisions (node engine)', () => {
     expect(eventsOf(cold, 'run_failed')).toHaveLength(0);
     expect(await runResult(cold)).toEqual(live);
     expect(bodies.length).toBe(liveBodies);
-    expect(
-      f.stops + f.corruption + f.unrecordedBodies + f.duplicateStarts
-    ).toBe(0);
+    expect(f.corruption + f.unrecordedBodies + f.duplicateStarts).toBe(0);
+    // The QuickJS engine's restart on a displaced write is logged as a stop.
+    expect(f.stops).toBeLessThanOrEqual(engine === 'quickjs' ? 1 : 0);
     return { live, f, ahead };
   }
 
@@ -400,9 +416,58 @@ describe('a run that allows speculative decisions (node engine)', () => {
     'hook',
     'background',
     'sleep',
-  ] as const)('a log written beside %s replays the same on the QuickJS engine', async (kind) => {
-    const { live } = await run(kind, { stamp: true, replayOn: 'quickjs' });
+  ] as const)('a log written beside %s replays the same on the other engine', async (kind) => {
+    const { live } = await run(kind, {
+      stamp: true,
+      replayOn: engine === 'node' ? 'quickjs' : 'node',
+    });
     expect(live[1]).toEqual([EXPECTED[kind]]);
+  });
+
+  // A step and a sleep race, and the sleep's completion is still being
+  // written when the step returns. The workflow consumes the completion when
+  // it commits, so the step's outcome must not be handed over, or marked, as
+  // if it came first: a replay would settle the race the other way and never
+  // ask for the step the log holds.
+  it('writes an outcome made while a sleep completion is in flight behind it', async () => {
+    const raceWorkflow = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
+  const slow = useStep("lo_slow_plain"), step = useStep("lo_effect");
+  const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
+  async function workflow() {
+    let n = 0;
+    for (let i = 0; i < 2; i++) n = await step(n);
+    const won = await Promise.race([
+      slow().then(() => "step"),
+      sleep(${JSON.stringify(`${RACE_SLEEP_MS}ms`)}).then(() => "sleep"),
+    ]);
+    if (won === "sleep") n = await step(n);
+    return [won, n];
+  }${registerWorkflow()}`;
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { world } = await setupOrchestratorRun(
+      raceWorkflow,
+      [],
+      {
+        async beforeCreate(data: { eventType: string }) {
+          // The completion is in flight from when the sleep ends until
+          // after the step has returned.
+          if (data.eventType === 'wait_completed') {
+            await new Promise((r) => setTimeout(r, RACE_STEP_MS));
+          }
+        },
+      },
+      engine
+    );
+    currentWorld = world;
+    await world.runUntilIdle();
+    error.mockRestore();
+    expect(eventsOf(world, 'run_failed')).toHaveLength(0);
+    const live = await runResult(world);
+    expect(live).toEqual(['sleep', 3]);
+    const cold = await coldReplay(world, raceWorkflow);
+    expect(eventsOf(cold, 'run_failed')).toHaveLength(0);
+    expect(await runResult(cold)).toEqual(live);
   });
 
   it('follows the environment of the process that runs a run with no stamp', async () => {

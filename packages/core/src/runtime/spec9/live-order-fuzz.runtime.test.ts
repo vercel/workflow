@@ -105,6 +105,19 @@ const source = `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("fz_ste
         n = Math.max(...r);
       } else if (op.t === 'sleep') {
         await sleep(op.ms);
+      } else if (op.t === 'watchdog') {
+        // Branches that each race a step against a sleep, and run one more
+        // step when the sleep wins: which wins decides what is created.
+        const r = await Promise.all(op.ms.map(async (ms, i) => {
+          const won = await Promise.race([
+            step(n + i, ms, controller.signal).then(() => 'step'),
+            sleep(op.sleepMs).then(() => 'sleep'),
+          ]);
+          if (won === 'sleep') await step(n + i, 0, controller.signal);
+          return won;
+        }));
+        n = n + 1;
+        trace.push(r.join(','));
       } else if (op.t === 'once') {
         n = await once(n);
       } else if (op.t === 'race') {
@@ -160,7 +173,8 @@ async function setupRun(
   code: string,
   args: unknown[],
   options: ConstructorParameters<typeof AppendOnlyWorld>[0],
-  turbo: boolean
+  turbo: boolean,
+  engine: 'node' | 'quickjs'
 ) {
   const runId = `wrun_${ulid()}`;
   const world = new AppendOnlyWorld(options);
@@ -170,7 +184,7 @@ async function setupRun(
     workflowName: 'workflow',
     deploymentId: 'dpl_test',
     status: 'pending',
-    executionContext: { workflowVm: 'node' },
+    executionContext: { workflowVm: engine },
     input,
     createdAt: new Date(),
     updatedAt: new Date(),
@@ -187,7 +201,7 @@ async function setupRun(
             deploymentId: 'dpl_test',
             workflowName: 'workflow',
             specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
-            executionContext: { workflowVm: 'node' },
+            executionContext: { workflowVm: engine },
           },
         }
       : {}),
@@ -203,18 +217,13 @@ function rng(seed: number) {
   };
 }
 
-async function coldReplay(world: AppendOnlyWorld, onQuickJS = false) {
+async function coldReplay(world: AppendOnlyWorld, engine: 'node' | 'quickjs') {
   const cold = new AppendOnlyWorld();
   const liveRun = await world.asWorld().runs.get(world.events[0]!.runId);
-  const run = onQuickJS
-    ? {
-        ...liveRun,
-        executionContext: {
-          ...liveRun.executionContext,
-          workflowVm: 'quickjs',
-        },
-      }
-    : liveRun;
+  const run = {
+    ...liveRun,
+    executionContext: { ...liveRun.executionContext, workflowVm: engine },
+  };
   const terminal = world.events.findIndex(
     (event) => event.eventType === 'run_completed'
   );
@@ -265,7 +274,15 @@ describe('live-order fuzz', () => {
           };
         }
         if (kind === 9) return { t: 'race', ms: pick(30) };
-        if (kind === 10) return { t: 'sleep', ms: 5 + pick(25) };
+        if (kind === 10) {
+          return pick(2) === 0
+            ? { t: 'sleep', ms: 5 + pick(25) }
+            : {
+                t: 'watchdog',
+                ms: Array.from({ length: 2 + pick(3) }, () => 5 + pick(30)),
+                sleepMs: 10 + pick(25),
+              };
+        }
         return { t: 'once' };
       });
       const payloads = 1 + pick(5);
@@ -283,12 +300,17 @@ describe('live-order fuzz', () => {
       // invocations, whose outcomes are another writer's.
       const maxInline = 1 + pick(3);
       vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', String(maxInline));
-      // Replays on the other engine too: QuickJS reads the marks.
-      const replayOnQuickJS = pick(4) === 0;
+      // The engine the run is lived on, and the one it is replayed on:
+      // mostly the same, sometimes the other (a run with no stamped engine
+      // on a handler that switched).
+      const engine = pick(3) === 0 ? ('quickjs' as const) : ('node' as const);
+      const replayEngine =
+        pick(4) === 0 ? (engine === 'node' ? 'quickjs' : 'node') : engine;
       const config = {
         turbo,
         maxInline,
-        replayOnQuickJS,
+        engine,
+        replayEngine,
         round,
         plan,
         payloads,
@@ -310,7 +332,8 @@ describe('live-order fuzz', () => {
             }
           },
         },
-        turbo
+        turbo,
+        engine
       );
       const hookId = () =>
         eventsOf(world, 'hook_created').find((e) => dataOf(e)?.token === TOKEN)
@@ -381,7 +404,7 @@ describe('live-order fuzz', () => {
       let coldResult: unknown;
       let coldFailed = 0;
       if (completed) {
-        cold = await coldReplay(world, replayOnQuickJS);
+        cold = await coldReplay(world, replayEngine);
         coldFailed = eventsOf(cold, 'run_failed').length;
         coldResult =
           eventsOf(cold, 'run_completed').length > 0
@@ -398,19 +421,26 @@ describe('live-order fuzz', () => {
       summary.moved += moved;
       summary.stops += stops;
       const violations = orderViolations(world.events);
-      // The node engine replays to the same result, clock readings included.
-      // QuickJS keeps another clock (it advances on every event it reads)
-      // and delivers a payload that trails the workflow's last step before
-      // the result is taken, on any log. What must match there is the path:
-      // the same steps, and the payloads the live run saw, in its order.
-      const sameResult = replayOnQuickJS
-        ? Array.isArray(live) &&
+      // A replay on the node engine of a run lived on it gives the same
+      // result, clock readings included. QuickJS keeps another clock (it
+      // advances on every event it reads), and the engines differ, on any
+      // log, on whether a payload that trails the workflow's last step is
+      // delivered before the result is taken. Where QuickJS is involved,
+      // what must match is the path: the same steps, and the same payloads
+      // in the same order for as far as both saw them.
+      const exact = engine === 'node' && replayEngine === 'node';
+      const gotLive = Array.isArray(live) ? (live[1] as unknown[]) : [];
+      const gotCold = Array.isArray(coldResult)
+        ? (coldResult[1] as unknown[])
+        : [];
+      const shared = Math.min(gotLive.length, gotCold.length);
+      const sameResult = exact
+        ? JSON.stringify(coldResult) === JSON.stringify(live)
+        : Array.isArray(live) &&
           Array.isArray(coldResult) &&
           coldResult[0] === live[0] &&
-          JSON.stringify(
-            (coldResult[1] as unknown[]).slice(0, (live[1] as unknown[]).length)
-          ) === JSON.stringify(live[1])
-        : JSON.stringify(coldResult) === JSON.stringify(live);
+          JSON.stringify(gotCold.slice(0, shared)) ===
+            JSON.stringify(gotLive.slice(0, shared));
       const bad =
         violations.length > 0 ||
         liveFailed > 0 ||
