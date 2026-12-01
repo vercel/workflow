@@ -1,0 +1,216 @@
+---
+title: Encrypting Postgres World data
+description: Add end-to-end encryption to the Postgres World by implementing getEncryptionKeyForRun, and plan the key source, rotation and rollout.
+type: guide
+summary: Encrypt workflow payloads stored by the Postgres World with a root key and per-run HKDF keys.
+prerequisites:
+  - /worlds/postgres
+related:
+  - /docs/how-it-works/encryption
+  - /worlds/self-hosted-web-ui
+---
+
+The [Postgres World](/worlds/postgres) stores workflow payloads in your database in readable form. The runtime encrypts them [end to end](/docs/how-it-works/encryption) when the World has a `getEncryptionKeyForRun()` method, and the Postgres World has no built-in one. You can add it by wrapping `createWorld()` in a World module of your own. This page covers what that protects, where the key should come from, how to rotate it, and how to turn it on without failing runs that are in flight.
+
+## What encryption covers
+
+With a key, the runtime encrypts each payload with AES-256-GCM before the World writes it:
+
+- Workflow inputs and return values
+- Step inputs and return values
+- Values thrown by workflows and steps
+- Hook metadata and hook payloads
+- Stream chunks
+
+These stay plaintext, because the World and the observability tools need them without a key:
+
+- Workflow and step names, run, step, hook and event IDs
+- Statuses, error codes and timestamps
+- The run's deployment ID and execution context
+- Hook tokens
+- Run attributes set with [`setAttributes()`](/docs/api-reference/workflow/set-attributes)
+- The run's public key (see below)
+
+Encryption protects payloads against someone who can read the database but does not hold the key: a leaked database credential, a backup, a snapshot, a replica or a `pg_dump`. It does not protect against:
+
+- **Anyone who holds the key.** Every process that runs your workflows needs it, and so do the web UI and the CLI if they decrypt.
+- **Someone who can write to the database.** The runtime accepts plaintext payloads in an encrypted run, because a run's payloads carry a format prefix and runs started before you enabled encryption stay plaintext. Each run also stores a public key so that other processes can seal payloads to it (for example a `resumeHook()` from another deployment), and anyone can seal a payload to that key. A database writer can therefore insert inputs the workflow will read. Encryption gives confidentiality, not integrity against database writers.
+- **Hook token use.** Tokens are plaintext, so a database reader who can reach your application can resume a hook by its token, for example through a [`createWebhook()`](/docs/api-reference/workflow/create-webhook) URL.
+
+## How the runtime uses the key
+
+`getEncryptionKeyForRun()` returns 32 bytes for a run, or `undefined` to store that run unencrypted. The runtime calls it in two forms, with the run or with its ID and a context such as `{ deploymentId }`, and both must return the same key. See [Custom World implementations](/docs/how-it-works/encryption#custom-world-implementations).
+
+- **Every process must derive the same key for a run.** A run is started by one process, executed by workers, resumed by others, and read by the web UI and the CLI.
+- **The key is resolved several times per run.** The runtime caches it for one invocation only, so each workflow or step delivery resolves it again. A key function that does I/O needs its own cache.
+- **The runtime derives more keys from it.** It derives the run's X25519 keypair from the key, publishes the public key on the run, and uses it so that a process that doesn't hold the key can still write payloads the run can read.
+- **Errors are not swallowed.** If the function throws, the operation fails. The runtime never falls back to plaintext for a run that has a key.
+
+## A root key with per-run HKDF
+
+The construction that fits a self-hosted World is one random 32-byte root key per application, and a per-run key derived from it with HKDF-SHA256:
+
+```
+runKey = HKDF-SHA256(ikm = rootKey, salt = 32 zero bytes, info = "workflow-postgres|" + runId)
+```
+
+The [Vercel World](/worlds/vercel) uses this construction with its deployment key, and the Cloudflare World uses it with a Worker secret. Deriving a key per run costs nothing to store, needs no I/O, and gives each run its own AES key and keypair. Don't return the root key itself for every run: all runs would then share one AES key and one keypair, so a payload copied from one run into another would decrypt there, and the random-nonce budget of AES-GCM would apply to all of your data at once.
+
+### Where the root key comes from
+
+The root key has to come from outside the database. Pick one of these sources:
+
+| Source | How it works | Who can read the root | Startup dependency |
+| --- | --- | --- | --- |
+| **Raw secret** | A Kubernetes Secret or a secrets manager value, read as an environment variable | Whoever can read the secret or the process environment | The secret store |
+| **KMS-wrapped data key in config** | A KMS such as AWS KMS, GCP Cloud KMS or Vault Transit wraps the root. The wrapped form ships as plain configuration, and each process unwraps it once at startup. | Only identities the KMS lets decrypt, and each unwrap is in the KMS audit log | The KMS, once per process start |
+| **Envelope key in the database** | The first process generates a root, has the KMS wrap it, and stores the wrapped form in a table. Every process reads and unwraps it at startup. | Same as above | The database and the KMS, once per process start |
+
+A raw secret is the simplest choice. Whoever creates it sees the plaintext, and so does anyone who can read the secret.
+
+A KMS-wrapped data key keeps the plaintext out of configuration and out of the hands of the people who deploy. Generate it so that no one sees it: AWS KMS `GenerateDataKeyWithoutPlaintext` and Vault Transit's `datakey/wrapped` endpoint return only the wrapped form. With GCP Cloud KMS, which has no data key operation, generate 32 random bytes in a short-lived process and encrypt them. Grant decrypt access through the KMS key policy, scoped to your application's identity, and bind the wrapped key to an encryption context (or additional authenticated data) that names the application, so one application can't unwrap another's root.
+
+An envelope key in the database avoids shipping configuration, but adds a table, a race between the first processes to start, and a database read before the World can start. A database leak exposes only the wrapped key, which is useless without the KMS.
+
+### Identifiers are not key material
+
+Don't derive the root from anything an attacker with database access can see or guess:
+
+- **Deployment IDs.** Every run stores its deployment ID in plaintext. With [`WORKFLOW_POSTGRES_DEPLOYMENT_ID`](/worlds/postgres#workflow_postgres_deployment_id) it is an image tag or a commit SHA; without it, every run records `postgres`.
+- **Rollout identifiers.** Image digests, commit SHAs and Kubernetes pod template hashes are visible in your registry, your CI logs and the cluster's own objects.
+- **Run IDs.** They are the primary keys of the tables you are protecting.
+
+A key derived only from values like these can be derived again by whoever reads the database, so it protects nothing.
+
+## Key IDs and rotation
+
+Model the root as a list of keys, each with an ID and the time from which it applies:
+
+```json
+[
+  { "id": "k2", "from": "2027-03-01T00:00:00Z", "key": "<base64>" },
+  { "id": "k1", "from": "2027-01-15T00:00:00Z", "key": "<base64>" }
+]
+```
+
+For each run, the key function picks the newest entry whose `from` is at or before the run's creation time. The run ID carries that time: the Postgres World doesn't mint its own run IDs, so the runtime creates each one as `wrun_` plus a [ULID](https://github.com/ulid/spec) when the run starts, and the ULID's first 48 bits are a millisecond timestamp. Every process maps a run to the same entry without I/O, and no per-run key ID has to be stored.
+
+Before the oldest entry's `from`, there is no key: runs created then stay unencrypted. That makes enabling encryption and rotating the root the same operation, adding an entry:
+
+- **Enable.** Add the first entry.
+- **Rotate.** Add a new entry. Runs created before its `from` keep using the old one.
+- **Disable.** Add an entry with no key. New runs are stored unencrypted, and older entries still decrypt older runs.
+- **Retire.** Remove an entry once every run created in its window has finished and you no longer need to read its data. Payloads encrypted with it, including those in backups and snapshots, become unreadable, which is the point of retiring it. With [`experimental_retention: 0`](/docs/observability/retention), a finished run's payloads are deleted, so retiring loses nothing outside backups.
+
+A new entry's `from` must be later than the moment every process has loaded it (see the next section). Ship it with a `from` comfortably in the future, such as a day after the deploy.
+
+After a suspected key compromise, add a new entry with a near `from` and retire the old one once its runs finish. The old root still decrypts every copy of the data it protected, including backups, until those expire.
+
+Changing the HKDF `info` label changes every run's key, so treat a label change like a new root: only for runs created after a cutoff.
+
+## Rolling out without failing runs
+
+A process without the key that picks up an encrypted payload fails the run. The payload decrypts only with the key, so the runtime throws `RuntimeDecryptionError` ("Encrypted data encountered but no encryption key is available"), which marks the run as failed. The other direction works: a process with the key reads plaintext payloads, because the format prefix says whether a payload is encrypted.
+
+So encryption has to start at a time when every process that can touch a run already has the key. That is the `from` of the first entry. How much margin you need depends on whether runs are pinned to their deployment:
+
+- **Unpinned** (no `WORKFLOW_POSTGRES_DEPLOYMENT_ID`). Every process claims every run. During a rolling update, processes of the previous release claim runs that new processes start. If the new release encrypted from the moment it started, the old processes would fail those runs. Deploy the key list with a future `from`, and let the cutoff pass only after no process of a release without the list is left.
+- **Pinned** (each release sets `WORKFLOW_POSTGRES_DEPLOYMENT_ID`). Each release runs only the runs it started, so old releases don't execute runs started by new ones. Payloads still cross releases: a newer release that calls `resumeHook()` on a run an older release started writes the payload. It seals the payload to the run's public key when the run has one. A run started without a key has none, so the newer release falls back to `getEncryptionKeyForRun()`. That returns `undefined` for runs created before the cutoff, so the payload stays plaintext. A run that a release without the key starts after the cutoff (for example from traffic it still receives, or as a child run of one of its steps) would get an encrypted payload it can't read. Pick a cutoff after the last release without the key list has stopped starting runs.
+
+Rollback has the same hazard. Rolling back to a build without the key list after the cutoff fails the encrypted runs that build picks up. Ship the key list at least one release before its `from`, so that rolling back one release keeps it.
+
+Make the World refuse to start when the key list is configured but can't be loaded, for example because the KMS is unreachable. A process that starts without it creates plaintext runs, which is harmless, but fails every encrypted run it claims.
+
+## Per-deployment keys
+
+A separate root per deployment looks like it would isolate versions from each other. For the Postgres World it buys little:
+
+- **Shared identity.** All deployments of an application share the database credentials and usually the same KMS permissions, so a compromised process can unwrap every deployment's root anyway.
+- **Cross-version reads.** A newer deployment reads older runs' data: hook metadata when it looks up or resumes a hook, streams, and return values. The web UI and the CLI read every run. Each of them needs every deployment's key.
+- **Unpinned runs.** Without `WORKFLOW_POSTGRES_DEPLOYMENT_ID`, every run's deployment ID is `postgres`, so per-deployment keys collapse into one key.
+
+Resumes across deployments work with any of these schemes, because the writer seals to the run's public key. Per-deployment keys add storage, key creation on each deploy, and more KMS calls, without changing who can read the data.
+
+## Operations
+
+### Web UI and CLI
+
+The observability tools decrypt only with a World that implements `getEncryptionKeyForRun()`. With the stock `@workflow/world-postgres` backend, encrypted fields show as `🔒 Encrypted` placeholders. To decrypt, use your own World module:
+
+```bash
+WORKFLOW_TARGET_WORLD=./my-world.ts npx workflow inspect run <run-id> --decrypt
+```
+
+For the [self-hosted web UI](/worlds/self-hosted-web-ui), set `WORKFLOW_TARGET_WORLD` to your module, or pass your World to `createWorkflowWebHandler({ world })`.
+
+Decide who holds the key:
+
+- **The web UI.** When someone clicks **Decrypt**, the UI's server returns that run's derived key to the browser, which decrypts locally. Fetching the key is a read: users with read-only access can do it, and it doesn't write an audit line (the UI writes those for changes only). Everyone the UI lets in can read every run. Give the UI's process no key to show run structure only, or give it the key and restrict who can sign in.
+- **Operators.** Rather than handing out the raw root, give operators a World module that unwraps the root through the KMS with their own credentials. The KMS then decides and logs who decrypted.
+
+### When the KMS is unavailable
+
+With a KMS-wrapped root, each process unwraps once at startup and keeps the root in memory, so running processes are unaffected by a KMS outage. New processes can't start until it recovers, which affects scale-up and restarts. Don't call the KMS per run: that puts it on the path of every `start()` and every cold worker, and spends KMS request quota.
+
+### Cost
+
+On a laptop, one HKDF derivation takes about 10 µs with `node:crypto` `hkdfSync` and about 50 µs with Web Crypto. The runtime derives each run's X25519 keypair from the key, which takes about 0.1 ms, and does so for any World that returns a key. With a few key resolutions per delivery, that is well under a millisecond, typically less than one database round trip. Payloads are compressed before they are encrypted, and each encrypted payload grows by a format prefix, a 12-byte nonce and a 16-byte authentication tag. A KMS-wrapped root adds one KMS decrypt call per process start.
+
+## Implementing it today
+
+Wrap `createWorld()` and add `getEncryptionKeyForRun()` to the World it returns. This module reads a key list like the one above from `WORKFLOW_ENCRYPTION_KEYS`, with each `key` a base64-encoded 32-byte root or `null`:
+
+```typescript title="my-world.ts" lineNumbers
+import { hkdfSync } from "node:crypto";
+import type { WorkflowRun } from "@workflow/world";
+import { createWorld as createPostgresWorld } from "@workflow/world-postgres";
+import { decodeTime } from "ulid";
+
+type KeyEntry = { id: string; from: number; root: Buffer | null };
+
+function loadKeys(): KeyEntry[] {
+  const raw = process.env.WORKFLOW_ENCRYPTION_KEYS;
+  // Refuse to start rather than claim encrypted runs without a key.
+  if (!raw) throw new Error("WORKFLOW_ENCRYPTION_KEYS is not set");
+  const entries: { id: string; from: string; key: string | null }[] =
+    JSON.parse(raw);
+  return entries
+    .map(({ id, from, key }) => {
+      const root = key === null ? null : Buffer.from(key, "base64");
+      if (root && root.length !== 32) throw new Error(`${id}: need 32 bytes`);
+      if (Number.isNaN(Date.parse(from))) throw new Error(`${id}: bad from`);
+      return { id, from: Date.parse(from), root };
+    })
+    .sort((a, b) => b.from - a.from); // Newest first
+}
+
+export function createWorld() {
+  const world = createPostgresWorld();
+  const keys = loadKeys();
+
+  async function getEncryptionKeyForRun(run: WorkflowRun | string) {
+    const runId = typeof run === "string" ? run : run.runId;
+    // `wrun_` plus a ULID minted when the run started
+    const createdAt = decodeTime(runId.slice("wrun_".length));
+    const entry = keys.find((key) => key.from <= createdAt);
+    // Before the first cutoff, or after a "no key" entry: unencrypted
+    if (!entry?.root) return undefined;
+    const info = `workflow-postgres|${runId}`;
+    return new Uint8Array(
+      hkdfSync("sha256", entry.root, new Uint8Array(32), info, 32)
+    );
+  }
+
+  return Object.assign(world, { getEncryptionKeyForRun });
+}
+```
+
+Point every process at the module: the application and its workers, the web UI, and the CLI.
+
+```bash title=".env"
+WORKFLOW_TARGET_WORLD="./my-world.ts"
+```
+
+The function ignores `context`, because every deployment of the application shares one key list. It needs `ulid` as a dependency, for `decodeTime()`.
+
+For a KMS-wrapped root, store the wrapped form in the key list and make `createWorld()` async: unwrap each entry with your KMS client before returning the World. The World module loader awaits an async `createWorld()`, so a failed unwrap stops the World from starting.

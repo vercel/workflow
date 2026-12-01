@@ -240,7 +240,7 @@ The Postgres World is not compatible with Vercel deployments. On Vercel, workflo
 
 ## Security
 
-Unlike the [Vercel World](/worlds/vercel), which authenticates and [encrypts](/docs/how-it-works/encryption) workflow traffic automatically, the Postgres World does **not** automatically authenticate requests that drive workflow execution. Adding that is your responsibility and should be in place before an app using this World is used in production and reachable by untrusted clients. We also recommend [enabling encryption](/docs/how-it-works/encryption#custom-world-implementations).
+Unlike the [Vercel World](/worlds/vercel), which authenticates and [encrypts](/docs/how-it-works/encryption) workflow traffic automatically, the Postgres World does **not** automatically authenticate requests that drive workflow execution. Adding that is your responsibility and should be in place before an app using this World is used in production and reachable by untrusted clients. We also recommend [enabling encryption](/worlds/postgres-encryption).
 
 ### Protect the queue route
 
@@ -266,7 +266,7 @@ Workflow does not prescribe an auth mechanism for self-hosted Worlds, so restric
 
 ### Data at rest
 
-The Postgres World does not currently implement `getEncryptionKeyForRun()`, so it does not participate in Workflow's [end-to-end encryption](/docs/how-it-works/encryption): workflow and step inputs and return values, hook payloads and metadata, and stream chunks are all stored in your database in readable form. A World derived from this one can opt in by implementing that one method; see [Custom World implementations](/docs/how-it-works/encryption#custom-world-implementations). Until then, protect the database, its credentials, and its backups accordingly.
+The Postgres World has no built-in `getEncryptionKeyForRun()`, so by default it does not participate in Workflow's [end-to-end encryption](/docs/how-it-works/encryption): workflow and step inputs and return values, hook payloads and metadata, and stream chunks are all stored in your database in readable form. To encrypt them, wrap `createWorld()` in a World module that adds the method; see [Encrypting Postgres World data](/worlds/postgres-encryption). Without it, protect the database, its credentials, and its backups accordingly.
 
 Everyone the [observability UI](/docs/observability) lets in can read every run. A self-hosted `@workflow/web` serves only loopback clients until you configure its authentication: a JWT from your proxy, or an OpenID Connect sign-in. See [Self-hosting the web UI with the Postgres World](/worlds/self-hosted-web-ui#postgres-world-and-kubernetes).
 
@@ -612,7 +612,7 @@ This architecture ensures workflows survive application restarts with all state 
 
 - **Reference implementation**: Tested and implements the complete World spec, but is not optimized for scale, speed, or security; a production deployment typically clones it and adapts it, or runs workers in separate processes with a more robust queuing system
 - **No built-in authentication**: The workflow HTTP routes accept any request that reaches them; you must restrict them yourself (see [Security](#security))
-- **No encryption**: Workflow and step data is stored unencrypted; the World does not currently implement [end-to-end encryption](/docs/how-it-works/encryption)
+- **No built-in encryption**: Workflow and step data is stored unencrypted unless you add a `getEncryptionKeyForRun()` method; see [Encrypting Postgres World data](/worlds/postgres-encryption)
 - **Requires long-running process**: Must call `start()` on server initialization; not compatible with serverless platforms
 - **PostgreSQL infrastructure**: Requires a PostgreSQL database (self-hosted or managed)
 - **Not compatible with Vercel**: Use the [Vercel World](/worlds/vercel) for Vercel deployments

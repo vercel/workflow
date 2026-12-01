@@ -8,6 +8,7 @@ prerequisites:
 related:
   - /docs/observability
   - /worlds/vercel
+  - /worlds/postgres-encryption
 ---
 
 <Callout>
@@ -133,4 +134,4 @@ async function lookupRunKey(
 }
 ```
 
-The [Vercel World](/worlds/vercel) implementation uses HKDF derivation from a deployment-scoped key, but any consistent key management scheme will work.
+The [Vercel World](/worlds/vercel) implementation uses HKDF derivation from a deployment-scoped key, but any consistent key management scheme will work. For a self-hosted World, [Encrypting Postgres World data](/worlds/postgres-encryption) walks through a root key with per-run HKDF keys, key rotation, and enabling encryption without failing runs in flight.
