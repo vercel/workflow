@@ -7310,26 +7310,38 @@ describe.concurrent('e2e', () => {
             }
           );
 
-          // The purge races the caller's own read of the result and generally
-          // wins, so `returnValue` resolves after the data is already gone.
-          // What it must NOT do is hand back the expired-data placeholder as
-          // though the workflow had returned it — that is indistinguishable
-          // from a real result. It throws instead, carrying whatever metadata
-          // outlived the payloads so a caller can still tell success from
-          // failure.
+          // The purge runs in the World's terminal cleanup, after the run is
+          // already readable as completed, so a caller that reads the result
+          // right away can still get the real output. What `returnValue` must
+          // NOT do once the data is gone is hand back the expired-data
+          // placeholder as though the workflow had returned it — that is
+          // indistinguishable from a real result. It throws instead, carrying
+          // whatever metadata outlived the payloads so a caller can still tell
+          // success from failure.
           //
-          // Accepting either outcome would make this assertion worthless, so it
-          // insists on the throw. If the client ever starts winning the race
-          // this test fails loudly, which is the right way to find out.
+          // So wait for the condition `returnValue` itself checks: the purge
+          // moves the run's `expiredAt` to the moment it ran before it deletes
+          // anything, and the run read reflects it from then on. Until the
+          // purge, `expiredAt` is either unset or the plan's future boundary.
+          // Accepting either outcome would make the assertion below
+          // worthless; waiting makes it always exercise the expired-data path.
+          const world = await getWorld();
+          await readUntil(
+            () => world.runs.get(run.runId, { resolveData: 'none' }),
+            (persisted) =>
+              persisted.status === 'completed' &&
+              persisted.expiredAt != null &&
+              persisted.expiredAt <= new Date(),
+            { timeoutMs: 120_000, intervalMs: 2_000 }
+          );
           await expect(run.returnValue).rejects.toMatchObject({
             name: 'RunExpiredError',
             runId: run.runId,
             runStatus: 'completed',
           });
 
-          // That same race is why nothing is asserted about the payloads
-          // *before* the purge: there is no reliable window in which to read
-          // them.
+          // Nothing is asserted about the payloads *before* the purge: there
+          // is no reliable window in which to read them.
           const afterPurge = await cliInspectJsonUntil(
             `runs ${run.runId} --withData`,
             (json) => json?.output === EXPIRED_DATA_JSON,
@@ -7355,7 +7367,6 @@ describe.concurrent('e2e', () => {
           // longer carries its result: world-vercel drops a purged result
           // from the event rather than marking it, while an unpurged one
           // comes back in full.
-          const world = await getWorld();
           const stepEvents = (
             await allPages((cursor) =>
               world.events.list({
