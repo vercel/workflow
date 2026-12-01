@@ -21,8 +21,8 @@ export function getErrorStack(v: unknown): string {
   return '';
 }
 
-/** Upper bound on the links {@link formatErrorCauseChain} renders. */
-const MAX_CAUSE_LINKS = 4;
+/** Upper bound on the links {@link formatErrorCauseChain} renders and {@link toPlainError} copies. */
+export const MAX_CAUSE_LINKS = 4;
 
 /** One `Name: message (CODE)` line for a link in a cause chain. */
 function describeErrorLink(value: unknown): string {
@@ -143,8 +143,10 @@ export interface NormalizedUnknownError {
 }
 
 export const THROWN_THENABLE_TIMEOUT_MS = 10_000;
-const MAX_TIMER_MS = 2_147_483_647;
-const THENABLE_MAX_DEPTH = 8;
+/** Largest delay Node.js timers accept; larger values fire after 1ms. */
+export const MAX_TIMER_MS = 2_147_483_647;
+/** Rounds a thrown thenable may resolve to another thenable before it is given up on. */
+export const THENABLE_MAX_DEPTH = 8;
 
 export function getThrownThenableTimeoutMs(): number {
   return envNumber(

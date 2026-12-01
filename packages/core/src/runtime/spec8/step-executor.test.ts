@@ -28,6 +28,7 @@ import {
   STREAM_SERVER_DEPLOYMENT_ID_SYMBOL,
   STREAM_SERVER_RUN_ID_SYMBOL,
 } from '../../symbols.js';
+import { THENABLE_MAX_DEPTH } from '../../types.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import {
   UNSERIALIZABLE_STEP_INPUT_MARKER,
@@ -1478,7 +1479,7 @@ describe('executeStep — thrown errors with a read-only stack', () => {
       'step_retrying'
     );
     expect(hydrated.message).toBe(
-      'Promise rejection: thrown thenable kept resolving to another thenable after 8 steps'
+      `Promise rejection: thrown thenable kept resolving to another thenable after ${THENABLE_MAX_DEPTH} steps`
     );
   });
 

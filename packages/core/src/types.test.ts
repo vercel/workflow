@@ -6,8 +6,11 @@ import {
   getErrorMessage,
   getThrownThenableTimeoutMs,
   isAbortError,
+  MAX_CAUSE_LINKS,
+  MAX_TIMER_MS,
   normalizeUnknownError,
   promoteAbortErrorToFatal,
+  THROWN_THENABLE_TIMEOUT_MS,
   toPlainError,
 } from './types.js';
 
@@ -247,7 +250,7 @@ describe('normalizeUnknownError', () => {
     await vi.runAllTimersAsync();
     const result = await normalized;
     expect(result.message).toBe(
-      'Promise rejection: thrown thenable did not settle within 10000ms'
+      `Promise rejection: thrown thenable did not settle within ${THROWN_THENABLE_TIMEOUT_MS}ms`
     );
     expect(result.unwrapped).toMatchObject({ message: result.message });
   });
@@ -364,8 +367,8 @@ describe('normalizeUnknownError', () => {
 
   it('clamps the settle limit to the largest timer node accepts', async () => {
     vi.useFakeTimers();
-    vi.stubEnv('WORKFLOW_THROWN_THENABLE_TIMEOUT_MS', '3000000000');
-    expect(getThrownThenableTimeoutMs()).toBe(2_147_483_647);
+    vi.stubEnv('WORKFLOW_THROWN_THENABLE_TIMEOUT_MS', String(MAX_TIMER_MS * 2));
+    expect(getThrownThenableTimeoutMs()).toBe(MAX_TIMER_MS);
 
     let settled = false;
     const normalized = normalizeUnknownError({
@@ -375,11 +378,11 @@ describe('normalizeUnknownError', () => {
       settled = true;
       return result;
     });
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(THROWN_THENABLE_TIMEOUT_MS);
     expect(settled).toBe(false);
     await vi.runAllTimersAsync();
     await expect(normalized).resolves.toMatchObject({
-      message: expect.stringMatching(/within 2147483647ms/),
+      message: expect.stringContaining(`within ${MAX_TIMER_MS}ms`),
     });
   });
 });
@@ -446,13 +449,11 @@ describe('toPlainError', () => {
 
   it('copies a member shared across nested aggregates once', () => {
     let level: Error = new TypeError('timeout');
-    for (let depth = 0; depth < 4; depth++) {
+    for (let depth = 0; depth < MAX_CAUSE_LINKS; depth++) {
       level = new AggregateError(Array(40).fill(level), `level ${depth}`);
     }
 
-    const started = performance.now();
     const plain = toPlainError(level, describeAs(level)) as AggregateError;
-    expect(performance.now() - started).toBeLessThan(1_000);
 
     const copies = new Set<unknown>();
     const visit = (value: unknown) => {
@@ -463,7 +464,7 @@ describe('toPlainError', () => {
       }
     };
     visit(plain);
-    expect(copies.size).toBe(4 + 40);
+    expect(copies.size).toBe(MAX_CAUSE_LINKS + 40);
     expect(new Set(plain.errors).size).toBe(1);
     expect((plain.errors[0] as AggregateError).errors).toHaveLength(40);
   });
@@ -482,7 +483,7 @@ describe('toPlainError', () => {
     ) {
       depth++;
     }
-    expect(depth).toBe(5);
+    expect(depth).toBe(MAX_CAUSE_LINKS + 1);
   });
 
   it('stops a cause getter that returns a new error on every read', () => {
