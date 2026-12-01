@@ -225,6 +225,13 @@ function caseFor(seed: number): Case {
 // Playing a case
 // ---------------------------------------------------------------------------
 
+const SCENARIO_WALL_MS = 20_000;
+// A seed can count its fault points, then play the fault. Each scenario also
+// cold-replays its log with a fresh wall budget. Let all four budgets and their
+// teardown finish before Vitest moves on: a test timeout does not cancel the
+// scenario that still owns the process's virtual clock.
+const CASE_TIMEOUT_MS = 4 * SCENARIO_WALL_MS + 10_000;
+
 /** The world calls a held delivery makes that a fault can land on. */
 const FAULT_CALLS: CallMatch['call'] = [
   'events.create',
@@ -376,7 +383,7 @@ function scenarioFor(c: Case, script: ScenarioScript) {
       startOptions: { specVersion: c.specVersion },
       script,
       expect: { status: 'completed', output: wf.output },
-      limits: { maxWallMs: 20_000 },
+      limits: { maxWallMs: SCENARIO_WALL_MS },
       // No tail poll: the held delivery sees a redelivery's writes only on
       // its own next write, which is the overlap the fence must handle.
       env: {
@@ -512,90 +519,94 @@ describe('inline orchestrator delivery under faults', () => {
     ONLY_SEED
       ? [Number(ONLY_SEED)]
       : Array.from({ length: SEEDS }, (_, i) => i + 1)
-  )('seed %i', async (seed) => {
-    const { c, result } = await play(caseFor(seed));
-    if (ONLY_SEED) console.log(renderScenario(result));
-    const detail = describeFailure(c, result);
-    expect(result.ok, detail).toBe(true);
-    expect(result.outcome, detail).toBe('completed');
+  )(
+    'seed %i',
+    async (seed) => {
+      const { c, result } = await play(caseFor(seed));
+      if (ONLY_SEED) console.log(renderScenario(result));
+      const detail = describeFailure(c, result);
+      expect(result.ok, detail).toBe(true);
+      expect(result.outcome, detail).toBe('completed');
 
-    // `start()` returned with the run created, or said it may not be yet.
-    // (Or never returned: a crash of its held delivery's sender while it
-    // waited on that delivery's `run_started` is a crash of its caller.)
-    if (result.startCrashed) {
-      expect(skipsRunCreated(c) && c.fault === 'crash', detail).toBe(true);
-    } else {
-      expect(
-        result.startReturned?.runExisted ||
-          result.startReturned?.resilientStart,
-        detail
-      ).toBe(true);
-    }
-    // Exactly one creation, first; and no `run_created` at all when the
-    // skip applied and the World records a creating `run_started` alone.
-    const creations = result.events.filter(
-      (e) =>
-        e.eventType === 'run_created' ||
-        (e.eventType === 'run_started' && e === result.events[0])
-    );
-    expect(creations.length, detail).toBe(1);
-    if (c.skip !== 'on') {
-      // Without the flag (or the capability) nothing asks for `createsRun`,
-      // so every log keeps a `run_created`.
-      expect(result.events[0]?.eventType, detail).toBe('run_created');
-    }
-    if (skipsRunCreated(c) && c.creationOnStart && c.specVersion === 9) {
-      expect(
-        result.events.some((e) => e.eventType === 'run_created'),
-        detail
-      ).toBe(false);
-    }
-
-    const { perStep, terminal } = outcomes(result.events);
-    expect(
-      terminal.map((e) => e.eventType),
-      detail
-    ).toEqual(['run_completed']);
-    const wf = WORKFLOWS[c.workflow];
-    expect(perStep.size, detail).toBe(wf.stepCount);
-    for (const [id, committed] of perStep) {
-      expect(committed, `${id}\n${detail}`).toEqual(['step_completed']);
-    }
-    // Without a lapse or a crash, nothing runs twice.
-    if (c.fault === 'none' || c.fault === 'resume') {
-      for (const [name, count] of executions) {
-        expect(count, `${name}\n${detail}`).toBe(1);
+      // `start()` returned with the run created, or said it may not be yet.
+      // (Or never returned: a crash of its held delivery's sender while it
+      // waited on that delivery's `run_started` is a crash of its caller.)
+      if (result.startCrashed) {
+        expect(skipsRunCreated(c) && c.fault === 'crash', detail).toBe(true);
+      } else {
+        expect(
+          result.startReturned?.runExisted ||
+            result.startReturned?.resilientStart,
+          detail
+        ).toBe(true);
       }
-    }
-    if (
-      c.killSwitch ||
-      c.fault === 'not_held' ||
-      c.fault === 'hold_throws' ||
-      c.workflow === 'steps_missing'
-    ) {
-      // Nothing ran inline before the queue delivered the start message:
-      // every event after `run_created` (and its `run_started`, which the
-      // resilient path may write first) comes after the loop's first
-      // delivery. A speculation that wrote, or ran a step, would show here.
-      const firstDelivery = result.trace.findIndex(
-        (t) => t.kind === 'delivery'
+      // Exactly one creation, first; and no `run_created` at all when the
+      // skip applied and the World records a creating `run_started` alone.
+      const creations = result.events.filter(
+        (e) =>
+          e.eventType === 'run_created' ||
+          (e.eventType === 'run_started' && e === result.events[0])
       );
-      expect(firstDelivery, detail).toBeGreaterThanOrEqual(0);
-      const before = result.trace
-        .slice(0, firstDelivery)
-        .filter((t) => t.kind === 'event')
-        .map((t) => (t as { event: { eventType: string } }).event.eventType);
-      expect(before, detail).toEqual(['run_created']);
-      // And nothing ran twice.
-      for (const [name, count] of executions) {
-        expect(count, `${name}\n${detail}`).toBe(1);
+      expect(creations.length, detail).toBe(1);
+      if (c.skip !== 'on') {
+        // Without the flag (or the capability) nothing asks for `createsRun`,
+        // so every log keeps a `run_created`.
+        expect(result.events[0]?.eventType, detail).toBe('run_created');
       }
-    }
-    if (c.workflow === 'steps_entry' && c.fault === 'none' && !c.killSwitch) {
-      // A complete per-workflow entry runs the whole run inline.
-      expect(result.deliveries, detail).toBe(0);
-    }
-    const key = `${c.workflow}/spec${c.specVersion}/${c.vm ?? 'node'}/${c.killSwitch ? 'kill-switch' : c.fault}/skip-${c.skip ?? 'off'}${c.creationOnStart ? '/creation-on-start' : ''}`;
-    summary.set(key, (summary.get(key) ?? 0) + 1);
-  }, 30_000);
+      if (skipsRunCreated(c) && c.creationOnStart && c.specVersion === 9) {
+        expect(
+          result.events.some((e) => e.eventType === 'run_created'),
+          detail
+        ).toBe(false);
+      }
+
+      const { perStep, terminal } = outcomes(result.events);
+      expect(
+        terminal.map((e) => e.eventType),
+        detail
+      ).toEqual(['run_completed']);
+      const wf = WORKFLOWS[c.workflow];
+      expect(perStep.size, detail).toBe(wf.stepCount);
+      for (const [id, committed] of perStep) {
+        expect(committed, `${id}\n${detail}`).toEqual(['step_completed']);
+      }
+      // Without a lapse or a crash, nothing runs twice.
+      if (c.fault === 'none' || c.fault === 'resume') {
+        for (const [name, count] of executions) {
+          expect(count, `${name}\n${detail}`).toBe(1);
+        }
+      }
+      if (
+        c.killSwitch ||
+        c.fault === 'not_held' ||
+        c.fault === 'hold_throws' ||
+        c.workflow === 'steps_missing'
+      ) {
+        // Nothing ran inline before the queue delivered the start message:
+        // every event after `run_created` (and its `run_started`, which the
+        // resilient path may write first) comes after the loop's first
+        // delivery. A speculation that wrote, or ran a step, would show here.
+        const firstDelivery = result.trace.findIndex(
+          (t) => t.kind === 'delivery'
+        );
+        expect(firstDelivery, detail).toBeGreaterThanOrEqual(0);
+        const before = result.trace
+          .slice(0, firstDelivery)
+          .filter((t) => t.kind === 'event')
+          .map((t) => (t as { event: { eventType: string } }).event.eventType);
+        expect(before, detail).toEqual(['run_created']);
+        // And nothing ran twice.
+        for (const [name, count] of executions) {
+          expect(count, `${name}\n${detail}`).toBe(1);
+        }
+      }
+      if (c.workflow === 'steps_entry' && c.fault === 'none' && !c.killSwitch) {
+        // A complete per-workflow entry runs the whole run inline.
+        expect(result.deliveries, detail).toBe(0);
+      }
+      const key = `${c.workflow}/spec${c.specVersion}/${c.vm ?? 'node'}/${c.killSwitch ? 'kill-switch' : c.fault}/skip-${c.skip ?? 'off'}${c.creationOnStart ? '/creation-on-start' : ''}`;
+      summary.set(key, (summary.get(key) ?? 0) + 1);
+    },
+    CASE_TIMEOUT_MS
+  );
 });
