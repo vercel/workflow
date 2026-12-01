@@ -373,7 +373,8 @@ export function createQuickJSSerde(
    * reads and C-level classId reads on the container: NO guest code
    * executes here, so nothing user-patchable can observe or perturb it.
    */
-  capturedRoot?: JSValueHandle
+  capturedRoot?: JSValueHandle,
+  noteStepReference?: (stepId: string) => void
 ): QuickJSSerde {
   const disposables: JSValueHandle[] = [];
   const keep = (handle: JSValueHandle): JSValueHandle => {
@@ -1104,6 +1105,7 @@ export function createQuickJSSerde(
       if (!isHandle(value) || value.typeof !== 'function') return false;
       const stepId = ownString(value, 'stepId');
       if (stepId === undefined) return false;
+      noteStepReference?.(stepId);
       const payload: {
         stepId: string;
         closureVars?: unknown;
@@ -1790,6 +1792,7 @@ export function createQuickJSSerde(
         );
       }
       try {
+        noteStepReference?.(ownString(value, 'stepId') ?? '');
         const stepId = own(value, 'stepId') ?? vm.undefined;
         const closureVars = own(value, 'closureVars');
         let proxy: JSValueHandle;

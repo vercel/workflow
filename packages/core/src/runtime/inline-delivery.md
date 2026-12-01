@@ -38,6 +38,17 @@ under `waitUntil`. No handler runs before the queue confirms `held`. The queue
 renews the hold while it runs and redelivers after a crash. A refusal, failed
 load, missing step or unavailable engine leaves delivery to the queue.
 
+The manifest's step list covers static references. Serialized step callbacks
+in run input, step results and hook payloads can introduce other references.
+Both engines check those references while their existing host codecs serialize
+or revive them, and check direct pending step names before scheduling. A missing
+registration latches a per-delivery handoff before claiming that step; it does
+not become a persisted serialization or step failure. The delivery settles its
+running bodies and writes, sends messages its committed writes owe, and returns
+the held message to the queue. The full flow route retains ordinary missing-step
+errors. This also preserves the first attempt of a step with `maxRetries: 0`.
+
+
 Run creation remains concurrent with enqueueing; the held delivery uses the
 existing resilient-start input path. See `resilient-start.md`. Skipping
 `run_created` is a separate experiment, not part of this opt-in.
@@ -48,7 +59,9 @@ and starts no steps. `WORKFLOW_INLINE_SPECULATION=0` disables that preparation.
 ## Validation
 
 Core tests cover an unset flag, invalid values, opt-in, runtime disabling and
-hook resumes with an already registered handler. Builder tests check both
+hook resumes with an already registered handler. Callback regressions cover
+both specs and engines, callbacks received in input or constructed after a hook,
+nested callback arguments, first-attempt preservation and full-route failures. Builder tests check both
 bundlers' loader options, entry generation, opt-out rebuilds and Nitro aliases.
 The route-isolation test builds both settings and inspects traced API bundles.
 World Sim opts in explicitly and races crash, lapse, refusal and hook resumes

@@ -40,6 +40,10 @@ import { contextStorage } from '../step/context-storage.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { trace } from '../telemetry.js';
 import { getComputeInstanceId } from './compute-instance.js';
+import { inlineDeliveryStorage } from './inline-delivery-context.js';
+
+export { currentInlineDelivery } from './inline-delivery-context.js';
+
 import { isQuickJSEngineRegistered } from './quickjs-loader.js';
 import { safeWaitUntil } from './wait-until.js';
 
@@ -464,37 +468,9 @@ export function decideInline(request: InlineRequest): InlineDecision {
   }
 }
 
-/**
- * The deadline an inline delivery must hand off by: the calling route's own
- * function deadline, which is usually shorter than the flow route's. Read by
- * `getMaxInlineDurationMs` so an inline delivery stops starting inline work
- * in time and continues on the queue (`{ timeoutSeconds: 0 }`).
- */
-interface InlineDeliveryContext {
-  /** When the held message started running here (epoch ms). */
-  startedAt: number;
-  /** The `workflow.inline.consume` span, for the first-step timing. */
-  span?: Span;
-  /** When the sending call began (epoch ms), if it says. */
-  sendStartedAt?: number;
-  /** Set once the delivery's first step body started. */
-  firstStepNoted?: boolean;
-}
-
-const inlineDeliveryStorage = globalSingleton(
-  '@workflow/core//inlineDeliveryStorage',
-  1,
-  () => ({ storage: new AsyncLocalStorage<InlineDeliveryContext>() })
-).storage;
-
 /** Test seam: runs `fn` as an inline delivery would. @internal */
 export function runAsInlineDeliveryForTests<T>(fn: () => T): T {
   return inlineDeliveryStorage.run({ startedAt: Date.now() }, fn);
-}
-
-/** The inline delivery this code runs in, if any. @internal */
-export function currentInlineDelivery(): InlineDeliveryContext | undefined {
-  return inlineDeliveryStorage.getStore();
 }
 
 /**
