@@ -56,7 +56,7 @@
     "@workflow/tsconfig": "workspace:*",
     "@workflow/world-sim": "workspace:*",
     "esbuild": "catalog:",
-    "quickjs-wasi": "3.7.1",
+    "quickjs-wasi": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
     "workflow": "workspace:*",
