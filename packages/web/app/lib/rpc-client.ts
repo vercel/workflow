@@ -29,6 +29,27 @@ import type {
   StopSleepResult,
 } from '~/lib/types';
 
+async function readRpcErrorMessage(res: Response): Promise<string | undefined> {
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('application/cbor')) {
+    try {
+      const buffer = await res.arrayBuffer();
+      const errorBody = decode(new Uint8Array(buffer));
+      if (typeof errorBody?.error?.message === 'string') {
+        return errorBody.error.message;
+      }
+    } catch {
+      // Fall through to generic status error
+    }
+    return undefined;
+  }
+  if (contentType.includes('text/plain')) {
+    const text = (await res.text()).trim();
+    return text || undefined;
+  }
+  return undefined;
+}
+
 async function rpc<T>(method: string, params?: any): Promise<T> {
   const res = await fetch(`${apiBase()}/api/rpc`, {
     method: 'POST',
@@ -39,23 +60,9 @@ async function rpc<T>(method: string, params?: any): Promise<T> {
     body: new Uint8Array(encode({ method, params: params ?? {} })),
   });
   if (!res.ok) {
-    // Try to extract structured error from CBOR response body
-    try {
-      const buffer = await res.arrayBuffer();
-      const errorBody = decode(new Uint8Array(buffer));
-      if (errorBody?.error?.message) {
-        throw new Error(errorBody.error.message);
-      }
-    } catch (decodeErr) {
-      if (
-        decodeErr instanceof Error &&
-        decodeErr.message !== `RPC call ${method} failed`
-      ) {
-        throw decodeErr;
-      }
-    }
+    const message = await readRpcErrorMessage(res);
     throw new Error(
-      `RPC call ${method} failed: ${res.status} ${res.statusText}`
+      message ?? `RPC call ${method} failed: ${res.status} ${res.statusText}`
     );
   }
   const buffer = await res.arrayBuffer();
