@@ -76,6 +76,27 @@ const REFUSAL_ERROR_NAMES = new Set([
   'AttributeValidationError',
 ]);
 
+/**
+ * A refusal that answers the write rather than reporting trouble with the
+ * World: a 409 conflict (an entity or hook already in another state) or a 425
+ * (a rate call's slot is later). It makes no drain due: rate-limited runs
+ * meet a 425 routinely, and a drain would turn optimistic starts off and can
+ * cost a cold replay for no World pressure.
+ */
+function isWorldAnswer(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const name = (error as { name?: unknown }).name;
+  if (
+    name === 'EntityConflictError' ||
+    name === 'HookConflictError' ||
+    name === 'TooEarlyError'
+  ) {
+    return true;
+  }
+  const status = (error as { status?: unknown }).status;
+  return status === 409 || status === 425;
+}
+
 function isDefiniteRefusal(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   const name = (error as { name?: unknown }).name;
@@ -207,7 +228,8 @@ export const RESILIENT_START_SNAPSHOT: EventLogSnapshot = Object.freeze({
  *   the error propagates, so the delivery is retried and loads the log
  *   afresh. A definite refusal (any other 4xx) leaves the count as it was.
  * - Any error from the World, a write's or one the delivery reports through
- *   {@link noteWorldError}, makes a drain due ({@link drainDue}): the
+ *   {@link noteWorldError}, makes a drain due ({@link drainDue}), except an
+ *   answer about the write itself ({@link isWorldAnswer}): the
  *   delivery lets every queued write settle before it replays or decides
  *   anything more, so a World that recovers finds as few decisions made
  *   ahead of their writes as possible.
@@ -324,6 +346,14 @@ export class InBandWriter {
   }
 
   /**
+   * A write's attempt failed: a drain is due unless the World answered it
+   * ({@link isWorldAnswer}).
+   */
+  private noteFailedAttempt(error: unknown): void {
+    if (!isWorldAnswer(error)) this.noteWorldError(error);
+  }
+
+  /**
    * Waits until every write queued in this writer has settled, also those
    * queued while it waits, and `settleMore` (the delivery's speculative
    * writes) has nothing left, then clears {@link drainDue}. A World error
@@ -354,7 +384,7 @@ export class InBandWriter {
     error: unknown,
     call: () => Promise<R>
   ): Promise<R> {
-    this.noteWorldError(error);
+    this.noteFailedAttempt(error);
     const firstFailureAtMs = Date.now();
     const delayMs = this.resendDelayMs(error, 1, firstFailureAtMs);
     if (delayMs === undefined) throw error;
@@ -395,7 +425,7 @@ export class InBandWriter {
         });
         return result;
       } catch (next) {
-        this.noteWorldError(next);
+        this.noteFailedAttempt(next);
         error = next;
         delayMs = this.resendDelayMs(next, attempt + 1, firstFailureAtMs);
       }

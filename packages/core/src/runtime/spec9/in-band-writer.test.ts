@@ -1216,16 +1216,23 @@ describe('a write whose outcome the World left unknown', () => {
   });
 
   it.each([
-    ['a 429', () => new ThrottleError('busy', { retryAfter: 1 })],
-    ['a 409', () => new EntityConflictError('conflict')],
-    ['an error that is not a World error', () => new TypeError('terminated')],
-  ] as const)('is not sent again after %s', async (_label, error) => {
+    ['a 429', () => new ThrottleError('busy', { retryAfter: 1 }), true],
+    ['a 400', () => new WorkflowWorldError('bad', { status: 400 }), true],
+    [
+      'an error that is not a World error',
+      () => new TypeError('terminated'),
+      true,
+    ],
+    // Answers about the write itself, not World trouble: no drain.
+    ['a 409', () => new EntityConflictError('conflict'), false],
+    ['a 425', () => new TooEarlyError('slot later', { retryAfter: 1 }), false],
+  ] as const)('is not sent again after %s', async (_label, error, drains) => {
     const { writer, attempts } = await flaky({ failures: 1, error });
     await expect(writer.create(waitCreated('a'))).rejects.toThrow();
     expect(attempts()).toBe(1);
     expect(writer.worldErrorStats.resends).toBe(0);
-    // Every World error makes a drain due, a definite refusal included.
-    expect(writer.drainDue).toBe(true);
+    expect(writer.drainDue).toBe(drains);
+    expect(writer.worldErrorStats.errors).toBe(drains ? 1 : 0);
   });
 
   it('drains every write queued while it waits, also those queued during the drain', async () => {
