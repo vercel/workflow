@@ -123,3 +123,7 @@ states explored up to the counterexample.
 
 It uses `java` if it is on the path, and Docker (`eclipse-temurin:21-jre`)
 otherwise.
+
+The checker verifies the pinned TLA+ 1.8.0 release SHA-256 before running any
+cached or downloaded JAR. `TLA2TOOLS_JAR` can select another path to that same
+release; a checksum mismatch stops before Java or Docker executes it.

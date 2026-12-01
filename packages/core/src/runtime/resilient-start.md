@@ -30,6 +30,9 @@ The spec 9 in-band writer wraps the World's `InBandSupersededError` as
 `OrchestratorSupersededError`; the held-start client recognizes both forms.
 A permanent creation refusal still rejects `start()`.
 
+Messages before spec 3 cannot carry `runInput`, so those starts keep their
+separate `run_created` request even when the skip flag is enabled.
+
 ### `workflowEntrypoint` changes
 
 - When calling `world.events.create` with `run_started`, we now also always pass the run input that was sent through the queue, if available. The world is responsible for creating the run if it doesn't already exist.

@@ -1807,6 +1807,7 @@ export async function start<TArgs extends unknown[], TResult>(
       // A dynamic run is never held, and creates its run before publishing.
       const maySkipRunCreated =
         inlineEntryLoad !== undefined &&
+        specVersion >= SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT &&
         !dynamicWorkflow &&
         skipsRunCreated(world);
       let runCreated: ReturnType<typeof createRun> | undefined;

@@ -937,6 +937,19 @@ describe('skipping run_created for a held start (WORKFLOW_INLINE_SKIP_RUN_CREATE
     );
   });
 
+  it('keeps run_created when a legacy message cannot carry creation data', async () => {
+    const { world, queue } = fakeWorld({ runStartedCreatesRun: true });
+    setWorld(world);
+    registerHandler();
+
+    const run = await start(WORKFLOW, [1], { specVersion: 2 });
+    expect(createCalls(world).map((call) => call[1])).toEqual([
+      expect.objectContaining({ eventType: 'run_created', specVersion: 2 }),
+    ]);
+    expect(queue.mock.calls[0][1]).not.toHaveProperty('runInput');
+    expect(resilientOf(run)).toBe(false);
+  });
+
   it.each([
     ['EntityConflictError (the run exists)', new EntityConflictError('x')],
     ['RunExpiredError (the run already ended)', new RunExpiredError('x')],
