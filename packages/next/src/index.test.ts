@@ -118,31 +118,36 @@ describe('withWorkflow builder config', () => {
     const projectDir = mkdtempSync(join(realTmpDir, 'workflow-next-inline-'));
     mkdirSync(join(projectDir, 'app'));
     process.chdir(projectDir);
-    if (value !== undefined) process.env.WORKFLOW_INLINE_DELIVERY = value;
-    const config = await withWorkflow({})('phase-production-build', {
-      defaultConfig: {},
-    });
-    const loaders = config.turbopack?.rules?.['*.ts']?.loaders;
-    const webpackConfig = config.webpack?.(
-      { module: { rules: [] } },
-      {} as never
-    );
-    if (value === '1') {
-      const inlineManifest = join(
-        projectDir,
-        'app/.well-known/workflow/v1/flow/inline/manifest.json'
+    try {
+      if (value !== undefined) process.env.WORKFLOW_INLINE_DELIVERY = value;
+      const config = await withWorkflow({})('phase-production-build', {
+        defaultConfig: {},
+      });
+      const loaders = config.turbopack?.rules?.['*.ts']?.loaders;
+      const webpackConfig = config.webpack?.(
+        { module: { rules: [] } },
+        {} as never
       );
-      expect(loaders).toEqual([
-        expect.objectContaining({ options: { inlineManifest } }),
-      ]);
-      expect(webpackConfig.module.rules).toContainEqual(
-        expect.objectContaining({ options: { inlineManifest } })
-      );
-    } else {
-      expect(loaders).toEqual([expect.any(String)]);
-      expect(webpackConfig.module.rules[0]).not.toHaveProperty('options');
+      if (value === '1') {
+        const inlineManifest = join(
+          projectDir,
+          'app/.well-known/workflow/v1/flow/inline/manifest.json'
+        );
+        expect(loaders).toEqual([
+          expect.objectContaining({ options: { inlineManifest } }),
+        ]);
+        expect(webpackConfig.module.rules).toContainEqual(
+          expect.objectContaining({ options: { inlineManifest } })
+        );
+      } else {
+        expect(loaders).toEqual([expect.any(String)]);
+        expect(webpackConfig.module.rules[0]).not.toHaveProperty('options');
+      }
+    } finally {
+      // Windows cannot remove the process's current working directory.
+      process.chdir(originalCwd);
+      rmSync(projectDir, { recursive: true, force: true });
     }
-    rmSync(projectDir, { recursive: true, force: true });
   });
 
   it('uses outputFileTracingRoot for tracing without changing module specifier root', async () => {
