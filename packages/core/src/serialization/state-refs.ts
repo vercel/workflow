@@ -67,6 +67,10 @@ interface Version {
   /** The value's measured size, and `bytesSinceFull` when it was measured. */
   readonly measured?: Measured;
 }
+/** See `StateContext.planStepArgument`. Without a base, the value is written whole. */
+type StepArgumentPlan =
+  | { entry: Version; base?: undefined }
+  | { entry: Version; baseVersion: string; base: Version; ops: StateOp[] };
 interface Measured {
   readonly bytes: number;
   readonly at: number;
@@ -233,19 +237,58 @@ function deepFreeze(value: unknown): void {
 }
 
 /**
- * A value with the plain objects and arrays of another realm (those workflow
- * code made in its VM) replaced by frozen copies of this realm, so that step
- * code gets objects with its own `Object.prototype` and `Array.prototype`.
- * Objects of this realm are kept, and `memo` holds what was already read, so
- * a value that grows is read once. Dates, maps, sets and byte arrays are
+ * A value with the objects of another realm (those workflow code made in its
+ * VM) replaced by copies of this realm, so that step code gets objects with
+ * its own prototypes, as a step that rebuilds its input from the log does:
+ * plain objects and arrays (frozen copies), and dates, maps and sets,
+ * wherever they are held. Objects of this realm are kept, and `memo` holds
+ * what was already read, so a value that grows is read once. Byte arrays are
  * kept as they are.
  */
 function toHostRealm(value: unknown, memo: WeakMap<object, unknown>): unknown {
-  if (value === null || typeof value !== 'object' || isTrustedLeaf(value))
-    return value;
+  if (value === null || typeof value !== 'object') return value;
   if (memo.has(value)) return memo.get(value);
-  const isArray = Array.isArray(value);
+  const result = hostRealmCopy(value, memo);
+  memo.set(value, result);
+  return result;
+}
+
+function hostRealmCopy(value: object, memo: WeakMap<object, unknown>): unknown {
   const prototype: unknown = Object.getPrototypeOf(value);
+  if (isTrustedLeaf(value)) {
+    switch (Object.prototype.toString.call(value)) {
+      case '[object Date]':
+        return prototype === Date.prototype
+          ? value
+          : new Date(Date.prototype.getTime.call(value));
+      case '[object Map]': {
+        let changed = prototype !== Map.prototype;
+        const entries: [unknown, unknown][] = [];
+        Map.prototype.forEach.call(value, (entry: unknown, key: unknown) => {
+          const copy: [unknown, unknown] = [
+            toHostRealm(key, memo),
+            toHostRealm(entry, memo),
+          ];
+          if (copy[0] !== key || copy[1] !== entry) changed = true;
+          entries.push(copy);
+        });
+        return changed ? new Map(entries) : value;
+      }
+      case '[object Set]': {
+        let changed = prototype !== Set.prototype;
+        const members: unknown[] = [];
+        Set.prototype.forEach.call(value, (member: unknown) => {
+          const copy = toHostRealm(member, memo);
+          if (copy !== member) changed = true;
+          members.push(copy);
+        });
+        return changed ? new Set(members) : value;
+      }
+      default:
+        return value;
+    }
+  }
+  const isArray = Array.isArray(value);
   let changed =
     prototype !== null &&
     prototype !== (isArray ? Array.prototype : Object.prototype);
@@ -278,9 +321,7 @@ function toHostRealm(value: unknown, memo: WeakMap<object, unknown>): unknown {
     }
     copy = fields;
   }
-  const result = changed ? Object.freeze(copy) : value;
-  memo.set(value, result);
-  return result;
+  return changed ? Object.freeze(copy) : value;
 }
 
 function shallowCopy(value: unknown): unknown {
@@ -499,8 +540,11 @@ export class StateContext {
   private readsForStep = false;
   /** Copies `toHostRealm` made, shared with the layers made from this context. */
   private hostCopies = new WeakMap<object, unknown>();
-  /** Versions registered by a `forInput` context, for `adopt`. */
-  private pending: [string, Version][] | undefined;
+  /**
+   * What step arguments were written as, by input version, until their
+   * step's creation is seen in the log (see `registerStepArguments`).
+   */
+  private held = new Map<string, Version>();
   /**
    * Payloads read without this run's log (run inputs and return values, hook
    * payloads) are written as plain values, so any reader can read them.
@@ -643,22 +687,29 @@ export class StateContext {
   }
 
   /**
-   * A context for writing one step's input. The versions it registers join
-   * this context with `adopt`, once the input is written: an input that
-   * fails to serialize part-way is never stored, and a later payload must not
-   * refer to its versions.
+   * A context for writing one step's input. What it writes the step's
+   * arguments as is kept aside (`held`) and joins this context with `hold`,
+   * once the input is serialized: an input that fails part-way is not stored.
    */
   forInput(): StateContext {
     const child = this.forStep();
-    child.pending = [];
+    child.held = new Map();
+    // Its own counts, added to this context's by `hold`: inputs are written
+    // side by side.
+    for (const key of Object.keys(child.stats) as (keyof typeof child.stats)[])
+      child.stats[key] = 0;
     return child;
   }
 
-  /** Takes over the versions that a `forInput` context registered. */
-  adopt(input: StateContext): void {
-    for (const [version, entry] of input.pending ?? [])
-      if (this.version(version) === undefined) this.register(version, entry);
-    Object.assign(this.stats, input.stats);
+  /**
+   * Keeps what a `forInput` context wrote the step's arguments as, for
+   * `registerStepArguments`. They are not versions yet: the input may never
+   * reach the log.
+   */
+  hold(input: StateContext): void {
+    for (const [version, entry] of input.held) this.held.set(version, entry);
+    for (const key of Object.keys(this.stats) as (keyof typeof this.stats)[])
+      this.stats[key] += input.stats[key];
   }
 
   /**
@@ -693,9 +744,12 @@ export class StateContext {
   }
 
   /**
-   * Replay: registers the frozen values that workflow code passed to a step
-   * whose input is already in the log, under the versions that input gave
-   * them. Later payloads in the log may refer to those versions.
+   * Registers the frozen values that workflow code passed to a step, under
+   * the versions the step's input gave them. Called when the step's creation
+   * is seen in the log, and not before: until then the input may not be
+   * stored, and no payload may refer to its versions. Replay does not read
+   * step inputs, so in a later invocation the versions are registered from
+   * the arguments that workflow code passes again.
    */
   registerStepArguments(correlationId: string, args: unknown): void {
     for (const [value, version] of this.stepArgumentVersions(
@@ -703,15 +757,33 @@ export class StateContext {
       args
     )) {
       if (this.version(version) !== undefined) continue;
-      // What the value was written as a change of is not known here. The
-      // counters only decide when a later version is written whole.
-      this.register(version, {
-        logId: version,
-        value,
-        bytesSinceFull: 0,
-        recordsSinceFull: 0,
-      });
+      // What this invocation wrote the argument as, or, for an input written
+      // by an earlier one, what it would be written as now. The two can
+      // differ in the counters only, which decide when a later version is
+      // written whole.
+      const entry =
+        this.held.get(version) ?? this.planStepArgument(value).entry;
+      this.held.delete(version);
+      this.registerStepArgument(version, { ...entry, logId: version, value });
     }
+  }
+
+  /**
+   * Registers a step argument's version. A value that is a version already
+   * keeps that one as the version later payloads are written against: one
+   * that a step returned and that is only passed on must not make them
+   * depend on a step input, which most readers never read.
+   */
+  private registerStepArgument(version: string, entry: Version): void {
+    const { value } = entry;
+    if (
+      value !== null &&
+      typeof value === 'object' &&
+      this.versionOfValue(value) !== undefined
+    ) {
+      this.versions.set(version, entry);
+      this.order.set(version, ++this.registrations.count);
+    } else this.register(version, entry);
   }
 
   /** devalue reducer: returns a record for tracked values, `false` otherwise. */
@@ -750,82 +822,90 @@ export class StateContext {
    * Writes a step argument under its input version. Always a record of its
    * own, also when the value is a known version: a replay registers the input
    * version whatever else it knows by then, so the log must hold it.
+   *
+   * The version is not registered here (see `registerStepArguments`), so the
+   * arguments of one input are never written as changes of each other. One
+   * can hold another, whose record is then inside its own and is read first.
    */
   private reduceStepArgument(value: object, version: string): unknown {
-    // Already registered when the same input is serialized again. The first
-    // write may not have reached the log, so this one holds the value whole.
-    if (this.version(version) === undefined) {
-      const written = this.reduceStepArgumentChange(value, version);
-      if (written !== undefined) return written;
-      this.register(version, {
+    // Registered already when a stored input is serialized again. This write
+    // holds the value whole, as nothing says the first one is read.
+    const plan =
+      this.version(version) === undefined
+        ? this.planStepArgument(value)
+        : this.wholeStepArgument(value);
+    this.held.set(version, { ...plan.entry, logId: version, value });
+    if (plan.base === undefined) {
+      this.stats.full++;
+      this.markInside(value);
+      return {
+        kind: 'full',
         logId: version,
-        value,
-        bytesSinceFull: 0,
-        recordsSinceFull: 0,
-      });
+        version,
+        value: shallowCopy(value),
+      };
     }
-    this.stats.full++;
-    this.markInside(value);
-    return { kind: 'full', logId: version, version, value: shallowCopy(value) };
+    if (plan.ops.length === 0) this.stats.refs++;
+    else this.stats.patches++;
+    this.markOps(plan.ops);
+    return {
+      kind: 'patch',
+      logId: plan.base.logId,
+      base: plan.baseVersion,
+      version,
+      ops: this.withSourceRefs(plan.ops),
+    };
   }
 
-  /** A step argument as a change of a known version, when that is smaller. */
-  private reduceStepArgumentChange(
-    value: object,
-    version: string
-  ): unknown | undefined {
+  private wholeStepArgument(value: object): StepArgumentPlan {
+    return {
+      entry: { logId: '', value, bytesSinceFull: 0, recordsSinceFull: 0 },
+    };
+  }
+
+  /**
+   * How a step argument is written: as a known version under another name
+   * (a change with nothing in it), as a change of the known version it was
+   * made from, or whole. Registers nothing.
+   */
+  private planStepArgument(value: object): StepArgumentPlan {
     const known = this.versionOfValue(value);
-    const baseVersion =
-      known !== undefined && this.version(known) !== undefined
-        ? known
-        : this.findBase(value);
+    const knownEntry = known === undefined ? undefined : this.version(known);
+    if (known !== undefined && knownEntry !== undefined)
+      // Nothing changed, so nothing counts toward writing the value whole.
+      return {
+        entry: knownEntry,
+        baseVersion: known,
+        base: knownEntry,
+        ops: [],
+      };
+    const baseVersion = this.findBase(value);
     const base =
       baseVersion === undefined ? undefined : this.version(baseVersion);
-    if (baseVersion !== undefined && base !== undefined) {
-      if (baseVersion === known) {
-        // The known version under another name: nothing changed, so nothing
-        // counts toward writing the value whole.
-        this.register(version, { ...base, logId: version, value });
-        this.stats.refs++;
-        return {
-          kind: 'patch',
-          logId: base.logId,
-          base: baseVersion,
-          version,
-          ops: [],
-        };
-      }
-      const ops = diffState(base.value, value);
-      const bytesSinceFull = base.bytesSinceFull + opsBytes(ops);
-      const recordsSinceFull = base.recordsSinceFull + 1;
-      const rule = this.snapshotRule(value, bytesSinceFull, base.measured);
-      const replacesWhole = ops.some(
-        (op) => op.op === 'set' && op.path.length === 0
-      );
-      if (
-        !rule.snapshot &&
-        !replacesWhole &&
-        recordsSinceFull < SNAPSHOT_MAX_RECORDS
-      ) {
-        this.register(version, {
-          logId: version,
-          value,
-          bytesSinceFull,
-          recordsSinceFull,
-          measured: rule.measured,
-        });
-        this.stats.patches++;
-        this.markOps(ops);
-        return {
-          kind: 'patch',
-          logId: base.logId,
-          base: baseVersion,
-          version,
-          ops: this.withSourceRefs(ops),
-        };
-      }
-    }
-    return undefined;
+    if (baseVersion === undefined || base === undefined)
+      return this.wholeStepArgument(value);
+    const ops = diffState(base.value, value);
+    const bytesSinceFull = base.bytesSinceFull + opsBytes(ops);
+    const recordsSinceFull = base.recordsSinceFull + 1;
+    const rule = this.snapshotRule(value, bytesSinceFull, base.measured);
+    if (
+      rule.snapshot ||
+      recordsSinceFull >= SNAPSHOT_MAX_RECORDS ||
+      ops.some((op) => op.op === 'set' && op.path.length === 0)
+    )
+      return this.wholeStepArgument(value);
+    return {
+      entry: {
+        logId: '',
+        value,
+        bytesSinceFull,
+        recordsSinceFull,
+        measured: rule.measured,
+      },
+      baseVersion,
+      base,
+      ops,
+    };
   }
 
   /** Marks a value's children as part of the record being written. */
@@ -934,7 +1014,6 @@ export class StateContext {
 
   /** Remembers a version, its value, and which objects it holds. */
   private register(version: string, entry: Version): void {
-    this.pending?.push([version, entry]);
     this.versions.set(version, entry);
     this.order.set(version, ++this.registrations.count);
     const { value } = entry;
@@ -1085,8 +1164,17 @@ export class StateContext {
     };
   }
 
-  /** Remembers a known version that a step input was just read as. */
-  private readAsInput(version: string): void {
+  /**
+   * Remembers the version of a value that a step input was just read as: a
+   * step's output is usually made from its argument (see `recentInputs`).
+   * `version` is the one the record names. The value may be an earlier
+   * version passed on under that name, which is then the one remembered.
+   */
+  private readAsInput(value: unknown, named: string): void {
+    const version =
+      (value !== null && typeof value === 'object'
+        ? this.versionOfValue(value)
+        : undefined) ?? named;
     this.recentInputs = [
       version,
       ...this.recentInputs.filter((v) => v !== version),
@@ -1106,12 +1194,13 @@ export class StateContext {
         throw new WorkflowStateMissingError(
           `Missing workflow state version ${logId}:${version}`
         );
-      if (!register) this.readAsInput(version);
+      if (!register) this.readAsInput(known.value, version);
       return known.value;
     }
-    // A step's output is usually made from its argument (see `recentInputs`).
-    if (isInput && !register) this.readAsInput(version);
-    if (known !== undefined) return known.value;
+    if (known !== undefined) {
+      if (isInput && !register) this.readAsInput(known.value, version);
+      return known.value;
+    }
     let value: unknown;
     let fresh: unknown;
     let bytesSinceFull = 0;
@@ -1135,8 +1224,11 @@ export class StateContext {
       this.assertKnownTypes(ops);
       fresh = ops;
       value = applyStateOps(base.value, ops);
-      bytesSinceFull = base.bytesSinceFull + opsBytes(ops);
-      recordsSinceFull = base.recordsSinceFull + 1;
+      // A change with nothing in it is the base under another name (a step
+      // argument that was a version already), and counts for nothing.
+      const changed = ops.length > 0;
+      bytesSinceFull = base.bytesSinceFull + (changed ? opsBytes(ops) : 0);
+      recordsSinceFull = base.recordsSinceFull + (changed ? 1 : 0);
     }
     // A value built around a placeholder (inspection only) is not the stored
     // value: keep it out of the context so a later read can rebuild it. Only
@@ -1144,13 +1236,11 @@ export class StateContext {
     if (this.placeholders.size > 0 && this.holdsPlaceholder(fresh))
       return value;
     deepFreeze(value);
-    if (register || isInput)
-      this.register(version, {
-        logId: isInput ? version : logId,
-        value,
-        bytesSinceFull,
-        recordsSinceFull,
-      });
+    const entry = { logId, value, bytesSinceFull, recordsSinceFull };
+    if (isInput) {
+      this.registerStepArgument(version, { ...entry, logId: version });
+      if (!register) this.readAsInput(value, version);
+    } else if (register) this.register(version, entry);
     return value;
   }
 

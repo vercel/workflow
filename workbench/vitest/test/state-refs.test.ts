@@ -13,6 +13,7 @@ import {
   stateRefsClassInState,
   stateRefsFanOut,
   stateRefsLongChain,
+  stateRefsNestedArguments,
   stateRefsOverwrites,
   stateRefsRichValues,
   stateRefsShapes,
@@ -347,4 +348,8 @@ describe(`frozen state stored by reference (${refs ? 'node' : 'quickjs: stored w
     const returned = outputs(log).filter((e) => e.step.endsWith('unchanged'));
     expect(returned.map(kinds)).toEqual([['ref']]);
   }, 90_000);
+  it('an argument held by another argument of the same step, read by a retry', async () => {
+    const run = await start(stateRefsNestedArguments, []);
+    await expect(run.returnValue).resolves.toBe('alice:true:1');
+  }, 60_000);
 });

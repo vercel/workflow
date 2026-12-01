@@ -426,3 +426,25 @@ export async function stateRefsWorkflowOwned(turns: number, width: number) {
   );
   return { counts, fan, same: (await unchanged(lines)) === lines };
 }
+
+type Account = { user: { profile: { name: string } }; turns: number };
+
+async function nameFailingOnce(
+  account: Immutable<Account>,
+  user: Immutable<Account['user']>
+) {
+  'use step';
+  // The retry rebuilds both arguments from the log.
+  if (getStepMetadata().attempt < 2) throw new Error('transient');
+  return `${user.profile.name}:${account.user === user}:${account.turns}`;
+}
+
+/** One frozen argument holds another argument of the same step. */
+export async function stateRefsNestedArguments() {
+  'use workflow';
+  const account: Immutable<Account> = Object.freeze({
+    user: Object.freeze({ profile: Object.freeze({ name: 'alice' }) }),
+    turns: 1,
+  });
+  return nameFailingOnce(account, account.user);
+}

@@ -74,18 +74,24 @@ export async function recoverStateContext(
     return undefined;
   const startedAt = Date.now();
   const stats = { fetches: 0, bytes: 0 };
+  const world = await getWorldLazy();
+  const run = await read('input', () =>
+    world.runs.get(runId, { resolveData: 'all' })
+  );
+  const pass = (withStepInputs: boolean) =>
+    readStateContext(world, runId, run.input, key, withStepInputs, stats);
   // Without step inputs first. A step output may itself refer to a step
   // argument, and then this pass cannot read it.
   let context: StateContext | undefined;
   try {
-    context = await readStateContext(runId, key, false, stats);
+    context = await pass(false);
   } catch (error) {
     if (!(error instanceof WorkflowStateMissingError)) throw error;
   }
   const recovered =
     context === undefined ||
     context.needsRecovery(decodeFormatPrefix(data).payload)
-      ? await readStateContext(runId, key, true, stats)
+      ? await pass(true)
       : context;
   recovered.stats.recoveryFetches = stats.fetches;
   recovered.stats.recoveryBytes = stats.bytes;
@@ -100,15 +106,21 @@ export async function recoverStateContext(
   return recovered;
 }
 
-/** One pass over the run's log, with or without its step inputs. */
+/**
+ * One pass over the run's log, with or without its step inputs. The size
+ * limit is on what one pass reads: the second reads the first's payloads
+ * again. `stats` counts both.
+ */
 async function readStateContext(
+  world: Awaited<ReturnType<typeof getWorldLazy>>,
   runId: string,
+  runInput: unknown,
   key: PayloadKey | undefined,
   withStepInputs: boolean,
   stats: { fetches: number; bytes: number }
 ): Promise<StateContext> {
-  const world = await getWorldLazy();
   const context = new StateContext();
+  let passBytes = 0;
   // This context sees hook payloads replay may never deliver; see
   // `writesSourceRefs`.
   context.writesSourceRefs = false;
@@ -130,7 +142,8 @@ async function readStateContext(
     )
       return;
     stats.bytes += prepared.byteLength;
-    if (stats.bytes > MAX_BYTES)
+    passBytes += prepared.byteLength;
+    if (passBytes > MAX_BYTES)
       throw fatal('the run log is larger than the 256 MiB recovery limit');
     context.ingest(
       payload,
@@ -139,10 +152,7 @@ async function readStateContext(
       stepInput
     );
   };
-  const run = await read('input', () =>
-    world.runs.get(runId, { resolveData: 'all' })
-  );
-  await ingest(run.input, stateSourceId('run-input'));
+  await ingest(runInput, stateSourceId('run-input'));
   let cursor: string | undefined;
   const seen = new Set<string>();
   for (let page = 0; page < MAX_PAGES; page++) {

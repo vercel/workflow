@@ -181,8 +181,8 @@ describe('createStateResolver', () => {
   it('rebuilds state that later payloads refer to as an earlier step argument', () => {
     const body = new StateContext();
     body.tracksStepArguments = true;
-    const writeInput = (correlationId: string, history: readonly Message[]) =>
-      workflow.serialize(
+    const writeInput = (correlationId: string, history: readonly Message[]) => {
+      const input = workflow.serialize(
         { args: [history] },
         {
           stateContext: body,
@@ -190,6 +190,10 @@ describe('createStateResolver', () => {
           stateInputRoots: body.stepArgumentVersions(correlationId, [history]),
         }
       );
+      // The step's creation is seen in the log.
+      body.registerStepArguments(correlationId, [history]);
+      return input;
+    };
     const first = Object.freeze([
       Object.freeze({ role: 'user', content: 'hello' }),
     ]);

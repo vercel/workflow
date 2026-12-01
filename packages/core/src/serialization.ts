@@ -4375,8 +4375,9 @@ export async function dehydrateStepArguments(
             stepInput.args ?? (value as { args?: unknown } | null)?.args
           )
         : undefined;
-    // Registered with the replay's context once the input is written: one
-    // that fails to serialize is not stored.
+    // What the arguments are written as is kept by the replay's context once
+    // the input is serialized, and registered when the step's creation is
+    // seen in the log (see `StateContext.registerStepArguments`).
     const inputContext =
       stateInputRoots !== undefined && stateInputRoots.size > 0
         ? replayContext?.forInput()
@@ -4393,7 +4394,7 @@ export async function dehydrateStepArguments(
     });
     // An inline step hydrates this input in the same invocation; give it the
     // replay's state context so its references resolve without recovery.
-    if (inputContext !== undefined) replayContext?.adopt(inputContext);
+    if (inputContext !== undefined) replayContext?.hold(inputContext);
     bindStateContextData(result, replayContext);
     await recordCompression(compressionStats, 'serialize');
     await recordGuestCodeExecutions(guestCodeStats);

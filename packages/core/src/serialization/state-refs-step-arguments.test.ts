@@ -44,8 +44,16 @@ function replay({ tracksStepArguments = true } = {}) {
         }));
       return Object.freeze(messages);
     }`)(turns, previous) as readonly Message[];
-  const writeInput = async (correlationId: string, args: unknown[]) =>
-    (await dehydrateStepArguments(
+  /**
+   * Writes a step's input and, unless `stored` is false, sees its creation
+   * in the log, as the event consumer does once the write is accepted.
+   */
+  const writeInput = async (
+    correlationId: string,
+    args: unknown[],
+    { stored = true } = {}
+  ) => {
+    const input = (await dehydrateStepArguments(
       { args, closureVars: undefined, thisVal: undefined },
       RUN,
       undefined,
@@ -55,6 +63,9 @@ function replay({ tracksStepArguments = true } = {}) {
       undefined,
       { correlationId }
     )) as Uint8Array;
+    if (stored) context.registerStepArguments(correlationId, args);
+    return input;
+  };
   return { vm, context, conversation, writeInput };
 }
 
@@ -299,7 +310,7 @@ describe('frozen values passed directly as step arguments', () => {
   });
 
   it('keeps the frozen arguments of an input that failed to serialize', async () => {
-    const { vm, conversation, writeInput } = replay();
+    const { vm, context, conversation, writeInput } = replay();
     const first = conversation(4);
     const unserializable = [first, () => {}];
     await expect(writeInput('step_1', unserializable)).rejects.toThrow();
@@ -315,6 +326,7 @@ describe('frozen values passed directly as step arguments', () => {
       undefined,
       { correlationId: 'step_1', args: unserializable }
     )) as Uint8Array;
+    context.registerStepArguments('step_1', unserializable);
     const input2 = await writeInput('step_2', [conversation(6, first)]);
 
     expect(text(input2)).toContain(inputVersionId('step_1', 0));
@@ -341,5 +353,155 @@ describe('frozen values passed directly as step arguments', () => {
     // Each input is read without any other.
     const { args } = await readInput(input2, new StateContext());
     expect(args[0]).toEqual(conversation(6));
+  });
+  it('reads an argument that is held by another argument of the same step', async () => {
+    const { vm, writeInput } = replay();
+    const state = vm.eval(`Object.freeze({
+      user: Object.freeze({ profile: Object.freeze({ name: 'alice' }) }),
+      meta: Object.freeze({ turns: 3 }),
+    })`) as { user: object; meta: object };
+
+    const input = await writeInput('step_1', [state, state.user]);
+
+    // As a retry in a new invocation reads it: from the stored bytes alone.
+    const { args } = await readInput(input, new StateContext());
+    expect(args).toEqual([state, state.user]);
+    expect((args[0] as typeof state).user).toBe(args[1]);
+  });
+
+  it('keeps later payloads on the step output when a returned value is only passed on', async () => {
+    const { vm, context, conversation, writeInput } = replay();
+    // Step 1 returns the value: a step output version, not workflow-made.
+    const input1 = await writeInput('step_1', ['start']);
+    const hydrated1 = await readInput(input1, context);
+    const output1 = await writeOutput(
+      Object.freeze(conversation(6).map((m) => Object.freeze({ ...m }))),
+      hydrated1
+    );
+    const returned = await hydrateStepReturnValue(output1, RUN, undefined, vm);
+
+    // Step 2 is given it and returns it unchanged; step 3 is given it too.
+    const input2 = await writeInput('step_2', [returned]);
+    const hydrated2 = await readInput(input2, context);
+    const output2 = await writeOutput({ same: hydrated2.args[0] }, hydrated2);
+    const input3 = await writeInput('step_3', [returned]);
+
+    // Neither refers to the value as step 2's argument.
+    expect(text(output2)).not.toContain(inputVersionId('step_2', 0));
+    expect(text(input3)).not.toContain(inputVersionId('step_2', 0));
+    // So both are read from the step outputs alone, without any step input.
+    const outputsOnly = cold({ output: output1 });
+    expect(
+      outputsOnly.needsRecovery(
+        decodeFormatPrefix(input3).payload as Uint8Array
+      )
+    ).toBe(false);
+    const later = Object.create(globalThis);
+    bindStateContext(later, outputsOnly);
+    expect(
+      await hydrateStepReturnValue(
+        new Uint8Array(output2),
+        RUN,
+        undefined,
+        later
+      )
+    ).toEqual({ same: returned });
+    const { args } = await readInput(input3, cold({ output: output1 }));
+    expect(args[0]).toEqual(returned);
+  });
+
+  it('keeps a later output on the step output when a step changes a value it was only passed', async () => {
+    const { vm, context, writeInput } = replay();
+    const input1 = await writeInput('step_1', ['start']);
+    const output1 = await writeOutput(
+      Object.freeze({ count: 1, label: 'x'.repeat(200) }),
+      await readInput(input1, context)
+    );
+    const returned = await hydrateStepReturnValue(output1, RUN, undefined, vm);
+
+    const input2 = await writeInput('step_2', [returned]);
+    const hydrated2 = await readInput(input2, context);
+    const output2 = await writeOutput(
+      Object.freeze({ ...(hydrated2.args[0] as object), count: 2 }),
+      hydrated2
+    );
+
+    expect(text(output2)).toContain('"patch"');
+    expect(text(output2)).not.toContain(inputVersionId('step_2', 0));
+  });
+
+  it('does not refer to an argument of a step whose creation is not in the log', async () => {
+    const { conversation, writeInput } = replay();
+    const first = conversation(4);
+    // Serialized, but the write was refused: the log never holds it.
+    await writeInput('step_1', [first], { stored: false });
+
+    const input2 = await writeInput('step_2', [conversation(6, first)]);
+
+    expect(text(input2)).not.toContain(inputVersionId('step_1', 0));
+    const { args } = await readInput(input2, new StateContext());
+    expect(args[0]).toEqual(conversation(6));
+  });
+
+  it('writes an argument whole now and then, also when every turn is a replay', async () => {
+    const big = (turn: number) =>
+      Object.freeze({ role: 'user', content: `${turn}:`.padEnd(8_000, 'x') });
+    const turns = 24;
+    const kinds: string[] = [];
+    for (let turn = 1; turn <= turns; turn++) {
+      // A new invocation each turn: it registers the earlier inputs from the
+      // arguments that workflow code passes again, then writes one more.
+      const { context, writeInput } = replay();
+      let history: readonly object[] = Object.freeze([big(0)]);
+      for (let earlier = 1; earlier < turn; earlier++) {
+        context.registerStepArguments(`step_${earlier}`, [history]);
+        history = Object.freeze([...history, big(earlier)]);
+      }
+      const input = await writeInput(`step_${turn}`, [history]);
+      kinds.push(text(input).includes('"full"') ? 'full' : 'patch');
+    }
+
+    expect(kinds[0]).toBe('full');
+    expect(kinds.slice(1)).toContain('patch');
+    // The changes since the last whole copy are bounded, so there is another.
+    expect(kinds.slice(1)).toContain('full');
+  });
+
+  it('counts the inputs written side by side', async () => {
+    const { context, conversation, writeInput } = replay();
+    const before = context.stats.full;
+
+    await Promise.all([
+      writeInput('step_a', [conversation(2)]),
+      writeInput('step_b', [conversation(3)]),
+      writeInput('step_c', [conversation(4)]),
+    ]);
+
+    expect(context.stats.full - before).toBe(3);
+  });
+
+  it('gives step code maps, sets and dates of its own realm, and what they hold', async () => {
+    const { vm, context, writeInput } = replay();
+    const state = vm.eval(`Object.freeze({
+      at: new Date(0),
+      byId: new Map([['a', Object.freeze({ items: Object.freeze([1, 2]) })]]),
+      tags: new Set([Object.freeze(['x'])]),
+    })`);
+
+    const input = await writeInput('step_1', [state]);
+    const beside = (await readInput(input, context)).args[0] as typeof state;
+    const rebuilt = (await readInput(input, new StateContext()))
+      .args[0] as typeof state;
+
+    for (const read of [beside, rebuilt]) {
+      expect(read.at).toBeInstanceOf(Date);
+      expect(read.at.getTime()).toBe(0);
+      expect(read.byId).toBeInstanceOf(Map);
+      expect(read.byId.get('a').items).toBeInstanceOf(Array);
+      expect(read.byId.get('a').items).toEqual([1, 2]);
+      expect(read.tags).toBeInstanceOf(Set);
+      expect([...read.tags][0]).toBeInstanceOf(Array);
+      expect([...read.tags]).toEqual([['x']]);
+    }
   });
 });

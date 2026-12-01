@@ -44,8 +44,8 @@ function stored() {
 function storedArguments() {
   const replay = new StateContext();
   replay.tracksStepArguments = true;
-  const writeInput = (correlationId: string, history: readonly Message[]) =>
-    workflow.serialize(
+  const writeInput = (correlationId: string, history: readonly Message[]) => {
+    const input = workflow.serialize(
       { args: [history] },
       {
         stateContext: replay,
@@ -53,6 +53,10 @@ function storedArguments() {
         stateInputRoots: replay.stepArgumentVersions(correlationId, [history]),
       }
     );
+    // The step's creation is seen in the log.
+    replay.registerStepArguments(correlationId, [history]);
+    return input;
+  };
   const first = Object.freeze([Object.freeze({ role: 'user', content: 'hi' })]);
   const second = Object.freeze([
     ...first,
