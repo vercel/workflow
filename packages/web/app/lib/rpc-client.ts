@@ -10,6 +10,7 @@ import type {
   BulkCancelWorkflowRunsResult,
   Event,
   Hook,
+  RunUsage,
   Step,
   WorkflowRun,
   WorkflowRunStatus,
@@ -84,6 +85,13 @@ export async function fetchRun(
   resolveData: 'none' | 'all' = 'all'
 ): Promise<ServerActionResult<WorkflowRun>> {
   return rpc('fetchRun', { worldEnv, runId, resolveData });
+}
+
+export async function fetchRunUsage(
+  worldEnv: EnvMap,
+  runId: string
+): Promise<ServerActionResult<RunUsage | null>> {
+  return rpc('fetchRunUsage', { worldEnv, runId });
 }
 
 export async function fetchStep(
@@ -236,5 +244,5 @@ export async function getEncryptionKeyForRun(
   return rpc('getEncryptionKeyForRun', { worldEnv, runId });
 }
 
-// Note: readStreamServerAction returns a ReadableStream which can't go through CBOR RPC.
-// Stream reading uses a dedicated resource route at /api/stream/:streamId.
+// Streams can't go through CBOR RPC: stream reading uses a dedicated resource
+// route at /api/stream/:streamId.
