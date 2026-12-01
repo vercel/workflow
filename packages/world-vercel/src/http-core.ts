@@ -316,7 +316,7 @@ export function httpLog(
 
 /**
  * On a failed request with `DEBUG` set, print a copy-pasteable `curl` that
- * reproduces it (authorization and private backend headers stripped). Separate
+ * reproduces it (credential and private backend headers stripped). Separate
  * from HTTP_DEBUG_ENABLED so any DEBUG value opts in, matching the original
  * v3 behavior.
  */
@@ -326,11 +326,17 @@ export function logCurlRepro(
   headers: Headers
 ): void {
   if (!process.env.DEBUG) return;
+  const privateHeaders = new Set([
+    'authorization',
+    'proxy-authorization',
+    'cookie',
+    'x-vercel-trusted-oidc-idp-token',
+    'x-vercel-protection-bypass',
+    'x-vercel-oidc-token',
+    'x-vercel-workflow-api-url',
+  ]);
   const stringifiedHeaders = Array.from(headers.entries())
-    .filter(([key]) => {
-      const name = key.toLowerCase();
-      return name !== 'authorization' && name !== 'x-vercel-workflow-api-url';
-    })
+    .filter(([key]) => !privateHeaders.has(key.toLowerCase()))
     .map(([key, value]) => `-H "${key}: ${value}"`)
     .join(' ');
   console.error(
