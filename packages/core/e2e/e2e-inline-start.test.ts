@@ -9,9 +9,9 @@ import { fetchWithTrustedSources } from '../../../scripts/trusted-sources-header
  * route.
  *
  * The workbench fixtures (workbench/nextjs-turbopack/workflows/inline_start.ts)
- * have every step report the process it ran in. `withWorkflow()` makes the
- * flow entry loadable from every route (app/api/inline-start/*), so a step
- * that reports the route's process ran inline.
+ * have every step report the process it ran in. The workbench opts in at
+ * build time and runtime, so a step that reports the calling route's process
+ * ran inline.
  *
  * Runs are read back through the deployment (app/api/inline-start/run/[runId]),
  * so the suite needs only `DEPLOYMENT_URL` and a protection bypass.
@@ -20,10 +20,9 @@ import { fetchWithTrustedSources } from '../../../scripts/trusted-sources-header
  * (attempt 1) and reach one committed outcome, and the log must not grow
  * after the run completes and the hold's lease has long lapsed.
  *
- * Until send-and-hold is on for the target, every send comes back
- * `not_held`, the run is queued, and only the fallback is proven. With
- * `WORKFLOW_E2E_EXPECT_QUEUE_HOLD=1` (the `e2e-vercel-queue-hold` job reads
- * it from a repository variable) a run that did not go inline fails.
+ * CI sets `WORKFLOW_E2E_EXPECT_QUEUE_HOLD=1`, requiring actual inline
+ * execution. Manual runs can leave it unset to exercise a target's queued
+ * fallback without a supported hold or an opted-in build.
  *
  * `WORKFLOW_E2E_INLINE_SAMPLES` (default 5) sets how many runs of each mode
  * the timing comparison takes.

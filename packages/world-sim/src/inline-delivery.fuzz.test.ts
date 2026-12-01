@@ -1,6 +1,6 @@
 /**
  * Property tests for running a run's orchestrator delivery in the process
- * that sent it, which `start()` and `resumeHook()` do by default on a World
+ * that sent it, with `WORKFLOW_INLINE_DELIVERY=1` on a World
  * that can hold queue messages, through a held send
  * (`QueueOptions.experimental_hold`).
  *
