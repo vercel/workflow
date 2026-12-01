@@ -73,6 +73,7 @@ Read by the deployment calling `start()` from a workflow. A child already marked
 | --- | --- | --- |
 | [`WORKFLOW_INLINE_DELIVERY`](#workflow_inline_delivery) | disabled | Opts into bundling workflows for execution in the calling API route |
 | [`WORKFLOW_INLINE_SPECULATION`](#workflow_inline_speculation) | enabled | Prepares an opted-in delivery while the queue confirms its hold |
+| [`WORKFLOW_INLINE_SKIP_RUN_CREATED`](#workflow_inline_skip_run_created) | disabled | Experimental: creates a held start through its delivery |
 
 ### `WORKFLOW_INLINE_DELIVERY`
 
@@ -89,6 +90,16 @@ Rebuild and redeploy when opting in. Setting `0` at runtime disables inline exec
 - Default: enabled
 
 Set to `0` to stop preparing a delivery while its held send is in flight. Preparation warms the orchestrator and compiled workflow caches without writing events or running steps. This only applies when `WORKFLOW_INLINE_DELIVERY=1` and the delivery is eligible to run in the calling route.
+
+### `WORKFLOW_INLINE_SKIP_RUN_CREATED`
+
+- Default: disabled
+
+Set to `1` at runtime to let a held [`start()`](/docs/api-reference/workflow-api/start) create its run through the delivery, without a separate creation request. This experimental option requires `WORKFLOW_INLINE_DELIVERY=1` at build time and runtime, and a World that declares `runStartedCreatesRun`, such as Vercel. Other values leave run creation unchanged.
+
+`start()` waits for the delivery's creation write before returning. A transient failure leaves the accepted run queued for creation on redelivery. Calls that cannot run inline keep their separate creation request. `resumeHook()` has no creation to skip.
+
+Saving a request does not guarantee lower latency: this option can increase `start()` and later-step latency while creation completes. The World may retain a `run_created` event in its stored log even when the client skips that request.
 
 ## Replay and queue delivery
 

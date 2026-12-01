@@ -40,7 +40,10 @@ load, missing step or unavailable engine leaves delivery to the queue.
 
 Run creation remains concurrent with enqueueing; the held delivery uses the
 existing resilient-start input path. See `resilient-start.md`. Skipping
-`run_created` is a separate experiment, not part of this opt-in.
+`run_created` requires the separate, disabled-by-default
+`WORKFLOW_INLINE_SKIP_RUN_CREATED=1` experiment. Its held-start client also
+recognizes the in-band writer's wrapped fence refusal as a resilient start; see
+`resilient-start.md`.
 
 Preparation during the hold round trip only warms caches. It writes no events
 and starts no steps. `WORKFLOW_INLINE_SPECULATION=0` disables that preparation.
