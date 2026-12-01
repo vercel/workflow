@@ -30,7 +30,6 @@ import { consumptionOrder } from './consumption-order.js';
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
 const TOKEN = 'lo-inbox';
-const SLOW_STEP_MS = 400;
 /** A remote World's round trip, so consecutive writes overlap. */
 const WRITE_MS = 20;
 /** A sleep that ends while a loop of steps with slow writes still runs. */
@@ -105,21 +104,26 @@ for (const [name, value] of [
 
 /** What a step adds once its signal fired, against 1 before. */
 const ABORTED_INCREMENT = 100;
-/** Per `lo_slow` body: how long it ran, and whether its signal fired. */
-let slowRuns: { ms: number; aborted: boolean }[] = [];
+/** Bodies of `lo_slow` that return at once, before one waits for its signal. */
+const QUICK_BODIES = 2;
+/** How long that body waits for its signal before it gives up. */
+const ABORT_WAIT_MS = 10_000;
+/** Per waiting `lo_slow` body: what ended its wait. */
+let slowRuns: ('abort' | 'timeout')[] = [];
 registerStepFunction('lo_slow', async (n: number, signal: AbortSignal) => {
   noteBody();
-  const startedAt = Date.now();
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, SLOW_STEP_MS);
-    const stop = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal.addEventListener('abort', stop);
-    if (signal.aborted) stop();
-  });
-  slowRuns.push({ ms: Date.now() - startedAt, aborted: signal.aborted });
+  if (n < QUICK_BODIES) return n + 1;
+  slowRuns.push(
+    await new Promise<'abort' | 'timeout'>((resolve) => {
+      const timer = setTimeout(() => resolve('timeout'), ABORT_WAIT_MS);
+      const stop = () => {
+        clearTimeout(timer);
+        resolve('abort');
+      };
+      signal.addEventListener('abort', stop);
+      if (signal.aborted) stop();
+    })
+  );
   return n + (signal.aborted ? ABORTED_INCREMENT : 1);
 });
 
@@ -682,13 +686,14 @@ describe('run-ahead beside an awaited hook, with consumedThrough (node engine)',
       },
     });
     currentWorld = world;
-    // Another writer resumes the hook while the third body is running.
+    // Another writer resumes the hook while a body waits for its signal.
     const resumed = (async () => {
-      const deadline = Date.now() + 10_000;
-      while (bodies.length < 3 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 5));
-      }
-      await new Promise((r) => setTimeout(r, 60));
+      await vi.waitFor(
+        () => expect(bodies.length).toBeGreaterThan(QUICK_BODIES),
+        {
+          timeout: ABORT_WAIT_MS,
+        }
+      );
       await resumeInbox(world, runId, 'steer');
     })();
     await world.runUntilIdle();
@@ -698,10 +703,8 @@ describe('run-ahead beside an awaited hook, with consumedThrough (node engine)',
     const cold = await coldReplay(world, source);
 
     expect(live[1]).toEqual(['steer']);
-    // The body in flight saw the abort and returned early.
-    const last = slowRuns.at(-1)!;
-    expect(last.aborted).toBe(true);
-    expect(last.ms).toBeLessThan(SLOW_STEP_MS - 100);
+    // The body in flight saw the abort and returned on it.
+    expect(slowRuns).toEqual(['abort']);
     expect(f.ranAhead).toBeGreaterThan(0);
     expect(
       f.stops + f.corruption + f.unrecordedBodies + f.duplicateStarts
