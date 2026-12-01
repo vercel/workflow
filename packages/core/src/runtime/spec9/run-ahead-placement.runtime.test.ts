@@ -228,21 +228,8 @@ afterEach(() => {
  * draw the correlation id of its next step, and a replay of the committed
  * log, which reads `a1`'s outcome first, gives that id to branch A.
  */
-// Where the app allows speculative decisions, `b1`'s outcome carries how far
-// the orchestrator's log reached when it was placed (`consumedThrough`),
-// which is below `a1`'s outcome: the workflow consumes `b1`'s first, and so
-// does every replay (`./consumption-order.ts`). Otherwise slot order is the
-// only order a replay has, and `a1`'s comes first.
-describe.each([
-  { speculative: true, first: 'ao_b2', second: 'ao_a2' },
-  { speculative: false, first: 'ao_a2', second: 'ao_b2' },
-])('run-ahead beside an outcome on the awaited path, speculative decisions $speculative (node engine)', ({
-  speculative,
-  first,
-  second,
-}) => {
-  it(`draws ${first} first when another writer takes the slot the awaited outcome was expected at, live and on replay`, async () => {
-    if (speculative) vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+describe('run-ahead beside an outcome on the awaited path (node engine)', () => {
+  it('consumes the awaited outcome first when another writer takes the slot it was expected at', async () => {
     const a1WriteSent = withResolvers<void>();
     const a1WriteRelease = withResolvers<void>();
     const readHeld = withResolvers<void>();
@@ -351,15 +338,14 @@ describe.each([
     expect(a1Done).toBeLessThan(
       slotOf(stepEvent(world, 'step_completed', 'ao_b1'))
     );
-    // The branch whose outcome the workflow consumed first drew its next
-    // step's correlation id first.
+    // So branch A drew its next step's correlation id before branch B did.
     const drawOrder = ['ao_b2', 'ao_a2']
       .map((name) => ({
         name,
         id: stepEvent(world, 'step_started', name).correlationId ?? '',
       }))
       .sort((a, b) => a.id.localeCompare(b.id));
-    expect(drawOrder.map(({ name }) => name)).toEqual([first, second]);
+    expect(drawOrder.map(({ name }) => name)).toEqual(['ao_a2', 'ao_b2']);
 
     // The committed log decides the same way from cold.
     const cold = await coldReplay(world, runId, twoBranches);

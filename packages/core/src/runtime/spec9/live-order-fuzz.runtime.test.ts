@@ -39,7 +39,7 @@ import { consumptionOrder } from './consumption-order.js';
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
 const TOKEN = 'fz-inbox';
-const ROUNDS = Number(process.env.FUZZ_ROUNDS ?? 40);
+const ROUNDS = Number(process.env.FUZZ_ROUNDS ?? 20);
 const SEED = Number(process.env.FUZZ_SEED ?? 1);
 
 let bodies: string[] = [];

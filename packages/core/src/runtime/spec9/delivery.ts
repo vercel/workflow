@@ -83,12 +83,12 @@ import {
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import {
+  allowsSpeculativeDecisions,
   DEFAULT_STEP_MAX_RETRIES,
   getMaxInlineSteps,
   getReplayDivergenceMaxRetries,
   getRunAheadDepth,
   getRunAheadWaitWindowEndMs,
-  allowsSpeculativeDecisions,
   isOptimisticInlineStartExplicitlyDisabled,
   isTurboEnabled,
   isTurboFirstDeliveryAgeAdmitted,

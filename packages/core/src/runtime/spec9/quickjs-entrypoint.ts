@@ -83,7 +83,6 @@ import {
 } from '../helpers.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
-import { consumptionOrder } from './consumption-order.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
   type EventCreator,
@@ -128,6 +127,7 @@ import {
 import { getNearDueWaitWindowSeconds } from '../wait-continuation.js';
 import { safeWaitUntil } from '../wait-until.js';
 import { getWorld } from '../world.js';
+import { consumptionOrder } from './consumption-order.js';
 import {
   chainTimersBeforeCompletion,
   ownedWaitChains,
