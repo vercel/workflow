@@ -1,7 +1,7 @@
 ---
 "@workflow/core": patch
-"@workflow/builders": patch
-"@workflow/next": patch
+"@workflow/builders": minor
+"@workflow/next": minor
 "workflow": patch
 ---
 
