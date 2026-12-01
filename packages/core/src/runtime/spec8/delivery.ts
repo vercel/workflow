@@ -879,6 +879,14 @@ async function runDelivery(
     return undefined;
   };
 
+  /** Leave the original held message retryable if its start did not commit. */
+  const handoffInlineToFlow = async () => {
+    await runReadyBarrier;
+    // A turbo start's original payload must not become a new attempt-1
+    // message after partial progress: the continuation must load the log.
+    return await reinvoke(0);
+  };
+
   // Precondition (412) recovery: how many times this invocation
   // has thrown away its replay and started over in-process.
   let preconditionRestarts = 0;
@@ -2686,7 +2694,7 @@ async function runDelivery(
             'QuickJS run reached a function without the QuickJS engine; handing it to the flow route',
             { workflowRunId: runId }
           );
-          return { timeoutSeconds: 0 };
+          return await handoffInlineToFlow();
         }
         const { runWorkflowWithQuickJS } = await quickJSEngine().spec8();
         const quickjsResult = await runWorkflowWithQuickJS({
@@ -2723,7 +2731,7 @@ async function runDelivery(
           ownerMessageId: metadata.messageId,
           requestId,
         });
-        if (needsInlineHandoff()) return { timeoutSeconds: 0 };
+        if (needsInlineHandoff()) return await handoffInlineToFlow();
         if (quickjsResult?.timeoutSeconds !== undefined) {
           // Use `reinvoke` rather than returning
           // `{ timeoutSeconds }` directly: under turbo the
@@ -3114,8 +3122,7 @@ async function runDelivery(
       return;
     } catch (err) {
       if (needsInlineHandoff()) {
-        await awaitRunReady();
-        return { timeoutSeconds: 0 };
+        return await handoffInlineToFlow();
       }
       if (WorkflowSuspension.is(err)) {
         replayRecoveryReporter.activate();
@@ -3234,7 +3241,7 @@ async function runDelivery(
             );
           }
         } catch (suspensionError) {
-          if (needsInlineHandoff()) return { timeoutSeconds: 0 };
+          if (needsInlineHandoff()) return await handoffInlineToFlow();
           // A suspension create was rejected as stale: re-derive
           // the replay from a corrected log in this invocation.
           // Once the in-process budget is spent, fall back to an
