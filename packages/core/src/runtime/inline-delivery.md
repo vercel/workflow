@@ -47,6 +47,9 @@ not become a persisted serialization or step failure. The delivery settles its
 running bodies and writes, sends messages its committed writes owe, and returns
 the held message to the queue. The full flow route retains ordinary missing-step
 errors. This also preserves the first attempt of a step with `maxRetries: 0`.
+A spec 8 turbo delivery sends an explicit continuation without `runInput`, so
+the full flow route loads the persisted log and observes completed steps; see
+`spec8/turbo-mode.md`.
 
 
 Run creation remains concurrent with enqueueing; the held delivery uses the

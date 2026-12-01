@@ -462,10 +462,10 @@ export function decideInline(request: InlineRequest): InlineDecision {
   // A per-workflow entry brings the workflow's code but not its steps: the
   // route's own module graph registered them when it imported the workflow
   // (Next.js compiles every module in step mode). The run is inlined only if
-  // every step its workflow code can call is registered here, so an inline
-  // delivery never meets a step it cannot run, on either engine and spec
-  // version; otherwise the whole run is queued to the flow route, which has
-  // every step.
+  // every statically referenced step is registered here; otherwise the run
+  // is queued to the full flow route. Serialized callbacks and runtime-created
+  // proxies are checked during delivery before claiming their steps (see
+  // inline-delivery.md).
   if (entry.requiredStepIds?.some((stepId) => !getStepFunction(stepId))) {
     return { inline: false, reason: 'missing_steps' };
   }

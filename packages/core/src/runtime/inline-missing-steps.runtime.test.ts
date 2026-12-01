@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { withResolvers } from '@workflow/utils';
 import type { Event, QueueHandler } from '@workflow/world';
 import { createWorld } from '@workflow/world-local';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,16 +21,21 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../test-support/orchestrator-harness.js';
-import { runAsInlineDeliveryForTests } from './inline-orchestrator.js';
+import {
+  currentInlineDelivery,
+  runAsInlineDeliveryForTests,
+} from './inline-orchestrator.js';
 import { setWorld } from './world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
 const CALLBACK = 'inline_missing_serialized_callback';
 const CONSUMER = 'inline_missing_callback_consumer';
+const SIDE_EFFECT = 'inline_missing_completed_side_effect';
 const TOKEN = 'inline-missing-steps-hook';
 let callbackCalls = 0;
 let consumerCalls = 0;
+let sideEffectCalls = 0;
 const cleanups: (() => Promise<void>)[] = [];
 
 const callback = Object.assign(
@@ -41,6 +47,10 @@ const callback = Object.assign(
 );
 
 registerStepFunction(CALLBACK, callback);
+registerStepFunction(SIDE_EFFECT, async () => {
+  sideEffectCalls++;
+  return 41;
+});
 registerStepFunction(
   CONSUMER,
   Object.assign(
@@ -92,7 +102,8 @@ async function setupRun(
   call: string,
   specVersion: 8 | 9,
   engine: 'node' | 'quickjs',
-  inputCallback = true
+  inputCallback = true,
+  options?: { workflowCode: string; turbo: boolean; startGate?: Promise<void> }
 ) {
   const args = inputCallback ? [{ callback }] : [];
   if (specVersion === 9) {
@@ -111,6 +122,7 @@ async function setupRun(
       events: async () => world.events,
       drain: () => world.runUntilIdle(),
       result: () => runResult(world),
+      pending: () => [],
     };
   }
 
@@ -119,6 +131,11 @@ async function setupRun(
   // transport is held under the test's control.
   const dataDir = await mkdtemp(join(tmpdir(), 'wf-inline-missing-step-'));
   const world = createWorld({ dataDir });
+  const originalCreate = world.events.create.bind(world.events);
+  world.events.create = async (runId, data, params) => {
+    if (data.eventType === 'run_started') await options?.startGate;
+    return originalCreate(runId, data, params);
+  };
   cleanups.push(async () => {
     await world.close?.();
     await rm(dataDir, { recursive: true, force: true });
@@ -171,14 +188,17 @@ async function setupRun(
   };
   world.getDeploymentId = async () => 'dpl_test';
   setWorld(world);
-  await workflowEntrypoint(workflow(call))(new Request('https://example.test'));
+  await workflowEntrypoint(options?.workflowCode ?? workflow(call))(
+    new Request('https://example.test')
+  );
+  const input = await dehydrateWorkflowArguments(args, 'run', undefined, []);
   const created = await world.events.create(null, {
     eventType: 'run_created',
     specVersion,
     eventData: {
       deploymentId: 'dpl_test',
       workflowName: 'workflow',
-      input: await dehydrateWorkflowArguments(args, 'run', undefined, []),
+      input,
       executionContext: { workflowVm: engine },
     },
   });
@@ -191,7 +211,20 @@ async function setupRun(
         pagination: { sortOrder: 'asc', limit: 1000 },
       })
     ).data;
-  const start = enqueue(ORCHESTRATOR_QUEUE, { runId });
+  const start = enqueue(ORCHESTRATOR_QUEUE, {
+    runId,
+    ...(options?.turbo
+      ? {
+          runInput: {
+            deploymentId: 'dpl_test',
+            workflowName: 'workflow',
+            specVersion,
+            executionContext: { workflowVm: engine },
+            input,
+          },
+        }
+      : {}),
+  });
   return {
     start: () => deliver(start),
     resume: async () => {
@@ -217,6 +250,7 @@ async function setupRun(
       return () => deliver(wake);
     },
     events,
+    pending: () => held,
     drain: async () => {
       for (let count = 0; held.length > 0; count++) {
         if (count === 50)
@@ -242,7 +276,107 @@ const typesOf = (events: Event[], type: string) =>
 beforeEach(() => {
   callbackCalls = 0;
   consumerCalls = 0;
+  sideEffectCalls = 0;
   vi.stubEnv('WORKFLOW_RUN_AHEAD_DEPTH', '0');
+});
+
+describe.each([
+  'node',
+  'quickjs',
+] as const)('spec 8 turbo inline handoff (%s)', (engine) => {
+  it('continues from durable progress without repeating a completed side effect', async () => {
+    vi.stubEnv('WORKFLOW_TURBO', '1');
+    const source = `
+        const first = globalThis[Symbol.for("WORKFLOW_USE_STEP")](${JSON.stringify(SIDE_EFFECT)});
+        async function workflow() {
+          const value = await first();
+          return await globalThis[Symbol.for("WORKFLOW_USE_STEP")]("inline_missing_" + "serialized_callback")(value);
+        }${registerWorkflow()}`;
+    const run = await setupRun('', 8, engine, false, {
+      workflowCode: source,
+      turbo: true,
+    });
+    const restore = removeCallbackRegistration();
+    try {
+      await runAsInlineDeliveryForTests(run.start);
+    } finally {
+      restore();
+    }
+    expect(sideEffectCalls).toBe(1);
+    expect(callbackCalls).toBe(0);
+    expect(typesOf(await run.events(), 'step_completed')).toHaveLength(1);
+    const continuations = run.pending().slice();
+    expect(continuations).toHaveLength(1);
+    expect(continuations[0].meta.attempt).toBe(1);
+
+    await run.drain();
+    expect(await run.result()).toBe(42);
+    expect(sideEffectCalls).toBe(1);
+    expect(callbackCalls).toBe(1);
+    expect(continuations[0].message).not.toHaveProperty('runInput');
+    expect(typesOf(await run.events(), 'step_failed')).toHaveLength(0);
+    expect(typesOf(await run.events(), 'run_failed')).toHaveLength(0);
+  });
+});
+
+describe('spec 8 inline continuation run-start ordering', () => {
+  it.each([
+    'commit',
+    'reject',
+  ] as const)('waits for the run-start barrier to %s before ending the held delivery', async (outcome) => {
+    vi.stubEnv('WORKFLOW_TURBO', '1');
+    const barrier = withResolvers<void>();
+    const source = `
+        const consume = globalThis[Symbol.for("WORKFLOW_USE_STEP")](${JSON.stringify(CONSUMER)});
+        async function workflow() {
+          const callback = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("inline_missing_" + "serialized_callback");
+          return await consume({ nested: { callback } }, 41);
+        }${registerWorkflow()}`;
+    const run = await setupRun('', 8, 'node', false, {
+      workflowCode: source,
+      turbo: true,
+      startGate: barrier.promise,
+    });
+    const restore = removeCallbackRegistration();
+    let context: ReturnType<typeof currentInlineDelivery>;
+    let finished = false;
+    const delivery = runAsInlineDeliveryForTests(() => {
+      context = currentInlineDelivery();
+      return run.start();
+    }).then(
+      (value) => {
+        finished = true;
+        return { value, error: undefined };
+      },
+      (error: unknown) => {
+        finished = true;
+        return { value: undefined, error };
+      }
+    );
+    const startError = new Error('run start did not commit');
+    try {
+      await vi.waitFor(() => expect(context?.missingStep).toBe(CALLBACK));
+      expect(finished).toBe(false);
+      expect(run.pending()).toHaveLength(0);
+    } finally {
+      if (outcome === 'commit') barrier.resolve();
+      else barrier.reject(startError);
+      restore();
+    }
+    const result = await delivery;
+    if (outcome === 'reject') {
+      expect(result.error).toBe(startError);
+      expect(run.pending()).toHaveLength(0);
+    } else {
+      expect(result.error).toBeUndefined();
+      expect(run.pending()).toHaveLength(1);
+      expect(run.pending()[0].message).not.toHaveProperty('runInput');
+      await run.drain();
+      expect(await run.result()).toBe(42);
+    }
+    expect(typesOf(await run.events(), 'step_failed')).toHaveLength(0);
+    expect(typesOf(await run.events(), 'run_failed')).toHaveLength(0);
+  });
 });
 
 afterEach(async () => {
