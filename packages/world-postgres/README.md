@@ -538,9 +538,11 @@ For local development, you can use the included Docker Compose configuration:
 # Start PostgreSQL database
 docker-compose up -d
 
-# Create and run migrations
+# Generate a migration after changing src/drizzle/schema.ts
 pnpm drizzle-kit generate
-pnpm drizzle-kit migrate
+
+# Apply the migrations the way `bootstrap` does
+pnpm build && pnpm db:push
 
 # Set environment variables for local development
 export WORKFLOW_POSTGRES_URL="postgres://world:world@localhost:5432/world"
