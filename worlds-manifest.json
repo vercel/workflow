@@ -542,7 +542,7 @@
       "description": "World over Supabase Postgres, built on the Postgres World, with delivery through Supabase Queues, pg_net or Vercel Queues.",
       "repository": "https://github.com/ScaleDockHQ/better-supabase",
       "docs": "https://bettersupabase.com/docs/blocks/workflow-sdk",
-      "features": ["encryption"],
+      "features": [],
       "env": {
         "WORKFLOW_TARGET_WORLD": "better-supabase/workflow-sdk/world",
         "SUPABASE_DB_URL": ""
