@@ -1109,6 +1109,83 @@ describe('oidc mode', () => {
     expect(sent?.body.get('client_id')).toBe(CLIENT_ID);
     expect(sent?.body.get('code_verifier')).toBeTruthy();
   });
+
+  it('rejects HEAD on login and callback without exchanging codes', async () => {
+    const auth = await createAuth({ env: env(), basename });
+    const loginHead = responseOf(
+      await auth.handle(
+        request(`${basename}${AUTH_PATHS.login}`, { method: 'HEAD' })
+      )
+    );
+    expect(loginHead.status).toBe(405);
+    expect(loginHead.headers.get('allow')).toBe('GET');
+
+    const start = responseOf(
+      await auth.handle(request(`${basename}${AUTH_PATHS.login}`))
+    );
+    const loginCookie = setCookies(start)[0].split(';')[0];
+    const { code, state } = authorizeAtProvider(
+      start.headers.get('location') ?? ''
+    );
+    const tokenRequestsBefore = provider.tokenRequests.length;
+    const cbHead = responseOf(
+      await auth.handle(
+        request(
+          `${basename}${AUTH_PATHS.callback}?code=${code}&state=${state}`,
+          {
+            method: 'HEAD',
+            headers: { cookie: loginCookie },
+          }
+        )
+      )
+    );
+    expect(cbHead.status).toBe(405);
+    expect(provider.tokenRequests.length).toBe(tokenRequestsBefore);
+  });
+
+  it('requires azp matching clientId when the ID token has multiple audiences', async () => {
+    const auth = await createAuth({ env: env(), basename });
+    provider.nextClaims = { aud: [CLIENT_ID, 'other-client'] };
+    try {
+      const { callback } = await signIn(auth);
+      expect(callback.status).toBe(401);
+    } finally {
+      provider.nextClaims = {};
+    }
+
+    provider.nextClaims = { aud: [CLIENT_ID, 'other-client'], azp: CLIENT_ID };
+    try {
+      const { callback } = await signIn(auth);
+      expect(callback.status).toBe(303);
+    } finally {
+      provider.nextClaims = {};
+    }
+  });
+
+  it('requires iss on callback when discovery advertises RFC 9207 support', async () => {
+    provider.discovery.authorization_response_iss_parameter_supported = true;
+    try {
+      const auth = await createAuth({ env: env(), basename });
+      const start = responseOf(
+        await auth.handle(request(`${basename}${AUTH_PATHS.login}`))
+      );
+      const loginCookie = setCookies(start)[0].split(';')[0];
+      const { code, state } = authorizeAtProvider(
+        start.headers.get('location') ?? ''
+      );
+      const missingIss = responseOf(
+        await auth.handle(
+          request(
+            `${basename}${AUTH_PATHS.callback}?code=${code}&state=${state}`,
+            { headers: { cookie: loginCookie } }
+          )
+        )
+      );
+      expect(missingIss.status).toBe(400);
+    } finally {
+      delete provider.discovery.authorization_response_iss_parameter_supported;
+    }
+  });
 });
 
 describe('parseCookies', () => {

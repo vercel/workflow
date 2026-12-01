@@ -329,6 +329,15 @@ function collectAllowedEnv(allowedKeys: string[]): {
  * and that data is strictly whitelisted per world backend.
  */
 export async function getPublicServerConfig(): Promise<PublicServerConfig> {
+  if (hasProvidedWorld() && !process.env.WORKFLOW_TARGET_WORLD) {
+    return {
+      backendDisplayName: 'Custom',
+      backendId: 'custom',
+      publicEnv: {},
+      sensitiveEnvKeys: [],
+    };
+  }
+
   const backendId = getEffectiveBackendId();
   const backendDisplayName = getBackendDisplayName(backendId);
   const allowedKeys = getAllowedEnvKeysForBackend(backendId);
@@ -433,11 +442,17 @@ const worldCache = new Map<string, World>();
 const PROVIDED_WORLD_KEY = Symbol.for('@workflow/web//world');
 let providedWorld: { source: unknown; world: Promise<World> } | undefined;
 
+function hasProvidedWorld(): boolean {
+  return (
+    (globalThis as Record<symbol, unknown>)[PROVIDED_WORLD_KEY] !== undefined
+  );
+}
+
 function getProvidedWorld(): Promise<World> | undefined {
   const source = (globalThis as Record<symbol, unknown>)[PROVIDED_WORLD_KEY];
   if (source === undefined) return undefined;
   if (providedWorld?.source !== source) {
-    const world = Promise.resolve(
+    const world = Promise.resolve().then(() =>
       typeof source === 'function' ? source() : source
     ) as Promise<World>;
     providedWorld = { source, world };

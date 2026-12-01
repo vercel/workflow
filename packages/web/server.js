@@ -8,6 +8,7 @@
  *   import { startServer } from "@workflow/web/server"
  */
 
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { serve } from 'srvx';
@@ -127,13 +128,20 @@ export async function startServer(port, options = {}) {
   return server;
 }
 
-// When run directly, start the server
-const isDirectRun =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) ===
-    path.resolve(fileURLToPath(import.meta.url));
+// When run directly, start the server. Resolve symlinks so invocations like
+// `node node_modules/@workflow/web/server.js` work under pnpm and similar
+// symlinked layouts (import.meta.url is already canonicalized by Node).
+function isEntrypoint(argv1, moduleUrl) {
+  if (!argv1) return false;
+  const self = fileURLToPath(moduleUrl);
+  try {
+    return realpathSync(argv1) === realpathSync(self);
+  } catch {
+    return path.resolve(argv1) === path.resolve(self);
+  }
+}
 
-if (isDirectRun) {
+if (isEntrypoint(process.argv[1], import.meta.url)) {
   startServer().catch((err) => {
     console.error('Failed to start server:', err);
     process.exit(1);

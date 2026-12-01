@@ -44,10 +44,13 @@ describe('a World provided by the embedding application', () => {
     expect(createWorld).not.toHaveBeenCalled();
   });
 
-  it('retries a factory that failed', async () => {
+  it('retries a factory that failed (async rejection or synchronous throw)', async () => {
     const world = { runs: { get: vi.fn(async () => ({ runId: 'r' })) } };
     const factory = vi
       .fn()
+      .mockImplementationOnce(() => {
+        throw new Error('sync init failure');
+      })
       .mockRejectedValueOnce(new Error('pool not ready'))
       .mockResolvedValue(world);
     globals[PROVIDED_WORLD_KEY] = factory;
@@ -56,8 +59,27 @@ describe('a World provided by the embedding application', () => {
       success: false,
     });
     expect(await actions.fetchRun({}, 'r', 'none')).toMatchObject({
+      success: false,
+    });
+    expect(await actions.fetchRun({}, 'r', 'none')).toMatchObject({
       success: true,
     });
-    expect(factory).toHaveBeenCalledTimes(2);
+    expect(factory).toHaveBeenCalledTimes(3);
+  });
+
+  it('reports a custom backend in getPublicServerConfig when WORKFLOW_TARGET_WORLD is unset', async () => {
+    vi.stubEnv('WORKFLOW_TARGET_WORLD', '');
+    globals[PROVIDED_WORLD_KEY] = { runs: { get: vi.fn() } };
+    try {
+      const cfg = await actions.getPublicServerConfig();
+      expect(cfg).toEqual({
+        backendDisplayName: 'Custom',
+        backendId: 'custom',
+        publicEnv: {},
+        sensitiveEnvKeys: [],
+      });
+    } finally {
+      vi.stubEnv('WORKFLOW_TARGET_WORLD', 'local');
+    }
   });
 });

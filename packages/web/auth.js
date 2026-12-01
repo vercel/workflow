@@ -1230,6 +1230,8 @@ async function discover(config, fetchImpl) {
     jwksUri: endpoints.jwks_uri,
     tokenAuth,
     algorithms,
+    issParamSupported:
+      doc?.authorization_response_iss_parameter_supported === true,
   };
 }
 
@@ -1375,9 +1377,13 @@ async function createOidcAuth(config, fetchImpl) {
         clearLogin
       );
     }
-    // RFC 9207: a provider that names itself must name the configured issuer.
+    // RFC 9207: a provider that names itself must name the configured issuer,
+    // and one advertising iss parameter support must include it.
     const iss = url.searchParams.get('iss');
-    if (iss !== null && iss !== config.issuer) {
+    if (
+      (iss !== null && iss !== config.issuer) ||
+      (provider.issParamSupported && iss === null)
+    ) {
       logRejection('sign-in callback from another issuer');
       return errorPage(
         400,
@@ -1388,8 +1394,13 @@ async function createOidcAuth(config, fetchImpl) {
     }
     const error = url.searchParams.get('error');
     if (error) {
+      const sanitizeLog = (value, max = 200) =>
+        String(value ?? '')
+          // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control chars prevents log injection
+          .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+          .slice(0, max);
       console.warn(
-        `[workflow-web] identity provider returned an error: ${error}: ${url.searchParams.get('error_description') ?? ''}`
+        `[workflow-web] identity provider returned an error: ${sanitizeLog(error, 100)}: ${sanitizeLog(url.searchParams.get('error_description'))}`
       );
       return errorPage(
         401,
@@ -1419,6 +1430,12 @@ async function createOidcAuth(config, fetchImpl) {
       }));
       if (!sameString(claims.nonce, pending.nonce))
         throw new Error('nonce mismatch');
+      if (
+        Array.isArray(claims.aud) &&
+        claims.aud.length > 1 &&
+        claims.azp !== config.clientId
+      )
+        throw new Error('azp required for multiple audiences');
       if (claims.azp !== undefined && claims.azp !== config.clientId)
         throw new Error('azp mismatch');
     } catch (err) {
@@ -1481,7 +1498,7 @@ async function createOidcAuth(config, fetchImpl) {
     async handle(request, { allowedHosts = [] } = {}) {
       const url = new URL(request.url);
       if (url.pathname === paths.login || url.pathname === paths.callback) {
-        if (request.method !== 'GET' && request.method !== 'HEAD') {
+        if (request.method !== 'GET') {
           return {
             response: textResponse(405, 'Method Not Allowed', { allow: 'GET' }),
           };
