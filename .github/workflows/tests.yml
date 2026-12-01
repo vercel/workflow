@@ -266,6 +266,11 @@ jobs:
       - name: Run Initial Build
         run: pnpm turbo run build --filter='!./workbench/*'
 
+      # This fixture imports the workbench's public `workflow` entry points,
+      # so run it after their build rather than as a core unit test.
+      - name: Run Inline Status Route Tests
+        run: pnpm vitest run packages/core/e2e/inline-status-route.test.ts
+
       - name: Generate Workflows Registry
         run: node workbench/scripts/generate-workflows-registry.js workbench/nextjs-turbopack/workflows workbench/nextjs-turbopack/_workflows.ts
 
