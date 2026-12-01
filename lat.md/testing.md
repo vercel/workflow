@@ -75,3 +75,9 @@ WORKFLOW_VERCEL_PROJECT_SLUG="example-nextjs-workflow-turbopack" \
 VERCEL_OIDC_TOKEN="$(grep VERCEL_OIDC_TOKEN workbench/nextjs-turbopack/.env.local | cut -d= -f2-)" \
 pnpm run test:e2e
 ```
+
+## Inline delivery validation
+
+Inline delivery tests cover build isolation, held queue execution and resumable handoff to the flow route. The detailed contract and coverage live in the [[packages/core/src/runtime/inline-delivery.md|runtime design note]].
+
+The [[packages/core/e2e/route-bundle-isolation.test.ts|route isolation suite]] builds with the opt-in disabled and enabled. The [[packages/core/e2e/e2e-inline-start.test.ts|Vercel hold suite]] requires actual held deliveries in CI. The [[packages/core/e2e/inline-status-route.test.ts|status-route checks]] run after package builds because they import the workbench's public Workflow entry points.
