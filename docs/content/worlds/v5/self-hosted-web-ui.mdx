@@ -21,6 +21,8 @@ Without configuration, the UI serves **loopback clients only**. The client's soc
 
 In a container, a published port reaches the server from the container network's gateway address, not from loopback, so `docker run -p 3456:3456` answers `403` too; forward a port into the container, or configure authentication.
 
+When embedded via `createWorkflowWebHandler()` in a host server that does not expose the client's socket address on the `Request` (srvx-based hosts such as Nitro v3 do; Nitro v2's `fromWebHandler` does not), the default loopback check falls back to the `Host` header alone. Configure `WORKFLOW_WEB_AUTH` (or `auth`) for any embedded UI reachable from other machines.
+
 To serve other clients, set `WORKFLOW_WEB_AUTH`:
 
 | Value | Use it when |
@@ -127,7 +129,7 @@ WORKFLOW_WEB_AUTH=jwt
 WORKFLOW_WEB_AUTH_ISSUER=https://oidc.vercel.com/my-team
 WORKFLOW_WEB_AUTH_AUDIENCE=https://vercel.com/my-team
 WORKFLOW_WEB_AUTH_JWKS_URL=https://oidc.vercel.com/my-team/.well-known/jwks
-WORKFLOW_WEB_AUTH_REQUIRED_CLAIMS={"project_id":"prj_...","environment":["production"]}
+WORKFLOW_WEB_AUTH_REQUIRED_CLAIMS='{"project_id":"prj_...","environment":["production"]}'
 ```
 
 Every project of the team gets tokens with the same issuer and audience, so pin the proxy's project and environment with `WORKFLOW_WEB_AUTH_REQUIRED_CLAIMS` (or its exact `sub` with `WORKFLOW_WEB_AUTH_ALLOWED_SUBJECTS`). Where the platform can mint a token for an audience of your choosing, use one dedicated to the UI, so that a token sent to another service can't be replayed against it.
@@ -155,6 +157,8 @@ Register `<public URL><basename>/_auth/callback` as a redirect URI with your pro
 
 A session lasts its full age once issued: the provider is not asked again until it expires, so removing a user at the provider takes effect at their next sign-in. Changing the issuer, client ID, allowlists or `WORKFLOW_WEB_READ_ONLY`, or removing the session secret a cookie was sealed with, signs everyone out.
 
+There is no sign-out button in the UI yet: visit `<basename>/_auth/logout` to clear the UI's session cookie (this signs out of the UI only, without calling your identity provider's logout endpoint). Once a session expires in an open tab, API calls return `401` until you reload the page to sign in again.
+
 ## Allowlists and read-only access
 
 Both modes accept the same restrictions. Without any allowlist, every token or account that verifies is let in.
@@ -172,6 +176,8 @@ Both modes accept the same restrictions. Without any allowlist, every token or a
 Required claims must all match. With several allowlists, matching any one of them is enough. Emails and domains count only when the token has `email_verified: true`; for a provider that doesn't send it, use subjects or groups.
 
 `WORKFLOW_WEB_READ_ONLY` gives everyone read access, whatever the allowlists say. With `createWorkflowWebHandler()` or `startServer()`, an `authorize(claims, { access })` function in `auth` has the last word: it returns `false` to refuse, `'read'` or `'write'` to set the access, or `true` to keep it.
+
+In `jwt` and `oidc` modes, every write RPC action (cancel, recreate, re-enqueue, wake up, resume hook, fetch hook token) writes an audit line to stdout naming the caller by their `sub` claim, never their email address.
 
 ## Postgres World and Kubernetes
 
