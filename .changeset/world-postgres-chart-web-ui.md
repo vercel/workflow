@@ -1,5 +1,5 @@
 ---
-"@workflow/world-postgres": minor
+"@workflow/world-postgres": patch
 ---
 
 Add an optional web UI Deployment to the Helm chart
