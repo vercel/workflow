@@ -342,7 +342,7 @@ In the [example above](#the-in-band-fence), if the stalled delivery A was inside
 - **Refused turbo `run_started`.** Stops every later write and asks for a redelivery; the redelivery is not turbo.
 - **Timer delivery refused on its `wait_completed`.** It re-sends its own timer and its message is redelivered; a duplicate timer finds its wait completed and arms nothing.
 - **A non-fence 4xx.** The count stays and the caller may handle it; a required write (turbo `run_started`, a run-ahead write) stops the writer either way.
-- **5xx or transport error.** Not a refusal: the writer stops, and the delivery is retried as that error is.
+- **5xx or transport error.** Not a refusal. The writer sends the same write again with the same count (see [Draining after a World error](#draining-after-a-world-error)); if the first attempt did commit, the count moved, and the fence refuses the second attempt as any stale write. Once that runs out of time, the writer stops, and the delivery is retried as that error is.
 - **A `{ timeoutSeconds }` answer from a delivery whose lease already lapsed.** What Vercel Queues does with it is not verified. The message has a live delivery either way, and any later non-first delivery of the run re-sends what is missing.
 
 ### Event posting
@@ -504,6 +504,17 @@ A displaced write commits above its predicted slot, and that slot's event id the
 | anything else (`run_cancelled`, `attr_set`, `noop`) | never |
 
 The classification rules these out, so a hazard means a writer the classification missed. A hazard stops the writer's decisions (only outcomes of steps whose start committed still go out); the delivery sends what its writes owe, takes a fresh writer, reloads and replays from cold in the same delivery with run-ahead off for the rest of it. `MAX_RUN_AHEAD_RESTARTS` (1) bounds the restarts, and a stop past it hands the message off. A hazard stop detects a classification gap rather than recovering from one: a coalesced run-ahead group may already have committed decisions made without the event, so it is logged at error level with `possibleLogCorruption: true`. A stop can also run a body twice, when the body started ahead of a speculative creation the stop refused; a `maxRetries: 0` step never starts ahead, so it is never one of them (see [Known limitations](#known-limitations)).
+
+#### Draining after a World error
+
+Any failed call to the World makes a drain due (`InBandWriter.drainDue`): a write's failed attempt (a definite refusal included), an incremental read that ran out of time, a live-feed poll that failed, a push subscription that went down. While one is due, the delivery decides nothing ahead of its writes:
+
+- **Before the next pass and before a suspension is handled**, both engines wait until every write queued in the writer has settled, speculative ones included, and also those queued meanwhile (`InBandWriter.drain`). Inline bodies already running keep running, and their outcomes join the queue when they return. The wait is not charged to the replay budget.
+- **A suspension decided while a drain came due** is not handled if anything was in flight: the writes' answers may bring events the pass did not see, so the node engine replays cold once they settle, and the QuickJS engine starts its turn over.
+- **No body starts ahead of its start** while a drain is due: a body set up then waits for its `step_started` to commit, as on the awaited path.
+- **A write whose outcome is unknown** (a 5xx, a transport error or timeout) is sent again with the same count, after a backoff from 250 ms doubling to 4 s (or the World's `retryAfter`), while every later write waits behind it. A 429 or another 4xx is a definite answer and is not sent again; world-vercel has already waited out a 429. This is safe because of the fence: a second attempt of a write that did commit carries a stale count and is refused as superseded, and the delivery stands down as on any refusal.
+
+So a World that recovers within the window finds the queue it failed on intact: the bodies that ran have their outcomes committed, and no body started on a decision the World never took. One that does not recover stops the writer, and the delivery ends as before. A first attempt that committed but lost its answer still costs a redelivery: the writer does not read the log to adopt it. The `workflow.execute` span counts these as `workflow.world_errors`, `workflow.world_errors.write_resends`, `workflow.world_errors.writes_recovered`, `workflow.world_errors.drains` and `workflow.world_errors.drain_ms`.
 
 #### A clean run-ahead
 
@@ -1258,7 +1269,7 @@ The in-band writer and the consume-after-commit rule are under [Event posting](#
 
 - **Idempotent replay.** A write answered at a slot the writer already knew allocated nothing. Without an `allocated` from the World, the writer assumes 1 per create and the whole block per batch, less items answered at known slots.
 - **Per-item batch failure.** A failed item leaves a hole the World seals as a `noop`; the next replay re-derives the event and writes it again. A 429 or 410 on an inline step's creation-bearing start is that step's start refusal; any other 429, or a 5xx, fails the delivery.
-- **Unknown outcome.** A transport error or 5xx may have allocated, so the writer stops for good and the delivery is retried from a fresh load. After a non-fence 4xx the writer keeps its count; if world-vercel allocated a slot anyway, the next in-band write is refused with 412 and the delivery stands down with a redelivery.
+- **Unknown outcome.** A transport error or 5xx may have allocated. The writer sends the write again with the same count for up to `IN_BAND_WRITE_RESEND_WINDOW_MS` (60 s) after its first failure, never past the invocation's deadline less `WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS`, and holds every later write behind it; a first attempt that did commit makes the fence refuse the second. Once the window runs out, the writer stops for good and the delivery is retried from a fresh load. After a non-fence 4xx the writer keeps its count; if world-vercel allocated a slot anyway, the next in-band write is refused with 412 and the delivery stands down with a redelivery.
 - **No snapshot.** A write before any snapshot fails without reaching the World; a non-empty log without a snapshot fails the run with a World contract error instead of writing unfenced.
 - **Thin or truncated reports.** A response without the payload gets `eventData` filled from what was sent. `hasMore`, or an own write more than one slot above everything held, marks the log behind, and the next pass reloads instead of merging across a hole.
 - **A World that rewrites `occurredAt`.** A speculative write stored at another time stops the delivery and turns run-ahead off for that World for the rest of the process.

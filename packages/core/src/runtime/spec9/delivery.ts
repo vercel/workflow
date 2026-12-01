@@ -88,6 +88,7 @@ import {
   getReplayDivergenceMaxRetries,
   getRunAheadDepth,
   getRunAheadWaitWindowEndMs,
+  IN_BAND_WRITE_RESEND_WINDOW_MS,
   isOptimisticInlineStartExplicitlyDisabled,
   isTurboEnabled,
   isTurboFirstDeliveryAgeAdmitted,
@@ -186,9 +187,11 @@ import {
 } from './fence-refusals.js';
 import {
   InBandWriter,
+  newWorldErrorStats,
   OrchestratorSupersededError,
   RESILIENT_START_SNAPSHOT,
   requireLoadSnapshot,
+  worldErrorSpanAttributes,
 } from './in-band-writer.js';
 import {
   getOrchestratorFeedPollIntervalMs,
@@ -498,6 +501,13 @@ async function runDelivery(
     world,
     invocationStartTime
   );
+  // An in-band write is sent again after a retryable World error only while
+  // the invocation has time left to end the delivery once it gives up.
+  const runtimeDeadlineMs = (await world.getRuntimeDeadline?.())?.getTime();
+  const writeResendDeadlineMs =
+    runtimeDeadlineMs === undefined || Number.isNaN(runtimeDeadlineMs)
+      ? undefined
+      : runtimeDeadlineMs - getInlineStepDeadlineMarginMs();
   let loopIteration = 0;
   // Hooks whose force-claim victim wake this invocation has
   // already sent (its own forced creations, and the replay's
@@ -682,9 +692,21 @@ async function runDelivery(
   // writer, which marks it in-band, carries the fence count
   // taken from the delivery's full log load, and stops the
   // delivery for good once the World refuses it as
-  // superseded. A run-ahead restart takes a fresh one.
+  // superseded. It sends a write again after a retryable
+  // World error, holding every later write behind it, and
+  // any World error makes a drain due (see `InBandWriter`).
+  // A run-ahead restart takes a fresh one.
+  const worldErrorStats = newWorldErrorStats();
   const newWriter = (): InBandWriter => {
-    const created = new InBandWriter(world, runId);
+    const created = new InBandWriter(world, runId, {
+      resend: {
+        windowMs: IN_BAND_WRITE_RESEND_WINDOW_MS,
+        ...(writeResendDeadlineMs !== undefined
+          ? { deadlineMs: writeResendDeadlineMs }
+          : {}),
+      },
+      stats: worldErrorStats,
+    });
     created.onAccepted = noteCommitted;
     return created;
   };
@@ -1117,6 +1139,7 @@ async function runDelivery(
         timeoutMs: getOrchestratorReadTimeoutMs(),
         label: 'Incremental event log read',
         runId,
+        onTimeout: (error) => writer.noteWorldError(error),
       }
     );
     // The writer predicts speculative slots from the
@@ -2569,6 +2592,7 @@ async function runDelivery(
         },
         // Ends a linger waiting on a push that will not come.
         onFeedDown: notifyProgress,
+        onWorldError: (error) => writer.noteWorldError(error),
       });
       liveFeed.start();
       // Without a push, the poll's backoff starts over on each write of
@@ -2978,6 +3002,40 @@ async function runDelivery(
           [...speculationsBySlot.values()].map((s) => s.settled)
         );
       }
+    }
+    /**
+     * Called when a call to the World failed since the last
+     * drain (`writer.drainDue`), before the next pass replays
+     * and before a suspension is handled: every write queued
+     * in the writer settles, speculative ones included, also
+     * those inline bodies still running queue meanwhile (a
+     * write the World failed is sent again, see
+     * `InBandWriter`). Nothing is decided ahead of the writes
+     * of a World that is failing, so when it recovers as few
+     * decisions as possible were made from writes it never
+     * took, and as few bodies run again. Not charged to the
+     * replay budget. Resolves whether anything was in flight
+     * when it began.
+     */
+    async function drainAfterWorldError(): Promise<boolean> {
+      const hadWork = writer.hasQueuedWork || speculationsBySlot.size > 0;
+      runtimeLogger.info(
+        'World error; draining queued in-band writes before deciding more',
+        {
+          workflowRunId: runId,
+          queuedWrites: writer.hasQueuedWork,
+          speculativeWrites: speculationsBySlot.size,
+          inlineStepsRunning: inFlight.size,
+        }
+      );
+      replayBudget.pause();
+      try {
+        await writer.drain(settleRunAhead);
+      } finally {
+        replayBudget.resume();
+      }
+      span?.setAttributes(worldErrorSpanAttributes(worldErrorStats));
+      return hadWork;
     }
     /**
      * Drains run-ahead before a decision that must not be
@@ -3544,6 +3602,7 @@ async function runDelivery(
 
         let replayStart = 0;
         try {
+          if (writer.drainDue) await drainAfterWorldError();
           await repairRunAheadIfDue();
           flushPending();
           // A write folded in just now can have committed where
@@ -3814,6 +3873,15 @@ async function runDelivery(
             runtimeLogger.debug(suspensionMessage);
           }
 
+          // A World error during the pass: what it decided
+          // may rest on writes that had not committed, and
+          // their answers may bring events it has not seen.
+          // Once they settle, a cold pass decides again.
+          if (writer.drainDue && (await drainAfterWorldError())) {
+            session = null;
+            pendingRebase = undefined;
+            continue;
+          }
           const outcome = await handleOrchestratorSuspension(
             suspension,
             workflowRun,
@@ -4806,8 +4874,12 @@ async function runDelivery(
                   ? { startRefusal: step.startRefusal }
                   : {}),
                 // Turbo: optimistic for a step's first
-                // attempt while turbo still allows it.
-                forceOptimisticStart: optimistic && step.attempt === 1,
+                // attempt while turbo still allows it. Not
+                // while a drain is due: a World that just
+                // failed may not take the start, and a body
+                // that waits for it never runs without one.
+                forceOptimisticStart:
+                  optimistic && step.attempt === 1 && !writer.drainDue,
                 ...(runReadyBarrier ? { runReadyBarrier } : {}),
                 ...(step.startAfter ? { startAfter: step.startAfter } : {}),
                 beforeBody: () => writer.assertActive(),
