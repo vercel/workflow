@@ -1236,6 +1236,86 @@ describe('executeStep — turbo run-ready barrier on the awaited start', () => {
   });
 });
 
+describe('executeStep — thrown rejected promise under optimistic start', () => {
+  afterEach(() => {
+    counter += 1;
+    vi.restoreAllMocks();
+  });
+
+  // The catch block awaits the optimistic claim before it reads a thrown
+  // promise's reason; an already rejected promise must not be reported as an
+  // unhandled rejection in that window.
+  it('records the retry without an unhandled rejection', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.prependListener('unhandledRejection', onUnhandled);
+    try {
+      const world = makeWorld();
+      const stepName = uniqueStepName();
+      const stepId = `step_${ulid()}`;
+      const runInput = await dehydrateStepArguments([], 'run', undefined);
+      const created = await world.events.create(null, {
+        eventType: 'run_created',
+        specVersion: SPEC8_EVENT_SPEC_VERSION,
+        eventData: {
+          deploymentId: 'dpl_test',
+          workflowName: 'wf',
+          input: runInput,
+        },
+      });
+      const runId = created.run!.runId;
+      await world.events.create(runId, {
+        eventType: 'run_started',
+        specVersion: SPEC8_EVENT_SPEC_VERSION,
+        eventData: {},
+      } as never);
+      const input = await dehydrateStepArguments(
+        { args: [], closureVars: undefined, thisVal: undefined },
+        runId,
+        undefined
+      );
+      registerStepFunction(stepName, async () => {
+        throw Promise.reject(new Error('invalid json body'));
+      });
+      // Holds the optimistic step_started across a timer, like a network
+      // write, so the catch block yields to the event loop before it reads
+      // the thrown promise.
+      const create = world.events.create.bind(world.events);
+      vi.spyOn(world.events, 'create').mockImplementation(async (...args) => {
+        if (args[1].eventType === 'step_started') {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        return create(...args);
+      });
+
+      const result = await executeStep({
+        world,
+        workflowRunId: runId,
+        workflowName: 'wf',
+        workflowStartedAt: Date.now(),
+        stepId,
+        stepName,
+        lazyStepInput: input,
+        forceOptimisticStart: true,
+        authoritativeAttempt: 1,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(result.type).toBe('retry');
+      expect(unhandled).toEqual([]);
+      const [retrying] = await eventsFor(world, runId, stepId, 'step_retrying');
+      const hydrated = (await hydrateStepError(
+        (retrying as { eventData: { error: unknown } }).eventData.error,
+        runId,
+        undefined
+      )) as Error;
+      expect(hydrated.message).toBe('invalid json body');
+    } finally {
+      process.removeListener('unhandledRejection', onUnhandled);
+    }
+  });
+});
+
 describe('executeStep — unserializable-argument placeholder guard', () => {
   afterEach(() => {
     counter += 1;
@@ -1520,6 +1600,26 @@ describe('executeStep — thrown errors with a read-only stack', () => {
     const { world, runId, stepId, result } = await runThrowingStep(
       () => new Error('upstream returned 503', { cause: new ApiResponse() })
     );
+
+    expect(result.type).toBe('retry');
+    const hydrated = await hydratedErrorOf(
+      world,
+      runId,
+      stepId,
+      'step_retrying'
+    );
+    expect(hydrated.message).toBe('upstream returned 503');
+    expect((hydrated.cause as Error).message).toBe('{"status":503}');
+  });
+
+  it('records the reason of a rejected promise when its cause cannot be serialized', async () => {
+    const { world, runId, stepId, result } = await runThrowingStep(() => {
+      const thrown = Promise.reject(
+        new Error('upstream returned 503', { cause: new ApiResponse() })
+      );
+      thrown.catch(() => {});
+      return thrown;
+    });
 
     expect(result.type).toBe('retry');
     const hydrated = await hydratedErrorOf(

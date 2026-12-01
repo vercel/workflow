@@ -1109,6 +1109,26 @@ describe('executeStep — thrown errors with a read-only stack', () => {
     expect((hydrated.cause as Error).message).toBe('{"status":503}');
   });
 
+  it('records the reason of a rejected promise when its cause cannot be serialized', async () => {
+    const { world, runId, stepId, result } = await runThrowingStep(() => {
+      const thrown = Promise.reject(
+        new Error('upstream returned 503', { cause: new ApiResponse() })
+      );
+      thrown.catch(() => {});
+      return thrown;
+    });
+
+    expect(result.type).toBe('retry');
+    const hydrated = await hydratedErrorOf(
+      world,
+      runId,
+      stepId,
+      'step_retrying'
+    );
+    expect(hydrated.message).toBe('upstream returned 503');
+    expect((hydrated.cause as Error).message).toBe('{"status":503}');
+  });
+
   it('records a fatal failure when the cause cannot be serialized', async () => {
     const { world, runId, stepId, result } = await runThrowingStep(() =>
       Object.assign(new FatalError('rejected by upstream'), {

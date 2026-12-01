@@ -54,7 +54,9 @@ import {
   getErrorMessage,
   getErrorName,
   getErrorStack,
+  markThrownPromiseHandled,
   type NormalizedUnknownError,
+  normalizeSyncError,
   normalizeUnknownError,
   promoteAbortErrorToFatal,
   toPlainError,
@@ -1319,6 +1321,7 @@ export async function executeStep(
         await Promise.all(preCompletionOps).catch(() => {});
       }
     } catch (err: unknown) {
+      markThrownPromiseHandled(err);
       // The run's log could not be read to rebuild this step's frozen state
       // input: retry the delivery, not the user's step (its body has not run).
       if (WorkflowStateRecoveryError.is(err)) throw err;
@@ -1354,6 +1357,13 @@ export async function executeStep(
         'unwrapped' in normalizedError
           ? promoteAbortErrorToFatal(normalizedError.unwrapped)
           : effectiveErr;
+      // Describes `thrown` itself: for a thrown thenable `normalizedError`
+      // describes it as `Promise rejection: <reason>`, but the event records
+      // the reason.
+      const thrownFallback: NormalizedUnknownError = {
+        ...normalizeSyncError(thrown),
+        stack: normalizedStack,
+      };
 
       const dehydrateFailure = async (
         value: unknown,
@@ -1434,10 +1444,7 @@ export async function executeStep(
               correlationId: stepId,
               eventData: {
                 stepName,
-                error: await dehydrateFailure(thrown, {
-                  ...normalizedError,
-                  stack: normalizedStack,
-                }),
+                error: await dehydrateFailure(thrown, thrownFallback),
                 ...latencyEventData,
               },
             },
@@ -1566,10 +1573,7 @@ export async function executeStep(
           correlationId: stepId,
           eventData: {
             stepName,
-            error: await dehydrateFailure(thrown, {
-              ...normalizedError,
-              stack: normalizedStack,
-            }),
+            error: await dehydrateFailure(thrown, thrownFallback),
             ...(RetryableError.is(thrown) && { retryAfter: thrown.retryAfter }),
           },
         });

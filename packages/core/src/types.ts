@@ -211,7 +211,11 @@ function describeValue(v: unknown): string {
   }
 }
 
-function normalizeSyncError(v: unknown): NormalizedUnknownError {
+/**
+ * Describes a thrown value as it is, without settling a thenable: for a
+ * thenable, {@link normalizeUnknownError} describes its settled reason instead.
+ */
+export function normalizeSyncError(v: unknown): NormalizedUnknownError {
   if (types.isNativeError(v)) {
     const name = readProperty(v, 'name');
     const message = readProperty(v, 'message');
@@ -288,6 +292,20 @@ function promiseRejection(message: string): NormalizedUnknownError {
     stack: '',
   };
   return { ...normalized, unwrapped: toPlainError(undefined, normalized) };
+}
+
+/**
+ * Gives a thrown native promise a rejection handler. A step's `catch` can await
+ * I/O (an optimistic start's claim, pre-completion ops) before
+ * {@link normalizeUnknownError} reads the reason, and a promise still rejected
+ * without a handler at that point is reported as an `unhandledRejection`,
+ * which ends the process. Other thenables are left alone: calling their `then`
+ * here would run user code outside the bounded settle.
+ */
+export function markThrownPromiseHandled(value: unknown): void {
+  if (types.isPromise(value)) {
+    Promise.prototype.then.call(value, undefined, () => {});
+  }
 }
 
 /**
