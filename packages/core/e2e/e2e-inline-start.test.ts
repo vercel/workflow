@@ -325,7 +325,7 @@ describe
     );
 
     test(
-      'resumeHook wakes the run in the calling route, once',
+      'resumeHook wakes the run in the same-region calling request, once',
       { timeout: 240_000 },
       async () => {
         const token = `inline-resume-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -348,7 +348,16 @@ describe
         await sleep(5_000);
         // Until the hook exists the route answers with the resume's
         // not-found error.
-        let resumed: { instance: string; resumedAt: number } | undefined;
+        let resumed:
+          | {
+              runId: string;
+              instance: string;
+              requestId: string | null;
+              region: string | null;
+              traceId?: string;
+              resumedAt: number;
+            }
+          | undefined;
         let lastError: unknown;
         for (let i = 0; i < 60 && !resumed; i++) {
           try {
@@ -359,6 +368,7 @@ describe
           }
         }
         expect(resumed, String(lastError)).toBeDefined();
+        expect(resumed?.runId).toBe(started.runId);
         const read = await readRun<{ resumedAt: number; steps: StepReport[] }>(
           started.runId
         );
@@ -367,8 +377,19 @@ describe
           steps: StepReport[];
         };
         const after = value.steps[1];
-        const inline = after?.instance === resumed?.instance;
-        if (expectInline) expect(inline).toBe(true);
+        const inline =
+          after?.requestId != null && after.requestId === resumed?.requestId;
+        if (expectInline) {
+          // The fixture routes are pinned together. A cross-region resume
+          // correctly queues and cannot prove the inline path under test.
+          expect(started.region).toBe('iad1');
+          expect(resumed?.region).toBe(started.region);
+          expect(resumed?.requestId).toBeTruthy();
+          expect(
+            inline,
+            JSON.stringify({ runId: started.runId, resume: resumed, after })
+          ).toBe(true);
+        }
         const log = eventLog(read);
         expectEachStepOnce(log, value.steps);
         expect(log.types.filter((t) => t === 'hook_received')).toHaveLength(1);

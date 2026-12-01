@@ -40,6 +40,8 @@ metadata for unused mutation responses. Runtime spans record
 
 Backend connection failures and interrupted event streams follow existing retry policies, including failures with unrecognized error codes. Repeated HTTP/2 session failures rebuild the shared events connection pool. Invalid backend URL protocols, embedded credentials, Fetch-blocked ports, and unsupported request headers fail immediately. Interrupted event writes retain their existing in-process retries; caller cancellations are excluded.
 
+With `DEBUG` set, failed-request curl diagnostics omit authorization, cookie, Vercel OIDC/protection and private backend URL headers.
+
 See [Backend connection failures](https://workflow-sdk.dev/docs/foundations/errors-and-retries#backend-connection-failures) for retry behavior and diagnostics.
 
 ## Events channel

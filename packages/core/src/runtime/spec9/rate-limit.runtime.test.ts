@@ -409,16 +409,25 @@ describe.each(
     const skewMs = 60;
     let refused = 0;
     const attempted = new Set<number>();
+    const attempts: {
+      slot: number;
+      requestId: string | undefined;
+      completedDeliveries: number;
+      refused: boolean;
+    }[] = [];
     let held: AppendOnlyWorld | undefined;
     const { world } = await setupOrchestratorRun(
       halfSecond,
       [3],
       {
         runSpecVersion: SPEC_VERSION_RATE_LIMITS,
-        beforeCreate: (data: {
-          eventType: string;
-          eventData?: { createdSlot?: number };
-        }) => {
+        beforeCreate: (
+          data: {
+            eventType: string;
+            eventData?: { createdSlot?: number };
+          },
+          params
+        ) => {
           const slot = data.eventData?.createdSlot;
           if (data.eventType !== 'rate_acquired' || slot === undefined) return;
           const created = held?.events.find(
@@ -429,7 +438,14 @@ describe.each(
           ).getTime();
           const first = !attempted.has(slot);
           attempted.add(slot);
-          if (first || Date.now() - skewMs < acquireAt) {
+          const tooEarly = first || Date.now() - skewMs < acquireAt;
+          attempts.push({
+            slot,
+            requestId: params?.requestId,
+            completedDeliveries: held?.deliveries.length ?? -1,
+            refused: tooEarly,
+          });
+          if (tooEarly) {
             refused++;
             throw new TooEarlyError('not due by the World clock', {
               retryAfter: 1,
@@ -443,13 +459,39 @@ describe.each(
     await world.runOnClock();
 
     expect(eventsOf(world, 'run_completed')).toHaveLength(1);
-    expect(refused).toBeGreaterThan(0);
-    for (const event of eventsOf(world, 'rate_acquired').slice(1)) {
+    expect(await runResult(world)).toHaveLength(3);
+    const acquired = eventsOf(world, 'rate_acquired');
+    expect(acquired).toHaveLength(3);
+    const waited = acquired.slice(1);
+    expect(refused).toBeGreaterThanOrEqual(waited.length);
+    const firstRequestId = world.creates.find(
+      ({ event }) => event.eventType === 'run_started'
+    )?.params?.requestId;
+    expect(firstRequestId).toBeTypeOf('string');
+    // runOnClock delivers serially. Every refused and successful write must
+    // happen before its first delivery returns, proving the retries stayed
+    // in process. Backstop timers may still be delivered after completion.
+    expect(attempts.every((attempt) => attempt.completedDeliveries === 0)).toBe(
+      true
+    );
+    // Node forwards the real create request ID; QuickJS omits it. Any ID
+    // that is forwarded must identify the same initial delivery.
+    for (const attempt of attempts) {
+      if (attempt.requestId !== undefined) {
+        expect(attempt.requestId).toBe(firstRequestId);
+      }
+    }
+    for (const event of waited) {
+      const tries = attempts.filter(
+        (attempt) => attempt.slot === dataOf(event)?.createdSlot
+      );
+      expect(tries.length).toBeGreaterThanOrEqual(2);
+      expect(tries[0]?.refused).toBe(true);
+      expect(tries.at(-1)?.refused).toBe(false);
       const slot = new Date(dataOf(event)?.acquireAt as Date).getTime();
       const lateMs = event.createdAt.getTime() - slot;
-      // Retried in process, not a whole-second queue timer later.
+      // The World never accepts before its clock reaches the reserved slot.
       expect(lateMs).toBeGreaterThanOrEqual(skewMs);
-      expect(lateMs).toBeLessThan(400);
     }
   }, 60_000);
 

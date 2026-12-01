@@ -23,12 +23,6 @@ function context(): WorkflowOrchestratorContext & {
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
-/** Lets `ms` pass without setting a timer of its own. */
-async function elapse(ms: number): Promise<void> {
-  const until = Date.now() + ms;
-  while (Date.now() < until) await tick();
-}
-
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -64,28 +58,46 @@ describe('scheduleWorkflowSuspension', () => {
   });
 
   it('ends the poll of a past generation without waiting for idle', async () => {
-    const ctx = context();
-    // Not idle: a delivery is in flight.
-    ctx.pendingDeliveries = 1;
-    scheduleWorkflowSuspension(ctx);
-    // Let it poll a few times.
-    const polling = vi.spyOn(globalThis, 'setTimeout');
-    await elapse(20);
-    expect(polling).toHaveBeenCalled();
-    polling.mockRestore();
-    ctx.suspensionGeneration++;
-    // One more poll observes the new generation and stops.
-    await elapse(20);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const timers = vi.spyOn(globalThis, 'setTimeout');
-    await elapse(20);
-    expect(timers).not.toHaveBeenCalled();
-    timers.mockRestore();
+    try {
+      const ctx = context();
+      // Not idle: a delivery is in flight. Signals share one pending poll.
+      ctx.pendingDeliveries = 1;
+      for (let i = 0; i < 50; i++) scheduleWorkflowSuspension(ctx);
+      expect(timers).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(1);
 
-    // The new generation's signal gets its own poll, which raises once idle.
-    scheduleWorkflowSuspension(ctx);
-    ctx.pendingDeliveries = 0;
-    await vi.waitFor(() =>
-      expect(ctx.onWorkflowError).toHaveBeenCalledTimes(1)
-    );
+      vi.runOnlyPendingTimers();
+      await ctx.promiseQueue;
+      expect(timers).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(ctx.onWorkflowError).not.toHaveBeenCalled();
+
+      ctx.suspensionGeneration++;
+      // The next poll observes the new generation and ends, even though the
+      // delivery is still in flight. It schedules no replacement timer.
+      vi.runOnlyPendingTimers();
+      await ctx.promiseQueue;
+      expect(ctx.suspensionPollGeneration).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(20);
+      expect(timers).toHaveBeenCalledTimes(2);
+      expect(ctx.onWorkflowError).not.toHaveBeenCalled();
+
+      // The new generation's signal gets its own poll and raises once idle.
+      scheduleWorkflowSuspension(ctx);
+      expect(vi.getTimerCount()).toBe(1);
+      ctx.pendingDeliveries = 0;
+      vi.runOnlyPendingTimers();
+      expect(ctx.onWorkflowError).toHaveBeenCalledTimes(1);
+      expect(ctx.onWorkflowError.mock.calls[0]?.[0]).toBeInstanceOf(
+        WorkflowSuspension
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      timers.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
