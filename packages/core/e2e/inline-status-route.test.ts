@@ -10,12 +10,12 @@ const mocks = vi.hoisted(() => ({
 
 // The workbench resolves its own workspace dependency. Core has no `workflow`
 // dependency, so mock the export targets instead of a bare name from core.
-vi.mock('../../../workflow/dist/api.js', () => ({ getRun: mocks.getRun }));
-vi.mock('../../../workflow/dist/runtime.js', () => ({
+vi.mock('../../workflow/dist/api.js', () => ({ getRun: mocks.getRun }));
+vi.mock('../../workflow/dist/runtime.js', () => ({
   getWorld: mocks.getWorld,
 }));
 
-import { GET } from '../../../../workbench/nextjs-turbopack/app/api/inline-start/run/[runId]/route.js';
+import { GET } from '../../../workbench/nextjs-turbopack/app/api/inline-start/run/[runId]/route.js';
 
 const runId = 'wrun_inline_status_test';
 const pending = { status: 'running', completedAt: undefined };
