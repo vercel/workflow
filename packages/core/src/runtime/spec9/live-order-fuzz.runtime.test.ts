@@ -1,7 +1,8 @@
 // Randomized runs of an agent-shaped workflow on a World that stores
 // `consumedThrough` (`./consumption-order.ts`): a pump awaits an inbox hook
 // for the whole run and aborts a controller on payloads, while the main loop
-// runs steps, fan-outs, races, sleeps and at-most-once steps. Another writer
+// runs steps, fan-outs (partly in other invocations), races, sleeps and
+// at-most-once steps. Another writer
 // resumes the hook at random times. Each run is compared with a cold replay
 // of its committed log: same result (which records when the workflow saw
 // each payload and what its clock read), no body run twice, none unrecorded.
@@ -202,9 +203,18 @@ function rng(seed: number) {
   };
 }
 
-async function coldReplay(world: AppendOnlyWorld) {
+async function coldReplay(world: AppendOnlyWorld, onQuickJS = false) {
   const cold = new AppendOnlyWorld();
-  const run = await world.asWorld().runs.get(world.events[0]!.runId);
+  const liveRun = await world.asWorld().runs.get(world.events[0]!.runId);
+  const run = onQuickJS
+    ? {
+        ...liveRun,
+        executionContext: {
+          ...liveRun.executionContext,
+          workflowVm: 'quickjs',
+        },
+      }
+    : liveRun;
   const terminal = world.events.findIndex(
     (event) => event.eventType === 'run_completed'
   );
@@ -220,7 +230,7 @@ beforeEach(() => {
   bodies = [];
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   vi.stubEnv('VERCEL_URL', 'live-order-fuzz.example.test');
-  // The workflow keeps an `AbortController` open, so the app-wide default.
+  // Every run allows speculative decisions.
   vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
 });
 afterEach(() => {
@@ -269,8 +279,16 @@ describe('live-order fuzz', () => {
       // run's input, and the delivery starts bodies before `run_started`
       // and their creations commit (turbo).
       const turbo = pick(3) === 0;
+      // How many steps of a fan-out run inline; the rest go to other
+      // invocations, whose outcomes are another writer's.
+      const maxInline = 1 + pick(3);
+      vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', String(maxInline));
+      // Replays on the other engine too: QuickJS reads the marks.
+      const replayOnQuickJS = pick(4) === 0;
       const config = {
         turbo,
+        maxInline,
+        replayOnQuickJS,
         round,
         plan,
         payloads,
@@ -363,7 +381,7 @@ describe('live-order fuzz', () => {
       let coldResult: unknown;
       let coldFailed = 0;
       if (completed) {
-        cold = await coldReplay(world);
+        cold = await coldReplay(world, replayOnQuickJS);
         coldFailed = eventsOf(cold, 'run_failed').length;
         coldResult =
           eventsOf(cold, 'run_completed').length > 0
@@ -380,12 +398,25 @@ describe('live-order fuzz', () => {
       summary.moved += moved;
       summary.stops += stops;
       const violations = orderViolations(world.events);
+      // The node engine replays to the same result, clock readings included.
+      // QuickJS keeps another clock (it advances on every event it reads)
+      // and delivers a payload that trails the workflow's last step before
+      // the result is taken, on any log. What must match there is the path:
+      // the same steps, and the payloads the live run saw, in its order.
+      const sameResult = replayOnQuickJS
+        ? Array.isArray(live) &&
+          Array.isArray(coldResult) &&
+          coldResult[0] === live[0] &&
+          JSON.stringify(
+            (coldResult[1] as unknown[]).slice(0, (live[1] as unknown[]).length)
+          ) === JSON.stringify(live[1])
+        : JSON.stringify(coldResult) === JSON.stringify(live);
       const bad =
         violations.length > 0 ||
         liveFailed > 0 ||
         !completed ||
         coldFailed > 0 ||
-        JSON.stringify(coldResult) !== JSON.stringify(live) ||
+        !sameResult ||
         corruption > 0 ||
         new Set(started).size !== started.length ||
         liveBodies !== new Set(started).size ||

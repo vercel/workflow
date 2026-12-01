@@ -152,13 +152,6 @@ export interface OutOfBandObservation {
   /** Open `AbortController` system hooks: always path-changing. */
   abortSignalHookCount: number;
   /**
-   * Open hooks that would be path-changing (awaited, of unknown observation,
-   * or an `AbortController`'s) and allow speculative decisions: counted in
-   * none of the three counts above. A boundary that is inert with one of
-   * these open relies on `consumedThrough`.
-   */
-  speculativeHookCount: number;
-  /**
    * Open SDK-internal hooks of any kind (`AbortController` signals and the
    * child-run completion hook), for telemetry. A superset of
    * {@link abortSignalHookCount}. The completion hook is path-changing only
@@ -176,7 +169,9 @@ export interface OutOfBandObservation {
   waitDue: boolean;
   /**
    * No writer this classification can see is able to append an event that
-   * changes the decisions this suspension leads to. A second orchestrator is
+   * changes the decisions this suspension leads to, or the run allows
+   * speculative decisions and replay follows the order the live run
+   * consumed its log in (`speculativeDecisions`). A second orchestrator is
    * excluded by the in-band fence, and `run.wakeUp()` by writing in-band on
    * single-orchestrator runs; see the module documentation.
    */
@@ -210,20 +205,19 @@ export function observeOutOfBandWriters(input: {
   /** Whether an open wait is due within run-ahead's wait window (`getRunAheadWaitWindowEndMs`). */
   waitDue: boolean;
   /**
-   * Hooks that allow speculative decisions (`allowSpeculativeDecisions`, or
-   * the app-wide default), where the run's writes carry `consumedThrough`:
-   * a replay consumes such a hook's event where the live run did
-   * (`spec9/consumption-order.ts`), so it does not make the boundary
-   * path-changing, whoever awaits it.
+   * The run allows speculative decisions and its run-ahead writes carry
+   * `consumedThrough`: a replay consumes another writer's event where the
+   * live run did (`spec9/consumption-order.ts`), so no hook, no step running
+   * elsewhere and no wait about to come due makes the boundary
+   * path-changing. The counts still say what was open.
    */
-  allowsSpeculativeDecisions?: (hook: QueueItem & { type: 'hook' }) => boolean;
+  speculativeDecisions?: boolean;
 }): OutOfBandObservation {
   let observedHookCount = 0;
   let unobservedHookCount = 0;
   let unknownHookCount = 0;
   let abortSignalHookCount = 0;
   let systemHookCount = 0;
-  let speculativeHookCount = 0;
   let externalStepCount = 0;
   for (const item of input.items) {
     if (item.type === 'step') {
@@ -235,13 +229,7 @@ export function observeOutOfBandWriters(input: {
     // A hook this suspension disposes is closed by its own write.
     if (item.type !== 'hook' || item.disposed) continue;
     if (item.isSystem) systemHookCount++;
-    const pathChanging =
-      isAlwaysObservedHook(item) ||
-      input.observedHookIds === undefined ||
-      input.observedHookIds.has(item.correlationId);
-    if (pathChanging && input.allowsSpeculativeDecisions?.(item) === true) {
-      speculativeHookCount++;
-    } else if (isAlwaysObservedHook(item)) {
+    if (isAlwaysObservedHook(item)) {
       // An `AbortController` hook: `signal.aborted` and abort listeners are
       // read synchronously, with no `then` to observe.
       abortSignalHookCount++;
@@ -261,12 +249,12 @@ export function observeOutOfBandWriters(input: {
     systemHookCount,
     externalStepCount,
     waitDue: input.waitDue,
-    speculativeHookCount,
     inert:
-      observedHookCount === 0 &&
-      unknownHookCount === 0 &&
-      abortSignalHookCount === 0 &&
-      externalStepCount === 0 &&
-      !input.waitDue,
+      input.speculativeDecisions === true ||
+      (observedHookCount === 0 &&
+        unknownHookCount === 0 &&
+        abortSignalHookCount === 0 &&
+        externalStepCount === 0 &&
+        !input.waitDue),
   };
 }

@@ -118,26 +118,22 @@ export function runAheadContextFor(input: {
     token: string;
     isSystem?: boolean;
     disposed?: boolean;
-    allowSpeculativeDecisions?: boolean;
   }[];
   observedHookIds: ReadonlySet<string> | undefined;
   selfStepIds: ReadonlySet<string>;
   /**
-   * Hooks that allow speculative decisions on a run whose writes carry
-   * `consumedThrough`: a replay consumes such a hook's event where the live
-   * run did (`./consumption-order.ts`), so it is not sensitive.
+   * The run allows speculative decisions and its writes carry
+   * `consumedThrough`: a replay consumes any other writer's event where the
+   * live run did (`./consumption-order.ts`), so no hook is sensitive.
    */
-  allowsSpeculativeDecisions?: (hook: {
-    correlationId: string;
-    token: string;
-    isSystem?: boolean;
-    allowSpeculativeDecisions?: boolean;
-  }) => boolean;
+  speculativeDecisions?: boolean;
 }): RunAheadContext {
   const sensitiveHookIds = new Set<string>();
+  if (input.speculativeDecisions) {
+    return { sensitiveHookIds, selfStepIds: input.selfStepIds };
+  }
   for (const hook of input.hookItems) {
     if (hook.disposed) continue;
-    if (input.allowsSpeculativeDecisions?.(hook) === true) continue;
     if (
       isAlwaysObservedHook(hook) ||
       input.observedHookIds === undefined ||

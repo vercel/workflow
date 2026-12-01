@@ -23,6 +23,7 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
+import { SPECULATIVE_DECISIONS_CONTEXT_KEY } from '../constants.js';
 import { setWorld } from '../world.js';
 import { consumptionOrder } from './consumption-order.js';
 
@@ -32,6 +33,8 @@ const TOKEN = 'lo-inbox';
 const SLOW_STEP_MS = 400;
 /** A remote World's round trip, so consecutive writes overlap. */
 const WRITE_MS = 20;
+/** A sleep that ends while a loop of steps with slow writes still runs. */
+const SLEEP_MS = 150;
 
 let currentWorld: AppendOnlyWorld | undefined;
 /** Step ids whose body ran. */
@@ -146,12 +149,23 @@ async function coldReplay(
     until?: number;
     map?: (event: Event) => Event;
     consumedThrough?: boolean;
+    /** Replay on this engine, whatever engine the run was lived on. */
+    engine?: 'node' | 'quickjs';
   } = {}
 ) {
   const cold = new AppendOnlyWorld(
     options.consumedThrough === false ? { consumedThrough: false } : {}
   );
-  const run = await world.asWorld().runs.get(world.events[0]!.runId);
+  const liveRun = await world.asWorld().runs.get(world.events[0]!.runId);
+  const run = options.engine
+    ? {
+        ...liveRun,
+        executionContext: {
+          ...liveRun.executionContext,
+          workflowVm: options.engine,
+        },
+      }
+    : liveRun;
   const terminal = world.events.findIndex(
     (event) => event.eventType === 'run_completed'
   );
@@ -237,129 +251,178 @@ afterEach(() => {
   currentWorld = undefined;
 });
 
-// A workflow that awaits its inbox hook for the whole run, with no
-// `AbortController`. `flagged` sets `allowSpeculativeDecisions` on the hook;
-// `warmup` steps run before the hook exists.
-const inboxWorkflow = `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("lo_effect");
+// How a run comes to allow speculative decisions, and what that covers.
+describe('a run that allows speculative decisions (node engine)', () => {
+  /** A step whose outcome another invocation writes. */
+  const BACKGROUND = 'lo_background';
+  registerStepFunction(BACKGROUND, async () => 'background');
+
+  // `kind` picks what is open beside the loop of inline steps: the pump's
+  // awaited hook and `AbortController`, a step another invocation runs, or
+  // a sleep that ends while the loop runs.
+  const besideWorkflow = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
+  const step = useStep("lo_effect"), background = useStep(${JSON.stringify(BACKGROUND)});
   const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
-  async function workflow(limit, flagged, warmup, withController) {
-    let n = 0;
-    for (let i = 0; i < warmup; i++) n = await step(n);
-    const hook = createHook({ token: ${JSON.stringify(TOKEN)}, allowSpeculativeDecisions: flagged });
-    const controller = withController ? new AbortController() : undefined;
+  const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
+  async function workflow(kind, limit) {
     let stop = false;
-    const got = [];
-    (async () => {
-      for await (const payload of hook) { got.push(payload.id); stop = true; }
-    })();
+    const seen = [];
+    const done = (what) => { seen.push(what); stop = true; };
+    let first;
+    if (kind === "hook") {
+      const hook = createHook({ token: ${JSON.stringify(TOKEN)} });
+      const controller = new AbortController();
+      (async () => { for await (const payload of hook) { controller.abort(); done(payload.id); } })();
+    } else if (kind === "sleep") {
+      sleep(${JSON.stringify(`${SLEEP_MS}ms`)}).then(() => done("slept"));
+    } else {
+      // Created with the loop's first step: one of the two runs elsewhere.
+      first = step(0);
+      background().then(done);
+    }
+    let n = first ? await first : 0;
     while (!stop && n < limit) n = await step(n);
-    return [n, got, controller ? controller.signal.aborted : null];
+    return [n, seen];
   }${registerWorkflow()}`;
 
-describe('allowSpeculativeDecisions on a hook (node engine)', () => {
   async function run(
-    args: [
-      limit: number,
-      flagged: boolean,
-      warmup: number,
-      controller: boolean,
-    ],
-    injectAfter: number
+    kind: 'hook' | 'background' | 'sleep',
+    options: { stamp?: boolean; replayOn?: 'quickjs' } = {}
   ) {
     const info = vi.spyOn(runtimeLogger, 'info');
     const error = vi.spyOn(console, 'error');
+    // One inline step at a time, so the second step of the first boundary
+    // goes to another invocation.
+    if (kind === 'background') vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', '1');
     let injected = false;
-    const { world, runId } = await setupOrchestratorRun(inboxWorkflow, args, {
-      async beforeCreate(data: { eventType: string }) {
-        if (data.eventType !== 'step_completed') return;
-        await new Promise((r) => setTimeout(r, WRITE_MS));
-        if (
-          !injected &&
-          inboxHookId(world) !== undefined &&
-          eventsOf(world, 'step_completed').length >= injectAfter
-        ) {
+    const { world, runId, start } = await setupOrchestratorRun(
+      besideWorkflow,
+      [kind, 50],
+      {
+        async beforeCreate(data: { eventType: string }) {
+          if (data.eventType !== 'step_completed') return;
+          await new Promise((r) => setTimeout(r, WRITE_MS));
+          if (injected || eventsOf(world, 'step_completed').length < 3) return;
           injected = true;
-          await resumeInbox(world, runId, 'm1');
-        }
-      },
-    });
+          if (kind === 'hook') await resumeInbox(world, runId, 'm1');
+          if (kind === 'background') {
+            // The other invocation's writes, while outcomes are in flight.
+            const created = world.events.find(
+              (e) =>
+                e.eventType === 'step_created' &&
+                dataOf(e)?.stepName === BACKGROUND
+            );
+            expect(created).toBeDefined();
+            for (const eventType of ['step_started', 'step_completed']) {
+              world.appendOutOfBand({
+                eventType,
+                runId,
+                correlationId: created?.correlationId,
+                eventData: {
+                  stepName: BACKGROUND,
+                  ...(eventType === 'step_started'
+                    ? { attempt: 1 }
+                    : {
+                        workflowName: 'workflow',
+                        result: await dehydrateStepReturnValue(
+                          'background',
+                          runId,
+                          undefined
+                        ),
+                      }),
+                },
+              } as unknown as Partial<Event>);
+            }
+          }
+        },
+      }
+    );
+    // As `start({ allowSpeculativeDecisions })` stamps the run.
+    if (options.stamp !== undefined) {
+      const stamped = await world.asWorld().runs.get(runId);
+      (stamped.executionContext as Record<string, unknown>)[
+        SPECULATIVE_DECISIONS_CONTEXT_KEY
+      ] = options.stamp;
+    }
     currentWorld = world;
-    await world.runUntilIdle();
-    const live = (await runResult(world)) as [number, string[], unknown];
+    // Only the orchestrator's messages: the background step's own message
+    // is the writer above.
+    await world.deliver(start);
+    for (;;) {
+      const wake = world.held.find(
+        (held) => (held.message as { stepId?: string }).stepId === undefined
+      );
+      if (!wake) break;
+      await world.deliver(wake);
+    }
+    const live = (await runResult(world)) as [number, string[]];
     const f = facts(world, info, error);
-    // Bodies that started ahead of an unconfirmed outcome once the hook was
-    // open.
-    const hookAt = world.events.findIndex(
-      (e) => e.eventType === 'hook_created'
-    );
-    const stepsBeforeHook = world.events
-      .slice(0, hookAt)
-      .filter((e) => e.eventType === 'step_started').length;
-    const aheadBesideHook = Math.max(
-      0,
-      ...unconfirmedAtStart.slice(stepsBeforeHook + 1)
-    );
-    const firstMark = world.events.findIndex(
-      (e) => e.consumedThrough !== undefined
-    );
-    const cold = await coldReplay(world, inboxWorkflow);
+    const ahead = Math.max(0, ...unconfirmedAtStart.slice(1));
+    const liveBodies = bodies.length;
+    const cold = await coldReplay(world, besideWorkflow, {
+      ...(options.replayOn ? { engine: options.replayOn } : {}),
+    });
     expect(eventsOf(world, 'run_failed')).toHaveLength(0);
     expect(eventsOf(cold, 'run_failed')).toHaveLength(0);
     expect(await runResult(cold)).toEqual(live);
+    expect(bodies.length).toBe(liveBodies);
     expect(
       f.stops + f.corruption + f.unrecordedBodies + f.duplicateStarts
     ).toBe(0);
-    return { live, f, aheadBesideHook, firstMark, hookAt };
+    return { live, f, ahead };
   }
 
-  it('runs ahead beside a hook that allows it, and replays a payload where the live run saw it', async () => {
-    const { live, f, aheadBesideHook } = await run([50, true, 0, false], 3);
-    expect(live[1]).toEqual(['m1']);
-    expect(aheadBesideHook).toBeGreaterThan(0);
-    expect(f.marked).toBeGreaterThan(0);
-    expect(f.consumedBeforePayload).toBeGreaterThan(0);
+  const EXPECTED = { hook: 'm1', background: 'background', sleep: 'slept' };
+
+  describe.each([
+    'hook',
+    'background',
+    'sleep',
+  ] as const)('beside %s', (kind) => {
+    it('runs ahead where the run was started with the option, and a replay agrees', async () => {
+      const { live, f, ahead } = await run(kind, { stamp: true });
+      expect(live[1]).toEqual([EXPECTED[kind]]);
+      expect(ahead).toBeGreaterThan(0);
+      expect(f.marked).toBeGreaterThan(0);
+    });
+
+    it('waits for its writes otherwise, and writes no marks', async () => {
+      const { live, f, ahead } = await run(kind);
+      expect(live[1]).toEqual([EXPECTED[kind]]);
+      expect(ahead).toBe(0);
+      expect(f.marked).toBe(0);
+    });
   });
 
-  it('waits for its writes beside a hook that does not, and writes no marks', async () => {
-    const { live, f, aheadBesideHook } = await run([50, false, 0, false], 3);
-    expect(live[1]).toEqual(['m1']);
-    expect(aheadBesideHook).toBe(0);
-    expect(f.marked).toBe(0);
+  // A run with no stamped engine replays on whichever engine its handler
+  // uses. QuickJS writes no marks, and reads them.
+  it.each([
+    'hook',
+    'background',
+    'sleep',
+  ] as const)('a log written beside %s replays the same on the QuickJS engine', async (kind) => {
+    const { live } = await run(kind, { stamp: true, replayOn: 'quickjs' });
+    expect(live[1]).toEqual([EXPECTED[kind]]);
   });
 
-  it('starts writing marks at the first boundary beside the hook, after the writes in flight settled', async () => {
-    // The warm-up steps run ahead with no hook open, unmarked as on a run
-    // that never opts in. No unmarked run-ahead event may be in flight once
-    // marked ones are.
-    const WARMUP = 6;
-    const { live, f, aheadBesideHook, firstMark, hookAt } = await run(
-      [50, true, WARMUP, false],
-      WARMUP + 3
-    );
-    expect(live[1]).toEqual(['m1']);
-    expect(aheadBesideHook).toBeGreaterThan(0);
-    expect(f.marked).toBeGreaterThan(0);
-    expect(firstMark).toBeGreaterThan(hookAt);
-    expect(Math.max(...unconfirmedAtStart.slice(0, WARMUP))).toBeGreaterThan(0);
-  });
-
-  it('waits beside an open AbortController, which the hook option does not cover', async () => {
-    const { aheadBesideHook, f } = await run([50, true, 0, true], 3);
-    expect(aheadBesideHook).toBe(0);
-    expect(f.marked).toBe(0);
-  });
-
-  it('runs ahead beside every hook and controller under the app-wide default', async () => {
+  it('follows the environment of the process that runs a run with no stamp', async () => {
     vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
-    const { aheadBesideHook, f } = await run([50, false, 0, true], 3);
-    expect(aheadBesideHook).toBeGreaterThan(0);
+    const { ahead, f } = await run('hook');
+    expect(ahead).toBeGreaterThan(0);
     expect(f.marked).toBeGreaterThan(0);
   });
 
-  it('waits beside a hook that allows it when the app turns the option off', async () => {
+  it('keeps a run that was started without it off, whatever the environment', async () => {
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+    const { ahead, f } = await run('hook', { stamp: false });
+    expect(ahead).toBe(0);
+    expect(f.marked).toBe(0);
+  });
+
+  it('is off for every run where the environment says 0', async () => {
     vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '0');
-    const { aheadBesideHook, f } = await run([50, true, 0, false], 3);
-    expect(aheadBesideHook).toBe(0);
+    const { ahead, f } = await run('hook', { stamp: true });
+    expect(ahead).toBe(0);
     expect(f.marked).toBe(0);
   });
 });
@@ -371,8 +434,8 @@ describe('a step whose creation is lost beside a payload (node engine)', () => {
   const branchWorkflow = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
   const warm = useStep("lo_effect"), a = useStep("lo_branch_a"), b = useStep("lo_branch_b");
   const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
-  async function workflow(flagged) {
-    const hook = createHook({ token: ${JSON.stringify(TOKEN)}, allowSpeculativeDecisions: flagged });
+  async function workflow() {
+    const hook = createHook({ token: ${JSON.stringify(TOKEN)} });
     let foo = false;
     hook.then(() => { foo = true; });
     let n = 0;
@@ -380,11 +443,12 @@ describe('a step whose creation is lost beside a payload (node engine)', () => {
     return foo ? ["b", await b(n)] : ["a", await a(n)];
   }${registerWorkflow()}`;
 
-  async function run(flagged: boolean) {
+  async function run(speculative: boolean) {
+    if (speculative) vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
     let outage = true;
     const { world, runId, start } = await setupOrchestratorRun(
       branchWorkflow,
-      [flagged],
+      [],
       {
         async beforeCreate(data: {
           eventType: string;
@@ -421,14 +485,14 @@ describe('a step whose creation is lost beside a payload (node engine)', () => {
     return { result: await runResult(world), recorded };
   }
 
-  it('runs and never records it where the hook allows speculative decisions', async () => {
+  it('runs and never records it where the run allows speculative decisions', async () => {
     const { result, recorded } = await run(true);
     expect(result).toEqual(['b', 'b']);
     expect(branchBodies).toEqual(['lo_branch_a', 'lo_branch_b']);
     expect(recorded.has('lo_branch_a')).toBe(false);
   });
 
-  it('runs no step it does not record where the hook does not', async () => {
+  it('runs no step it does not record where the run does not', async () => {
     // The body waits for its creation, so the lost write started nothing.
     // The retry creates the step again and runs it once. (The payload
     // committed after the step result the branch depends on, so the branch

@@ -832,12 +832,13 @@ export interface WorldCapabilities {
    * write's answer, its skipped-slot report, a list page, and
    * `events.subscribe`. It requires {@link inBandFence}.
    *
-   * With it the runtime runs ahead while a workflow awaits a hook that allows
-   * speculative decisions (`createHook({ allowSpeculativeDecisions })`, or
-   * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`), because a replay can then
-   * consume a payload that landed below its writes in flight where the live
-   * run did. Without it such a hook makes the runtime wait for its writes,
-   * like any other.
+   * With it a run that allows speculative decisions
+   * (`start({ allowSpeculativeDecisions })`, or
+   * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`) runs ahead while another writer
+   * could still change its path (a payload for an awaited hook, a step in
+   * another invocation), because a replay can then consume that writer's
+   * event where the live run did. Without it such a run waits for its
+   * writes there, like any other.
    */
   consumedThrough?: boolean;
 

@@ -83,6 +83,7 @@ import {
 } from '../helpers.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
+import { consumptionOrder } from './consumption-order.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
   type EventCreator,
@@ -1505,6 +1506,15 @@ async function runQuickJSDelivery(
     eventCount: events.length,
   });
 
+  // The VM is handed the log in the order the run consumed it
+  // (`./consumption-order.ts`). This engine writes no `consumedThrough`
+  // marks, so for a run it has always driven that is slot order. The marks
+  // of a node-engine orchestrator (a run with no stamped engine, on a
+  // handler since switched to this one) are honoured, so such a log replays
+  // as it was lived. Events fed afterwards carry no marks of this engine's
+  // and follow in slot order. After a snapshot restore `events` is the log
+  // above the snapshot's cursor: a snapshot is only taken with no
+  // speculative write in flight, so no later mark reaches below it.
   let session: Awaited<ReturnType<typeof startQuickJSWorkflow>>;
   try {
     session = await startQuickJSWorkflow({
@@ -1515,7 +1525,7 @@ async function runQuickJSDelivery(
       workflowCode: workflowCodeForVM,
       workflowId,
       workflowRun,
-      events,
+      events: consumptionOrder(events),
       existingSnapshot,
       worldCapabilities: world.capabilities,
       encryptionKey,
@@ -1557,7 +1567,7 @@ async function runQuickJSDelivery(
       workflowCode: workflowCodeForVM,
       workflowId,
       workflowRun,
-      events,
+      events: consumptionOrder(events),
       worldCapabilities: world.capabilities,
       encryptionKey,
       port,

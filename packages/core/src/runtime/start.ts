@@ -74,7 +74,11 @@ import {
   CHILD_RUN_COMPLETION_VERSION,
 } from './child-run-completion.js';
 import { isChildRunCompletionHookEnabled } from './child-run-completion-notify.js';
-import { isDynamicWorkflowsEnabled } from './constants.js';
+import {
+  getSpeculativeDecisionsEnv,
+  isDynamicWorkflowsEnabled,
+  SPECULATIVE_DECISIONS_CONTEXT_KEY,
+} from './constants.js';
 import {
   compileDynamicWorkflow,
   DYNAMIC_WORKFLOW_CODE_INLINE_MAX_BYTES,
@@ -586,6 +590,33 @@ export interface StartOptionsBase {
    * retention, Hook retention). Not supported for dynamic workflows.
    */
   experimental_hook?: StartHookOptions;
+
+  /**
+   * Lets the run keep deciding and starting steps ahead of its event writes
+   * while something else could still change what it does next: a payload for
+   * a hook it awaits, an `AbortController` it holds, a step running in
+   * another invocation, or a sleep about to end.
+   *
+   * Without it, a run in one of those situations waits for each step's
+   * events to be written before it starts the next step. With it, steps
+   * start as soon as the previous one returns. An event that arrives
+   * meanwhile is handed to the workflow after the step results it had
+   * already seen, and every replay of the run hands it over at the same
+   * point.
+   *
+   * The trade-off: if writing a step's events fails (an outage of the event
+   * store) after its body already started, and such an event is recorded in
+   * the meantime, the retry can take the branch that event selects and never
+   * record the step. Its side effects then happened without a trace in the
+   * run. Steps with `maxRetries: 0` never start before their events are
+   * written.
+   *
+   * Defaults to `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS` on the process that
+   * calls `start()`, and otherwise to that variable on the process that runs
+   * the workflow. It has an effect on the Local, Postgres and Vercel Worlds,
+   * on the Node.js VM engine.
+   */
+  allowSpeculativeDecisions?: boolean;
 
   /**
    * The world to use for the workflow run creation,
@@ -1391,6 +1422,11 @@ export async function start<TArgs extends unknown[], TResult>(
       // vm-mode.ts.
       const workflowVm = getWorkflowVmFromEnv();
       const snapshotThreshold = getSnapshotThresholdForStart(workflowVm);
+      // The run's own setting, or this process' environment, stamped so the
+      // run keeps it wherever its deliveries run (see
+      // `allowsSpeculativeDecisions`).
+      const speculativeDecisions =
+        opts.allowSpeculativeDecisions ?? getSpeculativeDecisionsEnv();
       // The queue namespace the run's messages travel on, recorded so a World
       // that re-enqueues active runs on restart (world-local, world-postgres)
       // sends this run back to its own namespace's consumer.
@@ -1408,6 +1444,9 @@ export async function start<TArgs extends unknown[], TResult>(
           ? { hookResumeInputVersion: targetHookResumeInputVersion }
           : {}),
         ...(workflowVm ? { workflowVm } : {}),
+        ...(speculativeDecisions !== undefined
+          ? { [SPECULATIVE_DECISIONS_CONTEXT_KEY]: speculativeDecisions }
+          : {}),
         ...(snapshotThreshold !== undefined ? { snapshotThreshold } : {}),
         ...(opts.replayedFromRunId
           ? { replayedFromRunId: opts.replayedFromRunId }

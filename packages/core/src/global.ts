@@ -41,12 +41,6 @@ export interface HookInvocationQueueItem {
   tokenRetentionUntil?: Date;
   /** `createHook({ experimental_force })`: take the token over if held. */
   force?: boolean;
-  /**
-   * `createHook({ allowSpeculativeDecisions })`: the orchestrator may run
-   * ahead of its writes while this hook is awaited. Read from workflow code
-   * on every replay; never stored.
-   */
-  allowSpeculativeDecisions?: boolean;
   metadata?: Serializable;
   hasCreatedEvent?: boolean;
   /**

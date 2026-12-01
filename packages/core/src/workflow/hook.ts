@@ -203,9 +203,6 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
             // `run_created` stands for this Hook's creation.
             hasCreatedEvent: true,
             startHook: true,
-            ...(options.allowSpeculativeDecisions === true && {
-              allowSpeculativeDecisions: true,
-            }),
           }
         : {
             type: 'hook',
@@ -213,9 +210,6 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
             token,
             tokenRetentionUntil,
             ...(options.experimental_force === true && { force: true }),
-            ...(options.allowSpeculativeDecisions === true && {
-              allowSpeculativeDecisions: true,
-            }),
             metadata: options.metadata,
             isWebhook,
             ...(isSystem && { isSystem: true }),
