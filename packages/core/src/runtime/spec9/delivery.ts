@@ -3019,7 +3019,9 @@ async function runDelivery(
      */
     async function drainAfterWorldError(): Promise<boolean> {
       const hadWork = writer.hasQueuedWork || speculationsBySlot.size > 0;
-      runtimeLogger.info(
+      // Debug: a definite refusal (a rate call's 425, say) is routine; an
+      // outage shows as the writer's warn on each write it sends again.
+      runtimeLogger.debug(
         'World error; draining queued in-band writes before deciding more',
         {
           workflowRunId: runId,
