@@ -102,6 +102,7 @@ import {
   skipsRunCreated,
 } from './inline-orchestrator.js';
 import { Run } from './run.js';
+import { OrchestratorSupersededError } from './spec9/orchestrator-superseded-error.js';
 import { wakePendingStartHookHolder } from './start-hook-holder.js';
 import {
   getSnapshotThresholdForStart,
@@ -1953,7 +1954,8 @@ export async function start<TArgs extends unknown[], TResult>(
             // The run exists (and may already have finished).
           } else if (
             isRetryableWorldError(err) ||
-            InBandSupersededError.is(err)
+            InBandSupersededError.is(err) ||
+            OrchestratorSupersededError.is(err)
           ) {
             // Like a retryable `run_created` failure: the message is queued,
             // and its redelivery creates the run.

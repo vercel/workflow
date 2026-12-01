@@ -34,6 +34,10 @@ import {
 import { registerQuickJSEngine } from './quickjs-loader.js';
 import { resumeHook } from './resume-hook.js';
 import { Run } from './run.js';
+import {
+  InBandWriter,
+  RESILIENT_START_SNAPSHOT,
+} from './spec9/in-band-writer.js';
 import { start } from './start.js';
 import { setWorld } from './world.js';
 
@@ -934,6 +938,39 @@ describe('skipping run_created for a held start (WORKFLOW_INLINE_SKIP_RUN_CREATE
     const run = await start(WORKFLOW, [1]);
     expect(createCalls(world)).toHaveLength(0);
     expect(resilientOf(run)).toBe(true);
+  });
+
+  it('returns a resilient start when the spec 9 writer is superseded during run creation', async () => {
+    const { world, queue } = fakeWorld({ runStartedCreatesRun: true });
+    vi.mocked(world.events.create).mockRejectedValue(
+      new InBandSupersededError('superseded', { seq: 2, seqInBand: 2 })
+    );
+    setWorld(world);
+    registerHandler(async (message) => {
+      const { runId } = message as { runId: string };
+      const writer = new InBandWriter(world, runId);
+      writer.adoptSnapshot(RESILIENT_START_SNAPSHOT);
+      const written = writer.createRequired({
+        eventType: 'run_started',
+        specVersion: 9,
+        eventData: {
+          workflowName: WORKFLOW.workflowId,
+          deploymentId: DEPLOYMENT,
+          input: new Uint8Array(),
+        },
+      });
+      noteInlineRunStarted(runId, written);
+      await written.catch(() => {});
+      return undefined;
+    });
+
+    const run = await start(WORKFLOW, [1], { specVersion: 9 });
+    expect(resilientOf(run)).toBe(true);
+    expect(createCalls(world).map((call) => call[1].eventType)).toEqual([
+      'run_started',
+    ]);
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(queue.mock.calls[0][2]).toMatchObject({ experimental_hold: true });
   });
 
   it('throws a permanent run_started failure, as it would a permanent run_created one', async () => {
