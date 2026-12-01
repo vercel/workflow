@@ -4,6 +4,7 @@
     "local",
     "vercel",
     "postgres",
+    "self-hosted-web-ui",
     "building-a-world",
     "upgrading-to-v5"
   ]
