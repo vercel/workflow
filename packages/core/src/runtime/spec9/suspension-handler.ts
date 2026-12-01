@@ -24,7 +24,6 @@ import type {
 import { runtimeLogger } from '../../logger.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { rateLimitSpecVersionMessage } from '../../workflow/rate-limit-call.js';
-
 import type { PendingQueueDrain } from '../../workflow.js';
 import type { SuspensionSerializationBlocker } from '../delivery.js';
 import {
@@ -36,6 +35,7 @@ import {
 } from '../helpers.js';
 import { isWorldValidationFailure } from '../hook-creation.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import { requireInlineStep } from '../inline-delivery-context.js';
 import { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
 import { settlePhase, startSuspensionHookWrites } from '../suspension-hooks.js';
 
@@ -182,6 +182,9 @@ export async function handleSuspension({
   terminalDrain,
 }: SuspensionHandlerParams): Promise<SuspensionHandlerResult> {
   const runId = run.runId;
+  for (const item of suspension.items) {
+    requireInlineStep(item.type === 'step' ? item.stepName : undefined);
+  }
 
   // Every recent forced creation in the loaded log may still owe its victim a
   // wake (the invocation that created it may have died before publishing), so
@@ -201,10 +204,15 @@ export async function handleSuspension({
   // that commits after replay recovered. All suspension events are
   // non-run_created events on this run's `runId`.
   const reporter = replayRecoveryReporter ?? ReplayRecoveryReporter.inert();
-  const createEvent = (data: CreateEventRequest, params?: CreateEventParams) =>
-    reporter.withEventCreate(params, (p) =>
+  const createEvent = (
+    data: CreateEventRequest,
+    params?: CreateEventParams
+  ) => {
+    requireInlineStep();
+    return reporter.withEventCreate(params, (p) =>
       writeEvent ? writeEvent(data, p) : world.events.create(runId, data, p)
     );
+  };
   // Adds the optimistic-concurrency guard when the caller supplied a loaded
   // event log; without one it creates directly (callers with no replay
   // snapshot, e.g. tests). A stale (412) rejection propagates to the caller,

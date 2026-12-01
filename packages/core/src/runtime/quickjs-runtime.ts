@@ -73,6 +73,7 @@ import {
   getReplayTimeoutMs,
   isQuickJSBaselineSnapshotEnabled,
 } from './constants.js';
+import { noteInlineStepReference } from './inline-delivery-context.js';
 import {
   quickjsExtensions,
   quickjsWasiVersion,
@@ -2161,7 +2162,7 @@ export async function startQuickJSWorkflow(
       // so a follow-up save can export it again (see makeLiveSession's
       // snapshot()).
       const serdeRoot = adoptSerdeRoot(vm, restoredMeta.serdeRootPtr);
-      const serde = createQuickJSSerde(vm, serdeRoot);
+      const serde = createQuickJSSerde(vm, serdeRoot, noteInlineStepReference);
 
       // Re-register every host callback from the shared list — host
       // functions are referenced from the WASM heap by name and the
@@ -2311,7 +2312,7 @@ export async function startQuickJSWorkflow(
     baselineSnapshot && baselineSerdeRootPtr !== undefined
       ? adoptSerdeRoot(vm, baselineSerdeRootPtr)
       : captureSerdeRoot(vm);
-  const serde = createQuickJSSerde(vm, serdeRoot);
+  const serde = createQuickJSSerde(vm, serdeRoot, noteInlineStepReference);
 
   // Any throw between here and the terminal paths (which dispose the VM
   // inside checkWorkflowState / extractError before RETURNING) would leak

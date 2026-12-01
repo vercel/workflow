@@ -126,6 +126,10 @@ import {
   stepDispatchIdempotencyKey,
 } from '../helpers.js';
 import {
+  needsInlineHandoff,
+  requireInlineStep,
+} from '../inline-delivery-context.js';
+import {
   currentInlineDelivery,
   noteInlineRunStarted,
 } from '../inline-orchestrator.js';
@@ -2724,6 +2728,7 @@ async function runDelivery(
           ownerMessageId: metadata.messageId,
           requestId,
         });
+        if (needsInlineHandoff()) return { timeoutSeconds: 0 };
         if (quickjsResult?.timeoutSeconds !== undefined) {
           // Use `reinvoke` rather than returning
           // `{ timeoutSeconds }` directly: under turbo the
@@ -3051,6 +3056,7 @@ async function runDelivery(
         });
       }
       await payloadPrewarm;
+      requireInlineStep();
 
       if (workflowResult.type === 'suspended') {
         // Park the live session; the suspension catch below
@@ -3112,6 +3118,10 @@ async function runDelivery(
       await settleInlineStepsAfterTerminal('run_completed');
       return;
     } catch (err) {
+      if (needsInlineHandoff()) {
+        await awaitRunReady();
+        return { timeoutSeconds: 0 };
+      }
       if (WorkflowSuspension.is(err)) {
         replayRecoveryReporter.activate();
         // Synchronous workflow-execution duration for THIS
@@ -3229,6 +3239,7 @@ async function runDelivery(
             );
           }
         } catch (suspensionError) {
+          if (needsInlineHandoff()) return { timeoutSeconds: 0 };
           // A suspension create was rejected as stale: re-derive
           // the replay from a corrected log in this invocation.
           // Once the in-process budget is spent, fall back to an

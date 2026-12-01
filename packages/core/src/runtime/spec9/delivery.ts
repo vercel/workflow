@@ -134,6 +134,10 @@ import {
   slotSnapshotParams,
 } from '../helpers.js';
 import {
+  needsInlineHandoff,
+  requireInlineStep,
+} from '../inline-delivery-context.js';
+import {
   currentInlineDelivery,
   noteInlineRunStarted,
   skipsRunCreated,
@@ -1473,6 +1477,12 @@ async function runDelivery(
       // a failed awaited `run_started` does on the normal path,
       // whatever later write surfaced it.
       const err = turboStartFailure ? turboStartFailure.error : caught;
+      if (needsInlineHandoff()) {
+        forgetConsumedPosition(world, runId);
+        await writer.idle();
+        await sendUnsentMessages?.();
+        return { timeoutSeconds: 0 };
+      }
       if (OrchestratorSupersededError.is(err) || writer.isSuperseded) {
         forgetConsumedPosition(world, runId);
         // Expected, so not an error: another orchestrator invocation of the
@@ -2365,11 +2375,13 @@ async function runDelivery(
               }
             : {}),
         });
+        requireInlineStep();
         if (quickjsResult?.timeoutSeconds !== undefined) {
           await wakeSelf(undefined, quickjsResult.timeoutSeconds);
         }
         return undefined;
       } catch (err) {
+        if (needsInlineHandoff()) throw err;
         if (
           OrchestratorSupersededError.is(err) ||
           turboStartFailure ||
@@ -3779,6 +3791,7 @@ async function runDelivery(
             });
           }
           await payloadPrewarm;
+          requireInlineStep();
 
           if (workflowResult.type === 'completed') {
             replayRecoveryReporter.activate();
@@ -3877,6 +3890,7 @@ async function runDelivery(
             session = null;
           }
         } catch (err) {
+          if (needsInlineHandoff()) throw err;
           if (
             OrchestratorSupersededError.is(err) ||
             writer.isSuperseded ||
@@ -3963,6 +3977,9 @@ async function runDelivery(
       const replayedEvents = loaded.events.slice();
 
       // Hooks, aborts, disposals and attribute writes.
+      for (const item of suspension.items) {
+        requireInlineStep(item.type === 'step' ? item.stepName : undefined);
+      }
       const otherItems = suspension.items.filter(
         (item) => item.type !== 'step' && item.type !== 'wait'
       );
@@ -4217,6 +4234,7 @@ async function runDelivery(
         inlineSlots,
         requestId,
       });
+      requireInlineStep();
       // Turbo: a suspension of only new inline steps starts
       // their bodies while their `step_created` commits.
       // Each body's `step_started` follows that commit, and

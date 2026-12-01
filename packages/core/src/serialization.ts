@@ -34,6 +34,7 @@ import { getStepFunction } from './private.js';
 // "Turbopack NFT Tracing Errors in V2 Combined Flow Route" section of
 // `packages/core/src/runtime/eager-processing.md`.
 import { getWorldLazy } from './runtime/get-world-lazy.js';
+import { noteInlineStepReference } from './runtime/inline-delivery-context.js';
 import {
   bytesToBase64,
   createOpenSession,
@@ -1917,7 +1918,7 @@ function getAllBaseReducers(
   // with WORKFLOW_SERIALIZE take precedence (devalue uses first-match-wins).
   return {
     ...getClassReducers(),
-    ...getStepFunctionReducer(),
+    ...getStepFunctionReducer(noteInlineStepReference),
     ...getCommonReducers(global),
     // Request and Response reducers are mode-specific and added by
     // getExternalReducers / getWorkflowReducers / getStepReducers below.
@@ -3546,7 +3547,7 @@ export function getWorkflowRevivers(
     ...getCommonRevivers(global),
     // StepFunction reviver for workflow context - uses the modular reviver
     // which calls WORKFLOW_USE_STEP from global to reconstruct step proxies
-    ...getStepFunctionReviver(global),
+    ...getStepFunctionReviver(global, noteInlineStepReference),
     Request: (value) => {
       Object.setPrototypeOf(value, global.Request.prototype);
       const responseWritable = value.responseWritable;
@@ -3721,6 +3722,7 @@ function getStepRevivers(
       const boundThis = hasBoundThis ? value.boundThis : undefined;
       const boundArgs = Array.isArray(value.boundArgs) ? value.boundArgs : [];
 
+      noteInlineStepReference(stepId);
       const stepFn = getStepFunction(stepId);
       if (!stepFn) {
         throw new SerializationError(

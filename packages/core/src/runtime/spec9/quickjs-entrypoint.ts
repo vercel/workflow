@@ -25,7 +25,6 @@ import {
   WorkflowNotRegisteredError,
   WorkflowRuntimeError,
 } from '@workflow/errors';
-
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type CreateEventParams,
@@ -82,6 +81,10 @@ import {
   REPLAY_RESOLVE_DATA,
 } from '../helpers.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import {
+  needsInlineHandoff,
+  requireInlineStep,
+} from '../inline-delivery-context.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
@@ -3135,6 +3138,9 @@ async function runQuickJSDelivery(
       await throwIfRunAheadStopped();
       if (throttledReplaySeconds !== undefined || runGone) break;
       const pendingOperations = result.suspended.pendingOperations;
+      for (const op of pendingOperations) {
+        requireInlineStep(op.type === 'step' ? op.stepId : undefined);
+      }
       if (
         turboOptimistic &&
         pendingOperations.some(
@@ -3899,6 +3905,13 @@ async function runQuickJSDelivery(
       }
     );
   };
+
+  for (const op of result.completed?.drainOperations ??
+    result.failed?.drainOperations ??
+    []) {
+    requireInlineStep(op.type === 'step' ? op.stepId : undefined);
+  }
+  if (needsInlineHandoff()) return { timeoutSeconds: 0 };
 
   if (result.completed) {
     // Workflow completed

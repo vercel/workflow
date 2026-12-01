@@ -4,6 +4,7 @@
  * `spec9/suspension-handler.ts`): hook creations, disposals and aborts, and the
  * serialization of their payloads.
  */
+
 import {
   EntityConflictError,
   HookNotFoundError,
@@ -32,6 +33,7 @@ import { dehydrateStepArguments } from '../serialization.js';
 import { getAbortStreamIdFromToken } from '../util.js';
 import type { SuspensionSerializationBlocker } from './delivery.js';
 import { createHookEvent } from './hook-creation.js';
+import { requireInlineStep } from './inline-delivery-context.js';
 
 /**
  * Await every operation in a suspension phase before letting a failure
@@ -182,7 +184,7 @@ export async function startSuspensionHookWrites({
   ): Promise<SerializedData> {
     const stats: GuestCodeStats = { executions: [] };
     try {
-      return (await dehydrateStepArguments(
+      const input = (await dehydrateStepArguments(
         value,
         runId,
         encryptionKey,
@@ -191,6 +193,8 @@ export async function startSuspensionHookWrites({
         compression,
         stats
       )) as SerializedData;
+      requireInlineStep();
+      return input;
     } finally {
       blockers.count += stats.totalExecutions ?? stats.executions.length;
       blockers.sample.push(
