@@ -5,7 +5,13 @@
     }
   },
   "env": {
+    "WORKFLOW_INLINE_DELIVERY": "1",
     "WORKFLOW_PUBLIC_MANIFEST": "1"
+  },
+  "build": {
+    "env": {
+      "WORKFLOW_INLINE_DELIVERY": "1"
+    }
   },
   "regions": [
     "iad1",

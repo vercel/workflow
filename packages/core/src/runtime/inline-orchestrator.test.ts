@@ -203,6 +203,7 @@ function deferred<T = void>() {
 }
 
 beforeEach(() => {
+  vi.stubEnv(INLINE_ENV, '1');
   for (const key of Object.keys(spanAttributes)) delete spanAttributes[key];
   waitUntilPromises.length = 0;
 });
@@ -216,7 +217,7 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-describe('start() inline delivery (default on a World that can hold)', () => {
+describe('start() inline delivery (opted in on a World that can hold)', () => {
   it('runs a held start message here, with the flow entry handler, as its first delivery', async () => {
     const { world, queue, consume } = fakeWorld();
     setWorld(world);
@@ -334,15 +335,26 @@ describe('start() inline delivery (default on a World that can hold)', () => {
     expect(spanAttributes['workflow.inline.skip_reason']).toBe('no_handler');
   });
 
-  it('honors the kill switch', async () => {
-    vi.stubEnv(INLINE_ENV, '0');
-    const { world, queue } = fakeWorld();
+  it.each([
+    undefined,
+    '',
+    '0',
+    'false',
+    'true',
+  ])('queues without loading an entry unless explicitly opted in (%s)', async (value) => {
+    vi.stubEnv(INLINE_ENV, value);
+    const { world, queue, consume } = fakeWorld();
     setWorld(world);
-    registerHandler();
+    const evaluations = entryHook.evaluations;
 
     await start(WORKFLOW, []);
+    await drainWaitUntil();
 
+    expect(queue).toHaveBeenCalledTimes(1);
     expect(queue.mock.calls[0][2]).not.toHaveProperty('experimental_hold');
+    expect(queue.mock.calls[0][2]).not.toHaveProperty('idempotencyKey');
+    expect(consume).not.toHaveBeenCalled();
+    expect(entryHook.evaluations).toBe(evaluations);
     expect(spanAttributes['workflow.inline.skip_reason']).toBe('disabled');
   });
 
@@ -580,6 +592,22 @@ describe('resumeHook() inline wake', () => {
     });
     expect(consume).toHaveBeenCalledWith(handler);
     expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    undefined,
+    '0',
+  ])('queues a hook wake without runtime opt-in (%s), even with a registered handler', async (value) => {
+    vi.stubEnv(INLINE_ENV, value);
+    const hook = hookFor(DEPLOYMENT);
+    const { queue, consume } = resumeWorld(hook);
+    const handler = registerHandler();
+    await resumeHook(hook.token, { ok: true });
+    await drainWaitUntil();
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(queue.mock.calls[0][2]).not.toHaveProperty('experimental_hold');
+    expect(consume).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
   });
 
   it('never inlines a wake of a run on another deployment', async () => {

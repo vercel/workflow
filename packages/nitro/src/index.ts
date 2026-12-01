@@ -326,7 +326,13 @@ export default {
           DEFAULT_DASHBOARD_PATH
       );
       if (dashboardEnabled && !isVercelDeploy) {
-        addDashboardHandler(nitro, dashboardPath);
+        addDashboardHandler(
+          nitro,
+          dashboardPath,
+          typeof dashboardOption === 'object'
+            ? dashboardOption.allowedHosts
+            : undefined
+        );
       }
 
       addVirtualHandler(
@@ -351,7 +357,11 @@ export default {
       // Nitro bundles into the server anyway; elsewhere it keeps core's empty
       // default and runs are queued. Dev loads `workflows.mjs` from disk, so
       // it stays out of the bundle graph there; worker presets have no Node.
-      if (!nitro.options.dev && nitro.options.node !== false) {
+      if (
+        process.env.WORKFLOW_INLINE_DELIVERY === '1' &&
+        !nitro.options.dev &&
+        nitro.options.node !== false
+      ) {
         nitro.options.alias = {
           ...nitro.options.alias,
           '@workflow/core/inline-entry': join(
@@ -450,7 +460,11 @@ function normalizeDashboardPath(path: string): string {
  * second server, no separate port, no redirect. The handler is framework-
  * neutral; this is its first consumer.
  */
-function addDashboardHandler(nitro: Nitro, basename: string) {
+function addDashboardHandler(
+  nitro: Nitro,
+  basename: string,
+  allowedHosts: string[] | true | undefined
+) {
   // Resolve `@workflow/web/handler` relative to this module so consumers don't
   // need a direct dependency on `@workflow/web`. Inlined into the virtual
   // handler as a file:// URL and imported with @vite-ignore/webpackIgnore so
@@ -469,12 +483,16 @@ function addDashboardHandler(nitro: Nitro, basename: string) {
   const handlerSource = /* js */ `
     const __workflowWebHandlerUrl = ${JSON.stringify(webHandlerUrl)};
     const __workflowDashboardBasename = ${JSON.stringify(basename)};
+    const __workflowDashboardAllowedHosts = ${JSON.stringify(allowedHosts ?? null)};
     let handlerPromise = null;
     async function getDashboardHandler() {
       if (!handlerPromise) {
         handlerPromise = (async () => {
           const mod = await import(/* @vite-ignore */ /* webpackIgnore: true */ __workflowWebHandlerUrl);
-          return mod.createWorkflowWebHandler({ basename: __workflowDashboardBasename });
+          return mod.createWorkflowWebHandler({
+            basename: __workflowDashboardBasename,
+            allowedHosts: __workflowDashboardAllowedHosts ?? undefined,
+          });
         })().catch((error) => {
           handlerPromise = null;
           throw error;

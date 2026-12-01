@@ -1,0 +1,56 @@
+# Inline orchestrator delivery from a calling route
+
+`WORKFLOW_INLINE_DELIVERY=1` opts into executing a `start()` or `resumeHook()`
+orchestrator delivery in the calling route. It is required at build time and
+runtime. This is separate from inline step execution inside a queue delivery.
+
+## Build boundary
+
+Without the opt-in, Next.js emits no per-workflow inline entries and its loader
+adds no inline-entry imports. Rebuilding after opting out removes any entries
+left by an earlier build. The ordinary workflow stubs, step transform and flow
+route retain their existing behavior.
+
+Opted-in Next.js production builds emit one VM entry per workflow file and a
+shared serde prelude. Only modules importing a workflow carry that entry's lazy
+import. Steps come from the calling route's existing imports. Browser, Edge and
+development builds do not receive inline entries. The QuickJS engine stays in
+the flow route; a run requiring an unavailable engine falls back to the queue.
+
+Nitro v3 production Node.js builds instead alias the inline-entry specifier to
+the combined flow entry, including its steps and engine, only when opted in.
+Other integrations retain queued delivery. Local and Postgres Worlds do not
+declare queue holds, so they never load an inline entry or ask for a hold.
+
+Build caches include the opt-in in their key. Setting `1` only at runtime cannot
+add workflow code missing from a build. Setting `0` at runtime disables inline
+delivery without rebuilding; a rebuild without `1` removes the extra code.
+
+## Delivery boundary
+
+`inlineGate()` checks the runtime opt-in before loading code. `decideInline()`
+also checks it before sending, including when a handler is already registered.
+The run must belong to the current deployment and, for a regional World, its
+known region must equal `VERCEL_REGION`. Unknown regions fail closed.
+
+The same orchestrator handler used by the flow route consumes the held message
+under `waitUntil`. No handler runs before the queue confirms `held`. The queue
+renews the hold while it runs and redelivers after a crash. A refusal, failed
+load, missing step or unavailable engine leaves delivery to the queue.
+
+Run creation remains concurrent with enqueueing; the held delivery uses the
+existing resilient-start input path. See `resilient-start.md`. Skipping
+`run_created` is a separate experiment, not part of this opt-in.
+
+Preparation during the hold round trip only warms caches. It writes no events
+and starts no steps. `WORKFLOW_INLINE_SPECULATION=0` disables that preparation.
+
+## Validation
+
+Core tests cover an unset flag, invalid values, opt-in, runtime disabling and
+hook resumes with an already registered handler. Builder tests check both
+bundlers' loader options, entry generation, opt-out rebuilds and Nitro aliases.
+The route-isolation test builds both settings and inspects traced API bundles.
+World Sim opts in explicitly and races crash, lapse, refusal and hook resumes
+across both specs and engines. Vercel workbenches opt in explicitly, and CI
+requires actual holds and inline execution instead of accepting fallback alone.

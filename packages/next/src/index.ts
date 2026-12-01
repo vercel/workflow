@@ -700,13 +700,14 @@ export function withWorkflow(
       return workflowBuilderPromise;
     };
 
-    // Per-workflow inline entries (production builds): the loader makes each
+    // Opted-in production builds: the loader makes each
     // workflow module import the entry holding that workflow's code, so a
     // route that starts or resumes a run carries the code of the workflows it
     // imports and nothing else (see `inline-entry.ts` and `@workflow/core`'s
     // `runtime/inline-orchestrator.ts`). Not in `next dev`: it runs on the
     // local World, which never holds a message.
     const inlineManifest =
+      process.env.WORKFLOW_INLINE_DELIVERY !== '1' ||
       phase === 'phase-development-server'
         ? undefined
         : inlineWorkflowManifestPath(workingDir, experimentalRoutePrefix);

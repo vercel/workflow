@@ -2,6 +2,12 @@
 
 Core runtime package for [Workflow SDK](https://workflow-sdk.dev).
 
+`WORKFLOW_INLINE_DELIVERY=1` at build time and runtime opts into executing
+`start()` and `resumeHook()` orchestrator deliveries in the calling route,
+using a queue hold as the crash backstop. It requires a supporting framework
+build and World. Without the opt-in, sends stay queued and no inline entry is
+loaded. See the [runtime configuration](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_inline_delivery).
+
 Pass the Hook returned by `getHookByToken()` to `resumeHook()` to reuse its
 immutable resume context without another token lookup. JSON, object spreads,
 and structured cloning preserve this behavior. Cached capabilities are ignored;

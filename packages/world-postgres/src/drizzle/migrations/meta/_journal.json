@@ -232,6 +232,20 @@
       "when": 1790467200000,
       "tag": "0032_add_run_wake_pending",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1790553600000,
+      "tag": "0033_add_rate_limits",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1790640000000,
+      "tag": "0034_invocation_snapshot_timestamps_with_time_zone",
+      "breakpoints": true
     }
   ]
 }

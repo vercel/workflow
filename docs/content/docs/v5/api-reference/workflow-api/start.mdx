@@ -227,7 +227,11 @@ A child canceled without the SDK (by a tool that writes the cancellation to the 
 
 ### Where the first delivery runs
 
-On Vercel, `start()` runs the new run's first orchestrator delivery in the route that called it, right after it returns, instead of handing it to the queue for the generated flow route. The first step doesn't wait for a queue hop. The queue still backs the run up: it holds the message for the calling route ([send-and-hold](/docs/api-reference/workflow-runtime/world/queue#running-a-message-in-the-request-that-sent-it-experimental)) and delivers it to the flow route as usual if the route stops before finishing it. Nothing changes in your code:
+By default, `start()` queues the new run's first orchestrator delivery for the generated flow route.
+
+Set [`WORKFLOW_INLINE_DELIVERY=1`](/docs/configuration/runtime-tuning#workflow_inline_delivery) at **build time and runtime** to opt into running that delivery in the calling route on Vercel. Rebuild and redeploy after setting the variable: it changes which workflow code the builder includes in API Functions. Without it, the builder emits no inline entries or imports.
+
+The first step can start without a queue hop. The queue holds the message for the calling route ([send-and-hold](/docs/api-reference/workflow-runtime/world/queue#running-a-message-in-the-request-that-sent-it-experimental)) and delivers it to the flow route as usual if the route stops before finishing it. The calling code stays the same:
 
 {/* @skip-typecheck: depends on an app's workflow module */}
 ```typescript title="app/api/signup/route.ts" lineNumbers
@@ -250,7 +254,7 @@ The run is queued for the flow route instead when any of these is true:
 * A step the workflow can call isn't registered in the route's process, or the run uses the QuickJS engine (`WORKFLOW_VM=quickjs`) and the route doesn't bundle it. With Next.js, a route that imports a workflow has its steps; QuickJS stays in the flow route.
 * The run targets another deployment (`deploymentId`), or its data lives in a region other than the route's.
 * `start()` runs inside a workflow, a step or another orchestrator delivery, or it's a dynamic workflow, an `experimental_hook` start, or passes its own `world`.
-* `WORKFLOW_INLINE_DELIVERY=0` is set. Use it as a kill switch.
+* `WORKFLOW_INLINE_DELIVERY` is unset or has any value other than `1`. Setting it to `0` at runtime disables inline delivery in an opted-in build; rebuild without the opt-in to remove the extra bundled code.
 
 Things to know:
 

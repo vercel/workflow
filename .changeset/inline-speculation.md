@@ -2,4 +2,4 @@
 "@workflow/core": patch
 ---
 
-While the queue answers a held orchestrator send, `start()` and `resumeHook()` prepare the inline delivery (load the run's orchestrator, compile the workflow bundle or the QuickJS baseline, build the World) instead of waiting for the answer. The preparation writes nothing and starts no step, so a `not_held` answer simply drops it; `WORKFLOW_INLINE_SPECULATION=0` turns it off. `workflow.start` and `workflow.inline.consume` spans now carry phase timings for the time to the first step.
+Opted-in inline deliveries prepare the orchestrator and compiled workflow caches while the held send is in flight, without writing events or starting steps; `WORKFLOW_INLINE_SPECULATION=0` disables preparation. Start and consume spans include phase timings for time to first step.

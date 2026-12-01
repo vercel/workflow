@@ -62,15 +62,19 @@ const execFile = promisify(execFileOriginal);
  *    versions this instead reports the Turbopack dynamic-require stub error.
  */
 describe('route bundle isolation (o2flow hook.resume regression)', () => {
-  test(
-    'defineHook().resume() resolves the world inside an isolated route bundle',
+  test.each([false, true])(
+    'resolves the world in isolation and gates inline bundles (opt-in: %s)',
     { timeout: 300_000 },
-    async () => {
+    async (inlineEnabled) => {
       const appPath = getWorkbenchAppPath('nextjs-turbopack');
 
       // Strip Vercel env so the build deterministically injects the local
       // world target regardless of where this test runs.
-      const buildEnv = { ...process.env, FORCE_COLOR: '0' };
+      const buildEnv = {
+        ...process.env,
+        FORCE_COLOR: '0',
+        WORKFLOW_INLINE_DELIVERY: inlineEnabled ? '1' : '0',
+      };
       delete buildEnv.VERCEL;
       delete buildEnv.VERCEL_ENV;
       delete buildEnv.VERCEL_DEPLOYMENT_ID;
@@ -215,11 +219,15 @@ describe('route bundle isolation (o2flow hook.resume regression)', () => {
       // A route that starts the inline-start fixtures carries only their
       // entries, and no QuickJS engine.
       const starter = await traced('api/inline-start/route.js');
-      expect(starter.workflows).toEqual([
-        'inlineHookWorkflow',
-        'inlineSerdeWorkflow',
-        'inlineTimingWorkflow',
-      ]);
+      expect(starter.workflows).toEqual(
+        inlineEnabled
+          ? [
+              'inlineHookWorkflow',
+              'inlineSerdeWorkflow',
+              'inlineTimingWorkflow',
+            ]
+          : []
+      );
       expect(starter.quickjs).toEqual([]);
       // Browser code gets none of it: no step registrations or entries reach
       // the client bundles.

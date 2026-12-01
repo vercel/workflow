@@ -975,13 +975,13 @@ export async function getNextBuilderEager(
         sourceStepRegistrationImports: true,
         tsconfigPath,
       });
-      // Per-workflow inline entries for production builds: `withWorkflow()`'s
+      // Per-workflow inline entries for opted-in production builds: `withWorkflow()`'s
       // loader makes each workflow module import its own (see
       // `inline-entry.ts`). `next dev` runs on the local World, which never
       // holds a message.
       if (
         !this.config.watch &&
-        process.env.WORKFLOW_INLINE_ENTRIES !== '0' &&
+        process.env.WORKFLOW_INLINE_DELIVERY === '1' &&
         // Absent on test doubles of the base builder.
         typeof this.createInlineWorkflowEntries === 'function'
       ) {
@@ -989,6 +989,13 @@ export async function getNextBuilderEager(
           discoveredEntries: combined.discoveredEntries,
           outDir: join(flowRouteDir, INLINE_WORKFLOW_ENTRIES_DIR),
           tsconfigPath,
+        });
+      } else {
+        // A rebuild after opting out must not retain the previous inline
+        // manifest or generated workflow modules.
+        await rm(join(flowRouteDir, INLINE_WORKFLOW_ENTRIES_DIR), {
+          recursive: true,
+          force: true,
         });
       }
       return combined;

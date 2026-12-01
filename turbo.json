@@ -4,7 +4,7 @@
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "env": ["WORKFLOW_PUBLIC_MANIFEST"],
+      "env": ["WORKFLOW_PUBLIC_MANIFEST", "WORKFLOW_INLINE_DELIVERY"],
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/packages/tsconfig/base.json",

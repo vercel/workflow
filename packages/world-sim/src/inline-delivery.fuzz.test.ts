@@ -355,7 +355,7 @@ function scenarioFor(c: Case, script: ScenarioScript) {
       name: `inline ${c.workflow} spec ${c.specVersion} ${c.fault}@${c.ordinal}/${c.phase}`,
       workflow: { workflowId: wf.name },
       input: [...wf.input],
-      // A World that can hold: start() and resumeHook() inline by default.
+      // A World that can hold; the scenario opts into inline delivery below.
       queueHold: true,
       // `not_held`: the start's held send is refused after a round trip, by
       // which time the sender has started preparing the delivery.
@@ -381,7 +381,7 @@ function scenarioFor(c: Case, script: ScenarioScript) {
       // its own next write, which is the overlap the fence must handle.
       env: {
         WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS: '0',
-        ...(c.killSwitch && { WORKFLOW_INLINE_DELIVERY: '0' }),
+        WORKFLOW_INLINE_DELIVERY: c.killSwitch ? '0' : '1',
         ...(c.skip !== undefined &&
           c.skip !== 'off' && { WORKFLOW_INLINE_SKIP_RUN_CREATED: '1' }),
         ...(c.vm === 'quickjs' && { WORKFLOW_VM: 'quickjs' }),
