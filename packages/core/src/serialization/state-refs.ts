@@ -454,7 +454,18 @@ export function isFrozenState(
   if (value === null || typeof value !== 'object') return false;
   if (frozenState.has(value)) return true;
   if (depth > MAX_DEPTH || !Object.isFrozen(value)) return false;
-  if (!Array.isArray(value) && !isPlainObject(value)) return false;
+  if (!Array.isArray(value)) {
+    if (!isPlainObject(value)) return false;
+    // These keys are rejected by devalue, so the value cannot be kept in
+    // an unserializable step's placeholder or registered during replay.
+    if (
+      Object.keys(value).includes('__proto__') ||
+      Object.getOwnPropertySymbols(value).some(
+        (key) => Object.getOwnPropertyDescriptor(value, key)?.enumerable
+      )
+    )
+      return false;
+  }
   leaves ??= new Map();
   // Freezing an accessor does not freeze the value it returns.
   for (const key of Object.keys(value)) {

@@ -309,6 +309,34 @@ describe('frozen values passed directly as step arguments', () => {
     expect(args[0]).toEqual(returned);
   });
 
+  it.each([
+    'Object.freeze({ [Symbol("key")]: 1 })',
+    'Object.freeze(JSON.parse(\'{"__proto__": 1}\'))',
+  ])('can finalize an unserializable frozen argument: %s', async (source) => {
+    const { vm, context, writeInput } = replay();
+    const args = [vm.eval(source)];
+    await expect(writeInput('step_1', args)).rejects.toThrow();
+
+    const placeholder = (await dehydrateStepArguments(
+      unserializableStepInputPlaceholder(args),
+      RUN,
+      undefined,
+      vm,
+      false,
+      false,
+      undefined,
+      { correlationId: 'step_1', args }
+    )) as Uint8Array;
+    context.registerStepArguments('step_1', args);
+
+    expect(context.stepArgumentVersions('step_1', args).size).toBe(0);
+    expect(
+      isUnserializableStepInputPlaceholder(
+        await readInput(placeholder, new StateContext())
+      )
+    ).toBe(true);
+  });
+
   it('keeps the frozen arguments of an input that failed to serialize', async () => {
     const { vm, context, conversation, writeInput } = replay();
     const first = conversation(4);
