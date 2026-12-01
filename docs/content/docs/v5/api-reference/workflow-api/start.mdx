@@ -158,7 +158,7 @@ const run = await start(myWorkflow, ["arg1", "arg2"], { // [!code highlight]
 
 ### Allow speculative decisions
 
-Let the run start steps ahead of its event writes while it awaits a hook, holds an `AbortController`, has a step running in another invocation, or has a sleep about to end. Read [Speculative decisions](/docs/foundations/starting-workflows#speculative-decisions) for what changes and [what you give up](/docs/foundations/starting-workflows#what-you-give-up).
+Let the run start steps ahead of its event writes while it awaits a hook, holds an `AbortController`, has a step running in another invocation, or has a sleep about to end. Read [Speculative decisions](/docs/advanced/speculative-decisions) for what changes and [what you give up](/docs/advanced/speculative-decisions#what-you-give-up).
 
 ```typescript
 import { start } from "workflow/api";

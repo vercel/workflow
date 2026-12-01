@@ -293,65 +293,7 @@ Time to first step (TTFS) measures how long a new run takes to get going: from y
 
 See [Time to first step](/docs/performance#time-to-first-step-ttfs) on the Performance page for how it's measured and the latest results.
 
-### Speculative decisions
-
-By default, the runtime finishes writing each step's events before it starts the next step whenever something else could still change what the workflow does next: a payload for a hook it awaits, an `AbortController` it holds, a step running in another invocation, or a sleep about to end. A workflow that keeps a hook open for its whole life, such as an agent session listening for user messages, pays for those writes on every step.
-
-`allowSpeculativeDecisions` removes that wait for a run. Steps start as soon as the previous one returns, and their events are written in the background. An event that arrives meanwhile is handed to the workflow after the step results it had already seen, and every replay of the run hands it over at the same point.
-
-```typescript lineNumbers
-import { start } from "workflow/api";
-
-declare function sessionWorkflow(sessionId: string): Promise<void>; // @setup
-
-const run = await start(sessionWorkflow, ["session-1"], {
-  allowSpeculativeDecisions: true, // [!code highlight]
-});
-```
-
-Set [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=1`](/docs/configuration/runtime-tuning#workflow_allow_speculative_decisions) to turn it on for every run an app starts. We strongly recommend that for most apps, and the [published benchmarks](/docs/performance) run with it on from v5.9.0.
-
-It takes effect on the Local, Postgres and Vercel Worlds.
-
-#### What you give up
-
-Two things change for a run that allows speculative decisions.
-
-**A step can run without being recorded.** A step's body starts while the event that creates it, and the result of the step before it, are still being written. If those writes fail, for example during an outage of the event store, and an event that changes the workflow's path is recorded in the meantime, the retry of the workflow sees that event first. If it sends the workflow down another branch, the step that already ran is never recorded:
-
-```typescript lineNumbers
-import { createHook } from "workflow";
-
-declare function prepare(): Promise<void>; // @setup
-declare function stepA(): Promise<void>; // @setup
-declare function stepB(): Promise<void>; // @setup
-
-export async function branchWorkflow() {
-  "use workflow";
-
-  const hook = createHook({ token: "switch" });
-  let switched = false;
-  void hook.then(() => {
-    switched = true;
-  });
-
-  await prepare();
-
-  if (!switched) {
-    await stepA(); // may run, fail to be recorded, and never appear in the run
-  } else {
-    await stepB(); // what the retry runs once the payload is in the log
-  }
-}
-```
-
-The run stays consistent: its event log and every replay agree on `stepB`. What is lost is the record of `stepA`'s side effects. It takes failed writes and an event arriving in the same moment, so it is rare. Without the option the step waits for its creation, and a failed write starts nothing. A step with [`maxRetries = 0`](/docs/foundations/errors-and-retries) always waits for its events, with or without the option, so use that for a step whose side effects must never happen unrecorded.
-
-**Events are seen in arrival order, not write order.** The workflow sees a hook payload, the result of a step that ran in another invocation, and the result of its own inline steps in the order the runtime learned of them. A payload written while a step is running can be seen after that step's result, even when the step caused it through another service. An abort or a `resumeHook()` call that the step makes itself, on its own run, is still seen before the step's result.
-
-On the [QuickJS engine](/docs/configuration/runtime-tuning#workflow_vm), an event that arrives just after a step started, while the events of the step before it are still being written, does not interrupt that step: an abort it would trigger takes effect once the step returns. The default engine interrupts the step in both cases.
-
-A run whose log was written this way can only be replayed by a version of the SDK that knows the option (v5.9.0 or later). Keep that in mind before rolling an app back to an older version while such runs are in flight.
+If your workflow awaits a hook, holds an `AbortController`, or runs steps beside a sleep or a background step, we recommend turning on [speculative decisions](/docs/advanced/speculative-decisions), which let each step start without waiting for the previous step's events to be written.
 
 ## Next steps
 

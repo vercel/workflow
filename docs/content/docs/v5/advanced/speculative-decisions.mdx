@@ -1,0 +1,71 @@
+---
+title: Speculative Decisions
+description: Let a run start its next step before the previous step's events are written, even while it awaits a hook, holds an AbortController, or has a step or sleep pending.
+type: guide
+summary: Turn on speculative decisions for a run or an app, and understand the one failure case that keeps the option off by default.
+prerequisites:
+  - /docs/foundations/starting-workflows
+  - /docs/how-it-works/event-sourcing
+related:
+  - /docs/configuration/runtime-tuning#workflow_allow_speculative_decisions
+  - /docs/api-reference/workflow-api/start
+  - /docs/performance
+---
+
+By default, the runtime finishes writing each step's events before it starts the next step whenever something else could still change what the workflow does next: a payload for a hook it awaits, an `AbortController` it holds, a step running in another invocation, or a sleep about to end. A workflow that keeps a hook open for its whole life, such as an agent session listening for user messages, pays for those writes on every step.
+
+`allowSpeculativeDecisions` removes that wait for a run. Steps start as soon as the previous one returns, and their events are written in the background. An event that arrives meanwhile is handed to the workflow after the step results it had already seen, and every replay of the run hands it over at the same point.
+
+```typescript lineNumbers
+import { start } from "workflow/api";
+
+declare function sessionWorkflow(sessionId: string): Promise<void>; // @setup
+
+const run = await start(sessionWorkflow, ["session-1"], {
+  allowSpeculativeDecisions: true, // [!code highlight]
+});
+```
+
+Set [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=1`](/docs/configuration/runtime-tuning#workflow_allow_speculative_decisions) to turn it on for every run an app starts. We strongly recommend that for most apps, and the [published benchmarks](/docs/performance) run with it on from v5.9.0.
+
+It takes effect on the Local, Postgres and Vercel Worlds, and any third-party Worlds that support it, otherwise simply not taking effect.
+
+## What you give up
+
+Speculative decisions are generally safe. There is a specific case in which they are not, however, which is why the setting is turned off by default. If you are making a branching decision in your workflow based on an active subscription to a `hook`, a `sleep`, or a step running in the background under high parallelism, **and** the World backing your workflows experiences a temporary outage for over a minute, there is a small chance your workflow will speculatively execute a step and then take a different decision on recovery.
+
+Take this example workflow:
+
+```typescript lineNumbers
+import { createHook } from "workflow";
+
+declare function prepare(): Promise<void>; // @setup
+declare function stepA(): Promise<void>; // @setup
+declare function stepB(): Promise<void>; // @setup
+
+export async function branchWorkflow() {
+  "use workflow";
+
+  const hook = createHook({ token: "switch" });
+  let switched = false;
+  void hook.then(() => {
+    switched = true;
+  });
+
+  await prepare();
+
+  if (!switched) {
+    await stepA(); // may run, fail to be recorded, and never appear in the run
+  } else {
+    await stepB(); // what the retry runs once the payload is in the log
+  }
+}
+```
+
+If `stepA` is run speculatively, and the World becomes unreachable before the execution can be recorded, the run may temporarily crash after having already executed `stepA`. If the hook gets resumed after the outage is over, but before the run can be re-tried, it may instead execute `stepB` on the second try.
+
+The run stays consistent: its event log and every replay agree on `stepB`. What is lost is the record of `stepA`'s side effects.
+
+A step marked with [`maxRetries = 0`](/docs/foundations/errors-and-retries) always waits for its events, so you can opt into speculative writes and disable it when this side effect is unacceptable.
+
+A run whose log was written this way can only be replayed by a version of the SDK that knows the option (v5.9.0 or later). Keep that in mind before rolling an app back to an older version while such runs are in flight.
