@@ -28,13 +28,7 @@ import {
   createStepsStorage,
 } from './storage.js';
 import { createStreamer } from './streamer.js';
-import { withTransportErrors } from './transport-errors.js';
 
-/**
- * The World's storage. A lost database connection surfaces from every method
- * as a retryable transport error (see `withTransportErrors`), not as the raw
- * `pg` error, so the runtime resends or redelivers instead of failing a run.
- */
 function createStorage(
   drizzle: Drizzle,
   runStatusListener: RunStatusListener,
@@ -44,20 +38,16 @@ function createStorage(
   rateLimitScope: string
 ): Storage {
   return {
-    runs: withTransportErrors(createRunsStorage(drizzle, runStatusListener)),
-    events: withTransportErrors(
-      createEventsStorage(drizzle, {
-        jobPrefix,
-        purgeTask,
-        runEventsFeed,
-        rateLimitScope,
-      })
-    ),
-    hooks: withTransportErrors(createHooksStorage(drizzle)),
-    steps: withTransportErrors(createStepsStorage(drizzle)),
-    experimental_snapshots: withTransportErrors(
-      createSnapshotsStorage(drizzle)
-    ),
+    runs: createRunsStorage(drizzle, runStatusListener),
+    events: createEventsStorage(drizzle, {
+      jobPrefix,
+      purgeTask,
+      runEventsFeed,
+      rateLimitScope,
+    }),
+    hooks: createHooksStorage(drizzle),
+    steps: createStepsStorage(drizzle),
+    experimental_snapshots: createSnapshotsStorage(drizzle),
   };
 }
 
