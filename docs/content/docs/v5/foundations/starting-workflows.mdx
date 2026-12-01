@@ -317,11 +317,12 @@ It takes effect on the Local, Postgres and Vercel Worlds.
 
 Two things change for a run that allows speculative decisions.
 
-**A step can run without being recorded.** A step's body starts before the event that creates it is written. If that write fails, for example during an outage of the event store, and an event that changes the workflow's path is recorded in the meantime, the retry of the workflow sees that event first. If it sends the workflow down another branch, the step that already ran is never recorded:
+**A step can run without being recorded.** A step's body starts while the event that creates it, and the result of the step before it, are still being written. If those writes fail, for example during an outage of the event store, and an event that changes the workflow's path is recorded in the meantime, the retry of the workflow sees that event first. If it sends the workflow down another branch, the step that already ran is never recorded:
 
 ```typescript lineNumbers
 import { createHook } from "workflow";
 
+declare function prepare(): Promise<void>; // @setup
 declare function stepA(): Promise<void>; // @setup
 declare function stepB(): Promise<void>; // @setup
 
@@ -334,6 +335,8 @@ export async function branchWorkflow() {
     switched = true;
   });
 
+  await prepare();
+
   if (!switched) {
     await stepA(); // may run, fail to be recorded, and never appear in the run
   } else {
@@ -342,7 +345,7 @@ export async function branchWorkflow() {
 }
 ```
 
-The run stays consistent: its event log and every replay agree on `stepB`. What is lost is the record of `stepA`'s side effects. It takes a failed write and an event arriving in the same moment, so it is rare. Without the option the step waits for its creation, and a failed write starts nothing. A step with [`maxRetries = 0`](/docs/foundations/errors-and-retries) always waits for its events, with or without the option, so use that for a step whose side effects must never happen unrecorded.
+The run stays consistent: its event log and every replay agree on `stepB`. What is lost is the record of `stepA`'s side effects. It takes failed writes and an event arriving in the same moment, so it is rare. Without the option the step waits for its creation, and a failed write starts nothing. A step with [`maxRetries = 0`](/docs/foundations/errors-and-retries) always waits for its events, with or without the option, so use that for a step whose side effects must never happen unrecorded.
 
 **Events are seen in arrival order, not write order.** The workflow sees a hook payload, the result of a step that ran in another invocation, and the result of its own inline steps in the order the runtime learned of them. A payload written while a step is running can be seen after that step's result, even when the step caused it through another service. An abort or a `resumeHook()` call that the step makes itself, on its own run, is still seen before the step's result.
 

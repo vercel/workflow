@@ -34,10 +34,12 @@ const SLOW_STEP_MS = 400;
 /** A remote World's round trip, so consecutive writes overlap. */
 const WRITE_MS = 20;
 /** A sleep that ends while a loop of steps with slow writes still runs. */
-const SLEEP_MS = 150;
+const SLEEP_MS = 400;
+/** More steps than a loop gets through before what it runs beside ends it. */
+const LOOP_LIMIT = 200;
 /** A sleep raced against a step that takes {@link RACE_STEP_MS}. */
 const RACE_SLEEP_MS = 40;
-const RACE_STEP_MS = 120;
+const RACE_STEP_MS = 300;
 
 let currentWorld: AppendOnlyWorld | undefined;
 /** Step ids whose body ran. */
@@ -288,14 +290,18 @@ describe.each([
       const hook = createHook({ token: ${JSON.stringify(TOKEN)} });
       const controller = new AbortController();
       (async () => { for await (const payload of hook) { controller.abort(); done(payload.id); } })();
-    } else if (kind === "sleep") {
-      sleep(${JSON.stringify(`${SLEEP_MS}ms`)}).then(() => done("slept"));
-    } else {
+    } else if (kind === "background") {
       // Created with the loop's first step: one of the two runs elsewhere.
       first = step(0);
       background().then(done);
     }
     let n = first ? await first : 0;
+    if (kind === "sleep") {
+      // Started after a first step, so the time the run takes to get going
+      // is not part of the sleep.
+      n = await step(n);
+      sleep(${JSON.stringify(`${SLEEP_MS}ms`)}).then(() => done("slept"));
+    }
     while (!stop && n < limit) n = await step(n);
     return [n, seen];
   }${registerWorkflow()}`;
@@ -312,7 +318,7 @@ describe.each([
     let injected = false;
     const { world, runId, start } = await setupOrchestratorRun(
       besideWorkflow,
-      [kind, 50],
+      [kind, LOOP_LIMIT],
       {
         async beforeCreate(data: { eventType: string }) {
           if (data.eventType !== 'step_completed') return;
@@ -492,10 +498,13 @@ describe.each([
   });
 });
 
-// The cost of the option. A step's body starts before its creation commits;
-// if that write is lost and a payload is recorded meanwhile, the retry takes
-// the branch the payload selects, and the step that ran is in no log.
+// The cost of the option. A step's body starts before its creation commits,
+// and before the outcome it was decided on commits. If those writes are lost
+// and a payload is recorded meanwhile, the retry takes the branch the payload
+// selects, and the step that ran is in no log.
 describe('a step whose creation is lost beside a payload (node engine)', () => {
+  /** Steps the workflow awaits before it picks a branch. */
+  const WARM_STEPS = 2;
   const branchWorkflow = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
   const warm = useStep("lo_effect"), a = useStep("lo_branch_a"), b = useStep("lo_branch_b");
   const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
@@ -504,41 +513,49 @@ describe('a step whose creation is lost beside a payload (node engine)', () => {
     let foo = false;
     hook.then(() => { foo = true; });
     let n = 0;
-    for (let i = 0; i < 2; i++) n = await warm(n);
+    for (let i = 0; i < ${WARM_STEPS}; i++) n = await warm(n);
     return foo ? ["b", await b(n)] : ["a", await a(n)];
   }${registerWorkflow()}`;
 
   async function run(speculative: boolean) {
     if (speculative) vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
-    let outage = true;
+    // The event store goes down while the second warm-up outcome is being
+    // written: that write and every later one of the delivery is lost, and
+    // a payload for the hook is recorded in the meantime.
+    let outage: PromiseWithResolvers<void> | undefined;
+    let firstDelivery = true;
+    let outcomes = 0;
     const { world, runId, start } = await setupOrchestratorRun(
       branchWorkflow,
       [],
       {
-        async beforeCreate(data: {
-          eventType: string;
-          eventData?: { stepName?: string };
-        }) {
-          if (data.eventType === 'step_completed') {
-            await new Promise((r) => setTimeout(r, WRITE_MS));
-          }
-          // The write that creates step A is lost, and a payload for the
-          // hook is recorded in the meantime.
-          if (
-            outage &&
-            data.eventType === 'step_started' &&
-            data.eventData?.stepName === 'lo_branch_a'
-          ) {
-            outage = false;
-            await resumeInbox(world, runId, 'm1');
+        async beforeCreate(data: { eventType: string }) {
+          if (!firstDelivery) return;
+          if (outage) {
+            await outage.promise;
             throw new Error('event store unavailable');
           }
+          if (data.eventType !== 'step_completed' || ++outcomes < WARM_STEPS) {
+            return;
+          }
+          outage = Promise.withResolvers<void>();
+          // A run that decides ahead of its writes has started step A by
+          // the time the outage is over.
+          if (speculative) {
+            await vi.waitFor(() =>
+              expect(branchBodies).toContain('lo_branch_a')
+            );
+          }
+          await resumeInbox(world, runId, 'm1');
+          outage.resolve();
+          throw new Error('event store unavailable');
         },
       }
     );
     currentWorld = world;
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     await world.deliver(start).catch(() => {});
+    firstDelivery = false;
     if (!world.held.some((held) => held.messageId === start.messageId)) {
       world.held.push({ ...start, deliveryCount: 2 });
     }
@@ -558,14 +575,12 @@ describe('a step whose creation is lost beside a payload (node engine)', () => {
   });
 
   it('runs no step it does not record where the run does not', async () => {
-    // The body waits for its creation, so the lost write started nothing.
-    // The retry creates the step again and runs it once. (The payload
-    // committed after the step result the branch depends on, so the branch
-    // is still A.)
+    // The workflow waits for the outcome that was lost, so it had picked no
+    // branch. The retry takes the same branch and step A never ran.
     const { result, recorded } = await run(false);
-    expect(result).toEqual(['a', 'a']);
-    expect(branchBodies).toEqual(['lo_branch_a']);
-    expect(recorded.has('lo_branch_a')).toBe(true);
+    expect(result).toEqual(['b', 'b']);
+    expect(branchBodies).toEqual(['lo_branch_b']);
+    expect(recorded.has('lo_branch_a')).toBe(false);
   });
 });
 

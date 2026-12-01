@@ -2085,7 +2085,7 @@ A run that allows speculative decisions can hold an event another writer committ
 
 ### A step can run and never be recorded, on a run that allows speculative decisions
 
-A step's body starts before its creation commits. If that write is lost (the World is unavailable) and another writer's event commits in the meantime (a hook payload, a background step's outcome), the redelivery replays that event before the point the step was decided at, and may take another branch: the step that ran is in no log, and nothing retries or compensates it. On a run that does not allow speculative decisions the creation is awaited in that situation, so a lost write starts nothing. A `maxRetries: 0` step never starts ahead. This is why the behaviour is opt-in (`live-order.runtime.test.ts` reproduces it).
+A step's body starts before its creation commits, and before the outcome the workflow decided it on commits. If both writes are lost (the World is unavailable) and another writer's event commits in the meantime (a hook payload, a background step's outcome), the redelivery replays that event before the point the step was decided at, and may take another branch: the step that ran is in no log, and nothing retries or compensates it. If only the creation is lost, the committed outcome keeps its mark, the redelivery decides the same step again, and the body runs a second time under at-least-once. On a run that does not allow speculative decisions the creation is awaited in that situation, so a lost write starts nothing. A `maxRetries: 0` step never starts ahead. This is why the behaviour is opt-in (`live-order.runtime.test.ts` reproduces it).
 
 ### On QuickJS, another writer's event costs a delivery restart
 
