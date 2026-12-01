@@ -144,7 +144,7 @@ export function createWorld(
     // Required by the runtime; see in-band-fence.test.ts for conformance.
     inBandFence: true,
     // An in-band write's `consumedThrough` is a column of its event row
-    // (migration 0034), set by the fenced insert and read back with the row.
+    // (migration 0035), set by the fenced insert and read back with the row.
     consumedThrough: true,
     // `experimental_rateLimit()`: each key's next free slot is a row of
     // `workflow_rate_limits`, reserved under its lock in the fenced
