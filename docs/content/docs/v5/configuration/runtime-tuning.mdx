@@ -80,6 +80,14 @@ Read by the deployment calling `start()` from a workflow. A child already marked
 
 Set to `1` at **build time and runtime** to let [`start()`](/docs/api-reference/workflow-api/start#where-the-first-delivery-runs) and [`resumeHook()`](/docs/api-reference/workflow-api/resume-hook) run an orchestrator delivery in the calling route on a World that supports queue holds, such as Vercel. Other values leave delivery queued.
 
+Each originating request has at most one eligible inline delivery attempt,
+shared by `start()` and `resumeHook()`. Concurrent calls compete for the attempt;
+later calls queue even after the claimed attempt's hold is refused or fails, or
+its delivery finishes. Calls from a workflow step or an orchestrator delivery,
+including lifecycle callbacks, always queue. A missing or unstable host request
+context also leaves delivery queued. The request-level limit keeps observability
+tied to one `workflowRunId`.
+
 The build-time setting changes the bundle: Next.js production builds include the imported workflows' inline entries, and Nitro v3 Node.js builds make the combined flow entry available to calling routes. Builds without the opt-in omit these imports and entries. Other integrations retain queued delivery.
 
 Rebuild and redeploy when opting in. Setting `0` at runtime disables inline execution on an opted-in build; rebuilding without `1` also removes the extra workflow code from its API bundles. The queue remains the recovery path for held deliveries.

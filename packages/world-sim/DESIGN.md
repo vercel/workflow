@@ -26,6 +26,7 @@ Two workspaces:
 | `tempo.ts` | the scripting layer: park / permit, and the wait bookkeeping under `runTo` |
 | `writers.ts` | named writers and their level-triggered `runTo*` vocabulary |
 | `scenario.ts` | runs one `ScenarioSpec` end to end and produces a `ScenarioResult` |
+| `request-context.ts` | gives each originating start and external hook resume a stable host request scope |
 | `replay.ts` | cold-start replay verification of a finished log |
 | `invariants.ts` | consistency checks re-derived from the event log alone |
 | `report.ts` | renders a scenario; log positions for every event reference, color only when the destination is a terminal |
