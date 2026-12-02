@@ -139,7 +139,7 @@ export function createWorld(config?: APIConfig): World {
       // at once in one batch, and a call's write beside the step outcome
       // before it.
       rateEventsInBatch: true,
-      // `experimental_lock()`: the backend asks the key's lock when a call's
+      // `experimental_lock()`: the World asks the key's lock when a call's
       // in-band `lock_created` is written and commits what it decided in its
       // place, claims and releases on `lock_acquired` and `lock_released`,
       // and reclaims a run's calls when it ends, answering every write that

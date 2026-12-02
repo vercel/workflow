@@ -401,7 +401,7 @@ export function recordInBandRefusal(
  * is a nonnegative safe integer, dropped otherwise.
  */
 /**
- * The code of the `425` the backend answers to a `lock_acquired` whose call
+ * The code of the `425` answering a `lock_acquired` whose call
  * still waits for a slot.
  */
 export const LOCK_NOT_GRANTED_CODE = 'lock-not-granted';
@@ -650,7 +650,7 @@ export function errorForResponse(
     return new PreconditionFailedError(message, { retryAfter, details });
   if (status === 425 && code === LOCK_NOT_GRANTED_CODE) {
     // A lock_acquired whose call still waits: nothing was committed. The
-    // backend says when to ask again to the millisecond, and which waiting
+    // answer says when to ask again to the millisecond, and which waiting
     // calls this write's housekeeping still handed a slot to.
     const { retryAt, lockHandoffs } = decodeLockNotGrantedDetails(details);
     return new TooEarlyError(message, {
