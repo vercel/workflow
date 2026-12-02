@@ -114,7 +114,7 @@ export async function POST(request: Request) {
 | `metadata` | Optional. Stored on the start Hook, with the same serialization as [`createHook({ metadata })`](/docs/api-reference/workflow/create-hook). [`getHookByToken()`](/docs/api-reference/workflow-api/get-hook-by-token) returns it. |
 | `minRetention` | Optional. Keeps the token unavailable until at least this time, even after the run ends. Accepts the same duration string, milliseconds, or `Date` as [`createHook({ minRetention })`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends); a duration counts from `start()`. No default: without it, the token is released when the run ends. |
 
-`hook` was called `experimental_hook`, and `minRetention` was called `experimental_minRetention`, before they became stable. The old names still work as deprecated aliases. Passing both names with different values throws.
+`hook` was called `experimental_hook`, and `minRetention` was called `experimental_minRetention`, before they became stable. The old names still work as deprecated aliases. Passing both `hook` and `experimental_hook` throws unless they are the same object, and passing both retention names throws unless they are equal.
 
 * Exactly one run owns the token. A duplicate throws [`HookConflictError`](/docs/api-reference/workflow-errors/hook-conflict-error) with the owner's `conflictingRunId`. The duplicate never becomes a run, and none of its code runs.
 * The start Hook exists from the moment the run is admitted, so [`resumeHook(token, payload)`](/docs/api-reference/workflow-api/resume-hook) works right away, even before the run starts executing. Payloads resumed before the workflow opens the Hook are kept and delivered in order once it does.
