@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { AttributeChangesSchema } from './attributes.js';
 import { getEventDataRefFields } from './event-metadata.js';
 import type { Hook } from './hooks.js';
+import type { LockHandoff } from './locks.js';
 import type { StartedWorkflowRun, WorkflowRun } from './runs.js';
 import { SerializedDataSchema } from './serialization.js';
 import type {
@@ -44,6 +45,11 @@ export const EventTypeSchema = z.enum([
   'rate_created',
   'rate_acquired', // Also committed by the World in place of a rate_created
   'rate_failed', // Created by world when a rate_created's slot is past its deadline
+  // Concurrency lock events (specVersion >= 11, `experimental_lock()`)
+  'lock_created',
+  'lock_acquired', // Also committed by the World in place of a lock_created
+  'lock_released',
+  'lock_failed', // Created by world: the waitlist was full, or the call ended
   // Sealed-log filler (specVersion >= 7): written ONLY by the World's backend
   // to occupy a slot whose writer allocated it and died. Carries no workflow
   // meaning; replay skips it (see EventsConsumer). Never user-creatable.
@@ -165,11 +171,25 @@ export function isRateEventType(eventType: string): eventType is RateEventType {
   return RATE_EVENT_TYPES.includes(eventType as RateEventType);
 }
 
+const LockEventTypeSchema = EventTypeSchema.extract([
+  'lock_created',
+  'lock_acquired',
+  'lock_released',
+  'lock_failed',
+] as const);
+export type LockEventType = z.infer<typeof LockEventTypeSchema>;
+export const LOCK_EVENT_TYPES = LockEventTypeSchema.options;
+
+export function isLockEventType(eventType: string): eventType is LockEventType {
+  return LOCK_EVENT_TYPES.includes(eventType as LockEventType);
+}
+
 const ChildEntityCreationEventTypeSchema = EventTypeSchema.extract([
   'step_created',
   'hook_created',
   'wait_created',
   'rate_created',
+  'lock_created',
 ] as const);
 export type ChildEntityCreationEventType = z.infer<
   typeof ChildEntityCreationEventTypeSchema
@@ -653,6 +673,109 @@ const RateFailedEventSchema = BaseEventSchema.extend({
   }),
 });
 
+// One correlation id (`lock_<ulid>`) per `experimental_lock()` call. The
+// runtime writes `lock_created`; the World asks its lock store for a slot on
+// the key and commits what it decided IN PLACE of the request:
+//
+//   lock_acquired                       held now: the call goes ahead
+//   lock_created(retryAt) ...           queued: the run waits for a handoff
+//     lock_acquired                       then the runtime claims the slot
+//   lock_failed                         the waitlist is full, or the call ended
+//   ...
+//   lock_released                       the runtime gives the slot back
+//
+// A waiting call is woken by the write that hands it a slot (its response's
+// `lockHandoffs`), or by its own backstop at `retryAt`, and then writes
+// `lock_acquired` naming its `lock_created` by log slot. Lock events exist only
+// on runs stamped at `SPEC_VERSION_LOCKS` or later.
+
+/** What every lock event repeats from its call. */
+const LockCallSchema = z.object({
+  /** The key whose concurrency is limited. Shared by every run of the project. */
+  key: z.string(),
+  /** How many calls on the key may hold a slot at once. */
+  concurrency: z.number().int().positive(),
+  /** How long a slot is held before it frees itself, in milliseconds. */
+  leaseTtlMs: z.number().int().positive(),
+});
+
+/** A held slot, as `lock_acquired` records it (set by the World). */
+const LockHeldSchema = z.object({
+  /**
+   * Unique per key, and higher than every token handed out before it on the
+   * same slot. A resource that must never see two holders checks it.
+   */
+  fencingToken: z.number().int().positive(),
+  heldAt: z.coerce.date(),
+  leaseExpiresAt: z.coerce.date(),
+});
+
+const LockCreatedEventSchema = BaseEventSchema.extend({
+  eventType: z.literal('lock_created'),
+  correlationId: z.string(),
+  eventData: LockCallSchema.extend({
+    /**
+     * Set by the World on the committed event, never by the runtime's
+     * request: when the waiting call should try again if nothing woke it
+     * first (its backstop).
+     */
+    retryAt: z.coerce.date().optional(),
+    /**
+     * Queue message id of the orchestrator delivery that wrote this event.
+     * As for `wait_created`, only that delivery, or a redelivery of the same
+     * message, schedules the call's backstop timer; the World keeps it on the
+     * committed event.
+     */
+    creatorMessageId: z.string().optional(),
+  }),
+});
+
+const LockAcquiredEventSchema = BaseEventSchema.extend({
+  eventType: z.literal('lock_acquired'),
+  correlationId: z.string(),
+  eventData: LockCallSchema.partial().merge(LockHeldSchema.partial()).extend({
+    /**
+     * After a wait: the log slot of the call's own `lock_created`. Absent
+     * when the World committed `lock_acquired` in place of the
+     * `lock_created`.
+     */
+    createdSlot: z.number().int().positive().optional(),
+  }),
+});
+
+const LockReleasedEventSchema = BaseEventSchema.extend({
+  eventType: z.literal('lock_released'),
+  correlationId: z.string(),
+  eventData: z.object({
+    /** The token of the slot given back. */
+    fencingToken: z.number().int().positive(),
+    /** Set by the World: whether the slot was still held. */
+    released: z.boolean().optional(),
+    /** Set by the World: the lease ran out before the release. */
+    leaseExpired: z.boolean().optional(),
+  }),
+});
+
+/**
+ * World-only: committed in place of a `lock_created` (the key's waitlist is
+ * full) or a `lock_acquired` (the call's entry ended before it was claimed:
+ * its lease ran out, or the run was reclaimed).
+ */
+const LockFailedEventSchema = BaseEventSchema.extend({
+  eventType: z.literal('lock_failed'),
+  correlationId: z.string(),
+  eventData: LockCallSchema.partial().extend({
+    reason: z.enum([
+      'waitlist-full',
+      'expired',
+      'reclaimed',
+      'released',
+      'withdrawn',
+    ]),
+    createdSlot: z.number().int().positive().optional(),
+  }),
+});
+
 const AttributeWriterSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('workflow'),
@@ -863,6 +986,10 @@ export const CreateEventSchema = z.discriminatedUnion('eventType', [
   // Rate limit events
   RateCreatedEventSchema,
   RateAcquiredEventSchema,
+  // Concurrency lock events
+  LockCreatedEventSchema,
+  LockAcquiredEventSchema,
+  LockReleasedEventSchema,
 ]);
 
 // Discriminated union for ALL events (includes World-only events like hook_conflict)
@@ -893,6 +1020,11 @@ const AllEventsSchema = z.discriminatedUnion('eventType', [
   RateCreatedEventSchema,
   RateAcquiredEventSchema,
   RateFailedEventSchema, // World-only: the slot is past the call's deadline
+  // Concurrency lock events
+  LockCreatedEventSchema,
+  LockAcquiredEventSchema,
+  LockReleasedEventSchema,
+  LockFailedEventSchema, // World-only: waitlist full, or the call ended
   NoopEventSchema, // World-only: sealed-log filler for an abandoned slot
 ]);
 
@@ -1287,6 +1419,12 @@ export type EventResult<T extends EventType = EventType> = {
    * runtime uses this stored event as replay input, not an echo of the request.
    */
   eventCursor?: string;
+  /**
+   * Waiting lock calls this write handed a slot to (see
+   * `WorldCapabilities.locks`): the runtime wakes each one's run, so it claims
+   * the slot at once rather than at its backstop. Never persisted.
+   */
+  lockHandoffs?: LockHandoff[];
   /** The workflow run entity (for run_* events) */
   run?: WorkflowRun;
   /** The step entity (for step_* events) */

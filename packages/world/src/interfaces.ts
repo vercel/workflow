@@ -883,6 +883,42 @@ export interface WorldCapabilities {
   rateEventsInBatch?: boolean;
 
   /**
+   * The World keeps concurrency locks for `experimental_lock()`, and so may
+   * mint runs at `SPEC_VERSION_LOCKS` (pass `{ locks: true }` to
+   * `mintedSpecVersion` with {@link rateLimits}, which then creates spec 11
+   * runs by default). It requires {@link inBandFence} and {@link rateLimits}.
+   *
+   * What a World that declares this does with the lock events (see
+   * `events.ts`; `decideLockAcquire`, `decideLockRelease` and
+   * `decideLockClose` in `@workflow/world` are the decisions, on one key's
+   * whole state):
+   *
+   * - **`lock_created`** (in-band only, on a run at spec 11 or later): ask
+   *   the key's lock for a slot, scoped to the project, then commit what it
+   *   decided IN PLACE of the request: `lock_acquired` with `fencingToken`,
+   *   `heldAt` and `leaseExpiresAt` when held now, `lock_created` with
+   *   `retryAt` when the call waits, `lock_failed` (`reason`) when the
+   *   waitlist is full or the call already ended. Touch no lock for a write
+   *   the fence or the run's state would refuse. A retry of the same call
+   *   converges on its own entry and takes no second slot.
+   * - **`lock_acquired`** (in-band only): `eventData.createdSlot` names the
+   *   call's `lock_created`. Ask again for the call: commit `lock_acquired`
+   *   once it holds, `lock_failed` if its entry ended, or refuse with
+   *   `TooEarlyError` (`retryAfter` in seconds) while it still waits. Refuse
+   *   with `EntityConflictError` a call already acquired.
+   * - **`lock_released`** (in-band only): release by `fencingToken`, and
+   *   commit `released` and `leaseExpired`. Refuse a token the call never
+   *   held.
+   * - **`lock_failed`** is never accepted from a client.
+   * - **Reclaim:** when a run ends, close every lock call it made, freeing
+   *   its slots and its places in queues.
+   *
+   * Every write that hands a slot to a waiting call returns the handoffs
+   * (`EventResult.lockHandoffs`), and the runtime wakes those runs.
+   */
+  locks?: boolean;
+
+  /**
    * The World's `events.create` deduplicates concurrent `hook_received` writes
    * that carry the same `(runId, resumeId)`, collapsing them onto a single
    * committed event and returning the canonical one to every caller. Two
