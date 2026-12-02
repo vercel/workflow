@@ -268,13 +268,13 @@ the runtime treats `0` as unset and uses the default. Steps started beside an aw
 
 - Default: enabled
 
-Fast path for a run's first delivery. Set `0` or `false` to disable, including for runs started with `start({ experimental_hook })`.
+Fast path for a run's first delivery. Set `0` or `false` to disable, including for runs started with `start({ hook })`.
 
 Applies only while that delivery's queue message is at most 15 seconds old. An older one, such as a platform re-running a crashed invocation, loads the event log first.
 
 It stops forcing optimistic inline step start once the run creates a hook or wait.
 
-A run started with `start({ experimental_hook })` never runs steps before `run_started` returns, but its first delivery still writes `run_started` without loading the event log first.
+A run started with `start({ hook })` never runs steps before `run_started` returns, but its first delivery still writes `run_started` without loading the event log first.
 
 <Spec8Note>
 the queue message's age is not checked.
