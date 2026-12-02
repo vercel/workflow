@@ -1,5 +1,16 @@
 # @workflow/cli
 
+## 5.3.5
+
+### Patch Changes
+
+- [#5399](https://github.com/vercel/workflow/pull/5399) [`2a1f643`](https://github.com/vercel/workflow/commit/2a1f643cebeb42e81011453e4da3904f924549ef) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Install the Workflow CLI as a `vercel-workflow` bin too, so Vercel CLI runs it from the project's `node_modules` as `vercel workflow` (`vc workflow`). Run this way, `--backend` defaults to `vercel`, and Vercel API requests go through Vercel CLI's extension API proxy, which authenticates them with the Vercel CLI login.
+- Updated dependencies [[`a80ddd1`](https://github.com/vercel/workflow/commit/a80ddd17a9f96b7c5628b69a9b795b2f197073d2), [`ce719c8`](https://github.com/vercel/workflow/commit/ce719c8e293d0372a7bce0c8948fa405305ad187), [`34e790c`](https://github.com/vercel/workflow/commit/34e790c0ab6ef3afcfa8f8d08039ae1ad3b8af0f), [`2a1f643`](https://github.com/vercel/workflow/commit/2a1f643cebeb42e81011453e4da3904f924549ef)]:
+  - @workflow/core@5.8.2
+  - @workflow/web@5.5.0
+  - @workflow/world-vercel@5.8.2
+  - @workflow/builders@5.1.8
+
 ## 5.3.4
 
 ### Patch Changes

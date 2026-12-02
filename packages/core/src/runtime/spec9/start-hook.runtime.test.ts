@@ -85,6 +85,11 @@ async function candidate(
   failFirstRunStarted?: {
     when: 'before-commit' | 'after-commit';
     error: () => unknown;
+    /**
+     * `false`: the invocation has no time left to send a failed write again
+     * (`InBandWriteResendPolicy`), so the failure ends the delivery.
+     */
+    resend?: false;
   },
   /**
    * `false`: a World that ignores `startHook`, which echoes it neither on
@@ -184,6 +189,9 @@ async function candidate(
       }
       return result;
     }) as typeof create;
+  }
+  if (failFirstRunStarted?.resend === false) {
+    asWorld.getRuntimeDeadline = async () => new Date();
   }
   if (failFirstRunStarted) {
     const { when, error } = failFirstRunStarted;
@@ -606,7 +614,7 @@ describe.each([
   it.each([
     'before-commit',
     'after-commit',
-  ] as const)('redelivers a run_started whose outcome the World could not settle (%s), never acknowledging it as a refusal', async (when) => {
+  ] as const)('redelivers a run_started whose outcome the World could not settle (%s) with no time to send it again, never acknowledging it as a refusal', async (when) => {
     const { world, start } = await candidate('accept', 0, {
       when,
       error: () =>
@@ -615,6 +623,7 @@ describe.each([
           code: 'in-band-outcome-unknown',
           retryAfter: 1,
         }),
+      resend: false,
     });
 
     await expect(world.deliver(start)).rejects.toMatchObject({ status: 503 });
@@ -625,6 +634,51 @@ describe.each([
 
     await world.runUntilIdle();
     const types = world.events.map((e) => e.eventType);
+    expect(types).toContain('run_completed');
+    expect(types).not.toContain('run_failed');
+  });
+
+  // With time left, the writer sends the write again with the same fence
+  // count: one that never committed is admitted in the same delivery, and one
+  // that did is refused, which is never read as the candidate's refusal.
+  it('admits a candidate in the same delivery when a run_started that never committed is sent again', async () => {
+    const { world, start } = await candidate('accept', 0, {
+      when: 'before-commit',
+      error: () =>
+        new WorkflowWorldError('in-band outcome unknown', {
+          status: 503,
+          code: 'in-band-outcome-unknown',
+        }),
+    });
+
+    const result = await world.deliver(start);
+
+    expectAcknowledged(world, result, start);
+    expect(bodies).toBe(1);
+    const types = world.events.map((e) => e.eventType);
+    expect(types.filter((t) => t === 'run_started')).toHaveLength(1);
+    expect(types).toContain('run_completed');
+  });
+
+  it('never acknowledges a candidate as refused when a run_started that did commit is sent again', async () => {
+    const { world, start } = await candidate('accept', 0, {
+      when: 'after-commit',
+      error: () =>
+        new WorkflowWorldError('in-band outcome unknown', {
+          status: 503,
+          code: 'in-band-outcome-unknown',
+        }),
+    });
+
+    // The second attempt is refused: this World answers it as a conflict
+    // with the first's start, and the delivery continues from a full load; a
+    // World that checks the fence first refuses it as superseded, and the
+    // same message is redelivered. Either way the run runs once.
+    await world.deliver(start).catch(() => undefined);
+    await world.runUntilIdle();
+    expect(bodies).toBe(1);
+    const types = world.events.map((e) => e.eventType);
+    expect(types.filter((t) => t === 'run_started')).toHaveLength(1);
     expect(types).toContain('run_completed');
     expect(types).not.toContain('run_failed');
   });
@@ -747,7 +801,9 @@ describe.each([
     const { world, start, runStartedData } = await candidate(
       'admit-on-run-started',
       0,
-      { when: 'before-commit', error }
+      // A 503 is sent again while the invocation has time; this covers the
+      // exit once it has none (a 429 is never sent again).
+      { when: 'before-commit', error, resend: false }
     );
 
     const outcome = await world.deliver(start).then(

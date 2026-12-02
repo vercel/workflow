@@ -1,5 +1,13 @@
 # @workflow/core
 
+## 5.8.2
+
+### Patch Changes
+
+- [#5784](https://github.com/vercel/workflow/pull/5784) [`a80ddd1`](https://github.com/vercel/workflow/commit/a80ddd17a9f96b7c5628b69a9b795b2f197073d2) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Update `quickjs-wasi` to 3.7.1, so with `WORKFLOW_VM=quickjs` distinct doubles no longer collapse into one another and bigints outside int64 stay exact at workflow and step boundaries.
+- Updated dependencies [[`2a1f643`](https://github.com/vercel/workflow/commit/2a1f643cebeb42e81011453e4da3904f924549ef)]:
+  - @workflow/world-vercel@5.8.2
+
 ## 5.8.1
 
 ### Patch Changes
