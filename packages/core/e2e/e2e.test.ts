@@ -834,8 +834,9 @@ describe.concurrent('e2e', () => {
     }
   );
 
-  // New runs are spec 10 on a World with the in-band fence and rate limits
-  // (local, Postgres, Vercel), spec 9 on one with only the fence, and spec 8
+  // New runs are spec 11 on a World with the in-band fence, rate limits and
+  // locks (local, Postgres, Vercel), spec 10 on one with the fence and rate
+  // limits but no locks, spec 9 on one with only the fence, and spec 8
   // on one without. The spec 8 lanes pin
   // `WORKFLOW_SPEC_VERSION=8` on their deployment and on this runner (a
   // cross-deployment start stamps the lower of the two). Fails loudly when
@@ -853,6 +854,7 @@ describe.concurrent('e2e', () => {
         mintedSpecVersion(process.env, {
           inBandFence: world.capabilities?.inBandFence === true,
           rateLimits: world.capabilities?.rateLimits === true,
+          locks: world.capabilities?.locks === true,
         })
       );
     }
