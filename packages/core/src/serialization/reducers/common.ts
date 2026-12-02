@@ -14,6 +14,8 @@ import {
   FatalError,
   HookConflictError,
   HookForceClaimedError,
+  LockLostError,
+  LockWaitlistFullError,
   RateLimitMaxWaitError,
   RetryableError,
   RuntimeDecryptionError,
@@ -344,6 +346,25 @@ export function getCommonReducers(
       if (wouldAcquireAt !== undefined) reduced.wouldAcquireAt = wouldAcquireAt;
       return reduced;
     },
+    // The lock errors carry their key (and why the call ended); a workflow
+    // may pass a caught one to a step.
+    LockWaitlistFullError: (value) => {
+      const base = reduceNamedErrorSubclassBase('LockWaitlistFullError', value);
+      if (!base) return false;
+      return {
+        ...base,
+        key: readProperty(value, 'key') as LockWaitlistFullError['key'],
+      } satisfies SerializableSpecial['LockWaitlistFullError'];
+    },
+    LockLostError: (value) => {
+      const base = reduceNamedErrorSubclassBase('LockLostError', value);
+      if (!base) return false;
+      return {
+        ...base,
+        key: readProperty(value, 'key') as LockLostError['key'],
+        reason: readProperty(value, 'reason') as LockLostError['reason'],
+      } satisfies SerializableSpecial['LockLostError'];
+    },
     // WorkflowStartError carries the candidate run and the stage that could
     // not be confirmed; `start()` is a step, so it crosses into workflows.
     WorkflowStartError: (value) => {
@@ -591,6 +612,32 @@ export function getCommonRevivers(
           Symbol.for('@workflow/errors//RateLimitMaxWaitError')
         ] as typeof RateLimitMaxWaitError | undefined) ?? RateLimitMaxWaitError;
       const error = new Ctor(value.key, value.wouldAcquireAt);
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) {
+        (error as Error & { cause?: unknown }).cause = value.cause;
+      }
+      return error;
+    },
+    LockWaitlistFullError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//LockWaitlistFullError')
+        ] as typeof LockWaitlistFullError | undefined) ?? LockWaitlistFullError;
+      const error = new Ctor(value.key);
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) {
+        (error as Error & { cause?: unknown }).cause = value.cause;
+      }
+      return error;
+    },
+    LockLostError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//LockLostError')
+        ] as typeof LockLostError | undefined) ?? LockLostError;
+      const error = new Ctor(value.key, value.reason);
       error.message = value.message;
       if (value.stack !== undefined) error.stack = value.stack;
       if ('cause' in value) {
