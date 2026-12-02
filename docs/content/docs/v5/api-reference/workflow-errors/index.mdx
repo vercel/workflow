@@ -77,6 +77,9 @@ All errors extend [`WorkflowError`](/docs/api-reference/workflow-errors/workflow
     <Card href="/docs/api-reference/workflow-errors/hook-force-claimed-error" title="HookForceClaimedError">
         Thrown to a hook's awaiters when another run takes its token over with `experimental_force`.
     </Card>
+    <Card href="/docs/api-reference/workflow-errors/hook-resume-conflict-error" title="HookResumeConflictError">
+        Thrown when `resumeHook()` reuses an `idempotencyKey` with a different payload.
+    </Card>
 </Cards>
 
 ## Backend errors

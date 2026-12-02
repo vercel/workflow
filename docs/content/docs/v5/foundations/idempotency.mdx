@@ -436,6 +436,25 @@ A run started at a Workflow spec version below 8, including runs started by olde
 
 [`getHookByToken()`](/docs/api-reference/workflow-api/get-hook-by-token) before `start()` is only an advisory pre-check in this pattern: the lookup and `start()` are not atomic, so the workflow should still check `hook.getConflict()`.
 
+## Resume idempotency
+
+A call to [`resumeHook()`](/docs/api-reference/workflow-api/resume-hook) that is retried, or a form that is submitted twice, can deliver the same payload to a hook twice. Pass an `idempotencyKey` that identifies the request, and the run records the payload once:
+
+```typescript lineNumbers
+import { resumeHook } from "workflow/api";
+
+export async function POST(request: Request) {
+  const { token, approved } = await request.json();
+  // Clients send the same Idempotency-Key header when they retry a request.
+  const requestId = request.headers.get("Idempotency-Key") ?? undefined;
+
+  const hook = await resumeHook(token, { approved }, { idempotencyKey: requestId }); // [!code highlight]
+  return Response.json({ runId: hook.runId, duplicate: hook.deduplicated === true });
+}
+```
+
+A key is scoped to one hook. A repeat with the same key and payload resolves with `deduplicated: true`. The same key with a different payload throws [`HookResumeConflictError`](/docs/api-reference/workflow-errors/hook-resume-conflict-error).
+
 ## Related docs
 
 - Learn about retries in [Errors & Retrying](/docs/foundations/errors-and-retries)

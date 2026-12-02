@@ -2,9 +2,11 @@
 // design) and `./resilient-hook-resume.md` (the earlier one it superseded).
 import type { Span } from '@opentelemetry/api';
 import {
+  EntityConflictError,
   ERROR_SLUGS,
   HookForceClaimedError,
   HookNotFoundError,
+  HookResumeConflictError,
   RunExpiredError,
   WorkflowRuntimeError,
   WorkflowWorldError,
@@ -21,6 +23,7 @@ import {
   type WorkflowInvokePayload,
   type WorkflowRunWithoutData,
   type World,
+  type Event as WorldEvent,
   type Hook as WorldHook,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
@@ -29,6 +32,7 @@ import { importKey } from '../encryption.js';
 import { runtimeLogger } from '../logger.js';
 import { decodeRunPublicKey } from '../sealed-box.js';
 import { deriveRunPayloadKeys } from '../serialization/encryption.js';
+import { serialize as serializeStepValue } from '../serialization/step.js';
 import {
   dehydrateStepReturnValue,
   hydrateStepArguments,
@@ -62,6 +66,205 @@ async function computeResumePayloadDigest(bytes: Uint8Array): Promise<string> {
     hex += b.toString(16).padStart(2, '0');
   }
   return hex;
+}
+
+/**
+ * Options for {@link resumeHook}.
+ */
+export interface ResumeHookOptions {
+  /**
+   * Names this resume. Calls for the same hook's run with the same key and
+   * the same payload record one `hook_received`: later calls resolve without
+   * delivering again, with `deduplicated: true`. The same key with a
+   * different payload throws `HookResumeConflictError`.
+   */
+  idempotencyKey?: string;
+  /** Encryption key to write the payload with, instead of the run's own. */
+  encryptionKey?: PayloadKey;
+}
+
+const SEAL_TARGET_BRAND = Symbol.for('workflow.serialization.sealTarget');
+const RUN_KEYS_BRAND = Symbol.for('workflow.serialization.runKeys');
+
+/**
+ * Splits `resumeHook()`'s third argument. It used to be a positional
+ * {@link PayloadKey}: a `CryptoKey` (a class instance), or a `SealTarget` /
+ * `RunPayloadKeys` (plain objects carrying a registered-symbol brand). An
+ * options object is a plain object without either brand.
+ */
+function readResumeHookOptions(
+  arg: ResumeHookOptions | PayloadKey | undefined
+): ResumeHookOptions {
+  if (arg === undefined || arg === null) return {};
+  if (typeof arg !== 'object') {
+    throw new WorkflowRuntimeError(
+      'resumeHook() third argument must be an options object'
+    );
+  }
+  const proto = Object.getPrototypeOf(arg);
+  const plain = proto === Object.prototype || proto === null;
+  if (!plain || SEAL_TARGET_BRAND in arg || RUN_KEYS_BRAND in arg) {
+    return { encryptionKey: arg as PayloadKey };
+  }
+  return arg as ResumeHookOptions;
+}
+
+/** A caller's key and its payload, checked once per `resumeHook()` call. */
+interface KeyedResumeInput {
+  key: string;
+  /** SHA-256 of the payload serialized without encryption or compression. */
+  payloadDigest: Uint8Array;
+}
+
+/**
+ * The identity of a keyed resume of one hook. `resumeId` is
+ * `rk_<key tag>_<payload tag>`: the key half (`prefix`) finds an earlier
+ * resume under the same key, and the payload half tells a repeat (same
+ * payload) from a conflict (different payload).
+ *
+ * The payload half compares the payload serialized WITHOUT encryption or
+ * compression. The bytes the World stores cannot be compared across calls:
+ * encryption draws a fresh nonce (or a fresh ephemeral key when sealing) on
+ * every call, and world-postgres checks a write's digest against those bytes.
+ * It is an HMAC keyed by the caller's key, not a bare hash: `resumeId` is
+ * stored in clear, and a bare hash of a small payload could be confirmed by
+ * guessing it without the run's encryption key.
+ *
+ * Both halves bind the hook, so a key is scoped to one hook of the run.
+ */
+interface KeyedResume {
+  key: string;
+  prefix: string;
+  resumeId: string;
+}
+
+const IDEMPOTENCY_KEY_NAMESPACE = 'workflow.resumeHook.idempotencyKey.v1';
+
+async function readKeyedResumeInput(
+  key: unknown,
+  payload: unknown
+): Promise<KeyedResumeInput> {
+  if (typeof key !== 'string' || key.length === 0) {
+    throw new WorkflowRuntimeError(
+      'resumeHook() idempotencyKey must be a non-empty string'
+    );
+  }
+  let plain: Uint8Array;
+  try {
+    plain = (await serializeStepValue(payload, undefined, {
+      global: globalThis,
+    })) as Uint8Array;
+  } catch (cause) {
+    throw new WorkflowRuntimeError(
+      'resumeHook() with an idempotencyKey needs a payload it can compare across calls; streams and Request objects cannot be compared',
+      { cause }
+    );
+  }
+  const payloadDigest = new Uint8Array(
+    await crypto.subtle.digest('SHA-256', plain)
+  );
+  return { key, payloadDigest };
+}
+
+function toHex(bytes: ArrayBuffer): string {
+  return Array.from(new Uint8Array(bytes), (b) =>
+    b.toString(16).padStart(2, '0')
+  ).join('');
+}
+
+async function keyedResumeFor(
+  input: KeyedResumeInput,
+  hookId: string
+): Promise<KeyedResume> {
+  const secret = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(
+      `${IDEMPOTENCY_KEY_NAMESPACE}\0${hookId}\0${input.key}`
+    )
+  );
+  const hmacKey = await crypto.subtle.importKey(
+    'raw',
+    secret,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sign = async (label: string, data: Uint8Array) => {
+    const message = new Uint8Array(label.length + data.length);
+    message.set(new TextEncoder().encode(label), 0);
+    message.set(data, label.length);
+    return toHex(await crypto.subtle.sign('HMAC', hmacKey, message)).slice(
+      0,
+      32
+    );
+  };
+  const prefix = `rk_${await sign('key', new Uint8Array())}_`;
+  const payloadTag = await sign('payload', input.payloadDigest);
+  return { key: input.key, prefix, resumeId: `${prefix}${payloadTag}` };
+}
+
+/**
+ * The `hook_received` this hook's run recorded under the key, if any. Worlds
+ * that deduplicate resumes return `resumeId` on listed events (see
+ * `WorldCapabilities.hookResumeDedup`).
+ */
+async function findKeyedResume(
+  world: World,
+  hook: ResumableHook,
+  keyed: KeyedResume
+): Promise<WorldEvent | undefined> {
+  let cursor: string | null = null;
+  do {
+    const page = await world.events.listByCorrelationId({
+      runId: hook.runId,
+      correlationId: hook.hookId,
+      resolveData: 'none',
+      pagination: { limit: 100, ...(cursor ? { cursor } : {}) },
+    });
+    const found = page.data.find(
+      (event) =>
+        event.eventType === 'hook_received' &&
+        typeof event.resumeId === 'string' &&
+        event.resumeId.startsWith(keyed.prefix)
+    );
+    if (found) return found;
+    cursor = page.hasMore ? page.cursor : null;
+  } while (cursor);
+  return undefined;
+}
+
+/** A keyed resume reached a hook whose World cannot deduplicate resumes. */
+function keyWithoutDedupError(token: string, cause?: unknown) {
+  return new WorkflowRuntimeError(
+    `resumeHook() was given an idempotencyKey, but the World cannot deduplicate resumes of hook "${token}"; nothing was delivered`,
+    cause === undefined ? undefined : { cause }
+  );
+}
+
+/**
+ * A World's answer to a `hook_received` whose resumeId it already holds with
+ * different bytes or digest (world-local: EntityConflictError; world-postgres
+ * and the invoke mailbox: 409/422).
+ */
+function isResumeIdentityConflict(err: unknown): boolean {
+  return (
+    EntityConflictError.is(err) ||
+    (WorkflowWorldError.is(err) && (err.status === 409 || err.status === 422))
+  );
+}
+
+/**
+ * Answers a keyed resume that found an earlier one: the same payload is a
+ * repeat, anything else a conflict.
+ */
+function assertSameKeyedResume(
+  hook: ResumableHook,
+  keyed: KeyedResume,
+  existing: WorldEvent
+): void {
+  if (existing.resumeId !== keyed.resumeId) {
+    throw new HookResumeConflictError(hook.token, keyed.key);
+  }
 }
 
 /**
@@ -364,7 +567,19 @@ function recordLookupFailure(span: Span | undefined, error: unknown): void {
  */
 export type ResumedHook = Hook & {
   resilientResume?: boolean;
+  /**
+   * `true` when this call was given an `idempotencyKey` that the run had
+   * already recorded with the same payload, so it delivered nothing new.
+   */
+  deduplicated?: boolean;
 };
+
+function markDeduplicated(hook: ResumableHook, span?: Span): ResumedHook {
+  span?.setAttributes({ 'workflow.hook.resume_deduplicated': true });
+  const resumed = asLazyMetadataHook(hook) as ResumedHook;
+  resumed.deduplicated = true;
+  return resumed;
+}
 
 /**
  * Resumes a workflow run by sending a payload to a hook identified by its token.
@@ -389,8 +604,12 @@ export type ResumedHook = Hook & {
  * @param tokenOrHook - A token, or a Hook targeting that specific hook (and
  *   its force-claim successor), not an unrelated later owner of the token.
  * @param payload - The data payload to send to the hook
+ * @param options - {@link ResumeHookOptions}. An encryption key passed here
+ *   directly (the earlier signature) is still accepted.
  * @returns Promise resolving to the {@link ResumedHook}
  * @throws {HookNotFoundError} If the Hook does not exist or its run has ended
+ * @throws {HookResumeConflictError} If the run already recorded a different
+ *   payload under `options.idempotencyKey`
  *
  * @example
  *
@@ -413,8 +632,10 @@ export type ResumedHook = Hook & {
 export async function resumeHook<T = any>(
   tokenOrHook: string | ResumableHook,
   payload: T,
-  encryptionKeyOverride?: PayloadKey
+  options?: ResumeHookOptions | PayloadKey
 ): Promise<ResumedHook> {
+  const resumeRequestedAtMs = Date.now();
+  const { idempotencyKey, encryptionKey } = readResumeHookOptions(options);
   // Caller-supplied hooks never attest live capabilities. Resolved handles
   // instead require an endpoint whose write contract enforces deduplication;
   // older servers and the kill switch reject that route before writing.
@@ -424,9 +645,12 @@ export async function resumeHook<T = any>(
   return resumeHookImpl(
     tokenOrHook,
     payload,
-    encryptionKeyOverride,
+    encryptionKey,
     false,
-    Date.now()
+    resumeRequestedAtMs,
+    false,
+    undefined,
+    idempotencyKey
   );
 }
 
@@ -506,8 +730,15 @@ async function resumeHookImpl<T = any>(
   hookFreshlyLookedUp: boolean,
   resumeRequestedAtMs: number,
   webhookOnly = false,
-  worldOverride?: World
+  worldOverride?: World,
+  idempotencyKey?: string
 ): Promise<ResumedHook> {
+  // Validated (and the payload compared) before anything is looked up or
+  // written.
+  const keyedInput =
+    idempotencyKey === undefined
+      ? undefined
+      : await readKeyedResumeInput(idempotencyKey, payload);
   return await waitedUntil(() => {
     return trace('hook.resume', async (span) => {
       const world = worldOverride ?? (await getWorldLazy());
@@ -555,7 +786,9 @@ async function resumeHookImpl<T = any>(
       const MAX_LOOKUPS_AFTER_REDIRECT = 5;
       // One logical resume, one resumeId, whichever run it ends up in. The
       // per-run (runId, resumeId) claim then dedups a retry of the redirected
-      // write exactly as it dedups a retry of a plain one.
+      // write exactly as it dedups a retry of a plain one. A caller's key
+      // replaces it in each attempt with an id derived from the key and the
+      // hook (see `keyedResumeFor`), so separate calls share it.
       const resumeId = generateResumeId();
       const routeState = { resolvedFallback: false };
       const assertResendable = (cause: unknown): void => {
@@ -586,7 +819,8 @@ async function resumeHookImpl<T = any>(
             resumeId,
             webhookOnly,
             redirects > 0,
-            routeState
+            routeState,
+            keyedInput
           );
         } catch (err) {
           if (
@@ -704,6 +938,80 @@ async function resumeHookImpl<T = any>(
   });
 }
 
+/**
+ * Publishes the workflow wake for a durable `hook_received` (the second half
+ * of the sequential dispatch in {@link resumeHookAttempt}).
+ */
+async function publishResumeWake(
+  world: World,
+  span: Span | undefined,
+  hook: ResumableHook,
+  resumeContext: HookResumeContext,
+  committedEventId: string | undefined,
+  resumeId: string | undefined,
+  resumeRequestedAtMs: number
+): Promise<void> {
+  const queueName = getWorkflowQueueName(resumeContext.workflowName);
+  // `specVersion` picks the queue transport, so an unknown version takes
+  // the legacy one every deployment reads. The routing hint on the payload
+  // is left off instead: a guessed version would route the wake to the
+  // wrong orchestrator, and without one the runtime reads the run.
+  const queueOptions = {
+    deploymentId: resumeContext.deploymentId,
+    specVersion: resumeContext.runSpecVersion ?? SPEC_VERSION_LEGACY,
+  };
+
+  // Stamped AFTER the write resolves (entry-time attributes cannot tell
+  // an attempted resume from a committed one): together with
+  // HookWakePublished below, this is what makes a stranded resume — a
+  // committed event whose wake never went out or was never delivered —
+  // queryable from traces. See the alerting note on HookWakePublished.
+  span?.setAttributes(Attribute.HookResumeCommitted(true));
+
+  // T1 of the TTR window. Stamped immediately before the publish so
+  // `producer_prep` covers exactly the work above it (hook lookup, key
+  // resolution, serialization, and the awaited hook_received write,
+  // which is genuinely serial here).
+  const queuePublishRequestedAtMs = Date.now();
+  await publishHookWakeWithRetry(
+    () =>
+      world.queue(
+        queueName,
+        {
+          runId: hook.runId,
+          ...(resumeContext.runSpecVersion !== undefined && {
+            runSpecVersion: resumeContext.runSpecVersion,
+          }),
+          traceCarrier: resumeContext.traceCarrier ?? undefined,
+          ...(committedEventId !== undefined && {
+            wakeEventId: committedEventId,
+          }),
+          hookResumeTiming: {
+            resumeRequestedAtMs,
+            queuePublishRequestedAtMs,
+            strategy: 'sequential',
+          },
+        } satisfies WorkflowInvokePayload,
+        {
+          ...queueOptions,
+          // A spec 9 wake carries no idempotency key: a key could be
+          // absorbed by an orchestrator delivery that is already exiting
+          // and lose the wakeup, and a duplicate wake from a retried
+          // publish only costs a cheap delivery. An older run replays in
+          // full on every delivery, so its retried publishes whose
+          // response was lost dedupe on the resume (claim-less writes have
+          // no resumeId and keep the previous behavior).
+          ...(resumeId &&
+            queueOptions.specVersion < SPEC_VERSION_SINGLE_ORCHESTRATOR && {
+              idempotencyKey: `hook-${resumeId}`,
+            }),
+        }
+      ),
+    world.isDeploymentUnavailableError?.bind(world)
+  );
+  span?.setAttributes(Attribute.HookWakePublished(true));
+}
+
 async function resumeHookAttempt<T = any>(
   world: Awaited<ReturnType<typeof getWorldLazy>>,
   span: Span | undefined,
@@ -716,7 +1024,8 @@ async function resumeHookAttempt<T = any>(
   webhookOnly: boolean,
   /** Whether a takeover redirected this resume to the token's new owner. */
   redirected = false,
-  routeState = { resolvedFallback: false }
+  routeState = { resolvedFallback: false },
+  keyedInput?: KeyedResumeInput
 ): Promise<ResumedHook> {
   try {
     const suppliedToken = typeof tokenOrHook === 'string';
@@ -780,6 +1089,57 @@ async function resumeHookAttempt<T = any>(
     // to HookNotFoundError: same public contract, no run pre-fetch.
     if (info.run && isTerminalWorkflowRunStatus(info.run.status)) {
       throw new HookNotFoundError(hook.token);
+    }
+
+    const keyed = keyedInput
+      ? await keyedResumeFor(keyedInput, hook.hookId)
+      : undefined;
+    if (keyed) logicalResumeId = keyed.resumeId;
+
+    // Whether the backend deduplicates `(runId, resumeId)`; see the dispatch
+    // comment below.
+    const resolvedHandle =
+      !hookResumeCapabilitiesAreFresh &&
+      hook.resumeContext !== undefined &&
+      world.capabilities?.resolvedHookResume === true;
+    const backendDedupSupported =
+      resolvedHandle ||
+      (hookResumeCapabilitiesAreFresh
+        ? (hook.resumeCapabilities?.hookResumeDedupVersion ?? 0)
+        : 0) >= HOOK_RESUME_DEDUP_VERSION ||
+      world.capabilities?.hookResumeDedup === true;
+    const v1Compat = isLegacySpecVersion(hook.specVersion);
+    const invokePath = world.capabilities?.invoke === true && !v1Compat;
+
+    // A keyed resume is delivered at most once per run, which only a World
+    // that deduplicates resumes can keep. Refuse before writing anything
+    // rather than deliver without that guarantee. The invoke path's executor
+    // attaches the resumeId only on the static capability.
+    if (keyed) {
+      const keyedDedup = invokePath
+        ? world.capabilities?.hookResumeDedup === true
+        : backendDedupSupported;
+      if (!keyedDedup || v1Compat) {
+        throw keyWithoutDedupError(hook.token);
+      }
+      const existing = await findKeyedResume(world, hook, keyed);
+      if (existing) {
+        assertSameKeyedResume(hook, keyed, existing);
+        // Already recorded. Wake the run again in case the earlier call
+        // stopped between its write and its wake; a spare wake is cheap.
+        if (!invokePath) {
+          await publishResumeWake(
+            world,
+            span,
+            hook,
+            resumeContext,
+            existing.eventId,
+            keyed.resumeId,
+            resumeRequestedAtMs
+          );
+        }
+        return markDeduplicated(hook, span);
+      }
     }
 
     // Check the target run's capabilities to ensure we encode the
@@ -847,7 +1207,6 @@ async function resumeHookAttempt<T = any>(
     // Dehydrate the payload for storage
     const ops: Promise<any>[] = [];
     const readbackOps: Promise<any>[] = [];
-    const v1Compat = isLegacySpecVersion(hook.specVersion);
     const dehydratedPayload = await dehydrateStepReturnValue(
       payload,
       hook.runId,
@@ -905,8 +1264,9 @@ async function resumeHookAttempt<T = any>(
         );
       }
       span?.setAttributes({ 'workflow.hook.resume_strategy': 'invoke' });
-      const result = HookInvocationResultSchema.parse(
-        await world.invoke(
+      let invoked: unknown;
+      try {
+        invoked = await world.invoke(
           hook.runId,
           {
             type: 'hook_resume',
@@ -916,8 +1276,20 @@ async function resumeHookAttempt<T = any>(
             payload: dehydratedPayload,
           },
           { idempotencyKey: logicalResumeId }
-        )
-      );
+        );
+      } catch (err) {
+        // A concurrent call with the same key reached the mailbox first with
+        // differently encrypted bytes.
+        if (keyed && isResumeIdentityConflict(err)) {
+          const existing = await findKeyedResume(world, hook, keyed);
+          if (existing) {
+            assertSameKeyedResume(hook, keyed, existing);
+            return markDeduplicated(hook, span);
+          }
+        }
+        throw err;
+      }
+      const result = HookInvocationResultSchema.parse(invoked);
       if (result.status === 'rejected') {
         if (result.code === 'HOOK_NOT_FOUND')
           throw new HookNotFoundError(hook.token);
@@ -941,16 +1313,6 @@ async function resumeHookAttempt<T = any>(
       span?.addLink?.(originLink);
     }
 
-    const queueName = getWorkflowQueueName(resumeContext.workflowName);
-    // `specVersion` picks the queue transport, so an unknown version takes
-    // the legacy one every deployment reads. The routing hint on the payload
-    // is left off instead: a guessed version would route the wake to the
-    // wrong orchestrator, and without one the runtime reads the run.
-    const queueOptions = {
-      deploymentId: resumeContext.deploymentId,
-      specVersion: resumeContext.runSpecVersion ?? SPEC_VERSION_LEGACY,
-    };
-
     // The dispatch is strictly serial: the hook_received event is made
     // durable FIRST, and the workflow wake is published only after the
     // write is acknowledged. This is what lets `resumeHook()` resolving
@@ -968,20 +1330,13 @@ async function resumeHookAttempt<T = any>(
     // on exactly one committed event via the backend's (runId, resumeId)
     // constraint. Without it the write is a plain single-shot create,
     // exactly as before dedup existed.
-    const resolvedHandle =
-      !hookResumeCapabilitiesAreFresh &&
-      hook.resumeContext !== undefined &&
-      world.capabilities?.resolvedHookResume === true;
-    const backendDedupSupported =
-      resolvedHandle ||
-      (hookResumeCapabilitiesAreFresh
-        ? (hook.resumeCapabilities?.hookResumeDedupVersion ?? 0)
-        : 0) >= HOOK_RESUME_DEDUP_VERSION ||
-      world.capabilities?.hookResumeDedup === true;
     const canClaimResume =
       backendDedupSupported &&
       !v1Compat &&
       dehydratedPayload instanceof Uint8Array;
+    if (keyed && !canClaimResume) {
+      throw keyWithoutDedupError(hook.token);
+    }
 
     span?.setAttributes({
       'workflow.hook.resume_strategy': 'sequential',
@@ -1061,6 +1416,25 @@ async function resumeHookAttempt<T = any>(
         await write(canClaimResume, resolvedHandle && canClaimResume)
       )?.event?.eventId;
     } catch (err) {
+      // Concurrent calls with the same key share a resumeId but not their
+      // bytes (each encryption draws a fresh nonce), so all but the first
+      // are refused as a resumeId reuse. The first one's event answers them.
+      if (keyed && isResumeIdentityConflict(err)) {
+        const existing = await findKeyedResume(world, hook, keyed);
+        if (existing) {
+          assertSameKeyedResume(hook, keyed, existing);
+          await publishResumeWake(
+            world,
+            span,
+            hook,
+            resumeContext,
+            existing.eventId,
+            keyed.resumeId,
+            resumeRequestedAtMs
+          );
+          return markDeduplicated(hook, span);
+        }
+      }
       // Only explicit pre-write refusals permit another delivery attempt.
       // Transport errors, timeouts, and lost responses may follow a commit.
       // The adapter preserves retry history even when the final answer is a
@@ -1139,7 +1513,8 @@ async function resumeHookAttempt<T = any>(
             logicalResumeId,
             webhookOnly,
             redirected,
-            routeState
+            routeState,
+            keyedInput
           );
         }
         hook = fresh;
@@ -1147,6 +1522,9 @@ async function resumeHookAttempt<T = any>(
           (fresh.resumeCapabilities?.hookResumeDedupVersion ?? 0) >=
             HOOK_RESUME_DEDUP_VERSION ||
           world.capabilities?.hookResumeDedup === true;
+        if (keyed && !freshDedup) {
+          throw keyWithoutDedupError(hook.token, err);
+        }
         try {
           committedEventId = (await write(freshDedup, false))?.event?.eventId;
         } catch (fallbackError) {
@@ -1160,55 +1538,15 @@ async function resumeHookAttempt<T = any>(
         throw err;
       }
     }
-    // Stamped AFTER the write resolves (entry-time attributes cannot tell
-    // an attempted resume from a committed one): together with
-    // HookWakePublished below, this is what makes a stranded resume — a
-    // committed event whose wake never went out or was never delivered —
-    // queryable from traces. See the alerting note on HookWakePublished.
-    span?.setAttributes(Attribute.HookResumeCommitted(true));
-
-    // T1 of the TTR window. Stamped immediately before the publish so
-    // `producer_prep` covers exactly the work above it (hook lookup, key
-    // resolution, serialization, and the awaited hook_received write,
-    // which is genuinely serial here).
-    const queuePublishRequestedAtMs = Date.now();
-    await publishHookWakeWithRetry(
-      () =>
-        world.queue(
-          queueName,
-          {
-            runId: hook.runId,
-            ...(resumeContext.runSpecVersion !== undefined && {
-              runSpecVersion: resumeContext.runSpecVersion,
-            }),
-            traceCarrier: resumeContext.traceCarrier ?? undefined,
-            ...(committedEventId !== undefined && {
-              wakeEventId: committedEventId,
-            }),
-            hookResumeTiming: {
-              resumeRequestedAtMs,
-              queuePublishRequestedAtMs,
-              strategy: 'sequential',
-            },
-          } satisfies WorkflowInvokePayload,
-          {
-            ...queueOptions,
-            // A spec 9 wake carries no idempotency key: a key could be
-            // absorbed by an orchestrator delivery that is already exiting
-            // and lose the wakeup, and a duplicate wake from a retried
-            // publish only costs a cheap delivery. An older run replays in
-            // full on every delivery, so its retried publishes whose
-            // response was lost dedupe on the resume (claim-less writes have
-            // no resumeId and keep the previous behavior).
-            ...(resumeId &&
-              queueOptions.specVersion < SPEC_VERSION_SINGLE_ORCHESTRATOR && {
-                idempotencyKey: `hook-${resumeId}`,
-              }),
-          }
-        ),
-      world.isDeploymentUnavailableError?.bind(world)
+    await publishResumeWake(
+      world,
+      span,
+      hook,
+      resumeContext,
+      committedEventId,
+      resumeId,
+      resumeRequestedAtMs
     );
-    span?.setAttributes(Attribute.HookWakePublished(true));
 
     return asLazyMetadataHook(hook) satisfies ResumedHook;
   } catch (err) {
