@@ -226,6 +226,26 @@ export function getWebRevivers(): Revivers {
       if (value.stack !== undefined) error.stack = value.stack;
       return error;
     },
+    LockWaitlistFullError: (value) => {
+      const opts = 'cause' in value ? { cause: value.cause } : undefined;
+      const error = new Error(value.message, opts) as Error & { key?: string };
+      error.name = 'LockWaitlistFullError';
+      error.key = value.key;
+      if (value.stack !== undefined) error.stack = value.stack;
+      return error;
+    },
+    LockLostError: (value) => {
+      const opts = 'cause' in value ? { cause: value.cause } : undefined;
+      const error = new Error(value.message, opts) as Error & {
+        key?: string;
+        reason?: string;
+      };
+      error.name = 'LockLostError';
+      error.key = value.key;
+      error.reason = value.reason;
+      if (value.stack !== undefined) error.stack = value.stack;
+      return error;
+    },
     WorkflowStartError: (value) => {
       const opts = 'cause' in value ? { cause: value.cause } : undefined;
       const error = new Error(value.message, opts) as Error & {

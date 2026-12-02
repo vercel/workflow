@@ -118,6 +118,19 @@ const SERIALIZABLE_PAYLOADS: Record<string, unknown[]> = {
   Int8Array: [['Int8Array', 1], '.'],
   Int16Array: [['Int16Array', 1], '.'],
   Int32Array: [['Int32Array', 1], '.'],
+  LockLostError: [
+    ['LockLostError', 1],
+    { message: 2, key: 3, reason: 4 },
+    'Lock "stripe" was lost before it was held (expired)',
+    'stripe',
+    'expired',
+  ],
+  LockWaitlistFullError: [
+    ['LockWaitlistFullError', 1],
+    { message: 2, key: 3 },
+    'Lock "stripe" has too many calls waiting for it already',
+    'stripe',
+  ],
   Map: [['Map', 1], [2], [3, 4], 'key', 'value'],
   RangeError: [['RangeError', 1], { message: 2 }, 'boom'],
   RateLimitMaxWaitError: [
