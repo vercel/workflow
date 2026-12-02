@@ -14,9 +14,4 @@ When a PR adds or updates docs pages (anything under [[docs/content/|`docs/conte
 
 ## Observability UI preview links in PR descriptions
 
-When a PR changes the observability UI ([[packages/web|`packages/web`]] or [[packages/web-shared|`packages/web-shared`]]), add a "Preview" section to the PR description with a direct link to the change on the `workflow-web` preview deployment, followed by step-by-step instructions for checking it there:
-
-- Build the URL from the branch name: lowercase it, replace every character other than `a-z` and `0-9` with `-`, and use `https://workflow-web-git-<branch-slug>.labs.vercel.dev`. For example, `web-shared/search-input` becomes `https://workflow-web-git-web-shared-search-input.labs.vercel.dev`.
-- Vercel shortens long branch slugs, so once the `vercel[bot]` comment appears on the PR, compare the link with the Preview link in its `workflow-web` row and use that one if they differ.
-- Link to the page that shows the change: the home page (`/`, with `?tab=runs`, `hooks` or `workflows`) or a run (`/run/<runId>`, with `?tab=trace`, `events`, `streams` or `graph`).
-- The preview deployment sits behind deployment protection, so the link requires Vercel team access. This is expected; include it anyway for reviewers.
+When a PR changes the observability UI ([[packages/web|`packages/web`]] or [[packages/web-shared|`packages/web-shared`]]), follow the [[.agents/skills/web-guidelines/pull-requests/GUIDE.md|Pull Requests guide]] in `web-guidelines` for preview links and screenshots.
