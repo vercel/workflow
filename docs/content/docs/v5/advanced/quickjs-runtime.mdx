@@ -33,7 +33,36 @@ The exemption from the per-run event limit needs `workflow` 5.2.3 or later. Earl
 
 Only runs started after the change use the QuickJS runtime. The engine and snapshot policy are stamped into the run's `executionContext` when it starts, so a run keeps them even if the deployment's `WORKFLOW_VM` changes. Runs already in progress are not changed, and a run that already failed is not revived; start it again. Runs without a stamped engine use the handler's `WORKFLOW_VM` value.
 
-The setting applies to every workflow the process starts.
+The setting applies to every workflow the process starts. To use QuickJS for only some runs, see [Choose the engine per run](#choose-the-engine-per-run).
+
+### Choose the engine per run
+
+The engine is chosen when a run starts, not by the deployment that executes it. `start()` reads `WORKFLOW_VM` from the process that calls it and stamps the engine into the run, and the workflow handler runs each run on its stamped engine, even when `WORKFLOW_VM` isn't set on the deployment. To run only some workflows on QuickJS, leave `WORKFLOW_VM` unset in your project's environment and set it in code around the `start()` calls that should use QuickJS:
+
+```typescript
+import { start } from 'workflow/api';
+import { campaignWorkflow } from '@/workflows/campaign';
+
+export async function POST(request: Request) {
+  const { campaignId } = await request.json();
+
+  const previous = process.env.WORKFLOW_VM;
+  process.env.WORKFLOW_VM = 'quickjs';
+  try {
+    const run = await start(campaignWorkflow, [campaignId]);
+    return Response.json({ runId: run.runId });
+  } finally {
+    if (previous === undefined) delete process.env.WORKFLOW_VM;
+    else process.env.WORKFLOW_VM = previous;
+  }
+}
+```
+
+Restore the variable only after `start()` resolves, because `start()` reads it partway through. While it's set, other `start()` calls running in the same process also use QuickJS.
+
+A run's engine doesn't pass to the [child workflows](/docs/cookbook/advanced/child-workflows) its steps start: each `start()` reads its own process's `WORKFLOW_VM`. With the variable unset in your project's environment, children run on the default `node:vm` engine. This suits a large fan-out, where the parent run collects enough events to need snapshotting and its children are short.
+
+A script or service outside the deployment that starts runs on it can set `WORKFLOW_VM=quickjs` in its own environment instead.
 
 ### World support
 
