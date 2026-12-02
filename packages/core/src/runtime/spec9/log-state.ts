@@ -363,14 +363,23 @@ export function dueWaits(
   );
 }
 
-/** The earliest open wait's deadline, as `ConsumedPosition` fields. */
-export function nextTimerAt(events: readonly Event[]): {
+/**
+ * The earliest open wait's deadline, as `ConsumedPosition` fields. `dueAtMs`
+ * replaces a wait's logged deadline when given: a delivery passes the time
+ * it next asks for a waiting lock call's slot, which the World's last answer
+ * may have moved past the `lock_created`'s logged retry time.
+ */
+export function nextTimerAt(
+  events: readonly Event[],
+  dueAtMs: (wait: OpenWait) => number = (wait) => wait.resumeAtMs
+): {
   nextTimerAtMs?: number;
 } {
   let earliest: number | undefined;
   for (const wait of openWaits(events)) {
-    if (earliest === undefined || wait.resumeAtMs < earliest) {
-      earliest = wait.resumeAtMs;
+    const atMs = dueAtMs(wait);
+    if (earliest === undefined || atMs < earliest) {
+      earliest = atMs;
     }
   }
   return earliest === undefined ? {} : { nextTimerAtMs: earliest };

@@ -15,6 +15,8 @@ import {
   SPEC_VERSION_LOCKS,
 } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runtimeLogger } from '../../logger.js';
+import { registerStepFunction } from '../../private.js';
 import {
   dataOf,
   eventsOf,
@@ -386,5 +388,69 @@ describe.each(
       false
     );
     expect(world.lockKeys.size).toBe(0);
+  }, 60_000);
+});
+
+/** Moves the (faked) clock past a waiting lock call's 65s backstop. */
+registerStepFunction('lk_past_backstop', async () => {
+  vi.setSystemTime(Date.now() + 70_000);
+  return 'moved';
+});
+/** Runs long enough for a hot loop of passes to show. */
+registerStepFunction('lk_slow', async () => {
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  return 'slow';
+});
+
+/** A waiting lock call beside two inline steps, one moving the clock. */
+const lockBesideInlineSteps = `${header}
+  const pastBackstop = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("lk_past_backstop");
+  const slow = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("lk_slow");
+  async function workflow(key) {
+    const pending = lock(key);
+    const done = await Promise.all([pastBackstop(), slow()]);
+    const slot = await pending;
+    await slot.release();
+    return done;
+  }${registerWorkflow()}`;
+
+// The QuickJS engine times a waiting lock call by the retry time the World
+// last answered with already (`timerOf` in `quickjs-entrypoint.ts`).
+describe('a waiting lock call whose backstop passes during an inline step (node)', () => {
+  beforeEach(() => {
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+    vi.useFakeTimers({ toFake: ['Date'], now: T0 });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('waits for the retry time the World answered with, not the logged one', async () => {
+    const store = new Map<string, LockKeyState>();
+    const holder = otherRun(store, 'inline');
+    const passes = vi.spyOn(runtimeLogger, 'debug');
+    const { world } = await setupOrchestratorRun(
+      lockBesideInlineSteps,
+      ['inline'],
+      { runSpecVersion: SPEC_VERSION_LOCKS, lockStore: store },
+      'node'
+    );
+    // One delivery: the call queues, both steps run inline, the first moves
+    // the clock past the call's logged retry time, and the claim it makes
+    // then is refused with a later one. The slow step is still running.
+    await deliverNext(world);
+    expect(eventsOf(world, 'lock_created')).toHaveLength(1);
+    expect(eventsOf(world, 'lock_acquired')).toHaveLength(0);
+    expect(eventsOf(world, 'step_completed')).toHaveLength(2);
+    // A pass per settled step and per claim, not one per tick while the slow
+    // step runs against the elapsed logged retry time.
+    const started = passes.mock.calls.filter(
+      ([message]) => message === 'Starting workflow execution'
+    );
+    expect(started.length).toBeLessThan(10);
+
+    holder.release();
+    await world.runOnClock();
+    expect(await runResult(world)).toEqual(['moved', 'slow']);
   }, 60_000);
 });
