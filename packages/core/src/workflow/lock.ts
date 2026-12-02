@@ -1,0 +1,240 @@
+import {
+  LockLostError,
+  LockWaitlistFullError,
+  ReplayDivergenceError,
+} from '@workflow/errors';
+import { withResolvers } from '@workflow/utils';
+import { SPEC_VERSION_SINGLE_ORCHESTRATOR } from '@workflow/world';
+import { EventConsumerResult } from '../events-consumer.js';
+import type {
+  LockInvocationQueueItem,
+  LockReleaseInvocationQueueItem,
+} from '../global.js';
+import type { LockOptions, LockSlot } from '../lock.js';
+import {
+  awaitEarlierDeliveries,
+  registerDeliveryBarrier,
+  scheduleWorkflowSuspension,
+  type WorkflowOrchestratorContext,
+} from '../private.js';
+import { lockSpecVersionMessage, resolveLockCall } from './lock-call.js';
+
+type ReleaseResult = { released: boolean; leaseExpired: boolean };
+
+/**
+ * `experimental_lock()` in the workflow VM. One call is one correlation id,
+ * `lock_<ulid>`, and settles on the events the World committed for it:
+ *
+ * - `lock_acquired`: the call holds a slot. The World committed it in place
+ *   of the `lock_created` (held at once), or the orchestrator wrote it to
+ *   claim the slot a handoff gave it. The call resolves with its slot.
+ * - `lock_created` with `retryAt`: the call waits in the key's queue. It
+ *   stays pending, and the run suspends until a slot is handed to it.
+ * - `lock_failed`: the key's waitlist was full, or the call ended before it
+ *   held a slot. The call rejects.
+ *
+ * The slot's `release()` writes `lock_released` under the same correlation
+ * id, and resolves on it.
+ */
+export function createLock(
+  ctx: WorkflowOrchestratorContext,
+  runSpecVersion: number | undefined
+) {
+  // Ordered like a step result: resolving the call resumes a branch that may
+  // draw the next id (see `sleep.ts` for the shape).
+  const settleInOrder = (event: { createdAt: Date }, settle: () => void) => {
+    const eventIndex = ctx.eventsConsumer.eventIndex;
+    const barrier = registerDeliveryBarrier(ctx, eventIndex, 'step', {
+      deliveredAt: +event.createdAt,
+    });
+    const earlierDelivered = awaitEarlierDeliveries(ctx, eventIndex, 'step');
+    const queueAtResolution = ctx.promiseQueue;
+    void queueAtResolution
+      .then(() => earlierDelivered)
+      .then(() => {
+        barrier.markDelivered();
+        settle();
+      });
+  };
+
+  const diverged = (event: { eventId: string }, message: string) => {
+    ctx.promiseQueue = ctx.promiseQueue.then(() => {
+      ctx.onWorkflowError(
+        new ReplayDivergenceError(`Replay divergence: ${message}`, {
+          eventId: event.eventId,
+        })
+      );
+    });
+    return EventConsumerResult.Finished;
+  };
+
+  /** Give a held slot back: `lock_released` under the call's id. */
+  const release = (
+    correlationId: string,
+    key: string,
+    fencingToken: number
+  ): Promise<ReleaseResult> => {
+    const { promise, resolve } = withResolvers<ReleaseResult>();
+    const item: LockReleaseInvocationQueueItem = {
+      type: 'lock_release',
+      correlationId,
+      key,
+      fencingToken,
+    };
+    ctx.invocationsQueue.set(correlationId, item);
+    ctx.eventsConsumer.subscribe((event) => {
+      if (!event) {
+        scheduleWorkflowSuspension(ctx);
+        return EventConsumerResult.NotConsumed;
+      }
+      if (event.correlationId !== correlationId) {
+        return EventConsumerResult.NotConsumed;
+      }
+      if (event.eventType !== 'lock_released') {
+        return diverged(
+          event,
+          `Unexpected event type for the release of lock ${correlationId} "${event.eventType}"`
+        );
+      }
+      if (event.eventData.fencingToken !== fencingToken) {
+        return diverged(
+          event,
+          `lock_released for ${correlationId} gives back token ${event.eventData.fencingToken}, but the call holds ${fencingToken}`
+        );
+      }
+      ctx.invocationsQueue.delete(correlationId);
+      const result = {
+        released: event.eventData.released ?? true,
+        leaseExpired: event.eventData.leaseExpired ?? false,
+      };
+      settleInOrder(event, () => resolve(result));
+      return EventConsumerResult.Finished;
+    });
+    return promise;
+  };
+
+  const slotOf = (
+    correlationId: string,
+    call: { key: string; concurrency: number },
+    held: { fencingToken: number; leaseExpiresAt: Date }
+  ): LockSlot => {
+    let released: Promise<ReleaseResult> | undefined;
+    const releaseOnce = () => {
+      released ??= release(correlationId, call.key, held.fencingToken);
+      return released;
+    };
+    const slot = {
+      key: call.key,
+      concurrency: call.concurrency,
+      fencingToken: held.fencingToken,
+      leaseExpiresAt: held.leaseExpiresAt,
+      release: releaseOnce,
+    } as LockSlot;
+    // `await using` looks the disposer up on the VM's own Symbol, and code
+    // compiled for runtimes without it on `Symbol.for('Symbol.asyncDispose')`.
+    const dispose = async () => {
+      await releaseOnce();
+    };
+    const vmSymbol = ctx.globalThis.Symbol as SymbolConstructor & {
+      asyncDispose?: symbol;
+    };
+    if (vmSymbol.asyncDispose !== undefined) {
+      Object.defineProperty(slot, vmSymbol.asyncDispose, { value: dispose });
+    }
+    Object.defineProperty(slot, Symbol.for('Symbol.asyncDispose'), {
+      value: dispose,
+    });
+    return slot;
+  };
+
+  return async function lockImpl(
+    key: string,
+    options?: LockOptions
+  ): Promise<LockSlot> {
+    // Only the single orchestrator drives lock calls. Whether the run is at
+    // spec 11 is the World's to say when the call's `lock_created` is
+    // written, as for rate limits: it refuses a lock event on a run stamped
+    // below 11.
+    if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+      throw new Error(lockSpecVersionMessage(runSpecVersion));
+    }
+    const call = resolveLockCall(key, options);
+
+    const { promise, resolve, reject } = withResolvers<LockSlot>();
+    const correlationId = `lock_${ctx.generateUlid()}`;
+    const item: LockInvocationQueueItem = {
+      type: 'lock',
+      correlationId,
+      ...call,
+    };
+    ctx.invocationsQueue.set(correlationId, item);
+
+    ctx.eventsConsumer.subscribe((event) => {
+      // Nothing more in the log: the call is waiting for a slot, or has not
+      // been written yet.
+      if (!event) {
+        scheduleWorkflowSuspension(ctx);
+        return EventConsumerResult.NotConsumed;
+      }
+      if (event.correlationId !== correlationId) {
+        return EventConsumerResult.NotConsumed;
+      }
+
+      if (
+        (event.eventType === 'lock_created' ||
+          event.eventType === 'lock_acquired' ||
+          event.eventType === 'lock_failed') &&
+        event.eventData?.key !== undefined &&
+        event.eventData.key !== call.key
+      ) {
+        return diverged(
+          event,
+          `${event.eventType} for ${correlationId} is for lock key ${JSON.stringify(event.eventData.key)}, but the current call is for ${JSON.stringify(call.key)}`
+        );
+      }
+
+      // Queued: wait for the `lock_acquired`.
+      if (event.eventType === 'lock_created') {
+        item.hasCreatedEvent = true;
+        return EventConsumerResult.Consumed;
+      }
+
+      if (event.eventType === 'lock_acquired') {
+        const { fencingToken, leaseExpiresAt } = event.eventData;
+        if (fencingToken === undefined || leaseExpiresAt === undefined) {
+          return diverged(
+            event,
+            `lock_acquired for ${correlationId} carries no fencing token or lease`
+          );
+        }
+        ctx.invocationsQueue.delete(correlationId);
+        const slot = slotOf(correlationId, call, {
+          fencingToken,
+          leaseExpiresAt: new Date(leaseExpiresAt),
+        });
+        settleInOrder(event, () => resolve(slot));
+        return EventConsumerResult.Finished;
+      }
+
+      if (event.eventType === 'lock_failed') {
+        ctx.invocationsQueue.delete(correlationId);
+        const reason = event.eventData.reason;
+        settleInOrder(event, () =>
+          reject(
+            reason === 'waitlist-full'
+              ? new LockWaitlistFullError(call.key)
+              : new LockLostError(call.key, reason)
+          )
+        );
+        return EventConsumerResult.Finished;
+      }
+
+      return diverged(
+        event,
+        `Unexpected event type for lock call ${correlationId} "${event.eventType}"`
+      );
+    });
+
+    return promise;
+  };
+}

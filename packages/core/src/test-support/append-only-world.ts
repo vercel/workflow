@@ -1,6 +1,7 @@
 import {
   EntityConflictError,
   InBandSupersededError,
+  LOCK_REFUSAL_CODES,
   RunExpiredError,
   TooEarlyError,
   WorkflowWorldError,
@@ -9,24 +10,34 @@ import {
   type BatchEventRequest,
   type CreateEventParams,
   type CreateEventRequest,
+  decideLockAcquire,
+  decideLockClose,
+  decideLockRelease,
   decideRateLimit,
   decideRateWake,
   type Event,
   type EventListResponse,
   type EventResult,
+  emptyLockKeyState,
+  eventIdToSlot,
   IN_BAND_BATCH_OUTCOME_EVENT_TYPES,
   IN_BAND_SEQ_AT_RUN_CREATION,
   type ListEventsParams,
+  type LockHandoff,
+  type LockKeyState,
+  lockStateEventData,
   MAX_RATE_WAIT_MS,
   orchestratorRunIdOf,
   type QueueBatchResult,
   RATE_MAX_LATE_WAKES,
   rateLimitIntervalUs,
   rateLimitToleranceUs,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   singleOrchestratorContinuationPayload,
   slotToEventId,
+  validateLockCall,
   type WorkflowRun,
   type World,
 } from '@workflow/world';
@@ -185,6 +196,12 @@ export class AppendOnlyWorld {
   seqInBand = 0;
   /** Each rate limit key's next free slot (epoch µs), as `world-local` keeps. */
   readonly rateTats = new Map<string, number>();
+  /**
+   * Each lock key's state, as `world-local` keeps it. Shared with another
+   * World through `options.lockStore`, so a test can hold a key from a
+   * second run.
+   */
+  readonly lockKeys: Map<string, LockKeyState>;
   private readonly subscribers = new Set<{
     afterSlot: number;
     onEvent: (event: Event) => void;
@@ -279,6 +296,11 @@ export class AppendOnlyWorld {
       takenHookTokens?: readonly string[];
       /** The spec version the seeded run is stamped with (default 9). */
       runSpecVersion?: number;
+      /**
+       * The lock keys' state, shared with other Worlds (see `lockKeys`).
+       * Defaults to a store of this World's own.
+       */
+      lockStore?: Map<string, LockKeyState>;
       /**
        * Declare `capabilities.rateEventsInBatch` and decide rate events in a
        * batch as a single write does. Without it a batch carrying one is
@@ -406,6 +428,7 @@ export class AppendOnlyWorld {
       listPageSize?: number;
     } = {}
   ) {
+    this.lockKeys = options.lockStore ?? new Map();
     this.maxEvents = options.maxEvents;
   }
 
@@ -649,6 +672,225 @@ export class AppendOnlyWorld {
     this.seqInBand += n;
   }
 
+  /**
+   * What a World that declares `locks` commits for a lock event (see
+   * `WorldCapabilities.locks`), on the key state in {@link lockKeys}:
+   * `lock_created` becomes `lock_acquired`, `lock_created` with `retryAt` or
+   * `lock_failed`; `lock_acquired` names its `lock_created` and commits once
+   * the call holds, or is refused with `TooEarlyError` while it waits;
+   * `lock_released` gives a slot back by token. `decide` applies the decision
+   * and returns its handoffs; the caller runs it only once the fence accepted
+   * the write.
+   */
+  private committedLock(data: Partial<Event>): {
+    event: Partial<Event>;
+    decide?: () => LockHandoff[];
+  } {
+    const eventType = data.eventType ?? '';
+    if (!eventType.startsWith('lock_')) return { event: data };
+    if ((this.run?.specVersion ?? 0) < SPEC_VERSION_LOCKS) {
+      throw new WorkflowWorldError(
+        `${eventType} can only be written to a run stamped at spec version ${SPEC_VERSION_LOCKS} or later`,
+        { status: 400, code: 'lock-requires-spec-11' }
+      );
+    }
+    const runId = this.run?.runId ?? '';
+    const correlationId = data.correlationId as string;
+    const eventData = ((data as { eventData?: Record<string, unknown> })
+      .eventData ?? {}) as Record<string, unknown>;
+    const wake = {
+      ...(this.run?.deploymentId !== undefined && {
+        deploymentId: this.run.deploymentId,
+      }),
+      ...(this.run?.workflowName !== undefined && {
+        workflowName: this.run.workflowName,
+      }),
+    };
+    const created = this.events.find(
+      (event) =>
+        event.correlationId === correlationId &&
+        (event.eventType === 'lock_created' ||
+          event.eventType === 'lock_acquired' ||
+          event.eventType === 'lock_failed')
+    );
+    const callOf = (event: Event | undefined) => {
+      const d = (event as { eventData?: Record<string, unknown> } | undefined)
+        ?.eventData;
+      return d
+        ? {
+            key: d.key as string,
+            concurrency: d.concurrency as number,
+            leaseTtlMs: d.leaseTtlMs as number,
+          }
+        : undefined;
+    };
+    const keyState = (key: string) =>
+      this.lockKeys.get(key) ?? emptyLockKeyState();
+    if (eventType === 'lock_failed') {
+      throw new WorkflowWorldError('lock_failed is written only by the World', {
+        status: 400,
+      });
+    }
+    if (eventType === 'lock_created') {
+      if (created) {
+        throw new EntityConflictError(
+          `Lock call "${correlationId}" already exists`
+        );
+      }
+      const call = {
+        key: eventData.key as string,
+        concurrency: eventData.concurrency as number,
+        leaseTtlMs: eventData.leaseTtlMs as number,
+      };
+      validateLockCall(call);
+      // Decided against the key as it is now; applied only once accepted.
+      const preview = decideLockAcquire(
+        keyState(call.key),
+        { runId, correlationId, ...call, wake },
+        Date.now()
+      );
+      const committed = lockStateEventData(call, preview.result);
+      return {
+        event: {
+          ...data,
+          eventType: committed.eventType,
+          eventData: {
+            ...committed.eventData,
+            ...(committed.eventType === 'lock_created' &&
+              typeof eventData.creatorMessageId === 'string' && {
+                creatorMessageId: eventData.creatorMessageId,
+              }),
+          },
+        } as Partial<Event>,
+        decide: () => {
+          this.lockKeys.set(call.key, preview.state);
+          return preview.handoffs;
+        },
+      };
+    }
+    const call = callOf(created);
+    if (!call) {
+      throw new WorkflowWorldError(`${correlationId} has no lock_created`, {
+        status: 422,
+        code: LOCK_REFUSAL_CODES.CALL_UNKNOWN,
+      });
+    }
+    if (eventType === 'lock_acquired') {
+      const slot = eventData.createdSlot as number | undefined;
+      const named = this.events.find(
+        (event) => eventIdToSlot(event.eventId) === slot
+      );
+      if (
+        !named ||
+        named.eventType !== 'lock_created' ||
+        named.correlationId !== correlationId
+      ) {
+        throw new WorkflowWorldError(
+          `Slot ${slot} does not hold the lock_created of ${correlationId}`,
+          { status: 422, code: LOCK_REFUSAL_CODES.ACQUIRED_WITHOUT_CREATED }
+        );
+      }
+      if (
+        this.events.some(
+          (event) =>
+            event.correlationId === correlationId &&
+            (event.eventType === 'lock_acquired' ||
+              event.eventType === 'lock_failed')
+        )
+      ) {
+        throw new EntityConflictError(`${correlationId} was already acquired`, {
+          code: 'lock-already-acquired',
+        });
+      }
+      const decision = decideLockAcquire(
+        keyState(call.key),
+        { runId, correlationId, ...call, wake },
+        Date.now()
+      );
+      if (decision.result.status === 'queued') {
+        // Nothing committed; the key's housekeeping still lands.
+        this.lockKeys.set(call.key, decision.state);
+        const retryAtMs = decision.result.retryAtMs;
+        throw new TooEarlyError(
+          `${correlationId} is still waiting for a slot`,
+          {
+            retryAfter: Math.max(1, Math.ceil((retryAtMs - Date.now()) / 1000)),
+            retryAt: new Date(retryAtMs),
+            lockHandoffs: decision.handoffs,
+          }
+        );
+      }
+      const committed = lockStateEventData(call, decision.result);
+      return {
+        event: {
+          ...data,
+          eventType: committed.eventType,
+          eventData: { createdSlot: slot, ...committed.eventData },
+        } as Partial<Event>,
+        decide: () => {
+          this.lockKeys.set(call.key, decision.state);
+          return decision.handoffs;
+        },
+      };
+    }
+    // lock_released
+    const token = eventData.fencingToken as number;
+    const decision = decideLockRelease(
+      keyState(call.key),
+      { runId, correlationId },
+      token,
+      Date.now()
+    );
+    if ('notHeld' in decision.result) {
+      throw new WorkflowWorldError(
+        `${correlationId} does not hold fencing token ${token}`,
+        { status: 422, code: LOCK_REFUSAL_CODES.NOT_HELD }
+      );
+    }
+    const result = decision.result;
+    return {
+      event: {
+        ...data,
+        eventData: { fencingToken: token, ...result },
+      } as Partial<Event>,
+      decide: () => {
+        this.lockKeys.set(call.key, decision.state);
+        return decision.handoffs;
+      },
+    };
+  }
+
+  /**
+   * Reclaim: when the run ends, close every lock call it made, as a World
+   * that declares `locks` does. Returns the handoffs.
+   */
+  private reclaimLocks(): LockHandoff[] {
+    const runId = this.run?.runId ?? '';
+    const handoffs: LockHandoff[] = [];
+    const calls = new Map<string, string>();
+    for (const event of this.events) {
+      const key = (event as { eventData?: { key?: unknown } }).eventData?.key;
+      if (
+        event.correlationId?.startsWith('lock_') &&
+        typeof key === 'string' &&
+        !calls.has(event.correlationId)
+      ) {
+        calls.set(event.correlationId, key);
+      }
+    }
+    for (const [correlationId, key] of calls) {
+      const decision = decideLockClose(
+        this.lockKeys.get(key) ?? emptyLockKeyState(),
+        { runId, correlationId },
+        'reclaimed',
+        Date.now()
+      );
+      this.lockKeys.set(key, decision.state);
+      handoffs.push(...decision.handoffs);
+    }
+    return handoffs;
+  }
+
   private checkRunAcceptsWork(eventType: string): void {
     const startsWork = [
       'step_created',
@@ -658,6 +900,9 @@ export class AppendOnlyWorld {
       // A rate limit write reserves a slot of a key every run shares.
       'rate_created',
       'rate_acquired',
+      // So does a lock call's.
+      'lock_created',
+      'lock_acquired',
     ];
     if (
       this.run &&
@@ -1300,11 +1545,13 @@ export class AppendOnlyWorld {
         self.checkRunAcceptsWork(data.eventType);
         self.checkStepEventData(data);
         const rate = self.committedRate(self.committedHook(data));
+        const lock = self.committedLock(rate.event);
         self.checkFence(params, 1);
         // Only a write the fence accepted reserves its slot.
         rate.reserve?.();
+        const lockHandoffs = lock.decide?.() ?? [];
         const event = self.append(
-          self.withConsumedThrough(rate.event, params, params?.consumedThrough),
+          self.withConsumedThrough(lock.event, params, params?.consumedThrough),
           undefined,
           params?.inBand === true && params.occurredAt
             ? new Date(params.occurredAt)
@@ -1322,9 +1569,18 @@ export class AppendOnlyWorld {
           await new Promise((r) => setTimeout(r, self.options.createDelayMs));
         }
         await self.options.afterCommit?.([event]);
+        // A terminal write reclaims the run's lock calls.
+        if (
+          event.eventType === 'run_completed' ||
+          event.eventType === 'run_failed' ||
+          event.eventType === 'run_cancelled'
+        ) {
+          lockHandoffs.push(...self.reclaimLocks());
+        }
         return {
           event: self.responseEvent(event),
           run: self.run,
+          ...(lockHandoffs.length > 0 && { lockHandoffs }),
           ...(data.eventType === 'run_started' && self.maxEvents !== undefined
             ? { maxEvents: self.maxEvents }
             : {}),
@@ -1371,6 +1627,12 @@ export class AppendOnlyWorld {
         ) {
           throw new WorkflowWorldError(
             `An event batch may carry at most ${WORLD_EVENT_BATCH_LIMITS.maxBytes} bytes`,
+            { status: 400 }
+          );
+        }
+        if (batch.some(({ event }) => event.eventType.startsWith('lock_'))) {
+          throw new WorkflowWorldError(
+            'Lock events are never written in a batch',
             { status: 400 }
           );
         }
