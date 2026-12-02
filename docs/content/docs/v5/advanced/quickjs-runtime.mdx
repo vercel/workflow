@@ -42,6 +42,7 @@ To run only some workflows on QuickJS, pass `runtime` to [`start()`](/docs/api-r
 ```typescript
 import { start } from 'workflow/api';
 import { campaignWorkflow } from '@/workflows/campaign';
+declare const campaignId: string; // @setup
 
 const run = await start(campaignWorkflow, [campaignId], {
   runtime: 'quickjs',
