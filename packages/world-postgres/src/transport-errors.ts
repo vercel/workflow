@@ -30,6 +30,32 @@ const CONNECTION_LOST_MESSAGES = [
   'Connection terminated',
   'Client has encountered a connection error and is not queryable',
   'timeout exceeded when trying to connect',
+  'timeout expired',
+];
+
+/**
+ * Connection-loss codes that guarantee a query never ran on the server (the
+ * connection was never opened or was rejected during startup/shutdown).
+ * Contrast with mid-flight errors (`ECONNRESET`, `ETIMEDOUT`, `08006`,
+ * `57P01`), where an autocommit write may have committed before the reply was
+ * lost.
+ */
+const UNCOMMITTED_CONNECTION_CODES = new Set([
+  '08001',
+  '08004',
+  '57P03',
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+]);
+
+/** Messages `pg` / pg-pool throw before a query is ever sent to the server. */
+const UNCOMMITTED_CONNECTION_MESSAGES = [
+  'Client has encountered a connection error and is not queryable',
+  'timeout exceeded when trying to connect',
+  'timeout expired',
+  'Connection terminated due to connection timeout',
 ];
 
 /** Drizzle wraps a driver error in one of its own, so causes are followed. */
@@ -125,4 +151,139 @@ export function withTransportErrors<T extends object>(target: T): T {
     };
   }
   return wrapped as T;
+}
+
+/**
+ * Whether `error` is a connection loss that guarantees the statement did not
+ * commit on PostgreSQL (connecting failed or the client refused to send it).
+ * Safe for retrying a non-idempotent statement such as `takeWake`.
+ */
+export function isUncommittedConnectionLoss(error: unknown): boolean {
+  const lost = connectionLossOf(error);
+  if (!lost) return false;
+  if (lost.code && UNCOMMITTED_CONNECTION_CODES.has(lost.code)) return true;
+  return UNCOMMITTED_CONNECTION_MESSAGES.some((msg) =>
+    lost.message.startsWith(msg)
+  );
+}
+
+/** First wait of {@link retryOnConnectionLoss}, doubled after each try. */
+const RETRY_FIRST_DELAY_MS = 100;
+/** Longest wait between two tries of {@link retryOnConnectionLoss}. */
+const RETRY_MAX_DELAY_MS = 5_000;
+
+/**
+ * Run `operation` again while `shouldRetry(error)` holds (by default,
+ * {@link connectionLossOf}), waiting 100 ms, doubling to 5 s (with ±20%
+ * jitter), between tries. Any other error is thrown at once. A retryable error
+ * is thrown once the next try would start more than `forMs` after the first
+ * one, or once `signal` aborts. Only for an operation safe to repeat under
+ * `shouldRetry`: with the default predicate, the server may have committed a
+ * try whose reply was lost.
+ */
+export async function retryOnConnectionLoss<T>(
+  operation: () => Promise<T>,
+  {
+    forMs,
+    signal,
+    onRetry,
+    shouldRetry = (error) => connectionLossOf(error) !== undefined,
+    now = () => performance.now(),
+    random = Math.random,
+    unref = false,
+  }: {
+    forMs: number;
+    signal?: AbortSignal;
+    /** Called with the error before each wait. */
+    onRetry?: (error: unknown) => void;
+    /** Whether a thrown error should be retried. Defaults to {@link connectionLossOf}. */
+    shouldRetry?: (error: unknown) => boolean;
+    /** Monotonic clock in milliseconds; injectable for tests. */
+    now?: () => number;
+    /** Uniform random in `[0, 1)`; injectable for tests. */
+    random?: () => number;
+    /** Unref the retry timer so background retries do not keep the process alive. */
+    unref?: boolean;
+  }
+): Promise<T> {
+  const startedAt = now();
+  for (let baseDelayMs = RETRY_FIRST_DELAY_MS; ; ) {
+    try {
+      return await operation();
+    } catch (error) {
+      const delayMs = Math.round(baseDelayMs * (0.8 + 0.4 * random()));
+      if (
+        !shouldRetry(error) ||
+        signal?.aborted ||
+        now() + delayMs - startedAt > forMs
+      ) {
+        throw error;
+      }
+      onRetry?.(error);
+      await abortableDelay(delayMs, signal, unref);
+      if (signal?.aborted) throw error;
+      baseDelayMs = Math.min(baseDelayMs * 2, RETRY_MAX_DELAY_MS);
+    }
+  }
+}
+
+/** Resolves after `ms`, or as soon as `signal` aborts. */
+function abortableDelay(
+  ms: number,
+  signal?: AbortSignal,
+  unref = false
+): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    if (unref) timer.unref?.();
+    signal?.addEventListener('abort', done, { once: true });
+  });
+}
+
+function errorFields(value: unknown): {
+  code?: string;
+  message?: string;
+  cause?: unknown;
+} {
+  if (typeof value !== 'object' || value === null) return {};
+  const { code, message, cause } = value as {
+    code?: unknown;
+    message?: unknown;
+    cause?: unknown;
+  };
+  return {
+    code: typeof code === 'string' ? code : undefined,
+    message:
+      typeof message === 'string' && message !== '' ? message : undefined,
+    cause,
+  };
+}
+
+/**
+ * A database error for a log line: its message and SQLSTATE or socket code
+ * only. Never the error itself, which for a pg-pool error carries the
+ * client's connection parameters, the password included, and for a Drizzle
+ * wrapper carries the SQL statement and its parameters.
+ */
+export function describeDatabaseError(error: unknown): string {
+  const lost = connectionLossOf(error);
+  if (lost) {
+    const text = lost.message || 'connection lost';
+    return `${text}${lost.code ? ` (${lost.code})` : ''}`;
+  }
+  if (typeof error !== 'object' || error === null) return String(error);
+  let current: unknown = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) {
+    const { code, message, cause } = errorFields(current);
+    if (code) return `${message ?? 'database error'} (${code})`;
+    if (cause === undefined) return message ?? 'unknown error';
+    current = cause;
+  }
+  return errorFields(error).message ?? 'unknown error';
 }
