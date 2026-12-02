@@ -1,0 +1,155 @@
+{
+  "defaults": {
+    "Speculate": true,
+    "StrictBody": false,
+    "HonorMarks": true,
+    "UseFence": true,
+    "AllowPartial": false,
+    "ReceiverKey": "none",
+    "FaultMode": "all",
+    "RecoverQueue": true,
+    "EarlierPOST": true
+  },
+  "invariants": [
+    "OneKind",
+    "CausalLog",
+    "ReplayAgrees",
+    "AckMeansTerminal",
+    "ResultHasEffect"
+  ],
+  "cases": {
+    "Speculative": {
+      "property": "EventuallyAcked"
+    },
+    "Conservative": {
+      "constants": {
+        "Speculate": false
+      },
+      "invariants": [
+        "NoOrphanAtTerminal"
+      ],
+      "property": "EventuallyAcked"
+    },
+    "StrictBody": {
+      "constants": {
+        "StrictBody": true
+      },
+      "invariants": [
+        "NoOrphanAtTerminal",
+        "AtMostOnceEffect"
+      ],
+      "property": "EventuallyAcked"
+    },
+    "IdempotentReceiver": {
+      "constants": {
+        "ReceiverKey": "branch"
+      },
+      "invariants": [
+        "AtMostOnceEffect"
+      ],
+      "property": "EventuallyAcked"
+    },
+    "QueueAckOnly": {
+      "constants": {
+        "FaultMode": "queueAck"
+      },
+      "invariants": [
+        "AtMostOnceEffect",
+        "NoOrphanAtTerminal"
+      ],
+      "property": "EventuallyAcked"
+    },
+    "WarmReplyOnly": {
+      "constants": {
+        "FaultMode": "reply",
+        "EarlierPOST": false
+      },
+      "invariants": [
+        "NoOrphanAtTerminal"
+      ],
+      "property": "EventuallyAcked"
+    },
+    "WitnessOrphan": {
+      "constants": {
+        "FaultMode": "drop"
+      },
+      "invariants": [
+        "NoOrphanAtTerminal"
+      ],
+      "violation": "NoOrphanAtTerminal"
+    },
+    "WitnessCrashOrphan": {
+      "constants": {
+        "FaultMode": "crash"
+      },
+      "invariants": [
+        "NoOrphanAtTerminal"
+      ],
+      "violation": "NoOrphanAtTerminal"
+    },
+    "WitnessDupAfterReplyLoss": {
+      "constants": {
+        "FaultMode": "reply",
+        "EarlierPOST": false
+      },
+      "invariants": [
+        "AtMostOnceEffect"
+      ],
+      "violation": "AtMostOnceEffect"
+    },
+    "WitnessOrphanAfterPriorAckLoss": {
+      "constants": {
+        "FaultMode": "reply"
+      },
+      "invariants": [
+        "NoOrphanAtTerminal"
+      ],
+      "violation": "NoOrphanAtTerminal"
+    },
+    "WitnessOrdinaryDup": {
+      "constants": {
+        "Speculate": false,
+        "FaultMode": "drop"
+      },
+      "invariants": [
+        "AtMostOnceEffect"
+      ],
+      "violation": "AtMostOnceEffect"
+    },
+    "ReceiverOrdinalCollision": {
+      "constants": {
+        "ReceiverKey": "ordinal",
+        "FaultMode": "drop"
+      },
+      "violation": "ResultHasEffect"
+    },
+    "PermanentQueueOutage": {
+      "constants": {
+        "RecoverQueue": false
+      },
+      "property": "EventuallyAcked",
+      "violation": "EventuallyAcked"
+    },
+    "OldSlotReader": {
+      "constants": {
+        "HonorMarks": false,
+        "FaultMode": "none"
+      },
+      "violation": "ReplayAgrees"
+    },
+    "Unfenced": {
+      "constants": {
+        "UseFence": false,
+        "FaultMode": "late"
+      },
+      "violation": "OneKind"
+    },
+    "PartialAcrossSteps": {
+      "constants": {
+        "AllowPartial": true,
+        "FaultMode": "none"
+      },
+      "violation": "CausalLog"
+    }
+  }
+}

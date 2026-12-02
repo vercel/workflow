@@ -75,3 +75,33 @@ WORKFLOW_VERCEL_PROJECT_SLUG="example-nextjs-workflow-turbopack" \
 VERCEL_OIDC_TOKEN="$(grep VERCEL_OIDC_TOKEN workbench/nextjs-turbopack/.env.local | cut -d= -f2-)" \
 pnpm run test:e2e
 ```
+
+## Speculative decisions
+
+The runtime tests compare external side effects, durable events, and replayed results while varying write and delivery order.
+
+The [[packages/core/tla/speculative-decision-failures/README.md|failure model]] distinguishes a dropped POST, a lost acknowledgment, a process crash, and a redelivery.
+
+### Overlapping branch effects
+
+Two deliveries of one run race a hook against an inline step outcome. A downstream service records the operation and returns the first result for a step ID, exposing collisions between distinct branches.
+
+### Awaited inline starts
+
+A retryable inline body checks for its own committed start while speculative decisions are enabled and optimistic inline starts are disabled.
+
+### Same-run hook receipt
+
+A step resumes its own hook. The test compares live and replayed workflow output after the receipt commits, varying only whether the queue accepts the wake.
+
+### Lost event-write acknowledgment
+
+A step start commits before a hook arrives. The test drops or delivers the response, then compares the branch bodies that ran with the branch the World recorded.
+
+### Partial event batches
+
+A World refuses one step's outcome and accepts another step's event in the same batch. A hook arrives before redelivery, which exercises the dependency between events of distinct steps.
+
+### QuickJS snapshot cursor
+
+A delivery hands off after observing a hook and before a marked step outcome commits. The test compares a snapshot restore against a full replay of the same log. The [[packages/core/tla/consumption-order/README.md|ordering models]] check this interleaving independently.

@@ -52,4 +52,16 @@ Run them with `./check.sh`. `Marks` takes about ten minutes on a laptop and `Mar
 - A second orchestrator writing at the same time. The in-band fence refuses it; the model has one writer at a time.
 - Which runs allow speculative decisions. The model is a run that does, where other writers append hook payloads; a background step's outcome is another writer's event in the same way and is not modelled as its own kind, and neither are waits.
 - That a step's outcome names at least its own creation, and an outcome behind an event the step wrote itself going the awaited way. Events here have no relation to each other beyond their order.
-- The QuickJS engine, which writes and reads no marks.
+- The live QuickJS interpreter. Both engines write marks and replay them; the independent snapshot check below covers a QuickJS reader whose saved heap predates a crossing mark.
+
+## QuickJS snapshot boundary
+
+`SnapshotBoundary.tla` models one foreign hook receipt, one marked step outcome, and an overlapping read-only delivery that can save its heap at a physical log cursor. The workflow returns whether it had seen the hook when the step resolved. The reader can save the hook in its heap while the first delivery still has a marked outcome in flight.
+
+`Snapshot_SlotCursor.cfg` violates `Agrees`. Restoring the heap and ordering only the suffix can produce 1 while a full replay of the same durable events produces 0. `Snapshot_ValidateCut.cfg` falls back to a full replay when the outcome's mark reaches below the saved cursor. In this two-event model, restored and cold results then agree in all 29 reachable states. Both cases run with:
+
+```sh
+./check.sh Snapshot_SlotCursor.cfg Snapshot_ValidateCut.cfg
+```
+
+The corresponding runtime test uses a real QuickJS snapshot save and restore at a delivery handoff. The [failure model](../speculative-decision-failures/) tracks external effects, ambiguous POST results and queue redelivery.

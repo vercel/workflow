@@ -352,7 +352,11 @@ export class AppendOnlyWorld {
        * hold one back.
        */
       beforeCreate?: (
-        data: { eventType: string; eventData?: Record<string, unknown> },
+        data: {
+          eventType: string;
+          correlationId?: string;
+          eventData?: Record<string, unknown>;
+        },
         params: CreateEventParams | undefined,
         /** Whether the event is an item of a `createBatch` call. */
         source?: { batch: boolean }

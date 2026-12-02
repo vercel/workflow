@@ -13,14 +13,20 @@ fi
 status=0
 for cfg in ${@:-*.cfg}; do
   name="${cfg%.cfg}"
+  module=ConsumptionOrder
+  case "$name" in Snapshot_*) module=SnapshotBoundary ;; esac
   out=$(java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -deadlock \
-    -metadir "${TMPDIR:-/tmp}/tlc-consumption-order-$name" -config "$cfg" ConsumptionOrder.tla 2>&1 || true)
+    -metadir "${TMPDIR:-/tmp}/tlc-consumption-order-$name" -config "$cfg" "$module.tla" 2>&1 || true)
   states=$(grep -oE '[0-9,]+ distinct states found' <<<"$out" | tail -1)
   if grep -q 'No error has been found' <<<"$out"; then result=holds
   elif grep -q 'is violated' <<<"$out"; then result=violated
   else result=error; echo "$out" >&2; fi
   # The controls and the coverage probes are expected to be violated.
   case "$name:$result" in
+    Snapshot_SlotCursor:violated)
+      if grep -q "Invariant Agrees is violated" <<<"$out"; then ok=expected
+      else ok=UNEXPECTED; status=1; fi ;;
+    Snapshot_SlotCursor:*) ok=UNEXPECTED; status=1 ;;
     NoMarks:violated|MarkAhead:violated|MixedMarks:violated|Cov_*:violated) ok=expected ;;
     NoMarks:*|MarkAhead:*|MixedMarks:*|Cov_*:*) ok=UNEXPECTED; status=1 ;;
     *:holds) ok=expected ;;
