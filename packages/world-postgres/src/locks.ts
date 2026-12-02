@@ -5,7 +5,7 @@
  * and then its run row lock), and persisted before that transaction commits
  * with the event it decided. The decisions are `@workflow/world`'s
  * (`decideLockAcquire`, `decideLockRelease`, `decideLockClose`), the same as
- * world-local's and the Vercel World's backend.
+ * world-local's.
  *
  * Locks are taken in one order everywhere: the run's own rows first, then key
  * rows, several of them (a reclaim) in key order. Two writes on one key
