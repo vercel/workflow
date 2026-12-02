@@ -29,6 +29,7 @@ import type {
   Hook,
   ListEventsParams,
   ListHooksParams,
+  LockHandoff,
   PaginatedResponse,
   ResolveData,
   SerializedData,
@@ -59,6 +60,7 @@ import {
   isChildEntityCreationEventType,
   isHookEventRequiringExistence,
   isLegacySpecVersion,
+  isLockEventType,
   isRateEventType,
   isStartHookId,
   isTerminalRunEventType,
@@ -72,6 +74,7 @@ import {
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_LEGACY,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_MAX_SUPPORTED,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -113,6 +116,14 @@ import {
   invocationDataExpired,
   invocationExpiredError,
 } from './invocation-retention.js';
+import {
+  acquireLockCall,
+  commitsBeforeRefusal,
+  createLockCall,
+  type LockCommit,
+  reclaimRunLocks,
+  releaseLockCall,
+} from './locks.js';
 import {
   addPurgeBackstop,
   purgeRunUserData,
@@ -1665,8 +1676,9 @@ export function createEventsStorage(
      */
     runEventsFeed?: RunEventsFeed;
     /**
-     * What `experimental_rateLimit()` keys are shared within: every run
-     * created with the same scope shares a key's rate. `createWorld` passes
+     * What `experimental_rateLimit()` and `experimental_lock()` keys are
+     * shared within: every run created with the same scope shares a key's
+     * rate and its lock. `createWorld` passes
      * its base `jobPrefix` (without the deployment), so the deployments of
      * one app share their keys and apps sharing a database do not. Omitted,
      * every run on the database shares them.
@@ -1695,6 +1707,12 @@ export function createEventsStorage(
     // type, but a client can still send one.
     if ((data.eventType as string) === 'rate_failed') {
       throw new WorkflowWorldError('rate_failed is written only by the World', {
+        status: 400,
+      });
+    }
+    // Lock calls (spec >= 11): likewise (see the lock branch of `create`).
+    if ((data.eventType as string) === 'lock_failed') {
+      throw new WorkflowWorldError('lock_failed is written only by the World', {
         status: 400,
       });
     }
@@ -1745,7 +1763,7 @@ export function createEventsStorage(
     // anything: the others find the count moved. Only in-band writers take
     // this lock, so out-of-band writes never wait on it.
     const terminalRuns: DeferredTerminal[] = [];
-    const result = await drizzle.transaction(async (tx) => {
+    const outcome = await drizzle.transaction(async (tx) => {
       const [row] = await tx
         .select({ seqInBand: Schema.eventSlots.seqInBand })
         .from(Schema.eventSlots)
@@ -1774,16 +1792,29 @@ export function createEventsStorage(
         params?.occurredAt !== undefined
           ? new Date(params.occurredAt)
           : undefined;
-      return pendingFence.run(
-        {
-          runId,
-          expected,
-          consumed: false,
-          ...(occurredAt && !Number.isNaN(+occurredAt) ? { occurredAt } : {}),
-        },
-        () => inTransaction(runId, data, params)
-      );
+      try {
+        return {
+          result: await pendingFence.run(
+            {
+              runId,
+              expected,
+              consumed: false,
+              ...(occurredAt && !Number.isNaN(+occurredAt)
+                ? { occurredAt }
+                : {}),
+            },
+            () => inTransaction(runId, data, params)
+          ),
+        };
+      } catch (error) {
+        // A lock_acquired still queued: no event, but the key's state its
+        // write decided commits (see `commitsBeforeRefusal` in locks.ts).
+        if (commitsBeforeRefusal(error)) return { refusal: error };
+        throw error;
+      }
     }, SLOT_INSERT_TRANSACTION);
+    if ('refusal' in outcome) throw outcome.refusal;
+    const { result } = outcome;
     // The terminal write has committed: purge, then announce, on the pool,
     // as an unfenced terminal write does (see `DeferredTerminal`).
     for (const terminal of terminalRuns) {
@@ -2088,6 +2119,9 @@ function createUnfencedEventsStorage(
       // the step (the caller won the create-claim). Surfaced on EventResult
       // as the runtime's exactly-once ownership signal.
       let stepCreatedLazily = false;
+      // Slots this write handed to waiting lock calls (a lock write's, or a
+      // terminal write's reclaim): returned, never persisted.
+      let lockHandoffs: LockHandoff[] = [];
       const now = new Date();
 
       // Terminal step statuses for use in SQL WHERE clauses (atomic guard).
@@ -2394,6 +2428,22 @@ function createUnfencedEventsStorage(
         if ((currentRun?.specVersion ?? 0) < SPEC_VERSION_RATE_LIMITS) {
           throw new WorkflowWorldError(
             `${data.eventType} can only be written to a run stamped at spec version ${SPEC_VERSION_RATE_LIMITS} or later`,
+            { status: 400 }
+          );
+        }
+        if (params?.inBand !== true) {
+          throw new WorkflowWorldError(
+            `${data.eventType} is written only by the run's orchestrator (in-band)`,
+            { status: 400 }
+          );
+        }
+      }
+      // Lock calls (spec >= 11): the same refusals, before any key is
+      // touched. See `locks` on `WorldCapabilities` for the contract.
+      if (isLockEventType(data.eventType)) {
+        if ((currentRun?.specVersion ?? 0) < SPEC_VERSION_LOCKS) {
+          throw new WorkflowWorldError(
+            `${data.eventType} can only be written to a run stamped at spec version ${SPEC_VERSION_LOCKS} or later`,
             { status: 400 }
           );
         }
@@ -2917,6 +2967,11 @@ function createUnfencedEventsStorage(
           await tx
             .delete(Schema.waits)
             .where(eq(Schema.waits.runId, effectiveRunId));
+          // Its lock calls end with it, freeing their slots and queue places
+          // for other runs' waiters (key rows, so also before the insert).
+          if (runValue) {
+            lockHandoffs = await reclaimRunLocks(tx, effectiveRunId);
+          }
 
           return insertOwnEvent(tx);
         }, SLOT_INSERT_TRANSACTION);
@@ -4109,6 +4164,118 @@ function createUnfencedEventsStorage(
         }, SLOT_INSERT_TRANSACTION);
       }
 
+      // Lock calls: ask the key's lock for the call and commit what it
+      // decided IN PLACE of the request, in one transaction with the event
+      // (the fenced write's, which holds the run's slots lock), and under
+      // the run row's lock, as the rate branch above. A refused write
+      // changes no key, except a lock_acquired still queued, which commits
+      // the key's housekeeping and no event (see `commitsBeforeRefusal`).
+      let lockCommittedType: LockCommit['eventType'] | undefined;
+      if (
+        data.eventType === 'lock_created' ||
+        data.eventType === 'lock_acquired' ||
+        data.eventType === 'lock_released'
+      ) {
+        const correlationId = data.correlationId;
+        const lockEventData = (data as { eventData: Record<string, unknown> })
+          .eventData;
+        const settled = await drizzle.transaction(async (tx) => {
+          const [runRow] = await tx
+            .select({
+              status: Schema.runs.status,
+              deploymentId: Schema.runs.deploymentId,
+              workflowName: Schema.runs.workflowName,
+            })
+            .from(Schema.runs)
+            .where(eq(Schema.runs.runId, effectiveRunId))
+            .for('update')
+            .limit(1);
+          if (!runRow) throw new WorkflowRunNotFoundError(effectiveRunId);
+          // A run that ended out of band in the meantime was reclaimed.
+          if (isTerminalWorkflowRunStatus(runRow.status)) {
+            throw new EntityConflictError(
+              data.eventType === 'lock_created'
+                ? `Cannot create new entities on run in terminal state "${runRow.status}"`
+                : `Cannot write ${data.eventType} on run in terminal state "${runRow.status}"`
+            );
+          }
+          // Where a handoff to this call wakes its run.
+          const wake = {
+            deploymentId: runRow.deploymentId,
+            workflowName: runRow.workflowName,
+          };
+          let committed: LockCommit;
+          try {
+            if (data.eventType === 'lock_created') {
+              // One call is one lock_created request, as for rate_created.
+              const [existing] = await tx
+                .select({ eventId: events.eventId })
+                .from(events)
+                .where(
+                  and(
+                    eq(events.runId, effectiveRunId),
+                    eq(events.correlationId, correlationId)
+                  )
+                )
+                .limit(1);
+              if (existing) {
+                throw new EntityConflictError(
+                  `Lock call "${correlationId}" already exists`
+                );
+              }
+              committed = await createLockCall(
+                tx,
+                rateLimitScope,
+                effectiveRunId,
+                correlationId,
+                lockEventData,
+                wake
+              );
+            } else if (data.eventType === 'lock_acquired') {
+              committed = await acquireLockCall(
+                tx,
+                effectiveRunId,
+                correlationId,
+                lockEventData,
+                wake
+              );
+            } else {
+              committed = await releaseLockCall(
+                tx,
+                effectiveRunId,
+                correlationId,
+                lockEventData
+              );
+            }
+          } catch (error) {
+            // Returned, so this savepoint keeps the key's state; thrown
+            // below (and again past the fence's transaction, which commits).
+            if (commitsBeforeRefusal(error)) return { refusal: error };
+            throw error;
+          }
+          const eventValue = await insertEventRow(tx, {
+            runId: effectiveRunId,
+            eventId: await getEventId(tx),
+            correlationId,
+            eventType: committed.eventType,
+            eventData: committed.eventData,
+            specVersion: effectiveSpecVersion,
+          });
+          if (!eventValue) {
+            throw new EntityConflictError(
+              `${data.eventType} for run "${effectiveRunId}" could not be created`
+            );
+          }
+          eventId = eventValue.eventId;
+          storedEventData = committed.eventData;
+          lockCommittedType = committed.eventType;
+          lockHandoffs = committed.handoffs;
+          return { createdAt: eventValue.createdAt };
+        }, SLOT_INSERT_TRANSACTION);
+        if ('refusal' in settled) throw settled.refusal;
+        value = settled;
+      }
+
       // Handle wait_created event: create the wait entity and its event in ONE
       // transaction. Committed separately, a process that dies between the
       // two leaves a wait row with no wait_created, and every redelivery is
@@ -4374,6 +4541,10 @@ function createUnfencedEventsStorage(
         ...(rateCommittedType !== undefined
           ? { eventType: rateCommittedType }
           : {}),
+        // What a lock write committed in place of the request.
+        ...(lockCommittedType !== undefined
+          ? { eventType: lockCommittedType }
+          : {}),
       };
       // Strip eventData leaked by ...data spread for run_started events.
       // The eventData (run input for resilient start) belongs on
@@ -4508,6 +4679,7 @@ function createUnfencedEventsStorage(
         hook,
         wait,
         ...(stepCreatedLazily ? { stepCreated: true } : {}),
+        ...(lockHandoffs.length > 0 ? { lockHandoffs } : {}),
       };
 
       if (!eventPage) return eventResult;
