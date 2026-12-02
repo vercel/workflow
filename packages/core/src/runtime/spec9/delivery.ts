@@ -65,9 +65,12 @@ import { remapErrorStack } from '../../source-map.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { bindActiveTraceContext } from '../../telemetry.js';
 import {
+  dehydrateOrPlainCopy,
   formatErrorCauseChain,
+  getErrorMessage,
   getErrorName,
   getErrorStack,
+  normalizeSyncError,
   normalizeUnknownError,
 } from '../../types.js';
 import { buildWorkflowSuspensionMessage } from '../../util.js';
@@ -5621,19 +5624,24 @@ async function runDelivery(
     replayDivergence?: { count: number; eventIds: readonly string[] },
     extraLogFields: Record<string, unknown> = {}
   ): Promise<undefined> {
-    if (terminalError instanceof Error) {
-      span?.recordException?.(terminalError);
-    }
     const normalizedError = await normalizeUnknownError(terminalError);
-    const errorName = normalizedError.name || getErrorName(terminalError);
+    // A thrown thenable is recorded by its settled reason, as a step's is.
+    const thrown =
+      'unwrapped' in normalizedError
+        ? normalizedError.unwrapped
+        : terminalError;
+    if (thrown instanceof Error) {
+      span?.recordException?.(thrown);
+    }
+    const errorName = normalizedError.name || getErrorName(thrown);
     const errorMessage = normalizedError.message;
-    let errorStack = normalizedError.stack || getErrorStack(terminalError);
+    let errorStack = normalizedError.stack || getErrorStack(thrown);
     if (errorStack) {
       const parsedName = parseWorkflowName(workflowName);
       const filename = parsedName?.moduleSpecifier || workflowName;
       errorStack = remapErrorStack(errorStack, filename, effectiveWorkflowCode);
     }
-    const errorCode = classifyRunError(terminalError);
+    const errorCode = classifyRunError(thrown);
     runtimeLogger.error('Error while running workflow', {
       ...extraLogFields,
       workflowRunId: runId,
@@ -5641,22 +5649,33 @@ async function runDelivery(
       errorName,
       errorMessage,
       errorStack,
-      errorCause: formatErrorCauseChain(terminalError) || undefined,
+      errorCause: formatErrorCauseChain(thrown) || undefined,
     });
-    if (types.isNativeError(terminalError) && errorStack) {
-      setErrorStack(terminalError, errorStack);
+    if (types.isNativeError(thrown) && errorStack) {
+      setErrorStack(thrown, errorStack);
     }
     let failureKey: PayloadKey | undefined;
     let dehydratedError: Uint8Array;
     let failedResult: EventResult | undefined;
     try {
       failureKey = await encryptionKey.value;
-      dehydratedError = await dehydrateRunError(
-        terminalError,
-        runId,
-        failureKey,
-        globalThis,
-        (workflowRun?.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+      const key = failureKey;
+      dehydratedError = await dehydrateOrPlainCopy(
+        thrown,
+        { ...normalizeSyncError(thrown), stack: errorStack },
+        (error) =>
+          dehydrateRunError(
+            error,
+            runId,
+            key,
+            globalThis,
+            (workflowRun?.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+          ),
+        (error) =>
+          runtimeLogger.warn(
+            'Run error could not be serialized, recording it as plain errors',
+            { workflowRunId: runId, message: getErrorMessage(error) }
+          )
       );
       failedResult = await createEvent(
         {

@@ -3576,6 +3576,7 @@ describe('workflowEntrypoint run-failure logging', () => {
     deploymentId: 'test-deployment',
     specVersion: SPEC8_EVENT_SPEC_VERSION,
   });
+  const THENABLE_LIMIT_MS = 50;
 
   /**
    * The run-failure log is the only place a user sees *why* their workflow
@@ -3646,6 +3647,74 @@ describe('workflowEntrypoint run-failure logging', () => {
       .find((line) => line.includes('Error while running workflow'));
     expect(runFailureLog).toContain('original failure');
     expect(runFailureLog).toContain('[unavailable cause]');
+  });
+
+  // A thrown thenable is recorded by its settled reason, and an error that
+  // cannot be serialized by a plain copy, so the run fails instead of the
+  // delivery waiting forever or rejecting on the serializer.
+  it.each([
+    {
+      name: 'a pending sleep',
+      body: 'throw globalThis[Symbol.for("WORKFLOW_SLEEP")]("1h");',
+      message: `Promise rejection: thrown thenable did not settle within ${THENABLE_LIMIT_MS}ms`,
+    },
+    {
+      name: 'a thenable that never settles',
+      body: 'throw { then() {} };',
+      message: `Promise rejection: thrown thenable did not settle within ${THENABLE_LIMIT_MS}ms`,
+    },
+    {
+      name: 'a rejected promise',
+      body: `const thrown = Promise.reject(new Error("outer", { cause: new Error("inner") }));
+        thrown.catch(() => {});
+        throw thrown;`,
+      message: 'outer',
+      cause: 'inner',
+    },
+    {
+      name: 'an error whose cause cannot be serialized',
+      body: `class ApiResponse { status = 503 }
+        throw new Error("upstream returned 503", { cause: new ApiResponse() });`,
+      message: 'upstream returned 503',
+      cause: '{"status":503}',
+    },
+  ])('records run_failed when the workflow throws $name', async ({
+    body,
+    message,
+    cause,
+  }) => {
+    vi.stubEnv(
+      'WORKFLOW_THROWN_THENABLE_TIMEOUT_MS',
+      String(THENABLE_LIMIT_MS)
+    );
+    try {
+      const workflowRun = await failingRun();
+      const createdEvents: any[] = [];
+
+      await runWorkflowHandlerWithEvents(
+        `async function workflow() { ${body} };globalThis.__private_workflows = new Map();
+        globalThis.__private_workflows.set("workflow", workflow);`,
+        workflowRun,
+        [],
+        { createdEvents }
+      );
+
+      const failed = createdEvents.find(
+        (event) => event.eventType === 'run_failed'
+      );
+      expect(failed?.eventData.errorCode).toBe(RUN_ERROR_CODES.USER_ERROR);
+      const error = (await hydrateRunError(
+        failed.eventData.error,
+        workflowRun.runId,
+        undefined
+      )) as Error;
+      expect(error.message).toBe(message);
+      if (cause !== undefined) {
+        expect((error.cause as Error).message).toBe(cause);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   /**
