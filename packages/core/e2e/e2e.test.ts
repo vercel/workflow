@@ -1669,6 +1669,32 @@ describe.concurrent('e2e', () => {
     }
   );
 
+  // The form the docs lead with. Checks that the workflow compiler and the
+  // workbench's TypeScript settings accept `await using` in a workflow, and
+  // that the block's end releases the slot before the code after it runs.
+  test(
+    'experimental_lock: await using gives the slot back at the end of its block',
+    { timeout: 120_000 },
+    async (ctx) => {
+      if (!(await runsSupportLocks())) return ctx.skip(LOCK_SKIP);
+      const run = await start(await e2e('lockAwaitUsingWorkflow'), [
+        lockKey('await-using'),
+      ]);
+      const { fencingToken, nextFencingToken } = await run.returnValue;
+      expect(nextFencingToken).toBeGreaterThan(fencingToken);
+      // Released before the second call, which then held at once: no
+      // `lock_created`.
+      expect(
+        (await lockEventsOf(run.runId)).map((event) => event.eventType)
+      ).toEqual([
+        'lock_acquired',
+        'lock_released',
+        'lock_acquired',
+        'lock_released',
+      ]);
+    }
+  );
+
   test(
     'experimental_lock: a second call in the same run waits for the first',
     { timeout: 120_000 },
