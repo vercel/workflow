@@ -166,6 +166,55 @@ describe('computeSpanSegments (hook)', () => {
   });
 });
 
+describe('computeSpanSegments (rate)', () => {
+  function rateSpan(opts: {
+    startMs: number;
+    endMs: number;
+    status: 'waiting' | 'acquired' | 'failed';
+    events?: SpanEvent[];
+  }): Span {
+    return {
+      name: 'openai',
+      kind: 1,
+      resource: 'rate',
+      library: { name: 'workflow' },
+      spanId: 'rate_1',
+      status: { code: opts.status === 'failed' ? 2 : 0 },
+      traceFlags: 1,
+      attributes: { resource: 'rate', data: { status: opts.status } },
+      links: [],
+      events: opts.events ?? [],
+      startTime: ts(opts.startMs),
+      endTime: ts(opts.endMs),
+      duration: ts(opts.endMs - opts.startMs),
+    };
+  }
+
+  it('renders a waiting segment for a waiting or acquired rate limit span', () => {
+    expect(
+      computeSpanSegments(
+        rateSpan({ startMs: 0, endMs: 2_000, status: 'acquired' })
+      )
+    ).toEqual([{ startFraction: 0, endFraction: 1, status: 'waiting' }]);
+  });
+
+  it('renders a failed segment when the rate limit failed', () => {
+    expect(
+      computeSpanSegments(
+        rateSpan({ startMs: 0, endMs: 2_000, status: 'failed' })
+      )
+    ).toEqual([{ startFraction: 0, endFraction: 1, status: 'failed' }]);
+  });
+
+  it('returns no segments for an instant 0ms acquisition', () => {
+    expect(
+      computeSpanSegments(
+        rateSpan({ startMs: 1_000, endMs: 1_000, status: 'acquired' })
+      )
+    ).toEqual([]);
+  });
+});
+
 describe('computeSpanMarkers', () => {
   it('emits one marker per resumption, including those at the temporal edges', () => {
     const span = hookSpan({

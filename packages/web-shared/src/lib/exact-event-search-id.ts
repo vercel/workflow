@@ -5,9 +5,15 @@ const WORKFLOW_ULID_BODY = '[0123456789ABCDEFGHJKMNPQRSTVWXYZ]{26}';
 const STEP_ID_PATTERN = new RegExp(`^step_(${WORKFLOW_ULID_BODY})$`, 'i');
 const WAIT_ID_PATTERN = new RegExp(`^wait_(${WORKFLOW_ULID_BODY})$`, 'i');
 const HOOK_ID_PATTERN = new RegExp(`^hook_(${WORKFLOW_ULID_BODY})$`, 'i');
+const RATE_ID_PATTERN = new RegExp(`^rate_(${WORKFLOW_ULID_BODY})$`, 'i');
 const EVENT_ID_PATTERN = new RegExp(`^evnt_(${WORKFLOW_ULID_BODY})$`, 'i');
 
-export type ExactWorkflowSearchIdKind = 'step' | 'wait' | 'hook' | 'event';
+export type ExactWorkflowSearchIdKind =
+  | 'step'
+  | 'wait'
+  | 'hook'
+  | 'rate'
+  | 'event';
 
 export type ExactWorkflowSearchId = {
   kind: ExactWorkflowSearchIdKind;
@@ -21,7 +27,7 @@ export type ExactIdSearchResult =
 
 function matchPrefixedId(
   pattern: RegExp,
-  prefix: 'step' | 'wait' | 'hook' | 'evnt',
+  prefix: 'step' | 'wait' | 'hook' | 'rate' | 'evnt',
   kind: ExactWorkflowSearchIdKind,
   query: string
 ): ExactWorkflowSearchId | null {
@@ -33,9 +39,9 @@ function matchPrefixedId(
 }
 
 /**
- * Returns a parsed workflow ID when `query` is a full step, wait, hook, or event ID.
- * Partial IDs and run IDs (`wrun_`) are ignored. ULID bodies are matched case-insensitively
- * and normalized to uppercase in the returned ID.
+ * Returns a parsed workflow ID when `query` is a full step, wait, hook, rate,
+ * or event ID. Partial IDs and run IDs (`wrun_`) are ignored. ULID bodies are
+ * matched case-insensitively and normalized to uppercase in the returned ID.
  */
 export function parseExactWorkflowSearchId(
   query: string
@@ -49,6 +55,7 @@ export function parseExactWorkflowSearchId(
     matchPrefixedId(STEP_ID_PATTERN, 'step', 'step', trimmed) ??
     matchPrefixedId(WAIT_ID_PATTERN, 'wait', 'wait', trimmed) ??
     matchPrefixedId(HOOK_ID_PATTERN, 'hook', 'hook', trimmed) ??
+    matchPrefixedId(RATE_ID_PATTERN, 'rate', 'rate', trimmed) ??
     matchPrefixedId(EVENT_ID_PATTERN, 'evnt', 'event', trimmed)
   );
 }

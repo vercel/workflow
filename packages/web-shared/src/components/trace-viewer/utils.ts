@@ -458,6 +458,26 @@ function computeSleepSegmentsFromSpan(
   return [{ startFraction: 0, endFraction: 1, status: 'sleeping' }];
 }
 
+function computeRateSegmentsFromSpan(
+  _startMs: number,
+  duration: number,
+  events: SpanEvent[],
+  attributes: Record<string, unknown>
+): Segment[] {
+  if (duration <= 0) return [];
+  const rateData = attributes?.data as { status?: string } | undefined;
+  const isFailed =
+    rateData?.status === 'failed' ||
+    events.some((event) => event.name === 'rate_failed');
+  return [
+    {
+      startFraction: 0,
+      endFraction: 1,
+      status: isFailed ? 'failed' : 'waiting',
+    },
+  ];
+}
+
 function runSegmentStatus(runStatus: string | undefined): SegmentStatus {
   if (runStatus === 'failed') return 'failed';
   if (runStatus === 'cancelled') return 'cancelled';
@@ -573,6 +593,13 @@ export function computeSpanSegments(span: Span): Segment[] {
       return computeHookSegmentsFromSpan(startMs, duration, span.events);
     case 'sleep':
       return computeSleepSegmentsFromSpan(startMs, duration, span.events);
+    case 'rate':
+      return computeRateSegmentsFromSpan(
+        startMs,
+        duration,
+        span.events,
+        span.attributes
+      );
     case 'run':
       return computeRunSegmentsFromSpan(
         startMs,
