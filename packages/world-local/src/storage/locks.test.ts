@@ -1,0 +1,543 @@
+/**
+ * `experimental_lock()` on the Local World: a `lock_created` asks its key for
+ * a slot in the write's transaction and commits the decision in its place, a
+ * `lock_acquired` claims a slot handed to a waiting call, a `lock_released`
+ * gives one back, and a run that ends gives back every call it made.
+ */
+
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  EntityConflictError,
+  LOCK_REFUSAL_CODES,
+  TooEarlyError,
+  WorkflowWorldError,
+} from '@workflow/errors';
+import {
+  type AnyEventRequest,
+  type Event,
+  type EventResult,
+  eventIdToSlot,
+  type LockEntry,
+  lockEntryId,
+  MAX_LOCK_WAITERS,
+  SPEC_VERSION_LOCKS,
+  SPEC_VERSION_RATE_LIMITS,
+} from '@workflow/world';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { databaseFor } from '../db/index.js';
+import { createStorage } from '../storage.js';
+import { Store } from './store.js';
+
+let testDir: string;
+let storage: ReturnType<typeof createStorage>;
+
+beforeEach(async () => {
+  testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wl-lock-'));
+  storage = createStorage(testDir);
+});
+
+afterEach(async () => {
+  vi.useRealTimers();
+  databaseFor(testDir).close();
+  await fs.rm(testDir, { recursive: true, force: true });
+});
+
+const serialized = (value: unknown) =>
+  ({ data: JSON.stringify(value), encoding: 'json' }) as never;
+
+type Storage = ReturnType<typeof createStorage>;
+
+async function createRun(
+  specVersion: number = SPEC_VERSION_LOCKS,
+  on: Storage = storage
+) {
+  const created = await on.events.create('', {
+    eventType: 'run_created',
+    specVersion,
+    eventData: {
+      deploymentId: 'dpl_lock',
+      workflowName: 'lockWorkflow',
+      input: serialized([]),
+    },
+  } as AnyEventRequest);
+  const runId = created.event?.runId as string;
+  await inBand(runId, { eventType: 'run_started', specVersion }, on);
+  return runId;
+}
+
+/** An in-band write carrying the run's current fence count. */
+async function inBand(
+  runId: string,
+  data: Record<string, unknown>,
+  on: Storage = storage
+) {
+  const page = await on.events.list({ runId });
+  return on.events.create(runId, data as AnyEventRequest, {
+    inBand: true,
+    expectedSeqInBand: page.snapshot?.seqInBand,
+  });
+}
+
+let calls = 0;
+const nextId = () => `lock_${String(++calls).padStart(26, '0')}`;
+
+function lockCreated(
+  overrides: Record<string, unknown> = {},
+  correlationId = nextId()
+) {
+  return {
+    eventType: 'lock_created',
+    specVersion: SPEC_VERSION_LOCKS,
+    correlationId,
+    eventData: {
+      key: 'db',
+      concurrency: 1,
+      leaseTtlMs: 60 * 60_000,
+      creatorMessageId: 'msg_1',
+      ...overrides,
+    },
+  };
+}
+
+/** The `lock_acquired` a waiting call writes once woken. */
+function lockAcquired(waiting: Event, createdSlot = slotOf(waiting)) {
+  return {
+    eventType: 'lock_acquired',
+    specVersion: SPEC_VERSION_LOCKS,
+    correlationId: waiting.correlationId,
+    eventData: { createdSlot },
+  };
+}
+
+function lockReleased(correlationId: string, fencingToken: number) {
+  return {
+    eventType: 'lock_released',
+    specVersion: SPEC_VERSION_LOCKS,
+    correlationId,
+    eventData: { fencingToken },
+  };
+}
+
+const slotOf = (event: Event) => eventIdToSlot(event.eventId) as number;
+
+function committed(result: { event?: Event }): Event {
+  if (!result.event) throw new Error('no event committed');
+  return result.event;
+}
+
+function tokenOf(event: Event): number {
+  if (event.eventType !== 'lock_acquired') throw new Error('not held');
+  return event.eventData.fencingToken!;
+}
+
+/** The refusal a write threw. */
+async function refusal(write: Promise<unknown>): Promise<WorkflowWorldError> {
+  const error = await write.then(
+    () => {
+      throw new Error('the write was accepted');
+    },
+    (error: unknown) => error
+  );
+  expect(error).toBeInstanceOf(WorkflowWorldError);
+  return error as WorkflowWorldError;
+}
+
+/** A key's state as the World stores it (untagged unless `tag` is given). */
+function lockState(key: string, tag?: string) {
+  return new Store(databaseFor(testDir), tag).getLockState(key);
+}
+
+async function complete(runId: string): Promise<EventResult> {
+  return inBand(runId, {
+    eventType: 'run_completed',
+    specVersion: SPEC_VERSION_LOCKS,
+    eventData: { output: serialized(null) },
+  });
+}
+
+describe('locks on the Local World', () => {
+  it('commits lock_acquired in place of a call that holds a slot at once', async () => {
+    const runId = await createRun();
+    const event = committed(await inBand(runId, lockCreated()));
+    expect(event.eventType).toBe('lock_acquired');
+    if (event.eventType !== 'lock_acquired') return;
+    expect(event.eventData).toMatchObject({
+      key: 'db',
+      concurrency: 1,
+      leaseTtlMs: 60 * 60_000,
+      fencingToken: 1,
+    });
+    expect(event.eventData.leaseExpiresAt!.getTime()).toBe(
+      event.eventData.heldAt!.getTime() + 60 * 60_000
+    );
+    // The request's creatorMessageId is not part of a held call.
+    expect(event.eventData).not.toHaveProperty('creatorMessageId');
+  });
+
+  it('commits lock_created with retryAt for a call that has to wait', async () => {
+    const runId = await createRun();
+    committed(await inBand(runId, lockCreated()));
+    const before = Date.now();
+    const waiting = committed(await inBand(runId, lockCreated()));
+    expect(waiting.eventType).toBe('lock_created');
+    if (waiting.eventType !== 'lock_created') return;
+    expect(waiting.eventData.retryAt!.getTime()).toBeGreaterThan(before);
+    // Kept, so the creating message arms the call's backstop.
+    expect(waiting.eventData.creatorMessageId).toBe('msg_1');
+  });
+
+  it('hands a released slot to the waiters in order, and returns the handoffs', async () => {
+    const a = await createRun();
+    const b = await createRun();
+    const c = await createRun();
+    const held = committed(await inBand(a, lockCreated()));
+    const first = committed(await inBand(b, lockCreated()));
+    const second = committed(await inBand(c, lockCreated()));
+    expect([first.eventType, second.eventType]).toEqual([
+      'lock_created',
+      'lock_created',
+    ]);
+
+    const released = await inBand(
+      a,
+      lockReleased(held.correlationId, tokenOf(held))
+    );
+    expect(committed(released).eventData).toEqual({
+      fencingToken: 1,
+      released: true,
+      leaseExpired: false,
+    });
+    // The first waiter, not the second, with where to wake it.
+    expect(released.lockHandoffs).toEqual([
+      {
+        runId: b,
+        correlationId: first.correlationId,
+        fencingToken: 2,
+        deploymentId: 'dpl_lock',
+        workflowName: 'lockWorkflow',
+      },
+    ]);
+
+    const claimed = committed(await inBand(b, lockAcquired(first)));
+    expect(claimed.eventType).toBe('lock_acquired');
+    expect(claimed.eventData).toMatchObject({
+      createdSlot: slotOf(first),
+      key: 'db',
+      concurrency: 1,
+      fencingToken: 2,
+    });
+
+    const next = await inBand(
+      b,
+      lockReleased(claimed.correlationId, tokenOf(claimed))
+    );
+    expect(next.lockHandoffs).toMatchObject([
+      { runId: c, correlationId: second.correlationId, fencingToken: 3 },
+    ]);
+    expect(tokenOf(committed(await inBand(c, lockAcquired(second))))).toBe(3);
+  });
+
+  it('refuses a lock_acquired with TooEarlyError while the call still waits', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const runId = await createRun();
+    committed(await inBand(runId, lockCreated()));
+    const waiting = committed(await inBand(runId, lockCreated()));
+    if (waiting.eventType !== 'lock_created') throw new Error('not waiting');
+
+    const error = await refusal(inBand(runId, lockAcquired(waiting)));
+    expect(error).toBeInstanceOf(TooEarlyError);
+    const tooEarly = error as TooEarlyError;
+    expect(tooEarly.retryAt).toBeInstanceOf(Date);
+    expect(tooEarly.retryAt!.getTime()).toBeGreaterThan(Date.now());
+    expect(tooEarly.retryAfter).toBe(
+      Math.max(1, Math.ceil((tooEarly.retryAt!.getTime() - Date.now()) / 1000))
+    );
+    // Nothing was committed: the call is still the lock_created.
+    const page = await storage.events.list({ runId });
+    expect(page.data.at(-1)?.eventId).toBe(waiting.eventId);
+  });
+
+  it('refuses a lock_acquired whose createdSlot is not its own lock_created', async () => {
+    const runId = await createRun();
+    committed(await inBand(runId, lockCreated()));
+    const waiting = committed(await inBand(runId, lockCreated()));
+    const other = committed(await inBand(runId, lockCreated()));
+
+    for (const createdSlot of [1, slotOf(other), 999]) {
+      const error = await refusal(
+        inBand(runId, lockAcquired(waiting, createdSlot))
+      );
+      expect(error.code).toBe(LOCK_REFUSAL_CODES.ACQUIRED_WITHOUT_CREATED);
+      expect(error.status).toBe(422);
+    }
+    // A call the run never created.
+    const unknown = await refusal(
+      inBand(runId, {
+        ...lockAcquired(waiting),
+        correlationId: 'lock_unknown',
+      })
+    );
+    expect(unknown.code).toBe(LOCK_REFUSAL_CODES.CALL_UNKNOWN);
+    // Asked for with another key than it was created with.
+    const mismatch = await refusal(
+      inBand(runId, {
+        ...lockAcquired(waiting),
+        eventData: { createdSlot: slotOf(waiting), key: 'other' },
+      })
+    );
+    expect(mismatch.code).toBe(LOCK_REFUSAL_CODES.REQUEST_MISMATCH);
+  });
+
+  it('refuses a lock_acquired for a call already acquired', async () => {
+    const a = await createRun();
+    const b = await createRun();
+    const held = committed(await inBand(a, lockCreated()));
+    const waiting = committed(await inBand(b, lockCreated()));
+    await inBand(a, lockReleased(held.correlationId, tokenOf(held)));
+    committed(await inBand(b, lockAcquired(waiting)));
+    const error = await refusal(inBand(b, lockAcquired(waiting)));
+    expect(error).toBeInstanceOf(EntityConflictError);
+    expect(error.code).toBe('lock-already-acquired');
+  });
+
+  it('releases by token, accepts a retried release, and refuses a wrong token', async () => {
+    const runId = await createRun();
+    const held = committed(await inBand(runId, lockCreated()));
+    const release = lockReleased(held.correlationId, tokenOf(held));
+
+    const wrong = await refusal(
+      inBand(runId, lockReleased(held.correlationId, tokenOf(held) + 1))
+    );
+    expect(wrong.code).toBe(LOCK_REFUSAL_CODES.NOT_HELD);
+    expect(wrong.status).toBe(422);
+
+    expect(committed(await inBand(runId, release)).eventData).toEqual({
+      fencingToken: 1,
+      released: true,
+      leaseExpired: false,
+    });
+    // Its retry converges on the same answer and frees nothing more.
+    expect(committed(await inBand(runId, release)).eventData).toEqual({
+      fencingToken: 1,
+      released: true,
+      leaseExpired: false,
+    });
+    const unknown = await refusal(
+      inBand(runId, lockReleased('lock_unknown', 1))
+    );
+    expect(unknown.code).toBe(LOCK_REFUSAL_CODES.CALL_UNKNOWN);
+    // The key is free again.
+    expect(committed(await inBand(runId, lockCreated())).eventType).toBe(
+      'lock_acquired'
+    );
+  });
+
+  it('reports a release after the lease ran out', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const runId = await createRun();
+    const held = committed(
+      await inBand(runId, lockCreated({ leaseTtlMs: 60_000 }))
+    );
+    vi.setSystemTime(Date.now() + 60_000);
+    expect(
+      committed(
+        await inBand(runId, lockReleased(held.correlationId, tokenOf(held)))
+      ).eventData
+    ).toEqual({ fencingToken: 1, released: false, leaseExpired: true });
+  });
+
+  it('refuses a second lock_created for a call, taking no second slot', async () => {
+    const runId = await createRun();
+    const call = { concurrency: 2 };
+    committed(await inBand(runId, lockCreated(call, 'lock_DUP')));
+    await expect(inBand(runId, lockCreated(call, 'lock_DUP'))).rejects.toThrow(
+      EntityConflictError
+    );
+    // The key's second slot is still free.
+    expect(committed(await inBand(runId, lockCreated(call))).eventType).toBe(
+      'lock_acquired'
+    );
+  });
+
+  it('commits lock_failed in place of a call when the waitlist is full', async () => {
+    const runId = await createRun();
+    const held = committed(await inBand(runId, lockCreated({ key: 'full' })));
+    // The waitlist filled to its cap by other runs.
+    const store = new Store(databaseFor(testDir), undefined);
+    const state = store.getLockState('full');
+    for (let i = 0; i < MAX_LOCK_WAITERS; i++) {
+      const entry: LockEntry = {
+        runId: `wrun_waiter${i}`,
+        correlationId: 'lock_w',
+        status: 'queued',
+        concurrency: 1,
+        leaseTtlMs: 60 * 60_000,
+        wake: {},
+        seq: ++state.lastSeq,
+      };
+      state.entries[lockEntryId(entry.runId, entry.correlationId)] = entry;
+    }
+    store.setLockState('full', state);
+
+    const failed = committed(await inBand(runId, lockCreated({ key: 'full' })));
+    expect(failed.eventType).toBe('lock_failed');
+    expect(failed.eventData).toMatchObject({
+      key: 'full',
+      reason: 'waitlist-full',
+    });
+    // It took no place in the queue; when its run ends, it is closed anyway
+    // (a tombstone), so nothing it asked for later takes a slot.
+    await complete(runId);
+    const after = lockState('full');
+    expect(
+      after.entries[lockEntryId(runId, failed.correlationId)]
+    ).toMatchObject({ status: 'closed', closedReason: 'reclaimed' });
+    expect(after.entries[lockEntryId(runId, held.correlationId)]).toMatchObject(
+      { status: 'closed', closedReason: 'reclaimed' }
+    );
+  }, 60_000);
+
+  it('commits lock_failed for a waiting call whose entry ended', async () => {
+    const runId = await createRun();
+    committed(await inBand(runId, lockCreated()));
+    const waiting = committed(await inBand(runId, lockCreated()));
+    // Its entry withdrawn behind its back.
+    const store = new Store(databaseFor(testDir), undefined);
+    const state = store.getLockState('db');
+    const entry = state.entries[lockEntryId(runId, waiting.correlationId)]!;
+    entry.status = 'closed';
+    entry.closedReason = 'withdrawn';
+    entry.closedAtMs = Date.now();
+    delete entry.seq;
+    store.setLockState('db', state);
+
+    const failed = committed(await inBand(runId, lockAcquired(waiting)));
+    expect(failed.eventType).toBe('lock_failed');
+    expect(failed.eventData).toMatchObject({
+      createdSlot: slotOf(waiting),
+      key: 'db',
+      reason: 'withdrawn',
+    });
+  });
+
+  it('reclaims a run that ends, handing its slot to a waiter of another run', async () => {
+    const a = await createRun();
+    const b = await createRun();
+    const held = committed(await inBand(a, lockCreated()));
+    // Run A also waits on another key behind B: its place is dropped too.
+    committed(await inBand(b, lockCreated({ key: 'other' })));
+    const queuedOnOther = committed(
+      await inBand(a, lockCreated({ key: 'other' }))
+    );
+    const waiting = committed(await inBand(b, lockCreated()));
+
+    const ended = await complete(a);
+    expect(ended.lockHandoffs).toEqual([
+      {
+        runId: b,
+        correlationId: waiting.correlationId,
+        fencingToken: 2,
+        deploymentId: 'dpl_lock',
+        workflowName: 'lockWorkflow',
+      },
+    ]);
+    expect(
+      lockState('db').entries[lockEntryId(a, held.correlationId)]
+    ).toMatchObject({ status: 'closed', closedReason: 'reclaimed' });
+    expect(
+      lockState('other').entries[lockEntryId(a, queuedOnOther.correlationId)]
+    ).toMatchObject({ status: 'closed', closedReason: 'reclaimed' });
+
+    expect(tokenOf(committed(await inBand(b, lockAcquired(waiting))))).toBe(2);
+    // The ended run's late writes take nothing.
+    await expect(inBand(a, lockAcquired(queuedOnOther))).rejects.toThrow(
+      EntityConflictError
+    );
+    await expect(inBand(a, lockCreated())).rejects.toThrow(EntityConflictError);
+  });
+
+  it('reclaims a run cancelled out of band', async () => {
+    const a = await createRun();
+    const b = await createRun();
+    committed(await inBand(a, lockCreated()));
+    const waiting = committed(await inBand(b, lockCreated()));
+    const cancelled = await storage.events.create(a, {
+      eventType: 'run_cancelled',
+      specVersion: SPEC_VERSION_LOCKS,
+    } as AnyEventRequest);
+    expect(cancelled.lockHandoffs).toMatchObject([
+      { runId: b, correlationId: waiting.correlationId },
+    ]);
+  });
+
+  it('refuses lock events it may not decide', async () => {
+    const spec10 = await createRun(SPEC_VERSION_RATE_LIMITS);
+    await expect(inBand(spec10, lockCreated())).rejects.toThrow(
+      /spec version 11/
+    );
+
+    const runId = await createRun();
+    await expect(
+      storage.events.create(runId, lockCreated() as AnyEventRequest)
+    ).rejects.toThrow(/in-band/);
+    const failed = await refusal(
+      inBand(runId, {
+        eventType: 'lock_failed',
+        specVersion: SPEC_VERSION_LOCKS,
+        correlationId: 'lock_x',
+        eventData: { reason: 'waitlist-full' },
+      })
+    );
+    expect(failed.status).toBe(400);
+    for (const bad of [
+      { key: '' },
+      { concurrency: 0 },
+      { leaseTtlMs: 1_000 },
+    ]) {
+      const error = await refusal(inBand(runId, lockCreated(bad)));
+      expect(error.status).toBe(400);
+    }
+    // None of those took a slot.
+    expect(committed(await inBand(runId, lockCreated())).eventType).toBe(
+      'lock_acquired'
+    );
+  });
+
+  it('keeps two keys independent', async () => {
+    const runId = await createRun();
+    expect(committed(await inBand(runId, lockCreated())).eventType).toBe(
+      'lock_acquired'
+    );
+    const other = committed(await inBand(runId, lockCreated({ key: 'cache' })));
+    expect(other.eventType).toBe('lock_acquired');
+    // Each key counts its own tokens.
+    expect(tokenOf(other)).toBe(1);
+    expect(committed(await inBand(runId, lockCreated())).eventType).toBe(
+      'lock_created'
+    );
+  });
+
+  it('keeps each tag (project and environment) to its own keys', async () => {
+    const tenantA = createStorage(testDir, 'tenant-a');
+    const tenantB = createStorage(testDir, 'tenant-b');
+    const a = await createRun(SPEC_VERSION_LOCKS, tenantA);
+    const b = await createRun(SPEC_VERSION_LOCKS, tenantB);
+    const untagged = await createRun();
+    for (const [runId, on] of [
+      [a, tenantA],
+      [b, tenantB],
+      [untagged, storage],
+    ] as const) {
+      expect(committed(await inBand(runId, lockCreated(), on)).eventType).toBe(
+        'lock_acquired'
+      );
+    }
+    expect(committed(await inBand(a, lockCreated(), tenantA)).eventType).toBe(
+      'lock_created'
+    );
+    expect(lockState('db', 'tenant-a').lastToken).toBe(1);
+    expect(lockState('db', 'tenant-b').lastToken).toBe(1);
+  });
+});

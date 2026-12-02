@@ -136,6 +136,27 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (tag, key)
   ) WITHOUT ROWID;
   `,
+  `
+  -- experimental_lock(): each key's whole state (its holders, its queue and
+  -- its counters, a LockKeyState as codec.encode writes it). Keys are scoped
+  -- to the World's tag ('' untagged), as rate_limits keys are.
+  CREATE TABLE locks (
+    tag TEXT NOT NULL,
+    key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (tag, key)
+  ) WITHOUT ROWID;
+
+  -- Every lock call a run made, and the key it is on, so a run that ends
+  -- finds the calls to reclaim.
+  CREATE TABLE lock_calls (
+    run_id TEXT NOT NULL,
+    correlation_id TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    key TEXT NOT NULL,
+    PRIMARY KEY (run_id, correlation_id)
+  ) WITHOUT ROWID;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;
