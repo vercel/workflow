@@ -4951,6 +4951,24 @@ export async function lockDisposeWorkflow(key: string) {
   return { fencingToken: slot.fencingToken, again };
 }
 
+/**
+ * Holds a slot with `await using`, the form the docs lead with: the block's
+ * end gives the slot back, before the step after it runs.
+ */
+export async function lockAwaitUsingWorkflow(key: string) {
+  'use workflow';
+  let fencingToken: number;
+  {
+    await using slot = await experimental_lock(key);
+    fencingToken = slot.fencingToken;
+  }
+  // The block's end released the slot, so a second call on the key, with
+  // room for one, holds at once.
+  const next = await experimental_lock(key);
+  await next.release();
+  return { fencingToken, nextFencingToken: next.fencingToken };
+}
+
 /** Holds a slot and ends without giving it back: the run's end reclaims it. */
 export async function lockKeepWorkflow(key: string) {
   'use workflow';
