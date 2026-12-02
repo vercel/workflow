@@ -25,38 +25,28 @@
       "constants": {
         "Speculate": false
       },
-      "invariants": [
-        "NoOrphanAtTerminal"
-      ],
+      "invariants": ["NoOrphanAtTerminal"],
       "property": "EventuallyAcked"
     },
     "StrictBody": {
       "constants": {
         "StrictBody": true
       },
-      "invariants": [
-        "NoOrphanAtTerminal",
-        "AtMostOnceEffect"
-      ],
+      "invariants": ["NoOrphanAtTerminal", "AtMostOnceEffect"],
       "property": "EventuallyAcked"
     },
     "IdempotentReceiver": {
       "constants": {
         "ReceiverKey": "branch"
       },
-      "invariants": [
-        "AtMostOnceEffect"
-      ],
+      "invariants": ["AtMostOnceEffect"],
       "property": "EventuallyAcked"
     },
     "QueueAckOnly": {
       "constants": {
         "FaultMode": "queueAck"
       },
-      "invariants": [
-        "AtMostOnceEffect",
-        "NoOrphanAtTerminal"
-      ],
+      "invariants": ["AtMostOnceEffect", "NoOrphanAtTerminal"],
       "property": "EventuallyAcked"
     },
     "WarmReplyOnly": {
@@ -64,27 +54,21 @@
         "FaultMode": "reply",
         "EarlierPOST": false
       },
-      "invariants": [
-        "NoOrphanAtTerminal"
-      ],
+      "invariants": ["NoOrphanAtTerminal"],
       "property": "EventuallyAcked"
     },
     "WitnessOrphan": {
       "constants": {
         "FaultMode": "drop"
       },
-      "invariants": [
-        "NoOrphanAtTerminal"
-      ],
+      "invariants": ["NoOrphanAtTerminal"],
       "violation": "NoOrphanAtTerminal"
     },
     "WitnessCrashOrphan": {
       "constants": {
         "FaultMode": "crash"
       },
-      "invariants": [
-        "NoOrphanAtTerminal"
-      ],
+      "invariants": ["NoOrphanAtTerminal"],
       "violation": "NoOrphanAtTerminal"
     },
     "WitnessDupAfterReplyLoss": {
@@ -92,18 +76,14 @@
         "FaultMode": "reply",
         "EarlierPOST": false
       },
-      "invariants": [
-        "AtMostOnceEffect"
-      ],
+      "invariants": ["AtMostOnceEffect"],
       "violation": "AtMostOnceEffect"
     },
     "WitnessOrphanAfterPriorAckLoss": {
       "constants": {
         "FaultMode": "reply"
       },
-      "invariants": [
-        "NoOrphanAtTerminal"
-      ],
+      "invariants": ["NoOrphanAtTerminal"],
       "violation": "NoOrphanAtTerminal"
     },
     "WitnessOrdinaryDup": {
@@ -111,9 +91,7 @@
         "Speculate": false,
         "FaultMode": "drop"
       },
-      "invariants": [
-        "AtMostOnceEffect"
-      ],
+      "invariants": ["AtMostOnceEffect"],
       "violation": "AtMostOnceEffect"
     },
     "ReceiverOrdinalCollision": {
