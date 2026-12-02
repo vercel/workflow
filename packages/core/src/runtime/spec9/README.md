@@ -1695,7 +1695,7 @@ What can go wrong costs capacity, never over-admission: a reservation whose `rat
 
 The QuickJS engine implements it the same way. The guest shim checks the call on the host (`resolveLockCall`, behind the same spec 9 gate) before drawing an id, the call and its release are `lock` and `lock_release` pending ops that dispatch writes in-band, unbatched, with the node engine's error mapping, and the entrypoint asks for a waiting call's slot by the rules below, wrapping the same writer's `onLockHandoffs` to note the handoffs to its own calls.
 
-One call is one `lock_<ulid>` correlation id. The workflow queues it (`LockInvocationQueueItem`), checked first by `resolveLockCall` the way the World checks it (`validateLockCall`), and the suspension writes its `lock_created` in-band through `handleSuspension`, carrying `key`, `concurrency`, `leaseTtlMs` and `creatorMessageId`. The World asks the key's lock for a slot (`decideLockAcquire` in `@workflow/world`, or the backend's own store on Vercel) and commits what it decided in place of the request:
+One call is one `lock_<ulid>` correlation id. The workflow queues it (`LockInvocationQueueItem`), checked first by `resolveLockCall` the way the World checks it (`validateLockCall`), and the suspension writes its `lock_created` in-band through `handleSuspension`, carrying `key`, `concurrency`, `leaseTtlMs` and `creatorMessageId`. The World asks the key's lock for a slot (`decideLockAcquire` in `@workflow/world` is the decision, for Worlds that keep their own state) and commits what it decided in place of the request:
 
 | Committed | Meaning | What the orchestrator does |
 |---|---|---|
@@ -1713,7 +1713,7 @@ Every write that hands a slot to a waiting call returns the handoffs: `EventResu
 
 When a run ends, the World closes every lock call it made (`decideLockClose`, `reclaimed`), freeing its slots and its places in queues, and returns the handoffs that made on the terminal write. So the end-of-run drain writes no `lock_created` and no `lock_released`: a finished run has nobody to hold a slot, and its World gives them back. A run ended out of band (`run.cancel()`) is reclaimed the same way, but that write does not go through an in-band writer, so the waiters it hands slots to claim them at their backstops.
 
-Lock writes are never batched. The in-band writer sends each one on its own turn, and world-vercel refuses lock events in `createBatch`: the backend's batch decides rate events (`rateEventsInBatch`) but not lock events. The resolution of a lock call, or of its release, is a `step`-kind delivery barrier, as for rate calls. A logged lock event for another key, or a `lock_released` under another token, fails the run as a replay divergence.
+Lock writes are never batched. The in-band writer sends each one on its own turn, and world-vercel refuses lock events in `createBatch`: a batch decides rate events (`rateEventsInBatch`) but not lock events. The resolution of a lock call, or of its release, is a `step`-kind delivery barrier, as for rate calls. A logged lock event for another key, or a `lock_released` under another token, fails the run as a replay divergence.
 
 ### The live event feed and polling
 

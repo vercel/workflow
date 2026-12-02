@@ -9,8 +9,7 @@
  *
  * A World that declares `WorldCapabilities.locks` keeps each key's holders
  * and queue, and commits what it decided for a call in place of the request
- * (see the lock events in `events.ts`). The Vercel World's backend does this
- * on a sharded store of its own; this module is the same decisions on one
+ * (see the lock events in `events.ts`). This module is those decisions on one
  * key's whole state, for Worlds that keep their own, such as `world-local` and
  * `world-postgres`. Each function takes the key's state, returns the new
  * state, and never mutates its argument; a World persists the result
@@ -34,10 +33,7 @@
 /** The longest key a call may use, in UTF-8 bytes. */
 export const MAX_LOCK_KEY_BYTES = 512;
 
-/**
- * The most calls a key may admit at once, as the Vercel World's backend
- * allows: 16 of its 64-slot shards. It may be raised later.
- */
+/** The most calls a key may admit at once. It may be raised later. */
 export const MAX_LOCK_CONCURRENCY = 1_024;
 
 /** Lease bounds and default. */
