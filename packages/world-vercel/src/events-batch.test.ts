@@ -751,4 +751,54 @@ describe('createWorkflowRunEventBatch — retry-convergence and attribution', ()
       expect(frames[0]?.meta).toMatchObject({ rateKey: 'k', rateLimit: 10 });
     }
   });
+
+  it('refuses a lock event without touching the network, alone or beside others', async () => {
+    const lockEvents: BatchEventRequest['event'][] = [
+      {
+        eventType: 'lock_created',
+        specVersion: 11,
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: { key: 'k', concurrency: 1, leaseTtlMs: 60_000 },
+      },
+      {
+        eventType: 'lock_acquired',
+        specVersion: 11,
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: { createdSlot: 4 },
+      },
+      {
+        eventType: 'lock_released',
+        specVersion: 11,
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: { fencingToken: 65 },
+      },
+    ] as never;
+    const rateEvent = {
+      eventType: 'rate_created',
+      specVersion: 11,
+      correlationId: 'rate_01M7TV42E3D71ZYRJNTZ91XWA1',
+      eventData: {
+        key: 'k',
+        limit: 10,
+        periodMs: 1_000,
+        expiresAt: new Date(CREATED_AT),
+      },
+    } as never;
+    for (const event of lockEvents) {
+      for (const batch of [[{ event }], [{ event: rateEvent }, { event }]]) {
+        // mockAgent() refuses any request, so a send would fail differently.
+        await expect(
+          createWorkflowRunEventBatch(RUN_ID, batch, undefined, {
+            token: 'test-token',
+            dispatcher: mockAgent(),
+          })
+        ).rejects.toMatchObject({
+          status: 400,
+          message: expect.stringContaining(
+            `${event.eventType} cannot be batched`
+          ),
+        });
+      }
+    }
+  });
 });

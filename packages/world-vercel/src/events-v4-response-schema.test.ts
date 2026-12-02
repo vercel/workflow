@@ -303,6 +303,132 @@ describe('v4 create-event response schemas', () => {
       )
     );
   });
+
+  it('accepts what a lock write commits in its place', async () => {
+    const call = { key: 'k', concurrency: 2, leaseTtlMs: 3_600_000 };
+    const held = {
+      fencingToken: 65,
+      heldAt: CREATED_AT,
+      leaseExpiresAt: CREATED_AT,
+    };
+    const acquired = responseBody('lock_acquired', { ...call, ...held });
+    const waiting = responseBody('lock_created', {
+      ...call,
+      retryAt: CREATED_AT,
+      creatorMessageId: 'msg_1',
+    });
+    const failed = responseBody('lock_failed', {
+      ...call,
+      reason: 'waitlist-full',
+    });
+
+    // A lock_created is answered with what the key's lock decided.
+    for (const body of [acquired, waiting, failed]) {
+      const result = await postEvent('lock_created', body);
+      expect(result.event.eventType).toBe(body.event.eventType);
+    }
+    const created = await postEvent('lock_created', waiting);
+    expect(created.event).toMatchObject({
+      eventData: { ...call, retryAt: new Date(CREATED_AT) },
+    });
+
+    // A claim after a wait holds, or fails if the call's entry ended.
+    const claimed = responseBody('lock_acquired', {
+      createdSlot: 4,
+      ...call,
+      ...held,
+    });
+    const ended = responseBody('lock_failed', {
+      createdSlot: 4,
+      ...call,
+      reason: 'reclaimed',
+    });
+    for (const body of [claimed, ended]) {
+      const result = await postEvent('lock_acquired', body);
+      expect(result.event.eventType).toBe(body.event.eventType);
+    }
+    const result = await postEvent('lock_acquired', claimed);
+    expect(result.event).toMatchObject({
+      eventData: {
+        createdSlot: 4,
+        fencingToken: 65,
+        heldAt: new Date(CREATED_AT),
+        leaseExpiresAt: new Date(CREATED_AT),
+      },
+    });
+
+    const released = await postEvent(
+      'lock_released',
+      responseBody('lock_released', {
+        fencingToken: 65,
+        released: false,
+        leaseExpired: true,
+      })
+    );
+    expect(released.event).toMatchObject({
+      eventType: 'lock_released',
+      eventData: { fencingToken: 65, released: false, leaseExpired: true },
+    });
+
+    // Nothing else stands in for one: a lock_acquired never commits a new
+    // lock_created (a call still waiting is a 425), and a release commits
+    // only itself.
+    for (const [requested, body] of [
+      ['lock_acquired', waiting],
+      ['lock_released', failed],
+      ['lock_created', responseBody('rate_acquired', {})],
+    ] as const) {
+      await expect(postEvent(requested, body)).rejects.toSatisfy(
+        (error: unknown) =>
+          issuePaths(error).some(
+            (path) =>
+              path.length === 2 &&
+              path[0] === 'event' &&
+              path[1] === 'eventType'
+          )
+      );
+    }
+  });
+
+  it('surfaces the lock handoffs a write answers with', async () => {
+    const handoffs = [
+      {
+        runId: 'wrun_2',
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        fencingToken: 129,
+        deploymentId: 'dpl_2',
+        workflowName: 'w',
+      },
+      { runId: 'wrun_3', correlationId: 'lock_2', fencingToken: 193 },
+    ];
+    const released = await postEvent('lock_released', {
+      ...responseBody('lock_released', { fencingToken: 65, released: true }),
+      lockHandoffs: handoffs,
+    });
+    expect(released.lockHandoffs).toEqual(handoffs);
+
+    // A run's terminal write reclaims its calls inline, and answers with
+    // the slots that freed.
+    const completed = await postEvent('run_completed', {
+      ...responseBody('run_completed', { output: new Uint8Array([1]) }),
+      lockHandoffs: handoffs.slice(0, 1),
+    });
+    expect(completed.lockHandoffs).toEqual(handoffs.slice(0, 1));
+
+    // A malformed entry is dropped, not a failed (committed) write.
+    const lenient = await postEvent('lock_released', {
+      ...responseBody('lock_released', { fencingToken: 65, released: true }),
+      lockHandoffs: [{ runId: 'wrun_4' }, handoffs[1]],
+    });
+    expect(lenient.lockHandoffs).toEqual([handoffs[1]]);
+
+    // Absent when there are none.
+    const plain = await postEvent(
+      'lock_released',
+      responseBody('lock_released', { fencingToken: 65, released: true })
+    );
+    expect(plain.lockHandoffs).toBeUndefined();
+  });
 });
 
 describe('response schema boundaries', () => {

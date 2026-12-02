@@ -14,7 +14,7 @@ import { NODE_HTTP_ENV_VAR } from '@workflow/world';
 import { decode, encode } from 'cbor-x';
 import { MockAgent } from 'undici';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AfterCommitError } from './event-retry.js';
+import { AfterCommitError, isRetryableEventPostError } from './event-retry.js';
 import { createWorkflowRunEventBatch, splitEventDataForV4 } from './events.js';
 import {
   createWorkflowRunEventsBatchV4,
@@ -146,6 +146,137 @@ describe('throwForErrorResponse', () => {
       expect(WorkflowWorldError.is(err)).toBe(true);
       expect((err as WorkflowWorldError).status).toBe(503);
     }
+  });
+
+  describe('lock refusals', () => {
+    const handoff = {
+      runId: 'wrun_2',
+      correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+      fencingToken: 129,
+      deploymentId: 'dpl_2',
+      workflowName: 'w',
+    };
+    const retryAt = '2026-06-10T00:01:05.250Z';
+    const notGranted = {
+      success: false,
+      error: 'lock-not-granted',
+      message: 'lock_1 is still waiting for a slot',
+      details: { retryAt, waitMs: 65_250 },
+      lockHandoffs: [handoff],
+    };
+    const thrown = (fn: () => unknown): unknown => {
+      try {
+        fn();
+      } catch (err) {
+        return err;
+      }
+      expect.unreachable();
+    };
+
+    it('maps 425 lock-not-granted to TooEarlyError with retryAt and the handoffs', () => {
+      for (const [headers, body] of [
+        [{ 'retry-after': '66' }, JSON.stringify(notGranted)],
+        [
+          { 'retry-after': '66', 'content-type': 'application/cbor' },
+          encode(notGranted),
+        ],
+      ] as const) {
+        const err = thrown(() =>
+          throwForErrorResponse(425, headers, body, 'createEvent', 'http://x')
+        );
+        expect(TooEarlyError.is(err)).toBe(true);
+        const tooEarly = err as TooEarlyError;
+        expect(tooEarly.retryAfter).toBe(66);
+        expect(tooEarly.retryAt).toEqual(new Date(retryAt));
+        expect(tooEarly.lockHandoffs).toEqual([handoff]);
+        expect(tooEarly.message).toBe('lock_1 is still waiting for a slot');
+      }
+    });
+
+    it('maps 425 lock-not-granted with no handoffs to TooEarlyError without any', () => {
+      const { lockHandoffs: _, ...alone } = notGranted;
+      const err = thrown(() =>
+        call(425, JSON.stringify(alone), { 'retry-after': '66' })
+      ) as TooEarlyError;
+      expect(TooEarlyError.is(err)).toBe(true);
+      expect(err.retryAt).toEqual(new Date(retryAt));
+      expect(err.lockHandoffs).toBeUndefined();
+    });
+
+    it('keeps any other 425 a plain TooEarlyError, as for step and rate pacing', () => {
+      // Another 425 carrying lock-shaped fields is not read as a lock wait.
+      const err = thrown(() =>
+        call(
+          425,
+          JSON.stringify({ ...notGranted, error: 'retry-after-not-reached' }),
+          { 'retry-after': '7' }
+        )
+      ) as TooEarlyError;
+      expect(TooEarlyError.is(err)).toBe(true);
+      expect(err.retryAfter).toBe(7);
+      expect(err.retryAt).toBeUndefined();
+      expect(err.lockHandoffs).toBeUndefined();
+    });
+
+    it('maps the 422 lock refusals to WorkflowWorldError, never EntityConflictError', () => {
+      for (const code of [
+        'lock-request-mismatch',
+        'lock-acquired-without-lock-created',
+        'lock-not-held',
+        'lock-call-unknown',
+      ]) {
+        const err = thrown(() =>
+          call(422, JSON.stringify({ error: code, message: code }))
+        );
+        expect(EntityConflictError.is(err)).toBe(false);
+        expect(WorkflowWorldError.is(err)).toBe(true);
+        expect((err as WorkflowWorldError).status).toBe(422);
+        expect((err as WorkflowWorldError).code).toBe(code);
+      }
+    });
+
+    it('maps 409 lock-already-acquired to EntityConflictError with its code', () => {
+      const err = thrown(() =>
+        call(
+          409,
+          JSON.stringify({ error: 'lock-already-acquired', message: 'taken' })
+        )
+      );
+      expect(EntityConflictError.is(err)).toBe(true);
+      expect((err as EntityConflictError).code).toBe('lock-already-acquired');
+    });
+
+    it('maps 503 lock-store-contended to a retryable WorkflowWorldError with retryAfter', () => {
+      const err = thrown(() =>
+        call(
+          503,
+          JSON.stringify({ error: 'lock-store-contended', message: 'busy' }),
+          { 'retry-after': '2' }
+        )
+      );
+      expect(WorkflowWorldError.is(err)).toBe(true);
+      expect((err as WorkflowWorldError).status).toBe(503);
+      expect((err as WorkflowWorldError).code).toBe('lock-store-contended');
+      expect((err as WorkflowWorldError).retryAfter).toBe(2);
+      expect(isRetryableEventPostError(err)).toBe(true);
+    });
+
+    it('maps the 400 lock refusals to the validation failure', () => {
+      for (const code of [
+        'lock-requires-spec-11',
+        'lock-requires-in-band',
+        'lock-acquired-in-band-only',
+        'lock-released-in-band-only',
+      ]) {
+        const err = thrown(() =>
+          call(400, JSON.stringify({ error: code, message: code }))
+        );
+        expect(WorkflowWorldError.is(err)).toBe(true);
+        expect(EntityConflictError.is(err)).toBe(false);
+        expect((err as WorkflowWorldError).status).toBe(400);
+        expect((err as WorkflowWorldError).code).toBe(code);
+      }
+    });
   });
 
   it('keeps a useful message when the body is not JSON', () => {
@@ -2155,6 +2286,74 @@ describe('v4 POST frame meta forwards every field the splitter produces', () => 
     expect(allowed.wireMeta).toMatchObject({ rateAllowReservedKey: true });
     const plain = await postAndCaptureMeta(request({}));
     expect(plain.wireMeta).not.toHaveProperty('rateAllowReservedKey');
+  });
+
+  it('carries a lock call and its creator on lock_created', async () => {
+    const { meta, wireMeta } = await postAndCaptureMeta({
+      eventType: 'lock_created',
+      specVersion: 11,
+      correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+      eventData: {
+        key: 'stripe:acct_1',
+        concurrency: 5,
+        leaseTtlMs: 3_600_000,
+        creatorMessageId: 'msg_creator',
+      },
+    } as unknown as Parameters<typeof splitEventDataForV4>[0]);
+
+    const expected = {
+      lockKey: 'stripe:acct_1',
+      lockConcurrency: 5,
+      lockLeaseTtlMs: 3_600_000,
+      creatorMessageId: 'msg_creator',
+    };
+    expect(meta).toMatchObject(expected);
+    expect(wireMeta).toMatchObject(expected);
+    // The lock fields ride under their own names only.
+    for (const field of ['rateKey', 'lockCreatedSlot', 'lockFencingToken']) {
+      expect(wireMeta).not.toHaveProperty(field);
+    }
+  });
+
+  it('carries the lock_created slot on lock_acquired, and nothing without it', async () => {
+    const request = (eventData: Record<string, unknown>) =>
+      ({
+        eventType: 'lock_acquired',
+        specVersion: 11,
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData,
+      }) as unknown as Parameters<typeof splitEventDataForV4>[0];
+    const claim = await postAndCaptureMeta(request({ createdSlot: 7 }));
+    expect(claim.meta).toMatchObject({ lockCreatedSlot: 7 });
+    expect(claim.wireMeta).toMatchObject({ lockCreatedSlot: 7 });
+    expect(claim.wireMeta).not.toHaveProperty('rateCreatedSlot');
+    const bare = await postAndCaptureMeta(request({}));
+    expect(bare.wireMeta).not.toHaveProperty('lockCreatedSlot');
+  });
+
+  it('carries the fencing token on lock_released', async () => {
+    const { meta, wireMeta } = await postAndCaptureMeta({
+      eventType: 'lock_released',
+      specVersion: 11,
+      correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+      eventData: { fencingToken: 129 },
+    } as unknown as Parameters<typeof splitEventDataForV4>[0]);
+
+    expect(meta).toMatchObject({ lockFencingToken: 129 });
+    expect(wireMeta).toMatchObject({ lockFencingToken: 129 });
+  });
+
+  it('keeps rate fields off lock events, and lock fields off rate events', () => {
+    // `key` and `createdSlot` are generic names: each event type maps them
+    // to its own wire field.
+    const { meta: rate } = splitEventDataForV4({
+      eventType: 'rate_acquired',
+      specVersion: 10,
+      correlationId: 'rate_01M7TV42E3D71ZYRJNTZ91XWA1',
+      eventData: { createdSlot: 3 },
+    } as unknown as Parameters<typeof splitEventDataForV4>[0]);
+    expect(rate).toMatchObject({ rateCreatedSlot: 3 });
+    expect(rate).not.toHaveProperty('lockCreatedSlot');
   });
 
   // Generic guard: whatever the splitter decides belongs in the frame meta must
