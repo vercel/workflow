@@ -49,6 +49,7 @@ import {
   STABLE_ULID,
   WORKFLOW_CREATE_HOOK,
   WORKFLOW_GET_STREAM_ID,
+  WORKFLOW_LOCK,
   WORKFLOW_RATE_LIMIT,
   WORKFLOW_SET_ATTRIBUTES,
   WORKFLOW_SLEEP,
@@ -72,6 +73,7 @@ import { createSetAttributes } from './workflow/attribute-dispatcher.js';
 import type { WorkflowMetadata } from './workflow/get-workflow-metadata.js';
 import { WORKFLOW_CONTEXT_SYMBOL } from './workflow/get-workflow-metadata.js';
 import { createCreateHook } from './workflow/hook.js';
+import { createLock } from './workflow/lock.js';
 import { createRateLimit } from './workflow/rate-limit.js';
 import { createSleep } from './workflow/sleep.js';
 
@@ -761,6 +763,7 @@ async function createWorkflowSessionInner(
   const createHook = createCreateHook(workflowContext);
   const sleep = createSleep(workflowContext);
   const rateLimit = createRateLimit(workflowContext, workflowRun.specVersion);
+  const lock = createLock(workflowContext, workflowRun.specVersion);
   const setAttributes = createSetAttributes(workflowContext);
 
   // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
@@ -773,6 +776,8 @@ async function createWorkflowSessionInner(
   vmGlobalThis[WORKFLOW_SLEEP] = sleep;
   // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
   vmGlobalThis[WORKFLOW_RATE_LIMIT] = rateLimit;
+  // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
+  vmGlobalThis[WORKFLOW_LOCK] = lock;
   // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
   vmGlobalThis[WORKFLOW_GET_STREAM_ID] = (namespace?: string) =>
     getWorkflowRunStreamId(workflowRun.runId, namespace);

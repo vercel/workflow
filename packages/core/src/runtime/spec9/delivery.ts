@@ -41,6 +41,7 @@ import {
   type RunInput,
   type SerializedData,
   SNAPSHOT_FORMAT_VERSION,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_COMPRESSION,
@@ -48,7 +49,6 @@ import {
   type WorkflowInvokePayload,
   type WorkflowRun,
 } from '@workflow/world';
-
 import { decodeTime } from 'ulid';
 import {
   classifyRunError,
@@ -140,6 +140,7 @@ import {
   shouldRetryWithoutEventCursor,
   slotSnapshotParams,
 } from '../helpers.js';
+import { isLockRefusal, publishLockHandoffWakes } from '../lock-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
 import {
   forgetRunAtSnapshotThreshold,
@@ -175,6 +176,7 @@ import {
   useQuickJSVm,
 } from '../vm-mode.js';
 import { getNearDueWaitWindowSeconds } from '../wait-continuation.js';
+import { waitUntil } from '../wait-until.js';
 import { consumeOwnResolvingWrite } from './consume-after-commit.js';
 import {
   forgetConsumedPosition,
@@ -446,6 +448,20 @@ async function runDelivery(
   // Waits a `run.wakeUp()` asked this delivery to complete now, whatever
   // their `resumeAt`. Spent on the first pass that sees them.
   const wakeUpWaits = new Set(completeWaits ?? []);
+  // Waiting lock calls this delivery asked for their slot already, and the
+  // retry time the World answered with: each is asked once per delivery,
+  // whatever its backstop (a handoff from another run arrives as a plain
+  // wake of this run), then not again before that time. A slot one of this
+  // run's own writes handed to it is asked for at once.
+  const lockNotBeforeMs = new Map<string, number>();
+  const ownLockHandoffs = new Set<string>();
+  const lockDue = (wait: OpenWait): boolean => {
+    if (ownLockHandoffs.has(wait.correlationId)) return true;
+    const notBefore = lockNotBeforeMs.get(wait.correlationId);
+    return notBefore === undefined || notBefore <= Date.now();
+  };
+  // Wakes owed to the runs this delivery's writes handed lock slots to.
+  const pendingLockWakes = new Set<Promise<unknown>>();
   // The creator identity this delivery holds: its message's id, and that
   // message's delivery count in attempts, which leave out handed-off
   // deliveries. A delivery after a handoff continues the run the way a new
@@ -726,13 +742,26 @@ async function runDelivery(
     ) {
       ownOpenWaits.set(id, event);
     } else if (
+      event.eventType === 'lock_created' &&
+      event.eventData.retryAt !== undefined
+    ) {
+      // A lock call that has to wait: open like a wait until its
+      // `lock_acquired` (see `openWaits`). This delivery just heard where
+      // it stands, so it doesn't ask again before its retry time.
+      ownOpenWaits.set(id, event);
+      lockNotBeforeMs.set(id, new Date(event.eventData.retryAt).getTime());
+    } else if (
       event.eventType === 'wait_completed' ||
-      event.eventType === 'rate_acquired'
+      event.eventType === 'rate_acquired' ||
+      event.eventType === 'lock_acquired'
     ) {
       ownOpenWaits.delete(id);
       completedWaits.add(id);
       recordCompletedWait(world, runId, id);
-    } else if (event.eventType === 'rate_failed') {
+    } else if (
+      event.eventType === 'rate_failed' ||
+      event.eventType === 'lock_failed'
+    ) {
       ownOpenWaits.delete(id);
     }
   };
@@ -760,6 +789,16 @@ async function runDelivery(
       stats: worldErrorStats,
     });
     created.onAccepted = noteCommitted;
+    created.onLockHandoffs = (handoffs) => {
+      const wake = publishLockHandoffWakes(world, runId, handoffs).then(
+        (own) => {
+          for (const correlationId of own) ownLockHandoffs.add(correlationId);
+        }
+      );
+      pendingLockWakes.add(wake);
+      waitUntil(wake);
+      void wake.finally(() => pendingLockWakes.delete(wake));
+    };
     return created;
   };
   let writer = newWriter();
@@ -4238,7 +4277,7 @@ async function runDelivery(
           // Complete elapsed waits. `wait_completed` resolves a
           // promise, so it is consumed only after it commits,
           // behind whatever its report says landed below it.
-          let due = dueWaits(log.events, Date.now(), wakeUpWaits);
+          let due = dueWaits(log.events, Date.now(), wakeUpWaits, lockDue);
           // A run that allows speculative decisions runs ahead
           // past a wait about to come due. Once one is due, its
           // completion is decided from a confirmed log: the
@@ -4264,7 +4303,7 @@ async function runDelivery(
               recordTerminalRun(world, runId);
               return undefined;
             }
-            due = dueWaits(log.events, Date.now(), wakeUpWaits);
+            due = dueWaits(log.events, Date.now(), wakeUpWaits, lockDue);
           }
           // Each completed wait's chain gets its next timer before the
           // completion commits (`chainTimersBeforeCompletion`): a
@@ -4300,15 +4339,17 @@ async function runDelivery(
             const completed =
               wait.kind === 'rate'
                 ? await acquiring.get(wait)
-                : await createEvent(
-                    {
-                      eventType: 'wait_completed' as const,
-                      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
-                      correlationId: wait.correlationId,
-                      eventData: { resumeAt: wait.resumeAt },
-                    },
-                    { requestId }
-                  );
+                : wait.kind === 'lock'
+                  ? await acquireLock(wait)
+                  : await createEvent(
+                      {
+                        eventType: 'wait_completed' as const,
+                        specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+                        correlationId: wait.correlationId,
+                        eventData: { resumeAt: wait.resumeAt },
+                      },
+                      { requestId }
+                    );
             if (completed === undefined) continue;
             if (
               consumeOwnResolvingWrite(
@@ -4864,6 +4905,18 @@ async function runDelivery(
       // that has to wait is a timer, armed at suspend.
       if (hookResult && hookResult.resolvedRateCorrelationIds.length > 0) {
         const fresh = hookResult.resolvedRateCorrelationIds.filter(
+          (id) => !continuedHookIds.has(id)
+        );
+        if (fresh.length > 0) {
+          for (const id of fresh) continuedHookIds.add(id);
+          return { type: 'continue', retainSession: true };
+        }
+      }
+      // Likewise a lock call the World settled at once (held now, or failed)
+      // and a slot given back: the workflow goes on over the committed
+      // event. A call that has to wait is a timer, armed at suspend.
+      if (hookResult && hookResult.resolvedLockCorrelationIds.length > 0) {
+        const fresh = hookResult.resolvedLockCorrelationIds.filter(
           (id) => !continuedHookIds.has(id)
         );
         if (fresh.length > 0) {
@@ -6111,6 +6164,59 @@ async function runDelivery(
       }
     }
 
+    /**
+     * Ask the World again for a waiting lock call's slot: `lock_acquired`
+     * naming its `lock_created`. The World commits `lock_acquired` once the
+     * call holds a slot (a handoff gave it one), `lock_failed` if it ended,
+     * or refuses with `TooEarlyError` while it still waits, carrying the next
+     * retry time: the call is not asked again in this delivery before it,
+     * and its timer is armed for it.
+     */
+    async function acquireLock(
+      wait: OpenWait
+    ): Promise<EventResult | undefined> {
+      const createdSlot = eventIdToSlot(wait.event.eventId);
+      assert(createdSlot !== null, 'A lock_created has a slot id');
+      ownLockHandoffs.delete(wait.correlationId);
+      try {
+        return await createEvent(
+          {
+            eventType: 'lock_acquired' as const,
+            specVersion: SPEC_VERSION_LOCKS,
+            correlationId: wait.correlationId,
+            eventData: { createdSlot },
+          },
+          { requestId }
+        );
+      } catch (error) {
+        if (TooEarlyError.is(error)) {
+          const retryAtMs =
+            error.retryAt?.getTime() ??
+            Date.now() + Math.max(1, error.retryAfter ?? 1) * 1000;
+          lockNotBeforeMs.set(wait.correlationId, retryAtMs);
+          await sendWaitTimer({
+            correlationId: wait.correlationId,
+            resumeAtMs: retryAtMs,
+            kind: 'lock',
+          });
+          return undefined;
+        }
+        if (EntityConflictError.is(error)) {
+          session = null;
+          await fullLoad();
+          return undefined;
+        }
+        if (isLockRefusal(error)) {
+          const fatal = new FatalError(
+            `experimental_lock() claim was refused by the World: ${error instanceof Error ? error.message : String(error)}`
+          );
+          fatal.cause = error;
+          throw fatal;
+        }
+        throw error;
+      }
+    }
+
     /** What {@link acquireRate} does for a refused `rate_acquired`. */
     async function settleRateRefusal(
       wait: OpenWait,
@@ -6137,7 +6243,7 @@ async function runDelivery(
       wait: {
         correlationId: string;
         resumeAtMs: number;
-        kind?: 'wait' | 'rate';
+        kind?: 'wait' | 'rate' | 'lock';
       },
       options: { nearDue?: boolean } = {}
     ): Promise<void> {
@@ -6201,6 +6307,9 @@ async function runDelivery(
      * already sent is deduped.
      */
     async function sendOwedMessages(run: WorkflowRun): Promise<void> {
+      // Wakes of the runs this delivery handed lock slots to go out before
+      // it acks, like its other sends.
+      await Promise.all(pendingLockWakes);
       const owed = new Map(unsentStepMessages);
       if (log) {
         const reenqueue = stepResends(log.events);

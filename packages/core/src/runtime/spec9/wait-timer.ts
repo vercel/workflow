@@ -56,7 +56,8 @@ export function waitTimerHopAtMs(params: {
  * that dies in the wait still has the run woken.
  */
 export function waitTimerDelaySeconds(params: {
-  kind?: 'wait' | 'rate';
+  /** A lock call's backstop (`'lock'`) rounds up like a sleep. */
+  kind?: 'wait' | 'rate' | 'lock';
   remainingMs: number;
   windowMs: number;
 }): number {
