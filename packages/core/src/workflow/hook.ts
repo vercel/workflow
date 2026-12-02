@@ -16,6 +16,10 @@ import type { Hook, HookOptions, SystemHookOptions } from '../create-hook.js';
 import { EventConsumerResult } from '../events-consumer.js';
 import { webhookLogger } from '../logger.js';
 import {
+  minRetentionOptionName,
+  resolveMinRetention,
+} from '../min-retention-option.js';
+import {
   awaitEarlierDeliveries,
   type DeliveryBarrier,
   registerDeliveryBarrier,
@@ -75,7 +79,7 @@ function createConflictingRun(
  * options only a write could apply. Shared with the QuickJS guest's message.
  */
 export function startHookOptionsError(rejected: readonly string[]): string {
-  return `\`createHook()\` was called with this run's start token and ${rejected.map((name) => `\`${name}\``).join(', ')}, but the start Hook was already created by \`start()\`, so they cannot apply. Set \`metadata\` and \`experimental_minRetention\` on \`start(workflow, args, { experimental_hook })\` instead; \`isWebhook\` and \`experimental_force\` are not available for a start Hook.`;
+  return `\`createHook()\` was called with this run's start token and ${rejected.map((name) => `\`${name}\``).join(', ')}, but the start Hook was already created by \`start()\`, so they cannot apply. Set \`metadata\` and \`minRetention\` on \`start(workflow, args, { hook })\` instead; \`isWebhook\` and \`experimental_force\` are not available for a start Hook.`;
 }
 
 /**
@@ -99,7 +103,7 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       );
     }
 
-    // The run's start Hook (`start(workflow, args, { experimental_hook })`) was created by
+    // The run's start Hook (`start(workflow, args, { hook })`) was created by
     // the run's admission, so the first `createHook` with its token opens that
     // Hook instead of creating one: no `hook_created`, no suspension. Whether
     // this call binds depends only on the token and on earlier calls in the
@@ -116,6 +120,7 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       // take effect. They belong on the `start()` that created it.
       const rejected = [
         options.metadata !== undefined && 'metadata',
+        options.minRetention !== undefined && 'minRetention',
         options.experimental_minRetention !== undefined &&
           'experimental_minRetention',
         options.isWebhook === true && 'isWebhook',
@@ -126,21 +131,21 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       }
     }
 
-    if (
-      options.isWebhook === true &&
-      options.experimental_minRetention !== undefined
-    ) {
+    const minRetention = resolveMinRetention(options, 'createHook()');
+    const minRetentionName = minRetentionOptionName(options);
+
+    if (options.isWebhook === true && minRetention !== undefined) {
       throw new Error(
-        'Webhook hooks do not support `experimental_minRetention`. Use a non-webhook `createHook()` with `resumeHook()`.'
+        `Webhook hooks do not support \`${minRetentionName}\`. Use a non-webhook \`createHook()\` with \`resumeHook()\`.`
       );
     }
 
     if (
-      options.experimental_minRetention !== undefined &&
+      minRetention !== undefined &&
       ctx.worldCapabilities?.hookRetention?.active !== true
     ) {
       throw new FatalError(
-        'The configured World does not support `experimental_minRetention` for Hooks.'
+        `The configured World does not support \`${minRetentionName}\` for Hooks.`
       );
     }
 
@@ -180,9 +185,9 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
     const token = options.token ?? ctx.generateNanoid();
     const tokenRetentionUntil = bindsStartHook
       ? startHook.tokenRetentionUntil
-      : options.experimental_minRetention === undefined
+      : minRetention === undefined
         ? undefined
-        : parseDurationToDate(options.experimental_minRetention);
+        : parseDurationToDate(minRetention);
 
     // Add hook creation to invocations queue (using Map for O(1) operations)
     const isWebhook = options.isWebhook ?? false;
