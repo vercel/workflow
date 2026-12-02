@@ -776,9 +776,9 @@ export async function createWorkflowRunEventBatch(
       { status: 400 }
     );
   }
-  // Lock events go one at a time: the backend's batch decides rate events
+  // Lock events go one at a time: a batch decides rate events
   // (`rateEventsInBatch`) but not lock events, and the runtime never batches
-  // them. Refuse one here rather than send a batch the backend cannot decide.
+  // them. Refuse one here rather than send a batch that cannot be decided.
   const lockEvent = events.find(({ event }) =>
     isLockEventType(event.eventType)
   );

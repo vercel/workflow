@@ -219,7 +219,7 @@ export const EVENT_RETRY_ELIGIBILITY = {
     reason: 'in-band fence → 412, or already-acquired guard → 409',
   },
   // Lock calls are in-band only too, and refused by the fence the same way
-  // before the backend touches the key's lock.
+  // before the key's lock is touched.
   lock_created: {
     retryable: true,
     reason: 'in-band fence → 412 before acquiring, no duplicate row or slot',
