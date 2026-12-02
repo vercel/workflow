@@ -14,9 +14,11 @@ import {
 } from '@workflow/errors';
 import { createWorkflowUrl } from '@workflow/utils';
 import {
+  isLockEventType,
   isRateEventType,
   mintedSpecVersion,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
@@ -539,6 +541,53 @@ async function stepsFromEvents(runId: string): Promise<StepStateFromEvents[]> {
     }
   }
   return [...steps.values()];
+}
+
+const LOCK_SKIP =
+  'this lane does not create spec 11 runs, which experimental_lock() needs';
+
+/**
+ * Whether the runs this lane creates can call `experimental_lock()`: the
+ * runner's World mints spec 11 only when it declares the in-band fence, rate
+ * limits and locks, and `WORKFLOW_SPEC_VERSION` allows it.
+ */
+async function runsSupportLocks(): Promise<boolean> {
+  const world = await getWorld();
+  return (
+    (world.specVersion ?? 0) >= SPEC_VERSION_LOCKS &&
+    world.capabilities?.locks === true
+  );
+}
+
+/** A lock key no other test, lane or CI run uses (see `rateLimitKey`). */
+function lockKey(label: string): string {
+  return `e2e:lock:${label}:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** A run's lock events, in log order. */
+async function lockEventsOf(runId: string) {
+  return (await allEvents(runId)).filter((event) =>
+    isLockEventType(event.eventType)
+  );
+}
+
+/** At most `limit` of the `[from, to]` intervals overlap at any instant. */
+function expectAtMostOverlapping(
+  intervals: { from: number; to: number }[],
+  limit: number
+) {
+  const edges = intervals
+    .flatMap(({ from, to }) => [
+      { at: from, delta: 1 },
+      { at: to, delta: -1 },
+    ])
+    // At one instant, a release counts before a hold.
+    .sort((a, b) => a.at - b.at || a.delta - b.delta);
+  let open = 0;
+  for (const edge of edges) {
+    open += edge.delta;
+    expect(open).toBeLessThanOrEqual(limit);
+  }
 }
 
 const RATE_LIMIT_SKIP =
@@ -1511,6 +1560,161 @@ describe.concurrent('e2e', () => {
       );
       // Nothing was recorded for the call.
       expect(await rateLimitCallsOf(run.runId)).toEqual([]);
+    }
+  );
+
+  // ---------------------------------------------------------------------
+  // experimental_lock()
+  //
+  // Needs a spec 11 run, which a World that declares the in-band fence, rate
+  // limits and locks (Vercel, Local, Postgres) creates by default. The other
+  // lanes skip these and run the one test below them that pins what a call
+  // does there instead. Holds are timed from steps inside them, so two
+  // holds on a key never overlap if the lock holds, whatever the latency.
+
+  test(
+    'experimental_lock: holds a free key at once and gives it back',
+    { timeout: 120_000 },
+    async (ctx) => {
+      if (!(await runsSupportLocks())) return ctx.skip(LOCK_SKIP);
+      const key = lockKey('free');
+      const run = await start(await e2e('lockHoldWorkflow'), [key, 0]);
+      const result = await run.returnValue;
+      expect(result.fencingToken).toBeGreaterThan(0);
+      expect(result.released).toEqual({ released: true, leaseExpired: false });
+      expect(result.leaseExpiresAt).toBeGreaterThan(result.heldAt);
+      const events = await lockEventsOf(run.runId);
+      // Held at once: the World committed `lock_acquired` in place of the
+      // request, so there is no `lock_created`.
+      expect(events.map((event) => event.eventType)).toEqual([
+        'lock_acquired',
+        'lock_released',
+      ]);
+    }
+  );
+
+  test(
+    'experimental_lock: runs on one key hold it one at a time, in increasing token order',
+    { timeout: 180_000 },
+    async (ctx) => {
+      if (!(await runsSupportLocks())) return ctx.skip(LOCK_SKIP);
+      const key = lockKey('mutex');
+      const workflow = await e2e('lockHoldWorkflow');
+      const runs = await Promise.all(
+        Array.from({ length: 3 }, () => start(workflow, [key, 2_000]))
+      );
+      const results = await Promise.all(runs.map((run) => run.returnValue));
+      expectAtMostOverlapping(
+        results.map((r) => ({ from: r.heldAt, to: r.releasingAt })),
+        1
+      );
+      // Each later holder got a higher token.
+      const byHold = [...results].sort((a, b) => a.heldAt - b.heldAt);
+      for (let i = 1; i < byHold.length; i++) {
+        expect(byHold[i].fencingToken).toBeGreaterThan(
+          byHold[i - 1].fencingToken
+        );
+      }
+      // At least two of the three had to wait, and claimed after a wake.
+      const waited = (
+        await Promise.all(runs.map((run) => lockEventsOf(run.runId)))
+      ).filter((events) => events.some((e) => e.eventType === 'lock_created'));
+      expect(waited.length).toBeGreaterThanOrEqual(2);
+    }
+  );
+
+  test(
+    'experimental_lock: a key admits up to its concurrency at once',
+    { timeout: 180_000 },
+    async (ctx) => {
+      if (!(await runsSupportLocks())) return ctx.skip(LOCK_SKIP);
+      const key = lockKey('pool');
+      const workflow = await e2e('lockHoldWorkflow');
+      const runs = await Promise.all(
+        Array.from({ length: 4 }, () => start(workflow, [key, 2_000, 2]))
+      );
+      const results = await Promise.all(runs.map((run) => run.returnValue));
+      expectAtMostOverlapping(
+        results.map((r) => ({ from: r.heldAt, to: r.releasingAt })),
+        2
+      );
+      for (const result of results) {
+        expect(result.released.released).toBe(true);
+      }
+    }
+  );
+
+  test(
+    'experimental_lock: the async disposer gives the slot back once',
+    { timeout: 120_000 },
+    async (ctx) => {
+      if (!(await runsSupportLocks())) return ctx.skip(LOCK_SKIP);
+      const run = await start(await e2e('lockDisposeWorkflow'), [
+        lockKey('dispose'),
+      ]);
+      const { again } = await run.returnValue;
+      expect(again).toEqual({ released: true, leaseExpired: false });
+      const released = (await lockEventsOf(run.runId)).filter(
+        (event) => event.eventType === 'lock_released'
+      );
+      expect(released).toHaveLength(1);
+    }
+  );
+
+  test(
+    'experimental_lock: a second call in the same run waits for the first',
+    { timeout: 120_000 },
+    async (ctx) => {
+      if (!(await runsSupportLocks())) return ctx.skip(LOCK_SKIP);
+      const run = await start(await e2e('lockTwoInTurnWorkflow'), [
+        lockKey('in-turn'),
+      ]);
+      const [first, second] = await run.returnValue;
+      expect(second).toBeGreaterThan(first);
+      const types = (await lockEventsOf(run.runId)).map((e) => e.eventType);
+      expect(types.filter((type) => type === 'lock_created')).toHaveLength(1);
+      expect(types.filter((type) => type === 'lock_released')).toHaveLength(2);
+    }
+  );
+
+  test(
+    'experimental_lock: a slot a run never released is reclaimed when it ends',
+    { timeout: 120_000 },
+    async (ctx) => {
+      if (!(await runsSupportLocks())) return ctx.skip(LOCK_SKIP);
+      const key = lockKey('reclaim');
+      const keeper = await start(await e2e('lockKeepWorkflow'), [key]);
+      await keeper.returnValue;
+      // Without reclaim, this would wait for the keeper's 1 hour lease.
+      const next = await start(await e2e('lockHoldWorkflow'), [key, 0]);
+      const result = await next.returnValue;
+      expect(result.released.released).toBe(true);
+      expect(
+        (await lockEventsOf(keeper.runId)).map((event) => event.eventType)
+      ).toEqual(['lock_acquired']);
+    }
+  );
+
+  // The other half of the gate above: on a lane whose runs are below spec
+  // 11, a call fails the run and says which version it needs.
+  test(
+    'experimental_lock: fails a run created below spec 11',
+    { timeout: 60_000 },
+    async (ctx) => {
+      if (await runsSupportLocks()) {
+        return ctx.skip('this lane creates spec 11 runs');
+      }
+      const run = await start(await e2e('lockHoldWorkflow'), [
+        lockKey('below-spec-11'),
+        0,
+      ]);
+      const error = await run.returnValue.catch((e: unknown) => e);
+      expect(WorkflowRunFailedError.is(error)).toBe(true);
+      assert(WorkflowRunFailedError.is(error));
+      expect(String((error.cause as Error | undefined)?.message)).toContain(
+        `experimental_lock() needs a run at spec version ${SPEC_VERSION_LOCKS} or later`
+      );
+      expect(await lockEventsOf(run.runId)).toEqual([]);
     }
   );
 
