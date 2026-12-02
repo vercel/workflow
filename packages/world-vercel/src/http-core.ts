@@ -386,6 +386,73 @@ export function recordInBandRefusal(
  * A diagnostic counter from a 412 `in-band-superseded` body: kept only when it
  * is a nonnegative safe integer, dropped otherwise.
  */
+/**
+ * The code of the `425` the backend answers to a `lock_acquired` whose call
+ * still waits for a slot.
+ */
+export const LOCK_NOT_GRANTED_CODE = 'lock-not-granted';
+
+type LockHandoffs = NonNullable<TooEarlyError['lockHandoffs']>;
+
+/**
+ * The lock handoffs a response carries, keeping only well-formed entries:
+ * a malformed one is dropped rather than failing the response, since the
+ * waiter it names still has its own backstop.
+ */
+export function decodeLockHandoffs(value: unknown): LockHandoffs | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const handoffs: LockHandoffs = [];
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null) continue;
+    const h = item as Record<string, unknown>;
+    if (
+      typeof h.runId !== 'string' ||
+      typeof h.correlationId !== 'string' ||
+      typeof h.fencingToken !== 'number' ||
+      !Number.isSafeInteger(h.fencingToken) ||
+      h.fencingToken <= 0
+    ) {
+      continue;
+    }
+    handoffs.push({
+      runId: h.runId,
+      correlationId: h.correlationId,
+      fencingToken: h.fencingToken,
+      ...(typeof h.deploymentId === 'string'
+        ? { deploymentId: h.deploymentId }
+        : {}),
+      ...(typeof h.workflowName === 'string'
+        ? { workflowName: h.workflowName }
+        : {}),
+    });
+  }
+  return handoffs.length > 0 ? handoffs : undefined;
+}
+
+/**
+ * A `425 lock-not-granted`'s detail: `retryAt` (an ISO time, from the body's
+ * `details`) and `lockHandoffs` (from the body itself, which the v4 error
+ * decoder passes along beside it).
+ */
+function decodeLockNotGrantedDetails(details: unknown): {
+  retryAt?: Date;
+  lockHandoffs?: LockHandoffs;
+} {
+  if (typeof details !== 'object' || details === null) return {};
+  const d = details as { retryAt?: unknown; lockHandoffs?: unknown };
+  const retryAt =
+    typeof d.retryAt === 'string' || typeof d.retryAt === 'number'
+      ? new Date(d.retryAt)
+      : undefined;
+  const lockHandoffs = decodeLockHandoffs(d.lockHandoffs);
+  return {
+    ...(retryAt !== undefined && !Number.isNaN(retryAt.getTime())
+      ? { retryAt }
+      : {}),
+    ...(lockHandoffs !== undefined ? { lockHandoffs } : {}),
+  };
+}
+
 export function inBandCounter(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
     ? value
@@ -414,8 +481,10 @@ export function inBandCounter(value: unknown): number | undefined {
  *   - other 412 → PreconditionFailedError + retryAfter + details (stale precondition
  *     snapshot, the optimistic-concurrency guard on event creation; `details`
  *     carries the events the backend returned inline, when it did)
- *   - 425 → TooEarlyError + retryAfter (step retry pacing; see #1806 for what
- *     happens when a 425 degrades into an untyped error)
+ *   - 425 with code `lock-not-granted` → TooEarlyError + retryAfter, plus the
+ *     call's `retryAt` and the `lockHandoffs` the refused write still made
+ *   - other 425 → TooEarlyError + retryAfter (step retry pacing; see #1806 for
+ *     what happens when a 425 degrades into an untyped error)
  *   - 429 → ThrottleError + retryAfter, EXCEPT a firewall challenge (429 +
  *     `x-vercel-mitigated: challenge`) → retryable transport WorkflowWorldError
  *     (`code: 'TRANSPORT'`); see isFirewallChallenge429
@@ -423,7 +492,13 @@ export function inBandCounter(value: unknown): number | undefined {
  *     `status`, `code` and retryAfter, like any other status below; the event
  *     write path re-sends it in-process (see `event-retry.ts`)
  *   - anything else → WorkflowWorldError with `status` (the hook 404 →
- *     HookNotFoundError translation in events.ts keys off status === 404)
+ *     HookNotFoundError translation in events.ts keys off status === 404),
+ *     `code` and retryAfter. That includes the lock refusals: 422
+ *     `lock-request-mismatch`, `lock-acquired-without-lock-created`,
+ *     `lock-not-held` and `lock-call-unknown` (nothing was committed, so
+ *     deliberately not a 409, which a caller reads as "already created"),
+ *     the 400 in-band-only and `lock-requires-spec-11` refusals, and the
+ *     retryable 503 `lock-store-contended`
  *
  * Returns the error rather than throwing so callers can `throw` it inside a
  * span helper or pass it through a `buildError` callback.
@@ -559,6 +634,17 @@ export function errorForResponse(
   }
   if (status === 412)
     return new PreconditionFailedError(message, { retryAfter, details });
+  if (status === 425 && code === LOCK_NOT_GRANTED_CODE) {
+    // A lock_acquired whose call still waits: nothing was committed. The
+    // backend says when to ask again to the millisecond, and which waiting
+    // calls this write's housekeeping still handed a slot to.
+    const { retryAt, lockHandoffs } = decodeLockNotGrantedDetails(details);
+    return new TooEarlyError(message, {
+      retryAfter,
+      ...(retryAt !== undefined ? { retryAt } : {}),
+      ...(lockHandoffs !== undefined ? { lockHandoffs } : {}),
+    });
+  }
   if (status === 425) return new TooEarlyError(message, { retryAfter });
   if (status === 429) {
     // A firewall challenge can't be solved by a server-to-server client, so map

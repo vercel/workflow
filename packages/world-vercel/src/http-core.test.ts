@@ -151,6 +151,41 @@ describe('errorForResponse', () => {
     expect((err as TooEarlyError).retryAfter).toBe(7);
   });
 
+  it('maps 425 lock-not-granted to TooEarlyError carrying retryAt and the handoffs', () => {
+    const handoff = {
+      runId: 'wrun_2',
+      correlationId: 'lock_1',
+      fencingToken: 129,
+      workflowName: 'w',
+    };
+    const err = errorForResponse(425, 'still waiting', {
+      retryAfter: 66,
+      code: 'lock-not-granted',
+      details: {
+        retryAt: '2026-06-10T00:01:05.250Z',
+        waitMs: 65_250,
+        lockHandoffs: [handoff, { runId: 'wrun_3' }],
+      },
+    });
+    expect(err).toBeInstanceOf(TooEarlyError);
+    expect((err as TooEarlyError).retryAfter).toBe(66);
+    expect((err as TooEarlyError).retryAt).toEqual(
+      new Date('2026-06-10T00:01:05.250Z')
+    );
+    // A malformed handoff is dropped.
+    expect((err as TooEarlyError).lockHandoffs).toEqual([handoff]);
+
+    // An unreadable retryAt is left off; retryAfter still paces the call.
+    const bare = errorForResponse(425, 'still waiting', {
+      retryAfter: 66,
+      code: 'lock-not-granted',
+      details: { retryAt: 'soon' },
+    }) as TooEarlyError;
+    expect(bare.retryAt).toBeUndefined();
+    expect(bare.lockHandoffs).toBeUndefined();
+    expect(bare.retryAfter).toBe(66);
+  });
+
   it('maps 429 to ThrottleError carrying retryAfter', () => {
     const err = errorForResponse(429, 'slow down', { retryAfter: 30 });
     expect(err).toBeInstanceOf(ThrottleError);
