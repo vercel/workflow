@@ -1088,8 +1088,8 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_MAX_SUPPORTED,
-        // The ceiling is spec 10, which needs both.
-        capabilities: { inBandFence: true, rateLimits: true },
+        // The ceiling is spec 11, which needs all three.
+        capabilities: { inBandFence: true, rateLimits: true, locks: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
