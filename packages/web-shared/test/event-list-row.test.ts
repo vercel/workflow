@@ -32,4 +32,69 @@ describe('buildEventRow', () => {
       notice: DUPLICATE_EVENT_MESSAGE,
     });
   });
+
+  it('maps rate limit events to the rate resource, key name, duration, and error level', () => {
+    const rateCreated = {
+      eventId: 'evnt_rate_1',
+      eventType: 'rate_created',
+      correlationId: 'rate_1',
+      createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      eventData: {
+        key: 'openai',
+        limit: 60,
+        periodMs: 60_000,
+        acquireAt: new Date('2026-01-01T00:00:02.000Z'),
+        expiresAt: new Date('2026-01-01T00:01:00.000Z'),
+      },
+    } as unknown as Event;
+    const rateAcquired = {
+      eventId: 'evnt_rate_2',
+      eventType: 'rate_acquired',
+      correlationId: 'rate_1',
+      createdAt: new Date('2026-01-01T00:00:02.000Z'),
+      eventData: {
+        key: 'openai',
+        limit: 60,
+        periodMs: 60_000,
+        acquireAt: new Date('2026-01-01T00:00:02.000Z'),
+      },
+    } as unknown as Event;
+    const rateFailed = {
+      eventId: 'evnt_rate_3',
+      eventType: 'rate_failed',
+      correlationId: 'rate_2',
+      createdAt: new Date('2026-01-01T00:00:03.000Z'),
+      eventData: {
+        key: 'stripe',
+        limit: 10,
+        periodMs: 1_000,
+        expiresAt: new Date('2026-01-01T00:00:03.000Z'),
+        reason: 'max_wait',
+      },
+    } as unknown as Event;
+
+    const lookups = buildEventLookups(
+      [rateCreated, rateAcquired, rateFailed],
+      null,
+      new Set()
+    );
+
+    expect(buildEventRow(rateCreated, lookups)).toMatchObject({
+      resource: 'rate',
+      name: 'openai',
+      level: 'default',
+    });
+    expect(buildEventRow(rateAcquired, lookups)).toMatchObject({
+      resource: 'rate',
+      name: 'openai',
+      level: 'default',
+      durationMs: 2000,
+    });
+    expect(buildEventRow(rateFailed, lookups)).toMatchObject({
+      resource: 'rate',
+      name: 'stripe',
+      level: 'error',
+      message: 'max wait exceeded',
+    });
+  });
 });

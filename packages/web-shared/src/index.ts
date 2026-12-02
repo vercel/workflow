@@ -6,6 +6,7 @@ export {
 export type { Event, Hook, Step, WorkflowRun } from '@workflow/world';
 export * from './components';
 export {
+  rateEventsToRateEntity,
   stepEventsToStepEntity,
   waitEventsToWaitEntity,
 } from './components/workflow-traces/trace-span-construction';

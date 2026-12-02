@@ -26,6 +26,14 @@ describe('parseExactWorkflowSearchId', () => {
     });
   });
 
+  it('accepts full rate IDs', () => {
+    const id = 'rate_01KSG94DWMWZRQBK04D3GS2CAQ';
+    expect(parseExactWorkflowSearchId(id)).toEqual({
+      kind: 'rate',
+      id,
+    });
+  });
+
   it('accepts full event IDs', () => {
     const id = 'evnt_01KSG94CMGCPMC3PPACDCJR9AQ';
     expect(parseExactWorkflowSearchId(id)).toEqual({
