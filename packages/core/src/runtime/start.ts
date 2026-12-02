@@ -768,7 +768,7 @@ export interface StartOptionsBase {
    * per-run event limit on Worlds that support it. Child runs don't
    * inherit the option: each `start()` call chooses its own engine.
    */
-  workflowVm?: WorkflowVmMode;
+  runtime?: WorkflowVmMode;
 }
 
 export interface StartOptionsWithDeploymentId extends StartOptionsBase {
@@ -956,9 +956,9 @@ export async function start<TArgs extends unknown[], TResult>(
     // run creation. The queue write runs beside run creation, so validating it
     // there could leave a created but unscheduled run behind.
     const queueName = getWorkflowQueueName(workflowName, opts.namespace);
-    // Resolve the engine before any I/O so an invalid `workflowVm` option or
+    // Resolve the engine before any I/O so an invalid `runtime` option or
     // `WORKFLOW_VM` value fails without side effects.
-    const workflowVm = resolveWorkflowVmForStart(opts.workflowVm);
+    const workflowVm = resolveWorkflowVmForStart(opts.runtime);
 
     const spanName = `workflow.start ${workflowDisplayName(workflowName)}`;
     // How this `start({ hook })` ended, recorded on its span exactly once:
@@ -1443,7 +1443,7 @@ export async function start<TArgs extends unknown[], TResult>(
       // Build the complete execution context before serializing or uploading
       // dynamic source and before either run-creation side effect.
       //
-      // Stamp the engine (the `workflowVm` option, else the client's
+      // Stamp the engine (the `runtime` option, else the client's
       // WORKFLOW_VM, resolved above) and the client's
       // WORKFLOW_SNAPSHOT_THRESHOLD into the run's executionContext so the
       // run keeps the engine and snapshot policy it started with (the same

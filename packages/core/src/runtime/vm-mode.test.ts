@@ -110,7 +110,7 @@ describe('resolveWorkflowVmForStart', () => {
       );
     }
     expect(() => resolveWorkflowVmForStart('bogus', {})).toThrow(
-      /Invalid start\(\) workflowVm option: "bogus"/
+      /Invalid start\(\) runtime option: "bogus"/
     );
   });
 

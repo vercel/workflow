@@ -19,7 +19,7 @@ Step functions are not affected. They always run with full Node.js access.
 
 ## Enable it
 
-Set `WORKFLOW_VM=quickjs` in the environment that starts runs, which is the process that calls [`start()`](/docs/api-reference/workflow-api/start), or pass `workflowVm: 'quickjs'` to `start()` to [choose the engine per run](#choose-the-engine-per-run):
+Set `WORKFLOW_VM=quickjs` in the environment that starts runs, which is the process that calls [`start()`](/docs/api-reference/workflow-api/start), or pass `runtime: 'quickjs'` to `start()` to [choose the engine per run](#choose-the-engine-per-run):
 
 ```bash
 WORKFLOW_VM=quickjs
@@ -37,18 +37,18 @@ The variable applies to every workflow the process starts.
 
 ### Choose the engine per run
 
-To run only some workflows on QuickJS, pass `workflowVm` to [`start()`](/docs/api-reference/workflow-api/start) instead of setting `WORKFLOW_VM`:
+To run only some workflows on QuickJS, pass `runtime` to [`start()`](/docs/api-reference/workflow-api/start) instead of setting `WORKFLOW_VM`:
 
 ```typescript
 import { start } from 'workflow/api';
 import { campaignWorkflow } from '@/workflows/campaign';
 
 const run = await start(campaignWorkflow, [campaignId], {
-  workflowVm: 'quickjs',
+  runtime: 'quickjs',
 });
 ```
 
-The run executes on QuickJS with snapshotting even when the deployment doesn't set `WORKFLOW_VM`. The option takes precedence over `WORKFLOW_VM` in the process that calls `start()`, so `workflowVm: 'node'` keeps a run on `node:vm` in a deployment that sets `WORKFLOW_VM=quickjs`.
+The run executes on QuickJS with snapshotting even when the deployment doesn't set `WORKFLOW_VM`. The option takes precedence over `WORKFLOW_VM` in the process that calls `start()`, so `runtime: 'node'` keeps a run on `node:vm` in a deployment that sets `WORKFLOW_VM=quickjs`.
 
 [Child workflows](/docs/cookbook/advanced/child-workflows) don't inherit their parent's engine: each `start()` call chooses its own. This suits a large fan-out, where the parent run collects enough events to need snapshotting and its children are short enough to run on `node:vm`.
 
@@ -89,7 +89,7 @@ Snapshotting needs no configuration on Worlds that provide run encryption keys. 
 
 A run's invocations restore the VM from its latest snapshot and replay only the events recorded since, instead of re-executing the workflow from the top against the full event log. Short-lived runs below the threshold never pay the snapshot cost; long-running or unbounded runs stop scaling their resume cost with total event-log length.
 
-Like the engine, the snapshot policy is stamped into the run's `executionContext` at start, so a run keeps the policy it started with. Runs started on QuickJS, with `WORKFLOW_VM=quickjs` or `workflowVm: 'quickjs'`, are stamped with the calling process's threshold, or the default when unset. Runs without a stamped policy use the handler's value, or the default. Runs stamped with `workflowVm: "quickjs"` and a positive threshold are exempt from the default [per-run event limit](/docs/errors/max-events-exceeded) on the Local and Vercel Worlds.
+Like the engine, the snapshot policy is stamped into the run's `executionContext` at start, so a run keeps the policy it started with. Runs started on QuickJS, with `WORKFLOW_VM=quickjs` or `runtime: 'quickjs'`, are stamped with the calling process's threshold, or the default when unset. Runs without a stamped policy use the handler's value, or the default. Runs stamped with `workflowVm: "quickjs"` and a positive threshold are exempt from the default [per-run event limit](/docs/errors/max-events-exceeded) on the Local and Vercel Worlds.
 
 Snapshots are an optimization, not a source of truth: the event log remains authoritative, and a missing, corrupt, oversized, or incompatible snapshot automatically falls back to a full replay. Snapshots over 32 MB uncompressed are not saved.
 

@@ -2111,7 +2111,7 @@ async function workflow() {
     });
   });
 
-  describe('workflowVm option (executionContext.workflowVm)', () => {
+  describe('runtime option (executionContext.workflowVm)', () => {
     let mockEventsCreate: ReturnType<typeof vi.fn>;
     let mockQueue: ReturnType<typeof vi.fn>;
     let previousVm: string | undefined;
@@ -2163,7 +2163,7 @@ async function workflow() {
     });
 
     it("stamps workflowVm 'quickjs' and the default snapshot threshold", async () => {
-      await start(validWorkflow, [], { workflowVm: 'quickjs' });
+      await start(validWorkflow, [], { runtime: 'quickjs' });
 
       expect(executionContext()).toMatchObject({
         workflowVm: 'quickjs',
@@ -2173,7 +2173,7 @@ async function workflow() {
 
     it('uses the client WORKFLOW_SNAPSHOT_THRESHOLD with the option', async () => {
       process.env.WORKFLOW_SNAPSHOT_THRESHOLD = '250';
-      await start(validWorkflow, [], { workflowVm: 'quickjs' });
+      await start(validWorkflow, [], { runtime: 'quickjs' });
 
       expect(executionContext()).toMatchObject({
         workflowVm: 'quickjs',
@@ -2183,7 +2183,7 @@ async function workflow() {
 
     it('the option wins over the client WORKFLOW_VM', async () => {
       process.env.WORKFLOW_VM = 'quickjs';
-      await start(validWorkflow, [], { workflowVm: 'node' });
+      await start(validWorkflow, [], { runtime: 'node' });
 
       expect(executionContext().workflowVm).toBe('node');
       expect(executionContext()).not.toHaveProperty('snapshotThreshold');
@@ -2200,9 +2200,9 @@ async function workflow() {
       await expect(
         start(validWorkflow, [], {
           // Types forbid this, but JS callers can still pass it.
-          workflowVm: 'bogus' as unknown as 'node',
+          runtime: 'bogus' as unknown as 'node',
         })
-      ).rejects.toThrow(/Invalid start\(\) workflowVm option: "bogus"/);
+      ).rejects.toThrow(/Invalid start\(\) runtime option: "bogus"/);
       expect(mockEventsCreate).not.toHaveBeenCalled();
       expect(mockQueue).not.toHaveBeenCalled();
     });

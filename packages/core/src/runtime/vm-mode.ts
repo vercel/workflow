@@ -2,7 +2,7 @@
  * VM engine selection for workflow execution.
  *
  * The Node.js `node:vm` engine is the default. The QuickJS WASM engine is
- * opt-in per run via the `workflowVm` start option or the `WORKFLOW_VM` env
+ * opt-in per run via the `runtime` start option or the `WORKFLOW_VM` env
  * var, both recorded as `executionContext.workflowVm`.
  *
  * Both engines implement the same event-replay execution model: on every
@@ -49,7 +49,7 @@ export function getWorkflowVmFromEnv(
 
 /**
  * The engine `start()` stamps into a new run's `executionContext`: the
- * `workflowVm` start option when given, otherwise the calling process's
+ * `runtime` start option when given, otherwise the calling process's
  * `WORKFLOW_VM`. Returns `undefined` when neither is set, so the run uses
  * the workflow handler's `WORKFLOW_VM` (or the default).
  *
@@ -67,7 +67,7 @@ export function resolveWorkflowVmForStart(
     return option as WorkflowVmMode;
   }
   throw new WorkflowRuntimeError(
-    `Invalid start() workflowVm option: ${JSON.stringify(option)}. ` +
+    `Invalid start() runtime option: ${JSON.stringify(option)}. ` +
       `Expected one of: ${WORKFLOW_VMS.join(', ')}.`
   );
 }
@@ -76,7 +76,7 @@ export function resolveWorkflowVmForStart(
  * Whether to use the QuickJS WASM VM for a given run.
  *
  * The run's `executionContext.workflowVm` (stamped by the SDK at `start()`
- * from the `workflowVm` option or the client's `WORKFLOW_VM`) takes precedence so a run keeps
+ * from the `runtime` option or the client's `WORKFLOW_VM`) takes precedence so a run keeps
  * executing on the engine it started on. When the run doesn't specify an
  * engine, the `WORKFLOW_VM` env var on the workflow handler decides.
  * The default is the `node:vm` engine.
