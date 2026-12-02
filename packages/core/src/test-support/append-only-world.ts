@@ -294,6 +294,11 @@ export class AppendOnlyWorld {
         event: CreateEventRequest,
         index: number
       ) => { status: number; error: string } | undefined;
+      /** Refuse a batch item before it commits, sealing its slot as a noop. */
+      refuseBatchItem?: (
+        event: CreateEventRequest,
+        index: number
+      ) => { status: number; error: string } | undefined;
       /**
        * Honor `resolveData: 'skip-step-inputs'` on replay pages (list pages
        * and skipped-slot reports): `step_created` and `step_started` are
@@ -1158,6 +1163,15 @@ export class AppendOnlyWorld {
             error: 'batch-earlier-item-failed',
             message: `An earlier event for '${entity}' in this batch was refused`,
           };
+        }
+        const refusal = this.options.refuseBatchItem?.(data, index);
+        if (refusal) {
+          this.append({ eventType: 'noop' } as Partial<Event>);
+          if (entity !== undefined) refusedEntities.add(entity);
+          return refuseOutcome(data.eventType, {
+            ...refusal,
+            message: 'refused before it was decided',
+          });
         }
         try {
           this.checkRunAcceptsWork(data.eventType);

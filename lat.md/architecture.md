@@ -33,6 +33,12 @@ New runs default to spec 10 (a single orchestrator per run behind the World's in
 
 Design notes live as markdown next to the code they describe, not in the docs site, which never links to source files: [[packages/core/src/runtime/spec9/README.md|`packages/core/src/runtime/spec9/README.md`]] (the spec 9 reference), `packages/core/src/runtime/spec8/*.md` (turbo mode, lazy inline step start, inline step message ownership, batched event writes), `packages/core/src/runtime/*.md` (eager processing, resilient start, durable and resilient hook resume) and [[packages/core/src/attributes-mvp.md|`packages/core/src/attributes-mvp.md`]]. Read the relevant note before changing that behaviour, and update it in the same change.
 
+### Inline start backoff
+
+Both spec-9 engines keep processing events while a refused inline start cools down alongside running bodies.
+
+[[packages/core/src/runtime/spec9/inline-start-backoff.ts#InlineStartBackoff|Per-delivery backoff]] tracks each refused start's retry deadline. Expiry makes it eligible again with the same input and identity; no running bodies means a handoff for the remaining backoff. The detailed contract is in [[packages/core/src/runtime/spec9/README.md|the runtime reference]], with both engines covered by [[packages/core/src/runtime/spec9/inline-start-backoff.runtime.test.ts|the durable runtime regressions]].
+
 ## Key workflow concepts
 
 **These are only relevant when writing code using the Workflow SDK**

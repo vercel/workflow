@@ -145,6 +145,7 @@ import {
   OrchestratorSupersededError,
   worldErrorSpanAttributes,
 } from './in-band-writer.js';
+import { InlineStartBackoff } from './inline-start-backoff.js';
 import {
   getOrchestratorFeedPollIntervalMs,
   getOrchestratorPollIntervalMs,
@@ -1722,10 +1723,7 @@ async function runQuickJSDelivery(
         eventsThroughCursor: number;
       }
     | undefined;
-  // Set when an inline step's lazy claim came back `throttled`: the exit
-  // defers a fresh orchestrator invocation by this many seconds (the longest
-  // backoff in the batch) instead of handing the step to the queue.
-  let throttledReplaySeconds: number | undefined;
+  const startBackoff = new InlineStartBackoff();
 
   /**
    * Steps whose outcome the VM has been fed. Under run-ahead an outcome can
@@ -2571,7 +2569,8 @@ async function runQuickJSDelivery(
     } = {}
   ): void => {
     const { resume, optimistic = false, ahead, runAhead } = options;
-    // A step this delivery started inline never runs inline again in it.
+    // A claimed body never runs twice here. A refused start becomes eligible
+    // again only once its backoff expires.
     executedStepIds.add(step.correlationId);
     inlineStepsExecuted++;
     // The replay budget covers orchestration, not step bodies: it stays
@@ -2757,12 +2756,10 @@ async function runQuickJSDelivery(
       }
       const result = outcome.value;
       if (result.type === 'throttled') {
-        // The start was refused for load: defer a fresh orchestrator
-        // invocation by the backoff, whose replay runs the step inline again.
-        throttledReplaySeconds = Math.max(
-          throttledReplaySeconds ?? 0,
-          result.timeoutSeconds
-        );
+        startBackoff.defer(step.correlationId, result.timeoutSeconds);
+        if (!committedStarts.has(step.correlationId)) {
+          inlineCreatedStepIds.delete(step.correlationId);
+        }
       } else if (result.type === 'retry') {
         // The retry moves to the background: this is the step's first
         // message, and it carries the next attempt.
@@ -2813,7 +2810,7 @@ async function runQuickJSDelivery(
       progressDirty = false;
       return;
     }
-    let dueMs: number | undefined;
+    let dueMs = startBackoff.nextRetryAtMs();
     for (const op of pendingOperations) {
       const timer = timerOf(op);
       if (timer === undefined) continue;
@@ -3162,7 +3159,17 @@ async function runQuickJSDelivery(
       // A speculative write that failed or was displaced ends the pass
       // before anything else is decided (see the run-ahead state above).
       await throwIfRunAheadStopped();
-      if (throttledReplaySeconds !== undefined || runGone) break;
+      if (runGone || runEndSeen) {
+        runGone = true;
+        break;
+      }
+      for (const id of startBackoff.releaseDue()) executedStepIds.delete(id);
+      if (
+        startBackoff.remainingSeconds() !== undefined &&
+        inFlightInline.size === 0
+      ) {
+        break;
+      }
       const pendingOperations = result.suspended.pendingOperations;
       if (
         turboOptimistic &&
@@ -3186,6 +3193,7 @@ async function runQuickJSDelivery(
         (op): op is PendingStep =>
           op.type === 'step' &&
           !op.hasCreatedEvent &&
+          !startBackoff.has(op.correlationId) &&
           !executedStepIds.has(op.correlationId) &&
           !queuedStepIds.has(op.correlationId)
       );
@@ -3264,13 +3272,17 @@ async function runQuickJSDelivery(
       }
 
       // 1. Durable side effects for this suspension's pending ops.
-      const opsToDispatch = pendingOperations.map((op) =>
-        op.type === 'hook' &&
-        (op as PendingHook).abortRequested &&
-        recordedAbortIds.has(op.correlationId)
-          ? ({ ...op, abortRequested: false } as PendingOperation)
-          : op
-      );
+      const opsToDispatch = pendingOperations
+        .filter(
+          (op) => op.type !== 'step' || !startBackoff.has(op.correlationId)
+        )
+        .map((op) =>
+          op.type === 'hook' &&
+          (op as PendingHook).abortRequested &&
+          recordedAbortIds.has(op.correlationId)
+            ? ({ ...op, abortRequested: false } as PendingOperation)
+            : op
+        );
       for (const op of pendingOperations) {
         if (op.type === 'hook' && (op as PendingHook).abortRequested) {
           recordedAbortIds.add(op.correlationId);
@@ -4042,7 +4054,8 @@ async function runQuickJSDelivery(
       return;
     }
 
-    if (throttledReplaySeconds !== undefined) {
+    const remainingBackoff = startBackoff.remainingSeconds();
+    if (remainingBackoff !== undefined) {
       // A throttled lazy inline claim: replay after the backoff (a
       // fresh message, for the reasons given below) so the step
       // re-runs inline with its input. Checked before the immediate-requeue
@@ -4051,7 +4064,7 @@ async function runQuickJSDelivery(
       // running the batch.
       wfdiag('exit_suspended', {
         action: 'throttled_step_deferred_replay',
-        timeoutSeconds: throttledReplaySeconds,
+        timeoutSeconds: remainingBackoff,
       });
       await queueMessage(
         world,
@@ -4063,7 +4076,7 @@ async function runQuickJSDelivery(
         },
         {
           specVersion: workflowRun.specVersion,
-          delaySeconds: throttledReplaySeconds,
+          delaySeconds: remainingBackoff,
         }
       );
       return;
