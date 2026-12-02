@@ -77,6 +77,20 @@ describe('EVENT_RETRY_ELIGIBILITY', () => {
       expect(EVENT_RETRY_ELIGIBILITY[type].retryable, type).toBe(false);
     }
   });
+
+  it('gives lock events the policy of the matching rate events', () => {
+    for (const [lock, rate] of [
+      ['lock_created', 'rate_created'],
+      ['lock_acquired', 'rate_acquired'],
+      ['lock_failed', 'rate_failed'],
+    ] as const) {
+      expect(EVENT_RETRY_ELIGIBILITY[lock].retryable, lock).toBe(
+        EVENT_RETRY_ELIGIBILITY[rate].retryable
+      );
+    }
+    // A release is fenced like the other in-band lock writes.
+    expect(EVENT_RETRY_ELIGIBILITY.lock_released.retryable).toBe(true);
+  });
 });
 
 describe('isRetryableEventPostError', () => {
