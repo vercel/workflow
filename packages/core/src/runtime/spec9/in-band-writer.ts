@@ -80,9 +80,10 @@ const REFUSAL_ERROR_NAMES = new Set([
 /**
  * A refusal that answers the write rather than reporting trouble with the
  * World: a 409 conflict (an entity or hook already in another state) or a 425
- * (a rate call's slot is later). It makes no drain due: rate-limited runs
- * meet a 425 routinely, and a drain would turn optimistic starts off and can
- * cost a cold replay for no World pressure.
+ * (a rate call's slot is later, or a lock call still waits for its slot). It
+ * makes no drain due: rate-limited and lock-waiting runs meet a 425
+ * routinely, and a drain would turn optimistic starts off and can cost a cold
+ * replay for no World pressure.
  */
 function isWorldAnswer(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
