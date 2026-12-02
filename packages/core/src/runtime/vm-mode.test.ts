@@ -10,6 +10,7 @@ import {
   getWorkflowVmFromEnv,
   isSnapshotThresholdConfigured,
   isUnencryptedSnapshottingAllowed,
+  resolveWorkflowVmForStart,
   useQuickJSVm,
   WORKFLOW_VMS,
 } from './vm-mode.js';
@@ -68,6 +69,55 @@ describe('getWorkflowVmFromEnv', () => {
         expect((err as Error).message).toContain(mode);
       }
     }
+  });
+});
+
+describe('resolveWorkflowVmForStart', () => {
+  it('returns undefined when neither the option nor WORKFLOW_VM is set', () => {
+    expect(resolveWorkflowVmForStart(undefined, {})).toBeUndefined();
+  });
+
+  it('falls back to WORKFLOW_VM when the option is omitted', () => {
+    expect(
+      resolveWorkflowVmForStart(undefined, { WORKFLOW_VM: 'quickjs' })
+    ).toBe('quickjs');
+  });
+
+  it('returns the option when WORKFLOW_VM is unset', () => {
+    expect(resolveWorkflowVmForStart('quickjs', {})).toBe('quickjs');
+    expect(resolveWorkflowVmForStart('node', {})).toBe('node');
+  });
+
+  it('the option wins over WORKFLOW_VM', () => {
+    expect(resolveWorkflowVmForStart('node', { WORKFLOW_VM: 'quickjs' })).toBe(
+      'node'
+    );
+    expect(resolveWorkflowVmForStart('quickjs', { WORKFLOW_VM: 'node' })).toBe(
+      'quickjs'
+    );
+  });
+
+  it('a valid option does not read an invalid WORKFLOW_VM', () => {
+    expect(resolveWorkflowVmForStart('quickjs', { WORKFLOW_VM: 'bogus' })).toBe(
+      'quickjs'
+    );
+  });
+
+  it('throws WorkflowRuntimeError on unknown option values', () => {
+    for (const value of ['bogus', 'QUICKJS', '', 1, null]) {
+      expect(() => resolveWorkflowVmForStart(value, {})).toThrow(
+        WorkflowRuntimeError
+      );
+    }
+    expect(() => resolveWorkflowVmForStart('bogus', {})).toThrow(
+      /Invalid start\(\) workflowVm option: "bogus"/
+    );
+  });
+
+  it('throws on an invalid WORKFLOW_VM when the option is omitted', () => {
+    expect(() =>
+      resolveWorkflowVmForStart(undefined, { WORKFLOW_VM: 'bogus' })
+    ).toThrow(WorkflowRuntimeError);
   });
 });
 

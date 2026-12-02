@@ -97,7 +97,8 @@ import { Run } from './run.js';
 import { wakePendingStartHookHolder } from './start-hook-holder.js';
 import {
   getSnapshotThresholdForStart,
-  getWorkflowVmFromEnv,
+  resolveWorkflowVmForStart,
+  type WorkflowVmMode,
 } from './vm-mode.js';
 import { safeWaitUntil, waitedUntil } from './wait-until.js';
 import {
@@ -749,6 +750,25 @@ export interface StartOptionsBase {
    * consumer for is never picked up.
    */
   namespace?: string;
+
+  /**
+   * The engine that runs this run's workflow function: `'node'` (the
+   * `node:vm` default) or `'quickjs'`. Step functions always run on
+   * Node.js.
+   *
+   * Recorded on the run's `executionContext` as `workflowVm`, so the run
+   * keeps this engine for its whole life, whatever `WORKFLOW_VM` the
+   * deployment that executes it sets. Takes precedence over `WORKFLOW_VM`
+   * in the calling process. When neither is set, the run uses the workflow
+   * handler's `WORKFLOW_VM`, or `'node'`.
+   *
+   * Runs on `'quickjs'` also record a snapshot threshold
+   * (`WORKFLOW_SNAPSHOT_THRESHOLD` in the calling process, or the default),
+   * so they snapshot their VM memory and are exempt from the default
+   * per-run event limit on Worlds that support it. Child runs don't
+   * inherit the option: each `start()` call chooses its own engine.
+   */
+  workflowVm?: WorkflowVmMode;
 }
 
 export interface StartOptionsWithDeploymentId extends StartOptionsBase {
@@ -936,6 +956,9 @@ export async function start<TArgs extends unknown[], TResult>(
     // run creation. The queue write runs beside run creation, so validating it
     // there could leave a created but unscheduled run behind.
     const queueName = getWorkflowQueueName(workflowName, opts.namespace);
+    // Resolve the engine before any I/O so an invalid `workflowVm` option or
+    // `WORKFLOW_VM` value fails without side effects.
+    const workflowVm = resolveWorkflowVmForStart(opts.workflowVm);
 
     const spanName = `workflow.start ${workflowDisplayName(workflowName)}`;
     // How this `start({ hook })` ended, recorded on its span exactly once:
@@ -1420,14 +1443,14 @@ export async function start<TArgs extends unknown[], TResult>(
       // Build the complete execution context before serializing or uploading
       // dynamic source and before either run-creation side effect.
       //
-      // If WORKFLOW_VM / WORKFLOW_SNAPSHOT_THRESHOLD are set on the client
-      // starting the run, stamp them into the run's executionContext so the
+      // Stamp the engine (the `workflowVm` option, else the client's
+      // WORKFLOW_VM, resolved above) and the client's
+      // WORKFLOW_SNAPSHOT_THRESHOLD into the run's executionContext so the
       // run keeps the engine and snapshot policy it started with (the same
       // deployment can serve both VM engines). QuickJS runs always get an
       // explicit threshold (the default when unset) because the World keys
       // the per-run event limit exemption on it. Unknown values throw; see
       // vm-mode.ts.
-      const workflowVm = getWorkflowVmFromEnv();
       const snapshotThreshold = getSnapshotThresholdForStart(workflowVm);
       // The queue namespace the run's messages travel on, recorded so a World
       // that re-enqueues active runs on restart (world-local, world-postgres)
