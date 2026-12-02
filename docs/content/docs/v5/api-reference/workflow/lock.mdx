@@ -63,7 +63,7 @@ export default LockSlot;`}
 - Calls on one key share it across runs, and wait in the order the World receives them. Use the same `concurrency` everywhere you use a key (see [One key with different settings](#one-key-with-different-settings)).
 - On Vercel, a key is per project and environment: preview and production deployments have separate slots for the same key. On the Local World it is per data directory, and on the Postgres World per [`jobPrefix`](/worlds/postgres).
 - A `key` is 1 character to 512 bytes (UTF-8). Keys are stored as-is in the run's event log. Don't put personal data in them.
-- `concurrency` is a whole number from 1 to 1,000,000, and defaults to 1.
+- `concurrency` is a whole number from 1 to 1,024, and defaults to 1.
 - `lease` is from 1 minute to 7 days, and defaults to 1 hour. It can't be extended. A slot whose lease runs out frees itself for the next waiting call, and its `release()` then resolves with `{ released: false, leaseExpired: true }`.
 - `release()` resolves with `{ released: true, leaseExpired: false }` once the release is recorded. Calling it again returns the same result, and `await using` calls it at the end of the block.
 - `fencingToken` is unique per key, and higher than every token handed out on the key before it. Pass it to a resource that must never see two holders at once, so it can refuse a stale one.

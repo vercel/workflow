@@ -34,8 +34,11 @@
 /** The longest key a call may use, in UTF-8 bytes. */
 export const MAX_LOCK_KEY_BYTES = 512;
 
-/** The most calls a key may admit at once. */
-export const MAX_LOCK_CONCURRENCY = 1_000_000;
+/**
+ * The most calls a key may admit at once, as the Vercel World's backend
+ * allows: 16 of its 64-slot shards. It may be raised later.
+ */
+export const MAX_LOCK_CONCURRENCY = 1_024;
 
 /** Lease bounds and default. */
 export const MIN_LOCK_LEASE_MS = 60_000;

@@ -12,6 +12,7 @@ import {
   lockEntryId,
   lockGraceRanOut,
   lockStateEventData,
+  MAX_LOCK_CONCURRENCY,
   MAX_LOCK_LEASE_MS,
   MIN_LOCK_LEASE_MS,
   validateLockCall,
@@ -87,11 +88,16 @@ describe('validateLockCall', () => {
     expect(() =>
       validateLockCall({ ...ok, leaseTtlMs: MAX_LOCK_LEASE_MS })
     ).not.toThrow();
+    expect(MAX_LOCK_CONCURRENCY).toBe(1_024);
+    expect(() =>
+      validateLockCall({ ...ok, concurrency: MAX_LOCK_CONCURRENCY })
+    ).not.toThrow();
     for (const bad of [
       { ...ok, key: '' },
       { ...ok, key: 'k'.repeat(513) },
       { ...ok, concurrency: 0 },
       { ...ok, concurrency: 1.5 },
+      { ...ok, concurrency: MAX_LOCK_CONCURRENCY + 1 },
       { ...ok, leaseTtlMs: MIN_LOCK_LEASE_MS - 1 },
       { ...ok, leaseTtlMs: MAX_LOCK_LEASE_MS + 1 },
     ]) {
