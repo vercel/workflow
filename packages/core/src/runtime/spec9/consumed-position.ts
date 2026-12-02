@@ -30,6 +30,13 @@ export interface ConsumedPosition {
   /** Earliest `resumeAt` among the run's open waits, epoch ms. */
   nextTimerAtMs?: number;
   /**
+   * The run has a waiting `experimental_lock()` call. A slot another run
+   * hands it is the World's lock state, not an event in the run's log, and
+   * arrives as a plain wake, so no delivery of such a run is a no-op: each
+   * asks for the call's slot (see `lockDue` in `delivery.ts`).
+   */
+  waitsOnLock?: true;
+  /**
    * The run reached a terminal state in this process (see
    * {@link recordTerminalRun}): no later delivery has anything to do.
    */
@@ -104,6 +111,7 @@ export function isNoopDelivery(params: {
   if (recorded?.terminal) return true;
   if (!recorded || params.tailSlot === undefined) return false;
   if (params.tailSlot !== recorded.slot) return false;
+  if (recorded.waitsOnLock) return false;
   return (
     recorded.nextTimerAtMs === undefined ||
     recorded.nextTimerAtMs > params.nowMs
