@@ -20,9 +20,9 @@ export const SPAN_COLORS = {
     line: '--ds-gray-400',
   },
   rate: {
-    icon: 'text-purple-900',
-    bar: 'border-purple-500 bg-purple-200',
-    line: '--ds-purple-400',
+    icon: 'text-gray-900',
+    bar: 'border-gray-500 bg-gray-400',
+    line: '--ds-gray-400',
   },
   failed: {
     icon: 'text-red-800',
