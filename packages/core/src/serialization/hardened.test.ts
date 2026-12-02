@@ -904,3 +904,71 @@ describe('hardened serialization: cross-realm classification', () => {
     expect(vm.evaluate('globalThis.hasInstanceRuns')).toBe(0);
   });
 });
+
+describe('hardened serialization: Temporal', () => {
+  it('records toString() on a Temporal-tagged object that is not a native value', () => {
+    // A polyfill exposes its string form only through its own toString().
+    const vm = makeVm();
+    const value = vm.evaluate(`(() => {
+      globalThis.toStringRuns = 0;
+      return {
+        [Symbol.toStringTag]: 'Temporal.PlainDate',
+        toString() { globalThis.toStringRuns++; return '2026-11-23'; },
+      };
+    })()`);
+
+    const { wire, stats } = vm.serialize(value);
+
+    expect(wire).toContain('["Temporal.PlainDate","2026-11-23"]');
+    expect(vm.evaluate('globalThis.toStringRuns')).toBe(1);
+    expect(stats.executions).toEqual([
+      { kind: 'method', detail: 'toString (Temporal.PlainDate)' },
+    ]);
+  });
+
+  // Native Temporal needs an engine that ships it (for example Bun, or Node
+  // with --harmony-temporal).
+  describe.runIf(typeof globalThis.Temporal === 'object')('native', () => {
+    it.each([
+      ['PlainDate', 'Temporal.PlainDate.from("2026-11-23")', '2026-11-23'],
+      [
+        'Instant',
+        'Temporal.Instant.from("2026-11-23T10:00:00Z")',
+        '2026-11-23T10:00:00Z',
+      ],
+      [
+        'Duration',
+        'Temporal.Duration.from({ hours: 2, minutes: 30 })',
+        'PT2H30M',
+      ],
+      ['PlainTime', 'Temporal.PlainTime.from("10:15:30")', '10:15:30'],
+      [
+        'PlainDateTime',
+        'Temporal.PlainDateTime.from("2026-11-23T10:15")',
+        '2026-11-23T10:15:00',
+      ],
+      ['PlainMonthDay', 'Temporal.PlainMonthDay.from("11-23")', '11-23'],
+      ['PlainYearMonth', 'Temporal.PlainYearMonth.from("2026-11")', '2026-11'],
+      [
+        'ZonedDateTime',
+        'Temporal.ZonedDateTime.from("2026-11-23T10:15:00+00:00[UTC]")',
+        '2026-11-23T10:15:00+00:00[UTC]',
+      ],
+    ])('serializes a native %s without running workflow code', (name, source, expected) => {
+      const vm = makeVm();
+      vm.run(`
+        globalThis.sideEffects = 0;
+        Temporal.${name}.prototype.toString = function () {
+          globalThis.sideEffects++;
+          return 'patched';
+        };
+      `);
+
+      const { wire, stats } = vm.serialize(vm.evaluate(source));
+
+      expect(wire).toContain(`["Temporal.${name}","${expected}"]`);
+      expect(vm.evaluate('globalThis.sideEffects')).toBe(0);
+      expect(stats.executions).toEqual([]);
+    });
+  });
+});
