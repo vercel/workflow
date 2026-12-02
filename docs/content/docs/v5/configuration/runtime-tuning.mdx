@@ -707,16 +707,16 @@ Deadline, in milliseconds, for one incremental read of the event log before the 
 
 ### `WORKFLOW_SPEC_VERSION`
 
-- Default: unset. New runs use the newest spec version the World supports: 10 on the Vercel, Local and Postgres Worlds.
+- Default: unset. New runs use the newest spec version the World supports: 11 on the Vercel, Local and Postgres Worlds.
 
 Spec version of runs created by this process. `8` opts out: new runs use the earlier execution model, where every queue delivery replays the run and writes its own decisions. Pages that describe a difference for such runs say so in a note.
 
-A third-party World creates spec 9 runs if it implements the [in-band fence](/worlds/building-a-world#optional-the-in-band-writer-fence) but not [rate limits](/docs/api-reference/workflow/rate-limit), and spec 8 runs if it implements neither (see [Supporting spec 9 runs](/worlds/building-a-world#supporting-spec-9-runs)).
+A third-party World creates spec 10 runs if it implements the [in-band fence](/worlds/building-a-world#optional-the-in-band-writer-fence) and [rate limits](/docs/api-reference/workflow/rate-limit) but not [locks](/docs/api-reference/workflow/lock), spec 9 runs if it implements only the fence, and spec 8 runs if it implements none of them (see [Supporting spec 9 runs](/worlds/building-a-world#supporting-spec-9-runs)).
 
-`6` to `10` select that version, but never one above what the World supports: `9` or `10` on a World without the fence creates spec 8 runs, and `10` on a World without rate limits creates spec 9 runs. Any other value is ignored with a one-time warning and creates spec 8 runs, so a typo in an opt-out never opts in.
+`6` to `11` select that version, but never one above what the World supports: `9` to `11` on a World without the fence creates spec 8 runs, `10` or `11` on a World without rate limits creates spec 9 runs, and `11` on a World without locks creates spec 10 runs. A run below spec 11 can't call `experimental_lock()`, and one below spec 10 can't call `experimental_rateLimit()`. Any other value is ignored with a one-time warning and creates spec 8 runs, so a typo in an opt-out never opts in.
 
 `6` creates new runs on the scheme from before the [sealed log](/docs/how-it-works/event-sourcing), where each event position is allocated by the write that occupies it. Use it in an environment shared with a runtime that cannot read sealed logs yet, such as one that pins its own accepted spec range (the Python runtime). Runs below `8` cannot have their hook tokens taken over with [`experimental_force`](/docs/api-reference/workflow/create-hook#take-over-a-token-another-run-holds): a forced hook in another run gets `HookConflictError` instead.
 
 A run keeps the version it was created with.
 
-Upgrade every deployment and process that shares the World together, setting `8` on the upgraded ones until all of them run v5.8.0 or later. Do not roll back below v5.8.0 once runs at spec 9 or later exist: an older release fails writes to them.
+Upgrade every deployment and process that shares the World together, setting `8` on the upgraded ones until all of them run v5.8.0 or later. Do not roll back below v5.8.0 once runs at spec 9 or later exist: an older release fails writes to them. Spec 11 runs need v5.8.3 or later in the same way: when upgrading from an earlier release, set `10` on the upgraded ones until all of them run v5.8.3 or later, and do not roll back below v5.8.3 once spec 11 runs exist.

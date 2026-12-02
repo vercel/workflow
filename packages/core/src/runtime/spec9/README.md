@@ -1,6 +1,6 @@
 # Spec 9: single orchestrator
 
-Spec 9 is a run format driven by a single orchestrator per run. Spec 10 is spec 9 plus `experimental_rateLimit()` (see [Rate limits (spec 10)](#rate-limits-spec-10)), and everything here applies to it. New runs are spec 10 by default on a World that implements the in-band fence and rate limits (the Vercel, Local and Postgres Worlds do), spec 9 on a World that implements only the fence, and [`WORKFLOW_SPEC_VERSION=8`](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_spec_version) keeps them on spec 8. Nothing in this document applies to spec 8 runs.
+Spec 9 is a run format driven by a single orchestrator per run. Spec 10 is spec 9 plus `experimental_rateLimit()` (see [Rate limits (spec 10)](#rate-limits-spec-10)), spec 11 is spec 10 plus `experimental_lock()` (see [Concurrency locks (spec 11)](#concurrency-locks-spec-11)), and everything here applies to both. New runs are spec 11 by default on a World that implements the in-band fence, rate limits and locks (the Vercel, Local and Postgres Worlds do), spec 10 on a World that implements the fence and rate limits only, spec 9 on a World that implements only the fence, and [`WORKFLOW_SPEC_VERSION=8`](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_spec_version) keeps them on spec 8. Nothing in this document applies to spec 8 runs.
 
 This document is the reference for spec 9, kept next to the runtime that implements it (`packages/core/src/runtime/spec9/`). Update it in the same change when spec 9 behaviour, the World contract, or a decision recorded here changes. It is long, and its sections serve different readers:
 
@@ -30,7 +30,7 @@ On spec 8 runs the World refuses a second start or a second outcome by checking 
 
 ### Upgrading to spec 9
 
-New runs are spec 10 by default on the Vercel, Local and Postgres Worlds, which implement the in-band fence spec 9 runs need and the rate limits spec 10 adds; [`WORKFLOW_SPEC_VERSION=8`](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_spec_version) keeps them on spec 8. A World that does not declare the fence (`capabilities.inBandFence`) keeps creating spec 8 runs, and logs a one-time warning if `WORKFLOW_SPEC_VERSION=9` asks it for spec 9.
+New runs are spec 11 by default on the Vercel, Local and Postgres Worlds, which implement the in-band fence spec 9 runs need, the rate limits spec 10 adds and the locks spec 11 adds; [`WORKFLOW_SPEC_VERSION=8`](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_spec_version) keeps them on spec 8. A World that does not declare the fence (`capabilities.inBandFence`) keeps creating spec 8 runs, and logs a one-time warning if `WORKFLOW_SPEC_VERSION=9` asks it for spec 9.
 
 - **Upgrade the whole fleet together.** Every deployment and process that calls `start()`, resumes hooks, receives webhooks, cancels runs or consumes the World's queue must run this release or later once any of them creates spec 9 runs. Until they all do, set `WORKFLOW_SPEC_VERSION=8` on the upgraded ones.
 - **Every caller of `start()` decides too.** A start that targets another deployment stamps the lower of the caller's and the target's versions, so `WORKFLOW_SPEC_VERSION=8` on either keeps the run on spec 8.
@@ -51,7 +51,8 @@ Spec 8 runs are unaffected: upgrading, rolling back, and mixing old and new proc
 
 | `WORKFLOW_SPEC_VERSION` | World passes `inBandFence: true` | Minted |
 |---|---|---|
-| unset | yes, and `rateLimits: true` | 10 |
+| unset | yes, `rateLimits: true` and `locks: true` | 11 |
+| unset | yes, and `rateLimits: true`, no `locks` | 10 |
 | unset | yes, no `rateLimits` | 9 |
 | unset | no | 8 |
 | `9` | yes | 9 |
@@ -59,10 +60,14 @@ Spec 8 runs are unaffected: upgrading, rolling back, and mixing old and new proc
 | `10` | yes, and `rateLimits: true` | 10 |
 | `10` | yes, no `rateLimits` | 9, with a one-time warning |
 | `10` | no | 8, with a one-time warning |
+| `11` | yes, `rateLimits: true` and `locks: true` | 11 |
+| `11` | yes, and `rateLimits: true`, no `locks` | 10, with a one-time warning |
+| `11` | yes, no `rateLimits` | 9, with a one-time warning |
+| `11` | no | 8, with a one-time warning |
 | `6` to `8` | any | that value |
 | any other value | any | 8, with a one-time warning naming it, so a typo in an opt-out never creates spec 9 runs |
 
-`mintedSpecVersion(env, { inBandFence, rateLimits })` in `@workflow/world` implements the table. A call with no options never returns 9 or 10, so a custom World written to the earlier guide (`specVersion: mintedSpecVersion()`) keeps creating spec 8 runs. `SPEC_VERSION_CURRENT` stays 8, the version assumed for a run that reports none; `SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS` (10) names the default with the fence and rate limits, `SPEC_VERSION_DEFAULT_MINTED_FENCED` (9) the default with the fence alone, and `SPEC_VERSION_MAX_SUPPORTED` is 10 (see [Rate limits (spec 10)](#rate-limits-spec-10)).
+`mintedSpecVersion(env, { inBandFence, rateLimits, locks })` in `@workflow/world` implements the table. A call with no options never returns 9 or later, so a custom World written to the earlier guide (`specVersion: mintedSpecVersion()`) keeps creating spec 8 runs. `SPEC_VERSION_CURRENT` stays 8, the version assumed for a run that reports none; `SPEC_VERSION_DEFAULT_MINTED_LOCKS` (11) names the default with the fence, rate limits and locks, `SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS` (10) the default with the fence and rate limits, `SPEC_VERSION_DEFAULT_MINTED_FENCED` (9) the default with the fence alone, and `SPEC_VERSION_MAX_SUPPORTED` is 11 (see [Concurrency locks (spec 11)](#concurrency-locks-spec-11)).
 
 ### Runs already created as spec 9 after opting out
 
@@ -81,7 +86,7 @@ Lazy inline step start, batched step claims, optimistic inline start outside tur
 ### Status
 
 - Spec 9 is the default for new runs on the Vercel, Local and Postgres Worlds; spec 8 runs use the same events API and batch transport as earlier releases.
-- Every e2e lane runs spec 10, the default, and asserts it. Required `e2e-vercel-spec8` and `e2e-local-spec8` lanes run the full suite with `WORKFLOW_SPEC_VERSION=8` on both engines (on a dedicated Vercel preview and on the Local World); the Event Log Race Repro has spec 8 cells, and `@workflow/world-testing` runs its embedded suite at spec 8 too.
+- Every e2e lane runs the default (spec 11 on the first-party Worlds) and asserts it. Required `e2e-vercel-spec8` and `e2e-local-spec8` lanes run the full suite with `WORKFLOW_SPEC_VERSION=8` on both engines (on a dedicated Vercel preview and on the Local World); the Event Log Race Repro has spec 8 cells, and `@workflow/world-testing` runs its embedded suite at spec 8 too.
 - Open work is listed under [Follow-ups](#follow-ups).
 
 ## Settings and behaviour on spec 9 runs
@@ -103,8 +108,8 @@ Settings that exist only for spec 9 runs:
 
 #### `WORKFLOW_SPEC_VERSION`
 
-- Default: unset. New runs are spec 10 on a World that declares the in-band fence and rate limits (Vercel, Local, Postgres), spec 9 on one that declares only the fence, and spec 8 on one without it.
-- Values: an integer from `6` to `9`, whitespace trimmed; anything else is ignored with a one-time warning and new runs are spec 8. `8` keeps new runs on spec 8. See [How new runs get their version](#how-new-runs-get-their-version).
+- Default: unset. New runs are spec 11 on a World that declares the in-band fence, rate limits and locks (Vercel, Local, Postgres), spec 10 on one that declares the fence and rate limits only, spec 9 on one that declares only the fence, and spec 8 on one without it.
+- Values: an integer from `6` to `11`, whitespace trimmed; anything else is ignored with a one-time warning and new runs are spec 8. `8` keeps new runs on spec 8. See [How new runs get their version](#how-new-runs-get-their-version).
 - A run keeps its version. world-vercel may raise a running run's version only across versions that change no log format, never from 8 to 9.
 - On Vercel, a spec 9 run's events use a newer version of the events API; other runs stay on the one earlier releases use.
 - Read [Upgrading to spec 9](#upgrading-to-spec-9) and [The rollback floor](#the-rollback-floor) first.
@@ -751,7 +756,7 @@ An unstamped spec 9 step message, possible only from a producer outside this run
 
 ### A spec 8 run after an upgrade
 
-A run created as spec 8 keeps spec 8 after the app upgrades to a release whose new runs are spec 10 (the default on a World that passes `{ inBandFence: true, rateLimits: true }`, unless `WORKFLOW_SPEC_VERSION=8` is set). Its next delivery, say the timer of a `sleep("7d")` that spans the upgrade, resolves to 8 from its stamp or `runs.get`, the spec 8 orchestrator replays its log, and every event it writes carries the run's version. New runs of the same deployment are spec 10. `@workflow/world-testing` checks this with world-local: a run created at spec 8 and parked on a hook finishes after its World restarts at the spec 10 default.
+A run created as spec 8 keeps spec 8 after the app upgrades to a release whose new runs are spec 11 (the default on a World that passes `{ inBandFence: true, rateLimits: true, locks: true }`, unless `WORKFLOW_SPEC_VERSION=8` is set). Its next delivery, say the timer of a `sleep("7d")` that spans the upgrade, resolves to 8 from its stamp or `runs.get`, the spec 8 orchestrator replays its log, and every event it writes carries the run's version. New runs of the same deployment are spec 10. `@workflow/world-testing` checks this with world-local: a run created at spec 8 and parked on a hook finishes after its World restarts at the spec 10 default.
 
 On world-vercel, spec 9 adds no queue topic and no trigger: its messages go to the same `__wkf_workflow_*` topic and trigger spec 8 uses, distinguished only by the stamp and the concurrency key. That rule keeps the build and the World decoupled during a rollout: a deployment built with an older `@workflow/builders` still consumes every message world-vercel sends.
 
@@ -787,7 +792,7 @@ A World written to the earlier "Building a World" guide (`specVersion: mintedSpe
 | `meta.invocationStartedAt` | New, optional. When the invocation began (epoch ms), the same on every re-run; the inline deadline is measured from it. |
 | `recovery: true` | New, optional, set by `reenqueueActiveRuns(..., { queueLost: true })`. A spec 9 delivery of it re-sends every open step message and arms every open wait chain. Older handlers ignore it. |
 
-world-local and world-postgres declare the fence and rate limits, mint spec 10 by default (`WORKFLOW_SPEC_VERSION=8` opts out), and serialize only spec 9 and later runs' orchestrator deliveries. Both coalesce the messages queued behind a running delivery into re-runs of it (at most 32; see [world-local and world-postgres](#world-local-and-world-postgres)).
+world-local and world-postgres declare the fence, rate limits and locks, mint spec 11 by default (`WORKFLOW_SPEC_VERSION=8` opts out), and serialize only spec 9 and later runs' orchestrator deliveries. Both coalesce the messages queued behind a running delivery into re-runs of it (at most 32; see [world-local and world-postgres](#world-local-and-world-postgres)).
 
 ### The dedupe contract
 
@@ -819,7 +824,7 @@ Spec 9 (`SPEC_VERSION_SINGLE_ORCHESTRATOR`, the single-orchestrator model) is op
 
 1. Implement the [single-writer guarantee](#single-writer-guarantee-and-the-in-band-fence) below: one orchestrator delivery per run at a time, and the in-band fence.
 2. Implement the spec 9 storage and queue rules: the [event rules](#spec-9-event-rules), [the spec 9 queue rules](#spec-9-queue-rules) and [the dedupe contract](#the-dedupe-contract).
-3. Declare `capabilities.inBandFence: true`, and pass it to `mintedSpecVersion`. That makes spec 9 the default for your World's users: new runs are spec 9 unless they set `WORKFLOW_SPEC_VERSION=8`, which is their opt-out. If your World also reserves rate limit slots, declare `capabilities.rateLimits: true` and pass `rateLimits: true` as well, which makes spec 10 the default instead (see [Rate limits (spec 10)](#rate-limits-spec-10)).
+3. Declare `capabilities.inBandFence: true`, and pass it to `mintedSpecVersion`. That makes spec 9 the default for your World's users: new runs are spec 9 unless they set `WORKFLOW_SPEC_VERSION=8`, which is their opt-out. If your World also reserves rate limit slots, declare `capabilities.rateLimits: true` and pass `rateLimits: true` as well, which makes spec 10 the default instead (see [Rate limits (spec 10)](#rate-limits-spec-10)). If it also keeps concurrency locks, declare `capabilities.locks: true` and pass `locks: true` too, which makes spec 11 the default (see [Concurrency locks (spec 11)](#concurrency-locks-spec-11)).
 
 ```typescript
 import { mintedSpecVersion } from '@workflow/world';
@@ -838,7 +843,7 @@ export function createWorld(): World {
 
 4. Keep serving the spec 8 runs the World already created: they keep running on the spec 8 orchestrator. Decide from each run's stored `specVersion`, as world-local, world-postgres and world-vercel do. A World that drops what spec 8 needs fails those runs.
 
-With `{ inBandFence: true }`, `mintedSpecVersion` returns 9 when `WORKFLOW_SPEC_VERSION` is unset (`SPEC_VERSION_DEFAULT_MINTED_FENCED`), or 10 with `rateLimits: true` too (`SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS`), the requested version for 6 to 9 (and 10 with `rateLimits: true`), and 8 with a one-time warning for an unrecognized non-empty value. Without it, it never returns 9 and defaults to 8 (`SPEC_VERSION_DEFAULT_MINTED`). The runtime refuses to create or drive a spec 9 run on a World that does not declare the fence: one that hard-codes `specVersion: 9` without it fails `start()` with an error naming `capabilities.inBandFence`.
+With `{ inBandFence: true }`, `mintedSpecVersion` returns 9 when `WORKFLOW_SPEC_VERSION` is unset (`SPEC_VERSION_DEFAULT_MINTED_FENCED`), or 10 with `rateLimits: true` too (`SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS`), or 11 with `locks: true` as well (`SPEC_VERSION_DEFAULT_MINTED_LOCKS`), the requested version for 6 to 9 (and 10 with `rateLimits: true`, 11 with `locks: true` too), and 8 with a one-time warning for an unrecognized non-empty value. Without it, it never returns 9 and defaults to 8 (`SPEC_VERSION_DEFAULT_MINTED`). The runtime refuses to create or drive a spec 9 run on a World that does not declare the fence: one that hard-codes `specVersion: 9` without it fails `start()` with an error naming `capabilities.inBandFence`.
 
 #### Spec 9 event rules
 
@@ -1139,7 +1144,7 @@ The redelivery costs one more invocation, after at least 5 seconds on Vercel (th
 
 ### world-local and world-postgres
 
-Both declare the fence and rate limits, mint spec 10 runs by default (`WORKFLOW_SPEC_VERSION=8` opts out), and serialize a spec 9 run's orchestrator deliveries by `singleOrchestratorRunIdOf` (spec 9 by stamp, then `orchestratorRunIdOf`). Spec 8 runs, step messages, health checks and intermediate hops are not gated. Both coalesce the orchestrator messages that queue behind a running delivery, and both resolve an unstamped orchestrator message's spec version from the run (see [An unstamped message](#an-unstamped-message)).
+Both declare the fence, rate limits and locks, mint spec 11 runs by default (`WORKFLOW_SPEC_VERSION=8` opts out), and serialize a spec 9 run's orchestrator deliveries by `singleOrchestratorRunIdOf` (spec 9 by stamp, then `orchestratorRunIdOf`). Spec 8 runs, step messages, health checks and intermediate hops are not gated. Both coalesce the orchestrator messages that queue behind a running delivery, and both resolve an unstamped orchestrator message's spec version from the run (see [An unstamped message](#an-unstamped-message)).
 
 | | world-local | world-postgres |
 |---|---|---|
@@ -1684,6 +1689,32 @@ A call goes ahead only within its grace of its slot (`rateGraceMs` in `@workflow
 
 What can go wrong costs capacity, never over-admission: a reservation whose `rate_created` is then refused, or whose delivery dies before the event is consumed, is a slot nobody uses. The end-of-run drain writes no `rate_created`: a finished run has nobody to wait for a slot.
 
+#### Concurrency locks (spec 11)
+
+`experimental_lock()` exists only on runs stamped at `SPEC_VERSION_LOCKS` (11). Spec 11 is capability-only on top of spec 10, as spec 10 is on top of spec 9: a spec 11 run may hold lock events and rate events, and runs on this orchestrator. `mintedSpecVersion` returns 11 only for a World that declares `inBandFence`, `rateLimits` and `locks`, and does so by default for one, and `start()` refuses a spec 11 run on a World without `locks`. As for rate limits, the World decides whether a run may call it: the primitive (`createLock` in `workflow/lock.ts`) throws before drawing an id only on a run below spec 9, and on a spec 9 or 10 run it queues the call, the World refuses its `lock_created` (400), and the run fails with `lockSpecVersionMessage` on every replay alike.
+
+The QuickJS engine implements it the same way. The guest shim checks the call on the host (`resolveLockCall`, behind the same spec 9 gate) before drawing an id, the call and its release are `lock` and `lock_release` pending ops that dispatch writes in-band, unbatched, with the node engine's error mapping, and the entrypoint asks for a waiting call's slot by the rules below, wrapping the same writer's `onLockHandoffs` to note the handoffs to its own calls.
+
+One call is one `lock_<ulid>` correlation id. The workflow queues it (`LockInvocationQueueItem`), checked first by `resolveLockCall` the way the World checks it (`validateLockCall`), and the suspension writes its `lock_created` in-band through `handleSuspension`, carrying `key`, `concurrency`, `leaseTtlMs` and `creatorMessageId`. The World asks the key's lock for a slot (`decideLockAcquire` in `@workflow/world`, or the backend's own store on Vercel) and commits what it decided in place of the request:
+
+| Committed | Meaning | What the orchestrator does |
+|---|---|---|
+| `lock_acquired` with `fencingToken`, `heldAt`, `leaseExpiresAt` | held now | continues the pass (`resolvedLockCorrelationIds`); the call resolves with its slot |
+| `lock_failed` (`reason: 'waitlist-full'`) | the key already has `MAX_LOCK_WAITERS` (100,000) waiting | continues the pass; the call rejects with `LockWaitlistFullError` |
+| `lock_created` with `retryAt` | queued | treats the call as an open wait |
+
+A waiting call is an open wait in `openWaits` (`kind: 'lock'`) until its `lock_acquired` or `lock_failed`. Its `resumeAt` is the World's `retryAt`, which is only a backstop: unlike a sleep, the wait may end before it, whenever a slot is handed to it. So a lock wait's due-ness is not its `resumeAt` (`dueWaits` with `lockDue`). Each delivery asks once for every waiting lock call's slot, whatever its backstop, because a handoff from another run arrives as a plain wake of this run that says nothing about which call it is for. The ask is a `lock_acquired` naming the call's `lock_created` by slot (`createdSlot`, in `acquireLock`). The World commits `lock_acquired` once the call holds a slot, `lock_failed` if its entry ended (for example `expired` or `reclaimed`; the call rejects with `LockLostError`), or refuses with a 425 `TooEarlyError` carrying the next `retryAt` while it still waits. After a 425 the delivery does not ask for that call again before that time (`lockNotBeforeMs`), and arms its timer for it; a delivery that has just written the call's `lock_created` has its `retryAt` already and does not ask before it either. A slot that one of this delivery's own writes handed to one of its own calls is asked for at once (`ownLockHandoffs`). An `EntityConflictError` (already acquired) reloads the log, and a lock refusal code (`LOCK_REFUSAL_CODES`, `isLockRefusal`) fails the run with a `FatalError`, since every replay would write the same request.
+
+A lock call's backstop timer is armed like a rate call's, not a sleep's: it is known only once its `lock_created` commits, so every delivery that sees the call open may arm it (`schedulesWaitTimer`), each call its own chain (`lock:<correlationId>`), and its delay rounds up like a sleep's (`waitTimerDelaySeconds`), with no early wake. The backstop comes from `lockBackstopMs` in `@workflow/world`: `LOCK_NEAR_HEAD_BACKSTOP_MS` (65 s) for a waiter within twice its concurrency of the head, a little over the grant grace (`LOCK_GRANT_GRACE_MS`, 60 s) so a waiter whose wake was lost comes for its grant before the grace can send the grant back to the queue; 5 minutes, rising by 5 minutes for every 1,000 places back up to an hour, further back; and, for a waiter within its concurrency of the head, at most 1 s past the earliest lease on the key that runs out.
+
+Every write that hands a slot to a waiting call returns the handoffs: `EventResult.lockHandoffs` on a committed write, or `TooEarlyError.lockHandoffs` on a refused claim whose housekeeping still handed slots on. The World has no queue to wake those runs, so the writing runtime does: `InBandWriter.onLockHandoffs` passes them to `publishLockHandoffWakes` (`runtime/lock-wake.ts`), which sends one wake per other run to its workflow queue, pinned to its deployment and stamped spec 11, with no idempotency key, like every spec 9 orchestrator wake. A wake that can't be published is logged, not thrown: the waiter's backstop finds the grant, which the World keeps for it until then. A handoff to the writing run itself is not published but claimed in this delivery, as above. The wakes go out before the delivery acknowledges (`sendOwedMessages` awaits them), and under `waitUntil`.
+
+`slot.release()` queues a `LockReleaseInvocationQueueItem` under the call's correlation id, and the suspension writes `lock_released` with the slot's `fencingToken`. The World releases by token (`decideLockRelease`) and commits `released` and `leaseExpired`; the call resolves off that committed event, and the pass continues under its own key (`<correlationId>#released`), since the acquire may already have continued one. A second `release()` returns the first one's promise and writes nothing. The slot's disposer, on the VM's `Symbol.asyncDispose` and on `Symbol.for('Symbol.asyncDispose')` for code compiled without it, calls the same release, so `await using` writes one `lock_released` at the end of the block.
+
+When a run ends, the World closes every lock call it made (`decideLockClose`, `reclaimed`), freeing its slots and its places in queues, and returns the handoffs that made on the terminal write. So the end-of-run drain writes no `lock_created` and no `lock_released`: a finished run has nobody to hold a slot, and its World gives them back. A run ended out of band (`run.cancel()`) is reclaimed the same way, but that write does not go through an in-band writer, so the waiters it hands slots to claim them at their backstops.
+
+Lock writes are never batched. The in-band writer sends each one on its own turn, and world-vercel refuses lock events in `createBatch`: the backend's batch decides rate events (`rateEventsInBatch`) but not lock events. The resolution of a lock call, or of its release, is a `step`-kind delivery barrier, as for rate calls. A logged lock event for another key, or a `lock_released` under another token, fails the run as a replay divergence.
+
 ### The live event feed and polling
 
 A spec 9 run has one orchestrator delivery at a time, but more than one writer: background steps, `resumeHook()` and `run.cancel()` all write out-of-band ([Out-of-band writers](#out-of-band-writers)). Each also sends a wake, but a wake for a run whose delivery is still running is folded into that delivery or queued behind it ([Queue topology](#queue-topology-handoffs-and-rotation)).
@@ -2017,7 +2048,8 @@ Keys make a duplicate harmless, not free: without ownership every delivery of a 
 ### Other decisions
 
 - **Spec 9 is the default on fenced Worlds.** Spec 9 shipped opt-in, and is now the default for new runs on Worlds that declare `capabilities.inBandFence` (Vercel, Local, Postgres). `WORKFLOW_SPEC_VERSION=8` opts out, and a World without the fence keeps minting 8. Minting only reads `WORKFLOW_SPEC_VERSION`, and events route by each run's own spec (see [How new runs get their version](#how-new-runs-get-their-version)). Every e2e lane runs the default, and spec 8 stays covered for backwards compatibility by required spec 8 lanes (`e2e-vercel-spec8`, `e2e-local-spec8`), spec 8 cells in the event-log race repro, and spec 8 world-testing suites.
-- **Spec 10 is the default on Worlds with rate limits.** A World that declares both `capabilities.inBandFence` and `capabilities.rateLimits` (Vercel, Local, Postgres) mints spec 10 by default, so `experimental_rateLimit()` works without setting `WORKFLOW_SPEC_VERSION`. Spec 9 is minted by default only on a World that declares the fence but not rate limits, or when `WORKFLOW_SPEC_VERSION=9` asks for it. Every e2e lane runs spec 10; the spec 8 lanes are unchanged.
+- **Spec 10 is the default on Worlds with rate limits.** A World that declares both `capabilities.inBandFence` and `capabilities.rateLimits` (Vercel, Local, Postgres) mints spec 10 by default, so `experimental_rateLimit()` works without setting `WORKFLOW_SPEC_VERSION`. Spec 9 is minted by default only on a World that declares the fence but not rate limits, or when `WORKFLOW_SPEC_VERSION=9` asks for it.
+- **Spec 11 is the default on Worlds with locks.** A World that declares `capabilities.inBandFence`, `capabilities.rateLimits` and `capabilities.locks` (Vercel, Local, Postgres) mints spec 11 by default, so `experimental_lock()` works without setting `WORKFLOW_SPEC_VERSION`. `locks` without `rateLimits` mints no spec 11 runs: each capability-only version builds on the one below it. Every e2e lane runs spec 11; the spec 8 lanes are unchanged.
 - **A separate linger for hooks alone.** A run waiting only on open hooks lingers for `WORKFLOW_ORCHESTRATOR_HOOK_LINGER_MS`, one with an open background step for `WORKFLOW_ORCHESTRATOR_LINGER_MS` (both 5 s by default, the hook window never longer); each payload restarts the window, so a burst of resumes stays on one warm invocation. A burst-aware policy (linger on hooks only after a recent `hook_received`) was not needed (see [An open hook keeps every invocation lingering](#an-open-hook-keeps-every-invocation-lingering)).
 - **Linger only while the feed is live.** A delivery lingers only while its live feed is up, and feed trouble ends the linger at once; a World without `events.subscribe` never lingers.
 - **The engines treat a refused item in a creation batch differently, on purpose.** QuickJS sends a message for every step past the inline cap that no batch reported, since it cannot tell a refused creation from a single write's, so a refused step creation stops its pass. node sends messages only for creations it saw committed, so it leaves a non-transient refusal to the next replay. Transient refusals fail the delivery on both.

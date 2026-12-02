@@ -1,0 +1,31 @@
+---
+title: lock-lost
+description: An experimental_lock() call's place ended before it held a slot.
+type: troubleshooting
+summary: Handle LockLostError when a lock call ends before it holds a slot.
+prerequisites:
+  - /docs/api-reference/workflow/lock
+related:
+  - /docs/foundations/concurrency-locks
+  - /docs/api-reference/workflow/lock
+---
+
+This error is thrown by [`experimental_lock()`](/docs/api-reference/workflow/lock) when the call's place on the key ended before the workflow held its slot. It is rare. The call holds nothing, and the slot it would have had went to the next waiting call.
+
+## Error message
+
+```text
+Lock "<key>" was lost before it was held (<reason>)
+```
+
+## Why this happens
+
+The World ended the call before the run could claim its slot:
+
+- **`expired`**: the call's lease ran out before the run claimed the slot, for example after the run was delayed for longer than the lease.
+- **`reclaimed`**: the call's run ended, which releases every lock call it made.
+
+## How to fix it
+
+- Catch it with `LockLostError.is(error)` from `workflow/errors` and call `experimental_lock()` again, or report the work. `error.key` is the lock's key, and `error.reason` says why the call ended.
+- Use a longer `lease` if runs on your World can be delayed for longer than it.
