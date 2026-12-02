@@ -31,6 +31,7 @@ import {
   RETENTION_ATTRIBUTE,
   ROOT_RUN_ID_ATTRIBUTE,
   resolveQueueNamespace,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_ATTRIBUTES,
@@ -108,6 +109,7 @@ import {
 import { safeWaitUntil, waitedUntil } from './wait-until.js';
 import {
   assertWorldSupportsInBandFence,
+  assertWorldSupportsLocks,
   assertWorldSupportsRateLimits,
   assertWorldSupportsRuntimeProtocol,
 } from './world-compatibility.js';
@@ -1044,6 +1046,9 @@ export async function start<TArgs extends unknown[], TResult>(
       if (world.specVersion >= SPEC_VERSION_RATE_LIMITS) {
         assertWorldSupportsRateLimits(world);
       }
+      if (world.specVersion >= SPEC_VERSION_LOCKS) {
+        assertWorldSupportsLocks(world);
+      }
       if (startHook) {
         span?.setAttributes(Attribute.WorkflowStartHook(true));
         // The calling World writes `run_created`, so it must admit too. A
@@ -1308,6 +1313,9 @@ export async function start<TArgs extends unknown[], TResult>(
       // record a run that may write them.
       if (specVersion >= SPEC_VERSION_RATE_LIMITS) {
         assertWorldSupportsRateLimits(world);
+      }
+      if (specVersion >= SPEC_VERSION_LOCKS) {
+        assertWorldSupportsLocks(world);
       }
       span?.setAttributes({
         ...Attribute.WorkflowRunSpecVersion(specVersion),

@@ -4,6 +4,8 @@ import {
   EncryptionKeyLookupError,
   FatalError,
   HookConflictError,
+  LockLostError,
+  LockWaitlistFullError,
   RateLimitMaxWaitError,
   RetryableError,
   RUN_ERROR_CODES,
@@ -4930,6 +4932,27 @@ describe('Workflow error serialization', () => {
     expect(hydrated.stage).toBe('admission');
     expect(hydrated.message).toBe(error.message);
     expect((hydrated.cause as Error).message).toBe('gateway timed out');
+  });
+
+  it('should round-trip the lock errors preserving the key and reason', async () => {
+    const full = (await roundTrip(
+      new LockWaitlistFullError('stripe:acct')
+    )) as LockWaitlistFullError;
+    expect(full).toBeInstanceOf(LockWaitlistFullError);
+    expect(full).toMatchObject({
+      name: 'LockWaitlistFullError',
+      key: 'stripe:acct',
+    });
+    const lost = (await roundTrip(
+      new LockLostError('stripe:acct', 'expired')
+    )) as LockLostError;
+    expect(lost).toBeInstanceOf(LockLostError);
+    expect(lost).toMatchObject({
+      name: 'LockLostError',
+      key: 'stripe:acct',
+      reason: 'expired',
+    });
+    expect(LockLostError.is(lost)).toBe(true);
   });
 
   it('should round-trip RateLimitMaxWaitError preserving the key and slot', async () => {
