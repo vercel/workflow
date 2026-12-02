@@ -4,6 +4,7 @@ import {
   clampViewportToRoot,
   computeOffscreenMarkers,
   computeSpanDelta,
+  computeSpanFocusViewport,
   computeSpanMarkers,
   computeSpanSegments,
   computeTimeMarkers,
@@ -212,6 +213,59 @@ describe('computeSpanSegments (rate)', () => {
         rateSpan({ startMs: 1_000, endMs: 1_000, status: 'acquired' })
       )
     ).toEqual([]);
+  });
+});
+
+describe('computeSpanFocusViewport', () => {
+  it('gives a 0ms span in a long trace a context window instead of slamming to max zoom', () => {
+    const start = 1_796_187_600_000;
+    const duration = 27 * 60 * 1000;
+    const root = { startTime: start, endTime: start + duration, duration };
+
+    const viewport = computeSpanFocusViewport(
+      start + 366,
+      start + 366,
+      root,
+      1
+    );
+    const viewDuration = viewport.end - viewport.start;
+
+    expect(viewDuration).toBe(10_000);
+    expect(viewDuration).toBeGreaterThan(1);
+    expect(viewDuration).toBeLessThan(duration);
+    expect(viewport.start).toBe(start);
+  });
+
+  it('gives a 0ms span in a medium trace 5% of root duration', () => {
+    const start = 1_000_000;
+    const duration = 2_280;
+    const root = { startTime: start, endTime: start + duration, duration };
+
+    const viewport = computeSpanFocusViewport(
+      start + 1_000,
+      start + 1_000,
+      root,
+      1
+    );
+
+    expect(viewport.end - viewport.start).toBeCloseTo(114, 5);
+  });
+
+  it('keeps the full root extent for spans covering over 80% of the trace', () => {
+    const root = { startTime: 0, endTime: 10_000, duration: 10_000 };
+
+    expect(computeSpanFocusViewport(0, 9_000, root, 1)).toEqual({
+      start: 0,
+      end: 10_000,
+    });
+  });
+
+  it('pads ordinary spans to 1.4x their duration', () => {
+    const root = { startTime: 0, endTime: 10_000, duration: 10_000 };
+    const viewport = computeSpanFocusViewport(4_000, 5_000, root, 1);
+
+    expect(viewport.start).toBe(3_800);
+    expect(viewport.end).toBe(5_200);
   });
 });
 

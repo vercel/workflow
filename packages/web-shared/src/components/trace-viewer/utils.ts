@@ -90,6 +90,44 @@ export function clampViewportToRoot(
   return { start, end: start + duration };
 }
 
+/**
+ * Compute the target viewport when focusing on a selected span.
+ *
+ * A span covering most of the trace resets to the full root extent. A zero- or
+ * sub-millisecond span (such as an immediate rate-limit acquisition or hook
+ * event) is given a surrounding context window rather than slamming straight
+ * into `minViewportMs`, so both zoom-in and zoom-out controls remain responsive.
+ */
+export function computeSpanFocusViewport(
+  spanStart: number,
+  spanEnd: number,
+  root: RootBounds,
+  minViewportMs: number
+): ViewportRange {
+  const spanDuration = Math.max(0, spanEnd - spanStart);
+
+  if (spanDuration > root.duration * 0.8) {
+    return { start: root.startTime, end: root.endTime };
+  }
+
+  const minFocusDuration = Math.min(
+    root.duration,
+    Math.max(minViewportMs * 10, Math.min(root.duration * 0.05, 10_000))
+  );
+  const paddedDuration = Math.max(spanDuration * 1.4, minFocusDuration);
+  const center = (spanStart + spanEnd) / 2;
+
+  return clampViewportToRoot(
+    {
+      start: center - paddedDuration / 2,
+      end: center + paddedDuration / 2,
+    },
+    root.startTime,
+    root.endTime,
+    minViewportMs
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Wheel gestures: shared between the timeline and the minimap
 // ---------------------------------------------------------------------------

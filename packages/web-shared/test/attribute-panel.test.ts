@@ -127,4 +127,21 @@ describe('AttributePanel row ordering', () => {
     expect(markup).toContain('Acquire At');
     expect(markup).toContain('Expires At');
   });
+
+  it('renders the Error card with a clickable docs link for failed rate spans', () => {
+    const markup = render({
+      rateId: 'rate_01KSG94DWMWZRQBK04D3GS2CAQ',
+      key: 'sms-maxwait-fail-demo1',
+      reason: 'max_wait',
+      error: {
+        message:
+          'Rate limit "sms-maxwait-fail-demo1" has no slot within the call\'s maxWait\n╰▶ docs: https://workflow-sdk.dev/docs/errors/rate-limit-max-wait',
+      },
+    });
+
+    expect(markup).toContain('Copy error');
+    expect(markup).toContain(
+      'href="https://workflow-sdk.dev/docs/errors/rate-limit-max-wait"'
+    );
+  });
 });

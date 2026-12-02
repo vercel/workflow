@@ -161,6 +161,27 @@ const parseOptionalDate = (value: unknown): Date | undefined => {
   return Number.isNaN(date.getTime()) ? undefined : date;
 };
 
+const RATE_LIMIT_MAX_WAIT_DOCS_URL =
+  'https://workflow-sdk.dev/docs/errors/rate-limit-max-wait';
+
+function buildRateFailedError(params: {
+  key?: string;
+  acquireAt?: Date;
+  reason?: string;
+}): { message: string } {
+  const { key, acquireAt, reason } = params;
+  const target = key ? `Rate limit "${key}"` : 'Rate limit';
+  if (reason === 'max_wait') {
+    const slot = acquireAt ? ` (next slot at ${acquireAt.toISOString()})` : '';
+    return {
+      message: `${target} has no slot within the call's maxWait${slot}\n╰▶ docs: ${RATE_LIMIT_MAX_WAIT_DOCS_URL}`,
+    };
+  }
+  return {
+    message: reason ? `${target} failed (${reason})` : `${target} failed`,
+  };
+}
+
 export const rateEventsToRateEntity = (
   events: Event[]
 ): {
@@ -177,6 +198,7 @@ export const rateEventsToRateEntity = (
   completedAt?: Date;
   lateWakes?: number;
   reason?: string;
+  error?: { message: string };
   specVersion?: number;
 } | null => {
   if (events.length === 0) {
@@ -272,6 +294,11 @@ export const rateEventsToRateEntity = (
     ? (getEventTimestamp(terminalEvent) ?? terminalEvent.createdAt)
     : undefined;
 
+  const error =
+    status === 'failed'
+      ? buildRateFailedError({ key, acquireAt, reason })
+      : undefined;
+
   return {
     rateId: anchorEvent.correlationId ?? '',
     runId: anchorEvent.runId,
@@ -286,6 +313,7 @@ export const rateEventsToRateEntity = (
     ...(completedAt !== undefined ? { completedAt } : {}),
     ...(lateWakes !== undefined ? { lateWakes } : {}),
     ...(reason !== undefined ? { reason } : {}),
+    ...(error !== undefined ? { error } : {}),
     ...(anchorEvent.specVersion !== undefined
       ? { specVersion: anchorEvent.specVersion }
       : {}),

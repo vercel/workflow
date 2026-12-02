@@ -259,7 +259,13 @@ describe('buildTrace', () => {
       status: 'failed',
       reason: 'max_wait',
       lateWakes: 2,
+      error: {
+        message: expect.stringContaining(
+          'https://workflow-sdk.dev/docs/errors/rate-limit-max-wait'
+        ),
+      },
     });
+    expect(waited.attributes.data).not.toHaveProperty('error');
 
     const open = rateSpans[3];
     expect(otelTimeToMs(open.startTime)).toBe(BASE_TIME + 6000);
