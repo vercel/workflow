@@ -1522,7 +1522,8 @@ describe.concurrent('e2e', () => {
 
   // `start({ runtime })` picks the engine for one run and takes precedence
   // over the runner's WORKFLOW_VM, which each lane of the engine matrix sets.
-  // So every lane runs one case on its own engine and one on the other.
+  // So every lane runs one case on its own engine and one on the other. The
+  // workflow reports the engine it ran on (QuickJS has no `Intl`).
   testJsOnly.each(['node', 'quickjs'] as const)(
     'start() runtime option: %s',
     { timeout: 60_000 },
