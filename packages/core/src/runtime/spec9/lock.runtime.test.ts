@@ -26,7 +26,7 @@ import { setWorld } from '../world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
-const ENGINES = ['node'] as const;
+const ENGINES = ['node', 'quickjs'] as const;
 
 const header = `const lock = globalThis[Symbol.for("WORKFLOW_LOCK")];`;
 
