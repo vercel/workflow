@@ -58,6 +58,7 @@ import {
 } from 'quickjs-wasi';
 import seedrandom from 'seedrandom';
 import { monotonicFactory } from 'ulid';
+import type { LockOptions } from '../lock.js';
 import { runtimeLogger } from '../logger.js';
 import type { RateLimitOptions } from '../rate-limit.js';
 import { createSeededNanoid } from '../seeded-nanoid.js';
@@ -65,6 +66,10 @@ import { decompress } from '../serialization/compression.js';
 import type { DecryptionKey } from '../serialization/encryption.js';
 import { decrypt } from '../serialization/encryption.js';
 import { formatSerializationError } from '../serialization/errors.js';
+import {
+  lockSpecVersionMessage,
+  resolveLockCall,
+} from '../workflow/lock-call.js';
 import {
   rateLimitSpecVersionMessage,
   resolveRateLimitCall,
@@ -174,6 +179,39 @@ export interface PendingRate {
   createdSlot?: number;
 }
 
+/** One `experimental_lock()` call (`lock_<ulid>`). */
+export interface PendingLock {
+  type: 'lock';
+  correlationId: string;
+  key: string;
+  concurrency: number;
+  leaseTtlMs: number;
+  /** Whether the call's `lock_created` (or what the World committed in its place) is in the log. */
+  hasCreatedEvent: boolean;
+  /**
+   * ISO string of the call's backstop, once the VM has read its waiting
+   * `lock_created` (`retryAt`): the call is then an open wait until its
+   * `lock_acquired` or `lock_failed`.
+   */
+  retryAt?: string;
+  /** The log slot of that `lock_created`, which its `lock_acquired` names. */
+  createdSlot?: number;
+}
+
+/**
+ * The release of a held `experimental_lock()` slot: `lock_released` under
+ * the call's correlation id. Keyed apart from the call's own op and resolver
+ * (`lock_release:<id>`, see `__pendingKey`).
+ */
+export interface PendingLockRelease {
+  type: 'lock_release';
+  correlationId: string;
+  key: string;
+  fencingToken: number;
+  /** Whether the `lock_released` is in the log. */
+  hasCreatedEvent: boolean;
+}
+
 export interface PendingHook {
   type: 'hook';
   correlationId: string;
@@ -242,6 +280,8 @@ export type PendingOperation =
   | PendingStep
   | PendingWait
   | PendingRate
+  | PendingLock
+  | PendingLockRelease
   | PendingHook
   | PendingAttribute
   | PendingHookDispose;
@@ -377,10 +417,16 @@ globalThis.__pending = new Map();
 // __releasedCids lists released ids until the host drains it at the next
 // collection, so it can evict their cached serialized bytes.
 globalThis.__releasedCids = [];
-// A hook and its hook_dispose op share a correlationId; every other op
-// owns its id.
+// A hook and its hook_dispose op share a correlationId, as do a lock call
+// and the release of its slot; every other op owns its id.
 globalThis.__pendingKey = function(correlationId, type) {
-  return type === "hook_dispose" ? "hook_dispose:" + correlationId : correlationId;
+  return type === "hook_dispose" || type === "lock_release" ? type + ":" + correlationId : correlationId;
+};
+// The key an op's resolver is registered under: its correlation id, but for
+// a lock release, which has its own (the call's resolver is gone by then,
+// and a lock_released must not read as a re-scan of the call's terminal).
+globalThis.__resolverKey = function(correlationId, type) {
+  return type === "lock_release" ? "lock_release:" + correlationId : correlationId;
 };
 globalThis.__pushPending = function(op) {
   globalThis.__pending.set(globalThis.__pendingKey(op.correlationId, op.type), op);
@@ -404,8 +450,8 @@ globalThis.__releasePending = function(op) {
 globalThis.__releaseIfSettled = function(op) {
   if (
     op.hasCreatedEvent &&
-    (op.type === "step" || op.type === "wait" || op.type === "rate" || op.type === "attribute") &&
-    !globalThis.__resolvers[op.correlationId]
+    (op.type === "step" || op.type === "wait" || op.type === "rate" || op.type === "lock" || op.type === "lock_release" || op.type === "attribute") &&
+    !globalThis.__resolvers[globalThis.__resolverKey(op.correlationId, op.type)]
   ) {
     globalThis.__releasePending(op);
   }
@@ -792,6 +838,81 @@ globalThis.__rateDivergence = function(message) {
   var err = new Error("Replay divergence: " + message);
   err.name = "ReplayDivergenceError";
   globalThis.__workflowError = { message: err.message, stack: err.stack || "", name: err.name, value: err };
+};
+
+// experimental_lock(): one call is one lock_<ulid> id. The call is checked on
+// the host (__resolveLockCall) the way the node:vm engine checks it, before
+// an id is drawn. It settles on the event the World committed for it (see
+// processEvents): lock_acquired resolves with the held slot, lock_failed
+// rejects, and a waiting lock_created leaves it pending until the slot is
+// handed to it. The slot's release() writes lock_released under the same id,
+// with its own op and resolver ("lock_release:<id>").
+globalThis.__resolveLockCall = function() {
+  return JSON.stringify({ error: { name: "Error", message: "experimental_lock() cannot be called at module scope." } });
+};
+// Calls holding a slot, from their lock_acquired until their lock_released
+// is consumed: the call's terminal is the lock_released, so its id is not
+// closed while it holds (see TERMINAL_STATE_JS on the host).
+globalThis.__locksHeld = {};
+globalThis.__lockRelease = function(correlationId, key, fencingToken) {
+  globalThis.__pushPending({
+    type: "lock_release",
+    correlationId: correlationId,
+    key: key,
+    fencingToken: fencingToken,
+    hasCreatedEvent: false,
+  });
+  return new Promise(function(resolve, reject) {
+    globalThis.__registerResolver(globalThis.__resolverKey(correlationId, "lock_release"), resolve, reject);
+  });
+};
+globalThis.__lockSlot = function(correlationId, call, held) {
+  var released;
+  var releaseOnce = function() {
+    if (!released) released = globalThis.__lockRelease(correlationId, call.key, held.fencingToken);
+    return released;
+  };
+  var slot = {
+    key: call.key,
+    concurrency: call.concurrency,
+    fencingToken: held.fencingToken,
+    leaseExpiresAt: new Date(held.leaseExpiresAt),
+    release: releaseOnce,
+  };
+  // await using looks the disposer up on Symbol.asyncDispose, and code
+  // compiled for runtimes without it on Symbol.for("Symbol.asyncDispose").
+  var dispose = function() {
+    return releaseOnce().then(function() {});
+  };
+  var forSymbol = Symbol.for("Symbol.asyncDispose");
+  Object.defineProperty(slot, forSymbol, { value: dispose });
+  if (typeof Symbol.asyncDispose === "symbol" && Symbol.asyncDispose !== forSymbol) {
+    Object.defineProperty(slot, Symbol.asyncDispose, { value: dispose });
+  }
+  return slot;
+};
+globalThis[Symbol.for("WORKFLOW_LOCK")] = function(key, options) {
+  var call = __rateJsonParse(globalThis.__resolveLockCall(key, options));
+  if (call.error) {
+    var Ctor = call.error.name === "TypeError" ? TypeError : call.error.name === "RangeError" ? RangeError : Error;
+    return Promise.reject(new Ctor(call.error.message));
+  }
+  var correlationId = "lock_" + globalThis.__generateUlid();
+  globalThis.__pushPending({
+    type: "lock",
+    correlationId: correlationId,
+    key: call.key,
+    concurrency: call.concurrency,
+    leaseTtlMs: call.leaseTtlMs,
+    hasCreatedEvent: false,
+  });
+  return new Promise(function(resolve, reject) {
+    globalThis.__registerResolver(
+      correlationId,
+      function(held) { resolve(globalThis.__lockSlot(correlationId, call, held)); },
+      reject
+    );
+  });
 };
 
 // Response/Request polyfills — .json()/.text()/.arrayBuffer() are useStep
@@ -2127,6 +2248,42 @@ export async function startQuickJSWorkflow(
         vm.setProp(vm.global, '__resolveRateLimitCall', fnHandle);
       },
     },
+    {
+      // experimental_lock(): checks the call exactly as the node:vm engine
+      // does (`resolveLockCall`), and answers with the call as its
+      // `lock_created` carries it, or the error to reject with. Only the
+      // single orchestrator drives lock calls; whether the run is at spec 11
+      // is the World's to say (see `createLock`).
+      name: '__resolveLockCall',
+      fn: (vm) => (keyHandle, optionsHandle) => {
+        const answer = (value: unknown) =>
+          vm.newString(JSON.stringify(value)) as never;
+        const runSpecVersion = options.workflowRun.specVersion;
+        if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+          return answer({
+            error: {
+              name: 'Error',
+              message: lockSpecVersionMessage(runSpecVersion),
+            },
+          });
+        }
+        try {
+          const call = resolveLockCall(
+            vm.dump(keyHandle) as string,
+            vm.dump(optionsHandle) as LockOptions | undefined
+          );
+          return answer(call);
+        } catch (err) {
+          const error = err as Error;
+          return answer({
+            error: { name: error.name, message: error.message },
+          });
+        }
+      },
+      install: (vm, fnHandle) => {
+        vm.setProp(vm.global, '__resolveLockCall', fnHandle);
+      },
+    },
   ];
 
   if (options.existingSnapshot) {
@@ -3144,6 +3301,148 @@ async function processEvents(
         markCreated(vm, cidJs, 'rate');
         break;
       }
+      case 'lock_created':
+      case 'lock_acquired':
+      case 'lock_failed': {
+        // experimental_lock(): the call settles on the event the World
+        // committed for it, in log order, as a rate limit call does. A
+        // waiting lock_created records its backstop and slot on the call's
+        // op, so the entrypoint treats it as an open wait; lock_acquired
+        // resolves the call with its slot, lock_failed rejects it.
+        const key = eventData?.key as string | undefined;
+        const retryAt = eventData?.retryAt as Date | string | undefined;
+        const leaseExpiresAt = eventData?.leaseExpiresAt as
+          | Date
+          | string
+          | undefined;
+        const createdSlot =
+          event.eventType === 'lock_created' && event.eventId
+            ? eventIdToSlot(event.eventId)
+            : null;
+        const outcome = vm.dump(
+          vm.evalCode(
+            `(function(){
+              var cid = ${cidJs};
+              var type = ${JSON.stringify(event.eventType)};
+              var key = ${JSON.stringify(key ?? null)};
+              var op = globalThis.__findPending(cid, "lock");
+              if (op && key !== null && op.key !== key) {
+                globalThis.__rateDivergence(type + " for " + cid + " is for lock key " + JSON.stringify(key) + ", but the current call is for " + JSON.stringify(op.key));
+                return "diverged";
+              }
+              if (type === "lock_created") {
+                var at = ${JSON.stringify(retryAt === undefined ? null : new Date(retryAt).toISOString())};
+                if (op && at !== null) {
+                  op.retryAt = at;
+                  op.createdSlot = ${JSON.stringify(createdSlot)};
+                }
+                return "pending";
+              }
+              var callKey = key !== null ? key : (op ? op.key : "");
+              var settle;
+              if (type === "lock_acquired") {
+                var token = ${JSON.stringify(eventData?.fencingToken ?? null)};
+                var lease = ${JSON.stringify(leaseExpiresAt === undefined ? null : new Date(leaseExpiresAt).toISOString())};
+                if (token === null || lease === null) {
+                  globalThis.__rateDivergence("lock_acquired for " + cid + " carries no fencing token or lease");
+                  return "diverged";
+                }
+                settle = { kind: "resolve_value", value: { fencingToken: token, leaseExpiresAt: lease }, held: true };
+              } else {
+                var reason = ${JSON.stringify((eventData?.reason as string | undefined) ?? null)};
+                var err;
+                if (reason === "waitlist-full") {
+                  var FullCls = globalThis[Symbol.for('@workflow/errors//LockWaitlistFullError')];
+                  if (typeof FullCls === 'function') {
+                    err = new FullCls(callKey);
+                  } else {
+                    err = new Error('Lock ' + JSON.stringify(callKey) + ' has too many calls waiting for it already');
+                    err.name = 'LockWaitlistFullError';
+                    err.key = callKey;
+                  }
+                } else {
+                  var LostCls = globalThis[Symbol.for('@workflow/errors//LockLostError')];
+                  if (typeof LostCls === 'function') {
+                    err = new LostCls(callKey, reason);
+                  } else {
+                    err = new Error('Lock ' + JSON.stringify(callKey) + ' was lost before it was held (' + reason + ')');
+                    err.name = 'LockLostError';
+                    err.key = callKey;
+                    err.reason = reason;
+                  }
+                }
+                settle = { kind: "reject_value", value: err };
+              }
+              var resolver = globalThis.__resolvers[cid];
+              if (resolver) {
+                delete globalThis.__resolvers[cid];
+                if (settle.held) globalThis.__locksHeld[cid] = true;
+                if (settle.kind === "resolve_value") resolver.resolve(settle.value); else resolver.reject(settle.value);
+                return "settled";
+              }
+              if (!${JSON.stringify(isConsumedTerminal(cid, getLastUlid()))}) {
+                // No resolver yet, so buffer (see step_completed above).
+                if (settle.held) globalThis.__locksHeld[cid] = true;
+                globalThis.__terminalBuffer[cid] = settle;
+              }
+              return "unsettled";
+            })()`
+          )
+        ) as 'diverged' | 'pending' | 'settled' | 'unsettled';
+        if (outcome === 'settled' || outcome === 'diverged') {
+          resolved = true;
+          let b: number;
+          do {
+            b = vm.executePendingJobs();
+          } while (b > 0);
+        }
+        markCreated(vm, cidJs, 'lock');
+        break;
+      }
+      case 'lock_released': {
+        // The release of a held slot settles on its own resolver
+        // (`lock_release:<id>`), with what the World recorded.
+        const fencingToken = eventData?.fencingToken as number | undefined;
+        const outcome = vm.dump(
+          vm.evalCode(
+            `(function(){
+              var cid = ${cidJs};
+              var rkey = "lock_release:" + cid;
+              var token = ${JSON.stringify(fencingToken ?? null)};
+              var op = globalThis.__findPending(cid, "lock_release");
+              if (op && op.fencingToken !== token) {
+                globalThis.__rateDivergence("lock_released for " + cid + " gives back token " + token + ", but the call holds " + op.fencingToken);
+                return "diverged";
+              }
+              if (globalThis.__resolvers[cid]) {
+                globalThis.__rateDivergence("Unexpected event type for lock call " + cid + ' "lock_released"');
+                return "diverged";
+              }
+              var value = {
+                released: ${JSON.stringify((eventData?.released as boolean | undefined) ?? true)},
+                leaseExpired: ${JSON.stringify((eventData?.leaseExpired as boolean | undefined) ?? false)},
+              };
+              var resolver = globalThis.__resolvers[rkey];
+              if (resolver) {
+                delete globalThis.__resolvers[rkey];
+                delete globalThis.__locksHeld[cid];
+                resolver.resolve(value);
+                return "settled";
+              }
+              return "unsettled";
+            })()`
+          )
+        ) as 'diverged' | 'settled' | 'unsettled';
+        if (outcome === 'settled' || outcome === 'diverged') {
+          resolved = true;
+          let b: number;
+          do {
+            b = vm.executePendingJobs();
+          } while (b > 0);
+        }
+        markCreated(vm, cidJs, 'lock_release');
+        break;
+      }
       case 'attr_set': {
         // Only workflow-written attribute events resolve a pending
         // setAttributes() promise; step/system writers share no
@@ -3675,12 +3974,32 @@ interface TerminalInertBatch {
  * the ULID scheme) is not reflected, and its terminal is recorded in
  * `__unreflectedTerminals` until it is (see endTerminalInertBatch).
  */
+/**
+ * Guest expression: the key the resolver of pending op `p` is registered
+ * under (see `__resolverKey` in the bootstrap). Spelled out rather than
+ * calling it, so host code also reads a VM restored from a snapshot whose
+ * bootstrap predates it.
+ */
+const RESOLVER_KEY_JS =
+  'p.type === "lock_release" ? "lock_release:" + p.correlationId : p.correlationId';
+
 const TERMINAL_STATE_JS = `
-  var re = /^(step|wait|rate|attr|hook)_([0-9A-HJKMNP-TV-Z]{26})$/;
+  var re = /^(step|wait|rate|lock|attr|hook)_([0-9A-HJKMNP-TV-Z]{26})$/;
   function reflected(cid) {
     var m = re.exec(cid);
     if (!m) return false;
     var drawn = lastUlid !== null && m[2] <= lastUlid;
+    if (m[1] === "lock") {
+      // A lock call's terminal is its lock_released (or lock_failed): a call
+      // holding a slot is not closed, though its own resolver is gone.
+      if (globalThis.__locksHeld && globalThis.__locksHeld[cid]) return false;
+      if (drawn) {
+        return !globalThis.__resolvers[cid] &&
+          !globalThis.__resolvers["lock_release:" + cid];
+      }
+      var buffered = globalThis.__terminalBuffer[cid];
+      return !!buffered && !buffered.held;
+    }
     if (m[1] !== "hook") {
       return drawn ? !globalThis.__resolvers[cid] : !!globalThis.__terminalBuffer[cid];
     }
@@ -3767,7 +4086,7 @@ function endTerminalInertBatch(
  * synchronous call that draws the id.
  */
 const AWAITED_CORRELATION_ID =
-  /^(?:step|wait|rate|attr)_([0-9A-HJKMNP-TV-Z]{26})$/;
+  /^(?:step|wait|rate|lock|attr)_([0-9A-HJKMNP-TV-Z]{26})$/;
 
 /**
  * Whether the VM already consumed the terminal for this correlation id.
@@ -3861,7 +4180,7 @@ function dumpPendingOps(
     var settled = globalThis.__releasedCids;
     globalThis.__releasedCids = [];
     globalThis.__pending.forEach(function(p){
-      if (p.hasCreatedEvent && !globalThis.__resolvers[p.correlationId] && !p.abortRequested) {
+      if (p.hasCreatedEvent && !globalThis.__resolvers[${RESOLVER_KEY_JS}] && !p.abortRequested) {
         settled.push(p.correlationId);
       }
     });
@@ -3989,6 +4308,9 @@ function collectDrainOperations(
       // A finished run has nobody to wait for a slot, so the drain reserves
       // none (as the node:vm engine's terminal drain does).
       if (p.type === "rate") return false;
+      // Likewise no lock slot: the World reclaims a finished run's lock
+      // calls, so the drain asks for none and gives none back.
+      if (p.type === "lock" || p.type === "lock_release") return false;
       // Skip system hooks that were disposed before ever being created.
       if (p.type === "hook" && p.disposed) return false;
       return true;
@@ -4098,7 +4420,7 @@ function checkWorkflowState(
       const pendingOps = dumpPendingOps(
         vm,
         serde,
-        `globalThis.__pendingList().filter(function(p){return!!globalThis.__resolvers[p.correlationId] || !p.hasCreatedEvent || p.abortRequested;})`,
+        `globalThis.__pendingList().filter(function(p){return!!globalThis.__resolvers[${RESOLVER_KEY_JS}] || !p.hasCreatedEvent || p.abortRequested;})`,
         ensurePendingByteCache(vm)
       );
       if (!opts.keepAliveOnSuspend) vm.dispose();
