@@ -16,6 +16,7 @@ import { createWorkflowUrl } from '@workflow/utils';
 import {
   isLockEventType,
   isRateEventType,
+  LOCK_NEAR_HEAD_BACKSTOP_MS,
   mintedSpecVersion,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_LOCKS,
@@ -1610,11 +1611,16 @@ describe.concurrent('e2e', () => {
         results.map((r) => ({ from: r.heldAt, to: r.releasingAt })),
         1
       );
-      // Each later holder got a higher token.
+      // Each later holder got a higher token, and held soon after the one
+      // before it released: the release's handoff woke it, well before
+      // its backstop timer would have.
       const byHold = [...results].sort((a, b) => a.heldAt - b.heldAt);
       for (let i = 1; i < byHold.length; i++) {
         expect(byHold[i].fencingToken).toBeGreaterThan(
           byHold[i - 1].fencingToken
+        );
+        expect(byHold[i].heldAt - byHold[i - 1].releasingAt).toBeLessThan(
+          LOCK_NEAR_HEAD_BACKSTOP_MS / 2
         );
       }
       // At least two of the three had to wait, and claimed after a wake.
