@@ -335,6 +335,22 @@ export async function nullByteWorkflow() {
 
 //////////////////////////////////////////////////////////
 
+/**
+ * Reports which engine runs the workflow body. QuickJS has no ICU, so its
+ * `Intl` constructors throw; the `node:vm` engine formats normally.
+ */
+export async function workflowRuntimeWorkflow() {
+  'use workflow';
+  try {
+    new Intl.NumberFormat('en-US').format(1);
+    return 'node';
+  } catch {
+    return 'quickjs';
+  }
+}
+
+//////////////////////////////////////////////////////////
+
 async function stepWithMetadata() {
   'use step';
   const stepMetadata = getStepMetadata();
