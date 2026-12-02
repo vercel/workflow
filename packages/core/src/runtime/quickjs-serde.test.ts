@@ -21,6 +21,8 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import {
   HookConflictError,
+  LockLostError,
+  LockWaitlistFullError,
   RateLimitMaxWaitError,
   StreamError,
   WorkflowStartError,
@@ -256,6 +258,24 @@ describe('wire parity: guest serialize matches the reference codec', () => {
       },
     ],
     [
+      'LockWaitlistFullError',
+      `(() => { const e = new Error(${JSON.stringify(new LockWaitlistFullError('db').message)}, { cause: undefined }); e.name = "LockWaitlistFullError"; e.stack = "full-stack"; e.key = "db"; return e; })()`,
+      () => {
+        const error = new LockWaitlistFullError('db');
+        error.stack = 'full-stack';
+        return error;
+      },
+    ],
+    [
+      'LockLostError',
+      `(() => { const e = new Error(${JSON.stringify(new LockLostError('db', 'expired').message)}, { cause: undefined }); e.name = "LockLostError"; e.stack = "lost-stack"; e.key = "db"; e.reason = "expired"; return e; })()`,
+      () => {
+        const error = new LockLostError('db', 'expired');
+        error.stack = 'lost-stack';
+        return error;
+      },
+    ],
+    [
       'HookConflictError of a refused start',
       '(() => { const e = new Error(\'No run was created: workflow run "wrun_owner" already owns this hook token\\n\u2570\u25b6 docs: https://workflow-sdk.dev/err/hook-conflict\', { cause: undefined }); e.name = "HookConflictError"; e.stack = "conflict-stack"; e.token = "order:1"; e.conflictingRunId = "wrun_owner"; e.kind = "start"; return e; })()',
       () => {
@@ -387,6 +407,46 @@ describe('wire parity: reference-codec bytes revive correctly in the VM', () => 
       causeIsRangeError: true,
       causeMessage: 'too big',
     });
+  });
+
+  it('revives the experimental_lock() errors with their fields', () => {
+    const full = new LockWaitlistFullError('db');
+    full.stack = 'full-stack';
+    const lost = new LockLostError('db', 'reclaimed');
+    lost.stack = 'lost-stack';
+    expect(
+      checkInGuest(
+        referenceSerialize([full, lost]),
+        `function (errors) {
+          return errors.map(function (e) {
+            return {
+              isError: e instanceof Error,
+              name: e.name,
+              message: e.message,
+              stack: e.stack,
+              key: e.key,
+              reason: e.reason,
+            };
+          });
+        }`
+      )
+    ).toEqual([
+      {
+        isError: true,
+        name: 'LockWaitlistFullError',
+        message: full.message,
+        stack: 'full-stack',
+        key: 'db',
+      },
+      {
+        isError: true,
+        name: 'LockLostError',
+        message: lost.message,
+        stack: 'lost-stack',
+        key: 'db',
+        reason: 'reclaimed',
+      },
+    ]);
   });
 
   it('revives shared references and cycles with identity intact', () => {
