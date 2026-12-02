@@ -15,6 +15,7 @@
  */
 
 import { WorkflowRuntimeError } from '@workflow/errors';
+import { inspectValue } from '@workflow/utils/inspect-value';
 import type { WorkflowRun } from '@workflow/world';
 
 /**
@@ -67,7 +68,7 @@ export function resolveWorkflowVmForStart(
     return option as WorkflowVmMode;
   }
   throw new WorkflowRuntimeError(
-    `Invalid start() runtime option: ${JSON.stringify(option)}. ` +
+    `Invalid start() runtime option: ${inspectValue(option)}. ` +
       `Expected one of: ${WORKFLOW_VMS.join(', ')}.`
   );
 }

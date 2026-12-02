@@ -104,13 +104,18 @@ describe('resolveWorkflowVmForStart', () => {
   });
 
   it('throws WorkflowRuntimeError on unknown option values', () => {
-    for (const value of ['bogus', 'QUICKJS', '', 1, null]) {
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    for (const value of ['bogus', 'QUICKJS', '', 1, 1n, null, circular]) {
       expect(() => resolveWorkflowVmForStart(value, {})).toThrow(
         WorkflowRuntimeError
       );
     }
     expect(() => resolveWorkflowVmForStart('bogus', {})).toThrow(
-      /Invalid start\(\) runtime option: "bogus"/
+      /Invalid start\(\) runtime option: 'bogus'/
+    );
+    expect(() => resolveWorkflowVmForStart(1n, {})).toThrow(
+      /Invalid start\(\) runtime option: 1n\./
     );
   });
 

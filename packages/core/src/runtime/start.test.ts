@@ -2202,7 +2202,7 @@ async function workflow() {
           // Types forbid this, but JS callers can still pass it.
           runtime: 'bogus' as unknown as 'node',
         })
-      ).rejects.toThrow(/Invalid start\(\) runtime option: "bogus"/);
+      ).rejects.toThrow(/Invalid start\(\) runtime option: 'bogus'/);
       expect(mockEventsCreate).not.toHaveBeenCalled();
       expect(mockQueue).not.toHaveBeenCalled();
     });
