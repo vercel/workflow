@@ -114,6 +114,8 @@ export const ERROR_SLUGS = {
   HOOK_CONFLICT: 'hook-conflict',
   HOOK_FORCE_CLAIMED: 'hook-force-claimed',
   RATE_LIMIT_MAX_WAIT: 'rate-limit-max-wait',
+  LOCK_WAITLIST_FULL: 'lock-waitlist-full',
+  LOCK_LOST: 'lock-lost',
   CORRUPTED_EVENT_LOG: 'corrupted-event-log',
   REPLAY_DIVERGENCE: 'replay-divergence',
   STEP_NOT_REGISTERED: 'step-not-registered',
@@ -1037,6 +1039,66 @@ export class RateLimitMaxWaitError extends WorkflowError {
 }
 
 /**
+ * Thrown by `experimental_lock()` when the key already has as many calls
+ * waiting as it admits (100,000 per key): the call took no place in the queue.
+ */
+export class LockWaitlistFullError extends WorkflowError {
+  key: string;
+
+  constructor(key: string) {
+    super(`Lock "${key}" has too many calls waiting for it already`, {
+      slug: ERROR_SLUGS.LOCK_WAITLIST_FULL,
+    });
+    this.name = 'LockWaitlistFullError';
+    this.key = key;
+  }
+
+  static is(value: unknown): value is LockWaitlistFullError {
+    return isError(value) && value.name === 'LockWaitlistFullError';
+  }
+}
+
+/**
+ * Thrown by `experimental_lock()` when the call's place ended before it held a
+ * slot: its lease ran out before the slot was claimed, or its run was
+ * reclaimed. Rare; the call took no slot.
+ */
+export class LockLostError extends WorkflowError {
+  key: string;
+  /** Why the call ended: `expired`, `reclaimed`, `released` or `withdrawn`. */
+  reason: string;
+
+  constructor(key: string, reason: string) {
+    super(`Lock "${key}" was lost before it was held (${reason})`, {
+      slug: ERROR_SLUGS.LOCK_LOST,
+    });
+    this.name = 'LockLostError';
+    this.key = key;
+    this.reason = reason;
+  }
+
+  static is(value: unknown): value is LockLostError {
+    return isError(value) && value.name === 'LockLostError';
+  }
+}
+
+/**
+ * `WorkflowWorldError.code`s a World refuses a lock write with that never
+ * committed anything. None is a conflict: a client reading one as "already
+ * created" would take the write as committed.
+ */
+export const LOCK_REFUSAL_CODES = {
+  /** The call was already asked for with another key, concurrency or lease. */
+  REQUEST_MISMATCH: 'lock-request-mismatch',
+  /** A `lock_acquired` names a slot that holds no `lock_created` of the call. */
+  ACQUIRED_WITHOUT_CREATED: 'lock-acquired-without-lock-created',
+  /** A `lock_released` under a token the call never held. */
+  NOT_HELD: 'lock-not-held',
+  /** A lock write for a call the run never created. */
+  CALL_UNKNOWN: 'lock-call-unknown',
+} as const;
+
+/**
  * Thrown when calling `resumeHook()` or `resumeWebhook()` with a token that
  * does not match any active hook.
  *
@@ -1216,9 +1278,40 @@ export class StreamExpiredError extends WorkflowWorldError {
  * @property retryAfter - Delay in seconds before the operation can be retried.
  */
 export class TooEarlyError extends WorkflowWorldError {
-  constructor(message: string, options?: { retryAfter?: number }) {
+  /**
+   * A lock call still waiting for its slot: when to ask again, to the
+   * millisecond (`retryAfter` is in whole seconds).
+   */
+  retryAt?: Date;
+  /**
+   * Waiting lock calls the refused write still handed a slot to (its
+   * housekeeping may free one): the runtime wakes their runs.
+   */
+  lockHandoffs?: Array<{
+    runId: string;
+    correlationId: string;
+    fencingToken: number;
+    deploymentId?: string;
+    workflowName?: string;
+  }>;
+
+  constructor(
+    message: string,
+    options?: {
+      retryAfter?: number;
+      retryAt?: Date;
+      lockHandoffs?: TooEarlyError['lockHandoffs'];
+    }
+  ) {
     super(message, { retryAfter: options?.retryAfter });
     this.name = 'TooEarlyError';
+    if (options?.retryAt !== undefined) this.retryAt = options.retryAt;
+    if (
+      options?.lockHandoffs !== undefined &&
+      options.lockHandoffs.length > 0
+    ) {
+      this.lockHandoffs = options.lockHandoffs;
+    }
   }
 
   static is(value: unknown): value is TooEarlyError {
@@ -1511,6 +1604,10 @@ const HOOK_FORCE_CLAIMED_ERROR_KEY = Symbol.for(
 const RATE_LIMIT_MAX_WAIT_ERROR_KEY = Symbol.for(
   '@workflow/errors//RateLimitMaxWaitError'
 );
+const LOCK_WAITLIST_FULL_ERROR_KEY = Symbol.for(
+  '@workflow/errors//LockWaitlistFullError'
+);
+const LOCK_LOST_ERROR_KEY = Symbol.for('@workflow/errors//LockLostError');
 const RUNTIME_DECRYPTION_ERROR_KEY = Symbol.for(
   '@workflow/errors//RuntimeDecryptionError'
 );
@@ -1547,6 +1644,22 @@ if (typeof globalThis !== 'undefined') {
   if (!Object.hasOwn(globalThis, HOOK_FORCE_CLAIMED_ERROR_KEY)) {
     Object.defineProperty(globalThis, HOOK_FORCE_CLAIMED_ERROR_KEY, {
       value: HookForceClaimedError,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+  }
+  if (!Object.hasOwn(globalThis, LOCK_WAITLIST_FULL_ERROR_KEY)) {
+    Object.defineProperty(globalThis, LOCK_WAITLIST_FULL_ERROR_KEY, {
+      value: LockWaitlistFullError,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+  }
+  if (!Object.hasOwn(globalThis, LOCK_LOST_ERROR_KEY)) {
+    Object.defineProperty(globalThis, LOCK_LOST_ERROR_KEY, {
+      value: LockLostError,
       writable: false,
       enumerable: false,
       configurable: false,
