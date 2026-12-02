@@ -1,5 +1,8 @@
 # Agent instructions
 
+> [!IMPORTANT]
+> Always read [the `web-guidelines` skill](.agents/skills/web-guidelines/SKILL.md) if your task involves the observability UI (`packages/web` or `packages/web-shared`).
+
 **CRITICAL RULES:**
 - NEVER push directly to the `main` or `stable` branches
 - Do not remove or break agent-discoverable docs sitemap behavior: keep docs/app/sitemap.md/route.ts and docs/app/[lang]/sitemap.md/route.ts, and keep the sitemap link in docs/app/[lang]/llms.mdx/[[...slug]]/route.ts.
@@ -23,6 +26,12 @@ Project knowledge lives in [lat.md/](lat.md/lat.md). Read the relevant topic bef
 Repository rules outside the `lat:begin` / `lat:end` markers are maintained here. Lat owns only its marked block and the generated [authoring skill](.agents/skills/lat-md/SKILL.md). Keep project knowledge in `lat.md/` and leave generated templates intact.
 
 Local Lat embeddings need no API key. If search is unavailable, use `lat locate` / `lat section` or read the files above; follow [setup](lat.md/development.md#knowledge-graph-setup) to select a local or hosted backend.
+
+## Code review
+
+Agentic code review tools (Vercel Agent Code Review, Claude Code, Codex, Cursor, and others) read this file when reviewing PRs. Before commenting on a diff, load the skill that owns the changed code, so feedback rests on this repository's rules rather than the reviewer's training data:
+
+- **Observability UI (`packages/web`, `packages/web-shared`)**: load [`web-guidelines`](.agents/skills/web-guidelines/SKILL.md), read every guide its table selects for the changed code, and read [`packages/web-shared/AGENTS.md`](packages/web-shared/AGENTS.md) for styling. Cite the guide behind each finding, e.g. `web-guidelines/loading-states` or `packages/web-shared/AGENTS.md#never-use-opacity-to-set-a-text-colour`. Label a finding no guide supports as a suggestion, not a rule. Flag only violations the diff introduces; existing ones recorded in a `BROKEN-WINDOWS.md` are not findings on that PR.
 
 %% lat:begin %%
 # Before starting work
