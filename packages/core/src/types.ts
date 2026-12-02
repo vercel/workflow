@@ -285,6 +285,35 @@ export function toPlainError(
   return error;
 }
 
+/**
+ * Dehydrates a thrown value for a `step_failed`, `step_retrying` or
+ * `run_failed` event. When the value cannot be dehydrated (an unserializable
+ * `cause`, a class instance among an aggregate's `errors`), it dehydrates the
+ * {@link toPlainError} copy instead and calls `onPlainCopy` with the original
+ * failure, so the event is still written. When the copy fails too, what is
+ * left is not the value's shape (encryption is down, for example): it
+ * rethrows the original failure, and the delivery is retried.
+ */
+export async function dehydrateOrPlainCopy<T>(
+  value: unknown,
+  fallback: NormalizedUnknownError,
+  dehydrate: (value: unknown) => Promise<T>,
+  onPlainCopy: (error: unknown) => void
+): Promise<T> {
+  try {
+    return await dehydrate(value);
+  } catch (error) {
+    let plain: T;
+    try {
+      plain = await dehydrate(toPlainError(value, fallback));
+    } catch {
+      throw error;
+    }
+    onPlainCopy(error);
+    return plain;
+  }
+}
+
 function promiseRejection(message: string): NormalizedUnknownError {
   const normalized = {
     name: 'Error',
