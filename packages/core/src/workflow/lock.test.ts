@@ -108,6 +108,7 @@ describe('createLock', () => {
     ['k'.repeat(513), undefined, /513 bytes/],
     ['k', { concurrency: 0 }, /concurrency/],
     ['k', { concurrency: 1.5 }, /concurrency/],
+    ['k', { concurrency: 1_025 }, /from 1 to 1024/],
     ['k', { lease: '30s' }, /1 minute to 7 days/],
     ['k', { lease: '8d' }, /1 minute to 7 days/],
     ['k', { lease: 'soon' }, /invalid lease/],
