@@ -193,6 +193,11 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     // `rate_created` write's transaction (see `reserveRateSlot` in
     // storage.ts). Not `rateEventsInBatch`: this World has no batch write.
     rateLimits: true,
+    // `experimental_lock()`: each key's `LockKeyState` is a row of
+    // `workflow_lock_keys`, decided under its lock in the fenced lock
+    // write's transaction (see locks.ts), and a run's lock calls are
+    // reclaimed in its terminal write's. Not batched either.
+    locks: true,
     // With a `deploymentId`, each deployment's workers claim only its own
     // runs' jobs and messages for another deployment's runs are routed to
     // its task (queue.ts), so a run executes only where it started.
@@ -201,11 +206,12 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
       : {}),
   } satisfies WorldCapabilities;
   return {
-    // Spec 10 runs by default, which need the in-band fence and rate limits
-    // declared above; `WORKFLOW_SPEC_VERSION=8` keeps new runs on spec 8.
+    // Spec 11 runs by default, which need the in-band fence, rate limits and
+    // locks declared above; `WORKFLOW_SPEC_VERSION=8` keeps new runs on spec 8.
     specVersion: mintedSpecVersion(process.env, {
       inBandFence: capabilities.inBandFence,
       rateLimits: capabilities.rateLimits,
+      locks: capabilities.locks,
     }),
     capabilities,
     ...storage,

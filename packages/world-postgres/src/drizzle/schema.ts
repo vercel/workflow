@@ -1,6 +1,7 @@
 import {
   type Event,
   type Hook,
+  type LockKeyState,
   type SerializedData,
   type StartHook,
   type Step,
@@ -314,6 +315,38 @@ export const rateLimits = schema.table(
     tatUs: bigint('tat_us', { mode: 'number' }),
   },
   (tb) => [primaryKey({ columns: [tb.scope, tb.key] })]
+);
+
+/**
+ * `experimental_lock()`: each key's whole `LockKeyState` (holders, queue,
+ * last fencing token), per app (`scope`, as for {@link rateLimits}). Decided
+ * in the lock write's transaction, under this row's lock (see `lockKeyRow`
+ * in locks.ts). Never deleted, so a key's fencing tokens only ever go up.
+ */
+export const lockKeys = schema.table(
+  'workflow_lock_keys',
+  {
+    scope: varchar('scope').notNull(),
+    key: varchar('key').notNull(),
+    state: jsonb('state').$type<LockKeyState>().notNull(),
+  },
+  (tb) => [primaryKey({ columns: [tb.scope, tb.key] })]
+);
+
+/**
+ * Which key each `experimental_lock()` call of a run is on, written with the
+ * call's `lock_created`, so the run's end closes every one of them (reclaim)
+ * and a later lock write of the call finds its key.
+ */
+export const lockCalls = schema.table(
+  'workflow_lock_calls',
+  {
+    runId: varchar('run_id').notNull(),
+    correlationId: varchar('correlation_id').notNull(),
+    scope: varchar('scope').notNull(),
+    key: varchar('key').notNull(),
+  },
+  (tb) => [primaryKey({ columns: [tb.runId, tb.correlationId] })]
 );
 
 /**
