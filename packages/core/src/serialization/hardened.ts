@@ -314,12 +314,12 @@ const temporalToString: Record<string, (value: unknown) => string> =
   ]) {
     const prototype = (temporal?.[name] as { prototype?: object } | undefined)
       ?.prototype;
-    const toString = prototype
+    const intrinsicToString = prototype
       ? Object.getOwnPropertyDescriptor(prototype, 'toString')?.value
       : undefined;
-    if (typeof toString === 'function') {
+    if (typeof intrinsicToString === 'function') {
       temporalToString[`Temporal.${name}`] = uncurryThis(
-        toString as (this: unknown) => string
+        intrinsicToString as (this: unknown) => string
       );
     }
   }
@@ -636,6 +636,26 @@ function readToStringTag(value: object): string | undefined {
   return typeof tag === 'string' ? tag : undefined;
 }
 
+/**
+ * The string form of a native Temporal value read through the host
+ * intrinsic for its tag, so no workflow code runs. `undefined` when the tag
+ * names no native Temporal type here, or the value is not a native value of
+ * that type (e.g. a polyfill using the same tag).
+ */
+function nativeTemporalString(
+  value: object,
+  tag: string | undefined
+): string | undefined {
+  const intrinsicToString =
+    tag === undefined ? undefined : temporalToString[tag];
+  if (!intrinsicToString) return undefined;
+  try {
+    return intrinsicToString(value);
+  } catch {
+    return undefined;
+  }
+}
+
 export const hardenedStringifyOperations: Partial<StringifyOperations> = {
   tagOf: (value: object) => {
     if (isProxy(value)) {
@@ -682,18 +702,8 @@ export const hardenedStringifyOperations: Partial<StringifyOperations> = {
       return urlSearchParamsToString(value as URLSearchParams);
     }
     const tag = readToStringTag(value);
-    const nativeToString =
-      tag === undefined ? undefined : temporalToString[tag];
-    if (nativeToString) {
-      try {
-        // A native Temporal value of this type: read it through the host
-        // intrinsic, so no workflow code runs.
-        return nativeToString(value);
-      } catch {
-        // Not a native value of this type (e.g. a polyfill using the same
-        // tag): fall through to its own toString().
-      }
-    }
+    const native = nativeTemporalString(value, tag);
+    if (native !== undefined) return native;
     recordGuestCode('method', `toString (${tag ?? 'unknown'})`);
     return (value as { toString(): string }).toString();
   },
