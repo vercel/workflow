@@ -15,8 +15,9 @@
  *
  * - On node:vm the delivery fails the run with `CORRUPTED_EVENT_LOG`, the
  *   same outcome as production.
- * - On QuickJS the delivery does not fail the run: it ends with the run still
- *   running and the stray start unconsumed. The engines should agree.
+ * - On QuickJS the delivery does not fail the run (this test fails there):
+ *   it ends with the run still running and the stray start unconsumed. The
+ *   engines should agree.
  */
 import { HookNotFoundError } from '@workflow/errors';
 import {
