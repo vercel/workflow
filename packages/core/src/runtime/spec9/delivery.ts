@@ -426,6 +426,16 @@ async function runDelivery(
     const notBefore = lockNotBeforeMs.get(wait.correlationId);
     return notBefore === undefined || notBefore <= Date.now();
   };
+  // When this delivery next acts on an open wait: a waiting lock call at
+  // the retry time the World last answered with (which can be past its
+  // `lock_created`'s logged one), or now for a slot one of this run's own
+  // writes handed it; any other wait at its logged deadline.
+  const waitDueAtMs = (wait: OpenWait): number =>
+    wait.kind !== 'lock'
+      ? wait.resumeAtMs
+      : ownLockHandoffs.has(wait.correlationId)
+        ? Date.now()
+        : (lockNotBeforeMs.get(wait.correlationId) ?? wait.resumeAtMs);
   // Wakes owed to the runs this delivery's writes handed lock slots to.
   const pendingLockWakes = new Set<Promise<unknown>>();
   // The creator identity this delivery holds: its message's id, and that
@@ -2600,7 +2610,7 @@ async function runDelivery(
         progressDirty = false;
         return;
       }
-      const timer = log ? nextTimerAt(log.events) : {};
+      const timer = log ? nextTimerAt(log.events, waitDueAtMs) : {};
       const delayMs =
         timer.nextTimerAtMs === undefined
           ? undefined
@@ -3437,7 +3447,7 @@ async function runDelivery(
       const work = externalWorkOf(log.events, observedHookIds);
       const linger = orchestratorLingerUntil({
         work,
-        nextWaitAtMs: nextTimerAt(log.events).nextTimerAtMs,
+        nextWaitAtMs: nextTimerAt(log.events, waitDueAtMs).nextTimerAtMs,
         nowMs: Date.now(),
         capMs: inlineDeadlineMs - inlineMarginMs,
       });
@@ -3478,7 +3488,7 @@ async function runDelivery(
           progressWaiter = undefined;
           if (
             pendingFeedEvents.some((event) => !isOwnEvent(event)) ||
-            dueWaits(log.events, Date.now(), wakeUpWaits).length > 0
+            dueWaits(log.events, Date.now(), wakeUpWaits, lockDue).length > 0
           ) {
             runtimeLogger.debug('Lingering delivery resumed', {
               workflowRunId: runId,
@@ -3570,7 +3580,7 @@ async function runDelivery(
           const nowMs = Date.now();
           if (
             pendingFeedEvents.some((event) => !isOwnEvent(event)) ||
-            dueWaits(log.events, nowMs, wakeUpWaits).some(
+            dueWaits(log.events, nowMs, wakeUpWaits, lockDue).some(
               (wait) => wait.kind !== 'rate'
             )
           ) {
@@ -5017,7 +5027,10 @@ async function runDelivery(
           if (pendingFeedEvents.some((e) => !isOwnEvent(e))) {
             break;
           }
-          if (log && dueWaits(log.events, Date.now()).length > 0) {
+          if (
+            log &&
+            dueWaits(log.events, Date.now(), undefined, lockDue).length > 0
+          ) {
             break;
           }
           if (inFlight.size === 0) break;
