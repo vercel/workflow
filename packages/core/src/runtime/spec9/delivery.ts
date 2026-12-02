@@ -5145,6 +5145,9 @@ async function runDelivery(
       recordConsumedPosition(world, runId, {
         slot: indexOf(log.events).maxSlot() ?? 0,
         ...nextTimerAt(log.events),
+        ...(openWaits(log.events).some((wait) => wait.kind === 'lock') && {
+          waitsOnLock: true as const,
+        }),
       });
       return { type: 'return', result: undefined };
     }

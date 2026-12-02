@@ -213,6 +213,11 @@ describe.each(
       runId,
       runSpecVersion: SPEC_VERSION_LOCKS,
     });
+    // The wake alone claims the slot, before the backstop timer is due: the
+    // run's log has nothing new (the grant is the World's lock state), so
+    // the delivery must not take it for a no-op.
+    await deliverNext(world);
+    expect(eventsOf(world, 'lock_acquired')).toHaveLength(1);
     await world.runOnClock();
 
     expect(eventsOf(world, 'run_completed')).toHaveLength(1);
