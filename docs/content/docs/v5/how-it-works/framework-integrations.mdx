@@ -72,10 +72,23 @@ The default output is:
 
 Applying the step-mode transform to application code gives it the workflow IDs used by `start()` and prevents accidental direct workflow execution. (Earlier releases used a separate `client` mode for this; it merged into `step` in 5.0.)
 
+Install `@swc/core` in your app rather than relying on the copy `workflow` installs, and keep it on a line the plugin has a build for:
+
+```bash
+npm i -D @swc/core@~1.16.0
+```
+
 {/* @skip-typecheck: incomplete code sample */}
 ```typescript title="workflow-plugin.ts" lineNumbers
 import { plugin } from "bun";
-import { transform } from "@swc/core";
+import { transform, version } from "@swc/core";
+
+// Each build of the Workflow SWC plugin only loads on its own @swc/core line.
+const workflowSwcPlugin = require.resolve(
+  version.startsWith("1.15.")
+    ? "@workflow/swc-plugin"
+    : "@workflow/swc-plugin/swc-1.16"
+);
 
 plugin({
   name: "workflow-transform",
@@ -90,9 +103,7 @@ plugin({
         filename: args.path,
         jsc: {
           experimental: {
-            plugins: [
-              [require.resolve("@workflow/swc-plugin"), { mode: "step" }],
-            ],
+            plugins: [[workflowSwcPlugin, { mode: "step" }]],
           },
         },
       });
@@ -103,7 +114,7 @@ plugin({
 });
 ```
 
-`@workflow/swc-plugin` runs on `@swc/core` 1.15. On `@swc/core` 1.16, resolve `@workflow/swc-plugin/swc-1.16` instead.
+`@workflow/swc-plugin` runs on `@swc/core` 1.15 and `@workflow/swc-plugin/swc-1.16` on 1.16, so the example picks the build from the `version` of the `@swc/core` it transforms with. Neither runs on other `@swc/core` versions.
 
 Activate the plugin in `bunfig.toml`:
 

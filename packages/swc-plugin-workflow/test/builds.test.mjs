@@ -129,3 +129,30 @@ describe('in the swc Next.js ships', () => {
     });
   });
 });
+
+// The custom-integration example in the docs picks the build from the
+// `version` of the app's @swc/core; that choice has to load on both lines.
+describe('the framework-integrations docs example', () => {
+  const docs = readFileSync(
+    fileURLToPath(
+      new URL(
+        '../../../docs/content/docs/v5/how-it-works/framework-integrations.mdx',
+        import.meta.url
+      )
+    ),
+    'utf-8'
+  );
+  const selection =
+    /const workflowSwcPlugin = require\.resolve\(([\s\S]*?)\);/.exec(docs)?.[1];
+  const pick = new Function('version', `return (${selection});`);
+
+  it.each([
+    ['1.15', swc115],
+    ['1.16', swc116],
+  ])('picks a build that loads on @swc/core %s', async (_, swc) => {
+    expect(selection).toBeDefined();
+    const plugin = require.resolve(pick(swc.version));
+    const { code } = await transform(swc, plugin, 'step', inputs[0][1]);
+    expect(code).toContain('__internal_workflows');
+  });
+});
