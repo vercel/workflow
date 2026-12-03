@@ -1,5 +1,12 @@
 # @workflow/nuxt
 
+## 5.0.18
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/nitro@5.0.18
+
 ## 5.0.17
 
 ### Patch Changes
