@@ -330,6 +330,17 @@ describe('sharing a rebuilt value', () => {
     expect(shared.log[1]).toBe(previous.log[1]);
   });
 
+  it('keeps -0 apart from 0', () => {
+    const previous = Object.freeze({ a: 0, list: Object.freeze([0]) });
+    const shared = shareState(previous, { a: -0, list: [-0] }) as {
+      a: number;
+      list: number[];
+    };
+    expect(shared).not.toBe(previous);
+    expect(Object.is(shared.a, -0)).toBe(true);
+    expect(Object.is(shared.list[0], -0)).toBe(true);
+  });
+
   it('stops at cycles in the new value', () => {
     const previous = Object.freeze({ items: Object.freeze([1]) });
     const next: Record<string, unknown> = { items: [1] };

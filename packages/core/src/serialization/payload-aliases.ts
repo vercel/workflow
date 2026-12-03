@@ -1,13 +1,15 @@
 /**
- * Which objects of a whole state record a flattened devalue payload also
- * holds from outside that record.
+ * Which objects of a whole state record a flattened devalue payload holds
+ * more than once.
  *
  * devalue writes each object once and refers to it by index, so a step output
- * like `{ state, first: state.log[0] }` revives with `first === state.log[0]`.
- * A reader that rebuilds a whole record on the previous version of its log
- * (see `shareState`) swaps the record's objects for equal earlier ones. An
- * object the payload also holds elsewhere must stay as read, and so must every
- * object that contains it, or `first` would keep an object the record let go.
+ * like `{ state, first: state.log[0] }` revives with `first === state.log[0]`,
+ * and a record that holds one object twice (say, as a `Map` key and as an
+ * entry) revives with both being the same object. A reader that rebuilds a
+ * whole record on the previous version of its log (see `shareState`) swaps
+ * the record's objects for equal earlier ones. An object held more than once
+ * must stay as read, and so must every object that contains it, or one holder
+ * would keep an object the others let go.
  */
 
 /** devalue's marker for a sparse array: `[SPARSE, length, index, value, ...]`. */
@@ -30,8 +32,8 @@ export class PayloadAliases {
 
   /**
    * The objects of the whole record `logId`/`version`, revived as `value`,
-   * that the payload holds from outside the record, and every object of the
-   * record that contains one. Undefined when the payload holds no such record.
+   * that the payload holds more than once, and every object of the record
+   * that contains one. Undefined when the payload holds no such record.
    */
   pinned(
     logId: string,
@@ -41,25 +43,12 @@ export class PayloadAliases {
     const root = this.recordValues().get(recordKey(logId, version));
     if (root === undefined) return undefined;
     const refs = this.references();
-    const internal = new Map<number, number>();
-    const inside = new Set<number>([root]);
-    const stack = [root];
-    while (stack.length > 0) {
-      const index = stack.pop() as number;
-      for (const child of childIndices(this.flat[index])) {
-        internal.set(child, (internal.get(child) ?? 0) + 1);
-        if (!inside.has(child)) {
-          inside.add(child);
-          stack.push(child);
-        }
-      }
-    }
-    // The record's own entry refers to its value once.
-    const heldOutside = (index: number) =>
-      refs[index] - (internal.get(index) ?? 0) - (index === root ? 1 : 0) > 0;
+    // Every node of the record is held by its parent, and the record's value
+    // by the record's own entry; a second holder anywhere pins it.
+    const heldTwice = (index: number) => refs[index] > 1;
 
     const pins = new WeakSet<object>();
-    // Whether a node or anything below it is held outside. A node reached
+    // Whether a node or anything below it is held twice. A node reached
     // again while it is being walked (a cycle) counts as held.
     const holds = new Map<number, boolean>();
     const heldBelow = (index: number): boolean => {
@@ -69,7 +58,7 @@ export class PayloadAliases {
       const below = childIndices(this.flat[index])
         .map(heldBelow)
         .includes(true);
-      const result = below || heldOutside(index);
+      const result = below || heldTwice(index);
       holds.set(index, result);
       return result;
     };
@@ -79,7 +68,7 @@ export class PayloadAliases {
         holds.set(index, true);
         // Every child is visited, so each held object below is pinned too.
         const below = childrenHeld(index, object);
-        holds.set(index, below || heldOutside(index));
+        holds.set(index, below || heldTwice(index));
       }
       const result = holds.get(index) === true;
       if (result) pins.add(object);

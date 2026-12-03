@@ -188,7 +188,7 @@ function shareInto(
       if (i >= previous.length) continue;
       const item = shareInto(previous[i], next[i], seen, pinned);
       next[i] = item;
-      if (item !== previous[i]) same = false;
+      if (!Object.is(item, previous[i])) same = false;
     }
     if (same) seen.set(next, previous);
     return same ? previous : next;
@@ -212,7 +212,7 @@ function shareInto(
       }
       const value = shareInto(previous[key], next[key], seen, pinned);
       setOwn(next, key, value);
-      if (value !== previous[key]) same = false;
+      if (!Object.is(value, previous[key])) same = false;
     }
     if (same) seen.set(next, previous);
     return same ? previous : next;

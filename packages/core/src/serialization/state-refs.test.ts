@@ -1,6 +1,6 @@
 import { runInNewContext } from 'node:vm';
 import { parse } from 'devalue';
-import { produce } from 'immer';
+import { enableMapSet, produce } from 'immer';
 import { describe, expect, it, vi } from 'vitest';
 import {
   dehydrateStepArguments,
@@ -40,6 +40,16 @@ const cold = (...payloads: Uint8Array[]) => {
     );
   return context;
 };
+
+/** A payload with each state record read as its kind (`full`, `patch` or `ref`). */
+const recordKinds = (bytes: Uint8Array) =>
+  parse(text(decodeFormatPrefix(bytes).payload as Uint8Array), {
+    ...(getCommonRevivers(globalThis) as Record<
+      string,
+      (v: unknown) => unknown
+    >),
+    [STATE_REF_REDUCER]: (record: { kind: string }) => record.kind,
+  });
 
 /** One session as a replay sees it: step 1 is given plain values and returns produced ones. */
 function session() {
@@ -608,15 +618,39 @@ describe('frozen values stored by reference', () => {
       const rebuilt = read(out, reader);
       expect(rebuilt.s).toStrictEqual(state);
       // When `s` is written whole, devalue writes `first` as a reference into it.
-      const kinds = parse(text(decodeFormatPrefix(out).payload as Uint8Array), {
-        [STATE_REF_REDUCER]: (record: { kind: string }) => record.kind,
-      }) as { s: string };
+      const kinds = recordKinds(out) as { s: string };
       if (kinds.s === 'full' && previous) {
         expect(rebuilt.first).toBe(rebuilt.s.log[0]);
         expect(rebuilt.s.log[1]).toBe(previous.log[1]);
         fulls++;
       }
       previous = rebuilt.s;
+    }
+    expect(fulls).toBeGreaterThanOrEqual(2);
+  });
+
+  it('keeps an object a whole copy holds twice as one object', () => {
+    enableMapSet();
+    const replay = new StateContext();
+    const reader = new StateContext();
+    const first = { t: 'first' };
+    let state = produce(
+      { log: [first], tags: new Map([[first, 'a']]) },
+      () => {}
+    );
+    let fulls = 0;
+    for (let i = 0; i < 300; i++) {
+      state = produce(state, (d) => {
+        d.log.push({ t: 'x'.repeat(1024) });
+      });
+      const out = write({ s: state }, replay);
+      state = read(out, replay).s as typeof state;
+      const rebuilt = read(out, reader).s as typeof state;
+      const kinds = recordKinds(out) as { s: string };
+      if (kinds.s === 'full' && i > 0) {
+        expect(rebuilt.tags.get(rebuilt.log[0] as { t: string })).toBe('a');
+        fulls++;
+      }
     }
     expect(fulls).toBeGreaterThanOrEqual(2);
   });
