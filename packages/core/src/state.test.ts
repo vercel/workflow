@@ -310,6 +310,26 @@ describe('sharing a rebuilt value', () => {
     expect(shared.b).toBe(frozenChanged);
   });
 
+  it('keeps pinned objects and shares the entries around them', () => {
+    const previous = Object.freeze({
+      log: Object.freeze([
+        Object.freeze({ t: 'a' }),
+        Object.freeze({ t: 'b' }),
+      ]),
+    });
+    const held = { t: 'a' };
+    const next = { log: [held, { t: 'b' }] };
+    const shared = shareState(
+      previous,
+      next,
+      new WeakSet<object>([next, next.log, held])
+    ) as typeof next;
+    expect(shared).toBe(next);
+    expect(shared.log).toBe(next.log);
+    expect(shared.log[0]).toBe(held);
+    expect(shared.log[1]).toBe(previous.log[1]);
+  });
+
   it('stops at cycles in the new value', () => {
     const previous = Object.freeze({ items: Object.freeze([1]) });
     const next: Record<string, unknown> = { items: [1] };

@@ -1,5 +1,5 @@
 import { globalSingleton } from '@workflow/utils';
-import { parse } from 'devalue';
+import { unflatten } from 'devalue';
 import {
   applyStateOps,
   diffState,
@@ -8,6 +8,7 @@ import {
   type StateOp,
   shareState,
 } from '../state.js';
+import { PayloadAliases } from './payload-aliases.js';
 
 /**
  * Stores frozen values passed between steps by reference.
@@ -56,6 +57,7 @@ const MAX_DEPTH = 256;
 const MAX_SCAN = 100_000;
 /** How many recent step-input versions a new value is compared with by value. */
 const MAX_RECENT_INPUTS = 4;
+
 type Dict = Record<string, unknown>;
 interface Version {
   readonly logId: string;
@@ -412,6 +414,8 @@ export class StateContext {
   private readonly order = new Map<string, number>();
   /** The newest version this context registered for each log. */
   private readonly latestOfLog = new Map<string, string>();
+  /** The flattened payload being read (see `readFlattened`). */
+  private reading: PayloadAliases | undefined;
   /** Objects inside a record being written, which are not records themselves. */
   private inside = new WeakSet<object>();
   /**
@@ -509,6 +513,24 @@ export class StateContext {
     recoveryBytes: 0,
     recoveryMs: 0,
   };
+
+  /**
+   * Reads one flattened devalue payload with this context's revivers. A whole
+   * record read inside it can share objects with the previous version of its
+   * log without breaking references the payload holds to them; a record read
+   * any other way is kept as read.
+   */
+  readFlattened<T>(flat: unknown, read: () => T): T {
+    const outer = this.reading;
+    this.reading = Array.isArray(flat)
+      ? new PayloadAliases(flat, STATE_REF_REDUCER)
+      : undefined;
+    try {
+      return read();
+    } finally {
+      this.reading = outer;
+    }
+  }
 
   /** Starts writing one payload: what counted as inside its records is forgotten. */
   beginWrite(): void {
@@ -655,12 +677,19 @@ export class StateContext {
   }
 
   /**
-   * A whole copy read from the log, rebuilt on the newest known version of its
-   * log so the objects it shares with that version are the same objects. Whole
-   * copies repeat the log's history each time the value doubles; without this,
-   * every one of them would be a separate copy in memory.
+   * A whole copy read from the log, rebuilt on the newest version of its log
+   * this context knows, so the objects it shares with that version are the
+   * same objects. Whole copies repeat the log's history each time the value
+   * doubles; without this, every one of them would be a separate copy in
+   * memory. Objects the payload also holds outside the record stay as read.
+   * Which version is newest depends on the order versions were registered,
+   * which replay makes the same each time.
    */
-  private shareWithPrevious(logId: string, fresh: unknown): unknown {
+  private shareWithPrevious(
+    logId: string,
+    version: string,
+    fresh: unknown
+  ): unknown {
     const previous = this.latestVersionOf(logId)?.value;
     if (
       previous === null ||
@@ -669,7 +698,8 @@ export class StateContext {
       typeof fresh !== 'object'
     )
       return fresh;
-    return shareState(previous, fresh);
+    const pinned = this.reading?.pinned(logId, version, fresh);
+    return pinned === undefined ? fresh : shareState(previous, fresh, pinned);
   }
 
   /** devalue reducer for the strings inside a state change that a source already holds. */
@@ -824,13 +854,14 @@ export class StateContext {
     let fresh: unknown;
     let bytesSinceFull = 0;
     let recordsSinceFull = 0;
+    let placeholder: boolean;
     if (d.kind === 'full') {
       fresh = d.value;
       this.assertKnownTypes(fresh);
-      value =
-        this.placeholders.size > 0 && this.holdsPlaceholder(fresh)
-          ? fresh
-          : this.shareWithPrevious(logId, fresh);
+      placeholder = this.placeholders.size > 0 && this.holdsPlaceholder(fresh);
+      value = placeholder
+        ? fresh
+        : this.shareWithPrevious(logId, version, fresh);
     } else {
       const base =
         typeof d.base === 'string' ? this.version(d.base) : undefined;
@@ -848,12 +879,12 @@ export class StateContext {
       value = applyStateOps(base.value, ops);
       bytesSinceFull = base.bytesSinceFull + opsBytes(ops);
       recordsSinceFull = base.recordsSinceFull + 1;
+      placeholder = this.placeholders.size > 0 && this.holdsPlaceholder(fresh);
     }
     // A value built around a placeholder (inspection only) is not the stored
     // value: keep it out of the context so a later read can rebuild it. Only
     // the new data can hold one: a registered base never does.
-    if (this.placeholders.size > 0 && this.holdsPlaceholder(fresh))
-      return value;
+    if (placeholder) return value;
     deepFreeze(value);
     if (register)
       this.register(version, {
@@ -1095,7 +1126,10 @@ export class StateContext {
           : { value, enumerable: true, configurable: true };
       },
     });
-    const value = parse(text, revivers);
+    const flat: unknown = JSON.parse(text);
+    const value = this.readFlattened(flat, () =>
+      unflatten(flat as number | unknown[], revivers)
+    );
     if (source !== undefined) this.addSource(source, value);
   }
 
@@ -1129,22 +1163,32 @@ export function stateRefsEnabled(): boolean {
   return process.env.WORKFLOW_VM !== 'quickjs';
 }
 
-const bindings = globalSingleton(
+interface StateContextBindings {
+  globals: WeakMap<object, StateContext>;
+  data: WeakMap<object, StateContext>;
+  /**
+   * Step inputs a replay wrote, to the replay's context. Held weakly: the
+   * inputs stay in the invocation's event list after a newer replay takes
+   * over, and a strong entry would keep every superseded replay's versions
+   * alive until the invocation ends. A lookup that misses recovers the context
+   * from the log. Added to the shared bindings on first use, so copies of this
+   * module without it still share `globals` and `data`.
+   */
+  replayInputs?: WeakMap<object, WeakRef<StateContext>>;
+}
+
+const bindings = globalSingleton<StateContextBindings>(
   '@workflow/core//state-ref-contexts',
-  2,
+  1,
   () => ({
     globals: new WeakMap<object, StateContext>(),
     data: new WeakMap<object, StateContext>(),
-    /**
-     * Step inputs a replay wrote, to the replay's context. Held weakly: the
-     * inputs stay in the invocation's event list after a newer replay takes
-     * over, and a strong entry would keep every superseded replay's versions
-     * alive until the invocation ends. A lookup that misses recovers the
-     * context from the log.
-     */
-    replayInputs: new WeakMap<object, WeakRef<StateContext>>(),
   })
 );
+function replayInputs(): WeakMap<object, WeakRef<StateContext>> {
+  bindings.replayInputs ??= new WeakMap();
+  return bindings.replayInputs;
+}
 export function bindStateContext(global: object, context: StateContext): void {
   bindings.globals.set(global, context);
 }
@@ -1175,11 +1219,11 @@ export function bindReplayInputStateContext(
   context: StateContext | undefined
 ): void {
   if (data !== null && typeof data === 'object' && context)
-    bindings.replayInputs.set(data, new WeakRef(context));
+    replayInputs().set(data, new WeakRef(context));
 }
 export function stateContextForData(data: unknown): StateContext | undefined {
   if (data === null || typeof data !== 'object') return undefined;
-  return bindings.data.get(data) ?? bindings.replayInputs.get(data)?.deref();
+  return bindings.data.get(data) ?? bindings.replayInputs?.get(data)?.deref();
 }
 
 /** Span attributes for reading a step input: what rebuilding its state cost. */

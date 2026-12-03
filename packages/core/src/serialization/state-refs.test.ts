@@ -593,6 +593,32 @@ describe('frozen values stored by reference', () => {
     expect(shared).toBeGreaterThanOrEqual(2);
   });
 
+  it('keeps objects a payload also holds outside a whole copy as the same objects', () => {
+    const replay = new StateContext();
+    const reader = new StateContext();
+    let state = produce({ log: [] as { t: string }[] }, () => {});
+    let previous: typeof state | undefined;
+    let fulls = 0;
+    for (let i = 0; i < 300; i++) {
+      state = produce(state, (d) => {
+        d.log.push({ t: 'x'.repeat(1024) });
+      });
+      const out = write({ s: state, first: state.log[0] }, replay);
+      state = read(out, replay).s as typeof state;
+      const rebuilt = read(out, reader);
+      expect(rebuilt.s).toStrictEqual(state);
+      // devalue writes `first` as a reference into the whole copy of `s`.
+      const flat = JSON.parse(text(out).slice(4));
+      if (flat[flat[flat[0].s][1]].value !== undefined && previous) {
+        expect(rebuilt.first).toBe(rebuilt.s.log[0]);
+        expect(rebuilt.s.log[1]).toBe(previous.log[1]);
+        fulls++;
+      }
+      previous = rebuilt.s;
+    }
+    expect(fulls).toBeGreaterThanOrEqual(2);
+  });
+
   it("finds a replay's context for the step inputs it wrote", async () => {
     const replay = new StateContext();
     const vmGlobal = runInNewContext('globalThis');

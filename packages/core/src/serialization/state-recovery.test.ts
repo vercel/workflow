@@ -1,11 +1,21 @@
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { FatalError } from '@workflow/errors';
 import { produce } from 'immer';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  dehydrateStepArguments,
+  hydrateStepArguments,
+} from '../serialization.js';
+import {
   recoverStateContext,
   WorkflowStateRecoveryError,
 } from './state-recovery.js';
-import { StateContext } from './state-refs.js';
+import {
+  bindStateContext,
+  StateContext,
+  stateContextForData,
+} from './state-refs.js';
 import * as workflow from './workflow.js';
 
 const world = {
@@ -65,6 +75,62 @@ describe('recoverStateContext', () => {
     expect(
       workflow.deserialize(input, { stateContext: context, stateInput: true })
     ).toEqual({ history: [{ role: 'user', content: 'hi' }] });
+  });
+
+  it("recovers a step input whose replay's context was garbage collected", async () => {
+    setFlagsFromString('--expose-gc');
+    const gc = runInNewContext('gc') as () => void;
+    let collected = false;
+    const registry = new FinalizationRegistry(() => {
+      collected = true;
+    });
+    const { output, input } = await (async () => {
+      const replay = new StateContext();
+      const output = workflow.serialize(
+        {
+          history: produce(
+            [] as Message[],
+            (d) => void d.push({ role: 'user', content: 'hi' })
+          ),
+        },
+        { stateContext: replay }
+      );
+      const given = workflow.deserialize(output, { stateContext: replay }) as {
+        history: Message[];
+      };
+      const vmGlobal = runInNewContext('globalThis');
+      bindStateContext(vmGlobal, replay);
+      const input = await dehydrateStepArguments(
+        { args: [given.history] },
+        'wrun_1',
+        undefined,
+        vmGlobal
+      );
+      expect(stateContextForData(input)).toBe(replay);
+      registry.register(replay, undefined);
+      return { output, input };
+    })();
+    for (let i = 0; i < 50 && !collected; i++) {
+      gc();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(collected).toBe(true);
+    expect(stateContextForData(input)).toBeUndefined();
+
+    world.runs.get.mockResolvedValue({ input: undefined });
+    world.events.list.mockResolvedValue({
+      data: [
+        {
+          eventId: 'e1',
+          eventType: 'step_completed',
+          eventData: { result: output },
+        },
+      ],
+      hasMore: false,
+    });
+    const hydrated = await hydrateStepArguments(input, 'wrun_1', undefined);
+    expect(world.events.list).toHaveBeenCalled();
+    expect(hydrated.args).toEqual([[{ role: 'user', content: 'hi' }]]);
   });
 
   it('reports a World read failure as retryable infrastructure, not a step failure', async () => {
