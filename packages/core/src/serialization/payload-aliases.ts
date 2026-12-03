@@ -52,6 +52,10 @@ export class PayloadAliases {
     // again while it is being walked (a cycle) counts as held.
     const holds = new Map<number, boolean>();
     const heldBelow = (index: number): boolean => {
+      // devalue writes a repeated string or number once too, but a primitive
+      // has no identity to keep.
+      const node = this.flat[index];
+      if (node === null || typeof node !== 'object') return false;
       const known = holds.get(index);
       if (known !== undefined) return known;
       holds.set(index, true);
