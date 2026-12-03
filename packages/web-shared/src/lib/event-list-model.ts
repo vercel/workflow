@@ -8,6 +8,7 @@ import { parseStepName, parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type Event,
   isHookLifecycleEventType,
+  isRateEventType,
   isStepEventType,
   isWaitEventType,
   type WorkflowRun,
@@ -105,7 +106,7 @@ export function hasEncryptedValues(data: unknown): boolean {
 // Entity
 // ──────────────────────────────────────────────────────────────────────────
 
-export type EventEntityKind = 'run' | 'step' | 'hook' | 'wait';
+export type EventEntityKind = 'run' | 'step' | 'hook' | 'wait' | 'rate';
 
 export interface EventEntity {
   kind: EventEntityKind;
@@ -122,6 +123,7 @@ const RUN_ENTITY_KEY = '__run__';
 function getEntityKind(eventType: string): EventEntityKind {
   if (isStepEventType(eventType)) return 'step';
   if (isWaitEventType(eventType)) return 'wait';
+  if (isRateEventType(eventType)) return 'rate';
   // hook_conflict is written instead of hook_created when the token is taken,
   // and carries the correlationId of the hook it would have created.
   if (isHookLifecycleEventType(eventType) || eventType === 'hook_conflict') {
@@ -157,13 +159,15 @@ export interface EventNames {
   correlationNameMap: Map<string, string>;
   /** Hook correlationId → token. */
   hookNameMap: Map<string, string>;
+  /** Rate limit correlationId → key. */
+  rateNameMap: Map<string, string>;
   workflowName: string | null;
 }
 
 /**
  * Step names from step_created (or step_started, for a step whose creation
- * the World recorded on its start alone), hook tokens from hook_created, and
- * the workflow name from the run.
+ * the World recorded on its start alone), hook tokens from hook_created, rate
+ * limit keys from rate events, and the workflow name from the run.
  */
 export function buildNameMaps(
   events: readonly Event[] | null,
@@ -171,6 +175,7 @@ export function buildNameMaps(
 ): EventNames {
   const correlationNameMap = new Map<string, string>();
   const hookNameMap = new Map<string, string>();
+  const rateNameMap = new Map<string, string>();
 
   for (const event of events ?? []) {
     if (!event.correlationId) continue;
@@ -179,6 +184,13 @@ export function buildNameMaps(
       const token = (event.eventData as { token?: unknown } | undefined)?.token;
       if (typeof token === 'string')
         hookNameMap.set(event.correlationId, token);
+      continue;
+    }
+    if (isRateEventType(event.eventType)) {
+      const key = (event.eventData as { key?: unknown } | undefined)?.key;
+      if (typeof key === 'string' && !rateNameMap.has(event.correlationId)) {
+        rateNameMap.set(event.correlationId, key);
+      }
       continue;
     }
     if (
@@ -203,7 +215,7 @@ export function buildNameMaps(
     ? (parseWorkflowName(run.workflowName)?.shortName ?? run.workflowName)
     : null;
 
-  return { correlationNameMap, hookNameMap, workflowName };
+  return { correlationNameMap, hookNameMap, rateNameMap, workflowName };
 }
 
 function getEventName(entity: EventEntity, names: EventNames): string {
@@ -212,6 +224,8 @@ function getEventName(entity: EventEntity, names: EventNames): string {
   if (entity.kind === 'hook')
     return names.hookNameMap.get(entity.key) ?? 'hook';
   if (entity.kind === 'wait') return 'sleep';
+  if (entity.kind === 'rate')
+    return names.rateNameMap.get(entity.key) ?? 'rate limit';
   return names.correlationNameMap.get(entity.key) ?? '';
 }
 
@@ -317,13 +331,18 @@ export function buildEventTiming(
       case 'wait_created':
         clock.openedAt = ts;
         break;
+      case 'rate_created':
+        clock.openedAt ??= ts;
+        break;
       case 'step_completed':
       case 'step_failed':
       case 'step_retrying':
       case 'run_completed':
       case 'run_failed':
       case 'run_cancelled':
-      case 'wait_completed': {
+      case 'wait_completed':
+      case 'rate_acquired':
+      case 'rate_failed': {
         if (type === 'step_retrying') clock.backoffStart = ts;
         if (clock.openedAt === undefined) break;
         const ms = ts - clock.openedAt;
@@ -367,6 +386,7 @@ function getEventLevel(event: Event): EventLevel {
   switch (event.eventType) {
     case 'step_failed':
     case 'run_failed':
+    case 'rate_failed':
       return 'error';
     case 'step_retrying':
     case 'hook_conflict':
@@ -404,6 +424,33 @@ function getEventMessage(event: Event, queuedMs?: number): string {
       const resumeAt = formatClock(data.resumeAt);
       return resumeAt ? `resumes at ${resumeAt}` : '';
     }
+    case 'rate_created': {
+      const parts: string[] = [];
+      if (typeof data.limit === 'number' && typeof data.periodMs === 'number') {
+        parts.push(`${data.limit}/${formatDurationPrecise(data.periodMs)}`);
+      }
+      const acquireAt = formatClock(data.acquireAt);
+      if (acquireAt) parts.push(`slot at ${acquireAt}`);
+      if (typeof data.lateWakes === 'number' && data.lateWakes > 0) {
+        parts.push(`late wake #${data.lateWakes}`);
+      }
+      return parts.join(' · ');
+    }
+    case 'rate_acquired': {
+      const parts: string[] = [];
+      if (typeof data.limit === 'number' && typeof data.periodMs === 'number') {
+        parts.push(`${data.limit}/${formatDurationPrecise(data.periodMs)}`);
+      }
+      const acquireAt = formatClock(data.acquireAt);
+      if (acquireAt) parts.push(`slot at ${acquireAt}`);
+      return parts.join(' · ');
+    }
+    case 'rate_failed':
+      return typeof data.reason === 'string'
+        ? data.reason === 'max_wait'
+          ? 'max wait exceeded'
+          : data.reason
+        : 'rate limit failed';
     case 'hook_created':
       return data.isWebhook ? 'webhook' : '';
     case 'hook_conflict':
@@ -525,6 +572,12 @@ export type EventListItem =
 
 function describeGap(later: Event, hookNameMap: Map<string, string>): string {
   if (later.eventType === 'wait_completed') return 'waiting on sleep';
+  if (
+    later.eventType === 'rate_acquired' ||
+    later.eventType === 'rate_failed'
+  ) {
+    return 'waiting on rate limit';
+  }
   if (later.eventType === 'hook_received') {
     const token = later.correlationId
       ? hookNameMap.get(later.correlationId)

@@ -1,5 +1,24 @@
 # @workflow/world-postgres
 
+## 5.5.3
+
+### Patch Changes
+
+- [#5807](https://github.com/vercel/workflow/pull/5807) [`06bbc6f`](https://github.com/vercel/workflow/commit/06bbc6fcd6b479995ffc00ac0c6c707dfa8df530) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Report lost database connections as retryable transport errors
+- Updated dependencies [[`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0)]:
+  - @workflow/utils@5.2.0
+  - @workflow/errors@5.2.2
+  - @workflow/world@5.4.2
+  - @workflow/world-local@5.6.2
+
+## 5.5.2
+
+### Patch Changes
+
+- [#5786](https://github.com/vercel/workflow/pull/5786) [`ce719c8`](https://github.com/vercel/workflow/commit/ce719c8e293d0372a7bce0c8948fa405305ad187) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add an optional web UI Deployment to the Helm chart
+
+- [#5787](https://github.com/vercel/workflow/pull/5787) [`3bdf3da`](https://github.com/vercel/workflow/commit/3bdf3dac54872c7e160283635c29710df70e11bf) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix `bootstrap` skipping migrations when upgrading a database set up by 4.3 or 4.4
+
 ## 5.5.1
 
 ### Patch Changes

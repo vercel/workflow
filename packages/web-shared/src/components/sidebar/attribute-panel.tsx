@@ -8,7 +8,11 @@ import type { KeyboardEvent, ReactNode } from 'react';
 import { useCallback, useContext, useMemo, useRef, useState } from 'react';
 import { cn } from '../../lib/cn';
 import { isEncryptedMarker, isExpiredMarker } from '../../lib/hydration';
-import { extractConversation, isDoStreamStep } from '../../lib/utils';
+import {
+  extractConversation,
+  formatDurationPrecise,
+  isDoStreamStep,
+} from '../../lib/utils';
 import {
   Collapsible,
   CollapsibleContent,
@@ -220,6 +224,16 @@ type AttributeKey =
   | 'disposedAt'
   | 'isSystem'
   | 'errorCode'
+  // Rate limit span fields
+  | 'rateId'
+  | 'key'
+  | 'limit'
+  | 'periodMs'
+  | 'burst'
+  | 'acquireAt'
+  | 'expiresAt'
+  | 'lateWakes'
+  | 'reason'
   // Analytics-only provenance (AnalyticsEvent / AnalyticsStep), not on Event.
   | 'computeInstanceId'
   // Analytics-only, and event-grained: only AnalyticsEvent carries it. The key
@@ -235,6 +249,13 @@ const attributeOrder: AttributeKey[] = [
   'status',
   'stepId',
   'hookId',
+  'rateId',
+  'key',
+  'limit',
+  'periodMs',
+  'burst',
+  'lateWakes',
+  'reason',
   'eventId',
   'runId',
   'attempt',
@@ -275,6 +296,8 @@ const attributeOrder: AttributeKey[] = [
   'dynamicWorkflowCode',
   'attributes',
   'resumeAt',
+  'acquireAt',
+  'expiresAt',
 ];
 
 /**
@@ -299,6 +322,13 @@ const attributeDisplayNames: Partial<Record<AttributeKey, string>> = {
   stepName: 'Step Name',
   stepId: 'Step ID',
   hookId: 'Hook ID',
+  rateId: 'Rate Limit ID',
+  key: 'Key',
+  limit: 'Limit',
+  periodMs: 'Period',
+  burst: 'Burst',
+  lateWakes: 'Late Wakes',
+  reason: 'Failure Reason',
   attempt: 'Attempts',
   eventId: 'Event ID',
   runId: 'Run ID',
@@ -323,6 +353,8 @@ const attributeDisplayNames: Partial<Record<AttributeKey, string>> = {
   expiredAt: 'Expired',
   retryAfter: 'Retry After',
   resumeAt: 'Resume',
+  acquireAt: 'Acquire At',
+  expiresAt: 'Expires At',
   lastReceivedAt: 'Last Received',
   disposedAt: 'Disposed',
   receivedCount: 'Times Resolved',
@@ -421,7 +453,17 @@ const attributeToDisplayFn: Record<
   runId: (_value: unknown) => null,
   stepId: (value: unknown) => String(value),
   hookId: (value: unknown) => String(value),
+  rateId: (value: unknown) => String(value),
   eventId: (value: unknown) => String(value),
+  // Rate limit details
+  key: (value: unknown) => (hasDisplayContent(value) ? String(value) : null),
+  limit: (value: unknown) => (typeof value === 'number' ? String(value) : null),
+  periodMs: (value: unknown) =>
+    typeof value === 'number' ? formatDurationPrecise(value) : null,
+  burst: (value: unknown) => (typeof value === 'number' ? String(value) : null),
+  lateWakes: (value: unknown) =>
+    typeof value === 'number' && value > 0 ? String(value) : null,
+  reason: (value: unknown) => (hasDisplayContent(value) ? String(value) : null),
   // Run/step details
   status: (_value: unknown) => null,
   attempt: (value: unknown) => String(value),
@@ -475,6 +517,8 @@ const attributeToDisplayFn: Record<
   expiredAt: (_value: unknown) => null,
   retryAfter: timestampWithTooltipOrNull,
   resumeAt: timestampWithTooltipOrNull,
+  acquireAt: timestampWithTooltipOrNull,
+  expiresAt: timestampWithTooltipOrNull,
   // Resolved attributes, won't actually use this function
   metadata: (value: unknown) => {
     if (!hasDisplayContent(value)) return null;
@@ -672,7 +716,7 @@ const attributeToDisplayFn: Record<
   // cross-run writers to seal payloads to this run. Not actionable for users
   // and not secret, so hidden rather than rendered as 44 opaque base64 chars.
   encryptionPublicKey: (_value: unknown) => null,
-  // The token of the Hook `start({ experimental_hook })` created: the run's idempotency key.
+  // The token of the Hook `start({ hook })` created: the run's idempotency key.
   startHook: (value: unknown) => {
     const token = (value as { token?: unknown } | undefined)?.token;
     return typeof token === 'string' && token.length > 0 ? token : null;
@@ -742,6 +786,8 @@ const ExpiredDataMessage = () => (
 const copyableBasicAttributes = new Set<AttributeKey>([
   'stepId',
   'hookId',
+  'rateId',
+  'key',
   'eventId',
   'deploymentId',
   'vercelId',
@@ -952,6 +998,23 @@ export const AttributePanel = ({
     return attributes;
   }, [visibleBasicAttributes]);
 
+  const basicAttributeRows = orderedBasicAttributes.map((attribute) => {
+    const displayValue = attributeToDisplayFn[
+      attribute as keyof typeof attributeToDisplayFn
+    ]?.(displayData[attribute as keyof typeof displayData]);
+    const copyText =
+      copyableBasicAttributes.has(attribute as AttributeKey) &&
+      typeof displayValue === 'string'
+        ? displayValue
+        : undefined;
+    return { attribute, displayValue, copyText };
+  });
+  // When any row has a copy button, the others keep its space so every value
+  // ends at the same right edge.
+  const hasCopyableBasicAttribute = basicAttributeRows.some(
+    (row) => row.copyText !== undefined
+  );
+
   // Memoize context object to avoid object reconstruction on render
   const displayContext = useMemo(
     () => ({
@@ -980,32 +1043,22 @@ export const AttributePanel = ({
                 <CollapsibleTrigger>Metadata</CollapsibleTrigger>
                 <CollapsibleContent className="mt-0 mb-2">
                   <div className="flex flex-col">
-                    {orderedBasicAttributes.map((attribute) => {
-                      const displayValue = attributeToDisplayFn[
-                        attribute as keyof typeof attributeToDisplayFn
-                      ]?.(displayData[attribute as keyof typeof displayData]);
-                      const isCopyableBasicAttribute =
-                        copyableBasicAttributes.has(
-                          attribute as AttributeKey
-                        ) && typeof displayValue === 'string';
-                      const label = getAttributeDisplayName(attribute);
-
-                      return (
+                    {basicAttributeRows.map(
+                      ({ attribute, displayValue, copyText }) => (
                         <DetailMonoKeyValueRow
                           key={attribute}
-                          label={label}
+                          label={getAttributeDisplayName(attribute)}
                           value={displayValue}
-                          copyText={
-                            isCopyableBasicAttribute ? displayValue : undefined
-                          }
+                          copyText={copyText}
+                          reserveCopySpace={hasCopyableBasicAttribute}
                           href={
                             attribute === 'moduleSpecifier'
                               ? moduleSourceUrl
                               : undefined
                           }
                         />
-                      );
-                    })}
+                      )
+                    )}
                     {isLoading &&
                       resource === 'sleep' &&
                       !displayData.resumeAt && (
@@ -1013,7 +1066,12 @@ export const AttributePanel = ({
                           <span className="text-label-13 text-gray-900">
                             Resume
                           </span>
-                          <Skeleton className="h-4 w-[55%]" />
+                          <Skeleton
+                            className={cn(
+                              'h-4 w-[55%]',
+                              hasCopyableBasicAttribute && 'mr-6'
+                            )}
+                          />
                         </div>
                       )}
                   </div>

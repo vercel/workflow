@@ -19,7 +19,11 @@ import {
 } from 'devalue';
 import type { Codec, CodecOptions, SerializationMode } from './codec.js';
 import { hardenedStringifyOperations, withGuestCodeStats } from './hardened.js';
-import { getClassReducers, getClassRevivers } from './reducers/class.js';
+import {
+  callSiteInstanceIdentity,
+  getClassReducers,
+  getClassRevivers,
+} from './reducers/class.js';
 import { getCommonReducers, getCommonRevivers } from './reducers/common.js';
 import {
   getStepFunctionReducer,
@@ -165,7 +169,12 @@ export const devalueCodec: Codec = {
       : state.reduce;
     reducers[STATE_SOURCE_REDUCER] = state.reduceSourceRef;
     const str = withGuestCodeStats(options?.guestCodeStats, () =>
-      stringify(value, reducers, { operations: hardenedStringifyOperations })
+      stringify(value, reducers, {
+        operations: {
+          ...hardenedStringifyOperations,
+          identify: callSiteInstanceIdentity,
+        },
+      })
     );
     return encoder.encode(str);
   },
@@ -180,16 +189,21 @@ export const devalueCodec: Codec = {
       options?.global,
       options?.extraRevivers
     );
-    // Caller-supplied state revivers (an inspection resolver) take precedence.
-    if (!options?.extraRevivers?.[STATE_REF_REDUCER]) {
-      const state = stateContextFor(options);
-      revivers[STATE_REF_REDUCER] = options?.stateInput
-        ? state.reviveInput
-        : state.revive;
-      revivers[STATE_SOURCE_REDUCER] = state.reviveSourceRef;
-    }
     const str = decoder.decode(data);
-    return parse(str, revivers, parseOptions);
+    // Caller-supplied state revivers (an inspection resolver) take precedence.
+    if (options?.extraRevivers?.[STATE_REF_REDUCER])
+      return parse(str, revivers, parseOptions);
+    const state = stateContextFor(options);
+    revivers[STATE_REF_REDUCER] = options?.stateInput
+      ? state.reviveInput
+      : state.revive;
+    revivers[STATE_SOURCE_REDUCER] = state.reviveSourceRef;
+    // `parse` is `unflatten(JSON.parse(str))`; the context reads the
+    // flattened payload too, to see what else in it holds a record's objects.
+    const flat: unknown = JSON.parse(str);
+    return state.readFlattened(flat, () =>
+      unflatten(flat as number | unknown[], revivers, parseOptions)
+    );
   },
 
   deserializeLegacy(

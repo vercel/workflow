@@ -88,6 +88,7 @@ import {
   readProperty,
 } from './serialization/hardened.js';
 import {
+  callSiteInstanceIdentity,
   getClassReducers,
   getClassRevivers,
 } from './serialization/reducers/class.js';
@@ -102,7 +103,9 @@ import {
 } from './serialization/reducers/step-function.js';
 import { recoverStateContext } from './serialization/state-recovery.js';
 import {
+  bindReplayInputStateContext,
   bindStateContextData,
+  replayContextCollected,
   STATE_REFS_FIELD,
   StateContext,
   stateContextForData,
@@ -2217,7 +2220,7 @@ export function getExternalReducers(
   // the background.
   readbackOps: Promise<void>[] = ops,
   framedAbortStreams = false,
-  // `start({ experimental_hook })`'s arguments: pipe each stream (upload or readback)
+  // `start({ hook })`'s arguments: pipe each stream (upload or readback)
   // only once this resolves `true`, the candidate having been admitted. On
   // `false` the stream is left untouched (never read, locked, or cancelled),
   // so a refused duplicate never drains a one-shot source such as a webhook
@@ -4179,7 +4182,7 @@ export async function dehydrateWorkflowArguments(
   compression: CompressionMode = false,
   readbackOps: Promise<void>[] = ops,
   framedAbortStreams = false,
-  // See getExternalReducers. Only `start({ experimental_hook })` passes one.
+  // See getExternalReducers. Only `start({ hook })` passes one.
   streamStartGate?: Promise<boolean>
 ): Promise<Uint8Array | unknown> {
   if (v1Compat) {
@@ -4348,7 +4351,9 @@ export async function dehydrateStepArguments(
   guestCodeStatsOut?: GuestCodeStats
 ): Promise<Uint8Array | unknown> {
   if (v1Compat) {
-    const str = stringify(value, getWorkflowReducers(global));
+    const str = stringify(value, getWorkflowReducers(global), {
+      operations: { identify: callSiteInstanceIdentity },
+    });
     return revive(str);
   }
   try {
@@ -4373,7 +4378,7 @@ export async function dehydrateStepArguments(
     });
     // An inline step hydrates this input in the same invocation; give it the
     // replay's state context so its references resolve without recovery.
-    bindStateContextData(result, stateContextForGlobal(global));
+    bindReplayInputStateContext(result, stateContextForGlobal(global));
     await recordCompression(compressionStats, 'serialize');
     await recordGuestCodeExecutions(guestCodeStats);
     return result;
@@ -4423,12 +4428,19 @@ export async function hydrateStepArguments(
   stateContext?: StateContext
 ): Promise<any> {
   const compressionStats: CompressionStats = {};
+  const bound = stateContext ?? stateContextForData(value);
+  // A replay's context held weakly may have been collected; a recovery it
+  // causes is counted, so these show up apart from other recoveries.
+  const collected = bound === undefined && replayContextCollected(value);
   const options: CodecOptions = {
     global,
-    stateContext: stateContext ?? stateContextForData(value),
+    stateContext: bound,
     stateInput: true,
-    recoverStateContext: (data: unknown) =>
-      recoverStateContext(runId, key, data),
+    recoverStateContext: async (data: unknown) => {
+      const recovered = await recoverStateContext(runId, key, data);
+      if (recovered && collected) recovered.stats.collectedReplayContexts++;
+      return recovered;
+    },
     extraRevivers: {
       ...getStreamAndRequestRevivers(
         getStepRevivers(

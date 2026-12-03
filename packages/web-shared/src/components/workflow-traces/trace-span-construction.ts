@@ -32,6 +32,9 @@ const MARKER_EVENT_TYPES: Set<Event['eventType']> = new Set([
   'run_failed',
   'wait_created',
   'wait_completed',
+  'rate_created',
+  'rate_acquired',
+  'rate_failed',
   'attr_set',
 ]);
 
@@ -143,6 +146,229 @@ export function waitToSpan(
     attributes: {
       resource: 'sleep' as const,
       data: wait, // wait is a plain object built from events, no non-cloneable types
+    },
+    links: [],
+    events: spanEvents,
+    duration,
+    startTime: start,
+    endTime: end,
+  };
+}
+
+const parseOptionalDate = (value: unknown): Date | undefined => {
+  if (value == null) return undefined;
+  const date = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(date.getTime()) ? undefined : date;
+};
+
+const RATE_LIMIT_MAX_WAIT_DOCS_URL =
+  'https://workflow-sdk.dev/docs/errors/rate-limit-max-wait';
+
+function buildRateFailedError(params: {
+  key?: string;
+  acquireAt?: Date;
+  reason?: string;
+}): { message: string } {
+  const { key, acquireAt, reason } = params;
+  const target = key ? `Rate limit "${key}"` : 'Rate limit';
+  if (reason === 'max_wait') {
+    const slot = acquireAt ? ` (next slot at ${acquireAt.toISOString()})` : '';
+    return {
+      message: `${target} has no slot within the call's maxWait${slot}\n╰▶ docs: ${RATE_LIMIT_MAX_WAIT_DOCS_URL}`,
+    };
+  }
+  return {
+    message: reason ? `${target} failed (${reason})` : `${target} failed`,
+  };
+}
+
+export const rateEventsToRateEntity = (
+  events: Event[]
+): {
+  rateId: string;
+  runId: string;
+  key?: string;
+  limit?: number;
+  periodMs?: number;
+  burst?: number;
+  status: 'waiting' | 'acquired' | 'failed';
+  createdAt: Date;
+  acquireAt?: Date;
+  expiresAt?: Date;
+  completedAt?: Date;
+  lateWakes?: number;
+  reason?: string;
+  error?: { message: string };
+  specVersion?: number;
+} | null => {
+  if (events.length === 0) {
+    return null;
+  }
+
+  const createdEvents = events.filter(
+    (event) => event.eventType === 'rate_created'
+  );
+  const terminalEvent = events
+    .slice()
+    .reverse()
+    .find(
+      (event) =>
+        event.eventType === 'rate_acquired' || event.eventType === 'rate_failed'
+    );
+  const anchorEvent = createdEvents[0] ?? terminalEvent ?? events[0];
+  if (!anchorEvent) {
+    return null;
+  }
+
+  const latestCreated = createdEvents.at(-1);
+  const createdData =
+    latestCreated && 'eventData' in latestCreated
+      ? (latestCreated.eventData as Record<string, unknown> | undefined)
+      : undefined;
+  const terminalData =
+    terminalEvent && 'eventData' in terminalEvent
+      ? (terminalEvent.eventData as Record<string, unknown> | undefined)
+      : undefined;
+  const anchorData =
+    'eventData' in anchorEvent
+      ? (anchorEvent.eventData as Record<string, unknown> | undefined)
+      : undefined;
+
+  const key =
+    (typeof createdData?.key === 'string' ? createdData.key : undefined) ??
+    (typeof terminalData?.key === 'string' ? terminalData.key : undefined) ??
+    (typeof anchorData?.key === 'string' ? anchorData.key : undefined);
+  const limit =
+    (typeof createdData?.limit === 'number' ? createdData.limit : undefined) ??
+    (typeof terminalData?.limit === 'number'
+      ? terminalData.limit
+      : undefined) ??
+    (typeof anchorData?.limit === 'number' ? anchorData.limit : undefined);
+  const periodMs =
+    (typeof createdData?.periodMs === 'number'
+      ? createdData.periodMs
+      : undefined) ??
+    (typeof terminalData?.periodMs === 'number'
+      ? terminalData.periodMs
+      : undefined) ??
+    (typeof anchorData?.periodMs === 'number'
+      ? anchorData.periodMs
+      : undefined);
+  const burst =
+    (typeof createdData?.burst === 'number' ? createdData.burst : undefined) ??
+    (typeof terminalData?.burst === 'number'
+      ? terminalData.burst
+      : undefined) ??
+    (typeof anchorData?.burst === 'number' ? anchorData.burst : undefined);
+  const acquireAt =
+    parseOptionalDate(terminalData?.acquireAt) ??
+    parseOptionalDate(createdData?.acquireAt) ??
+    parseOptionalDate(anchorData?.acquireAt);
+  const expiresAt =
+    parseOptionalDate(createdData?.expiresAt) ??
+    parseOptionalDate(terminalData?.expiresAt) ??
+    parseOptionalDate(anchorData?.expiresAt);
+  const rawLateWakes =
+    typeof terminalData?.lateWakes === 'number'
+      ? terminalData.lateWakes
+      : typeof createdData?.lateWakes === 'number'
+        ? createdData.lateWakes
+        : undefined;
+  const lateWakes =
+    rawLateWakes !== undefined && rawLateWakes > 0 ? rawLateWakes : undefined;
+  const reason =
+    terminalEvent?.eventType === 'rate_failed' &&
+    typeof terminalData?.reason === 'string'
+      ? terminalData.reason
+      : undefined;
+
+  const status: 'waiting' | 'acquired' | 'failed' =
+    terminalEvent?.eventType === 'rate_failed'
+      ? 'failed'
+      : terminalEvent?.eventType === 'rate_acquired'
+        ? 'acquired'
+        : 'waiting';
+
+  const createdAt = getEventTimestamp(anchorEvent) ?? anchorEvent.createdAt;
+  const completedAt = terminalEvent
+    ? (getEventTimestamp(terminalEvent) ?? terminalEvent.createdAt)
+    : undefined;
+
+  const error =
+    status === 'failed'
+      ? buildRateFailedError({ key, acquireAt, reason })
+      : undefined;
+
+  return {
+    rateId: anchorEvent.correlationId ?? '',
+    runId: anchorEvent.runId,
+    ...(key !== undefined ? { key } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(periodMs !== undefined ? { periodMs } : {}),
+    ...(burst !== undefined ? { burst } : {}),
+    status,
+    createdAt,
+    ...(acquireAt !== undefined ? { acquireAt } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(lateWakes !== undefined ? { lateWakes } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+    ...(error !== undefined ? { error } : {}),
+    ...(anchorEvent.specVersion !== undefined
+      ? { specVersion: anchorEvent.specVersion }
+      : {}),
+  };
+};
+
+/**
+ * Converts workflow Rate Limit events to an OpenTelemetry Span
+ */
+export function rateToSpan(
+  events: Event[],
+  maxEndTime: Date,
+  fallbackEndTime = maxEndTime
+): Span | null {
+  const rate = rateEventsToRateEntity(events);
+  if (!rate) {
+    return null;
+  }
+
+  const startTime = rate.createdAt;
+  const startMs = startTime.getTime();
+  let endTime = rate.completedAt;
+  if (!endTime) {
+    const fallbackCap =
+      rate.acquireAt && rate.acquireAt.getTime() < fallbackEndTime.getTime()
+        ? rate.acquireAt
+        : fallbackEndTime;
+    endTime =
+      maxEndTime.getTime() > startMs &&
+      maxEndTime.getTime() < fallbackCap.getTime()
+        ? maxEndTime
+        : fallbackCap;
+  }
+  if (endTime.getTime() < startMs) {
+    endTime = startTime;
+  }
+
+  const start = dateToOtelTime(startTime);
+  const end = dateToOtelTime(endTime);
+  const duration = calculateDuration(startTime, endTime);
+  const spanEvents = convertEventsToSpanEvents(events, false, {
+    preferOccurredAt: true,
+  });
+
+  return {
+    spanId: rate.rateId,
+    name: rate.key ?? (rate.rateId || 'rate limit'),
+    kind: 1, // INTERNAL span kind
+    resource: 'rate',
+    library: WORKFLOW_LIBRARY,
+    status: { code: rate.status === 'failed' ? 2 : 0 },
+    traceFlags: 1,
+    attributes: {
+      resource: 'rate' as const,
+      data: rate,
     },
     links: [],
     events: spanEvents,
