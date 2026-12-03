@@ -120,7 +120,7 @@ The observability tools decrypt only with a World that implements `getEncryption
 WORKFLOW_TARGET_WORLD=./my-world.ts npx workflow inspect run <run-id> --decrypt
 ```
 
-For the [self-hosted web UI](/worlds/self-hosted-web-ui), set `WORKFLOW_TARGET_WORLD` to your module, or pass your World to `createWorkflowWebHandler({ world })`. To show run structure only, run the web UI without the key list. See [Decide who can decrypt](#decide-who-can-decrypt).
+For the [self-hosted web UI](/worlds/self-hosted-web-ui), set `WORKFLOW_TARGET_WORLD` to your module, or pass your World to `createWorkflowWebHandler({ world })`. To show run structure only, use `WORKFLOW_TARGET_WORLD=@workflow/world-postgres` without the key list; the wrapper above refuses to start without it. See [Decide who can decrypt](#decide-who-can-decrypt).
 </Step>
 
 <Step>
@@ -218,7 +218,7 @@ Resumes across deployments work with any of these schemes, because the writer [s
 
 Any process that loads your World module with the key list can decrypt every run, so decide which tools get it:
 
-- **The web UI.** When someone clicks **Decrypt**, the UI's server returns that run's derived key to the browser, which decrypts locally. Fetching the key is a read, so users with read-only access can do it, and it doesn't write an audit line (the UI writes those for changes only). Everyone the UI lets in can read every run. Run the UI without the key list to show run structure only, or give it the key list and restrict who can sign in.
+- **The web UI.** When someone clicks **Decrypt**, the UI's server returns that run's derived key to the browser, which decrypts locally. Fetching the key is a read, so users with read-only access can do it, and it doesn't write an audit line (the UI writes those for changes only). Everyone the UI lets in can read every run. Use the stock `@workflow/world-postgres` backend without the key list to show run structure only, or load your World module with the key list and restrict who can sign in.
 - **Operators.** Rather than handing out the raw root key, give operators a World module that unwraps the root key through the KMS with their own credentials. The KMS then decides and logs who decrypted.
 
 ### When the KMS is unavailable
