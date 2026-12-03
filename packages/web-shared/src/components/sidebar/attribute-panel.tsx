@@ -998,6 +998,23 @@ export const AttributePanel = ({
     return attributes;
   }, [visibleBasicAttributes]);
 
+  const basicAttributeRows = orderedBasicAttributes.map((attribute) => {
+    const displayValue = attributeToDisplayFn[
+      attribute as keyof typeof attributeToDisplayFn
+    ]?.(displayData[attribute as keyof typeof displayData]);
+    const copyText =
+      copyableBasicAttributes.has(attribute as AttributeKey) &&
+      typeof displayValue === 'string'
+        ? displayValue
+        : undefined;
+    return { attribute, displayValue, copyText };
+  });
+  // When any row has a copy button, the others keep its space so every value
+  // ends at the same right edge.
+  const hasCopyableBasicAttribute = basicAttributeRows.some(
+    (row) => row.copyText !== undefined
+  );
+
   // Memoize context object to avoid object reconstruction on render
   const displayContext = useMemo(
     () => ({
@@ -1026,32 +1043,22 @@ export const AttributePanel = ({
                 <CollapsibleTrigger>Metadata</CollapsibleTrigger>
                 <CollapsibleContent className="mt-0 mb-2">
                   <div className="flex flex-col">
-                    {orderedBasicAttributes.map((attribute) => {
-                      const displayValue = attributeToDisplayFn[
-                        attribute as keyof typeof attributeToDisplayFn
-                      ]?.(displayData[attribute as keyof typeof displayData]);
-                      const isCopyableBasicAttribute =
-                        copyableBasicAttributes.has(
-                          attribute as AttributeKey
-                        ) && typeof displayValue === 'string';
-                      const label = getAttributeDisplayName(attribute);
-
-                      return (
+                    {basicAttributeRows.map(
+                      ({ attribute, displayValue, copyText }) => (
                         <DetailMonoKeyValueRow
                           key={attribute}
-                          label={label}
+                          label={getAttributeDisplayName(attribute)}
                           value={displayValue}
-                          copyText={
-                            isCopyableBasicAttribute ? displayValue : undefined
-                          }
+                          copyText={copyText}
+                          reserveCopySpace={hasCopyableBasicAttribute}
                           href={
                             attribute === 'moduleSpecifier'
                               ? moduleSourceUrl
                               : undefined
                           }
                         />
-                      );
-                    })}
+                      )
+                    )}
                     {isLoading &&
                       resource === 'sleep' &&
                       !displayData.resumeAt && (
@@ -1059,7 +1066,12 @@ export const AttributePanel = ({
                           <span className="text-label-13 text-gray-900">
                             Resume
                           </span>
-                          <Skeleton className="h-4 w-[55%]" />
+                          <Skeleton
+                            className={cn(
+                              'h-4 w-[55%]',
+                              hasCopyableBasicAttribute && 'mr-6'
+                            )}
+                          />
                         </div>
                       )}
                   </div>
