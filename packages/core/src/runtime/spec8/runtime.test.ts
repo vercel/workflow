@@ -3676,7 +3676,7 @@ describe('workflowEntrypoint run-failure logging', () => {
       body: `class ApiResponse { status = 503 }
         throw new Error("upstream returned 503", { cause: new ApiResponse() });`,
       message: 'upstream returned 503',
-      cause: '{"status":503}',
+      cause: 'ApiResponse { status: 503 }',
     },
   ])('records run_failed when the workflow throws $name', async ({
     body,
