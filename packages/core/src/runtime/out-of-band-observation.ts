@@ -178,17 +178,29 @@ export interface OutOfBandObservation {
 
 /**
  * Whether an open hook is path-changing whether or not workflow code awaits
- * it. True for `AbortController` hooks only. The child-run completion hook is
+ * it. True for `AbortController` hooks, except ones created with
+ * `{ inBandOnly: true }`: those can't be passed to a step, so their
+ * `hook_received` is only ever written in-band, by the orchestrator, in order
+ * with its other writes, and is classified like any other hook. `resumeHook()`
+ * refuses the hook's token, and a World refuses an out-of-band
+ * `hook_received` on it (`refusesOutOfBandHookReceived` in `@workflow/world`).
+ * world-vercel does not refuse it, so there a writer that skips
+ * `resumeHook()` can still append one, and the run-ahead hazard check then
+ * detects it without undoing what committed (see "world-vercel accepts an
+ * out-of-band resume of an in-band-only abort hook" in `spec9/README.md`).
+ * The child-run completion hook is
  * also a system hook, but its payloads only reach workflow code through the
  * dispatcher's `then()` (`child-run-completion.ts`), so it is observed exactly
  * like a user hook: while that `then()` is pending.
  */
 export function isAlwaysObservedHook(item: {
   isSystem?: boolean;
+  inBandOnly?: boolean;
   token: string;
 }): boolean {
   return (
     item.isSystem === true &&
+    item.inBandOnly !== true &&
     !item.token.startsWith(CHILD_RUN_COMPLETION_TOKEN_PREFIX)
   );
 }

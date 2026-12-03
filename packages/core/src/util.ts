@@ -1,4 +1,9 @@
 import { pluralize } from '@workflow/utils';
+import {
+  ABORT_HOOK_TOKEN_PREFIX,
+  IN_BAND_ONLY_ABORT_ID_PREFIX,
+  isInBandOnlyAbortToken,
+} from '@workflow/world/abort-tokens';
 
 /**
  * Builds a workflow suspension log message based on the counts of steps,
@@ -76,7 +81,10 @@ export function getAbortStreamId(id: string) {
   return `strm_${id}_system_abort`;
 }
 
-const ABORT_TOKEN_PREFIX = 'abrt_';
+const ABORT_TOKEN_PREFIX = ABORT_HOOK_TOKEN_PREFIX;
+
+// Defined in `@workflow/world`, where a World applies the same rule.
+export { IN_BAND_ONLY_ABORT_ID_PREFIX, isInBandOnlyAbortToken };
 
 /**
  * Derive the abort stream name from a hook token.

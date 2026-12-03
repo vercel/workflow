@@ -169,7 +169,7 @@ Settings that exist only for spec 9 runs:
 
 - Default: `10`
 - Clamp: `0` to `16`
-- Node.js VM engine only. When no other writer could change what the workflow does next (no awaited hook, no `AbortController`, no step running elsewhere, no wait due), an inline step's outcome reaches the workflow when its body returns, before its write commits, and at most this many outcomes are unconfirmed at once. Writes still land in order. See [Run-ahead](#run-ahead).
+- When no other writer could change what the workflow does next (no awaited hook, no `AbortController` other than an in-band-only one, no step running elsewhere, no wait due), an inline step's outcome reaches the workflow when its body returns, before its write commits, and at most this many outcomes are unconfirmed at once. Writes still land in order. See [Run-ahead](#run-ahead).
 - A refused or failed write stops the delivery's decisions; it reloads the log and replays from cold with run-ahead off. A path-changing event landing below a speculative write is detected the same way but may already have been decided around: it is logged at error level with `possibleLogCorruption: true` and counted in `workflow.run_ahead.hazard_stops`. Report one with the workflow's code.
 - `0` disables run-ahead.
 
@@ -463,7 +463,7 @@ At each suspension that schedules inline steps, the delivery classifies who else
 flowchart TD
     A["Boundary schedules inline steps"] --> B{"Depth above 0, and run-ahead not off for this World or delivery?"}
     B -->|"no"| AW["Awaited writes"]
-    B -->|"yes"| C{"An awaited or unknown hook, an abort-signal hook, a step running elsewhere, or a wait due within the allowance (30 s, at least 1 s)?"}
+    B -->|"yes"| C{"An awaited or unknown hook, an abort-signal hook (other than an in-band-only one), a step running elsewhere, or a wait due within the allowance (30 s, at least 1 s)?"}
     C -->|"yes"| DR["Not inert: drain speculative writes, fold what landed below, then decide"]
     C -->|"no"| G["Inert: run ahead"]
     G --> H{"All new steps inline, no wait, World has createBatch, at most 16 events, none with maxRetries 0?"}
@@ -471,7 +471,7 @@ flowchart TD
     H -->|"no"| PC["Creations committed first, outcomes still run ahead"]
 ```
 
-A hook the workflow created but does not await is inert on node:vm: its payload is buffered and moves neither step results nor the clock (on QuickJS it moves the clock; see the clock gate below). A wait is classified by time, since whether anything still awaits a sleep cannot be told; only the orchestrator writes `wait_completed` on spec 9, so a wait due beyond the allowance (30 s, at least 1 s) is inert. At an inert boundary the outcome is placed at the slot the writer predicts and handed to the VM while the write is in flight, with `occurredAt` set to the time the workflow used.
+An `AbortController` created with `new AbortController({ inBandOnly: true })` can't leave workflow code (serializing the controller throws; its `signal` still can), so only the orchestrator ever writes its `hook_received`, in order with its other writes. On node:vm its hook is classified like any other hook instead of as an abort-signal hook, and an object that is not a controller but carries its `signal` (a `{ signal, url }`) serializes as a plain object, so the step gets the object with a signal it can read but not abort. QuickJS ignores the option: it keeps treating the hook as path-changing and does not enforce the serialization check, since its reducers read symbols only from a captured root that VM snapshots persist. `resumeHook()` refuses the hook's token, and world-local and world-postgres refuse an out-of-band `hook_received` on it with 409 `hook-resume-in-band-only`; world-vercel does not (see [world-vercel accepts an out-of-band resume of an in-band-only abort hook](#world-vercel-accepts-an-out-of-band-resume-of-an-in-band-only-abort-hook)). A hook the workflow created but does not await is inert on node:vm: its payload is buffered and moves neither step results nor the clock (on QuickJS it moves the clock; see the clock gate below). A wait is classified by time, since whether anything still awaits a sleep cannot be told; only the orchestrator writes `wait_completed` on spec 9, so a wait due beyond the allowance (30 s, at least 1 s) is inert. At an inert boundary the outcome is placed at the slot the writer predicts and handed to the VM while the write is in flight, with `occurredAt` set to the time the workflow used.
 
 #### Where a speculative event is placed
 
@@ -498,7 +498,7 @@ A displaced write commits above its predicted slot, and that slot's event id the
 
 | Event below a speculative write | Hazard when |
 |---|---|
-| `hook_received`, `hook_disposed`, `hook_conflict` | the hook was sensitive at a boundary still in flight: awaited, unknown, or an abort-signal hook |
+| `hook_received`, `hook_disposed`, `hook_conflict` | the hook was sensitive at a boundary still in flight: awaited, unknown, or an abort-signal hook. An in-band-only abort hook counts too: it does not stop run-ahead, but only the orchestrator resumes it, so another writer's event on it is always a hazard |
 | `step_started`, `step_completed`, `step_failed`, `step_retrying` | the step is not one this delivery runs inline |
 | `wait_completed` | always: on spec 9 only the orchestrator completes waits (every first-party World refuses an out-of-band one with 409 `wait-completion-in-band-only`) |
 | anything else (`run_cancelled`, `attr_set`, `noop`) | never |
@@ -2051,6 +2051,16 @@ The Local World's queue is in memory, so a restart loses the step messages and t
 
 When a hazard stops run-ahead, a step whose body started ahead of its creation, and whose creation the stop then refused, has no committed start, so the restarted pass runs its body again. Because a World orders a batch per entity, one refused speculative batch can carry up to `WORKFLOW_RUN_AHEAD_DEPTH` such steps (10 by default), so up to that many bodies can run twice per stop. A stop needs the speculative writes to fail or be overtaken: a refused entry in a speculative batch, a World that did not store a write at its `occurredAt`, or another writer's path-changing event landing below them (an awaited hook makes its boundary path-changing, so the orchestrator waits instead). Which real-world writers can still cause a stop is not verified (see [Run-ahead](#run-ahead)). A `maxRetries: 0` step never starts before its start commits, so it is never one of them.
 
+### world-vercel accepts an out-of-band resume of an in-band-only abort hook
+
+An `AbortController` created with `{ inBandOnly: true }` is classified as inert for run-ahead because only the orchestrator writes its `hook_received` (see [Run-ahead](#run-ahead)). Two things enforce that. `resumeHook()` refuses an `abrt_inband_` token. A World refuses an out-of-band `hook_received` on such a hook of a single-orchestrator run with 409 `hook-resume-in-band-only`, allocating nothing (`refusesOutOfBandHookReceived` in `@workflow/world`, checked by the in-band fence conformance suite): world-local and world-postgres do.
+
+world-vercel does not. There, a writer that does not run `resumeHook()`'s check still appends one: `resumeHook()` from an older SDK version, a CLI or observability UI built on one (they list system hooks and their tokens), or a direct `world.events.create`.
+
+When that happens while the orchestrator runs ahead, the hazard check sees the event below its speculative writes and stops, logged at error level with `possibleLogCorruption: true`. The steps it decided without the abort have already committed, with inputs computed from a signal that was not aborted. A cold replay consumes the abort where it landed but does not re-check step inputs against the log, so the run completes with a result no execution of its code produces, and nothing fails. In the run-ahead test harness, whose World applies no such refusal, an 8-step loop whose step input is `controller.signal.aborted ? n + 100 : n`, with the foreign `hook_received` appended after the first outcome, returns 8 with an in-band-only controller and 608 with a plain one, live and on a cold replay.
+
+On world-vercel, use `inBandOnly` only where nothing outside the workflow aborts the controller (see [Follow-ups](#follow-ups)).
+
 ### Spec detection rests on the payload stamp
 
 A message's topic, key, gate and continuation are chosen from the spec version it carries. A spec 9 message without one would be sent unkeyed and continue on new messages; a step message would lose its same-message retry and arrive as a plain first delivery, skipping the log read that `maxRetries: 0` steps rely on. Every send in this runtime names the run's spec version (`specVersion` on the queue options, stamped on the payload as `runSpecVersion`; a step message carries `runContext`), spec 8 sends included, and a run that records no version is stamped `SPEC_VERSION_LEGACY`. Routing keeps no per-process memory of run spec versions.
@@ -2103,6 +2113,7 @@ world-vercel logs what the queue did with each handoff (`accepted`, `not_immedia
 Open work, not scheduled:
 
 - **Bound how far world-vercel's spec 9 step listing trails the log.** `steps.list` and `steps.get` on a spec 9 run can trail the event log by tens of seconds (see [Step listings on world-vercel trail the event log](#step-listings-on-world-vercel-trail-the-event-log)). Bound it, or serve a spec 9 run's steps from the log on the client.
+- **Refuse an out-of-band `hook_received` for an in-band-only abort token on world-vercel.** world-local and world-postgres refuse it with 409 `hook-resume-in-band-only`; world-vercel should too, as it refuses an out-of-band `wait_completed` (see [world-vercel accepts an out-of-band resume of an in-band-only abort hook](#world-vercel-accepts-an-out-of-band-resume-of-an-in-band-only-abort-hook)).
 - **Stop coalescing speculative creations under run-ahead (measure first).** The hazard check runs on committed writes, and a coalesced run-ahead write can commit an outcome together with the next boundary's speculative creation, so a stop detects a classification gap (logged at error level with `possibleLogCorruption: true`) but cannot undo what committed with it. Keeping speculative creations out of coalesced writes would turn the stop back into a recovery, at the cost of run-ahead's per-turn batching, its latency win. Measure that cost first, and add a test that injects a path-changing event below a speculative write.
 - **A required host contract for the QuickJS orchestrator.** `runWorkflowWithQuickJS` takes its writer, loaded log, message identity, re-send policy and continuation callback as optional parameters, whose unfenced fallbacks only standalone tests use. One required host argument would make a missing fence or handoff a type error, once those tests move to a fence-capable World.
 - **Share timer sends between the engines.** The timer message and key (`waitTimerMessage`) and the ownership rules are shared, but each engine still runs its own sending: owned-chain filtering, sends before the completing commit, the near-due sweep and its bookkeeping. A shared sender, as background step messages have, with the before-commit ordering kept visible at each call site.

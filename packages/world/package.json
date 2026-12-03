@@ -23,6 +23,10 @@
       "types": "./dist/event-metadata.d.ts",
       "default": "./dist/event-metadata.js"
     },
+    "./abort-tokens": {
+      "types": "./dist/abort-tokens.d.ts",
+      "default": "./dist/abort-tokens.js"
+    },
     "./spec-version": {
       "types": "./dist/spec-version.d.ts",
       "default": "./dist/spec-version.js"
