@@ -84,7 +84,7 @@ The same can happen with no failure at all when two invocations of one run overl
 
 ### Outside events reach the workflow later
 
-A workflow that runs ahead has already started its next steps when a hook payload or an abort arrives. It sees the event after the results of those steps, so a loop that stops on a hook payload can start up to [`WORKFLOW_RUN_AHEAD_DEPTH`](/docs/configuration/runtime-tuning#workflow_run_ahead_depth) more steps (10 by default) than it does with the option off.
+A workflow that runs ahead has already started its next steps when a hook payload or an abort arrives. It sees the event after the results of those steps, so a loop that stops on a hook payload can start up to [`WORKFLOW_RUN_AHEAD_DEPTH`](/docs/configuration/runtime-tuning#workflow_run_ahead_depth) more steps (3 by default) than it does with the option off.
 
 ### Steps that must be recorded before they run
 

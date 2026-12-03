@@ -537,7 +537,7 @@ export function allowsSpeculativeDecisions(
 }
 
 /** Default {@link getRunAheadDepth}. */
-export const RUN_AHEAD_DEPTH = 10;
+export const RUN_AHEAD_DEPTH = 3;
 /** Upper bound of {@link getRunAheadDepth}. */
 export const MAX_RUN_AHEAD_DEPTH = 16;
 

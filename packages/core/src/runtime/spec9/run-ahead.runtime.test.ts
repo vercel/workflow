@@ -663,6 +663,8 @@ describe.each([
   // A World orders a batch per entity, so one round trip carries several
   // steps: a step's creation and its outcome share a batch.
   it('sends several steps per batch', async () => {
+    // The hold below waits for bodies further ahead than the default depth.
+    vi.stubEnv('WORKFLOW_RUN_AHEAD_DEPTH', String(MAX_RUN_AHEAD_DEPTH));
     const { world } = await run(sequential, [STEPS], {
       beforeCreate: holdOutcomesUntilAhead(4),
     });

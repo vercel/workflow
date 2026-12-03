@@ -27,6 +27,7 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
+import { RUN_AHEAD_DEPTH } from '../constants.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
@@ -168,7 +169,7 @@ describe('workflow.execute span, QuickJS run-ahead', () => {
     expect(await runResult(world)).toBe(RA_STEPS);
 
     const [span] = executeSpans();
-    expect(span?.attributes['workflow.run_ahead.depth']).toBe(10);
+    expect(span?.attributes['workflow.run_ahead.depth']).toBe(RUN_AHEAD_DEPTH);
     expect(span?.attributes['workflow.run_ahead.boundaries']).toBeGreaterThan(
       0
     );
@@ -308,7 +309,7 @@ describe('workflow.execute span, node run-ahead', () => {
 
     const [span] = executeSpans();
     const depth = span?.attributes['workflow.run_ahead.depth'] as number;
-    expect(depth).toBe(10);
+    expect(depth).toBe(RUN_AHEAD_DEPTH);
     // Every boundary of the loop ran ahead and none drained.
     expect(span?.attributes['workflow.run_ahead.boundaries']).toBe(STEPS);
     expect(span?.attributes['workflow.run_ahead.drained_boundaries']).toBe(0);
