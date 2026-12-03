@@ -4,6 +4,7 @@ import { inlineSerdeWorkflow } from '@/workflows/inline_serde';
 import {
   inlineHookWorkflow,
   inlineTimingWorkflow,
+  originatingRequestId,
   processInstanceId,
 } from '@/workflows/inline_start';
 
@@ -14,7 +15,7 @@ import {
  * queue messages, `start()` runs the run's first orchestrator delivery in
  * this route.
  *
- * Body: `{ queued?: boolean, speculation?: boolean, specVersion?: number,
+ * Body: `{ atomicHook?: boolean, queued?: boolean, speculation?: boolean, specVersion?: number,
  * hookToken?: string }`. `queued: true` starts with the kill switch
  * (`WORKFLOW_INLINE_DELIVERY=0`) set for the call, from the same Function, for
  * a queued baseline; `speculation: false` sets
@@ -26,6 +27,7 @@ import {
 let startsInProcess = 0;
 export async function POST(req: Request) {
   const body = (await req.json().catch(() => ({}))) as {
+    atomicHook?: boolean;
     queued?: boolean;
     speculation?: boolean;
     specVersion?: number;
@@ -33,8 +35,14 @@ export async function POST(req: Request) {
     serde?: { x: number; y: number };
     hookToken?: string;
   };
-  const options =
-    body.specVersion !== undefined ? { specVersion: body.specVersion } : {};
+  const options = {
+    ...(body.specVersion !== undefined && { specVersion: body.specVersion }),
+    ...(body.atomicHook === true && {
+      hook: ({ runId }: { runId: string }) => ({
+        token: body.hookToken ?? `inline-timing-${runId}`,
+      }),
+    }),
+  };
   const startCalledAt = Date.now();
   const firstStartInProcess = startsInProcess++ === 0;
   const previous = process.env.WORKFLOW_INLINE_DELIVERY;
@@ -74,6 +82,7 @@ export async function POST(req: Request) {
     startCalledAt,
     startReturnedAt: Date.now(),
     instance: processInstanceId(),
+    requestId: originatingRequestId(),
     region: process.env.VERCEL_REGION ?? null,
   });
 }

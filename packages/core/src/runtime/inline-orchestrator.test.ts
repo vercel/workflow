@@ -20,6 +20,7 @@ import { contextStorage } from '../step/context-storage.js';
 import { getMaxInlineDurationMs } from './delivery.js';
 import {
   decideInline,
+  INLINE_ENTRY_LOAD_WAIT_MS,
   INLINE_ENV,
   INLINE_HANDOFF_MARGIN_MS,
   INLINE_SPECULATION_ENV,
@@ -562,6 +563,16 @@ describe('inlineBudgetMs', () => {
 });
 
 describe('resumeHook() inline wake', () => {
+  function inlineLoader(loader: () => Promise<unknown>) {
+    const loaders = new Map([[WORKFLOW.workflowId, loader]]);
+    requestGlobals[INLINE_WORKFLOW_LOADERS_KEY] = loaders;
+    return loader;
+  }
+
+  afterEach(() => {
+    delete requestGlobals[INLINE_WORKFLOW_LOADERS_KEY];
+  });
+
   function hookFor(deploymentId: string): Hook {
     return {
       runId: 'wrun_resumed',
@@ -607,6 +618,168 @@ describe('resumeHook() inline wake', () => {
     });
     expect(consume).toHaveBeenCalledWith(handler);
     expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('loads the entry beside hook_received without waking before commit', async () => {
+    const hook = hookFor(DEPLOYMENT);
+    const { world, queue, consume } = resumeWorld(hook);
+    const write = deferred();
+    const entry = deferred();
+    const create = vi.fn(() => write.promise);
+    world.events.create = create;
+    const loader = inlineLoader(
+      vi.fn(async () => {
+        await entry.promise;
+        registerHandler();
+      })
+    );
+
+    const resuming = resumeHook(hook.token, { ok: true });
+    await vi.waitFor(() => {
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(loader).toHaveBeenCalledTimes(1);
+    });
+    expect(queue).not.toHaveBeenCalled();
+    entry.resolve();
+    await loadInlineEntry(undefined, {
+      queueName: `${PREFIX}${WORKFLOW.workflowId}`,
+      workflowName: WORKFLOW.workflowId,
+    });
+    expect(queue).not.toHaveBeenCalled();
+    expect(consume).not.toHaveBeenCalled();
+
+    write.resolve();
+    await resuming;
+    expect(queue.mock.calls[0][2]).toMatchObject({ experimental_hold: true });
+  });
+
+  it('waits for a pending entry after commit and stamps publication when it sends', async () => {
+    const hook = hookFor(DEPLOYMENT);
+    const { world, queue } = resumeWorld(hook);
+    const entry = deferred();
+    const loader = inlineLoader(
+      vi.fn(async () => {
+        await entry.promise;
+        registerHandler();
+      })
+    );
+    const resuming = resumeHook(hook.token, { ok: true });
+    await vi.waitFor(() => {
+      expect(world.events.create).toHaveBeenCalledTimes(1);
+      expect(loader).toHaveBeenCalledTimes(1);
+      expect(spanAttributes['workflow.hook.resume_committed']).toBe(true);
+    });
+    expect(queue).not.toHaveBeenCalled();
+    const entryReadyAt = Date.now();
+    entry.resolve();
+    await resuming;
+
+    expect(
+      queue.mock.calls[0][1].hookResumeTiming.queuePublishRequestedAtMs
+    ).toBeGreaterThanOrEqual(entryReadyAt);
+    expect(queue.mock.calls[0][2]).toMatchObject({ experimental_hold: true });
+  });
+
+  it('queues a committed resume when the bounded entry wait expires', async () => {
+    vi.useFakeTimers();
+    try {
+      const hook = hookFor(DEPLOYMENT);
+      const { queue, consume } = resumeWorld(hook);
+      const loader = inlineLoader(vi.fn(async () => new Promise(() => {})));
+      const resuming = resumeHook(hook.token, { ok: true });
+      await vi.waitFor(() => expect(loader).toHaveBeenCalledTimes(1));
+      expect(queue).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(INLINE_ENTRY_LOAD_WAIT_MS);
+      await resuming;
+
+      expect(queue).toHaveBeenCalledTimes(1);
+      expect(queue.mock.calls[0][2]).not.toHaveProperty('experimental_hold');
+      expect(consume).not.toHaveBeenCalled();
+      expect(spanAttributes['workflow.hook.resume_committed']).toBe(true);
+      expect(spanAttributes['workflow.inline.skip_reason']).toBe('no_handler');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    {
+      name: 'another deployment',
+      deploymentId: 'dpl_other',
+      runRegion: 'iad1',
+      hereRegion: 'iad1',
+      reason: 'other_deployment',
+    },
+    {
+      name: 'another region',
+      deploymentId: DEPLOYMENT,
+      runRegion: 'fra1',
+      hereRegion: 'iad1',
+      reason: 'other_region',
+    },
+    {
+      name: 'an unknown region',
+      deploymentId: DEPLOYMENT,
+      runRegion: null,
+      hereRegion: 'iad1',
+      reason: 'unknown_region',
+    },
+    {
+      name: 'an unknown function region',
+      deploymentId: DEPLOYMENT,
+      runRegion: 'iad1',
+      hereRegion: undefined,
+      reason: 'unknown_region',
+    },
+  ])('does not load an entry for $name', async ({
+    deploymentId,
+    runRegion,
+    hereRegion,
+    reason,
+  }) => {
+    vi.stubEnv('VERCEL_REGION', hereRegion);
+    const hook = hookFor(deploymentId);
+    const { queue, consume } = resumeWorld(hook, {
+      regionForRunId: () => runRegion,
+    });
+    const loader = inlineLoader(vi.fn(async () => new Promise(() => {})));
+
+    await resumeHook(hook.token, { ok: true });
+
+    expect(loader).not.toHaveBeenCalled();
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(queue.mock.calls[0][2]).not.toHaveProperty('experimental_hold');
+    expect(consume).not.toHaveBeenCalled();
+    expect(spanAttributes['workflow.inline.skip_reason']).toBe(reason);
+  });
+
+  it('does not wake or claim the request when a write fails beside entry loading', async () => {
+    const hook = hookFor(DEPLOYMENT);
+    const { world, queue, consume } = resumeWorld(hook);
+    const write = deferred();
+    const entry = deferred();
+    world.events.create = vi.fn(async (runId, event) => {
+      if (event.eventType === 'hook_received') await write.promise;
+      return { run: { runId, status: 'pending' } } as never;
+    });
+    const loader = inlineLoader(
+      vi.fn(async () => {
+        await entry.promise;
+        registerHandler();
+      })
+    );
+    const resuming = resumeHook(hook.token, { ok: true });
+    const failed = expect(resuming).rejects.toThrow('write failed');
+    await vi.waitFor(() => expect(loader).toHaveBeenCalledTimes(1));
+    write.reject(new Error('write failed'));
+    await failed;
+    expect(queue).not.toHaveBeenCalled();
+    entry.resolve();
+    await start(WORKFLOW, []);
+    await drainWaitUntil();
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(queue.mock.calls[0][2]).toMatchObject({ experimental_hold: true });
+    expect(consume).toHaveBeenCalledTimes(1);
   });
 
   it.each([

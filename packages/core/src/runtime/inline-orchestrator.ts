@@ -430,6 +430,25 @@ export type InlineDecision =
   | { inline: false; reason: InlineSkipReason };
 
 /**
+ * Checks a known destination before loading its inline entry. The final
+ * decision repeats this check before claiming the request's attempt.
+ */
+export function inlineTargetGate(
+  request: Pick<InlineRequest, 'world' | 'runId' | 'sameDeployment'>
+): InlineSkipReason | undefined {
+  if (!request.sameDeployment) return 'other_deployment';
+  // A run's data and queue deliveries belong to its pinned region. Unknown
+  // locality fails closed; the queue knows how to route the message.
+  if (request.world.regionForRunId) {
+    const runRegion = request.world.regionForRunId(request.runId);
+    const hereRegion = process.env.VERCEL_REGION;
+    if (!runRegion || !hereRegion) return 'unknown_region';
+    if (runRegion !== hereRegion) return 'other_region';
+  }
+  return;
+}
+
+/**
  * Whether an orchestrator send can run inline: every condition is checked
  * before anything is sent, so a `false` costs nothing and the send is exactly
  * the queued one. Call {@link loadInlineEntry} first where {@link mayInline}.
@@ -453,24 +472,9 @@ export function decideInline(request: InlineRequest): InlineDecision {
   ) {
     return { inline: false, reason: 'in_step' };
   }
-  if (!request.sameDeployment) {
-    return { inline: false, reason: 'other_deployment' };
-  }
-  // A run is locked to the region its ID is tagged with: its data lives
-  // there and the queue delivers it only there. Inline delivery must keep
-  // that lock, so it runs only when this function is provably in the run's
-  // region. On a World that places runs in regions, an unknown run region
-  // (an ID that does not decode) or an unknown region for this process
-  // (`VERCEL_REGION` unset) fails closed: the queue routes the run.
-  if (request.world.regionForRunId) {
-    const runRegion = request.world.regionForRunId(request.runId);
-    const hereRegion = process.env.VERCEL_REGION;
-    if (!runRegion || !hereRegion) {
-      return { inline: false, reason: 'unknown_region' };
-    }
-    if (runRegion !== hereRegion) {
-      return { inline: false, reason: 'other_region' };
-    }
+  const targetReason = inlineTargetGate(request);
+  if (targetReason !== undefined) {
+    return { inline: false, reason: targetReason };
   }
   const entry = entryFor(request.queueName);
   if (!entry) {
