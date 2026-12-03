@@ -1,5 +1,19 @@
 # @workflow/vite
 
+## 5.0.18
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.9
+
+## 5.0.17
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.8
+
 ## 5.0.16
 
 ### Patch Changes

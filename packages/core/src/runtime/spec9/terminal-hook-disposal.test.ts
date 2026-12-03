@@ -326,7 +326,7 @@ describe.each([
       const code = `
         var createHook = globalThis[Symbol.for('WORKFLOW_CREATE_HOOK')];
         async function workflow() {
-          var hook = createHook({ token: 'retained', experimental_minRetention: 60000 });
+          var hook = createHook({ token: 'retained', minRetention: 60000 });
           ${replayed ? 'await hook;' : ''}
           hook.dispose();
           ${outcome === 'failed' ? 'throw new Error("workflow failed");' : 'return "done";'}

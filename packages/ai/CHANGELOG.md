@@ -1,5 +1,12 @@
 # @workflow/ai
 
+## 5.0.6
+
+### Patch Changes
+
+- Updated dependencies [[`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0)]:
+  - @workflow/utils@5.2.0
+
 ## 5.0.5
 
 ### Patch Changes

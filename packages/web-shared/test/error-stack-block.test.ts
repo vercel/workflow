@@ -48,4 +48,19 @@ describe('ErrorStackBlock', () => {
     );
     expect(markup).not.toContain('123');
   });
+
+  it('renders docs URLs in the error body as clickable external links', () => {
+    const url = 'https://workflow-sdk.dev/docs/errors/rate-limit-max-wait';
+    const markup = renderToStaticMarkup(
+      createElement(ErrorStackBlock, {
+        value: {
+          message: `Rate limit "openai" has no slot within the call's maxWait\n╰▶ docs: ${url}`,
+        },
+      })
+    );
+
+    expect(markup).toContain(`href="${url}"`);
+    expect(markup).toContain('target="_blank"');
+    expect(markup).toContain('rel="noopener noreferrer"');
+  });
 });

@@ -29,7 +29,7 @@ function isHook(data: unknown): data is Hook {
  * Info about the currently selected span
  */
 export type SpanSelectionInfo = {
-  resource: 'run' | 'step' | 'hook' | 'sleep';
+  resource: 'run' | 'step' | 'hook' | 'sleep' | 'rate';
   resourceId: string;
   runId?: string;
 };

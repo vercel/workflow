@@ -178,6 +178,24 @@ export function getReplayTimeoutMaxRetries(): number {
 export const MAX_RUN_AHEAD_RESTARTS = 1;
 
 /**
+ * How long after its first failed attempt a spec 9 in-band write that failed
+ * with a retryable World error of unknown outcome (a 5xx, a transport error
+ * or timeout) is sent again in-process, with the same fence count. The writer's queue
+ * holds every later write behind it meanwhile, and the delivery drains that
+ * queue before it decides anything more (see `InBandWriter`). Never past the
+ * invocation's deadline, less the inline step margin.
+ */
+export const IN_BAND_WRITE_RESEND_WINDOW_MS = 60_000;
+
+/**
+ * Backoff between the attempts of an in-band write that is being sent again
+ * ({@link IN_BAND_WRITE_RESEND_WINDOW_MS}): doubling from the first value up
+ * to the second, or the World's `retryAfter` when that is longer.
+ */
+export const IN_BAND_WRITE_RESEND_BASE_DELAY_MS = 250;
+export const IN_BAND_WRITE_RESEND_MAX_DELAY_MS = 4_000;
+
+/**
  * Default maximum number of steps the owned-inline path runs inline (in
  * parallel) per suspension. The rest are queued to background handlers. Each
  * inline step is created lazily (its `step_created` is folded into the
