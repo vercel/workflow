@@ -1,11 +1,12 @@
 import { relative } from 'node:path';
-import { transform } from '@swc/core';
+import { version as swcVersion, transform } from '@swc/core';
 import {
   detectWorkflowPatterns,
   getCachedDecoratorOptions,
   isGeneratedWorkflowFile,
   resolveModuleSpecifier,
   shouldTransformFile,
+  swcPluginSpecifierFor,
   WORKFLOW_OPTIONAL_OTEL_API_MODULE,
   WORKFLOW_OPTIONAL_WS_NATIVE_MODULES,
 } from '@workflow/builders';
@@ -98,7 +99,7 @@ export function workflowTransformPlugin(
         id.endsWith('.mts') ||
         id.endsWith('.cts');
 
-      const swcPlugin = resolveModulePath('@workflow/swc-plugin', {
+      const swcPlugin = resolveModulePath(swcPluginSpecifierFor(swcVersion), {
         from: [import.meta.url],
       });
 
