@@ -6,6 +6,7 @@ import {
   isPlainObject,
   opsBytes,
   type StateOp,
+  shareState,
 } from '../state.js';
 
 /**
@@ -55,7 +56,6 @@ const MAX_DEPTH = 256;
 const MAX_SCAN = 100_000;
 /** How many recent step-input versions a new value is compared with by value. */
 const MAX_RECENT_INPUTS = 4;
-
 type Dict = Record<string, unknown>;
 interface Version {
   readonly logId: string;
@@ -410,6 +410,8 @@ export class StateContext {
   private recentInputs: string[] = [];
   /** Registration order of versions, to prefer the newest when choosing a base. */
   private readonly order = new Map<string, number>();
+  /** The newest version this context registered for each log. */
+  private readonly latestOfLog = new Map<string, string>();
   /** Objects inside a record being written, which are not records themselves. */
   private inside = new WeakSet<object>();
   /**
@@ -462,6 +464,11 @@ export class StateContext {
   }
   private rank(version: string): number {
     return this.order.get(version) ?? this.parent?.rank(version) ?? 0;
+  }
+  private latestVersionOf(logId: string): Version | undefined {
+    const own = this.latestOfLog.get(logId);
+    const entry = own === undefined ? undefined : this.versions.get(own);
+    return entry ?? this.parent?.latestVersionOf(logId);
   }
 
   /** A context for payloads read without the run's log: it writes no records. */
@@ -628,6 +635,7 @@ export class StateContext {
   private register(version: string, entry: Version): void {
     this.versions.set(version, entry);
     this.order.set(version, ++this.registrations.count);
+    this.latestOfLog.set(entry.logId, version);
     const { value } = entry;
     if (value === null || typeof value !== 'object') return;
     this.versionOf.set(value, version);
@@ -644,6 +652,24 @@ export class StateContext {
       if (Array.isArray(node)) for (const child of node) stack.push(child);
       else for (const key of Object.keys(node)) stack.push((node as Dict)[key]);
     }
+  }
+
+  /**
+   * A whole copy read from the log, rebuilt on the newest known version of its
+   * log so the objects it shares with that version are the same objects. Whole
+   * copies repeat the log's history each time the value doubles; without this,
+   * every one of them would be a separate copy in memory.
+   */
+  private shareWithPrevious(logId: string, fresh: unknown): unknown {
+    const previous = this.latestVersionOf(logId)?.value;
+    if (
+      previous === null ||
+      typeof previous !== 'object' ||
+      fresh === null ||
+      typeof fresh !== 'object'
+    )
+      return fresh;
+    return shareState(previous, fresh);
   }
 
   /** devalue reducer for the strings inside a state change that a source already holds. */
@@ -799,9 +825,12 @@ export class StateContext {
     let bytesSinceFull = 0;
     let recordsSinceFull = 0;
     if (d.kind === 'full') {
-      value = d.value;
-      fresh = value;
-      this.assertKnownTypes(value);
+      fresh = d.value;
+      this.assertKnownTypes(fresh);
+      value =
+        this.placeholders.size > 0 && this.holdsPlaceholder(fresh)
+          ? fresh
+          : this.shareWithPrevious(logId, fresh);
     } else {
       const base =
         typeof d.base === 'string' ? this.version(d.base) : undefined;
@@ -1102,10 +1131,18 @@ export function stateRefsEnabled(): boolean {
 
 const bindings = globalSingleton(
   '@workflow/core//state-ref-contexts',
-  1,
+  2,
   () => ({
     globals: new WeakMap<object, StateContext>(),
     data: new WeakMap<object, StateContext>(),
+    /**
+     * Step inputs a replay wrote, to the replay's context. Held weakly: the
+     * inputs stay in the invocation's event list after a newer replay takes
+     * over, and a strong entry would keep every superseded replay's versions
+     * alive until the invocation ends. A lookup that misses recovers the
+     * context from the log.
+     */
+    replayInputs: new WeakMap<object, WeakRef<StateContext>>(),
   })
 );
 export function bindStateContext(global: object, context: StateContext): void {
@@ -1132,10 +1169,17 @@ export function bindStateContextData(
   if (data !== null && typeof data === 'object' && context)
     bindings.data.set(data, context);
 }
+/** Binds a step input a replay just wrote to the replay's context, weakly. */
+export function bindReplayInputStateContext(
+  data: unknown,
+  context: StateContext | undefined
+): void {
+  if (data !== null && typeof data === 'object' && context)
+    bindings.replayInputs.set(data, new WeakRef(context));
+}
 export function stateContextForData(data: unknown): StateContext | undefined {
-  return data !== null && typeof data === 'object'
-    ? bindings.data.get(data)
-    : undefined;
+  if (data === null || typeof data !== 'object') return undefined;
+  return bindings.data.get(data) ?? bindings.replayInputs.get(data)?.deref();
 }
 
 /** Span attributes for reading a step input: what rebuilding its state cost. */

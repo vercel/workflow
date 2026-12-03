@@ -567,6 +567,46 @@ describe('frozen values stored by reference', () => {
     expect(read(last, cold(...outputs)).s).toStrictEqual(state);
   });
 
+  it('rebuilds a whole copy on the newest version of its log, so unchanged objects stay shared', () => {
+    const replay = new StateContext();
+    const reader = new StateContext();
+    let state = produce({ log: [] as { t: string }[] }, () => {});
+    let previous: typeof state | undefined;
+    let shared = 0;
+    for (let i = 0; i < 300; i++) {
+      state = produce(state, (d) => {
+        d.log.push({ t: 'x'.repeat(1024) });
+      });
+      const out = write({ s: state }, replay);
+      state = read(out, replay).s as typeof state;
+      const rebuilt = read(out, reader).s as typeof state;
+      expect(rebuilt).toStrictEqual(state);
+      if (text(out).includes('"full"') && previous !== undefined) {
+        expect(rebuilt.log[0]).toBe(previous.log[0]);
+        expect(rebuilt.log[previous.log.length - 1]).toBe(
+          previous.log[previous.log.length - 1]
+        );
+        shared++;
+      }
+      previous = rebuilt;
+    }
+    expect(shared).toBeGreaterThanOrEqual(2);
+  });
+
+  it("finds a replay's context for the step inputs it wrote", async () => {
+    const replay = new StateContext();
+    const vmGlobal = runInNewContext('globalThis');
+    bindStateContext(vmGlobal, replay);
+    const state = produce({ log: [{ t: 'a' }] }, () => {});
+    const input = await dehydrateStepArguments(
+      { args: [state] },
+      'wrun_test',
+      undefined,
+      vmGlobal
+    );
+    expect(stateContextForData(input)).toBe(replay);
+  });
+
   it('writes a value whole after 1000 small changes', () => {
     const replay = new StateContext();
     // `meta` is shared between versions, which links each to the previous.

@@ -102,6 +102,7 @@ import {
 } from './serialization/reducers/step-function.js';
 import { recoverStateContext } from './serialization/state-recovery.js';
 import {
+  bindReplayInputStateContext,
   bindStateContextData,
   STATE_REFS_FIELD,
   StateContext,
@@ -4374,7 +4375,7 @@ export async function dehydrateStepArguments(
     });
     // An inline step hydrates this input in the same invocation; give it the
     // replay's state context so its references resolve without recovery.
-    bindStateContextData(result, stateContextForGlobal(global));
+    bindReplayInputStateContext(result, stateContextForGlobal(global));
     await recordCompression(compressionStats, 'serialize');
     await recordGuestCodeExecutions(guestCodeStats);
     return result;
