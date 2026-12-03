@@ -164,7 +164,7 @@ import {
   recordConsumedPosition,
   recordTerminalRun,
 } from './consumed-position.js';
-import { consumptionOrder } from './consumption-order.js';
+import { createConsumptionOrderer } from './consumption-order.js';
 import {
   chainTimersBeforeCompletion,
   invocationResends,
@@ -966,6 +966,8 @@ async function runDelivery(
   // decided, so the delivery must not suspend past it.
   const ownSlots = new Set<number>();
   let passConsumedSlot = 0;
+  /** Orders the loaded log for the workflow, folding in what each pass adds. */
+  const orderConsumed = createConsumptionOrderer();
   /**
    * Folds an accepted in-band write into the loaded log: its
    * skipped-slot report, then its own event, in position
@@ -2913,6 +2915,7 @@ async function runDelivery(
       });
     const outOfBandBoundaries = {
       inert: 0,
+      speculative: 0,
       observedHook: 0,
       unknownHook: 0,
       abortSignal: 0,
@@ -2923,6 +2926,9 @@ async function runDelivery(
     const recordRunAheadSpan = (): void => {
       span?.setAttributes({
         'workflow.out_of_band.inert_boundaries': outOfBandBoundaries.inert,
+        'workflow.out_of_band.speculative_boundaries':
+          outOfBandBoundaries.speculative,
+        'workflow.run_ahead.speculative_decisions': speculativeDecisions,
         'workflow.out_of_band.observed_hook_boundaries':
           outOfBandBoundaries.observedHook,
         'workflow.out_of_band.unknown_hook_boundaries':
@@ -3885,7 +3891,7 @@ async function runDelivery(
           // The workflow consumes the log in the order the
           // run consumed it, which a run-ahead write's
           // `consumedThrough` can place apart from slot order.
-          const consumed = consumptionOrder(log.events);
+          const consumed = orderConsumed(log.events);
           let workflowResult: WorkflowResumeResult = session
             ? await resumeWorkflow(session, consumed, rebase)
             : { type: 'replay' };
@@ -4181,9 +4187,12 @@ async function runDelivery(
       });
       let boundaryRunAhead: RunAheadContext | undefined;
       if (schedulesInline) {
-        if (observation.inert) {
+        // A boundary run ahead of on a speculative decision is counted by
+        // what was open at it, like one that waits for its writes.
+        if (observation.inert && !observation.speculative) {
           outOfBandBoundaries.inert++;
         } else {
+          if (observation.speculative) outOfBandBoundaries.speculative++;
           if (observation.observedHookCount > 0) {
             outOfBandBoundaries.observedHook++;
           }
@@ -4436,11 +4445,14 @@ async function runDelivery(
       let creationGate: Promise<Map<string, CreatedStep>> | undefined;
       // Run-ahead: the same shape of suspension writes its
       // creations ahead instead, when the World takes them
-      // as one batch and the depth allows.
+      // as one batch and the depth allows. Its bodies start
+      // before their `step_started` commits, so an explicit
+      // `WORKFLOW_OPTIMISTIC_INLINE_START=0` commits first.
       const speculativeCreation =
         boundaryRunAhead !== undefined &&
         mayInline &&
         startsAhead &&
+        !isOptimisticInlineStartExplicitlyDisabled() &&
         writer.supportsBatch &&
         plan.steps.length > 0 &&
         plan.failedCount === 0 &&

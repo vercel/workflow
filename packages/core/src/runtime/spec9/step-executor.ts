@@ -710,6 +710,19 @@ export async function executeStep(
         }
         return undefined;
       }
+      // The body ran and the run's log holds no start for it: this log
+      // line and the span are the only record that it did.
+      span?.setAttributes({ 'workflow.step.start_committed': false });
+      runtimeLogger.warn(
+        'Step body ran ahead of its step_started, which then did not commit; the attempt is not in the event log',
+        {
+          workflowRunId,
+          stepId,
+          stepName,
+          attempt,
+          message: (settled.err as Error | undefined)?.message,
+        }
+      );
       const mapped = startErrorToResult(settled.err);
       if (!mapped) throw settled.err;
       return mapped;

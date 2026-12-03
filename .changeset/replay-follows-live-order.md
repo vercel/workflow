@@ -6,4 +6,4 @@
 '@workflow/world-vercel': patch
 ---
 
-Add `allowSpeculativeDecisions` to `start()` and `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`, which let a run start steps ahead of its event writes beside awaited hooks, background steps and sleeps.
+Add new performance opt-in feature: `allowSpeculativeDecisions` option on `start()`. Can also be enabled for the whole deployment using `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`. This option lets a run start steps ahead of its event writes beside awaited hooks, background steps and sleeps.

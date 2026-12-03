@@ -2,13 +2,14 @@
 title: Speculative Decisions
 description: Let a run start its next step before the previous step's events are written, even while it awaits a hook, holds an AbortController, or has a step or sleep pending.
 type: guide
-summary: Turn on speculative decisions for a run or an app, and understand the one failure case that keeps the option off by default.
+summary: Turn on speculative decisions for a run or an app, and understand what a step can do without being recorded, which keeps the option off by default.
 prerequisites:
   - /docs/foundations/starting-workflows
   - /docs/how-it-works/event-sourcing
 related:
   - /docs/configuration/runtime-tuning#workflow_allow_speculative_decisions
   - /docs/api-reference/workflow-api/start
+  - /docs/foundations/idempotency
   - /docs/performance
 ---
 
@@ -26,13 +27,23 @@ const run = await start(sessionWorkflow, ["session-1"], {
 });
 ```
 
-Set [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=1`](/docs/configuration/runtime-tuning#workflow_allow_speculative_decisions) to turn it on for every run an app starts. We strongly recommend that for most apps, and the [published benchmarks](/docs/performance) run with it on from v5.9.0.
+Set [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=1`](/docs/configuration/runtime-tuning#workflow_allow_speculative_decisions) to turn it on for every run an app starts. The [published benchmarks](/docs/performance) run with it on from v5.9.0.
 
-It takes effect on the Local, Postgres and Vercel Worlds, and any third-party Worlds that support it, otherwise simply not taking effect.
+We recommend it for workflows whose steps are safe to run without being recorded, as described under [Downsides to using speculative decisions](#downsides-to-using-speculative-decisions). Read that section before turning it on.
 
-## What you give up
+It takes effect on the Local, Postgres and Vercel Worlds, and on any third-party World that supports it. On other Worlds the option has no effect.
 
-Speculative decisions are generally safe. There is a specific case in which they are not, however, which is why the setting is turned off by default. If you are making a branching decision in your workflow based on an active subscription to a `hook`, a `sleep`, or a step running in the background under high parallelism, **and** the World backing your workflows experiences a temporary outage for over a minute, there is a small chance your workflow will speculatively execute a step and then take a different decision on recovery.
+## Downsides to using speculative decisions
+
+With the option on, a step can run for a branch of the workflow that the run never records. That is why the option is off by default.
+
+It takes three things together:
+
+1. The workflow chooses its next step from something that arrives from outside the invocation: a payload for a hook it awaits, a sleep that ends, or a step running in another invocation.
+2. The invocation starts the step it chose and then loses the events for it. Its process is killed, the response to one of its earlier event writes is lost, or the World stays unreachable after the client's retries.
+3. The outside event is written before the run is retried.
+
+The retry then decides again with that event in the log, and can choose a different step.
 
 Take this example workflow:
 
@@ -62,10 +73,36 @@ export async function branchWorkflow() {
 }
 ```
 
-If `stepA` is run speculatively, and the World becomes unreachable before the execution can be recorded, the run may temporarily crash after having already executed `stepA`. If the hook gets resumed after the outage is over, but before the run can be re-tried, it may instead execute `stepB` on the second try.
+The invocation starts `stepA` while the events of `prepare` are still being written, and those writes are lost. The hook is resumed before the run is retried, and the retry runs `stepB`.
 
-The run stays consistent: its event log and every replay agree on `stepB`. What is lost is the record of `stepA`'s side effects.
+The run stays consistent: its event log and every replay agree on `stepB`. For `stepA`, two things follow:
 
-A step marked with [`maxRetries = 0`](/docs/foundations/errors-and-retries) always waits for its events, so you can opt into speculative writes and disable it when this side effect is unacceptable.
+- **Its side effects happened, and no step in the run shows them.** The run's history, its observability and its retries only know `stepB`.
+- **`stepB` has the `stepId` that `stepA` had.** Both are the same step call in the workflow's order. An API that deduplicates on [`stepId` alone](/docs/foundations/idempotency) can answer `stepB` with the result it stored for `stepA`. Put what the step does into the key, such as `` `${stepId}:refund` ``, when a workflow can reach different steps at the same point.
 
-A run whose log was written this way can only be replayed by a version of the SDK that knows the option (v5.9.0 or later). Keep that in mind before rolling an app back to an older version while such runs are in flight.
+The same can happen with no failure at all when two invocations of one run overlap, for example when a queue delivers a message again while the first invocation still runs. Each can start the step of a different branch, and the run records one of them.
+
+### Outside events reach the workflow later
+
+A workflow that runs ahead has already started its next steps when a hook payload or an abort arrives. It sees the event after the results of those steps, so a loop that stops on a hook payload can start up to [`WORKFLOW_RUN_AHEAD_DEPTH`](/docs/configuration/runtime-tuning#workflow_run_ahead_depth) more steps (10 by default) than it does with the option off.
+
+### Steps that must be recorded before they run
+
+Two settings keep a step's body from running before the run has recorded that it starts. A retry then replays the same branch, and the step is in the run's history.
+
+- **For one step**, set [`maxRetries = 0`](/docs/foundations/errors-and-retries). Such a step always waits for its events.
+- **For every step of an app**, set [`WORKFLOW_OPTIMISTIC_INLINE_START=0`](/docs/configuration/runtime-tuning#workflow_optimistic_inline_start). Each step then waits for the write that records its start, which gives up most of what the option gains: steps run at close to the speed they have with the option off.
+
+A step that started and whose invocation then fails is retried as usual, so its body can still run more than once. Only `maxRetries = 0` rules that out.
+
+## Upgrading and rolling back
+
+A run that used the option can only be replayed by v5.9.0 or later. An older version hands the run's events to the workflow in the order they were stored, and can replay a different branch than the run took.
+
+On Vercel, a run only executes on the deployment that started it, so there is nothing to sequence.
+
+Where processes of several versions take runs from one queue, such as a rolling deployment on the Postgres World:
+
+1. Deploy v5.9.0 or later to every process that can receive the app's runs, with the option off.
+2. Turn the option on once no older process is left.
+3. Keep every process on v5.9.0 or later until the runs that used the option have finished. Turning the option off stops runs from using it from then on. It does not change what those runs already wrote.

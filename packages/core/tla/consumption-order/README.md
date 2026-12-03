@@ -23,6 +23,7 @@
 | --- | --- | --- |
 | `Marks` | The implementation: a mark names what the orchestrator held; one crash | holds |
 | `Marks_Wide` | The same with a third foreign event and no crash | holds |
+| `Marks_Reduced` | `Marks` with three own events instead of four, which takes under a minute | holds |
 | `NoMarks` | Run-ahead with replay in slot order | **violated** (`Fidelity`): the hazard marks exist for |
 | `MarkAhead` | A mark may name committed events the orchestrator does not hold yet | **violated** (`Fidelity`): why the mark is read from the log, not from what the writer was answered |
 | `MixedMarks` | A run-ahead event may go unmarked while marked ones are in flight | **violated** (`Stable`): why a delivery marks every run-ahead write or none |
@@ -36,6 +37,7 @@ TLC, `MaxOwn = 4`, `MaxForeign = 2` (`Marks_Wide`: 3), `MaxCrashes = 1` (`Marks_
 | --- | --- | ---: |
 | `Marks` | holds | 30,920,676 |
 | `Marks_Wide` | holds | 88,571,927 |
+| `Marks_Reduced` (`MaxOwn = 3`) | holds | 1,397,877 |
 | `NoMarks` | violated (`Fidelity`) | 610 |
 | `MarkAhead` | violated (`Fidelity`) | 963 |
 | `MixedMarks` | violated (`Stable`) | 672 |
@@ -44,7 +46,7 @@ TLC, `MaxOwn = 4`, `MaxForeign = 2` (`Marks_Wide`: 3), `MaxCrashes = 1` (`Marks_
 
 For a violated configuration the count is the states explored until the first counterexample.
 
-Run them with `./check.sh`. `Marks` takes about ten minutes on a laptop and `Marks_Wide` considerably longer; `./check.sh NoMarks.cfg MarkAhead.cfg MixedMarks.cfg` runs the controls in seconds. These results are from TLC 1.7.4, which the script's pinned 1.8.0 supersedes.
+Run them with `./check.sh`. `Marks` takes about ten minutes on a laptop and `Marks_Wide` considerably longer; `./check.sh NoMarks.cfg MarkAhead.cfg MixedMarks.cfg` runs the controls in seconds. These results are from TLC 1.7.4 (`Marks_Reduced`: 1.8.0, which the script pins); under 1.8.0 the violated configurations stop at other counts.
 
 ## Not modelled
 

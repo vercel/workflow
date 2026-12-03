@@ -1,6 +1,9 @@
 import { type Event, slotToEventId } from '@workflow/world';
 import { describe, expect, it } from 'vitest';
-import { consumptionOrder } from './consumption-order.js';
+import {
+  consumptionOrder,
+  createConsumptionOrderer,
+} from './consumption-order.js';
 
 /** A log from `[slot, consumedThrough?]` pairs, in the order given. */
 function log(...entries: [slot: number, consumedThrough?: number][]): Event[] {
@@ -136,5 +139,78 @@ describe('consumptionOrder', () => {
     expect(slots(consumptionOrder(events)).sort((a, b) => a - b)).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8,
     ]);
+  });
+});
+
+describe('createConsumptionOrderer', () => {
+  /** Logs with marks that never decrease, as one writer sends them. */
+  function* randomLogs(rounds: number): Generator<{
+    entries: [number, number?][];
+    random: () => number;
+  }> {
+    let seed = 0x51f15e;
+    const random = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+    for (let round = 0; round < rounds; round++) {
+      const length = 1 + Math.floor(random() * 40);
+      const entries: [number, number?][] = [];
+      let mark = 0;
+      for (let slot = 1; slot <= length; slot++) {
+        if (slot > 1 && random() < 0.4) {
+          mark += Math.floor(random() * (slot - mark));
+          entries.push([slot, mark]);
+        } else {
+          entries.push([slot]);
+        }
+      }
+      yield { entries, random };
+    }
+  }
+
+  it('agrees with a fresh ordering at every length of a growing log', () => {
+    for (const { entries, random } of randomLogs(500)) {
+      const all = log(...entries);
+      const order = createConsumptionOrderer();
+      const held: Event[] = [];
+      while (held.length < all.length) {
+        const grow = 1 + Math.floor(random() * 5);
+        held.push(...all.slice(held.length, held.length + grow));
+        const fresh = consumptionOrder(held);
+        const folded = order(held);
+        expect(slots(folded)).toEqual(slots(fresh));
+        expect(folded === held).toBe(fresh === held);
+      }
+    }
+  });
+
+  it('starts over when the log it is handed changed below its end', () => {
+    for (const { entries, random } of randomLogs(200)) {
+      const all = log(...entries);
+      const order = createConsumptionOrderer();
+      const cut = Math.floor(random() * all.length);
+      const held = all.filter((_, index) => index !== cut);
+      order(held);
+      // The missing event arrives at its slot, in the same array.
+      held.splice(cut, 0, all[cut]!);
+      expect(slots(order(held))).toEqual(slots(consumptionOrder(all)));
+      // And a different array holding the same events is ordered alike.
+      expect(slots(order([...all]))).toEqual(slots(consumptionOrder(all)));
+    }
+  });
+
+  it('leaves a log without slot ids alone', () => {
+    const events = [
+      { eventId: 'evnt_01HZZZZZZZZZZZZZZZZZZZZZZZ', eventType: 'noop' },
+      { eventId: 'evnt_01HZZZZZZZZZZZZZZZZZZZZZZA', eventType: 'noop' },
+    ] as unknown as Event[];
+    const order = createConsumptionOrderer();
+    expect(order(events)).toBe(events);
+    events.push({
+      eventId: 'evnt_01HZZZZZZZZZZZZZZZZZZZZZZB',
+      eventType: 'noop',
+    } as unknown as Event);
+    expect(order(events)).toBe(events);
   });
 });

@@ -125,3 +125,117 @@ export function consumptionOrder(events: Event[]): Event[] {
   }
   return ordered;
 }
+
+/**
+ * {@link consumptionOrder} for one log read again as it grows: a delivery
+ * orders its log on every pass, and reading each event's slot is most of what
+ * an ordering costs. The returned function folds in only the events past the
+ * ones it ordered last time, and starts over when the array it is handed is
+ * not the last one with events added at its end (a reload, or a repair that
+ * placed an event in the middle).
+ *
+ * Folding is possible because an ordering only changes at its end as the log
+ * grows: everything up to the last marked event is settled, and only the
+ * unmarked events behind it can still be consumed after a marked event that
+ * commits later.
+ *
+ * Returns the array it was handed when nothing is reordered, like
+ * {@link consumptionOrder}, and otherwise an array it keeps and extends on
+ * the next call: a caller that holds on to an ordering copies it.
+ */
+export function createConsumptionOrderer(): (events: Event[]) => Event[] {
+  /** The events folded so far, as the last array held them. */
+  let folded: Event[] = [];
+  /** The ordering, once an event moved; the folded events are it before. */
+  let ordered: Event[] | undefined;
+  /** How many events at the head of the ordering no later mark can move. */
+  let settled = 0;
+  /** Slots of the events behind the settled ones. */
+  let unsettledSlots: number[] = [];
+  /** Set on an event with no slot: such a log has no marks to order by. */
+  let unordered = false;
+
+  const extendsFolded = (events: Event[]): boolean => {
+    if (events.length < folded.length) return false;
+    for (let i = 0; i < folded.length; i++) {
+      if (events[i] !== folded[i]) return false;
+    }
+    return true;
+  };
+
+  return (events) => {
+    if (!extendsFolded(events)) {
+      folded = [];
+      ordered = undefined;
+      settled = 0;
+      unsettledSlots = [];
+      unordered = false;
+    }
+    for (let i = folded.length; i < events.length; i++) {
+      const event = events[i]!;
+      folded.push(event);
+      if (unordered) continue;
+      const mark = event.consumedThrough;
+      if (mark === undefined) {
+        const slot = eventIdToSlot(event.eventId);
+        if (slot === null) {
+          unordered = true;
+          ordered = undefined;
+          continue;
+        }
+        unsettledSlots.push(slot);
+        ordered?.push(event);
+        continue;
+      }
+      // What the mark covers was consumed before this event, and the rest of
+      // the unsettled events after it.
+      let covered = 0;
+      while (
+        covered < unsettledSlots.length &&
+        unsettledSlots[covered]! <= mark
+      ) {
+        covered++;
+      }
+      if (covered < unsettledSlots.length) {
+        ordered ??= events.slice(0, i);
+        ordered.splice(settled + covered, 0, event);
+        unsettledSlots = unsettledSlots.slice(covered);
+      } else {
+        ordered?.push(event);
+        unsettledSlots = [];
+      }
+      settled += covered + 1;
+    }
+    return ordered ?? events;
+  };
+}
+
+/**
+ * The position below the first of `events`, a contiguous run of a log in
+ * slot order, or `undefined` when it is empty or not slot-numbered.
+ */
+export function slotBelowFirst(events: readonly Event[]): number | undefined {
+  const first = events[0];
+  const slot = first ? eventIdToSlot(first.eventId) : null;
+  return slot === null ? undefined : slot - 1;
+}
+
+/**
+ * Whether one of `events`, the run of a log above some position, carries a
+ * `consumedThrough` below that position: it was consumed before an event at
+ * or below it could have been, so a reader that consumed the log up to that
+ * position in slot order did not consume it in consumption order. Marks never
+ * decrease along a log, so the first marked event decides. Conservative: the
+ * positions between the mark and the first event may all hold marked events
+ * of the same writer, whose order the mark does not change.
+ */
+export function markReachesBelowFirst(events: readonly Event[]): boolean {
+  const below = slotBelowFirst(events);
+  if (below === undefined) return false;
+  for (const event of events) {
+    if (event.consumedThrough !== undefined) {
+      return event.consumedThrough < below;
+    }
+  }
+  return false;
+}

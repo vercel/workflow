@@ -111,6 +111,10 @@ export function createWorld(config?: APIConfig): World {
       // a backend that drops the field it stops the delivery once and stays
       // off for the process (`isRunAheadLiveOrderDisabledFor`).
       consumedThrough: true,
+      // The backend refuses every item of an in-band batch behind an
+      // outcome it refused, so a step's start never commits above the
+      // missing outcome it was decided from.
+      batchOutcomeBarrier: true,
       // `experimental_rateLimit()`: the backend reserves each call's slot
       // when the call's in-band `rate_created` is written, and commits the
       // decision in its place. It refuses rate events on runs below spec 10,

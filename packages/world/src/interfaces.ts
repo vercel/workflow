@@ -459,7 +459,10 @@ export interface Storage {
    *   `correlationId` too, so a step's outcome never commits behind its
    *   refused creation. The runtime relies on this to let one batch carry
    *   several writes for one step. A World without `createBatch` meets it
-   *   trivially.
+   *   trivially. A World that also orders an in-band batch at outcomes
+   *   declares `WorldCapabilities.batchOutcomeBarrier`; the runtime sends
+   *   writes of different steps that depend on each other in one batch only
+   *   to a World that does.
    */
   events: {
     /**
@@ -841,6 +844,27 @@ export interface WorldCapabilities {
    * writes there, like any other.
    */
   consumedThrough?: boolean;
+
+  /**
+   * The World's in-band `events.createBatch` is ordered at outcomes: once it
+   * refuses an item that is an outcome
+   * (`IN_BAND_BATCH_OUTCOME_EVENT_TYPES`: `step_completed`, `step_failed`,
+   * `step_retrying`, `wait_completed`, `rate_acquired`), it refuses every
+   * later item of the batch, whatever its `correlationId`, and writes none
+   * of them. A batch that fails as a whole after committing some items must
+   * have committed nothing above an outcome it did not commit. It requires
+   * {@link inBandFence}.
+   *
+   * While it runs ahead of its writes, the runtime decides a step from the
+   * outcome of the one before, with that outcome's write still in flight.
+   * With this capability both go out in one batch. A later step's start
+   * above an outcome the log lacks is a log no replay can consume, so
+   * without the capability the runtime sends each run-ahead write in a
+   * request of its own, behind the answer of the one before. Per-entity
+   * ordering (see `Storage.events`) does not cover it: the two events belong
+   * to different steps.
+   */
+  batchOutcomeBarrier?: boolean;
 
   /**
    * The World reserves rate limit slots for `experimental_rateLimit()`, and

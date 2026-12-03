@@ -1399,6 +1399,20 @@ export type EventResult<T extends EventType = EventType> = {
         : unknown);
 
 /**
+ * The outcomes a workflow consumes before it decides what follows them: a
+ * step's result or its retry, a sleep's end, and the end of a rate limit
+ * call's wait. A World that declares `capabilities.batchOutcomeBarrier`
+ * refuses every item of an in-band batch behind one of these it refused.
+ */
+export const IN_BAND_BATCH_OUTCOME_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'step_completed',
+  'step_failed',
+  'step_retrying',
+  'wait_completed',
+  'rate_acquired',
+]);
+
+/**
  * One event of a batch write ({@link Storage.events.createBatch}), in request
  * order, which is the order the events land in the run's log.
  */

@@ -6,6 +6,8 @@
 // resumes the hook at random times. Each run is compared with a cold replay
 // of its committed log: same result (which records when the workflow saw
 // each payload and what its clock read), no body run twice, none unrecorded.
+// Some QuickJS runs also save and restore VM snapshots between deliveries,
+// so a restored heap is compared with the full replay too.
 //
 // `FUZZ_ROUNDS` and `FUZZ_SEED` widen it; `FUZZ_SUMMARY` names a file that
 // gets one line of totals per run.
@@ -14,6 +16,7 @@ import {
   type Event,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   type WorkflowRun,
+  type World,
 } from '@workflow/world';
 import { ulid } from 'ulid';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -174,22 +177,46 @@ async function setupRun(
   args: unknown[],
   options: ConstructorParameters<typeof AppendOnlyWorld>[0],
   turbo: boolean,
-  engine: 'node' | 'quickjs'
+  engine: 'node' | 'quickjs',
+  /** Saves a VM snapshot every this many events, and counts the restores. */
+  snapshots?: { threshold: number; restores: number }
 ) {
   const runId = `wrun_${ulid()}`;
   const world = new AppendOnlyWorld(options);
   const input = await dehydrateWorkflowArguments(args, runId, undefined, []);
+  const executionContext = {
+    workflowVm: engine,
+    ...(snapshots ? { snapshotThreshold: snapshots.threshold } : {}),
+  };
   world.seedRun({
     runId,
     workflowName: 'workflow',
     deploymentId: 'dpl_test',
     status: 'pending',
-    executionContext: { workflowVm: engine },
+    executionContext,
     input,
     createdAt: new Date(),
     updatedAt: new Date(),
   } as unknown as WorkflowRun);
-  setWorld(world.asWorld());
+  type Snapshots = NonNullable<World['experimental_snapshots']>;
+  let saved: Awaited<ReturnType<Snapshots['load']>> = null;
+  const store: Snapshots = {
+    async save(_id, data, metadata) {
+      saved = { data, metadata };
+    },
+    async load() {
+      if (saved && snapshots) snapshots.restores++;
+      return saved;
+    },
+    async delete() {
+      saved = null;
+    },
+  };
+  setWorld(
+    snapshots
+      ? { ...world.asWorld(), experimental_snapshots: store }
+      : world.asWorld()
+  );
   await workflowEntrypoint(code)(new Request('https://example.test'));
   world.enqueue(ORCHESTRATOR_QUEUE, {
     runId,
@@ -201,7 +228,7 @@ async function setupRun(
             deploymentId: 'dpl_test',
             workflowName: 'workflow',
             specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
-            executionContext: { workflowVm: engine },
+            executionContext,
           },
         }
       : {}),
@@ -220,9 +247,10 @@ function rng(seed: number) {
 async function coldReplay(world: AppendOnlyWorld, engine: 'node' | 'quickjs') {
   const cold = new AppendOnlyWorld();
   const liveRun = await world.asWorld().runs.get(world.events[0]!.runId);
+  // No snapshot store: the replay reads the whole log.
   const run = {
     ...liveRun,
-    executionContext: { ...liveRun.executionContext, workflowVm: engine },
+    executionContext: { workflowVm: engine },
   };
   const terminal = world.events.findIndex(
     (event) => event.eventType === 'run_completed'
@@ -258,6 +286,7 @@ describe('live-order fuzz', () => {
       marked: 0,
       moved: 0,
       stops: 0,
+      snapshotRestores: 0,
     };
     const failures: unknown[] = [];
     for (let round = 0; round < ROUNDS; round++) {
@@ -306,11 +335,19 @@ describe('live-order fuzz', () => {
       const engine = pick(3) === 0 ? ('quickjs' as const) : ('node' as const);
       const replayEngine =
         pick(4) === 0 ? (engine === 'node' ? 'quickjs' : 'node') : engine;
+      // A QuickJS run that saves its heap between deliveries and restores
+      // it on the next, where the replay reads the whole log.
+      const snapshots =
+        engine === 'quickjs' && pick(2) === 0
+          ? { threshold: 1 + pick(6), restores: 0 }
+          : undefined;
+      if (snapshots) vi.stubEnv('WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED', '1');
       const config = {
         turbo,
         maxInline,
         engine,
         replayEngine,
+        snapshotThreshold: snapshots?.threshold,
         round,
         plan,
         payloads,
@@ -333,7 +370,8 @@ describe('live-order fuzz', () => {
           },
         },
         turbo,
-        engine
+        engine,
+        snapshots
       );
       const hookId = () =>
         eventsOf(world, 'hook_created').find((e) => dataOf(e)?.token === TOKEN)
@@ -420,27 +458,47 @@ describe('live-order fuzz', () => {
       ).length;
       summary.moved += moved;
       summary.stops += stops;
+      summary.snapshotRestores += snapshots?.restores ?? 0;
       const violations = orderViolations(world.events);
-      // A replay on the node engine of a run lived on it gives the same
-      // result, clock readings included. QuickJS keeps another clock (it
-      // advances on every event it reads), and the engines differ, on any
-      // log, on whether a payload that trails the workflow's last step is
-      // delivered before the result is taken. Where QuickJS is involved,
-      // what must match is the path: the same steps, and the same payloads
-      // in the same order for as far as both saw them.
-      const exact = engine === 'node' && replayEngine === 'node';
-      const gotLive = Array.isArray(live) ? (live[1] as unknown[]) : [];
-      const gotCold = Array.isArray(coldResult)
-        ? (coldResult[1] as unknown[])
-        : [];
-      const shared = Math.min(gotLive.length, gotCold.length);
+      // A replay on the engine a run was lived on gives the same result,
+      // clock readings included. Across engines the clocks differ (QuickJS
+      // advances its own on every event it reads), and so does whether a
+      // payload that trails the workflow's last step is delivered before the
+      // result is taken. What must match there is every decision: the final
+      // count, the winner of each race, how many payloads the workflow had
+      // seen after each op, and those payloads themselves.
+      const exact = engine === replayEngine;
+      const decisions = (result: unknown) => {
+        if (!Array.isArray(result)) return undefined;
+        const [n, got, trace] = result as [number, unknown[], unknown[]];
+        // The trace holds a winner per race, and a count and a clock reading
+        // after each op.
+        const path: unknown[] = [];
+        let seen = 0;
+        for (let i = 0; i < trace.length; i++) {
+          path.push(trace[i]);
+          if (typeof trace[i] === 'number') {
+            seen = trace[i] as number;
+            i++;
+          }
+        }
+        return { n, path, seen: got.slice(0, seen), trailing: got.slice(seen) };
+      };
+      const liveDecisions = decisions(live);
+      const coldDecisions = decisions(coldResult);
+      const trailing = [
+        liveDecisions?.trailing ?? [],
+        coldDecisions?.trailing ?? [],
+      ].sort((a, b) => a.length - b.length);
       const sameResult = exact
         ? JSON.stringify(coldResult) === JSON.stringify(live)
-        : Array.isArray(live) &&
-          Array.isArray(coldResult) &&
-          coldResult[0] === live[0] &&
-          JSON.stringify(gotCold.slice(0, shared)) ===
-            JSON.stringify(gotLive.slice(0, shared));
+        : liveDecisions !== undefined &&
+          coldDecisions !== undefined &&
+          JSON.stringify({ ...coldDecisions, trailing: [] }) ===
+            JSON.stringify({ ...liveDecisions, trailing: [] }) &&
+          // One engine may have taken more of the trailing payloads.
+          JSON.stringify(trailing[1]!.slice(0, trailing[0]!.length)) ===
+            JSON.stringify(trailing[0]);
       const bad =
         violations.length > 0 ||
         liveFailed > 0 ||

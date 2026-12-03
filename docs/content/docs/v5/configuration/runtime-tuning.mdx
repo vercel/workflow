@@ -338,7 +338,7 @@ Whether runs start steps ahead of their event writes while something else could 
 - Unset: only runs started with [`allowSpeculativeDecisions: true`](/docs/advanced/speculative-decisions).
 
 <Callout type="info">
-We strongly recommend setting this to `1`. A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.9.0. Read [what you give up](/docs/advanced/speculative-decisions#what-you-give-up) first: in a rare failure a step can run without being recorded.
+A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.9.0. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.
 </Callout>
 
 Takes effect on the Local, Postgres and Vercel Worlds.

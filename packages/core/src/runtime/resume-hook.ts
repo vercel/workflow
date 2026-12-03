@@ -509,10 +509,7 @@ async function resumeHookImpl<T = any>(
   webhookOnly = false,
   worldOverride?: World
 ): Promise<ResumedHook> {
-  // A step that resumes a hook of its own run wrote an event the workflow
-  // must consume before the step's outcome (see `StepContext.ownRunWrites`).
-  const stepContext = contextStorage.getStore();
-  const resumed = await resumeHookOnce(
+  return resumeHookOnce(
     tokenOrHook,
     payload,
     encryptionKeyOverride,
@@ -521,13 +518,6 @@ async function resumeHookImpl<T = any>(
     webhookOnly,
     worldOverride
   );
-  if (
-    stepContext?.ownRunWrites &&
-    resumed.runId === stepContext.workflowMetadata.workflowRunId
-  ) {
-    stepContext.ownRunWrites.count++;
-  }
-  return resumed;
 }
 
 async function resumeHookOnce<T = any>(
@@ -1085,6 +1075,18 @@ async function resumeHookAttempt<T = any>(
           ...(resolved ? { requireHookResumeDedup: true } : {}),
         }
       );
+    // A step that resumes a hook of its own run writes an event the workflow
+    // must consume before the step's outcome (see `StepContext.ownRunWrites`).
+    // Counted before the write is sent: the event can be in the log although
+    // this resume then throws, when the response is lost or the wake that
+    // follows the commit is refused.
+    const stepContext = contextStorage.getStore();
+    if (
+      stepContext?.ownRunWrites &&
+      hook.runId === stepContext.workflowMetadata.workflowRunId
+    ) {
+      stepContext.ownRunWrites.count++;
+    }
     // The event this resume committed, named on its wake (`wakeEventId`).
     let committedEventId: string | undefined;
     try {

@@ -127,7 +127,11 @@ import {
 import { getNearDueWaitWindowSeconds } from '../wait-continuation.js';
 import { safeWaitUntil } from '../wait-until.js';
 import { getWorld } from '../world.js';
-import { consumptionOrder } from './consumption-order.js';
+import {
+  consumptionOrder,
+  markReachesBelowFirst,
+  slotBelowFirst,
+} from './consumption-order.js';
 import {
   chainTimersBeforeCompletion,
   ownedWaitChains,
@@ -1027,13 +1031,34 @@ async function runQuickJSDelivery(
     events = preloadedEvents ?? [];
     loadedCursor = preloadedCursor ?? null;
   } else {
-    const read = await listRunLogFrom(
+    let read = await listRunLogFrom(
       world,
       runId,
       snapshotCursor,
       SPEC_VERSION_SINGLE_ORCHESTRATOR
     );
     eventsFetchedPages += read.pages;
+    if (existingSnapshot && markReachesBelowFirst(read.events)) {
+      // An event above the snapshot's cursor was consumed before one the
+      // snapshot's heap already holds (see `markReachesBelowFirst`): the
+      // heap is not a prefix of the run's consumption order. Replay the
+      // whole log instead. `snapshotStored` stays set, so the terminal
+      // paths still delete the snapshot.
+      runtimeLogger.info(
+        'QuickJS runtime: a later write is ordered before the snapshot cursor, falling back to full replay',
+        { workflowRunId: runId, eventsCursor: snapshotCursor }
+      );
+      wfdiag('snapshot_mark_below_cursor', { eventsCursor: snapshotCursor });
+      snapshotFallbackReason = 'mark_below_cursor';
+      existingSnapshot = null;
+      read = await listRunLogFrom(
+        world,
+        runId,
+        null,
+        SPEC_VERSION_SINGLE_ORCHESTRATOR
+      );
+      eventsFetchedPages += read.pages;
+    }
     events = read.events;
     loadedCursor = read.cursor;
     loadedCovered = read.covered;
@@ -1516,14 +1541,12 @@ async function runQuickJSDelivery(
   });
 
   // The VM is handed the log in the order the run consumed it
-  // (`./consumption-order.ts`). This engine writes no `consumedThrough`
-  // marks, so for a run it has always driven that is slot order. The marks
-  // of a node-engine orchestrator (a run with no stamped engine, on a
-  // handler since switched to this one) are honoured, so such a log replays
-  // as it was lived. Events fed afterwards carry no marks of this engine's
-  // and follow in slot order. After a snapshot restore `events` is the log
-  // above the snapshot's cursor: a snapshot is only taken with no
-  // speculative write in flight, so no later mark reaches below it.
+  // (`./consumption-order.ts`). After a snapshot restore `events` is the log
+  // above the snapshot's cursor. The delivery that saves a snapshot has no
+  // speculative write of its own in flight, but another delivery of the run
+  // can: a snapshot whose cursor one of those writes is ordered before was
+  // dropped above, and one that arrives later restarts the delivery
+  // (`checkFedOrder`).
   let session: Awaited<ReturnType<typeof startQuickJSWorkflow>>;
   try {
     session = await startQuickJSWorkflow({
@@ -1999,6 +2022,55 @@ async function runQuickJSDelivery(
   const speculationsBySlot = new Map<number, Speculation>();
   /** Speculative events by predicted position, until confirmed there. */
   const placedBySlot = new Map<number, Event>();
+  /** Every position this invocation placed a speculative event at. */
+  const aheadSlots = new Set<number>();
+  /**
+   * The highest position the VM consumed an event with no `consumedThrough`
+   * at. After a snapshot restore that is at least the position below the
+   * first event above the cursor; with nothing above the cursor yet it is
+   * taken from the first event fed.
+   */
+  let consumedUnmarkedSlot = existingSnapshot
+    ? (slotBelowFirst(events) ?? 0)
+    : 0;
+  let restoredBoundaryKnown =
+    !existingSnapshot || slotBelowFirst(events) !== undefined;
+  for (const event of events) {
+    if (event.consumedThrough !== undefined) continue;
+    const slot = eventIdToSlot(event.eventId);
+    if (slot !== null && slot > consumedUnmarkedSlot) {
+      consumedUnmarkedSlot = slot;
+    }
+  }
+  /**
+   * Checks `fed`, about to be handed to the live VM, against what it already
+   * consumed. A marked event of another delivery of this run (its write was
+   * in flight when this one read the log) is consumed before every unmarked
+   * event above its mark (`./consumption-order.ts`). When the VM already
+   * holds such an event, its state is not a prefix of the run's consumption
+   * order, and the delivery restarts from a fresh load, which orders the
+   * whole log and drops a snapshot the write crossed. This invocation's own
+   * speculative events are fed at the position they were placed at, behind
+   * everything their mark names.
+   */
+  const checkFedOrder = (fed: readonly Event[]): void => {
+    for (const event of fed) {
+      const slot = eventIdToSlot(event.eventId);
+      if (slot === null || aheadSlots.has(slot)) continue;
+      if (!restoredBoundaryKnown) {
+        restoredBoundaryKnown = true;
+        consumedUnmarkedSlot = Math.max(consumedUnmarkedSlot, slot - 1);
+      }
+      const mark = event.consumedThrough;
+      if (mark === undefined) {
+        consumedUnmarkedSlot = Math.max(consumedUnmarkedSlot, slot);
+      } else if (mark < consumedUnmarkedSlot) {
+        throw new RunAheadStopError(
+          `the ${event.eventType} at ${event.eventId} is ordered before an event the VM already consumed`
+        );
+      }
+    }
+  };
   /** Set when a speculative write failed; the pass stops with it. */
   let runAheadFailure: unknown;
   /** Set once a speculative write was displaced; the pass restarts. */
@@ -2357,6 +2429,7 @@ async function runQuickJSDelivery(
     if (!logView.queueSpeculative([placed])) return undefined;
     const mark = consumedThroughNow();
     placedBySlot.set(slot, placed);
+    aheadSlots.add(slot);
     noteRunAheadContext(context);
     const commit = writer.createAhead(
       data,
@@ -2427,6 +2500,7 @@ async function runQuickJSDelivery(
     const mark = consumedThroughNow();
     placed.forEach((event, index) => {
       placedBySlot.set(first + index, event);
+      aheadSlots.add(first + index);
     });
     noteRunAheadContext(context);
     const postSentAtMs = Date.now();
@@ -2549,6 +2623,7 @@ async function runQuickJSDelivery(
     });
     wfdiag('run_ahead_boundary', {
       inert: observation.inert,
+      speculative: observation.speculative,
       observedHooks: observation.observedHookCount,
       abortSignalHooks: observation.abortSignalHookCount,
       externalSteps: observation.externalStepCount,
@@ -3586,6 +3661,7 @@ async function runQuickJSDelivery(
           // attr_set / getConflict hook_created has been (or is being)
           // consumed by the live VM, so no external requeue is needed.
           pendingRequeueSignal = false;
+          checkFedOrder(newEvents);
           eventsProcessedSinceSnapshot += newEvents.length;
           const clockReadsBefore = runAheadDepth > 0 ? session.clockReads() : 0;
           result = await session.continueWithEvents(newEvents);

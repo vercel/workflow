@@ -315,6 +315,18 @@ export class InBandWriter {
     return typeof this.world.events.createBatch === 'function';
   }
 
+  /**
+   * Whether run-ahead writes made one after another may share a batch: a
+   * later one is decided from an earlier one's outcome, so the World must
+   * commit nothing behind an outcome it refuses
+   * (`WorldCapabilities.batchOutcomeBarrier`). Without that guarantee each
+   * goes out alone, behind the answer of the one before, and a refusal
+   * stops the writer before the next is sent.
+   */
+  private get coalescesAhead(): boolean {
+    return this.world.capabilities?.batchOutcomeBarrier === true;
+  }
+
   /** The current expected count, for diagnostics and tests. */
   get expectedSeqInBand(): number | undefined {
     return this.expected;
@@ -732,6 +744,7 @@ export class InBandWriter {
       this.aheadPositions += member.events.length;
       if (
         this.openGroup &&
+        this.coalescesAhead &&
         // Never behind a rate limit call's write (see writeRate).
         this.openGroup.at(-1)?.own !== true &&
         groupSize(this.openGroup) + member.events.length <= MAX_BATCH_EVENTS &&

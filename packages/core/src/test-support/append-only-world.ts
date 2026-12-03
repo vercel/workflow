@@ -14,6 +14,7 @@ import {
   type Event,
   type EventListResponse,
   type EventResult,
+  IN_BAND_BATCH_OUTCOME_EVENT_TYPES,
   IN_BAND_SEQ_AT_RUN_CREATION,
   type ListEventsParams,
   MAX_RATE_WAIT_MS,
@@ -291,6 +292,21 @@ export class AppendOnlyWorld {
        * World that drops the field would.
        */
       consumedThrough?: boolean | 'declared-only';
+      /**
+       * Whether an in-band batch is ordered at outcomes and the World
+       * declares `capabilities.batchOutcomeBarrier`. On unless `false`,
+       * which leaves a batch ordered per entity only: an item of another
+       * step behind a refused outcome still commits.
+       */
+      batchOutcomeBarrier?: boolean;
+      /**
+       * Refuses an item of a batch when this returns a refusal, sealing its
+       * position, as a World answers a write it could not make.
+       */
+      refuseBatched?: (
+        event: CreateEventRequest,
+        index: number
+      ) => { status: 409 | 503; error: string; message: string } | undefined;
       /**
        * Refuses a rate event in a batch before deciding it, reserving
        * nothing, when this returns a refusal: as the backend answers one it
@@ -1159,12 +1175,21 @@ export class AppendOnlyWorld {
         : undefined;
     };
     const refusedEntities = new Set<string>();
-    // An in-band batch's barrier, as the backend keeps it: once a
-    // `rate_acquired` is refused, every later item is refused unput.
+    // An in-band batch's barrier (`capabilities.batchOutcomeBarrier`): once
+    // an outcome is refused, every later item is refused unput. A rate limit
+    // call's `rate_acquired` is one whatever the World declares, as a World
+    // that takes rate events in a batch keeps it.
     let refusedOutcome = false;
     const inBand = (params as CreateEventParams | undefined)?.inBand === true;
     const refuseOutcome = <R>(eventType: string, result: R): R => {
-      if (inBand && eventType === 'rate_acquired') refusedOutcome = true;
+      if (
+        inBand &&
+        IN_BAND_BATCH_OUTCOME_EVENT_TYPES.has(eventType) &&
+        (eventType === 'rate_acquired' ||
+          this.options.batchOutcomeBarrier !== false)
+      ) {
+        refusedOutcome = true;
+      }
       return result;
     };
     return {
@@ -1187,6 +1212,12 @@ export class AppendOnlyWorld {
             message: `An earlier event for '${entity}' in this batch was refused`,
           };
         }
+        const refused = this.options.refuseBatched?.(data, index);
+        if (refused) {
+          this.append({ eventType: 'noop' } as Partial<Event>);
+          if (entity !== undefined) refusedEntities.add(entity);
+          return refuseOutcome(data.eventType, refused);
+        }
         try {
           this.checkRunAcceptsWork(data.eventType);
           this.checkStepEventData(data as never);
@@ -1195,11 +1226,11 @@ export class AppendOnlyWorld {
           // a later load reads a `noop` there rather than a hole.
           this.append({ eventType: 'noop' } as Partial<Event>);
           if (entity !== undefined) refusedEntities.add(entity);
-          return {
+          return refuseOutcome(data.eventType, {
             status: 410,
             error: 'gone',
             message: (error as Error).message,
-          };
+          });
         }
         let committed = this.committedHook(data as Partial<Event>);
         if (
@@ -1527,6 +1558,9 @@ export class AppendOnlyWorld {
         inBandFence: true,
         ...(self.options.consumedThrough !== false
           ? { consumedThrough: true }
+          : {}),
+        ...(self.options.batchOutcomeBarrier !== false
+          ? { batchOutcomeBarrier: true }
           : {}),
         ...(self.options.rateEventsInBatch ? { rateEventsInBatch: true } : {}),
       },

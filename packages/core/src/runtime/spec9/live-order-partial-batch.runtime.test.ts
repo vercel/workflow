@@ -1,4 +1,3 @@
-import type { BatchEventRequest } from '@workflow/world';
 import { afterEach, expect, it, vi } from 'vitest';
 import { registerStepFunction } from '../../private.js';
 import { dehydrateStepReturnValue } from '../../serialization.js';
@@ -32,14 +31,22 @@ afterEach(() => {
 
 // @lat: [[testing#Testing#Speculative decisions#Partial event batches]]
 it.each([
-  false,
-  true,
-])('recovers from a refused step outcome on a World with per-entity batch ordering (speculative decisions %s)', async (speculative: boolean) => {
+  { barrier: true, speculative: true },
+  { barrier: true, speculative: false },
+  { barrier: false, speculative: true },
+  { barrier: false, speculative: false },
+])('recovers from a refused step outcome (batch outcome barrier $barrier, speculative decisions $speculative)', async ({
+  barrier,
+  speculative,
+}) => {
   vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', speculative ? '1' : '0');
   vi.stubEnv('VERCEL_URL', 'partial-batch.example.test');
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   let refusedStepId: string | undefined;
+  let refusedInBatch = false;
+  const unavailable = 'Step outcome write temporarily unavailable';
   const { world, runId, start } = await setupOrchestratorRun(workflow, [], {
+    batchOutcomeBarrier: barrier,
     // The next step is decided while the previous write is in flight, so
     // the writer can coalesce its start with the preceding step's outcome.
     createDelayMs: 45,
@@ -54,48 +61,36 @@ it.each([
         data.eventType === 'step_completed'
       ) {
         refusedStepId = data.correlationId;
-        throw new Error('Step outcome write temporarily unavailable');
+        throw new Error(unavailable);
       }
     },
+    // The first outcome sent in a batch is refused, and the World decides
+    // what becomes of the items behind it.
+    refuseBatched(event) {
+      if (refusedStepId || event.eventType !== 'step_completed') {
+        return undefined;
+      }
+      refusedStepId = event.correlationId;
+      refusedInBatch = true;
+      return { status: 503, error: 'event-write-failed', message: unavailable };
+    },
   });
-  const adapter = world.asWorld();
-  const appendBatch = adapter.events.createBatch!.bind(adapter.events);
-  adapter.events.createBatch = async (id, batch, params) => {
-    const refused = batch.findIndex(
-      ({ event }) => event.eventType === 'step_completed'
-    );
-    if (refusedStepId || refused < 0) return appendBatch(id, batch, params);
-    refusedStepId = batch[refused]!.event.correlationId;
-
-    // The spec 9 Storage.events contract permits independent outcomes for
-    // distinct entities. Seal this failed item's slot and refuse subsequent
-    // items for the same correlationId. Preserve other entities and marks.
-    const stored = batch.map((item, index) =>
-      index >= refused && item.event.correlationId === refusedStepId
-        ? ({
-            event: { eventType: 'noop', specVersion: 9 },
-          } as unknown as BatchEventRequest)
-        : item
-    );
-    const result = await appendBatch(id, stored, params);
-    return {
-      ...result,
-      results: result.results.map((item, index) =>
-        stored[index] === batch[index]
-          ? item
-          : {
-              status: 503,
-              error: 'event-write-failed',
-              message: 'Step outcome write temporarily unavailable',
-            }
-      ),
-    };
-  };
-  setWorld(adapter);
   await world.deliver(start).catch(() => {});
   expect(refusedStepId).toBeDefined();
+  // Only a World that keeps the barrier is sent an outcome and the write
+  // decided from it in one batch.
+  expect(refusedInBatch).toBe(barrier && speculative);
   const outcomes = eventsOf(world, 'step_completed');
   expect(outcomes.some((e) => e.correlationId === refusedStepId)).toBe(false);
+  // Nothing decided from the refused outcome is in the log.
+  const refusedAt = world.events.findLastIndex(
+    (e) => e.correlationId === refusedStepId
+  );
+  expect(
+    world.events
+      .slice(refusedAt + 1)
+      .filter((e) => e.eventType.startsWith('step_'))
+  ).toEqual([]);
 
   // The hook arrives before redelivery. The retry should finish the step
   // awaiting its outcome, observe the stop, and complete the workflow.

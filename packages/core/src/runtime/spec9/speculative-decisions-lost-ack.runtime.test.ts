@@ -43,15 +43,24 @@ afterEach(() => {
 it.each([
   { allow: true, loseAck: false, executed: ['a'], recorded: 'a' },
   { allow: true, loseAck: true, executed: ['a', 'b'], recorded: 'b' },
+  // A body that waits for its start never runs for a branch the log lacks.
+  {
+    allow: true,
+    awaitStart: true,
+    loseAck: true,
+    executed: ['b'],
+    recorded: 'b',
+  },
   { allow: false, loseAck: true, executed: ['b'], recorded: 'b' },
-])('recovers after the prepare start commits (speculation $allow, lost write response $loseAck)', async ({
+])('recovers after the prepare start commits (speculation $allow, awaited start $awaitStart, lost write response $loseAck)', async ({
   allow,
+  awaitStart = false,
   loseAck,
   executed,
   recorded,
 }) => {
   vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', allow ? '1' : '0');
-  vi.stubEnv('WORKFLOW_OPTIMISTIC_INLINE_START', undefined);
+  vi.stubEnv('WORKFLOW_OPTIMISTIC_INLINE_START', awaitStart ? '0' : undefined);
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   vi.stubEnv('VERCEL_URL', 'speculative-ack.example.test');
   effects.length = 0;
@@ -80,7 +89,9 @@ it.each([
   const first = world.deliver(start);
   try {
     await committedStart.promise;
-    if (allow) await vi.waitFor(() => expect(effects).toEqual(['a']));
+    if (allow && !awaitStart) {
+      await vi.waitFor(() => expect(effects).toEqual(['a']));
+    }
     const hook = eventsOf(world, 'hook_created')[0];
     assert(hook?.correlationId);
     // Only the prepare start is durable. A's side effect can already have

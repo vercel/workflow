@@ -176,6 +176,13 @@ export interface OutOfBandObservation {
    * single-orchestrator runs; see the module documentation.
    */
   inert: boolean;
+  /**
+   * The boundary is {@link inert} only because the run allows speculative
+   * decisions: a writer counted above could still change its path, and the
+   * orchestrator runs ahead of it anyway. Telemetry counts these boundaries
+   * by what was open, apart from the ones nothing could change.
+   */
+  speculative: boolean;
 }
 
 /**
@@ -241,6 +248,12 @@ export function observeOutOfBandWriters(input: {
       unobservedHookCount++;
     }
   }
+  const quiet =
+    observedHookCount === 0 &&
+    unknownHookCount === 0 &&
+    abortSignalHookCount === 0 &&
+    externalStepCount === 0 &&
+    !input.waitDue;
   return {
     observedHookCount,
     unobservedHookCount,
@@ -249,12 +262,7 @@ export function observeOutOfBandWriters(input: {
     systemHookCount,
     externalStepCount,
     waitDue: input.waitDue,
-    inert:
-      input.speculativeDecisions === true ||
-      (observedHookCount === 0 &&
-        unknownHookCount === 0 &&
-        abortSignalHookCount === 0 &&
-        externalStepCount === 0 &&
-        !input.waitDue),
+    inert: quiet || input.speculativeDecisions === true,
+    speculative: !quiet && input.speculativeDecisions === true,
   };
 }

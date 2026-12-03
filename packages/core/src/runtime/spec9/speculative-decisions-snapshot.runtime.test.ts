@@ -36,8 +36,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-// @lat: [[testing#Testing#Speculative decisions#QuickJS snapshot cursor]]
-it('restoring a QuickJS snapshot agrees with full replay when a later write crosses its cursor', async () => {
+/**
+ * A run whose first delivery committed its last step's outcome above a hook
+ * payload it had not seen, and a second delivery that read the log up to
+ * that payload and saved its heap.
+ */
+async function snapshotBelowMarkedOutcome() {
   vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   vi.stubEnv('WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED', '1');
@@ -124,8 +128,11 @@ it('restoring a QuickJS snapshot agrees with full replay when a later write cros
       saved = null;
     },
   };
-  function install(history: Event[]) {
-    const backing = new AppendOnlyWorld({});
+  function install(
+    history: Event[],
+    options: ConstructorParameters<typeof AppendOnlyWorld>[0] = {}
+  ) {
+    const backing = new AppendOnlyWorld(options);
     backing.seedLog(run, history);
     setWorld({ ...backing.asWorld(), experimental_snapshots: snapshots });
     return backing;
@@ -147,17 +154,65 @@ it('restoring a QuickJS snapshot agrees with full replay when a later write cros
   await Promise.all(scheduled.mock.calls.map(([pending]) => pending));
   expect(reader.creates).toHaveLength(0);
 
-  // The original delivery's marked outcome has now committed. Drive the
-  // next delivery twice against exactly these durable events.
-  async function finish() {
-    const backing = install(history);
+  /** Drives the next delivery of the run against `backing`'s log. */
+  async function finish(backing: AppendOnlyWorld) {
     await workflowEntrypoint(workflowCode)(new Request('https://example.test'));
     await backing.deliver(backing.enqueue(ORCHESTRATOR_QUEUE, { runId }));
+    await backing.runUntilIdle();
     return runResult(backing);
   }
-  const fromSnapshot = await finish();
-  saved = null;
-  const fromCold = await finish();
+  return {
+    history,
+    prefix,
+    install,
+    finish,
+    dropSnapshot: () => {
+      saved = null;
+    },
+  };
+}
+
+// @lat: [[testing#Testing#Speculative decisions#QuickJS snapshot cursor]]
+it('restoring a QuickJS snapshot agrees with full replay when a later write crosses its cursor', async () => {
+  const { history, install, finish, dropSnapshot } =
+    await snapshotBelowMarkedOutcome();
+  // The original delivery's marked outcome has now committed. Drive the
+  // next delivery twice against exactly these durable events.
+  const fromSnapshot = await finish(install(history));
+  dropSnapshot();
+  const fromCold = await finish(install(history));
+  expect(fromCold).toBe(0);
+  expect(fromSnapshot).toBe(fromCold);
+});
+
+// @lat: [[testing#Testing#Speculative decisions#QuickJS snapshot cursor after restore]]
+it('replays in full when the write that crosses a restored snapshot arrives after the restore', async () => {
+  const { history, prefix, install, finish, dropSnapshot } =
+    await snapshotBelowMarkedOutcome();
+  const [outcome, ...rest] = history.slice(prefix.length);
+  assert(outcome?.eventType === 'step_completed' && rest.length === 0);
+  // The next delivery restores the heap with nothing above its cursor. It
+  // awaits its writes (the deployment no longer allows speculative
+  // decisions), and the original delivery's marked outcome commits ahead of
+  // the first of them: the delivery reads the outcome into a live VM.
+  vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '0');
+  let arrived = false;
+  const backing = install(prefix, {
+    beforeCreate() {
+      if (arrived) return;
+      arrived = true;
+      backing.appendOutOfBand(outcome);
+    },
+  });
+  const fromSnapshot = await finish(backing);
+  expect(arrived).toBe(true);
+
+  dropSnapshot();
+  const committed = backing.events.slice(
+    0,
+    backing.events.findIndex((e) => e.eventType === 'run_completed')
+  );
+  const fromCold = await finish(install(committed));
   expect(fromCold).toBe(0);
   expect(fromSnapshot).toBe(fromCold);
 });
