@@ -235,7 +235,7 @@ Unlike an in-process restart, which re-reads immediately, a re-invocation only h
 | [`WORKFLOW_OPTIMISTIC_INLINE_START`](#workflow_optimistic_inline_start) | unset | `0` makes first-delivery and run-ahead step bodies wait for their start to commit |
 | [`WORKFLOW_OPTIMISTIC_BACKGROUND_START`](#workflow_optimistic_background_start) | unset | Starts background step bodies before `step_started` commits |
 | [`WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS`](#workflow_inline_step_deadline_margin_ms) | `60000` ms | When the orchestrator stops starting inline steps |
-| [`WORKFLOW_RUN_AHEAD_DEPTH`](#workflow_run_ahead_depth) | `3` | Unconfirmed inline step outcomes allowed at once |
+| [`WORKFLOW_RUN_AHEAD_DEPTH`](#workflow_run_ahead_depth) | `10` | Unconfirmed inline step outcomes allowed at once |
 | [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`](#workflow_allow_speculative_decisions) | unset | `1` lets steps start ahead of their writes beside hooks, background steps and sleeps (recommended) |
 | [`WORKFLOW_RETAINED_VM`](#workflow_retained_vm) | enabled | Keeps the Node.js workflow VM alive across inline steps |
 | [`WORKFLOW_INLINE_OWNERSHIP_LEASE_SECONDS`](#workflow_inline_ownership_lease_seconds) | `860` s | How long an inline step's owner is assumed to still be running it |
@@ -312,7 +312,7 @@ the runtime ignores this setting.
 
 ### `WORKFLOW_RUN_AHEAD_DEPTH`
 
-- Default: `3`
+- Default: `10`
 
 Maximum number of inline step outcomes that may be unconfirmed at once while the orchestrator runs ahead of its writes. Clamped to `0`-`16`; `0` disables run-ahead. Node.js VM engine only.
 

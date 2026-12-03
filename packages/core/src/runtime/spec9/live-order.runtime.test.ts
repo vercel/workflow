@@ -23,10 +23,7 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
-import {
-  MAX_RUN_AHEAD_DEPTH,
-  SPECULATIVE_DECISIONS_CONTEXT_KEY,
-} from '../constants.js';
+import { SPECULATIVE_DECISIONS_CONTEXT_KEY } from '../constants.js';
 import { setWorld } from '../world.js';
 import { consumptionOrder } from './consumption-order.js';
 
@@ -977,10 +974,6 @@ describe('run-ahead beside an awaited hook, with consumedThrough (node engine)',
     });
 
     it('written by another process, it is consumed after the step result', async () => {
-      // The three outcomes before `poke` are still unconfirmed when its body
-      // returns, so the depth has to leave room for a fourth: at the cap the
-      // result waits for a write, whose answer reports the payload first.
-      vi.stubEnv('WORKFLOW_RUN_AHEAD_DEPTH', String(MAX_RUN_AHEAD_DEPTH));
       // The orchestrator handed the result to the workflow when the body
       // returned, before it could know of the payload. A replay agrees.
       expect(await run(false)).toBe(0);

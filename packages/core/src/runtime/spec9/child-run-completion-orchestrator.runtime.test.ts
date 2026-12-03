@@ -9,7 +9,6 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
-import { MAX_RUN_AHEAD_DEPTH } from '../constants.js';
 import { setWorld } from '../world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
@@ -161,9 +160,6 @@ beforeEach(() => {
   finished = [];
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   vi.stubEnv('VERCEL_URL', 'run-ahead.example.test');
-  // Every body of the loop is to find all earlier outcomes unconfirmed
-  // (`RAN_AHEAD`), so the depth cap must not bind before the last one.
-  vi.stubEnv('WORKFLOW_RUN_AHEAD_DEPTH', String(MAX_RUN_AHEAD_DEPTH));
 });
 
 afterEach(() => {
