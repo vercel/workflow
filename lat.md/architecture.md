@@ -56,6 +56,10 @@ Design notes live as markdown next to the code they describe, not in the docs si
 
 These notes describe shared runtime state, observability data and trace propagation constraints.
 
+### Durable agent streaming errors
+
+[[packages/ai/src/agent/durable-agent.ts#DurableAgent#stream|DurableAgent.stream]] reports a propagated model stream failure once through the error callback. The agent handles cancellation through the abort callback.
+
 ### executionContext field
 
 The `executionContext` field on workflow runs is a flexible JSONB/CBOR object that can store arbitrary data without schema changes. It flows through all worlds (local, postgres, vercel).
