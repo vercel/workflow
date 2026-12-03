@@ -1,0 +1,58 @@
+name: TLA+ Models
+
+# Model-checks the speculative decisions models with TLC: the order a run's
+# events are consumed in at reduced bounds, with its controls and coverage
+# probes, the QuickJS snapshot boundary, and the fault matrix with the
+# counterexample each control is expected to reach. The exhaustive ordering
+# configurations (`Marks`, `Marks_Wide`) take from ten minutes up and are run
+# by hand: packages/core/tla/consumption-order/README.md.
+on:
+  pull_request:
+    paths:
+      - "packages/core/tla/consumption-order/**"
+      - "packages/core/tla/speculative-decision-failures/**"
+      - ".github/workflows/tla-models.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "packages/core/tla/consumption-order/**"
+      - "packages/core/tla/speculative-decision-failures/**"
+      - ".github/workflows/tla-models.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tlc:
+    name: Speculative decisions models
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TLA2TOOLS_JAR: ${{ github.workspace }}/.cache/tla2tools-1.8.0.jar
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download TLC
+        run: |
+          mkdir -p "$(dirname "$TLA2TOOLS_JAR")"
+          curl -fsSL -o "$TLA2TOOLS_JAR" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7  $TLA2TOOLS_JAR" | sha256sum --check
+          java -version
+
+      - name: Consumption order and snapshot boundary
+        working-directory: packages/core/tla/consumption-order
+        run: >
+          ./check.sh Marks_Reduced.cfg NoMarks.cfg MarkAhead.cfg MixedMarks.cfg
+          Cov_NeverReordered.cfg Cov_NeverDecidesBesidePayload.cfg
+          Snapshot_SlotCursor.cfg Snapshot_ValidateCut.cfg
+
+      - name: Faults during speculative decisions
+        working-directory: packages/core/tla/speculative-decision-failures
+        run: python3 check.py

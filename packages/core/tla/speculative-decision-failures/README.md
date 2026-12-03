@@ -40,4 +40,6 @@ python3 check.py
 python3 check.py --trace WitnessOrphanAfterPriorAckLoss
 ```
 
+The `TLA+ Models` workflow (`.github/workflows/tla-models.yml`) runs the whole matrix whenever a model changes.
+
 `cases.json` lists the common checks, parameter overrides, and the expected failing property for each control. The runner checks each expected violation by name and exits unsuccessfully on an unexpected result. Set `JAVA` to choose a Java executable.

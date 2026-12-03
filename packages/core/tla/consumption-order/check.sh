@@ -3,6 +3,7 @@
 # Needs Java 11+; downloads tla2tools.jar (TLA+ 1.8.0) into the cache once.
 # `Marks` takes about ten minutes and `Marks_Wide` considerably longer; pass config names
 # to run some of them: ./check.sh NoMarks.cfg MarkAhead.cfg
+# CI runs `Marks_Reduced` in their place (.github/workflows/tla-models.yml).
 set -euo pipefail
 cd "$(dirname "$0")"
 JAR="${TLA2TOOLS_JAR:-${XDG_CACHE_HOME:-$HOME/.cache}/tla2tools-1.8.0.jar}"

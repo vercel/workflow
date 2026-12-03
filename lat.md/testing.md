@@ -80,7 +80,7 @@ pnpm run test:e2e
 
 The runtime tests compare external side effects, durable events, and replayed results while varying write and delivery order.
 
-The [[packages/core/tla/speculative-decision-failures/README.md|failure model]] distinguishes a dropped POST, a lost acknowledgment, a process crash, and a redelivery.
+The [[packages/core/tla/speculative-decision-failures/README.md|failure model]] distinguishes a dropped POST, a lost acknowledgment, a process crash, and a redelivery. [[.github/workflows/tla-models.yml]] checks it and the ordering models at reduced bounds when either changes.
 
 ### Overlapping branch effects
 
