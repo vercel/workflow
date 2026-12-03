@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import {
+  FatalError,
   InBandSupersededError,
   RetryableError,
   WorkflowWorldError,
@@ -123,6 +124,21 @@ const sequential = `const inc = ${step};
     let n = 0;
     for (let i = 0; i < steps; i++) n = await inc(n);
     return n;
+  }${registerWorkflow()}`;
+
+registerStepFunction('ra_fatal', async () => {
+  throw new FatalError('declined');
+});
+// A step that fails at once, then a step the workflow runs once it caught
+// the failure.
+const failThenContinue = `const fail = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("ra_fatal");
+  const inc = ${step};
+  async function workflow() {
+    try {
+      await fail();
+    } catch {
+      return await inc(0);
+    }
   }${registerWorkflow()}`;
 
 // An open hook nobody awaits until the loop is done.
@@ -604,6 +620,41 @@ describe.each([
     // The log a cold replay reads decides the same way.
     const cold = await coldReplay(world, sequential);
     expect(cold.result).toBe(STEPS);
+  });
+
+  it("names the workflow on a step_failed batched with the next step's creation", async () => {
+    // world-vercel stores a payload under the run's workflow name, and takes
+    // the name of a batch from its events alone: a step_failed that does not
+    // carry it is refused, the delivery fails, and the redelivery runs the
+    // failed step's body again.
+    const batched: { eventType: string; workflowName: unknown }[] = [];
+    const { world } = await run(failThenContinue, [], {
+      createDelayMs: 100,
+      beforeCreate: (data, _params, source) => {
+        if (!source?.batch) return;
+        batched.push({
+          eventType: data.eventType,
+          workflowName: data.eventData?.workflowName,
+        });
+      },
+    });
+    await world.runUntilIdle();
+
+    expect(await runResult(world)).toBe(1);
+    expect(world.deliveries).toHaveLength(1);
+    // The failure leads the batch that carries the next step's creation.
+    expect(
+      world.batches.some((batch) => {
+        const failure = batch.indexOf('step_failed');
+        return failure !== -1 && batch.indexOf('step_started', failure) !== -1;
+      })
+    ).toBe(true);
+    const failures = batched.filter((e) => e.eventType === 'step_failed');
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.workflowName).toBe(
+      dataOf(world.events[0]!)?.workflowName
+    );
+    expect(failures[0]?.workflowName).toEqual(expect.any(String));
   });
 
   it('starts a step that allows no retries only once its step_started committed', async () => {
