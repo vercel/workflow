@@ -1,5 +1,9 @@
 import { randomBytes } from 'node:crypto';
-import { InBandSupersededError, RetryableError } from '@workflow/errors';
+import {
+  InBandSupersededError,
+  RetryableError,
+  WorkflowWorldError,
+} from '@workflow/errors';
 import { withResolvers } from '@workflow/utils';
 import {
   type Event,
@@ -210,11 +214,62 @@ const withSleep = (duration: string) => `const inc = ${step};
     return n;
   }${registerWorkflow()}`;
 
+// Steps until an unawaited sleep completes, then `after` more.
+const stepsPastSleep = (duration: string) => `const inc = ${step};
+  const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
+  async function workflow(after) {
+    let woke = false;
+    sleep(${JSON.stringify(duration)}).then(() => { woke = true; });
+    let n = 0;
+    while (!woke && n < 5000) n = await inc(n);
+    for (let i = 0; i < after; i++) n = await inc(n);
+    return n;
+  }${registerWorkflow()}`;
+
+/** How long `ra_slow`'s body runs: longer than `timeoutRace`'s sleep. */
+const SLOW_STEP_MS = 2500;
+const TIMEOUT_RACE_SLEEP_MS = 1500;
+registerStepFunction('ra_slow', async () => {
+  await new Promise((resolve) => setTimeout(resolve, SLOW_STEP_MS));
+  return 'step';
+});
+
+// The timeout pattern: a sleep created up front, raced against an inline step
+// that outlasts it, between runs of steps that run ahead.
+const timeoutRace = `const inc = ${step};
+  const slow = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("ra_slow");
+  const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
+  async function workflow(steps) {
+    const timer = sleep(${TIMEOUT_RACE_SLEEP_MS}).then(() => "sleep");
+    let n = 0;
+    for (let i = 0; i < steps; i++) n = await inc(n);
+    const winner = await Promise.race([timer, slow()]);
+    for (let i = 0; i < steps; i++) n = await inc(n);
+    return { winner, n };
+  }${registerWorkflow()}`;
+
 const sleepThenStep = `const inc = ${step};
   const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
   async function workflow() {
     await sleep("1h");
     return await inc(41);
+  }${registerWorkflow()}`;
+
+// An inline step that keeps running beside a loop of steps that run ahead.
+let gateBodies = 0;
+registerStepFunction('ra_gate_counted', async () => {
+  gateBodies++;
+  gateEntered.resolve();
+  await gate.promise;
+  return 'gated';
+});
+const gatedBesideLoop = `const inc = ${step};
+  const gated = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("ra_gate_counted");
+  async function workflow(steps) {
+    const pending = gated();
+    let n = 0;
+    for (let i = 0; i < steps; i++) n = await inc(n);
+    return [await pending, n];
   }${registerWorkflow()}`;
 
 // Two inline steps at once: one's outcome can run ahead while the other's
@@ -661,6 +716,80 @@ describe.each([
     for (const completed of eventsOf(world, 'step_completed')) {
       expect(created.has(completed.correlationId)).toBe(true);
     }
+  });
+
+  // The World fails every write for a while once run-ahead has outcomes in
+  // flight. The writer sends the failed write again with the same count and
+  // the delivery decides nothing until the writes queued behind it commit, so
+  // the run finishes in the same delivery with every body run once.
+  it('drains its writes while the World fails, and runs every step body once', async () => {
+    const steps = 4 * RUN_AHEAD_DEPTH;
+    let outcomeWrites = 0;
+    let failuresLeft = 3;
+    let bodiesAtFailure: number | undefined;
+    let bodiesAtRecovery: number | undefined;
+    const { world } = await run(sequential, [steps], {
+      async beforeCreate(data) {
+        if (data.eventType === 'step_completed') outcomeWrites++;
+        // Fails once run-ahead has outcomes in flight, with bodies left.
+        if (outcomeWrites < 2) return;
+        if (failuresLeft > 0) {
+          failuresLeft--;
+          bodiesAtFailure ??= bodiesStarted;
+          throw new WorkflowWorldError('unavailable', { status: 503 });
+        }
+        bodiesAtRecovery ??= bodiesStarted;
+      },
+    });
+    await world.runUntilIdle();
+
+    expect(failuresLeft).toBe(0);
+    expect(bodiesAtFailure).toBeLessThan(steps);
+    expect(await runResult(world)).toBe(steps);
+    expect(world.deliveries).toHaveLength(1);
+    expect(bodiesStarted).toBe(steps);
+    expect(eventsOf(world, 'step_started')).toHaveLength(steps);
+    // No body started while the World was failing.
+    expect(bodiesAtRecovery).toBe(bodiesAtFailure);
+    const cold = await coldReplay(world, sequential);
+    expect(cold.result).toBe(steps);
+    expect(eventsOf(cold.world, 'step_started')).toHaveLength(steps);
+  });
+
+  // A body still running when the World starts failing keeps running, and its
+  // outcome commits once the World recovers, in the same delivery.
+  it('writes the outcome of a body that ran through a World outage, and runs it once', async () => {
+    gate = withResolvers<void>();
+    gateEntered = withResolvers<void>();
+    gateBodies = 0;
+    let outage = false;
+    let failedWrites = 0;
+    const { world } = await run(gatedBesideLoop, [STEPS], {
+      async beforeCreate() {
+        if (!outage) return;
+        failedWrites++;
+        throw new WorkflowWorldError('unavailable', { status: 503 });
+      },
+    });
+    const delivered = world.runUntilIdle();
+    await gateEntered.promise;
+    outage = true;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    gate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    outage = false;
+    await delivered;
+
+    expect(failedWrites).toBeGreaterThan(0);
+    expect(await runResult(world)).toEqual(['gated', STEPS]);
+    expect(world.deliveries).toHaveLength(1);
+    expect(gateBodies).toBe(1);
+    expect(bodiesStarted).toBe(STEPS);
+    expect(
+      eventsOf(world, 'step_completed').filter(
+        (e) => dataOf(e)?.stepName === 'ra_gate_counted'
+      )
+    ).toHaveLength(1);
   });
 
   it('keeps at most WORKFLOW_RUN_AHEAD_DEPTH steps unconfirmed', async () => {
@@ -1261,6 +1390,86 @@ describe.each([
     expect(eventsOf(far.world, 'step_completed')).toHaveLength(STEPS);
     expect(Math.max(...unconfirmedAtStart)).toBeGreaterThan(0);
   });
+
+  it('runs ahead with a wait due inside the inline window but past the skew allowance', async () => {
+    const { world, start } = await run(withSleep('90s'), [STEPS]);
+    await world.deliver(start);
+    expect(eventsOf(world, 'step_completed')).toHaveLength(STEPS);
+    expect(Math.max(...unconfirmedAtStart)).toBeGreaterThan(0);
+  });
+
+  it('drains once a wait comes due mid-run-ahead, runs ahead again after it completes, and a replay decides the same', async () => {
+    // The allowance is floored at MIN_RUN_AHEAD_WAIT_ALLOWANCE_MS (1 s), so
+    // the 2.5 s wait starts 1.5 s outside it. The loop runs until the wait
+    // completes, however fast the engine steps.
+    vi.stubEnv('WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS', '50');
+    const info = vi.spyOn(runtimeLogger, 'info');
+    // The run's logger prints errors through `console.error`.
+    const error = vi.spyOn(console, 'error');
+    const source = stepsPastSleep('2500ms');
+    const after = 20;
+    const { world } = await run(source, [after]);
+    await world.runUntilIdle();
+    const steps = eventsOf(world, 'step_completed').length;
+    expect(await runResult(world)).toBe(steps);
+
+    const waitAt = world.events.findIndex(
+      (e) => e.eventType === 'wait_completed'
+    );
+    expect(waitAt).toBeGreaterThan(0);
+    const completedBefore = world.events
+      .slice(0, waitAt)
+      .filter((e) => e.eventType === 'step_completed').length;
+    // The wait completed partway through the run.
+    expect(completedBefore).toBeGreaterThan(0);
+    expect(steps - completedBefore).toBeGreaterThanOrEqual(after);
+    // Run-ahead before the wait came due, a drained boundary once it was,
+    // and run-ahead again after it completed.
+    const firstAhead = unconfirmedAtStart.findIndex((n) => n > 0);
+    expect(firstAhead).toBeGreaterThanOrEqual(0);
+    const drained = unconfirmedAtStart.indexOf(0, firstAhead);
+    expect(drained).toBeGreaterThan(firstAhead);
+    expect(
+      Math.max(...unconfirmedAtStart.slice(Math.max(drained, completedBefore)))
+    ).toBeGreaterThan(0);
+    expect(
+      info.mock.calls.some(([message]) =>
+        String(message).includes('Run-ahead stopped')
+      )
+    ).toBe(false);
+    expect(
+      error.mock.calls.some(([line]) =>
+        String(line).includes('possibleLogCorruption')
+      )
+    ).toBe(false);
+
+    const cold = await coldReplay(world, source);
+    expect(cold.result).toBe(steps);
+  });
+
+  it('completes a sleep that comes due while an inline step outlasts it, and a replay decides the same', async () => {
+    // The floor puts the sleep outside the allowance when the race starts,
+    // so the boundary is inert; it comes due while the slow body runs.
+    vi.stubEnv('WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS', '50');
+    const error = vi.spyOn(console, 'error');
+    const { world } = await run(timeoutRace, [3]);
+    await world.runUntilIdle();
+    expect(await runResult(world)).toEqual({ winner: 'sleep', n: 6 });
+    const waitCompleted = eventsOf(world, 'wait_completed')[0];
+    const waitCreated = eventsOf(world, 'wait_created')[0];
+    expect(waitCompleted).toBeDefined();
+    // Completed when it came due, not once the slow step returned.
+    expect(
+      +new Date(waitCompleted!.createdAt) - +new Date(waitCreated!.createdAt)
+    ).toBeLessThan(SLOW_STEP_MS);
+    expect(
+      error.mock.calls.some(([line]) =>
+        String(line).includes('possibleLogCorruption')
+      )
+    ).toBe(false);
+    const cold = await coldReplay(world, timeoutRace);
+    expect(cold.result).toEqual({ winner: 'sleep', n: 6 });
+  }, 20_000);
 
   it('stops with no orphan writes when the fence refuses a speculative write, and the redelivery completes', async () => {
     // Refuses the write that carries the third outcome, however the writer

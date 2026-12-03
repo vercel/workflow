@@ -46,6 +46,17 @@ const tinyBatches: UsageStorageOptions = {
   batchTargetMs: 0.000_001,
 };
 
+/**
+ * Batches that grow at every step, however long each one takes: no batch
+ * overruns an unbounded target, so its measured time never holds the next
+ * one back. With the default target, how far a run grows its batch depends
+ * on how fast the machine counts rows.
+ */
+const growingBatches = {
+  initialBatchRows: 4,
+  batchTargetMs: Number.POSITIVE_INFINITY,
+} satisfies UsageStorageOptions;
+
 /** A full recount: a usage reader with nothing remembered. */
 const recount = (runId: string) => createUsageStorage(db).getRun(runId);
 
@@ -67,8 +78,20 @@ async function startRun(
     specVersion
   );
   const runId = run.runId;
-  const event = (e: Record<string, unknown>) =>
-    storage.events.create(runId, { specVersion, ...e } as never);
+  const event = async (e: Record<string, unknown>) => {
+    // A single-orchestrator run's waits are completed only in-band.
+    if (
+      e.eventType === 'wait_completed' &&
+      specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR
+    ) {
+      const { snapshot } = await storage.events.list({ runId });
+      return storage.events.create(runId, { specVersion, ...e } as never, {
+        inBand: true,
+        expectedSeqInBand: snapshot?.seqInBand,
+      });
+    }
+    return storage.events.create(runId, { specVersion, ...e } as never);
+  };
   await event({ eventType: 'run_started' });
   return { runId, event };
 }
@@ -483,9 +506,9 @@ describe('remembered usage counts', () => {
   });
 
   it('sizes each run’s batches from its own rows, not the run read before it', async () => {
-    // A run of many small rows grows the batch to thousands of rows. A run
-    // of large rows read next by the same World must not inherit that size,
-    // or its whole first count runs as one synchronous block.
+    // A run of many rows grows the batch far past the first size. A run of
+    // large rows read next by the same World must not inherit that size, or
+    // its whole first count runs as one synchronous block.
     const small = await startRun();
     for (let i = 0; i < 400; i++) {
       await small.event({
@@ -522,23 +545,27 @@ describe('remembered usage counts', () => {
     }
     const yields: Record<string, number[]> = {};
     const reader = createUsageStorage(db, undefined, {
+      ...growingBatches,
       onBatch: (runId, countedSeq) => {
         yields[runId] = [...(yields[runId] ?? []), countedSeq];
       },
     });
     await reader.getRun(small.runId);
-    // The small run's batches did grow well past the first size.
+    // The small run's batches did grow past the first size: a later run
+    // that inherited the size would start on a larger batch than its own.
     const smallYields = yields[small.runId] ?? [];
     const smallSizes = smallYields.map(
       (seq, i) => seq - (smallYields[i - 1] ?? 0)
     );
-    expect(Math.max(...smallSizes)).toBeGreaterThan(64);
+    expect(Math.max(...smallSizes)).toBeGreaterThan(
+      growingBatches.initialBatchRows
+    );
 
     const usage = await reader.getRun(large.runId);
     const largeYields = yields[large.runId] ?? [];
     // It yields, and its first batch is the first size, not the small run's.
     expect(largeYields.length).toBeGreaterThan(1);
-    expect(largeYields[0]).toBeLessThanOrEqual(4);
+    expect(largeYields[0]).toBeLessThanOrEqual(growingBatches.initialBatchRows);
     expect(usage).toEqual(await recount(large.runId));
   });
 

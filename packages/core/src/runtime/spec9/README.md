@@ -94,7 +94,7 @@ Settings that apply to every run, read differently on spec 9 runs:
 
 - **`WORKFLOW_MAX_QUEUE_DELIVERIES`** (48): only orchestrator messages count. A fence refusal's redelivery counts on every first-party World, so a run whose every write is refused fails instead of looping; a handoff does not count. Step messages retry in place and are bounded by `maxRetries` and retention instead, except that past the cap a step showing no activity for an hour (every delivery fails before it starts, say because its input cannot be read) fails with a catchable `FatalError` naming `MAX_DELIVERIES_EXCEEDED`.
 - **`WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES`**: recovery replays run in the same delivery, reloading the log and replaying from cold in a fresh VM. Once spent, the run fails with [`CORRUPTED_EVENT_LOG`](https://workflow-sdk.dev/docs/errors/corrupted-event-log); a redelivery starts the count again.
-- **`WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS`**: an open wait due within the inline window plus this allowance makes [run-ahead](#workflow_run_ahead_depth) wait for its writes at that boundary.
+- **`WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS`**: an open wait due within this allowance of now (at least 1 s, `MIN_RUN_AHEAD_WAIT_ALLOWANCE_MS`; capped at the inline deadline plus the allowance) makes [run-ahead](#workflow_run_ahead_depth) wait for its writes at that boundary.
 - **`WORKFLOW_MAX_INLINE_STEPS`**: clamped to `0` to `16`. `0` enqueues every step (on spec 8 runs `0` is read as unset). An inline step whose retry is due moves to the background.
 - **`WORKFLOW_OPTIMISTIC_INLINE_START`**: only `0` or `false` has an effect, making bodies wait for their start to commit on turbo's first delivery, under run-ahead, and under `WORKFLOW_OPTIMISTIC_BACKGROUND_START`.
 - **Not read**: `WORKFLOW_INLINE_OWNERSHIP_LEASE_SECONDS` and the `WORKFLOW_PRECONDITION_*` settings. Spec 9 runs have no precondition guard; the fence replaces it.
@@ -342,7 +342,7 @@ In the [example above](#the-in-band-fence), if the stalled delivery A was inside
 - **Refused turbo `run_started`.** Stops every later write and asks for a redelivery; the redelivery is not turbo.
 - **Timer delivery refused on its `wait_completed`.** It re-sends its own timer and its message is redelivered; a duplicate timer finds its wait completed and arms nothing.
 - **A non-fence 4xx.** The count stays and the caller may handle it; a required write (turbo `run_started`, a run-ahead write) stops the writer either way.
-- **5xx or transport error.** Not a refusal: the writer stops, and the delivery is retried as that error is.
+- **5xx or transport error.** Not a refusal. The writer sends the same write again with the same count (see [Draining after a World error](#draining-after-a-world-error)); if the first attempt did commit, the count moved, and the fence refuses the second attempt as any stale write. Once that runs out of time, the writer stops, and the delivery is retried as that error is.
 - **A `{ timeoutSeconds }` answer from a delivery whose lease already lapsed.** What Vercel Queues does with it is not verified. The message has a live delivery either way, and any later non-first delivery of the run re-sends what is missing.
 
 ### Event posting
@@ -463,7 +463,7 @@ At each suspension that schedules inline steps, the delivery classifies who else
 flowchart TD
     A["Boundary schedules inline steps"] --> B{"Depth above 0, and run-ahead not off for this World or delivery?"}
     B -->|"no"| AW["Awaited writes"]
-    B -->|"yes"| C{"An awaited or unknown hook, an abort-signal hook, a step running elsewhere, or a wait due within the inline window plus 30 s?"}
+    B -->|"yes"| C{"An awaited or unknown hook, an abort-signal hook, a step running elsewhere, or a wait due within the allowance (30 s, at least 1 s)?"}
     C -->|"yes"| DR["Not inert: drain speculative writes, fold what landed below, then decide"]
     C -->|"no"| G["Inert: run ahead"]
     G --> H{"All new steps inline, no wait, World has createBatch, at most 16 events, none with maxRetries 0?"}
@@ -471,7 +471,7 @@ flowchart TD
     H -->|"no"| PC["Creations committed first, outcomes still run ahead"]
 ```
 
-A hook the workflow created but does not await is inert on node:vm: its payload is buffered and moves neither step results nor the clock (on QuickJS it moves the clock; see the clock gate below). A wait is classified by time, since whether anything still awaits a sleep cannot be told; only the orchestrator writes `wait_completed` on spec 9, so a far-future wait is inert. At an inert boundary the outcome is placed at the slot the writer predicts and handed to the VM while the write is in flight, with `occurredAt` set to the time the workflow used.
+A hook the workflow created but does not await is inert on node:vm: its payload is buffered and moves neither step results nor the clock (on QuickJS it moves the clock; see the clock gate below). A wait is classified by time, since whether anything still awaits a sleep cannot be told; only the orchestrator writes `wait_completed` on spec 9, so a wait due beyond the allowance (30 s, at least 1 s) is inert. At an inert boundary the outcome is placed at the slot the writer predicts and handed to the VM while the write is in flight, with `occurredAt` set to the time the workflow used.
 
 #### Where a speculative event is placed
 
@@ -500,10 +500,21 @@ A displaced write commits above its predicted slot, and that slot's event id the
 |---|---|
 | `hook_received`, `hook_disposed`, `hook_conflict` | the hook was sensitive at a boundary still in flight: awaited, unknown, or an abort-signal hook |
 | `step_started`, `step_completed`, `step_failed`, `step_retrying` | the step is not one this delivery runs inline |
-| `wait_completed` | always: on spec 9 only the orchestrator completes waits (world-vercel refuses an out-of-band one with 409 `wait-completion-in-band-only`) |
+| `wait_completed` | always: on spec 9 only the orchestrator completes waits (every first-party World refuses an out-of-band one with 409 `wait-completion-in-band-only`) |
 | anything else (`run_cancelled`, `attr_set`, `noop`) | never |
 
 The classification rules these out, so a hazard means a writer the classification missed. A hazard stops the writer's decisions (only outcomes of steps whose start committed still go out); the delivery sends what its writes owe, takes a fresh writer, reloads and replays from cold in the same delivery with run-ahead off for the rest of it. `MAX_RUN_AHEAD_RESTARTS` (1) bounds the restarts, and a stop past it hands the message off. A hazard stop detects a classification gap rather than recovering from one: a coalesced run-ahead group may already have committed decisions made without the event, so it is logged at error level with `possibleLogCorruption: true`. A stop can also run a body twice, when the body started ahead of a speculative creation the stop refused; a `maxRetries: 0` step never starts ahead, so it is never one of them (see [Known limitations](#known-limitations)).
+
+#### Draining after a World error
+
+Any failed call to the World makes a drain due (`InBandWriter.drainDue`): a write's failed attempt (a definite refusal included), an incremental read that ran out of time, a live-feed poll that failed, a push subscription that went down. The exception is a refusal that answers the write rather than reporting World trouble: a 409 conflict, or a rate call's 425 (its slot is later), which rate-limited runs meet routinely. Neither makes a drain due nor counts in `workflow.world_errors`. While one is due, the delivery decides nothing ahead of its writes:
+
+- **Before the next pass and before a suspension is handled**, both engines wait until every write queued in the writer has settled, speculative ones included, and also those queued meanwhile (`InBandWriter.drain`). Inline bodies already running keep running, and their outcomes join the queue when they return. The wait is not charged to the replay budget.
+- **A suspension decided while a drain came due** is not handled if anything was in flight: the writes' answers may bring events the pass did not see, so the node engine replays cold once they settle, and the QuickJS engine starts its turn over.
+- **No body starts ahead of its start** while a drain is due: a body set up then waits for its `step_started` to commit, as on the awaited path.
+- **A write whose outcome is unknown** (a 5xx, a transport error or timeout) is sent again with the same count, after a backoff from 250 ms doubling to 4 s (or the World's `retryAfter`), while every later write waits behind it. A 429 or another 4xx is a definite answer and is not sent again; world-vercel has already waited out a 429. This is safe because of the fence: a second attempt of a write that did commit carries a stale count and is refused as superseded, and the delivery stands down as on any refusal. Only an error the runtime classifies as a retryable World error (`isRetryableWorldError`: a `WorkflowWorldError` with a 5xx status or a `TRANSPORT` or `TIMEOUT` code) is sent again. world-vercel raises those for its outages. world-postgres surfaces a dropped connection or a failover as the raw `pg` error, which is not sent again, so the writer stops on it as before, and world-local raises no 5xx. The window and the deadline gate when an attempt goes out, not how long it takes: an attempt sent just before the deadline can run past it, as a first attempt always could.
+
+So a World that recovers within the window finds the queue it failed on intact: the bodies that ran have their outcomes committed, and no body started on a decision the World never took. One that does not recover stops the writer, and the delivery ends as before. A first attempt that committed but lost its answer still costs a redelivery: the writer does not read the log to adopt it. The `workflow.execute` span counts these as `workflow.world_errors`, `workflow.world_errors.write_resends`, `workflow.world_errors.writes_recovered`, `workflow.world_errors.drains` and `workflow.world_errors.drain_ms`.
 
 #### A clean run-ahead
 
@@ -550,7 +561,7 @@ On the node engine, a replay that diverges from the log discards the VM, reloads
 
 Turbo is on by default (`WORKFLOW_TURBO`) and applies when all of these hold:
 
-- the message carries `runInput`, so it is the message `start()` enqueued, and it is not a `start({ experimental_hook })` candidate;
+- the message carries `runInput`, so it is the message `start()` enqueued, and it is not a `start({ hook })` candidate;
 - `attempt` is 1 and `deliveryCount` is 1, so it is neither a redelivery (including the one after a fence refusal), a handoff's next delivery nor a coalesced re-run;
 - the queue enqueued the message at most `TURBO_FIRST_DELIVERY_MAX_AGE_MS` (15 s) ago, when it reports when (see below);
 - it is not a step message, a hook resume or a timer.
@@ -618,7 +629,7 @@ Turbo is client-side and needs no World changes. A World with `createBatch` save
 
 ### A start Hook candidate's first delivery
 
-Turbo never takes a `start({ experimental_hook })` candidate: its `run_started` may refuse it, so nothing may run before that write returns. Its first delivery (same conditions as turbo's, but for the candidate) still skips the load that would come before `run_started`, since that log can hold only the run's creation and out-of-band writes (a `hook_received` from `resumeHook()`), neither of which moves the in-band count. It starts the writer from `IN_BAND_SEQ_AT_RUN_CREATION` and its log from the run's creation, as turbo does, and awaits `run_started` (which admits or refuses the candidate, and creates the run if `run_created` has not landed). The write's skipped-slot report brings whatever landed between the two, so the log is whole without a read. A report that stops short (`hasMore`) or leaves a hole gets a full load after the write instead, logs it, and sets `workflow.start_hook.first_delivery.fallback` (`report`) on the delivery's span. That normally saves both reads of the normal path on every candidate's first delivery, and that delivery can no longer race `run_created`: a read before it would find no log and be retried.
+Turbo never takes a `start({ hook })` candidate: its `run_started` may refuse it, so nothing may run before that write returns. Its first delivery (same conditions as turbo's, but for the candidate) still skips the load that would come before `run_started`, since that log can hold only the run's creation and out-of-band writes (a `hook_received` from `resumeHook()`), neither of which moves the in-band count. It starts the writer from `IN_BAND_SEQ_AT_RUN_CREATION` and its log from the run's creation, as turbo does, and awaits `run_started` (which admits or refuses the candidate, and creates the run if `run_created` has not landed). The write's skipped-slot report brings whatever landed between the two, so the log is whole without a read. A report that stops short (`hasMore`) or leaves a hole gets a full load after the write instead, logs it, and sets `workflow.start_hook.first_delivery.fallback` (`report`) on the delivery's span. That normally saves both reads of the normal path on every candidate's first delivery, and that delivery can no longer race `run_created`: a read before it would find no log and be retried.
 
 The deployment-affinity guard runs after `run_started` on this path, not before it as on the normal path. Until `run_started` returns the run may not exist, and the guard's re-queued copy is a plain wake without `runInput`, so a message misrouted before `run_created` landed would reach the run's own deployment unable to create the run. As under turbo, the misrouted delivery writes `run_started` (admitting or refusing the candidate) and then hands the run off.
 
@@ -831,7 +842,7 @@ With `{ inBandFence: true }`, `mintedSpecVersion` returns 9 when `WORKFLOW_SPEC_
 
 #### Spec 9 event rules
 
-**Step and wait events are appends.** On a spec 9 run, `step_created`, `step_started`, `step_retrying`, `step_completed`, `step_failed`, `wait_created` and `wait_completed` are plain appends. The runtime keeps their lifecycles correct itself, and replay treats any event after an entity's terminal event as inert. A World may keep step and wait records for `steps.get()` / `steps.list()`, but the runtime never relies on it refusing a write. Two run checks apply: refuse `step_created`, `step_started`, `step_retrying` and `wait_created` on a terminal run (`RunExpiredError`), and keep accepting `step_completed`, `step_failed` and `wait_completed` after it. Return no step or wait entity on the result.
+**Step and wait events are appends.** On a spec 9 run, `step_created`, `step_started`, `step_retrying`, `step_completed`, `step_failed`, `wait_created` and `wait_completed` are plain appends. The runtime keeps their lifecycles correct itself, and replay treats any event after an entity's terminal event as inert. A World may keep step and wait records for `steps.get()` / `steps.list()`, but the runtime never relies on it refusing a write. Two run checks apply: refuse `step_created`, `step_started`, `step_retrying` and `wait_created` on a terminal run (`RunExpiredError`), and keep accepting `step_completed`, `step_failed` and `wait_completed` after it. Refuse an out-of-band `wait_completed` with 409 `wait-completion-in-band-only`: run-ahead treats a wait due later than the allowance as inert, so only the orchestrator may complete it (checked by the in-band fence conformance suite). Return no step or wait entity on the result.
 
 **Inline steps are created by their first `step_started`.** A step the orchestrator runs inline has no `step_created`: its first `step_started` (`attempt: 1`) carries `stepName`, `workflowName`, `input` and `inline: true` (no `creatorMessageId`), and is the step's creation. Store it as one event, keep its `input`, and write no `step_created` beside it. A background step keeps `step_created` followed by its invocation's own `step_started`. The runtime still reads logs with a `step_created` for an inline step, so a World does not rewrite older runs.
 
@@ -1258,7 +1269,7 @@ The in-band writer and the consume-after-commit rule are under [Event posting](#
 
 - **Idempotent replay.** A write answered at a slot the writer already knew allocated nothing. Without an `allocated` from the World, the writer assumes 1 per create and the whole block per batch, less items answered at known slots.
 - **Per-item batch failure.** A failed item leaves a hole the World seals as a `noop`; the next replay re-derives the event and writes it again. A 429 or 410 on an inline step's creation-bearing start is that step's start refusal; any other 429, or a 5xx, fails the delivery.
-- **Unknown outcome.** A transport error or 5xx may have allocated, so the writer stops for good and the delivery is retried from a fresh load. After a non-fence 4xx the writer keeps its count; if world-vercel allocated a slot anyway, the next in-band write is refused with 412 and the delivery stands down with a redelivery.
+- **Unknown outcome.** A transport error or 5xx may have allocated. The writer sends the write again with the same count for up to `IN_BAND_WRITE_RESEND_WINDOW_MS` (60 s) after its first failure, never past the invocation's deadline less `WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS`, and holds every later write behind it; a first attempt that did commit makes the fence refuse the second. Once the window runs out, the writer stops for good and the delivery is retried from a fresh load. After a non-fence 4xx the writer keeps its count; if world-vercel allocated a slot anyway, the next in-band write is refused with 412 and the delivery stands down with a redelivery.
 - **No snapshot.** A write before any snapshot fails without reaching the World; a non-empty log without a snapshot fails the run with a World contract error instead of writing unfenced.
 - **Thin or truncated reports.** A response without the payload gets `eventData` filled from what was sent. `hasMore`, or an own write more than one slot above everything held, marks the log behind, and the next pass reloads instead of merging across a hole.
 - **A World that rewrites `occurredAt`.** A speculative write stored at another time stops the delivery and turns run-ahead off for that World for the rest of the process.
@@ -1507,7 +1518,7 @@ If only the wait's own timer delivery could arm the next one, a first timer coal
 
 - A `Promise.race` between a hook and a `sleep()` does not cancel the sleep's timer. If the hook wins, the timer, when it comes, completes the wait in a delivery that replays the finished race and changes nothing, or finds a terminal run and acknowledges.
 - If a hook payload and a timer arrive close together on world-vercel, the second wake is coalesced into the first's delivery. The re-run reads the log, sees both, and the replay picks the winner by log order, the same on every later replay.
-- A wait due within the invocation's inline window plus `WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS` (30 s) makes the next boundary path-changing, so the orchestrator does not run ahead past it.
+- A wait due within `WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS` (30 s, at least 1 s) of now, capped at the invocation's inline deadline plus that allowance (`getRunAheadWaitWindowEndMs`), makes the next boundary path-changing, so the orchestrator does not run ahead past it. A wait due later doesn't: only the orchestrator completes waits, in-band at the top of a later pass, after the writes in flight. Once the wait comes due, the next boundary is classified as path-changing and drains first.
 
 #### Long sleeps are reached in hops
 

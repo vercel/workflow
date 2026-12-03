@@ -2111,6 +2111,103 @@ async function workflow() {
     });
   });
 
+  describe('runtime option (executionContext.workflowVm)', () => {
+    let mockEventsCreate: ReturnType<typeof vi.fn>;
+    let mockQueue: ReturnType<typeof vi.fn>;
+    let previousVm: string | undefined;
+    let previousThreshold: string | undefined;
+
+    const validWorkflow = Object.assign(() => Promise.resolve('result'), {
+      workflowId: 'test-workflow',
+    });
+
+    const executionContext = () =>
+      mockEventsCreate.mock.calls[0]?.[1]?.eventData?.executionContext;
+
+    beforeEach(() => {
+      previousVm = process.env.WORKFLOW_VM;
+      previousThreshold = process.env.WORKFLOW_SNAPSHOT_THRESHOLD;
+      delete process.env.WORKFLOW_VM;
+      delete process.env.WORKFLOW_SNAPSHOT_THRESHOLD;
+      mockEventsCreate = vi.fn().mockImplementation((runId) => {
+        return Promise.resolve({
+          run: { runId: runId ?? 'wrun_test123', status: 'pending' },
+        });
+      });
+      mockQueue = vi.fn().mockResolvedValue(undefined);
+
+      setWorld({
+        specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
+        getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
+        events: { create: mockEventsCreate },
+        queue: mockQueue,
+      });
+    });
+
+    afterEach(() => {
+      if (previousVm === undefined) delete process.env.WORKFLOW_VM;
+      else process.env.WORKFLOW_VM = previousVm;
+      if (previousThreshold === undefined)
+        delete process.env.WORKFLOW_SNAPSHOT_THRESHOLD;
+      else process.env.WORKFLOW_SNAPSHOT_THRESHOLD = previousThreshold;
+      setWorld(undefined);
+      vi.clearAllMocks();
+    });
+
+    it('stamps nothing when neither the option nor WORKFLOW_VM is set', async () => {
+      await start(validWorkflow, []);
+
+      expect(executionContext()).not.toHaveProperty('workflowVm');
+      expect(executionContext()).not.toHaveProperty('snapshotThreshold');
+    });
+
+    it("stamps workflowVm 'quickjs' and the default snapshot threshold", async () => {
+      await start(validWorkflow, [], { runtime: 'quickjs' });
+
+      expect(executionContext()).toMatchObject({
+        workflowVm: 'quickjs',
+        snapshotThreshold: 1000,
+      });
+    });
+
+    it('uses the client WORKFLOW_SNAPSHOT_THRESHOLD with the option', async () => {
+      process.env.WORKFLOW_SNAPSHOT_THRESHOLD = '250';
+      await start(validWorkflow, [], { runtime: 'quickjs' });
+
+      expect(executionContext()).toMatchObject({
+        workflowVm: 'quickjs',
+        snapshotThreshold: 250,
+      });
+    });
+
+    it('the option wins over the client WORKFLOW_VM', async () => {
+      process.env.WORKFLOW_VM = 'quickjs';
+      await start(validWorkflow, [], { runtime: 'node' });
+
+      expect(executionContext().workflowVm).toBe('node');
+      expect(executionContext()).not.toHaveProperty('snapshotThreshold');
+    });
+
+    it('falls back to the client WORKFLOW_VM when the option is omitted', async () => {
+      process.env.WORKFLOW_VM = 'quickjs';
+      await start(validWorkflow, []);
+
+      expect(executionContext().workflowVm).toBe('quickjs');
+    });
+
+    it('rejects an unknown option value before creating the run', async () => {
+      await expect(
+        start(validWorkflow, [], {
+          // Types forbid this, but JS callers can still pass it.
+          runtime: 'bogus' as unknown as 'node',
+        })
+      ).rejects.toThrow(/Invalid start\(\) runtime option: 'bogus'/);
+      expect(mockEventsCreate).not.toHaveBeenCalled();
+      expect(mockQueue).not.toHaveBeenCalled();
+    });
+  });
+
   describe('overload type inference', () => {
     // Type-only assertions that don't execute start() at runtime.
     // We use expectTypeOf on the function signature's return type directly.

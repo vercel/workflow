@@ -1,5 +1,19 @@
 # @workflow/rollup
 
+## 5.0.17
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.8
+
+## 5.0.16
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.7
+
 ## 5.0.15
 
 ### Patch Changes
