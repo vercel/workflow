@@ -1,9 +1,13 @@
 import { version } from '@swc/core';
 import { swcPluginSpecifierFor } from '@workflow/builders';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { workflowSwcPluginSpecifier } from './swc-plugin-build.js';
 
 describe('workflowSwcPluginSpecifier', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it.each([
     '1.15.0',
     '1.15.3',
@@ -12,10 +16,13 @@ describe('workflowSwcPluginSpecifier', () => {
     '1.16.22',
     '1.14.0',
     '1.17.0',
-  ])('picks what @workflow/builders picks for @swc/core %s', (swcVersion) => {
-    expect(workflowSwcPluginSpecifier(swcVersion)).toBe(
-      swcPluginSpecifierFor(swcVersion)
-    );
+  ])('picks and warns what @workflow/builders does for @swc/core %s', (swcVersion) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const picked = workflowSwcPluginSpecifier(swcVersion);
+    const nextWarnings = warn.mock.calls.map((call) => call[0]);
+    warn.mockClear();
+    expect(picked).toBe(swcPluginSpecifierFor(swcVersion));
+    expect(nextWarnings).toEqual(warn.mock.calls.map((call) => call[0]));
   });
 
   it('picks the 1.16 build for the @swc/core this package depends on', () => {

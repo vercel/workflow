@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import {
+  SUPPORTED_SWC_CORE_LINES_TEXT,
   SWC_PLUGIN_BUILDS,
   type SwcPluginBuild,
   swcPluginBuildFor,
@@ -8,6 +9,7 @@ import {
 import { dirname, join, relative, resolve } from 'pathe';
 
 export {
+  SUPPORTED_SWC_CORE_LINES_TEXT,
   SWC_PLUGIN_BUILDS,
   type SwcPluginBuild,
   swcPluginBuildFor,
@@ -19,11 +21,6 @@ export {
  * `@workflow/swc-plugin` has.
  */
 export const DEFAULT_SWC_PLUGIN_BUILD: SwcPluginBuild = SWC_PLUGIN_BUILDS[0];
-
-/** "1.15.x or 1.16.x", for messages. */
-export const SUPPORTED_SWC_CORE_LINES_TEXT = SWC_PLUGIN_BUILDS.map(
-  (build) => `${build.line}.x`
-).join(' or ');
 
 /**
  * What to install to get a supported `@swc/core`: the line `@workflow/builders`

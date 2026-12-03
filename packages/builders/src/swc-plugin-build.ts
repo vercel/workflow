@@ -30,16 +30,33 @@ export function swcPluginBuildFor(
   return SWC_PLUGIN_BUILDS.find((build) => build.line === line);
 }
 
+/** "1.15.x or 1.16.x", for messages. */
+export const SUPPORTED_SWC_CORE_LINES_TEXT = SWC_PLUGIN_BUILDS.map(
+  (build) => `${build.line}.x`
+).join(' or ');
+
+let warnedVersion: string | undefined;
+
 /**
  * The `@workflow/swc-plugin` export to load on the `@swc/core` whose
  * `version` is given; callers pass the `version` export of the `@swc/core`
  * they transform with. A version with no build gets the newest build, the one
- * for the `@swc/core` this package depends on, and swc rejects it with
+ * for the `@swc/core` this package depends on, with a warning (once per
+ * version) naming the supported lines, since swc may reject that build with
  * "failed to invoke plugin".
  */
 export function swcPluginSpecifierFor(version: string | undefined): string {
-  return (
-    swcPluginBuildFor(version) ??
-    SWC_PLUGIN_BUILDS[SWC_PLUGIN_BUILDS.length - 1]
-  ).specifier;
+  const build = swcPluginBuildFor(version);
+  if (build) return build.specifier;
+  const fallback = SWC_PLUGIN_BUILDS[SWC_PLUGIN_BUILDS.length - 1];
+  if (warnedVersion !== version) {
+    warnedVersion = version;
+    console.warn(
+      `[workflow] @swc/core ${version ?? '(unknown version)'} has no ` +
+        `Workflow SWC plugin build (supported: ${SUPPORTED_SWC_CORE_LINES_TEXT}). ` +
+        `Loading the ${fallback.line}.x build; if swc fails with "failed to ` +
+        `invoke plugin", install @swc/core ${SUPPORTED_SWC_CORE_LINES_TEXT}.`
+    );
+  }
+  return fallback.specifier;
 }
