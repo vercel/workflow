@@ -13,7 +13,19 @@ import { setWorld } from '../world.js';
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
 const token = 'partial-batch-stop';
-registerStepFunction('partial_batch_increment', async (n: number) => n + 1);
+let bodies = 0;
+const bodyWaiters: Array<() => void> = [];
+registerStepFunction('partial_batch_increment', async (n: number) => {
+  bodies++;
+  for (const wake of bodyWaiters.splice(0)) wake();
+  return n + 1;
+});
+/** Resolves once `count` step bodies have started in the current test. */
+async function bodiesStarted(count: number): Promise<void> {
+  while (bodies < count) {
+    await new Promise<void>((wake) => bodyWaiters.push(wake));
+  }
+}
 const workflow = `const step = globalThis[Symbol.for('WORKFLOW_USE_STEP')]('partial_batch_increment');
   const createHook = globalThis[Symbol.for('WORKFLOW_CREATE_HOOK')];
   async function workflow() {
@@ -42,14 +54,27 @@ it.each([
   vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', speculative ? '1' : '0');
   vi.stubEnv('VERCEL_URL', 'partial-batch.example.test');
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+  bodies = 0;
   let refusedStepId: string | undefined;
   let refusedInBatch = false;
+  let heldFirstStart = false;
   const unavailable = 'Step outcome write temporarily unavailable';
   const { world, runId, start } = await setupOrchestratorRun(workflow, [], {
     batchOutcomeBarrier: barrier,
-    // The next step is decided while the previous write is in flight, so
-    // the writer can coalesce its start with the preceding step's outcome.
-    createDelayMs: 45,
+    // With speculative decisions the answer to the first step's start is
+    // held until the second body has started: the workflow has then decided
+    // the next step from the first outcome while a write is in flight, so
+    // the writer can coalesce that outcome with the start decided from it.
+    async afterCommit(committed) {
+      if (
+        speculative &&
+        !heldFirstStart &&
+        committed.some((e) => e.eventType === 'step_started')
+      ) {
+        heldFirstStart = true;
+        await bodiesStarted(2);
+      }
+    },
     beforeCreate(
       data: { eventType: string; correlationId?: string },
       _params,
