@@ -18,6 +18,7 @@ catalog:
   enhanced-resolve: 5.26.1
   esbuild: ^0.28.2
   nitro: ^3.0.260610-beta
+  quickjs-wasi: 3.7.1
   semver: 7.8.6
   typescript: ^6.0.3
   ulid: ~3.0.2

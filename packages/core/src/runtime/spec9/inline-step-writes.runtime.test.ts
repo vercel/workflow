@@ -763,8 +763,9 @@ describe.each([
   );
 
   // A creation batch the World refuses after the batch before it committed
-  // and sent its steps: no step is sent before its creation committed, the
-  // steps sent are sent once, and the redelivery finishes the run.
+  // and sent its steps, with no time left to send it again: no step is sent
+  // before its creation committed, the steps sent are sent once, and the
+  // redelivery finishes the run.
   it(
     'redelivers a fan-out whose third creation batch failed after the second was sent',
     async () => {
@@ -794,6 +795,8 @@ describe.each([
       // Every step message names a step whose creation is in the log.
       const uncreated: string[] = [];
       const asWorld = world.asWorld();
+      // No time to send the failed batch again (`InBandWriteResendPolicy`).
+      asWorld.getRuntimeDeadline = async () => new Date();
       const queue = asWorld.queue.bind(asWorld);
       asWorld.queue = (async (...args: Parameters<typeof queue>) => {
         const stepId = (args[1] as { stepId?: string }).stepId;
@@ -842,6 +845,48 @@ describe.each([
       expect(calls.iw_a).toBeLessThanOrEqual(
         THREE_BATCH_FAN_OUT + getMaxInlineSteps()
       );
+    },
+    THREE_BATCH_FAN_OUT_TIMEOUT_MS
+  );
+
+  // The same failure with time left: the writer sends the batch again with
+  // the same fence count, the delivery finishes the run, and no step body
+  // runs twice.
+  it(
+    'finishes a fan-out in one delivery when its third creation batch fails once and is sent again',
+    async () => {
+      let current: AppendOnlyWorld | undefined;
+      let refused = false;
+      const { world, start } = await setupOrchestratorRun(
+        fanOutWorkflow,
+        [THREE_BATCH_FAN_OUT],
+        {
+          async beforeCreate(_data, _params, source) {
+            if (
+              refused ||
+              !source?.batch ||
+              (current?.batches.length ?? 0) < 3
+            ) {
+              return;
+            }
+            refused = true;
+            throw new WorkflowWorldError('unavailable', { status: 503 });
+          },
+        },
+        engine
+      );
+      current = world;
+      vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+
+      await world.deliver(start);
+      expect(refused).toBe(true);
+      await world.runUntilIdle(4 * THREE_BATCH_FAN_OUT);
+
+      expect(await runResult(world)).toBe(THREE_BATCH_FAN_OUT);
+      const created = creationsOf(world).map((event) => event.correlationId);
+      expect(created).toHaveLength(THREE_BATCH_FAN_OUT);
+      expect(new Set(created).size).toBe(THREE_BATCH_FAN_OUT);
+      expect(calls.iw_a).toBe(THREE_BATCH_FAN_OUT);
     },
     THREE_BATCH_FAN_OUT_TIMEOUT_MS
   );

@@ -148,6 +148,7 @@ import {
 import {
   type InBandWriter,
   OrchestratorSupersededError,
+  worldErrorSpanAttributes,
 } from './in-band-writer.js';
 import {
   getOrchestratorFeedPollIntervalMs,
@@ -1821,6 +1822,7 @@ async function runQuickJSDelivery(
           timeoutMs: getOrchestratorReadTimeoutMs(),
           label: 'Event log read',
           runId,
+          onTimeout: (error) => params.writer?.noteWorldError(error),
         }
       );
       for (const e of response.data) {
@@ -1916,6 +1918,7 @@ async function runQuickJSDelivery(
       },
       // Ends a linger waiting on a push that will not come.
       onFeedDown: () => notifyProgress(),
+      onWorldError: (error) => writer?.noteWorldError(error),
     });
     inlineFeed.start();
     // Without a push, the poll's backoff starts over on each write of this
@@ -2854,7 +2857,9 @@ async function runQuickJSDelivery(
             : {}),
           input,
           ...(ahead ? { started: ahead.started } : {}),
-          forceOptimisticStart: optimistic && !resume,
+          // Not while a drain is due (see the node engine's).
+          forceOptimisticStart:
+            optimistic && !resume && params.writer?.drainDue !== true,
           ...(turbo ? { runReadyBarrier: turbo.runReadyBarrier } : {}),
           ...(startAfter
             ? { startAfter: startAfter as Promise<CallerStart | undefined> }
@@ -3301,6 +3306,30 @@ async function runQuickJSDelivery(
           inFlight: inFlightInline.size,
         });
         break;
+      }
+      // A call to the World failed since the last drain: every write queued
+      // in the writer settles, speculative ones included, before this turn
+      // decides anything, as on the node engine (`drainAfterWorldError` in
+      // delivery.ts). The turn then starts over on what they brought back.
+      if (writer?.drainDue) {
+        wfdiag('world_error_drain', {
+          iteration,
+          inFlight: inFlightInline.size,
+          speculative: speculationsBySlot.size,
+        });
+        // Not charged to the replay budget, which already stays paused while
+        // any inline body runs (see `launchInline`).
+        budget.pause();
+        try {
+          await writer.drain(settleRunAhead);
+        } finally {
+          if (inFlightInline.size === 0) budget.resume();
+        }
+        parentSpan?.setAttributes(
+          worldErrorSpanAttributes(writer.worldErrorStats)
+        );
+        await throwIfRunAheadStopped();
+        continue;
       }
       await processSettledInline();
       // A speculative write that failed or was displaced ends the pass

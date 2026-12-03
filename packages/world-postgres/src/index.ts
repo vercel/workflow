@@ -28,7 +28,13 @@ import {
   createStepsStorage,
 } from './storage.js';
 import { createStreamer } from './streamer.js';
+import { withTransportErrors } from './transport-errors.js';
 
+/**
+ * The World's storage. A lost database connection surfaces from every method
+ * as a retryable transport error (see `withTransportErrors`), not as the raw
+ * `pg` error, so the runtime retries the delivery instead of failing a run.
+ */
 function createStorage(
   drizzle: Drizzle,
   runStatusListener: RunStatusListener,
@@ -38,16 +44,20 @@ function createStorage(
   rateLimitScope: string
 ): Storage {
   return {
-    runs: createRunsStorage(drizzle, runStatusListener),
-    events: createEventsStorage(drizzle, {
-      jobPrefix,
-      purgeTask,
-      runEventsFeed,
-      rateLimitScope,
-    }),
-    hooks: createHooksStorage(drizzle),
-    steps: createStepsStorage(drizzle),
-    experimental_snapshots: createSnapshotsStorage(drizzle),
+    runs: withTransportErrors(createRunsStorage(drizzle, runStatusListener)),
+    events: withTransportErrors(
+      createEventsStorage(drizzle, {
+        jobPrefix,
+        purgeTask,
+        runEventsFeed,
+        rateLimitScope,
+      })
+    ),
+    hooks: withTransportErrors(createHooksStorage(drizzle)),
+    steps: withTransportErrors(createStepsStorage(drizzle)),
+    experimental_snapshots: withTransportErrors(
+      createSnapshotsStorage(drizzle)
+    ),
   };
 }
 
@@ -121,10 +131,10 @@ export function createWorld(
 
   const capabilities = {
     hookRetention: { active: true },
-    // `start({ experimental_hook })`: the decision, the start Hook and the run it
+    // `start({ hook })`: the decision, the start Hook and the run it
     // admits commit in one transaction; see start-hook.ts. Every worker
     // serving the database must run a version with start Hook support before
-    // a caller passes `experimental_hook` (an older one would create a candidate's run
+    // a caller passes `hook` (an older one would create a candidate's run
     // without its start Hook).
     atomicStartHook: { active: true },
     // Stored in the runs table's `dynamic_workflow_code_cbor` column; no

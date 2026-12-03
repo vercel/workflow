@@ -22,6 +22,7 @@ It needs [KEDA](https://keda.sh) in the cluster.
 | Deployment `<serviceName>-wf-<tag>` | version | Runs only the workflows that version started. No Service traffic. |
 | ScaledObject `<serviceName>-wf-<tag>` | version | KEDA scales that version's workers between 0 and `versionPinning.workers.maxReplicas` on its due deliveries (`<backlogPath>/backlog/<tag>`, field `wanted`). |
 | CronJob `<serviceName>-workflow-prune`, with its ServiceAccount, Role and RoleBinding | release | Deletes the workers of versions whose runs have all finished, and recreates those of versions that have unfinished runs but no workers. |
+| Deployment and Service `<serviceName>-web`, with `web.enabled` | release | Serves the observability UI against the release's database. See [Web UI](#web-ui). |
 
 The worker Deployment and ScaledObject carry `helm.sh/resource-policy: keep`. Without it, `helm upgrade` to a new tag would delete the previous version's workers while its runs still need them. With it, Helm stops tracking them on upgrade, and only the prune job deletes them.
 
@@ -174,6 +175,30 @@ unpinnedWorker:
 The backlog endpoints report how many there are (`unpinnedRuns` in `<backlogPath>/versions`), and the prune job logs a warning while there are any and no unpinned worker is deployed.
 
 When adopting the chart, either let the previous deployment finish its in-flight runs before you switch, or enable `unpinnedWorker` until `unpinnedRuns` reaches zero. Leave it on if tools outside the release start runs. Give those tools `WORKFLOW_POSTGRES_DEPLOYMENT_ID` instead to pin their runs to a version.
+
+## Web UI
+
+`web.enabled` adds the observability UI (`@workflow/web`) as a Deployment and Service of its own, `<serviceName>-web`, reading the release's database. It runs the release's image with `web.command` (default `node node_modules/@workflow/web/server.js`), so the image needs `@workflow/web` installed, or set `web.image` to an image of its own. It carries no `workflow.vercel.com` labels, so pruning never touches it.
+
+Its container gets `PORT` (`web.port`, default 3456), `WORKFLOW_TARGET_WORLD=@workflow/world-postgres`, the release's `WORKFLOW_POSTGRES_JOB_PREFIX`, `WORKFLOW_POSTGRES_SKIP_WORKERS=1`, the release's `env` and `envFrom`, then `web.env` and `web.envFrom`. It gets no `WORKFLOW_POSTGRES_DEPLOYMENT_ID`: a run it recreates keeps its original version.
+
+Without authentication it serves only loopback clients, which covers `kubectl port-forward deployment/<serviceName>-web 3456`. To reach it through an Ingress or a proxy, configure `WORKFLOW_WEB_AUTH` and list the host names it is reached by:
+
+```yaml
+web:
+  enabled: true
+  allowedHosts: [workflows.example.com]
+  basename: /workflows # optional: serve it under a path
+  env:
+    WORKFLOW_WEB_AUTH: jwt
+    WORKFLOW_WEB_AUTH_ISSUER: https://issuer.example.com
+    WORKFLOW_WEB_AUTH_AUDIENCE: https://workflows.example.com
+    WORKFLOW_WEB_AUTH_JWKS_URL: https://issuer.example.com/.well-known/jwks.json
+  envFrom:
+    - secretRef: { name: workflow-web-auth } # secrets, such as an OIDC client secret
+```
+
+Its probes are TCP checks, because every HTTP path answers `401` once authentication is configured. See [Self-hosting the web UI with the Postgres World](https://workflow-sdk.dev/worlds/self-hosted-web-ui#postgres-world-and-kubernetes); the same page lists every authentication setting.
 
 ## Uninstalling
 
