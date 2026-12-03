@@ -1520,6 +1520,25 @@ describe.concurrent('e2e', () => {
     }
   );
 
+  // `start({ runtime })` picks the engine for one run and takes precedence
+  // over the runner's WORKFLOW_VM, which each lane of the engine matrix sets.
+  // So every lane runs one case on its own engine and one on the other. The
+  // workflow reports the engine it ran on (QuickJS has no `Intl`).
+  testJsOnly.each(['node', 'quickjs'] as const)(
+    'start() runtime option: %s',
+    { timeout: 60_000 },
+    async (runtime) => {
+      const run = await start(await e2e('workflowRuntimeWorkflow'), [], {
+        runtime,
+      });
+      expect(await run.returnValue).toBe(runtime);
+
+      const world = await getWorld();
+      const row = await world.runs.get(run.runId);
+      expect(row.executionContext).toMatchObject({ workflowVm: runtime });
+    }
+  );
+
   test('nullByteWorkflow', { timeout: 60_000 }, async () => {
     const run = await start(await e2e('nullByteWorkflow'), []);
     const returnValue = await run.returnValue;

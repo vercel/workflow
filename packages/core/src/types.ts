@@ -1,5 +1,6 @@
 import { types } from 'node:util';
 import { FatalError } from '@workflow/errors';
+import { inspectValue } from '@workflow/utils/inspect-value';
 import { envNumber } from '@workflow/world/env-config';
 
 export function getErrorName(v: unknown): string {
@@ -195,22 +196,6 @@ function settle(value: unknown, then: Then): Promise<{ value: unknown }> {
   });
 }
 
-function describeValue(v: unknown): string {
-  if (typeof v === 'function') {
-    const name = readProperty(v, 'name');
-    return typeof name === 'string' && name ? `function ${name}` : 'function';
-  }
-  try {
-    return JSON.stringify(v) ?? String(v);
-  } catch {
-    try {
-      return String(v);
-    } catch {
-      return typeof v;
-    }
-  }
-}
-
 /**
  * Describes a thrown value as it is, without settling a thenable: for a
  * thenable, {@link normalizeUnknownError} describes its settled reason instead.
@@ -221,14 +206,14 @@ export function normalizeSyncError(v: unknown): NormalizedUnknownError {
     const message = readProperty(v, 'message');
     return {
       name: typeof name === 'string' ? name : 'Error',
-      message: typeof message === 'string' ? message : describeValue(message),
+      message: typeof message === 'string' ? message : inspectValue(message),
       stack: getErrorStack(v),
     };
   }
 
   return {
     name: 'Error',
-    message: typeof v === 'string' ? v : describeValue(v),
+    message: typeof v === 'string' ? v : inspectValue(v),
     stack: '',
   };
 }
