@@ -65,9 +65,12 @@ import { remapErrorStack } from '../../source-map.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { bindActiveTraceContext } from '../../telemetry.js';
 import {
+  dehydrateOrPlainCopy,
   formatErrorCauseChain,
+  getErrorMessage,
   getErrorName,
   getErrorStack,
+  normalizeSyncError,
   normalizeUnknownError,
 } from '../../types.js';
 import { buildWorkflowSuspensionMessage } from '../../util.js';
@@ -736,7 +739,7 @@ async function runDelivery(
   // does a re-run of a delivery whose queue coalesced other
   // messages into it, which the World reports as one too.
   // A restart in place (see `MAX_RUN_AHEAD_RESTARTS`) is not turbo.
-  // Never for a `start({ experimental_hook })` candidate: its `run_started`
+  // Never for a `start({ hook })` candidate: its `run_started`
   // may refuse it, and turbo runs inline step bodies before that
   // write returns (see `admitsTurboStart`).
   // The delivery count alone does not prove a first delivery: a platform
@@ -782,7 +785,7 @@ async function runDelivery(
   }
   span?.setAttributes(Attribute.WorkflowTurbo(turbo));
   /**
-   * The first delivery of a `start({ experimental_hook })` candidate's first
+   * The first delivery of a `start({ hook })` candidate's first
    * message, which turbo never takes (see `admitsTurboStart`): it writes
    * `run_started` without loading the log first.
    * A restart in place has written it already, so takes the normal path.
@@ -1758,7 +1761,7 @@ async function runDelivery(
               // Without the key, a run this event creates could never
               // receive sealed writes.
               encryptionPublicKey: runInput.encryptionPublicKey,
-              // The queued copy of `start({ experimental_hook })`: this write may
+              // The queued copy of `start({ hook })`: this write may
               // be the one that admits or refuses the candidate.
               startHook: runInput.startHook,
             },
@@ -2049,7 +2052,7 @@ async function runDelivery(
             resumeTracking.setupSource = 'run_started';
           }
         } catch (err) {
-          // A refused `start({ experimental_hook })` candidate: nothing ran and
+          // A refused `start({ hook })` candidate: nothing ran and
           // it never becomes a run. Narrowed to the two admission
           // answers; every other error keeps its handling below.
           if (ackRefusedStartHookCandidate(err, runInput, runId, span)) {
@@ -3798,7 +3801,7 @@ async function runDelivery(
               drainPendingQueue: pendingQueueDrain(world, (data, params) =>
                 writeInBand(data, params)
               ),
-              // `start({ experimental_hook })` runs: the body's createHook with the start
+              // `start({ hook })` runs: the body's createHook with the start
               // token binds to the Hook the admission created. Undefined for
               // every other run.
               startHook: resolveRunStartHook({
@@ -5621,19 +5624,24 @@ async function runDelivery(
     replayDivergence?: { count: number; eventIds: readonly string[] },
     extraLogFields: Record<string, unknown> = {}
   ): Promise<undefined> {
-    if (terminalError instanceof Error) {
-      span?.recordException?.(terminalError);
-    }
     const normalizedError = await normalizeUnknownError(terminalError);
-    const errorName = normalizedError.name || getErrorName(terminalError);
+    // A thrown thenable is recorded by its settled reason, as a step's is.
+    const thrown =
+      'unwrapped' in normalizedError
+        ? normalizedError.unwrapped
+        : terminalError;
+    if (thrown instanceof Error) {
+      span?.recordException?.(thrown);
+    }
+    const errorName = normalizedError.name || getErrorName(thrown);
     const errorMessage = normalizedError.message;
-    let errorStack = normalizedError.stack || getErrorStack(terminalError);
+    let errorStack = normalizedError.stack || getErrorStack(thrown);
     if (errorStack) {
       const parsedName = parseWorkflowName(workflowName);
       const filename = parsedName?.moduleSpecifier || workflowName;
       errorStack = remapErrorStack(errorStack, filename, effectiveWorkflowCode);
     }
-    const errorCode = classifyRunError(terminalError);
+    const errorCode = classifyRunError(thrown);
     runtimeLogger.error('Error while running workflow', {
       ...extraLogFields,
       workflowRunId: runId,
@@ -5641,22 +5649,33 @@ async function runDelivery(
       errorName,
       errorMessage,
       errorStack,
-      errorCause: formatErrorCauseChain(terminalError) || undefined,
+      errorCause: formatErrorCauseChain(thrown) || undefined,
     });
-    if (types.isNativeError(terminalError) && errorStack) {
-      setErrorStack(terminalError, errorStack);
+    if (types.isNativeError(thrown) && errorStack) {
+      setErrorStack(thrown, errorStack);
     }
     let failureKey: PayloadKey | undefined;
     let dehydratedError: Uint8Array;
     let failedResult: EventResult | undefined;
     try {
       failureKey = await encryptionKey.value;
-      dehydratedError = await dehydrateRunError(
-        terminalError,
-        runId,
-        failureKey,
-        globalThis,
-        (workflowRun?.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+      const key = failureKey;
+      dehydratedError = await dehydrateOrPlainCopy(
+        thrown,
+        { ...normalizeSyncError(thrown), stack: errorStack },
+        (error) =>
+          dehydrateRunError(
+            error,
+            runId,
+            key,
+            globalThis,
+            (workflowRun?.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+          ),
+        (error) =>
+          runtimeLogger.warn(
+            'Run error could not be serialized, recording it as plain errors',
+            { workflowRunId: runId, message: getErrorMessage(error) }
+          )
       );
       failedResult = await createEvent(
         {

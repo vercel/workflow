@@ -32,6 +32,10 @@
       "types": "./dist/check-data-dir.d.ts",
       "default": "./dist/check-data-dir.js"
     },
+    "./inspect-value": {
+      "types": "./dist/inspect-value.d.ts",
+      "default": "./dist/inspect-value.js"
+    },
     "./parse-name": {
       "types": "./dist/parse-name.d.ts",
       "default": "./dist/parse-name.js"

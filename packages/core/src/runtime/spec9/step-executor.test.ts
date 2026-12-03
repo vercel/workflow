@@ -1106,7 +1106,9 @@ describe('executeStep — thrown errors with a read-only stack', () => {
       'step_retrying'
     );
     expect(hydrated.message).toBe('upstream returned 503');
-    expect((hydrated.cause as Error).message).toBe('{"status":503}');
+    expect((hydrated.cause as Error).message).toBe(
+      'ApiResponse { status: 503 }'
+    );
   });
 
   it('records the reason of a rejected promise when its cause cannot be serialized', async () => {
@@ -1126,7 +1128,9 @@ describe('executeStep — thrown errors with a read-only stack', () => {
       'step_retrying'
     );
     expect(hydrated.message).toBe('upstream returned 503');
-    expect((hydrated.cause as Error).message).toBe('{"status":503}');
+    expect((hydrated.cause as Error).message).toBe(
+      'ApiResponse { status: 503 }'
+    );
   });
 
   it('records a fatal failure when the cause cannot be serialized', async () => {
@@ -1162,9 +1166,11 @@ describe('executeStep — thrown errors with a read-only stack', () => {
     expect(hydrated).toBeInstanceOf(AggregateError);
     expect(hydrated.message).toBe('all upstreams failed');
     expect(hydrated.errors).toHaveLength(2);
-    expect(hydrated.errors[0].message).toBe('{"status":503}');
+    expect(hydrated.errors[0].message).toBe('ApiResponse { status: 503 }');
     expect(hydrated.errors[1].message).toBe('timeout');
-    expect((hydrated.cause as Error).message).toBe('{"status":503}');
+    expect((hydrated.cause as Error).message).toBe(
+      'ApiResponse { status: 503 }'
+    );
   });
 
   it('records a retry with the cause chain of an aggregate member', async () => {
@@ -1191,7 +1197,7 @@ describe('executeStep — thrown errors with a read-only stack', () => {
     expect(member.message).toBe('timeout');
     expect((member.cause as Error).message).toBe('socket hang up');
     expect(((member.cause as Error).cause as Error).message).toBe(
-      '{"status":503}'
+      'ApiResponse { status: 503 }'
     );
   });
 

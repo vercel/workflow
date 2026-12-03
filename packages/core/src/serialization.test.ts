@@ -4497,6 +4497,16 @@ describe('built-in Error subclass serialization', () => {
     expect(hydrated.errors[2]).toEqual({ code: 'ERR' });
   });
 
+  it('should round-trip an Error renamed to AggregateError without errors', async () => {
+    const error = Object.assign(new Error('all upstreams failed'), {
+      name: 'AggregateError',
+    });
+    const hydrated = (await roundTrip(error)) as AggregateError;
+    expect(hydrated).toBeInstanceOf(AggregateError);
+    expect(hydrated.message).toBe('all upstreams failed');
+    expect(hydrated.errors).toEqual([]);
+  });
+
   it('should round-trip plain Error with custom name', async () => {
     const error = new Error('something failed');
     error.name = 'CustomError';
