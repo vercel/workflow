@@ -183,7 +183,7 @@ In `jwt` and `oidc` modes, every write RPC action (cancel, recreate, re-enqueue,
 
 Everything above applies to the [Postgres World](/worlds/postgres). This section covers what is specific to it.
 
-The Postgres World stores run data unencrypted unless you [add encryption](/worlds/postgres-encryption), so everyone the UI lets in reads it in the clear. With encryption, the UI decrypts only if its World module holds the key; see [Web UI and CLI](/worlds/postgres-encryption#web-ui-and-cli).
+The Postgres World stores run data unencrypted unless you [add encryption](/worlds/postgres-encryption), so everyone the UI lets in reads it in the clear. With encryption, the UI decrypts only if its World module holds the key; see [Decide who can decrypt](/worlds/postgres-encryption#decide-who-can-decrypt).
 
 ### Running the server
 
