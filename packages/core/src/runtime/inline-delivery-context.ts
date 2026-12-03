@@ -9,6 +9,10 @@ interface InlineDeliveryContext {
   span?: Span;
   sendStartedAt?: number;
   firstStepNoted?: boolean;
+  /** The run the held message belongs to. */
+  runId?: string;
+  /** Report the first run_started outcome when the sender skipped run_created. */
+  onRunStarted?: (written: Promise<unknown>) => void;
   /** Sticky across codec/VM error wrapping; never inferred from a guest error. */
   missingStep?: string;
 }

@@ -20,6 +20,19 @@ The runtime also previously called `world.runs.get(runId)` before `run_started`,
 - The queue invocation now receives all the run inputs (`input`, `deploymentId`, `workflowName`, `specVersion`, `executionContext`) via `runInput` so the runtime can create the run later if needed.
 - When the runtime re-enqueues itself, it does **not** pass these inputs: only the first queue cycle carries them.
 
+### A held start that skips `run_created`
+
+With `WORKFLOW_INLINE_SKIP_RUN_CREATED=1` on an eligible held start,
+`start()` waits for the inline delivery's creating `run_started`. A retryable
+failure or a fence refusal returns a resilient `Run`: the queue still owns
+the accepted message and redelivers it with `runInput` to create the run.
+The spec 9 in-band writer wraps the World's `InBandSupersededError` as
+`OrchestratorSupersededError`; the held-start client recognizes both forms.
+A permanent creation refusal still rejects `start()`.
+
+Messages before spec 3 cannot carry `runInput`, so those starts keep their
+separate `run_created` request even when the skip flag is enabled.
+
 ### `workflowEntrypoint` changes
 
 - When calling `world.events.create` with `run_started`, we now also always pass the run input that was sent through the queue, if available. The world is responsible for creating the run if it doesn't already exist.

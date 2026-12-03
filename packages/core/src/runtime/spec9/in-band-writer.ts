@@ -27,6 +27,7 @@ import {
   MAX_IN_BAND_CREATION_BATCH_BYTES,
 } from '../constants.js';
 import { assertWorldSupportsInBandFence } from '../world-compatibility.js';
+import { OrchestratorSupersededError } from './orchestrator-superseded-error.js';
 import { creationBatchBytes } from './step-wait-creation.js';
 
 /**
@@ -46,20 +47,7 @@ import { creationBatchBytes } from './step-wait-creation.js';
  * its position. The redelivery covers the cases with no other writer, and
  * re-sends whatever a delivery that died left unsent.
  */
-export class OrchestratorSupersededError extends Error {
-  constructor(readonly cause: unknown) {
-    super(
-      'This orchestrator invocation was superseded by another invocation of the same run'
-    );
-    this.name = 'OrchestratorSupersededError';
-  }
-
-  static is(value: unknown): value is OrchestratorSupersededError {
-    return (
-      value instanceof Error && value.name === 'OrchestratorSupersededError'
-    );
-  }
-}
+export { OrchestratorSupersededError } from './orchestrator-superseded-error.js';
 
 /**
  * Refusals a World makes before it writes anything, recognized by name as
