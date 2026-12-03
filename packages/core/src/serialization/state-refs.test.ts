@@ -607,9 +607,11 @@ describe('frozen values stored by reference', () => {
       state = read(out, replay).s as typeof state;
       const rebuilt = read(out, reader);
       expect(rebuilt.s).toStrictEqual(state);
-      // devalue writes `first` as a reference into the whole copy of `s`.
-      const flat = JSON.parse(text(out).slice(4));
-      if (flat[flat[flat[0].s][1]].value !== undefined && previous) {
+      // When `s` is written whole, devalue writes `first` as a reference into it.
+      const kinds = parse(text(decodeFormatPrefix(out).payload as Uint8Array), {
+        [STATE_REF_REDUCER]: (record: { kind: string }) => record.kind,
+      }) as { s: string };
+      if (kinds.s === 'full' && previous) {
         expect(rebuilt.first).toBe(rebuilt.s.log[0]);
         expect(rebuilt.s.log[1]).toBe(previous.log[1]);
         fulls++;

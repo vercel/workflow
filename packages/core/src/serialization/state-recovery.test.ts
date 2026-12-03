@@ -15,6 +15,7 @@ import {
   bindStateContext,
   StateContext,
   stateContextForData,
+  stateHydrateAttributes,
 } from './state-refs.js';
 import * as workflow from './workflow.js';
 
@@ -131,6 +132,11 @@ describe('recoverStateContext', () => {
     const hydrated = await hydrateStepArguments(input, 'wrun_1', undefined);
     expect(world.events.list).toHaveBeenCalled();
     expect(hydrated.args).toEqual([[{ role: 'user', content: 'hi' }]]);
+    expect(
+      stateHydrateAttributes(stateContextForData(hydrated))[
+        'workflow.state_refs.collected_replay_contexts'
+      ]
+    ).toBe(1);
   });
 
   it('reports a World read failure as retryable infrastructure, not a step failure', async () => {

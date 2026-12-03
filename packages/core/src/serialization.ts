@@ -104,6 +104,7 @@ import { recoverStateContext } from './serialization/state-recovery.js';
 import {
   bindReplayInputStateContext,
   bindStateContextData,
+  replayContextCollected,
   STATE_REFS_FIELD,
   StateContext,
   stateContextForData,
@@ -4425,12 +4426,19 @@ export async function hydrateStepArguments(
   stateContext?: StateContext
 ): Promise<any> {
   const compressionStats: CompressionStats = {};
+  const bound = stateContext ?? stateContextForData(value);
+  // A replay's context held weakly may have been collected; a recovery it
+  // causes is counted, so these show up apart from other recoveries.
+  const collected = bound === undefined && replayContextCollected(value);
   const options: CodecOptions = {
     global,
-    stateContext: stateContext ?? stateContextForData(value),
+    stateContext: bound,
     stateInput: true,
-    recoverStateContext: (data: unknown) =>
-      recoverStateContext(runId, key, data),
+    recoverStateContext: async (data: unknown) => {
+      const recovered = await recoverStateContext(runId, key, data);
+      if (recovered && collected) recovered.stats.collectedReplayContexts++;
+      return recovered;
+    },
     extraRevivers: {
       ...getStreamAndRequestRevivers(
         getStepRevivers(

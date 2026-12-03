@@ -512,6 +512,8 @@ export class StateContext {
     recoveryFetches: 0,
     recoveryBytes: 0,
     recoveryMs: 0,
+    /** Recoveries needed because the replay's context a step input was bound to had been collected. */
+    collectedReplayContexts: 0,
   };
 
   /**
@@ -1221,6 +1223,15 @@ export function bindReplayInputStateContext(
   if (data !== null && typeof data === 'object' && context)
     replayInputs().set(data, new WeakRef(context));
 }
+/**
+ * Whether a step input was bound to a replay's context that has since been
+ * garbage collected, so reading it needs a recovery from the log.
+ */
+export function replayContextCollected(data: unknown): boolean {
+  if (data === null || typeof data !== 'object') return false;
+  const ref = bindings.replayInputs?.get(data);
+  return ref !== undefined && ref.deref() === undefined;
+}
 export function stateContextForData(data: unknown): StateContext | undefined {
   if (data === null || typeof data !== 'object') return undefined;
   return bindings.data.get(data) ?? bindings.replayInputs?.get(data)?.deref();
@@ -1231,11 +1242,17 @@ export function stateHydrateAttributes(
   context: StateContext | undefined
 ): Record<string, number> {
   if (context === undefined) return {};
-  const { recoveryFetches, recoveryBytes, recoveryMs } = context.stats;
+  const {
+    recoveryFetches,
+    recoveryBytes,
+    recoveryMs,
+    collectedReplayContexts,
+  } = context.stats;
   return {
     'workflow.state_refs.recovery_fetches': recoveryFetches,
     'workflow.state_refs.recovery_bytes': recoveryBytes,
     'workflow.state_refs.recovery_ms': recoveryMs,
+    'workflow.state_refs.collected_replay_contexts': collectedReplayContexts,
   };
 }
 
