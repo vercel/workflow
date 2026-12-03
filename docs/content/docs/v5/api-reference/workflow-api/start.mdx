@@ -111,12 +111,17 @@ export async function POST(request: Request) {
 `hook` also accepts a synchronous factory called once with the SDK-minted candidate `runId`, before any run or queue write. Use it to derive a run-scoped token or metadata without choosing the run ID:
 
 ```typescript
-const run = await start(processOrder, [orderId], {
-  hook: ({ runId }) => ({
-    token: `run:${runId}`,
-    metadata: { orderId, runId },
-  }),
-});
+import { start } from "workflow/api";
+import { processOrder } from "./workflows/process-order";
+
+export function startOrder(orderId: string) {
+  return start(processOrder, [orderId], {
+    hook: ({ runId }) => ({
+      token: `run:${runId}`,
+      metadata: { orderId, runId },
+    }),
+  });
+}
 ```
 
 A token derived from `runId` is unique to that start. Use a token from your domain, such as `order:${orderId}`, to deduplicate separate calls. A factory must return options synchronously; a thrown error or invalid options fail before anything is published.
