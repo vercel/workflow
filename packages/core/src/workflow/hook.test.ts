@@ -1850,3 +1850,246 @@ describe('createWebhook', () => {
     });
   });
 });
+
+describe('hook.close()', () => {
+  const HOOK = 'hook_01K11TFZ62YS0YYFDQ3E8B9YCV';
+  let slot = 0;
+
+  const created = (): Event => ({
+    eventId: `evnt_${slot++}`,
+    runId: 'wrun_test',
+    eventType: 'hook_created',
+    correlationId: HOOK,
+    eventData: { token: 'test-token' },
+    createdAt: new Date(),
+  });
+  const received = async (message: string): Promise<Event> => ({
+    eventId: `evnt_${slot++}`,
+    runId: 'wrun_test',
+    eventType: 'hook_received',
+    correlationId: HOOK,
+    eventData: {
+      token: 'test-token',
+      payload: await dehydrateStepReturnValue(
+        { message },
+        'wrun_test',
+        undefined,
+        []
+      ),
+    },
+    createdAt: new Date(),
+  });
+  const disposed = (): Event => ({
+    eventId: `evnt_${slot++}`,
+    runId: 'wrun_test',
+    eventType: 'hook_disposed',
+    correlationId: HOOK,
+    eventData: { token: 'test-token' },
+    createdAt: new Date(),
+  });
+
+  async function collect(hook: AsyncIterable<{ message: string }>) {
+    const out: string[] = [];
+    for await (const payload of hook) out.push(payload.message);
+    return out;
+  }
+
+  it('marks the hook disposed so the same hook_disposed write releases the token', () => {
+    const ctx = setupWorkflowContext([]);
+    const hook = createCreateHook(ctx)({ token: 'test-token' });
+    hook.close();
+    const item = ctx.invocationsQueue.get(HOOK);
+    expect(item?.type === 'hook' && item.disposed).toBe(true);
+  });
+
+  it('lets `for await` yield every payload received before hook_disposed, then end', async () => {
+    const ctx = setupWorkflowContext([
+      created(),
+      await received('a'),
+      await received('b'),
+      disposed(),
+    ]);
+    const hook = createCreateHook(ctx)<{ message: string }>({
+      token: 'test-token',
+    });
+    hook.close();
+    expect(await collect(hook)).toEqual(['a', 'b']);
+    expect(ctx.onWorkflowError).not.toHaveBeenCalled();
+    expect(ctx.invocationsQueue.size).toBe(0);
+  });
+
+  it('drains payloads that land after close() but before hook_disposed in the log', async () => {
+    const ctx = setupWorkflowContext([
+      created(),
+      await received('a'),
+      await received('late-but-before-disposal'),
+      disposed(),
+    ]);
+    const hook = createCreateHook(ctx)<{ message: string }>({
+      token: 'test-token',
+    });
+    const first = await hook;
+    hook.close();
+    expect([first.message, ...(await collect(hook))]).toEqual([
+      'a',
+      'late-but-before-disposal',
+    ]);
+  });
+
+  it('does not deliver a hook_received logged after hook_disposed', async () => {
+    const ctx = setupWorkflowContext([
+      created(),
+      await received('a'),
+      disposed(),
+      await received('after-disposal'),
+    ]);
+    const hook = createCreateHook(ctx)<{ message: string }>({
+      token: 'test-token',
+    });
+    hook.close();
+    expect(await collect(hook)).toEqual(['a']);
+  });
+
+  it('suspends instead of ending while hook_disposed is not in the log yet', async () => {
+    const ctx = setupWorkflowContext([created(), await received('a')]);
+    const errorReceived = withResolvers<Error>();
+    ctx.onWorkflowError = errorReceived.resolve;
+    const hook = createCreateHook(ctx)<{ message: string }>({
+      token: 'test-token',
+    });
+    hook.close();
+    const out: string[] = [];
+    let ended = false;
+    void (async () => {
+      for await (const payload of hook) out.push(payload.message);
+      ended = true;
+    })();
+    const error = await errorReceived.promise;
+    expect(WorkflowSuspension.is(error)).toBe(true);
+    if (WorkflowSuspension.is(error)) {
+      expect(error.hookDisposedCount).toBe(1);
+    }
+    expect(out).toEqual(['a']);
+    expect(ended).toBe(false);
+  });
+
+  it('settles an awaiter that was already waiting when hook_disposed is consumed', async () => {
+    const ctx = setupWorkflowContext([created(), disposed()]);
+    const hook = createCreateHook(ctx)<{ message: string }>({
+      token: 'test-token',
+    });
+    const waiting = hook.then(
+      () => 'resolved',
+      (err: Error) => err.name
+    );
+    hook.close();
+    expect(await waiting).toBe('HookClosedError');
+  });
+
+  it('ends a `for await` loop that was already waiting when close() is called', async () => {
+    const ctx = setupWorkflowContext([created(), disposed()]);
+    const hook = createCreateHook(ctx)<{ message: string }>({
+      token: 'test-token',
+    });
+    const looping = collect(hook);
+    await settleTimers();
+    hook.close();
+    const r = await looping.then(
+      (v) => ['ok', v],
+      (e) => ['err', e?.name]
+    );
+    expect(r).toEqual(['ok', []]);
+  });
+
+  it('flags an awaiter registered before close() as waiting for the disposal', async () => {
+    const ctx = setupWorkflowContext([created()]);
+    const hook = createCreateHook(ctx)<{ message: string }>({
+      token: 'test-token',
+    });
+    void hook.then(
+      () => undefined,
+      () => undefined
+    );
+    await settleTimers();
+    hook.close();
+    const item = ctx.invocationsQueue.get(HOOK);
+    expect(item?.type === 'hook' && item.hasCloseAwaiter).toBe(true);
+  });
+
+  it('makes `await hook` reject with HookClosedError once the backlog is drained', async () => {
+    const ctx = setupWorkflowContext([
+      created(),
+      await received('a'),
+      disposed(),
+    ]);
+    const hook = createCreateHook(ctx)<{ message: string }>({
+      token: 'test-token',
+    });
+    hook.close();
+    expect((await hook).message).toBe('a');
+    const error = await hook.then(
+      () => undefined,
+      (err: Error) => err
+    );
+    expect(error?.name).toBe('HookClosedError');
+    expect(error?.message).toContain('test-token');
+  });
+
+  it('leaves dispose() unchanged: `for await` stops without the backlog', async () => {
+    const ctx = setupWorkflowContext([
+      created(),
+      await received('a'),
+      await received('b'),
+      disposed(),
+    ]);
+    const hook = createCreateHook(ctx)<{ message: string }>({
+      token: 'test-token',
+    });
+    hook.dispose();
+    expect(await collect(hook)).toEqual([]);
+  });
+
+  it('turns into a plain dispose when dispose() follows close()', async () => {
+    const ctx = setupWorkflowContext([
+      created(),
+      await received('a'),
+      await received('b'),
+      disposed(),
+    ]);
+    const hook = createCreateHook(ctx)<{ message: string }>({
+      token: 'test-token',
+    });
+    hook.close();
+    const out: string[] = [];
+    for await (const payload of hook) {
+      out.push(payload.message);
+      hook.dispose();
+    }
+    expect(out).toEqual(['a']);
+  });
+
+  it('replays to the same payloads every time', async () => {
+    const log = [
+      created(),
+      await received('a'),
+      await received('b'),
+      disposed(),
+      await received('c'),
+    ];
+    const runs: string[][] = [];
+    for (let i = 0; i < 3; i++) {
+      const ctx = setupWorkflowContext(log);
+      const hook = createCreateHook(ctx)<{ message: string }>({
+        token: 'test-token',
+      });
+      const first = await hook;
+      hook.close();
+      runs.push([first.message, ...(await collect(hook))]);
+    }
+    expect(runs).toEqual([
+      ['a', 'b'],
+      ['a', 'b'],
+      ['a', 'b'],
+    ]);
+  });
+});

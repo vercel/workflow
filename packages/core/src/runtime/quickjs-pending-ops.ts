@@ -180,6 +180,11 @@ export async function dispatchPendingOps(params: {
   resolvedRateCorrelationIds: Set<string>;
   createdGetConflictHook: boolean;
   /**
+   * A `hook_disposed` was written for a closed hook whose awaiter waits on
+   * it: the workflow must be re-invoked to end that wait.
+   */
+  createdClosedHookDisposal: boolean;
+  /**
    * A hook create committed a `hook_conflict` instead of a `hook_created`.
    * The workflow consumes it on its next pass: the caller wakes the run if
    * the delivery could end before that.
@@ -225,6 +230,9 @@ export async function dispatchPendingOps(params: {
   // hook_created written this invocation. The workflow must be re-invoked
   // so replay can confirm creation and resolve the awaiter.
   let createdGetConflictHook = false;
+  // Set when a closed hook's `hook_disposed` is written while its awaiter
+  // waits on it (see `PendingHookDispose.hasCloseAwaiter`).
+  let createdClosedHookDisposal = false;
   // Set when a hook create committed a `hook_conflict` this invocation.
   let createdHookConflict = false;
   // Set when a new attr_set event is written this invocation. The
@@ -427,6 +435,7 @@ export async function dispatchPendingOps(params: {
         // between this engine and a client too old to send one.
         ...(op.token === undefined ? {} : { eventData: { token: op.token } }),
       });
+      if (op.hasCloseAwaiter) createdClosedHookDisposal = true;
     } catch (err) {
       if (EntityConflictError.is(err)) return;
       // Disposing a hook whose entity no longer (or never) exists is an
@@ -843,6 +852,7 @@ export async function dispatchPendingOps(params: {
     createdAttributeEvent,
     resolvedRateCorrelationIds,
     createdGetConflictHook,
+    createdClosedHookDisposal,
     createdHookConflict,
     failedSerializationStepCids,
     createdStepEventIds,

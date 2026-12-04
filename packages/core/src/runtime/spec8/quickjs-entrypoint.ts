@@ -1131,7 +1131,8 @@ export async function runWorkflowWithQuickJS(params: {
       });
       if (
         dispatched.createdAttributeEvent ||
-        dispatched.createdGetConflictHook
+        dispatched.createdGetConflictHook ||
+        dispatched.createdClosedHookDisposal
       ) {
         pendingRequeueSignal = true;
       }

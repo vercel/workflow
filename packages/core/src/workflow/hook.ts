@@ -83,6 +83,22 @@ export function startHookOptionsError(rejected: readonly string[]): string {
 }
 
 /**
+ * The error `await hook` rejects with once a closed hook has delivered every
+ * payload received before its disposal. `for await` ends instead.
+ */
+export function createHookClosedError(token: string): Error {
+  const error = new Error(
+    `Hook "${token}" was closed and every payload received before the close has been delivered`
+  );
+  error.name = 'HookClosedError';
+  return error;
+}
+
+function isHookClosedError(error: unknown): boolean {
+  return (error as { name?: unknown } | null)?.name === 'HookClosedError';
+}
+
+/**
  * Drops a hook's pending payload awaiter without disposing the hook. Only the
  * child-run completion dispatcher uses it; the QuickJS engine's hooks carry
  * the same symbol.
@@ -266,6 +282,13 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
 
     // Track if the event log confirms disposal happened (replay no-op)
     let hasDisposedEvent = false;
+
+    // Set by `close()`: the hook stops accepting resumes like `dispose()`,
+    // but keeps delivering every payload whose `hook_received` is in the log
+    // before its `hook_disposed`. The drain ends only once that
+    // `hook_disposed` has been consumed, so the boundary is a log position,
+    // never "whatever this invocation happened to have loaded".
+    let isClosed = false;
 
     // Track if we have a conflict so we can reject future awaits
     let hasConflict = false;
@@ -721,6 +744,10 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
             token,
             claimedByRunId: claimedBy.runId,
           });
+        } else if (isClosed) {
+          // Every payload received before this row has been consumed above,
+          // so an awaiter still waiting has nothing left to receive.
+          settleClosedAwaiter();
         }
         // We're done processing any more events for this hook
         return EventConsumerResult.Finished;
@@ -788,6 +815,20 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
         return resolvers.promise;
       }
 
+      // A closed hook whose `hook_disposed` is consumed has delivered its
+      // whole backlog. Until then, keep waiting: a payload received before the
+      // disposal lands may still be ahead in the log.
+      if (isClosed && hasDisposedEvent) {
+        const resolvers = withResolvers<T>();
+        ctx.promiseQueue = ctx.promiseQueue.then(() => {
+          resolvers.reject(createHookClosedError(token));
+        });
+        return resolvers.promise;
+      }
+      if (isClosed) {
+        flagCloseAwaiter();
+      }
+
       if (eventLogEmpty) {
         scheduleWorkflowSuspension(ctx);
       }
@@ -849,16 +890,20 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       return resolvers.promise;
     }
 
-    // Helper function to dispose the hook
-    function disposeHook(): void {
-      if (isDisposed) {
-        return; // Already disposed, nothing to do
-      }
-      isDisposed = true;
-      // Disposed hooks are closed by their own write, so no payload can reach
-      // workflow code through them any more.
-      ctx.hookPayloadAwaiters?.delete(correlationId);
+    // Rejects a closed hook's awaiter once its backlog is drained, in the
+    // same promiseQueue order the force-claim rejection uses.
+    function settleClosedAwaiter(): void {
+      const waiting = pending;
+      if (!waiting || inFlight || payloadsQueue.length > 0) return;
+      pending = undefined;
+      ctx.promiseQueue = ctx.promiseQueue.then(() => {
+        waiting.reject(createHookClosedError(token));
+      });
+    }
 
+    // Queues the hook's `hook_disposed` write, which releases its token.
+    // Shared by `dispose()` and `close()`.
+    function markDisposed(): void {
       // If the event log already contains hook_disposed, this is a replay: no-op
       if (hasDisposedEvent) {
         return;
@@ -869,6 +914,49 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       if (queueItem && queueItem.type === 'hook') {
         queueItem.disposed = true;
       }
+    }
+
+    // The awaiter of a closed hook waits for its `hook_disposed` (see
+    // `hasCloseAwaiter`).
+    function flagCloseAwaiter(): void {
+      const queueItem = ctx.invocationsQueue.get(correlationId);
+      if (queueItem && queueItem.type === 'hook') {
+        queueItem.hasCloseAwaiter = true;
+      }
+    }
+
+    function closeHook(): void {
+      if (isDisposed || isClosed) {
+        return;
+      }
+      isClosed = true;
+      // Unlike `dispose()`, a closed hook still counts as observed
+      // (`hookPayloadAwaiters`): a `hook_received` landing before its
+      // `hook_disposed` is still delivered, so it can change the path.
+      markDisposed();
+      if (hasDisposedEvent) {
+        settleClosedAwaiter();
+      } else if (pending) {
+        // An awaiter from before the close now waits for the disposal too.
+        flagCloseAwaiter();
+      }
+      webhookLogger.debug('Hook closed', { correlationId, token });
+    }
+
+    // Helper function to dispose the hook
+    function disposeHook(): void {
+      if (isDisposed) {
+        return; // Already disposed, nothing to do
+      }
+      isDisposed = true;
+      // Disposed hooks are closed by their own write, so no payload can reach
+      // workflow code through them any more.
+      ctx.hookPayloadAwaiters?.delete(correlationId);
+
+      if (hasDisposedEvent) {
+        return;
+      }
+      markDisposed();
 
       // Drop the pending awaiter waiting for a payload. Without this,
       // promises created by `await hook` or the async iterator's
@@ -897,12 +985,24 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
         return createHookPromise().then(onfulfilled, onrejected);
       },
 
-      // Support `for await (const payload of hook) { … }` syntax
+      // Support `for await (const payload of hook) { … }` syntax. After
+      // `close()` the loop ends once the backlog is drained; after
+      // `dispose()` it stops at the next turn.
       async *[Symbol.asyncIterator]() {
         while (!isDisposed) {
-          yield await this;
+          let payload: T;
+          try {
+            payload = await this;
+          } catch (error) {
+            // `close()` may come while this await is already waiting.
+            if (isClosed && isHookClosedError(error)) return;
+            throw error;
+          }
+          yield payload;
         }
       },
+
+      close: closeHook,
 
       dispose: disposeHook,
 
