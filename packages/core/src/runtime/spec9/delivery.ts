@@ -2040,18 +2040,38 @@ async function runDelivery(
         (event) => event.eventType === 'run_started'
       );
       if (!hasRunStarted) {
-        try {
+        const inlineStartInput =
+          startHookFirstDelivery && currentInlineDelivery()
+            ? runInput
+            : undefined;
+        const warmReplay = () => {
           startWorkflowCompile(runInput);
-          startReplayPayloadCache(runInput);
+          return startReplayPayloadCache(runInput);
+        };
+        let preparation: Promise<{ error: unknown } | undefined> | undefined;
+        try {
+          if (!inlineStartInput) warmReplay();
           span?.addEvent('workflow.run_started.create.start', {
             'workflow.run_started.skip_preload': startHookFirstDelivery,
           });
-          const started = await createEvent(runStartedRequest(), {
+          const starting = createEvent(runStartedRequest(), {
             requestId,
             // No preload: the World still returns the skipped-slot report,
             // which is all this response needs to carry.
             ...(startHookFirstDelivery ? { skipPreload: true as const } : {}),
           });
+          if (inlineStartInput) {
+            // The writer sends in a microtask. Let it start admission before
+            // compiling or starting decryption, and let its answer decide
+            // the delivery even if the preparation throws.
+            preparation = Promise.resolve()
+              .then(() => {
+                warmReplay()?.prewarmCandidateInput(inlineStartInput.input);
+                return undefined;
+              })
+              .catch((error: unknown) => ({ error }));
+          }
+          const started = await starting;
           recordAcceptedStartHookCandidate(
             runInput,
             started.run ?? { runId },
@@ -2159,6 +2179,16 @@ async function runDelivery(
           (await guardRunDeployment(run)) !== 'continue'
         ) {
           return undefined;
+        }
+        if (preparation) {
+          const failed = await preparation;
+          if (failed) {
+            workflowRun ??= run;
+            if (!(await recordWorkflowSetupFailure(failed.error))) {
+              throw failed.error;
+            }
+            return undefined;
+          }
         }
       } else {
         noteReplayedFirstDelivery();

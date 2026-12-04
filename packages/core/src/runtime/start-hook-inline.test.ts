@@ -14,6 +14,7 @@ import type {
 import { createWorld as createLocalWorld } from '@workflow/world-local';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerStepFunction } from '../private.js';
+import { ReplayPayloadCache } from '../replay-payload-cache.js';
 import { workflowEntrypoint } from '../runtime.js';
 import * as configuredWorld from './get-world-lazy.js';
 import { resetInlineOrchestratorsForTests } from './inline-orchestrator.js';
@@ -130,6 +131,75 @@ function setup(
   workflowEntrypoint(source);
   return { world, storage, create, queue, consume };
 }
+
+it('prewarms the input while held spec 9 admission is pending', async () => {
+  const finishAdmission = withResolvers<void>();
+  const { create, queue } = setup(9, async (eventType) => {
+    if (eventType === 'run_started') await finishAdmission.promise;
+  });
+  const prepare = vi.spyOn(
+    ReplayPayloadCache.prototype,
+    'prewarmCandidateInput'
+  );
+  try {
+    const starting = start(workflow, ['held'], {
+      hook: { token },
+      runtime: 'node',
+    });
+    try {
+      await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+      expect(queue.mock.invocationCallOrder[0]).toBeLessThan(
+        create.mock.invocationCallOrder[0]
+      );
+      expect(create.mock.invocationCallOrder[0]).toBeLessThan(
+        prepare.mock.invocationCallOrder[0]
+      );
+      expect(create.mock.calls.map(([, event]) => event.eventType)).toEqual([
+        'run_started',
+      ]);
+      expect(bodies).toBe(0);
+    } finally {
+      finishAdmission.resolve();
+    }
+    const run = await starting;
+    await Promise.all(deliveries);
+    expect(await run.returnValue).toBe('held');
+    expect(bodies).toBe(1);
+    expect(create.mock.calls.map(([, event]) => event.eventType)).not.toContain(
+      'run_created'
+    );
+  } finally {
+    prepare.mockRestore();
+  }
+});
+
+it('reports a held spec 9 Hook conflict when local preparation throws', async () => {
+  const { create } = setup(9);
+  vi.stubEnv('WORKFLOW_INLINE_DELIVERY', '0');
+  const owner = await start(workflow, ['owner'], { hook: { token } });
+  create.mockClear();
+  vi.stubEnv('WORKFLOW_INLINE_DELIVERY', '1');
+  const prepare = vi
+    .spyOn(ReplayPayloadCache.prototype, 'prewarmCandidateInput')
+    .mockImplementationOnce(() => {
+      throw new Error('preparing candidate input failed');
+    });
+  try {
+    await expect(
+      start(workflow, ['duplicate'], { hook: { token }, runtime: 'node' })
+    ).rejects.toMatchObject({
+      name: HookConflictError.name,
+      conflictingRunId: owner.runId,
+    });
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(create.mock.calls.map(([, event]) => event.eventType)).toEqual([
+      'run_started',
+    ]);
+    expect(bodies).toBe(0);
+  } finally {
+    prepare.mockRestore();
+  }
+});
 
 describe.each([8, 9])('held atomic start (spec %i)', (specVersion) => {
   it.each([

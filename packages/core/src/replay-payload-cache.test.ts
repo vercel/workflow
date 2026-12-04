@@ -91,6 +91,27 @@ describe('ReplayPayloadCache', () => {
     expect(preparer).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    true,
+    false,
+  ])('reuses candidate preparation only for the selected input buffer (same: %s)', async (same) => {
+    const candidate = new Uint8Array([1]);
+    const selected = same ? candidate : new Uint8Array([2]);
+    const preparer = vi.fn<ReplayPayloadPreparer>((value) => ({
+      data: value,
+    }));
+    const cache = new ReplayPayloadCache(undefined, preparer);
+
+    cache.prewarmCandidateInput(candidate);
+    await Promise.resolve();
+    expect(preparer).toHaveBeenCalledExactlyOnceWith(candidate, undefined);
+
+    await expect(
+      cache.prepareWorkflowInput(makeRun(selected))
+    ).resolves.toEqual({ data: selected });
+    expect(preparer).toHaveBeenCalledTimes(same ? 1 : 2);
+  });
+
   it('keeps a failed prewarm until its consumer observes it, then retries', async () => {
     const payload = new Uint8Array([1]);
     const run = makeRun(payload);
