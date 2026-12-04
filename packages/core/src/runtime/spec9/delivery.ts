@@ -138,6 +138,7 @@ import {
   slotSnapshotParams,
 } from '../helpers.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
+import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
 import {
   ReplayRecoveryReporter,
@@ -3746,6 +3747,13 @@ async function runDelivery(
           }
 
           enforceEventLimit(log.events);
+          const replayedEvents = log.events;
+          maybeWarnRepeatedSteps({
+            runId,
+            workflowName,
+            events: replayedEvents,
+            eventCount: () => countWorkflowEvents(replayedEvents),
+          });
 
           runtimeLogger.debug('Starting workflow execution', {
             workflowRunId: runId,

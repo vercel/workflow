@@ -117,6 +117,7 @@ import {
   SnapshotRejectedError,
   sealSnapshot,
 } from '../quickjs-snapshot-codec.js';
+import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
 import { runBounded } from '../settle-all.js';
 import {
@@ -1289,6 +1290,13 @@ async function runQuickJSDelivery(
     limit: maxEventsLimit,
     isQuickJS: true,
   });
+  maybeWarnRepeatedSteps({
+    runId,
+    workflowName,
+    events,
+    partial: existingSnapshot !== null,
+    eventCount: () => restoredEventCount + workflowEventCount,
+  });
 
   parentSpan?.setAttributes({
     ...Attribute.QuickJSEventsPreloaded(usePreloaded),
@@ -1647,14 +1655,21 @@ async function runQuickJSDelivery(
   // gone.
   const seenEventIds = new Set<string>();
   const seenNoopIds = new Set<string>();
+  // Events first seen after the initial log, for the repeated-step warning.
+  const fedEvents: Event[] = [];
+  let collectFedEvents = false;
   const noteSeenEvent = (event: Event): void => {
     if (!event.eventId) return;
+    if (collectFedEvents && !seenEventIds.has(event.eventId)) {
+      fedEvents.push(event);
+    }
     seenEventIds.add(event.eventId);
     if (isSealedNoopEvent(event)) seenNoopIds.add(event.eventId);
   };
   for (const e of events) {
     noteSeenEvent(e);
   }
+  collectFedEvents = true;
   // Events processed since the restored snapshot (or since run start when
   // booting fresh) — compared against snapshotThreshold at suspension
   // exit to decide whether to persist a new snapshot.
@@ -3115,6 +3130,19 @@ async function runQuickJSDelivery(
           restoredEventCount + seenEventIds.size - seenNoopIds.size,
           maxEventsLimit
         );
+      }
+      // The VM runs on in this invocation, so count the steps it was fed
+      // since the last turn (the call before the VM started saw only the
+      // initial log).
+      if (fedEvents.length > 0) {
+        maybeWarnRepeatedSteps({
+          runId,
+          workflowName,
+          events: fedEvents.splice(0),
+          partial: true,
+          eventCount: () =>
+            restoredEventCount + seenEventIds.size - seenNoopIds.size,
+        });
       }
       // Hand off before the function's deadline, as the node engine does: a
       // turn that begins past it starts nothing more, and the next delivery
