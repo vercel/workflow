@@ -1,4 +1,4 @@
-import { QUICKJS_SNAPSHOT_REMEDIATION } from '@workflow/errors';
+import { ERROR_SLUGS, QUICKJS_SNAPSHOT_REMEDIATION } from '@workflow/errors';
 import { globalSingleton } from '@workflow/utils';
 import { runtimeLogger } from '../logger.js';
 
@@ -9,13 +9,13 @@ import { runtimeLogger } from '../logger.js';
 export const EVENT_LIMIT_WARNING_FRACTIONS = [0.5, 0.8, 0.95] as const;
 
 /**
- * First suggestion in the warning. A run that keeps repeating the same step
- * may be a loop with no stop condition, and moving that run to QuickJS
- * removes the limit instead of fixing the loop.
+ * First suggestion in the warning. A run that keeps looping over the same
+ * steps, hooks or sleeps may be a loop with no stop condition, and moving
+ * that run to QuickJS removes the limit instead of fixing the loop.
  */
 const LOOP_HINT =
-  'If this run keeps repeating the same step, check the loop for a missing stop condition or deadline ' +
-  '(see https://workflow-sdk.dev/err/timeout-in-workflow).';
+  'If this run keeps looping over the same steps, hooks or sleeps, check the loop for a missing stop condition or deadline ' +
+  `(see https://workflow-sdk.dev/err/${ERROR_SLUGS.TIMEOUT_FUNCTIONS_IN_WORKFLOW}).`;
 
 /**
  * Cap on remembered (run, milestone) keys so a long-lived process doesn't
@@ -81,7 +81,7 @@ export function maybeWarnApproachingEventLimit(args: {
     ? 'This QuickJS run is still subject to the limit because it was not started with a positive ' +
       'snapshot threshold (WORKFLOW_SNAPSHOT_THRESHOLD=0, or WORKFLOW_VM=quickjs was not set where the run was started). ' +
       'For runs that are long-running by design, start them with WORKFLOW_VM=quickjs and snapshotting enabled: those runs are exempt.'
-    : `For runs that are long-running by design: ${QUICKJS_SNAPSHOT_REMEDIATION}`;
+    : QUICKJS_SNAPSHOT_REMEDIATION;
 
   runtimeLogger
     .forRun(runId, workflowName)

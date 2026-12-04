@@ -108,6 +108,8 @@ describe('maybeWarnApproachingEventLimit', () => {
     expect(String(warn.mock.calls[0][0])).toContain(
       QUICKJS_SNAPSHOT_REMEDIATION
     );
+    // The remediation already scopes itself to long-running runs.
+    expect(String(warn.mock.calls[0][0])).not.toContain('by design');
   });
 
   it('uses a QuickJS-specific hint for QuickJS runs that still have a limit', () => {
