@@ -25,7 +25,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Span } from '@opentelemetry/api';
-import { globalSingleton } from '@workflow/utils';
+import { globalSingleton, withResolvers } from '@workflow/utils';
 import type {
   QueueHandler,
   QueueHoldResult,
@@ -40,7 +40,10 @@ import { contextStorage } from '../step/context-storage.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { trace } from '../telemetry.js';
 import { getComputeInstanceId } from './compute-instance.js';
-import { inlineDeliveryStorage } from './inline-delivery-context.js';
+import {
+  type InlineStartAdmission,
+  inlineDeliveryStorage,
+} from './inline-delivery-context.js';
 
 export { currentInlineDelivery } from './inline-delivery-context.js';
 
@@ -76,7 +79,7 @@ export type InlineSkipReason =
   | 'unknown_region'
   /** Called inside a step or orchestrator delivery, including lifecycle hooks. */
   | 'in_step'
-  /** A start shape this proposal does not inline (start Hook, dynamic). */
+  /** A start shape that cannot use the inline handler (e.g. dynamic). */
   | 'unsupported_start'
   /** A per-workflow entry whose steps are not all registered here. */
   | 'missing_steps'
@@ -577,6 +580,11 @@ export function inlineBudgetMs(
   return Math.max(1_000, Math.min(budgetMs, available));
 }
 
+export type OrchestratorSendResult = QueueResult & {
+  /** Available only for an atomic start granted a hold. */
+  startAdmission?: Promise<InlineStartAdmission | undefined>;
+};
+
 /**
  * Sends one orchestrator message, holding it for this process when
  * `decision` says so, and runs a held message with the flow entry's handler
@@ -603,7 +611,9 @@ export async function sendOrchestratorMessage(params: {
   queueName?: string;
   /** When the calling `start()` / `resumeHook()` began (epoch ms). */
   callStartedAt?: number;
-}): Promise<QueueResult> {
+  /** Let an atomic start receive admission from its held delivery. */
+  confirmStartAdmission?: boolean;
+}): Promise<OrchestratorSendResult> {
   const { decision, runId, span } = params;
   if (!decision.inline) {
     span?.setAttributes({
@@ -647,7 +657,9 @@ export async function sendOrchestratorMessage(params: {
     return result;
   }
   span?.setAttributes(Attribute.WorkflowInlineOutcome('held'));
-  const handler = decision.handler;
+  const admission = params.confirmStartAdmission
+    ? withResolvers<InlineStartAdmission | undefined>()
+    : undefined;
   safeWaitUntil(
     // Started now, not after the caller's other writes: nothing renews the
     // hold until `consume()` runs.
@@ -668,14 +680,23 @@ export async function sendOrchestratorMessage(params: {
           );
         }
       });
-      await inlineDeliveryStorage.run(
-        {
-          startedAt: Date.now(),
-          span: consumeSpan,
-          sendStartedAt: params.callStartedAt,
-        },
-        () => hold.consume(handler)
-      );
+      try {
+        await inlineDeliveryStorage.run(
+          {
+            startedAt: Date.now(),
+            span: consumeSpan,
+            sendStartedAt: params.callStartedAt,
+            ...(admission && {
+              startAdmission: { runId, report: admission.resolve },
+            }),
+          },
+          () => hold.consume(decision.handler)
+        );
+      } finally {
+        // If the delivery finished without reporting, the caller can confirm
+        // admission directly. A promise that already has a result ignores this.
+        admission?.resolve(undefined);
+      }
     }),
     (error) => {
       // The hold lapses and the queue delivers the message to the flow route;
@@ -691,7 +712,7 @@ export async function sendOrchestratorMessage(params: {
       );
     }
   );
-  return result;
+  return admission ? { ...result, startAdmission: admission.promise } : result;
 }
 
 /**

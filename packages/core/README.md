@@ -12,9 +12,9 @@ it wins; `Promise.all()` order does not choose the winner. Later calls queue eve
 if the hold is refused or fails, or the delivery finishes. Calls from steps,
 orchestrator deliveries or lifecycle callbacks, and calls without a stable host
 request context, queue.
-Atomic start Hooks can use the same held delivery: their normal handler waits
-for admission before executing code, and the caller confirms the same candidate
-before returning. `hook` accepts options or a synchronous
+For atomic start Hooks, the held delivery can confirm admission to the caller
+before executing workflow code. The caller confirms admission directly if the
+held delivery cannot report a decision. `hook` accepts options or a synchronous
 `({ runId }) => options` factory using the SDK-minted ID.
 This keeps request-level observability tied to one `workflowRunId`. See the
 [runtime configuration](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_inline_delivery).

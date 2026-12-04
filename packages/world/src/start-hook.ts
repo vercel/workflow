@@ -14,9 +14,10 @@ import { SerializedDataSchema } from './serialization.js';
  *
  * - **Where it applies.** `run_created.eventData.startHook` and resilient
  *   `run_started.eventData.startHook`. `start()` publishes the candidate's
- *   queue message first and then writes `run_created`; the queued copy writes
- *   `run_started` with the same `startHook` from its `runInput`. Either may
- *   arrive first, and both must reach the same decision.
+ *   queue message first. Its delivery writes `run_started` with the same
+ *   `startHook` from its `runInput`. The caller writes `run_created` when
+ *   it needs to confirm admission separately. Either write can arrive first,
+ *   and both must reach the same decision.
  * - **One immutable decision per candidate `runId`.** The first admission
  *   attempt for a candidate decides it. Every later attempt for that `runId`,
  *   through either path, returns that decision even if the token has since

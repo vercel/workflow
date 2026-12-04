@@ -52,15 +52,19 @@ the full flow route loads the persisted log and observes completed steps; see
 `spec8/turbo-mode.md`.
 
 Ordinary run creation remains concurrent with enqueueing; the held delivery
-uses the existing resilient-start input path. An atomic start Hook candidate
-is queued first, then the caller confirms its admission. The held message is
-consumed immediately, so its lease is renewed while its normal handler awaits
-atomic `run_started` admission. Either write may admit the candidate; both
-replay the same decision. Refused candidates run no code, and admission stays
-in front of step execution on both engines. Stream arguments remain gated on
-the caller's confirmed admission. A held send, its plain fallback, and a later
-re-publication after an uncertain send use one candidate idempotency key.
-See `resilient-start.md`. Skipping `run_created` is a separate experiment.
+uses the existing resilient-start input path. For an atomic start Hook, the
+caller publishes the candidate before admission. If it gets a hold, the handler
+can deliver its confirmed `run_started` result or Hook conflict directly to
+`start()` over the held delivery's context. The caller can return or throw as
+soon as it receives that decision, while the delivery still owns its lease.
+For queued deliveries, or when the held delivery ends or takes more than one
+second to report a decision, the caller confirms with `run_created`. Both
+writes replay the same admission decision for that candidate.
+
+Admission precedes step execution on both engines. Stream arguments begin
+flushing as soon as the caller has confirmed acceptance. A held send, its plain
+fallback, and a later re-publication after an uncertain send use one candidate
+idempotency key. See `resilient-start.md`.
 
 A start Hook factory receives the SDK-minted candidate run ID synchronously,
 once, before serialization or publication. It can derive the token and Hook

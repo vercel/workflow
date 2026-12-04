@@ -7,6 +7,7 @@ import type {
   HeldQueueMessage,
   QueueHandler,
   QueueOptions,
+  QueueResult,
   WorkflowInvokePayload,
   World,
 } from '@workflow/world';
@@ -92,7 +93,7 @@ function setup(
       queueName: string,
       message: WorkflowInvokePayload,
       options?: QueueOptions
-    ) => {
+    ): Promise<QueueResult> => {
       if (!options?.experimental_hold) return { messageId: null };
       const held: HeldQueueMessage = {
         status: 'held',
@@ -153,19 +154,25 @@ describe.each([8, 9])('held atomic start (spec %i)', (specVersion) => {
     }
   });
 
-  it('admits in the held handler before caller confirmation and waits for gated stream input', async () => {
-    const confirm = withResolvers<void>();
-    const { queue, consume, storage } = setup(
+  it('returns from held admission while the delivery is still running and gates stream input until admission', async () => {
+    const admitting = withResolvers<void>();
+    const finishAdmission = withResolvers<void>();
+    const finishInput = withResolvers<void>();
+    const { queue, consume, create, storage } = setup(
       specVersion,
       async (eventType) => {
-        if (eventType === 'run_created') await confirm.promise;
+        if (eventType === 'run_started') {
+          admitting.resolve();
+          await finishAdmission.promise;
+        }
       }
     );
     let reads = 0;
     const input = new ReadableStream<Uint8Array>(
       {
-        pull(controller) {
+        async pull(controller) {
           reads++;
+          await finishInput.promise;
           controller.enqueue(new TextEncoder().encode('atomic input'));
           controller.close();
         },
@@ -176,34 +183,55 @@ describe.each([8, 9])('held atomic start (spec %i)', (specVersion) => {
       hook: { token, minRetention: '1h' },
     });
     try {
-      await vi.waitFor(() => expect(bodies).toBe(1), { timeout: 10_000 });
+      await vi.waitFor(() => Promise.race([admitting.promise, starting]), {
+        timeout: 10_000,
+      });
       expect(consume).toHaveBeenCalledTimes(1);
+      expect(bodies).toBe(0);
       expect(reads).toBe(0);
-      const runs = await storage.runs.list({});
-      expect(runs.data).toHaveLength(1);
-      expect(runs.data[0].startHook?.token).toBe(token);
+      expect(create.mock.calls.map(([, event]) => event.eventType)).toEqual([
+        'run_started',
+      ]);
+      expect(queue.mock.invocationCallOrder[0]).toBeLessThan(
+        create.mock.invocationCallOrder[0]
+      );
+      finishAdmission.resolve();
+      const run = await vi.waitFor(() => starting, { timeout: 10_000 });
+      expect((await storage.runs.get(run.runId)).startHook?.token).toBe(token);
+      expect(queue).toHaveBeenCalledTimes(1);
+      expect(queue.mock.calls[0][2]).toMatchObject({
+        experimental_hold: true,
+        idempotencyKey: `wkf-start-${run.runId}`,
+      });
+      finishInput.resolve();
+      await Promise.all(deliveries);
+      expect(await run.returnValue).toBe('atomic input');
+      expect(bodies).toBe(1);
+      expect(
+        create.mock.calls.map(([, event]) => event.eventType)
+      ).not.toContain('run_created');
     } finally {
-      confirm.resolve();
+      finishAdmission.resolve();
+      finishInput.resolve();
     }
-    const run = await starting;
-    await Promise.all(deliveries);
-    expect(await run.returnValue).toBe('atomic input');
-    expect(queue.mock.calls[0][2]).toMatchObject({
-      experimental_hold: true,
-      idempotencyKey: `wkf-start-${run.runId}`,
-    });
-    expect(bodies).toBe(1);
   });
 
   it('acknowledges a refused held candidate without creating a run or running its step', async () => {
-    const { consume, storage } = setup(specVersion);
+    const { consume, create, queue, storage } = setup(specVersion);
     vi.stubEnv('WORKFLOW_INLINE_DELIVERY', '0');
     const owner = await start(workflow, ['owner'], {
       hook: { token },
     });
+    create.mockClear();
+    queue.mockClear();
     vi.stubEnv('WORKFLOW_INLINE_DELIVERY', '1');
+    const pull = vi.fn(
+      (controller: ReadableStreamDefaultController<Uint8Array>) =>
+        controller.close()
+    );
+    const input = new ReadableStream({ pull }, { highWaterMark: 0 });
     await expect(
-      start(workflow, ['duplicate'], {
+      start(workflow, [input], {
         hook: { token },
       })
     ).rejects.toMatchObject({
@@ -212,10 +240,85 @@ describe.each([8, 9])('held atomic start (spec %i)', (specVersion) => {
     });
     await Promise.all(deliveries);
     expect(consume).toHaveBeenCalledTimes(1);
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls.map(([, event]) => event.eventType)).toEqual([
+      'run_started',
+    ]);
+    expect(pull).not.toHaveBeenCalled();
     expect(bodies).toBe(0);
     expect((await storage.runs.list({})).data.map((run) => run.runId)).toEqual([
       owner.runId,
     ]);
+  });
+
+  it('confirms through run_created when the queue does not grant a hold', async () => {
+    const { consume, create, queue, storage } = setup(specVersion);
+    queue.mockResolvedValueOnce({
+      messageId: null,
+      experimental_hold: { status: 'not_held', reason: 'lost' },
+    });
+    const run = await start(workflow, ['queued'], { hook: { token } });
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(queue.mock.calls[0][2]?.experimental_hold).toBe(true);
+    expect(consume).not.toHaveBeenCalled();
+    expect(create.mock.calls.map(([, event]) => event.eventType)).toEqual([
+      'run_created',
+    ]);
+    expect((await storage.runs.get(run.runId)).startHook?.token).toBe(token);
+  });
+
+  it('confirms through run_created when the held admission response is lost', async () => {
+    const { consume, create, queue, storage } = setup(specVersion);
+    create.mockImplementationOnce(async (...args) => {
+      expect(args[1].eventType).toBe('run_started');
+      await storage.events.create(...args);
+      throw new WorkflowWorldError('admission response lost', {
+        status: 503,
+        // Keep the next in-band write beyond its retry window.
+        retryAfter: 120,
+      });
+    });
+    const run = await start(workflow, ['held'], { hook: { token } });
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(consume).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls.map(([, event]) => event.eventType)).toEqual([
+      'run_started',
+      'run_created',
+    ]);
+    expect((await storage.runs.get(run.runId)).startHook?.token).toBe(token);
+    expect(bodies).toBe(0);
+  });
+
+  it('confirms through run_created when held admission is still waiting', async () => {
+    const finishAdmission = withResolvers<void>();
+    const { consume, create, queue, storage } = setup(
+      specVersion,
+      async (eventType) => {
+        if (eventType === 'run_started') await finishAdmission.promise;
+      }
+    );
+    const starting = start(workflow, ['held'], { hook: { token } });
+    try {
+      const run = await vi.waitFor(() => starting, { timeout: 10_000 });
+      expect(queue).toHaveBeenCalledTimes(1);
+      expect(consume).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls.map(([, event]) => event.eventType)).toEqual([
+        'run_started',
+        'run_created',
+      ]);
+      expect(await storage.runs.get(run.runId)).toMatchObject({
+        status: 'pending',
+        startHook: { token },
+      });
+      expect(bodies).toBe(0);
+
+      finishAdmission.resolve();
+      await Promise.all(deliveries);
+      expect(await run.returnValue).toBe('held');
+      expect(bodies).toBe(1);
+    } finally {
+      finishAdmission.resolve();
+    }
   });
 
   it('keeps one send key through a failed hold, failed fallback, and admitted-candidate recovery', async () => {

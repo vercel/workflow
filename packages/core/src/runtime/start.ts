@@ -18,6 +18,7 @@ import {
 } from '@workflow/utils';
 import { workflowDisplayName } from '@workflow/utils/parse-name';
 import type {
+  EventResult,
   QueueOptions,
   RunRetention,
   StartHook,
@@ -94,11 +95,13 @@ import {
   type HealthCheckResult,
   healthCheck,
 } from './helpers.js';
+import type { InlineStartAdmission } from './inline-delivery-context.js';
 import {
   decideInline,
   inlineGate,
   inlineTargetGate,
   loadInlineEntry,
+  type OrchestratorSendResult,
   recordInlineGate,
   sendOrchestratorMessage,
 } from './inline-orchestrator.js';
@@ -579,6 +582,28 @@ export const START_HOOK_CONFIRM_DELAYS_MS: readonly number[] = [100, 300, 900];
 
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Bound the wait when a held delivery stalls before reporting admission. */
+const INLINE_START_ADMISSION_TIMEOUT_MS = 1_000;
+
+async function waitForInlineStartAdmission(
+  admission: Promise<InlineStartAdmission | undefined>
+): Promise<InlineStartAdmission | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      admission,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(
+          () => resolve(undefined),
+          INLINE_START_ADMISSION_TIMEOUT_MS
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Inside a workflow, `start()` is a step, and a step retries every error that
@@ -1719,7 +1744,7 @@ export async function start<TArgs extends unknown[], TResult>(
         });
       };
 
-      const enqueueStart = () => {
+      const enqueueStart = (): Promise<OrchestratorSendResult> => {
         const enqueueStartedAt = Date.now();
         return (
           inlineEntryLoad
@@ -1756,6 +1781,7 @@ export async function start<TArgs extends unknown[], TResult>(
                   message: startMessage,
                   queueName,
                   callStartedAt: startCalledAt,
+                  confirmStartAdmission: startHook !== undefined,
                   // One key for the held attempt and a plain resend after it
                   // throws, so a held attempt that did enqueue is not delivered
                   // twice. A fresh run ID has no other message to collide with.
@@ -1792,11 +1818,11 @@ export async function start<TArgs extends unknown[], TResult>(
         });
 
       if (startHook) {
-        // Atomic admission, queue first: publish the candidate, then decide
-        // it with `run_created`. The queued copy carries the same `startHook`
-        // in its `runInput`, so whichever write reaches the World first
-        // admits or refuses the candidate, and both get that one decision. A
-        // refused queued copy exits before creating a run or running code.
+        // Publish the candidate before admission so the durable message can
+        // start it if this caller dies. A held delivery can give us its
+        // `run_started` decision directly. For a queued or inconclusive
+        // delivery we confirm with `run_created`, which replays the same
+        // decision if the delivery got there first.
         //
         // The gate stays closed on every path but admission, and is
         // registered for flushing on all of them, so the gated stream ops
@@ -1810,8 +1836,9 @@ export async function start<TArgs extends unknown[], TResult>(
         let createdRunStatus: WorkflowRunStatus;
         try {
           let enqueueFailure: { error: unknown } | undefined;
+          let startAdmission: OrchestratorSendResult['startAdmission'];
           try {
-            await enqueueStart();
+            startAdmission = (await enqueueStart())?.startAdmission;
           } catch (error) {
             // A permanent refusal published nothing; anything else may have.
             if (isPermanentWorldError(error)) throw error;
@@ -1820,16 +1847,23 @@ export async function start<TArgs extends unknown[], TResult>(
             // an accepted candidate is published again below.
             enqueueFailure = { error };
           }
-          let result: Awaited<ReturnType<typeof createRun>> | undefined;
+          const inlineAdmission =
+            startAdmission &&
+            (await waitForInlineStartAdmission(startAdmission));
+          let result: Pick<EventResult, 'run'> | undefined;
           let attempt = 0;
           // Recorded once, however the loop ends.
           const recordConfirmAttempts = () =>
-            span?.setAttributes(
-              Attribute.WorkflowStartHookConfirmAttempts(attempt)
-            );
+            span?.setAttributes({
+              ...Attribute.WorkflowStartHookConfirmAttempts(attempt),
+              ...Attribute.WorkflowStartHookConfirmSource(
+                inlineAdmission ? 'run_started' : 'run_created'
+              ),
+            });
           for (; result === undefined; attempt++) {
             try {
-              result = await createRun();
+              if (HookConflictError.is(inlineAdmission)) throw inlineAdmission;
+              result = inlineAdmission ?? (await createRun());
               recordConfirmAttempts();
             } catch (error) {
               if (HookConflictError.is(error)) {

@@ -139,6 +139,7 @@ import {
 } from '../helpers.js';
 import {
   needsInlineHandoff,
+  reportInlineStartAdmission,
   requireInlineStep,
 } from '../inline-delivery-context.js';
 import { currentInlineDelivery } from '../inline-orchestrator.js';
@@ -2056,6 +2057,9 @@ async function runDelivery(
             started.run ?? { runId },
             span
           );
+          if (runInput?.startHook && started.run?.runId === runId) {
+            reportInlineStartAdmission(runId, { run: started.run });
+          }
           ownRunStartedCommitted = true;
           run = started.run ?? run;
           maxEventsLimit = clampMaxEvents(started.maxEvents);
