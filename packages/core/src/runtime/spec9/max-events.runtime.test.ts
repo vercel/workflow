@@ -197,6 +197,36 @@ describe.each([
     expect(eventsOf(world, 'hook_created')).toHaveLength(1);
   });
 
+  it('warns about a missing stop condition before recommending QuickJS as the run nears the ceiling', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const maxEvents = 40;
+    const { world } = await setup({ maxEvents });
+    await world.runUntilIdle();
+    const limitWarnings = () =>
+      warn.mock.calls
+        .map((call) => String(call[0]))
+        .filter((message) =>
+          message.includes('approaching the per-run event limit')
+        );
+    for (let i = 0; limitWarnings().length === 0 && i < maxEvents; i++) {
+      await resumeHook(`loop-${i}`, { value: i });
+      await world.runUntilIdle();
+    }
+
+    const [message] = limitWarnings();
+    expect(message).toBeDefined();
+    const loopAt = message.indexOf('missing stop condition or deadline');
+    expect(loopAt).toBeGreaterThan(-1);
+    expect(message).toContain(
+      'https://workflow-sdk.dev/err/timeout-in-workflow'
+    );
+    // A QuickJS run without snapshotting gets the QuickJS-specific hint.
+    const quickjsHint =
+      engine === 'quickjs' ? 'snapshot threshold' : 'WORKFLOW_VM=quickjs';
+    expect(message.indexOf(quickjsHint)).toBeGreaterThan(loopAt);
+    expect(eventsOf(world, 'run_failed')).toHaveLength(0);
+  });
+
   it('does not count sealed noops on a later delivery', async () => {
     const maxEvents = (await firstDeliveryEventCount()) + 10;
     const { world } = await setup({ maxEvents });

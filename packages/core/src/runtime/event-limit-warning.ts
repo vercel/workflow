@@ -3,11 +3,19 @@ import { globalSingleton } from '@workflow/utils';
 import { runtimeLogger } from '../logger.js';
 
 /**
- * Fractions of the per-run event ceiling at which a run logs a warning
- * recommending the QuickJS VM with snapshotting, before it is failed with
- * `MAX_EVENTS_EXCEEDED`. Ascending.
+ * Fractions of the per-run event ceiling at which a run logs a warning,
+ * before it is failed with `MAX_EVENTS_EXCEEDED`. Ascending.
  */
 export const EVENT_LIMIT_WARNING_FRACTIONS = [0.5, 0.8, 0.95] as const;
+
+/**
+ * First suggestion in the warning. A run that keeps repeating the same step
+ * may be a loop with no stop condition, and moving that run to QuickJS
+ * removes the limit instead of fixing the loop.
+ */
+const LOOP_HINT =
+  'If this run keeps repeating the same step, check the loop for a missing stop condition or deadline ' +
+  '(see https://workflow-sdk.dev/err/timeout-in-workflow).';
 
 /**
  * Cap on remembered (run, milestone) keys so a long-lived process doesn't
@@ -43,9 +51,11 @@ export function getEventLimitMilestone(
 
 /**
  * Log a warning when a run's event log crosses a milestone of the per-run
- * event ceiling, recommending the QuickJS VM with snapshotting. Logged once
- * per (run, milestone) per process: every invocation replays the full log,
- * so without dedupe a run past a milestone would warn on every step.
+ * event ceiling. The warning first points at a loop with no stop condition,
+ * then recommends the QuickJS VM with snapshotting for runs that are
+ * long-running by design. Logged once per (run, milestone) per process:
+ * every invocation replays the full log, so without dedupe a run past a
+ * milestone would warn on every step.
  *
  * `isQuickJS` tailors the hint for QuickJS runs that still have a ceiling
  * (snapshotting disabled, or the run's `executionContext` doesn't record
@@ -77,7 +87,8 @@ export function maybeWarnApproachingEventLimit(args: {
     .forRun(runId, workflowName)
     .warn(
       `Workflow run is approaching the per-run event limit (${eventCount} of ${limit} events, ${Math.round(milestone * 100)}%). ` +
-        `The run will fail with MAX_EVENTS_EXCEEDED when it reaches the limit. ${hint}`,
+        `The run will fail with MAX_EVENTS_EXCEEDED when it reaches the limit. ${LOOP_HINT} ` +
+        `For runs that are long-running by design: ${hint}`,
       {
         eventCount,
         maxEvents: limit,
