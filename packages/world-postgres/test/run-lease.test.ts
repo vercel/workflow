@@ -506,6 +506,50 @@ describe.skipIf(process.platform === 'win32')(
       );
     });
 
+    it('fences takeWake and release on the worker holding the job lock', async () => {
+      const leases = createRunLeases(pool);
+      const owner = await job();
+      const other = await job();
+      await pool.query(
+        `UPDATE graphile_worker._private_jobs SET locked_by = 'worker-a' WHERE id = $1`,
+        [owner]
+      );
+      await leases.claim('run_fence', owner, left('own'), 'wake', false);
+
+      // Suppose owner's lock is swept and worker-b claims the same job id (attempt 2).
+      await pool.query(
+        `UPDATE graphile_worker._private_jobs SET locked_by = 'worker-b', attempts = 2 WHERE id = $1`,
+        [owner]
+      );
+      await expect(
+        leases.claim('run_fence', owner, left('own'), 'wake', false)
+      ).resolves.toEqual({ owner: true });
+
+      // Stale worker-a must not delete worker-b's empty lease.
+      await leases.release('run_fence', owner, 'worker-a');
+      expect(await row('run_fence')).toMatchObject({ owner });
+
+      // Another delivery leaves a wake for worker-b.
+      await leases.claim('run_fence', other, left('wake'), 'wake', false);
+      // Stale worker-a must neither steal worker-b's wake nor release its non-empty lease.
+      await expect(
+        leases.takeWake('run_fence', owner, 'worker-a')
+      ).resolves.toBeUndefined();
+      await leases.release('run_fence', owner, 'worker-a');
+      expect(await row('run_fence')).toMatchObject({
+        owner,
+        wake: left('wake'),
+      });
+      expect(await jobsByKey('left:wake')).toEqual([]);
+
+      // Current holder worker-b can still take the wake and release the lease.
+      await expect(
+        leases.takeWake('run_fence', owner, 'worker-b')
+      ).resolves.toEqual(left('wake'));
+      await leases.release('run_fence', owner, 'worker-b');
+      expect(await row('run_fence')).toBeUndefined();
+    });
+
     it('reports a missing table instead of failing the delivery', async () => {
       await pool.query(
         'ALTER TABLE workflow.workflow_run_delivery_leases RENAME TO leases_aside'
