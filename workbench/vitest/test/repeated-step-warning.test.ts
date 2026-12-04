@@ -1,5 +1,5 @@
 // A real run, under default settings, of the repeated-step warning the
-// runtime logs when one step name is created many times one after another.
+// runtime logs when one step name is created many times in a run.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { start } from 'workflow/api';
 import {
@@ -10,7 +10,7 @@ import {
 function repeatedStepWarnings(warn: ReturnType<typeof vi.spyOn>): string[] {
   return warn.mock.calls
     .map((call) => call.map(String).join(' '))
-    .filter((line) => line.includes('one after another in this workflow run'));
+    .filter((line) => line.includes('times in this workflow run'));
 }
 
 describe('repeated-step warning', () => {

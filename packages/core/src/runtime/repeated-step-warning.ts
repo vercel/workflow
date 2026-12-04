@@ -4,7 +4,7 @@ import { runtimeLogger } from '../logger.js';
 import { stepCreationOf } from './spec9/log-state.js';
 
 /**
- * Default number of sequential creations of one step name in one run at
+ * Default number of creations of one step name in one run at
  * which a run logs its first repeated-step warning. It warns again at
  * {@link REPEATED_STEP_WARNING_MULTIPLIERS} times this value.
  */
@@ -36,7 +36,7 @@ const MAX_RECENTLY_CLOSED = 256;
 
 const DOCS_URL = 'https://workflow-sdk.dev/err/timeout-in-workflow';
 
-/** Per step name: how many times it was created sequentially, and which
+/** Per step name: how many times it was created, and which
  *  of its steps are open (created, not yet completed or failed). */
 interface StepNameState {
   count: number;
@@ -255,7 +255,7 @@ function logWarning(
   runtimeLogger
     .forRun(runId, workflowName)
     .warn(
-      `Step "${stepName}" has run ${count} times one after another in this workflow run, which has ${eventCount} events so far. ` +
+      `Step "${stepName}" has run ${count} times in this workflow run, which has ${eventCount} events so far. ` +
         'If the workflow keeps repeating this step, check its loop for a missing stop condition or deadline: ' +
         'every step and sleep adds events to the run. ' +
         `See ${DOCS_URL} for a bounded polling loop. ` +
@@ -265,9 +265,9 @@ function logWarning(
 }
 
 /**
- * Log a warning when one step name has been created many times, one after
- * another, in a single run: the usual sign of a polling loop with no stop
- * condition or deadline. Logged once per (run, step name, milestone) per
+ * Log a warning when one step name has been created many times in a single
+ * run, whatever else happens between those steps: the usual sign of a
+ * polling loop with no stop condition or deadline. Logged once per (run, step name, milestone) per
  * process, like the event-limit warning.
  *
  * `events` is the log slice the caller replays. The process keeps each run's

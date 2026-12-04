@@ -62,7 +62,7 @@ The `executionContext` field on workflow runs is a flexible JSONB/CBOR object th
 
 ### Repeated-step warning
 
-[[packages/core/src/runtime/repeated-step-warning.ts#maybeWarnRepeatedSteps]] logs a warning when one step name is created many times one after another in a run, the sign of a polling loop with no stop condition.
+[[packages/core/src/runtime/repeated-step-warning.ts#maybeWarnRepeatedSteps]] logs a warning when one step name is created many times in a run, the sign of a polling loop with no stop condition. Other events between those creations, such as a sleep, don't reset the count.
 
 A creation (a `step_created`, or an inline step's creating `step_started`, read with [[packages/core/src/runtime/spec9/log-state.ts#stepCreationOf]]) counts only when no other step of that name is open, so a `Promise.all` fan-out over one step counts once. It warns at 1x, 5x and 10x [[packages/core/src/runtime/repeated-step-warning.ts#getRepeatedStepWarningThreshold]] (`WORKFLOW_REPEATED_STEP_WARNING_THRESHOLD`, default [[packages/core/src/runtime/repeated-step-warning.ts#DEFAULT_REPEATED_STEP_WARNING_THRESHOLD]]; `0` turns it off), once per run, step name and milestone per process.
 

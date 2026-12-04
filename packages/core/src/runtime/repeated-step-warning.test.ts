@@ -70,7 +70,7 @@ function run(
 function repeatedStepWarnings(warn: ReturnType<typeof vi.spyOn>): string[] {
   return warn.mock.calls
     .map((call) => call.map(String).join(' '))
-    .filter((line) => line.includes('one after another'));
+    .filter((line) => line.includes('times in this workflow run'));
 }
 
 describe('getRepeatedStepMilestone', () => {
@@ -240,6 +240,34 @@ describe('maybeWarnRepeatedSteps', () => {
     }
     run(events);
     expect(repeatedStepWarnings(warn)).toHaveLength(0);
+  });
+
+  it('keeps counting when sleeps, hooks and other steps come between runs', () => {
+    const events: Event[] = [];
+    for (let i = 0; i < 100; i++) {
+      const cid = `checkStatus_${i}`;
+      events.push(
+        ev('step_created', cid, { stepName: 'checkStatus', input: [] })
+      );
+      events.push(ev('step_started', cid, {}));
+      events.push(ev('step_completed', cid, { result: [] }));
+      events.push(ev('wait_created', `wait_${i}`, {}));
+      events.push(ev('wait_completed', `wait_${i}`, {}));
+      events.push(ev('hook_created', `hook_${i}`, {}));
+      events.push(
+        ev('step_created', `log_${i}`, { stepName: 'log', input: [] })
+      );
+      events.push(ev('step_completed', `log_${i}`, { result: [] }));
+    }
+    run(events);
+    const lines = repeatedStepWarnings(warn);
+    expect(lines).toHaveLength(2);
+    expect(
+      lines.some((l) => l.includes('Step "checkStatus" has run 100 times'))
+    ).toBe(true);
+    expect(lines.some((l) => l.includes('Step "log" has run 100 times'))).toBe(
+      true
+    );
   });
 
   it('counts step names separately', () => {
