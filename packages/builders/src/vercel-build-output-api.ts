@@ -1,4 +1,4 @@
-import { copyFile, mkdir, rm, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { BaseBuilder } from './base-builder.js';
 import { getWorkflowQueueTrigger } from './constants.js';
@@ -17,6 +17,7 @@ export class VercelBuildOutputAPIBuilder extends BaseBuilder {
       force: true,
     });
 
+    const instrumentationFile = await this.resolveInstrumentationFile();
     const inputFiles = await this.getInputFiles();
     const tsconfigPath = await this.findTsConfigPath();
     // Create combined bundle in flow.func/
@@ -32,6 +33,7 @@ export class VercelBuildOutputAPIBuilder extends BaseBuilder {
       flowOutfile: join(workflowsFuncDir, 'index.mjs'),
       tsconfigPath,
       bundleFinalOutput: true,
+      instrumentationFile,
     });
 
     // Create package.json and .vc-config.json for combined function
@@ -79,6 +81,20 @@ export class VercelBuildOutputAPIBuilder extends BaseBuilder {
     }
 
     await this.createClientLibrary();
+  }
+
+  private async resolveInstrumentationFile(): Promise<string | undefined> {
+    const { instrumentation } = this.config;
+    if (!instrumentation) return undefined;
+    const file = resolve(this.config.workingDir, instrumentation);
+    try {
+      await access(file);
+    } catch {
+      throw new Error(
+        `The instrumentation module ${instrumentation} was not found (looked for ${file}).`
+      );
+    }
+    return file;
   }
 
   private async buildWebhookFunction({

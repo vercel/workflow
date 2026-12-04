@@ -419,6 +419,18 @@ are handled for you; pass anything else to `--external`, for example
 deployed function and are reported as a build warning.
 </Callout>
 
+On Vercel, workflows and steps run in their own function, which does not load your Nest app's
+bootstrap. Code that your `main.ts` runs at startup, such as an OpenTelemetry or error-reporting
+setup, does not run there. Pass that module with `--instrumentation`, and the workflow function
+imports it once per instance, before any step module:
+
+```bash
+workflow-nest build --vercel --dirs src/workflows --entry _vercel/entry.ts --instrumentation ./src/instrumentation.ts
+```
+
+The module is bundled into the workflow function. It can also run in the app function if `main.ts`
+imports it, so make its setup idempotent.
+
 </Step>
 
 </Steps>
