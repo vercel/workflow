@@ -267,8 +267,8 @@ function logWarning(
 /**
  * Log a warning when one step name has been created many times in a single
  * run, whatever else happens between those steps: the usual sign of a
- * polling loop with no stop condition or deadline. Logged once per (run, step name, milestone) per
- * process, like the event-limit warning.
+ * polling loop with no stop condition or deadline. Logged once per (run,
+ * step name, milestone) per process, like the event-limit warning.
  *
  * `events` is the log slice the caller replays. The process keeps each run's
  * counts and reads only the events added since its last call. A full log
