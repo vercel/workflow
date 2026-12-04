@@ -868,6 +868,24 @@ describe.concurrent('e2e', () => {
     expect(returnValue).toBe('B');
   });
 
+  // swc 1.15.46 and later lower `using` with a helper that throws a
+  // ReferenceError here (swc-project/swc#12531), losing both errors, so this
+  // is expected to fail on the @swc/core we depend on. When it starts
+  // passing, swc is fixed: make it a plain `test` and remove
+  // `warnIfSwcUsingHelperIsBroken` from @workflow/builders.
+  test.fails('usingDisposalErrorWorkflow', { timeout: 60_000 }, async () => {
+    const run = await start(await e2e('usingDisposalErrorWorkflow'), []);
+    const suppressedError = {
+      name: 'SuppressedError',
+      error: 'dispose failed',
+      suppressed: 'body failed',
+    };
+    expect(await run.returnValue).toEqual({
+      inWorkflow: suppressedError,
+      inStep: suppressedError,
+    });
+  });
+
   test('promiseAnyWorkflow', { timeout: 60_000 }, async () => {
     const run = await start(await e2e('promiseAnyWorkflow'), []);
     const returnValue = await run.returnValue;

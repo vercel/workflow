@@ -67,6 +67,11 @@ export {
   swcPluginSpecifierFor,
 } from './swc-plugin-build.js';
 export {
+  hasBrokenSwcUsingHelper,
+  hasNonHookUsing,
+  warnIfSwcUsingHelperIsBroken,
+} from './swc-using-check.js';
+export {
   detectWorkflowPatterns,
   generatedWorkflowPathPattern,
   isGeneratedWorkflowFile,

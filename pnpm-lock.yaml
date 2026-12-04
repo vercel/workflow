@@ -437,6 +437,9 @@ importers:
       '@workflow/tsconfig':
         specifier: workspace:*
         version: link:../tsconfig
+      swc-core-1-15:
+        specifier: npm:@swc/core@1.15.3
+        version: '@swc/core@1.15.3(@swc/helpers@0.5.23)'
       typescript:
         specifier: 'catalog:'
         version: 6.0.3
