@@ -115,18 +115,28 @@ function newTracker(): RunTracker {
 
 /**
  * Where `events` continues `tracker`: the index after the last event the
- * tracker read, or `undefined` when `events` doesn't contain it (a different
- * slice of the log, such as a QuickJS snapshot delta).
+ * tracker read, or `undefined` when `events` doesn't continue it.
+ *
+ * A full log continues the tracker only when it is a pure append: the last
+ * event read sits at the same index. The spec 9 log index inserts a late
+ * event with a lower ID in sorted position and run-ahead repair removes
+ * speculative events, both before the tail; resuming after the last event
+ * read would skip an inserted `step_completed` and leave its step open, so
+ * the name would stop counting. Such a log gets a fresh count instead.
+ * A partial slice (QuickJS feed or snapshot delta) may overlap the events
+ * read, so it resumes after the last one it contains.
  */
 function resumeIndex(
   tracker: RunTracker,
-  events: readonly Event[]
+  events: readonly Event[],
+  partial: boolean
 ): number | undefined {
   if (tracker.lastEventId === undefined) return 0;
   const i = tracker.processed - 1;
   if (i < events.length && events[i]?.eventId === tracker.lastEventId) {
     return tracker.processed;
   }
+  if (!partial) return undefined;
   for (let j = events.length - 1; j >= 0; j--) {
     if (events[j]?.eventId === tracker.lastEventId) return j + 1;
   }
@@ -182,7 +192,7 @@ function trackerFor(
 ): { tracker: RunTracker; from: number } {
   const kept = state.trackers.get(runId);
   if (kept) {
-    const from = resumeIndex(kept, events);
+    const from = resumeIndex(kept, events, partial);
     if (from !== undefined) return { tracker: kept, from };
     if (partial) return { tracker: kept, from: 0 };
   } else if (state.trackers.size >= MAX_TRACKED_RUNS) {

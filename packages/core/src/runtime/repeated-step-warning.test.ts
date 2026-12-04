@@ -246,6 +246,38 @@ describe('maybeWarnRepeatedSteps', () => {
     expect(repeatedStepWarnings(warn)).toHaveLength(0);
   });
 
+  it('recounts when an event lands before the last one it saw (out-of-order insert)', () => {
+    const head = sequential('checkStatus', 50);
+    const created = ev('step_created', 'late_50', {
+      stepName: 'checkStatus',
+      input: [],
+    });
+    // Recorded before `other` but delivered after it: the log index inserts
+    // it in sorted position, before an event this run already counted.
+    const completed = ev('step_completed', 'late_50', { result: [] });
+    const other = ev('wait_created', 'wait_1', {});
+    run([...head, created, other]);
+    run([
+      ...head,
+      created,
+      completed,
+      other,
+      ...sequential('checkStatus', 60, 'next'),
+    ]);
+    // 50 + 1 + 60 sequential runs of the step: past the first milestone.
+    expect(repeatedStepWarnings(warn)).toHaveLength(1);
+  });
+
+  it('recounts when an event it counted is removed (run-ahead repair)', () => {
+    const head = sequential('checkStatus', 60);
+    const speculative = sequential('checkStatus', 30, 'spec');
+    run([...head, ...speculative]);
+    // Repair drops the speculative events; the log continues from `head`.
+    run([...head, ...sequential('checkStatus', 30, 'real')]);
+    // 60 + 30 real runs: below the milestone, so the dropped ones must not count.
+    expect(repeatedStepWarnings(warn)).toHaveLength(0);
+  });
+
   it('counts a slice that does not continue the kept log from its start', () => {
     run(sequential('checkStatus', 60, 'early'));
     // A QuickJS snapshot delta in a new process: none of the earlier events.

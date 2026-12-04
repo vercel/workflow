@@ -66,7 +66,7 @@ The `executionContext` field on workflow runs is a flexible JSONB/CBOR object th
 
 A creation (a `step_created`, or an inline step's creating `step_started`, read with [[packages/core/src/runtime/spec9/log-state.ts#stepCreationOf]]) counts only when no other step of that name is open, so a `Promise.all` fan-out over one step counts once. It warns at 1x, 5x and 10x [[packages/core/src/runtime/repeated-step-warning.ts#getRepeatedStepWarningThreshold]] (`WORKFLOW_REPEATED_STEP_WARNING_THRESHOLD`, default [[packages/core/src/runtime/repeated-step-warning.ts#DEFAULT_REPEATED_STEP_WARNING_THRESHOLD]]; `0` turns it off), once per run, step name and milestone per process.
 
-The node engine calls it with the replayed log on every replay, and QuickJS with its initial slice and with the events fed to the VM on each turn. A process keeps each run's counts (bounded) and reads only events added since its last call. A QuickJS snapshot run in a process that has not seen it before counts only the steps after its latest snapshot, so its warning can come late. It never throws.
+The node engine calls it with the replayed log on every replay, and QuickJS with its initial slice and with the events fed to the VM on each turn. A process keeps each run's counts (bounded) and reads only events appended since its last call; a full log that isn't a pure append (a late event inserted in sorted position, or run-ahead repair removing speculative events) gets a fresh count. A QuickJS snapshot run in a process that has not seen it before counts only the steps after its latest snapshot, so its warning can come late. It never throws.
 
 ### Observability data hydration
 
