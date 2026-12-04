@@ -1,5 +1,13 @@
 # @workflow/core
 
+## 5.9.1
+
+### Patch Changes
+
+- [#5857](https://github.com/vercel/workflow/pull/5857) [`5382eb3`](https://github.com/vercel/workflow/commit/5382eb33794c83aafd5fb1131aa88558b7167cf1) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Suggest checking for a missing stop condition first when a run nears the per-run event limit, before recommending QuickJS
+- Updated dependencies []:
+  - @workflow/world-vercel@5.9.1
+
 ## 5.9.0
 
 ### Minor Changes
