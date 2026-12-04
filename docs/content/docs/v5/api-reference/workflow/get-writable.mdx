@@ -77,7 +77,7 @@ Returns a `WritableStream<W>` where `W` is the type of data you plan to write to
 - When called from a step, it retrieves the same workflow-scoped stream directly.
 - Always release the writer lock after writing to prevent resource leaks.
 - The stream can write binary data (using `TextEncoder`) or structured objects.
-- Remember to close the stream when finished to signal completion.
+- Close the stream when finished to signal completion to readers right away. A stream left open is closed when the run completes, fails, or is cancelled.
 
 ## Examples
 

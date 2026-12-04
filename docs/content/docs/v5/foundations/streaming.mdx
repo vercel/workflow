@@ -578,7 +578,7 @@ async function finalizeStream() {
 }
 ```
 
-Streams are automatically closed when the workflow run completes, but explicitly closing them signals completion to consumers earlier.
+Streams from `getWritable()` that are still open are closed when the workflow run completes, fails, or is cancelled. Closing them explicitly signals completion to consumers earlier.
 
 **Use typed streams for type safety:**
 
