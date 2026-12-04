@@ -5,6 +5,7 @@
     "vercel",
     "postgres",
     "self-hosted-web-ui",
+    "postgres-encryption",
     "building-a-world",
     "upgrading-to-v5"
   ]
