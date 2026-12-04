@@ -80,15 +80,14 @@ export function maybeWarnApproachingEventLimit(args: {
   const hint = isQuickJS
     ? 'This QuickJS run is still subject to the limit because it was not started with a positive ' +
       'snapshot threshold (WORKFLOW_SNAPSHOT_THRESHOLD=0, or WORKFLOW_VM=quickjs was not set where the run was started). ' +
-      'Runs started with WORKFLOW_VM=quickjs and snapshotting enabled are exempt.'
-    : QUICKJS_SNAPSHOT_REMEDIATION;
+      'For runs that are long-running by design, start them with WORKFLOW_VM=quickjs and snapshotting enabled: those runs are exempt.'
+    : `For runs that are long-running by design: ${QUICKJS_SNAPSHOT_REMEDIATION}`;
 
   runtimeLogger
     .forRun(runId, workflowName)
     .warn(
       `Workflow run is approaching the per-run event limit (${eventCount} of ${limit} events, ${Math.round(milestone * 100)}%). ` +
-        `The run will fail with MAX_EVENTS_EXCEEDED when it reaches the limit. ${LOOP_HINT} ` +
-        `For runs that are long-running by design: ${hint}`,
+        `The run will fail with MAX_EVENTS_EXCEEDED when it reaches the limit. ${LOOP_HINT} ${hint}`,
       {
         eventCount,
         maxEvents: limit,

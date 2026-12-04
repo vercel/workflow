@@ -117,5 +117,9 @@ describe('maybeWarnApproachingEventLimit', () => {
       isQuickJS: true,
     });
     expect(String(warn.mock.calls[0][0])).toContain('snapshot threshold');
+    // The reason this run has a limit comes before the advice for long runs.
+    expect(String(warn.mock.calls[0][0])).not.toContain(
+      'long-running by design: This QuickJS run'
+    );
   });
 });
