@@ -16,7 +16,10 @@ export const RUN_USAGE_REFRESH_INTERVAL_MS = 5000;
 export const SLOW_READ_BACKOFF = 10;
 
 export interface RunUsageState {
-  /** `undefined` until the first read; `null` when the World has no usage. */
+  /**
+   * `undefined` until the first read; `null` when the World has no usage,
+   * or its backend has none for the run yet (`USAGE_UNAVAILABLE`).
+   */
   usage: RunUsage | null | undefined;
   loading: boolean;
   error: Error | null;
