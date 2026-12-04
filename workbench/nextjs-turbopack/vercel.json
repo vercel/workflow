@@ -5,7 +5,13 @@
     }
   },
   "env": {
+    "WORKFLOW_INLINE_DELIVERY": "1",
     "WORKFLOW_PUBLIC_MANIFEST": "1"
+  },
+  "build": {
+    "env": {
+      "WORKFLOW_INLINE_DELIVERY": "1"
+    }
   },
   "regions": [
     "iad1",
@@ -29,6 +35,12 @@
     "yul1"
   ],
   "functions": {
+    "app/api/inline-start/route.ts": {
+      "regions": ["iad1"]
+    },
+    "app/api/inline-start/resume/route.ts": {
+      "regions": ["iad1"]
+    },
     "app/api/e2e-region-implicit/iad1/route.ts": {
       "regions": ["iad1"]
     },

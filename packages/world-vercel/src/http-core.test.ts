@@ -678,24 +678,42 @@ describe('logCurlRepro', () => {
     vi.restoreAllMocks();
   });
 
-  it('omits authorization and the private backend URL but keeps safe headers', () => {
+  it('omits credentials and the private backend URL but keeps safe request details', () => {
     vi.stubEnv('DEBUG', '1');
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-    logCurlRepro(
-      'GET',
-      'https://api.vercel.com/workflow/events',
-      new Headers({
-        Authorization: 'Bearer test-token',
-        'X-Vercel-Workflow-Api-Url': 'https://private-backend.invalid',
-        'content-type': 'application/json',
-      })
-    );
+    const credentials = {
+      Authorization: 'Bearer dummy-authorization',
+      'pRoXy-AuThOrIzAtIoN': 'Basic dummy-proxy-authorization',
+      CoOkIe: 'session=dummy-cookie',
+      'X-Vercel-Trusted-Oidc-Idp-Token': 'dummy-trusted-oidc',
+      'x-VeRcEl-PrOtEcTiOn-ByPaSs': 'dummy-protection-bypass',
+      'X-VERCEL-OIDC-TOKEN': 'dummy-oidc-token',
+    };
+    const headers = new Headers({
+      ...credentials,
+      'X-Vercel-Workflow-Api-Url': 'https://private-backend.invalid',
+      'content-type': 'application/json',
+      'x-request-id': 'diagnostic-request',
+    });
+    const url = 'https://api.vercel.com/workflow/events';
+    logCurlRepro('GET', url, headers);
     const output = JSON.stringify(log.mock.calls);
+    expect(log).toHaveBeenCalledOnce();
     expect(output).toContain('curl -X GET');
+    expect(output).toContain(url);
     expect(output).toContain('content-type: application/json');
-    expect(output).not.toContain('test-token');
+    expect(output).toContain('x-request-id: diagnostic-request');
+    for (const [name, value] of Object.entries(credentials)) {
+      expect(output.toLowerCase()).not.toContain(`${name.toLowerCase()}:`);
+      expect(output).not.toContain(value);
+      // Redaction only changes the diagnostic, never the outgoing headers.
+      expect(headers.get(name)).toBe(value);
+    }
     expect(output).not.toContain('private-backend.invalid');
     expect(output).not.toContain('x-vercel-workflow-api-url');
+    expect(headers.get('x-vercel-workflow-api-url')).toBe(
+      'https://private-backend.invalid'
+    );
   });
 
   it('does not log without DEBUG', () => {

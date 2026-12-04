@@ -28,6 +28,19 @@ The first step body starts after the in-process replay, with `run_started` and `
 
 The first-invocation message is the only one that carries the queued **run input**, and the queue delivery **attempt is 1** (a redelivery is attempt ≥ 2). Together with "not a background-step invocation" and "not a divergence recovery", that uniquely identifies the first delivery of the first invocation without a new message field or world/backend change.
 
+### Continuing an inline delivery in the flow route
+
+An inline delivery that discovers a step missing from the calling route uses
+`reinvoke()` after its run-start barrier commits and its work settles. On a turbo delivery, this sends a plain
+continuation without `runInput` and acknowledges the held start message. The
+flow route loads the durable log before executing more steps. Returning a
+visibility timeout with the original start payload is unsafe: a World that
+publishes that payload as a new attempt-1 message would re-enter turbo against
+an empty log and could execute a completed step's body optimistically again.
+A rejected start barrier rejects the held delivery, preserving its resilient
+start payload for a retry instead of acknowledging it with a continuation that
+cannot create the run.
+
 ### The single-handler guarantee
 
 Forcing optimistic start is unsafe *in general* because two handlers racing the same step's create-claim can both run the body before one wins. On the first delivery of the first invocation there is **no concurrent peer handler**. The run was created moments ago by `start()`, and only this one message is in flight. The body therefore runs exactly once, and forcing optimistic start is safe here even though the global flag is off.

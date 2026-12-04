@@ -28,12 +28,15 @@ import type { Reducers, Revivers } from '../types.js';
 
 // ---- Reducer ----
 
-export function getStepFunctionReducer(): Partial<Reducers> {
+export function getStepFunctionReducer(
+  noteStepReference?: (stepId: string) => void
+): Partial<Reducers> {
   return {
     StepFunction: (value) => {
       if (typeof value !== 'function') return false;
       const stepId = readProperty(value, 'stepId');
       if (typeof stepId !== 'string') return false;
+      noteStepReference?.(stepId);
 
       const closureVarsFn = readProperty(value, '__closureVarsFn');
       // The reducer has to invoke this to read the step's captured closure
@@ -100,7 +103,8 @@ export function getStepFunctionReducer(): Partial<Reducers> {
  * argument).
  */
 export function getStepFunctionReviver(
-  global: Record<string, any> = globalThis
+  global: Record<string, any> = globalThis,
+  noteStepReference?: (stepId: string) => void
 ): Partial<Revivers> {
   const useStep = (global as any)[Symbol.for('WORKFLOW_USE_STEP')] as
     | ((
@@ -112,6 +116,7 @@ export function getStepFunctionReviver(
   return {
     StepFunction: (value) => {
       const stepId = value.stepId;
+      noteStepReference?.(stepId);
       const closureVars = value.closureVars;
 
       if (!useStep) {

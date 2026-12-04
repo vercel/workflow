@@ -1,5 +1,5 @@
 import { WORKFLOW_QUEUE_TRIGGER } from '@workflow/builders';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LocalBuilder, VercelBuilder } from './builders.js';
 import nitroModule from './index.js';
 import { workflow as viteWorkflow } from './vite.js';
@@ -56,6 +56,33 @@ function createNitroStub({
 }
 
 describe('@workflow/nitro virtual handlers', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    undefined,
+    '',
+    '0',
+    'false',
+    'true',
+    '1',
+  ])('only bundles the inline flow entry when opted in (%s)', async (value) => {
+    vi.stubEnv('WORKFLOW_INLINE_DELIVERY', value);
+    const nitro = createNitroStub({ routing: true });
+    await nitroModule.setup(nitro);
+    expect(nitro.options.alias['@workflow/core/inline-entry']).toBe(
+      value === '1' ? '/tmp/.nitro/workflow/workflows.mjs' : undefined
+    );
+  });
+
+  it('keeps the inline entry out of development builds even when opted in', async () => {
+    vi.stubEnv('WORKFLOW_INLINE_DELIVERY', '1');
+    const nitro = createNitroStub({ routing: true, dev: true });
+    await nitroModule.setup(nitro);
+    expect(nitro.options.alias).not.toHaveProperty(
+      '@workflow/core/inline-entry'
+    );
+  });
+
   it('registers the combined flow + webhook virtual handlers for Nitro v2', async () => {
     const nitro = createNitroStub({ routing: false });
 
