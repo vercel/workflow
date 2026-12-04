@@ -80,7 +80,7 @@ export function maybeWarnApproachingEventLimit(args: {
   const hint = isQuickJS
     ? 'This QuickJS run is still subject to the limit because it was not started with a positive ' +
       'snapshot threshold (WORKFLOW_SNAPSHOT_THRESHOLD=0, or WORKFLOW_VM=quickjs was not set where the run was started). ' +
-      'For runs that are long-running by design, start them with WORKFLOW_VM=quickjs and snapshotting enabled: those runs are exempt.'
+      'If you are intending to use the QuickJS runtime, ensure WORKFLOW_VM is set consistently and `WORKFLOW_SNAPSHOT_THRESHOLD` is set to a positive value.'
     : QUICKJS_SNAPSHOT_REMEDIATION;
 
   runtimeLogger
