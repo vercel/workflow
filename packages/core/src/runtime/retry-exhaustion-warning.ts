@@ -1,6 +1,8 @@
 import { globalSingleton, stepDisplayName } from '@workflow/utils';
 import type { Event } from '@workflow/world';
 import { runtimeLogger } from '../logger.js';
+import { getStepFunction } from '../private.js';
+import { DEFAULT_STEP_MAX_RETRIES } from './constants.js';
 
 /**
  * Default number of retry exhaustions of one step name in one run at which
@@ -59,43 +61,110 @@ export function getRetryExhaustionWarningThreshold(): number {
  * - the step's last lifecycle event before it is `step_started`, so an attempt
  *   ran after the last retry was scheduled.
  *
+ * - when this process has the step registered, its attempts reached
+ *   `maxRetries + 1`, the attempt on which the runtime gives up.
+ *
  * The first rule leaves out a `FatalError` thrown on the first attempt and
  * steps with `maxRetries: 0`. The second leaves out a delivery-cap failure,
- * which is written when no delivery got the step started. Both spec 8 and
- * spec 9 write these events, so both are counted. A step that retried and
- * then threw `FatalError` on a later attempt also counts: telling it apart
- * would mean decoding the stored error.
+ * which is written when no delivery got the step started. The third leaves
+ * out a step that retried and then threw `FatalError` on a later attempt,
+ * and a delivery-cap failure before the last attempt. Both spec 8 and spec 9
+ * write these events, so both are counted.
+ *
+ * `maxRetries` isn't in the log, so it comes from the step registry, as the
+ * spec 8 delivery reads it. A process without the step registered falls
+ * back to the first two rules. The attempt is the `attempt` on
+ * `step_failed` (spec 9), else the step's `step_started` count, counted as
+ * `countStepStartedEvents` counts total attempts so duplicate starts of one
+ * attempt don't add up.
  *
  * The step name comes from the step's failure, retry or start events,
  * falling back to its `step_created`. Each step counts at most once, so an
  * inert duplicate `step_failed` is not counted again.
  */
 export function countRetryExhaustionsByStep(
-  events: readonly Event[]
+  events: readonly Event[],
+  maxRetriesOf: (stepName: string) => number | undefined = registeredMaxRetries
 ): Map<string, number> {
   const scan: RetryScan = {
     counts: new Map(),
     retried: new Map(),
     lastStepEvent: new Map(),
+    starts: new Map(),
     unnamed: [],
+    maxRetriesOf,
   };
   for (const event of events) observeStepEvent(scan, event);
   if (scan.unnamed.length > 0) countUnnamed(scan, events);
   return scan.counts;
 }
 
+/**
+ * `maxRetries` of a step registered in this process, defaulting like the
+ * runtime does; `undefined` when the step isn't registered here.
+ */
+function registeredMaxRetries(stepName: string): number | undefined {
+  const fn = getStepFunction(stepName);
+  if (!fn) return undefined;
+  return fn.maxRetries ?? DEFAULT_STEP_MAX_RETRIES;
+}
+
+interface StartCounts {
+  bare: number;
+  byOwner: Map<string, number>;
+}
+
 interface RetryScan {
   counts: Map<string, number>;
-  /** correlationId -> step name, for steps with a `step_retrying` not yet failed */
+  /** Steps that retried, mapped to their name when an event carried it. */
   retried: Map<string, string | undefined>;
-  /** correlationId -> type of the retried step's last lifecycle event */
   lastStepEvent: Map<string, string>;
-  /** Exhausted steps whose name no retry, start or failure event carried */
-  unnamed: string[];
+  /** `step_started` counts per step, for the attempt number on spec 8. */
+  starts: Map<string, StartCounts>;
+  /** Failures whose name no retry, start or failure event carried. */
+  unnamed: { id: string; attempt: number }[];
+  maxRetriesOf: (stepName: string) => number | undefined;
 }
 
 function addCount(counts: Map<string, number>, name: string): void {
   counts.set(name, (counts.get(name) ?? 0) + 1);
+}
+
+function noteStart(scan: RetryScan, id: string, event: Event): void {
+  let counts = scan.starts.get(id);
+  if (!counts) {
+    counts = { bare: 0, byOwner: new Map() };
+    scan.starts.set(id, counts);
+  }
+  const owner = (event.eventData as { ownerMessageId?: unknown } | undefined)
+    ?.ownerMessageId;
+  if (typeof owner === 'string') {
+    counts.byOwner.set(owner, (counts.byOwner.get(owner) ?? 0) + 1);
+  } else {
+    counts.bare++;
+  }
+}
+
+/** Total attempts, as `countStepStartedEvents` counts them. */
+function attemptsOf(scan: RetryScan, id: string): number {
+  const counts = scan.starts.get(id);
+  if (!counts) return 0;
+  let maxOwner = 0;
+  for (const count of counts.byOwner.values()) {
+    if (count > maxOwner) maxOwner = count;
+  }
+  return counts.bare + maxOwner;
+}
+
+/** Whether a failure on `attempt` used every attempt `stepName` allows. */
+function usedEveryAttempt(
+  scan: RetryScan,
+  stepName: string,
+  attempt: number
+): boolean {
+  const maxRetries = scan.maxRetriesOf(stepName);
+  if (maxRetries === undefined) return true;
+  return attempt >= maxRetries + 1;
 }
 
 function observeStepEvent(scan: RetryScan, event: Event): void {
@@ -107,26 +176,34 @@ function observeStepEvent(scan: RetryScan, event: Event): void {
       scan.lastStepEvent.set(id, 'step_retrying');
       return;
     case 'step_started':
-      // Only steps that already retried are tracked.
+      noteStart(scan, id, event);
+      // Only steps that already retried are tracked further.
       if (!scan.retried.has(id)) return;
       scan.lastStepEvent.set(id, 'step_started');
       if (scan.retried.get(id) === undefined) {
         scan.retried.set(id, event.eventData?.stepName);
       }
       return;
-    case 'step_failed': {
-      if (!scan.retried.has(id)) return;
-      if (scan.lastStepEvent.get(id) !== 'step_started') return;
-      const name = event.eventData?.stepName ?? scan.retried.get(id);
-      // Count a step once: a later duplicate under the same correlation
-      // ID is inert in replay and must not count again.
-      scan.retried.delete(id);
-      scan.lastStepEvent.delete(id);
-      if (name === undefined) scan.unnamed.push(id);
-      else addCount(scan.counts, name);
+    case 'step_failed':
+      onStepFailed(scan, id, event);
       return;
-    }
   }
+}
+
+function onStepFailed(scan: RetryScan, id: string, event: Event): void {
+  if (!scan.retried.has(id)) return;
+  if (scan.lastStepEvent.get(id) !== 'step_started') return;
+  const data = event.eventData as
+    | { stepName?: string; attempt?: number }
+    | undefined;
+  const name = data?.stepName ?? scan.retried.get(id);
+  const attempt = data?.attempt ?? attemptsOf(scan, id);
+  // Count a step once: a later duplicate under the same correlation ID is
+  // inert in replay and must not count again.
+  scan.retried.delete(id);
+  scan.lastStepEvent.delete(id);
+  if (name === undefined) scan.unnamed.push({ id, attempt });
+  else if (usedEveryAttempt(scan, name, attempt)) addCount(scan.counts, name);
 }
 
 /**
@@ -135,7 +212,7 @@ function observeStepEvent(scan: RetryScan, event: Event): void {
  * its first `step_started` carries the name instead.
  */
 function countUnnamed(scan: RetryScan, events: readonly Event[]): void {
-  const wanted = new Set(scan.unnamed);
+  const wanted = new Set(scan.unnamed.map((entry) => entry.id));
   const names = new Map<string, string>();
   for (const event of events) {
     if (
@@ -155,9 +232,11 @@ function countUnnamed(scan: RetryScan, events: readonly Event[]): void {
       names.set(id, name);
     }
   }
-  for (const id of scan.unnamed) {
+  for (const { id, attempt } of scan.unnamed) {
     const name = names.get(id);
-    if (name !== undefined) addCount(scan.counts, name);
+    if (name !== undefined && usedEveryAttempt(scan, name, attempt)) {
+      addCount(scan.counts, name);
+    }
   }
 }
 

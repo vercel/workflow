@@ -138,6 +138,80 @@ describe('countRetryExhaustionsByStep', () => {
     expect(countRetryExhaustionsByStep(events).get(STEP)).toBe(1);
   });
 
+  describe('with maxRetries known from the step registry', () => {
+    const maxRetries3 = () => 3;
+
+    /** Retries `retries` times, then throws FatalError on the next attempt. */
+    function fatalAfterRetries(id: string, retries: number): Event[] {
+      const events = [event('step_created', id, { stepName: STEP })];
+      for (let attempt = 1; attempt <= retries; attempt++) {
+        events.push(event('step_started', id, { stepName: STEP }));
+        events.push(event('step_retrying', id, { stepName: STEP }));
+      }
+      events.push(event('step_started', id, { stepName: STEP }));
+      events.push(event('step_failed', id, { stepName: STEP }));
+      return events;
+    }
+
+    it('does not count a step that retried and then threw FatalError', () => {
+      const events = Array.from({ length: 10 }, (_, i) =>
+        fatalAfterRetries(`fatal_late_${i}`, 1)
+      ).flat();
+      expect(countRetryExhaustionsByStep(events, maxRetries3).get(STEP)).toBe(
+        undefined
+      );
+    });
+
+    it('counts a step whose attempts reached maxRetries + 1 (spec 8: step_started count)', () => {
+      const counts = countRetryExhaustionsByStep(
+        exhaustedSteps(3),
+        maxRetries3
+      );
+      expect(counts.get(STEP)).toBe(3);
+    });
+
+    it('uses the attempt on step_failed when present (spec 9)', () => {
+      const id = 'spec9_step';
+      const events = [
+        event('step_created', id, { stepName: STEP }),
+        event('step_started', id, { stepName: STEP }),
+        event('step_retrying', id, { stepName: STEP, attempt: 1 }),
+        event('step_started', id, { stepName: STEP }),
+        event('step_failed', id, { stepName: STEP, attempt: 4 }),
+      ];
+      expect(countRetryExhaustionsByStep(events, maxRetries3).get(STEP)).toBe(
+        1
+      );
+    });
+
+    it('counts duplicate starts of one attempt under the same owner as total attempts do', () => {
+      const id = 'dup_starts';
+      const events = [event('step_created', id, { stepName: STEP })];
+      // Two owners each wrote two starts: total attempts = max per owner = 2.
+      for (const owner of ['m1', 'm1', 'm2', 'm2']) {
+        events.push(
+          event('step_started', id, { stepName: STEP, ownerMessageId: owner })
+        );
+      }
+      events.push(event('step_retrying', id, { stepName: STEP }));
+      events.push(
+        event('step_started', id, { stepName: STEP, ownerMessageId: 'm3' })
+      );
+      events.push(event('step_failed', id, { stepName: STEP }));
+      // 2 attempts < maxRetries + 1 = 4: not exhausted.
+      expect(countRetryExhaustionsByStep(events, maxRetries3).get(STEP)).toBe(
+        undefined
+      );
+    });
+
+    it('falls back to the retry rule when the step is not registered here', () => {
+      const events = fatalAfterRetries('unregistered', 1);
+      expect(
+        countRetryExhaustionsByStep(events, () => undefined).get(STEP)
+      ).toBe(1);
+    });
+  });
+
   it('handles an empty log and events with no eventData', () => {
     expect(countRetryExhaustionsByStep([]).size).toBe(0);
     expect(
