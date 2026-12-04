@@ -92,6 +92,10 @@ describe('hasNonHookUsing', () => {
       'using hook = approvalHook.create({ token });',
     ],
     ['an awaited hook', 'await using hook = await createWebhook();'],
+    [
+      'a hook from a namespace import',
+      'using hook = wf.createHook({ token });',
+    ],
   ])('is false for %s', (_, body) => {
     expect(
       hasNonHookUsing(`async function w() { ${body} }`, 'workflows/w.ts')
@@ -114,6 +118,24 @@ describe('hasNonHookUsing', () => {
 
   it('is true when the source cannot be parsed, so the warning still shows', () => {
     expect(hasNonHookUsing('using = = =', 'workflows/broken.ts')).toBe(true);
+  });
+});
+
+describe('the parse cache', () => {
+  it('parses a hook-only file once until its source changes', async () => {
+    const swc = await import('@swc/core');
+    const hookOnly = `export async function w(token: string) {
+  'use workflow';
+  using hook = createHook({ token });
+}
+`;
+    const code = lower(hookOnly);
+    const parse = vi.spyOn(swc, 'parseSync');
+    warnIfSwcUsingHelperIsBroken(code, 'workflows/cached.ts', hookOnly);
+    warnIfSwcUsingHelperIsBroken(code, 'workflows/cached.ts', hookOnly);
+    expect(parse).toHaveBeenCalledTimes(1);
+    warnIfSwcUsingHelperIsBroken(code, 'workflows/cached.ts', `${hookOnly}\n`);
+    expect(parse).toHaveBeenCalledTimes(2);
   });
 });
 

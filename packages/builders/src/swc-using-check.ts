@@ -14,6 +14,15 @@ const HOOK_FACTORIES = new Set(['createHook', 'createWebhook']);
 
 const warnedFiles = new Set<string>();
 
+/**
+ * The last `hasNonHookUsing` answer per file, so a rebuild of a hook-only
+ * file doesn't parse it again until its source changes.
+ */
+const nonHookUsingByFile = new Map<
+  string,
+  { source: string; value: boolean }
+>();
+
 /** Whether swc's output carries the broken `using` helper. */
 export function hasBrokenSwcUsingHelper(code: string): boolean {
   return code.includes(BROKEN_CALL) && !DECLARATION.test(code);
@@ -44,10 +53,11 @@ function identifierName(node: unknown): string | undefined {
 }
 
 /**
- * Whether a `using` initializer creates a Workflow hook: `createHook(...)`,
- * `createWebhook(...)`, or `.create(...)` on a hook from `defineHook(...)`.
- * A hook defined in another file is recognized by its name ending in "hook",
- * as in the docs (`approvalHook.create(...)`).
+ * Whether a `using` initializer creates a Workflow hook: `createHook(...)` or
+ * `createWebhook(...)`, also through a namespace import (`wf.createHook(...)`),
+ * or `.create(...)` on a hook from `defineHook(...)`. A hook defined in
+ * another file is recognized by its name ending in "hook", as in the docs
+ * (`approvalHook.create(...)`).
  */
 function isHookInitializer(init: unknown, definedHooks: Set<string>): boolean {
   let expression = init;
@@ -61,7 +71,9 @@ function isHookInitializer(init: unknown, definedHooks: Set<string>): boolean {
   const name = identifierName(callee);
   if (name) return HOOK_FACTORIES.has(name);
   if (!isNode(callee) || callee.type !== 'MemberExpression') return false;
-  if (identifierName(callee.property) !== 'create') return false;
+  const method = identifierName(callee.property);
+  if (method && HOOK_FACTORIES.has(method)) return true;
+  if (method !== 'create') return false;
   const object = identifierName(callee.object);
   return (
     object !== undefined && (definedHooks.has(object) || /hook$/i.test(object))
@@ -129,7 +141,13 @@ export function warnIfSwcUsingHelperIsBroken(
 ): boolean {
   if (!hasBrokenSwcUsingHelper(code)) return false;
   if (warnedFiles.has(filename)) return true;
-  if (!hasNonHookUsing(source, filename)) return false;
+  const cached = nonHookUsingByFile.get(filename);
+  const nonHookUsing =
+    cached?.source === source
+      ? cached.value
+      : hasNonHookUsing(source, filename);
+  nonHookUsingByFile.set(filename, { source, value: nonHookUsing });
+  if (!nonHookUsing) return false;
   warnedFiles.add(filename);
   console.warn(
     `[workflow] ${filename} uses \`using\`. @swc/core has a bug ` +
