@@ -246,6 +246,13 @@
       "when": 1790640000000,
       "tag": "0034_invocation_snapshot_timestamps_with_time_zone",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1790726400000,
+      "tag": "0035_add_run_retention_indexes",
+      "breakpoints": true
     }
   ]
 }

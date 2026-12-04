@@ -199,7 +199,17 @@ export const runs = schema.table(
       wakePending?: boolean;
     }
   >,
-  (tb) => [index().on(tb.workflowName), index().on(tb.status)]
+  (tb) => [
+    index().on(tb.workflowName),
+    index().on(tb.status),
+    // The retention sweep's scans (`retention-sweep.ts`, migration 0035).
+    index('workflow_runs_retention_idx')
+      .on(tb.completedAt)
+      .where(sql`${tb.completedAt} IS NOT NULL`),
+    index('workflow_runs_data_retention_idx')
+      .on(tb.completedAt)
+      .where(sql`${tb.completedAt} IS NOT NULL AND ${tb.expiredAt} IS NULL`),
+  ]
 );
 
 export const events = schema.table(

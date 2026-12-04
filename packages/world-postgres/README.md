@@ -226,6 +226,8 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | `applicationManagedShutdown` | `boolean` | `false`; `WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN=1` enables it for the default package configuration | Whether the application coordinates shutdown and awaits `world.close()` instead of Graphile Worker responding automatically. |
 | `skipWorkers` | `boolean` | `false`; `WORKFLOW_POSTGRES_SKIP_WORKERS=1` enables it for the default package configuration | Run no workers in this process: it can start, resume, cancel and read runs, but claims no jobs and doesn't recover interrupted runs at startup. Its runs execute on processes with workers on the same database, `jobPrefix` and `deploymentId` (when one is set); a run this process created but didn't enqueue is recovered the next time one of them starts. |
 | `jobLockStaleSeconds` | `number` | `process.env.WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`, or unset: renew every delivery and release only spec 9 run-lease jobs of renewing holders after 300 s | Seconds a running delivery's job lock may go unrenewed before another process redelivers any of this World's jobs. `0` turns renewal and the release of stale locks off. `30` is a good value when more than one process shares the database. See [Crash recovery](#crash-recovery). |
+| `dataRetentionDays` | `number` | `process.env.WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`, or unset: kept | Days after a run finishes until its data is deleted. See [Data retention](#data-retention). |
+| `metadataRetentionDays` | `number` | `process.env.WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`, or unset: kept | Days after a run finishes until the run and all its rows are deleted. See [Data retention](#data-retention). |
 
 ## Environment variables
 
@@ -242,6 +244,8 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | `WORKFLOW_POSTGRES_SKIP_WORKERS` | Set to `1` to run no workers in this process: it sends work, which processes with workers on the same database, job prefix and deployment ID execute | unset (`false`) |
 | `WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS` | Maximum Hook minimum retention in days | `30` |
 | `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS` | Seconds a running delivery's job lock may go unrenewed before another process redelivers the job; `0` disables | unset: 300 s, spec 9 run-lease jobs only |
+| `WORKFLOW_POSTGRES_DATA_RETENTION_DAYS` | Days after a run finishes until its data is deleted; the run is kept and reads back as expired | unset (kept) |
+| `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS` | Days after a run finishes until the run and all its rows are deleted | unset (kept) |
 
 When `pool` is omitted, `maxPoolSize` precedence is: `createWorld({ maxPoolSize })`, then `WORKFLOW_POSTGRES_MAX_POOL_SIZE`, then the `pg.Pool` default.
 
@@ -339,10 +343,27 @@ would read every converted value shifted.
 
 ### Data retention
 
-Postgres World does not yet perform general workflow-run cleanup. After a
-retained Hook's run ends and its deadline passes, reads treat the Hook as absent
-and its token can be reused. If the token is never reused, the expired
-`workflow_hooks` row remains.
+Finished runs are kept until you turn retention on. Each of these is off by
+default and counts from when the run finished:
+
+- `WORKFLOW_POSTGRES_DATA_RETENTION_DAYS` (`dataRetentionDays`): deletes the
+  run's data the way `experimental_retention: 0` does at finish. Payloads are
+  cleared, the VM snapshot is deleted and `expired_at` is set; the rows stay.
+- `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS` (`metadataRetentionDays`):
+  deletes the run and every row of it. A run with a hook whose token is still
+  retained is kept until that retention ends.
+
+A sweep (`src/retention-sweep.ts`) enforces them every 5 minutes on Graphile
+Worker's cron, which adds one job per tick for every process sharing the
+database. Any process of the app with workers and retention set claims it, so
+set the same values on all of them. Each app sweeps only the runs stamped with
+its job prefix, and runs with no prefix. Migration 0035 adds the two partial
+indexes on `workflow_runs.completed_at` the sweep scans; on a large table,
+build them with `CREATE INDEX CONCURRENTLY` first, as the migration describes.
+
+After a retained Hook's run ends and its deadline passes, reads treat the Hook
+as absent and its token can be reused. Without metadata retention, the expired
+`workflow_hooks` row remains until the token is reused.
 
 ## Kubernetes
 

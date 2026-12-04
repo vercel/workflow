@@ -95,6 +95,16 @@ if (process.env.NEXT_RUNTIME !== "edge") {
 }
 ```
 
+## Retention sweep
+
+`dataRetentionDays` and `metadataRetentionDays` (`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`, `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`) are enforced by a sweep (`src/retention-sweep.ts`), a Graphile task named by the base job prefix (`${jobPrefix}retention_sweep`, without the deployment) that Graphile Worker's cron adds every 5 minutes. The cron records each tick in `_private_known_crontabs`, so one job is added per tick however many runners share the database, and any runner of the app with retention set claims it. Nothing is registered when both are unset.
+
+A finished run's age is `now() - completed_at` on the database clock. The sweep first deletes the runs past the metadata retention, oldest first, in transactions of 100: it locks the run rows (`FOR UPDATE SKIP LOCKED`), deletes every row keyed by them, then the runs. Locking the run first is what the late-write guards rely on, as for the zero-retention purge: they take the run's row lock, so they wait for the deletion and then find no run. A run with a hook whose `token_retention_until` has not passed is skipped: a hook whose run row is gone reads as owned by a live run and would hold its token forever. Then it deletes the data of runs past the data retention with `purgeRunUserData`, the zero-retention purge, which leaves the rows and stamps `expired_at`. A data retention at or above the metadata retention is not swept for on its own.
+
+Each sweep stops starting batches after a minute and leaves the rest to the next tick. Two sweeps running at once (a tick that outlasts the next one) split the work: the deletion skips locked runs and the data deletion is idempotent. A deadlock with a late write skips the batch until the next tick.
+
+The scope is the runs the app created: stamped with the base prefix, or with the base prefix and the run's own deployment ID (a pinned deployment's effective prefix), plus unstamped runs. Two partial indexes on `completed_at` (migration 0035) serve the two scans: one over finished runs, one over finished runs whose data is still there, so neither scan grows with the runs already handled.
+
 ## Crash recovery
 
 graphile-worker 0.16 sets a job's `locked_at` once, when a worker claims it, and only resets locks older than a fixed 4 hours. On its own, a worker that dies mid-delivery would keep its job locked for 4 hours, and a healthy delivery that runs longer than that would be reset and delivered twice.
