@@ -108,7 +108,25 @@ export async function POST(request: Request) {
 }
 ```
 
-`hook` takes:
+`hook` also accepts a synchronous factory called once with the SDK-minted candidate `runId`, before any run or queue write. Use it to derive a run-scoped token or metadata without choosing the run ID:
+
+```typescript
+import { start } from "workflow/api";
+import { processOrder } from "./workflows/process-order";
+
+export function startOrder(orderId: string) {
+  return start(processOrder, [orderId], {
+    hook: ({ runId }) => ({
+      token: `run:${runId}`,
+      metadata: { orderId, runId },
+    }),
+  });
+}
+```
+
+A token derived from `runId` is unique to that start. Use a token from your domain, such as `order:${orderId}`, to deduplicate separate calls. A factory must return options synchronously; a thrown error or invalid options fail before anything is published.
+
+`hook` takes these options, either directly or from the factory:
 
 | Option | Description |
 | --- | --- |
@@ -116,9 +134,10 @@ export async function POST(request: Request) {
 | `metadata` | Optional. Stored on the start Hook, with the same serialization as [`createHook({ metadata })`](/docs/api-reference/workflow/create-hook). [`getHookByToken()`](/docs/api-reference/workflow-api/get-hook-by-token) returns it. |
 | `minRetention` | Optional. Keeps the token unavailable until at least this time, even after the run ends. Accepts the same duration string, milliseconds, or `Date` as [`createHook({ minRetention })`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends); a duration counts from `start()`. No default: without it, the token is released when the run ends. |
 
-`hook` was called `experimental_hook`, and `minRetention` was called `experimental_minRetention`, before they became stable. The old names still work as deprecated aliases. Passing both `hook` and `experimental_hook` throws unless they are the same object, and passing both retention names throws unless they are equal.
+`hook` was called `experimental_hook`, and `minRetention` was called `experimental_minRetention`, before they became stable. The old names still work as deprecated aliases. Passing both `hook` and `experimental_hook` throws unless they are the same object or factory, and passing both retention names throws unless they are equal.
 
 * Exactly one run owns the token. A duplicate throws [`HookConflictError`](/docs/api-reference/workflow-errors/hook-conflict-error) with the owner's `conflictingRunId`. The duplicate never becomes a run, and none of its code runs.
+* On an eligible inline delivery, the held message's handler admits the candidate before running its code. The caller still confirms admission before returning or reading stream arguments. Other deliveries use the queue; the same admission and token rules apply.
 * The start Hook exists from the moment the run is admitted, so [`resumeHook(token, payload)`](/docs/api-reference/workflow-api/resume-hook) works right away, even before the run starts executing. Payloads resumed before the workflow opens the Hook are kept and delivered in order once it does.
 * In the workflow, `createHook({ token })` with the same token returns a handle bound to the start Hook. It doesn't register a new Hook, so it adds no step, and `getConflict()` resolves `null`. Set `metadata` and `minRetention` on `start({ hook })`; a start Hook can't be a webhook or force-claim its token. Passing any of `metadata`, `minRetention`, `isWebhook` or `experimental_force` to that `createHook()` throws. If the workflow never opens the Hook, the token is only an idempotency key: the run completes normally and unread payloads are left unread.
 * The start Hook follows the ordinary Hook lifecycle. The token is released when the run ends, or once `minRetention` has passed if that is later. Disposing the start Hook releases it at once; see [Take care with the start Hook's lifecycle](#take-care-with-the-start-hooks-lifecycle). On a World without Hook retention, `minRetention` makes `start()` throw.
@@ -274,7 +293,7 @@ The run is queued for the flow route instead when any of these is true:
 * A step the workflow can call isn't registered in the route's process, or the run uses the QuickJS engine (`WORKFLOW_VM=quickjs`) and the route doesn't bundle it. With Next.js, a route that imports a workflow has its steps; QuickJS stays in the flow route.
 * The run targets another deployment (`deploymentId`), or its data lives in a region other than the route's.
 * The request has already claimed its inline delivery attempt, or the platform cannot provide a stable request context.
-* `start()` runs inside a workflow, a step or another orchestrator delivery (including a lifecycle callback), or it's a dynamic workflow, an `experimental_hook` start, or passes its own `world`.
+* `start()` runs inside a workflow, a step or another orchestrator delivery (including a lifecycle callback), or it's a dynamic workflow, or passes a `world` other than the configured World.
 * `WORKFLOW_INLINE_DELIVERY` is unset or has any value other than `1`. Setting it to `0` at runtime disables inline delivery in an opted-in build; rebuild without the opt-in to remove the extra bundled code.
 
 Things to know:

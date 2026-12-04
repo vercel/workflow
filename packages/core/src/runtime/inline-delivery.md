@@ -51,9 +51,26 @@ A spec 8 turbo delivery sends an explicit continuation without `runInput`, so
 the full flow route loads the persisted log and observes completed steps; see
 `spec8/turbo-mode.md`.
 
-Run creation remains concurrent with enqueueing; the held delivery uses the
-existing resilient-start input path. See `resilient-start.md`. Skipping
-`run_created` is a separate experiment, not part of this opt-in.
+Ordinary run creation remains concurrent with enqueueing; the held delivery
+uses the existing resilient-start input path. For an atomic start Hook, the
+caller publishes the candidate before admission. If it gets a hold, the handler
+can deliver its confirmed `run_started` result or Hook conflict directly to
+`start()` over the held delivery's context. The caller can return or throw as
+soon as it receives that decision, while the delivery still owns its lease.
+For queued deliveries, or when the held delivery ends or takes more than one
+second to report a decision, the caller confirms with `run_created`. Both
+writes replay the same admission decision for that candidate.
+
+Admission precedes step execution on both engines. Stream arguments begin
+flushing as soon as the caller has confirmed acceptance. On a held spec 9 first
+delivery, Node replay preparation overlaps the admission request. It compiles
+scripts and prepares the input bytes without evaluating code or reviving
+values. A held send, its plain fallback, and a later re-publication after an
+uncertain send use one candidate idempotency key. See `resilient-start.md`.
+
+A start Hook factory receives the SDK-minted candidate run ID synchronously,
+once, before serialization or publication. It can derive the token and Hook
+metadata without replacing that run ID. Factory failures publish nothing.
 
 Preparation during the hold round trip only warms caches. It writes no events
 and starts no steps. `WORKFLOW_INLINE_SPECULATION=0` disables that preparation.

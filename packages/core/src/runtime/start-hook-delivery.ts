@@ -8,6 +8,7 @@ import {
 import type { RunInput, WorkflowRun } from '@workflow/world';
 import { runtimeLogger } from '../logger.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
+import { reportInlineStartAdmission } from './inline-delivery-context.js';
 
 /**
  * Whether a delivery may take the turbo fast path for this `runInput`. The
@@ -47,6 +48,9 @@ export function ackRefusedStartHookCandidate(
       'Start Hook candidate refused: another run owns the token, skipping',
       { workflowRunId: runId, conflictingRunId: err.conflictingRunId }
     );
+    if (err.conflictingRunId) {
+      reportInlineStartAdmission(runId, err);
+    }
     return true;
   }
   if (

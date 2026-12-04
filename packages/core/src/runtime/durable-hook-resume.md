@@ -32,6 +32,15 @@ Because the event is committed before the wake exists, a disposal or run
 completion racing the queue delivery cannot erase a resume the caller was told
 succeeded: the delivery replays the committed event from the log.
 
+Inline entry loading may overlap the durable write after the deployment and
+region checks establish that the destination can run here. Loading is bounded
+and only registers code; it neither claims the request's inline attempt nor
+publishes a wake. After the write commits, the producer awaits entry readiness
+and repeats the delivery gates before requesting a hold. Known deployment or
+region mismatches publish normally without loading an entry. The resume TTR
+publish boundary is stamped at the first actual send, keeping entry waiting in
+producer preparation and retries in queue delivery.
+
 - `ResumedHook.resilientResume` remains on the type for source compatibility
   and is no longer set. The internal `resumeHookDurable()` entry point is
   removed; `resumeHook()` itself now provides the durable guarantee.

@@ -86,4 +86,8 @@ The [[packages/core/src/runtime/inline-orchestrator.test.ts|inline eligibility t
 
 The [[packages/core/e2e/route-bundle-isolation.test.ts|route isolation suite]] builds with the opt-in disabled and enabled. The [[packages/core/e2e/e2e-inline-start.test.ts|Vercel hold suite]] requires actual held deliveries in CI and exercises parallel and sequential top-level callers through real HTTP requests, using host request IDs to verify the request boundary. The [[packages/core/e2e/inline-status-route.test.ts|status-route checks]] run after package builds because they import the workbench's public Workflow entry points.
 
+The [[packages/core/src/runtime/start-hook-inline.test.ts|held atomic start tests]] use real Local World admission and the normal orchestrator handler to cover admission races, untouched stream inputs before caller confirmation, refused candidates, and keyed send recovery across both runtime specs. The [[packages/core/src/runtime/start-hook.test.ts|start Hook API tests]] cover synchronous run-ID factory validation and metadata.
+
+The hosted inline-start benchmark compares queued and held starts, with and without atomic Hooks, and requires matching host request IDs for inline execution when measuring time to first step.
+
 The start and hook-resume fixture routes are pinned to the same region in [[workbench/nextjs-turbopack/vercel.json|the workbench configuration]]. This makes the strict resume test exercise inline delivery; the eligibility tests cover the queued fallback for another region.
