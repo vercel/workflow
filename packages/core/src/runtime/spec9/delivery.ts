@@ -196,6 +196,7 @@ import {
   requireLoadSnapshot,
   worldErrorSpanAttributes,
 } from './in-band-writer.js';
+import { InlineStartBackoff } from './inline-start-backoff.js';
 import {
   getOrchestratorFeedPollIntervalMs,
   getOrchestratorPollIntervalMs,
@@ -2393,10 +2394,9 @@ async function runDelivery(
       outcome: PromiseSettledResult<Awaited<ReturnType<typeof executeStep>>>;
     };
     const inFlight = new Map<string, Promise<void>>();
-    // Every step whose body this delivery started. A body can
-    // settle while a pass replays, before its outcome is
-    // folded in, and that pass must not read the step as an
-    // unfinished inline step to run again.
+    // Inline starts handled here, including bodies whose outcomes are not
+    // yet folded in. Only a refused start leaves this set, at backoff expiry;
+    // a claimed body must never be started twice by this delivery.
     const ranInline = new Set<string>();
     // Inline steps whose retry moved to the background, with
     // the attempt whose `step_retrying` moved it. Marked when
@@ -2496,10 +2496,10 @@ async function runDelivery(
         creationsInFlight.delete(inFlightCreation)
       );
     };
-    // The longest backoff of the inline starts this delivery
-    // had refused for load. Once every body has settled the
-    // delivery defers the run by it.
-    let throttledSeconds: number | undefined;
+    const startBackoff = new InlineStartBackoff();
+    // A refused creation must retry the same serialized arguments even if
+    // another workflow branch mutates the object passed to that call.
+    const refusedStartInputs = new Map<string, SerializedData>();
     const pendingAbsorbs: Array<Parameters<typeof absorbWrite>[0]> = [];
     const pendingFeedEvents: Event[] = [];
     let liveFeed: LiveLogFeed | undefined;
@@ -2562,10 +2562,14 @@ async function runDelivery(
         return;
       }
       const timer = log ? nextTimerAt(log.events) : {};
-      const delayMs =
-        timer.nextTimerAtMs === undefined
-          ? undefined
-          : Math.max(0, timer.nextTimerAtMs - Date.now());
+      const nextRetryAtMs = startBackoff.nextRetryAtMs();
+      const dueAtMs = Math.min(
+        timer.nextTimerAtMs ?? Infinity,
+        nextRetryAtMs ?? Infinity
+      );
+      const delayMs = Number.isFinite(dueAtMs)
+        ? Math.max(0, dueAtMs - Date.now())
+        : undefined;
       let handle: ReturnType<typeof setTimeout> | undefined;
       await new Promise<void>((resolve) => {
         progressWaiter = resolve;
@@ -3997,6 +4001,7 @@ async function runDelivery(
       | { type: 'reload-full' }
       | { type: 'continue'; retainSession: boolean }
     > {
+      for (const id of startBackoff.releaseDue()) ranInline.delete(id);
       const compression =
         (run.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION;
       const hasAttributes = suspension.attributeCount > 0;
@@ -4039,7 +4044,9 @@ async function runDelivery(
         ? Math.max(0, getMaxInlineSteps() - gateRunnable.length - inFlight.size)
         : 0;
       const gateNewSteps = suspension.items.flatMap((item) =>
-        item.type === 'step' && !item.hasCreatedEvent
+        item.type === 'step' &&
+        !item.hasCreatedEvent &&
+        !startBackoff.has(item.correlationId)
           ? [item.correlationId]
           : []
       );
@@ -4246,6 +4253,8 @@ async function runDelivery(
       let deferAbsorbs = false;
       const plan = await planStepsAndWaits({
         suspension,
+        deferredStepIds: startBackoff,
+        preparedInputs: refusedStartInputs,
         run,
         writer,
         onCommitted: (result) => {
@@ -4701,6 +4710,11 @@ async function runDelivery(
         throw trailingCreationFailure;
       }
       flushPending();
+      const remainingBackoff = startBackoff.remainingSeconds();
+      if (remainingBackoff !== undefined) {
+        if (log) await armTimers(log.events);
+        return { type: 'return', result: { timeoutSeconds: remainingBackoff } };
+      }
       const wroteSomething =
         created.createdSteps.length > 0 ||
         created.createdWaits.length > 0 ||
@@ -4955,6 +4969,8 @@ async function runDelivery(
         // of this delivery's own writes) would only cost the
         // workflow a pass with nothing new to act on.
         while (true) {
+          const retryAtMs = startBackoff.nextRetryAtMs();
+          if (retryAtMs !== undefined && retryAtMs <= Date.now()) break;
           await waitForProgress();
           if (settledInline.length > 0) break;
           if (runAheadFailure !== undefined) break;
@@ -5007,12 +5023,13 @@ async function runDelivery(
           return { type: 'return', result: undefined };
         }
         if (result.type === 'throttled') {
-          throttledSeconds = Math.max(
-            throttledSeconds ?? 0,
-            result.timeoutSeconds
-          );
+          startBackoff.defer(step.correlationId, result.timeoutSeconds);
+          if (step.input !== undefined) {
+            refusedStartInputs.set(step.correlationId, step.input);
+          }
           continue;
         }
+        refusedStartInputs.delete(step.correlationId);
         if (result.type === 'retry') {
           // The retry moves to the background: this is the
           // step's first message, carrying the next attempt.
@@ -5073,14 +5090,11 @@ async function runDelivery(
           reload = true;
         }
       }
-      if (throttledSeconds !== undefined) {
-        // Every sibling still running settles and is acted on
-        // first (a retry's message goes out now), then the
-        // run is deferred by the longest backoff.
-        if (inFlight.size > 0) return awaitInlineProgress(run);
+      const remainingBackoff = startBackoff.remainingSeconds();
+      if (remainingBackoff !== undefined && inFlight.size === 0) {
         return {
           type: 'return',
-          result: { timeoutSeconds: throttledSeconds },
+          result: { timeoutSeconds: remainingBackoff },
         };
       }
       if (pendingStreamOps && inFlight.size === 0) {
