@@ -1,7 +1,11 @@
 import { TERMINAL_WORKFLOW_RUN_STATUSES } from '@workflow/world';
 import { inArray, type SQL, sql } from 'drizzle-orm';
-import { type PostgresWorldConfig, resolveJobPrefix } from './config.js';
-import { type Drizzle, Schema } from './drizzle/index.js';
+import {
+  type PostgresWorldConfig,
+  resolveJobPrefix,
+  UNPINNED_DEPLOYMENT_ID,
+} from './config.js';
+import { type Drizzle, type DrizzleHandle, Schema } from './drizzle/index.js';
 import { isTransientLockFailure, purgeRunUserData } from './retention.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -134,6 +138,42 @@ export interface RetentionSweepOptions {
   batchSize?: number;
   /** `Date.now()` at which no further batch is started. */
   deadline?: number;
+  /**
+   * How long a swept run's tombstone (`workflow_swept_runs`) is kept before
+   * the sweep deletes it. It must outlive anything that can still arrive
+   * for the run: `createWorld` passes {@link graphileJobLifetimeMs} of its
+   * jobs. Unset, tombstones are kept.
+   */
+  tombstoneRetentionMs?: number;
+}
+
+/**
+ * The longest a Graphile job can wait to be delivered again, from its first
+ * attempt to its last: Graphile Worker waits `exp(min(attempt, 10))` seconds
+ * after a failed attempt, and a job has `maxAttempts`. Plus a day, for a
+ * locked job whose worker died (Graphile Worker releases it after 4 hours)
+ * and for one delayed when it was added.
+ */
+export function graphileJobLifetimeMs(maxAttempts: number): number {
+  let seconds = 0;
+  for (let attempt = 1; attempt < maxAttempts; attempt++) {
+    seconds += Math.exp(Math.min(attempt, 10));
+  }
+  return Math.ceil(seconds * 1000) + DAY_MS;
+}
+
+/**
+ * Whether the retention sweep deleted run `runId`. Run ids are never reused,
+ * so a tombstone means the run existed, finished, and was deleted.
+ */
+export async function wasSwept(
+  drizzle: DrizzleHandle,
+  runId: string
+): Promise<boolean> {
+  const { rows } = await drizzle.execute(
+    sql`SELECT 1 FROM ${Schema.sweptRuns} WHERE run_id = ${runId}`
+  );
+  return rows.length > 0;
 }
 
 /**
@@ -144,11 +184,13 @@ export interface RetentionSweepOptions {
  * `completed_at` on the database clock, so processes whose clocks disagree
  * still agree on what is due.
  *
- * The scope is the runs this app created: those stamped with `jobPrefix`, or
- * with `jobPrefix` and their own deployment ID (a pinned deployment's
- * effective prefix), plus runs with no prefix, which predate the stamp and
- * belong to no app in particular. Apps sharing a database with distinct
- * prefixes therefore keep their own retention.
+ * The scope is the runs this app created, those stamped with `jobPrefix` as
+ * their `app_prefix`. Apps sharing a database with distinct prefixes
+ * therefore keep their own retention. A run created before that stamp
+ * existed is scoped by its `job_prefix` instead (see `inScope`).
+ *
+ * Each deleted run leaves a tombstone, kept for `tombstoneRetentionMs`, and
+ * the sweep deletes the tombstones older than that.
  *
  * Several sweeps can run at once (a tick that outlasts the next one): the
  * deletions skip runs another transaction holds, and the data deletion is
@@ -161,6 +203,7 @@ export async function sweepRetention(
   {
     batchSize = RETENTION_SWEEP_BATCH_SIZE,
     deadline = Date.now() + RETENTION_SWEEP_BUDGET_MS,
+    tombstoneRetentionMs,
   }: RetentionSweepOptions = {}
 ): Promise<RetentionSweepResult> {
   const result: RetentionSweepResult = {
@@ -202,6 +245,13 @@ export async function sweepRetention(
       }
       return runIds.length;
     });
+    if (!result.complete) return result;
+  }
+
+  if (tombstoneRetentionMs !== undefined) {
+    result.complete = await inBatches(batchSize, deadline, () =>
+      deleteTombstoneBatch(drizzle, tombstoneRetentionMs, batchSize)
+    );
   }
 
   return result;
@@ -237,9 +287,23 @@ async function deleteRunData(
   }
 }
 
-/** A run of the app whose base job prefix is `jobPrefix` (see `sweepRetention`). */
+/**
+ * A run of the app whose base job prefix is `jobPrefix` (see `sweepRetention`):
+ * stamped with it as its `app_prefix`.
+ *
+ * A run created before `app_prefix` existed is matched by its `job_prefix`,
+ * the effective prefix of the World that created it: `jobPrefix`, or
+ * `jobPrefix` and the run's deployment ID (a pinned deployment's prefix).
+ * The second form is not matched for the unpinned deployment ID: an unpinned
+ * World with the distinct prefix `${jobPrefix}postgres_` records that
+ * deployment ID too, and its runs are not this app's. A run with no prefix at
+ * all predates both stamps and belongs to no app in particular.
+ */
 function inScope(jobPrefix: string): SQL {
-  return sql`(r.job_prefix IS NULL OR r.job_prefix = ${jobPrefix} OR r.job_prefix = ${jobPrefix} || r.deployment_id || '_')`;
+  return sql`(r.app_prefix = ${jobPrefix} OR (r.app_prefix IS NULL AND (
+    r.job_prefix IS NULL
+    OR r.job_prefix = ${jobPrefix}
+    OR (r.deployment_id <> ${UNPINNED_DEPLOYMENT_ID} AND r.job_prefix = ${jobPrefix} || r.deployment_id || '_'))))`;
 }
 
 /** Finished more than `retentionMs` ago, by the database clock. */
@@ -286,6 +350,10 @@ async function selectRunsWithDataDue(
  * is kept until that passes: a hook's token is held while its run is not
  * finished, and with the run row gone the hook would read as belonging to a
  * live run and hold its token forever. The hooks go together with the run.
+ *
+ * Each run leaves a tombstone in `workflow_swept_runs`, in the same
+ * transaction, which refuses what can still arrive for it once its row is
+ * gone (see `wasSwept`, the resilient start and the streamer).
  */
 async function deleteRunBatch(
   drizzle: Drizzle,
@@ -320,7 +388,12 @@ async function deleteRunBatch(
         startHookAdmissions,
         runDeliveryLeases,
         runs,
+        sweptRuns,
       } = Schema;
+      await tx
+        .insert(sweptRuns)
+        .values(runIds.map((runId) => ({ runId })))
+        .onConflictDoNothing();
       // Every table keyed by run is indexed on `run_id` (or leads its
       // primary key with it). Stream chunks written before migration 0003
       // have no `run_id` and are not reached.
@@ -351,6 +424,25 @@ async function deleteRunBatch(
 }
 
 /**
+ * Delete up to `limit` tombstones older than `retentionMs`, of every app:
+ * each World keeps them the same time. Returns how many.
+ */
+async function deleteTombstoneBatch(
+  drizzle: Drizzle,
+  retentionMs: number,
+  limit: number
+): Promise<number> {
+  const { rowCount } = await drizzle.execute(sql`
+    DELETE FROM ${Schema.sweptRuns} WHERE run_id IN (
+      SELECT run_id FROM ${Schema.sweptRuns}
+      WHERE swept_at < now() - make_interval(secs => ${retentionMs / 1000}::double precision)
+      ORDER BY swept_at
+      LIMIT ${limit}
+      FOR UPDATE SKIP LOCKED)`);
+  return rowCount ?? 0;
+}
+
+/**
  * The retention sweep's Graphile task handler (see `retentionSweepTask`).
  * Throws when a sweep fails, so Graphile Worker logs the failure; the next
  * tick sweeps again either way.
@@ -358,10 +450,11 @@ async function deleteRunBatch(
 export function createRetentionSweepTask(
   drizzle: Drizzle,
   policy: RetentionPolicy,
-  jobPrefix: string
+  jobPrefix: string,
+  options: Pick<RetentionSweepOptions, 'tombstoneRetentionMs'> = {}
 ) {
   return async (): Promise<void> => {
-    const result = await sweepRetention(drizzle, policy, jobPrefix);
+    const result = await sweepRetention(drizzle, policy, jobPrefix, options);
     if (
       (result.dataDeleted > 0 || result.runsDeleted > 0 || !result.complete) &&
       process.env.WORKFLOW_JSON_MODE !== '1'

@@ -68,6 +68,7 @@ import { MessageData } from './message.js';
 import { createPurgeBackstopTask, worldPurgeTask } from './retention.js';
 import {
   createRetentionSweepTask,
+  graphileJobLifetimeMs,
   RETENTION_SWEEP_CRON,
   resolveRetentionPolicy,
   worldRetentionSweepTask,
@@ -1759,7 +1760,14 @@ export function createQueue(
       taskList[retentionSweepTask] = createRetentionSweepTask(
         createClient(pool),
         retentionPolicy,
-        resolveJobPrefix({ jobPrefix: config.jobPrefix })
+        resolveJobPrefix({ jobPrefix: config.jobPrefix }),
+        // A swept run's tombstone outlives every job that can still carry
+        // the run's start, all of which have at most this many attempts.
+        {
+          tombstoneRetentionMs: graphileJobLifetimeMs(
+            MAX_GRAPHILE_JOB_ATTEMPTS
+          ),
+        }
       );
     }
 

@@ -587,9 +587,11 @@ A sweep enforces them every 5 minutes, on Graphile Worker's cron. One sweep runs
 - A process with [`WORKFLOW_POSTGRES_SKIP_WORKERS`](#workflow_postgres_skip_workers) doesn't sweep, and nothing is swept while no process with workers is running, such as a Kubernetes release scaled to zero. A missed tick isn't made up, but the next sweep deletes everything due by then.
 - Each app sweeps only the runs it created (stamped with its job prefix), plus runs created by versions before the stamp, so apps sharing a database keep their own retention.
 
+A deleted run leaves a tombstone, its ID and when it was deleted, so that nothing still on its way to the run can create it again or write to its streams: a start still queued is dropped. Tombstones are deleted after about 17 days, once no queued job of the run can still be retried.
+
 A sweep deletes at most a minute's worth of runs, in batches of 100, and leaves the rest to the next one. The first sweep after turning retention on for a large database works off the backlog over several ticks. Deleted rows free their space for reuse after Postgres vacuums the tables, which autovacuum does on its own. They don't shrink the files on disk.
 
-The sweep finds due runs through two indexes on `workflow_runs.completed_at`, added by migration `0035_add_run_retention_indexes`. Building them blocks writes to `workflow_runs` until they're built, which on a large table can take a while. To avoid that, build them first with `CREATE INDEX CONCURRENTLY`, as the migration file describes, and then migrate.
+The sweep finds due runs through two indexes on `workflow_runs.completed_at`, added by migration `0035_add_run_retention`. Building them blocks writes to `workflow_runs` until they're built, which on a large table can take a while. To avoid that, build them first with `CREATE INDEX CONCURRENTLY`, as the migration file describes, and then migrate.
 
 ### Queue consumers other than the Workflow SDK
 

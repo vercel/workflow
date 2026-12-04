@@ -357,9 +357,13 @@ A sweep (`src/retention-sweep.ts`) enforces them every 5 minutes on Graphile
 Worker's cron, which adds one job per tick for every process sharing the
 database. Any process of the app with workers and retention set claims it, so
 set the same values on all of them. Each app sweeps only the runs stamped with
-its job prefix, and runs with no prefix. Migration 0035 adds the two partial
-indexes on `workflow_runs.completed_at` the sweep scans; on a large table,
-build them with `CREATE INDEX CONCURRENTLY` first, as the migration describes.
+its job prefix, and runs with no prefix. A deleted run leaves a tombstone in
+`workflow_swept_runs`, so that a start still queued for it cannot create it
+again and a stream producer still open cannot write to it; tombstones are
+deleted after about 17 days. Migration 0035 adds the app stamp, the tombstone
+table and the two partial indexes on `workflow_runs.completed_at` the sweep
+scans; on a large table, build the indexes with `CREATE INDEX CONCURRENTLY`
+first, as the migration describes.
 
 After a retained Hook's run ends and its deadline passes, reads treat the Hook
 as absent and its token can be reused. Without metadata retention, the expired

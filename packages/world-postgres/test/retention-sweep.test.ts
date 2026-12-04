@@ -1,6 +1,10 @@
 import { execSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
+import {
+  EntityConflictError,
+  WorkflowRunNotFoundError,
+} from '@workflow/errors';
 import { ulid } from 'ulid';
 import {
   afterAll,
@@ -11,6 +15,7 @@ import {
   it,
   test,
 } from 'vitest';
+import { UNPINNED_DEPLOYMENT_ID } from '../src/config.js';
 import { createClient } from '../src/drizzle/index.js';
 import { createWorld } from '../src/index.js';
 import { retentionSweepTask, sweepRetention } from '../src/retention-sweep.js';
@@ -67,7 +72,7 @@ describe('retention sweep', () => {
 
   beforeEach(async () => {
     await pool.query(
-      `TRUNCATE TABLE ${RUN_TABLES.map(([t]) => `workflow.${t}`).join(', ')} RESTART IDENTITY CASCADE`
+      `TRUNCATE TABLE ${[...RUN_TABLES.map(([t]) => t), 'workflow_swept_runs'].map((t) => `workflow.${t}`).join(', ')} RESTART IDENTITY CASCADE`
     );
   });
 
@@ -86,11 +91,15 @@ describe('retention sweep', () => {
     finish = true,
     finishedAgoMs = 0,
     jobPrefix,
+    appPrefix,
+    deploymentId,
     tokenRetentionUntil,
   }: {
     finish?: boolean;
     finishedAgoMs?: number;
     jobPrefix?: string;
+    appPrefix?: string;
+    deploymentId?: string;
     tokenRetentionUntil?: Date;
   } = {}) {
     const created = await events.create(null, {
@@ -166,7 +175,19 @@ describe('retention sweep', () => {
         [runId, jobPrefix]
       );
     }
-    return { runId, token };
+    if (appPrefix !== undefined) {
+      await pool.query(
+        'UPDATE workflow.workflow_runs SET app_prefix = $2 WHERE id = $1',
+        [runId, appPrefix]
+      );
+    }
+    if (deploymentId !== undefined) {
+      await pool.query(
+        'UPDATE workflow.workflow_runs SET deployment_id = $2 WHERE id = $1',
+        [runId, deploymentId]
+      );
+    }
+    return { runId, streamId: `stream-${runId}`, token };
   }
 
   async function rowCounts(runId: string): Promise<Record<string, number>> {
@@ -340,14 +361,89 @@ describe('retention sweep', () => {
         finishedAgoMs: 2 * DAY_MS,
         jobPrefix: 'app_x_',
       });
+      // An unpinned app whose prefix is this one's plus the unpinned
+      // deployment ID: its runs read as `app_` + deployment ID + `_`.
+      const unpinnedAlias = await seedRun({
+        finishedAgoMs: 2 * DAY_MS,
+        jobPrefix: `app_${UNPINNED_DEPLOYMENT_ID}_`,
+        deploymentId: UNPINNED_DEPLOYMENT_ID,
+      });
+      // Stamped with its app: a pinned deployment's run that targets another
+      // deployment, which its `job_prefix` alone does not tell apart.
+      const ownTargeted = await seedRun({
+        finishedAgoMs: 2 * DAY_MS,
+        jobPrefix: 'app_v1_',
+        appPrefix: 'app_',
+        deploymentId: 'v2',
+      });
+      const otherStamped = await seedRun({
+        finishedAgoMs: 2 * DAY_MS,
+        jobPrefix: 'app_',
+        appPrefix: 'other_',
+      });
 
       await sweepRetention(drizzle, { metadataRetentionMs: DAY_MS }, 'app_');
 
       expect((await rowCounts(own.runId)).workflow_runs).toBe(0);
       expect((await rowCounts(ownPinned.runId)).workflow_runs).toBe(0);
       expect((await rowCounts(unstamped.runId)).workflow_runs).toBe(0);
+      expect((await rowCounts(ownTargeted.runId)).workflow_runs).toBe(0);
       expect((await rowCounts(other.runId)).workflow_runs).toBe(1);
       expect((await rowCounts(longer.runId)).workflow_runs).toBe(1);
+      expect((await rowCounts(unpinnedAlias.runId)).workflow_runs).toBe(1);
+      expect((await rowCounts(otherStamped.runId)).workflow_runs).toBe(1);
+    });
+
+    it("keeps the data of an unpinned app whose prefix extends this one's by the unpinned deployment ID", async () => {
+      const own = await seedRun({
+        finishedAgoMs: 2 * DAY_MS,
+        jobPrefix: 'app_',
+      });
+      const unpinnedAlias = await seedRun({
+        finishedAgoMs: 2 * DAY_MS,
+        jobPrefix: `app_${UNPINNED_DEPLOYMENT_ID}_`,
+        deploymentId: UNPINNED_DEPLOYMENT_ID,
+      });
+
+      await sweepRetention(drizzle, { dataRetentionMs: DAY_MS }, 'app_');
+
+      expect((await runs.get(own.runId)).expiredAt).toBeInstanceOf(Date);
+      expect((await runs.get(unpinnedAlias.runId)).expiredAt).toBeUndefined();
+    });
+
+    it("stamps a pinned World's runs with its base prefix, through both creation paths", async () => {
+      const world = createWorld({
+        pool,
+        jobPrefix: 'app_',
+        deploymentId: 'v1',
+      });
+      const created = `wrun_${ulid()}`;
+      const resilient = `wrun_${ulid()}`;
+      const runInput = {
+        deploymentId: 'v2',
+        workflowName: 'retention-sweep-workflow',
+        input: new Uint8Array([1]),
+      };
+      try {
+        await world.events.create(created, {
+          eventType: 'run_created',
+          eventData: runInput,
+        });
+        await world.events.create(resilient, {
+          eventType: 'run_started',
+          eventData: runInput,
+        });
+      } finally {
+        await world.close();
+      }
+      const { rows } = await pool.query(
+        'SELECT job_prefix, app_prefix FROM workflow.workflow_runs WHERE id = ANY($1)',
+        [[created, resilient]]
+      );
+      expect(rows).toEqual([
+        { job_prefix: 'app_v1_', app_prefix: 'app_' },
+        { job_prefix: 'app_v1_', app_prefix: 'app_' },
+      ]);
     });
 
     it('finds due runs through its partial index', async () => {
@@ -371,6 +467,170 @@ describe('retention sweep', () => {
         await client.query('ROLLBACK');
         client.release();
       }
+    });
+  });
+
+  describe('swept runs', () => {
+    const runInput = {
+      deploymentId: 'deployment-1',
+      workflowName: 'retention-sweep-workflow',
+      input: new Uint8Array([1, 2, 3]),
+    };
+
+    it('refuses a queued start that would create a deleted run again', async () => {
+      const cancelled = await seedRun({ finish: false });
+      await events.create(cancelled.runId, { eventType: 'run_cancelled' });
+      await pool.query(
+        `UPDATE workflow.workflow_runs
+            SET completed_at = now() - interval '2 days'
+          WHERE id = $1`,
+        [cancelled.runId]
+      );
+      await sweepRetention(
+        drizzle,
+        { metadataRetentionMs: DAY_MS },
+        'workflow_'
+      );
+      expect(total(await rowCounts(cancelled.runId))).toBe(0);
+
+      // The run's kickoff, delivered after the sweep: `run_started` with the
+      // run's input, the resilient start.
+      await expect(
+        events.create(cancelled.runId, {
+          eventType: 'run_started',
+          eventData: runInput,
+        })
+      ).rejects.toThrow(WorkflowRunNotFoundError);
+      await expect(
+        events.create(cancelled.runId, {
+          eventType: 'run_created',
+          eventData: runInput,
+        })
+      ).rejects.toThrow(EntityConflictError);
+      expect(total(await rowCounts(cancelled.runId))).toBe(0);
+
+      // A run that was never there is still created from its kickoff.
+      const fresh = `wrun_${ulid()}`;
+      await events.create(fresh, {
+        eventType: 'run_started',
+        eventData: runInput,
+      });
+      expect((await runs.get(fresh)).status).toBe('running');
+    });
+
+    it('refuses stream chunks for a deleted run, written after the sweep or as it commits', async () => {
+      const old = await seedRun({ finishedAgoMs: 2 * DAY_MS, finish: false });
+      await events.create(old.runId, { eventType: 'run_cancelled' });
+      await pool.query(
+        `UPDATE workflow.workflow_runs
+            SET completed_at = now() - interval '2 days'
+          WHERE id = $1`,
+        [old.runId]
+      );
+      const liveStream = `live-${old.runId}`;
+      await streamer.streams.write(old.runId, liveStream, new Uint8Array([1]));
+
+      // A sweep holding the run's lock while a producer still open writes:
+      // the write waits on the lock, then finds no run row.
+      const sweep = await pool.connect();
+      let racing: Promise<void> | undefined;
+      try {
+        await sweep.query('BEGIN');
+        await sweep.query(
+          'SELECT id FROM workflow.workflow_runs WHERE id = $1 FOR UPDATE',
+          [old.runId]
+        );
+        racing = streamer.streams.write(
+          old.runId,
+          liveStream,
+          new Uint8Array([2])
+        );
+        // Give the write time to reach the run's lock.
+        await sleep(500);
+        await sweep.query(
+          'INSERT INTO workflow.workflow_swept_runs(run_id) VALUES ($1)',
+          [old.runId]
+        );
+        await sweep.query(
+          'DELETE FROM workflow.workflow_stream_chunks WHERE run_id = $1',
+          [old.runId]
+        );
+        await sweep.query('DELETE FROM workflow.workflow_runs WHERE id = $1', [
+          old.runId,
+        ]);
+        await sweep.query('COMMIT');
+      } finally {
+        sweep.release();
+      }
+      await racing;
+
+      // And one written well after.
+      await streamer.streams.writeMulti(old.runId, liveStream, [
+        new Uint8Array([3]),
+        new Uint8Array([4]),
+      ]);
+
+      const { rows } = await pool.query(
+        "SELECT count(*)::int AS n FROM workflow.workflow_stream_chunks WHERE run_id = $1 AND data <> ''::bytea",
+        [old.runId]
+      );
+      expect(rows[0].n).toBe(0);
+      expect(
+        (
+          await sweepRetention(
+            drizzle,
+            { metadataRetentionMs: DAY_MS },
+            'workflow_'
+          )
+        ).runsDeleted
+      ).toBe(0);
+
+      // A chunk that reached the table some other way is not served.
+      await pool.query(
+        `INSERT INTO workflow.workflow_stream_chunks(id, stream_id, run_id, data, eof)
+         VALUES ($1, $2, $3, $4, false)`,
+        [`chnk_${ulid()}`, liveStream, old.runId, Buffer.from([5])]
+      );
+      const chunks = await streamer.streams.getChunks(old.runId, liveStream);
+      expect(chunks.data.map((chunk) => [...chunk.data])).toEqual([[]]);
+    });
+
+    it('keeps writing streams of a run with no row that was never swept', async () => {
+      const runId = `wrun_${ulid()}`;
+      const name = `standalone-${runId}`;
+      await streamer.streams.write(runId, name, new Uint8Array([1]));
+      const chunks = await streamer.streams.getChunks(runId, name);
+      expect(chunks.data.map((chunk) => [...chunk.data])).toEqual([[1]]);
+    });
+
+    it('deletes tombstones older than their retention', async () => {
+      const old = await seedRun({ finishedAgoMs: 2 * DAY_MS });
+      const recent = await seedRun({ finishedAgoMs: 2 * DAY_MS });
+      await sweepRetention(
+        drizzle,
+        { metadataRetentionMs: DAY_MS },
+        'workflow_'
+      );
+      await pool.query(
+        `UPDATE workflow.workflow_swept_runs
+            SET swept_at = now() - interval '2 days'
+          WHERE run_id = $1`,
+        [old.runId]
+      );
+
+      await sweepRetention(
+        drizzle,
+        { metadataRetentionMs: DAY_MS },
+        'workflow_',
+        {
+          tombstoneRetentionMs: DAY_MS,
+        }
+      );
+
+      const { rows } = await pool.query(
+        'SELECT run_id FROM workflow.workflow_swept_runs'
+      );
+      expect(rows).toEqual([{ run_id: recent.runId }]);
     });
   });
 

@@ -166,6 +166,17 @@ export const runs = schema.table(
      */
     jobPrefix: varchar('job_prefix'),
     /**
+     * The base `jobPrefix` (without a deployment) of the World that created
+     * the run: the app the run belongs to, and the scope of the retention
+     * sweep (`retention-sweep.ts`) that may delete it. Internal, stripped
+     * from the run returned to callers.
+     *
+     * Null on runs created before this column existed (migration 0035), and
+     * on runs written by storage constructed without a World. The sweep
+     * scopes those by `jobPrefix` instead.
+     */
+    appPrefix: varchar('app_prefix'),
+    /**
      * Whether an orchestrator delivery is owed: set in the transaction of an
      * event that wakes the run (or of `run_started`), cleared when an
      * orchestrator delivery completes. Startup recovery skips a run parked
@@ -196,6 +207,7 @@ export const runs = schema.table(
     > & {
       dynamicWorkflowCode?: SerializedData;
       jobPrefix?: string;
+      appPrefix?: string;
       wakePending?: boolean;
     }
   >,
@@ -499,6 +511,23 @@ export const jobLockHolders = schema.table('workflow_job_lock_holders', {
   workerId: text('worker_id').primaryKey(),
   renewedAt: timestamptz('renewed_at').default(sql`now()`).notNull(),
 });
+
+/**
+ * The runs the retention sweep deleted, by id (`retention-sweep.ts`,
+ * migration 0035). A deleted run's row no longer records that it finished,
+ * so its tombstone is what refuses what could still arrive for it: a queued
+ * start carrying the run's input, which would otherwise create the run
+ * again (resilient start), and stream chunks from a producer still open.
+ * Kept for `RetentionSweepOptions.tombstoneRetentionMs`.
+ */
+export const sweptRuns = schema.table(
+  'workflow_swept_runs',
+  {
+    runId: varchar('run_id').primaryKey(),
+    sweptAt: timestamptz('swept_at').default(sql`now()`).notNull(),
+  },
+  (tb) => [index('workflow_swept_runs_swept_at_idx').on(tb.sweptAt)]
+);
 
 /**
  * Per-run delivery leases (`run-lease.ts`): a run's row exists only while a

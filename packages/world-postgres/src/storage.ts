@@ -119,6 +119,7 @@ import {
   purgeRunUserDataIfZeroRetention,
   scrubStepWriteIfRunPurged,
 } from './retention.js';
+import { wasSwept } from './retention-sweep.js';
 import { announceRunEvents, type RunEventsFeed } from './run-events.js';
 import {
   notifyRunTerminal,
@@ -1093,11 +1094,12 @@ function parseErrorJson(_errorJson: string | null): SerializedData | null {
  */
 function deserializeRunError(run: any): WorkflowRun {
   // Drop any stale legacy-only fields we might still encounter on read, and
-  // the internal `jobPrefix` / `wakePending` columns, which are not part of
+  // the internal `jobPrefix` / `appPrefix` / `wakePending` columns, which are not part of
   // a run.
   const {
     errorStack: _errorStack,
     jobPrefix: _jobPrefix,
+    appPrefix: _appPrefix,
     wakePending: _wakePending,
     ...rest
   } = run;
@@ -1654,6 +1656,13 @@ export function createEventsStorage(
      */
     jobPrefix?: string;
     /**
+     * Stamped on every run this storage creates as its app: the scope of the
+     * retention sweep (`retention-sweep.ts`). `createWorld` passes its base
+     * `jobPrefix`, without the deployment. Omitted, runs are created without
+     * one and the sweep scopes them by `jobPrefix`.
+     */
+    appPrefix?: string;
+    /**
      * The task of the purge backstop a zero-retention run's terminal write
      * adds (see `purgeTask` in retention.ts). `createWorld` passes its
      * `worldPurgeTask`. Omitted, no backstop is added.
@@ -1674,9 +1683,11 @@ export function createEventsStorage(
     rateLimitScope?: string;
   } = {}
 ): Storage['events'] {
-  const { jobPrefix, purgeTask, runEventsFeed, rateLimitScope } = options;
+  const { jobPrefix, appPrefix, purgeTask, runEventsFeed, rateLimitScope } =
+    options;
   const events = createUnfencedEventsStorage(drizzle, {
     jobPrefix,
+    appPrefix,
     purgeTask,
     rateLimitScope,
   });
@@ -1762,6 +1773,7 @@ export function createEventsStorage(
       }
       const inTransaction = createUnfencedEventsStorage(tx, {
         jobPrefix,
+        appPrefix,
         purgeTask,
         rateLimitScope,
         deferTerminal: (terminal) => terminalRuns.push(terminal),
@@ -1907,6 +1919,8 @@ function createUnfencedEventsStorage(
     /** See `createEventsStorage`. */
     jobPrefix?: string;
     /** See `createEventsStorage`. */
+    appPrefix?: string;
+    /** See `createEventsStorage`. */
     purgeTask?: string;
     /** See `DeferredTerminal`. */
     deferTerminal?: (terminal: DeferredTerminal) => void;
@@ -1914,7 +1928,7 @@ function createUnfencedEventsStorage(
     rateLimitScope?: string;
   } = {}
 ): Storage['events'] {
-  const { jobPrefix, purgeTask } = options;
+  const { jobPrefix, appPrefix, purgeTask } = options;
   const rateLimitScope = options.rateLimitScope ?? '';
   const hookRetentionLimitMs = getHookRetentionLimitMs();
   const ulid = monotonicFactory();
@@ -2162,6 +2176,13 @@ function createUnfencedEventsStorage(
             const { deploymentId, workflowName } = runInputData;
             let startHookDecision: StartHookDecision | undefined;
             const createdRun = await drizzle.transaction(async (tx) => {
+              // A run the retention sweep deleted is not created again: its
+              // queued start may outlive it. Read after the run was found
+              // missing, so a sweep that deleted it has committed its
+              // tombstone too. The run reads as not found below.
+              if (await wasSwept(tx, effectiveRunId)) {
+                return undefined;
+              }
               // The queued copy of an atomic start admits its candidate here
               // when it beats the direct `run_created`; both reach the one
               // decision recorded for the candidate.
@@ -2197,6 +2218,7 @@ function createUnfencedEventsStorage(
                   encryptionPublicKey: runInputData.encryptionPublicKey,
                   dynamicWorkflowCode: runInputData.dynamicWorkflowCode,
                   jobPrefix,
+                  appPrefix,
                   startHook:
                     startHook && runStartHook(effectiveRunId, startHook),
                   status: 'pending',
@@ -2565,6 +2587,12 @@ function createUnfencedEventsStorage(
         // otherwise a concurrent writer mistakes it for a legacy run.
         let startHookDecision: StartHookDecision | undefined;
         const created = await drizzle.transaction(async (tx) => {
+          // A run id the retention sweep deleted stays taken.
+          if (await wasSwept(tx, effectiveRunId)) {
+            throw new EntityConflictError(
+              `Workflow run "${effectiveRunId}" already exists`
+            );
+          }
           // Atomic start: decide the candidate in the transaction that
           // creates its run, so the start Hook and the run commit together.
           if (startHook) {
@@ -2628,6 +2656,7 @@ function createUnfencedEventsStorage(
               encryptionPublicKey: eventData.encryptionPublicKey,
               dynamicWorkflowCode: eventData.dynamicWorkflowCode,
               jobPrefix,
+              appPrefix,
               startHook: startHook && runStartHook(effectiveRunId, startHook),
               status: 'pending',
             })

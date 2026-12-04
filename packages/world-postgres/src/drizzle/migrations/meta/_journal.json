@@ -251,7 +251,7 @@
       "idx": 35,
       "version": "7",
       "when": 1790726400000,
-      "tag": "0035_add_run_retention_indexes",
+      "tag": "0035_add_run_retention",
       "breakpoints": true
     }
   ]
