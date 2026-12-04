@@ -182,6 +182,7 @@ A failed step is retried after about a second by default, and:
 - The attempt number is the number of `step_started` events plus one (`getStepMetadata().attempt`); `stepStartedAt` stays the first attempt's time.
 - A queue may deliver early (Vercel Queues waits at most 15 minutes per delivery). The step reads only its latest event and asks for the remaining time without running its body.
 - A step whose next retry would land after its message expires (7 days) fails instead.
+- When steps with one name run out of retries ten times in a run (`WORKFLOW_RETRY_EXHAUSTION_WARNING_THRESHOLD`, `0` off), the run logs one warning suggesting `FatalError` and an idempotency check. `countRetryExhaustionsByStep` in `runtime/retry-exhaustion-warning.ts` counts it from the replayed log on every delivery (both specs and engines): a `step_failed` after at least one `step_retrying` whose last event is a `step_started`, which leaves out a first-attempt `FatalError` and a delivery-cap failure. It is one pass over the log per check, rather than a running count, because the log can be spliced and sorted in place.
 
 A `maxRetries: 0` step whose invocation dies after it started fails rather than running again, so it runs at most once per live owner; a duplicate delivery after a lease expiry can still run it twice. See [`maxRetries: 0` is at most once per live owner](#maxretries-0-is-at-most-once-per-live-owner).
 
