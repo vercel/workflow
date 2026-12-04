@@ -21,9 +21,10 @@ export const REPEATED_STEP_WARNING_MULTIPLIERS = [1, 5, 10] as const;
 const MAX_WARNED_KEYS = 10_000;
 
 /**
- * Cap on runs whose step counts a process keeps between invocations.
- * Dropping a run's counts only costs one full pass over its log on its next
- * invocation in this process.
+ * Cap on runs whose step counts a process keeps between invocations. At the
+ * cap the least recently used run is dropped. For a run that gets its full
+ * log, that costs one full pass on its next invocation in this process; a
+ * QuickJS snapshot run only gets partial slices, so it loses its counts.
  */
 const MAX_TRACKED_RUNS = 1_000;
 
@@ -192,22 +193,33 @@ function trackerFor(
 ): { tracker: RunTracker; from: number } {
   const kept = state.trackers.get(runId);
   if (kept) {
+    // Map order is insertion order: re-insert to mark it most recent.
+    state.trackers.delete(runId);
+    state.trackers.set(runId, kept);
     const from = resumeIndex(kept, events, partial);
     if (from !== undefined) return { tracker: kept, from };
     if (partial) return { tracker: kept, from: 0 };
   } else if (state.trackers.size >= MAX_TRACKED_RUNS) {
-    state.trackers.clear();
+    const oldest = state.trackers.keys().next().value;
+    if (oldest !== undefined) state.trackers.delete(oldest);
   }
   const tracker = newTracker();
   state.trackers.set(runId, tracker);
   return { tracker, from: 0 };
 }
 
-/** Count `events[from..]`, returning the step names created among them. */
+/**
+ * Count `events[from..]`, returning the step names created among them.
+ *
+ * `processed` stays the length of the full log counted so far. A partial
+ * slice (events QuickJS fed to its VM) adds what it counted, so the next
+ * invocation's full log still continues the tracker as a pure append.
+ */
 function countSlice(
   tracker: RunTracker,
   events: readonly Event[],
-  from: number
+  from: number,
+  partial: boolean
 ): Set<string> {
   const created = new Set<string>();
   for (let i = from; i < events.length; i++) {
@@ -216,7 +228,9 @@ function countSlice(
     const name = tracker.openNames.get(event.correlationId ?? '');
     if (name !== undefined) created.add(name);
   }
-  tracker.processed = events.length;
+  tracker.processed = partial
+    ? tracker.processed + (events.length - from)
+    : events.length;
   tracker.lastEventId = events[events.length - 1]?.eventId;
   return created;
 }
@@ -285,7 +299,12 @@ export function maybeWarnRepeatedSteps(args: {
     if (from >= events.length) return;
 
     let eventCount: number | undefined;
-    for (const stepName of countSlice(tracker, events, from)) {
+    for (const stepName of countSlice(
+      tracker,
+      events,
+      from,
+      args.partial === true
+    )) {
       const count = tracker.byName.get(stepName)?.count ?? 0;
       const milestone = getRepeatedStepMilestone(count, threshold);
       if (milestone === undefined) continue;
@@ -311,6 +330,11 @@ export function _resetRepeatedStepWarningsForTests(): void {
 /** @internal Test-only. */
 export function _repeatedStepWarnedKeyCountForTests(): number {
   return state.warnedKeys.size;
+}
+
+/** @internal Test-only. */
+export function _repeatedStepTrackerForTests(runId: string): unknown {
+  return state.trackers.get(runId);
 }
 
 /** @internal Test-only. */

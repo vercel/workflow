@@ -2,6 +2,7 @@ import type { Event } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   _repeatedStepTrackedRunCountForTests,
+  _repeatedStepTrackerForTests,
   _repeatedStepWarnedKeyCountForTests,
   _resetRepeatedStepWarningsForTests,
   DEFAULT_REPEATED_STEP_WARNING_THRESHOLD,
@@ -361,6 +362,43 @@ describe('maybeWarnRepeatedSteps', () => {
     const events = sequential('checkStatus', 1);
     for (let i = 0; i < 2_500; i++) run(events, `wrun_${i}`);
     expect(_repeatedStepTrackedRunCountForTests()).toBeLessThanOrEqual(1_000);
+  });
+
+  it('drops only the least recently used run at the cap, keeping a partial-only run counted', () => {
+    const feed = (events: Event[]) =>
+      maybeWarnRepeatedSteps({
+        runId: 'wrun_snap',
+        workflowName: 'wf',
+        events,
+        eventCount: () => 0,
+        partial: true,
+      });
+    // A QuickJS snapshot run: only partial slices, never its full log.
+    feed(sequential('checkStatus', 60, 'a'));
+    const filler = sequential('other', 1);
+    for (let i = 0; i < 998; i++) run(filler, `wrun_fill_${i}`);
+    feed(sequential('checkStatus', 1, 'b')); // used again: now most recent
+    for (let i = 998; i < 1_100; i++) run(filler, `wrun_fill_${i}`);
+    expect(_repeatedStepTrackedRunCountForTests()).toBeLessThanOrEqual(1_000);
+    feed(sequential('checkStatus', 40, 'c'));
+    // 60 + 1 + 40: the counts survived the runs evicted around it.
+    expect(repeatedStepWarnings(warn)).toHaveLength(1);
+  });
+
+  it('continues the kept counts on the next full log after QuickJS fed slices', () => {
+    const all = sequential('checkStatus', 30);
+    run(all.slice(0, 30)); // invocation start: the full log so far
+    maybeWarnRepeatedSteps({
+      runId: 'wrun_1',
+      workflowName: 'wf',
+      events: all.slice(30, 60), // events fed to the VM on later turns
+      eventCount: () => 60,
+      partial: true,
+    });
+    const tracker = _repeatedStepTrackerForTests('wrun_1');
+    run([...all, ...sequential('checkStatus', 1, 'next')]); // next invocation
+    // A pure append of what was counted: same tracker, no recount.
+    expect(_repeatedStepTrackerForTests('wrun_1')).toBe(tracker);
   });
 
   it('bounds the warnings it remembers', () => {
