@@ -359,8 +359,9 @@ database. Any process of the app with workers and retention set claims it, so
 set the same values on all of them. Each app sweeps only the runs stamped with
 its job prefix, and runs with no prefix. A deleted run leaves a tombstone in
 `workflow_swept_runs`, so that a start still queued for it cannot create it
-again and a stream producer still open cannot write to it; tombstones are
-deleted after about 17 days. Migration 0035 adds the app stamp, the tombstone
+again and a stream producer still open cannot write to it. Tombstones are
+kept: a pinned deployment's queued jobs can arrive whenever its workers come
+back. Each is the run's ID and a timestamp. Migration 0035 adds the app stamp, the tombstone
 table and the two partial indexes on `workflow_runs.completed_at` the sweep
 scans; on a large table, build the indexes with `CREATE INDEX CONCURRENTLY`
 first, as the migration describes.

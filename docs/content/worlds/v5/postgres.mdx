@@ -482,7 +482,7 @@ See [Retention](#retention) for how it is enforced.
 
 Days after a run finishes until the run is deleted, with its steps, events, hooks, waits, streams and every other row of it. Fractions of a day are accepted. A run with a hook whose token is still held by [`minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends) is kept until that retention ends.
 
-A run's data never outlives the run, so a [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](#workflow_postgres_data_retention_days) at or above this has no effect. See [Retention](#retention) for how it is enforced.
+Deleting a run deletes its data, so a [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](#workflow_postgres_data_retention_days) at or above this only matters for runs kept for a hook token, whose data is still deleted on time. See [Retention](#retention) for how it is enforced.
 
 ### `WORKFLOW_QUEUE_NAMESPACE`
 
@@ -587,7 +587,7 @@ A sweep enforces them every 5 minutes, on Graphile Worker's cron. One sweep runs
 - A process with [`WORKFLOW_POSTGRES_SKIP_WORKERS`](#workflow_postgres_skip_workers) doesn't sweep, and nothing is swept while no process with workers is running, such as a Kubernetes release scaled to zero. A missed tick isn't made up, but the next sweep deletes everything due by then.
 - Each app sweeps only the runs it created (stamped with its job prefix), plus runs created by versions before the stamp, so apps sharing a database keep their own retention.
 
-A deleted run leaves a tombstone, its ID and when it was deleted, so that nothing still on its way to the run can create it again or write to its streams: a start still queued is dropped. Tombstones are deleted after about 17 days, once no queued job of the run can still be retried.
+A deleted run leaves a tombstone, its ID and when it was deleted, so that nothing still on its way to the run can create it again or write to its streams: a start still queued is dropped. Tombstones are kept, because a pinned deployment's queued jobs can arrive whenever its workers come back. Each holds only the run's ID and when it was deleted.
 
 A sweep deletes at most a minute's worth of runs, in batches of 100, and leaves the rest to the next one. The first sweep after turning retention on for a large database works off the backlog over several ticks. Deleted rows free their space for reuse after Postgres vacuums the tables, which autovacuum does on its own. They don't shrink the files on disk.
 

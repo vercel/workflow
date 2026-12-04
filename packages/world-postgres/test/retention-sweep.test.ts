@@ -602,36 +602,6 @@ describe('retention sweep', () => {
       const chunks = await streamer.streams.getChunks(runId, name);
       expect(chunks.data.map((chunk) => [...chunk.data])).toEqual([[1]]);
     });
-
-    it('deletes tombstones older than their retention', async () => {
-      const old = await seedRun({ finishedAgoMs: 2 * DAY_MS });
-      const recent = await seedRun({ finishedAgoMs: 2 * DAY_MS });
-      await sweepRetention(
-        drizzle,
-        { metadataRetentionMs: DAY_MS },
-        'workflow_'
-      );
-      await pool.query(
-        `UPDATE workflow.workflow_swept_runs
-            SET swept_at = now() - interval '2 days'
-          WHERE run_id = $1`,
-        [old.runId]
-      );
-
-      await sweepRetention(
-        drizzle,
-        { metadataRetentionMs: DAY_MS },
-        'workflow_',
-        {
-          tombstoneRetentionMs: DAY_MS,
-        }
-      );
-
-      const { rows } = await pool.query(
-        'SELECT run_id FROM workflow.workflow_swept_runs'
-      );
-      expect(rows).toEqual([{ run_id: recent.runId }]);
-    });
   });
 
   describe('data retention', () => {
@@ -672,6 +642,28 @@ describe('retention sweep', () => {
           )
         ).dataDeleted
       ).toBe(0);
+    });
+
+    it("deletes the data of a run kept for its hook's token, even with data retention past metadata retention", async () => {
+      const retained = await seedRun({
+        finishedAgoMs: 10 * DAY_MS,
+        tokenRetentionUntil: new Date(Date.now() + HOUR_MS),
+      });
+
+      const result = await sweepRetention(
+        drizzle,
+        { dataRetentionMs: 7 * DAY_MS, metadataRetentionMs: DAY_MS },
+        'workflow_'
+      );
+
+      expect(result).toEqual({
+        dataDeleted: 1,
+        runsDeleted: 0,
+        complete: true,
+      });
+      const kept = await runs.get(retained.runId);
+      expect(kept.expiredAt).toBeInstanceOf(Date);
+      expect(kept.input).toBeUndefined();
     });
 
     it('deletes the data and then the run when both are configured', async () => {

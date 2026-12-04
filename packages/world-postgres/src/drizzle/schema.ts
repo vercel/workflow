@@ -518,16 +518,12 @@ export const jobLockHolders = schema.table('workflow_job_lock_holders', {
  * so its tombstone is what refuses what could still arrive for it: a queued
  * start carrying the run's input, which would otherwise create the run
  * again (resilient start), and stream chunks from a producer still open.
- * Kept for `RetentionSweepOptions.tombstoneRetentionMs`.
+ * Never deleted by the sweep: see `deleteRunBatch` in retention-sweep.ts.
  */
-export const sweptRuns = schema.table(
-  'workflow_swept_runs',
-  {
-    runId: varchar('run_id').primaryKey(),
-    sweptAt: timestamptz('swept_at').default(sql`now()`).notNull(),
-  },
-  (tb) => [index('workflow_swept_runs_swept_at_idx').on(tb.sweptAt)]
-);
+export const sweptRuns = schema.table('workflow_swept_runs', {
+  runId: varchar('run_id').primaryKey(),
+  sweptAt: timestamptz('swept_at').default(sql`now()`).notNull(),
+});
 
 /**
  * Per-run delivery leases (`run-lease.ts`): a run's row exists only while a

@@ -6,8 +6,8 @@
 --   default rewrites nothing.
 -- - `workflow_swept_runs`: a tombstone for each run the sweep deleted, which
 --   refuses a queued start that would create the run again and stream
---   chunks written after it. The sweep deletes tombstones once nothing can
---   arrive for their runs.
+--   chunks written after it. Tombstones are kept: a queued job of a pinned
+--   deployment can arrive whenever that deployment's workers come back.
 --
 -- And two indexes, with which the sweep finds the finished runs whose data or
 -- rows are past their retention, oldest first. Both hold finished runs only,
@@ -69,5 +69,4 @@ ALTER TABLE "workflow"."workflow_runs" ADD COLUMN IF NOT EXISTS "app_prefix" var
 CREATE TABLE IF NOT EXISTS "workflow"."workflow_swept_runs" (
 	"run_id" varchar PRIMARY KEY NOT NULL,
 	"swept_at" timestamp with time zone DEFAULT now() NOT NULL
-);--> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "workflow_swept_runs_swept_at_idx" ON "workflow"."workflow_swept_runs" ("swept_at");
+);
