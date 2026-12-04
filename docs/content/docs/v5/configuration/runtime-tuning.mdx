@@ -606,6 +606,7 @@ Poll interval, in milliseconds, for detecting stream lock release.
 | Variable | Default | What it does |
 | --- | --- | --- |
 | [`WORKFLOW_MAX_EVENTS_OVERRIDE`](#workflow_max_events_override) | unset | Lowers the World's per-run event ceiling |
+| [`WORKFLOW_RETRY_EXHAUSTION_WARNING_THRESHOLD`](#workflow_retry_exhaustion_warning_threshold) | `10` | Times one step may run out of retries in a run before the run logs a warning |
 
 ### `WORKFLOW_MAX_EVENTS_OVERRIDE`
 
@@ -618,6 +619,15 @@ Clamp-down only: it never raises the World's limit, and it applies even when the
 The Local and Vercel Worlds both supply a limit; the Local World defaults to 25,000 and is configurable with [`WORKFLOW_MAX_EVENTS`](/docs/configuration/worlds#workflow_max_events). The Vercel World's ceiling is documented under [Workflow run limits](https://vercel.com/docs/workflows/pricing#workflow-run-limits).
 
 QuickJS runs with snapshotting are exempt from the World's default limit, but this override still applies to them.
+
+### `WORKFLOW_RETRY_EXHAUSTION_WARNING_THRESHOLD`
+
+- Default: `10`
+- `0` turns the warning off
+
+When steps with the same name run out of retries this many times in one run, the run logs one warning for that step. A step counts when it failed on its last allowed attempt (`maxRetries + 1`) after at least one retry. A step that throws [`FatalError`](/docs/api-reference/workflow/fatal-error), on its first attempt or after a retry, doesn't count. Telling a late `FatalError` apart needs the step's `maxRetries`, read from the step registered in the process that runs the workflow; where it isn't registered, any failure after a retry counts. The warning suggests throwing `FatalError` for errors that retrying won't fix and checking that the step is [idempotent](/docs/foundations/idempotency).
+
+The count comes from the event log each invocation replays, checked when the invocation starts. A QuickJS run can keep running within one invocation, so failures during it are counted when the next invocation starts. A QuickJS run restored from a snapshot only sees the events after the snapshot, so it counts only the failures after it.
 
 ## Orchestrator
 
