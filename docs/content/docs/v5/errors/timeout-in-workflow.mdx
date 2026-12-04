@@ -10,7 +10,7 @@ related:
 ---
 
 <CopyPrompt
-  text="Fix timer usage inside workflow functions. Search `&quot;use workflow&quot;` functions for `setTimeout`, `setInterval`, `timers/promises`, polling loops, or `AbortSignal.timeout()`. Replace workflow delays with `await sleep(&quot;5s&quot;)`, `await sleep(&quot;24h&quot;)`, or `await sleep(date)` from `workflow`. For polling, prefer `createWebhook()` or a hook when the external service can call back. If you must poll, call a `&quot;use step&quot;` helper to check external state, `await sleep(...)` between attempts, and always give the loop a stop condition: cap the number of attempts and throw a clear error when the cap is reached, because every check is billed. `Promise.race()` against `sleep()` does not stop the loop, so keep the attempt cap even when you add a deadline. If a step itself needs a short in-process delay, keep that timer inside the `&quot;use step&quot;` function only. Verify the workflow can replay and resume after the durable sleep."
+  text="Fix timer usage inside workflow functions. Search `&quot;use workflow&quot;` functions for `setTimeout`, `setInterval`, `timers/promises`, polling loops, or `AbortSignal.timeout()`. Replace workflow delays with `await sleep(&quot;5s&quot;)`, `await sleep(&quot;24h&quot;)`, or `await sleep(date)` from `workflow`. For polling, prefer `createWebhook()` or a hook when the external service can call back. If you must poll, call a `&quot;use step&quot;` helper to check external state, `await sleep(...)` between attempts, and always give the loop a stop condition: cap the number of attempts and throw a clear error when the cap is reached, because every check is billed. Keep the attempt cap even when you add a deadline with `Promise.race()` against `sleep()`: if the workflow keeps running after the race, the loop keeps checking in the background until the run ends. If a step itself needs a short in-process delay, keep that timer inside the `&quot;use step&quot;` function only. Verify the workflow can replay and resume after the durable sleep."
 />
 
 This error occurs when you try to use `setTimeout()`, `setInterval()`, or related timing functions directly inside a workflow function.
@@ -107,7 +107,7 @@ async function checkStatus() {
 }
 ```
 
-To also cap the total wait time, race the loop against a durable `sleep()` as shown in [Timeouts](/docs/cookbook/common-patterns/timeouts). `Promise.race()` does not stop the loop when the sleep wins, so keep the attempt cap as well.
+To also cap the total wait time, race the loop against a durable `sleep()` as shown in [Timeouts](/docs/cookbook/common-patterns/timeouts). Keep the attempt cap as well: if the workflow keeps running after the race, the loop keeps checking in the background until the run ends.
 
 ### Scheduled delays
 
