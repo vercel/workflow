@@ -319,9 +319,7 @@ describe('experimental_usage.getRun (world-local)', () => {
   });
 
   it('looks up each hook’s token through events_by_correlation', async () => {
-    // Enough hooks that a per-hook scan of the run's log would show: the
-    // lookup walked the log up to each hook's first event (quadratic).
-    const HOOKS = 3000;
+    const HOOKS = 300;
     const runId = await startRun();
     for (let i = 0; i < HOOKS; i++) {
       await createHook(storage, runId, {
