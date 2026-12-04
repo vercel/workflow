@@ -10,7 +10,7 @@ related:
 ---
 
 <CopyPrompt
-  text="Fix timer usage inside workflow functions. Search `&quot;use workflow&quot;` functions for `setTimeout`, `setInterval`, `timers/promises`, polling loops, or `AbortSignal.timeout()`. Replace workflow delays with `await sleep(&quot;5s&quot;)`, `await sleep(&quot;24h&quot;)`, or `await sleep(date)` from `workflow`. For polling, prefer `createWebhook()` or a hook when the external service can call back. If you must poll, call a `&quot;use step&quot;` helper to check external state, `await sleep(...)` between attempts, and always give the loop a stop condition: cap the number of attempts and throw a clear error when the cap is reached, because every check is billed. Keep the attempt cap even when you add a deadline with `Promise.race()` against `sleep()`: if the workflow keeps running after the race, the loop keeps checking in the background until the run ends. If a step itself needs a short in-process delay, keep that timer inside the `&quot;use step&quot;` function only. Verify the workflow can replay and resume after the durable sleep."
+  text="Fix timer usage inside workflow functions. Search `&quot;use workflow&quot;` functions for `setTimeout`, `setInterval`, `timers/promises`, polling loops, or `AbortSignal.timeout()`. Replace workflow delays with `await sleep(&quot;5s&quot;)`, `await sleep(&quot;24h&quot;)`, or `await sleep(date)` from `workflow`. For polling, prefer `createWebhook()` or a hook when the external service can call back. If you must poll, call a `&quot;use step&quot;` helper to check external state, `await sleep(...)` between attempts, and always give the loop a stop condition: cap the number of attempts and throw a clear error when the cap is reached, because on Vercel every check is billed. Keep the attempt cap even when you add a deadline with `Promise.race()` against `sleep()`: if the workflow keeps running after the race, the loop keeps checking in the background until the run ends. If a step itself needs a short in-process delay, keep that timer inside the `&quot;use step&quot;` function only. Verify the workflow can replay and resume after the durable sleep."
 />
 
 This error occurs when you try to use `setTimeout()`, `setInterval()`, or related timing functions directly inside a workflow function.
@@ -76,7 +76,7 @@ These timing functions cannot be used in workflow functions:
 
 If the external service can call you back when it finishes, use a [webhook](/docs/cookbook/common-patterns/webhooks) instead of polling. The workflow suspends until the callback arrives and runs no checks while it waits.
 
-If you need to poll, give the loop a stop condition. Every check is [billed](https://vercel.com/docs/workflows/pricing), so a loop that only stops when the status changes keeps adding cost for as long as the service stays pending:
+If you need to poll, give the loop a stop condition. On Vercel, every check is [billed](https://vercel.com/docs/workflows/pricing), so a loop that only stops when the status changes keeps adding cost for as long as the service stays pending:
 
 ```typescript lineNumbers title="workflows/polling.ts"
 import { sleep } from 'workflow';
