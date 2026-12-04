@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { transform } from '@swc/core';
+import { workflowSwcPluginSpecifier } from './swc-plugin-build.js';
 
 type DecoratorOptionsWithConfigPath =
   import('@workflow/builders').DecoratorOptionsWithConfigPath;
@@ -38,7 +39,7 @@ function resolveLoaderStaticDependencies(): LoaderStaticDependencies {
     return cachedLoaderStaticDependencies;
   }
 
-  const swcPluginPath = require.resolve('@workflow/swc-plugin');
+  const swcPluginPath = require.resolve(workflowSwcPluginSpecifier());
   const swcPluginBuildHashPath = require.resolve(
     '@workflow/swc-plugin/build-hash.json'
   );
@@ -307,6 +308,13 @@ export default function workflowLoader(
       minify: false,
       ...getLoaderSourceMapOptions(filename, sourceMap),
     });
+
+    const { warnIfSwcUsingHelperIsBroken } = await getBuildersModule();
+    warnIfSwcUsingHelperIsBroken(
+      result.code,
+      relative(workingDir, filename),
+      sourceForTransform
+    );
 
     let transformedMap = sourceMap;
     if (typeof result.map === 'string') {

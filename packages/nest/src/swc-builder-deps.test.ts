@@ -68,8 +68,7 @@ describe('supported @swc/core line', () => {
   const PINS =
     'SWC_PLUGIN_BUILDS and SWC_CORE_INSTALL_SPEC in ' +
     'packages/nest/src/swc-builder-deps.ts, and the pinned @swc/core version ' +
-    'in docs/content/docs/v4/getting-started/nestjs.mdx, ' +
-    'docs/content/docs/v5/getting-started/nestjs.mdx and ' +
+    'in docs/content/docs/v5/getting-started/nestjs.mdx and ' +
     'packages/nest/README.md, and the @swc/core devDependency in ' +
     'workbench/nest/package.json';
 
@@ -112,7 +111,6 @@ describe('supported @swc/core line', () => {
   });
 
   it.each([
-    'docs/content/docs/v4/getting-started/nestjs.mdx',
     'docs/content/docs/v5/getting-started/nestjs.mdx',
     'packages/nest/README.md',
   ])('%s installs SWC_CORE_INSTALL_SPEC', (file) => {
@@ -125,6 +123,22 @@ describe('supported @swc/core line', () => {
       `${file} does not contain ${SWC_CORE_INSTALL_SPEC}: update ${PINS} ` +
         'together.'
     ).toBe(true);
+  });
+
+  it('docs/content/docs/v4/getting-started/nestjs.mdx keeps @swc/core 1.15', () => {
+    // @workflow/nest 4.x ships only the 1.15 build, so its docs stay on 1.15
+    // when the v5 docs move.
+    const content = readFileSync(
+      fileURLToPath(
+        new URL(
+          '../../../docs/content/docs/v4/getting-started/nestjs.mdx',
+          import.meta.url
+        )
+      ),
+      'utf-8'
+    );
+    expect(content).toContain('@swc/core@~1.15.18');
+    expect(content).not.toContain(SWC_CORE_INSTALL_SPEC);
   });
 
   it('workbench/nest/package.json installs SWC_CORE_INSTALL_SPEC', () => {
@@ -496,7 +510,7 @@ describe('inspectSwcBuilderPackages in workspaces', () => {
       '@swc/cli and @swc/core are not installed where @nestjs/cli can load them'
     );
     expect(message?.split('\n').at(-1)).toBe(
-      '  cd ../.. && npm i -D @swc/cli @swc/core@~1.15.18'
+      '  cd ../.. && npm i -D @swc/cli @swc/core@~1.16.0'
     );
   });
 
@@ -552,7 +566,7 @@ describe('inspectSwcBuilderPackages in workspaces', () => {
       `\`nest build\` loads them through @nestjs/cli in ${root}, outside this app`
     );
     expect(message?.split('\n').at(-1)).toBe(
-      '  cd ../.. && npm i -D @swc/core@~1.15.18'
+      '  cd ../.. && npm i -D @swc/core@~1.16.0'
     );
   });
 
@@ -563,7 +577,7 @@ describe('inspectSwcBuilderPackages in workspaces', () => {
       'pnpm'
     );
     expect(message?.split('\n').at(-1)).toBe(
-      '  cd ../.. && pnpm add -D -w @swc/core@~1.15.18'
+      '  cd ../.. && pnpm add -D -w @swc/core@~1.16.0'
     );
   });
 });
@@ -629,7 +643,7 @@ describe('describeSwcBuilderProblems', () => {
     expect(message).toContain('@swc/core 1.17.0 is installed');
     expect(message).toContain('only runs on @swc/core 1.15.x or 1.16.x');
     expect(message).toContain('/app/node_modules/@swc/core');
-    expect(message?.split('\n').at(-1)).toBe('  npm i -D @swc/core@~1.15.18');
+    expect(message?.split('\n').at(-1)).toBe('  npm i -D @swc/core@~1.16.0');
   });
 
   it('installs both packages, with @swc/core pinned, when both are missing', () => {
@@ -654,17 +668,17 @@ describe('describeSwcBuilderProblems', () => {
     expect(message).toContain('@swc/cli is not installed');
     expect(message).toContain('@swc/core 1.17.0 is installed');
     expect(message?.split('\n').at(-1)).toBe(
-      '  yarn add -D @swc/cli @swc/core@~1.15.18'
+      '  yarn add -D @swc/cli @swc/core@~1.16.0'
     );
   });
 });
 
 describe('devInstallCommand', () => {
   it.each([
-    ['npm', 'npm i -D @swc/core@~1.15.18'],
-    ['pnpm', 'pnpm add -D @swc/core@~1.15.18'],
-    ['yarn', 'yarn add -D @swc/core@~1.15.18'],
-    ['bun', 'bun add -d @swc/core@~1.15.18'],
+    ['npm', 'npm i -D @swc/core@~1.16.0'],
+    ['pnpm', 'pnpm add -D @swc/core@~1.16.0'],
+    ['yarn', 'yarn add -D @swc/core@~1.16.0'],
+    ['bun', 'bun add -d @swc/core@~1.16.0'],
   ] as const)('%s', (manager, command) => {
     expect(devInstallCommand(manager, [SWC_CORE_INSTALL_SPEC])).toBe(command);
   });
@@ -672,11 +686,11 @@ describe('devInstallCommand', () => {
 
 describe('devInstallCommand at a workspace root', () => {
   it.each([
-    ['npm', {}, 'cd ../.. && npm i -D @swc/core@~1.15.18'],
-    ['pnpm', {}, 'cd ../.. && pnpm add -D -w @swc/core@~1.15.18'],
-    ['yarn', {}, 'cd ../.. && yarn add -D -W @swc/core@~1.15.18'],
-    ['yarn', { yarnBerry: true }, 'cd ../.. && yarn add -D @swc/core@~1.15.18'],
-    ['bun', {}, 'cd ../.. && bun add -d @swc/core@~1.15.18'],
+    ['npm', {}, 'cd ../.. && npm i -D @swc/core@~1.16.0'],
+    ['pnpm', {}, 'cd ../.. && pnpm add -D -w @swc/core@~1.16.0'],
+    ['yarn', {}, 'cd ../.. && yarn add -D -W @swc/core@~1.16.0'],
+    ['yarn', { yarnBerry: true }, 'cd ../.. && yarn add -D @swc/core@~1.16.0'],
+    ['bun', {}, 'cd ../.. && bun add -d @swc/core@~1.16.0'],
   ] as const)('%s %o', (manager, extra, command) => {
     expect(
       devInstallCommand(manager, [SWC_CORE_INSTALL_SPEC], {

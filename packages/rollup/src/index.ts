@@ -1,13 +1,15 @@
 import { relative } from 'node:path';
-import { transform } from '@swc/core';
+import { version as swcVersion, transform } from '@swc/core';
 import {
   detectWorkflowPatterns,
   getCachedDecoratorOptions,
   isGeneratedWorkflowFile,
   resolveModuleSpecifier,
   shouldTransformFile,
+  swcPluginSpecifierFor,
   WORKFLOW_OPTIONAL_OTEL_API_MODULE,
   WORKFLOW_OPTIONAL_WS_NATIVE_MODULES,
+  warnIfSwcUsingHelperIsBroken,
 } from '@workflow/builders';
 import { resolveModulePath } from 'exsolve';
 import type { Plugin } from 'rollup';
@@ -98,7 +100,7 @@ export function workflowTransformPlugin(
         id.endsWith('.mts') ||
         id.endsWith('.cts');
 
-      const swcPlugin = resolveModulePath('@workflow/swc-plugin', {
+      const swcPlugin = resolveModulePath(swcPluginSpecifierFor(swcVersion), {
         from: [import.meta.url],
       });
 
@@ -180,6 +182,8 @@ export function workflowTransformPlugin(
         sourceMaps: true,
         inlineSourcesContent: true,
       });
+
+      warnIfSwcUsingHelperIsBroken(result.code, relativeFilename, code);
 
       return {
         code: result.code,

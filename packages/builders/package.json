@@ -13,6 +13,10 @@
     "./base-builder": {
       "types": "./dist/base-builder.d.ts",
       "default": "./dist/base-builder.js"
+    },
+    "./swc-plugin-build": {
+      "types": "./dist/swc-plugin-build.d.ts",
+      "default": "./dist/swc-plugin-build.js"
     }
   },
   "files": [
@@ -39,6 +43,7 @@
   "devDependencies": {
     "@types/node": "catalog:",
     "@workflow/tsconfig": "workspace:*",
+    "swc-core-1-15": "npm:@swc/core@1.15.3",
     "typescript": "catalog:"
   },
   "dependencies": {

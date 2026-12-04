@@ -1,44 +1,33 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import {
+  SUPPORTED_SWC_CORE_LINES_TEXT,
+  SWC_PLUGIN_BUILDS,
+  type SwcPluginBuild,
+  swcPluginBuildFor,
+} from '@workflow/builders/swc-plugin-build';
 import { dirname, join, relative, resolve } from 'pathe';
 
+export {
+  SUPPORTED_SWC_CORE_LINES_TEXT,
+  SWC_PLUGIN_BUILDS,
+  type SwcPluginBuild,
+  swcPluginBuildFor,
+} from '@workflow/builders/swc-plugin-build';
+
 /**
- * The `@swc/core` minor lines the Workflow SWC plugin has a build for: the
- * `@workflow/swc-plugin` export to load on each, and the wasm file that export
- * points at. A build only runs on its own line; on any other, `nest build`
- * fails every file with "failed to invoke plugin ... Failed to deserialize
- * program received from host".
+ * The build `init` writes when the app's `@swc/core` is missing, unsupported
+ * or can't be inspected: the package's main export, which every
+ * `@workflow/swc-plugin` has.
  */
-export const SWC_PLUGIN_BUILDS = [
-  {
-    line: '1.15',
-    specifier: '@workflow/swc-plugin',
-    wasm: 'swc_plugin_workflow.wasm',
-  },
-  {
-    line: '1.16',
-    specifier: '@workflow/swc-plugin/swc-1.16',
-    wasm: 'swc_plugin_workflow_swc116.wasm',
-  },
-] as const;
-
-export type SwcPluginBuild = (typeof SWC_PLUGIN_BUILDS)[number];
-
-/** The build used when the app's `@swc/core` is missing or unsupported. */
 export const DEFAULT_SWC_PLUGIN_BUILD: SwcPluginBuild = SWC_PLUGIN_BUILDS[0];
 
-/** "1.15.x or 1.16.x", for messages. */
-export const SUPPORTED_SWC_CORE_LINES_TEXT = SWC_PLUGIN_BUILDS.map(
-  (build) => `${build.line}.x`
-).join(' or ');
-
 /**
- * What to install to get a supported `@swc/core`. 1.15.18 is the lowest
- * version the NestJS CLI 12 peer range (`^1.15.18`) accepts, and `~` keeps the
- * package manager on 1.15.x, the line the 1.15 build (the package's main
- * export) has run on longest.
+ * What to install to get a supported `@swc/core`: the line `@workflow/builders`
+ * uses. The NestJS CLI 12 peer range (`^1.15.18`) accepts it, and `~` keeps
+ * the package manager on 1.16.x, the newest line with a build.
  */
-export const SWC_CORE_INSTALL_SPEC = '@swc/core@~1.15.18';
+export const SWC_CORE_INSTALL_SPEC = '@swc/core@~1.16.0';
 
 export type SwcCoreStatus =
   | { state: 'missing' }
@@ -135,14 +124,6 @@ function readVersion(packageJsonPath: string): string {
   } catch {
     return 'unknown';
   }
-}
-
-/** The plugin build for an `@swc/core` version, or `undefined` when none runs on it. */
-export function swcPluginBuildFor(version: string): SwcPluginBuild | undefined {
-  const match = /^(\d+)\.(\d+)\./.exec(version);
-  if (!match) return undefined;
-  const line = `${match[1]}.${match[2]}`;
-  return SWC_PLUGIN_BUILDS.find((build) => build.line === line);
 }
 
 export function isSupportedSwcCoreVersion(version: string): boolean {
