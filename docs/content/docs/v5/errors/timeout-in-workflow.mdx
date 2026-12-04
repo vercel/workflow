@@ -10,7 +10,7 @@ related:
 ---
 
 <CopyPrompt
-  text="Fix timer usage inside workflow functions. Search `&quot;use workflow&quot;` functions for `setTimeout`, `setInterval`, `timers/promises`, polling loops, or `AbortSignal.timeout()`. Replace workflow delays with `await sleep(&quot;5s&quot;)`, `await sleep(&quot;24h&quot;)`, or `await sleep(date)` from `workflow`. For polling, use a workflow loop that calls a `&quot;use step&quot;` helper to check external state and then `await sleep(...)` between attempts. If a step itself needs a short in-process delay, keep that timer inside the `&quot;use step&quot;` function only. Verify the workflow can replay and resume after the durable sleep."
+  text="Fix timer usage inside workflow functions. Search `&quot;use workflow&quot;` functions for `setTimeout`, `setInterval`, `timers/promises`, polling loops, or `AbortSignal.timeout()`. Replace workflow delays with `await sleep(&quot;5s&quot;)`, `await sleep(&quot;24h&quot;)`, or `await sleep(date)` from `workflow`. For polling, prefer `createWebhook()` or a hook when the external service can call back. If you must poll, call a `&quot;use step&quot;` helper to check external state, `await sleep(...)` between attempts, and always give the loop a stop condition: cap the number of attempts and throw a clear error when the cap is reached, because every check is billed. `Promise.race()` against `sleep()` does not stop the loop, so keep the attempt cap even when you add a deadline. If a step itself needs a short in-process delay, keep that timer inside the `&quot;use step&quot;` function only. Verify the workflow can replay and resume after the durable sleep."
 />
 
 This error occurs when you try to use `setTimeout()`, `setInterval()`, or related timing functions directly inside a workflow function.
@@ -74,24 +74,29 @@ These timing functions cannot be used in workflow functions:
 
 ### Polling with delays
 
-If you need to poll an external service with delays between requests:
+If the external service can call you back when it finishes, use a [webhook](/docs/cookbook/common-patterns/webhooks) instead of polling. The workflow suspends until the callback arrives and runs no checks while it waits.
+
+If you need to poll, give the loop a stop condition. Every check is [billed](https://vercel.com/docs/workflows/pricing), so a loop that only stops when the status changes keeps adding cost for as long as the service stays pending:
 
 ```typescript lineNumbers title="workflows/polling.ts"
 import { sleep } from 'workflow';
 
+const MAX_ATTEMPTS = 30; // [!code highlight]
+
 export async function pollingWorkflow() {
   "use workflow";
 
-  let status = 'pending';
-
-  while (status === 'pending') {
-    status = await checkStatus(); // step function
-    if (status === 'pending') {
-      await sleep('10s'); // [!code highlight]
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) { // [!code highlight]
+    if (attempt > 0) {
+      await sleep('10s');
+    }
+    const status = await checkStatus(); // step function
+    if (status !== 'pending') {
+      return status;
     }
   }
 
-  return status;
+  throw new Error(`Status still pending after ${MAX_ATTEMPTS} checks`); // [!code highlight]
 }
 
 async function checkStatus() {
@@ -101,6 +106,8 @@ async function checkStatus() {
   return data.status;
 }
 ```
+
+To also cap the total wait time, race the loop against a durable `sleep()` as shown in [Timeouts](/docs/cookbook/common-patterns/timeouts). `Promise.race()` does not stop the loop when the sleep wins, so keep the attempt cap as well.
 
 ### Scheduled delays
 
