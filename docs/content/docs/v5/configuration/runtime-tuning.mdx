@@ -627,7 +627,7 @@ QuickJS runs with snapshotting are exempt from the World's default limit, but th
 
 When steps with the same name run out of retries this many times in one run, the run logs one warning for that step. A step counts when it failed after at least one retry; a step that throws [`FatalError`](/docs/api-reference/workflow/fatal-error) on its first attempt doesn't count. The warning suggests throwing `FatalError` for errors that retrying won't fix and checking that the step is [idempotent](/docs/foundations/idempotency).
 
-The count comes from the event log each invocation replays. A QuickJS run restored from a snapshot only sees the events after the snapshot, so it counts only the failures after it.
+The count comes from the event log each invocation replays, checked when the invocation starts. A QuickJS run can keep running within one invocation, so failures during it are counted when the next invocation starts. A QuickJS run restored from a snapshot only sees the events after the snapshot, so it counts only the failures after it.
 
 ## Orchestrator
 
