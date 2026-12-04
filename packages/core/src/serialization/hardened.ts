@@ -289,6 +289,43 @@ const { isProxy } = types;
 const functionToString = uncurryThis(Function.prototype.toString);
 
 /**
+ * Native `Temporal.<Type>.prototype.toString`, keyed by the type's
+ * `Symbol.toStringTag`, for the Temporal types devalue serializes. Like the
+ * Date intrinsics they read internal slots: they serialize a value from any
+ * realm, throw for any other brand, and ignore a prototype patched in the
+ * sandbox. Unlike the table above they are optional, since only some engines
+ * ship Temporal; without it the record is empty and values take the
+ * `toString()` path in `toStringValue`.
+ */
+const temporalToString: Record<string, (value: unknown) => string> =
+  Object.create(null);
+{
+  const temporal = (globalThis as { Temporal?: Record<string, unknown> })
+    .Temporal;
+  for (const name of [
+    'Duration',
+    'Instant',
+    'PlainDate',
+    'PlainDateTime',
+    'PlainMonthDay',
+    'PlainTime',
+    'PlainYearMonth',
+    'ZonedDateTime',
+  ]) {
+    const prototype = (temporal?.[name] as { prototype?: object } | undefined)
+      ?.prototype;
+    const intrinsicToString = prototype
+      ? Object.getOwnPropertyDescriptor(prototype, 'toString')?.value
+      : undefined;
+    if (typeof intrinsicToString === 'function') {
+      temporalToString[`Temporal.${name}`] = uncurryThis(
+        intrinsicToString as (this: unknown) => string
+      );
+    }
+  }
+}
+
+/**
  * Whether an accessor is provided by the engine or the host, rather than
  * defined by workflow code. Serialization must read some properties that are
  * accessors by construction (V8 defines `stack` as an own accessor on every
@@ -599,6 +636,26 @@ function readToStringTag(value: object): string | undefined {
   return typeof tag === 'string' ? tag : undefined;
 }
 
+/**
+ * The string form of a native Temporal value read through the host
+ * intrinsic for its tag, so no workflow code runs. `undefined` when the tag
+ * names no native Temporal type here, or the value is not a native value of
+ * that type (e.g. a polyfill using the same tag).
+ */
+function nativeTemporalString(
+  value: object,
+  tag: string | undefined
+): string | undefined {
+  const intrinsicToString =
+    tag === undefined ? undefined : temporalToString[tag];
+  if (!intrinsicToString) return undefined;
+  try {
+    return intrinsicToString(value);
+  } catch {
+    return undefined;
+  }
+}
+
 export const hardenedStringifyOperations: Partial<StringifyOperations> = {
   tagOf: (value: object) => {
     if (isProxy(value)) {
@@ -644,10 +701,10 @@ export const hardenedStringifyOperations: Partial<StringifyOperations> = {
     if (isInstanceOfPrototype(value, URLSearchParams.prototype)) {
       return urlSearchParamsToString(value as URLSearchParams);
     }
-    recordGuestCode(
-      'method',
-      `toString (${readToStringTag(value) ?? 'unknown'})`
-    );
+    const tag = readToStringTag(value);
+    const native = nativeTemporalString(value, tag);
+    if (native !== undefined) return native;
+    recordGuestCode('method', `toString (${tag ?? 'unknown'})`);
     return (value as { toString(): string }).toString();
   },
 
