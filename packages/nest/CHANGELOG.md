@@ -1,5 +1,32 @@
 # @workflow/nest
 
+## 5.2.0
+
+### Minor Changes
+
+- [#5707](https://github.com/vercel/workflow/pull/5707) [`42b5f2e`](https://github.com/vercel/workflow/commit/42b5f2e7a93afa893a55e9663192785bd53f25ff) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - `workflow-nest init` points `.swcrc` at the SWC plugin build that matches the installed `@swc/core` (1.15 or 1.16).
+
+### Patch Changes
+
+- Updated dependencies [[`42b5f2e`](https://github.com/vercel/workflow/commit/42b5f2e7a93afa893a55e9663192785bd53f25ff), [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0)]:
+  - @workflow/swc-plugin@5.1.0
+  - @workflow/utils@5.2.0
+  - @workflow/builders@5.1.9
+
+## 5.1.15
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.8
+
+## 5.1.14
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.7
+
 ## 5.1.13
 
 ### Patch Changes

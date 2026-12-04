@@ -660,8 +660,10 @@ export function getCommonRevivers(
     URIError: makeErrorSubclassReviver(global, 'URIError'),
     AggregateError: (value) => {
       const opts = 'cause' in value ? { cause: value.cause } : undefined;
+      // An error renamed to `AggregateError` without an `errors` array
+      // reduces with `errors: undefined`, which the constructor cannot iterate.
       const error = new global.AggregateError(
-        value.errors,
+        value.errors ?? [],
         value.message,
         opts
       );

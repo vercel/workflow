@@ -1,5 +1,63 @@
 # workflow
 
+## 5.9.0
+
+### Minor Changes
+
+- [#5821](https://github.com/vercel/workflow/pull/5821) [`ea6b3f5`](https://github.com/vercel/workflow/commit/ea6b3f541e04e8bf0c7fad98202f89ddeb293caf) Thanks [@pranaygp](https://github.com/pranaygp)! - Hook retention and idempotent start settings are now stable. Renamed `start(workflow, args, { experimental_hook })` to `start(workflow, args, { hook })`, and Hook retention `experimental_minRetention` to `minRetention` on both `start({ hook })` and `createHook()`. The old names keep working as deprecated aliases; passing both names with different values throws.
+
+- [#5827](https://github.com/vercel/workflow/pull/5827) [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add a `runtime` option to `start()` that chooses the engine (`node` or `quickjs`) for a single run. It takes precedence over `WORKFLOW_VM` in the calling process.
+
+### Patch Changes
+
+- Updated dependencies [[`e39b8a1`](https://github.com/vercel/workflow/commit/e39b8a1b59b060881a514a7d245f9cbc8c5e2604), [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0), [`42b5f2e`](https://github.com/vercel/workflow/commit/42b5f2e7a93afa893a55e9663192785bd53f25ff), [`9a57d83`](https://github.com/vercel/workflow/commit/9a57d8397fdcd8af0225882efa13d44a6cfbc1a1), [`2f9d021`](https://github.com/vercel/workflow/commit/2f9d021a29bc5af3937a219d4871170cc98b91b4), [`ea6b3f5`](https://github.com/vercel/workflow/commit/ea6b3f541e04e8bf0c7fad98202f89ddeb293caf), [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0), [`2c74120`](https://github.com/vercel/workflow/commit/2c74120ecaf1f02b4f81d18c0e96627090728d22), [`eb003f0`](https://github.com/vercel/workflow/commit/eb003f05bd3b9c7ef3904655802e5370e99e18e9), [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0)]:
+  - @workflow/core@5.9.0
+  - @workflow/nest@5.2.0
+  - @workflow/cli@5.3.6
+  - @workflow/utils@5.2.0
+  - @workflow/next@5.1.9
+  - @workflow/nitro@5.0.18
+  - @workflow/typescript-plugin@5.0.1
+  - @workflow/rollup@5.0.18
+  - @workflow/errors@5.2.2
+  - @workflow/astro@5.0.18
+  - @workflow/sveltekit@5.0.18
+  - @workflow/nuxt@5.0.18
+
+## 5.8.2
+
+### Patch Changes
+
+- [#5399](https://github.com/vercel/workflow/pull/5399) [`2a1f643`](https://github.com/vercel/workflow/commit/2a1f643cebeb42e81011453e4da3904f924549ef) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Install the Workflow CLI as a `vercel-workflow` bin too, so Vercel CLI runs it from the project's `node_modules` as `vercel workflow` (`vc workflow`). Run this way, `--backend` defaults to `vercel`, and Vercel API requests go through Vercel CLI's extension API proxy, which authenticates them with the Vercel CLI login.
+- Updated dependencies [[`a80ddd1`](https://github.com/vercel/workflow/commit/a80ddd17a9f96b7c5628b69a9b795b2f197073d2), [`2a1f643`](https://github.com/vercel/workflow/commit/2a1f643cebeb42e81011453e4da3904f924549ef)]:
+  - @workflow/core@5.8.2
+  - @workflow/cli@5.3.5
+  - @workflow/next@5.1.8
+  - @workflow/nitro@5.0.17
+  - @workflow/typescript-plugin@5.0.1
+  - @workflow/astro@5.0.17
+  - @workflow/nest@5.1.15
+  - @workflow/rollup@5.0.17
+  - @workflow/sveltekit@5.0.17
+  - @workflow/nuxt@5.0.17
+
+## 5.8.1
+
+### Patch Changes
+
+- Updated dependencies [[`a306cb1`](https://github.com/vercel/workflow/commit/a306cb1455e55e6407ca80e1bb06da5b983781b4), [`67e7ebe`](https://github.com/vercel/workflow/commit/67e7ebed1c7a520354b40eeeda24fdb5c5e68aaf), [`e6a08b6`](https://github.com/vercel/workflow/commit/e6a08b6bde4c28c218476952fbfcc93c0f2fb302), [`294de1b`](https://github.com/vercel/workflow/commit/294de1bc328280b06e345378fae9788d9b44184d), [`67e7ebe`](https://github.com/vercel/workflow/commit/67e7ebed1c7a520354b40eeeda24fdb5c5e68aaf), [`7a412ca`](https://github.com/vercel/workflow/commit/7a412cae8d575b56df23f1e3652c9432261bcc2f), [`26cd490`](https://github.com/vercel/workflow/commit/26cd4906289854399168f476a0d545f329223d77)]:
+  - @workflow/core@5.8.1
+  - @workflow/cli@5.3.4
+  - @workflow/next@5.1.7
+  - @workflow/nitro@5.0.16
+  - @workflow/typescript-plugin@5.0.1
+  - @workflow/errors@5.2.1
+  - @workflow/astro@5.0.16
+  - @workflow/nest@5.1.14
+  - @workflow/rollup@5.0.16
+  - @workflow/sveltekit@5.0.16
+  - @workflow/nuxt@5.0.16
+
 ## 5.8.0
 
 ### Minor Changes

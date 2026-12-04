@@ -1,9 +1,11 @@
 /**
- * Request guard for the standalone server (`server.js`) against DNS rebinding
- * and cross-site writes.
+ * Request guard for the standalone server (`server.js`) and the embedded
+ * handler (`handler.js`) against DNS rebinding and cross-site writes. It runs
+ * before authentication (`auth.js`).
  *
- * The UI has no authentication, so the only thing keeping a web page on an
- * unrelated site from talking to it is the browser's same-origin policy. DNS
+ * Without authentication (the default, which serves loopback clients only, or
+ * `WORKFLOW_WEB_AUTH=none`), the only thing keeping a web page on an
+ * unrelated site from talking to the UI is the browser's same-origin policy. DNS
  * rebinding defeats that policy: the attacker's page re-points its own host
  * name at an address this server listens on, and from then on its requests are
  * same-origin and their responses readable. Such a request always carries the
@@ -21,11 +23,11 @@
  * cross-site page cannot send blind writes either.
  *
  * The guard does not restrict which interfaces the server listens on: a client
- * that can reach the machine directly can still address it by IP. The UI has
- * no authentication, so network exposure is for the operator to control.
+ * that can reach the machine directly can still address it by IP. Which
+ * clients may use the UI is `auth.js`'s decision.
  *
- * Internal: ships in the package for `server.js` but is not in the `exports`
- * map.
+ * Internal: ships in the package for `server.js` and `handler.js` but is not
+ * in the `exports` map.
  */
 
 import { isIP } from 'node:net';
@@ -110,11 +112,14 @@ export function isAllowedHost(hostHeader, allowedHosts = []) {
 }
 
 /**
+ * Whether a parsed host name is listed in `allowedHosts`, exactly or under a
+ * `.example.com` domain entry. `localhost` and IP literals are not implied.
+ *
  * @param {string} name - Parsed host name.
  * @param {string[]} allowedHosts
  * @returns {boolean}
  */
-function matchesAllowList(name, allowedHosts) {
+export function matchesAllowList(name, allowedHosts) {
   for (const entry of allowedHosts) {
     if (entry.startsWith('.')) {
       if (name === entry.slice(1) || name.endsWith(entry)) return true;

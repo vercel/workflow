@@ -42,7 +42,7 @@ Use this skill when converting an existing orchestration system to the Workflow 
 - Never pair `createWebhook()` with `resumeHook()`, and never pass `token:` to `createWebhook()`.
 - Call `start()` directly in the workflow for child runs, keep the returned `Run`, and `await run.returnValue` for the result. Call `getRun()` only inside a `"use step"` function.
 - When `step.run()`-style closures become `"use step"` functions, pass every variable the closure read from the enclosing function as an argument. A closure that assigns to such a variable must return the new value instead.
-- For duplicate-start protection (Inngest `idempotency`, Trigger.dev `idempotencyKey`, Temporal workflow IDs), use `start(wf, args, { experimental_hook: { token } })`.
+- For duplicate-start protection (Inngest `idempotency`, Trigger.dev `idempotencyKey`, Temporal workflow IDs), use `start(wf, args, { hook: { token } })`.
 - Use `getStepMetadata().stepId` as the idempotency key for external writes.
 - Use `getWritable()` in workflow context to obtain the stream, but interact with it (write, close) only inside `"use step"` functions.
 - Prefer rollback stacks for multi-step compensation.

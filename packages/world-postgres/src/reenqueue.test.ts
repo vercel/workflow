@@ -332,7 +332,9 @@ describe('re-enqueue active runs on start', () => {
       'workflow_',
       []
     );
-    expect(world.runs.list).not.toHaveBeenCalled();
+    // The public listing, as storage created it (the World wraps it).
+    const publicList = vi.mocked(createRunsStorage).mock.results[0]?.value.list;
+    expect(publicList).not.toHaveBeenCalled();
     expect(workerUtilsMock.addJob).toHaveBeenCalledTimes(1);
     expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
       'workflow_flows',

@@ -2,6 +2,8 @@ import {
   createRunStateHydrator,
   hydrateResourceIOAsync,
   type RunStateHydrator,
+  rateEventsToRateEntity,
+  type SpanSelectionInfo,
   waitEventsToWaitEntity,
 } from '@workflow/web-shared';
 import type { Event, Hook, Step, WorkflowRun } from '@workflow/world';
@@ -81,11 +83,7 @@ export function createRunStateHydratorForEnv(
 
 export async function fetchSpanDetailResource(
   env: EnvMap,
-  selection: {
-    resource: 'run' | 'step' | 'hook' | 'sleep';
-    resourceId: string;
-    runId?: string;
-  },
+  selection: SpanSelectionInfo,
   options: { encryptionKey?: Uint8Array; stateHydrator?: RunStateHydrator } = {}
 ): Promise<WorkflowRun | Step | Hook | Event> {
   const { resource, resourceId, runId } = selection;
@@ -100,10 +98,10 @@ export async function fetchSpanDetailResource(
     return hydrate(result);
   }
 
-  if (resource === 'sleep') {
+  if (resource === 'sleep' || resource === 'rate') {
     if (!runId) {
       throw new WorkflowWebAPIError(
-        'runId is required for loading sleep details',
+        `runId is required for loading ${resource} details`,
         { layer: 'client' }
       );
     }
@@ -111,15 +109,18 @@ export async function fetchSpanDetailResource(
       fetchEvents(env, runId, { sortOrder: 'asc', limit: 1000, withData: true })
     );
     // `correlationId` is a top-level event field, untouched by hydration, so
-    // filter first and only hydrate the wait's own events. Hydrating the
+    // filter first and only hydrate this entity's own events. Hydrating the
     // whole page would needlessly decrypt every event in the run when a key
     // is present.
-    const waitEvents = await Promise.all(
+    const correlatedEvents = await Promise.all(
       (result.data as unknown as Event[])
         .filter((e) => e.correlationId === resourceId)
         .map(hydrate)
     );
-    const data = waitEventsToWaitEntity(waitEvents);
+    const data =
+      resource === 'sleep'
+        ? waitEventsToWaitEntity(correlatedEvents)
+        : rateEventsToRateEntity(correlatedEvents);
     if (data === null) {
       throw new WorkflowWebAPIError(
         `Failed to load ${resource} details: missing required event data`,
@@ -146,7 +147,7 @@ export async function fetchSpanDetailResource(
  */
 export function useWorkflowResourceData(
   env: EnvMap,
-  resource: 'run' | 'step' | 'hook' | 'sleep',
+  resource: SpanSelectionInfo['resource'],
   resourceId: string,
   options: {
     refreshInterval?: number;

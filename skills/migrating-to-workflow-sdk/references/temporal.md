@@ -15,7 +15,7 @@ Userland imports come from `workflow` and `workflow/api`. Never import from `@wo
 | Query | `getWritable({ namespace: 'status' })` on the workflow side; clients read via `getRun(runId).getReadable()` |
 | Update | `createHook()` + `resumeHook()` (one-way; no return-value parity, so stream the result via `getWritable()` or keep a separate HTTP read route) |
 | Child Workflow (`executeChild` / `startChild`) | `start()` called directly in the workflow; `await run.returnValue` to collect |
-| Workflow ID + `WorkflowIdReusePolicy` / `WorkflowIdConflictPolicy` | `start(wf, args, { experimental_hook: { token } })`; duplicates throw `HookConflictError`. Add `experimental_minRetention` to keep refusing after the run ends |
+| Workflow ID + `WorkflowIdReusePolicy` / `WorkflowIdConflictPolicy` | `start(wf, args, { hook: { token } })`; duplicates throw `HookConflictError`. Add `minRetention` to keep refusing after the run ends |
 | Search attributes | `setAttributes()` in workflow or step; seed with `start(wf, args, { attributes })`. Values are plaintext strings (up to 256 bytes, 64 per run): convert numbers, dates and keywords to strings |
 | Memo | not attributes: Memo holds arbitrary, non-indexed data. Pass it as a workflow argument, keep it in the run's return value or a `getWritable()` status stream, or store it in your database. Promote only small string labels you filter by to `setAttributes()` |
 | Cancellation scopes (`CancellationScope`, `isCancellation`) | `AbortController` in the workflow, `AbortSignal` passed into the step; cancel a run with `run.cancel({ cancelReason })` |
@@ -47,7 +47,7 @@ Userland imports come from `workflow` and `workflow/api`. Never import from `@wo
 - Rollback stack for compensation-heavy flows (replaces nested try/catch around each Activity)
 - `getWritable()` for progress streaming (replaces custom progress Activities)
 - `start()` called directly in the workflow for child workflows (replaces `executeChild` / `startChild`). Keep the returned `Run` handle; see `references/shared-patterns.md` -> `## Child workflow via start() in the workflow`
-- `start({ experimental_hook: { token } })` at the app boundary when the source relied on a fixed Workflow ID to dedupe starts; see `references/shared-patterns.md` -> `## Idempotent start (one run per business key)`
+- `start({ hook: { token } })` at the app boundary when the source relied on a fixed Workflow ID to dedupe starts; see `references/shared-patterns.md` -> `## Idempotent start (one run per business key)`
 - `setAttributes()` for search attributes the app filters runs by; see `references/shared-patterns.md` -> `## Run attributes (searchable metadata)`
 - `AbortSignal` passed into steps when the source cancelled in-flight Activities through a `CancellationScope`; see `references/shared-patterns.md` -> `## Cancellation`
 
