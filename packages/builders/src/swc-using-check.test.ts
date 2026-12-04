@@ -72,10 +72,20 @@ describe('warnIfSwcUsingHelperIsBroken', () => {
     expect(warn.mock.calls[0][0]).toBe(
       '[workflow] workflows/once.ts uses `using`. @swc/core has a bug ' +
         '(https://github.com/swc-project/swc/issues/12531): if a cleanup ' +
-        'throws while the block is already failing, you get ' +
-        '"ReferenceError: _SuppressedError is not defined" instead of the ' +
+        'throws while the block is already failing, it throws a ' +
+        'ReferenceError (_SuppressedError is not defined) instead of the ' +
         'real errors.'
     );
+  });
+
+  it('keeps "Error:" out of the warning, which build log checks treat as a failure', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    warnIfSwcUsingHelperIsBroken(
+      lower(USING_STEP),
+      'workflows/log-check.ts',
+      USING_STEP
+    );
+    expect(warn.mock.calls[0][0]).not.toContain('Error:');
   });
 });
 

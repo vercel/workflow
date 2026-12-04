@@ -152,8 +152,8 @@ export function warnIfSwcUsingHelperIsBroken(
   console.warn(
     `[workflow] ${filename} uses \`using\`. @swc/core has a bug ` +
       '(https://github.com/swc-project/swc/issues/12531): if a cleanup ' +
-      'throws while the block is already failing, you get ' +
-      '"ReferenceError: _SuppressedError is not defined" instead of the ' +
+      'throws while the block is already failing, it throws a ' +
+      'ReferenceError (_SuppressedError is not defined) instead of the ' +
       'real errors.'
   );
   return true;
