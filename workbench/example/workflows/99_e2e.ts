@@ -4,6 +4,7 @@ import { pathsAliasHelper } from '@repo/lib/steps/paths-alias-test';
 import {
   createHook,
   createWebhook,
+  experimental_lock,
   experimental_rateLimit,
   FatalError,
   fetch,
@@ -19,6 +20,7 @@ import { getHookByToken, getRun, Run, resumeHook, start } from 'workflow/api';
 import {
   HookConflictError,
   HookForceClaimedError,
+  LockWaitlistFullError,
   RateLimitMaxWaitError,
 } from 'workflow/errors';
 import { importedStepOnly } from './_imported_step_only';
@@ -4909,4 +4911,114 @@ export async function rateLimitMaxWaitUncaughtWorkflow(
     maxWait: maxWaitMs,
   });
   return 'unreachable';
+}
+
+//////////////////////////////////////////////////////////
+// experimental_lock()
+//
+// As for rate limits, every fixture takes its key from the test: a key is
+// shared by every run of the project and environment.
+
+/** Wall-clock time, from a step: the workflow's own clock is deterministic. */
+async function lockNow() {
+  'use step';
+  return Date.now();
+}
+
+/**
+ * Holds a slot on `key` for about `holdMs`, timing the hold from inside it
+ * (both stamps are taken while the slot is held), then gives it back.
+ */
+export async function lockHoldWorkflow(
+  key: string,
+  holdMs: number,
+  concurrency = 1
+) {
+  'use workflow';
+  const requestedAt = await lockNow();
+  const slot = await experimental_lock(key, { concurrency, lease: '5m' });
+  const heldAt = await lockNow();
+  if (holdMs > 0) await sleep(holdMs);
+  const releasingAt = await lockNow();
+  const released = await slot.release();
+  return {
+    requestedAt,
+    heldAt,
+    releasingAt,
+    fencingToken: slot.fencingToken,
+    leaseExpiresAt: slot.leaseExpiresAt.getTime(),
+    released,
+  };
+}
+
+/**
+ * Holds a slot and releases it through the slot's async disposer, as
+ * `await using` does at the end of its block.
+ */
+export async function lockDisposeWorkflow(key: string) {
+  'use workflow';
+  const slot = await experimental_lock(key);
+  const dispose = (slot as unknown as Record<symbol, () => Promise<void>>)[
+    Symbol.for('Symbol.asyncDispose')
+  ];
+  await dispose.call(slot);
+  // Releasing again returns the same result and writes nothing more.
+  const again = await slot.release();
+  return { fencingToken: slot.fencingToken, again };
+}
+
+/**
+ * Holds a slot with `await using`, the form the docs lead with: the block's
+ * end gives the slot back, before the step after it runs.
+ */
+export async function lockAwaitUsingWorkflow(key: string) {
+  'use workflow';
+  let fencingToken: number;
+  {
+    await using slot = await experimental_lock(key);
+    fencingToken = slot.fencingToken;
+  }
+  // The block's end released the slot, so a second call on the key, with
+  // room for one, holds at once.
+  const next = await experimental_lock(key);
+  await next.release();
+  return { fencingToken, nextFencingToken: next.fencingToken };
+}
+
+/** Holds a slot and ends without giving it back: the run's end reclaims it. */
+export async function lockKeepWorkflow(key: string) {
+  'use workflow';
+  const slot = await experimental_lock(key);
+  return slot.fencingToken;
+}
+
+/**
+ * Two calls on one key with room for one, in one run: the second waits for
+ * the first's release.
+ */
+export async function lockTwoInTurnWorkflow(key: string) {
+  'use workflow';
+  const first = await experimental_lock(key);
+  const second = experimental_lock(key);
+  await first.release();
+  const held = await second;
+  await held.release();
+  return [first.fencingToken, held.fencingToken];
+}
+
+/** A call whose rejection is caught and reported. */
+export async function lockCaughtWorkflow(key: string) {
+  'use workflow';
+  try {
+    const slot = await experimental_lock(key);
+    await slot.release();
+    return { held: true };
+  } catch (error) {
+    return {
+      held: false,
+      name: (error as Error).name,
+      isWaitlistFull: LockWaitlistFullError.is(error),
+      message: (error as Error).message,
+    };
+  }
 }

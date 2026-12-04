@@ -146,13 +146,18 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
     // `experimental_rateLimit()`: each key's next free slot is a row of the
     // database, reserved in the `rate_created` write's transaction.
     rateLimits: true,
+    // `experimental_lock()`: each key's holders and queue are a row of the
+    // database, decided on in the lock write's transaction, and a run's
+    // calls are reclaimed in the transaction that ends it.
+    locks: true,
   } satisfies WorldCapabilities;
   return {
-    // Spec 10 runs by default, which need the in-band fence and rate limits
-    // declared above; `WORKFLOW_SPEC_VERSION=8` keeps new runs on spec 8.
+    // Spec 11 runs by default, which need the in-band fence, rate limits and
+    // locks declared above; `WORKFLOW_SPEC_VERSION=8` keeps new runs on spec 8.
     specVersion: mintedSpecVersion(process.env, {
       inBandFence: capabilities.inBandFence,
       rateLimits: capabilities.rateLimits,
+      locks: capabilities.locks,
     }),
     capabilities,
     // The queue, its handlers and `queueAuthMode: 'loopback'`; `close()` is
@@ -283,6 +288,8 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
             'start_hook_rejections',
             'stream_chunks',
             'snapshots',
+            'lock_calls',
+            'locks',
             'runs',
           ]) {
             db.run(`DELETE FROM ${table}`);
@@ -301,9 +308,12 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
           'hook_disposals',
           'hook_resumes',
           'snapshots',
+          'lock_calls',
         ]) {
           db.run(`DELETE FROM ${table} WHERE run_id IN (${runs})`, tag);
         }
+        // Its lock keys: their holders and waiters were its runs, gone now.
+        db.run('DELETE FROM locks WHERE tag = ?', tag);
         db.run(
           `DELETE FROM hook_tokens WHERE run_id IN (${runs}) OR hook_id IN (SELECT hook_id FROM hooks WHERE tag = ?)`,
           tag,

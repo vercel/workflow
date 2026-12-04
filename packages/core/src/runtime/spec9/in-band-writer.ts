@@ -15,6 +15,7 @@ import type {
   EventBatchResult,
   EventLogSnapshot,
   EventResult,
+  LockHandoff,
   World,
 } from '@workflow/world';
 import { eventIdToSlot, IN_BAND_SEQ_AT_RUN_CREATION } from '@workflow/world';
@@ -79,9 +80,10 @@ const REFUSAL_ERROR_NAMES = new Set([
 /**
  * A refusal that answers the write rather than reporting trouble with the
  * World: a 409 conflict (an entity or hook already in another state) or a 425
- * (a rate call's slot is later). It makes no drain due: rate-limited runs
- * meet a 425 routinely, and a drain would turn optimistic starts off and can
- * cost a cold replay for no World pressure.
+ * (a rate call's slot is later, or a lock call still waits for its slot). It
+ * makes no drain due: rate-limited and lock-waiting runs meet a 425
+ * routinely, and a drain would turn optimistic starts off and can cost a cold
+ * replay for no World pressure.
  */
 function isWorldAnswer(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
@@ -289,6 +291,14 @@ export class InBandWriter {
    * background step's message, a wait's timer) until it sends it.
    */
   onAccepted: ((event: Event) => void) | undefined;
+
+  /**
+   * Called with the waiting lock calls a write handed slots to
+   * (`EventResult.lockHandoffs`, or a refused claim's `TooEarlyError`): any
+   * in-band write can hand one on, a release, another call's claim or a
+   * terminal write the World reclaims on. The delivery wakes their runs.
+   */
+  onLockHandoffs: ((handoffs: LockHandoff[]) => void) | undefined;
 
   private readonly commitListeners = new Set<() => void>();
 
@@ -847,9 +857,17 @@ export class InBandWriter {
           : written;
       } catch (error) {
         this.answerSend();
+        // A claim the World refused because its call still waits may still
+        // have handed a slot to another call in its housekeeping.
+        if (TooEarlyError.is(error) && error.lockHandoffs !== undefined) {
+          this.onLockHandoffs?.(error.lockHandoffs);
+        }
         throw this.stop(error, required);
       }
       this.accepted(result.event);
+      if (result.lockHandoffs !== undefined && result.lockHandoffs.length > 0) {
+        this.onLockHandoffs?.(result.lockHandoffs);
+      }
       if (verify) {
         try {
           verify(result);

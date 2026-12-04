@@ -258,7 +258,14 @@ export function awaitsExternalWork(
  * naming the `rate_created`'s slot instead of `wait_completed`.
  */
 export interface OpenWait {
-  kind: 'wait' | 'rate';
+  /**
+   * A `lock` wait is an `experimental_lock()` call waiting in its key's
+   * queue: its `lock_created` carries `retryAt`, its backstop, and the
+   * orchestrator that completes it writes `lock_acquired` naming that
+   * `lock_created`'s slot. Unlike a sleep it may be completed before its
+   * `resumeAt`, when a handoff wakes the run (see `dueWaits`).
+   */
+  kind: 'wait' | 'rate' | 'lock';
   correlationId: string;
   resumeAt: Date;
   resumeAtMs: number;
@@ -273,7 +280,9 @@ export function openWaits(events: readonly Event[]): OpenWait[] {
     if (
       event.eventType === 'wait_completed' ||
       event.eventType === 'rate_acquired' ||
-      event.eventType === 'rate_failed'
+      event.eventType === 'rate_failed' ||
+      event.eventType === 'lock_acquired' ||
+      event.eventType === 'lock_failed'
     ) {
       completed.add(event.correlationId);
     }
@@ -293,6 +302,12 @@ export function openWaits(events: readonly Event[]): OpenWait[] {
     ) {
       kind = 'rate';
       resumeAt = new Date(event.eventData.acquireAt);
+    } else if (
+      event.eventType === 'lock_created' &&
+      event.eventData.retryAt !== undefined
+    ) {
+      kind = 'lock';
+      resumeAt = new Date(event.eventData.retryAt);
     } else {
       continue;
     }
@@ -328,27 +343,43 @@ export function openWaits(events: readonly Event[]): OpenWait[] {
  * (`run.wakeUp()`), whatever their deadline. A rate call is never woken
  * early: its slot is the World's to keep, and the World refuses a
  * `rate_acquired` before it.
+ *
+ * A lock wait is due when `lockDue` says so, given its backstop: a delivery
+ * asks for each waiting lock call's slot once whatever its `resumeAt` (a
+ * handoff from another run arrives as a plain wake of the run), and then not
+ * again before the retry time the World answered with.
  */
 export function dueWaits(
   events: readonly Event[],
   nowMs: number,
-  wakeUp?: ReadonlySet<string>
+  wakeUp?: ReadonlySet<string>,
+  lockDue?: (wait: OpenWait) => boolean
 ): OpenWait[] {
-  return openWaits(events).filter(
-    (wait) =>
-      wait.resumeAtMs <= nowMs ||
-      (wait.kind === 'wait' && wakeUp?.has(wait.correlationId))
+  return openWaits(events).filter((wait) =>
+    wait.kind === 'lock' && lockDue !== undefined
+      ? lockDue(wait)
+      : wait.resumeAtMs <= nowMs ||
+        (wait.kind === 'wait' && wakeUp?.has(wait.correlationId))
   );
 }
 
-/** The earliest open wait's deadline, as `ConsumedPosition` fields. */
-export function nextTimerAt(events: readonly Event[]): {
+/**
+ * The earliest open wait's deadline, as `ConsumedPosition` fields. `dueAtMs`
+ * replaces a wait's logged deadline when given: a delivery passes the time
+ * it next asks for a waiting lock call's slot, which the World's last answer
+ * may have moved past the `lock_created`'s logged retry time.
+ */
+export function nextTimerAt(
+  events: readonly Event[],
+  dueAtMs: (wait: OpenWait) => number = (wait) => wait.resumeAtMs
+): {
   nextTimerAtMs?: number;
 } {
   let earliest: number | undefined;
   for (const wait of openWaits(events)) {
-    if (earliest === undefined || wait.resumeAtMs < earliest) {
-      earliest = wait.resumeAtMs;
+    const atMs = dueAtMs(wait);
+    if (earliest === undefined || atMs < earliest) {
+      earliest = atMs;
     }
   }
   return earliest === undefined ? {} : { nextTimerAtMs: earliest };

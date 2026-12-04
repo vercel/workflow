@@ -20,6 +20,7 @@ import {
   HookForceClaimedError,
   HookNotFoundError,
   InBandSupersededError,
+  LOCK_REFUSAL_CODES,
   RunExpiredError,
   RunNotSupportedError,
   START_HOOK_ADMISSION_REJECTED,
@@ -36,6 +37,11 @@ import type {
   EventsResolveData,
   Hook,
   HookCreatedEventRequest,
+  LockCallState,
+  LockDecision,
+  LockHandoff,
+  LockKeyState,
+  LockWake,
   PaginatedResponse,
   SerializedData,
   StartHook,
@@ -48,6 +54,9 @@ import type {
 import {
   applyAttributeChanges,
   assertRateLimitKeyAllowed,
+  decideLockAcquire,
+  decideLockClose,
+  decideLockRelease,
   decideRateLimit,
   decideRateWake,
   getEventDataRefFields,
@@ -56,12 +65,14 @@ import {
   IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
   isHookEventRequiringExistence,
+  isLockEventType,
   isRateEventType,
   isStartHookId,
   isStepEventType,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  lockStateEventData,
   MAX_RATE_WAIT_MS,
   RATE_MAX_LATE_WAKES,
   rateLimitIntervalUs,
@@ -69,6 +80,7 @@ import {
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_LEGACY,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_MAX_SUPPORTED,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -78,6 +90,7 @@ import {
   stripEventDataRefs,
   ulidToDate,
   validateAttributeChanges,
+  validateLockCall,
   validateRateLimitCall,
   validateUlidTimestamp,
 } from '@workflow/world';
@@ -536,6 +549,282 @@ export function createEventsStorage(
     } as Event;
   }
 
+  // ----------------------------------------------------------------- locks
+
+  /** A lock write refused with one of `LOCK_REFUSAL_CODES`: nothing committed. */
+  function lockRefusal(message: string, code: string): WorkflowWorldError {
+    return new WorkflowWorldError(message, { status: 422, code });
+  }
+
+  /** Where to wake a run handed a slot. */
+  function lockWake(run: WorkflowRun | null): LockWake {
+    return {
+      ...(run?.deploymentId !== undefined && {
+        deploymentId: run.deploymentId,
+      }),
+      ...(run?.workflowName !== undefined && {
+        workflowName: run.workflowName,
+      }),
+    };
+  }
+
+  /**
+   * Decides on one lock key: reads its state, runs `decide` on it, and writes
+   * the new state back, all inside the write's transaction, so two writes on
+   * a key never decide on the same state. The decision's handoffs are added
+   * to `handoffs`.
+   */
+  function onLockKey<R>(
+    key: string,
+    tag: string | undefined,
+    handoffs: LockHandoff[],
+    decide: (state: LockKeyState) => LockDecision<R>
+  ): R {
+    const decision = decide(store.getLockState(key, tag));
+    store.setLockState(key, decision.state, tag);
+    handoffs.push(...decision.handoffs);
+    return decision.result;
+  }
+
+  /**
+   * Asks a `lock_created`'s key for a slot and returns the event to commit
+   * in its place: `lock_acquired` (held now), `lock_created` with `retryAt`
+   * (queued), or `lock_failed` (the waitlist is full). The call is recorded
+   * under its run, so the run's end reclaims it.
+   */
+  function decideLockCreated(
+    run: WorkflowRun,
+    event: Event,
+    correlationId: string,
+    eventData: {
+      key: string;
+      concurrency: number;
+      leaseTtlMs: number;
+      creatorMessageId?: string;
+    },
+    handoffs: LockHandoff[]
+  ): Event {
+    const call = {
+      key: eventData.key,
+      concurrency: eventData.concurrency,
+      leaseTtlMs: eventData.leaseTtlMs,
+    };
+    try {
+      validateLockCall(call);
+    } catch (error) {
+      throw new WorkflowWorldError((error as Error).message, { status: 400 });
+    }
+    const result = onLockKey(call.key, undefined, handoffs, (state) =>
+      decideLockAcquire(
+        state,
+        {
+          runId: run.runId,
+          correlationId,
+          concurrency: call.concurrency,
+          leaseTtlMs: call.leaseTtlMs,
+          wake: lockWake(run),
+        },
+        // The World's clock, not the orchestrator's `occurredAt`.
+        Date.now()
+      )
+    );
+    store.recordLockCall(run.runId, correlationId, call.key);
+    const committed = lockStateEventData(call, result);
+    return {
+      ...event,
+      eventType: committed.eventType,
+      eventData: {
+        ...committed.eventData,
+        // Kept on a waiting call, so the creating message arms its backstop.
+        ...(committed.eventType === 'lock_created' &&
+          eventData.creatorMessageId !== undefined && {
+            creatorMessageId: eventData.creatorMessageId,
+          }),
+      },
+    } as Event;
+  }
+
+  /**
+   * A `lock_acquired` after a wait: checked against the `lock_created` its
+   * `createdSlot` names, then the call's key is asked again. Returns
+   * `lock_acquired` once the call holds, or `lock_failed` if its entry
+   * ended; while it still waits, the key's state is kept and the write is
+   * refused with `TooEarlyError`, committing no event.
+   */
+  function acquireLock(
+    run: WorkflowRun,
+    event: Event,
+    correlationId: string,
+    eventData: {
+      createdSlot?: number;
+      key?: string;
+      concurrency?: number;
+      leaseTtlMs?: number;
+    },
+    handoffs: LockHandoff[]
+  ): Event {
+    const runId = run.runId;
+    const recorded = store.getLockCall(runId, correlationId);
+    if (!recorded) {
+      throw lockRefusal(
+        `Lock call "${correlationId}" has no lock_created in run "${runId}"`,
+        LOCK_REFUSAL_CODES.CALL_UNKNOWN
+      );
+    }
+    const createdSlot = eventData.createdSlot;
+    const created =
+      typeof createdSlot === 'number' &&
+      Number.isSafeInteger(createdSlot) &&
+      createdSlot >= 1
+        ? store.getEventAt(runId, createdSlot)
+        : null;
+    if (
+      created?.eventType !== 'lock_created' ||
+      created.correlationId !== correlationId ||
+      created.eventData.retryAt === undefined
+    ) {
+      throw lockRefusal(
+        `Slot ${String(createdSlot)} does not hold the lock_created of ${correlationId}`,
+        LOCK_REFUSAL_CODES.ACQUIRED_WITHOUT_CREATED
+      );
+    }
+    const call = {
+      key: created.eventData.key,
+      concurrency: created.eventData.concurrency,
+      leaseTtlMs: created.eventData.leaseTtlMs,
+    };
+    for (const field of ['key', 'concurrency', 'leaseTtlMs'] as const) {
+      if (eventData[field] !== undefined && eventData[field] !== call[field]) {
+        throw lockRefusal(
+          `Lock call "${correlationId}" was created with another ${field}`,
+          LOCK_REFUSAL_CODES.REQUEST_MISMATCH
+        );
+      }
+    }
+    // Settled: acquired or failed (anything of the call's after it).
+    if (store.hasCorrelationEventAfter(runId, correlationId, createdSlot!)) {
+      throw new EntityConflictError(`${correlationId} was already acquired`, {
+        code: 'lock-already-acquired',
+      });
+    }
+    const nowMs = Date.now();
+    const result: LockCallState = onLockKey(
+      recorded.key,
+      recorded.tag,
+      handoffs,
+      (state) =>
+        decideLockAcquire(
+          state,
+          {
+            runId,
+            correlationId,
+            concurrency: call.concurrency,
+            leaseTtlMs: call.leaseTtlMs,
+            wake: lockWake(run),
+          },
+          nowMs
+        )
+    );
+    if (result.status === 'queued') {
+      // The key's state is committed (its housekeeping may have handed
+      // slots to others, returned here), but no event.
+      throw new RecordedRefusal(
+        new TooEarlyError(
+          `Lock call "${correlationId}" is still waiting for a slot on its key`,
+          {
+            retryAfter: Math.max(
+              1,
+              Math.ceil((result.retryAtMs - nowMs) / 1000)
+            ),
+            retryAt: new Date(result.retryAtMs),
+            lockHandoffs: [...handoffs],
+          }
+        )
+      );
+    }
+    const committed = lockStateEventData(call, result);
+    return {
+      ...event,
+      eventType: committed.eventType,
+      eventData: { ...committed.eventData, createdSlot },
+    } as Event;
+  }
+
+  /** A `lock_released`: gives the call's slot back by fencing token. */
+  function releaseLock(
+    runId: string,
+    event: Event,
+    correlationId: string,
+    eventData: { fencingToken?: number },
+    handoffs: LockHandoff[]
+  ): Event {
+    const fencingToken = eventData.fencingToken;
+    if (
+      typeof fencingToken !== 'number' ||
+      !Number.isSafeInteger(fencingToken) ||
+      fencingToken < 1
+    ) {
+      throw new WorkflowWorldError(
+        'lock_released requires eventData.fencingToken as a positive integer',
+        { status: 400 }
+      );
+    }
+    const recorded = store.getLockCall(runId, correlationId);
+    if (!recorded) {
+      throw lockRefusal(
+        `Lock call "${correlationId}" has no lock_created in run "${runId}"`,
+        LOCK_REFUSAL_CODES.CALL_UNKNOWN
+      );
+    }
+    // Decided before anything is written: a refused release commits
+    // nothing, and the transaction rolls the key back.
+    const result = onLockKey(recorded.key, recorded.tag, handoffs, (state) =>
+      decideLockRelease(
+        state,
+        { runId, correlationId },
+        fencingToken,
+        Date.now()
+      )
+    );
+    if ('notHeld' in result) {
+      throw lockRefusal(
+        `Lock call "${correlationId}" does not hold fencing token ${fencingToken}`,
+        LOCK_REFUSAL_CODES.NOT_HELD
+      );
+    }
+    return {
+      ...event,
+      eventData: {
+        fencingToken,
+        released: result.released,
+        leaseExpired: result.leaseExpired,
+      },
+    } as Event;
+  }
+
+  /**
+   * A run that ended gives back every lock call it made: held slots are
+   * freed, queue places dropped, and a call with no entry gets a closed one,
+   * so an acquire that lands after it takes no slot. Slots this frees are
+   * handed on, and the handoffs added to `handoffs`.
+   */
+  function reclaimRunLocks(runId: string, handoffs: LockHandoff[]): void {
+    const nowMs = Date.now();
+    const freed: LockHandoff[] = [];
+    for (const call of store.listLockCalls(runId)) {
+      onLockKey(call.key, call.tag, freed, (state) =>
+        decideLockClose(
+          state,
+          { runId, correlationId: call.correlationId },
+          'reclaimed',
+          nowMs
+        )
+      );
+    }
+    // A slot handed to another call of this run was closed with it.
+    handoffs.push(...freed.filter((handoff) => handoff.runId !== runId));
+  }
+
   function createInTransaction(
     runIdArg: string | null,
     data: AnyEventRequest,
@@ -573,6 +862,8 @@ export function createEventsStorage(
 
     const specVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
     const resolveData = resolveOf(params);
+    // Waiting lock calls this write hands a slot to: returned, never stored.
+    const lockHandoffs: LockHandoff[] = [];
 
     // step_completed and step_retrying only act on a running step, which may
     // finish whatever its run's state: they are not validated against it.
@@ -693,6 +984,12 @@ export function createEventsStorage(
           `Cannot acquire a rate limit slot on run in terminal state "${run.status}"`
         );
       }
+      // Its calls were reclaimed when it ended.
+      if (data.eventType === 'lock_acquired') {
+        throw new EntityConflictError(
+          `Cannot acquire a lock on run in terminal state "${run.status}"`
+        );
+      }
     }
 
     // ---- Step ordering ----------------------------------------------------
@@ -795,6 +1092,31 @@ export function createEventsStorage(
       if ((run?.specVersion ?? 0) < SPEC_VERSION_RATE_LIMITS) {
         throw new WorkflowWorldError(
           `${data.eventType} can only be written to a run stamped at spec version ${SPEC_VERSION_RATE_LIMITS} or later`,
+          { status: 400 }
+        );
+      }
+      if (params?.inBand !== true) {
+        throw new WorkflowWorldError(
+          `${data.eventType} is written only by the run's orchestrator (in-band)`,
+          { status: 400 }
+        );
+      }
+    }
+
+    // ---- Concurrency lock calls (spec >= 11) ------------------------------
+    // Decided here too, so a write the fence or the run's state refuses
+    // touches no lock. See `locks` on `WorldCapabilities` for the contract.
+    if (isLockEventType(data.eventType)) {
+      // Not a request type, but a client can still send one.
+      if ((data.eventType as string) === 'lock_failed') {
+        throw new WorkflowWorldError(
+          'lock_failed is written only by the World',
+          { status: 400 }
+        );
+      }
+      if ((run?.specVersion ?? 0) < SPEC_VERSION_LOCKS) {
+        throw new WorkflowWorldError(
+          `${data.eventType} can only be written to a run stamped at spec version ${SPEC_VERSION_LOCKS} or later`,
           { status: 400 }
         );
       }
@@ -989,6 +1311,7 @@ export function createEventsStorage(
           updatedAt: now,
         } as WorkflowRun);
         releaseRunResources(runId);
+        reclaimRunLocks(runId, lockHandoffs);
         break;
       }
 
@@ -1259,6 +1582,47 @@ export function createEventsStorage(
         break;
       }
 
+      case 'lock_created': {
+        // One call is one lock_created request: a second for the same id
+        // (a replay that drew an id already in the log) would ask for
+        // another slot for a call already decided.
+        if (store.hasCorrelationEventAfter(runId, data.correlationId, 0)) {
+          throw new EntityConflictError(
+            `Lock call "${data.correlationId}" already exists`
+          );
+        }
+        event = decideLockCreated(
+          run!,
+          event,
+          data.correlationId,
+          data.eventData,
+          lockHandoffs
+        );
+        break;
+      }
+
+      case 'lock_acquired': {
+        event = acquireLock(
+          run!,
+          event,
+          data.correlationId,
+          data.eventData,
+          lockHandoffs
+        );
+        break;
+      }
+
+      case 'lock_released': {
+        event = releaseLock(
+          runId,
+          event,
+          data.correlationId,
+          data.eventData,
+          lockHandoffs
+        );
+        break;
+      }
+
       default:
         break;
     }
@@ -1358,6 +1722,7 @@ export function createEventsStorage(
         wait: extra.wait,
         ...(extra.stepCreatedLazily ? { stepCreated: true as const } : {}),
         ...(reportRun ? { maxEvents: getMaxEventsForRun(reportRun) } : {}),
+        ...(lockHandoffs.length > 0 && { lockHandoffs }),
       };
       return delta ? ({ ...result, ...delta } as EventResult) : result;
     }

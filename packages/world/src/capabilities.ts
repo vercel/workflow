@@ -33,6 +33,7 @@ export const WorldCapabilitiesSchema = z
     inBandFence: flag,
     rateLimits: flag,
     rateEventsInBatch: flag,
+    locks: flag,
     hookResumeDedup: flag,
     resolvedHookResume: flag,
     hookForceClaim: flag,

@@ -218,6 +218,20 @@ export const EVENT_RETRY_ELIGIBILITY = {
     retryable: true,
     reason: 'in-band fence → 412, or already-acquired guard → 409',
   },
+  // Lock calls are in-band only too, and refused by the fence the same way
+  // before the key's lock is touched.
+  lock_created: {
+    retryable: true,
+    reason: 'in-band fence → 412 before acquiring, no duplicate row or slot',
+  },
+  lock_acquired: {
+    retryable: true,
+    reason: 'in-band fence → 412, or already-acquired guard → 409',
+  },
+  lock_released: {
+    retryable: true,
+    reason: 'in-band fence → 412 before releasing, no duplicate row',
+  },
   // True idempotency via a correlationId constraint that reuses the eventId.
   attr_set: {
     retryable: true,
@@ -247,6 +261,12 @@ export const EVENT_RETRY_ELIGIBILITY = {
   },
   // Server-originated: committed in place of a rate_created past its deadline.
   rate_failed: {
+    retryable: false,
+    reason: 'server-originated; never POSTed by the SDK',
+  },
+  // Server-originated: committed in place of a lock_created (waitlist full)
+  // or a lock_acquired whose call ended.
+  lock_failed: {
     retryable: false,
     reason: 'server-originated; never POSTed by the SDK',
   },

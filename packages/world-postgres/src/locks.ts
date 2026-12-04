@@ -1,0 +1,431 @@
+/**
+ * `experimental_lock()` on the Postgres World: each key's `LockKeyState` is a
+ * row of `workflow_lock_keys`, decided under that row's lock in the lock
+ * write's transaction (the fenced write's, which holds the run's slots lock
+ * and then its run row lock), and persisted before that transaction commits
+ * with the event it decided. The decisions are `@workflow/world`'s
+ * (`decideLockAcquire`, `decideLockRelease`, `decideLockClose`), the same as
+ * world-local's.
+ *
+ * Locks are taken in one order everywhere: the run's own rows first, then key
+ * rows, several of them (a reclaim) in key order. Two writes on one key
+ * serialize on its row, and no two writes can wait on each other's keys.
+ */
+
+import {
+  EntityConflictError,
+  LOCK_REFUSAL_CODES,
+  TooEarlyError,
+  WorkflowWorldError,
+} from '@workflow/errors';
+import {
+  decideLockAcquire,
+  decideLockClose,
+  decideLockRelease,
+  type Event,
+  emptyLockKeyState,
+  type LockCallState,
+  type LockHandoff,
+  type LockKeyState,
+  type LockWake,
+  lockEntryId,
+  lockStateEventData,
+  slotToEventId,
+  validateLockCall,
+} from '@workflow/world';
+import { and, asc, eq, gt } from 'drizzle-orm';
+import { type DrizzleHandle, Schema } from './drizzle/index.js';
+import { parseStoredEvent } from './stored-event.js';
+
+/** What every lock event repeats from its call. */
+interface LockCall {
+  key: string;
+  concurrency: number;
+  leaseTtlMs: number;
+}
+
+/** The event committed in place of a lock write, and the slots it handed on. */
+export interface LockCommit {
+  eventType: 'lock_created' | 'lock_acquired' | 'lock_released' | 'lock_failed';
+  eventData: Record<string, unknown>;
+  handoffs: LockHandoff[];
+}
+
+/**
+ * A refusal whose write still has key state to commit: a `lock_acquired`
+ * still queued commits no event, but its housekeeping (a lease run out, a
+ * slot handed to the next waiter) and its new `retryAt` are kept. The caller
+ * commits its transaction and only then throws it (see `createFenced` in
+ * storage.ts). A marker on the error, not a module-level set: a bundled
+ * process can hold several copies of this module.
+ */
+const COMMITS_BEFORE_REFUSAL = Symbol.for(
+  '@workflow/world-postgres/commits-before-refusal'
+);
+
+/** Whether `error` is a refusal whose transaction must commit first. */
+export function commitsBeforeRefusal(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as Record<symbol, unknown>)[COMMITS_BEFORE_REFUSAL] === true
+  );
+}
+
+function lockRefusal(message: string, code: string): WorkflowWorldError {
+  return new WorkflowWorldError(message, { status: 422, code });
+}
+
+/**
+ * The key's state, under its row's lock. The row is inserted (empty) if
+ * missing, then locked `FOR UPDATE` before it is read: two transactions
+ * inserting a new key serialize on its primary key, and every write of a key
+ * reads, under the lock, the state the last one committed.
+ */
+async function lockKeyRow(
+  db: DrizzleHandle,
+  scope: string,
+  key: string
+): Promise<LockKeyState> {
+  await db
+    .insert(Schema.lockKeys)
+    .values({ scope, key, state: emptyLockKeyState() })
+    .onConflictDoNothing();
+  const [row] = await db
+    .select({ state: Schema.lockKeys.state })
+    .from(Schema.lockKeys)
+    .where(and(eq(Schema.lockKeys.scope, scope), eq(Schema.lockKeys.key, key)))
+    .for('update')
+    .limit(1);
+  return row?.state ?? emptyLockKeyState();
+}
+
+async function saveKeyRow(
+  db: DrizzleHandle,
+  scope: string,
+  key: string,
+  state: LockKeyState
+): Promise<void> {
+  await db
+    .update(Schema.lockKeys)
+    .set({ state })
+    .where(and(eq(Schema.lockKeys.scope, scope), eq(Schema.lockKeys.key, key)));
+}
+
+/** The key a call of the run is on, as its `lock_created` recorded it. */
+async function lockCallRow(
+  db: DrizzleHandle,
+  runId: string,
+  correlationId: string
+): Promise<{ scope: string; key: string } | undefined> {
+  const [row] = await db
+    .select({ scope: Schema.lockCalls.scope, key: Schema.lockCalls.key })
+    .from(Schema.lockCalls)
+    .where(
+      and(
+        eq(Schema.lockCalls.runId, runId),
+        eq(Schema.lockCalls.correlationId, correlationId)
+      )
+    )
+    .limit(1);
+  return row;
+}
+
+function toLockCall(data: Record<string, unknown>): LockCall {
+  const call = {
+    key: data.key as string,
+    concurrency: data.concurrency as number,
+    leaseTtlMs: data.leaseTtlMs as number,
+  };
+  try {
+    validateLockCall(call);
+  } catch (error) {
+    throw new WorkflowWorldError((error as Error).message, { status: 400 });
+  }
+  return call;
+}
+
+/**
+ * Decides a new call (its `lock_created`) and returns what to commit in its
+ * place: `lock_acquired` (held now), `lock_created` with `retryAt` (queued)
+ * or `lock_failed` (the waitlist is full, or the call already ended). Records
+ * which key the call is on, so the run's end reclaims it. The caller has
+ * refused a second `lock_created` of the call already.
+ */
+export async function createLockCall(
+  db: DrizzleHandle,
+  scope: string,
+  runId: string,
+  correlationId: string,
+  eventData: Record<string, unknown>,
+  wake: LockWake
+): Promise<LockCommit> {
+  const call = toLockCall(eventData);
+  // Before the key's lock, like every other row of the run.
+  const recorded = await lockCallRow(db, runId, correlationId);
+  if (recorded && (recorded.key !== call.key || recorded.scope !== scope)) {
+    throw lockRefusal(
+      `Lock call "${correlationId}" was made on another key`,
+      LOCK_REFUSAL_CODES.REQUEST_MISMATCH
+    );
+  }
+  if (!recorded) {
+    await db
+      .insert(Schema.lockCalls)
+      .values({ runId, correlationId, scope, key: call.key })
+      .onConflictDoNothing();
+  }
+  const state = await lockKeyRow(db, scope, call.key);
+  const decision = decideLockAcquire(
+    state,
+    { runId, correlationId, ...call, wake },
+    // The World's clock, read under the lock.
+    Date.now()
+  );
+  await saveKeyRow(db, scope, call.key, decision.state);
+  const { eventType, eventData: committed } = lockStateEventData(
+    call,
+    decision.result
+  );
+  return {
+    eventType,
+    eventData: {
+      ...committed,
+      ...(eventType === 'lock_created' &&
+        typeof eventData.creatorMessageId === 'string' && {
+          creatorMessageId: eventData.creatorMessageId,
+        }),
+    },
+    handoffs: decision.handoffs,
+  };
+}
+
+/**
+ * Checks a `lock_acquired` against the `lock_created` its `createdSlot`
+ * names, asks the key again for the call, and returns what to commit:
+ * `lock_acquired` once it holds, `lock_failed` if its entry ended. Still
+ * queued, it persists the key's state and throws a `TooEarlyError` its
+ * caller throws only once the transaction committed (see
+ * {@link commitsBeforeRefusal}).
+ */
+export async function acquireLockCall(
+  db: DrizzleHandle,
+  runId: string,
+  correlationId: string,
+  eventData: Record<string, unknown>,
+  wake: LockWake
+): Promise<LockCommit> {
+  const recorded = await lockCallRow(db, runId, correlationId);
+  if (!recorded) {
+    throw lockRefusal(
+      `Lock call "${correlationId}" has no lock_created in run "${runId}"`,
+      LOCK_REFUSAL_CODES.CALL_UNKNOWN
+    );
+  }
+  const createdSlot = eventData.createdSlot;
+  let created: Event | undefined;
+  if (
+    typeof createdSlot === 'number' &&
+    Number.isSafeInteger(createdSlot) &&
+    createdSlot >= 1
+  ) {
+    const [row] = await db
+      .select()
+      .from(Schema.events)
+      .where(
+        and(
+          eq(Schema.events.runId, runId),
+          eq(Schema.events.eventId, slotToEventId(createdSlot))
+        )
+      )
+      .limit(1);
+    if (row) created = await parseStoredEvent(db, row);
+  }
+  if (
+    created?.eventType !== 'lock_created' ||
+    created.correlationId !== correlationId
+  ) {
+    throw lockRefusal(
+      `Slot ${String(createdSlot)} does not hold the lock_created of ${correlationId}`,
+      LOCK_REFUSAL_CODES.ACQUIRED_WITHOUT_CREATED
+    );
+  }
+  const createdEventId = slotToEventId(createdSlot as number);
+  // Settled: anything of the call's after its lock_created in the log.
+  const [later] = await db
+    .select({ eventId: Schema.events.eventId })
+    .from(Schema.events)
+    .where(
+      and(
+        eq(Schema.events.runId, runId),
+        eq(Schema.events.correlationId, correlationId),
+        gt(Schema.events.eventId, createdEventId)
+      )
+    )
+    .limit(1);
+  if (later) {
+    throw new EntityConflictError(`${correlationId} was already acquired`, {
+      code: 'lock-already-acquired',
+    });
+  }
+  const call: LockCall = {
+    key: created.eventData.key,
+    concurrency: created.eventData.concurrency,
+    leaseTtlMs: created.eventData.leaseTtlMs,
+  };
+  // The request may repeat the call; it must be the call it names.
+  for (const field of ['key', 'concurrency', 'leaseTtlMs'] as const) {
+    if (eventData[field] !== undefined && eventData[field] !== call[field]) {
+      throw lockRefusal(
+        `lock_acquired of ${correlationId} asks for another ${field} than its lock_created`,
+        LOCK_REFUSAL_CODES.REQUEST_MISMATCH
+      );
+    }
+  }
+  const state = await lockKeyRow(db, recorded.scope, call.key);
+  const nowMs = Date.now();
+  const decision = decideLockAcquire(
+    state,
+    { runId, correlationId, ...call, wake },
+    nowMs
+  );
+  await saveKeyRow(db, recorded.scope, call.key, decision.state);
+  const result: LockCallState = decision.result;
+  if (result.status === 'queued') {
+    const error = new TooEarlyError(
+      `Lock call ${correlationId} is still waiting for a slot on its key`,
+      {
+        retryAfter: Math.max(1, Math.ceil((result.retryAtMs - nowMs) / 1000)),
+        retryAt: new Date(result.retryAtMs),
+        lockHandoffs: decision.handoffs,
+      }
+    );
+    Object.defineProperty(error, COMMITS_BEFORE_REFUSAL, { value: true });
+    throw error;
+  }
+  const { eventType, eventData: committed } = lockStateEventData(call, result);
+  return {
+    eventType,
+    eventData: { createdSlot, ...committed },
+    handoffs: decision.handoffs,
+  };
+}
+
+/**
+ * Gives a held slot back by fencing token and returns the `lock_released`
+ * to commit (`released`, `leaseExpired`). A token the call never held is
+ * refused, committing nothing.
+ */
+export async function releaseLockCall(
+  db: DrizzleHandle,
+  runId: string,
+  correlationId: string,
+  eventData: Record<string, unknown>
+): Promise<LockCommit> {
+  const fencingToken = eventData.fencingToken;
+  if (
+    typeof fencingToken !== 'number' ||
+    !Number.isSafeInteger(fencingToken) ||
+    fencingToken < 1
+  ) {
+    throw new WorkflowWorldError(
+      'lock_released requires eventData.fencingToken as a positive integer',
+      { status: 400 }
+    );
+  }
+  const recorded = await lockCallRow(db, runId, correlationId);
+  if (!recorded) {
+    throw lockRefusal(
+      `Lock call "${correlationId}" has no lock_created in run "${runId}"`,
+      LOCK_REFUSAL_CODES.CALL_UNKNOWN
+    );
+  }
+  const state = await lockKeyRow(db, recorded.scope, recorded.key);
+  const decision = decideLockRelease(
+    state,
+    { runId, correlationId },
+    fencingToken,
+    Date.now()
+  );
+  if ('notHeld' in decision.result) {
+    throw lockRefusal(
+      `Lock call ${correlationId} does not hold fencing token ${fencingToken}`,
+      LOCK_REFUSAL_CODES.NOT_HELD
+    );
+  }
+  await saveKeyRow(db, recorded.scope, recorded.key, decision.state);
+  return {
+    eventType: 'lock_released',
+    eventData: {
+      fencingToken,
+      released: decision.result.released,
+      leaseExpired: decision.result.leaseExpired,
+    },
+    handoffs: decision.handoffs,
+  };
+}
+
+/**
+ * Closes every lock call of a run that ended (`reclaimed`), freeing its
+ * slots and its places in queues, and forgets which keys they were on.
+ * Called in the run's terminal transaction, after its run row is locked, and
+ * by a purge. Returns the slots handed to other runs' waiters.
+ */
+export async function reclaimRunLocks(
+  db: DrizzleHandle,
+  runId: string
+): Promise<LockHandoff[]> {
+  const calls = await db
+    .select({
+      correlationId: Schema.lockCalls.correlationId,
+      scope: Schema.lockCalls.scope,
+      key: Schema.lockCalls.key,
+    })
+    .from(Schema.lockCalls)
+    .where(eq(Schema.lockCalls.runId, runId))
+    // Key order, so two reclaims never wait on each other's keys.
+    .orderBy(
+      asc(Schema.lockCalls.scope),
+      asc(Schema.lockCalls.key),
+      asc(Schema.lockCalls.correlationId)
+    );
+  if (calls.length === 0) return [];
+  // Grouped by key, in key order (a Map keeps insertion order).
+  const byKey = new Map<string, typeof calls>();
+  for (const call of calls) {
+    const id = JSON.stringify([call.scope, call.key]);
+    byKey.set(id, [...(byKey.get(id) ?? []), call]);
+  }
+  const handoffs: LockHandoff[] = [];
+  for (const keyCalls of byKey.values()) {
+    const { scope, key } = keyCalls[0] as (typeof calls)[number];
+    let state = await lockKeyRow(db, scope, key);
+    const nowMs = Date.now();
+    const made: LockHandoff[] = [];
+    for (const { correlationId } of keyCalls) {
+      const decision = decideLockClose(
+        state,
+        { runId, correlationId },
+        'reclaimed',
+        nowMs
+      );
+      state = decision.state;
+      made.push(...decision.handoffs);
+    }
+    await saveKeyRow(db, scope, key, state);
+    // Only the grants still standing: closing one call of the run can hand
+    // a slot to another of its calls that the next close then ends.
+    handoffs.push(
+      ...made.filter((handoff) => {
+        const entry =
+          state.entries[lockEntryId(handoff.runId, handoff.correlationId)];
+        return (
+          entry?.status === 'granted' &&
+          entry.fencingToken === handoff.fencingToken
+        );
+      })
+    );
+  }
+  await db.delete(Schema.lockCalls).where(eq(Schema.lockCalls.runId, runId));
+  return handoffs;
+}

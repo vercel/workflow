@@ -1,0 +1,127 @@
+---
+title: experimental_lock
+description: Hold one of a limited number of slots on a key shared by every run of a project.
+type: reference
+summary: Use experimental_lock to limit how many calls across all workflow runs hold a key at once.
+prerequisites:
+  - /docs/foundations/workflows-and-steps
+related:
+  - /docs/foundations/concurrency-locks
+  - /docs/api-reference/workflow/rate-limit
+  - /docs/errors/lock-waitlist-full
+  - /docs/errors/lock-lost
+---
+
+Holds one of at most `concurrency` slots on a key that every run of the project shares. A call with a free slot resolves at once with it; otherwise it waits in the key's queue, first come first served and with no deadline, and the run suspends like [`sleep()`](/docs/api-reference/workflow/sleep) until a slot is handed to it. The slot is held until it is released, its lease runs out, or its run ends. For when and how to use locks, see [Concurrency Locks](/docs/foundations/concurrency-locks).
+
+<Callout type="warn">
+Experimental, and available in `workflow` 5.8.3 and later on the Vercel, Local and Postgres Worlds. On a third-party World that does not declare locks (`capabilities.locks`), or with [`WORKFLOW_SPEC_VERSION`](/docs/configuration/runtime-tuning#workflow_spec_version) set below `11`, a run that calls it fails.
+</Callout>
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+declare function syncWithStripe(accountId: string, fencingToken: number): Promise<void>; // @setup
+
+export async function syncAccount(accountId: string) {
+  "use workflow";
+  await using slot = await experimental_lock(`stripe:${accountId}`, { lease: "10m" }); // [!code highlight]
+  await syncWithStripe(accountId, slot.fencingToken);
+}
+```
+
+## API signature
+
+### Parameters
+
+<TSDoc
+definition={`
+import { experimental_lock } from "workflow";
+export default experimental_lock;`}
+showSections={['parameters']}
+/>
+
+#### LockOptions
+
+<TSDoc
+definition={`
+import type { LockOptions } from "workflow";
+export default LockOptions;`}
+/>
+
+### Returns
+
+A `LockSlot`, once the call holds a slot.
+
+<TSDoc
+definition={`
+import type { LockSlot } from "workflow";
+export default LockSlot;`}
+/>
+
+## Behavior
+
+- Calls on one key share it across runs, and wait in the order the World receives them. Use the same `concurrency` everywhere you use a key (see [One key with different settings](#one-key-with-different-settings)).
+- On Vercel, a key is per project and environment: preview and production deployments have separate slots for the same key. On the Local World it is per data directory, and on the Postgres World per [`jobPrefix`](/worlds/postgres).
+- A `key` is 1 character to 512 bytes (UTF-8). Keys are stored as-is in the run's event log. Don't put personal data in them.
+- `concurrency` is a whole number from 1 to 1,024, and defaults to 1.
+- `lease` is from 1 minute to 7 days, and defaults to 1 hour. It can't be extended. A slot whose lease runs out frees itself for the next waiting call, and its `release()` then resolves with `{ released: false, leaseExpired: true }`.
+- `release()` resolves with `{ released: true, leaseExpired: false }` once the release is recorded. Calling it again returns the same result, and `await using` calls it at the end of the block.
+- `fencingToken` is unique per key, and higher than every token handed out on the key before it. Pass it to a resource that must never see two holders at once, so it can refuse a stale one.
+- When a run ends (completed, failed or cancelled), every lock call it made is released: its slots go to the next waiting calls, and its places in queues are removed.
+- A key admits up to 100,000 waiting calls. Past that, a call rejects at once with [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) and takes no place in the queue.
+- In rare cases a call's place ends before it holds a slot, and it rejects with [`LockLostError`](/docs/errors/lock-lost).
+- Call it in a workflow function, not in a step: a slot is held across the steps it covers.
+
+## How a waiting call is woken
+
+A release, or the end of a run that completes or fails, hands the freed slot to the call at the head of the queue and wakes that call's run at once. A waiting call also checks back on its own, which covers a wake that was lost and a slot freed any other way, such as a lease running out or a run being cancelled. A call near the head of the queue checks back at most about a minute later, or just after the next lease runs out, and a slot handed to it is kept for it until then. A call further back checks less often, from every 5 minutes up to every hour, since it can't be served before the calls ahead of it.
+
+## One key with different settings
+
+A key keeps its holders and its queue, but no concurrency of its own. Each call is admitted against the `concurrency` it asks for, counting every call that holds the key, whatever they asked for:
+
+- **A call that asks for less** than the calls holding the key waits until fewer of them hold it than it allows. While it waits at the head of the queue, every call behind it waits too.
+- **A call that asks for more** can go ahead while the key is already fuller than the other calls allow.
+
+So changing the concurrency in a new deployment applies to the calls made at the new setting, while runs still on the old deployment keep calling at the old one until they finish. Give each resource one key, and set its concurrency in one place.
+
+## Examples
+
+### Releasing before the workflow ends
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+declare function importBatch(batchId: string): Promise<void>; // @setup
+declare function notifyOwner(batchId: string): Promise<void>; // @setup
+
+export async function importAndNotify(batchId: string) {
+  "use workflow";
+  const slot = await experimental_lock("importer", { concurrency: 3 });
+  try {
+    await importBatch(batchId);
+  } finally {
+    await slot.release(); // [!code highlight]
+  }
+  await notifyOwner(batchId);
+}
+```
+
+### Handling a full waitlist
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+import { LockWaitlistFullError } from "workflow/errors";
+declare function exportData(userId: string): Promise<void>; // @setup
+
+export async function exportForUser(userId: string) {
+  "use workflow";
+  try {
+    await using slot = await experimental_lock("exporter", { concurrency: 10 });
+    await exportData(userId);
+    return "exported";
+  } catch (error) {
+    if (LockWaitlistFullError.is(error)) return "busy"; // [!code highlight]
+    throw error;
+  }
+}
+```

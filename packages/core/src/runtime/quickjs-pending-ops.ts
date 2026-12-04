@@ -31,6 +31,7 @@ import {
   type CreateEventRequest,
   type EventBatchResult,
   SPEC_VERSION_LEGACY,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SUPPORTS_COMPRESSION,
   type WorkflowRun,
@@ -49,10 +50,12 @@ import {
   dehydrateStepError,
 } from './../serialization.js';
 
+import { lockSpecVersionMessage } from '../workflow/lock-call.js';
 import { rateLimitSpecVersionMessage } from '../workflow/rate-limit-call.js';
 import { getWorkflowQueueName, queueMessage } from './helpers.js';
 import { isWorldValidationFailure } from './hook-creation.js';
 import { publishForceClaimVictimWake } from './hook-wake.js';
+import { isLockRefusal } from './lock-wake.js';
 
 import type { EventCreator } from './quickjs-delivery-shared.js';
 import { QuickJSLogView } from './quickjs-log-view.js';
@@ -60,6 +63,8 @@ import type {
   PendingAttribute,
   PendingHook,
   PendingHookDispose,
+  PendingLock,
+  PendingLockRelease,
   PendingOperation,
   PendingRate,
   PendingStep,
@@ -70,6 +75,13 @@ import { batchChunks } from './spec9/step-wait-creation.js';
 import { unserializableStepInputPlaceholder } from './unserializable-step.js';
 
 import type { getWorld } from './world.js';
+
+/**
+ * The `writtenOpIds` key of a lock release, which shares its correlation id
+ * with the lock call.
+ */
+const lockReleaseOpId = (correlationId: string): string =>
+  `lock_release:${correlationId}`;
 
 /**
  * Dispatch durable side effects for a set of pending VM operations:
@@ -178,6 +190,12 @@ export async function dispatchPendingOps(params: {
    * at once, with `rate_acquired` or `rate_failed`.
    */
   resolvedRateCorrelationIds: Set<string>;
+  /**
+   * `experimental_lock()` calls whose `lock_created` committed as written,
+   * with the backstop (`retryAt`, epoch ms) the World set: each waits in its
+   * key's queue. This delivery just heard where each stands.
+   */
+  waitingLockRetryAtMs: Map<string, number>;
   createdGetConflictHook: boolean;
   /**
    * A hook create committed a `hook_conflict` instead of a `hook_created`.
@@ -236,11 +254,31 @@ export async function dispatchPendingOps(params: {
   // Rate limit calls the World answered at once (`rate_acquired` or
   // `rate_failed`): the VM settles them off the committed event.
   const resolvedRateCorrelationIds = new Set<string>();
+  const waitingLockRetryAtMs = new Map<string, number>();
   const hooksNeedingCreation = pendingOperations.filter(
     (op) => op.type === 'hook' && !op.hasCreatedEvent
   ).length;
   const hookDeltaCursor =
     hooksNeedingCreation === 1 ? params.deltaCursor : undefined;
+
+  /**
+   * A lock write the World refused for good: World validation (such as a
+   * run stamped below spec 11) or a lock refusal (`LOCK_REFUSAL_CODES`).
+   * Every replay writes the same request, so the run fails, as on the
+   * node:vm engine (see `suspension-handler.ts`). Returns for any other
+   * error.
+   */
+  const lockRefusal = (err: unknown, what: 'call' | 'release'): void => {
+    if (!isWorldValidationFailure(err) && !isLockRefusal(err)) return;
+    const message = err instanceof Error ? err.message : String(err);
+    const fatal = new FatalError(
+      /spec[ -]?(version )?11/i.test(message)
+        ? `${lockSpecVersionMessage(workflowRun.specVersion)} (The World refused it: ${message})`
+        : `experimental_lock() ${what} was refused by the World: ${message}`
+    );
+    fatal.cause = err;
+    throw fatal;
+  };
 
   const processHookOp = async (hook: PendingHook): Promise<void> => {
     runtimeLogger.debug('QuickJS runtime: processing hook op', {
@@ -793,6 +831,88 @@ export async function dispatchPendingOps(params: {
         })()
       );
     } else if (
+      op.type === 'lock' &&
+      !op.hasCreatedEvent &&
+      !params.writtenOpIds?.has(op.correlationId)
+    ) {
+      // experimental_lock(): the World asks the key's lock for a slot and
+      // commits what it decided in place of this request (see the lock
+      // events in `@workflow/world`). `creatorMessageId` makes this
+      // delivery's message the one that arms the call's backstop timer.
+      // Never batched: what a `lock_created` commits settles the call.
+      const lock = op as PendingLock;
+      params.writtenOpIds?.add(op.correlationId);
+      opsPromises.push(
+        (async () => {
+          try {
+            const result = await createEvent({
+              eventType: 'lock_created',
+              specVersion: SPEC_VERSION_LOCKS,
+              correlationId: lock.correlationId,
+              eventData: {
+                key: lock.key,
+                concurrency: lock.concurrency,
+                leaseTtlMs: lock.leaseTtlMs,
+                ...(creatorMessageId ? { creatorMessageId } : {}),
+              },
+            });
+            const committed = result.event;
+            if (
+              committed?.eventType === 'lock_created' &&
+              committed.eventData.retryAt !== undefined
+            ) {
+              waitingLockRetryAtMs.set(
+                lock.correlationId,
+                new Date(committed.eventData.retryAt).getTime()
+              );
+            }
+          } catch (err) {
+            if (EntityConflictError.is(err)) {
+              runtimeLogger.info('Lock call already recorded, continuing', {
+                workflowRunId: runId,
+                correlationId: lock.correlationId,
+                message: err.message,
+              });
+              return;
+            }
+            lockRefusal(err, 'call');
+            throw err;
+          }
+        })()
+      );
+    } else if (
+      op.type === 'lock_release' &&
+      !op.hasCreatedEvent &&
+      !params.writtenOpIds?.has(lockReleaseOpId(op.correlationId))
+    ) {
+      // A held slot given back: `lock_released` under the call's id. Its
+      // written-op key is its own, since the call's id is taken.
+      const release = op as PendingLockRelease;
+      params.writtenOpIds?.add(lockReleaseOpId(op.correlationId));
+      opsPromises.push(
+        (async () => {
+          try {
+            await createEvent({
+              eventType: 'lock_released',
+              specVersion: SPEC_VERSION_LOCKS,
+              correlationId: release.correlationId,
+              eventData: { fencingToken: release.fencingToken },
+            });
+          } catch (err) {
+            if (EntityConflictError.is(err)) {
+              runtimeLogger.info('Lock release already recorded, continuing', {
+                workflowRunId: runId,
+                correlationId: release.correlationId,
+                message: err.message,
+              });
+              return;
+            }
+            lockRefusal(err, 'release');
+            throw err;
+          }
+        })()
+      );
+    } else if (
       op.type === 'wait' &&
       !op.hasCreatedEvent &&
       !params.writtenOpIds?.has(op.correlationId)
@@ -842,6 +962,7 @@ export async function dispatchPendingOps(params: {
   return {
     createdAttributeEvent,
     resolvedRateCorrelationIds,
+    waitingLockRetryAtMs,
     createdGetConflictHook,
     createdHookConflict,
     failedSerializationStepCids,

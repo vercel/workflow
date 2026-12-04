@@ -15,7 +15,7 @@ Use batching when you need to process a large list of items in parallel while co
 
 - Bulk data imports (contacts, orders, or products from a comma-separated values (CSV) file)
 - Processing hundreds or thousands of items against external APIs
-- Calling rate-limited APIs where you need to control concurrency (for a calls-per-period limit, see [Rate Limits](/docs/foundations/rate-limits))
+- Calling rate-limited APIs where you need to control concurrency (for a calls-per-period limit, see [Rate Limits](/docs/foundations/rate-limits); for a limit on calls at once across every run, see [Concurrency Locks](/docs/foundations/concurrency-locks))
 - Any fan-out where you want failure isolation between groups
 - High-concurrency fan-out, where one flat `Promise.all` over the whole list would put more work in flight than your downstream services or the run's event log should carry at once
 

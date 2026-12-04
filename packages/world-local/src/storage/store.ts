@@ -10,12 +10,17 @@
 import type {
   Event,
   Hook,
+  LockKeyState,
   PaginatedResponse,
   Step,
   Wait,
   WorkflowRun,
 } from '@workflow/world';
-import { eventIdToSlot, slotToEventId } from '@workflow/world';
+import {
+  emptyLockKeyState,
+  eventIdToSlot,
+  slotToEventId,
+} from '@workflow/world';
 import { decode, encode } from '../db/codec.js';
 import type { Database } from '../db/index.js';
 
@@ -420,6 +425,72 @@ export class Store {
       key,
       tatUs
     );
+  }
+
+  // --------------------------------------------------------------- locks
+
+  /** A lock key's whole state, empty if no call has used it. */
+  getLockState(key: string, tag: string = this.tag ?? ''): LockKeyState {
+    const row = this.db.get<{ state: string }>(
+      'SELECT state FROM locks WHERE tag = ? AND key = ?',
+      tag,
+      key
+    );
+    return row ? decode<LockKeyState>(row.state) : emptyLockKeyState();
+  }
+
+  setLockState(
+    key: string,
+    state: LockKeyState,
+    tag: string = this.tag ?? ''
+  ): void {
+    this.db.run(
+      `INSERT INTO locks (tag, key, state) VALUES (?, ?, ?)
+       ON CONFLICT (tag, key) DO UPDATE SET state = excluded.state`,
+      tag,
+      key,
+      encode(state)
+    );
+  }
+
+  /** Records that a run's lock call is on `key` (once: a call has one key). */
+  recordLockCall(runId: string, correlationId: string, key: string): void {
+    this.db.run(
+      `INSERT INTO lock_calls (run_id, correlation_id, tag, key) VALUES (?, ?, ?, ?)
+       ON CONFLICT (run_id, correlation_id) DO NOTHING`,
+      runId,
+      correlationId,
+      this.tag ?? '',
+      key
+    );
+  }
+
+  /** The key a run's lock call is on, and the tag it is scoped to. */
+  getLockCall(
+    runId: string,
+    correlationId: string
+  ): { key: string; tag: string } | undefined {
+    return this.db.get<{ key: string; tag: string }>(
+      'SELECT key, tag FROM lock_calls WHERE run_id = ? AND correlation_id = ?',
+      runId,
+      correlationId
+    );
+  }
+
+  /** Every lock call a run made. */
+  listLockCalls(
+    runId: string
+  ): Array<{ correlationId: string; key: string; tag: string }> {
+    return this.db
+      .all<{ correlation_id: string; key: string; tag: string }>(
+        'SELECT correlation_id, key, tag FROM lock_calls WHERE run_id = ? ORDER BY correlation_id',
+        runId
+      )
+      .map((row) => ({
+        correlationId: row.correlation_id,
+        key: row.key,
+        tag: row.tag,
+      }));
   }
 
   // --------------------------------------------------------------- hooks

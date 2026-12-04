@@ -55,6 +55,7 @@ import {
   type GetEventParams,
   getEventDataPayloadField,
   isHookEventRequiringExistence,
+  isLockEventType,
   isRunCreationEvent,
   type ListEventsByCorrelationIdParams,
   type ListEventsParams,
@@ -221,8 +222,8 @@ interface SplitEventData {
     optimizations?: string[];
     /** step_created: the step's execution mode (spec >= 9). */
     inline?: boolean;
-    /** step_created / wait_created / rate_created: the creating
-     *  orchestrator delivery's queue message id (spec >= 9). */
+    /** step_created / wait_created / rate_created / lock_created: the
+     *  creating orchestrator delivery's queue message id (spec >= 9). */
     creatorMessageId?: string;
     /** rate_created: the rate-limited key. */
     rateKey?: string;
@@ -238,6 +239,16 @@ interface SplitEventData {
     /** rate_created: the call opted in to a key in the reserved `$`
      *  namespace. */
     rateAllowReservedKey?: boolean;
+    /** lock_created: the key whose concurrency is limited. */
+    lockKey?: string;
+    /** lock_created: how many calls on the key may hold a slot at once. */
+    lockConcurrency?: number;
+    /** lock_created: how long a held slot lasts, in milliseconds. */
+    lockLeaseTtlMs?: number;
+    /** lock_acquired after a wait: the log slot of the call's lock_created. */
+    lockCreatedSlot?: number;
+    /** lock_released: the fencing token of the slot given back. */
+    lockFencingToken?: number;
   };
 }
 
@@ -305,7 +316,24 @@ type MetaSourceField =
   // exhaustiveness guard knows they are accounted for; `splitEventDataForV4`
   // never puts them on the wire.
   | 'acquireAt'
-  | 'lateWakes';
+  | 'lateWakes'
+  // Concurrency lock calls (spec >= 11), renamed on the wire like the rate
+  // fields: `key` → `lockKey`, `concurrency` → `lockConcurrency`,
+  // `leaseTtlMs` → `lockLeaseTtlMs`, `createdSlot` → `lockCreatedSlot`,
+  // `fencingToken` → `lockFencingToken` (`key` and `createdSlot` are listed
+  // above).
+  | 'concurrency'
+  | 'leaseTtlMs'
+  | 'fencingToken'
+  // World-written on the committed lock event (never sent by the SDK): the
+  // waiter's backstop, the held slot's times, and how a release went. Listed
+  // so the exhaustiveness guard knows they are accounted for;
+  // `splitEventDataForV4` never puts them on the wire.
+  | 'retryAt'
+  | 'heldAt'
+  | 'leaseExpiresAt'
+  | 'released'
+  | 'leaseExpired';
 
 /**
  * Compile-time guard that the v4 `eventData` wire allowlist is exhaustive
@@ -564,6 +592,19 @@ export function splitEventDataForV4(data: AnyEventRequest): SplitEventData {
     typeof eventData.createdSlot === 'number'
   ) {
     meta.rateCreatedSlot = eventData.createdSlot;
+  } else if (data.eventType === 'lock_created') {
+    // Concurrency lock calls (spec >= 11), likewise only on their own event
+    // types. `creatorMessageId` rides as on every create, above.
+    meta.lockKey = eventData.key as string;
+    meta.lockConcurrency = eventData.concurrency as number;
+    meta.lockLeaseTtlMs = eventData.leaseTtlMs as number;
+  } else if (
+    data.eventType === 'lock_acquired' &&
+    typeof eventData.createdSlot === 'number'
+  ) {
+    meta.lockCreatedSlot = eventData.createdSlot;
+  } else if (data.eventType === 'lock_released') {
+    meta.lockFencingToken = eventData.fencingToken as number;
   }
 
   let payload: Uint8Array | undefined;
@@ -731,6 +772,19 @@ export async function createWorkflowRunEventBatch(
     throw new WorkflowWorldError(
       'world-vercel: hook_received cannot be batched (it has no entity ' +
         'condition, so a batch retry would append the delivery twice); ' +
+        'send it through the single-event path',
+      { status: 400 }
+    );
+  }
+  // Lock events go one at a time: a batch decides rate events
+  // (`rateEventsInBatch`) but not lock events, and the runtime never batches
+  // them. Refuse one here rather than send a batch that cannot be decided.
+  const lockEvent = events.find(({ event }) =>
+    isLockEventType(event.eventType)
+  );
+  if (lockEvent) {
+    throw new WorkflowWorldError(
+      `world-vercel: ${lockEvent.event.eventType} cannot be batched; ` +
         'send it through the single-event path',
       { status: 400 }
     );
