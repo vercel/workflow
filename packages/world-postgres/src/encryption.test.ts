@@ -9,6 +9,12 @@ import {
 } from './encryption.js';
 import { createWorld } from './index.js';
 
+// The streamer opens its LISTEN connection when the World is created; these
+// tests only read how createWorld() configures encryption.
+vi.mock('./streamer.js', () => ({
+  createStreamer: () => ({ streams: {}, close: async () => {} }),
+}));
+
 const DAY = 24 * 60 * 60 * 1000;
 const T0 = Date.parse('2027-01-15T00:00:00Z');
 const runIdAt = (time: number) => `wrun_${ulid(time)}`;
@@ -146,6 +152,8 @@ describe('toWorldKeyFunction', () => {
 });
 
 describe('createWorld encryption configuration', () => {
+  // Nothing listens on port 1: the pool connects lazily, and no test here
+  // runs a query.
   const connectionString = 'postgres://world:world@127.0.0.1:1/world';
   const previous = process.env.WORKFLOW_POSTGRES_ENCRYPTION_KEYS;
   afterEach(() => {
