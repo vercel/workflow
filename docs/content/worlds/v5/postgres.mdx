@@ -266,7 +266,7 @@ Workflow does not prescribe an auth mechanism for self-hosted Worlds, so restric
 
 ### Data at rest
 
-The Postgres World has no built-in `getEncryptionKeyForRun()`, so by default it does not participate in Workflow's [end-to-end encryption](/docs/how-it-works/encryption): workflow and step inputs and return values, hook payloads and metadata, and stream chunks are all stored in your database in readable form. To encrypt them, wrap `createWorld()` in a World module that adds the method; see [Encrypting Postgres World data](/worlds/postgres-encryption). Without it, protect the database, its credentials, and its backups accordingly.
+Without encryption keys, workflow and step inputs and return values, hook payloads and metadata, and stream chunks are all stored in your database in readable form. To store them with Workflow's [end-to-end encryption](/docs/how-it-works/encryption), set [`WORKFLOW_POSTGRES_ENCRYPTION_KEYS`](#workflow_postgres_encryption_keys); see [Encrypting Postgres World data](/worlds/postgres-encryption). Without it, protect the database, its credentials, and its backups accordingly.
 
 Everyone the [observability UI](/docs/observability) lets in can read every run. A self-hosted `@workflow/web` serves only loopback clients until you configure its authentication: a JWT from your proxy, or an OpenID Connect sign-in. See [Self-hosting the web UI with the Postgres World](/worlds/self-hosted-web-ui#postgres-world-and-kubernetes).
 
@@ -299,6 +299,7 @@ The defaults work for a single process on a local database, so most apps set onl
 | --- | --- | --- |
 | [`WORKFLOW_POSTGRES_URL`](#workflow_postgres_url) | `DATABASE_URL`, then `postgres://world:world@localhost:5432/world` | Database connection |
 | [`WORKFLOW_POSTGRES_JOB_PREFIX`](#workflow_postgres_job_prefix) | `workflow_` | Job name prefix, for sharing a database between apps |
+| [`WORKFLOW_POSTGRES_ENCRYPTION_KEYS`](#workflow_postgres_encryption_keys) | unset (no encryption) | End-to-end encryption of run data |
 
 **Advanced**
 
@@ -346,6 +347,21 @@ A World claims jobs only under its own prefix and stamps that prefix on every ru
 The prefix also scopes [`experimental_rateLimit()`](/docs/api-reference/workflow/rate-limit) keys: every deployment of an application shares a key's rate, and applications with different prefixes do not.
 
 Set the prefix through `WORKFLOW_POSTGRES_JOB_PREFIX` rather than only in code. The CLI and the observability UI build their World from the environment, so a run they create, such as a re-run, is stamped with the prefix they see, and only a World with that prefix runs and recovers it.
+
+### `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`
+
+- Default: unset (run data is stored unencrypted)
+- Factory option: `encryptionKeys`, or `getEncryptionKeyForRun` for your own key function
+
+A JSON list of root keys for [end-to-end encryption](/worlds/postgres-encryption), each with the run creation time from which it applies:
+
+```bash title=".env"
+WORKFLOW_POSTGRES_ENCRYPTION_KEYS='[{ "id": "k1", "from": "2027-01-15T00:00:00Z", "key": "your_root_key_base64_here" }]'
+```
+
+Each run uses the newest entry whose `from` is at or before its creation time, and derives its own key from that entry's 32-byte root key. Runs created before the oldest entry, or under an entry whose `key` is `null`, are stored unencrypted. `createWorld()` throws on a malformed list. The World reads this variable even when you pass options to `createWorld()`, unless you pass `encryptionKeys` yourself.
+
+Change it when: you want run data encrypted in the database. Set the same list on every process that shares the database, including the web UI and the CLI. Available in `@workflow/world-postgres` 5.6.0 and later.
 
 ### `WORKFLOW_POSTGRES_DEPLOYMENT_ID`
 
@@ -612,7 +628,7 @@ This architecture ensures workflows survive application restarts with all state 
 
 - **Reference implementation**: Tested and implements the complete World spec, but is not optimized for scale, speed, or security; a production deployment typically clones it and adapts it, or runs workers in separate processes with a more robust queuing system
 - **No built-in authentication**: The workflow HTTP routes accept any request that reaches them; you must restrict them yourself (see [Security](#security))
-- **No built-in encryption**: Workflow and step data is stored unencrypted unless you add a `getEncryptionKeyForRun()` method; see [Encrypting Postgres World data](/worlds/postgres-encryption)
+- **Encryption is opt-in**: Workflow and step data is stored unencrypted until you set an encryption key list; see [Encrypting Postgres World data](/worlds/postgres-encryption)
 - **Requires long-running process**: Must call `start()` on server initialization; not compatible with serverless platforms
 - **PostgreSQL infrastructure**: Requires a PostgreSQL database (self-hosted or managed)
 - **Not compatible with Vercel**: Use the [Vercel World](/worlds/vercel) for Vercel deployments
