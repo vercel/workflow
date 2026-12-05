@@ -1,6 +1,6 @@
 ---
 title: Encrypting Postgres World data
-description: Enable end-to-end encryption for the Postgres World by adding getEncryptionKeyForRun in a World module, and plan the key source, rotation and rollout.
+description: Enable end-to-end encryption for the Postgres World with a key list in WORKFLOW_POSTGRES_ENCRYPTION_KEYS, and plan the key source, rotation and rollout.
 type: guide
 summary: Encrypt workflow payloads stored by the Postgres World with a root key and per-run HKDF keys.
 prerequisites:
@@ -10,16 +10,21 @@ related:
   - /worlds/self-hosted-web-ui
 ---
 
-Encrypt the workflow inputs, return values, hook payloads and stream chunks that the [Postgres World](/worlds/postgres) stores, so a leaked database credential, backup or `pg_dump` exposes only ciphertext. The Postgres World has no built-in `getEncryptionKeyForRun()` method, so you add one in a World module of your own that wraps `createWorld()`.
+Encrypt the workflow inputs, return values, hook payloads and stream chunks that the [Postgres World](/worlds/postgres) stores, so a leaked database credential, backup or `pg_dump` exposes only ciphertext. You turn encryption on with one environment variable, `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`, which holds a list of root keys.
+
+<Callout type="info">
+Built-in encryption keys are available in the latest minor version of `@workflow/world-postgres`, 5.6.0 and later. Earlier versions store every run unencrypted.
+</Callout>
 
 ## How Postgres World encryption works
 
-The runtime [encrypts payloads end to end](/docs/how-it-works/encryption) with AES-256-GCM before the World writes them, whenever the World's `getEncryptionKeyForRun()` returns a key for the run. That page lists what is encrypted, what stays plaintext, and what encryption doesn't protect against. For the Postgres World, the key comes from four parts:
+The runtime [encrypts payloads end to end](/docs/how-it-works/encryption) with AES-256-GCM before the World writes them, whenever the World's `getEncryptionKeyForRun()` returns a key for the run. That page lists what is encrypted, what stays plaintext, and what encryption doesn't protect against. For the Postgres World, the key comes from three parts:
 
 - **A root key.** 32 random bytes per application, kept outside the database in a secret store or wrapped by a key management service (KMS).
-- **A per-run key.** Your module derives each run's key from the root key and the run ID with HKDF-SHA256. Every process derives the same key without I/O or storage, and each run gets its own AES key and keypair.
+- **A per-run key.** The World derives each run's key from the root key and the run ID with HKDF-SHA256. Every process derives the same key without I/O or storage, and each run gets its own AES key and keypair.
 - **A key list.** Each root key has an ID and a `from` time, and the run ID's timestamp selects the entry. Runs created before the first `from` stay unencrypted, which lets you enable encryption, rotate keys, and disable encryption without touching runs in flight.
-- **A World module.** Your module wraps `createWorld()` from `@workflow/world-postgres`, and every process that touches runs loads it, including your application, its workers, the web UI, and the CLI.
+
+Every process that touches runs needs the same key list, including your application, its workers, the web UI, and the CLI.
 
 ## Enable encryption
 
@@ -38,89 +43,33 @@ Store the value in your secret store, such as a Kubernetes Secret. To keep the p
 </Step>
 
 <Step>
-### Add the World module
-
-Install `ulid`, which the module uses to read the creation time from a run ID:
-
-```bash
-npm install ulid
-```
-
-Then create a module that wraps `createWorld()` and adds `getEncryptionKeyForRun()` to the World it returns:
-
-```typescript title="my-world.ts" lineNumbers
-import { hkdfSync } from "node:crypto";
-import type { WorkflowRun } from "@workflow/world";
-import { createWorld as createPostgresWorld } from "@workflow/world-postgres";
-import { decodeTime } from "ulid";
-
-type KeyEntry = { id: string; from: number; root: Buffer | null };
-
-function loadKeys(): KeyEntry[] {
-  const raw = process.env.WORKFLOW_ENCRYPTION_KEYS;
-  // Refuse to start rather than claim encrypted runs without a key.
-  if (!raw) throw new Error("WORKFLOW_ENCRYPTION_KEYS is not set");
-  const entries: { id: string; from: string; key: string | null }[] =
-    JSON.parse(raw);
-  return entries
-    .map(({ id, from, key }) => {
-      const root = key === null ? null : Buffer.from(key, "base64");
-      if (root && root.length !== 32) throw new Error(`${id}: need 32 bytes`);
-      if (Number.isNaN(Date.parse(from))) throw new Error(`${id}: bad from`);
-      return { id, from: Date.parse(from), root };
-    })
-    .sort((a, b) => b.from - a.from); // Newest first
-}
-
-export function createWorld() {
-  const world = createPostgresWorld();
-  const keys = loadKeys();
-
-  async function getEncryptionKeyForRun(run: WorkflowRun | string) {
-    const runId = typeof run === "string" ? run : run.runId;
-    // `wrun_` plus a ULID minted when the run started
-    const createdAt = decodeTime(runId.slice("wrun_".length));
-    const entry = keys.find((key) => key.from <= createdAt);
-    // Before the first cutoff, or after a "no key" entry: unencrypted
-    if (!entry?.root) return undefined;
-    const info = `workflow-postgres|${runId}`;
-    return new Uint8Array(
-      hkdfSync("sha256", entry.root, new Uint8Array(32), info, 32)
-    );
-  }
-
-  return Object.assign(world, { getEncryptionKeyForRun });
-}
-```
-
-The module reads its key list from `WORKFLOW_ENCRYPTION_KEYS`, an environment variable that the module defines and the SDK doesn't read. Each entry's `key` is a base64-encoded 32-byte root key, or `null` for "no key". The key function ignores the `context` argument, because every deployment of the application shares one key list.
-</Step>
-
-<Step>
 ### Deploy the key list with a future cutoff
 
-Set the key list and point your application at the module:
+Set `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` on every process that uses the Postgres World:
 
 ```bash title=".env"
-WORKFLOW_TARGET_WORLD="./my-world.ts"
-WORKFLOW_ENCRYPTION_KEYS='[{ "id": "k1", "from": "2027-01-15T00:00:00Z", "key": "your_root_key_base64_here" }]'
+WORKFLOW_POSTGRES_ENCRYPTION_KEYS='[{ "id": "k1", "from": "2027-01-15T00:00:00Z", "key": "your_root_key_base64_here" }]'
 ```
+
+Each entry's `key` is a base64-encoded 32-byte root key, or `null` for "no key". The `id` names the entry in error messages. The World checks the list when it is created, and refuses to start if the list isn't valid JSON, an entry isn't 32 bytes, or two entries share an `id` or a `from`.
 
 Set `from` to a time after every process has loaded the key list, such as a day after the deploy. A process without the key fails any encrypted run it picks up, and runs created before `from` stay unencrypted, so a future cutoff gives every process time to load the key list first. See [Roll out without failing runs](#roll-out-without-failing-runs) for how much margin you need.
 
-With a raw root key, the whole `WORKFLOW_ENCRYPTION_KEYS` value is a secret. Store it in your secret store, not in a committed `.env` file.
+With a raw root key, the whole `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` value is a secret. Store it in your secret store, not in a committed `.env` file.
+
+If you configure the World [in code](/worlds/postgres#programmatic-configuration), you can pass the list as the `encryptionKeys` option instead. The World still reads `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` when you pass other options, so the variable alone is enough.
 </Step>
 
 <Step>
-### Point the web UI and the CLI at the module
+### Give the web UI and the CLI the key list
 
-The observability tools decrypt only with a World that implements `getEncryptionKeyForRun()`. With the stock `@workflow/world-postgres` backend, encrypted fields show as `🔒 Encrypted` placeholders. To decrypt in the CLI, set the same `WORKFLOW_TARGET_WORLD` and `WORKFLOW_ENCRYPTION_KEYS` as your application, along with `WORKFLOW_POSTGRES_URL`:
+The observability tools decrypt only when their World has the key list. Without it, encrypted fields show as `🔒 Encrypted` placeholders. To decrypt in the CLI, set the same `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` as your application, along with `WORKFLOW_TARGET_WORLD=@workflow/world-postgres` and `WORKFLOW_POSTGRES_URL`:
 
 ```bash
-WORKFLOW_TARGET_WORLD=./my-world.ts npx workflow inspect run <run-id> --decrypt
+npx workflow inspect run <run-id> --decrypt
 ```
 
-For the [self-hosted web UI](/worlds/self-hosted-web-ui), set `WORKFLOW_TARGET_WORLD` to your module, or pass your World to `createWorkflowWebHandler({ world })`. To show run structure only, use `WORKFLOW_TARGET_WORLD=@workflow/world-postgres` without the key list; the wrapper above refuses to start without it. See [Decide who can decrypt](#decide-who-can-decrypt).
+For the [self-hosted web UI](/worlds/self-hosted-web-ui), set `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` on the UI's server. To show run structure only, leave it unset there. See [Decide who can decrypt](#decide-who-can-decrypt).
 </Step>
 
 <Step>
@@ -151,7 +100,24 @@ A raw secret is the simplest choice. Whoever creates it sees the plaintext, and 
 
 A KMS-wrapped data key keeps the plaintext out of configuration and out of the hands of the people who deploy. Generate the data key so that no one sees its plaintext. AWS KMS `GenerateDataKeyWithoutPlaintext` and Vault Transit's `datakey/wrapped` endpoint return only the wrapped form. GCP Cloud KMS has no data key operation, so generate 32 random bytes in a short-lived process and encrypt them. Grant decrypt access through the KMS key policy, scoped to your application's identity, and bind the wrapped key to an encryption context (or additional authenticated data) that names the application, so one application can't unwrap another's root key.
 
-To use a KMS-wrapped root key, store the wrapped form in the key list and make `createWorld()` async, so it unwraps each entry with your KMS client before returning the World. The World module loader awaits an async `createWorld()`, so a failed unwrap stops the World from starting.
+To use a KMS-wrapped root key, unwrap it in a World module of your own and pass the plaintext as the `encryptionKeys` option. The module's `createWorld()` can be async: the World module loader awaits it, so a failed unwrap stops the World from starting.
+
+{/*@skip-typecheck: unwrapRootKey stands in for your KMS client*/}
+
+```typescript title="my-world.ts" lineNumbers
+import { createWorld as createPostgresWorld } from "@workflow/world-postgres";
+import { unwrapRootKey } from "./kms";
+
+export async function createWorld() {
+  // Unwrap once per process start, then keep the key in memory
+  const key = await unwrapRootKey(process.env.WRAPPED_ROOT_KEY_K1);
+  return createPostgresWorld({
+    encryptionKeys: [{ id: "k1", from: "2027-01-15T00:00:00Z", key }],
+  });
+}
+```
+
+Point `WORKFLOW_TARGET_WORLD` at the module (`WORKFLOW_TARGET_WORLD="./my-world.ts"`) in your application, the web UI and the CLI. `key` takes raw bytes or a base64 string.
 
 An envelope key in the database avoids shipping configuration, but adds a table, a race between the first processes to start, and a database read before the World can start. A database leak exposes only the wrapped key, which is useless without the KMS.
 
@@ -167,11 +133,15 @@ Don't derive the root key from anything an attacker with database access can see
 
 Return a derived key, not the root key itself. If every run returned the root key, all runs would share one AES key and one keypair, so a payload copied from one run into another would decrypt there, and the random-nonce budget of AES-GCM would apply to all of your data at once. The [Vercel World](/worlds/vercel) uses the same HKDF construction with its deployment key.
 
-The HKDF `info` label (`workflow-postgres|<runId>` in the sample) is part of every run's key. Changing it changes every run's key, so treat a label change like a new root key and apply it only to runs created after a cutoff.
+The World derives each run's key as HKDF-SHA256 of the root key, with 32 zero bytes as salt and `workflow-postgres|<runId>` as info. If you wrote a World module that adds `getEncryptionKeyForRun()` with that same derivation, you can remove it and move its key list to `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`. Existing runs stay readable.
+
+### Other key schemes
+
+For a key the list can't express, such as a key per tenant, pass a `getEncryptionKeyForRun(runId, context)` function to `createWorld()` instead of a key list. It returns the run's 32-byte key, or `undefined` to store the run unencrypted. Every process must return the same key for a run, an error fails the operation, and the runtime calls it several times per delivery, so cache any I/O. The World refuses to start if you pass both the function and a key list.
 
 ## Rotate, disable and retire keys
 
-Every change to encryption is a change to the key list. For each run, the key function picks the newest entry whose `from` is at or before the run's creation time:
+Every change to encryption is a change to the key list. For each run, the World picks the newest entry whose `from` is at or before the run's creation time:
 
 ```json
 [
@@ -200,7 +170,7 @@ Encryption has to start at a time when every process that can touch a run alread
 
 Rollback has the same hazard. Rolling back to a build without the key list after the cutoff fails the encrypted runs that build picks up. Ship the key list at least one release before its `from`, so that rolling back one release keeps it.
 
-Make the World refuse to start when the key list is configured but can't be loaded, for example because the KMS is unreachable. A process that starts without the key list creates plaintext runs, which is harmless, but fails every encrypted run it claims.
+A process that starts without the key list creates plaintext runs, which is harmless, but fails every encrypted run it claims. Set the key list on every process, and if you unwrap it through a KMS, let the World fail to start when the unwrap fails rather than starting without it.
 
 ## Why per-deployment keys buy little
 
@@ -216,9 +186,9 @@ Resumes across deployments work with any of these schemes, because the writer [s
 
 ### Decide who can decrypt
 
-Any process that loads your World module with the key list can decrypt every run, so decide which tools get it:
+Any process with the key list can decrypt every run, so decide which tools get it:
 
-- **The web UI.** When someone clicks **Decrypt**, the UI's server returns that run's derived key to the browser, which decrypts locally. Fetching the key is a read, so users with read-only access can do it, and it doesn't write an audit line (the UI writes those for changes only). Everyone the UI lets in can read every run. Use the stock `@workflow/world-postgres` backend without the key list to show run structure only, or load your World module with the key list and restrict who can sign in.
+- **The web UI.** When someone clicks **Decrypt**, the UI's server returns that run's derived key to the browser, which decrypts locally. Fetching the key is a read, so users with read-only access can do it, and it doesn't write an audit line (the UI writes those for changes only). Everyone the UI lets in can read every run. Leave the key list unset on the UI's server to show run structure only, or set it and restrict who can sign in.
 - **Operators.** Rather than handing out the raw root key, give operators a World module that unwraps the root key through the KMS with their own credentials. The KMS then decides and logs who decrypted.
 
 ### When the KMS is unavailable

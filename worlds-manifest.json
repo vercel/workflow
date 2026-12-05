@@ -19,7 +19,7 @@
       "description": "Self-hosted reference world using PostgreSQL for durable storage and graphile-worker for reliable job processing.",
       "docs": "/worlds/postgres",
       "example": "https://github.com/vercel/workflow-examples/tree/main/postgres",
-      "features": [],
+      "features": ["encryption"],
       "env": {
         "WORKFLOW_TARGET_WORLD": "@workflow/world-postgres",
         "WORKFLOW_POSTGRES_URL": "postgres://world:world@localhost:5432/world"
