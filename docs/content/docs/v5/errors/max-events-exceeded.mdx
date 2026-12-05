@@ -2,7 +2,7 @@
 title: max-events-exceeded
 description: A workflow run reached the World's per-run event limit and was failed.
 type: troubleshooting
-summary: Run long-running workflows on the QuickJS VM with snapshotting, which is exempt from the default event limit, or split the work into child workflows.
+summary: Check the workflow for a loop with no stop condition. For runs that are long-running by design, use the QuickJS VM with snapshotting, which is exempt from the default event limit, or split the work into child workflows.
 prerequisites:
   - /docs/how-it-works/event-sourcing
 related:
@@ -36,6 +36,10 @@ Workflow run is approaching the per-run event limit (<count> of <limit> events, 
 
 ## How to fix it
 
+### Fix unbounded loops
+
+If the run wasn't expected to grow this large, check the workflow function for loops that create steps, hooks, or sleeps without a stop condition, such as a poll that only ends when an external status changes. Give the loop an attempt cap or a deadline, as in [Polling with delays](/docs/errors/timeout-in-workflow#polling-with-delays). A run's [usage](/docs/observability/usage) shows which steps and hooks write its events.
+
 ### Run on the QuickJS VM with snapshotting
 
 <Callout type="info">
@@ -61,10 +65,6 @@ A run qualifies when its `executionContext` records `workflowVm: "quickjs"` and 
 ### Split the work into child workflows
 
 If a run doesn't need to be a single long-lived run, start [child workflows](/cookbook/advanced/child-workflows) for each batch or session and keep the parent's log small. This also works on the default engine.
-
-### Fix unbounded loops
-
-If the run wasn't expected to grow this large, check the workflow function for loops that create steps, hooks, or sleeps without terminating. A run's [usage](/docs/observability/usage) shows which steps and hooks write its events.
 
 ## This error cannot be caught
 
