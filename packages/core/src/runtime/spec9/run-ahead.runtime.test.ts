@@ -629,13 +629,30 @@ describe.each([
     // failed step's body again.
     const batched: { eventType: string; workflowName: unknown }[] = [];
     const { world } = await run(failThenContinue, [], {
-      createDelayMs: 100,
-      beforeCreate: (data, _params, source) => {
-        if (!source?.batch) return;
-        batched.push({
-          eventType: data.eventType,
-          workflowName: data.eventData?.workflowName,
-        });
+      beforeCreate: async (data, _params, source) => {
+        if (source?.batch) {
+          batched.push({
+            eventType: data.eventType,
+            workflowName: data.eventData?.workflowName,
+          });
+        }
+        if (
+          data.eventType !== 'step_started' ||
+          data.eventData?.stepName !== 'ra_fatal'
+        ) {
+          return;
+        }
+        // Hold the failing step's creation until the next step's body runs,
+        // so its failure and the next step's creation queue behind it
+        // however slow the machine is. Bounded, so a runtime that stops
+        // running ahead fails the assertions below instead of hanging.
+        const deadline = Date.now() + 2000;
+        while (bodiesStarted < 1 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        // A started body's creation reaches the writer a few ticks earlier
+        // or later.
+        await new Promise((resolve) => setTimeout(resolve, 1));
       },
     });
     await world.runUntilIdle();
