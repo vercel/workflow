@@ -75,3 +75,9 @@ WORKFLOW_VERCEL_PROJECT_SLUG="example-nextjs-workflow-turbopack" \
 VERCEL_OIDC_TOKEN="$(grep VERCEL_OIDC_TOKEN workbench/nextjs-turbopack/.env.local | cut -d= -f2-)" \
 pnpm run test:e2e
 ```
+
+## Next.js dev watcher tests
+
+[[packages/next/src/watch-scope.test.ts]] drives a live Watchpack watcher over a temp tree with the scope [[packages/next/src/watch-scope.ts#createWatchScope]] returns. CI runs it on Linux and Windows.
+
+The test that creates the directory of an unresolved import target waits for the watcher to finish attaching first (`watcherAttached` in that file). Watchpack drops a scan requested while another is running, so a directory that appears before its first scan has returned stays unlisted, and outside macOS nothing then reports the files already inside it. A dev server applies a scope at the end of a build, so an edit made after that build is not exposed to this. The other order, where the target exists before the attach, has its own test and relies on the attach's `startTime` reaching back over the build.
