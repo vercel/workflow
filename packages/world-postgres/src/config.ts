@@ -86,6 +86,29 @@ export type PostgresWorldConfig = PgConnectionConfig & {
    */
   applicationManagedShutdown?: boolean;
   /**
+   * Days after a run finishes until its user data (inputs, outputs, errors,
+   * event payloads, hook metadata, stream chunks and VM snapshots) is
+   * deleted, the way `start({ retention: 0 })` deletes it at finish: the
+   * run's rows are kept and read back as expired. Fractions of a day are
+   * accepted.
+   *
+   * Defaults to WORKFLOW_POSTGRES_DATA_RETENTION_DAYS. Unset, user data is
+   * kept. A worker process's retention sweep enforces it (see
+   * `retention-sweep.ts`): set the same value on every process sharing the
+   * database and `jobPrefix`.
+   */
+  dataRetentionDays?: number;
+  /**
+   * Days after a run finishes until the run and every row of it are deleted.
+   * A run with a hook whose token is still retained (`createHook({
+   * minRetention })`) is kept until that retention ends. Fractions of a day
+   * are accepted.
+   *
+   * Defaults to WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS. Unset, runs are
+   * kept. Enforced like {@link dataRetentionDays}.
+   */
+  metadataRetentionDays?: number;
+  /**
    * Override the flush interval (in ms) for buffered stream writes.
    * Default is 10ms. Set to 0 for immediate flushing.
    */

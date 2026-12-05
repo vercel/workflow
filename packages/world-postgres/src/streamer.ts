@@ -8,7 +8,7 @@ import type {
 } from '@workflow/world';
 import { and, asc, eq, gt, lt, sql } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
-import { Client, type Pool } from 'pg';
+import { Client, type Pool, type PoolClient } from 'pg';
 import { incrementBase32, monotonicFactory, TIME_LEN } from 'ulid';
 import * as z from 'zod';
 import { type Drizzle, Schema } from './drizzle/index.js';
@@ -282,9 +282,16 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
   // deletion blanks every chunk itself, and inserts are refused after it
   // (see `appendChunks`); reads check the run as well, so bytes that
   // reach the table some other way are still never served.
+  //
+  // A run the retention sweep deleted has no row to check, and its
+  // tombstone stands for it: a chunk a producer still open wrote as the
+  // sweep committed is refused too (see `appendChunks`), and this keeps any
+  // that got past that unreadable as well.
   const chunkDataUnlessRunDeleted = sql<Buffer>`CASE WHEN EXISTS (
       SELECT 1 FROM ${Schema.runs} r
       WHERE r.id = ${streams.runId} AND r.expired_at IS NOT NULL
+    ) OR EXISTS (
+      SELECT 1 FROM ${Schema.sweptRuns} t WHERE t.run_id = ${streams.runId}
     ) THEN ''::bytea ELSE ${streams.chunkData} END`.mapWith(streams.chunkData);
 
   const STREAM_TOPIC = 'workflow_event_chunk';
@@ -432,6 +439,14 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
    * writes that overlap without a gap keep that updater waiting. A deletion
    * never takes the stream lock, so the two locks cannot deadlock.
    *
+   * The retention sweep deletes a finished run's row instead (see
+   * `deleteRunBatch` in retention-sweep.ts), under the same row lock, and
+   * leaves a tombstone in the same transaction. An insert that waits on it
+   * finds no row once it commits, which the insert reads as a run whose
+   * stream is written without one, so a write that inserted chunks for a
+   * missing run checks for the tombstone in a statement of its own, which
+   * sees the sweep's commit, and rolls back if there is one.
+   *
    * `tla/StreamPurge.tla` models this interlock and the variants that break
    * it; `test/stream-deletion-race.test.ts` races it against real Postgres,
    * and `test/stream-concurrent-writers.test.ts` covers the ordering.
@@ -449,35 +464,23 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       await client.query(
         `BEGIN ISOLATION LEVEL READ COMMITTED; SELECT pg_advisory_xact_lock(${STREAM_LOCK_CLASS}, ${streamLockKey(name)})`
       );
-      let chunkIds = chunks.map(() => genChunkId());
-      let written = false;
-      for (let attempt = 1; ; attempt++) {
-        // A writer that does not take the lock (an earlier version of this
-        // World) can still move the highest id between attempts. After a few
-        // attempts, insert regardless rather than never.
-        const checkHead = attempt <= MAX_APPEND_ATTEMPTS;
-        const query = dialect.sqlToQuery(
-          appendStatement(runId, name, chunks, chunkIds, {
-            checkHead,
-            skipIfRunDeleted,
-          })
-        );
-        const { rows } = await client.query<{
-          head: `chnk_${string}` | null;
-          inserted: number;
-        }>(query.sql, query.params);
-        const [{ head, inserted }] = rows;
-        if (inserted > 0) {
-          written = true;
-          break;
-        }
-        if (checkHead && head !== null && head >= chunkIds[0]) {
-          chunkIds = chunkIdsAfter(head, chunkIds.length);
-          continue;
-        }
-        break;
-      }
-      await client.query('COMMIT');
+      const { inserted, runExists } = await insertUnderStreamLock(
+        client,
+        runId,
+        name,
+        chunks,
+        skipIfRunDeleted
+      );
+      // A run with no row is either one whose stream is written without it,
+      // or one the retention sweep deleted, which leaves a tombstone. Checked
+      // by its own statement: the insert's read of the run may have waited
+      // for the sweep, and then found no row while its snapshot predates the
+      // tombstone. This one sees it.
+      const written =
+        inserted &&
+        !(skipIfRunDeleted && !runExists && (await runWasSwept(client, runId)));
+      // Nothing written rolls back: a swept run's chunks were inserted above.
+      await client.query(written ? 'COMMIT' : 'ROLLBACK');
       if (!written) {
         // The caller's write resolves either way, so this is the only trace
         // of the dropped chunks. No stream name: it can carry user data.
@@ -492,6 +495,53 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
     } finally {
       client.release();
     }
+  };
+
+  /**
+   * Insert the chunks in `appendChunks`'s transaction, which holds the stream
+   * lock: retry with ids above the stream's highest while it is ahead.
+   * Returns whether they were inserted, and whether the run's row was there.
+   */
+  const insertUnderStreamLock = async (
+    client: PoolClient,
+    runId: string,
+    name: string,
+    chunks: { data: Buffer; eof: boolean }[],
+    skipIfRunDeleted: boolean
+  ): Promise<{ inserted: boolean; runExists: boolean }> => {
+    let chunkIds = chunks.map(() => genChunkId());
+    for (let attempt = 1; ; attempt++) {
+      // A writer that does not take the lock (an earlier version of this
+      // World) can still move the highest id between attempts. After a few
+      // attempts, insert regardless rather than never.
+      const checkHead = attempt <= MAX_APPEND_ATTEMPTS;
+      const query = dialect.sqlToQuery(
+        appendStatement(runId, name, chunks, chunkIds, {
+          checkHead,
+          skipIfRunDeleted,
+        })
+      );
+      const { rows } = await client.query<{
+        head: `chnk_${string}` | null;
+        inserted: number;
+        run_exists: boolean;
+      }>(query.sql, query.params);
+      const [{ head, inserted, run_exists: runExists }] = rows;
+      if (inserted === 0 && checkHead && head !== null && head >= chunkIds[0]) {
+        chunkIds = chunkIdsAfter(head, chunkIds.length);
+        continue;
+      }
+      return { inserted: inserted > 0, runExists };
+    }
+  };
+
+  /** Whether the retention sweep deleted run `runId` (see `wasSwept`). */
+  const runWasSwept = async (client: PoolClient, runId: string) => {
+    const query = dialect.sqlToQuery(
+      sql`SELECT 1 FROM ${Schema.sweptRuns} WHERE run_id = ${runId}`
+    );
+    const { rowCount } = await client.query(query.sql, query.params);
+    return (rowCount ?? 0) > 0;
   };
 
   /**
@@ -521,18 +571,26 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
     const aboveHead = checkHead
       ? sql`COALESCE(${chunkIds[0]} > (SELECT id FROM head), true)`
       : sql`true`;
+    // The run's row, read under its row lock: once, for both the insert's
+    // condition and whether the run was there at all.
+    const runRow = skipIfRunDeleted
+      ? sql`run_row AS (
+          SELECT r.expired_at FROM ${Schema.runs} r
+          WHERE r.id = ${runId}
+          FOR SHARE
+        ),`
+      : sql``;
     const runDataExists = skipIfRunDeleted
-      ? sql`NOT COALESCE(
-          (SELECT r.expired_at IS NOT NULL FROM ${Schema.runs} r
-           WHERE r.id = ${runId}
-           FOR SHARE),
-          false
-        )`
+      ? sql`NOT COALESCE((SELECT expired_at IS NOT NULL FROM run_row), false)`
+      : sql`true`;
+    const runExists = skipIfRunDeleted
+      ? sql`EXISTS (SELECT 1 FROM run_row)`
       : sql`true`;
     return sql`
       WITH head AS (
         SELECT max(id) AS id FROM ${streams} WHERE stream_id = ${name}
       ),
+      ${runRow}
       ins AS (
         INSERT INTO ${streams} (id, stream_id, run_id, data, eof)
         SELECT v.id, v.stream_id, v.run_id, v.data, v.eof
@@ -549,7 +607,8 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       )
       SELECT
         (SELECT id FROM head) AS head,
-        (SELECT count(*) FROM notified)::int AS inserted`;
+        (SELECT count(*) FROM notified)::int AS inserted,
+        ${runExists} AS run_exists`;
   };
 
   /**
