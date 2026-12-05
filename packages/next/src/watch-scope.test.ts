@@ -315,6 +315,34 @@ describe('watching a scope', () => {
     return false;
   };
 
+  /**
+   * Resolves once the watcher has finished attaching: every directory it
+   * reached has completed its first scan, including the ancestors it falls
+   * back to for a directory that does not exist yet.
+   *
+   * A dev server applies a scope at the end of a build, so an edit made after
+   * that build finds the watcher in this state. A directory created while the
+   * attach is still in flight is a different case, and one Watchpack does not
+   * handle reliably: a scan requested while another is running is dropped, so
+   * when the directory appears before its first scan has returned, that scan's
+   * result is discarded and the rescan never runs. On a platform whose watch of
+   * the new directory reports only what happens after it is opened (Windows,
+   * Linux), nothing then reports the files already inside it; FSEvents replays
+   * their creation on macOS.
+   */
+  const watcherAttached = async () => {
+    // The watchers for a missing directory's ancestors are created on the tick
+    // after `watch()` returns, so let that run before counting them.
+    await new Promise((resolve) => setImmediate(resolve));
+    return waitFor(() =>
+      [...(watcher?.watcherManager.directoryWatchers.values() ?? [])].every(
+        // Compared with `false` so that a Watchpack release without the field
+        // fails the wait instead of passing it straight away.
+        (directoryWatcher) => directoryWatcher.initialScan === false
+      )
+    );
+  };
+
   test('watches directories only, never the files themselves', async () => {
     write('app/page.tsx');
     write('app/dashboard/page.tsx');
@@ -395,21 +423,23 @@ describe('watching a scope', () => {
    * recovered, which is why the builder passes the time the build began rather
    * than the time the scope was computed.
    */
-  const writeEditedDuringBuild = () => {
+  const writeEditedDuringBuild = (relPath = 'workflows/late.ts') => {
     write('app/page.tsx');
-    const late = write('workflows/late.ts');
+    const late = write(relPath);
     const editedAt = Date.now();
-    utimesSync(
-      join(root, 'workflows/late.ts'),
-      editedAt / 1000,
-      editedAt / 1000
-    );
+    utimesSync(join(root, relPath), editedAt / 1000, editedAt / 1000);
     return { late, editedAt };
   };
 
+  /**
+   * How far from an edit a `startTime` is placed to be unambiguously before or
+   * after it, whatever the granularity of the filesystem's timestamps.
+   */
+  const START_TIME_MARGIN_MS = 10_000;
+
   test('replays an edit that landed before the file joined the scope', async () => {
     const { late, editedAt } = writeEditedDuringBuild();
-    const buildStartedAt = editedAt - 10_000;
+    const buildStartedAt = editedAt - START_TIME_MARGIN_MS;
 
     // Nothing watches `workflows/` while the build runs.
     startWatching([p('app/page.tsx')], buildStartedAt);
@@ -424,7 +454,7 @@ describe('watching a scope', () => {
   test('does not replay an edit that predates the attach', async () => {
     const { late, editedAt } = writeEditedDuringBuild();
 
-    startWatching([p('app/page.tsx'), late], editedAt + 10_000);
+    startWatching([p('app/page.tsx'), late], editedAt + START_TIME_MARGIN_MS);
     await new Promise((resolve) => setTimeout(resolve, 500));
 
     expect(changes).not.toContain(late);
@@ -458,6 +488,9 @@ describe('watching a scope', () => {
    * The import is written before its target exists, in a directory that does
    * not exist either. Nothing in the graph changes when the file is created,
    * so only watching the unresolved target catches it.
+   *
+   * The target is written once the watcher has attached, the order a dev
+   * server sees when the file is created after the build that found the import.
    */
   test('reports an unresolved import target created in a new directory', async () => {
     write('app/page.tsx');
@@ -466,9 +499,30 @@ describe('watching a scope', () => {
     const { changes } = startWatching([p('app/page.tsx')], Date.now(), [
       target,
     ]);
+    expect(await watcherAttached()).toBe(true);
     const created = write('lib/billing/workflow.ts');
 
     expect(created).toBe(target);
+    expect(await waitFor(() => changes.includes(target))).toBe(true);
+  });
+
+  /**
+   * The other order: the target and its directory are created while the build
+   * that found the import is still running, so they exist by the time the scope
+   * is applied. The attach reaches back to the start of that build and replays
+   * the creation.
+   */
+  test('replays an unresolved import target created before the attach', async () => {
+    const { late: target, editedAt } = writeEditedDuringBuild(
+      'lib/billing/workflow.ts'
+    );
+
+    const { changes } = startWatching(
+      [p('app/page.tsx')],
+      editedAt - START_TIME_MARGIN_MS,
+      [target]
+    );
+
     expect(await waitFor(() => changes.includes(target))).toBe(true);
   });
 
