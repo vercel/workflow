@@ -27,11 +27,13 @@ const run = await start(sessionWorkflow, ["session-1"], {
 });
 ```
 
-Set [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=1`](/docs/configuration/runtime-tuning#workflow_allow_speculative_decisions) to turn it on for every run an app starts. The [published benchmarks](/docs/performance) run with it on from v5.9.0.
+Set [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=1`](/docs/configuration/runtime-tuning#workflow_allow_speculative_decisions) to turn it on for every run an app starts. The [published benchmarks](/docs/performance) run with it on from v5.9.1.
 
 We recommend it for workflows whose steps are safe to run without being recorded, as described under [Downsides to using speculative decisions](#downsides-to-using-speculative-decisions). Read that section before turning it on.
 
 It takes effect on the Local, Postgres and Vercel Worlds, and on any third-party World that supports it. On other Worlds the option has no effect.
+
+How much it gains depends on how the World takes event writes. The Vercel World takes the events of several steps in one request, so steps stop waiting for their writes. The Local and Postgres Worlds take one event per request, and a step there still waits for most of its writes: in our local measurements the option saved about a tenth of the time a step spends on them.
 
 ## Downsides to using speculative decisions
 
@@ -86,6 +88,8 @@ The same can happen with no failure at all when two invocations of one run overl
 
 A workflow that runs ahead has already started its next steps when a hook payload or an abort arrives. It sees the event after the results of those steps, so a loop that stops on a hook payload can start up to [`WORKFLOW_RUN_AHEAD_DEPTH`](/docs/configuration/runtime-tuning#workflow_run_ahead_depth) more steps (10 by default) than it does with the option off.
 
+On the [QuickJS runtime](/docs/advanced/quickjs-runtime), a step that is already running can miss its abort. When the payload is stored while the invocation is still writing the events of earlier steps, the workflow only sees it once the running step has returned, so an abort the workflow would raise on that payload does not reach the step. A step that ends only on that abort, such as a stream or a tool call with no timeout of its own, keeps running until the function's maximum duration. Lowering `WORKFLOW_RUN_AHEAD_DEPTH` does not prevent this. Give such a step its own timeout, or run it on the default runtime, where the abort reaches the running step.
+
 ### Steps that must be recorded before they run
 
 Two settings keep a step's body from running before the run has recorded that it starts. A retry then replays the same branch, and the step is in the run's history.
@@ -97,12 +101,12 @@ A step that started and whose invocation then fails is retried as usual, so its 
 
 ## Upgrading and rolling back
 
-A run that used the option can only be replayed by v5.9.0 or later. An older version hands the run's events to the workflow in the order they were stored, and can replay a different branch than the run took.
+A run that used the option can only be replayed by v5.9.1 or later. An older version hands the run's events to the workflow in the order they were stored, and can replay a different branch than the run took.
 
 On Vercel, a run only executes on the deployment that started it, so there is nothing to sequence.
 
 Where processes of several versions take runs from one queue, such as a rolling deployment on the Postgres World:
 
-1. Deploy v5.9.0 or later to every process that can receive the app's runs, with the option off.
+1. Deploy v5.9.1 or later to every process that can receive the app's runs, with the option off.
 2. Turn the option on once no older process is left.
-3. Keep every process on v5.9.0 or later until the runs that used the option have finished. Turning the option off stops runs from using it from then on. It does not change what those runs already wrote.
+3. Keep every process on v5.9.1 or later until the runs that used the option have finished. Turning the option off stops runs from using it from then on. It does not change what those runs already wrote.

@@ -844,6 +844,68 @@ describe('run-ahead beside an awaited hook, with consumedThrough (node engine)',
     expect(await runResult(cold)).toEqual(live);
   });
 
+  // @lat: [[testing#Testing#Speculative decisions#Payload after the workflow returned]]
+  it.each(
+    (['node', 'quickjs'] as const).flatMap((liveEngine) =>
+      (['node', 'quickjs'] as const).flatMap((replayEngine) =>
+        [true, false].map((speculative) => ({
+          liveEngine,
+          replayEngine,
+          speculative,
+        }))
+      )
+    )
+  )('returns the same value live on $liveEngine and replayed on $replayEngine for a payload that lands after the return (speculative decisions $speculative)', async ({
+    liveEngine,
+    replayEngine,
+    speculative,
+  }) => {
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', speculative ? '1' : '0');
+    const source = pumpWorkflow('lo_effect');
+    const LIMIT = 12;
+    let injected = false;
+    const { world, runId } = await setupOrchestratorRun(
+      source,
+      [LIMIT, 1],
+      {
+        async beforeCreate(data: {
+          eventType: string;
+          correlationId?: string;
+        }) {
+          // The payload commits after the workflow returned and below the
+          // run's completion: beside the last step's outcome when that is
+          // written ahead, else beside the completion itself.
+          const last = speculative
+            ? data.eventType === 'step_completed' &&
+              data.correlationId === bodies[LIMIT - 1]
+            : data.eventType === 'run_completed';
+          if (data.eventType === 'step_completed') {
+            await new Promise((r) => setTimeout(r, WRITE_MS));
+          }
+          if (!injected && last) {
+            injected = true;
+            await resumeInbox(world, runId, 'late');
+          }
+        },
+      },
+      liveEngine
+    );
+    currentWorld = world;
+    await world.runUntilIdle();
+    const live = await runResult(world);
+    const payload = eventsOf(world, 'hook_received');
+    const completion = eventsOf(world, 'run_completed');
+    const cold = await coldReplay(world, source, { engine: replayEngine });
+    expect(payload).toHaveLength(1);
+    expect(completion).toHaveLength(1);
+    expect(slotOf(payload[0]!)).toBeLessThan(slotOf(completion[0]!));
+    // The workflow returns its payload array by reference, so an engine
+    // that fed the payload to the settled workflow would show it here.
+    expect(live).toEqual([LIMIT, []]);
+    expect(eventsOf(cold, 'run_failed')).toHaveLength(0);
+    expect(await runResult(cold)).toEqual(live);
+  });
+
   it('leaves a payload that lands after the workflow returned unconsumed, live and on replay', async () => {
     const info = vi.spyOn(runtimeLogger, 'info');
     const error = vi.spyOn(console, 'error');

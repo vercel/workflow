@@ -48,7 +48,7 @@ For a violated configuration the count is the states explored until the first co
 
 Run them with `./check.sh`. `Marks` takes about ten minutes on a laptop and `Marks_Wide` considerably longer; `./check.sh NoMarks.cfg MarkAhead.cfg MixedMarks.cfg` runs the controls in seconds. These results are from TLC 1.7.4; the script downloads 1.8.0, on which `Marks_Reduced` finds the same count. A violated configuration's count changes from run to run, since the search runs on several workers.
 
-The `TLA+ Models` workflow (`.github/workflows/tla-models.yml`) runs `Marks_Reduced`, the controls, the coverage probes, both snapshot configurations and the [failure model](../speculative-decision-failures/)'s matrix whenever a model changes. `Marks` and `Marks_Wide` are run by hand. The workflow uses TLC 1.7.4, whose release jar is fixed and so can be verified by checksum.
+The `TLA+ Models` workflow (`.github/workflows/tla-models.yml`) runs `Marks_Reduced`, the controls, the coverage probes, the snapshot configurations and the [failure model](../speculative-decision-failures/)'s matrix whenever a model changes. `Marks` and `Marks_Wide` are run by hand. The workflow uses TLC 1.7.4, whose release jar is fixed and so can be verified by checksum.
 
 ## Not modelled
 
@@ -60,12 +60,19 @@ The `TLA+ Models` workflow (`.github/workflows/tla-models.yml`) runs `Marks_Redu
 
 ## QuickJS snapshot boundary
 
-`SnapshotBoundary.tla` models one foreign hook receipt, one marked step outcome, and an overlapping read-only delivery that can save its heap at a physical log cursor. The workflow returns whether it had seen the hook when the step resolved. The reader can save the hook in its heap while the first delivery still has a marked outcome in flight.
+`SnapshotBoundary.tla` models one foreign hook receipt, one marked step outcome, and an overlapping read-only delivery that captures its heap and stores it later with a log cursor. The workflow returns whether it had seen the hook when the step resolved. The reader can hold the hook in its heap while the first delivery still has a marked outcome in flight.
 
-`Snapshot_SlotCursor.cfg` violates `Agrees`. Restoring the heap and ordering only the suffix can produce 1 while a full replay of the same durable events produces 0. `Snapshot_ValidateCut.cfg` falls back to a full replay when the outcome's mark reaches below the saved cursor. In this two-event model, restored and cold results then agree in all 29 reachable states. Both cases run with:
+| Config | Model | Expected | Distinct states |
+| --- | --- | --- | ---: |
+| `Snapshot_SlotCursor` | The cursor is where the heap ends; a restore orders only the events after it | **violated** (`Agrees`) | 43 |
+| `Snapshot_ValidateCut` | The same, and a restore replays in full when the outcome's mark reaches below the cursor | holds | 43 |
+| `Snapshot_LaggingCursor` | `Snapshot_ValidateCut` with the reader's own read cursor stored, which can lie below the hook its heap holds | **violated** (`Agrees`): a mark between the two passes the restore's check | 55 |
+| `Snapshot_CoverHeap` | The implementation: the heap is stored only while the log ends where the heap does, with the cursor there | holds | 55 |
+
+A violated configuration restores the heap to 1 while a full replay of the same durable events produces 0. All four run with:
 
 ```sh
-./check.sh Snapshot_SlotCursor.cfg Snapshot_ValidateCut.cfg
+./check.sh Snapshot_SlotCursor.cfg Snapshot_ValidateCut.cfg Snapshot_LaggingCursor.cfg Snapshot_CoverHeap.cfg
 ```
 
-The corresponding runtime test uses a real QuickJS snapshot save and restore at a delivery handoff. The [failure model](../speculative-decision-failures/) tracks external effects, ambiguous POST results and queue redelivery.
+The corresponding runtime tests use a real QuickJS snapshot save and restore at a delivery handoff, with the read cursor at the heap's end and below it. The [failure model](../speculative-decision-failures/) tracks external effects, ambiguous POST results and queue redelivery.

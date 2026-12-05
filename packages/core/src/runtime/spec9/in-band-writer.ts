@@ -106,6 +106,36 @@ function isDefiniteRefusal(error: unknown): boolean {
 }
 
 /**
+ * Marks an error a write ended with after an earlier attempt of it got no
+ * answer (see {@link InBandWriter}'s resends): the World refused the last
+ * attempt, and an earlier one may have committed. Carried on the error, so
+ * every copy of this module in a process reads the same mark.
+ */
+const AFTER_UNANSWERED_ATTEMPT = Symbol.for(
+  'WORKFLOW_WRITE_AFTER_UNANSWERED_ATTEMPT'
+);
+
+/**
+ * Whether `error`, which a write through an {@link InBandWriter} failed
+ * with, is the World's answer that it committed nothing for the write.
+ * Otherwise what became of the write is unknown: a transport error, a
+ * timeout or a 5xx can follow a commit, and so can a refusal of a write that
+ * was sent again after one of those.
+ */
+export function isAnsweredRefusal(error: unknown): boolean {
+  // A fence refusal reaches the caller wrapped.
+  const answer = OrchestratorSupersededError.is(error) ? error.cause : error;
+  return (
+    isDefiniteRefusal(answer) &&
+    !(
+      typeof answer === 'object' &&
+      answer !== null &&
+      (answer as Record<symbol, unknown>)[AFTER_UNANSWERED_ATTEMPT] === true
+    )
+  );
+}
+
+/**
  * When a write that failed with a retryable World error is sent again (see
  * {@link InBandWriter}). Without one, such a failure stops the writer.
  */
@@ -427,6 +457,12 @@ export class InBandWriter {
       } catch (next) {
         this.noteFailedAttempt(next);
         error = next;
+        // The attempt before this one got no answer and may have committed.
+        if (typeof next === 'object' && next !== null) {
+          Reflect.defineProperty(next, AFTER_UNANSWERED_ATTEMPT, {
+            value: true,
+          });
+        }
         delayMs = this.resendDelayMs(next, attempt + 1, firstFailureAtMs);
       }
     }
@@ -627,10 +663,14 @@ export class InBandWriter {
    * Sends a rate limit call's write in a group rather than in a turn of its
    * own:
    *
-   * - It joins the open group when it fits: after the speculative outcome of
-   *   the step before it (which saves the call a whole round trip), or after
-   *   the writes of the calls made beside it (`Promise.all`), so several
-   *   calls go out in one batch rather than one round trip after another.
+   * - It joins the open group when it fits: after the writes of the calls
+   *   made beside it (`Promise.all`), so several calls go out in one batch
+   *   rather than one round trip after another, or after the speculative
+   *   outcome of the step before it, which saves the call a whole round
+   *   trip. The call was made by a workflow that consumed that outcome, so
+   *   it joins a run-ahead write only on a World that commits nothing behind
+   *   an outcome it refuses ({@link coalescesAhead}). On another World it
+   *   waits for that write's answer in a group of its own.
    * - Otherwise it opens a group of its own, which the next calls' writes
    *   join until its turn comes. Alone in it, it goes out as a single write.
    *
@@ -676,6 +716,10 @@ export class InBandWriter {
       const group = this.openGroup;
       if (
         group &&
+        // Behind a run-ahead write only with the outcome barrier. A rate
+        // write is never followed by one (see enqueueAhead), so the last
+        // member tells which kind the group holds.
+        (group.at(-1)?.own === true || this.coalescesAhead) &&
         groupSize(group) + 1 <= MAX_BATCH_EVENTS &&
         groupBytes(group) + creationBatchBytes(data) <=
           MAX_IN_BAND_CREATION_BATCH_BYTES

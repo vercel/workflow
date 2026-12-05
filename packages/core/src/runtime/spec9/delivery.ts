@@ -243,7 +243,11 @@ import {
   settledOutcomeFold,
   speculativeSlotFor,
 } from './speculative-placement.js';
-import { executeStep, mayRunBeforeItsStart } from './step-executor.js';
+import {
+  executeStep,
+  mayRunBeforeItsStart,
+  warnBatchStartsNotConfirmed,
+} from './step-executor.js';
 import { handleStepMessage } from './step-handler.js';
 import {
   sendStepDispatchMessages,
@@ -3094,6 +3098,8 @@ async function runDelivery(
      * creation batch (the others are in the log).
      */
     const committedStarts = new Set<string>();
+    /** Inline steps whose body this delivery has started. */
+    const inlineBodiesStarted = new Set<string>();
     /**
      * What a delivery stopped by a hazard may still write:
      * the outcome of a step whose start committed. Anything
@@ -3402,7 +3408,19 @@ async function runDelivery(
       }
       const releaseContext = noteRunAheadContext(context);
       const postSentAtMs = Date.now();
+      // The steps whose start the World answered this batch with, once it
+      // answered at all.
+      let answeredStarts: Set<string> | undefined;
       const verifyCreation = (result: EventBatchResult) => {
+        answeredStarts = new Set(
+          result.results.flatMap((item) =>
+            item.error === undefined &&
+            item.event.eventType === 'step_started' &&
+            item.event.correlationId
+              ? [item.event.correlationId]
+              : []
+          )
+        );
         for (const below of result.events ?? []) {
           checkRunAheadHazard(below, 'skipped-slot report');
         }
@@ -3488,6 +3506,30 @@ async function runDelivery(
           releaseContext();
           speculative.forEach((_, index) => {
             speculationsBySlot.delete(first + index);
+          });
+          // Each body of the batch is handed a start that has not committed
+          // (`startedFromBatch`), so the executor settles no write of its
+          // own. Say per body that started what became of its start.
+          warnBatchStartsNotConfirmed({
+            workflowRunId: runId,
+            starts: speculative.flatMap((event) => {
+              if (event.eventType !== 'step_started' || !event.correlationId) {
+                return [];
+              }
+              const data = event.eventData as
+                | { stepName?: string; attempt?: number }
+                | undefined;
+              return [
+                {
+                  stepId: event.correlationId,
+                  stepName: data?.stepName,
+                  attempt: data?.attempt,
+                },
+              ];
+            }),
+            answered: answeredStarts,
+            bodiesStarted: inlineBodiesStarted,
+            error,
           });
           if (runAheadFailure === undefined) {
             runAheadStats.failureStops++;
@@ -5097,7 +5139,10 @@ async function runDelivery(
                   optimistic && step.attempt === 1 && !writer.drainDue,
                 ...(runReadyBarrier ? { runReadyBarrier } : {}),
                 ...(step.startAfter ? { startAfter: step.startAfter } : {}),
-                beforeBody: () => writer.assertActive(),
+                beforeBody: () => {
+                  writer.assertActive();
+                  inlineBodiesStarted.add(step.correlationId);
+                },
                 // A retry moves the step to a message of its
                 // own, sent once the retry is written, with a
                 // step message's retention: a retry that would

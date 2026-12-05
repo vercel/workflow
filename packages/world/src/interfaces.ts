@@ -917,9 +917,10 @@ export interface WorldCapabilities {
    * `rate-batch-deferred` or `rate-decision-failed` (503) had nothing
    * committed, and the runtime sends it again; a slot the World reserved for
    * it before failing is wasted, never admitted twice. The runtime sends
-   * a rate limit call's write in the same batch as the speculative step
-   * outcomes queued before it, which saves the call a round trip, and the
-   * writes of calls made at once in one batch. Requires {@link rateLimits}.
+   * the writes of calls made at once in one batch. To a World that also
+   * declares {@link batchOutcomeBarrier}, it sends a call's write in the
+   * same batch as the speculative step outcomes queued before it, which
+   * saves the call a round trip. Requires {@link rateLimits}.
    */
   rateEventsInBatch?: boolean;
 

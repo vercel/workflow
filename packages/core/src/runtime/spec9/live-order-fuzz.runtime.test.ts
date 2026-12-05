@@ -462,11 +462,10 @@ describe('live-order fuzz', () => {
       const violations = orderViolations(world.events);
       // A replay on the engine a run was lived on gives the same result,
       // clock readings included. Across engines the clocks differ (QuickJS
-      // advances its own on every event it reads), and so does whether a
-      // payload that trails the workflow's last step is delivered before the
-      // result is taken. What must match there is every decision: the final
-      // count, the winner of each race, how many payloads the workflow had
-      // seen after each op, and those payloads themselves.
+      // advances its own on every event it reads). Everything else must
+      // match there: the final count, the winner of each race, how many
+      // payloads the workflow had seen after each op, and the payload array
+      // it returned, whole.
       const exact = engine === replayEngine;
       const decisions = (result: unknown) => {
         if (!Array.isArray(result)) return undefined;
@@ -474,31 +473,18 @@ describe('live-order fuzz', () => {
         // The trace holds a winner per race, and a count and a clock reading
         // after each op.
         const path: unknown[] = [];
-        let seen = 0;
         for (let i = 0; i < trace.length; i++) {
           path.push(trace[i]);
-          if (typeof trace[i] === 'number') {
-            seen = trace[i] as number;
-            i++;
-          }
+          if (typeof trace[i] === 'number') i++;
         }
-        return { n, path, seen: got.slice(0, seen), trailing: got.slice(seen) };
+        return { n, path, got };
       };
       const liveDecisions = decisions(live);
       const coldDecisions = decisions(coldResult);
-      const trailing = [
-        liveDecisions?.trailing ?? [],
-        coldDecisions?.trailing ?? [],
-      ].sort((a, b) => a.length - b.length);
       const sameResult = exact
         ? JSON.stringify(coldResult) === JSON.stringify(live)
         : liveDecisions !== undefined &&
-          coldDecisions !== undefined &&
-          JSON.stringify({ ...coldDecisions, trailing: [] }) ===
-            JSON.stringify({ ...liveDecisions, trailing: [] }) &&
-          // One engine may have taken more of the trailing payloads.
-          JSON.stringify(trailing[1]!.slice(0, trailing[0]!.length)) ===
-            JSON.stringify(trailing[0]);
+          JSON.stringify(coldDecisions) === JSON.stringify(liveDecisions);
       const bad =
         violations.length > 0 ||
         liveFailed > 0 ||

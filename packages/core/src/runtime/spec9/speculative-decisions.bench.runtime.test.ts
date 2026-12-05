@@ -7,9 +7,15 @@
  * - the time from the stop payload's commit to `run_completed`'s, and how
  *   many step bodies started in between (p50, p95, p99);
  * - how long the same steps take with no stop, on a short and on a long log,
- *   whose events carry `consumedThrough` when speculative decisions are on.
+ *   whose events carry `consumedThrough` when speculative decisions are on;
+ * - how long the same steps take, and how many event-write requests they
+ *   make, on a World with batch writes and the outcome barrier (as the
+ *   Vercel World), with batch writes only, and with neither (as the Local
+ *   and Postgres Worlds).
  *
- * Opt-in, since a timing is not a pass/fail signal on a shared runner:
+ * `BENCH_BODY_MS` gives each step body a duration; the default of zero
+ * leaves the event writes as the only cost. Opt-in, since a timing is not a
+ * pass/fail signal on a shared runner:
  *
  *   WORKFLOW_SPECULATIVE_DECISIONS_BENCH=1 pnpm vitest run src/runtime/spec9/speculative-decisions.bench.runtime.test.ts
  */
@@ -30,10 +36,13 @@ const TOKEN = 'bench-inbox';
 /** How long the World takes to answer an event write. */
 const WRITE_RESPONSE_MS = 10;
 const TRIALS = Number(process.env.BENCH_TRIALS ?? 60);
+/** How long a step body takes. Zero leaves the event writes as the only cost. */
+const BODY_MS = Number(process.env.BENCH_BODY_MS ?? 0);
 
 const bodyStarts: number[] = [];
 registerStepFunction('bench_short', async (n: number) => {
   bodyStarts.push(Date.now());
+  if (BODY_MS > 0) await new Promise((r) => setTimeout(r, BODY_MS));
   return n + 1;
 });
 
@@ -65,7 +74,9 @@ async function run(
   speculative: boolean,
   limit: number,
   /** When each payload commits, after the run starts; the last says stop. */
-  payloadsAtMs: number[]
+  payloadsAtMs: number[],
+  /** What the World offers for event writes; batch writes with the barrier by default. */
+  writes: { noBatch?: boolean; batchOutcomeBarrier?: boolean } = {}
 ) {
   vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', speculative ? '1' : '0');
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
@@ -76,7 +87,7 @@ async function run(
   const { world, runId, start } = await setupOrchestratorRun(
     code,
     [limit],
-    { createDelayMs: WRITE_RESPONSE_MS },
+    { createDelayMs: WRITE_RESPONSE_MS, ...writes },
     engine
   );
   let stopAt: number | undefined;
@@ -185,6 +196,41 @@ describe.runIf(process.env.WORKFLOW_SPECULATIVE_DECISIONS_BENCH === '1')(
             `[speculative-bench] ${engine} speculative=${speculative} steps=${steps}: ` +
               `${measured.elapsedMs.toFixed(0)} ms, ${(measured.elapsedMs / steps).toFixed(2)} ms/step, ` +
               `${measured.writeCalls} event-write calls, ${measured.marked} marked events\n`
+          );
+        }
+      }
+    }, 1_800_000);
+
+    it.each([
+      { engine: 'node' as const },
+      { engine: 'quickjs' as const },
+    ])('measures steps per World write capability ($engine)', async ({
+      engine,
+    }) => {
+      const STEPS = 64;
+      const worlds = [
+        { name: 'batch writes with the outcome barrier', writes: {} },
+        {
+          name: 'batch writes without the outcome barrier',
+          writes: { batchOutcomeBarrier: false },
+        },
+        { name: 'no batch writes', writes: { noBatch: true } },
+      ];
+      for (const { name, writes } of worlds) {
+        for (const speculative of [false, true]) {
+          await run(engine, speculative, 20, [], writes); // warm-up
+          const elapsed: number[] = [];
+          const calls: number[] = [];
+          for (let trial = 0; trial < TRIALS; trial++) {
+            const measured = await run(engine, speculative, STEPS, [], writes);
+            expect(measured.steps).toBe(STEPS);
+            elapsed.push(Math.round(measured.elapsedMs));
+            calls.push(measured.writeCalls);
+          }
+          process.stderr.write(
+            `[speculative-bench] ${engine} ${name} speculative=${speculative} steps=${STEPS} trials=${TRIALS} write-response=${WRITE_RESPONSE_MS}ms body=${BODY_MS}ms\n` +
+              `  run (ms): ${percentiles(elapsed)}\n` +
+              `  event-write calls: ${percentiles(calls)}\n`
           );
         }
       }

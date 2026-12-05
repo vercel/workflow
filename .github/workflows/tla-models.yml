@@ -55,6 +55,7 @@ jobs:
           ./check.sh Marks_Reduced.cfg NoMarks.cfg MarkAhead.cfg MixedMarks.cfg
           Cov_NeverReordered.cfg Cov_NeverDecidesBesidePayload.cfg
           Snapshot_SlotCursor.cfg Snapshot_ValidateCut.cfg
+          Snapshot_LaggingCursor.cfg Snapshot_CoverHeap.cfg
 
       - name: Faults during speculative decisions
         working-directory: packages/core/tla/speculative-decision-failures

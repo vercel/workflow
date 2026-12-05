@@ -1,8 +1,8 @@
 ------------------------- MODULE SnapshotBoundary -------------------------
 EXTENDS Naturals, Sequences
-CONSTANT ValidateCut
-VARIABLES log, mark, cursor, heapSawHook, result
-vars == <<log, mark, cursor, heapSawHook, result>>
+CONSTANTS ValidateCut, CursorLags, CoverHeap
+VARIABLES log, mark, read, fed, cursor, heapSawHook, result
+vars == <<log, mark, read, fed, cursor, heapSawHook, result>>
 None == 0 - 1
 Has(s, e) == e \in {s[i] : i \in DOMAIN s}
 Slot(s, e) == CHOOSE i \in DOMAIN s : s[i] = e
@@ -10,20 +10,31 @@ Slot(s, e) == CHOOSE i \in DOMAIN s : s[i] = e
 \* H is an unmarked foreign hook. S is the final inline step's marked
 \* outcome. Two different deliveries of one run can observe different
 \* prefixes. Only one ever writes S; the snapshot reader takes no fence.
-Init == /\ log = <<>> /\ mark = None /\ cursor = None
-        /\ heapSawHook = FALSE /\ result = None
+Init == /\ log = <<>> /\ mark = None /\ read = None /\ fed = None
+        /\ cursor = None /\ heapSawHook = FALSE /\ result = None
 
 ReceiveHook == /\ ~Has(log, "H") /\ log' = Append(log, "H")
-               /\ UNCHANGED <<mark, cursor, heapSawHook, result>>
+               /\ UNCHANGED <<mark, read, fed, cursor, heapSawHook, result>>
 MakeOutcome == /\ mark = None
                /\ mark' \in 0..Len(log)
-               /\ UNCHANGED <<log, cursor, heapSawHook, result>>
+               /\ UNCHANGED <<log, read, fed, cursor, heapSawHook, result>>
 CommitOutcome == /\ mark # None /\ ~Has(log, "S")
                  /\ log' = Append(log, "S")
-                 /\ UNCHANGED <<mark, cursor, heapSawHook, result>>
-Snapshot == /\ cursor = None /\ ~Has(log, "S")
-            /\ cursor' = Len(log) /\ heapSawHook' = Has(log, "H")
-            /\ UNCHANGED <<log, mark, result>>
+                 /\ UNCHANGED <<mark, read, fed, cursor, heapSawHook, result>>
+\* The reader captures its heap, which holds the whole log (`fed`). Its read
+\* cursor is where it last listed the log to, and lags the heap when
+\* CursorLags: the reader was handed the hook without listing it.
+Capture == /\ fed = None /\ ~Has(log, "S")
+           /\ fed' = Len(log) /\ heapSawHook' = Has(log, "H")
+           /\ read' \in (IF CursorLags THEN 0..Len(log) ELSE {Len(log)})
+           /\ UNCHANGED <<log, mark, cursor, result>>
+\* The heap is stored later, with a cursor. Without CoverHeap that is the
+\* read cursor. With it, the heap is stored only while the log still ends
+\* where the heap does, with the cursor there.
+Save == /\ fed # None /\ cursor = None
+        /\ IF CoverHeap THEN Len(log) = fed /\ cursor' = fed
+           ELSE cursor' = read
+        /\ UNCHANGED <<log, mark, read, fed, heapSawHook, result>>
 
 \* Consumption order for this two-event log or a suffix, with absolute
 \* slot numbers. A marked S can precede H even when H is earlier on disk.
@@ -41,8 +52,8 @@ Restore == /\ cursor # None /\ Has(log, "S") /\ result = None
            /\ result' = IF ValidateCut /\ mark < cursor THEN Cold
                         ELSE Run(Order(SubSeq(log, cursor + 1, Len(log)), cursor),
                                  heapSawHook)
-           /\ UNCHANGED <<log, mark, cursor, heapSawHook>>
-Next == ReceiveHook \/ MakeOutcome \/ CommitOutcome \/ Snapshot \/ Restore
+           /\ UNCHANGED <<log, mark, read, fed, cursor, heapSawHook>>
+Next == ReceiveHook \/ MakeOutcome \/ CommitOutcome \/ Capture \/ Save \/ Restore
 Spec == Init /\ [][Next]_vars
 Agrees == result = None \/ result = Cold
 =============================================================================

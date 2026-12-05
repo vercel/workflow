@@ -915,6 +915,20 @@ async function resumeHookAttempt<T = any>(
       });
     });
 
+    // A step that resumes a hook of its own run puts an event in the log
+    // that the workflow must consume before the step's outcome (see
+    // `StepContext.ownRunWrites`). Counted before either transport sends the
+    // resume: the event can be in the log although this resume then throws,
+    // when the answer is lost or the wake that follows the commit is
+    // refused, and the run's executor commits it before `invoke` answers.
+    const stepContext = contextStorage.getStore();
+    if (
+      stepContext?.ownRunWrites &&
+      hook.runId === stepContext.workflowMetadata.workflowRunId
+    ) {
+      stepContext.ownRunWrites.count++;
+    }
+
     if (
       world.capabilities?.invoke === true &&
       !v1Compat &&
@@ -1075,18 +1089,6 @@ async function resumeHookAttempt<T = any>(
           ...(resolved ? { requireHookResumeDedup: true } : {}),
         }
       );
-    // A step that resumes a hook of its own run writes an event the workflow
-    // must consume before the step's outcome (see `StepContext.ownRunWrites`).
-    // Counted before the write is sent: the event can be in the log although
-    // this resume then throws, when the response is lost or the wake that
-    // follows the commit is refused.
-    const stepContext = contextStorage.getStore();
-    if (
-      stepContext?.ownRunWrites &&
-      hook.runId === stepContext.workflowMetadata.workflowRunId
-    ) {
-      stepContext.ownRunWrites.count++;
-    }
     // The event this resume committed, named on its wake (`wakeEventId`).
     let committedEventId: string | undefined;
     try {

@@ -1,5 +1,6 @@
 import { withResolvers } from '@workflow/utils';
 import { afterEach, assert, expect, it, vi } from 'vitest';
+import { runtimeLogger } from '../../logger.js';
 import { registerStepFunction } from '../../private.js';
 import { dehydrateStepReturnValue } from '../../serialization.js';
 import {
@@ -11,6 +12,10 @@ import {
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
 import { setWorld } from '../world.js';
+import {
+  START_REFUSED_WARNING,
+  START_UNANSWERED_WARNING,
+} from './step-executor.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
@@ -35,6 +40,7 @@ const workflow = `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
   }${registerWorkflow()}`;
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   setWorld(undefined);
 });
@@ -64,6 +70,7 @@ it.each([
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   vi.stubEnv('VERCEL_URL', 'speculative-ack.example.test');
   effects.length = 0;
+  const warn = vi.spyOn(runtimeLogger, 'warn');
   const committedStart = withResolvers<void>();
   const releaseResponse = withResolvers<void>();
   const connectionReset = new Error('connection reset after commit');
@@ -114,6 +121,18 @@ it.each([
     await first.catch((error: unknown) => {
       if (!loseAck || error !== connectionReset) throw error;
     });
+  }
+  // The prepare start is in the log. A delivery that ran its body without
+  // hearing so reports the start's outcome as unknown, never as refused.
+  const startWarnings = (message: string) =>
+    warn.mock.calls
+      .filter(([logged]) => logged === message)
+      .map(([, fields]) => (fields as { stepName?: string }).stepName);
+  expect(startWarnings(START_REFUSED_WARNING)).toEqual([]);
+  if (allow && !awaitStart && loseAck) {
+    expect(startWarnings(START_UNANSWERED_WARNING)).toContain('ack_prepare');
+  } else {
+    expect(startWarnings(START_UNANSWERED_WARNING)).toEqual([]);
   }
   await world.runUntilIdle();
   expect(eventsOf(world, 'run_failed')).toHaveLength(0);

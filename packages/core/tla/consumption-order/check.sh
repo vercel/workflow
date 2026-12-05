@@ -24,10 +24,10 @@ for cfg in ${@:-*.cfg}; do
   else result=error; echo "$out" >&2; fi
   # The controls and the coverage probes are expected to be violated.
   case "$name:$result" in
-    Snapshot_SlotCursor:violated)
+    Snapshot_SlotCursor:violated|Snapshot_LaggingCursor:violated)
       if grep -q "Invariant Agrees is violated" <<<"$out"; then ok=expected
       else ok=UNEXPECTED; status=1; fi ;;
-    Snapshot_SlotCursor:*) ok=UNEXPECTED; status=1 ;;
+    Snapshot_SlotCursor:*|Snapshot_LaggingCursor:*) ok=UNEXPECTED; status=1 ;;
     NoMarks:violated|MarkAhead:violated|MixedMarks:violated|Cov_*:violated) ok=expected ;;
     NoMarks:*|MarkAhead:*|MixedMarks:*|Cov_*:*) ok=UNEXPECTED; status=1 ;;
     *:holds) ok=expected ;;

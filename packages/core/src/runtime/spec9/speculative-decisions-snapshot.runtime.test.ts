@@ -41,7 +41,9 @@ afterEach(() => {
  * payload it had not seen, and a second delivery that read the log up to
  * that payload and saved its heap.
  */
-async function snapshotBelowMarkedOutcome() {
+async function snapshotBelowMarkedOutcome(
+  options: { cursorThrough?: number } = {}
+) {
   vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   vi.stubEnv('WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED', '1');
@@ -147,7 +149,12 @@ async function snapshotBelowMarkedOutcome() {
     workflowName: run.workflowName,
     preloadedEvents: prefix,
     preloadedEventsComplete: true,
-    preloadedCursor: hook.eventId,
+    // The heap is given the whole prefix. With `cursorThrough`, the read
+    // cursor handed over with it covers only that many of its events.
+    preloadedCursor: (options.cursorThrough === undefined
+      ? hook
+      : prefix[options.cursorThrough - 1]
+    )?.eventId,
     inlineDeadlineMs: 0,
     continueInNextDelivery: async () => {},
   });
@@ -213,6 +220,17 @@ it('replays in full when the write that crosses a restored snapshot arrives afte
     backing.events.findIndex((e) => e.eventType === 'run_completed')
   );
   const fromCold = await finish(install(committed));
+  expect(fromCold).toBe(0);
+  expect(fromSnapshot).toBe(fromCold);
+});
+
+// @lat: [[testing#Testing#Speculative decisions#QuickJS snapshot heap ahead of its cursor]]
+it('restoring a QuickJS snapshot whose heap ran ahead of its read cursor agrees with full replay', async () => {
+  const { history, install, finish, dropSnapshot } =
+    await snapshotBelowMarkedOutcome({ cursorThrough: 4 });
+  const fromSnapshot = await finish(install(history));
+  dropSnapshot();
+  const fromCold = await finish(install(history));
   expect(fromCold).toBe(0);
   expect(fromSnapshot).toBe(fromCold);
 });
