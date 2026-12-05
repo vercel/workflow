@@ -1,4 +1,8 @@
 import type { Pool } from 'pg';
+import type {
+  EncryptionKeyEntry,
+  GetEncryptionKeyForRun,
+} from './encryption.js';
 
 type PgConnectionConfig =
   | { connectionString: string; maxPoolSize?: number; pool?: undefined }
@@ -85,6 +89,30 @@ export type PostgresWorldConfig = PgConnectionConfig & {
    * enables it when WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN is `1`.
    */
   applicationManagedShutdown?: boolean;
+  /**
+   * Root keys for end-to-end encryption of workflow payloads (inputs, return
+   * values, errors, hook payloads and metadata, and stream chunks). Each run
+   * uses the newest entry whose `from` is at or before the run's creation
+   * time, and derives its own key from that entry's root key with HKDF. Runs
+   * created before the oldest entry, or under an entry with a `null` key, are
+   * stored unencrypted, so a new entry's `from` has to be later than the time
+   * every process sharing the database has loaded it.
+   *
+   * Defaults to WORKFLOW_POSTGRES_ENCRYPTION_KEYS, a JSON array of
+   * `{ "id", "from", "key" }` entries with base64 keys, which is read even
+   * when a config is passed. `createWorld()` throws on a malformed list.
+   * Can't be combined with `getEncryptionKeyForRun`.
+   */
+  encryptionKeys?: EncryptionKeyEntry[];
+  /**
+   * Resolves each run's 32-byte encryption key, or `undefined` to store the
+   * run unencrypted, for key schemes `encryptionKeys` doesn't cover. Every
+   * process must return the same key for a run, and the runtime calls it on
+   * every delivery, so cache any I/O it does. Errors fail the operation that
+   * needed the key. Can't be combined with `encryptionKeys` or
+   * WORKFLOW_POSTGRES_ENCRYPTION_KEYS.
+   */
+  getEncryptionKeyForRun?: GetEncryptionKeyForRun;
   /**
    * Override the flush interval (in ms) for buffered stream writes.
    * Default is 10ms. Set to 0 for immediate flushing.
