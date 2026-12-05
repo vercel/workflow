@@ -1,5 +1,6 @@
 import {
   EntityConflictError,
+  InBandSupersededError,
   RUN_ERROR_CODES,
   ThrottleError,
   TooEarlyError,
@@ -19,6 +20,7 @@ import {
 } from '../constants.js';
 import {
   InBandWriter,
+  isAnsweredRefusal,
   OrchestratorSupersededError,
   RESILIENT_START_SNAPSHOT,
   requireLoadSnapshot,
@@ -1093,6 +1095,49 @@ describe('a write whose outcome the World left unknown', () => {
     expect(writer.drainDue).toBe(true);
     await writer.drain();
     expect(writer.drainDue).toBe(false);
+  });
+
+  it('tells a refusal that answers a write from one that follows an unanswered attempt', async () => {
+    const conflict = () => new WorkflowWorldError('conflict', { status: 409 });
+    const failure = (run: Awaited<ReturnType<typeof flaky>>) =>
+      run.writer.create(waitCreated('a')).then(
+        () => assert.fail('the write fails'),
+        (error: unknown) => error
+      );
+
+    // Refused on its only attempt: the World committed nothing.
+    const refused = await flaky({ failures: 1, error: conflict });
+    expect(isAnsweredRefusal(await failure(refused))).toBe(true);
+    expect(refused.world.events.slice(1)).toEqual([]);
+
+    // Committed, and the answer was lost.
+    const lost = await flaky({
+      failures: 1,
+      when: 'after-commit',
+      resend: false,
+    });
+    expect(isAnsweredRefusal(await failure(lost))).toBe(false);
+    expect(lost.world.events.slice(1)).toHaveLength(1);
+
+    // Committed without an answer, then sent again: the World refuses the
+    // second attempt because the first one took its place. That refusal
+    // does not say the write is absent.
+    const resent = await flaky({ failures: 1, when: 'after-commit' });
+    const error = await failure(resent);
+    expect(resent.attempts()).toBe(2);
+    expect(OrchestratorSupersededError.is(error)).toBe(true);
+    expect(isAnsweredRefusal(error)).toBe(false);
+    expect(resent.world.events.slice(1)).toHaveLength(1);
+
+    // The fence refuses the only attempt: another writer took its place.
+    const fenced = await flaky({
+      failures: 1,
+      error: () => new InBandSupersededError('stale'),
+    });
+    const superseded = await failure(fenced);
+    expect(OrchestratorSupersededError.is(superseded)).toBe(true);
+    expect(isAnsweredRefusal(superseded)).toBe(true);
+    expect(fenced.world.events.slice(1)).toEqual([]);
   });
 
   it('sends a run-ahead batch again, and the writes behind it still go out', async () => {

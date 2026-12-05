@@ -75,3 +75,73 @@ WORKFLOW_VERCEL_PROJECT_SLUG="example-nextjs-workflow-turbopack" \
 VERCEL_OIDC_TOKEN="$(grep VERCEL_OIDC_TOKEN workbench/nextjs-turbopack/.env.local | cut -d= -f2-)" \
 pnpm run test:e2e
 ```
+
+## Speculative decisions
+
+The runtime tests compare external side effects, durable events, and replayed results while varying write and delivery order.
+
+The [[packages/core/tla/speculative-decision-failures/README.md|failure model]] distinguishes a dropped POST, a lost acknowledgment, a process crash, and a redelivery. [[.github/workflows/tla-models.yml]] checks it and the ordering models at reduced bounds when either changes.
+
+### Overlapping branch effects
+
+Two deliveries of one run race a hook against an inline step outcome. A downstream service records the operation and returns the first result for a step ID, exposing collisions between distinct branches.
+
+### Awaited inline starts
+
+A retryable inline body checks for its own committed start while speculative decisions are enabled and optimistic inline starts are disabled.
+
+### Same-run hook receipt
+
+A step resumes its own hook. The test compares live and replayed workflow output after the receipt commits, for both ways a resume travels.
+
+Written directly, the queue accepts or refuses the wake. Handed to the run's executor (`World.invoke`), the executor answers or its answer is lost. The resume is counted as a write to the step's own run before either is sent ([[packages/core/src/runtime/resume-hook.ts#resumeHookAttempt]]).
+
+### Lost event-write acknowledgment
+
+A step start commits before a hook arrives. The test drops or delivers the response, then compares the branch bodies that ran with the branch the World recorded.
+
+A delivery that ran the body without hearing of the commit reports the start's outcome as unknown, never as refused.
+
+With [[packages/core/src/runtime/constants.ts#isOptimisticInlineStartExplicitlyDisabled|optimistic inline starts disabled]], no body runs for a branch the log lacks.
+
+### Partial event batches
+
+A World refuses one step's outcome, and a hook arrives before redelivery. The run recovers whether or not the World keeps the batch outcome barrier and whether or not it allows speculative decisions.
+
+The writer sends an outcome and the start decided from it in one batch only to a World that declares `capabilities.batchOutcomeBarrier` ([[packages/core/src/runtime/spec9/in-band-writer.ts#InBandWriter#enqueueAhead]]). Without it, the refused outcome is sent alone and nothing decided from it is written.
+
+### Start of a body that ran ahead
+
+A step body starts while its creation is in flight, and the creation is then refused or loses its answer. The delivery logs which of the two happened, on both engines.
+
+A refusal says the attempt is not in the log. A lost answer says it may be, and the test checks that the start did commit ([[packages/core/src/runtime/spec9/step-executor.ts#warnBatchStartsNotConfirmed]], [[packages/core/src/runtime/spec9/in-band-writer.ts#isAnsweredRefusal]]).
+
+### Rate limit call behind a refused outcome
+
+A World that batches rate events refuses a step's outcome while the rate limit call made after it is queued. Nothing of the call commits, with or without the batch outcome barrier, and the redelivery finishes the run.
+
+The writer puts a call's write behind a run-ahead write only on a World that declares `capabilities.batchOutcomeBarrier` ([[packages/core/src/runtime/spec9/in-band-writer.ts#InBandWriter#writeRate]]). Calls made at once still share a batch.
+
+### Payload after the workflow returned
+
+A hook payload commits after the workflow function returned and before the run's completion. The test runs it live on each engine, replays the log on each engine, with and without speculative decisions, and compares the whole returned value.
+
+The workflow returns its payload array by reference, so an engine that fed the payload to code the settled function left running would show it in the result. QuickJS stops delivering once the function has settled ([[packages/core/src/runtime/quickjs-runtime.ts#workflowSettled]]), as the node:vm engine's replay ends there. The live-order fuzz compares the returned payload array whole across engines for the same reason.
+
+### QuickJS snapshot cursor
+
+A delivery hands off after observing a hook and before a marked step outcome commits. The test compares a snapshot restore against a full replay of the same log. The [[packages/core/tla/consumption-order/README.md|ordering models]] check this interleaving independently.
+
+The restore reads the log above the snapshot's cursor, and replays in full when a mark there reaches below the cursor ([[packages/core/src/runtime/spec9/consumption-order.ts#markReachesBelowFirst]]).
+
+### QuickJS snapshot heap ahead of its cursor
+
+A delivery saves a heap that consumed events above its read cursor, and a marked outcome that reaches between the two commits later. The test compares a snapshot restore against a full replay of the same log.
+
+The save stores the heap with a cursor that covers every event it consumed, or not at all ([[packages/core/src/runtime/spec9/snapshot-position.ts#positionCoveringHeap]]), so the restore's check sees the mark reach below it.
+
+### QuickJS snapshot cursor after restore
+
+The marked outcome commits after a delivery restored the snapshot, ahead of that delivery's first write. The delivery reads it into a live VM, and the test compares its result against a full replay.
+
+A marked event of another delivery that is ordered before an event the VM already consumed restarts the delivery from a fresh load.

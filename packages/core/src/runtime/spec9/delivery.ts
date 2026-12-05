@@ -86,6 +86,7 @@ import {
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import {
+  allowsSpeculativeDecisions,
   DEFAULT_STEP_MAX_RETRIES,
   getMaxInlineSteps,
   getReplayDivergenceMaxRetries,
@@ -167,6 +168,7 @@ import {
   recordConsumedPosition,
   recordTerminalRun,
 } from './consumed-position.js';
+import { createConsumptionOrderer } from './consumption-order.js';
 import {
   chainTimersBeforeCompletion,
   invocationResends,
@@ -226,7 +228,9 @@ import {
 import {
   admitBelowSpeculation,
   disableRunAheadFor,
+  disableRunAheadLiveOrderFor,
   isRunAheadDisabledFor,
+  isRunAheadLiveOrderDisabledFor,
   type RunAheadContext,
   RunAheadStopError,
   runAheadContextFor,
@@ -239,7 +243,11 @@ import {
   settledOutcomeFold,
   speculativeSlotFor,
 } from './speculative-placement.js';
-import { executeStep, mayRunBeforeItsStart } from './step-executor.js';
+import {
+  executeStep,
+  mayRunBeforeItsStart,
+  warnBatchStartsNotConfirmed,
+} from './step-executor.js';
 import { handleStepMessage } from './step-handler.js';
 import {
   sendStepDispatchMessages,
@@ -615,6 +623,12 @@ async function runDelivery(
   const ownOpenWaits = new Map<string, Event>();
   /** Each step's creation this delivery committed, by step. */
   const ownCreationEventIds = new Map<string, string>();
+  /**
+   * For each step, the highest slot of a `step_created` or `step_started`
+   * this delivery's writer had accepted: what the step's outcome must be
+   * consumed after (see `consumedThroughNow`).
+   */
+  const ownStepStartSlots = new Map<string, number>();
   /** Waits whose timer message this delivery sent. */
   const timedWaits = new Set<string>();
   /**
@@ -636,6 +650,15 @@ async function runDelivery(
     const creation = stepCreationOf(event);
     if (creation && !ownCreationEventIds.has(id)) {
       ownCreationEventIds.set(id, event.eventId);
+    }
+    if (
+      event.eventType === 'step_created' ||
+      event.eventType === 'step_started'
+    ) {
+      const slot = eventIdToSlot(event.eventId);
+      if (slot !== null && slot > (ownStepStartSlots.get(id) ?? 0)) {
+        ownStepStartSlots.set(id, slot);
+      }
     }
     if (event.eventType === 'step_created' && creation && !creation.inline) {
       unsentStepMessages.set(id, {
@@ -972,6 +995,8 @@ async function runDelivery(
   // decided, so the delivery must not suspend past it.
   const ownSlots = new Set<number>();
   let passConsumedSlot = 0;
+  /** Orders the loaded log for the workflow, folding in what each pass adds. */
+  const orderConsumed = createConsumptionOrderer();
   /**
    * Folds an accepted in-band write into the loaded log: its
    * skipped-slot report, then its own event, in position
@@ -2346,6 +2371,15 @@ async function runDelivery(
             isRunAheadDisabledFor(world) || runAheadRestarts > 0
               ? 0
               : getRunAheadDepth(),
+          // As on the node engine below.
+          speculativeDecisions:
+            world.capabilities?.consumedThrough === true &&
+            !isRunAheadLiveOrderDisabledFor(world) &&
+            allowsSpeculativeDecisions(
+              workflowRun.executionContext as
+                | Record<string, unknown>
+                | undefined
+            ),
           onStepMessageSent: noteStepMessageSent,
           onWaitTimerSent: (correlationId) => timedWaits.add(correlationId),
           completedWaits,
@@ -2430,10 +2464,24 @@ async function runDelivery(
      * its inline steps (only this delivery writes those, until
      * a retry moves the step to its own message), or one
      * already in the log.
+     *
+     * On a run that allows speculative decisions another
+     * writer's event can take the position the log holds one of
+     * this delivery's speculative events at, and the workflow
+     * may be waiting on it (a payload that aborts the step in
+     * flight): the position alone does not make it known.
      */
     const isOwnEvent = (event: Event): boolean => {
       const slot = eventIdToSlot(event.eventId);
       if (slot !== null && ownSlots.has(slot)) return true;
+      if (speculativeDecisions && slot !== null && speculativeSlots.has(slot)) {
+        const own = speculationsBySlot.get(slot)?.event;
+        return (
+          own !== undefined &&
+          own.eventType === event.eventType &&
+          own.correlationId === event.correlationId
+        );
+      }
       // Turbo: the run's creation and this delivery's
       // backgrounded start, echoed before they joined the log.
       if (
@@ -2660,6 +2708,99 @@ async function runDelivery(
       isRunAheadDisabledFor(world) || runAheadRestarts > 0
         ? 0
         : getRunAheadDepth();
+    /**
+     * Whether this delivery decides ahead of its writes
+     * beside other writers: the run allows speculative
+     * decisions (`allowsSpeculativeDecisions`), and the World
+     * stores `consumedThrough`, so a replay consumes another
+     * writer's event that lands below run-ahead writes where
+     * this delivery did (`./consumption-order.ts`). Every
+     * run-ahead write of the delivery then carries a mark;
+     * otherwise none does, and the log replays in slot order.
+     * Read once: a log must not hold an unmarked speculative
+     * event beside marked ones.
+     */
+    const speculativeDecisions =
+      world.capabilities?.consumedThrough === true &&
+      !isRunAheadLiveOrderDisabledFor(world) &&
+      allowsSpeculativeDecisions(
+        workflowRun?.executionContext as Record<string, unknown> | undefined
+      );
+    const marksOn = speculativeDecisions;
+    /**
+     * Inline steps whose body wrote an event to this run's log
+     * itself: a step-initiated abort, or `resumeHook()` on a
+     * hook of this run. The event committed before the body
+     * returned, so no run-ahead hands the step's outcome to
+     * the workflow ahead of it.
+     */
+    const wroteToOwnRun = new Set<string>();
+    /** The last `consumedThrough` sent: marks never decrease. */
+    let lastConsumedThrough = 0;
+    /**
+     * The `consumedThrough` of a write the workflow consumes
+     * now, ahead of its commit: the highest slot the log holds
+     * a committed event at. Every one of those precedes the
+     * write in the consumption order, and each is in the log
+     * before the pass that hands the write to the workflow.
+     * Whatever commits above it and below the slot the write
+     * takes (another writer's event, or a write of this
+     * delivery whose answer has not been folded in) the
+     * workflow consumes afterwards.
+     *
+     * Read from the log, not from the writer's own count of
+     * what it was answered: an answer reaches the log a few
+     * turns of the event loop after the writer has it, and a
+     * mark that named it could cover an event the workflow has
+     * not been handed yet.
+     *
+     * `atLeast` raises it to an event the write depends on
+     * that is committed but not folded in yet: a step's outcome
+     * names its own start, so no replay consumes the outcome
+     * before the step's creation.
+     */
+    const consumedThroughNow = (atLeast = 0): { consumedThrough?: number } => {
+      if (!marksOn) return {};
+      lastConsumedThrough = Math.max(
+        lastConsumedThrough,
+        slotSnapshot().eventCount ?? 0,
+        atLeast
+      );
+      return { consumedThrough: lastConsumedThrough };
+    };
+    /**
+     * Steps whose creation this delivery wrote ahead: that
+     * event carries a mark of its own, so it precedes the
+     * step's outcome by its slot.
+     */
+    const createdAhead = new Set<string>();
+    /**
+     * What a step's outcome names at least: the slot of the
+     * step's own creation and start, written on the awaited
+     * path and answered. They committed before the outcome
+     * was made, and their answer joins the log before the
+     * next pass, so no replay consumes the outcome before
+     * them.
+     */
+    const ownStartSlotOf = (correlationId: string | undefined): number =>
+      correlationId === undefined || createdAhead.has(correlationId)
+        ? 0
+        : (ownStepStartSlots.get(correlationId) ?? 0);
+    /**
+     * Stops a delivery whose World answered a marked write
+     * without its mark: a replay of that log would consume in
+     * slot order. Never again in this process for this World.
+     */
+    const checkConsumedThrough = (
+      committed: Event,
+      sent: number | undefined
+    ): void => {
+      if (sent === undefined || committed.consumedThrough === sent) return;
+      disableRunAheadLiveOrderFor(world);
+      throw new RunAheadStopError(
+        'the World does not return the consumedThrough of an in-band write'
+      );
+    };
     /** A speculative write in flight, by the slot it holds. */
     type Speculation = {
       event: Event;
@@ -2805,6 +2946,7 @@ async function runDelivery(
       });
     const outOfBandBoundaries = {
       inert: 0,
+      speculative: 0,
       observedHook: 0,
       unknownHook: 0,
       abortSignal: 0,
@@ -2815,6 +2957,9 @@ async function runDelivery(
     const recordRunAheadSpan = (): void => {
       span?.setAttributes({
         'workflow.out_of_band.inert_boundaries': outOfBandBoundaries.inert,
+        'workflow.out_of_band.speculative_boundaries':
+          outOfBandBoundaries.speculative,
+        'workflow.run_ahead.speculative_decisions': speculativeDecisions,
         'workflow.out_of_band.observed_hook_boundaries':
           outOfBandBoundaries.observedHook,
         'workflow.out_of_band.unknown_hook_boundaries':
@@ -2861,6 +3006,10 @@ async function runDelivery(
      */
     function checkRunAheadHazard(event: Event, source: string): void {
       if (speculationsBySlot.size === 0) return;
+      // The writes carry `consumedThrough`: whatever another
+      // writer placed below them is consumed after them, live
+      // and on replay, so it changes no decision already made.
+      if (speculativeDecisions) return;
       // Every step this delivery runs inline writes its own
       // events, until a retry moves it to its own message; the
       // hooks are those any boundary still in flight was
@@ -2949,6 +3098,8 @@ async function runDelivery(
      * creation batch (the others are in the log).
      */
     const committedStarts = new Set<string>();
+    /** Inline steps whose body this delivery has started. */
+    const inlineBodiesStarted = new Set<string>();
     /**
      * What a delivery stopped by a hazard may still write:
      * the outcome of a step whose start committed. Anything
@@ -3156,11 +3307,13 @@ async function runDelivery(
     ): EventResult {
       const occurredAt = new Date();
       const slot = nextSpeculativeSlot();
+      const mark = consumedThroughNow(ownStartSlotOf(data.correlationId));
       const event = {
         ...data,
         runId,
         eventId: slotToEventId(slot),
         createdAt: occurredAt,
+        ...mark,
       } as Event;
       speculativeSlots.add(slot);
       speculativeEvents.add(event);
@@ -3173,6 +3326,7 @@ async function runDelivery(
           ...slotSnapshot(),
           resolveData: REPLAY_RESOLVE_DATA,
           occurredAt,
+          ...mark,
         },
         (result) => {
           const committed = result.event;
@@ -3189,6 +3343,7 @@ async function runDelivery(
               'the World does not record an in-band write at its occurredAt'
             );
           }
+          checkConsumedThrough(committed, mark.consumedThrough);
           if (eventIdToSlot(committed.eventId) !== slot) {
             repairAliases.set(event.eventId, committed.eventId);
             markRunAheadRepair('outcome');
@@ -3237,6 +3392,7 @@ async function runDelivery(
       assert(log, 'The event log is loaded to run ahead');
       const occurredAt = new Date();
       const first = nextSpeculativeSlot();
+      const mark = consumedThroughNow();
       const speculative = events.map(
         (data, index) =>
           ({
@@ -3244,11 +3400,27 @@ async function runDelivery(
             runId,
             eventId: slotToEventId(first + index),
             createdAt: occurredAt,
+            ...mark,
           }) as Event
       );
+      for (const event of events) {
+        if (event.correlationId) createdAhead.add(event.correlationId);
+      }
       const releaseContext = noteRunAheadContext(context);
       const postSentAtMs = Date.now();
+      // The steps whose start the World answered this batch with, once it
+      // answered at all.
+      let answeredStarts: Set<string> | undefined;
       const verifyCreation = (result: EventBatchResult) => {
+        answeredStarts = new Set(
+          result.results.flatMap((item) =>
+            item.error === undefined &&
+            item.event.eventType === 'step_started' &&
+            item.event.correlationId
+              ? [item.event.correlationId]
+              : []
+          )
+        );
         for (const below of result.events ?? []) {
           checkRunAheadHazard(below, 'skipped-slot report');
         }
@@ -3271,6 +3443,7 @@ async function runDelivery(
               'the World does not record an in-band write at its occurredAt'
             );
           }
+          checkConsumedThrough(item.event, mark.consumedThrough);
           if (eventIdToSlot(item.event.eventId) !== first + index) {
             const predicted = speculative[index];
             if (predicted) {
@@ -3284,6 +3457,7 @@ async function runDelivery(
         events.map((event) => ({
           event,
           occurredAt,
+          ...mark,
           ...(event.eventType === 'step_started'
             ? { computeInstanceId: getComputeInstanceId() }
             : {}),
@@ -3332,6 +3506,30 @@ async function runDelivery(
           releaseContext();
           speculative.forEach((_, index) => {
             speculationsBySlot.delete(first + index);
+          });
+          // Each body of the batch is handed a start that has not committed
+          // (`startedFromBatch`), so the executor settles no write of its
+          // own. Say per body that started what became of its start.
+          warnBatchStartsNotConfirmed({
+            workflowRunId: runId,
+            starts: speculative.flatMap((event) => {
+              if (event.eventType !== 'step_started' || !event.correlationId) {
+                return [];
+              }
+              const data = event.eventData as
+                | { stepName?: string; attempt?: number }
+                | undefined;
+              return [
+                {
+                  stepId: event.correlationId,
+                  stepName: data?.stepName,
+                  attempt: data?.attempt,
+                },
+              ];
+            }),
+            answered: answeredStarts,
+            bodiesStarted: inlineBodiesStarted,
+            error,
           });
           if (runAheadFailure === undefined) {
             runAheadStats.failureStops++;
@@ -3628,7 +3826,34 @@ async function runDelivery(
           // Complete elapsed waits. `wait_completed` resolves a
           // promise, so it is consumed only after it commits,
           // behind whatever its report says landed below it.
-          const due = dueWaits(log.events, Date.now(), wakeUpWaits);
+          let due = dueWaits(log.events, Date.now(), wakeUpWaits);
+          // A run that allows speculative decisions runs ahead
+          // past a wait about to come due. Once one is due, its
+          // completion is decided from a confirmed log: the
+          // speculative writes settle first, and whatever they
+          // report is folded in, as at a boundary that is not
+          // inert.
+          if (
+            due.length > 0 &&
+            (speculationsBySlot.size > 0 || runAheadRepair)
+          ) {
+            if ((await drainRunAhead()) === 'repair') {
+              await repairRunAhead();
+            }
+            await writer.idle();
+            flushPending();
+            await repairRunAheadIfDue();
+            if (logBehind) {
+              await loadAfter();
+              await repairRunAheadIfDue();
+            }
+            assert(log, 'The event log is loaded in the loop');
+            if (hasRecordedTerminalRunEvent(log.events, runId)) {
+              recordTerminalRun(world, runId);
+              return undefined;
+            }
+            due = dueWaits(log.events, Date.now(), wakeUpWaits);
+          }
           // Each completed wait's chain gets its next timer before the
           // completion commits (`chainTimersBeforeCompletion`): a
           // failure after the commit would leave the redelivery not
@@ -3769,8 +3994,12 @@ async function runDelivery(
           passConsumedSlot = indexOf(log.events).maxSlot() ?? 0;
           const rebase = pendingRebase;
           pendingRebase = undefined;
+          // The workflow consumes the log in the order the
+          // run consumed it, which a run-ahead write's
+          // `consumedThrough` can place apart from slot order.
+          const consumed = orderConsumed(log.events);
           let workflowResult: WorkflowResumeResult = session
-            ? await resumeWorkflow(session, log.events, rebase)
+            ? await resumeWorkflow(session, consumed, rebase)
             : { type: 'replay' };
           if (rebase && workflowResult.type !== 'replay') {
             runAheadStats.repairsRetained++;
@@ -3788,7 +4017,7 @@ async function runDelivery(
             workflowResult = await replayWorkflow({
               workflowCode: effectiveWorkflowCode,
               workflowRun,
-              events: log.events,
+              events: consumed,
               encryptionKey: await encryptionKey.value,
               replayPayloadCache,
               ...((compiled ?? dynamicWorkflowScripts)
@@ -4060,6 +4289,7 @@ async function runDelivery(
         items: suspension.items,
         observedHookIds: suspension.observedHookIds,
         selfExecutedStepIds: selfStepIds,
+        speculativeDecisions,
         waitDue:
           openWaits(replayedEvents).some(
             (wait) => wait.resumeAtMs <= waitWindowEndMs
@@ -4072,9 +4302,12 @@ async function runDelivery(
       });
       let boundaryRunAhead: RunAheadContext | undefined;
       if (schedulesInline) {
-        if (observation.inert) {
+        // A boundary run ahead of on a speculative decision is counted by
+        // what was open at it, like one that waits for its writes.
+        if (observation.inert && !observation.speculative) {
           outOfBandBoundaries.inert++;
         } else {
+          if (observation.speculative) outOfBandBoundaries.speculative++;
           if (observation.observedHookCount > 0) {
             outOfBandBoundaries.observedHook++;
           }
@@ -4101,6 +4334,7 @@ async function runDelivery(
             ),
             observedHookIds: suspension.observedHookIds,
             selfStepIds,
+            speculativeDecisions,
           });
         } else if (runAheadDepth > 0) {
           runAheadStats.drained++;
@@ -4326,11 +4560,14 @@ async function runDelivery(
       let creationGate: Promise<Map<string, CreatedStep>> | undefined;
       // Run-ahead: the same shape of suspension writes its
       // creations ahead instead, when the World takes them
-      // as one batch and the depth allows.
+      // as one batch and the depth allows. Its bodies start
+      // before their `step_started` commits, so an explicit
+      // `WORKFLOW_OPTIMISTIC_INLINE_START=0` commits first.
       const speculativeCreation =
         boundaryRunAhead !== undefined &&
         mayInline &&
         startsAhead &&
+        !isOptimisticInlineStartExplicitlyDisabled() &&
         writer.supportsBatch &&
         plan.steps.length > 0 &&
         plan.failedCount === 0 &&
@@ -4811,6 +5048,20 @@ async function runDelivery(
                   }
                   if (
                     runAhead &&
+                    // An outcome behind an event the body wrote
+                    // itself goes the awaited way: its write
+                    // reports that event, and the workflow
+                    // consumes it first.
+                    !wroteToOwnRun.has(step.correlationId) &&
+                    // So does one made while a write on the
+                    // awaited path is unanswered (a sleep's
+                    // completion, a creation batch): the workflow
+                    // consumes that write's event when it commits,
+                    // before a pass hands it this outcome, and a
+                    // mark made now could not name it.
+                    !(
+                      speculativeDecisions && writer.awaitedWritesInFlight > 0
+                    ) &&
                     (data.eventType === 'step_completed' ||
                       data.eventType === 'step_failed')
                   ) {
@@ -4856,6 +5107,7 @@ async function runDelivery(
                   pendingAbsorbs.push(result);
                   return result;
                 },
+                onOwnRunWrite: () => wroteToOwnRun.add(step.correlationId),
                 workflowRunId: runId,
                 workflowDeploymentId: run.deploymentId,
                 workflowName,
@@ -4887,7 +5139,10 @@ async function runDelivery(
                   optimistic && step.attempt === 1 && !writer.drainDue,
                 ...(runReadyBarrier ? { runReadyBarrier } : {}),
                 ...(step.startAfter ? { startAfter: step.startAfter } : {}),
-                beforeBody: () => writer.assertActive(),
+                beforeBody: () => {
+                  writer.assertActive();
+                  inlineBodiesStarted.add(step.correlationId);
+                },
                 // A retry moves the step to a message of its
                 // own, sent once the retry is written, with a
                 // step message's retention: a retry that would

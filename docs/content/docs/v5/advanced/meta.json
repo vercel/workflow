@@ -1,5 +1,5 @@
 {
   "title": "Advanced",
-  "pages": ["dynamic-workflows", "quickjs-runtime"],
+  "pages": ["dynamic-workflows", "quickjs-runtime", "speculative-decisions"],
   "defaultOpen": false
 }

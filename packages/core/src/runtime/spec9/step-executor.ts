@@ -80,6 +80,7 @@ import {
 } from '../step-streams.js';
 import { isUnserializableStepInputPlaceholder } from '../unserializable-step.js';
 import { safeWaitUntil } from '../wait-until.js';
+import { isAnsweredRefusal } from './in-band-writer.js';
 
 /**
  * Whether a step's body may start before its `step_started` is durable: on
@@ -93,6 +94,81 @@ export function mayRunBeforeItsStart(stepName: string): boolean {
   return (
     (getStepFunction(stepName)?.maxRetries ?? DEFAULT_STEP_MAX_RETRIES) > 0
   );
+}
+
+/** Logged when the World refused the `step_started` of a body that ran. */
+export const START_REFUSED_WARNING =
+  'Step body ran ahead of its step_started, which then did not commit; the attempt is not in the event log';
+
+/**
+ * Logged when the `step_started` of a body that ran failed without the World
+ * refusing it: its answer was lost, or it waited behind such a write.
+ */
+export const START_UNANSWERED_WARNING =
+  'Step body ran ahead of its step_started, whose write failed without an answer from the World; the attempt may or may not be in the event log';
+
+/**
+ * Logs that a step's body was started before its `step_started` and the
+ * start's write then failed. `refused` says the World answered that it
+ * committed nothing (`isAnsweredRefusal`), so the log holds no start for the
+ * attempt. Otherwise the write got no answer, and the start can be in the
+ * log although this delivery never saw it commit. A start queued behind an
+ * unanswered write fails with that write's error and is reported the same
+ * way, although it was never sent.
+ */
+export function warnStartNotConfirmed(
+  refused: boolean,
+  fields: {
+    workflowRunId: string;
+    stepId: string;
+    stepName: string | undefined;
+    attempt: number | undefined;
+    message: string | undefined;
+  }
+): void {
+  runtimeLogger.warn(
+    refused ? START_REFUSED_WARNING : START_UNANSWERED_WARNING,
+    fields
+  );
+}
+
+/**
+ * Reports the starts of a speculative creation batch that failed, for the
+ * steps whose body had started by then. Such a body is handed its start
+ * before the batch commits (`StepExecutorParams.started`), so the executor
+ * has no write of its own to settle and reports nothing.
+ */
+export function warnBatchStartsNotConfirmed(options: {
+  workflowRunId: string;
+  starts: Iterable<{ stepId: string; stepName?: string; attempt?: number }>;
+  /**
+   * The steps whose start the World's answer to the batch holds, or
+   * `undefined` when the batch got no answer.
+   */
+  answered: ReadonlySet<string> | undefined;
+  /** The steps whose body this delivery has started. */
+  bodiesStarted: ReadonlySet<string>;
+  /** What the batch failed with. */
+  error: unknown;
+}): void {
+  const { answered, error } = options;
+  for (const start of options.starts) {
+    if (
+      !options.bodiesStarted.has(start.stepId) ||
+      answered?.has(start.stepId)
+    ) {
+      continue;
+    }
+    // An answer that lacks the start refused it, and so does an answer that
+    // refuses the batch whole.
+    warnStartNotConfirmed(answered !== undefined || isAnsweredRefusal(error), {
+      workflowRunId: options.workflowRunId,
+      stepId: start.stepId,
+      stepName: start.stepName,
+      attempt: start.attempt,
+      message: (error as Error | undefined)?.message,
+    });
+  }
 }
 
 /**
@@ -125,6 +201,13 @@ export interface StepExecutorParams {
   stateContext?: StateContext;
   /** Writes this step's events. See {@link StepEventWriter}. */
   createEvent: StepEventWriter;
+  /**
+   * Called before the step's outcome is written, when its body wrote an
+   * event to this run's log itself (a step-initiated abort, or `resumeHook()`
+   * on a hook of this run). That event committed before the body returned,
+   * so the workflow must consume it before the outcome.
+   */
+  onOwnRunWrite?: () => void;
   workflowRunId: string;
   /** Deployment that owns the workflow run, for forwarded writable streams. */
   workflowDeploymentId?: string;
@@ -708,6 +791,21 @@ export async function executeStep(
         }
         return undefined;
       }
+      // The body ran and its start's write failed: this log line and the
+      // span are the only record that it did.
+      const refused = isAnsweredRefusal(settled.err);
+      span?.setAttributes(
+        refused
+          ? { 'workflow.step.start_committed': false }
+          : { 'workflow.step.start_outcome_unknown': true }
+      );
+      warnStartNotConfirmed(refused, {
+        workflowRunId,
+        stepId,
+        stepName,
+        attempt,
+        message: (settled.err as Error | undefined)?.message,
+      });
       const mapped = startErrorToResult(settled.err);
       if (!mapped) throw settled.err;
       return mapped;
@@ -723,6 +821,8 @@ export async function executeStep(
     // step-initiated abort's hook_received event). See StepContext. Declared
     // outside the try so the failure path below can also drain them.
     const preCompletionOps: Promise<void>[] = [];
+    // Events the body itself wrote to this run's log (`StepContext`).
+    const ownRunWrites = { count: 0 };
     const ops: Promise<void>[] = [];
     const streamStates: FlushableStreamState[] = [];
     let opsSettled = true;
@@ -869,6 +969,7 @@ export async function executeStep(
               rootRunId: params.rootRunId,
               ops,
               preCompletionOps,
+              ownRunWrites,
               streamStates,
               closureVars: hydratedInput.closureVars,
               encryptionKey,
@@ -993,6 +1094,9 @@ export async function executeStep(
       if (preCompletionOps.length > 0) {
         await Promise.all(preCompletionOps).catch(() => {});
       }
+      if (preCompletionOps.length > 0 || ownRunWrites.count > 0) {
+        params.onOwnRunWrite?.();
+      }
     } catch (err: unknown) {
       markThrownPromiseHandled(err);
       // The run's log could not be read to rebuild this step's frozen state
@@ -1000,6 +1104,9 @@ export async function executeStep(
       if (WorkflowStateRecoveryError.is(err)) throw err;
       if (preCompletionOps.length > 0) {
         await Promise.all(preCompletionOps).catch(() => {});
+      }
+      if (preCompletionOps.length > 0 || ownRunWrites.count > 0) {
+        params.onOwnRunWrite?.();
       }
 
       const effectiveErr = promoteAbortErrorToFatal(err);

@@ -101,9 +101,14 @@ export const SnapshotMetadataSchema = z.object({
  * of an append-only array). v3 heaps carry the old bookkeeping layout and
  * are treated as a miss.
  *
+ * v5: on a single-orchestrator run, `eventsCursor` covers every event the
+ * heap consumed. A v4 heap can hold events above its cursor, where a restore
+ * does not look for a later write ordered before them, so v4 snapshots are
+ * treated as a miss.
+ *
  * @experimental See `Storage.experimental_snapshots`.
  */
-export const SNAPSHOT_FORMAT_VERSION = 4;
+export const SNAPSHOT_FORMAT_VERSION = 5;
 
 /** @experimental See `Storage.experimental_snapshots`. */
 export type SnapshotMetadata = z.infer<typeof SnapshotMetadataSchema>;

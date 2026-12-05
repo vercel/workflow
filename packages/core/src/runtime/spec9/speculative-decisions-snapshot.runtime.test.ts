@@ -1,0 +1,236 @@
+import { type Event, eventIdToSlot, type World } from '@workflow/world';
+import { afterEach, assert, expect, it, vi } from 'vitest';
+import { registerStepFunction } from '../../private.js';
+import { workflowEntrypoint } from '../../runtime.js';
+import { dehydrateStepReturnValue } from '../../serialization.js';
+import { getStepMetadata } from '../../step/get-step-metadata.js';
+import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
+import {
+  eventsOf,
+  ORCHESTRATOR_QUEUE,
+  registerWorkflow,
+  runResult,
+  setupOrchestratorRun,
+} from '../../test-support/orchestrator-harness.js';
+import * as background from '../wait-until.js';
+import { setWorld } from '../world.js';
+import { runWorkflowWithQuickJS } from './quickjs-entrypoint.js';
+
+vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
+
+const workflowCode = `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
+  const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+  const warm = step("checkpoint_warm"), finish = step("checkpoint_finish");
+  async function workflow() {
+    const inbox = createHook({ token: "checkpoint-inbox" });
+    let received = 0;
+    (async () => { for await (const message of inbox) received++; })();
+    for (let i = 0; i < 3; i++) await warm();
+    await finish();
+    return received;
+  }${registerWorkflow()}`;
+
+afterEach(() => {
+  setWorld(undefined);
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+/**
+ * A run whose first delivery committed its last step's outcome above a hook
+ * payload it had not seen, and a second delivery that read the log up to
+ * that payload and saved its heap.
+ */
+async function snapshotBelowMarkedOutcome(
+  options: { cursorThrough?: number } = {}
+) {
+  vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+  vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+  vi.stubEnv('WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED', '1');
+  let finishId: string | undefined;
+  registerStepFunction('checkpoint_warm', async () => 1);
+  registerStepFunction('checkpoint_finish', async () => {
+    finishId = getStepMetadata().stepId;
+    return 1;
+  });
+
+  // Commit a hook from another writer after the final step produced its
+  // outcome, but before the World stores that outcome at the following slot.
+  const { world, runId } = await setupOrchestratorRun(
+    workflowCode,
+    [],
+    {
+      async beforeCreate(event) {
+        if (
+          finishId &&
+          event.correlationId === finishId &&
+          event.eventType === 'step_completed'
+        ) {
+          const registration = eventsOf(world, 'hook_created')[0];
+          assert(registration?.correlationId);
+          world.appendOutOfBand({
+            runId,
+            eventType: 'hook_received',
+            correlationId: registration.correlationId,
+            eventData: {
+              token: 'checkpoint-inbox',
+              payload: await dehydrateStepReturnValue(
+                'message',
+                runId,
+                undefined
+              ),
+            },
+          });
+        }
+      },
+    },
+    'quickjs'
+  );
+  const initialRun = await world.asWorld().runs.get(runId);
+  assert(initialRun.status === 'pending' || initialRun.status === 'running');
+  const run = {
+    ...initialRun,
+    status: 'running' as const,
+    executionContext: {
+      workflowVm: 'quickjs',
+      snapshotThreshold: 1,
+      allowSpeculativeDecisions: true,
+    },
+  };
+  await world.runUntilIdle();
+  expect(await runResult(world)).toBe(0);
+  const history = world.events.slice(
+    0,
+    world.events.findIndex((e) => e.eventType === 'run_completed')
+  );
+  const cursor = history.findIndex((e) => e.eventType === 'hook_received');
+  const prefix = history.slice(0, cursor + 1);
+  const hook = prefix.at(-1);
+  assert(hook?.eventType === 'hook_received');
+  const hookSlot = eventIdToSlot(hook.eventId);
+  assert(hookSlot !== null);
+  expect(
+    history
+      .slice(prefix.length)
+      .some(
+        (e) => e.consumedThrough !== undefined && e.consumedThrough < hookSlot
+      )
+  ).toBe(true);
+
+  type Snapshots = NonNullable<World['experimental_snapshots']>;
+  let saved: Awaited<ReturnType<Snapshots['load']>> = null;
+  const snapshots: Snapshots = {
+    async save(_id, data, metadata) {
+      saved = { data, metadata };
+    },
+    async load() {
+      return saved;
+    },
+    async delete() {
+      saved = null;
+    },
+  };
+  function install(
+    history: Event[],
+    options: ConstructorParameters<typeof AppendOnlyWorld>[0] = {}
+  ) {
+    const backing = new AppendOnlyWorld(options);
+    backing.seedLog(run, history);
+    setWorld({ ...backing.asWorld(), experimental_snapshots: snapshots });
+    return backing;
+  }
+  // A second delivery sees only the prefix. Its handoff can persist the
+  // suspended heap without advancing the in-band fence of the first delivery.
+  const reader = install(prefix);
+  const scheduled = vi.spyOn(background, 'safeWaitUntil');
+  await runWorkflowWithQuickJS({
+    workflowCode,
+    workflowRun: run,
+    workflowName: run.workflowName,
+    preloadedEvents: prefix,
+    preloadedEventsComplete: true,
+    // The heap is given the whole prefix. With `cursorThrough`, the read
+    // cursor handed over with it covers only that many of its events.
+    preloadedCursor: (options.cursorThrough === undefined
+      ? hook
+      : prefix[options.cursorThrough - 1]
+    )?.eventId,
+    inlineDeadlineMs: 0,
+    continueInNextDelivery: async () => {},
+  });
+  await Promise.all(scheduled.mock.calls.map(([pending]) => pending));
+  expect(reader.creates).toHaveLength(0);
+
+  /** Drives the next delivery of the run against `backing`'s log. */
+  async function finish(backing: AppendOnlyWorld) {
+    await workflowEntrypoint(workflowCode)(new Request('https://example.test'));
+    await backing.deliver(backing.enqueue(ORCHESTRATOR_QUEUE, { runId }));
+    await backing.runUntilIdle();
+    return runResult(backing);
+  }
+  return {
+    history,
+    prefix,
+    install,
+    finish,
+    dropSnapshot: () => {
+      saved = null;
+    },
+  };
+}
+
+// @lat: [[testing#Testing#Speculative decisions#QuickJS snapshot cursor]]
+it('restoring a QuickJS snapshot agrees with full replay when a later write crosses its cursor', async () => {
+  const { history, install, finish, dropSnapshot } =
+    await snapshotBelowMarkedOutcome();
+  // The original delivery's marked outcome has now committed. Drive the
+  // next delivery twice against exactly these durable events.
+  const fromSnapshot = await finish(install(history));
+  dropSnapshot();
+  const fromCold = await finish(install(history));
+  expect(fromCold).toBe(0);
+  expect(fromSnapshot).toBe(fromCold);
+});
+
+// @lat: [[testing#Testing#Speculative decisions#QuickJS snapshot cursor after restore]]
+it('replays in full when the write that crosses a restored snapshot arrives after the restore', async () => {
+  const { history, prefix, install, finish, dropSnapshot } =
+    await snapshotBelowMarkedOutcome();
+  const [outcome, ...rest] = history.slice(prefix.length);
+  assert(outcome?.eventType === 'step_completed' && rest.length === 0);
+  // The next delivery restores the heap with nothing above its cursor. It
+  // awaits its writes (the deployment no longer allows speculative
+  // decisions), and the original delivery's marked outcome commits ahead of
+  // the first of them: the delivery reads the outcome into a live VM.
+  vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '0');
+  let arrived = false;
+  const backing = install(prefix, {
+    beforeCreate() {
+      if (arrived) return;
+      arrived = true;
+      backing.appendOutOfBand(outcome);
+    },
+  });
+  const fromSnapshot = await finish(backing);
+  expect(arrived).toBe(true);
+
+  dropSnapshot();
+  const committed = backing.events.slice(
+    0,
+    backing.events.findIndex((e) => e.eventType === 'run_completed')
+  );
+  const fromCold = await finish(install(committed));
+  expect(fromCold).toBe(0);
+  expect(fromSnapshot).toBe(fromCold);
+});
+
+// @lat: [[testing#Testing#Speculative decisions#QuickJS snapshot heap ahead of its cursor]]
+it('restoring a QuickJS snapshot whose heap ran ahead of its read cursor agrees with full replay', async () => {
+  const { history, install, finish, dropSnapshot } =
+    await snapshotBelowMarkedOutcome({ cursorThrough: 4 });
+  const fromSnapshot = await finish(install(history));
+  dropSnapshot();
+  const fromCold = await finish(install(history));
+  expect(fromCold).toBe(0);
+  expect(fromSnapshot).toBe(fromCold);
+});

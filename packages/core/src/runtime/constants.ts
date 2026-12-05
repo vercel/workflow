@@ -489,6 +489,53 @@ export function getDeploymentMismatchMaxRetries(): number {
   );
 }
 
+/**
+ * The key of a run's `executionContext` that records whether the run allows
+ * speculative decisions: stamped by `start()` from its
+ * `allowSpeculativeDecisions` option, or from
+ * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS` on the process that starts the run.
+ */
+export const SPECULATIVE_DECISIONS_CONTEXT_KEY = 'allowSpeculativeDecisions';
+
+/**
+ * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`: `1` or `true` allows speculative
+ * decisions, `0` or `false` forbids them, anything else says nothing.
+ */
+export function getSpeculativeDecisionsEnv(): boolean | undefined {
+  const raw = process.env.WORKFLOW_ALLOW_SPECULATIVE_DECISIONS;
+  if (raw === '1' || raw === 'true') return true;
+  if (raw === '0' || raw === 'false') return false;
+  return undefined;
+}
+
+/**
+ * Whether a run allows speculative decisions: the orchestrator keeps
+ * deciding and starting steps ahead of its event writes while another
+ * writer could append an event that changes the workflow's path (a payload
+ * for an awaited hook, an `AbortController` receipt, a background step's
+ * outcome) and while a sleep is about to come due.
+ *
+ * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=0` on the process that runs the
+ * workflow turns it off for every run. Otherwise the run's own stamp
+ * decides ({@link SPECULATIVE_DECISIONS_CONTEXT_KEY}), and a run without one
+ * follows the variable on the process that runs it.
+ *
+ * It takes effect on a World that stores `consumedThrough`
+ * (`WorldCapabilities.consumedThrough`): each run-ahead write then records
+ * how far the orchestrator's log reached, and a replay consumes another
+ * writer's event where the live run did (`spec9/consumption-order.ts`).
+ * Logs already written with marks replay by them whatever this says.
+ */
+export function allowsSpeculativeDecisions(
+  executionContext: Record<string, unknown> | undefined
+): boolean {
+  const env = getSpeculativeDecisionsEnv();
+  if (env === false) return false;
+  const stamp = executionContext?.[SPECULATIVE_DECISIONS_CONTEXT_KEY];
+  if (typeof stamp === 'boolean') return stamp;
+  return env === true;
+}
+
 /** Default {@link getRunAheadDepth}. */
 export const RUN_AHEAD_DEPTH = 10;
 /** Upper bound of {@link getRunAheadDepth}. */
