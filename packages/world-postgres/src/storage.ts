@@ -1092,6 +1092,25 @@ function parseErrorJson(_errorJson: string | null): SerializedData | null {
  * (Uint8Array) on the entity, and any legacy `errorStack` / `errorCode`
  * fields are no longer populated by the current write path.
  */
+/**
+ * The error for an event on a run the retention sweep deleted. The sweep
+ * only deletes terminal runs, so this throws what the same event gets on a
+ * terminal run: `RunExpiredError` for `run_started` and a bare
+ * `step_started` (the runtime exits without retrying), and
+ * `EntityConflictError` for transitions, attributes and anything that
+ * creates a step, hook or wait.
+ */
+function sweptRunError(runId: string, data: AnyEventRequest): Error {
+  const message = `Workflow run "${runId}" was deleted by retention`;
+  if (
+    data.eventType === 'run_started' ||
+    (data.eventType === 'step_started' && !isChildEntityCreationEvent(data))
+  ) {
+    return new RunExpiredError(message);
+  }
+  return new EntityConflictError(message);
+}
+
 function deserializeRunError(run: any): WorkflowRun {
   // Drop any stale legacy-only fields we might still encounter on read, and
   // the internal `jobPrefix` / `appPrefix` / `wakePending` columns, which are not part of
@@ -2179,7 +2198,9 @@ function createUnfencedEventsStorage(
               // A run the retention sweep deleted is not created again: its
               // queued start may outlive it. Read after the run was found
               // missing, so a sweep that deleted it has committed its
-              // tombstone too. The run reads as not found below.
+              // tombstone too. The run reads as not found below. (A direct
+              // `run_created` does not check: `start()` mints a new run id
+              // for it, and checking would add a query to every start.)
               if (await wasSwept(tx, effectiveRunId)) {
                 return undefined;
               }
@@ -2277,6 +2298,14 @@ function createUnfencedEventsStorage(
               currentRun = runValue ?? null;
             }
           }
+        }
+
+        // A run the retention sweep deleted was terminal, and is refused as
+        // a terminal run is: without its row, nothing below would stop a
+        // late message from creating a step, hook or wait for it, or a
+        // step from starting. Only a missing run pays for the check.
+        if (!currentRun && (await wasSwept(drizzle, effectiveRunId))) {
+          throw sweptRunError(effectiveRunId, data);
         }
       }
 
@@ -2466,6 +2495,11 @@ function createUnfencedEventsStorage(
         // Event ordering: step must exist before these events, except on the
         // lazy-start path, where step_started creates the step itself.
         if (!validatedStep && !lazyStepStart) {
+          // Retention deletes a run's steps with it; `step_retrying` skips
+          // the run check above, so it learns of the sweep here.
+          if (await wasSwept(drizzle, effectiveRunId)) {
+            throw sweptRunError(effectiveRunId, data);
+          }
           throw new WorkflowWorldError(
             `Step "${data.correlationId}" not found`
           );
@@ -2587,12 +2621,6 @@ function createUnfencedEventsStorage(
         // otherwise a concurrent writer mistakes it for a legacy run.
         let startHookDecision: StartHookDecision | undefined;
         const created = await drizzle.transaction(async (tx) => {
-          // A run id the retention sweep deleted stays taken.
-          if (await wasSwept(tx, effectiveRunId)) {
-            throw new EntityConflictError(
-              `Workflow run "${effectiveRunId}" already exists`
-            );
-          }
           // Atomic start: decide the candidate in the transaction that
           // creates its run, so the start Hook and the run commit together.
           if (startHook) {
@@ -3255,6 +3283,10 @@ function createUnfencedEventsStorage(
               )
               .limit(1);
             if (!existing) {
+              // Retention deletes a run's steps with it.
+              if (await wasSwept(tx, effectiveRunId)) {
+                throw sweptRunError(effectiveRunId, data);
+              }
               throw new WorkflowWorldError(
                 `Step "${data.correlationId}" not found`
               );
@@ -3337,6 +3369,10 @@ function createUnfencedEventsStorage(
               )
               .limit(1);
             if (!existing) {
+              // Retention deletes a run's steps with it.
+              if (await wasSwept(tx, effectiveRunId)) {
+                throw sweptRunError(effectiveRunId, data);
+              }
               throw new WorkflowWorldError(
                 `Step "${data.correlationId}" not found`
               );

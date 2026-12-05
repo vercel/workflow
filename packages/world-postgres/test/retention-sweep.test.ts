@@ -1,10 +1,8 @@
 import { execSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
-import {
-  EntityConflictError,
-  WorkflowRunNotFoundError,
-} from '@workflow/errors';
+import { EntityConflictError, RunExpiredError } from '@workflow/errors';
+import type { AnyEventRequest } from '@workflow/world';
 import { ulid } from 'ulid';
 import {
   afterAll,
@@ -187,7 +185,7 @@ describe('retention sweep', () => {
         [runId, deploymentId]
       );
     }
-    return { runId, streamId: `stream-${runId}`, token };
+    return { runId, stepId, streamId: `stream-${runId}`, token };
   }
 
   async function rowCounts(runId: string): Promise<Record<string, number>> {
@@ -500,13 +498,7 @@ describe('retention sweep', () => {
           eventType: 'run_started',
           eventData: runInput,
         })
-      ).rejects.toThrow(WorkflowRunNotFoundError);
-      await expect(
-        events.create(cancelled.runId, {
-          eventType: 'run_created',
-          eventData: runInput,
-        })
-      ).rejects.toThrow(EntityConflictError);
+      ).rejects.toThrow(RunExpiredError);
       expect(total(await rowCounts(cancelled.runId))).toBe(0);
 
       // A run that was never there is still created from its kickoff.
@@ -516,6 +508,71 @@ describe('retention sweep', () => {
         eventData: runInput,
       });
       expect((await runs.get(fresh)).status).toBe('running');
+    });
+
+    it('refuses later events for a deleted run as it refuses them for a finished one', async () => {
+      const { runId, stepId } = await seedRun({ finishedAgoMs: 2 * DAY_MS });
+      await sweepRetention(
+        drizzle,
+        { metadataRetentionMs: DAY_MS },
+        'workflow_'
+      );
+      expect(total(await rowCounts(runId))).toBe(0);
+
+      const refusals: [AnyEventRequest, typeof RunExpiredError][] = [
+        [{ eventType: 'step_started', correlationId: stepId }, RunExpiredError],
+        [
+          {
+            eventType: 'step_started',
+            correlationId: `step_${ulid()}`,
+            eventData: { stepName: 'late-step', input: new Uint8Array([1]) },
+          },
+          EntityConflictError,
+        ],
+        [
+          {
+            eventType: 'step_completed',
+            correlationId: stepId,
+            eventData: { result: new Uint8Array([2]) },
+          },
+          EntityConflictError,
+        ],
+        [
+          {
+            eventType: 'step_retrying',
+            correlationId: stepId,
+            eventData: { error: 'late retry' },
+          },
+          EntityConflictError,
+        ],
+        [
+          {
+            eventType: 'hook_created',
+            correlationId: `hook_${ulid()}`,
+            eventData: { token: `token-${ulid()}` },
+          },
+          EntityConflictError,
+        ],
+        [
+          {
+            eventType: 'wait_created',
+            correlationId: `wait_${ulid()}`,
+            eventData: { resumeAt: new Date() },
+          },
+          EntityConflictError,
+        ],
+        [
+          {
+            eventType: 'run_completed',
+            eventData: { output: new Uint8Array([3]) },
+          },
+          EntityConflictError,
+        ],
+      ];
+      for (const [event, error] of refusals) {
+        await expect(events.create(runId, event)).rejects.toThrow(error);
+      }
+      expect(total(await rowCounts(runId))).toBe(0);
     });
 
     it('refuses stream chunks for a deleted run, written after the sweep or as it commits', async () => {

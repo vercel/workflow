@@ -587,7 +587,11 @@ A sweep enforces them every 5 minutes, on Graphile Worker's cron. One sweep runs
 - A process with [`WORKFLOW_POSTGRES_SKIP_WORKERS`](#workflow_postgres_skip_workers) doesn't sweep, and nothing is swept while no process with workers is running, such as a Kubernetes release scaled to zero. A missed tick isn't made up, but the next sweep deletes everything due by then.
 - Each app sweeps only the runs it created (stamped with its job prefix), plus runs created by versions before the stamp, so apps sharing a database keep their own retention.
 
-A deleted run leaves a tombstone, its ID and when it was deleted, so that nothing still on its way to the run can create it again or write to its streams: a start still queued is dropped. Tombstones are kept, because a pinned deployment's queued jobs can arrive whenever its workers come back. Each holds only the run's ID and when it was deleted.
+A deleted run leaves a tombstone, its ID and when it was deleted, so that nothing still on its way to the run can create it again or write to its streams: a start, step or hook still queued for it is refused as it would be for a finished run. Tombstones are kept, because a pinned deployment's queued jobs can arrive whenever its workers come back. Each holds only the run's ID and when it was deleted.
+
+<Callout type="warn">
+  Turn on `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS` only once every process of the app runs a version that supports it, including the workers you keep for older pinned deployments. An earlier version doesn't check tombstones: a start still queued on it can create a deleted run again.
+</Callout>
 
 A sweep deletes at most a minute's worth of runs, in batches of 100, and leaves the rest to the next one. The first sweep after turning retention on for a large database works off the backlog over several ticks. Deleted rows free their space for reuse after Postgres vacuums the tables, which autovacuum does on its own. They don't shrink the files on disk.
 

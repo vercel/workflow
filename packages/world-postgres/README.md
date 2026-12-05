@@ -361,7 +361,10 @@ its job prefix, and runs with no prefix. A deleted run leaves a tombstone in
 `workflow_swept_runs`, so that a start still queued for it cannot create it
 again and a stream producer still open cannot write to it. Tombstones are
 kept: a pinned deployment's queued jobs can arrive whenever its workers come
-back. Each is the run's ID and a timestamp. Migration 0035 adds the app stamp, the tombstone
+back. Each is the run's ID and a timestamp. Earlier versions don't check
+tombstones, so turn metadata retention on only once every process of the app
+runs this version, including the workers kept for older pinned deployments.
+Migration 0035 adds the app stamp, the tombstone
 table and the two partial indexes on `workflow_runs.completed_at` the sweep
 scans; on a large table, build the indexes with `CREATE INDEX CONCURRENTLY`
 first, as the migration describes.
