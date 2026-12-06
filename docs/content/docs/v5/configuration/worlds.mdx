@@ -164,6 +164,14 @@ The Postgres World is a self-hosted durable backend for long-running server proc
 - Prefix for Graphile Worker job names.
 - Use a distinct prefix for each application that shares a database. `start()` re-enqueues only the active runs created under this prefix, plus runs created by earlier versions, which have no prefix. See [`WORKFLOW_POSTGRES_JOB_PREFIX`](/worlds/postgres#workflow_postgres_job_prefix).
 
+### `graphileSchema`
+
+- Environment variable: `GRAPHILE_WORKER_SCHEMA`
+- Default: `graphile_worker`
+- Schema Graphile Worker installs its tables and functions into, and that the World's own queue queries use.
+- Set it to keep the queue in a schema of your choosing without a process-wide environment variable, for example when the World runs inside a database that already has its own schema layout. Every process sharing the queue must use the same schema.
+- The `bootstrap` command reads `GRAPHILE_WORKER_SCHEMA` only. When you set this option instead, `start()` installs Graphile Worker's schema in it.
+
 ### `queueConcurrency`
 
 - Environment variable: `WORKFLOW_POSTGRES_WORKER_CONCURRENCY`

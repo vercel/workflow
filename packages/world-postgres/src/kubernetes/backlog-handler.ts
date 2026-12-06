@@ -20,7 +20,7 @@ export interface VersionBacklog {
 
 export interface BacklogEndpointsOptions {
   pool: Pool;
-  config: Pick<PostgresWorldConfig, 'jobPrefix'>;
+  config: Pick<PostgresWorldConfig, 'jobPrefix' | 'graphileSchema'>;
   /** Where the endpoints are served. Default `/internal/workflow`. */
   basePath?: string;
   /**

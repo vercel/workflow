@@ -341,15 +341,17 @@ const PURGE_BACKSTOP_MAX_ATTEMPTS = 25;
 /**
  * Add `runId`'s purge backstop (see {@link purgeTask}) on `task` in `tx`,
  * the transaction that writes the run's terminal transition. Keyed by the
- * run, so a run has at most one.
+ * run, so a run has at most one. `graphileSchema` is the World's effective
+ * `graphileSchema` (see `resolveGraphileSchema`).
  */
 export async function addPurgeBackstop(
   tx: DrizzleHandle,
   task: string,
-  runId: string
+  runId: string,
+  graphileSchema?: string
 ): Promise<void> {
   await tx.execute(
-    sql`SELECT ${sql.raw(graphileSchemaIdentifier())}.add_job(
+    sql`SELECT ${sql.raw(graphileSchemaIdentifier(graphileSchema))}.add_job(
       identifier => ${task},
       payload => ${JSON.stringify({ runId })}::json,
       run_at => now() + make_interval(secs => ${PURGE_BACKSTOP_DELAY_SECONDS}),
