@@ -62,6 +62,7 @@ import {
 import { remapErrorStack, stripInlineSourceMap } from '../../source-map.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { serializeTraceCarrier, trace } from '../../telemetry.js';
+import { MAX_TIMER_MS } from '../../types.js';
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import {
@@ -2829,7 +2830,10 @@ async function runQuickJSDelivery(
     await new Promise<void>((resolve) => {
       progressWaiter = resolve;
       if (dueMs !== undefined) {
-        handle = setTimeout(resolve, Math.max(0, dueMs - Date.now()));
+        handle = setTimeout(
+          resolve,
+          Math.min(Math.max(0, dueMs - Date.now()), MAX_TIMER_MS)
+        );
       }
     });
     if (handle) clearTimeout(handle);

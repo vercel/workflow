@@ -70,6 +70,7 @@ import {
   getErrorMessage,
   getErrorName,
   getErrorStack,
+  MAX_TIMER_MS,
   normalizeSyncError,
   normalizeUnknownError,
 } from '../../types.js';
@@ -2565,7 +2566,10 @@ async function runDelivery(
       const delayMs =
         timer.nextTimerAtMs === undefined
           ? undefined
-          : Math.max(0, timer.nextTimerAtMs - Date.now());
+          : Math.min(
+              Math.max(0, timer.nextTimerAtMs - Date.now()),
+              MAX_TIMER_MS
+            );
       let handle: ReturnType<typeof setTimeout> | undefined;
       await new Promise<void>((resolve) => {
         progressWaiter = resolve;
