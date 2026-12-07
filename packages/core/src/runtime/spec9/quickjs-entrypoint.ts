@@ -232,6 +232,7 @@ import {
 import { runStepSingleFlight } from './step-single-flight.js';
 import { creationBatchBytes } from './step-wait-creation.js';
 import {
+  lockTimerAtMs,
   nearDueTimerIdempotencyKey,
   rearmsCoalescableTimer,
   sendNearDueTimerOnce,
@@ -720,7 +721,11 @@ async function runQuickJSDelivery(
     options: { nearDue?: boolean } = {}
   ): Promise<void> => {
     const nowMs = Date.now();
-    const attempt = nextWaitContinuationAttempt(correlationId);
+    // A lock call's timers are keyed by their point on its grid alone,
+    // which a timer delivery never picks again (`lockTimerAtMs`), so that
+    // every sender's timer is one message: no attempt, no near-due key.
+    const lock = correlationId.startsWith('lock_');
+    const attempt = lock ? 0 : nextWaitContinuationAttempt(correlationId);
     const timer = waitTimerMessage({
       correlationId,
       resumeAtMs,
@@ -745,12 +750,13 @@ async function runQuickJSDelivery(
         }
       );
     if (
-      options.nearDue ||
-      rearmsCoalescableTimer({
-        mayHoldCoalescedTimer: armsNearDueWaits,
-        intermediate: timer.waitContinuation.resumeAtMs !== undefined,
-        attempt,
-      })
+      !lock &&
+      (options.nearDue ||
+        rearmsCoalescableTimer({
+          mayHoldCoalescedTimer: armsNearDueWaits,
+          intermediate: timer.waitContinuation.resumeAtMs !== undefined,
+          attempt,
+        }))
     ) {
       const key = nearDueTimerIdempotencyKey({
         correlationId,
@@ -1716,7 +1722,9 @@ async function runQuickJSDelivery(
   const acquireLockSlot = async (
     correlationId: string,
     createdSlot: number,
-    backstopMs: number
+    backstopMs: number,
+    /** The `lock_created`'s logged retry time: its timer grid's anchor. */
+    anchorMs: number
   ): Promise<void> => {
     ownLockHandoffs.delete(correlationId);
     claimedLocks.add(correlationId);
@@ -1735,11 +1743,14 @@ async function runQuickJSDelivery(
           Date.now() + Math.max(1, err.retryAfter ?? 1) * 1000;
         lockNotBeforeMs.set(correlationId, retryAtMs);
         scheduledWaitContinuations.add(correlationId);
-        await queueWaitTimer(
-          correlationId,
-          timerSeconds('lock', retryAtMs),
-          retryAtMs
-        );
+        // On the call's own timer grid, so every delivery that asks arms
+        // the one timer the call already has (`lockTimerAtMs`).
+        const atMs = lockTimerAtMs({
+          anchorMs,
+          retryAtMs,
+          nowMs: Date.now(),
+        });
+        await queueWaitTimer(correlationId, timerSeconds('lock', atMs), atMs);
         return;
       }
       claimedLocks.delete(correlationId);
@@ -1832,7 +1843,12 @@ async function runQuickJSDelivery(
     const createdSlot = eventIdToSlot(wait.event.eventId);
     if (createdSlot === null) continue;
     dueRateAcquires.push(
-      acquireLockSlot(wait.correlationId, createdSlot, wait.resumeAtMs)
+      acquireLockSlot(
+        wait.correlationId,
+        createdSlot,
+        wait.resumeAtMs,
+        wait.resumeAtMs
+      )
     );
   }
   await Promise.all(dueRateAcquires);
@@ -4388,7 +4404,8 @@ async function runQuickJSDelivery(
           acquireLockSlot(
             timer.correlationId,
             timer.createdSlot,
-            timer.resumeAtMs
+            timer.resumeAtMs,
+            new Date((op as PendingLock).retryAt!).getTime()
           )
         );
       }

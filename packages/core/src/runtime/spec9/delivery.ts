@@ -294,6 +294,7 @@ import {
 } from './step-wait-creation.js';
 import { handleSuspension, pendingQueueDrain } from './suspension-handler.js';
 import {
+  lockTimerAtMs,
   nearDueTimerIdempotencyKey,
   rearmsCoalescableTimer,
   sendNearDueTimerOnce,
@@ -6210,9 +6211,15 @@ async function runDelivery(
             error.retryAt?.getTime() ??
             Date.now() + Math.max(1, error.retryAfter ?? 1) * 1000;
           lockNotBeforeMs.set(wait.correlationId, retryAtMs);
+          // On the call's own timer grid, so every delivery that asks
+          // arms the one timer the call already has (`lockTimerAtMs`).
           await sendWaitTimer({
             correlationId: wait.correlationId,
-            resumeAtMs: retryAtMs,
+            resumeAtMs: lockTimerAtMs({
+              anchorMs: wait.resumeAtMs,
+              retryAtMs,
+              nowMs: Date.now(),
+            }),
             kind: 'lock',
           });
           return undefined;
@@ -6267,9 +6274,12 @@ async function runDelivery(
       const now = Date.now();
       // The wait this timer delivery is for is still open: its timer came
       // before the wait was due and spent its key, so the re-arm takes the
-      // next attempt's.
+      // next attempt's. Not a lock call's: its timers are keyed by their
+      // point on its grid alone, which a timer delivery never picks again
+      // (`lockTimerAtMs`), so that every sender's timer is one message.
+      const lock = wait.kind === 'lock';
       const attempt =
-        waitContinuation?.correlationId === wait.correlationId
+        !lock && waitContinuation?.correlationId === wait.correlationId
           ? waitContinuation.attempt + 1
           : 0;
       const timer = waitTimerMessage({
@@ -6291,12 +6301,13 @@ async function runDelivery(
             idempotencyKey
           );
         if (
-          options.nearDue ||
-          rearmsCoalescableTimer({
-            mayHoldCoalescedTimer,
-            intermediate: timer.waitContinuation.resumeAtMs !== undefined,
-            attempt,
-          })
+          !lock &&
+          (options.nearDue ||
+            rearmsCoalescableTimer({
+              mayHoldCoalescedTimer,
+              intermediate: timer.waitContinuation.resumeAtMs !== undefined,
+              attempt,
+            }))
         ) {
           const key = nearDueTimerIdempotencyKey({
             correlationId: wait.correlationId,
