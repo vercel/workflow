@@ -3694,17 +3694,24 @@ async function runDelivery(
           }
           // Consecutive due rate calls write their `rate_acquired` at once,
           // so the writer sends them in one batch (see
-          // `InBandWriter.create`); each is still consumed in order.
+          // `InBandWriter.create`); consecutive waiting lock calls are asked
+          // at once too, so each claim goes out as soon as the one before it
+          // settles (lock writes are never batched). Each is still consumed
+          // in order.
           const acquiring = new Map<
             OpenWait,
             Promise<EventResult | undefined>
           >();
           for (const [index, wait] of due.entries()) {
-            if (wait.kind === 'rate' && !acquiring.has(wait)) {
+            if (
+              (wait.kind === 'rate' || wait.kind === 'lock') &&
+              !acquiring.has(wait)
+            ) {
               for (const next of due.slice(index)) {
-                if (next.kind !== 'rate') break;
+                if (next.kind !== wait.kind) break;
                 wakeUpWaits.delete(next.correlationId);
-                const acquired = acquireRate(next);
+                const acquired =
+                  next.kind === 'rate' ? acquireRate(next) : acquireLock(next);
                 // Awaited in order below; a later one may settle first.
                 acquired.catch(() => {});
                 acquiring.set(next, acquired);
@@ -3712,19 +3719,17 @@ async function runDelivery(
             }
             wakeUpWaits.delete(wait.correlationId);
             const completed =
-              wait.kind === 'rate'
+              wait.kind === 'rate' || wait.kind === 'lock'
                 ? await acquiring.get(wait)
-                : wait.kind === 'lock'
-                  ? await acquireLock(wait)
-                  : await createEvent(
-                      {
-                        eventType: 'wait_completed' as const,
-                        specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
-                        correlationId: wait.correlationId,
-                        eventData: { resumeAt: wait.resumeAt },
-                      },
-                      { requestId }
-                    );
+                : await createEvent(
+                    {
+                      eventType: 'wait_completed' as const,
+                      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+                      correlationId: wait.correlationId,
+                      eventData: { resumeAt: wait.resumeAt },
+                    },
+                    { requestId }
+                  );
             if (completed === undefined) continue;
             if (
               consumeOwnResolvingWrite(
