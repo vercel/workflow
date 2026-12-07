@@ -15,6 +15,7 @@ import {
   memoizeEncryptionKey,
   type SlotSnapshotParams,
 } from './helpers.js';
+import { publishLockHandoffWakes } from './lock-wake.js';
 import { specVersionForRunWrite } from './run-spec-version.js';
 import { getWorld } from './world.js';
 
@@ -204,8 +205,14 @@ export async function handleReplayBudgetExhausted(args: {
   } as const;
   const params = { requestId, ...slotSnapshot };
   const failed = await (args.writeEvent
-    ? args.writeEvent(runFailed, params)
+    ? // The delivery's writer wakes the runs a write hands lock slots to.
+      args.writeEvent(runFailed, params)
     : world.events.create(runId, runFailed, params));
+  if (!args.writeEvent) {
+    // The World reclaimed the run's lock slots on this write: wake the runs
+    // it handed them to.
+    await publishLockHandoffWakes(world, runId, failed?.lockHandoffs);
+  }
   await afterRunFailed(
     world,
     failed?.run ?? runId,

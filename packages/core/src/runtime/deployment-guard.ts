@@ -15,6 +15,7 @@ import * as Attribute from '../telemetry/semantic-conventions.js';
 import { afterRunFailed } from './after-terminal-write.js';
 import { getDeploymentMismatchMaxRetries } from './constants.js';
 import type { EventCreator } from './helpers.js';
+import { publishLockHandoffWakes } from './lock-wake.js';
 import { specVersionForRunWrite } from './run-spec-version.js';
 
 /** Cap on the re-route backoff, in seconds. */
@@ -220,12 +221,18 @@ export async function guardDeploymentAffinity({
           errorCode: RUN_ERROR_CODES.DEPLOYMENT_MISMATCH,
         },
       } as const;
-      await (writeEvent
-        ? writeEvent(runFailed, { requestId })
-        : world.events.create(run.runId, runFailed, {
-            requestId,
-            inBand: false,
-          }));
+      if (writeEvent) {
+        // The delivery's writer wakes the runs a write hands lock slots to.
+        await writeEvent(runFailed, { requestId });
+      } else {
+        const written = await world.events.create(run.runId, runFailed, {
+          requestId,
+          inBand: false,
+        });
+        // The World reclaimed the run's lock slots on this write: wake the
+        // runs it handed them to.
+        await publishLockHandoffWakes(world, run.runId, written?.lockHandoffs);
+      }
     } catch (failError) {
       // Run already reached a terminal state (a concurrent writer failed it, or
       // it was canceled/expired), so still stop. Anything else is a transient

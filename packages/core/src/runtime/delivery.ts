@@ -55,6 +55,7 @@ import {
 } from './dynamic-workflow.js';
 import { memoizeEncryptionKey, queueMessage } from './helpers.js';
 import type { RunInputActivity } from './invocations.js';
+import { publishLockHandoffWakes } from './lock-wake.js';
 import type { ReplayBudget } from './replay-budget.js';
 import type { ResumeTtrTracking } from './resume-latency.js';
 import { specVersionForRunWrite } from './run-spec-version.js';
@@ -474,6 +475,9 @@ export async function recordFatalRunError({
       { requestId, inBand: false }
     );
     failedRun = written?.run;
+    // The World reclaimed the run's lock slots on this write: wake the runs
+    // it handed them to.
+    await publishLockHandoffWakes(world, runId, written?.lockHandoffs);
   } catch (failErr) {
     if (EntityConflictError.is(failErr) || RunExpiredError.is(failErr)) {
       return;
