@@ -48,6 +48,17 @@ const disposed = `${header}
     return slot.fencingToken;
   }${registerWorkflow()}`;
 
+/** What the workflow sees of a held slot's lease. */
+const leaseSeen = `${header}
+  async function workflow(key) {
+    const slot = await lock(key);
+    await slot.release();
+    return {
+      isDate: slot.leaseExpiresAt instanceof Date,
+      at: slot.leaseExpiresAt,
+    };
+  }${registerWorkflow()}`;
+
 /** Hold a key and end the run without releasing it. */
 const heldToTheEnd = `${header}
   async function workflow(key) {
@@ -180,6 +191,23 @@ describe.each(
     expect(entries.map((e) => e.status)).toEqual(['closed']);
   }, 60_000);
 
+  it('gives the lease as a Date of the workflow', async () => {
+    const { world } = await setupOrchestratorRun(
+      leaseSeen,
+      ['lease'],
+      { runSpecVersion: SPEC_VERSION_LOCKS },
+      engine
+    );
+    await world.runOnClock();
+    const leaseExpiresAt = dataOf(eventsOf(world, 'lock_acquired')[0])
+      ?.leaseExpiresAt as Date;
+    // `instanceof Date` holds inside the workflow on both engines.
+    expect(await runResult(world)).toEqual({
+      isDate: true,
+      at: leaseExpiresAt,
+    });
+  }, 60_000);
+
   it('releases through the async disposer', async () => {
     const { world } = await setupOrchestratorRun(
       disposed,
@@ -218,8 +246,19 @@ describe.each(
     // The wake alone claims the slot, before the backstop timer is due: the
     // run's log has nothing new (the grant is the World's lock state), so
     // the delivery must not take it for a no-op.
+    const readsBefore = world.listCalls.length;
     await deliverNext(world);
     expect(eventsOf(world, 'lock_acquired')).toHaveLength(1);
+    // Nor does it read the log tail to find that out.
+    expect(
+      world.listCalls
+        .slice(readsBefore)
+        .filter(
+          (call) =>
+            (call.pagination as { sortOrder?: string } | undefined)
+              ?.sortOrder === 'desc'
+        )
+    ).toEqual([]);
     await world.runOnClock();
 
     expect(eventsOf(world, 'run_completed')).toHaveLength(1);

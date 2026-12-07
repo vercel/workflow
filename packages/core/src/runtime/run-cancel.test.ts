@@ -4,13 +4,16 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import {
+  type LockHandoff,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_LEGACY,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   type World,
 } from '@workflow/world';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getWorldLazy } from './get-world-lazy.js';
+import { getWorkflowQueueName } from './helpers.js';
 import { Run } from './run.js';
 import { cancelRun } from './runs.js';
 
@@ -42,6 +45,30 @@ function mockWorld(specVersion: number | undefined) {
 }
 
 const SPEC_8 = SPEC_VERSION_SINGLE_ORCHESTRATOR - 1;
+
+/** A waiting lock call of another run, which the cancellation handed a slot. */
+const HANDOFF: LockHandoff = {
+  runId: 'wrun_waiter',
+  correlationId: 'lock_waiter',
+  fencingToken: 2,
+  workflowName: 'waiter',
+  deploymentId: 'dpl_waiter',
+};
+
+/** The wakes sent to the run a cancellation handed a lock slot to. */
+function handoffWakes(queue: ReturnType<typeof mockWorld>['queue']) {
+  return queue.mock.calls.filter(
+    (call) => (call[1] as { runId?: string }).runId === HANDOFF.runId
+  );
+}
+
+function expectHandoffWake(queue: ReturnType<typeof mockWorld>['queue']) {
+  const wakes = handoffWakes(queue);
+  expect(wakes).toHaveLength(1);
+  expect(wakes[0]?.[0]).toBe(getWorkflowQueueName(HANDOFF.workflowName!));
+  expect(wakes[0]?.[2]).toMatchObject({ deploymentId: HANDOFF.deploymentId });
+  expect(wakes[0]?.[2]).not.toHaveProperty('idempotencyKey');
+}
 
 describe('Run.cancel', () => {
   // The caller is often not the run's executor; a runtime built against a
@@ -78,6 +105,17 @@ describe('Run.cancel', () => {
     expect(queue).toHaveBeenCalledOnce();
     expect(queue.mock.calls[0]?.[1]).toMatchObject({ runId: RUN_ID });
     expect(queue.mock.calls[0]?.[2]).not.toHaveProperty('idempotencyKey');
+  });
+
+  // The World reclaims the cancelled run's lock slots on the write, and has
+  // no queue to wake the waiters it handed them to.
+  it('wakes the run the cancellation handed a lock slot to', async () => {
+    const { create, queue } = mockWorld(SPEC_VERSION_LOCKS);
+    create.mockResolvedValue({ lockHandoffs: [HANDOFF] });
+
+    await new Run(RUN_ID).cancel();
+
+    expectHandoffWake(queue);
   });
 });
 
@@ -119,6 +157,15 @@ describe('cancelRun', () => {
       runId: RUN_ID,
       runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
     });
+  });
+
+  it('wakes the run the cancellation handed a lock slot to', async () => {
+    const { world, create, queue } = mockWorld(SPEC_VERSION_LOCKS);
+    create.mockResolvedValue({ lockHandoffs: [HANDOFF] });
+
+    await cancelRun(world, RUN_ID);
+
+    expectHandoffWake(queue);
   });
 
   it('posts run_cancelled for a run that does not exist, and succeeds once the World fenced the candidate', async () => {
