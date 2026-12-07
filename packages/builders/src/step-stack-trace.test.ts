@@ -7,7 +7,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { transform } from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -113,8 +113,7 @@ describe('step bundle stack traces', () => {
     expect(stack).toContain(`${stepFile}:${lineOf(stepSource, 'throw')}:`);
   });
 
-  it('keeps following the source map a compiled import already ships', async () => {
-    const helperSource = `export interface Order {
+  const helperSource = `export interface Order {
   id: string;
 }
 
@@ -122,18 +121,39 @@ export function checkOrder(order: Order): never {
   throw new Error(\`bad order \${order.id}\`);
 }
 `;
+
+  type MapLayout = {
+    mapPath: string;
+    sourceRoot?: (lib: string) => string;
+    sources: (lib: string) => (string | null)[];
+  };
+
+  async function buildWithCompiledImport({
+    mapPath,
+    sourceRoot,
+    sources,
+  }: MapLayout) {
+    const lib = join(testRoot, 'lib');
+    const jsFile = join(lib, 'dist', 'check.js');
     const compiled = await transform(helperSource, {
       loader: 'ts',
       format: 'esm',
       sourcemap: 'external',
-      sourcefile: '../src/check.ts',
     });
-    writeFile(join(testRoot, 'lib', 'src', 'check.ts'), helperSource);
+    const map = JSON.parse(compiled.map);
+    writeFile(join(lib, 'src', 'check.ts'), helperSource);
     writeFile(
-      join(testRoot, 'lib', 'dist', 'check.js'),
-      `${compiled.code}//# sourceMappingURL=check.js.map\n`
+      join(lib, mapPath),
+      JSON.stringify({
+        ...map,
+        sourceRoot: sourceRoot?.(lib),
+        sources: sources(lib),
+      })
     );
-    writeFile(join(testRoot, 'lib', 'dist', 'check.js.map'), compiled.map);
+    writeFile(
+      jsFile,
+      `${compiled.code}//# sourceMappingURL=${relative(dirname(jsFile), join(lib, mapPath))}\n`
+    );
     writeFile(
       stepFile,
       `import { checkOrder } from '../../lib/dist/check.js';
@@ -145,12 +165,77 @@ export async function failStep(order: { id: string }) {
 `
     );
     await buildSteps();
+    return runStepAndGetStack(outfile, testRoot);
+  }
 
-    const stack = runStepAndGetStack(outfile, testRoot);
+  it.each<[string, MapLayout]>([
+    [
+      'beside the file',
+      { mapPath: 'dist/check.js.map', sources: () => ['../src/check.ts'] },
+    ],
+    [
+      'in a sibling folder',
+      { mapPath: 'src/check.js.map', sources: () => ['check.ts'] },
+    ],
+    [
+      'in a child folder',
+      {
+        mapPath: 'dist/maps/check.js.map',
+        sources: () => ['../../src/check.ts'],
+      },
+    ],
+    [
+      'in a parent folder',
+      { mapPath: 'check.js.map', sources: () => ['src/check.ts'] },
+    ],
+    [
+      'with a relative sourceRoot',
+      {
+        mapPath: 'maps/check.js.map',
+        sourceRoot: () => '../src',
+        sources: () => ['check.ts'],
+      },
+    ],
+    [
+      'with a file URL sourceRoot',
+      {
+        mapPath: 'maps/check.js.map',
+        sourceRoot: (lib) => pathToFileURL(join(lib, 'src')).href,
+        sources: () => ['check.ts'],
+      },
+    ],
+    [
+      'with an absolute path source',
+      {
+        mapPath: 'maps/check.js.map',
+        sources: (lib) => [join(lib, 'src', 'check.ts')],
+      },
+    ],
+    [
+      'with a null source',
+      {
+        mapPath: 'maps/check.js.map',
+        sources: () => ['../src/check.ts', null],
+      },
+    ],
+  ])('follows a compiled import source map %s', async (_, layout) => {
+    const stack = await buildWithCompiledImport(layout);
 
     expect(stack).toContain('bad order x');
     expect(stack).toContain(
       `${join(testRoot, 'lib', 'src', 'check.ts')}:${lineOf(helperSource, 'throw')}:`
+    );
+  });
+
+  it('keeps a source with its own URL scheme as is', async () => {
+    const stack = await buildWithCompiledImport({
+      mapPath: 'maps/check.js.map',
+      sourceRoot: () => 'webpack://lib/',
+      sources: () => ['src/check.ts'],
+    });
+
+    expect(stack).toContain(
+      `webpack://lib/src/check.ts:${lineOf(helperSource, 'throw')}:`
     );
   });
 });

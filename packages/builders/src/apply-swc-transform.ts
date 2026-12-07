@@ -31,13 +31,28 @@ async function readInputSourceMap(
   if (!url) return false;
   if (url.startsWith('data:')) return true;
   try {
-    return await readFile(
-      new URL(url, pathToFileURL(absoluteFilename)),
-      'utf8'
+    const mapUrl = new URL(url, pathToFileURL(absoluteFilename));
+    return resolveMapSources(
+      JSON.parse(await readFile(mapUrl, 'utf8')),
+      mapUrl
     );
   } catch {
     return false;
   }
+}
+
+function resolveMapSources(
+  map: { sources?: (string | null)[]; sourceRoot?: string },
+  mapUrl: URL
+): string {
+  const root = map.sourceRoot ? map.sourceRoot.replace(/\/?$/, '/') : '';
+  map.sources = map.sources?.map((source) => {
+    if (source === null) return null;
+    const joined = root + source;
+    return URL.canParse(joined) ? joined : new URL(joined, mapUrl).href;
+  });
+  delete map.sourceRoot;
+  return JSON.stringify(map);
 }
 
 export type WorkflowManifest = {
