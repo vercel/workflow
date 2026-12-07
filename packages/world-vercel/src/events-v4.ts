@@ -489,6 +489,8 @@ interface CreateEventV4InputBase {
   lockCreatedSlot?: number;
   /** lock_released: the fencing token of the slot given back. */
   lockFencingToken?: number;
+  /** lock_released: the log slot of the call's lock_acquired, when known. */
+  lockAcquiredSlot?: number;
   /** Content digest of the serialized resume payload. Forwarded alongside
    *  `resumeId` so the direct write and the queue re-ensure record an identical
    *  digest on the server's `(runId, resumeId)` constraint (the v4 payload ref
@@ -963,6 +965,9 @@ function buildPostFrameMeta(
   }
   if (input.lockFencingToken !== undefined) {
     meta.lockFencingToken = input.lockFencingToken;
+  }
+  if (input.lockAcquiredSlot !== undefined) {
+    meta.lockAcquiredSlot = input.lockAcquiredSlot;
   }
   return meta;
 }
