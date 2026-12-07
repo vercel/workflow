@@ -87,6 +87,7 @@ import {
 } from '../quickjs-snapshot-codec.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
+import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import {
   getSnapshotThresholdForHandler,
   isSnapshotThresholdConfigured,
@@ -675,6 +676,7 @@ export async function runWorkflowWithQuickJS(params: {
     partial: existingSnapshot !== null,
     eventCount: () => restoredEventCount + events.length,
   });
+  maybeWarnRepeatedRetryExhaustion({ runId, workflowName, events });
 
   parentSpan?.setAttributes({
     ...Attribute.QuickJSEventsPreloaded(usePreloaded),

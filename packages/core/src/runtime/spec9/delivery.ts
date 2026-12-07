@@ -145,6 +145,7 @@ import {
   reportedDivergenceEventIds,
 } from '../replay-recovery-reporter.js';
 import { resumeTimingForMessage } from '../resume-latency.js';
+import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
 import { runBounded } from '../settle-all.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
@@ -3753,6 +3754,11 @@ async function runDelivery(
             workflowName,
             events: replayedEvents,
             eventCount: () => countWorkflowEvents(replayedEvents),
+          });
+          maybeWarnRepeatedRetryExhaustion({
+            runId,
+            workflowName,
+            events: log.events,
           });
 
           runtimeLogger.debug('Starting workflow execution', {
