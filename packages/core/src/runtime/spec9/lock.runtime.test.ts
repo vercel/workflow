@@ -5,6 +5,7 @@
  * finds), a release hands the slot on and wakes the waiter's run, and a run
  * that ends holding a slot has it reclaimed.
  */
+import { RUN_ERROR_CODES } from '@workflow/errors';
 import {
   DEFAULT_LOCK_LEASE_MS,
   decideLockAcquire,
@@ -639,5 +640,135 @@ describe.each(ENGINES)('lock backstop timers (%s)', (engine) => {
     holder.release();
     await world.runOnClock();
     expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+  }, 60_000);
+});
+
+/**
+ * Gives up waiting after 30s, but keeps the call's promise and gives the
+ * slot back once it comes (the pattern the docs show for a timeout).
+ */
+const racesALock = `${header}
+  const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
+  async function workflow(key) {
+    const acquiring = lock(key);
+    const first = await Promise.race([
+      acquiring,
+      sleep("30s").then(() => null),
+    ]);
+    if (first === null) {
+      acquiring.then((slot) => slot.release());
+      await sleep("1h");
+      return "gave up";
+    }
+    await first.release();
+    return "held";
+  }${registerWorkflow()}`;
+
+describe.each(ENGINES)('a lock call raced against a sleep (%s)', (engine) => {
+  beforeEach(() => {
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+    vi.useFakeTimers({ toFake: ['Date'], now: T0 });
+  });
+
+  it('gives the slot back once it comes, while the run still sleeps', async () => {
+    const store = new Map<string, LockKeyState>();
+    const holder = otherRun(store, 'raced');
+    const { world, runId } = await setupOrchestratorRun(
+      racesALock,
+      ['raced'],
+      { runSpecVersion: SPEC_VERSION_LOCKS, lockStore: store },
+      engine
+    );
+    // The call queues; the 30s sleep wins the race.
+    while (eventsOf(world, 'wait_completed').length === 0) {
+      await deliverNext(world);
+    }
+    expect(eventsOf(world, 'lock_acquired')).toHaveLength(0);
+    // The holder lets go: its write hands the slot to the raced call, and
+    // its World wakes the run.
+    expect(holder.release().map((h) => h.runId)).toEqual([runId]);
+    world.enqueue(ORCHESTRATOR_QUEUE, { runId, requestedAt: new Date() });
+    while (eventsOf(world, 'lock_released').length === 0) {
+      await deliverNext(world);
+    }
+    // Claimed, and given back by the kept promise, with the run still in
+    // its hour-long sleep.
+    expect(eventsOf(world, 'run_completed')).toHaveLength(0);
+    expect(dataOf(eventsOf(world, 'lock_released')[0])).toMatchObject({
+      released: true,
+      leaseExpired: false,
+    });
+    expect(store.get('raced')!.entries).toEqual({});
+    await world.runOnClock();
+    expect(await runResult(world)).toBe('gave up');
+  }, 60_000);
+});
+
+/** Hold a key, then sleep with it. */
+const holdsAndSleeps = `${header}
+  const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
+  async function workflow(key) {
+    const slot = await lock(key);
+    await sleep("1d");
+    return slot.fencingToken;
+  }${registerWorkflow()}`;
+
+describe('a terminal write outside the delivery (node)', () => {
+  beforeEach(() => {
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+    vi.useFakeTimers({ toFake: ['Date'], now: T0 });
+  });
+
+  /** A run holding `key` and asleep, with another run waiting on the key. */
+  async function holdingRun(key: string) {
+    const store = new Map<string, LockKeyState>();
+    const { world, runId } = await setupOrchestratorRun(
+      holdsAndSleeps,
+      [key],
+      { runSpecVersion: SPEC_VERSION_LOCKS, lockStore: store },
+      'node'
+    );
+    await deliverNext(world);
+    expect(eventsOf(world, 'lock_acquired')).toHaveLength(1);
+    expect(otherRun(store, key, 'wrun_waiter', 'waiter').state.status).toBe(
+      'queued'
+    );
+    const wakes = () =>
+      world.queueCalls.filter((c) => c.queueName === '__wkf_workflow_waiter');
+    return { world, runId, wakes };
+  }
+
+  it('wakes the waiter the max-deliveries failure handed the slot to', async () => {
+    const { world, runId, wakes } = await holdingRun('capped');
+    const { spec9Orchestrator } = await import('./delivery.js');
+    const written = await spec9Orchestrator.writeMaxDeliveriesFailure(
+      world.asWorld(),
+      runId,
+      {
+        error: new Uint8Array(),
+        errorCode: RUN_ERROR_CODES.MAX_DELIVERIES_EXCEEDED,
+      },
+      undefined
+    );
+    expect(written).not.toBe('superseded');
+    expect(eventsOf(world, 'run_failed')).toHaveLength(1);
+    expect(wakes()).toHaveLength(1);
+  }, 60_000);
+
+  it('wakes the waiter a fatal setup failure handed the slot to', async () => {
+    const { world, runId, wakes } = await holdingRun('fatal');
+    const { recordFatalRunError } = await import('../delivery.js');
+    await recordFatalRunError({
+      world: world.asWorld(),
+      workflowRun: undefined,
+      runId,
+      workflowName: 'workflow',
+      requestId: undefined,
+      err: new Error('setup'),
+      errorCode: RUN_ERROR_CODES.RUNTIME_ERROR,
+      logMessage: 'test',
+    });
+    expect(eventsOf(world, 'run_failed')).toHaveLength(1);
+    expect(wakes()).toHaveLength(1);
   }, 60_000);
 });
