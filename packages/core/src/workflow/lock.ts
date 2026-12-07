@@ -210,7 +210,9 @@ export function createLock(
         ctx.invocationsQueue.delete(correlationId);
         const slot = slotOf(correlationId, call, {
           fencingToken,
-          leaseExpiresAt: new Date(leaseExpiresAt),
+          // A Date of the workflow's own realm, so `instanceof Date` holds
+          // inside the workflow as it does on the QuickJS engine.
+          leaseExpiresAt: new ctx.globalThis.Date(+new Date(leaseExpiresAt)),
         });
         settleInOrder(event, () => resolve(slot));
         return EventConsumerResult.Finished;

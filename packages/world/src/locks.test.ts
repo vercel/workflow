@@ -13,6 +13,7 @@ import {
   lockGraceRanOut,
   lockStateEventData,
   MAX_LOCK_CONCURRENCY,
+  MAX_LOCK_KEY_BYTES,
   MAX_LOCK_LEASE_MS,
   MIN_LOCK_LEASE_MS,
   validateLockCall,
@@ -94,7 +95,7 @@ describe('validateLockCall', () => {
     ).not.toThrow();
     for (const bad of [
       { ...ok, key: '' },
-      { ...ok, key: 'k'.repeat(513) },
+      { ...ok, key: 'k'.repeat(MAX_LOCK_KEY_BYTES + 1) },
       { ...ok, concurrency: 0 },
       { ...ok, concurrency: 1.5 },
       { ...ok, concurrency: MAX_LOCK_CONCURRENCY + 1 },

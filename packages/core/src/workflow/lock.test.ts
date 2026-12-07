@@ -7,6 +7,10 @@ import { withResolvers } from '@workflow/utils';
 import {
   DEFAULT_LOCK_LEASE_MS,
   type Event,
+  MAX_LOCK_CONCURRENCY,
+  MAX_LOCK_KEY_BYTES,
+  MAX_LOCK_LEASE_MS,
+  MIN_LOCK_LEASE_MS,
   SPEC_VERSION_LOCKS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
 } from '@workflow/world';
@@ -105,12 +109,20 @@ describe('createLock', () => {
 
   it.each([
     ['', undefined, /non-empty/],
-    ['k'.repeat(513), undefined, /513 bytes/],
+    [
+      'k'.repeat(MAX_LOCK_KEY_BYTES + 1),
+      undefined,
+      new RegExp(`over the limit of ${MAX_LOCK_KEY_BYTES}`),
+    ],
     ['k', { concurrency: 0 }, /concurrency/],
     ['k', { concurrency: 1.5 }, /concurrency/],
-    ['k', { concurrency: 1_025 }, /from 1 to 1024/],
-    ['k', { lease: '30s' }, /1 minute to 7 days/],
-    ['k', { lease: '8d' }, /1 minute to 7 days/],
+    [
+      'k',
+      { concurrency: MAX_LOCK_CONCURRENCY + 1 },
+      new RegExp(`from 1 to ${MAX_LOCK_CONCURRENCY}`),
+    ],
+    ['k', { lease: MIN_LOCK_LEASE_MS - 1 }, /1 minute to 7 days/],
+    ['k', { lease: MAX_LOCK_LEASE_MS + 1 }, /1 minute to 7 days/],
     ['k', { lease: 'soon' }, /invalid lease/],
     ['k', 'fast', /options object/],
   ])('refuses %o %o', async (key, options, message) => {
