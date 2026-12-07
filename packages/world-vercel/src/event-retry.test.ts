@@ -78,18 +78,22 @@ describe('EVENT_RETRY_ELIGIBILITY', () => {
     }
   });
 
-  it('gives lock events the policy of the matching rate events', () => {
-    for (const [lock, rate] of [
-      ['lock_created', 'rate_created'],
-      ['lock_acquired', 'rate_acquired'],
-      ['lock_failed', 'rate_failed'],
+  it('marks the in-band lock writes as never retried in-process', () => {
+    // Written in-band only, and an in-band write never takes the transient
+    // retry: the entries say so rather than describe a retry.
+    for (const type of [
+      'lock_created',
+      'lock_acquired',
+      'lock_released',
     ] as const) {
-      expect(EVENT_RETRY_ELIGIBILITY[lock].retryable, lock).toBe(
-        EVENT_RETRY_ELIGIBILITY[rate].retryable
-      );
+      expect(EVENT_RETRY_ELIGIBILITY[type], type).toEqual({
+        retryable: false,
+        reason: 'in-band only',
+      });
     }
-    // A release is fenced like the other in-band lock writes.
-    expect(EVENT_RETRY_ELIGIBILITY.lock_released.retryable).toBe(true);
+    expect(EVENT_RETRY_ELIGIBILITY.lock_failed.retryable).toBe(
+      EVENT_RETRY_ELIGIBILITY.rate_failed.retryable
+    );
   });
 });
 
