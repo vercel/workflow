@@ -571,8 +571,9 @@ export function createEventsStorage(
   /**
    * Decides on one lock key: reads its state, runs `decide` on it, and writes
    * the new state back, all inside the write's transaction, so two writes on
-   * a key never decide on the same state. The decision's handoffs are added
-   * to `handoffs`.
+   * a key never decide on the same state. The calls it ended are kept with
+   * their runs (`lock_calls`), out of the key's state. The decision's
+   * handoffs are added to `handoffs`.
    */
   function onLockKey<R>(
     key: string,
@@ -582,6 +583,7 @@ export function createEventsStorage(
   ): R {
     const decision = decide(store.getLockState(key, tag));
     store.setLockState(key, decision.state, tag);
+    store.closeLockCalls(decision.closed);
     handoffs.push(...decision.handoffs);
     return decision.result;
   }
@@ -614,6 +616,20 @@ export function createEventsStorage(
     } catch (error) {
       throw new WorkflowWorldError((error as Error).message, { status: 400 });
     }
+    // A call already recorded must be the call this one repeats.
+    const recorded = store.getLockCall(run.runId, correlationId);
+    if (recorded) {
+      for (const field of ['key', 'concurrency', 'leaseTtlMs'] as const) {
+        if (recorded[field] !== undefined && recorded[field] !== call[field]) {
+          throw lockRefusal(
+            `Lock call "${correlationId}" was created with another ${field}`,
+            LOCK_REFUSAL_CODES.REQUEST_MISMATCH
+          );
+        }
+      }
+    } else {
+      store.recordLockCall(run.runId, correlationId, call);
+    }
     const result = onLockKey(call.key, undefined, handoffs, (state) =>
       decideLockAcquire(
         state,
@@ -623,12 +639,12 @@ export function createEventsStorage(
           concurrency: call.concurrency,
           leaseTtlMs: call.leaseTtlMs,
           wake: lockWake(run),
+          ...(recorded?.closed && { closed: recorded.closed }),
         },
         // The World's clock, not the orchestrator's `occurredAt`.
         Date.now()
       )
     );
-    store.recordLockCall(run.runId, correlationId, call.key);
     const committed = lockStateEventData(call, result);
     return {
       ...event,
@@ -721,6 +737,7 @@ export function createEventsStorage(
             concurrency: call.concurrency,
             leaseTtlMs: call.leaseTtlMs,
             wake: lockWake(run),
+            ...(recorded.closed && { closed: recorded.closed }),
           },
           nowMs
         )
@@ -781,7 +798,11 @@ export function createEventsStorage(
     const result = onLockKey(recorded.key, recorded.tag, handoffs, (state) =>
       decideLockRelease(
         state,
-        { runId, correlationId },
+        {
+          runId,
+          correlationId,
+          ...(recorded.closed && { closed: recorded.closed }),
+        },
         fencingToken,
         Date.now()
       )
@@ -815,7 +836,11 @@ export function createEventsStorage(
       onLockKey(call.key, call.tag, freed, (state) =>
         decideLockClose(
           state,
-          { runId, correlationId: call.correlationId },
+          {
+            runId,
+            correlationId: call.correlationId,
+            ...(call.closed && { closed: call.closed }),
+          },
           'reclaimed',
           nowMs
         )

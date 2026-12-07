@@ -149,6 +149,12 @@ function lockState(key: string, tag?: string) {
   return new Store(databaseFor(testDir), tag).getLockState(key);
 }
 
+/** How a run's lock call ended, as the World keeps it with the run. */
+function closedOf(runId: string, correlationId: string, tag?: string) {
+  return new Store(databaseFor(testDir), tag).getLockCall(runId, correlationId)
+    ?.closed;
+}
+
 async function complete(runId: string): Promise<EventResult> {
   return inBand(runId, {
     eventType: 'run_completed',
@@ -348,6 +354,90 @@ describe('locks on the Local World', () => {
     ).toEqual({ fencingToken: 1, released: false, leaseExpired: true });
   });
 
+  it('answers a release long after another write expired the lease', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const a = await createRun();
+    const b = await createRun();
+    const held = committed(
+      await inBand(a, lockCreated({ leaseTtlMs: 60_000 }))
+    );
+    // Another run's write, past the lease, closes it and takes the slot.
+    vi.setSystemTime(Date.now() + 60_000);
+    expect(committed(await inBand(b, lockCreated())).eventType).toBe(
+      'lock_acquired'
+    );
+    expect(lockState('db').entries[lockEntryId(a, held.correlationId)]).toBe(
+      undefined
+    );
+    // Weeks later, the run releases: the result kept with its run answers.
+    vi.setSystemTime(Date.now() + 30 * 24 * 60 * 60_000);
+    expect(
+      committed(
+        await inBand(a, lockReleased(held.correlationId, tokenOf(held)))
+      ).eventData
+    ).toEqual({ fencingToken: 1, released: false, leaseExpired: true });
+  });
+
+  it('keeps a key state to its open calls, so a write costs the same however many calls came before', async () => {
+    const store = new Store(databaseFor(testDir), undefined);
+    // The median of `cycles` acquire + release cycles on `key`, each of a
+    // fresh run, so a run's own growing log does not weigh in.
+    const cycle = async (key: string, cycles: number) => {
+      const times: number[] = [];
+      for (let i = 0; i < cycles; i++) {
+        const runId = await createRun();
+        const started = performance.now();
+        const held = committed(await inBand(runId, lockCreated({ key })));
+        await inBand(runId, lockReleased(held.correlationId, tokenOf(held)));
+        times.push(performance.now() - started);
+      }
+      return times.sort((x, y) => x - y)[Math.floor(cycles / 2)]!;
+    };
+    // 10,000 calls of other runs on `busy`, all ended, as a busy week of
+    // history leaves them (written straight to the store, for speed).
+    const state = store.getLockState('busy');
+    for (let i = 0; i < 10_000; i++) {
+      state.lastToken += 1;
+      store.recordLockCall(`wrun_past${i}`, 'lock_1', {
+        key: 'busy',
+        concurrency: 1,
+        leaseTtlMs: 60 * 60_000,
+      });
+      store.closeLockCalls([
+        {
+          runId: `wrun_past${i}`,
+          correlationId: 'lock_1',
+          reason: 'released',
+          fencingToken: state.lastToken,
+          closedAtMs: Date.now(),
+        },
+      ]);
+    }
+    store.setLockState('busy', state);
+    await cycle('empty', 5);
+    await cycle('busy', 5);
+    const empty = await cycle('empty', 21);
+    const busy = await cycle('busy', 21);
+    console.log(
+      `lock cycle: empty key ${empty.toFixed(2)} ms, after 10,000 calls ${busy.toFixed(2)} ms`
+    );
+    // The same cost, within noise; it grew ~100x with the history before.
+    expect(busy).toBeLessThan(empty * 3 + 2);
+    expect(Object.keys(store.getLockState('busy').entries)).toEqual([]);
+    expect(store.getLockState('busy').lastToken).toBe(10_000 + 5 + 21);
+  }, 120_000);
+
+  it('records what each call asked for with its run', async () => {
+    const runId = await createRun();
+    const held = committed(await inBand(runId, lockCreated()));
+    const store = new Store(databaseFor(testDir), undefined);
+    expect(store.getLockCall(runId, held.correlationId)).toMatchObject({
+      key: 'db',
+      concurrency: 1,
+      leaseTtlMs: 60 * 60_000,
+    });
+  });
+
   it('refuses a second lock_created for a call, taking no second slot', async () => {
     const runId = await createRun();
     const call = { concurrency: 2 };
@@ -390,12 +480,19 @@ describe('locks on the Local World', () => {
     // It took no place in the queue; when its run ends, it is closed anyway
     // (a tombstone), so nothing it asked for later takes a slot.
     await complete(runId);
+    expect(closedOf(runId, failed.correlationId)).toMatchObject({
+      reason: 'reclaimed',
+    });
+    expect(closedOf(runId, held.correlationId)).toMatchObject({
+      reason: 'reclaimed',
+      fencingToken: 1,
+    });
     const after = lockState('full');
-    expect(
-      after.entries[lockEntryId(runId, failed.correlationId)]
-    ).toMatchObject({ status: 'closed', closedReason: 'reclaimed' });
-    expect(after.entries[lockEntryId(runId, held.correlationId)]).toMatchObject(
-      { status: 'closed', closedReason: 'reclaimed' }
+    expect(after.entries[lockEntryId(runId, failed.correlationId)]).toBe(
+      undefined
+    );
+    expect(after.entries[lockEntryId(runId, held.correlationId)]).toBe(
+      undefined
     );
   }, 60_000);
 
@@ -443,12 +540,15 @@ describe('locks on the Local World', () => {
         workflowName: 'lockWorkflow',
       },
     ]);
-    expect(
-      lockState('db').entries[lockEntryId(a, held.correlationId)]
-    ).toMatchObject({ status: 'closed', closedReason: 'reclaimed' });
-    expect(
-      lockState('other').entries[lockEntryId(a, queuedOnOther.correlationId)]
-    ).toMatchObject({ status: 'closed', closedReason: 'reclaimed' });
+    expect(closedOf(a, held.correlationId)).toMatchObject({
+      reason: 'reclaimed',
+    });
+    expect(closedOf(a, queuedOnOther.correlationId)).toMatchObject({
+      reason: 'reclaimed',
+    });
+    expect(lockState('db').entries[lockEntryId(a, held.correlationId)]).toBe(
+      undefined
+    );
 
     expect(tokenOf(committed(await inBand(b, lockAcquired(waiting))))).toBe(2);
     // The ended run's late writes take nothing.

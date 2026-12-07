@@ -453,6 +453,103 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
     });
   });
 
+  it('answers a release long after another write expired the lease', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const a = await createRun();
+    const b = await createRun();
+    const held = committed(
+      await inBand(a, lockCreated({ leaseTtlMs: 60_000 }))
+    );
+    // Another run's write, past the lease, closes it and takes the slot.
+    vi.setSystemTime(Date.now() + 60_000);
+    expect(committed(await inBand(b, lockCreated())).eventType).toBe(
+      'lock_acquired'
+    );
+    expect(
+      (await keyState('db')).entries[lockEntryId(a, held.correlationId)]
+    ).toBeUndefined();
+    // Weeks later, the run releases: the result kept on its call answers.
+    vi.setSystemTime(Date.now() + 30 * 24 * 60 * 60_000);
+    expect(
+      committed(
+        await inBand(a, lockReleased(held.correlationId, tokenOf(held)))
+      ).eventData
+    ).toEqual({ fencingToken: 1, released: false, leaseExpired: true });
+    // And its retry, the same.
+    expect(
+      committed(
+        await inBand(a, lockReleased(held.correlationId, tokenOf(held)))
+      ).eventData
+    ).toEqual({ fencingToken: 1, released: false, leaseExpired: true });
+  });
+
+  it('keeps a key row to its open calls, so a write costs the same however many calls came before', async () => {
+    // The median of `cycles` acquire + release cycles on `key`, each of a
+    // fresh run, so a run's own growing log does not weigh in.
+    const cycle = async (key: string, cycles: number) => {
+      const times: number[] = [];
+      for (let i = 0; i < cycles; i++) {
+        const runId = await createRun();
+        const started = performance.now();
+        const held = committed(await inBand(runId, lockCreated({ key })));
+        await inBand(runId, lockReleased(held.correlationId, tokenOf(held)));
+        times.push(performance.now() - started);
+      }
+      return times.sort((x, y) => x - y)[Math.floor(cycles / 2)]!;
+    };
+    // 10,000 calls of other runs on `busy`, all ended, as a busy week of
+    // history leaves them, written straight to the tables for speed.
+    await cycle('busy', 1);
+    await pool.query(
+      `insert into workflow.workflow_lock_calls
+         (run_id, correlation_id, scope, key, concurrency, lease_ttl_ms, closed_reason, fencing_token, closed_at_ms)
+       select 'wrun_past' || i, 'lock_1', $1, 'busy', 1, 3600000, 'released', i + 1, $2
+       from generate_series(1, 10000) as i`,
+      [scope, Date.now()]
+    );
+    await pool.query(
+      `update workflow.workflow_lock_keys set state = jsonb_set(state, '{lastToken}', '10001')
+       where scope = $1 and key = 'busy'`,
+      [scope]
+    );
+    await cycle('empty', 3);
+    await cycle('busy', 3);
+    const empty = await cycle('empty', 15);
+    const busy = await cycle('busy', 15);
+    console.log(
+      `lock cycle: empty key ${empty.toFixed(1)} ms, after 10,000 calls ${busy.toFixed(1)} ms`
+    );
+    // The same cost, within noise; it grew ~6x with this history before.
+    expect(busy).toBeLessThan(empty * 2 + 10);
+    const state = await keyState('busy');
+    expect(state.entries).toEqual({});
+    expect(state.lastToken).toBe(10_001 + 3 + 15);
+  }, 120_000);
+
+  it('refuses a repeated lock_created that asks for another call than it recorded', async () => {
+    const runId = await createRun();
+    const correlationId = nextCorrelationId();
+    // Recorded, with no event of its own yet (as a client other than the
+    // SDK could leave it).
+    await pool.query(
+      `insert into workflow.workflow_lock_calls
+         (run_id, correlation_id, scope, key, concurrency, lease_ttl_ms)
+       values ($1, $2, $3, 'db', 1, 3600000)`,
+      [runId, correlationId, scope]
+    );
+    for (const overrides of [{ concurrency: 2 }, { leaseTtlMs: 120_000 }]) {
+      await expect(
+        inBand(runId, lockCreated(overrides, correlationId))
+      ).rejects.toMatchObject({
+        status: 422,
+        code: LOCK_REFUSAL_CODES.REQUEST_MISMATCH,
+      });
+    }
+    expect(
+      committed(await inBand(runId, lockCreated({}, correlationId))).eventType
+    ).toBe('lock_acquired');
+  });
+
   it('refuses a second lock_created for a call, taking no second slot', async () => {
     const runId = await createRun();
     const correlationId = nextCorrelationId();
@@ -501,15 +598,10 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
         fencingToken: tokenOf(held) + 2,
       }),
     ]);
+    // A's calls left the key's state with its run.
     const state = await keyState('db');
-    expect(state.entries[lockEntryId(a, held.correlationId)]).toMatchObject({
-      status: 'closed',
-      closedReason: 'reclaimed',
-    });
-    // The tombstone: a lock_created landing after it takes no slot.
-    expect(
-      (await keyState('orphaned')).entries[lockEntryId(a, orphan)]
-    ).toMatchObject({ status: 'closed', closedReason: 'reclaimed' });
+    expect(state.entries[lockEntryId(a, held.correlationId)]).toBeUndefined();
+    expect((await keyState('orphaned')).entries).toEqual({});
     const { rows } = await pool.query(
       'select 1 from workflow.workflow_lock_calls where run_id = $1',
       [a]

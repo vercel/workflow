@@ -137,8 +137,8 @@ const MIGRATIONS: string[] = [
   ) WITHOUT ROWID;
   `,
   `
-  -- experimental_lock(): each key's whole state (its holders, its queue and
-  -- its counters, a LockKeyState as codec.encode writes it). Keys are scoped
+  -- experimental_lock(): each key's state (its open calls and its counters,
+  -- a LockKeyState as codec.encode writes it). Keys are scoped
   -- to the World's tag ('' untagged), as rate_limits keys are.
   CREATE TABLE locks (
     tag TEXT NOT NULL,
@@ -156,6 +156,17 @@ const MIGRATIONS: string[] = [
     key TEXT NOT NULL,
     PRIMARY KEY (run_id, correlation_id)
   ) WITHOUT ROWID;
+  `,
+  `
+  -- experimental_lock(): each call keeps what it asked for, and how it ended
+  -- once it did (closed_reason, the fencing_token it got, closed_at_ms), with
+  -- its run rather than in its key's state, so a key's state holds only its
+  -- open calls and a retry, a replay or a late release still finds its answer.
+  ALTER TABLE lock_calls ADD COLUMN concurrency INTEGER;
+  ALTER TABLE lock_calls ADD COLUMN lease_ttl_ms INTEGER;
+  ALTER TABLE lock_calls ADD COLUMN closed_reason TEXT;
+  ALTER TABLE lock_calls ADD COLUMN fencing_token INTEGER;
+  ALTER TABLE lock_calls ADD COLUMN closed_at_ms INTEGER;
   `,
 ];
 
