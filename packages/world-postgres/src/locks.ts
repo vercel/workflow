@@ -1,11 +1,13 @@
 /**
- * `experimental_lock()` on the Postgres World: each key's `LockKeyState` is a
- * row of `workflow_lock_keys`, decided under that row's lock in the lock
+ * `experimental_lock()` on the Postgres World: each key's `LockKeyState` (its
+ * open calls and counters) is a row of `workflow_lock_keys`, decided under that row's lock in the lock
  * write's transaction (the fenced write's, which holds the run's slots lock
  * and then its run row lock), and persisted before that transaction commits
  * with the event it decided. The decisions are `@workflow/world`'s
  * (`decideLockAcquire`, `decideLockRelease`, `decideLockClose`), the same as
- * world-local's.
+ * world-local's. A call that ends leaves the key's row: how it ended is kept
+ * on the call's own `workflow_lock_calls` row, so the key's row stays the
+ * size of its holders and queue, not of its history.
  *
  * Locks are taken in one order everywhere: the run's own rows first, then key
  * rows, several of them (a reclaim) in key order. Two writes on one key
@@ -25,6 +27,8 @@ import {
   type Event,
   emptyLockKeyState,
   type LockCallState,
+  type LockClosedCall,
+  type LockDecision,
   type LockHandoff,
   type LockKeyState,
   type LockWake,
@@ -100,26 +104,60 @@ async function lockKeyRow(
   return row?.state ?? emptyLockKeyState();
 }
 
-async function saveKeyRow(
+/**
+ * Persists a decision on a key, under the key row's lock: its state, and how
+ * each call it ended did, on that call's row. Every call row this writes is
+ * on this key, so its writers all hold the key's row lock first and never
+ * wait on each other's call rows. `skipRunId`: a run whose call rows are
+ * about to go (its reclaim).
+ */
+async function saveDecision(
   db: DrizzleHandle,
   scope: string,
   key: string,
-  state: LockKeyState
+  decision: LockDecision<unknown>,
+  skipRunId?: string
 ): Promise<void> {
   await db
     .update(Schema.lockKeys)
-    .set({ state })
+    .set({ state: decision.state })
     .where(and(eq(Schema.lockKeys.scope, scope), eq(Schema.lockKeys.key, key)));
+  for (const closed of decision.closed) {
+    if (closed.runId === skipRunId) continue;
+    await db
+      .update(Schema.lockCalls)
+      .set({
+        closedReason: closed.reason,
+        fencingToken: closed.fencingToken ?? null,
+        closedAtMs: closed.closedAtMs,
+      })
+      .where(
+        and(
+          eq(Schema.lockCalls.runId, closed.runId),
+          eq(Schema.lockCalls.correlationId, closed.correlationId)
+        )
+      );
+  }
 }
 
-/** The key a call of the run is on, as its `lock_created` recorded it. */
+/** A call of the run, as its `lock_created` recorded it. */
+interface LockCallRecord {
+  scope: string;
+  key: string;
+  concurrency?: number;
+  leaseTtlMs?: number;
+  /** How the call ended, once it did. */
+  closed?: LockClosedCall;
+}
+
+/** The call of the run, as its `lock_created` recorded it. */
 async function lockCallRow(
   db: DrizzleHandle,
   runId: string,
   correlationId: string
-): Promise<{ scope: string; key: string } | undefined> {
+): Promise<LockCallRecord | undefined> {
   const [row] = await db
-    .select({ scope: Schema.lockCalls.scope, key: Schema.lockCalls.key })
+    .select()
     .from(Schema.lockCalls)
     .where(
       and(
@@ -128,7 +166,22 @@ async function lockCallRow(
       )
     )
     .limit(1);
-  return row;
+  if (!row) return undefined;
+  return {
+    scope: row.scope,
+    key: row.key,
+    ...(row.concurrency !== null && { concurrency: row.concurrency }),
+    ...(row.leaseTtlMs !== null && { leaseTtlMs: row.leaseTtlMs }),
+    ...(row.closedReason !== null && {
+      closed: {
+        runId,
+        correlationId,
+        reason: row.closedReason,
+        ...(row.fencingToken !== null && { fencingToken: row.fencingToken }),
+        closedAtMs: row.closedAtMs ?? 0,
+      },
+    }),
+  };
 }
 
 function toLockCall(data: Record<string, unknown>): LockCall {
@@ -169,20 +222,43 @@ export async function createLockCall(
       LOCK_REFUSAL_CODES.REQUEST_MISMATCH
     );
   }
+  // A repeat must ask for what the call asked for (a call recorded before
+  // these were kept has none to compare).
+  for (const field of ['concurrency', 'leaseTtlMs'] as const) {
+    if (recorded?.[field] !== undefined && recorded[field] !== call[field]) {
+      throw lockRefusal(
+        `Lock call "${correlationId}" was made with another ${field}`,
+        LOCK_REFUSAL_CODES.REQUEST_MISMATCH
+      );
+    }
+  }
   if (!recorded) {
     await db
       .insert(Schema.lockCalls)
-      .values({ runId, correlationId, scope, key: call.key })
+      .values({
+        runId,
+        correlationId,
+        scope,
+        key: call.key,
+        concurrency: call.concurrency,
+        leaseTtlMs: call.leaseTtlMs,
+      })
       .onConflictDoNothing();
   }
   const state = await lockKeyRow(db, scope, call.key);
   const decision = decideLockAcquire(
     state,
-    { runId, correlationId, ...call, wake },
+    {
+      runId,
+      correlationId,
+      ...call,
+      wake,
+      ...(recorded?.closed && { closed: recorded.closed }),
+    },
     // The World's clock, read under the lock.
     Date.now()
   );
-  await saveKeyRow(db, scope, call.key, decision.state);
+  await saveDecision(db, scope, call.key, decision);
   const { eventType, eventData: committed } = lockStateEventData(
     call,
     decision.result
@@ -286,10 +362,16 @@ export async function acquireLockCall(
   const nowMs = Date.now();
   const decision = decideLockAcquire(
     state,
-    { runId, correlationId, ...call, wake },
+    {
+      runId,
+      correlationId,
+      ...call,
+      wake,
+      ...(recorded.closed && { closed: recorded.closed }),
+    },
     nowMs
   );
-  await saveKeyRow(db, recorded.scope, call.key, decision.state);
+  await saveDecision(db, recorded.scope, call.key, decision);
   const result: LockCallState = decision.result;
   if (result.status === 'queued') {
     const error = new TooEarlyError(
@@ -343,7 +425,11 @@ export async function releaseLockCall(
   const state = await lockKeyRow(db, recorded.scope, recorded.key);
   const decision = decideLockRelease(
     state,
-    { runId, correlationId },
+    {
+      runId,
+      correlationId,
+      ...(recorded.closed && { closed: recorded.closed }),
+    },
     fencingToken,
     Date.now()
   );
@@ -353,7 +439,7 @@ export async function releaseLockCall(
       LOCK_REFUSAL_CODES.NOT_HELD
     );
   }
-  await saveKeyRow(db, recorded.scope, recorded.key, decision.state);
+  await saveDecision(db, recorded.scope, recorded.key, decision);
   return {
     eventType: 'lock_released',
     eventData: {
@@ -380,6 +466,7 @@ export async function reclaimRunLocks(
       correlationId: Schema.lockCalls.correlationId,
       scope: Schema.lockCalls.scope,
       key: Schema.lockCalls.key,
+      closedReason: Schema.lockCalls.closedReason,
     })
     .from(Schema.lockCalls)
     .where(eq(Schema.lockCalls.runId, runId))
@@ -402,17 +489,39 @@ export async function reclaimRunLocks(
     let state = await lockKeyRow(db, scope, key);
     const nowMs = Date.now();
     const made: LockHandoff[] = [];
-    for (const { correlationId } of keyCalls) {
+    const closed: LockClosedCall[] = [];
+    for (const { correlationId, closedReason } of keyCalls) {
       const decision = decideLockClose(
         state,
-        { runId, correlationId },
+        {
+          runId,
+          correlationId,
+          // Ended already: only that it did matters here.
+          ...(closedReason !== null && {
+            closed: {
+              runId,
+              correlationId,
+              reason: closedReason,
+              closedAtMs: 0,
+            },
+          }),
+        },
         'reclaimed',
         nowMs
       );
       state = decision.state;
       made.push(...decision.handoffs);
+      closed.push(...decision.closed);
     }
-    await saveKeyRow(db, scope, key, state);
+    // This run's call rows go below; other runs' calls the housekeeping
+    // ended are kept on theirs.
+    await saveDecision(
+      db,
+      scope,
+      key,
+      { state, result: undefined, handoffs: made, closed },
+      runId
+    );
     // Only the grants still standing: closing one call of the run can hand
     // a slot to another of its calls that the next close then ends.
     handoffs.push(
