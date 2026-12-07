@@ -650,7 +650,12 @@ export async function handleSuspension({
               eventType: 'lock_released',
               specVersion: SPEC_VERSION_LOCKS,
               correlationId: queueItem.correlationId,
-              eventData: { fencingToken: queueItem.fencingToken },
+              eventData: {
+                fencingToken: queueItem.fencingToken,
+                ...(queueItem.acquiredSlot !== undefined && {
+                  acquiredSlot: queueItem.acquiredSlot,
+                }),
+              },
             },
             { requestId }
           );
