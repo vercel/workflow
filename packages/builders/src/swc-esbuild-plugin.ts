@@ -447,15 +447,18 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             relativeFilepath = normalizedPath.split('/').pop() || 'unknown.ts';
           }
 
-          const { code: transformedCode, workflowManifest } =
-            await applySwcTransform(
-              relativeFilepath,
-              normalizedSource,
-              options.mode,
-              args.path, // Pass absolute path for module specifier resolution
-              projectRoot,
-              moduleSpecifierRoot
-            );
+          const {
+            code: transformedCode,
+            map,
+            workflowManifest,
+          } = await applySwcTransform(
+            relativeFilepath,
+            normalizedSource,
+            options.mode,
+            args.path, // Pass absolute path for module specifier resolution
+            projectRoot,
+            moduleSpecifierRoot
+          );
 
           if (!options.workflowManifest) {
             options.workflowManifest = {};
@@ -488,7 +491,9 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           });
 
           return {
-            contents: transformedCode,
+            contents: map
+              ? `${transformedCode}\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(map).toString('base64')}`
+              : transformedCode,
             loader,
           };
         } catch (error) {

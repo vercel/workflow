@@ -1,6 +1,7 @@
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { dirname, isAbsolute, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transform, type WasmPlugin } from '@swc/core';
 import { getDecoratorOptionsForDirectory } from './config-helpers.js';
 import { resolveModuleSpecifier } from './module-specifier.js';
@@ -20,6 +21,23 @@ export function getCachedDecoratorOptions(projectRoot?: string) {
     decoratorOptionsCache.set(cwd, cached);
   }
   return cached;
+}
+
+async function readInputSourceMap(
+  source: string,
+  absoluteFilename: string
+): Promise<string | boolean> {
+  const url = source.match(/\/\/[#@] sourceMappingURL=(\S+)\s*$/)?.[1];
+  if (!url) return false;
+  if (url.startsWith('data:')) return true;
+  try {
+    return await readFile(
+      new URL(url, pathToFileURL(absoluteFilename)),
+      'utf8'
+    );
+  } catch {
+    return false;
+  }
 }
 
 export type WorkflowManifest = {
@@ -68,6 +86,7 @@ export async function applySwcTransform(
   moduleSpecifierRoot?: string
 ): Promise<{
   code: string;
+  map?: string;
   workflowManifest: WorkflowManifest;
 }> {
   const resolvedProjectRoot = projectRoot ?? process.cwd();
@@ -135,10 +154,9 @@ export async function applySwcTransform(
         decoratorMetadata: decoratorOptions.decoratorMetadata,
       },
     },
-    // TODO: investigate proper source map support as they
-    // won't even be used in Node.js by default unless we
-    // intercept errors and apply them ourselves
-    sourceMaps: false,
+    sourceMaps: true,
+    sourceFileName: basename(absoluteFilename),
+    inputSourceMap: await readInputSourceMap(source, absoluteFilename),
     minify: false,
   });
 
@@ -152,6 +170,7 @@ export async function applySwcTransform(
 
   return {
     code: result.code,
+    map: result.map,
     workflowManifest: parsedWorkflows || {},
   };
 }
