@@ -317,50 +317,6 @@ describe('closed calls', () => {
       notHeld: true,
     });
   });
-
-  it('are moved out of a key state that still holds them', () => {
-    const legacy: LockKeyState = {
-      lastToken: 1,
-      lastSeq: 0,
-      entries: {
-        [lockEntryId('old', 'lock_1')]: {
-          runId: 'old',
-          correlationId: 'lock_1',
-          status: 'closed',
-          concurrency: 1,
-          leaseTtlMs: MIN_LOCK_LEASE_MS,
-          wake: {},
-          fencingToken: 1,
-          closedReason: 'released',
-          closedAtMs: T0,
-        },
-      },
-    };
-    const d = decideLockAcquire(
-      legacy,
-      {
-        runId: 'new',
-        correlationId: 'lock_1',
-        concurrency: 1,
-        leaseTtlMs: MIN_LOCK_LEASE_MS,
-        wake: {},
-      },
-      T0 + 1
-    );
-    expect(Object.keys(d.state.entries)).toEqual([
-      lockEntryId('new', 'lock_1'),
-    ]);
-    expect(d.closed).toEqual([
-      {
-        runId: 'old',
-        correlationId: 'lock_1',
-        reason: 'released',
-        fencingToken: 1,
-        closedAtMs: T0,
-      },
-    ]);
-    expect(d.result).toMatchObject({ status: 'held', fencingToken: 2 });
-  });
 });
 
 describe('decideLockClose', () => {

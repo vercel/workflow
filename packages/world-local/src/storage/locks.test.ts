@@ -500,15 +500,20 @@ describe('locks on the Local World', () => {
     const runId = await createRun();
     committed(await inBand(runId, lockCreated()));
     const waiting = committed(await inBand(runId, lockCreated()));
-    // Its entry withdrawn behind its back.
+    // Its call withdrawn behind its back: its entry leaves the key's state
+    // and its row keeps how it ended.
     const store = new Store(databaseFor(testDir), undefined);
     const state = store.getLockState('db');
-    const entry = state.entries[lockEntryId(runId, waiting.correlationId)]!;
-    entry.status = 'closed';
-    entry.closedReason = 'withdrawn';
-    entry.closedAtMs = Date.now();
-    delete entry.seq;
+    delete state.entries[lockEntryId(runId, waiting.correlationId)];
     store.setLockState('db', state);
+    store.closeLockCalls([
+      {
+        runId,
+        correlationId: waiting.correlationId,
+        reason: 'withdrawn',
+        closedAtMs: Date.now(),
+      },
+    ]);
 
     const failed = committed(await inBand(runId, lockAcquired(waiting)));
     expect(failed.eventType).toBe('lock_failed');

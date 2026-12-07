@@ -144,8 +144,8 @@ async function saveDecision(
 interface LockCallRecord {
   scope: string;
   key: string;
-  concurrency?: number;
-  leaseTtlMs?: number;
+  concurrency: number;
+  leaseTtlMs: number;
   /** How the call ended, once it did. */
   closed?: LockClosedCall;
 }
@@ -170,8 +170,8 @@ async function lockCallRow(
   return {
     scope: row.scope,
     key: row.key,
-    ...(row.concurrency !== null && { concurrency: row.concurrency }),
-    ...(row.leaseTtlMs !== null && { leaseTtlMs: row.leaseTtlMs }),
+    concurrency: row.concurrency,
+    leaseTtlMs: row.leaseTtlMs,
     ...(row.closedReason !== null && {
       closed: {
         runId,
@@ -222,10 +222,9 @@ export async function createLockCall(
       LOCK_REFUSAL_CODES.REQUEST_MISMATCH
     );
   }
-  // A repeat must ask for what the call asked for (a call recorded before
-  // these were kept has none to compare).
+  // A repeat must ask for what the call asked for.
   for (const field of ['concurrency', 'leaseTtlMs'] as const) {
-    if (recorded?.[field] !== undefined && recorded[field] !== call[field]) {
+    if (recorded && recorded[field] !== call[field]) {
       throw lockRefusal(
         `Lock call "${correlationId}" was made with another ${field}`,
         LOCK_REFUSAL_CODES.REQUEST_MISMATCH

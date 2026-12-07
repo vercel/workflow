@@ -343,17 +343,17 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
     const b = await createRun();
     committed(await inBand(a, lockCreated()));
     const waiting = committed(await inBand(b, lockCreated()));
-    // The call's entry ends before it is claimed.
+    // The call ends before it is claimed: its entry leaves the key's state
+    // and its row keeps how it ended.
     const state = await keyState('db');
-    const id = lockEntryId(b, waiting.correlationId);
-    state.entries[id] = {
-      ...state.entries[id]!,
-      status: 'closed',
-      closedReason: 'withdrawn',
-      closedAtMs: Date.now(),
-    };
-    delete state.entries[id]!.seq;
+    delete state.entries[lockEntryId(b, waiting.correlationId)];
     await setKeyState('db', state);
+    await pool.query(
+      `update workflow.workflow_lock_calls
+         set closed_reason = 'withdrawn', closed_at_ms = $3
+       where run_id = $1 and correlation_id = $2`,
+      [b, waiting.correlationId, Date.now()]
+    );
 
     const failed = committed(await inBand(b, lockAcquired(waiting)));
     expect(failed.eventType).toBe('lock_failed');
@@ -579,7 +579,9 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
     // A call of A's recorded on a key with no entry for it.
     const orphan = nextCorrelationId();
     await pool.query(
-      'insert into workflow.workflow_lock_calls (run_id, correlation_id, scope, key) values ($1, $2, $3, $4)',
+      `insert into workflow.workflow_lock_calls
+         (run_id, correlation_id, scope, key, concurrency, lease_ttl_ms)
+       values ($1, $2, $3, $4, 1, 3600000)`,
       [a, orphan, scope, 'orphaned']
     );
 

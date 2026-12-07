@@ -127,11 +127,8 @@ export interface LockHandoff extends LockWake {
   fencingToken: number;
 }
 
-/**
- * An open call's status. `closed` is only ever read from a key state written
- * before closed calls left it; the next write on the key moves it out.
- */
-export type LockEntryStatus = 'queued' | 'granted' | 'held' | 'closed';
+/** An open call's status. */
+export type LockEntryStatus = 'queued' | 'granted' | 'held';
 export type LockClosedReason =
   | 'released'
   | 'expired'
@@ -154,8 +151,6 @@ export interface LockEntry {
   leaseExpiresAtMs?: number;
   /** When a waiting call was last told to come back. */
   retryAtMs?: number;
-  closedReason?: LockClosedReason;
-  closedAtMs?: number;
 }
 
 /**
@@ -235,18 +230,11 @@ class Draft {
       entries: {},
     };
     for (const [id, e] of Object.entries(state.entries)) {
-      if (e.status === 'closed') {
-        // Written before closed calls left the key's state: moved out now.
-        this.closed.push(
-          closedCallOf(e, e.closedReason ?? 'released', e.closedAtMs ?? nowMs)
-        );
-      } else {
-        this.state.entries[id] = { ...e, wake: { ...e.wake } };
-      }
+      this.state.entries[id] = { ...e, wake: { ...e.wake } };
     }
   }
 
-  /** How a call ended, if this write ended it (or moved it out). */
+  /** How a call ended, if this write ended it. */
   closedOf(id: string): LockClosedCall | undefined {
     return this.closed.find(
       (c) => lockEntryId(c.runId, c.correlationId) === id
@@ -423,11 +411,8 @@ function stateOf(draft: Draft, entry: LockEntry): LockCallState {
       entry.retryAtMs = at;
       return { status: 'queued', retryAtMs: at };
     }
-    case 'closed':
     case 'granted':
-      throw new Error(
-        `unreachable: a ${entry.status} entry is claimed or moved out first`
-      );
+      throw new Error(`unreachable: a granted entry is claimed first`);
   }
 }
 
