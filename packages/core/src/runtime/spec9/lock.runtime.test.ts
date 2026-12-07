@@ -20,6 +20,7 @@ import { registerStepFunction } from '../../private.js';
 import {
   dataOf,
   eventsOf,
+  ORCHESTRATOR_QUEUE,
   registerWorkflow,
   runResult,
   setupOrchestratorRun,
@@ -493,5 +494,150 @@ describe('a waiting lock call whose backstop passes during an inline step (node)
     holder.release();
     await world.runOnClock();
     expect(await runResult(world)).toEqual(['moved', 'slow']);
+  }, 60_000);
+});
+
+/** Wait on one key, then give it back. */
+const waitsForOne = `${header}
+  async function workflow(key) {
+    const slot = await lock(key);
+    await slot.release();
+    return slot.fencingToken;
+  }${registerWorkflow()}`;
+
+/** Wait on two keys at once, then give both back. */
+const waitsForTwo = `${header}
+  async function workflow(a, b) {
+    const slots = await Promise.all([lock(a), lock(b)]);
+    for (const slot of slots) await slot.release();
+    return slots.map((slot) => slot.fencingToken);
+  }${registerWorkflow()}`;
+
+/** The lock timers the queue holds, by call. */
+function lockTimers(world: {
+  held: { message: unknown }[];
+}): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const held of world.held) {
+    const cid = (
+      held.message as { waitContinuation?: { correlationId?: string } }
+    ).waitContinuation?.correlationId;
+    if (cid?.startsWith('lock_')) out.set(cid, (out.get(cid) ?? 0) + 1);
+  }
+  return out;
+}
+
+describe.each(ENGINES)('lock backstop timers (%s)', (engine) => {
+  beforeEach(() => {
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+    vi.useFakeTimers({ toFake: ['Date'], now: T0 });
+  });
+
+  /**
+   * Runs a run waiting on `keys` (each held by another run) for ten minutes
+   * of the queue's clock, with a plain wake of the run (a step outcome's, a
+   * hook's) at each of `wakesAtS`, then frees the keys and finishes it.
+   * Returns the deliveries made in the ten minutes and the lock timers held
+   * at every two minutes.
+   */
+  async function waitTenMinutes(
+    code: string,
+    keys: string[],
+    wakesAtS: number[]
+  ) {
+    const store = new Map<string, LockKeyState>();
+    const holders = keys.map((key, i) =>
+      otherRun(store, key, `wrun_holder_${i}`, `holder_${i}`)
+    );
+    const { world, runId } = await setupOrchestratorRun(
+      code,
+      keys,
+      { runSpecVersion: SPEC_VERSION_LOCKS, lockStore: store },
+      engine
+    );
+    const t0 = Date.now();
+    await deliverNext(world);
+    expect(eventsOf(world, 'lock_created')).toHaveLength(keys.length);
+    for (const at of wakesAtS) {
+      const wake = world.enqueue(ORCHESTRATOR_QUEUE, {
+        runId,
+        requestedAt: new Date(),
+      });
+      wake.dueAtMs = t0 + at * 1000;
+    }
+    const start = world.deliveries.length;
+    const timersAt: number[] = [];
+    for (let minute = 2; minute <= 10; minute += 2) {
+      const until = t0 + minute * 60_000;
+      while (
+        world.held.length > 0 &&
+        Math.min(...world.held.map((h) => h.dueAtMs ?? 0)) <= until
+      ) {
+        await deliverNext(world);
+      }
+      vi.setSystemTime(until);
+      timersAt.push(
+        [...lockTimers(world).values()].reduce((sum, n) => sum + n, 0)
+      );
+    }
+    const deliveries = world.deliveries.length - start;
+    const perCall = [...lockTimers(world).values()];
+    for (const holder of holders) holder.release();
+    await world.runOnClock();
+    expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+    return { deliveries, timersAt, perCall };
+  }
+
+  it('keeps one timer chain per waiting call however many wakes ask it', async () => {
+    const alone = await waitTenMinutes(waitsForOne, ['one'], []);
+    const woken = await waitTenMinutes(
+      waitsForOne,
+      ['one'],
+      [10, 20, 30, 40, 50]
+    );
+    // One timer for the call, at every check.
+    expect(alone.timersAt).toEqual([1, 1, 1, 1, 1]);
+    expect(woken.timersAt).toEqual([1, 1, 1, 1, 1]);
+    // A delivery per backstop (9 in ten minutes). The wakes cost a delivery
+    // each and add no chain: before, each left one more (6 chains, 55).
+    expect(woken.deliveries).toBeLessThanOrEqual(alone.deliveries + 5 + 1);
+  }, 60_000);
+
+  it('keeps one chain per call when a run waits on two at once', async () => {
+    const alone = await waitTenMinutes(waitsForOne, ['one'], []);
+    const two = await waitTenMinutes(waitsForTwo, ['a', 'b'], [10, 30]);
+    // Each call's timer delivery asks the other call too: that ask arms the
+    // timer the other already has. Before, the chains doubled every
+    // backstop (58 timers and 254 deliveries in ten minutes).
+    expect(two.timersAt).toEqual([2, 2, 2, 2, 2]);
+    expect(two.perCall).toEqual([1, 1]);
+    expect(two.deliveries).toBeLessThanOrEqual(2 * alone.deliveries + 2 + 1);
+  }, 60_000);
+
+  it('keeps the chain when its timer is coalesced into another delivery', async () => {
+    const store = new Map<string, LockKeyState>();
+    const holder = otherRun(store, 'merged');
+    const { world, runId } = await setupOrchestratorRun(
+      waitsForOne,
+      ['merged'],
+      { runSpecVersion: SPEC_VERSION_LOCKS, lockStore: store },
+      engine
+    );
+    await deliverNext(world);
+    const [timer] = world.held;
+    expect(lockTimers(world).size).toBe(1);
+    // Due, but coalesced into a delivery of the run: it arrives as a plain
+    // re-run, which no longer knows it was the call's timer.
+    world.held.splice(world.held.indexOf(timer!), 1);
+    vi.setSystemTime(timer!.dueAtMs!);
+    await world.deliver({
+      ...timer!,
+      message: { runId, requestedAt: new Date() },
+      coalescedRerun: 1,
+    });
+    expect([...lockTimers(world).values()]).toEqual([1]);
+    holder.release();
+    await world.runOnClock();
+    expect(eventsOf(world, 'run_completed')).toHaveLength(1);
   }, 60_000);
 });
