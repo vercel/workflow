@@ -276,14 +276,14 @@ if (process.platform === 'win32') {
       expect(await schemaOf(name)).toEqual(await schemaOf(fresh));
     });
 
-    test('gives up on 0035 while a reader holds off its lock', async () => {
+    test('gives up on 0036 while a reader holds off its lock', async () => {
       const { name, pool } = await createDatabase();
       const before = journal
-        .filter((e) => e.when < entry('0035').when)
+        .filter((e) => e.when < entry('0036').when)
         .map((e) => e.tag);
       await migrate(pool, { migrationsFolder: migrationsFolder(before) });
 
-      // A transaction that has only read the table 0035 alters.
+      // A transaction that has only read the table 0036 alters.
       const reader = await pool.connect();
       try {
         await reader.query('BEGIN');
@@ -295,7 +295,7 @@ if (process.platform === 'win32') {
         await reader.query('ROLLBACK');
         reader.release();
       }
-      expect(await recorded(pool)).not.toContain(entry('0035').when);
+      expect(await recorded(pool)).not.toContain(entry('0036').when);
 
       const { applied } = await migrate(pool, { migrationsFolder: MIGRATIONS });
 

@@ -39,6 +39,7 @@ function createStorage(
   drizzle: Drizzle,
   runStatusListener: RunStatusListener,
   jobPrefix: string,
+  appPrefix: string,
   purgeTask: string,
   runEventsFeed: RunEventsFeed,
   rateLimitScope: string
@@ -48,6 +49,7 @@ function createStorage(
     events: withTransportErrors(
       createEventsStorage(drizzle, {
         jobPrefix,
+        appPrefix,
         purgeTask,
         runEventsFeed,
         rateLimitScope,
@@ -120,12 +122,15 @@ export function createWorld(
     drizzle,
     runStatusListener,
     jobPrefix,
+    // The app a run belongs to, whichever deployment created it: the scope
+    // of the retention sweep.
+    resolveJobPrefix({ jobPrefix: config.jobPrefix }),
     worldPurgeTask(config),
     runEventsFeed,
     // Rate limit keys are shared by every deployment of this app (its base
     // `jobPrefix`, without the deployment), as on the Vercel World, where a
     // key is shared by the project's deployments in one environment.
-    resolveJobPrefix(config, undefined)
+    resolveJobPrefix({ jobPrefix: config.jobPrefix })
   );
   const streamer = createStreamer(pool, drizzle);
 
@@ -154,7 +159,7 @@ export function createWorld(
     // Required by the runtime; see in-band-fence.test.ts for conformance.
     inBandFence: true,
     // An in-band write's `consumedThrough` is a column of its event row
-    // (migration 0035), set by the fenced insert and read back with the row.
+    // (migration 0036), set by the fenced insert and read back with the row.
     consumedThrough: true,
     // `experimental_rateLimit()`: each key's next free slot is a row of
     // `workflow_rate_limits`, reserved under its lock in the fenced

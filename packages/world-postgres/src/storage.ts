@@ -119,6 +119,7 @@ import {
   purgeRunUserDataIfZeroRetention,
   scrubStepWriteIfRunPurged,
 } from './retention.js';
+import { wasSwept } from './retention-sweep.js';
 import { announceRunEvents, type RunEventsFeed } from './run-events.js';
 import {
   notifyRunTerminal,
@@ -1099,13 +1100,34 @@ function parseErrorJson(_errorJson: string | null): SerializedData | null {
  * (Uint8Array) on the entity, and any legacy `errorStack` / `errorCode`
  * fields are no longer populated by the current write path.
  */
+/**
+ * The error for an event on a run the retention sweep deleted. The sweep
+ * only deletes terminal runs, so this throws what the same event gets on a
+ * terminal run: `RunExpiredError` for `run_started`, a bare `step_started`
+ * and `hook_received` (the runtime drops the message instead of retrying
+ * it), and `EntityConflictError` for transitions, attributes and anything
+ * that creates a step, hook or wait.
+ */
+function sweptRunError(runId: string, data: AnyEventRequest): Error {
+  const message = `Workflow run "${runId}" was deleted by retention`;
+  if (
+    data.eventType === 'run_started' ||
+    data.eventType === 'hook_received' ||
+    (data.eventType === 'step_started' && !isChildEntityCreationEvent(data))
+  ) {
+    return new RunExpiredError(message);
+  }
+  return new EntityConflictError(message);
+}
+
 function deserializeRunError(run: any): WorkflowRun {
   // Drop any stale legacy-only fields we might still encounter on read, and
-  // the internal `jobPrefix` / `wakePending` columns, which are not part of
+  // the internal `jobPrefix` / `appPrefix` / `wakePending` columns, which are not part of
   // a run.
   const {
     errorStack: _errorStack,
     jobPrefix: _jobPrefix,
+    appPrefix: _appPrefix,
     wakePending: _wakePending,
     ...rest
   } = run;
@@ -1662,6 +1684,13 @@ export function createEventsStorage(
      */
     jobPrefix?: string;
     /**
+     * Stamped on every run this storage creates as its app: the scope of the
+     * retention sweep (`retention-sweep.ts`). `createWorld` passes its base
+     * `jobPrefix`, without the deployment. Omitted, runs are created without
+     * one and the sweep scopes them by `jobPrefix`.
+     */
+    appPrefix?: string;
+    /**
      * The task of the purge backstop a zero-retention run's terminal write
      * adds (see `purgeTask` in retention.ts). `createWorld` passes its
      * `worldPurgeTask`. Omitted, no backstop is added.
@@ -1682,9 +1711,11 @@ export function createEventsStorage(
     rateLimitScope?: string;
   } = {}
 ): Storage['events'] {
-  const { jobPrefix, purgeTask, runEventsFeed, rateLimitScope } = options;
+  const { jobPrefix, appPrefix, purgeTask, runEventsFeed, rateLimitScope } =
+    options;
   const events = createUnfencedEventsStorage(drizzle, {
     jobPrefix,
+    appPrefix,
     purgeTask,
     rateLimitScope,
   });
@@ -1770,6 +1801,7 @@ export function createEventsStorage(
       }
       const inTransaction = createUnfencedEventsStorage(tx, {
         jobPrefix,
+        appPrefix,
         purgeTask,
         rateLimitScope,
         deferTerminal: (terminal) => terminalRuns.push(terminal),
@@ -1935,6 +1967,8 @@ function createUnfencedEventsStorage(
     /** See `createEventsStorage`. */
     jobPrefix?: string;
     /** See `createEventsStorage`. */
+    appPrefix?: string;
+    /** See `createEventsStorage`. */
     purgeTask?: string;
     /** See `DeferredTerminal`. */
     deferTerminal?: (terminal: DeferredTerminal) => void;
@@ -1942,7 +1976,7 @@ function createUnfencedEventsStorage(
     rateLimitScope?: string;
   } = {}
 ): Storage['events'] {
-  const { jobPrefix, purgeTask } = options;
+  const { jobPrefix, appPrefix, purgeTask } = options;
   const rateLimitScope = options.rateLimitScope ?? '';
   const hookRetentionLimitMs = getHookRetentionLimitMs();
   const ulid = monotonicFactory();
@@ -2190,6 +2224,15 @@ function createUnfencedEventsStorage(
             const { deploymentId, workflowName } = runInputData;
             let startHookDecision: StartHookDecision | undefined;
             const createdRun = await drizzle.transaction(async (tx) => {
+              // A run the retention sweep deleted is not created again: its
+              // queued start may outlive it. Read after the run was found
+              // missing, so a sweep that deleted it has committed its
+              // tombstone too. The run reads as not found below. (A direct
+              // `run_created` does not check: `start()` mints a new run id
+              // for it, and checking would add a query to every start.)
+              if (await wasSwept(tx, effectiveRunId)) {
+                return undefined;
+              }
               // The queued copy of an atomic start admits its candidate here
               // when it beats the direct `run_created`; both reach the one
               // decision recorded for the candidate.
@@ -2225,6 +2268,7 @@ function createUnfencedEventsStorage(
                   encryptionPublicKey: runInputData.encryptionPublicKey,
                   dynamicWorkflowCode: runInputData.dynamicWorkflowCode,
                   jobPrefix,
+                  appPrefix,
                   startHook:
                     startHook && runStartHook(effectiveRunId, startHook),
                   status: 'pending',
@@ -2283,6 +2327,14 @@ function createUnfencedEventsStorage(
               currentRun = runValue ?? null;
             }
           }
+        }
+
+        // A run the retention sweep deleted was terminal, and is refused as
+        // a terminal run is: without its row, nothing below would stop a
+        // late message from creating a step, hook or wait for it, or a
+        // step from starting. Only a missing run pays for the check.
+        if (!currentRun && (await wasSwept(drizzle, effectiveRunId))) {
+          throw sweptRunError(effectiveRunId, data);
         }
       }
 
@@ -2347,22 +2399,28 @@ function createUnfencedEventsStorage(
           data.eventType === 'run_cancelled' &&
           currentRun.status === 'cancelled'
         ) {
-          // Get full run for return value
-          const [fullRun] = await drizzle
-            .select()
-            .from(Schema.runs)
-            .where(eq(Schema.runs.runId, effectiveRunId))
-            .limit(1);
-
-          // Create the event (still record it)
-          const value = await insertEventRow(drizzle, {
-            runId: effectiveRunId,
-            eventId: await getEventId(),
-            correlationId: data.correlationId,
-            eventType: data.eventType,
-            eventData: 'eventData' in data ? data.eventData : undefined,
-            specVersion: effectiveSpecVersion,
-          });
+          // The event is recorded under the run's row lock, held until it
+          // commits: the retention sweep, which deletes a finished run with
+          // its events, skips a run whose row is locked, and a cancel that
+          // waits for a sweep finds no run once it commits. Without the lock
+          // the event could commit after the sweep deleted the run's events.
+          const { fullRun, value } = await drizzle.transaction(async (tx) => {
+            const [fullRun] = await tx
+              .select()
+              .from(Schema.runs)
+              .where(eq(Schema.runs.runId, effectiveRunId))
+              .for('share');
+            if (!fullRun) throw sweptRunError(effectiveRunId, data);
+            const value = await insertEventRow(tx, {
+              runId: effectiveRunId,
+              eventId: await getEventId(tx),
+              correlationId: data.correlationId,
+              eventType: data.eventType,
+              eventData: 'eventData' in data ? data.eventData : undefined,
+              specVersion: effectiveSpecVersion,
+            });
+            return { fullRun, value };
+          }, SLOT_INSERT_TRANSACTION);
 
           if (!value) {
             throw new EntityConflictError(
@@ -2378,7 +2436,7 @@ function createUnfencedEventsStorage(
           const resolveData = params?.resolveData ?? 'all';
           return {
             event: stripEventDataRefs(parsed, resolveData),
-            run: fullRun ? deserializeRunError(compact(fullRun)) : undefined,
+            run: deserializeRunError(compact(fullRun)),
           };
         }
 
@@ -2472,6 +2530,11 @@ function createUnfencedEventsStorage(
         // Event ordering: step must exist before these events, except on the
         // lazy-start path, where step_started creates the step itself.
         if (!validatedStep && !lazyStepStart) {
+          // Retention deletes a run's steps with it; `step_retrying` skips
+          // the run check above, so it learns of the sweep here.
+          if (await wasSwept(drizzle, effectiveRunId)) {
+            throw sweptRunError(effectiveRunId, data);
+          }
           throw new WorkflowWorldError(
             `Step "${data.correlationId}" not found`
           );
@@ -2656,6 +2719,7 @@ function createUnfencedEventsStorage(
               encryptionPublicKey: eventData.encryptionPublicKey,
               dynamicWorkflowCode: eventData.dynamicWorkflowCode,
               jobPrefix,
+              appPrefix,
               startHook: startHook && runStartHook(effectiveRunId, startHook),
               status: 'pending',
             })
@@ -3254,6 +3318,10 @@ function createUnfencedEventsStorage(
               )
               .limit(1);
             if (!existing) {
+              // Retention deletes a run's steps with it.
+              if (await wasSwept(tx, effectiveRunId)) {
+                throw sweptRunError(effectiveRunId, data);
+              }
               throw new WorkflowWorldError(
                 `Step "${data.correlationId}" not found`
               );
@@ -3336,6 +3404,10 @@ function createUnfencedEventsStorage(
               )
               .limit(1);
             if (!existing) {
+              // Retention deletes a run's steps with it.
+              if (await wasSwept(tx, effectiveRunId)) {
+                throw sweptRunError(effectiveRunId, data);
+              }
               throw new WorkflowWorldError(
                 `Step "${data.correlationId}" not found`
               );
