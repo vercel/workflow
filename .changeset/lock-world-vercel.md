@@ -1,5 +1,5 @@
 ---
-'@workflow/world-vercel': patch
+'@workflow/world-vercel': minor
 ---
 
-Send concurrency lock events for `experimental_lock()`, surface the lock handoffs a write answers with, and create spec 11 runs by default.
+Add support for `experimental_lock()`.

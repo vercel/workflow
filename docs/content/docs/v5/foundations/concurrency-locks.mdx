@@ -15,7 +15,7 @@ related:
 Concurrency locks limit how many of your workflows work on the same thing at once: one sync per account, or at most five jobs against an upstream that can't take more. Every run of your project shares the same lock, so a thousand runs started at once still take turns.
 
 <Callout type="warn">
-`experimental_lock()` is experimental and is available in `workflow` 5.8.3 and later.
+`experimental_lock()` is experimental and is available in `workflow` 5.10.0 and later.
 </Callout>
 
 ## Run one call per account at a time
@@ -69,7 +69,9 @@ Each key has a number of slots, its `concurrency`, and a queue:
 - **Calls wait first come, first served** across every run that uses the key, so no run can skip ahead of another.
 - **A slot that is given back** goes to the call at the head of the queue, and wakes its run at once.
 
-A key admits up to 100,000 waiting calls. Past that, a call rejects at once with [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) instead of joining the queue.
+A key admits about 100,000 waiting calls. Past that, a call rejects at once with [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) instead of joining the queue.
+
+On Vercel, a key keeps this order exactly when every call asks for a `concurrency` of 64 or less. Above that the order is approximate: a call can be served before one that arrived earlier, and can wait while a slot on the key is free.
 
 ## Give the slot back
 
@@ -127,7 +129,7 @@ A lock decides which runs hold a slot, but it can't stop work that is already ru
 - **A holder whose lease ran out** may still be working when the next call takes its slot.
 - **A run cancelled while a step runs** gives its slots back when the run ends, but the step can run on until it finishes.
 
-When the resource must never see two holders at once, pass `slot.fencingToken` to it and have it refuse a token lower than the last one it accepted. Tokens are unique per key and only go up, so a stale holder always has a lower one:
+When the resource must never see two holders at once, pass `slot.fencingToken` to it and have it refuse a token lower than the last one it accepted. Tokens are unique per key, and on a mutex they only go up, so a stale holder always has a lower one. A token can be larger than a 32-bit integer holds, so store it in a 64-bit column:
 
 ```typescript lineNumbers
 import { experimental_lock, FatalError } from "workflow";
@@ -136,7 +138,7 @@ declare const db: { query(sql: string, params: unknown[]): Promise<{ rowCount: n
 async function writeBalance(accountId: string, balance: number, fencingToken: number) {
   "use step";
   const result = await db.query(
-    "UPDATE accounts SET balance = $1, fencing_token = $2 WHERE id = $3 AND fencing_token <= $2",
+    "UPDATE accounts SET balance = $1, fencing_token = $2 WHERE id = $3 AND COALESCE(fencing_token, 0) <= $2",
     [balance, fencingToken, accountId]
   );
   if (result.rowCount === 0) {

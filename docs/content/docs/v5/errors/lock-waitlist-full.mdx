@@ -2,7 +2,7 @@
 title: lock-waitlist-full
 description: An experimental_lock() call found its key's queue already full.
 type: troubleshooting
-summary: Handle LockWaitlistFullError when a lock key already has 100,000 calls waiting for it.
+summary: Handle LockWaitlistFullError when a lock key already has about 100,000 calls waiting for it.
 prerequisites:
   - /docs/api-reference/workflow/lock
 related:
@@ -10,7 +10,7 @@ related:
   - /docs/api-reference/workflow/lock
 ---
 
-This error is thrown by [`experimental_lock()`](/docs/api-reference/workflow/lock) when the key has no free slot and already has 100,000 calls waiting for it. The call took no place in the queue and holds nothing.
+This error is thrown by [`experimental_lock()`](/docs/api-reference/workflow/lock) when the key has no free slot and already has about 100,000 calls waiting for it. The call took no place in the queue and holds nothing.
 
 ## Error message
 

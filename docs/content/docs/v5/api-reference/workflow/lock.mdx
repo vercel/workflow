@@ -15,7 +15,7 @@ related:
 Holds one of at most `concurrency` slots on a key that every run of the project shares. A call with a free slot resolves at once with it; otherwise it waits in the key's queue, first come first served and with no deadline, and the run suspends like [`sleep()`](/docs/api-reference/workflow/sleep) until a slot is handed to it. The slot is held until it is released, its lease runs out, or its run ends. For when and how to use locks, see [Concurrency Locks](/docs/foundations/concurrency-locks).
 
 <Callout type="warn">
-Experimental, and available in `workflow` 5.8.3 and later on the Vercel, Local and Postgres Worlds. On a third-party World that does not declare locks (`capabilities.locks`), or with [`WORKFLOW_SPEC_VERSION`](/docs/configuration/runtime-tuning#workflow_spec_version) set below `11`, a run that calls it fails.
+Experimental, and available in `workflow` 5.10.0 and later on the Vercel, Local and Postgres Worlds. On a third-party World that does not declare locks (`capabilities.locks`), or with [`WORKFLOW_SPEC_VERSION`](/docs/configuration/runtime-tuning#workflow_spec_version) set below `11`, a run that calls it fails.
 </Callout>
 
 ```typescript lineNumbers
@@ -60,15 +60,15 @@ export default LockSlot;`}
 
 ## Behavior
 
-- Calls on one key share it across runs, and wait in the order the World receives them. Use the same `concurrency` everywhere you use a key (see [One key with different settings](#one-key-with-different-settings)).
+- Calls on one key share it across runs, and wait in the order the World receives them. On Vercel, the order across the whole key is exact for a `concurrency` of 64 or less, and approximate above that. Use the same `concurrency` everywhere you use a key (see [One key with different settings](#one-key-with-different-settings)).
 - On Vercel, a key is per project and environment: preview and production deployments have separate slots for the same key. On the Local World it is per data directory, and on the Postgres World per [`jobPrefix`](/worlds/postgres).
 - A `key` is 1 character to 512 bytes (UTF-8). Keys are stored as-is in the run's event log. Don't put personal data in them.
 - `concurrency` is a whole number from 1 to 1,024, and defaults to 1.
 - `lease` is from 1 minute to 7 days, and defaults to 1 hour. It can't be extended. A slot whose lease runs out frees itself for the next waiting call, and its `release()` then resolves with `{ released: false, leaseExpired: true }`.
 - `release()` resolves with `{ released: true, leaseExpired: false }` once the release is recorded. Calling it again returns the same result, and `await using` calls it at the end of the block.
-- `fencingToken` is unique per key, and higher than every token handed out on the key before it. Pass it to a resource that must never see two holders at once, so it can refuse a stale one.
+- `fencingToken` is unique per key, and higher than every token handed out on the key before it, except on Vercel with a `concurrency` above 64, where a later token can be lower. Pass it to a resource that must never see two holders at once, so it can refuse a stale one.
 - When a run ends (completed, failed or cancelled), every lock call it made is released: its slots go to the next waiting calls, and its places in queues are removed.
-- A key admits up to 100,000 waiting calls. Past that, a call rejects at once with [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) and takes no place in the queue.
+- A key admits about 100,000 waiting calls. Past that, a call rejects at once with [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) and takes no place in the queue.
 - In rare cases a call's place ends before it holds a slot, and it rejects with [`LockLostError`](/docs/errors/lock-lost).
 - Call it in a workflow function, not in a step: a slot is held across the steps it covers.
 
