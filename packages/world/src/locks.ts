@@ -15,6 +15,14 @@
  * state, and never mutates its argument; a World persists the result
  * atomically (one transaction, or one lock on the key).
  *
+ * A key's state holds only its open calls (holders, grants and waiters) and
+ * its counters, so a write costs the same however many calls the key has
+ * seen. A call that ends leaves the key's state: the decision returns it
+ * (`LockDecision.closed`), and the World keeps it with the call, for as long
+ * as the call's run lives, and passes it back as `closed` on a later write
+ * of that call. That is how a retry, a replay or a late release still learns
+ * how its call ended.
+ *
  * Every write on a key first does its housekeeping:
  *
  * 1. close holders whose lease ran out;
@@ -65,9 +73,6 @@ export const LOCK_RETRY_SLACK_MS = 5_000;
 export const LOCK_BACKSTOP_MS = 5 * 60_000;
 export const LOCK_BACKSTOP_SPREAD = 1_000;
 export const LOCK_MAX_BACKSTOP_MS = 60 * 60_000;
-
-/** How long a closed entry is kept, so a retry of its call finds it. */
-export const LOCK_CLOSED_ENTRY_KEEP_MS = 7 * 24 * 60 * 60_000;
 
 /** Throws a `RangeError` unless the call is one a World accepts. */
 export function validateLockCall(call: {
@@ -122,6 +127,10 @@ export interface LockHandoff extends LockWake {
   fencingToken: number;
 }
 
+/**
+ * An open call's status. `closed` is only ever read from a key state written
+ * before closed calls left it; the next write on the key moves it out.
+ */
 export type LockEntryStatus = 'queued' | 'granted' | 'held' | 'closed';
 export type LockClosedReason =
   | 'released'
@@ -129,7 +138,7 @@ export type LockClosedReason =
   | 'reclaimed'
   | 'withdrawn';
 
-/** One call on a key. */
+/** One open call on a key. */
 export interface LockEntry {
   runId: string;
   correlationId: string;
@@ -149,14 +158,33 @@ export interface LockEntry {
   closedAtMs?: number;
 }
 
-/** A key's whole state, as a World stores it. */
+/**
+ * A key's state, as a World stores it: its open calls and its counters. Its
+ * size is bounded by the key's holders and waiters, never by its history.
+ */
 export interface LockKeyState {
-  /** The last fencing token handed out on the key. */
+  /**
+   * The last fencing token handed out on the key: its high-water mark, kept
+   * after every call that held a token has ended, so tokens only go up.
+   */
   lastToken: number;
   /** The last place handed out in the queue. */
   lastSeq: number;
-  /** Every call on the key, by {@link lockEntryId}. */
+  /** The key's open calls, by {@link lockEntryId}. */
   entries: Record<string, LockEntry>;
+}
+
+/**
+ * How one call ended, kept by the World with the call (per run), outside the
+ * key's state, for as long as the call's run lives.
+ */
+export interface LockClosedCall {
+  runId: string;
+  correlationId: string;
+  reason: LockClosedReason;
+  /** The token the call held or was granted, if it got one. */
+  fencingToken?: number;
+  closedAtMs: number;
 }
 
 export function emptyLockKeyState(): LockKeyState {
@@ -183,12 +211,19 @@ export interface LockDecision<R> {
   state: LockKeyState;
   result: R;
   handoffs: LockHandoff[];
+  /**
+   * Calls this write ended, its own or others' (a lease run out). They have
+   * left `state`; the World keeps each with its call (see
+   * {@link LockClosedCall}) in the same transaction as `state`.
+   */
+  closed: LockClosedCall[];
 }
 
 /** The working copy one write decides on. */
 class Draft {
   readonly state: LockKeyState;
   readonly handoffs: LockHandoff[] = [];
+  readonly closed: LockClosedCall[] = [];
 
   constructor(
     state: LockKeyState,
@@ -197,12 +232,33 @@ class Draft {
     this.state = {
       lastToken: state.lastToken,
       lastSeq: state.lastSeq,
-      entries: Object.fromEntries(
-        Object.entries(state.entries).map(([id, e]) => [
-          id,
-          { ...e, wake: { ...e.wake } },
-        ])
-      ),
+      entries: {},
+    };
+    for (const [id, e] of Object.entries(state.entries)) {
+      if (e.status === 'closed') {
+        // Written before closed calls left the key's state: moved out now.
+        this.closed.push(
+          closedCallOf(e, e.closedReason ?? 'released', e.closedAtMs ?? nowMs)
+        );
+      } else {
+        this.state.entries[id] = { ...e, wake: { ...e.wake } };
+      }
+    }
+  }
+
+  /** How a call ended, if this write ended it (or moved it out). */
+  closedOf(id: string): LockClosedCall | undefined {
+    return this.closed.find(
+      (c) => lockEntryId(c.runId, c.correlationId) === id
+    );
+  }
+
+  decision<R>(result: R): LockDecision<R> {
+    return {
+      state: this.state,
+      result,
+      handoffs: this.handoffs,
+      closed: this.closed,
     };
   }
 
@@ -223,11 +279,10 @@ class Draft {
       .sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
   }
 
+  /** Ends an open call: it leaves the key's state for {@link closed}. */
   close(entry: LockEntry, reason: LockClosedReason): void {
-    entry.status = 'closed';
-    entry.closedReason = reason;
-    entry.closedAtMs = this.nowMs;
-    delete entry.seq;
+    delete this.state.entries[lockEntryId(entry.runId, entry.correlationId)];
+    this.closed.push(closedCallOf(entry, reason, this.nowMs));
   }
 
   grant(entry: LockEntry): void {
@@ -268,6 +323,22 @@ class Draft {
   }
 }
 
+function closedCallOf(
+  entry: LockEntry,
+  reason: LockClosedReason,
+  closedAtMs: number
+): LockClosedCall {
+  return {
+    runId: entry.runId,
+    correlationId: entry.correlationId,
+    reason,
+    ...(entry.fencingToken !== undefined && {
+      fencingToken: entry.fencingToken,
+    }),
+    closedAtMs,
+  };
+}
+
 /** Whether an unclaimed grant may go back to the queue. */
 export function lockGraceRanOut(entry: LockEntry, nowMs: number): boolean {
   const grantedAt = entry.grantedAtMs ?? nowMs;
@@ -286,14 +357,6 @@ function housekeep(draft: Draft, claimingId?: string): void {
       (entry.leaseExpiresAtMs ?? Number.POSITIVE_INFINITY) <= draft.nowMs
     ) {
       draft.close(entry, 'expired');
-    }
-    // Closed entries are kept only as long as a retry of their call needs.
-    if (
-      entry.status === 'closed' &&
-      (entry.closedAtMs ?? draft.nowMs) + LOCK_CLOSED_ENTRY_KEEP_MS <=
-        draft.nowMs
-    ) {
-      delete draft.state.entries[lockEntryId(entry.runId, entry.correlationId)];
     }
   }
   if (draft.queue.length > 0) {
@@ -361,17 +424,19 @@ function stateOf(draft: Draft, entry: LockEntry): LockCallState {
       return { status: 'queued', retryAtMs: at };
     }
     case 'closed':
-      return { status: 'closed', reason: entry.closedReason ?? 'released' };
     case 'granted':
-      throw new Error('unreachable: a granted entry is claimed first');
+      throw new Error(
+        `unreachable: a ${entry.status} entry is claimed or moved out first`
+      );
   }
 }
 
 /**
  * A call asking for a slot: a new call (its `lock_created`) or one asking
- * again after a wake (its `lock_acquired`). A call that already has an entry
- * claims its grant, keeps waiting, or learns how it ended; a new one holds a
- * slot at once, waits, or is refused with a full waitlist.
+ * again after a wake (its `lock_acquired`). A call that is still open claims
+ * its grant or keeps waiting; one that ended (`closed`, as the World kept it,
+ * or ended by this write) learns how; a new one holds a slot at once, waits,
+ * or is refused with a full waitlist.
  */
 export function decideLockAcquire(
   state: LockKeyState,
@@ -381,6 +446,8 @@ export function decideLockAcquire(
     concurrency: number;
     leaseTtlMs: number;
     wake: LockWake;
+    /** How the call ended, if the World kept that for it. */
+    closed?: LockClosedCall;
   },
   nowMs: number
 ): LockDecision<LockCallState> {
@@ -395,13 +462,14 @@ export function decideLockAcquire(
     draft.close(own, 'expired');
   }
   housekeep(draft, id);
-  if (own) {
-    if (own.status === 'granted') draft.hold(own);
-    return {
-      state: draft.state,
-      result: stateOf(draft, own),
-      handoffs: draft.handoffs,
-    };
+  const ended = draft.closedOf(id) ?? request.closed;
+  if (draft.state.entries[id]) {
+    const open = draft.state.entries[id];
+    if (open.status === 'granted') draft.hold(open);
+    return draft.decision(stateOf(draft, open));
+  }
+  if (ended) {
+    return draft.decision({ status: 'closed', reason: ended.reason });
   }
   const entry: LockEntry = {
     runId: request.runId,
@@ -416,65 +484,65 @@ export function decideLockAcquire(
     draft.state.lastToken += 1;
     entry.fencingToken = draft.state.lastToken;
     draft.hold(entry);
-    return {
-      state: draft.state,
-      result: stateOf(draft, entry),
-      handoffs: draft.handoffs,
-    };
+    return draft.decision(stateOf(draft, entry));
   }
   if (draft.queue.length >= MAX_LOCK_WAITERS) {
-    return {
-      state: draft.state,
-      result: { status: 'waitlist_full' },
-      handoffs: draft.handoffs,
-    };
+    return draft.decision({ status: 'waitlist_full' });
   }
   draft.state.entries[id] = entry;
   draft.enqueue(entry);
-  return {
-    state: draft.state,
-    result: stateOf(draft, entry),
-    handoffs: draft.handoffs,
-  };
+  return draft.decision(stateOf(draft, entry));
 }
 
 /**
  * A holder giving its slot back by fencing token. `released` is whether the
  * slot was still held; a token whose lease ran out (or was released already)
- * releases nothing and says so. A token the call never held is refused:
- * `notHeld`.
+ * releases nothing and says so, however long ago that was, as long as the
+ * World passes the call's `closed` result back. A token the call never held
+ * is refused: `notHeld`.
  */
 export function decideLockRelease(
   state: LockKeyState,
-  call: { runId: string; correlationId: string },
+  call: {
+    runId: string;
+    correlationId: string;
+    /** How the call ended, if the World kept that for it. */
+    closed?: LockClosedCall;
+  },
   fencingToken: number,
   nowMs: number
 ): LockDecision<
   { released: boolean; leaseExpired: boolean } | { notHeld: true }
 > {
   const draft = new Draft(state, nowMs);
-  const own = draft.state.entries[lockEntryId(call.runId, call.correlationId)];
+  const id = lockEntryId(call.runId, call.correlationId);
+  const own = draft.state.entries[id];
+  const ended = draft.closedOf(id) ?? call.closed;
   let result: { released: boolean; leaseExpired: boolean } | { notHeld: true };
-  if (!own || own.fencingToken !== fencingToken) {
-    result = { notHeld: true };
-  } else if (own.status === 'held') {
-    const ranOut = (own.leaseExpiresAtMs ?? Number.POSITIVE_INFINITY) <= nowMs;
-    draft.close(own, ranOut ? 'expired' : 'released');
-    result = { released: !ranOut, leaseExpired: ranOut };
+  if (own) {
+    if (own.status === 'held' && own.fencingToken === fencingToken) {
+      const ranOut =
+        (own.leaseExpiresAtMs ?? Number.POSITIVE_INFINITY) <= nowMs;
+      draft.close(own, ranOut ? 'expired' : 'released');
+      result = { released: !ranOut, leaseExpired: ranOut };
+    } else {
+      result = { notHeld: true };
+    }
   } else if (
-    own.status === 'closed' &&
-    (own.closedReason === 'released' || own.closedReason === 'expired')
+    ended?.fencingToken === fencingToken &&
+    (ended.reason === 'released' || ended.reason === 'expired')
   ) {
-    // A release already made under this token: its retry.
+    // A release already made under this token (its retry), or a lease that
+    // ran out and was closed by another write since.
     result = {
-      released: own.closedReason === 'released',
-      leaseExpired: own.closedReason === 'expired',
+      released: ended.reason === 'released',
+      leaseExpired: ended.reason === 'expired',
     };
   } else {
     result = { notHeld: true };
   }
   housekeep(draft);
-  return { state: draft.state, result, handoffs: draft.handoffs };
+  return draft.decision(result);
 }
 
 /**
@@ -484,7 +552,12 @@ export function decideLockRelease(
  */
 export function decideLockClose(
   state: LockKeyState,
-  call: { runId: string; correlationId: string },
+  call: {
+    runId: string;
+    correlationId: string;
+    /** How the call ended, if the World kept that for it. */
+    closed?: LockClosedCall;
+  },
   reason: 'reclaimed' | 'withdrawn',
   nowMs: number
 ): LockDecision<undefined> {
@@ -492,21 +565,19 @@ export function decideLockClose(
   const id = lockEntryId(call.runId, call.correlationId);
   const own = draft.state.entries[id];
   if (own) {
-    if (own.status !== 'closed') draft.close(own, reason);
-  } else {
-    const tombstone: LockEntry = {
+    draft.close(own, reason);
+  } else if (!draft.closedOf(id) && !call.closed) {
+    // No entry yet: a closed result, so an acquire landing after it (which
+    // the World passes it to) takes no slot.
+    draft.closed.push({
       runId: call.runId,
       correlationId: call.correlationId,
-      status: 'queued',
-      concurrency: 1,
-      leaseTtlMs: MIN_LOCK_LEASE_MS,
-      wake: {},
-    };
-    draft.state.entries[id] = tombstone;
-    draft.close(tombstone, reason);
+      reason,
+      closedAtMs: nowMs,
+    });
   }
   housekeep(draft);
-  return { state: draft.state, result: undefined, handoffs: draft.handoffs };
+  return draft.decision(undefined);
 }
 
 /** The committed event's data for a call's state (as `lock-created.ts` does). */

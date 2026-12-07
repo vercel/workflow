@@ -116,6 +116,7 @@ export {
   LOCK_NEAR_HEAD_BACKSTOP_MS,
   LOCK_RETRY_SLACK_MS,
   type LockCallState,
+  type LockClosedCall,
   type LockClosedReason,
   type LockDecision,
   type LockEntry,
