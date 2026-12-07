@@ -17,8 +17,8 @@ import {
 } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runtimeLogger } from '../../logger.js';
-import { hydrateRunError } from '../../serialization.js';
 import { registerStepFunction } from '../../private.js';
+import { hydrateRunError } from '../../serialization.js';
 import {
   dataOf,
   eventsOf,
