@@ -23,6 +23,13 @@ on, not by the SDK.
   expired.
 </Callout>
 
+<Callout type="info">
+  The [Postgres World](/worlds/postgres) keeps every run and its data until you
+  set [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](/worlds/postgres#workflow_postgres_data_retention_days)
+  or [`WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`](/worlds/postgres#workflow_postgres_metadata_retention_days).
+  See [Retention](/worlds/postgres#retention).
+</Callout>
+
 `experimental_retention` on [`start()`](/docs/api-reference/workflow-api/start)
 lets a run ask for a specific retention period, rather than the World's default.
 

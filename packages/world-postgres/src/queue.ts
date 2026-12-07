@@ -43,6 +43,7 @@ import { createWorld } from '@workflow/world-local';
 import {
   Logger,
   makeWorkerUtils,
+  parseCronItems,
   type Runner,
   run,
   type WorkerUtils,
@@ -65,6 +66,12 @@ import {
 } from './job-lease.js';
 import { MessageData } from './message.js';
 import { createPurgeBackstopTask, worldPurgeTask } from './retention.js';
+import {
+  createRetentionSweepTask,
+  RETENTION_SWEEP_CRON,
+  resolveRetentionPolicy,
+  worldRetentionSweepTask,
+} from './retention-sweep.js';
 import {
   createRunLeases,
   graphileSchemaIdentifier,
@@ -316,6 +323,9 @@ export function createQueue(
     maxDeferredPerLease?: number;
   }
 ): PostgresQueue {
+  // Resolved here, so that a malformed retention setting fails `createWorld`
+  // rather than the first sweep.
+  const retentionPolicy = resolveRetentionPolicy(config);
   const port = process.env.PORT ? Number(process.env.PORT) : undefined;
   // Only for its queue handler. 'read' so a Postgres app never creates a
   // queue auth key file or a `.workflow-data` directory: this World declares
@@ -1741,6 +1751,17 @@ export function createQueue(
     taskList[worldPurgeTask(config)] = createPurgeBackstopTask(
       createClient(pool)
     );
+    // The retention sweep, on Graphile Worker's cron: one job per tick across
+    // every runner sharing the database, claimed by any process of this app
+    // that has retention set. Off unless it is.
+    const retentionSweepTask = worldRetentionSweepTask(config);
+    if (retentionPolicy) {
+      taskList[retentionSweepTask] = createRetentionSweepTask(
+        createClient(pool),
+        retentionPolicy,
+        resolveJobPrefix({ jobPrefix: config.jobPrefix })
+      );
+    }
 
     runner = await run({
       pgPool: pool,
@@ -1760,6 +1781,24 @@ export function createQueue(
       }),
       pollInterval: config.pollInterval ?? 500, // per worker; LISTEN/NOTIFY only wakes idle workers early
       taskList,
+      ...(retentionPolicy && {
+        parsedCronItems: parseCronItems([
+          {
+            task: retentionSweepTask,
+            match: RETENTION_SWEEP_CRON,
+            // Scopes the tick, which `_private_known_crontabs` records once
+            // for every runner sharing the database.
+            identifier: retentionSweepTask,
+            options: {
+              // A missed tick is not made up: the next sweep takes whatever
+              // is due by then.
+              backfillPeriod: 0,
+              // Failing again would only overlap the next tick's sweep.
+              maxAttempts: 1,
+            },
+          },
+        ]),
+      }),
     });
     // Graphile Worker only resets locks older than 4 hours. Release this
     // World's jobs (including spec 9 orchestrator and invoke executor jobs)
