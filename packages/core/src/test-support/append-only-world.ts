@@ -22,8 +22,11 @@ import {
   eventIdToSlot,
   IN_BAND_SEQ_AT_RUN_CREATION,
   type ListEventsParams,
+  type LockClosedCall,
+  type LockDecision,
   type LockHandoff,
   type LockKeyState,
+  lockEntryId,
   lockStateEventData,
   MAX_RATE_WAIT_MS,
   orchestratorRunIdOf,
@@ -201,6 +204,12 @@ export class AppendOnlyWorld {
    * second run.
    */
   readonly lockKeys: Map<string, LockKeyState>;
+  /**
+   * Each lock call's closed result, kept per call outside its key's state,
+   * as `world-local` keeps it with the run. Shared with every World that
+   * shares {@link lockKeys}: a write on a key can end another run's call.
+   */
+  readonly lockClosed: Map<string, LockClosedCall>;
   private readonly subscribers = new Set<{
     afterSlot: number;
     onEvent: (event: Event) => void;
@@ -402,6 +411,7 @@ export class AppendOnlyWorld {
     } = {}
   ) {
     this.lockKeys = options.lockStore ?? new Map();
+    this.lockClosed = closedStoreOf(this.lockKeys);
     this.maxEvents = options.maxEvents;
   }
 
@@ -625,6 +635,17 @@ export class AppendOnlyWorld {
     this.seqInBand += n;
   }
 
+  /** Persists a lock decision: the key's state and the calls it closed. */
+  private applyLock(key: string, decision: LockDecision<unknown>): void {
+    this.lockKeys.set(key, decision.state);
+    for (const closed of decision.closed) {
+      this.lockClosed.set(
+        lockEntryId(closed.runId, closed.correlationId),
+        closed
+      );
+    }
+  }
+
   /**
    * What a World that declares `locks` commits for a lock event (see
    * `WorldCapabilities.locks`), on the key state in {@link lockKeys}:
@@ -679,6 +700,7 @@ export class AppendOnlyWorld {
     };
     const keyState = (key: string) =>
       this.lockKeys.get(key) ?? emptyLockKeyState();
+    const closed = this.lockClosed.get(lockEntryId(runId, correlationId));
     if (eventType === 'lock_failed') {
       throw new WorkflowWorldError('lock_failed is written only by the World', {
         status: 400,
@@ -699,7 +721,7 @@ export class AppendOnlyWorld {
       // Decided against the key as it is now; applied only once accepted.
       const preview = decideLockAcquire(
         keyState(call.key),
-        { runId, correlationId, ...call, wake },
+        { runId, correlationId, ...call, wake, closed },
         Date.now()
       );
       const committed = lockStateEventData(call, preview.result);
@@ -716,7 +738,7 @@ export class AppendOnlyWorld {
           },
         } as Partial<Event>,
         decide: () => {
-          this.lockKeys.set(call.key, preview.state);
+          this.applyLock(call.key, preview);
           return preview.handoffs;
         },
       };
@@ -757,12 +779,12 @@ export class AppendOnlyWorld {
       }
       const decision = decideLockAcquire(
         keyState(call.key),
-        { runId, correlationId, ...call, wake },
+        { runId, correlationId, ...call, wake, closed },
         Date.now()
       );
       if (decision.result.status === 'queued') {
         // Nothing committed; the key's housekeeping still lands.
-        this.lockKeys.set(call.key, decision.state);
+        this.applyLock(call.key, decision);
         const retryAtMs = decision.result.retryAtMs;
         throw new TooEarlyError(
           `${correlationId} is still waiting for a slot`,
@@ -781,7 +803,7 @@ export class AppendOnlyWorld {
           eventData: { createdSlot: slot, ...committed.eventData },
         } as Partial<Event>,
         decide: () => {
-          this.lockKeys.set(call.key, decision.state);
+          this.applyLock(call.key, decision);
           return decision.handoffs;
         },
       };
@@ -790,7 +812,7 @@ export class AppendOnlyWorld {
     const token = eventData.fencingToken as number;
     const decision = decideLockRelease(
       keyState(call.key),
-      { runId, correlationId },
+      { runId, correlationId, closed },
       token,
       Date.now()
     );
@@ -807,7 +829,7 @@ export class AppendOnlyWorld {
         eventData: { fencingToken: token, ...result },
       } as Partial<Event>,
       decide: () => {
-        this.lockKeys.set(call.key, decision.state);
+        this.applyLock(call.key, decision);
         return decision.handoffs;
       },
     };
@@ -834,11 +856,15 @@ export class AppendOnlyWorld {
     for (const [correlationId, key] of calls) {
       const decision = decideLockClose(
         this.lockKeys.get(key) ?? emptyLockKeyState(),
-        { runId, correlationId },
+        {
+          runId,
+          correlationId,
+          closed: this.lockClosed.get(lockEntryId(runId, correlationId)),
+        },
         'reclaimed',
         Date.now()
       );
-      this.lockKeys.set(key, decision.state);
+      this.applyLock(key, decision);
       handoffs.push(...decision.handoffs);
     }
     return handoffs;
@@ -1781,4 +1807,20 @@ export class AppendOnlyWorld {
     }
     return world;
   }
+}
+
+/** The closed-call store kept beside a lock key store (shared with it). */
+const closedStores = new WeakMap<
+  Map<string, LockKeyState>,
+  Map<string, LockClosedCall>
+>();
+function closedStoreOf(
+  keys: Map<string, LockKeyState>
+): Map<string, LockClosedCall> {
+  let store = closedStores.get(keys);
+  if (!store) {
+    store = new Map();
+    closedStores.set(keys, store);
+  }
+  return store;
 }

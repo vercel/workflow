@@ -8,6 +8,8 @@ import {
   LOCK_GRANT_GRACE_MS,
   LOCK_NEAR_HEAD_BACKSTOP_MS,
   LOCK_RETRY_SLACK_MS,
+  type LockClosedCall,
+  type LockDecision,
   type LockKeyState,
   lockEntryId,
   lockGraceRanOut,
@@ -21,58 +23,80 @@ import {
 
 const T0 = 1_900_000_000_000;
 
-/** One key, driven call by call, as a World would. */
+/**
+ * One key, driven call by call, as a World would: the key's state, and each
+ * call's closed result kept beside it (per run), passed back on its writes.
+ */
 class Key {
   state: LockKeyState = emptyLockKeyState();
   handoffs: string[] = [];
+  readonly closed = new Map<string, LockClosedCall>();
 
-  acquire(run: string, now: number, concurrency = 1) {
-    const d = decideLockAcquire(
-      this.state,
-      {
-        runId: run,
-        correlationId: 'lock_1',
-        concurrency,
-        leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
-        wake: { workflowName: `wf_${run}` },
-      },
-      now
-    );
+  private apply<R>(d: LockDecision<R>): LockDecision<R> {
     this.state = d.state;
     this.handoffs.push(...d.handoffs.map((h) => h.runId));
+    for (const c of d.closed) {
+      this.closed.set(lockEntryId(c.runId, c.correlationId), c);
+    }
     return d;
+  }
+
+  private closedOf(run: string) {
+    return this.closed.get(lockEntryId(run, 'lock_1'));
+  }
+
+  acquire(run: string, now: number, concurrency = 1) {
+    return this.apply(
+      decideLockAcquire(
+        this.state,
+        {
+          runId: run,
+          correlationId: 'lock_1',
+          concurrency,
+          leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
+          wake: { workflowName: `wf_${run}` },
+          closed: this.closedOf(run),
+        },
+        now
+      )
+    );
   }
 
   release(run: string, now: number, token = this.token(run)) {
-    const d = decideLockRelease(
-      this.state,
-      { runId: run, correlationId: 'lock_1' },
-      token,
-      now
+    return this.apply(
+      decideLockRelease(
+        this.state,
+        { runId: run, correlationId: 'lock_1', closed: this.closedOf(run) },
+        token,
+        now
+      )
     );
-    this.state = d.state;
-    this.handoffs.push(...d.handoffs.map((h) => h.runId));
-    return d;
   }
 
   close(run: string, now: number) {
-    const d = decideLockClose(
-      this.state,
-      { runId: run, correlationId: 'lock_1' },
-      'reclaimed',
-      now
+    return this.apply(
+      decideLockClose(
+        this.state,
+        { runId: run, correlationId: 'lock_1', closed: this.closedOf(run) },
+        'reclaimed',
+        now
+      )
     );
-    this.state = d.state;
-    this.handoffs.push(...d.handoffs.map((h) => h.runId));
-    return d;
   }
 
   status(run: string) {
-    return this.state.entries[lockEntryId(run, 'lock_1')]?.status;
+    return (
+      this.state.entries[lockEntryId(run, 'lock_1')]?.status ??
+      (this.closedOf(run) ? 'closed' : undefined)
+    );
   }
 
   token(run: string) {
-    return this.state.entries[lockEntryId(run, 'lock_1')]?.fencingToken ?? -1;
+    return (
+      this.state.entries[lockEntryId(run, 'lock_1')]?.fencingToken ??
+      this.closedOf(run)?.fencingToken ??
+      -1
+    );
   }
 
   held() {
@@ -256,6 +280,86 @@ describe('decideLockRelease', () => {
     expect(key.release('a', T0 + 1, 99).result).toEqual({ notHeld: true });
     expect(key.release('nobody', T0 + 1, 1).result).toEqual({ notHeld: true });
     expect(key.held()).toBe(1);
+  });
+});
+
+describe('closed calls', () => {
+  it('leave the key state, which keeps only open calls and its counters', () => {
+    const key = new Key();
+    for (let i = 0; i < 50; i++) {
+      key.acquire(`r${i}`, T0 + i);
+      key.release(`r${i}`, T0 + i);
+    }
+    expect(key.state).toEqual({ lastToken: 50, lastSeq: 0, entries: {} });
+    expect(key.closed.size).toBe(50);
+    // Tokens still go up after every holder has left.
+    expect(key.acquire('next', T0 + 100).result).toMatchObject({
+      status: 'held',
+      fencingToken: 51,
+    });
+  });
+
+  it('answers a release long after another write expired the lease', () => {
+    const key = new Key();
+    key.acquire('a', T0);
+    const token = key.token('a');
+    key.acquire('b', T0);
+    // b's write, past a's lease, closes a and hands b the slot.
+    key.acquire('b', T0 + DEFAULT_LOCK_LEASE_MS);
+    expect(key.state.entries[lockEntryId('a', 'lock_1')]).toBeUndefined();
+    // Weeks later, a's run releases: its kept result answers.
+    const late = T0 + DEFAULT_LOCK_LEASE_MS + 30 * 24 * 60 * 60_000;
+    expect(key.release('a', late, token).result).toEqual({
+      released: false,
+      leaseExpired: true,
+    });
+    expect(key.release('a', late, token + 1).result).toEqual({
+      notHeld: true,
+    });
+  });
+
+  it('are moved out of a key state that still holds them', () => {
+    const legacy: LockKeyState = {
+      lastToken: 1,
+      lastSeq: 0,
+      entries: {
+        [lockEntryId('old', 'lock_1')]: {
+          runId: 'old',
+          correlationId: 'lock_1',
+          status: 'closed',
+          concurrency: 1,
+          leaseTtlMs: MIN_LOCK_LEASE_MS,
+          wake: {},
+          fencingToken: 1,
+          closedReason: 'released',
+          closedAtMs: T0,
+        },
+      },
+    };
+    const d = decideLockAcquire(
+      legacy,
+      {
+        runId: 'new',
+        correlationId: 'lock_1',
+        concurrency: 1,
+        leaseTtlMs: MIN_LOCK_LEASE_MS,
+        wake: {},
+      },
+      T0 + 1
+    );
+    expect(Object.keys(d.state.entries)).toEqual([
+      lockEntryId('new', 'lock_1'),
+    ]);
+    expect(d.closed).toEqual([
+      {
+        runId: 'old',
+        correlationId: 'lock_1',
+        reason: 'released',
+        fencingToken: 1,
+        closedAtMs: T0,
+      },
+    ]);
+    expect(d.result).toMatchObject({ status: 'held', fencingToken: 2 });
   });
 });
 
