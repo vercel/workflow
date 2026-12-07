@@ -187,8 +187,10 @@ describe.each(
       released: { released: true, leaseExpired: false },
     });
     // Nothing left held on the key.
-    const entries = Object.values(world.lockKeys.get('k1')!.entries);
-    expect(entries.map((e) => e.status)).toEqual(['closed']);
+    expect(world.lockKeys.get('k1')!.entries).toEqual({});
+    expect([...world.lockClosed.values()].map((c) => c.reason)).toEqual([
+      'released',
+    ]);
   }, 60_000);
 
   it('gives the lease as a Date of the workflow', async () => {
@@ -384,9 +386,9 @@ describe.each(
     expect(eventsOf(world, 'run_completed')).toHaveLength(1);
     expect(eventsOf(world, 'lock_released')).toHaveLength(0);
     expect(
-      store.get('kept')!.entries[
+      world.lockClosed.get(
         lockEntryId(runId, eventsOf(world, 'lock_acquired')[0]!.correlationId!)
-      ]!.closedReason
+      )?.reason
     ).toBe('reclaimed');
     // The terminal write's reclaim handed the slot on, and its waiter is woken.
     expect(
