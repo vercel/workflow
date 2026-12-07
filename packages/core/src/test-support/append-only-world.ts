@@ -1810,6 +1810,8 @@ export class AppendOnlyWorld {
 }
 
 /** The closed-call store kept beside a lock key store (shared with it). */
+// per-copy-ok: keyed on a test's own lock key store, which every World that
+// shares it reaches through this same test-support copy.
 const closedStores = new WeakMap<
   Map<string, LockKeyState>,
   Map<string, LockClosedCall>
