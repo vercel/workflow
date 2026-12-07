@@ -11,6 +11,7 @@ import {
   decideLockAcquire,
   decideLockRelease,
   emptyLockKeyState,
+  eventIdToSlot,
   type LockKeyState,
   lockEntryId,
   SPEC_VERSION_LOCKS,
@@ -179,8 +180,10 @@ describe.each(
       leaseTtlMs: 600_000,
       fencingToken: 1,
     });
+    // The release names the call's own lock_acquired by log slot.
     expect(dataOf(eventsOf(world, 'lock_released')[0])).toMatchObject({
       fencingToken: 1,
+      acquiredSlot: eventIdToSlot(acquired.eventId),
       released: true,
       leaseExpired: false,
     });
@@ -273,6 +276,14 @@ describe.each(
       fencingToken: 2,
       createdSlot: expect.any(Number),
     });
+    // Its release names the lock_acquired it claimed, not its lock_created.
+    expect(dataOf(eventsOf(world, 'lock_released')[0])).toMatchObject({
+      fencingToken: 2,
+      acquiredSlot: eventIdToSlot(acquired.eventId),
+    });
+    expect(eventIdToSlot(acquired.eventId)).not.toBe(
+      dataOf(acquired)?.createdSlot
+    );
     expect((await runResult(world)) as { token: number }).toMatchObject({
       token: 2,
     });

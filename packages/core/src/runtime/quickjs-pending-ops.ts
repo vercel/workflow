@@ -899,7 +899,12 @@ export async function dispatchPendingOps(params: {
               eventType: 'lock_released',
               specVersion: SPEC_VERSION_LOCKS,
               correlationId: release.correlationId,
-              eventData: { fencingToken: release.fencingToken },
+              eventData: {
+                fencingToken: release.fencingToken,
+                ...(release.acquiredSlot !== undefined && {
+                  acquiredSlot: release.acquiredSlot,
+                }),
+              },
             });
           } catch (err) {
             if (EntityConflictError.is(err)) {
