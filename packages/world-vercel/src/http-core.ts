@@ -512,7 +512,9 @@ export function inBandCounter(value: unknown): number | undefined {
  *     `lock-not-held` and `lock-call-unknown` (nothing was committed, so
  *     deliberately not a 409, which a caller reads as "already created"),
  *     the 400 in-band-only and `lock-requires-spec-11` refusals, and the
- *     retryable 503 `lock-store-contended`
+ *     retryable 503s `lock-store-contended` (the write lost every race on
+ *     the key) and `lock-store-throttled` (the World's lock store is busy),
+ *     which take the same path
  *
  * Returns the error rather than throwing so callers can `throw` it inside a
  * span helper or pass it through a `buildError` callback.

@@ -218,20 +218,13 @@ export const EVENT_RETRY_ELIGIBILITY = {
     retryable: true,
     reason: 'in-band fence → 412, or already-acquired guard → 409',
   },
-  // Lock calls are in-band only too, and refused by the fence the same way
-  // before the key's lock is touched.
-  lock_created: {
-    retryable: true,
-    reason: 'in-band fence → 412 before acquiring, no duplicate row or slot',
-  },
-  lock_acquired: {
-    retryable: true,
-    reason: 'in-band fence → 412, or already-acquired guard → 409',
-  },
-  lock_released: {
-    retryable: true,
-    reason: 'in-band fence → 412 before releasing, no duplicate row',
-  },
+  // Lock calls are written in-band only, and an in-band write never takes
+  // the transient retry (`isEligibleForTransientRetry` refuses it before it
+  // reads this table): its orchestrator replays and writes again under the
+  // fence instead. Listed so the table stays exhaustive.
+  lock_created: { retryable: false, reason: 'in-band only' },
+  lock_acquired: { retryable: false, reason: 'in-band only' },
+  lock_released: { retryable: false, reason: 'in-band only' },
   // True idempotency via a correlationId constraint that reuses the eventId.
   attr_set: {
     retryable: true,
