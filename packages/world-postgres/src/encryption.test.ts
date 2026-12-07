@@ -92,6 +92,20 @@ describe('createKeyListResolver', () => {
     expect(hex(await millis(runId))).toBe(hex(await resolve(runId)));
   });
 
+  it('reads an ISO from with an offset, or a bare date, as an absolute time', async () => {
+    const runId = runIdAt(T0);
+    const utc = createKeyListResolver([{ id: 'k1', from: T0, key: k1 }]);
+    for (const from of [
+      '2027-01-15',
+      '2027-01-15T00:00:00Z',
+      '2027-01-15T01:00:00+01:00',
+    ]) {
+      const resolver = createKeyListResolver([{ id: 'k1', from, key: k1 }]);
+      expect(hex(await resolver(runId))).toBe(hex(await utc(runId)));
+      expect(await resolver(runIdAt(T0 - 1))).toBeUndefined();
+    }
+  });
+
   it('stores IDs without a ULID time unencrypted', async () => {
     expect(await resolve('wrun_test')).toBeUndefined();
     expect(await resolve('not-a-run-id')).toBeUndefined();
@@ -104,6 +118,15 @@ describe('createKeyListResolver', () => {
       [{ id: 'k', from: T0, key: randomBytes(16).toString('base64') }],
     ],
     ['an invalid from', [{ id: 'k', from: 'soon', key: rootKey() }]],
+    // Read in each process's local timezone, so hosts would disagree
+    [
+      'a from without a timezone',
+      [{ id: 'k', from: '2027-01-15T00:00:00', key: rootKey() }],
+    ],
+    [
+      'a from in a non-ISO format',
+      [{ id: 'k', from: 'Jan 15 2027', key: rootKey() }],
+    ],
     ['a missing id', [{ from: T0, key: rootKey() }]],
     [
       'a duplicate id',

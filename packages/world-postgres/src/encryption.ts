@@ -8,8 +8,9 @@ export interface EncryptionKeyEntry {
   /** Names the entry in error messages. Unique within the list. */
   id: string;
   /**
-   * The first run creation time this entry applies to: an ISO 8601 string,
-   * a `Date`, or epoch milliseconds.
+   * The first run creation time this entry applies to: an ISO 8601 string
+   * with `Z` or a UTC offset (or a bare `YYYY-MM-DD` date, read as UTC), a
+   * `Date`, or epoch milliseconds.
    */
   from: string | Date | number;
   /**
@@ -38,6 +39,14 @@ interface ResolvedEntry {
 const ROOT_KEY_BYTES = 32;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const RUN_ID_PREFIX = 'wrun_';
+/**
+ * ISO 8601 times that mean the same instant in every process: a date-time
+ * with `Z` or an offset, or a bare date, which `Date.parse` reads as UTC. A
+ * date-time without either is read in the process's local timezone, so the
+ * same key list would map a run to different entries on different hosts.
+ */
+const ABSOLUTE_TIME =
+  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/i;
 
 /**
  * The HKDF `info` label for a run's key. Part of every stored ciphertext's
@@ -66,6 +75,11 @@ function parseRootKey(id: string, key: EncryptionKeyEntry['key']) {
 }
 
 function parseFrom(id: string, from: EncryptionKeyEntry['from']): number {
+  if (typeof from === 'string' && !ABSOLUTE_TIME.test(from)) {
+    throw invalid(
+      `entry ${JSON.stringify(id)}: from must be an ISO 8601 time with Z or a UTC offset, such as 2027-01-15T00:00:00Z`
+    );
+  }
   const time =
     from instanceof Date
       ? from.getTime()

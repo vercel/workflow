@@ -87,7 +87,8 @@ accordingly.
 To store them encrypted with Workflow's
 [end-to-end encryption](https://workflow-sdk.dev/docs/how-it-works/encryption),
 set `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` (or the `encryptionKeys` option) to a
-JSON list of root keys, each with the run creation time from which it applies:
+JSON list of root keys, each with the run creation time from which it applies
+(an ISO 8601 time with `Z` or a UTC offset):
 
 ```bash
 # Generate a root key with: openssl rand -base64 32
