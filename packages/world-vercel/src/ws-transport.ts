@@ -114,11 +114,45 @@ interface Connection {
   /** Rebuilds replies the server sent as parts. Per connection, since a
    *  frame's parts all travel on one socket. */
   parts: WsPartAssembler;
+  /** Timestamp of the most recent inbound frame (`message`, `ping`, or `pong`),
+   *  used to avoid redundant probes on an active socket. */
+  lastInboundAt: number;
+  /** Fires after {@link WS_PROBE_DELAY_MS} of silence while work is in flight
+   *  to send a control-frame ping. One timer per connection, shared by all
+   *  pending requests. */
+  probeTimer: ReturnType<typeof setTimeout> | null;
+  /** Monotonic per-connection counter assigning each liveness probe a unique
+   *  identity so a late write callback or timeout from a superseded ping cannot
+   *  overwrite or leak a timer belonging to a later probe. */
+  nextProbeId: number;
+  /** Identity of the currently active liveness probe (queued for write or
+   *  awaiting pong), or `null` when no probe is active. */
+  activeProbeId: number | null;
+  /** Fires {@link WS_PROBE_PONG_TIMEOUT_MS} after `ws.ping()` confirms the
+   *  ping frame was written if no inbound frame arrives, confirming a
+   *  black-holed TCP connection. */
+  probeDeadline: ReturnType<typeof setTimeout> | null;
 }
 
 /** Reserved reqId the server replies under when a frame was too malformed to
  *  recover a real one from. Client-issued ids start at 1 and only increase. */
 const MALFORMED_FRAME_REQ_ID = -1;
+
+/**
+ * How long a socket may sit completely silent while a request is in flight
+ * before the transport sends a WebSocket `ping` control frame to test whether
+ * the TCP connection is still alive. Healthy writes complete in tens of ms, so
+ * this timer never fires on the happy path.
+ */
+export const WS_PROBE_DELAY_MS = 10_000;
+
+/**
+ * How long to wait for a `pong` (or any other inbound frame) after sending a
+ * liveness probe ping before declaring the TCP connection half-open and
+ * terminating it. Together with {@link WS_PROBE_DELAY_MS}, a silently dropped
+ * connection fails in ~15s instead of waiting out the full 60s request timeout.
+ */
+export const WS_PROBE_PONG_TIMEOUT_MS = 5_000;
 
 // Bounded so a server that is down, or an upgrade being rejected outright,
 // can't become a hot reconnect loop. Once exhausted the transport goes quiet
@@ -263,10 +297,12 @@ class WsEventsTransport {
         // Back to back, in order: nothing else can be queued on the socket
         // between them because `send` only enqueues.
         for (const message of messages) conn.ws.send(message, onSent);
+        this.armLivenessProbe(conn, timeoutMs);
       });
       return { ...reply, requestParts: messages.length };
     } finally {
       if (deadline !== undefined) clearTimeout(deadline);
+      if (conn.pending.size === 0) this.clearProbeTimers(conn);
     }
   }
 
@@ -364,6 +400,7 @@ class WsEventsTransport {
     }
     const conn = this.connection;
     this.connection = null;
+    if (conn) this.clearProbeTimers(conn);
     this.closePushSubscribers(
       `world-vercel events WS channel for ${this.wsUrl} closed (${reason})`
     );
@@ -532,6 +569,11 @@ class WsEventsTransport {
                     `settled); dropping it.`
                 ),
             }),
+            lastInboundAt: Date.now(),
+            probeTimer: null,
+            nextProbeId: 1,
+            activeProbeId: null,
+            probeDeadline: null,
           };
         } catch (err) {
           clearTimeout(handshakeDeadline);
@@ -560,6 +602,7 @@ class WsEventsTransport {
         ws.on('open', () => {
           opened = true;
           clearTimeout(handshakeDeadline);
+          conn.lastInboundAt = Date.now();
           if (this.closed) {
             // Released while this handshake was in flight: `close()` could
             // only null out the connection it could see. Adopting this one now
@@ -579,7 +622,16 @@ class WsEventsTransport {
         });
 
         ws.on('message', (raw: Buffer) => {
+          this.noteInboundActivity(conn);
           this.handleMessage(conn, new Uint8Array(raw));
+        });
+
+        ws.on('ping', () => {
+          this.noteInboundActivity(conn);
+        });
+
+        ws.on('pong', () => {
+          this.noteInboundActivity(conn);
         });
 
         ws.on('error', (err) => {
@@ -599,6 +651,7 @@ class WsEventsTransport {
 
         ws.on('close', (code: number) => {
           clearTimeout(handshakeDeadline);
+          this.clearProbeTimers(conn);
           const wasActive = this.connection === conn;
           if (wasActive) this.connection = null;
 
@@ -837,23 +890,144 @@ class WsEventsTransport {
     conn.pending.clear();
   }
 
+  private clearProbeTimers(conn: Connection): void {
+    conn.activeProbeId = null;
+    if (conn.probeTimer !== null) {
+      clearTimeout(conn.probeTimer);
+      conn.probeTimer = null;
+    }
+    if (conn.probeDeadline !== null) {
+      clearTimeout(conn.probeDeadline);
+      conn.probeDeadline = null;
+    }
+  }
+
+  private noteInboundActivity(conn: Connection): void {
+    conn.lastInboundAt = Date.now();
+    const hadProbe = conn.activeProbeId !== null || conn.probeDeadline !== null;
+    conn.activeProbeId = null;
+    if (conn.probeDeadline !== null) {
+      clearTimeout(conn.probeDeadline);
+      conn.probeDeadline = null;
+    }
+    if (hadProbe && conn.pending.size > 0 && conn.probeTimer === null) {
+      this.scheduleLivenessProbe(conn, WS_PROBE_DELAY_MS);
+    }
+  }
+
+  private armLivenessProbe(conn: Connection, timeoutMs: number): void {
+    if (timeoutMs <= WS_PROBE_DELAY_MS) return;
+    if (
+      conn.probeTimer !== null ||
+      conn.activeProbeId !== null ||
+      conn.probeDeadline !== null
+    ) {
+      return;
+    }
+    this.scheduleLivenessProbe(conn, WS_PROBE_DELAY_MS);
+  }
+
+  private scheduleLivenessProbe(conn: Connection, delayMs: number): void {
+    const timer = setTimeout(() => {
+      conn.probeTimer = null;
+      if (conn.pending.size === 0 || this.connection !== conn) return;
+
+      const silentMs = Date.now() - conn.lastInboundAt;
+      if (silentMs < WS_PROBE_DELAY_MS) {
+        this.scheduleLivenessProbe(conn, WS_PROBE_DELAY_MS - silentMs);
+        return;
+      }
+
+      if (typeof conn.ws.ping !== 'function') return;
+
+      // Assign this probe a unique identity before calling `ping()`, and only
+      // start the 5s pong deadline once `ws` confirms the ping frame was
+      // written. Checking `probeId` in both the write callback and the timeout
+      // guarantees that a late callback from a superseded ping can neither arm
+      // nor overwrite a newer probe's timer.
+      const probeId = conn.nextProbeId++;
+      conn.activeProbeId = probeId;
+      try {
+        conn.ws.ping(undefined, undefined, (err?: Error) => {
+          this.onProbePingWritten(conn, probeId, err);
+        });
+      } catch (err) {
+        if (conn.activeProbeId !== probeId) return;
+        this.failConnection(
+          conn,
+          `workflow-server events WS keepalive probe to ${this.wsUrl} ` +
+            `failed: ${describeError(err)}`
+        );
+        this.close('keepalive probe failed');
+      }
+    }, delayMs);
+    timer.unref?.();
+    conn.probeTimer = timer;
+  }
+
+  private onProbePingWritten(
+    conn: Connection,
+    probeId: number,
+    err?: Error
+  ): void {
+    if (conn.activeProbeId !== probeId) return;
+    if (err) {
+      if (this.connection !== conn && conn.pending.size === 0) return;
+      this.failConnection(
+        conn,
+        `workflow-server events WS keepalive probe to ${this.wsUrl} ` +
+          `failed: ${describeError(err)}`
+      );
+      this.close('keepalive probe failed');
+      return;
+    }
+    if (conn.pending.size === 0 || this.connection !== conn) {
+      conn.activeProbeId = null;
+      return;
+    }
+    if (conn.probeDeadline !== null) {
+      clearTimeout(conn.probeDeadline);
+    }
+    const pongDeadline = setTimeout(() => {
+      if (conn.activeProbeId !== probeId) return;
+      conn.probeDeadline = null;
+      conn.activeProbeId = null;
+      if (conn.pending.size === 0 && this.connection !== conn) return;
+      this.failConnection(
+        conn,
+        `workflow-server events WS connection to ${this.wsUrl} ` +
+          `timed out after ${WS_PROBE_DELAY_MS + WS_PROBE_PONG_TIMEOUT_MS}ms ` +
+          `with no reply or keepalive pong`
+      );
+      this.close('keepalive probe timed out');
+    }, WS_PROBE_PONG_TIMEOUT_MS);
+    pongDeadline.unref?.();
+    conn.probeDeadline = pongDeadline;
+  }
+
   /**
    * Fail every waiter on `conn` and drop the socket, for a reply that can't be
-   * correlated to a caller, and for a request that outlived its deadline. The
-   * whole connection goes because each case says the stream itself is no longer
-   * understood; logging and moving on would leave the originating request in
-   * `pending` with nothing able to answer it until the server drains (~680s),
-   * well past the waiting invocation's `maxDuration`. The socket's own `close`
-   * handler does the teardown and schedules the reconnect; failing the waiters
-   * here is what makes callers see this diagnosis, not a bare close code.
+   * correlated to a caller, for a dead-socket probe timeout, and for a request
+   * that outlived its deadline. The whole connection goes because each case
+   * says the stream itself is no longer trustworthy; logging and moving on
+   * would leave the originating request in `pending` with nothing able to
+   * answer it until the server drains (~680s), well past the waiting
+   * invocation's `maxDuration`. Uses `terminate()` so a half-open socket is
+   * destroyed immediately instead of hanging on a close handshake that can
+   * never complete.
    */
   private failConnection(conn: Connection, message: string): void {
+    this.clearProbeTimers(conn);
     this.failAllPending(conn, new WsTransportError(message));
     if (this.connection === conn) {
       this.connection = null;
       this.closePushSubscribers(message);
     }
-    conn.ws.close();
+    if (typeof conn.ws.terminate === 'function') {
+      conn.ws.terminate();
+    } else {
+      conn.ws.close();
+    }
   }
 }
 

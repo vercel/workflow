@@ -34,6 +34,8 @@ import {
   resetWsEventsTransportsForTest,
   resolveWsTransport,
   toEventsWsUrl,
+  WS_PROBE_DELAY_MS,
+  WS_PROBE_PONG_TIMEOUT_MS,
 } from './ws-transport.js';
 
 type Listener = (...args: unknown[]) => void;
@@ -55,6 +57,14 @@ const { FakeWebSocket, sockets } = vi.hoisted(() => {
     /** Queued outcomes for upcoming `send` calls: an error fails that send,
      *  `undefined` lets it through. */
     readonly sendErrors: Array<Error | undefined> = [];
+    pings = 0;
+    pingError: Error | undefined;
+    /** When true, `ping()` immediately replies with a `'pong'` event once written. */
+    autoPong = false;
+    /** When true, `ping()` holds its write callback until `flushPingWrite()` is called. */
+    deferPingWrite = false;
+    private readonly pendingPingCallbacks: Array<(err?: Error) => void> = [];
+    terminated = false;
     private readonly listeners = new Map<string, Listener[]>();
 
     constructor(url: string, options?: { headers?: Record<string, string> }) {
@@ -84,6 +94,30 @@ const { FakeWebSocket, sockets } = vi.hoisted(() => {
       cb?.();
     }
 
+    ping(_data?: unknown, _mask?: boolean, cb?: (err?: Error) => void): void {
+      if (this.pingError) {
+        cb?.(this.pingError);
+        return;
+      }
+      this.pings++;
+      if (this.deferPingWrite) {
+        if (cb) this.pendingPingCallbacks.push(cb);
+        return;
+      }
+      cb?.();
+      if (this.autoPong) {
+        this.emit('pong');
+      }
+    }
+
+    flushPingWrite(err?: Error): void {
+      const cb = this.pendingPingCallbacks.shift();
+      cb?.(err);
+      if (!err && this.autoPong) {
+        this.emit('pong');
+      }
+    }
+
     close(code = 1000): void {
       if (this.readyState === FakeSocket.CLOSED) return;
       this.readyState = FakeSocket.CLOSED;
@@ -91,6 +125,7 @@ const { FakeWebSocket, sockets } = vi.hoisted(() => {
     }
 
     terminate(): void {
+      this.terminated = true;
       if (this.readyState === FakeSocket.CONNECTING) {
         this.failHandshake(new Error('terminated while connecting'));
         return;
@@ -723,7 +758,208 @@ describe('failures are never silent', () => {
     // A deadline left armed would later fail a connection the caller is long
     // done with — and on a reused socket, the unrelated writes riding it.
     await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1000);
+    expect(socket.pings).toBe(0);
     expect(loggedErrors()).not.toContain('timed out');
+  });
+
+  it('probes a silent socket and terminates it early when no pong arrives', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise, socket } = await connectAndSend(transport);
+    let settled = false;
+    void promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      }
+    );
+
+    // Before the probe delay elapses, no ping is sent and the request waits.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS - 1);
+    expect(socket.pings).toBe(0);
+    expect(settled).toBe(false);
+
+    // At the probe delay, one control-frame ping goes out.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(socket.pings).toBe(1);
+    expect(settled).toBe(false);
+
+    // With no pong before WS_PROBE_PONG_TIMEOUT_MS, the black-holed socket is
+    // terminated well before the 60s request deadline.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_PONG_TIMEOUT_MS);
+    await expect(promise).rejects.toThrow(
+      /timed out after .* with no reply or keepalive pong/
+    );
+    expect(socket.terminated).toBe(true);
+    expect(WS_PROBE_DELAY_MS + WS_PROBE_PONG_TIMEOUT_MS).toBeLessThan(
+      REQUEST_TIMEOUT_MS
+    );
+
+    // Evicts the channel so retries fall back to HTTP rather than reopening a
+    // socket on the same broken path.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sockets).toHaveLength(1);
+    expect(getWsEventsTransport(WS_URL, headers)).not.toBe(transport);
+  });
+
+  it('keeps waiting on a slow write when the server answers liveness probes', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise, socket } = await connectAndSend(transport);
+    socket.autoPong = true;
+
+    // Survives past the 15s probe window because pongs prove the TCP pipe is
+    // alive, even though the server write takes 25s.
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(socket.pings).toBe(2);
+    expect(socket.terminated).toBe(false);
+
+    socket.deliver(ackFrame(1));
+    await tick();
+    await expect(promise).resolves.toMatchObject({ meta: { reqId: 1 } });
+  });
+
+  it('still enforces REQUEST_TIMEOUT_MS if a server pongs forever without replying', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise, socket } = await connectAndSend(transport);
+    socket.autoPong = true;
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1);
+    await expect(promise).rejects.toThrow(
+      /timed out after 60000ms with no reply/
+    );
+    expect(socket.terminated).toBe(true);
+  });
+
+  it('fails and terminates the connection immediately if the probe ping fails', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise, socket } = await connectAndSend(transport);
+    socket.pingError = new Error('EPIPE');
+
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS);
+    await expect(promise).rejects.toThrow(/keepalive probe .* failed: EPIPE/);
+    expect(socket.terminated).toBe(true);
+  });
+
+  it('does not start the pong timer until ws confirms the ping was written', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise, socket } = await connectAndSend(transport);
+    socket.deferPingWrite = true;
+    let settled = false;
+    void promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      }
+    );
+
+    // At WS_PROBE_DELAY_MS the ping is queued behind a backpressured send.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS);
+    expect(socket.pings).toBe(1);
+
+    // Waiting longer than WS_PROBE_PONG_TIMEOUT_MS while the ping is still
+    // queued must NOT tear down the socket prematurely.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_PONG_TIMEOUT_MS * 2);
+    expect(settled).toBe(false);
+    expect(socket.terminated).toBe(false);
+    expect(socket.pings).toBe(1);
+
+    // Once ws confirms the ping frame was written, the 5s pong countdown begins.
+    socket.flushPingWrite();
+    await vi.advanceTimersByTimeAsync(WS_PROBE_PONG_TIMEOUT_MS - 1);
+    expect(settled).toBe(false);
+    expect(socket.terminated).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(promise).rejects.toThrow(
+      /timed out after .* with no reply or keepalive pong/
+    );
+    expect(socket.terminated).toBe(true);
+  });
+
+  it('shares one probe across concurrent requests and cleans up only when all settle', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise: first, socket } = await connectAndSend(transport);
+    const second = transport.request(eventFrame);
+    await tick();
+    expect(socket.sent).toHaveLength(2);
+
+    // Both requests share a single probe ping at WS_PROBE_DELAY_MS.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS);
+    expect(socket.pings).toBe(1);
+
+    // When the first request receives its reply, inbound activity clears the
+    // active pong deadline and re-arms the probe for the still-pending second
+    // request.
+    socket.deliver(ackFrame(1));
+    await tick();
+    await expect(first).resolves.toMatchObject({ meta: { reqId: 1 } });
+
+    // No failure during the old pong window, and no second probe yet.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_PONG_TIMEOUT_MS);
+    expect(socket.terminated).toBe(false);
+    expect(socket.pings).toBe(1);
+
+    // After a full WS_PROBE_DELAY_MS of silence since the first reply, the
+    // second request triggers a fresh probe and replies before pong timeout.
+    await vi.advanceTimersByTimeAsync(
+      WS_PROBE_DELAY_MS - WS_PROBE_PONG_TIMEOUT_MS
+    );
+    expect(socket.pings).toBe(2);
+
+    socket.deliver(ackFrame(2));
+    await tick();
+    await expect(second).resolves.toMatchObject({ meta: { reqId: 2 } });
+
+    // With all requests settled, probe timers are cleared and no further pings
+    // fire even across the full request timeout window.
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1000);
+    expect(socket.pings).toBe(2);
+    expect(socket.terminated).toBe(false);
+  });
+
+  it('ignores a stale probe write callback so it cannot arm a leaked timer for a later probe', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise: first, socket } = await connectAndSend(transport);
+    const second = transport.request(eventFrame);
+    socket.deferPingWrite = true;
+    await tick();
+    expect(socket.sent).toHaveLength(2);
+
+    // Ping A is queued at WS_PROBE_DELAY_MS; its write callback has not fired.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS);
+    expect(socket.pings).toBe(1);
+
+    // ACK 1 arrives while Ping A is still queued, clearing Ping A and arming
+    // the next probe window for Request 2.
+    socket.deliver(ackFrame(1));
+    await tick();
+    await expect(first).resolves.toMatchObject({ meta: { reqId: 1 } });
+
+    // Ping B is queued WS_PROBE_DELAY_MS later for Request 2.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS);
+    expect(socket.pings).toBe(2);
+
+    // Ping A's late write callback fires while Ping B is active, then Ping B's
+    // write callback fires. Without per-probe identity, Ping A would arm a
+    // pong timer that Ping B then overwrites and leaks.
+    socket.flushPingWrite();
+    socket.flushPingWrite();
+
+    // ACK 2 arrives before Ping B's pong deadline expires.
+    await vi.advanceTimersByTimeAsync(1_000);
+    socket.deliver(ackFrame(2));
+    await tick();
+    await expect(second).resolves.toMatchObject({ meta: { reqId: 2 } });
+
+    // Advancing past both pong deadlines and the full request timeout must
+    // leave the healthy socket open — no stale timer from Ping A may fire.
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1000);
+    expect(socket.terminated).toBe(false);
+    expect(socket.readyState).toBe(1);
+    expect(socket.pings).toBe(2);
   });
 
   it('logs a drain notice under DEBUG without settling in-flight work', async () => {
