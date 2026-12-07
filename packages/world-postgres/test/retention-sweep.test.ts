@@ -572,6 +572,127 @@ describe('retention sweep', () => {
       for (const [event, error] of refusals) {
         await expect(events.create(runId, event)).rejects.toThrow(error);
       }
+      // A late hook resume is dropped, as on a finished run, not retried.
+      const hookResume = {
+        eventType: 'hook_received',
+        correlationId: `hook_${ulid()}`,
+        eventData: { token: `token-${ulid()}`, payload: new Uint8Array([4]) },
+      } as const;
+      await expect(events.create(runId, hookResume)).rejects.toThrow(
+        RunExpiredError
+      );
+      await expect(
+        events.create(runId, hookResume, { resumeId: `resume-${ulid()}` })
+      ).rejects.toThrow(RunExpiredError);
+      // Closing a stream writes no EOF row for a deleted run either.
+      await streamer.streams.close(runId, `late-${runId}`);
+      expect(total(await rowCounts(runId))).toBe(0);
+    });
+
+    /** Until some backend waits on a lock while running `query` (a prefix). */
+    async function waitForLockWait(query: string): Promise<void> {
+      await waitFor(async () => {
+        const { rows } = await pool.query(
+          `SELECT count(*)::int AS n FROM pg_stat_activity
+            WHERE wait_event_type = 'Lock' AND query ILIKE $1`,
+          [`%${query}%`]
+        );
+        return rows[0].n > 0;
+      });
+    }
+
+    it('deletes the event of a step that settles while the sweep deletes its run', async () => {
+      const created = await events.create(null, {
+        eventType: 'run_created',
+        eventData: runInput,
+      });
+      const runId = created.run?.runId;
+      if (!runId) throw new Error('Expected run to be created');
+      await events.create(runId, { eventType: 'run_started' });
+      const stepId = `step_${ulid()}`;
+      await events.create(runId, {
+        eventType: 'step_created',
+        correlationId: stepId,
+        eventData: { stepName: 'a-step', input: new Uint8Array([1]) },
+      });
+      await events.create(runId, {
+        eventType: 'step_started',
+        correlationId: stepId,
+      });
+      // The run ends with its step still running (a `Promise.race` loser).
+      await events.create(runId, {
+        eventType: 'run_completed',
+        eventData: { output: new Uint8Array([2]) },
+      });
+      await pool.query(
+        `UPDATE workflow.workflow_runs
+            SET completed_at = now() - interval '2 days'
+          WHERE id = $1`,
+        [runId]
+      );
+
+      // The step settling: its row, then its event, in one transaction that
+      // does not lock the run. The event commits once the sweep is underway.
+      const late = await pool.connect();
+      let sweeping: ReturnType<typeof sweepRetention> | undefined;
+      try {
+        await late.query('BEGIN');
+        await late.query(
+          `UPDATE workflow.workflow_steps SET status = 'completed'
+            WHERE run_id = $1 AND step_id = $2`,
+          [runId, stepId]
+        );
+        sweeping = sweepRetention(
+          drizzle,
+          { metadataRetentionMs: DAY_MS },
+          'workflow_'
+        );
+        await waitForLockWait('workflow_steps');
+        await late.query(
+          `INSERT INTO workflow.workflow_events(id, type, correlation_id, run_id)
+           VALUES ($1, 'step_completed', $2, $3)`,
+          [`evnt_${ulid()}`, stepId, runId]
+        );
+        await late.query('COMMIT');
+      } finally {
+        late.release();
+      }
+      expect((await sweeping)?.runsDeleted).toBe(1);
+      expect(total(await rowCounts(runId))).toBe(0);
+    });
+
+    it('refuses a repeated cancel that waits on the sweep, leaving no event', async () => {
+      const { runId } = await seedRun({ finish: false });
+      await events.create(runId, { eventType: 'run_cancelled' });
+
+      // A sweep holding the run's lock, its events already deleted.
+      const sweep = await pool.connect();
+      let cancelling: Promise<unknown> | undefined;
+      try {
+        await sweep.query('BEGIN');
+        await sweep.query(
+          'SELECT id FROM workflow.workflow_runs WHERE id = $1 FOR UPDATE',
+          [runId]
+        );
+        await sweep.query(
+          'INSERT INTO workflow.workflow_swept_runs(run_id) VALUES ($1)',
+          [runId]
+        );
+        for (const [table, key] of RUN_TABLES) {
+          await sweep.query(
+            `DELETE FROM workflow.${table} WHERE "${key}" = $1`,
+            [runId]
+          );
+        }
+        cancelling = events
+          .create(runId, { eventType: 'run_cancelled' })
+          .catch((error: unknown) => error);
+        await waitForLockWait('workflow_runs');
+        await sweep.query('COMMIT');
+      } finally {
+        sweep.release();
+      }
+      expect(await cancelling).toBeInstanceOf(EntityConflictError);
       expect(total(await rowCounts(runId))).toBe(0);
     });
 

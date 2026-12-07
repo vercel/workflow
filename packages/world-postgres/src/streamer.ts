@@ -439,13 +439,17 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
    * writes that overlap without a gap keep that updater waiting. A deletion
    * never takes the stream lock, so the two locks cannot deadlock.
    *
+   * Without `skipIfRunDeleted` (`close()`, whose EOF row holds no data), the
+   * insert takes the same lock but ignores `expired_at`.
+   *
    * The retention sweep deletes a finished run's row instead (see
    * `deleteRunBatch` in retention-sweep.ts), under the same row lock, and
    * leaves a tombstone in the same transaction. An insert that waits on it
    * finds no row once it commits, which the insert reads as a run whose
-   * stream is written without one, so a write that inserted chunks for a
-   * missing run checks for the tombstone in a statement of its own, which
-   * sees the sweep's commit, and rolls back if there is one.
+   * stream is written without one, so every write that inserted chunks for
+   * a missing run, `close()` included, checks for the tombstone in a
+   * statement of its own, which sees the sweep's commit, and rolls back if
+   * there is one.
    *
    * `tla/StreamPurge.tla` models this interlock and the variants that break
    * it; `test/stream-deletion-race.test.ts` races it against real Postgres,
@@ -477,8 +481,7 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       // for the sweep, and then found no row while its snapshot predates the
       // tombstone. This one sees it.
       const written =
-        inserted &&
-        !(skipIfRunDeleted && !runExists && (await runWasSwept(client, runId)));
+        inserted && !(!runExists && (await runWasSwept(client, runId)));
       // Nothing written rolls back: a swept run's chunks were inserted above.
       await client.query(written ? 'COMMIT' : 'ROLLBACK');
       if (!written) {
@@ -572,25 +575,20 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       ? sql`COALESCE(${chunkIds[0]} > (SELECT id FROM head), true)`
       : sql`true`;
     // The run's row, read under its row lock: once, for both the insert's
-    // condition and whether the run was there at all.
-    const runRow = skipIfRunDeleted
-      ? sql`run_row AS (
-          SELECT r.expired_at FROM ${Schema.runs} r
-          WHERE r.id = ${runId}
-          FOR SHARE
-        ),`
-      : sql``;
+    // condition and whether the run was there at all. Read for every write,
+    // `close()` included: a swept run takes no chunk, not even an EOF.
     const runDataExists = skipIfRunDeleted
       ? sql`NOT COALESCE((SELECT expired_at IS NOT NULL FROM run_row), false)`
-      : sql`true`;
-    const runExists = skipIfRunDeleted
-      ? sql`EXISTS (SELECT 1 FROM run_row)`
       : sql`true`;
     return sql`
       WITH head AS (
         SELECT max(id) AS id FROM ${streams} WHERE stream_id = ${name}
       ),
-      ${runRow}
+      run_row AS (
+        SELECT r.expired_at FROM ${Schema.runs} r
+        WHERE r.id = ${runId}
+        FOR SHARE
+      ),
       ins AS (
         INSERT INTO ${streams} (id, stream_id, run_id, data, eof)
         SELECT v.id, v.stream_id, v.run_id, v.data, v.eof
@@ -608,7 +606,7 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       SELECT
         (SELECT id FROM head) AS head,
         (SELECT count(*) FROM notified)::int AS inserted,
-        ${runExists} AS run_exists`;
+        EXISTS (SELECT 1 FROM run_row) AS run_exists`;
   };
 
   /**

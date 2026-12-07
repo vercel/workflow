@@ -218,10 +218,15 @@ export async function sweepRetention(
         jobPrefix,
         batchSize
       );
+      let deleted = 0;
       for (const runId of runIds) {
-        if (await deleteRunData(drizzle, runId)) result.dataDeleted++;
+        if (await deleteRunData(drizzle, runId)) deleted++;
       }
-      return runIds.length;
+      result.dataDeleted += deleted;
+      // A run whose deletion a deadlock undid (see `deleteRunData`) is still
+      // due: counting it would select the same batch again at once, until
+      // the deadline. A short batch ends the sweep; the next tick retries.
+      return deleted;
     });
     if (!result.complete) return result;
   }
@@ -375,11 +380,20 @@ async function deleteRunBatch(
       // Every table keyed by run is indexed on `run_id` (or leads its
       // primary key with it). Stream chunks written before migration 0003
       // have no `run_id` and are not reached.
-      await tx.delete(events).where(inArray(events.runId, runIds));
-      await tx.delete(eventSlots).where(inArray(eventSlots.runId, runIds));
+      //
+      // Steps, hooks and waits before events: a late write to a finished
+      // run (a step settling after its run ended) updates its step, hook or
+      // wait row and then inserts its event, in one transaction, without
+      // locking the run. Deleting the entity rows first waits for such a
+      // write and lets the events deletion, a later statement under READ
+      // COMMITTED, see its event; a write that comes after finds its row
+      // gone and is refused. Deleting events first would miss an event
+      // committed after that statement, and leave it behind with its data.
       await tx.delete(steps).where(inArray(steps.runId, runIds));
       await tx.delete(hooks).where(inArray(hooks.runId, runIds));
       await tx.delete(waits).where(inArray(waits.runId, runIds));
+      await tx.delete(events).where(inArray(events.runId, runIds));
+      await tx.delete(eventSlots).where(inArray(eventSlots.runId, runIds));
       await tx.delete(streams).where(inArray(streams.runId, runIds));
       await tx.delete(invocations).where(inArray(invocations.runId, runIds));
       await tx.delete(snapshots).where(inArray(snapshots.runId, runIds));
@@ -391,7 +405,7 @@ async function deleteRunBatch(
         .where(inArray(runDeliveryLeases.runId, runIds));
       await tx.delete(runs).where(inArray(runs.runId, runIds));
       return runIds.length;
-    });
+    }, SWEEP_TRANSACTION);
   } catch (error) {
     // Postgres fails a transaction it picks to break a deadlock (a late write
     // to one of these runs, holding a child row, waiting for the run's lock).
@@ -400,6 +414,14 @@ async function deleteRunBatch(
     throw error;
   }
 }
+
+/**
+ * Isolation for `deleteRunBatch`, set rather than left to the database
+ * default: each deletion has to see what committed while an earlier one
+ * waited on a row lock, which a REPEATABLE READ or SERIALIZABLE snapshot,
+ * taken at the first statement, would not (as for `purgeRunUserData`).
+ */
+const SWEEP_TRANSACTION = { isolationLevel: 'read committed' } as const;
 
 /**
  * The retention sweep's Graphile task handler (see `retentionSweepTask`).

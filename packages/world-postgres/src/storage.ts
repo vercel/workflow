@@ -1095,15 +1095,16 @@ function parseErrorJson(_errorJson: string | null): SerializedData | null {
 /**
  * The error for an event on a run the retention sweep deleted. The sweep
  * only deletes terminal runs, so this throws what the same event gets on a
- * terminal run: `RunExpiredError` for `run_started` and a bare
- * `step_started` (the runtime exits without retrying), and
- * `EntityConflictError` for transitions, attributes and anything that
- * creates a step, hook or wait.
+ * terminal run: `RunExpiredError` for `run_started`, a bare `step_started`
+ * and `hook_received` (the runtime drops the message instead of retrying
+ * it), and `EntityConflictError` for transitions, attributes and anything
+ * that creates a step, hook or wait.
  */
 function sweptRunError(runId: string, data: AnyEventRequest): Error {
   const message = `Workflow run "${runId}" was deleted by retention`;
   if (
     data.eventType === 'run_started' ||
+    data.eventType === 'hook_received' ||
     (data.eventType === 'step_started' && !isChildEntityCreationEvent(data))
   ) {
     return new RunExpiredError(message);
@@ -2370,22 +2371,28 @@ function createUnfencedEventsStorage(
           data.eventType === 'run_cancelled' &&
           currentRun.status === 'cancelled'
         ) {
-          // Get full run for return value
-          const [fullRun] = await drizzle
-            .select()
-            .from(Schema.runs)
-            .where(eq(Schema.runs.runId, effectiveRunId))
-            .limit(1);
-
-          // Create the event (still record it)
-          const value = await insertEventRow(drizzle, {
-            runId: effectiveRunId,
-            eventId: await getEventId(),
-            correlationId: data.correlationId,
-            eventType: data.eventType,
-            eventData: 'eventData' in data ? data.eventData : undefined,
-            specVersion: effectiveSpecVersion,
-          });
+          // The event is recorded under the run's row lock, held until it
+          // commits: the retention sweep, which deletes a finished run with
+          // its events, skips a run whose row is locked, and a cancel that
+          // waits for a sweep finds no run once it commits. Without the lock
+          // the event could commit after the sweep deleted the run's events.
+          const { fullRun, value } = await drizzle.transaction(async (tx) => {
+            const [fullRun] = await tx
+              .select()
+              .from(Schema.runs)
+              .where(eq(Schema.runs.runId, effectiveRunId))
+              .for('share');
+            if (!fullRun) throw sweptRunError(effectiveRunId, data);
+            const value = await insertEventRow(tx, {
+              runId: effectiveRunId,
+              eventId: await getEventId(tx),
+              correlationId: data.correlationId,
+              eventType: data.eventType,
+              eventData: 'eventData' in data ? data.eventData : undefined,
+              specVersion: effectiveSpecVersion,
+            });
+            return { fullRun, value };
+          }, SLOT_INSERT_TRANSACTION);
 
           if (!value) {
             throw new EntityConflictError(
@@ -2401,7 +2408,7 @@ function createUnfencedEventsStorage(
           const resolveData = params?.resolveData ?? 'all';
           return {
             event: stripEventDataRefs(parsed, resolveData),
-            run: fullRun ? deserializeRunError(compact(fullRun)) : undefined,
+            run: deserializeRunError(compact(fullRun)),
           };
         }
 
