@@ -620,7 +620,7 @@ export function createEventsStorage(
     const recorded = store.getLockCall(run.runId, correlationId);
     if (recorded) {
       for (const field of ['key', 'concurrency', 'leaseTtlMs'] as const) {
-        if (recorded[field] !== undefined && recorded[field] !== call[field]) {
+        if (recorded[field] !== call[field]) {
           throw lockRefusal(
             `Lock call "${correlationId}" was created with another ${field}`,
             LOCK_REFUSAL_CODES.REQUEST_MISMATCH

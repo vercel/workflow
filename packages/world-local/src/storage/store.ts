@@ -59,8 +59,8 @@ interface LockCallRow {
   correlation_id: string;
   key: string;
   tag: string;
-  concurrency: number | null;
-  lease_ttl_ms: number | null;
+  concurrency: number;
+  lease_ttl_ms: number;
   closed_reason: string | null;
   fencing_token: number | null;
   closed_at_ms: number | null;
@@ -71,9 +71,9 @@ export interface StoredLockCall {
   correlationId: string;
   key: string;
   tag: string;
-  /** What the call asked for (absent on a call recorded before it was kept). */
-  concurrency?: number;
-  leaseTtlMs?: number;
+  /** What the call asked for. */
+  concurrency: number;
+  leaseTtlMs: number;
   /** How the call ended, once it did. */
   closed?: LockClosedCall;
 }
@@ -83,8 +83,8 @@ function storedLockCall(runId: string, row: LockCallRow): StoredLockCall {
     correlationId: row.correlation_id,
     key: row.key,
     tag: row.tag,
-    ...(row.concurrency !== null && { concurrency: row.concurrency }),
-    ...(row.lease_ttl_ms !== null && { leaseTtlMs: row.lease_ttl_ms }),
+    concurrency: row.concurrency,
+    leaseTtlMs: row.lease_ttl_ms,
     ...(row.closed_reason !== null && {
       closed: {
         runId,
