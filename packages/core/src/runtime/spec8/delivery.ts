@@ -139,6 +139,7 @@ import {
   reportedDivergenceEventIds,
 } from '../replay-recovery-reporter.js';
 import { resumeTimingForMessage } from '../resume-latency.js';
+import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
 import {
@@ -2933,6 +2934,11 @@ async function runDelivery(
           isQuickJS: false,
         });
       }
+      maybeWarnRepeatedRetryExhaustion({
+        runId,
+        workflowName,
+        events: eventLog.events,
+      });
 
       // Latency telemetry: judge TTFS eligibility against the
       // invocation's first snapshot. Waits completed above

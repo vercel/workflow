@@ -45,6 +45,7 @@ function createStorage(
   drizzle: Drizzle,
   runStatusListener: RunStatusListener,
   jobPrefix: string,
+  appPrefix: string,
   purgeTask: string,
   runEventsFeed: RunEventsFeed,
   rateLimitScope: string
@@ -54,6 +55,7 @@ function createStorage(
     events: withTransportErrors(
       createEventsStorage(drizzle, {
         jobPrefix,
+        appPrefix,
         purgeTask,
         runEventsFeed,
         rateLimitScope,
@@ -150,12 +152,15 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     drizzle,
     runStatusListener,
     jobPrefix,
+    // The app a run belongs to, whichever deployment created it: the scope
+    // of the retention sweep.
+    resolveJobPrefix({ jobPrefix: config.jobPrefix }),
     worldPurgeTask(config),
     runEventsFeed,
     // Rate limit keys are shared by every deployment of this app (its base
     // `jobPrefix`, without the deployment), as on the Vercel World, where a
     // key is shared by the project's deployments in one environment.
-    resolveJobPrefix(config, undefined)
+    resolveJobPrefix({ jobPrefix: config.jobPrefix })
   );
   const streamer = createStreamer(pool, drizzle);
 

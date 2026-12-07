@@ -262,6 +262,8 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | `encryptionKeys` | `{ id: string; from: string \| Date \| number; key: string \| Uint8Array \| null }[]` | `process.env.WORKFLOW_POSTGRES_ENCRYPTION_KEYS`, or unset: no encryption | Root keys for end-to-end encryption. Each run uses the newest entry whose `from` is at or before its creation time and derives its own key with HKDF; runs created before the oldest entry, or under a `null` key, are stored unencrypted. See [Data at rest](#data-at-rest). |
 | `getEncryptionKeyForRun` | `(runId: string, context?: { deploymentId?: string }) => Promise<Uint8Array \| undefined>` | Not applicable | Resolves a run's 32-byte key for key schemes `encryptionKeys` doesn't cover. Every process must return the same key for a run. Can't be combined with `encryptionKeys` or `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`. |
 | `jobLockStaleSeconds` | `number` | `process.env.WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`, or unset: renew every delivery and release only spec 9 run-lease jobs of renewing holders after 300 s | Seconds a running delivery's job lock may go unrenewed before another process redelivers any of this World's jobs. `0` turns renewal and the release of stale locks off. `30` is a good value when more than one process shares the database. See [Crash recovery](#crash-recovery). |
+| `dataRetentionDays` | `number` | `process.env.WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`, or unset: kept | Days after a run finishes until its data is deleted. See [Data retention](#data-retention). |
+| `metadataRetentionDays` | `number` | `process.env.WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`, or unset: kept | Days after a run finishes until the run and all its rows are deleted. See [Data retention](#data-retention). |
 
 ## Environment variables
 
@@ -279,6 +281,8 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | `WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS` | Maximum Hook minimum retention in days | `30` |
 | `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` | JSON list of `{ "id", "from", "key" }` root keys (base64, 32 bytes) for end-to-end encryption; see [Data at rest](#data-at-rest) | unset (no encryption) |
 | `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS` | Seconds a running delivery's job lock may go unrenewed before another process redelivers the job; `0` disables | unset: 300 s, spec 9 run-lease jobs only |
+| `WORKFLOW_POSTGRES_DATA_RETENTION_DAYS` | Days after a run finishes until its data is deleted; the run is kept and reads back as expired | unset (kept) |
+| `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS` | Days after a run finishes until the run and all its rows are deleted | unset (kept) |
 
 Every option you leave out of `createWorld()` falls back to its environment variable, and an option you pass wins over it, so a module that passes only `getEncryptionKeyForRun` keeps the deployment's job prefix, deployment ID and `WORKFLOW_POSTGRES_SKIP_WORKERS`. When `pool` is omitted, `maxPoolSize` precedence is: `createWorld({ maxPoolSize })`, then `WORKFLOW_POSTGRES_MAX_POOL_SIZE`, then the `pg.Pool` default.
 
@@ -376,10 +380,35 @@ would read every converted value shifted.
 
 ### Data retention
 
-Postgres World does not yet perform general workflow-run cleanup. After a
-retained Hook's run ends and its deadline passes, reads treat the Hook as absent
-and its token can be reused. If the token is never reused, the expired
-`workflow_hooks` row remains.
+Finished runs are kept until you turn retention on. Each of these is off by
+default and counts from when the run finished:
+
+- `WORKFLOW_POSTGRES_DATA_RETENTION_DAYS` (`dataRetentionDays`): deletes the
+  run's data the way `experimental_retention: 0` does at finish. Payloads are
+  cleared, the VM snapshot is deleted and `expired_at` is set; the rows stay.
+- `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS` (`metadataRetentionDays`):
+  deletes the run and every row of it. A run with a hook whose token is still
+  retained is kept until that retention ends.
+
+A sweep (`src/retention-sweep.ts`) enforces them every 5 minutes on Graphile
+Worker's cron, which adds one job per tick for every process sharing the
+database. Any process of the app with workers and retention set claims it, so
+set the same values on all of them. Each app sweeps only the runs stamped with
+its job prefix, and runs with no prefix. A deleted run leaves a tombstone in
+`workflow_swept_runs`, so that a start still queued for it cannot create it
+again and a stream producer still open cannot write to it. Tombstones are
+kept: a pinned deployment's queued jobs can arrive whenever its workers come
+back. Each is the run's ID and a timestamp. Earlier versions don't check
+tombstones, so turn metadata retention on only once every process of the app
+runs this version, including the workers kept for older pinned deployments.
+Migration 0035 adds the app stamp, the tombstone
+table and the two partial indexes on `workflow_runs.completed_at` the sweep
+scans; on a large table, build the indexes with `CREATE INDEX CONCURRENTLY`
+first, as the migration describes.
+
+After a retained Hook's run ends and its deadline passes, reads treat the Hook
+as absent and its token can be reused. Without metadata retention, the expired
+`workflow_hooks` row remains until the token is reused.
 
 ## Kubernetes
 
