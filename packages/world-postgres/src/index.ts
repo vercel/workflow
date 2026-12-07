@@ -174,7 +174,7 @@ export function createWorld(
     }),
     capabilities,
     ...storage,
-    ...streamer,
+    streams: withTransportErrors(streamer.streams),
     ...queue,
     ...(config.streamFlushIntervalMs !== undefined && {
       streamFlushIntervalMs: config.streamFlushIntervalMs,
