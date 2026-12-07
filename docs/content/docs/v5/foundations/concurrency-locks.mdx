@@ -158,7 +158,7 @@ A lock decides which runs hold a slot, but it can't stop work that is already ru
 - **A holder whose lease ran out** may still be working when the next call takes its slot.
 - **A run cancelled while a step runs** gives its slots back when the run ends, but the step can run on until it finishes.
 
-When the resource must never see two holders at once, pass `slot.fencingToken` to it and have it refuse a token lower than the last one it accepted. Tokens are unique per key and increase with each slot the key hands out, so a stale holder has a lower one than the holder after it. Under very heavy concurrency on one key, slots handed out within a few hundred milliseconds of each other can get their tokens in either order.
+When the resource must never see two holders at once, pass `slot.fencingToken` to it and have it refuse a token lower than the last one it accepted. Tokens are unique per key and increase with each slot the key hands out, so a stale holder has a lower one than the holder after it. Under very heavy concurrency on one key, slots handed out close together can get their tokens in either order.
 
 A token is a large number: it is exact as a JavaScript `number`, but it doesn't fit a 32-bit integer, so the resource that stores it needs a 64-bit integer column, such as Postgres `bigint`:
 

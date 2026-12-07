@@ -27,8 +27,8 @@ export interface LockSlot {
   readonly concurrency: number;
   /**
    * Unique per key, and increasing with each slot the key hands out (under
-   * very heavy concurrency on one key, slots handed out within a few hundred
-   * milliseconds of each other can get theirs in either order). Pass it to a
+   * very heavy concurrency on one key, slots handed out close together can
+   * get theirs in either order). Pass it to a
    * resource that must never see two holders at once (a database row, an
    * upstream API), so it can refuse a stale holder: one whose lease ran out,
    * or whose run was cancelled while a step still ran.
