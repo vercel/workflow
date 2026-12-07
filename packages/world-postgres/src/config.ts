@@ -1,17 +1,22 @@
 import type { Pool } from 'pg';
+import type {
+  EncryptionKeyEntry,
+  GetEncryptionKeyForRun,
+} from './encryption.js';
 
 type PgConnectionConfig =
   | { connectionString: string; maxPoolSize?: number; pool?: undefined }
   | { pool: Pool; connectionString?: undefined; maxPoolSize?: undefined };
 
-export type PostgresWorldConfig = PgConnectionConfig & {
+type PostgresWorldSettings = {
   /**
    * Prefix of the Graphile Worker tasks this World enqueues to and claims
    * from (`${jobPrefix}flows`). Apps sharing a database keep their jobs apart
    * by using distinct prefixes. Each run is stamped with the prefix of the
    * World that created it, and `start()` re-enqueues only the active runs
    * stamped with this World's prefix (plus unstamped runs, created before
-   * the stamp existed). Defaults to `workflow_`.
+   * the stamp existed). Defaults to WORKFLOW_POSTGRES_JOB_PREFIX, then
+   * `workflow_`.
    */
   jobPrefix?: string;
   /**
@@ -42,8 +47,12 @@ export type PostgresWorldConfig = PgConnectionConfig & {
    * defaults to WORKFLOW_QUEUE_NAMESPACE env var if not provided.
    */
   namespace?: string;
+  /** Concurrent jobs per process. Defaults to WORKFLOW_POSTGRES_WORKER_CONCURRENCY, then 50. */
   queueConcurrency?: number;
-  /** Milliseconds between idle job fetches per worker. Defaults to 500. */
+  /**
+   * Milliseconds between idle job fetches per worker. Defaults to
+   * WORKFLOW_POSTGRES_POLL_INTERVAL_MS, then 500.
+   */
   pollInterval?: number;
   /**
    * Run no workers in this process. `start()` still prepares the queue, so
@@ -54,11 +63,13 @@ export type PostgresWorldConfig = PgConnectionConfig & {
    * deployment ID stays pending. A run this process created but didn't get
    * to enqueue is recovered the next time such a process starts. Use it for
    * processes that should send work but not execute it, such as those far
-   * from the database. Defaults to false. The package's default createWorld()
-   * configuration enables it when WORKFLOW_POSTGRES_SKIP_WORKERS is `1`.
+   * from the database. Defaults to WORKFLOW_POSTGRES_SKIP_WORKERS being `1`.
    */
   skipWorkers?: boolean;
-  /** Enable experimental invoke() delivery with one Graphile execution queue per run. */
+  /**
+   * Enable experimental invoke() delivery with one Graphile execution queue
+   * per run. Defaults to WORKFLOW_POSTGRES_INVOKE being `1`.
+   */
   enableInvoke?: boolean;
   /**
    * Seconds a running delivery's Graphile job lock may go unrenewed before
@@ -81,8 +92,7 @@ export type PostgresWorldConfig = PgConnectionConfig & {
   /**
    * Whether the application coordinates shutdown instead of Graphile Worker
    * responding automatically. The application must await world.close().
-   * Defaults to false. The package's default createWorld() configuration
-   * enables it when WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN is `1`.
+   * Defaults to WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN being `1`.
    */
   applicationManagedShutdown?: boolean;
   /**
@@ -109,11 +119,49 @@ export type PostgresWorldConfig = PgConnectionConfig & {
    */
   metadataRetentionDays?: number;
   /**
+   * Root keys for end-to-end encryption of workflow payloads (inputs, return
+   * values, errors, hook payloads and metadata, and stream chunks). Each run
+   * uses the newest entry whose `from` is at or before the run's creation
+   * time, and derives its own key from that entry's root key with HKDF. Runs
+   * created before the oldest entry, or under an entry with a `null` key, are
+   * stored unencrypted, so a new entry's `from` has to be later than the time
+   * every process sharing the database has loaded it.
+   *
+   * Defaults to WORKFLOW_POSTGRES_ENCRYPTION_KEYS, a JSON array of
+   * `{ "id", "from", "key" }` entries with base64 keys, `createWorld()` throws on a malformed list.
+   * Can't be combined with `getEncryptionKeyForRun`.
+   */
+  encryptionKeys?: EncryptionKeyEntry[];
+  /**
+   * Resolves each run's 32-byte encryption key, or `undefined` to store the
+   * run unencrypted, for key schemes `encryptionKeys` doesn't cover. Every
+   * process must return the same key for a run, and the runtime calls it on
+   * every delivery, so cache any I/O it does. Errors fail the operation that
+   * needed the key. Can't be combined with `encryptionKeys` or
+   * WORKFLOW_POSTGRES_ENCRYPTION_KEYS.
+   */
+  getEncryptionKeyForRun?: GetEncryptionKeyForRun;
+  /**
    * Override the flush interval (in ms) for buffered stream writes.
    * Default is 10ms. Set to 0 for immediate flushing.
    */
   streamFlushIntervalMs?: number;
 };
+
+/** A World configuration with every option resolved. */
+export type PostgresWorldConfig = PgConnectionConfig & PostgresWorldSettings;
+
+type PgConnectionOptions =
+  | { connectionString?: string; maxPoolSize?: number; pool?: undefined }
+  | { pool: Pool; connectionString?: undefined; maxPoolSize?: undefined };
+
+/**
+ * What `createWorld()` accepts. Every option left out falls back to its
+ * environment variable (`connectionString` to WORKFLOW_POSTGRES_URL, then
+ * DATABASE_URL), so passing one option keeps the rest of the deployment's
+ * configuration.
+ */
+export type PostgresWorldOptions = PgConnectionOptions & PostgresWorldSettings;
 
 const DEFAULT_JOB_PREFIX = 'workflow_';
 
