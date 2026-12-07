@@ -125,7 +125,7 @@ export function createWorld(
     // Rate limit keys are shared by every deployment of this app (its base
     // `jobPrefix`, without the deployment), as on the Vercel World, where a
     // key is shared by the project's deployments in one environment.
-    resolveJobPrefix(config, undefined)
+    resolveJobPrefix({ jobPrefix: config.jobPrefix })
   );
   const streamer = createStreamer(pool, drizzle);
 
