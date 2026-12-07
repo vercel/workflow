@@ -612,4 +612,49 @@ describe('performBulkCancel attribute filter', () => {
     expect(world.runs.list).not.toHaveBeenCalled();
     expect(cancelMany).not.toHaveBeenCalled();
   });
+
+  it('treats an empty attributes object as unset', async () => {
+    const cancelMany = vi.fn(cancelAll);
+    const localWorld = makeWorld({
+      runs: [{ runId: 'r1', workflowName: 'wf', status: 'running' }],
+      cancelMany,
+    });
+    const { logger, errors } = makeLogger();
+
+    const localOutcome = await performBulkCancel({
+      world: localWorld,
+      status: 'running',
+      attributes: {},
+      limit: 50,
+      confirm: true,
+      logger,
+    });
+
+    expect(localOutcome.exitCode).toBe(0);
+    expect(errors).toEqual([]);
+    expect(cancelMany).toHaveBeenCalledTimes(1);
+
+    const analyticsWorld = makeWorld({
+      analyticsWindowStart: '2026-08-03T00:00:00.000Z',
+      runs: [{ runId: 'r1', workflowName: 'wf', status: 'running' }],
+      cancelMany: cancelAll,
+    });
+    const analyticsOutcome = await performBulkCancel({
+      world: analyticsWorld,
+      status: 'running',
+      attributes: {},
+      limit: 50,
+      confirm: true,
+      logger: makeLogger().logger,
+    });
+
+    expect(analyticsOutcome.exitCode).toBe(0);
+    const listings = (analyticsWorld.analytics?.runs.list as any).mock.calls
+      .map((c: [{ pagination?: { limit?: number } }]) => c[0])
+      .filter(
+        (c: { pagination?: { limit?: number } }) => c.pagination?.limit !== 1
+      );
+    expect(listings).toHaveLength(1);
+    expect('attributes' in listings[0]).toBe(false);
+  });
 });

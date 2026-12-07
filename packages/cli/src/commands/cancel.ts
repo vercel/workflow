@@ -103,20 +103,49 @@ export default class Cancel extends BaseCommand {
     const { flags, args } = await this.parse(Cancel);
     this.backend = flags.backend;
 
-    // Parse `--attribute` before any backend setup, so a malformed pair names
-    // the flag instead of costing an auth and project lookup first.
+    // Validate flags before any backend setup, so invalid arguments fail fast
+    // instead of costing an auth and project lookup first. Scope is checked
+    // before syntax so `cancel <run-id> --attribute bad` reports the conflict,
+    // matching `inspect`.
+    if (args.runId && flags.attribute?.length) {
+      logger.error(
+        '--attribute filters a bulk cancel; `workflow cancel <run-id>` already names one run. Drop the flag or the ID.'
+      );
+      process.exit(1);
+      return;
+    }
+
     let attributes: Record<string, string> | undefined;
     try {
       attributes = parseAttributeFilters(flags.attribute);
     } catch (error) {
       logger.error((error as Error).message);
       process.exit(1);
+      return;
     }
-    if (args.runId && attributes) {
-      logger.error(
-        '--attribute filters a bulk cancel; `workflow cancel <run-id>` already names one run. Drop the flag or the ID.'
-      );
-      process.exit(1);
+
+    const limit = flags.limit ?? 50;
+    if (!args.runId) {
+      // Bulk mode requires at least one filter
+      if (!flags.status && !flags.workflowName && !attributes) {
+        logger.error(
+          'Provide a run ID or use --status/--workflowName/--attribute to bulk cancel.\n' +
+            'Examples:\n' +
+            '  workflow cancel <run-id>\n' +
+            '  workflow cancel --status=running\n' +
+            '  workflow cancel --status=running --workflowName=myWorkflow\n' +
+            '  workflow cancel --attribute campaignRunId=cmp_123'
+        );
+        process.exit(1);
+        return;
+      }
+
+      const limitError = validateBulkCancelLimit(limit);
+      if (limitError) {
+        logger.error(limitError);
+        process.exit(1);
+        return;
+      }
     }
 
     const world = await setupCliWorld(flags, this.config.version);
@@ -133,26 +162,6 @@ export default class Cancel extends BaseCommand {
       });
       logger.log(chalk.green(`Cancelled run ${args.runId}`));
       return;
-    }
-
-    // Bulk mode requires at least one filter
-    if (!flags.status && !flags.workflowName && !attributes) {
-      logger.error(
-        'Provide a run ID or use --status/--workflowName/--attribute to bulk cancel.\n' +
-          'Examples:\n' +
-          '  workflow cancel <run-id>\n' +
-          '  workflow cancel --status=running\n' +
-          '  workflow cancel --status=running --workflowName=myWorkflow\n' +
-          '  workflow cancel --attribute campaignRunId=cmp_123'
-      );
-      process.exit(1);
-    }
-
-    const limit = flags.limit ?? 50;
-    const limitError = validateBulkCancelLimit(limit);
-    if (limitError) {
-      logger.error(limitError);
-      process.exit(1);
     }
 
     const status = flags.status

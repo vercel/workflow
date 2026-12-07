@@ -169,6 +169,68 @@ async function resolvePlanWindow(
     : undefined;
 }
 
+interface CancelRunRow {
+  runId: string;
+  workflowName: string;
+  status: WorkflowRunStatus;
+  startedAt?: Date | string | null;
+}
+
+/**
+ * Merge per-status pages round-robin so a full page of running runs cannot
+ * crowd pending runs (which do not have a `startedAt` timestamp) out of every
+ * batch. Preserves each page's backend order and dedupes by `runId` in case a
+ * run changes status while the pages are fetched.
+ */
+function mergeStatusPages(
+  pages: ReadonlyArray<{ data: ReadonlyArray<CancelRunRow>; hasMore: boolean }>,
+  limit: number
+): { data: CancelRunRow[]; hasMore: boolean } {
+  const merged: CancelRunRow[] = [];
+  const seenRunIds = new Set<string>();
+  const maxPageLength = Math.max(0, ...pages.map((page) => page.data.length));
+  for (let index = 0; index < maxPageLength; index++) {
+    for (const page of pages) {
+      const run = page.data[index];
+      if (run && !seenRunIds.has(run.runId)) {
+        seenRunIds.add(run.runId);
+        merged.push(run);
+      }
+    }
+  }
+  return {
+    data: merged.slice(0, limit),
+    hasMore: pages.some((page) => page.hasMore) || merged.length > limit,
+  };
+}
+
+function formatCancelRunsTable(runs: ReadonlyArray<CancelRunRow>): string {
+  const table = new Table();
+  for (const run of runs) {
+    const shortName =
+      parseWorkflowName(run.workflowName)?.shortName || run.workflowName;
+    table.cell('runId', run.runId);
+    table.cell('workflow', chalk.blueBright(shortName));
+    table.cell('status', run.status);
+    table.cell(
+      'startedAt',
+      run.startedAt ? new Date(run.startedAt).toISOString() : '-'
+    );
+    table.newRow();
+  }
+  return table.toString();
+}
+
+async function confirmBulkCancel(
+  confirm: boolean,
+  runCount: number,
+  promptConfirm: BulkCancelParams['promptConfirm']
+): Promise<boolean> {
+  if (confirm) return true;
+  if (!promptConfirm) return false;
+  return promptConfirm(`Cancel ${runCount} run${runCount === 1 ? '' : 's'}?`);
+}
+
 /**
  * Fetch matching runs (up to `limit`), confirm, and cancel them in a single
  * bulk operation. Prints a table of what will be cancelled, rerun guidance
@@ -200,11 +262,13 @@ export async function performBulkCancel(
   // the same terminal page forever. The list API takes a single status, so
   // fan out across the target statuses and merge the pages below.
   const analytics = world.analytics;
+  const activeAttributes =
+    attributes && Object.keys(attributes).length > 0 ? attributes : undefined;
 
   // Storage listings have no attribute index. `inspect runs` can warn and
   // list unfiltered, but a cancel that dropped the filter would cancel runs
   // the caller never selected, so refuse instead.
-  if (attributes && !analytics) {
+  if (activeAttributes && !analytics) {
     logger.error(
       '--attribute requires a backend with the analytics read path; this backend does not provide one, so nothing was cancelled.'
     );
@@ -240,45 +304,14 @@ export async function performBulkCancel(
     return analytics.runs.list({
       status: pageStatus,
       workflowName,
-      ...(attributes ? { attributes } : {}),
+      ...(activeAttributes ? { attributes: activeAttributes } : {}),
       ...(listingWindow ?? {}),
       pagination: { limit },
     });
   };
 
   const pages = await Promise.all(targetStatuses.map(fetchPage));
-
-  // Merge the per-status pages round-robin so a full page of running runs
-  // cannot crowd pending runs (which do not have a startedAt timestamp) out
-  // of every batch. Preserve each page's backend order and dedupe by runId in
-  // case a run changes status while the pages are fetched.
-  const projectedPages = pages.map((page) =>
-    page.data.map((run) => ({
-      runId: run.runId,
-      workflowName: run.workflowName,
-      status: run.status,
-      startedAt: run.startedAt,
-    }))
-  );
-  const merged: (typeof projectedPages)[number][number][] = [];
-  const seenRunIds = new Set<string>();
-  const maxPageLength = Math.max(
-    0,
-    ...projectedPages.map((page) => page.length)
-  );
-  for (let index = 0; index < maxPageLength; index++) {
-    for (const page of projectedPages) {
-      const run = page[index];
-      if (run && !seenRunIds.has(run.runId)) {
-        seenRunIds.add(run.runId);
-        merged.push(run);
-      }
-    }
-  }
-  const runs = {
-    data: merged.slice(0, limit),
-    hasMore: pages.some((page) => page.hasMore) || merged.length > limit,
-  };
+  const runs = mergeStatusPages(pages, limit);
 
   if (runs.data.length === 0) {
     logger.warn('No matching runs found.');
@@ -286,37 +319,17 @@ export async function performBulkCancel(
   }
 
   // Display what will be cancelled.
-  const table = new Table();
-  for (const run of runs.data) {
-    const shortName =
-      parseWorkflowName(run.workflowName)?.shortName || run.workflowName;
-    table.cell('runId', run.runId);
-    table.cell('workflow', chalk.blueBright(shortName));
-    table.cell('status', run.status);
-    table.cell(
-      'startedAt',
-      run.startedAt ? new Date(run.startedAt).toISOString() : '-'
-    );
-    table.newRow();
-  }
   logger.log(`\nFound ${chalk.bold(runs.data.length)} runs to cancel:\n`);
-  logger.log(table.toString());
+  logger.log(formatCancelRunsTable(runs.data));
 
   if (runs.hasMore) {
     logger.warn(HAS_MORE_GUIDANCE);
   }
 
   // Confirm unless --confirm/-y.
-  if (!confirm) {
-    const confirmed = promptConfirm
-      ? await promptConfirm(
-          `Cancel ${runs.data.length} run${runs.data.length === 1 ? '' : 's'}?`
-        )
-      : false;
-    if (!confirmed) {
-      logger.log('Aborted.');
-      return { exitCode: 0 };
-    }
+  if (!(await confirmBulkCancel(confirm, runs.data.length, promptConfirm))) {
+    logger.log('Aborted.');
+    return { exitCode: 0 };
   }
 
   // One bulk operation: a single backend request on Vercel, or bounded
