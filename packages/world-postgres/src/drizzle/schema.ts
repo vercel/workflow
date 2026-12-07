@@ -1,6 +1,7 @@
 import {
   type Event,
   type Hook,
+  type LockClosedReason,
   type LockKeyState,
   type SerializedData,
   type StartHook,
@@ -318,8 +319,8 @@ export const rateLimits = schema.table(
 );
 
 /**
- * `experimental_lock()`: each key's whole `LockKeyState` (holders, queue,
- * last fencing token), per app (`scope`, as for {@link rateLimits}). Decided
+ * `experimental_lock()`: each key's `LockKeyState` (its open calls, queue
+ * place counter and last fencing token), per app (`scope`, as for {@link rateLimits}). Decided
  * in the lock write's transaction, under this row's lock (see `lockKeyRow`
  * in locks.ts). Never deleted, so a key's fencing tokens only ever go up.
  */
@@ -334,9 +335,12 @@ export const lockKeys = schema.table(
 );
 
 /**
- * Which key each `experimental_lock()` call of a run is on, written with the
- * call's `lock_created`, so the run's end closes every one of them (reclaim)
- * and a later lock write of the call finds its key.
+ * Which key each `experimental_lock()` call of a run is on and what it asked
+ * for, written with the call's `lock_created`, so the run's end closes every
+ * one of them (reclaim) and a later lock write of the call finds its key.
+ * Once the call ended, how (`closedReason`, `fencingToken`, `closedAtMs`):
+ * kept here, with the call, rather than in the key's state, so a retry or a
+ * late release still finds it however busy the key has been since.
  */
 export const lockCalls = schema.table(
   'workflow_lock_calls',
@@ -345,6 +349,11 @@ export const lockCalls = schema.table(
     correlationId: varchar('correlation_id').notNull(),
     scope: varchar('scope').notNull(),
     key: varchar('key').notNull(),
+    concurrency: integer('concurrency'),
+    leaseTtlMs: bigint('lease_ttl_ms', { mode: 'number' }),
+    closedReason: varchar('closed_reason').$type<LockClosedReason>(),
+    fencingToken: bigint('fencing_token', { mode: 'number' }),
+    closedAtMs: bigint('closed_at_ms', { mode: 'number' }),
   },
   (tb) => [primaryKey({ columns: [tb.runId, tb.correlationId] })]
 );
