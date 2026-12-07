@@ -5913,6 +5913,9 @@ export const spec9Orchestrator: Orchestrator = {
         },
         { requestId, ...slotSnapshotParams(loaded.events) }
       );
+      // A writer of its own, with no delivery to wake the runs the World
+      // handed this run's lock slots to on the write: woken here.
+      await publishLockHandoffWakes(world, runId, written?.lockHandoffs);
       return { run: written?.run };
     } catch (err) {
       if (OrchestratorSupersededError.is(err)) return 'superseded';
