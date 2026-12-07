@@ -33,6 +33,41 @@ export function rethrowIfRuntimeError(error: unknown): void {
 }
 
 /**
+ * The brand on an `experimental_lock()` slot's `release` function, on both
+ * engines (`slotOf` in `workflow/lock.ts`, `__lockSlot` in
+ * `quickjs-runtime.ts`), so a serialization failure on a slot can say what
+ * the value was. A registered symbol, the same in every realm.
+ */
+export const LOCK_SLOT_BRAND = '@workflow/core//LockSlot';
+
+/** The name of the error the QuickJS codec throws on a slot. */
+export const LOCK_SLOT_NOT_SERIALIZABLE = 'LockSlotNotSerializableError';
+
+/** What a slot that would leave its run is told. */
+export const LOCK_SLOT_SERIALIZATION_MESSAGE =
+  'a lock slot from experimental_lock() cannot leave its workflow run';
+
+/** Why a slot cannot be serialized, and what to do instead. */
+export const LOCK_SLOT_SERIALIZATION_HINT =
+  'Keep the slot in the workflow and release it there. Return or pass its fencingToken, key or leaseExpiresAt instead.';
+
+/** Whether a serialization failure was on a lock slot. */
+function isLockSlotFailure(error: unknown): boolean {
+  if (error instanceof Error && error.name === LOCK_SLOT_NOT_SERIALIZABLE) {
+    return true;
+  }
+  const cause = error instanceof Error ? error.cause : undefined;
+  if (cause !== undefined && cause !== error && isLockSlotFailure(cause)) {
+    return true;
+  }
+  return (
+    error instanceof DevalueError &&
+    typeof error.value === 'function' &&
+    Object.hasOwn(error.value, Symbol.for(LOCK_SLOT_BRAND))
+  );
+}
+
+/**
  * Format a serialization error with context about what failed.
  * Extracts path, value, and reason from devalue's DevalueError when available.
  * Logs the problematic value to the console for better debugging.
@@ -47,6 +82,12 @@ export function formatSerializationError(
   let message = `Failed to serialize ${context}`;
   if (error instanceof DevalueError && error.path) {
     message += ` at path "${error.path}"`;
+  }
+  if (isLockSlotFailure(error)) {
+    return {
+      message: `${message}: ${LOCK_SLOT_SERIALIZATION_MESSAGE}`,
+      hint: LOCK_SLOT_SERIALIZATION_HINT,
+    };
   }
   // Workflow can serialize a much richer set than the devalue defaults:
   // classes registered via `WORKFLOW_SERIALIZE`, FatalError / RetryableError
