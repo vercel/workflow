@@ -21,6 +21,7 @@ interface RecordedBundle {
 const combinedBundles: RecordedBundle[] = [];
 const webhookBundles: string[] = [];
 const manifestDirs: string[] = [];
+const inlineEntryDirs: string[] = [];
 
 /**
  * A stand-in for the pieces of `@workflow/builders` the Next builder reaches
@@ -64,6 +65,16 @@ function createBuildersStub(): typeof import('@workflow/builders') {
 
     protected async createWebhookBundle({ outfile }: { outfile: string }) {
       webhookBundles.push(outfile);
+    }
+
+    protected async createInlineWorkflowEntries({
+      outDir,
+    }: {
+      outDir: string;
+    }) {
+      inlineEntryDirs.push(outDir);
+      await mkdir(outDir, { recursive: true });
+      await writeFile(join(outDir, 'manifest.json'), '{}');
     }
 
     protected async createManifest({
@@ -139,8 +150,10 @@ describe('NextBuilder route prefix', () => {
     combinedBundles.length = 0;
     webhookBundles.length = 0;
     manifestDirs.length = 0;
+    inlineEntryDirs.length = 0;
     // `writeFunctionsConfig` is a no-op in development.
     vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('WORKFLOW_INLINE_DELIVERY', undefined);
   });
 
   afterEach(() => {
@@ -148,6 +161,35 @@ describe('NextBuilder route prefix', () => {
     for (const workingDir of workingDirs.splice(0)) {
       rmSync(workingDir, { recursive: true, force: true });
     }
+  });
+
+  it.each([
+    undefined,
+    '0',
+    'true',
+    '1',
+  ])('only generates inline entries when opted in (%s)', async (value) => {
+    vi.stubEnv('WORKFLOW_INLINE_DELIVERY', value);
+    const workingDir = await buildProject();
+    const inlineDir = join(
+      workingDir,
+      'app/.well-known/workflow/v1/flow/inline'
+    );
+    expect(inlineEntryDirs).toEqual(value === '1' ? [inlineDir] : []);
+    expect(existsSync(join(inlineDir, 'manifest.json'))).toBe(value === '1');
+  });
+
+  it('removes generated inline code when rebuilding after opting out', async () => {
+    vi.stubEnv('WORKFLOW_INLINE_DELIVERY', '1');
+    const workingDir = await buildProject();
+    const inlineDir = join(
+      workingDir,
+      'app/.well-known/workflow/v1/flow/inline'
+    );
+    expect(existsSync(inlineDir)).toBe(true);
+    vi.stubEnv('WORKFLOW_INLINE_DELIVERY', undefined);
+    await build(workingDir);
+    expect(existsSync(inlineDir)).toBe(false);
   });
 
   it('emits the routes, function config and manifest at the app root by default', async () => {

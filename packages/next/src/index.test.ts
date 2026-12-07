@@ -66,6 +66,7 @@ describe('withWorkflow builder config', () => {
     WORKFLOW_LOCAL_DATA_DIR: process.env.WORKFLOW_LOCAL_DATA_DIR,
     WORKFLOW_NEXT_PRIVATE_BUILT: process.env.WORKFLOW_NEXT_PRIVATE_BUILT,
     WORKFLOW_TARGET_WORLD: process.env.WORKFLOW_TARGET_WORLD,
+    WORKFLOW_INLINE_DELIVERY: process.env.WORKFLOW_INLINE_DELIVERY,
   };
 
   beforeEach(() => {
@@ -82,6 +83,7 @@ describe('withWorkflow builder config', () => {
     delete process.env.WORKFLOW_LOCAL_DATA_DIR;
     delete process.env.WORKFLOW_NEXT_PRIVATE_BUILT;
     delete process.env.WORKFLOW_TARGET_WORLD;
+    delete process.env.WORKFLOW_INLINE_DELIVERY;
     delete (globalThis as Record<symbol, unknown>)[
       Symbol.for('@workflow/next/workflowBuilds')
     ];
@@ -102,6 +104,49 @@ describe('withWorkflow builder config', () => {
       } else {
         process.env[key] = value;
       }
+    }
+  });
+
+  it.each([
+    undefined,
+    '',
+    '0',
+    'false',
+    'true',
+    '1',
+  ])('only adds inline imports to production loaders when opted in (%s)', async (value) => {
+    const projectDir = mkdtempSync(join(realTmpDir, 'workflow-next-inline-'));
+    mkdirSync(join(projectDir, 'app'));
+    process.chdir(projectDir);
+    try {
+      if (value !== undefined) process.env.WORKFLOW_INLINE_DELIVERY = value;
+      const config = await withWorkflow({})('phase-production-build', {
+        defaultConfig: {},
+      });
+      const loaders = config.turbopack?.rules?.['*.ts']?.loaders;
+      const webpackConfig = config.webpack?.(
+        { module: { rules: [] } },
+        {} as never
+      );
+      if (value === '1') {
+        const inlineManifest = join(
+          projectDir,
+          'app/.well-known/workflow/v1/flow/inline/manifest.json'
+        );
+        expect(loaders).toEqual([
+          expect.objectContaining({ options: { inlineManifest } }),
+        ]);
+        expect(webpackConfig.module.rules).toContainEqual(
+          expect.objectContaining({ options: { inlineManifest } })
+        );
+      } else {
+        expect(loaders).toEqual([expect.any(String)]);
+        expect(webpackConfig.module.rules[0]).not.toHaveProperty('options');
+      }
+    } finally {
+      // Windows cannot remove the process's current working directory.
+      process.chdir(originalCwd);
+      rmSync(projectDir, { recursive: true, force: true });
     }
   });
 

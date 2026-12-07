@@ -73,6 +73,7 @@ import {
   getReplayTimeoutMs,
   isQuickJSBaselineSnapshotEnabled,
 } from './constants.js';
+import { noteInlineStepReference } from './inline-delivery-context.js';
 import {
   quickjsExtensions,
   quickjsWasiVersion,
@@ -1719,6 +1720,25 @@ function getBaselineEntry(
 }
 
 /**
+ * Prepares what a QuickJS run of `workflowCode` would prepare on its first
+ * use in this process, into the same caches: the compiled QuickJS modules,
+ * and the bundle's baseline snapshot when snapshots are on. Deterministic and
+ * free of run state (the baseline is hydrated with a fixed clock and
+ * placeholder host functions), so it can run before a held message is known
+ * to be this process's (see `InlinePrewarm`). @internal
+ */
+export async function prewarmQuickJS(
+  workflowCode: string,
+  workflowId: string
+): Promise<void> {
+  if (isQuickJSBaselineSnapshotEnabled()) {
+    await getBaselineEntry(workflowCode, workflowId);
+  } else {
+    await getCompiledAssets();
+  }
+}
+
+/**
  * Continue a monotonic ULID sequence from a persisted last value:
  * re-implements the `ulid` package's same-timestamp step (Crockford
  * base32 +1 on the 16-char random part, carrying left; the 10-char time
@@ -2162,7 +2182,7 @@ export async function startQuickJSWorkflow(
       // so a follow-up save can export it again (see makeLiveSession's
       // snapshot()).
       const serdeRoot = adoptSerdeRoot(vm, restoredMeta.serdeRootPtr);
-      const serde = createQuickJSSerde(vm, serdeRoot);
+      const serde = createQuickJSSerde(vm, serdeRoot, noteInlineStepReference);
 
       // Re-register every host callback from the shared list — host
       // functions are referenced from the WASM heap by name and the
@@ -2312,7 +2332,7 @@ export async function startQuickJSWorkflow(
     baselineSnapshot && baselineSerdeRootPtr !== undefined
       ? adoptSerdeRoot(vm, baselineSerdeRootPtr)
       : captureSerdeRoot(vm);
-  const serde = createQuickJSSerde(vm, serdeRoot);
+  const serde = createQuickJSSerde(vm, serdeRoot, noteInlineStepReference);
 
   // Any throw between here and the terminal paths (which dispose the VM
   // inside checkWorkflowState / extractError before RETURNING) would leak

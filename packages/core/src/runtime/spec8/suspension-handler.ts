@@ -20,7 +20,6 @@ import {
   type WorkflowRun,
   type World,
 } from '@workflow/world';
-
 import type {
   AttributeInvocationQueueItem,
   HookInvocationQueueItem,
@@ -29,13 +28,11 @@ import type {
   WorkflowSuspension,
 } from '../../global.js';
 import { runtimeLogger } from '../../logger.js';
-
 import {
   dehydrateStepArguments,
   dehydrateStepError,
 } from '../../serialization.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
-
 import type { PendingQueueDrain } from '../../workflow.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import type { SuspensionSerializationBlocker } from '../delivery.js';
@@ -53,6 +50,7 @@ import {
 } from '../helpers.js';
 import { isWorldValidationFailure } from '../hook-creation.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import { requireInlineStep } from '../inline-delivery-context.js';
 import { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
 import { settlePhase, startSuspensionHookWrites } from '../suspension-hooks.js';
 import { unserializableStepInputPlaceholder } from '../unserializable-step.js';
@@ -407,6 +405,9 @@ export async function handleSuspension({
   inFlightStepCorrelationIds,
 }: SuspensionHandlerParams): Promise<SuspensionHandlerResult> {
   const runId = run.runId;
+  for (const item of suspension.items) {
+    requireInlineStep(item.type === 'step' ? item.stepName : undefined);
+  }
 
   // Every recent forced creation in the loaded log may still owe its victim a
   // wake (the invocation that created it may have died before publishing), so
@@ -444,10 +445,15 @@ export async function handleSuspension({
   // that commits after replay recovered. All suspension events are
   // non-run_created events on this run's `runId`.
   const reporter = replayRecoveryReporter ?? ReplayRecoveryReporter.inert();
-  const createEvent = (data: CreateEventRequest, params?: CreateEventParams) =>
-    reporter.withEventCreate(params, (p) =>
+  const createEvent = (
+    data: CreateEventRequest,
+    params?: CreateEventParams
+  ) => {
+    requireInlineStep();
+    return reporter.withEventCreate(params, (p) =>
       world.events.create(runId, data, p)
     );
+  };
   // Adds the optimistic-concurrency guard when the caller supplied a loaded
   // event log; without one it creates directly (callers with no replay
   // snapshot, e.g. tests). A stale (412) rejection propagates to the caller,
@@ -1312,6 +1318,7 @@ export async function handleSuspension({
           const batchPostSentAtMs = Date.now();
           eventWrites++;
           // biome-ignore lint/style/noNonNullAssertion: batchFanoutEligible implies presence
+          requireInlineStep();
           const { results } = await world.events.createBatch!(
             runId,
             chunk.map((entry) => ({

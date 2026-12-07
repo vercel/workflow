@@ -275,6 +275,17 @@ export async function POST(request: Request) {
 
 See [Run idempotency](/docs/foundations/idempotency#run-idempotency) for the full pattern, including how the workflow claims the token with `hook.getConflict()` and how concurrent starts converge on one active owner.
 
+### Where the woken delivery runs
+
+With `WORKFLOW_INLINE_DELIVERY=1` at build time and runtime, `resumeHook()` can run the orchestrator delivery it wakes in the calling route on Vercel, under the same conditions as [`start()`](/docs/api-reference/workflow-api/start#where-the-first-delivery-runs). Without the opt-in, the wake is queued as usual. It also queues when the run belongs to another deployment or region, or when its orchestrator is already running in another delivery (on a single-orchestrator run, that delivery picks up the resume). Setting `WORKFLOW_INLINE_DELIVERY=0` at runtime disables inline delivery in an opted-in build.
+
+The originating request shares one eligible inline delivery attempt across all
+`start()` and `resumeHook()` calls. Concurrent calls compete for it; later calls
+queue even after the claimed attempt's hold is refused or fails, or its delivery
+finishes. Calls from a step or an orchestrator delivery, including lifecycle
+callbacks, always queue, as do calls without a stable host request context.
+This limit keeps request-level observability tied to one `workflowRunId`.
+
 ## Related functions
 
 - [`getHookByToken()`](/docs/api-reference/workflow-api/get-hook-by-token): Get hook details before resuming.

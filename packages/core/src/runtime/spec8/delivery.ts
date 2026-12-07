@@ -15,6 +15,7 @@
  * Read the relevant one before changing that behaviour, and update it in the
  * same change.
  */
+
 import assert from 'node:assert/strict';
 import { types } from 'node:util';
 import {
@@ -44,14 +45,12 @@ import {
   type WorkflowInvokePayload,
   type WorkflowRun,
 } from '@workflow/world';
-
 import { decodeTime } from 'ulid';
 import {
   classifyRunError,
   isRetryableWorldError,
   isWorldContractError,
 } from '../../classify-error.js';
-
 import {
   type StepInvocationQueueItem,
   WorkflowSuspension,
@@ -130,9 +129,15 @@ import {
   stepDispatchIdempotencyKey,
 } from '../helpers.js';
 import {
+  needsInlineHandoff,
+  requireInlineStep,
+} from '../inline-delivery-context.js';
+import { currentInlineDelivery } from '../inline-orchestrator.js';
+import {
   type OutOfBandObservation,
   observeOutOfBandWriters,
 } from '../out-of-band-observation.js';
+import { maybeQuickJSEngine, quickJSEngine } from '../quickjs-loader.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
 import {
   ReplayRecoveryReporter,
@@ -876,6 +881,14 @@ async function runDelivery(
         : undefined
     );
     return undefined;
+  };
+
+  /** Leave the original held message retryable if its start did not commit. */
+  const handoffInlineToFlow = async () => {
+    await runReadyBarrier;
+    // A turbo start's original payload must not become a new attempt-1
+    // message after partial progress: the continuation must load the log.
+    return await reinvoke(0);
   };
 
   // Precondition (412) recovery: how many times this invocation
@@ -2676,9 +2689,18 @@ async function runDelivery(
         // (~1.3 MB decoded at module scope). Loading it here
         // keeps that out of node-engine deployments entirely,
         // so only the opt-in path pays, on first dispatch.
-        const { runWorkflowWithQuickJS } = await import(
-          './quickjs-entrypoint.js'
-        );
+        // Only an inline delivery can lack the engine (the flow route always
+        // has it): hand the message back, and the queue delivers it to the
+        // flow route. A resume cannot always tell a run's engine before it
+        // sends (see `decideInline`).
+        if (!maybeQuickJSEngine() && currentInlineDelivery()) {
+          runtimeLogger.info(
+            'QuickJS run reached a function without the QuickJS engine; handing it to the flow route',
+            { workflowRunId: runId }
+          );
+          return await handoffInlineToFlow();
+        }
+        const { runWorkflowWithQuickJS } = await quickJSEngine().spec8();
         const quickjsResult = await runWorkflowWithQuickJS({
           workflowCode: effectiveWorkflowCode,
           workflowName,
@@ -2713,6 +2735,7 @@ async function runDelivery(
           ownerMessageId: metadata.messageId,
           requestId,
         });
+        if (needsInlineHandoff()) return await handoffInlineToFlow();
         if (quickjsResult?.timeoutSeconds !== undefined) {
           // Use `reinvoke` rather than returning
           // `{ timeoutSeconds }` directly: under turbo the
@@ -3045,6 +3068,7 @@ async function runDelivery(
         });
       }
       await payloadPrewarm;
+      requireInlineStep();
 
       if (workflowResult.type === 'suspended') {
         // Park the live session; the suspension catch below
@@ -3106,6 +3130,9 @@ async function runDelivery(
       await settleInlineStepsAfterTerminal('run_completed');
       return;
     } catch (err) {
+      if (needsInlineHandoff()) {
+        return await handoffInlineToFlow();
+      }
       if (WorkflowSuspension.is(err)) {
         replayRecoveryReporter.activate();
         // Synchronous workflow-execution duration for THIS
@@ -3223,6 +3250,7 @@ async function runDelivery(
             );
           }
         } catch (suspensionError) {
+          if (needsInlineHandoff()) return await handoffInlineToFlow();
           // A suspension create was rejected as stale: re-derive
           // the replay from a corrected log in this invocation.
           // Once the in-process budget is spent, fall back to an

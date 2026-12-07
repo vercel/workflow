@@ -20,7 +20,6 @@ import {
   RunExpiredError,
   WorkflowNotRegisteredError,
 } from '@workflow/errors';
-
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type Event,
@@ -56,6 +55,10 @@ import {
   stepDispatchIdempotencyKey,
 } from '../helpers.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import {
+  needsInlineHandoff,
+  requireInlineStep,
+} from '../inline-delivery-context.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
   type EventCreator,
@@ -1056,6 +1059,9 @@ export async function runWorkflowWithQuickJS(params: {
         );
       }
       const pendingOperations = result.suspended.pendingOperations;
+      for (const op of pendingOperations) {
+        requireInlineStep(op.type === 'step' ? op.stepId : undefined);
+      }
 
       // Select this turn's inline candidates BEFORE dispatch: fresh steps
       // (no step_created yet) that this invocation hasn't already handled.
@@ -1760,6 +1766,13 @@ export async function runWorkflowWithQuickJS(params: {
       }
     );
   };
+
+  for (const op of result.completed?.drainOperations ??
+    result.failed?.drainOperations ??
+    []) {
+    requireInlineStep(op.type === 'step' ? op.stepId : undefined);
+  }
+  if (needsInlineHandoff()) return { timeoutSeconds: 0 };
 
   if (result.completed) {
     // Workflow completed
