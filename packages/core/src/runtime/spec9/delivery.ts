@@ -163,11 +163,11 @@ import { waitUntil } from '../wait-until.js';
 import { consumeOwnResolvingWrite } from './consume-after-commit.js';
 import {
   forgetConsumedPosition,
-  hasConsumedPosition,
   isAboveConsumedPosition,
   isCompletedWaitTimer,
   isNoopDelivery,
   isTerminalRun,
+  mayBeNoopDelivery,
   recordCompletedWait,
   recordConsumedPosition,
   recordTerminalRun,
@@ -1563,7 +1563,7 @@ async function runDelivery(
     (!waitContinuation ||
       isCompletedWaitTimer(world, runId, waitContinuation)) &&
     wakeUpWaits.size === 0 &&
-    hasConsumedPosition(world, runId) &&
+    mayBeNoopDelivery(world, runId) &&
     !wakesForNewEvent()
   ) {
     const tail = await world.events.list({
