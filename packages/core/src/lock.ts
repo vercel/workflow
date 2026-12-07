@@ -26,10 +26,16 @@ export interface LockSlot {
   /** How many calls the key admits at once, as this call asked. */
   readonly concurrency: number;
   /**
-   * Unique per key, and higher than every token handed out before it on the
-   * same slot. Pass it to a resource that must never see two holders at once
-   * (a database row, an upstream API), so it can refuse a stale holder: one
-   * whose lease ran out, or whose run was cancelled while a step still ran.
+   * Unique per key, and increasing with each slot the key hands out (under
+   * very heavy concurrency on one key, slots handed out within a few hundred
+   * milliseconds of each other can get theirs in either order). Pass it to a
+   * resource that must never see two holders at once (a database row, an
+   * upstream API), so it can refuse a stale holder: one whose lease ran out,
+   * or whose run was cancelled while a step still ran.
+   *
+   * A large number: exact as a `number`, but too large for a 32-bit integer,
+   * so the resource that stores it needs a 64-bit integer column (such as
+   * Postgres `bigint`).
    */
   readonly fencingToken: number;
   /** When the slot frees itself if it isn't released first. */
@@ -53,8 +59,27 @@ export interface LockSlot {
  * `sleep()` and resumes when a slot is handed to it. Give the slot back with
  * `release()`, or hold it with `await using` so it is released at the end of
  * the block. A slot a run never releases is freed when the run ends, or when
- * its lease runs out. When the key already has 100,000 calls waiting, the call
- * rejects with `LockWaitlistFullError`.
+ * its lease runs out. When the key already has about 100,000 calls waiting,
+ * the call rejects with `LockWaitlistFullError`.
+ *
+ * A call keeps its place in the queue even when the workflow stops waiting
+ * for it, so don't `Promise.race()` it against a timeout: the call still
+ * takes its slot when its turn comes, and holds it until its lease runs out
+ * or its run ends. To give up waiting, keep the promise and give the slot
+ * back once it resolves:
+ *
+ * ```ts
+ * const acquiring = experimental_lock('exporter');
+ * const slot = await Promise.race([acquiring, sleep('1m').then(() => null)]);
+ * if (slot === null) {
+ *   acquiring.then((late) => late.release());
+ *   return 'busy';
+ * }
+ * await using held = slot;
+ * ```
+ *
+ * A slot belongs to its run: it can't be returned from the workflow or
+ * passed to a step or `start()`. Pass its `fencingToken` instead.
  *
  * Experimental: needs runs created at spec version 11, the default on a World
  * that keeps locks (unless `WORKFLOW_SPEC_VERSION` selects an earlier version).
