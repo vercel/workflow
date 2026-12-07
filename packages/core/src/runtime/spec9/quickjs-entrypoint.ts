@@ -1889,11 +1889,21 @@ async function runQuickJSDelivery(
   };
   let progressDirty = false;
   let progressWaiter: (() => void) | undefined;
+  // The timer of the pending progress wait. A caller that stops waiting (a
+  // linger that ends, a rate slot that comes) clears it: left running, it
+  // would hold this delivery in memory until the run's next wait fell due.
+  let progressTimer: ReturnType<typeof setTimeout> | undefined;
   const notifyProgress = (): void => {
     progressDirty = true;
     const waiter = progressWaiter;
     progressWaiter = undefined;
     waiter?.();
+  };
+  /** Stops waiting for progress: drops the waiter and clears its timer. */
+  const stopWaitingForProgress = (): void => {
+    progressWaiter = undefined;
+    clearTimeout(progressTimer);
+    progressTimer = undefined;
   };
 
   // ---- Run-ahead (runtime/out-of-band-observation.ts) ----
@@ -2830,13 +2840,14 @@ async function runQuickJSDelivery(
     await new Promise<void>((resolve) => {
       progressWaiter = resolve;
       if (dueMs !== undefined) {
-        handle = setTimeout(
+        handle = progressTimer = setTimeout(
           resolve,
           Math.min(Math.max(0, dueMs - Date.now()), MAX_TIMER_MS)
         );
       }
     });
     if (handle) clearTimeout(handle);
+    if (progressTimer === handle) progressTimer = undefined;
     progressWaiter = undefined;
     progressDirty = false;
   };
@@ -3066,7 +3077,7 @@ async function runQuickJSDelivery(
           }),
         ]);
         clearTimeout(handle);
-        progressWaiter = undefined;
+        stopWaitingForProgress();
         const waitDue = pendingOperations.some(
           (op) =>
             op.type === 'wait' &&
