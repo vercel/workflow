@@ -7,6 +7,7 @@ import {
 import { Pool } from 'pg';
 import {
   type PostgresWorldConfig,
+  type PostgresWorldOptions,
   resolveJobPrefix,
   UNPINNED_DEPLOYMENT_ID,
 } from './config.js';
@@ -80,24 +81,46 @@ function getDefaultConnectionString(): string {
   );
 }
 
-export function createWorld(
-  config: PostgresWorldConfig = {
-    connectionString: getDefaultConnectionString(),
-    jobPrefix: process.env.WORKFLOW_POSTGRES_JOB_PREFIX,
-    deploymentId: process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID || undefined,
+/**
+ * `options` with every option it leaves out taken from its environment
+ * variable, so a caller can pass the options it cares about (an encryption
+ * callback, say) and keep the deployment's `WORKFLOW_POSTGRES_*` settings.
+ * An option passed explicitly, `false` included, wins over its variable.
+ */
+function withEnvDefaults(options: PostgresWorldOptions): PostgresWorldConfig {
+  const settings = {
+    jobPrefix: options.jobPrefix ?? process.env.WORKFLOW_POSTGRES_JOB_PREFIX,
+    deploymentId:
+      options.deploymentId ??
+      (process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID || undefined),
     queueConcurrency:
-      parseInt(process.env.WORKFLOW_POSTGRES_WORKER_CONCURRENCY || '50', 10) ||
-      50,
-    pollInterval: getPositiveIntEnv('WORKFLOW_POSTGRES_POLL_INTERVAL_MS'),
+      options.queueConcurrency ??
+      (parseInt(process.env.WORKFLOW_POSTGRES_WORKER_CONCURRENCY || '50', 10) ||
+        50),
+    pollInterval:
+      options.pollInterval ??
+      getPositiveIntEnv('WORKFLOW_POSTGRES_POLL_INTERVAL_MS'),
     applicationManagedShutdown:
+      options.applicationManagedShutdown ??
       process.env.WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN === '1',
-    skipWorkers: process.env.WORKFLOW_POSTGRES_SKIP_WORKERS === '1',
-    enableInvoke: process.env.WORKFLOW_POSTGRES_INVOKE === '1',
-  }
-): World &
+    skipWorkers:
+      options.skipWorkers ?? process.env.WORKFLOW_POSTGRES_SKIP_WORKERS === '1',
+    enableInvoke:
+      options.enableInvoke ?? process.env.WORKFLOW_POSTGRES_INVOKE === '1',
+  };
+  if (options.pool !== undefined) return { ...options, ...settings };
+  return {
+    ...options,
+    ...settings,
+    connectionString: options.connectionString ?? getDefaultConnectionString(),
+  };
+}
+
+export function createWorld(options: PostgresWorldOptions = {}): World &
   Required<Pick<Queue, 'registerHandler' | 'registerRoute'>> & {
     start(): Promise<void>;
   } {
+  const config = withEnvDefaults(options);
   // Before anything opens a connection, so a bad key list fails fast.
   const getEncryptionKeyForRun = resolveEncryptionKeyFunction(config);
   const maxPoolSize =
@@ -292,7 +315,10 @@ function createOwnedPool(
 }
 
 // Re-export schema for users who want to extend or inspect the database schema
-export type { PostgresWorldConfig } from './config.js';
+export type {
+  PostgresWorldConfig,
+  PostgresWorldOptions,
+} from './config.js';
 export * from './drizzle/schema.js';
 export type {
   EncryptionKeyEntry,
