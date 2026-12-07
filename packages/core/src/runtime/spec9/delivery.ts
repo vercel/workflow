@@ -4050,8 +4050,8 @@ async function runDelivery(
         ...gateNewSteps.slice(0, gateSlots),
       ]);
       const schedulesInline =
-        gateMayInline &&
-        (gateRunnable.length > 0 || (gateSlots > 0 && gateNewSteps.length > 0));
+        (!hookAwaitingConflict && gateRunnable.length > 0) ||
+        (gateMayInline && gateSlots > 0 && gateNewSteps.length > 0);
       const waitWindowEndMs = getRunAheadWaitWindowEndMs(
         Date.now(),
         inlineDeadlineMs
@@ -4555,7 +4555,8 @@ async function runDelivery(
       // the first dispatched step carries the boundaries to
       // the invocation that runs it.
       const willRunInline =
-        mayInline && (newInline.length > 0 || runnableInline.length > 0);
+        (mayInline && newInline.length > 0) ||
+        (!hookAwaitingConflict && runnableInline.length > 0);
       let dispatchedTiming: HookResumeTiming | undefined;
       if (!willRunInline && toEnqueue.length > 0) {
         dispatchedTiming = resumeTimingForMessage(resumeTracking);
@@ -4594,6 +4595,8 @@ async function runDelivery(
               : {}),
           });
         }
+      }
+      if (!hookAwaitingConflict) {
         for (const step of runnableInline) {
           if (step.starts > 0) {
             runtimeLogger.debug('Re-running an open inline step', {

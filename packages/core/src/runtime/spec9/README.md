@@ -157,7 +157,7 @@ Settings that exist only for spec 9 runs:
 #### `WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS`
 
 - Default: `60000`
-- The orchestrator stops starting inline steps this long before its inline window ([`WORKFLOW_V2_TIMEOUT_MS`](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_v2_timeout_ms)) ends, on both engines, and enqueues steps created inside the margin.
+- The orchestrator stops starting inline steps this long before its inline window ([`WORKFLOW_V2_TIMEOUT_MS`](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_v2_timeout_ms)) ends, on both engines, and enqueues steps created inside the margin. An inline step an earlier delivery left open is not new: it runs again inside the margin too.
 
 #### `WORKFLOW_OPTIMISTIC_BACKGROUND_START`
 
@@ -1324,7 +1324,7 @@ Neither has `createBatch` or `queueBatch`, so the 100 creations are single in-ba
 
 A spec 9 step has one owner at a time, and its execution mode is fixed when it is created. The first `inlineSlots` new steps of a suspension are inline, the rest are background. `inlineSlots` is `WORKFLOW_MAX_INLINE_STEPS` less the inline steps already open or running, and 0 inside the inline-start margin or while a new hook waits on its conflict.
 
-- **Inline step.** Owned by the orchestrator delivery that created it, which runs the body in its own process and writes all of its events in-band. A retryable failure writes `step_retrying` in-band and moves the retry to the step's own queue message, which owns the step from then on; the orchestrator never runs it inline again. If the orchestrator dies mid-body, its redelivery runs the open step again.
+- **Inline step.** Owned by the orchestrator delivery that created it, which runs the body in its own process and writes all of its events in-band. A retryable failure writes `step_retrying` in-band and moves the retry to the step's own queue message, which owns the step from then on; the orchestrator never runs it inline again. If the orchestrator dies mid-body, its redelivery runs the open step again, inside the inline-start margin too, since no other message can run it.
 - **Background step.** Owned by its queue message, one message for the step's whole life. The step's invocation writes only `step_started` and the outcome, out-of-band, then sends the orchestrator one plain wake without reading the log. A retry redelivers the same message after `retryAfter`; an invocation that dies is redelivered and reads the log. The message carries when the step was created, and the `step_started` reports it.
 
 #### What each event carries
