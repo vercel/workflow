@@ -2,4 +2,4 @@
 "@workflow/next": patch
 ---
 
-Use `@swc/core` 1.16 and load the Workflow SWC plugin build that matches it.
+Upgrade `@swc/core` to 1.16
