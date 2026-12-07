@@ -205,6 +205,24 @@ describe('resolveStartHookOption', () => {
     );
   });
 
+  it('accepts the same factory under both names without calling it', () => {
+    const factory = vi.fn(() => ({ token: TOKEN }));
+    expect(
+      resolveStartHookOption({ hook: factory, experimental_hook: factory })
+    ).toBe(factory);
+    expect(factory).not.toHaveBeenCalled();
+  });
+
+  it('rejects different factories under both names without calling either', () => {
+    const hook = vi.fn(() => ({ token: TOKEN }));
+    const experimental_hook = vi.fn(() => ({ token: TOKEN }));
+    expect(() => resolveStartHookOption({ hook, experimental_hook })).toThrow(
+      /deprecated alias/
+    );
+    expect(hook).not.toHaveBeenCalled();
+    expect(experimental_hook).not.toHaveBeenCalled();
+  });
+
   it('rejects different objects under both names', () => {
     expect(() =>
       resolveStartHookOption({
@@ -214,6 +232,75 @@ describe('resolveStartHookOption', () => {
     ).toThrow(
       '`start()` was called with both `hook` and `experimental_hook`. `experimental_hook` is a deprecated alias for `hook`; pass only `hook`.'
     );
+  });
+});
+
+describe.each([
+  'hook',
+  'experimental_hook',
+] as const)('start Hook factory via %s', (option) => {
+  it('calls a start Hook factory once with the World-minted run ID before publishing', async () => {
+    const createRunId = vi.fn(() => '01K8START0HOOK0FACTORY00000');
+    admittingWorld({ createRunId });
+    const factory = vi.fn(({ runId }: { runId: string }) => {
+      expect(queue).not.toHaveBeenCalled();
+      expect(eventsCreate).not.toHaveBeenCalled();
+      return { token: `run:${runId}`, metadata: { runId } };
+    });
+
+    const run = await start(workflow, ['a'], { [option]: factory });
+
+    expect(factory).toHaveBeenCalledExactlyOnceWith({ runId: run.runId });
+    expect(run.runId).toBe('wrun_01K8START0HOOK0FACTORY00000');
+    const [, event] = eventsCreate.mock.calls[0];
+    expect(event.eventData.startHook.token).toBe(`run:${run.runId}`);
+    expect(queue.mock.calls[0][1].runInput.startHook).toEqual(
+      event.eventData.startHook
+    );
+    expect(
+      await hydrateStepArguments(
+        event.eventData.startHook.metadata,
+        run.runId,
+        undefined
+      )
+    ).toEqual({ runId: run.runId });
+  });
+
+  it('publishes nothing when a start Hook factory throws', async () => {
+    admittingWorld();
+    const error = new Error('cannot derive token');
+    await expect(
+      start(workflow, [], {
+        [option]: () => {
+          throw error;
+        },
+      })
+    ).rejects.toBe(error);
+    expect(queue).not.toHaveBeenCalled();
+    expect(eventsCreate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    () => ({ token: '' }),
+    () => ({ token: TOKEN, minRetention: new Date(0) }),
+  ])('validates factory output before publishing', async (factory) => {
+    admittingWorld();
+    await expect(
+      start(workflow, [], { [option]: factory })
+    ).rejects.toBeInstanceOf(WorkflowRuntimeError);
+    expect(queue).not.toHaveBeenCalled();
+    expect(eventsCreate).not.toHaveBeenCalled();
+  });
+
+  it('rejects an asynchronous start Hook factory without publishing', async () => {
+    admittingWorld();
+    await expect(
+      start(workflow, [], {
+        [option]: async () => ({ token: TOKEN }),
+      })
+    ).rejects.toThrow(/synchronously/);
+    expect(queue).not.toHaveBeenCalled();
+    expect(eventsCreate).not.toHaveBeenCalled();
   });
 });
 

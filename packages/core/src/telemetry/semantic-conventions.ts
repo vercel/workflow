@@ -143,6 +143,11 @@ export const WorkflowStartHookConfirmAttempts = SemanticConvention<number>(
   'workflow.start_hook.confirm_attempts'
 );
 
+/** Which write the caller of `start({ hook })` used to confirm admission. */
+export const WorkflowStartHookConfirmSource = SemanticConvention<
+  'run_created' | 'run_started'
+>('workflow.start_hook.confirm_source');
+
 /**
  * Set when publishing a `start({ hook })` candidate's queue message failed
  * without a permanent answer. An `accepted` outcome alongside it means the

@@ -18,6 +18,7 @@ import {
 } from '@workflow/utils';
 import { workflowDisplayName } from '@workflow/utils/parse-name';
 import type {
+  EventResult,
   QueueOptions,
   RunRetention,
   StartHook,
@@ -94,10 +95,13 @@ import {
   type HealthCheckResult,
   healthCheck,
 } from './helpers.js';
+import type { InlineStartAdmission } from './inline-delivery-context.js';
 import {
   decideInline,
   inlineGate,
+  inlineTargetGate,
   loadInlineEntry,
+  type OrchestratorSendResult,
   recordInlineGate,
   sendOrchestratorMessage,
 } from './inline-orchestrator.js';
@@ -444,12 +448,12 @@ export interface StartHookOptions {
 
 /**
  * Resolves `start({ hook })` and its deprecated alias `experimental_hook`.
- * Both may be passed only when they are the same object. Exported for tests.
+ * Both may be passed only when they are the same object or factory.
+ * Exported for tests.
  */
-export function resolveStartHookOption(opts: {
-  hook?: StartHookOptions;
-  experimental_hook?: StartHookOptions;
-}): StartHookOptions | undefined {
+export function resolveStartHookOption(
+  opts: Pick<StartOptionsBase, 'hook' | 'experimental_hook'>
+): StartOptionsBase['hook'] {
   const { hook, experimental_hook } = opts;
   if (
     hook !== undefined &&
@@ -579,6 +583,28 @@ export const START_HOOK_CONFIRM_DELAYS_MS: readonly number[] = [100, 300, 900];
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** Bound the wait when a held delivery stalls before reporting admission. */
+const INLINE_START_ADMISSION_TIMEOUT_MS = 1_000;
+
+async function waitForInlineStartAdmission(
+  admission: Promise<InlineStartAdmission | undefined>
+): Promise<InlineStartAdmission | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      admission,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(
+          () => resolve(undefined),
+          INLINE_START_ADMISSION_TIMEOUT_MS
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Inside a workflow, `start()` is a step, and a step retries every error that
  * is not fatal. A start Hook's deterministic answers (a refusal naming the
@@ -608,6 +634,14 @@ function isPermanentWorldError(error: unknown): error is WorkflowWorldError {
   return WorkflowWorldError.is(error) && !isRetryableWorldError(error);
 }
 
+async function isConfiguredWorld(world: World): Promise<boolean> {
+  try {
+    return world === (await getWorldLazy());
+  } catch {
+    return false;
+  }
+}
+
 export interface StartOptionsBase {
   /**
    * Create a Hook with this token atomically with the run's admission,
@@ -622,16 +656,22 @@ export interface StartOptionsBase {
    * candidate was queued or admitted it throws `WorkflowStartError`; retrying
    * with the same token can never admit a second owner.
    *
+   * A synchronous factory receives the SDK-minted `runId` once, before any
+   * run or queue write, so the token or metadata can use the candidate's ID.
+   * The factory cannot choose or replace the run ID.
+   *
    * Requires a World that supports atomic start Hooks (and, with a
    * retention, Hook retention). Not supported for dynamic workflows.
    */
-  hook?: StartHookOptions;
+  hook?:
+    | StartHookOptions
+    | ((context: { readonly runId: string }) => StartHookOptions);
 
   /**
    * @deprecated Use `hook`. Kept as an alias; passing both with different
-   * objects throws.
+   * objects or factories throws.
    */
-  experimental_hook?: StartHookOptions;
+  experimental_hook?: StartOptionsBase['hook'];
 
   /**
    * The world to use for the workflow run creation,
@@ -912,12 +952,15 @@ export async function start<TArgs extends unknown[], TResult>(
 
     // `start({ hook })`: validated before anything else, so a malformed token
     // or retention fails without I/O.
-    const startHookOptions = resolveStartHookOption(opts);
-    const startHook =
+    const startHookOption = resolveStartHookOption(opts);
+    const hasStartHook = startHookOption !== undefined;
+    let startHookOptions =
+      typeof startHookOption === 'function' ? undefined : startHookOption;
+    let startHook =
       startHookOptions !== undefined
         ? normalizeStartHook(startHookOptions)
         : undefined;
-    if (startHook && typeof workflow === 'string') {
+    if (hasStartHook && typeof workflow === 'string') {
       // A dynamic run is created before it is published, the opposite of the
       // queue-first ordering atomic admission relies on.
       throw dynamicStartRefusal(
@@ -998,16 +1041,6 @@ export async function start<TArgs extends unknown[], TResult>(
 
       const world = opts.world ?? (await getWorldLazy());
       assertWorldSupportsRuntimeProtocol(world);
-      // Loads the app's flow entry beside the rest of the start, so its
-      // orchestrator handler is registered by the time the message is sent
-      // (see `inline-orchestrator.ts`). Only where a send could be held.
-      const inlineGateReason = inlineGate(world);
-      const inlineEntryLoadStartedAt = Date.now();
-      const inlineEntryLoad =
-        !startHook && inlineGateReason === undefined
-          ? loadInlineEntry(undefined, { queueName, workflowName })
-          : undefined;
-      if (!startHook) recordInlineGate(span, inlineGateReason);
       // A World that mints single-orchestrator runs must provide their fence,
       // so a misconfigured one fails before anything is read or written.
       // `mintedSpecVersion()` returns 9 only to a World that passes
@@ -1021,21 +1054,13 @@ export async function start<TArgs extends unknown[], TResult>(
       if (world.specVersion >= SPEC_VERSION_RATE_LIMITS) {
         assertWorldSupportsRateLimits(world);
       }
-      if (startHook) {
+      if (hasStartHook) {
         span?.setAttributes(Attribute.WorkflowStartHook(true));
         // The calling World writes `run_created`, so it must admit too. A
         // cross-deployment target is checked again below, from its probe.
         if (world.capabilities?.atomicStartHook?.active !== true) {
           throw startHookContractError(
             'start({ hook }) requires a World that supports atomic start Hooks, and the configured World does not.'
-          );
-        }
-        if (
-          startHook.tokenRetentionUntil !== undefined &&
-          world.capabilities?.hookRetention?.active !== true
-        ) {
-          throw startHookContractError(
-            'start({ hook: { minRetention } }) requires a World that supports Hook retention, and the configured World does not.'
           );
         }
       }
@@ -1133,6 +1158,46 @@ export async function start<TArgs extends unknown[], TResult>(
           : ulid()
       }`;
       span?.setAttributes(Attribute.WorkflowRunId(runId));
+      if (typeof startHookOption === 'function') {
+        startHookOptions = startHookOption({ runId });
+        if (
+          typeof (startHookOptions as { then?: unknown } | undefined)?.then ===
+          'function'
+        ) {
+          void Promise.resolve(startHookOptions).catch(() => {});
+          throw new WorkflowRuntimeError(
+            'start({ hook }) requires its factory to return StartHookOptions synchronously.'
+          );
+        }
+        startHook = normalizeStartHook(startHookOptions);
+      }
+      if (
+        startHook?.tokenRetentionUntil !== undefined &&
+        world.capabilities?.hookRetention?.active !== true
+      ) {
+        throw startHookContractError(
+          'start({ hook: { minRetention } }) requires a World that supports Hook retention, and the configured World does not.'
+        );
+      }
+
+      // Avoid importing a flow entry for a target that cannot run here. The
+      // final decision repeats the checks after loading and claims the request.
+      const inlineGateReason =
+        inlineGate(world) ??
+        (dynamicWorkflow !== undefined ||
+        (opts.world !== undefined && !(await isConfiguredWorld(opts.world)))
+          ? 'unsupported_start'
+          : inlineTargetGate({
+              world,
+              runId,
+              sameDeployment: !crossDeployment,
+            }));
+      const inlineEntryLoadStartedAt = Date.now();
+      const inlineEntryLoad =
+        inlineGateReason === undefined
+          ? loadInlineEntry(undefined, { queueName, workflowName })
+          : undefined;
+      recordInlineGate(span, inlineGateReason);
 
       if (dynamicWorkflow && !world.capabilities?.dynamicWorkflowCode) {
         throw dynamicStartRefusal(
@@ -1661,8 +1726,10 @@ export async function start<TArgs extends unknown[], TResult>(
             }
           : {}),
       } satisfies WorkflowInvokePayload;
-      const enqueueRun = (extra?: QueueOptions) =>
-        world.queue(queueName, startMessage, {
+      let inlineSendAttempted = false;
+      const enqueueRun = (extra?: QueueOptions) => {
+        if (extra?.experimental_hold !== undefined) inlineSendAttempted = true;
+        return world.queue(queueName, startMessage, {
           deploymentId,
           specVersion,
           // Forward any caller-supplied region hint so worlds with
@@ -1670,8 +1737,70 @@ export async function start<TArgs extends unknown[], TResult>(
           // matching queue. Worlds without a regional dimension ignore
           // this field.
           ...(opts.region !== undefined ? { region: opts.region } : {}),
+          ...(inlineSendAttempted
+            ? { idempotencyKey: `wkf-start-${runId}` }
+            : {}),
           ...extra,
         });
+      };
+
+      const enqueueStart = (): Promise<OrchestratorSendResult> => {
+        const enqueueStartedAt = Date.now();
+        return (
+          inlineEntryLoad
+            ? inlineEntryLoad.then(async () => {
+                span?.setAttributes(
+                  Attribute.WorkflowStartEntryLoadMs(
+                    Date.now() - inlineEntryLoadStartedAt
+                  )
+                );
+                const checksStartedAt = Date.now();
+                const decision = decideInline({
+                  world,
+                  queueName,
+                  runId,
+                  sameDeployment: !crossDeployment,
+                  runSpecVersion: specVersion,
+                  // The engine `start()` stamps on the run (unset: node:vm).
+                  quickjs: workflowVm === 'quickjs',
+                  // The inline handler drives the process's configured World.
+                  unsupported:
+                    dynamicWorkflow !== undefined ||
+                    (opts.world !== undefined &&
+                      !(await isConfiguredWorld(opts.world))),
+                });
+                span?.setAttributes(
+                  Attribute.WorkflowStartInlineChecksMs(
+                    Date.now() - checksStartedAt
+                  )
+                );
+                return sendOrchestratorMessage({
+                  decision,
+                  runId,
+                  span,
+                  message: startMessage,
+                  queueName,
+                  callStartedAt: startCalledAt,
+                  confirmStartAdmission: startHook !== undefined,
+                  // One key for the held attempt and a plain resend after it
+                  // throws, so a held attempt that did enqueue is not delivered
+                  // twice. A fresh run ID has no other message to collide with.
+                  send: (hold, inlineAttempt) =>
+                    enqueueRun(
+                      inlineAttempt
+                        ? { idempotencyKey: `wkf-start-${runId}`, ...hold }
+                        : undefined
+                    ),
+                });
+              })
+            : enqueueRun()
+        ).then((result) => {
+          span?.setAttributes(
+            Attribute.WorkflowStartEnqueueMs(Date.now() - enqueueStartedAt)
+          );
+          return result;
+        });
+      };
 
       // These argument-stream ops are flushed in the background; the promise
       // handed to waitUntil must never reject (an unconsumed waitUntil
@@ -1689,11 +1818,11 @@ export async function start<TArgs extends unknown[], TResult>(
         });
 
       if (startHook) {
-        // Atomic admission, queue first: publish the candidate, then decide
-        // it with `run_created`. The queued copy carries the same `startHook`
-        // in its `runInput`, so whichever write reaches the World first
-        // admits or refuses the candidate, and both get that one decision. A
-        // refused queued copy exits before creating a run or running code.
+        // Publish the candidate before admission so the durable message can
+        // start it if this caller dies. A held delivery can give us its
+        // `run_started` decision directly. For a queued or inconclusive
+        // delivery we confirm with `run_created`, which replays the same
+        // decision if the delivery got there first.
         //
         // The gate stays closed on every path but admission, and is
         // registered for flushing on all of them, so the gated stream ops
@@ -1704,19 +1833,12 @@ export async function start<TArgs extends unknown[], TResult>(
         // registered their gated pipes in `ops` and pipe only once admitted.
         flushArgumentStreams();
         span?.setAttributes(Attribute.DeploymentId(deploymentId));
-        if (inlineGateReason === undefined) {
-          // Admission decides the run after its message is published, which
-          // a hold (consumed as soon as it is taken) cannot wait for.
-          span?.setAttributes({
-            ...Attribute.WorkflowInlineOutcome('skipped'),
-            ...Attribute.WorkflowInlineSkipReason('unsupported_start'),
-          });
-        }
         let createdRunStatus: WorkflowRunStatus;
         try {
           let enqueueFailure: { error: unknown } | undefined;
+          let startAdmission: OrchestratorSendResult['startAdmission'];
           try {
-            await enqueueRun();
+            startAdmission = (await enqueueStart())?.startAdmission;
           } catch (error) {
             // A permanent refusal published nothing; anything else may have.
             if (isPermanentWorldError(error)) throw error;
@@ -1725,16 +1847,23 @@ export async function start<TArgs extends unknown[], TResult>(
             // an accepted candidate is published again below.
             enqueueFailure = { error };
           }
-          let result: Awaited<ReturnType<typeof createRun>> | undefined;
+          const inlineAdmission =
+            startAdmission &&
+            (await waitForInlineStartAdmission(startAdmission));
+          let result: Pick<EventResult, 'run'> | undefined;
           let attempt = 0;
           // Recorded once, however the loop ends.
           const recordConfirmAttempts = () =>
-            span?.setAttributes(
-              Attribute.WorkflowStartHookConfirmAttempts(attempt)
-            );
+            span?.setAttributes({
+              ...Attribute.WorkflowStartHookConfirmAttempts(attempt),
+              ...Attribute.WorkflowStartHookConfirmSource(
+                inlineAdmission ? 'run_started' : 'run_created'
+              ),
+            });
           for (; result === undefined; attempt++) {
             try {
-              result = await createRun();
+              if (HookConflictError.is(inlineAdmission)) throw inlineAdmission;
+              result = inlineAdmission ?? (await createRun());
               recordConfirmAttempts();
             } catch (error) {
               if (HookConflictError.is(error)) {
@@ -1905,60 +2034,7 @@ export async function start<TArgs extends unknown[], TResult>(
       // fast path creates the run from `runInput` if that write has not
       // landed yet (resilient start), exactly as a queue delivery that
       // outruns it does. Everywhere else the send is the plain queued one.
-      const enqueueStartedAt = Date.now();
-      const enqueue = (
-        inlineEntryLoad
-          ? inlineEntryLoad.then(async () => {
-              span?.setAttributes(
-                Attribute.WorkflowStartEntryLoadMs(
-                  Date.now() - inlineEntryLoadStartedAt
-                )
-              );
-              const checksStartedAt = Date.now();
-              const decision = decideInline({
-                world,
-                queueName,
-                runId,
-                sameDeployment: !crossDeployment,
-                runSpecVersion: specVersion,
-                // The engine `start()` stamps on the run (unset: node:vm).
-                quickjs: workflowVm === 'quickjs',
-                // The inline handler drives the process's configured World.
-                unsupported:
-                  dynamicWorkflow !== undefined ||
-                  (opts.world !== undefined &&
-                    opts.world !== (await getWorldLazy())),
-              });
-              span?.setAttributes(
-                Attribute.WorkflowStartInlineChecksMs(
-                  Date.now() - checksStartedAt
-                )
-              );
-              return sendOrchestratorMessage({
-                decision,
-                runId,
-                span,
-                message: startMessage,
-                queueName,
-                callStartedAt: startCalledAt,
-                // One key for the held attempt and a plain resend after it
-                // throws, so a held attempt that did enqueue is not delivered
-                // twice. A fresh run ID has no other message to collide with.
-                send: (hold, inlineAttempt) =>
-                  enqueueRun(
-                    inlineAttempt
-                      ? { idempotencyKey: `wkf-start-${runId}`, ...hold }
-                      : undefined
-                  ),
-              });
-            })
-          : enqueueRun()
-      ).then((result) => {
-        span?.setAttributes(
-          Attribute.WorkflowStartEnqueueMs(Date.now() - enqueueStartedAt)
-        );
-        return result;
-      });
+      const enqueue = enqueueStart();
       const [runCreatedResult, queueResult] = await Promise.allSettled([
         runCreated,
         enqueue,
@@ -2018,7 +2094,7 @@ export async function start<TArgs extends unknown[], TResult>(
       });
     };
     const traced = trace(spanName, async (span) => {
-      if (!startHook) return startBody(span);
+      if (!hasStartHook) return startBody(span);
       try {
         return await startBody(span);
       } catch (error) {
@@ -2051,7 +2127,7 @@ export async function start<TArgs extends unknown[], TResult>(
         throw error;
       }
     });
-    if (!startHook) return traced;
+    if (!hasStartHook) return traced;
     try {
       return await traced;
     } catch (error) {

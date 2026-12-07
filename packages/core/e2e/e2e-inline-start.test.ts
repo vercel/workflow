@@ -55,6 +55,8 @@ interface StartAnswer {
   startCalledAt: number;
   startReturnedAt: number;
   instance: string;
+  requestId: string | null;
+  firstStartInProcess: boolean;
   region: string | null;
 }
 
@@ -153,9 +155,14 @@ interface TimingValue {
   steps: StepReport[];
 }
 
-async function startTiming(inline: boolean, specVersion?: number) {
+async function startTiming(
+  inline: boolean,
+  specVersion?: number,
+  atomicHook = false
+) {
   const answer = await post<StartAnswer>('/api/inline-start', {
     queued: !inline,
+    atomicHook,
     ...(specVersion !== undefined && { specVersion }),
   });
   const read = await readRun<TimingValue>(answer.runId);
@@ -347,19 +354,33 @@ describe
       }
     );
 
-    test(
-      'time to first step and to completion, inline versus queued',
+    test.each([
+      ['ordinary start', false],
+      ['atomic hook start', true],
+    ])(
+      '%s time to first step and to completion, inline versus queued',
       { timeout: 600_000 },
-      async () => {
+      async (_label, atomicHook) => {
         const rows: Record<string, number | string | boolean>[] = [];
         // Interleaved, so both modes see the same conditions.
         for (let i = 0; i < samples; i++) {
-          for (const inline of [true, false]) {
-            const { answer, read, value } = await startTiming(inline);
+          for (const inline of i % 2 === 0 ? [true, false] : [false, true]) {
+            const { answer, read, value } = await startTiming(
+              inline,
+              undefined,
+              atomicHook
+            );
+            expectEachStepOnce(eventLog(read), value.steps);
+            const ranInline =
+              answer.requestId != null &&
+              answer.requestId === value.steps[0]?.requestId;
+            if (!inline) expect(ranInline).toBe(false);
             const { completedAt } = read;
             rows.push({
               mode: inline ? 'inline' : 'queued',
-              ranInline: value.steps[0]?.instance === answer.instance,
+              atomicHook,
+              ranInline,
+              firstStartInProcess: answer.firstStartInProcess,
               startMs: answer.startReturnedAt - answer.startCalledAt,
               firstStepMs: value.steps[0].at - answer.startCalledAt,
               lastStepMs: value.steps[1].at - answer.startCalledAt,

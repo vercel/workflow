@@ -28,6 +28,8 @@ The first step body starts after the in-process replay, with `run_started` and `
 
 The first-invocation message is the only one that carries the queued **run input**, and the queue delivery **attempt is 1** (a redelivery is attempt ≥ 2). Together with "not a background-step invocation" and "not a divergence recovery", that uniquely identifies the first delivery of the first invocation without a new message field or world/backend change.
 
+Atomic start Hook candidates always take the awaited `run_started` path. A held inline delivery reports a successful response to its calling `start()` after validating the returned run ID and reserved token, or reports an explicit `HookConflictError` with an owner run ID. Other outcomes leave the caller's confirmation fallback in place.
+
 ### Continuing an inline delivery in the flow route
 
 An inline delivery that discovers a step missing from the calling route uses

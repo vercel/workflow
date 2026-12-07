@@ -52,6 +52,10 @@ export class ReplayPayloadCache {
   >();
   private readonly primitiveStepResults = new Map<string, unknown>();
   private readonly encryptionKey: Promise<PayloadKey | undefined>;
+  private prewarmedInput?: {
+    value: Uint8Array;
+    preparation: Promise<PreparedReplayPayload>;
+  };
   private nextUnscannedEventIndex = 0;
 
   constructor(
@@ -67,6 +71,17 @@ export class ReplayPayloadCache {
     // Streaming preparation is speculative. Its ordered consumer observes the
     // original rejection and makes that cache entry retryable.
     void preparation?.catch(() => {});
+  }
+
+  /**
+   * Prepare the candidate's bytes before admission. Reuse them only if the
+   * replay selects the same input buffer from the event log.
+   */
+  prewarmCandidateInput(value: unknown): void {
+    if (!(value instanceof Uint8Array)) return;
+    const preparation = this.runPreparation(value);
+    this.prewarmedInput = { value, preparation };
+    void preparation.catch(() => {});
   }
 
   /**
@@ -106,10 +121,13 @@ export class ReplayPayloadCache {
   prepareWorkflowInput(
     workflowRun: WorkflowRun
   ): Promise<PreparedReplayPayload> {
-    return this.consumePreparation(
+    const preparation = this.consumePreparation(
       this.workflowInputKey(workflowRun.runId),
       workflowRun.input
     );
+    // Release unused candidate bytes after replay selects authoritative input.
+    this.prewarmedInput = undefined;
+    return preparation;
   }
 
   /**
@@ -175,7 +193,10 @@ export class ReplayPayloadCache {
     const cached = this.preparedPayloads.get(cacheKey);
     if (cached) return cached;
 
-    const preparation = this.runPreparation(value);
+    const prewarmed =
+      this.prewarmedInput?.value === value ? this.prewarmedInput : undefined;
+    if (prewarmed) this.prewarmedInput = undefined;
+    const preparation = prewarmed?.preparation ?? this.runPreparation(value);
     this.preparedPayloads.set(cacheKey, preparation);
     return preparation;
   }

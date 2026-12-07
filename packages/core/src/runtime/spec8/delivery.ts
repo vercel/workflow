@@ -130,6 +130,7 @@ import {
 } from '../helpers.js';
 import {
   needsInlineHandoff,
+  reportInlineStartAdmission,
   requireInlineStep,
 } from '../inline-delivery-context.js';
 import { currentInlineDelivery } from '../inline-orchestrator.js';
@@ -1978,6 +1979,9 @@ async function runDelivery(
         }
         const result = await replayLoad;
         recordAcceptedStartHookCandidate(runInput, result.run, span);
+        if (runInput?.startHook && result.run.runId === runId) {
+          reportInlineStartAdmission(runId, { run: result.run });
+        }
         // A single-orchestrator run reached here on a wrong routing
         // hint: hand the message to its orchestrator.
         if (

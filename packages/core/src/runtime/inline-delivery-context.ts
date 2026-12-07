@@ -1,7 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Span } from '@opentelemetry/api';
+import type { HookConflictError } from '@workflow/errors';
 import { globalSingleton } from '@workflow/utils';
+import type { EventResult } from '@workflow/world';
 import { getStepFunction } from '../private.js';
+
+export type InlineStartAdmission = Pick<EventResult, 'run'> | HookConflictError;
 
 /** Per-held-delivery state, shared without loading the delivery implementation. */
 interface InlineDeliveryContext {
@@ -11,6 +15,10 @@ interface InlineDeliveryContext {
   firstStepNoted?: boolean;
   /** Sticky across codec/VM error wrapping; never inferred from a guest error. */
   missingStep?: string;
+  startAdmission?: {
+    runId: string;
+    report: (result: InlineStartAdmission) => void;
+  };
 }
 
 export const inlineDeliveryStorage = globalSingleton(
@@ -21,6 +29,15 @@ export const inlineDeliveryStorage = globalSingleton(
 
 export function currentInlineDelivery(): InlineDeliveryContext | undefined {
   return inlineDeliveryStorage.getStore();
+}
+
+/** Share a definitive admission result with the caller of this held start. */
+export function reportInlineStartAdmission(
+  runId: string,
+  result: InlineStartAdmission
+): void {
+  const admission = currentInlineDelivery()?.startAdmission;
+  if (admission?.runId === runId) admission.report(result);
 }
 
 export function needsInlineHandoff(): boolean {

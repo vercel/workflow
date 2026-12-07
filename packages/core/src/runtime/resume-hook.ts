@@ -46,6 +46,7 @@ import { publishHookWakeWithRetry } from './hook-wake.js';
 import {
   decideInline,
   inlineGate,
+  inlineTargetGate,
   loadInlineEntry,
   recordInlineGate,
   sendOrchestratorMessage,
@@ -1092,6 +1093,35 @@ async function resumeHookAttempt<T = any>(
           ...(resolved ? { requireHookResumeDedup: true } : {}),
         }
       );
+    // Only deterministic module loading may overlap the durable write. Check
+    // locality first so a known queued destination never waits for an entry.
+    // The final decision below still checks eligibility and claims the request
+    // only after hook_received commits; no wake can outrun that write.
+    const prepareInlineEntry = async () => {
+      const sameDeployment = await isCurrentDeployment(
+        world,
+        resumeContext.deploymentId
+      );
+      const reason = inlineTargetGate({
+        world,
+        runId: hook.runId,
+        sameDeployment,
+      });
+      if (reason === undefined) {
+        await loadInlineEntry(undefined, {
+          queueName,
+          workflowName: resumeContext.workflowName,
+        });
+      }
+      return { sameDeployment, reason };
+    };
+    const inlineEntryPreparation =
+      routeState.inline && inlineGate(world) === undefined
+        ? prepareInlineEntry()
+        : undefined;
+    // The write may fail before this preparation is awaited. Observe a failed
+    // preparation here; a committed resume surfaces it at the normal boundary.
+    void inlineEntryPreparation?.catch(() => {});
     // The event this resume committed, named on its wake (`wakeEventId`).
     let committedEventId: string | undefined;
     try {
@@ -1209,9 +1239,12 @@ async function resumeHookAttempt<T = any>(
     // `producer_prep` covers exactly the work above it (hook lookup, key
     // resolution, serialization, and the awaited hook_received write,
     // which is genuinely serial here).
-    const queuePublishRequestedAtMs = Date.now();
-    const publishWake = (extra?: Pick<QueueOptions, 'experimental_hold'>) =>
-      world.queue(
+    let queuePublishRequestedAtMs: number | undefined;
+    const publishWake = (extra?: Pick<QueueOptions, 'experimental_hold'>) => {
+      // Entry readiness is producer preparation too. Retries retain the
+      // first publish's boundary, so retry waiting stays in queue_delivery.
+      queuePublishRequestedAtMs ??= Date.now();
+      return world.queue(
         queueName,
         {
           runId: hook.runId,
@@ -1244,6 +1277,7 @@ async function resumeHookAttempt<T = any>(
           ...extra,
         }
       );
+    };
     const publishWithRetry = () =>
       publishHookWakeWithRetry(
         () => publishWake(),
@@ -1252,23 +1286,21 @@ async function resumeHookAttempt<T = any>(
     const inlineGateReason = routeState.inline ? inlineGate(world) : 'disabled';
     if (routeState.inline) recordInlineGate(span, inlineGateReason);
     if (inlineGateReason === undefined) {
+      const preparation = await (inlineEntryPreparation ??
+        prepareInlineEntry());
       // Inline delivery: one held attempt, then (if it throws) the usual
       // publish with its retries.
-      await loadInlineEntry(undefined, {
-        queueName,
-        workflowName: resumeContext.workflowName,
-      });
       await sendOrchestratorMessage({
-        decision: decideInline({
-          world,
-          queueName,
-          runId: hook.runId,
-          sameDeployment: await isCurrentDeployment(
-            world,
-            resumeContext.deploymentId
-          ),
-          runSpecVersion: resumeContext.runSpecVersion,
-        }),
+        decision:
+          preparation.reason === undefined
+            ? decideInline({
+                world,
+                queueName,
+                runId: hook.runId,
+                sameDeployment: preparation.sameDeployment,
+                runSpecVersion: resumeContext.runSpecVersion,
+              })
+            : { inline: false, reason: preparation.reason },
         runId: hook.runId,
         span,
         // The wake carries no run input, so speculation only loads the
