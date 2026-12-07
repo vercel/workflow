@@ -9,7 +9,6 @@ import {
   swcPluginSpecifierFor,
   WORKFLOW_OPTIONAL_OTEL_API_MODULE,
   WORKFLOW_OPTIONAL_WS_NATIVE_MODULES,
-  warnIfSwcUsingHelperIsBroken,
 } from '@workflow/builders';
 import { resolveModulePath } from 'exsolve';
 import type { Plugin } from 'rollup';
@@ -182,8 +181,6 @@ export function workflowTransformPlugin(
         sourceMaps: true,
         inlineSourcesContent: true,
       });
-
-      warnIfSwcUsingHelperIsBroken(result.code, relativeFilename, code);
 
       return {
         code: result.code,

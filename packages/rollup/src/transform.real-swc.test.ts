@@ -34,30 +34,4 @@ describe('workflowTransformPlugin with the real @swc/core', () => {
       ),
     });
   });
-
-  it('warns when swc lowers `using` with its broken helper', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'workflow-rollup-real-swc-'));
-    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-    vi.spyOn(process, 'cwd').mockReturnValue(dir);
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const transform = workflowTransformPlugin().transform;
-    if (typeof transform !== 'function') {
-      throw new Error('expected transform to be a function');
-    }
-
-    await transform.call(
-      {} as never,
-      `export async function close() {
-  'use step';
-  using resource = { [Symbol.dispose]() {} };
-  return 1;
-}
-`,
-      join(dir, 'workflows/close.ts')
-    );
-
-    expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('[workflow] workflows/close.ts uses `using`')
-    );
-  });
 });

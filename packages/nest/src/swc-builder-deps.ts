@@ -25,9 +25,11 @@ export const DEFAULT_SWC_PLUGIN_BUILD: SwcPluginBuild = SWC_PLUGIN_BUILDS[0];
 /**
  * What to install to get a supported `@swc/core`: the line `@workflow/builders`
  * uses. The NestJS CLI 12 peer range (`^1.15.18`) accepts it, and `~` keeps
- * the package manager on 1.16.x, the newest line with a build.
+ * the package manager on 1.16.x, the newest line with a build. 1.16.30 is the
+ * first 1.16 release whose `using` lowering keeps both errors when a disposer
+ * throws during an error (swc-project/swc#12531).
  */
-export const SWC_CORE_INSTALL_SPEC = '@swc/core@~1.16.0';
+export const SWC_CORE_INSTALL_SPEC = '@swc/core@~1.16.30';
 
 export type SwcCoreStatus =
   | { state: 'missing' }

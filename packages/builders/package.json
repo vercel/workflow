@@ -43,7 +43,6 @@
   "devDependencies": {
     "@types/node": "catalog:",
     "@workflow/tsconfig": "workspace:*",
-    "swc-core-1-15": "npm:@swc/core@1.15.3",
     "typescript": "catalog:"
   },
   "dependencies": {

@@ -309,13 +309,6 @@ export default function workflowLoader(
       ...getLoaderSourceMapOptions(filename, sourceMap),
     });
 
-    const { warnIfSwcUsingHelperIsBroken } = await getBuildersModule();
-    warnIfSwcUsingHelperIsBroken(
-      result.code,
-      relative(workingDir, filename),
-      sourceForTransform
-    );
-
     let transformedMap = sourceMap;
     if (typeof result.map === 'string') {
       try {

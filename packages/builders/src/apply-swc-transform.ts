@@ -5,7 +5,6 @@ import { version as swcVersion, transform, type WasmPlugin } from '@swc/core';
 import { getDecoratorOptionsForDirectory } from './config-helpers.js';
 import { resolveModuleSpecifier } from './module-specifier.js';
 import { swcPluginSpecifierFor } from './swc-plugin-build.js';
-import { warnIfSwcUsingHelperIsBroken } from './swc-using-check.js';
 
 const require = createRequire(import.meta.url);
 
@@ -143,8 +142,6 @@ export async function applySwcTransform(
     sourceMaps: false,
     minify: false,
   });
-
-  warnIfSwcUsingHelperIsBroken(result.code, filename, source);
 
   const workflowCommentMatch = result.code.match(
     /\/\*\*__internal_workflows({.*?})\*\//s
