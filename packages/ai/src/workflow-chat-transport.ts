@@ -459,7 +459,9 @@ export class WorkflowChatTransport<UI_MESSAGE extends UIMessage>
           ? 0
           : chunkIndex;
 
-      const url = `${baseUrl}?startIndex=${startIndex}`;
+      // A custom `api` may already carry a query string (e.g. `?token=...`)
+      const separator = baseUrl.includes('?') ? '&' : '?';
+      const url = `${baseUrl}${separator}startIndex=${startIndex}`;
       const res = await this.fetch(url, {
         headers: requestConfig?.headers,
         credentials: requestConfig?.credentials,
