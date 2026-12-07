@@ -51,7 +51,7 @@ Set `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` on every process that uses the Postgres 
 WORKFLOW_POSTGRES_ENCRYPTION_KEYS='[{ "id": "k1", "from": "2027-01-15T00:00:00Z", "key": "your_root_key_base64_here" }]'
 ```
 
-Each entry's `key` is a base64-encoded 32-byte root key, or `null` for "no key". The `id` names the entry in error messages. The World checks the list when it is created, and refuses to start if the list isn't valid JSON, an entry isn't 32 bytes, or two entries share an `id` or a `from`.
+Each entry's `key` is a base64-encoded 32-byte root key, or `null` for "no key". Its `from` is an ISO 8601 time with `Z` or a UTC offset, so every process reads it as the same instant. The `id` names the entry in error messages. The World checks the list when it is created, and refuses to start if the list isn't valid JSON, an entry isn't 32 bytes, a `from` has no timezone, or two entries share an `id` or a `from`.
 
 Set `from` to a time after every process has loaded the key list, such as a day after the deploy. A process without the key fails any encrypted run it picks up, and runs created before `from` stay unencrypted, so a future cutoff gives every process time to load the key list first. See [Roll out without failing runs](#roll-out-without-failing-runs) for how much margin you need.
 
