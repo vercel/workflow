@@ -100,6 +100,11 @@ export interface LockReleaseInvocationQueueItem {
   correlationId: string;
   key: string;
   fencingToken: number;
+  /**
+   * The log slot of the call's own `lock_acquired`, sent on the
+   * `lock_released` when known.
+   */
+  acquiredSlot?: number;
 }
 
 export interface AttributeInvocationQueueItem {

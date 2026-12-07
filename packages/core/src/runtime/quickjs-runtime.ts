@@ -212,6 +212,8 @@ export interface PendingLockRelease {
   correlationId: string;
   key: string;
   fencingToken: number;
+  /** The log slot of the call's own `lock_acquired`, when known. */
+  acquiredSlot?: number;
   /** Whether the `lock_released` is in the log. */
   hasCreatedEvent: boolean;
 }
@@ -858,14 +860,16 @@ globalThis.__resolveLockCall = function() {
 // is consumed: the call's terminal is the lock_released, so its id is not
 // closed while it holds (see reflected() in REPLAY_HELPERS_JS).
 globalThis.__locksHeld = {};
-globalThis.__lockRelease = function(correlationId, key, fencingToken) {
-  globalThis.__pushPending({
+globalThis.__lockRelease = function(correlationId, key, fencingToken, acquiredSlot) {
+  var op = {
     type: "lock_release",
     correlationId: correlationId,
     key: key,
     fencingToken: fencingToken,
     hasCreatedEvent: false,
-  });
+  };
+  if (typeof acquiredSlot === "number") op.acquiredSlot = acquiredSlot;
+  globalThis.__pushPending(op);
   return new Promise(function(resolve, reject) {
     globalThis.__registerResolver(globalThis.__resolverKey(correlationId, "lock_release"), resolve, reject);
   });
@@ -873,7 +877,7 @@ globalThis.__lockRelease = function(correlationId, key, fencingToken) {
 globalThis.__lockSlot = function(correlationId, call, held) {
   var released;
   var releaseOnce = function() {
-    if (!released) released = globalThis.__lockRelease(correlationId, call.key, held.fencingToken);
+    if (!released) released = globalThis.__lockRelease(correlationId, call.key, held.fencingToken, held.acquiredSlot);
     return released;
   };
   // Branded, so a slot that would leave the run fails with an error that
@@ -3906,6 +3910,11 @@ async function processEvents(
             ? eventIdToSlot(event.eventId)
             : null;
         const cidJs = JSON.stringify(cid);
+        // The release of a held slot names its lock_acquired by log slot.
+        const acquiredSlot =
+          event.eventType === 'lock_acquired' && event.eventId
+            ? eventIdToSlot(event.eventId)
+            : null;
         const outcome = vm.dump(
           vm.evalCode(
             `(function(){
@@ -3934,7 +3943,7 @@ async function processEvents(
                   globalThis.__rateDivergence("lock_acquired for " + cid + " carries no fencing token or lease");
                   return "diverged";
                 }
-                settle = { kind: "resolve_value", value: { fencingToken: token, leaseExpiresAt: lease }, held: true };
+                settle = { kind: "resolve_value", value: { fencingToken: token, leaseExpiresAt: lease, acquiredSlot: ${JSON.stringify(acquiredSlot)} }, held: true };
               } else {
                 var reason = ${JSON.stringify((eventData?.reason as string | undefined) ?? null)};
                 var err;

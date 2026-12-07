@@ -4,7 +4,10 @@ import {
   ReplayDivergenceError,
 } from '@workflow/errors';
 import { withResolvers } from '@workflow/utils';
-import { SPEC_VERSION_SINGLE_ORCHESTRATOR } from '@workflow/world';
+import {
+  eventIdToSlot,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+} from '@workflow/world';
 import { EventConsumerResult } from '../events-consumer.js';
 import type {
   LockInvocationQueueItem,
@@ -73,7 +76,8 @@ export function createLock(
   const release = (
     correlationId: string,
     key: string,
-    fencingToken: number
+    fencingToken: number,
+    acquiredSlot: number | null
   ): Promise<ReleaseResult> => {
     const { promise, resolve } = withResolvers<ReleaseResult>();
     const item: LockReleaseInvocationQueueItem = {
@@ -81,6 +85,7 @@ export function createLock(
       correlationId,
       key,
       fencingToken,
+      ...(acquiredSlot !== null && { acquiredSlot }),
     };
     ctx.invocationsQueue.set(correlationId, item);
     ctx.eventsConsumer.subscribe((event) => {
@@ -117,11 +122,21 @@ export function createLock(
   const slotOf = (
     correlationId: string,
     call: { key: string; concurrency: number },
-    held: { fencingToken: number; leaseExpiresAt: Date }
+    held: {
+      fencingToken: number;
+      leaseExpiresAt: Date;
+      /** The log slot of the call's `lock_acquired`, if its id has one. */
+      acquiredSlot: number | null;
+    }
   ): LockSlot => {
     let released: Promise<ReleaseResult> | undefined;
     const releaseOnce = () => {
-      released ??= release(correlationId, call.key, held.fencingToken);
+      released ??= release(
+        correlationId,
+        call.key,
+        held.fencingToken,
+        held.acquiredSlot
+      );
       return released;
     };
     // Branded, so a slot returned from the workflow or passed to a step
@@ -219,6 +234,7 @@ export function createLock(
           // A Date of the workflow's own realm, so `instanceof Date` holds
           // inside the workflow as it does on the QuickJS engine.
           leaseExpiresAt: new ctx.globalThis.Date(+new Date(leaseExpiresAt)),
+          acquiredSlot: eventIdToSlot(event.eventId),
         });
         settleInOrder(event, () => resolve(slot));
         return EventConsumerResult.Finished;

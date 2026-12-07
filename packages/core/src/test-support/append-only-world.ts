@@ -857,6 +857,24 @@ export class AppendOnlyWorld {
     }
     // lock_released
     const token = eventData.fencingToken as number;
+    // A release that names its call's lock_acquired by log slot: verified
+    // against that event, as a World that answers from it would.
+    const acquiredSlot = eventData.acquiredSlot as number | undefined;
+    if (acquiredSlot !== undefined) {
+      const named = this.events.find(
+        (event) => eventIdToSlot(event.eventId) === acquiredSlot
+      );
+      if (
+        named?.eventType !== 'lock_acquired' ||
+        named.correlationId !== correlationId ||
+        (named.eventData as { fencingToken?: number }).fencingToken !== token
+      ) {
+        throw new WorkflowWorldError(
+          `Slot ${acquiredSlot} does not hold the lock_acquired of ${correlationId}`,
+          { status: 400 }
+        );
+      }
+    }
     const decision = decideLockRelease(
       keyState(call.key),
       { runId, correlationId, closed },
@@ -873,7 +891,11 @@ export class AppendOnlyWorld {
     return {
       event: {
         ...data,
-        eventData: { fencingToken: token, ...result },
+        eventData: {
+          fencingToken: token,
+          ...(acquiredSlot !== undefined && { acquiredSlot }),
+          ...result,
+        },
       } as Partial<Event>,
       decide: () => {
         this.applyLock(call.key, decision);
