@@ -117,7 +117,7 @@ export async function createWorld() {
 }
 ```
 
-Point `WORKFLOW_TARGET_WORLD` at the module (`WORKFLOW_TARGET_WORLD="./my-world.ts"`) in your application, the web UI and the CLI. `key` takes raw bytes or a base64 string.
+Point `WORKFLOW_TARGET_WORLD` at the module (`WORKFLOW_TARGET_WORLD="./my-world.ts"`) in your application, the web UI and the CLI. `key` takes raw bytes or a base64 string. Every option the module leaves out keeps its environment variable, so each process still reads its own `WORKFLOW_POSTGRES_URL`, `WORKFLOW_POSTGRES_JOB_PREFIX`, `WORKFLOW_POSTGRES_DEPLOYMENT_ID` and `WORKFLOW_POSTGRES_SKIP_WORKERS`.
 
 An envelope key in the database avoids shipping configuration, but adds a table, a race between the first processes to start, and a database read before the World can start. A database leak exposes only the wrapped key, which is useless without the KMS.
 
@@ -133,11 +133,28 @@ Don't derive the root key from anything an attacker with database access can see
 
 Return a derived key, not the root key itself. If every run returned the root key, all runs would share one AES key and one keypair, so a payload copied from one run into another would decrypt there, and the random-nonce budget of AES-GCM would apply to all of your data at once. The [Vercel World](/worlds/vercel) uses the same HKDF construction with its deployment key.
 
-The World derives each run's key as HKDF-SHA256 of the root key, with 32 zero bytes as salt and `workflow-postgres|<runId>` as info. If you wrote a World module that adds `getEncryptionKeyForRun()` with that same derivation, you can remove it and move its key list to `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`. Existing runs stay readable.
+The World derives each run's key as HKDF-SHA256 of the root key, with 32 zero bytes as salt and `workflow-postgres|<runId>` as info. If you wrote a World module that adds `getEncryptionKeyForRun()` with that same derivation, you can remove it and move its key list to `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`. Existing runs stay readable. Two things to check when you move:
+
+- Rename the variable the module read (`WORKFLOW_ENCRYPTION_KEYS` in the earlier version of this guide) in your application, the web UI and the CLI. A process without the list still starts, and fails every encrypted run it picks up.
+- Give every `from` a `Z` or a UTC offset. The World refuses to start on a time without one, which the earlier module read in the process's local time zone.
 
 ### Other key schemes
 
-For a key the list can't express, such as a key per tenant, pass a `getEncryptionKeyForRun(runId, context)` function to `createWorld()` instead of a key list. It returns the run's 32-byte key, or `undefined` to store the run unencrypted. Every process must return the same key for a run, an error fails the operation, and the runtime calls it several times per delivery, so cache any I/O. The World refuses to start if you pass both the function and a key list.
+For a key the list can't express, such as a key per tenant, pass a `getEncryptionKeyForRun(runId, context)` function to `createWorld()` instead of a key list. It returns the run's 32-byte key, or `undefined` to store the run unencrypted. Every process must return the same key for a run, an error fails the operation, and the runtime calls it several times per delivery, so cache any I/O. The World refuses to start if you pass both the function and a key list. As with `encryptionKeys`, the options you leave out keep their environment variables.
+
+{/*@skip-typecheck: keyForTenant stands in for your key lookup*/}
+
+```typescript title="my-world.ts" lineNumbers
+import { createWorld as createPostgresWorld } from "@workflow/world-postgres";
+import { keyForTenant } from "./keys";
+
+export function createWorld() {
+  return createPostgresWorld({
+    // Resolve and cache the tenant's 32-byte key, or return undefined
+    getEncryptionKeyForRun: (runId, context) => keyForTenant(runId, context),
+  });
+}
+```
 
 ## Rotate, disable and retire keys
 

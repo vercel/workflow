@@ -359,7 +359,7 @@ A JSON list of root keys for [end-to-end encryption](/worlds/postgres-encryption
 WORKFLOW_POSTGRES_ENCRYPTION_KEYS='[{ "id": "k1", "from": "2027-01-15T00:00:00Z", "key": "your_root_key_base64_here" }]'
 ```
 
-Each run uses the newest entry whose `from` (an ISO 8601 time with `Z` or a UTC offset) is at or before its creation time, and derives its own key from that entry's 32-byte root key. Runs created before the oldest entry, or under an entry whose `key` is `null`, are stored unencrypted. `createWorld()` throws on a malformed list. The World reads this variable even when you pass options to `createWorld()`, unless you pass `encryptionKeys` yourself.
+Each run uses the newest entry whose `from` (an ISO 8601 time with `Z` or a UTC offset) is at or before its creation time, and derives its own key from that entry's 32-byte root key. Runs created before the oldest entry, or under an entry whose `key` is `null`, are stored unencrypted. `createWorld()` throws on a malformed list. An `encryptionKeys` option passed to `createWorld()` overrides it.
 
 Change it when: you want run data encrypted in the database. Set the same list on every process that shares the database, including the web UI and the CLI. Available in `@workflow/world-postgres` 5.6.0 and later.
 
@@ -548,7 +548,7 @@ export default createWorld({
 });
 ```
 
-Options passed to `createWorld()` take precedence over the environment variables above. Export the World from a module and point `WORKFLOW_TARGET_WORLD` at that module:
+Options passed to `createWorld()` take precedence over the environment variables above, and every option you leave out keeps its variable. Before `@workflow/world-postgres` 5.6.0, passing any option ignored the job prefix, deployment ID, worker, concurrency, poll interval, shutdown and invoke variables. Export the World from a module and point `WORKFLOW_TARGET_WORLD` at that module:
 
 ```bash title=".env"
 WORKFLOW_TARGET_WORLD="./my-world.ts"
