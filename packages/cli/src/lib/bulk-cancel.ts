@@ -120,6 +120,12 @@ export interface BulkCancelParams {
   world: World;
   status?: WorkflowRunStatus;
   workflowName?: string;
+  /**
+   * Restrict the batch to runs whose latest attributes match every key=value
+   * pair. Only the analytics read path indexes attributes, so a backend
+   * without one refuses the cancel rather than ignoring the filter.
+   */
+  attributes?: Record<string, string>;
   /** Max runs to fetch and cancel in this batch (already validated). */
   limit: number;
   /** When true, skip the interactive confirmation prompt. */
@@ -175,8 +181,16 @@ async function resolvePlanWindow(
 export async function performBulkCancel(
   params: BulkCancelParams
 ): Promise<BulkCancelOutcome> {
-  const { world, status, workflowName, limit, confirm, logger, promptConfirm } =
-    params;
+  const {
+    world,
+    status,
+    workflowName,
+    attributes,
+    limit,
+    confirm,
+    logger,
+    promptConfirm,
+  } = params;
 
   // Fetch matching runs. Only metadata is needed to display and cancel, so
   // prefer the analytics read path when the backend provides one.
@@ -186,6 +200,17 @@ export async function performBulkCancel(
   // the same terminal page forever. The list API takes a single status, so
   // fan out across the target statuses and merge the pages below.
   const analytics = world.analytics;
+
+  // Storage listings have no attribute index. `inspect runs` can warn and
+  // list unfiltered, but a cancel that dropped the filter would cancel runs
+  // the caller never selected, so refuse instead.
+  if (attributes && !analytics) {
+    logger.error(
+      '--attribute requires a backend with the analytics read path; this backend does not provide one, so nothing was cancelled.'
+    );
+    return { exitCode: 1 };
+  }
+
   const targetStatuses: WorkflowRunStatus[] = status
     ? [status]
     : [...CANCELLABLE_STATUSES];
@@ -215,6 +240,7 @@ export async function performBulkCancel(
     return analytics.runs.list({
       status: pageStatus,
       workflowName,
+      ...(attributes ? { attributes } : {}),
       ...(listingWindow ?? {}),
       pagination: { limit },
     });

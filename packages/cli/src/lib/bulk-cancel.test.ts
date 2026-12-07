@@ -536,3 +536,80 @@ describe('performBulkCancel analytics window probe', () => {
     expect(world.runs.list).not.toHaveBeenCalled();
   });
 });
+
+describe('performBulkCancel attribute filter', () => {
+  const cancelAll = async (
+    req: BulkCancelWorkflowRunsRequest
+  ): Promise<BulkCancelWorkflowRunsResult> => ({
+    summary: {
+      requested: req.runIds.length,
+      cancelled: req.runIds.length,
+      alreadyCancelled: 0,
+      notCancellable: 0,
+      notFound: 0,
+      failed: 0,
+    },
+    results: req.runIds.map((runId) => ({
+      runId,
+      outcome: 'cancelled' as const,
+    })),
+  });
+
+  it('forwards --attribute pairs to every analytics listing', async () => {
+    const world = makeWorld({
+      analyticsWindowStart: '2026-08-03T00:00:00.000Z',
+      runs: [
+        { runId: 'p1', workflowName: 'wf', status: 'pending' },
+        { runId: 'r1', workflowName: 'wf', status: 'running' },
+      ],
+      cancelMany: cancelAll,
+    });
+    const { logger } = makeLogger();
+    const attributes = { campaignRunId: 'cmp_123', tenant: 'acme' };
+
+    const { exitCode } = await performBulkCancel({
+      world,
+      attributes,
+      limit: 50,
+      confirm: true,
+      logger,
+    });
+
+    expect(exitCode).toBe(0);
+    const listings = (world.analytics?.runs.list as any).mock.calls
+      .map((c: [{ pagination?: { limit?: number } }]) => c[0])
+      .filter(
+        (c: { pagination?: { limit?: number } }) => c.pagination?.limit !== 1
+      );
+    // One listing per cancellable status, each narrowed by the attributes.
+    expect(listings).toHaveLength(2);
+    for (const listing of listings) {
+      expect(listing.attributes).toEqual(attributes);
+    }
+  });
+
+  it('refuses to cancel when the backend has no analytics read path', async () => {
+    const cancelMany = vi.fn(cancelAll);
+    const world = makeWorld({
+      runs: [{ runId: 'r1', workflowName: 'wf', status: 'running' }],
+      cancelMany,
+    });
+    const { logger, errors } = makeLogger();
+
+    const { exitCode, result } = await performBulkCancel({
+      world,
+      attributes: { campaignRunId: 'cmp_123' },
+      limit: 50,
+      confirm: true,
+      logger,
+    });
+
+    // Storage has no attribute index: dropping the filter would cancel runs
+    // the caller never selected, so nothing is listed or cancelled.
+    expect(exitCode).toBe(1);
+    expect(result).toBeUndefined();
+    expect(errors.join('\n')).toMatch(/--attribute requires a backend/);
+    expect(world.runs.list).not.toHaveBeenCalled();
+    expect(cancelMany).not.toHaveBeenCalled();
+  });
+});

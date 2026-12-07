@@ -178,10 +178,11 @@ per flag.
 
 ### `--attribute`
 
-- Command: `workflow inspect runs`
+- Command: `workflow inspect runs`, `workflow cancel`
 - Default: unset
 - Filters runs to those whose [attributes](/docs/observability/attributes) match every `key=value` pair given. Repeatable up to 8 times, and splits on the first `=` so a value may contain one.
-- Requires a backend with the analytics read path; ignored with a warning otherwise.
+- Requires a backend with the analytics read path. `workflow inspect runs` ignores it with a warning otherwise; `workflow cancel` fails without cancelling anything, since dropping the filter would cancel runs you didn't select.
+- With `workflow cancel`, it narrows a [bulk cancel](#bulk-cancel) and combines with `--status` and `--workflowName`, such as `workflow cancel --attribute campaignRunId=cmp_123`. It cannot be combined with a run ID.
 - Cannot be combined with `--url` or `--web`, which hand off to the dashboard, or with `--withData`, which reads payloads from storage. Storage carries no attribute index.
 - Use `workflow inspect attributes` to discover which keys exist.
 
@@ -215,7 +216,7 @@ per flag.
 
 ## Bulk cancel
 
-`workflow cancel <run-id>` cancels one run. Given a filter instead, it bulk-cancels a batch; bulk mode requires `--status` or `--workflowName`.
+`workflow cancel <run-id>` cancels one run. Given a filter instead, it bulk-cancels a batch; bulk mode requires `--status`, `--workflowName`, or [`--attribute`](#--attribute).
 
 ### `--status`
 
