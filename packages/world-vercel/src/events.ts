@@ -249,6 +249,9 @@ interface SplitEventData {
     lockCreatedSlot?: number;
     /** lock_released: the fencing token of the slot given back. */
     lockFencingToken?: number;
+    /** lock_released: the log slot of the call's lock_acquired, when the
+     *  runtime knows it. */
+    lockAcquiredSlot?: number;
   };
 }
 
@@ -320,11 +323,12 @@ type MetaSourceField =
   // Concurrency lock calls (spec >= 11), renamed on the wire like the rate
   // fields: `key` → `lockKey`, `concurrency` → `lockConcurrency`,
   // `leaseTtlMs` → `lockLeaseTtlMs`, `createdSlot` → `lockCreatedSlot`,
-  // `fencingToken` → `lockFencingToken` (`key` and `createdSlot` are listed
-  // above).
+  // `fencingToken` → `lockFencingToken`, `acquiredSlot` →
+  // `lockAcquiredSlot` (`key` and `createdSlot` are listed above).
   | 'concurrency'
   | 'leaseTtlMs'
   | 'fencingToken'
+  | 'acquiredSlot'
   // World-written on the committed lock event (never sent by the SDK): the
   // waiter's backstop, the held slot's times, and how a release went. Listed
   // so the exhaustiveness guard knows they are accounted for;
@@ -605,6 +609,9 @@ export function splitEventDataForV4(data: AnyEventRequest): SplitEventData {
     meta.lockCreatedSlot = eventData.createdSlot;
   } else if (data.eventType === 'lock_released') {
     meta.lockFencingToken = eventData.fencingToken as number;
+    if (typeof eventData.acquiredSlot === 'number') {
+      meta.lockAcquiredSlot = eventData.acquiredSlot;
+    }
   }
 
   let payload: Uint8Array | undefined;

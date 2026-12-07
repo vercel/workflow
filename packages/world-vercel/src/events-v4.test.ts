@@ -2341,6 +2341,25 @@ describe('v4 POST frame meta forwards every field the splitter produces', () => 
 
     expect(meta).toMatchObject({ lockFencingToken: 129 });
     expect(wireMeta).toMatchObject({ lockFencingToken: 129 });
+    expect(wireMeta).not.toHaveProperty('lockAcquiredSlot');
+  });
+
+  it('carries the lock_acquired slot on lock_released', async () => {
+    const { meta, wireMeta } = await postAndCaptureMeta({
+      eventType: 'lock_released',
+      specVersion: 11,
+      correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+      eventData: { fencingToken: 129, acquiredSlot: 12 },
+    } as unknown as Parameters<typeof splitEventDataForV4>[0]);
+
+    expect(meta).toMatchObject({ lockFencingToken: 129, lockAcquiredSlot: 12 });
+    expect(wireMeta).toMatchObject({
+      lockFencingToken: 129,
+      lockAcquiredSlot: 12,
+    });
+    // The generic name stays off the wire.
+    expect(wireMeta).not.toHaveProperty('acquiredSlot');
+    expect(wireMeta).not.toHaveProperty('lockCreatedSlot');
   });
 
   it('keeps rate fields off lock events, and lock fields off rate events', () => {
