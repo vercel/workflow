@@ -17,6 +17,7 @@ import {
   scheduleWorkflowSuspension,
   type WorkflowOrchestratorContext,
 } from '../private.js';
+import { LOCK_SLOT_BRAND } from '../serialization/errors.js';
 import { lockSpecVersionMessage, resolveLockCall } from './lock-call.js';
 
 type ReleaseResult = { released: boolean; leaseExpired: boolean };
@@ -123,6 +124,11 @@ export function createLock(
       released ??= release(correlationId, call.key, held.fencingToken);
       return released;
     };
+    // Branded, so a slot returned from the workflow or passed to a step
+    // fails serialization with an error that names it.
+    Object.defineProperty(releaseOnce, Symbol.for(LOCK_SLOT_BRAND), {
+      value: true,
+    });
     const slot = {
       key: call.key,
       concurrency: call.concurrency,

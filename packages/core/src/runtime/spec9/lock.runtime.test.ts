@@ -17,6 +17,7 @@ import {
 } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runtimeLogger } from '../../logger.js';
+import { hydrateRunError } from '../../serialization.js';
 import { registerStepFunction } from '../../private.js';
 import {
   dataOf,
@@ -770,5 +771,68 @@ describe('a terminal write outside the delivery (node)', () => {
     });
     expect(eventsOf(world, 'run_failed')).toHaveLength(1);
     expect(wakes()).toHaveLength(1);
+  }, 60_000);
+});
+
+registerStepFunction('lk_take_slot', async () => 'taken');
+
+/** Return the slot itself. */
+const returnsTheSlot = `${header}
+  async function workflow(key) {
+    const slot = await lock(key);
+    return { slot };
+  }${registerWorkflow()}`;
+
+/** Pass the slot to a step, and report what that did. */
+const passesTheSlot = `${header}
+  const take = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("lk_take_slot");
+  async function workflow(key) {
+    const slot = await lock(key);
+    try {
+      await take(slot);
+      return "passed";
+    } catch (error) {
+      await slot.release();
+      return error.name + ": " + error.message;
+    }
+  }${registerWorkflow()}`;
+
+describe.each(ENGINES)('a lock slot leaving its run (%s)', (engine) => {
+  beforeEach(() => {
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+    vi.useFakeTimers({ toFake: ['Date'], now: T0 });
+  });
+
+  it('fails the run with an error that names the slot when returned', async () => {
+    const { world, runId } = await setupOrchestratorRun(
+      returnsTheSlot,
+      ['returned'],
+      { runSpecVersion: SPEC_VERSION_LOCKS },
+      engine
+    );
+    await world.runOnClock();
+    const [failed] = eventsOf(world, 'run_failed');
+    const error = (await hydrateRunError(
+      dataOf(failed)!.error as Uint8Array,
+      runId,
+      undefined
+    )) as Error;
+    expect(error.name).toBe('SerializationError');
+    expect(error.message).toContain(
+      'a lock slot from experimental_lock() cannot leave its workflow run'
+    );
+  }, 60_000);
+
+  it('rejects the step call with an error that names the slot', async () => {
+    const { world } = await setupOrchestratorRun(
+      passesTheSlot,
+      ['passed'],
+      { runSpecVersion: SPEC_VERSION_LOCKS },
+      engine
+    );
+    await world.runOnClock();
+    expect(await runResult(world)).toMatch(
+      /^SerializationError: .*a lock slot from experimental_lock\(\) cannot leave its workflow run/
+    );
   }, 60_000);
 });
