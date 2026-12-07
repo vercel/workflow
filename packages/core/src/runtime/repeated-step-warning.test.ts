@@ -147,7 +147,7 @@ describe('maybeWarnRepeatedSteps', () => {
     expect(repeatedStepWarnings(warn)).toHaveLength(0);
   });
 
-  it('warns at 100 sequential creations, naming the step, count, event count and docs page', () => {
+  it('warns at 100 creations, naming the step, count, event count and docs page', () => {
     const events = sequential('checkStatus', 100);
     run(events, 'wrun_1', () => 1234);
     const lines = repeatedStepWarnings(warn);
