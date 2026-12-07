@@ -962,6 +962,43 @@ describe('failures are never silent', () => {
     expect(socket.pings).toBe(2);
   });
 
+  it('does not close a healthy replacement socket when a superseded socket probe times out', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise: stalledReq, socket: firstSocket } =
+      await connectAndSend(transport);
+
+    // First socket enters probe pong-wait at WS_PROBE_DELAY_MS.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS);
+    expect(firstSocket.pings).toBe(1);
+
+    // First socket begins closing (close handshake still pending), so a new
+    // write opens a healthy replacement socket before firstSocket emits 'close'.
+    firstSocket.stall();
+    const healthyReq = transport.request(eventFrame);
+    await tick();
+    const replacementSocket = latest();
+    expect(replacementSocket).not.toBe(firstSocket);
+    replacementSocket.open();
+    await tick();
+    expect(replacementSocket.sent).toHaveLength(1);
+
+    // First socket's probe deadline fires. It must fail/terminate only
+    // firstSocket and leave replacementSocket and its in-flight request intact.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_PONG_TIMEOUT_MS);
+    await expect(stalledReq).rejects.toThrow(
+      /timed out after .* with no reply or keepalive pong/
+    );
+    expect(firstSocket.terminated).toBe(true);
+    expect(replacementSocket.terminated).toBe(false);
+    expect(replacementSocket.readyState).toBe(1);
+    expect(getWsEventsTransport(WS_URL, headers)).toBe(transport);
+
+    // Replacement socket completes its in-flight request normally.
+    replacementSocket.deliver(ackFrame(1));
+    await tick();
+    await expect(healthyReq).resolves.toMatchObject({ meta: { reqId: 1 } });
+  });
+
   it('logs a drain notice under DEBUG without settling in-flight work', async () => {
     process.env.DEBUG = 'workflow:*';
     const transport = getWsEventsTransport(WS_URL, headers);

@@ -270,13 +270,15 @@ class WsEventsTransport {
             )
           );
           // A socket that accepted a frame and never answered it is not one
-          // the next write should be handed.
-          this.failConnection(
+          // the next write should be handed. Only evict the transport if this
+          // socket is still the active one so a superseded socket cannot close
+          // its healthy replacement.
+          this.failAndEvictIfActive(
             conn,
             `world-vercel events WS connection to ${this.wsUrl} ` +
-              `abandoned after request ${reqId} timed out`
+              `abandoned after request ${reqId} timed out`,
+            'request timed out'
           );
-          this.close('request timed out');
         }, timeoutMs);
         deadline.unref?.();
         const onSent = (err?: Error) => {
@@ -953,12 +955,12 @@ class WsEventsTransport {
         });
       } catch (err) {
         if (conn.activeProbeId !== probeId) return;
-        this.failConnection(
+        this.failAndEvictIfActive(
           conn,
           `workflow-server events WS keepalive probe to ${this.wsUrl} ` +
-            `failed: ${describeError(err)}`
+            `failed: ${describeError(err)}`,
+          'keepalive probe failed'
         );
-        this.close('keepalive probe failed');
       }
     }, delayMs);
     timer.unref?.();
@@ -973,12 +975,12 @@ class WsEventsTransport {
     if (conn.activeProbeId !== probeId) return;
     if (err) {
       if (this.connection !== conn && conn.pending.size === 0) return;
-      this.failConnection(
+      this.failAndEvictIfActive(
         conn,
         `workflow-server events WS keepalive probe to ${this.wsUrl} ` +
-          `failed: ${describeError(err)}`
+          `failed: ${describeError(err)}`,
+        'keepalive probe failed'
       );
-      this.close('keepalive probe failed');
       return;
     }
     if (conn.pending.size === 0 || this.connection !== conn) {
@@ -993,16 +995,26 @@ class WsEventsTransport {
       conn.probeDeadline = null;
       conn.activeProbeId = null;
       if (conn.pending.size === 0 && this.connection !== conn) return;
-      this.failConnection(
+      this.failAndEvictIfActive(
         conn,
         `workflow-server events WS connection to ${this.wsUrl} ` +
           `timed out after ${WS_PROBE_DELAY_MS + WS_PROBE_PONG_TIMEOUT_MS}ms ` +
-          `with no reply or keepalive pong`
+          `with no reply or keepalive pong`,
+        'keepalive probe timed out'
       );
-      this.close('keepalive probe timed out');
     }, WS_PROBE_PONG_TIMEOUT_MS);
     pongDeadline.unref?.();
     conn.probeDeadline = pongDeadline;
+  }
+
+  private failAndEvictIfActive(
+    conn: Connection,
+    message: string,
+    closeReason: string
+  ): void {
+    const wasActive = this.connection === conn;
+    this.failConnection(conn, message);
+    if (wasActive) this.close(closeReason);
   }
 
   /**
