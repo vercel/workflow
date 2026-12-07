@@ -270,6 +270,7 @@ const SYMBOL_NAMES = [
   '@workflow/errors//RuntimeDecryptionError',
   '@workflow/errors//StreamError',
   '@workflow/errors//WorkflowStartError',
+  '@workflow/core//LockSlot',
 ] as const;
 type SymbolName = (typeof SYMBOL_NAMES)[number];
 
@@ -798,7 +799,22 @@ export function createQuickJSSerde(
     typeOf: (value) => {
       if (!isHandle(value)) return d.typeOf(value);
       if (value.isNull) return 'null';
-      return value.typeof as ReturnType<StringifyOperations['typeOf']>;
+      const type = value.typeof as ReturnType<StringifyOperations['typeOf']>;
+      // An `experimental_lock()` slot's `release`: named, rather than a bare
+      // "Cannot stringify a function" (see LOCK_SLOT_BRAND).
+      if (
+        type === 'function' &&
+        ownSymbolString(value, '@workflow/core//LockSlot') !== undefined
+      ) {
+        // Named, so `formatSerializationError` frames it; this codec
+        // carries no SDK error classes.
+        const error = new Error(
+          'A lock slot from experimental_lock() cannot leave its workflow run'
+        );
+        error.name = 'LockSlotNotSerializableError';
+        throw error;
+      }
+      return type;
     },
     toPrimitive: (value) => (isHandle(value) ? primitiveOf(value) : value),
     tagOf: (value) => (isHandle(value) ? tagOfHandle(value) : d.tagOf(value)),

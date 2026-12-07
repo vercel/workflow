@@ -124,10 +124,21 @@ describe('createLock', () => {
     ['k', { lease: MIN_LOCK_LEASE_MS - 1 }, /1 minute to 7 days/],
     ['k', { lease: MAX_LOCK_LEASE_MS + 1 }, /1 minute to 7 days/],
     ['k', { lease: 'soon' }, /invalid lease/],
+    ['k', { lease: '' }, /invalid lease ""/],
+    ['k', { lease: {} }, /invalid lease/],
     ['k', 'fast', /options object/],
   ])('refuses %o %o', async (key, options, message) => {
     const { lock, ctx } = lockFor([]);
     await expect(lock(key, options as never)).rejects.toThrow(message);
+    if (
+      options !== undefined &&
+      typeof options === 'object' &&
+      'lease' in options
+    ) {
+      await expect(lock(key, options as never)).rejects.toBeInstanceOf(
+        RangeError
+      );
+    }
     expect(ctx.invocationsQueue.size).toBe(0);
   });
 

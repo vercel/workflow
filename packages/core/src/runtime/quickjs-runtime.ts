@@ -65,7 +65,10 @@ import { createSeededNanoid } from '../seeded-nanoid.js';
 import { decompress } from '../serialization/compression.js';
 import type { DecryptionKey } from '../serialization/encryption.js';
 import { decrypt } from '../serialization/encryption.js';
-import { formatSerializationError } from '../serialization/errors.js';
+import {
+  formatSerializationError,
+  LOCK_SLOT_NOT_SERIALIZABLE,
+} from '../serialization/errors.js';
 import {
   lockSpecVersionMessage,
   resolveLockCall,
@@ -872,6 +875,9 @@ globalThis.__lockSlot = function(correlationId, call, held) {
     if (!released) released = globalThis.__lockRelease(correlationId, call.key, held.fencingToken);
     return released;
   };
+  // Branded, so a slot that would leave the run fails with an error that
+  // names it (see LOCK_SLOT_BRAND on the host).
+  Object.defineProperty(releaseOnce, Symbol.for("@workflow/core//LockSlot"), { value: "release" });
   var slot = {
     key: call.key,
     concurrency: call.concurrency,
@@ -4369,7 +4375,20 @@ function checkWorkflowState(
     using done = vm.evalCode('globalThis.__workflowDone === true');
     if (done.toBoolean()) {
       using h = vm.evalCode('globalThis.__workflowResult');
-      const resultBytes = serde.serialize(h);
+      let resultBytes: Uint8Array;
+      try {
+        resultBytes = serde.serialize(h);
+      } catch (err) {
+        // A returned lock slot, framed as the node:vm engine frames it.
+        if (err instanceof Error && err.name === LOCK_SLOT_NOT_SERIALIZABLE) {
+          const { message, hint } = formatSerializationError(
+            'workflow return value',
+            err
+          );
+          throw new SerializationError(message, { hint, cause: err });
+        }
+        throw err;
+      }
       const drainOperations = collectDrainOperations(vm, serde);
       vm.dispose();
       return {

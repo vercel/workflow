@@ -25,8 +25,15 @@ export function resolveLockCall(
   const concurrency = options?.concurrency ?? 1;
   let leaseTtlMs = DEFAULT_LOCK_LEASE_MS;
   if (options?.lease !== undefined) {
-    const parsed =
-      typeof options.lease === 'number' ? options.lease : ms(options.lease);
+    let parsed: unknown;
+    try {
+      parsed =
+        typeof options.lease === 'number' ? options.lease : ms(options.lease);
+    } catch {
+      // `ms` throws on an empty string and on anything but a string or a
+      // number: the same invalid lease.
+      parsed = undefined;
+    }
     if (typeof parsed !== 'number' || !Number.isFinite(parsed)) {
       throw new RangeError(
         `experimental_lock(): invalid lease ${JSON.stringify(options.lease)}. Expected a duration like "10m" or "1h", or milliseconds.`
