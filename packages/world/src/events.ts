@@ -749,6 +749,13 @@ const LockReleasedEventSchema = BaseEventSchema.extend({
   eventData: z.object({
     /** The token of the slot given back. */
     fencingToken: z.number().int().positive(),
+    /**
+     * The log slot of the call's own `lock_acquired`, sent when the runtime
+     * knows it. A World may read that event back to answer a release whose
+     * call it no longer tracks; one that keeps each call's result can ignore
+     * it.
+     */
+    acquiredSlot: z.number().int().positive().optional(),
     /** Set by the World: whether the slot was still held. */
     released: z.boolean().optional(),
     /** Set by the World: the lease ran out before the release. */

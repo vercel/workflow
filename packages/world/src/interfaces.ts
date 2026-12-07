@@ -908,7 +908,9 @@ export interface WorldCapabilities {
    *   with `EntityConflictError` a call already acquired.
    * - **`lock_released`** (in-band only): release by `fencingToken`, and
    *   commit `released` and `leaseExpired`. Refuse a token the call never
-   *   held.
+   *   held. `eventData.acquiredSlot`, when sent, names the call's own
+   *   `lock_acquired` in the log, so a World that no longer tracks the call
+   *   can verify the release against that event.
    * - **`lock_failed`** is never accepted from a client.
    * - **Reclaim:** when a run ends, close every lock call it made, freeing
    *   its slots and its places in queues.
