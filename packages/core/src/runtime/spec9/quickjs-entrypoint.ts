@@ -118,6 +118,7 @@ import {
   sealSnapshot,
 } from '../quickjs-snapshot-codec.js';
 import { ReplayBudget } from '../replay-budget.js';
+import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runBounded } from '../settle-all.js';
 import {
   getSnapshotThresholdForHandler,
@@ -1289,6 +1290,7 @@ async function runQuickJSDelivery(
     limit: maxEventsLimit,
     isQuickJS: true,
   });
+  maybeWarnRepeatedRetryExhaustion({ runId, workflowName, events });
 
   parentSpan?.setAttributes({
     ...Attribute.QuickJSEventsPreloaded(usePreloaded),
