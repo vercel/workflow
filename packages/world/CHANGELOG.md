@@ -1,5 +1,12 @@
 # @workflow/world
 
+## 5.4.4
+
+### Patch Changes
+
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/utils@5.2.1
+
 ## 5.4.3
 
 ### Patch Changes
