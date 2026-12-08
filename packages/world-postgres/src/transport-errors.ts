@@ -58,8 +58,8 @@ const UNCOMMITTED_CONNECTION_MESSAGES = [
   'Connection terminated due to connection timeout',
 ];
 
-/** Errors thrown before their statement was sent ({@link markUnsent}). */
-const unsentErrors = new WeakSet<object>();
+/** Marks an error thrown before its statement was sent ({@link markUnsent}). */
+const UNSENT = Symbol.for('@workflow/world-postgres/unsent');
 
 /**
  * `error`, recorded as thrown before its statement was sent to PostgreSQL:
@@ -69,7 +69,13 @@ const unsentErrors = new WeakSet<object>();
  * committed.
  */
 export function markUnsent<T>(error: T): T {
-  if (typeof error === 'object' && error !== null) unsentErrors.add(error);
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    Object.isExtensible(error)
+  ) {
+    Object.defineProperty(error, UNSENT, { value: true });
+  }
   return error;
 }
 
@@ -177,7 +183,11 @@ export function withTransportErrors<T extends object>(target: T): T {
 export function isUncommittedConnectionLoss(error: unknown): boolean {
   const lost = connectionLossOf(error);
   if (!lost) return false;
-  if (typeof error === 'object' && error !== null && unsentErrors.has(error)) {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { [UNSENT]?: unknown })[UNSENT] === true
+  ) {
     return true;
   }
   if (lost.code && UNCOMMITTED_CONNECTION_CODES.has(lost.code)) return true;
