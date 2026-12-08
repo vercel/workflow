@@ -116,6 +116,12 @@ A first delivery that carries the run's input reads its whole log while an inlin
 
 The workflow is handed the outcome, and a replay of the committed log returns what the live run did. The loaded log is folded by the rule of every other read ([[packages/core/src/runtime/spec9/speculative-placement.ts#foldReadEvents]]), so the other event stays out until the repair.
 
+### Read beside an outcome not yet taken in
+
+The delivery reads the log before a pass, and an inline step returns while that read is held: its outcome is written ahead, with a mark below a hook payload the read then brings.
+
+The workflow is handed the outcome before the payload, as the mark has every replay do, and a replay of the committed log returns what the live run did. The loop takes in a step whose outcome was written ahead before each pass ([[packages/core/src/runtime/spec9/delivery.ts#runDelivery]]).
+
 ### Start of a body that ran ahead
 
 A step body starts while its creation is in flight, and the creation is then refused or loses its answer. The delivery logs which of the two happened, on both engines.

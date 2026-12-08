@@ -2806,6 +2806,14 @@ async function runDelivery(
      */
     const createdAhead = new Set<string>();
     /**
+     * The inline steps whose outcome was written ahead and is
+     * not in the log yet: its copy joins the log once the
+     * step's body has settled and the delivery takes the step
+     * in (`awaitInlineProgress`). No pass runs before that
+     * (see the loop).
+     */
+    const outcomesAheadNotTaken = new Set<string>();
+    /**
      * What a step's outcome names at least: the slot of the
      * step's own creation and start, written on the awaited
      * path and answered. They committed before the outcome
@@ -3349,6 +3357,7 @@ async function runDelivery(
       speculativeSlots.add(slot);
       speculativeEvents.add(event);
       everSpeculative.add(event);
+      if (data.correlationId) outcomesAheadNotTaken.add(data.correlationId);
       const releaseContext = noteRunAheadContext(context);
       const commit = writer.createAhead(
         data,
@@ -4000,6 +4009,22 @@ async function runDelivery(
             return undefined;
           }
 
+          // An outcome written ahead since the last pass is not
+          // in the log until its step is taken in. Its mark
+          // names what the log held when it was made, so the
+          // workflow consumes it before whatever joined the log
+          // since: an awaited write's answer, or an event a
+          // read brought (the outcome can be made while that
+          // read is out). A pass over the log without it
+          // would hand the workflow those events first, which
+          // no replay of the committed log does. The step is
+          // taken in first.
+          if (outcomesAheadNotTaken.size > 0) {
+            const taken = await awaitInlineProgress(workflowRun);
+            if (taken.type === 'return') return taken.result;
+            if (taken.type === 'reload-full') await reloadAfterInline();
+            continue;
+          }
           enforceEventLimit(log.events);
           const replayedEvents = log.events;
           maybeWarnRepeatedSteps({
@@ -4169,20 +4194,7 @@ async function runDelivery(
             return outcome.result;
           }
           if (outcome.type === 'reload-full') {
-            // Speculative writes settle first. A repair they
-            // made due rebuilds the log itself and may keep
-            // the retained session (see `repairRunAhead`); a
-            // full load replaces the log and the session.
-            await settleRunAhead();
-            if (runAheadFailure !== undefined) {
-              throw runAheadFailure;
-            }
-            if (runAheadRepair) {
-              await repairRunAhead();
-            } else {
-              session = null;
-              await fullLoad();
-            }
+            await reloadAfterInline();
           } else if (outcome.type === 'reload') {
             if (!outcome.retainSession) session = null;
             await loadAfter();
@@ -4247,6 +4259,26 @@ async function runDelivery(
       }
     } finally {
       await drainInline();
+    }
+
+    /**
+     * Reloads the log after inline steps whose outcomes could
+     * not be folded into it. Speculative writes settle first.
+     * A repair they made due rebuilds the log itself and may
+     * keep the retained session (see `repairRunAhead`); a full
+     * load replaces the log and the session.
+     */
+    async function reloadAfterInline(): Promise<void> {
+      await settleRunAhead();
+      if (runAheadFailure !== undefined) {
+        throw runAheadFailure;
+      }
+      if (runAheadRepair) {
+        await repairRunAhead();
+      } else {
+        session = null;
+        await fullLoad();
+      }
     }
 
     /**
@@ -5279,6 +5311,9 @@ async function runDelivery(
       flushPending();
       if (runAheadFailure !== undefined) throw runAheadFailure;
       const settled = settledInline.splice(0);
+      for (const item of settled) {
+        outcomesAheadNotTaken.delete(item.spec.correlationId);
+      }
       // Supersession wins over any other failure; the outer
       // drain lets the remaining bodies settle.
       const failures = settled.flatMap((item) =>
