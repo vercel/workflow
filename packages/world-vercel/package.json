@@ -1,6 +1,6 @@
 {
   "name": "@workflow/world-vercel",
-  "version": "5.8.2",
+  "version": "5.9.1",
   "description": "Vercel platform World implementation for Workflow SDK",
   "type": "module",
   "main": "dist/index.js",
@@ -45,7 +45,7 @@
     "cbor-x": "1.6.9",
     "ulid": "catalog:",
     "undici": "catalog:",
-    "ws": "^8.22.1",
+    "ws": "^8.23.1",
     "zod": "catalog:"
   },
   "peerDependencies": {

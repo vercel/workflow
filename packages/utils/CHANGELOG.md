@@ -1,5 +1,11 @@
 # @workflow/utils
 
+## 5.2.0
+
+### Minor Changes
+
+- [#5827](https://github.com/vercel/workflow/pull/5827) [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add `inspectValue()` (`@workflow/utils/inspect-value`), which formats an arbitrary value for an error message without throwing or running the value's own code.
+
 ## 5.1.1
 
 ### Patch Changes

@@ -240,7 +240,7 @@ The Postgres World is not compatible with Vercel deployments. On Vercel, workflo
 
 ## Security
 
-Unlike the [Vercel World](/worlds/vercel), which authenticates and [encrypts](/docs/how-it-works/encryption) workflow traffic automatically, the Postgres World does **not** automatically authenticate requests that drive workflow execution. Adding that is your responsibility and should be in place before an app using this World is used in production and reachable by untrusted clients. We also recommend [enabling encryption](/docs/how-it-works/encryption#custom-world-implementations).
+Unlike the [Vercel World](/worlds/vercel), which authenticates and [encrypts](/docs/how-it-works/encryption) workflow traffic automatically, the Postgres World does **not** automatically authenticate requests that drive workflow execution. Adding that is your responsibility and should be in place before an app using this World is used in production and reachable by untrusted clients. We also recommend [enabling encryption](/worlds/postgres-encryption).
 
 ### Protect the queue route
 
@@ -266,7 +266,7 @@ Workflow does not prescribe an auth mechanism for self-hosted Worlds, so restric
 
 ### Data at rest
 
-The Postgres World does not currently implement `getEncryptionKeyForRun()`, so it does not participate in Workflow's [end-to-end encryption](/docs/how-it-works/encryption): workflow and step inputs and return values, hook payloads and metadata, and stream chunks are all stored in your database in readable form. A World derived from this one can opt in by implementing that one method; see [Custom World implementations](/docs/how-it-works/encryption#custom-world-implementations). Until then, protect the database, its credentials, and its backups accordingly.
+Without encryption keys, workflow and step inputs and return values, hook payloads and metadata, and stream chunks are all stored in your database in readable form. To store them with Workflow's [end-to-end encryption](/docs/how-it-works/encryption), set [`WORKFLOW_POSTGRES_ENCRYPTION_KEYS`](#workflow_postgres_encryption_keys); see [Encrypting Postgres World data](/worlds/postgres-encryption). Without it, protect the database, its credentials, and its backups accordingly.
 
 Everyone the [observability UI](/docs/observability) lets in can read every run. A self-hosted `@workflow/web` serves only loopback clients until you configure its authentication: a JWT from your proxy, or an OpenID Connect sign-in. See [Self-hosting the web UI with the Postgres World](/worlds/self-hosted-web-ui#postgres-world-and-kubernetes).
 
@@ -299,6 +299,7 @@ The defaults work for a single process on a local database, so most apps set onl
 | --- | --- | --- |
 | [`WORKFLOW_POSTGRES_URL`](#workflow_postgres_url) | `DATABASE_URL`, then `postgres://world:world@localhost:5432/world` | Database connection |
 | [`WORKFLOW_POSTGRES_JOB_PREFIX`](#workflow_postgres_job_prefix) | `workflow_` | Job name prefix, for sharing a database between apps |
+| [`WORKFLOW_POSTGRES_ENCRYPTION_KEYS`](#workflow_postgres_encryption_keys) | unset (no encryption) | End-to-end encryption of run data |
 
 **Advanced**
 
@@ -314,6 +315,8 @@ The defaults work for a single process on a local database, so most apps set onl
 | [`WORKFLOW_POSTGRES_BODY_TIMEOUT_MS`](#workflow_postgres_body_timeout_ms) | `0` ms (no deadline) | Stalled response detection |
 | [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](#workflow_postgres_job_lock_stale_seconds) | unset: 300 s for run-lease jobs only | Redelivery after a process dies |
 | [`WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS`](#workflow_postgres_hook_retention_limit_days) | `30` days | Maximum hook retention |
+| [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](#workflow_postgres_data_retention_days) | off | Deletes finished runs' data |
+| [`WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`](#workflow_postgres_metadata_retention_days) | off | Deletes finished runs |
 | [`WORKFLOW_QUEUE_NAMESPACE`](#workflow_queue_namespace) | unset | Queue topic namespace |
 | [`WORKFLOW_STREAM_FLUSH_INTERVAL_MS`](#workflow_stream_flush_interval_ms) | `0` ms | Stream write batching |
 
@@ -346,6 +349,21 @@ A World claims jobs only under its own prefix and stamps that prefix on every ru
 The prefix also scopes [`experimental_rateLimit()`](/docs/api-reference/workflow/rate-limit) keys: every deployment of an application shares a key's rate, and applications with different prefixes do not.
 
 Set the prefix through `WORKFLOW_POSTGRES_JOB_PREFIX` rather than only in code. The CLI and the observability UI build their World from the environment, so a run they create, such as a re-run, is stamped with the prefix they see, and only a World with that prefix runs and recovers it.
+
+### `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`
+
+- Default: unset (run data is stored unencrypted)
+- Factory option: `encryptionKeys`, or `getEncryptionKeyForRun` for your own key function
+
+A JSON list of root keys for [end-to-end encryption](/worlds/postgres-encryption), each with the run creation time from which it applies:
+
+```bash title=".env"
+WORKFLOW_POSTGRES_ENCRYPTION_KEYS='[{ "id": "k1", "from": "2027-01-15T00:00:00Z", "key": "your_root_key_base64_here" }]'
+```
+
+Each run uses the newest entry whose `from` (an ISO 8601 time with `Z` or a UTC offset) is at or before its creation time, and derives its own key from that entry's 32-byte root key. Runs created before the oldest entry, or under an entry whose `key` is `null`, are stored unencrypted. `createWorld()` throws on a malformed list. An `encryptionKeys` option passed to `createWorld()` overrides it.
+
+Change it when: you want run data encrypted in the database. Set the same list on every process that shares the database, including the web UI and the CLI. Available in `@workflow/world-postgres` 5.6.0 and later.
 
 ### `WORKFLOW_POSTGRES_DEPLOYMENT_ID`
 
@@ -460,9 +478,27 @@ Setting it releases every job of this World, whoever holds it, so set it only af
 
 - Default: `30`
 
-Maximum [`experimental_minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends) accepted by the Postgres World, in days.
+Maximum [`minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends) accepted by the Postgres World, in days.
 
 Change it when: your production World uses a different limit. Set the same limit so oversized values fail during development.
+
+### `WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`
+
+- Default: unset (data is kept)
+- Factory option: `dataRetentionDays`
+
+Days after a run finishes until its data is deleted: inputs, outputs, errors, event payloads, hook metadata, stream contents and VM snapshots. Fractions of a day are accepted. The run itself stays: it is still listed and traceable, and the CLI and web UI show its data as expired, as for a run started with [`experimental_retention: 0`](/docs/api-reference/workflow-api/start), which deletes its data when it finishes whatever this is set to.
+
+See [Retention](#retention) for how it is enforced.
+
+### `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`
+
+- Default: unset (runs are kept)
+- Factory option: `metadataRetentionDays`
+
+Days after a run finishes until the run is deleted, with its steps, events, hooks, waits, streams and every other row of it. Fractions of a day are accepted. A run with a hook whose token is still held by [`minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends) is kept until that retention ends.
+
+Deleting a run deletes its data, so a [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](#workflow_postgres_data_retention_days) at or above this only matters for runs kept for a hook token, whose data is still deleted on time. See [Retention](#retention) for how it is enforced.
 
 ### `WORKFLOW_QUEUE_NAMESPACE`
 
@@ -506,9 +542,9 @@ at most 10 seconds for its locks; if a long transaction holds them,
 
 ### Start Hooks
 
-Migration `0028_add_start_hook_admissions` adds [`start({ experimental_hook })`](/docs/api-reference/workflow-api/start#prevent-duplicate-starts) support. It is required for every Postgres World on this version, because every Hook insert writes its `claims_token` column. It takes table locks on `workflow_hooks` and then `workflow_runs` (building the new unique index scans `workflow_hooks` first), and gives up after 10 seconds (unless the session sets its own `lock_timeout`), leaving the migration to retry, rather than stall traffic. Apply it with the rest of the migrations before deploying this version.
+Migration `0028_add_start_hook_admissions` adds [`start({ hook })`](/docs/api-reference/workflow-api/start#prevent-duplicate-starts) support. It is required for every Postgres World on this version, because every Hook insert writes its `claims_token` column. It takes table locks on `workflow_hooks` and then `workflow_runs` (building the new unique index scans `workflow_hooks` first), and gives up after 10 seconds (unless the session sets its own `lock_timeout`), leaving the migration to retry, rather than stall traffic. Apply it with the rest of the migrations before deploying this version.
 
-Stop workers running a previous version before your app passes `experimental_hook` to `start()`. The queue does not route by deployment, so an older worker that picks up a candidate's queued message would create its run without the start Hook, and the start would no longer be idempotent (`start()` reports that the World did not confirm the start Hook). An older runtime replaying a start Hook run can't bind the workflow's `createHook({ token })` to the start Hook either. For the same reason, don't roll back past migration `0028_add_start_hook_admissions` while start Hooks are in use.
+Stop workers running a previous version before your app passes `hook` to `start()`. The queue does not route by deployment, so an older worker that picks up a candidate's queued message would create its run without the start Hook, and the start would no longer be idempotent (`start()` reports that the World did not confirm the start Hook). An older runtime replaying a start Hook run can't bind the workflow's `createHook({ token })` to the start Hook either. For the same reason, don't roll back past migration `0028_add_start_hook_admissions` while start Hooks are in use.
 
 ## Advanced
 
@@ -532,7 +568,7 @@ export default createWorld({
 });
 ```
 
-Options passed to `createWorld()` take precedence over the environment variables above. Export the World from a module and point `WORKFLOW_TARGET_WORLD` at that module:
+Options passed to `createWorld()` take precedence over the environment variables above, and every option you leave out keeps its variable. Before `@workflow/world-postgres` 5.6.0, passing any option ignored the job prefix, deployment ID, worker, concurrency, poll interval, shutdown and invoke variables. Export the World from a module and point `WORKFLOW_TARGET_WORLD` at that module:
 
 ```bash title=".env"
 WORKFLOW_TARGET_WORLD="./my-world.ts"
@@ -556,6 +592,26 @@ export default createWorld({ pool });
 ```
 
 A pool the World creates from `connectionString` already has these listeners.
+
+### Retention
+
+By default the Postgres World keeps every run forever. [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](#workflow_postgres_data_retention_days) and [`WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`](#workflow_postgres_metadata_retention_days) turn on deleting finished runs' data and finished runs, each on its own, counted from when the run finished. Runs that have not finished are never deleted.
+
+A sweep enforces them every 5 minutes, on Graphile Worker's cron. One sweep runs per tick across every process sharing the database, on any process of the app with workers and retention set, so:
+
+- Set the same values on every process with the same `WORKFLOW_POSTGRES_JOB_PREFIX`. Whichever process claims a tick sweeps with its own values.
+- A process with [`WORKFLOW_POSTGRES_SKIP_WORKERS`](#workflow_postgres_skip_workers) doesn't sweep, and nothing is swept while no process with workers is running, such as a Kubernetes release scaled to zero. A missed tick isn't made up, but the next sweep deletes everything due by then.
+- Each app sweeps only the runs it created (stamped with its job prefix), plus runs created by versions before the stamp, so apps sharing a database keep their own retention.
+
+A deleted run leaves a tombstone, its ID and when it was deleted, so that nothing still on its way to the run can create it again or write to its streams: a start, step or hook still queued for it is refused as it would be for a finished run. Tombstones are kept, because a pinned deployment's queued jobs can arrive whenever its workers come back. Each holds only the run's ID and when it was deleted.
+
+<Callout type="warn">
+  Turn on `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS` only once every process of the app runs a version that supports it, including the workers you keep for older pinned deployments. An earlier version doesn't check tombstones: a start still queued on it can create a deleted run again.
+</Callout>
+
+A sweep deletes at most a minute's worth of runs, in batches of 100, and leaves the rest to the next one. The first sweep after turning retention on for a large database works off the backlog over several ticks. Deleted rows free their space for reuse after Postgres vacuums the tables, which autovacuum does on its own. They don't shrink the files on disk.
+
+The sweep finds due runs through two indexes on `workflow_runs.completed_at`, added by migration `0035_add_run_retention`. Building them blocks writes to `workflow_runs` until they're built, which on a large table can take a while. To avoid that, build them first with `CREATE INDEX CONCURRENTLY`, as the migration file describes, and then migrate.
 
 ### Queue consumers other than the Workflow SDK
 
@@ -612,7 +668,7 @@ This architecture ensures workflows survive application restarts with all state 
 
 - **Reference implementation**: Tested and implements the complete World spec, but is not optimized for scale, speed, or security; a production deployment typically clones it and adapts it, or runs workers in separate processes with a more robust queuing system
 - **No built-in authentication**: The workflow HTTP routes accept any request that reaches them; you must restrict them yourself (see [Security](#security))
-- **No encryption**: Workflow and step data is stored unencrypted; the World does not currently implement [end-to-end encryption](/docs/how-it-works/encryption)
+- **Encryption is opt-in**: Workflow and step data is stored unencrypted until you set an encryption key list; see [Encrypting Postgres World data](/worlds/postgres-encryption)
 - **Requires long-running process**: Must call `start()` on server initialization; not compatible with serverless platforms
 - **PostgreSQL infrastructure**: Requires a PostgreSQL database (self-hosted or managed)
 - **Not compatible with Vercel**: Use the [Vercel World](/worlds/vercel) for Vercel deployments

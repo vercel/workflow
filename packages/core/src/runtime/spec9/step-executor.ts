@@ -48,6 +48,7 @@ import { contextStorage } from '../../step/context-storage.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { recordStepExecutionDuration, trace } from '../../telemetry.js';
 import {
+  dehydrateOrPlainCopy,
   getErrorMessage,
   getErrorName,
   getErrorStack,
@@ -56,7 +57,6 @@ import {
   normalizeSyncError,
   normalizeUnknownError,
   promoteAbortErrorToFatal,
-  toPlainError,
 } from '../../types.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import {
@@ -291,6 +291,7 @@ export function exceededMaxRetriesMessage(
 export async function failStepForExhaustedRetries(params: {
   createEvent: StepEventWriter;
   workflowRunId: string;
+  workflowName: string;
   stepId: string;
   stepName: string;
   attempt: number;
@@ -324,6 +325,7 @@ export async function failStepForExhaustedRetries(params: {
       correlationId: params.stepId,
       eventData: {
         stepName: params.stepName,
+        workflowName: params.workflowName,
         attempt: params.attempt,
         error: await dehydrateStepError(
           new FatalError(message),
@@ -352,6 +354,7 @@ export async function failStepForExhaustedRetries(params: {
 export async function failStepForExhaustedDeliveries(params: {
   createEvent: StepEventWriter;
   workflowRunId: string;
+  workflowName: string;
   stepId: string;
   stepName: string;
   attempt: number;
@@ -384,6 +387,7 @@ export async function failStepForExhaustedDeliveries(params: {
       correlationId: params.stepId,
       eventData: {
         stepName: params.stepName,
+        workflowName: params.workflowName,
         attempt: params.attempt,
         error: await dehydrateStepError(
           new FatalError(message),
@@ -504,6 +508,7 @@ export async function executeStep(
             correlationId: stepId,
             eventData: {
               stepName,
+              workflowName,
               attempt,
               error: await dehydrateStepError(
                 new FatalError(errorMessage),
@@ -542,6 +547,7 @@ export async function executeStep(
       return await failStepForExhaustedRetries({
         createEvent,
         workflowRunId,
+        workflowName,
         stepId,
         stepName,
         attempt,
@@ -1025,29 +1031,24 @@ export async function executeStep(
         fallback: NormalizedUnknownError
       ) => {
         const key = await getEncryptionKey();
-        const dehydrate = (error: unknown) =>
-          dehydrateStepError(
-            error,
-            workflowRunId,
-            key,
-            [],
-            globalThis,
-            compression
-          );
-        try {
-          return await dehydrate(value);
-        } catch (error) {
-          const plain = await dehydrate(toPlainError(value, fallback)).catch(
-            () => {
-              throw error;
-            }
-          );
-          stepLogger.warn(
-            'Step error could not be serialized, recording it as plain errors',
-            { workflowRunId, stepName, message: getErrorMessage(error) }
-          );
-          return plain;
-        }
+        return dehydrateOrPlainCopy(
+          value,
+          fallback,
+          (error) =>
+            dehydrateStepError(
+              error,
+              workflowRunId,
+              key,
+              [],
+              globalThis,
+              compression
+            ),
+          (error) =>
+            stepLogger.warn(
+              'Step error could not be serialized, recording it as plain errors',
+              { workflowRunId, stepName, message: getErrorMessage(error) }
+            )
+        );
       };
 
       if (thrown instanceof Error) {
@@ -1102,6 +1103,7 @@ export async function executeStep(
               correlationId: stepId,
               eventData: {
                 stepName,
+                workflowName,
                 attempt,
                 error: await dehydrateFailure(error, fallback),
                 ...latencyEventData,

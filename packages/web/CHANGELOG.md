@@ -1,5 +1,20 @@
 # @workflow/web
 
+## 5.6.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/world-local@5.6.3
+
+## 5.6.0
+
+### Patch Changes
+
+- [#5813](https://github.com/vercel/workflow/pull/5813) [`40d25d5`](https://github.com/vercel/workflow/commit/40d25d5d89c952c1192b5941cd0828adb41b6fd3) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Render rate limit events (`rate_created`, `rate_acquired`, `rate_failed`) as spans in the trace viewer with metadata and error details, clickable docs links in error cards, Events tab formatting, `rate_` exact-ID search, and a fix for trace zoom controls on zero-duration spans.
+- Updated dependencies []:
+  - @workflow/world-local@5.6.2
+
 ## 5.5.0
 
 ### Minor Changes

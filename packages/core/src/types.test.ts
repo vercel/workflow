@@ -315,7 +315,7 @@ describe('normalizeUnknownError', () => {
     };
     await expect(normalizeUnknownError(thrown)).resolves.toEqual({
       name: 'Error',
-      message: '[object Object]',
+      message: '{ then: [Getter] }',
       stack: '',
     });
   });
@@ -331,7 +331,7 @@ describe('normalizeUnknownError', () => {
     };
     await expect(normalizeUnknownError(thrown)).resolves.toEqual({
       name: 'Error',
-      message: 'object',
+      message: '{ toJSON: [Function: toJSON], toString: [Function: toString] }',
       stack: '',
     });
   });
@@ -341,7 +341,7 @@ describe('normalizeUnknownError', () => {
       return 'sk_live_secret';
     }
     const normalized = await normalizeUnknownError(leakyHandler);
-    expect(normalized.message).toBe('function leakyHandler');
+    expect(normalized.message).toBe('[Function: leakyHandler]');
   });
 
   it('describes an error whose message and stack are not strings', async () => {
@@ -351,7 +351,7 @@ describe('normalizeUnknownError', () => {
     });
     await expect(normalizeUnknownError(thrown)).resolves.toEqual({
       name: 'Error',
-      message: '{"status":503}',
+      message: '{ status: 503 }',
       stack: '',
     });
   });
@@ -418,7 +418,7 @@ describe('toPlainError', () => {
 
     expect(toPlainError(error, describeAs(error)).cause).toMatchObject({
       name: 'Error',
-      message: '{"status":503}',
+      message: '{ status: 503 }',
     });
     expect(toPlainError(primitive, describeAs(primitive)).cause).toBe('busy');
   });

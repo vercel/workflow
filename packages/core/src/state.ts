@@ -146,6 +146,80 @@ function hasHoles(array: readonly unknown[]): boolean {
   return false;
 }
 
+/**
+ * `next` rebuilt to reuse the objects of `previous` it equals, at any depth:
+ * array items by position and object entries by key. Unfrozen parts of `next`
+ * are updated in place; frozen parts and `previous` are left as they are.
+ * Returns `previous` itself when the two are equal. An object in `pinned` is
+ * never swapped for an earlier one, because something else holds it; its
+ * entries are still shared.
+ *
+ * @internal
+ */
+export function shareState(
+  previous: unknown,
+  next: unknown,
+  pinned?: WeakSet<object>
+): unknown {
+  return shareInto(previous, next, new Map(), pinned);
+}
+
+function shareInto(
+  previous: unknown,
+  next: unknown,
+  seen: Map<object, unknown>,
+  pinned: WeakSet<object> | undefined
+): unknown {
+  if (Object.is(previous, next)) return previous;
+  if (next === null || typeof next !== 'object') return next;
+  const done = seen.get(next);
+  if (done !== undefined) return done;
+  const keep = pinned?.has(next) === true;
+  if (Object.isFrozen(next)) {
+    const kept = !keep && sameState(previous, next) ? previous : next;
+    seen.set(next, kept);
+    return kept;
+  }
+  if (Array.isArray(previous) && Array.isArray(next)) {
+    if (hasHoles(previous) || hasHoles(next)) return next;
+    seen.set(next, next);
+    let same = !keep && previous.length === next.length;
+    for (let i = 0; i < next.length; i++) {
+      if (i >= previous.length) continue;
+      const item = shareInto(previous[i], next[i], seen, pinned);
+      next[i] = item;
+      if (!Object.is(item, previous[i])) same = false;
+    }
+    if (same) seen.set(next, previous);
+    return same ? previous : next;
+  }
+  if (
+    isPlainObject(previous) &&
+    isPlainObject(next) &&
+    sameKind(previous, next)
+  ) {
+    seen.set(next, next);
+    const previousKeys = Object.keys(previous);
+    const nextKeys = Object.keys(next);
+    let same =
+      !keep &&
+      previousKeys.length === nextKeys.length &&
+      previousKeys.every((key, i) => nextKeys[i] === key);
+    for (const key of nextKeys) {
+      if (!Object.hasOwn(previous, key)) {
+        same = false;
+        continue;
+      }
+      const value = shareInto(previous[key], next[key], seen, pinned);
+      setOwn(next, key, value);
+      if (!Object.is(value, previous[key])) same = false;
+    }
+    if (same) seen.set(next, previous);
+    return same ? previous : next;
+  }
+  return !keep && sameState(previous, next) ? previous : next;
+}
+
 /** @internal */
 export function opsBytes(ops: readonly StateOp[]): number {
   try {
