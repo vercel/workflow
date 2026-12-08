@@ -24,6 +24,11 @@
  *   `@workflow/core/copy-marker`). Scanning written output for it also finds
  *   copies vendored into another package's `dist`, where there is no
  *   `@workflow/core` `package.json` to read.
+ *
+ * This only covers the bundles a workflow builder writes. Output another
+ * bundler finishes (a Next.js route that calls `start()`, eve's agents) is
+ * checked by `vercel build`, which scans the whole deployment output for the
+ * same marker (vercel/vercel#17895).
  */
 
 import { readFile } from 'node:fs/promises';
