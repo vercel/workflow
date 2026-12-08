@@ -1,4 +1,6 @@
 import {
+  LockConcurrencyTooHighError,
+  LockFailedError,
   LockLostError,
   LockWaitlistFullError,
   ReplayDivergenceError,
@@ -7,7 +9,6 @@ import { withResolvers } from '@workflow/utils';
 import {
   DEFAULT_LOCK_LEASE_MS,
   type Event,
-  MAX_LOCK_CONCURRENCY,
   MAX_LOCK_KEY_BYTES,
   MAX_LOCK_LEASE_MS,
   MIN_LOCK_LEASE_MS,
@@ -116,11 +117,7 @@ describe('createLock', () => {
     ],
     ['k', { concurrency: 0 }, /concurrency/],
     ['k', { concurrency: 1.5 }, /concurrency/],
-    [
-      'k',
-      { concurrency: MAX_LOCK_CONCURRENCY + 1 },
-      new RegExp(`from 1 to ${MAX_LOCK_CONCURRENCY}`),
-    ],
+    ['k', { concurrency: Number.NaN }, /at least 1/],
     ['k', { lease: MIN_LOCK_LEASE_MS - 1 }, /1 minute to 7 days/],
     ['k', { lease: MAX_LOCK_LEASE_MS + 1 }, /1 minute to 7 days/],
     ['k', { lease: 'soon' }, /invalid lease/],
@@ -201,15 +198,75 @@ describe('createLock', () => {
   });
 
   it.each([
-    ['waitlist-full', LockWaitlistFullError],
+    ['waitlist_full', LockWaitlistFullError],
     ['expired', LockLostError],
     ['reclaimed', LockLostError],
+    ['released', LockLostError],
+    ['withdrawn', LockLostError],
   ])('rejects on lock_failed (%s)', async (reason, ErrorClass) => {
     const { lock } = lockFor([event('lock_failed', { ...CALL, reason })]);
     const error = await lock('stripe').catch((e) => e);
     expect(error).toBeInstanceOf(ErrorClass);
     expect(error.key).toBe('stripe');
     if (ErrorClass === LockLostError) expect(error.reason).toBe(reason);
+  });
+
+  it("rejects with LockConcurrencyTooHighError, carrying the World's maximum", async () => {
+    const { lock } = lockFor([
+      event('lock_failed', {
+        ...CALL,
+        concurrency: 300,
+        reason: 'concurrency_too_high',
+        maxConcurrency: 256,
+      }),
+    ]);
+    const error = await lock('stripe', { concurrency: 300 }).catch((e) => e);
+    expect(error).toBeInstanceOf(LockConcurrencyTooHighError);
+    expect(error).toMatchObject({
+      key: 'stripe',
+      concurrency: 300,
+      maxConcurrency: 256,
+    });
+    expect(error.message).toContain(
+      'Lock "stripe" asked for concurrency 300, but this World accepts at most 256'
+    );
+  });
+
+  it('rejects with LockConcurrencyTooHighError when the World gives no maximum', async () => {
+    const { lock } = lockFor([
+      event('lock_failed', {
+        ...CALL,
+        concurrency: 300,
+        reason: 'concurrency_too_high',
+      }),
+    ]);
+    const error = await lock('stripe', { concurrency: 300 }).catch((e) => e);
+    expect(error).toBeInstanceOf(LockConcurrencyTooHighError);
+    expect(error.concurrency).toBe(300);
+    expect(error.maxConcurrency).toBeUndefined();
+  });
+
+  it('rejects with LockFailedError on a reason it does not know, keeping the reason', async () => {
+    const { lock } = lockFor([
+      event('lock_failed', { ...CALL, reason: 'some_future_reason' }),
+    ]);
+    const error = await lock('stripe').catch((e) => e);
+    expect(error).toBeInstanceOf(LockFailedError);
+    expect(error).not.toBeInstanceOf(LockLostError);
+    expect(error).toMatchObject({
+      key: 'stripe',
+      reason: 'some_future_reason',
+    });
+  });
+
+  it('sets no maximum concurrency of its own: the World decides', async () => {
+    const { lock, ctx, errorReceived } = lockFor([]);
+    void lock('stripe', { concurrency: 1_000_000 });
+    expect(await errorReceived.promise).toBeInstanceOf(WorkflowSuspension);
+    expect(ctx.invocationsQueue.get(CID)).toMatchObject({
+      type: 'lock',
+      concurrency: 1_000_000,
+    });
   });
 
   it('gives the slot back on release, and resolves on its lock_released', async () => {

@@ -101,6 +101,24 @@ const refused = `${header}
     return out;
   }${registerWorkflow()}`;
 
+/** A call the World refuses: what the workflow catches. */
+const refusedByWorld = `${header}
+  async function workflow(key) {
+    try {
+      await lock(key, { concurrency: 300 });
+      return "held";
+    } catch (error) {
+      return {
+        name: error.name,
+        message: error.message,
+        key: error.key,
+        concurrency: error.concurrency,
+        maxConcurrency: error.maxConcurrency,
+        reason: error.reason,
+      };
+    }
+  }${registerWorkflow()}`;
+
 const T0 = 1_900_000_000_000;
 
 /** Deliver the earliest held message only, leaving the rest held. */
@@ -409,6 +427,62 @@ describe.each(
       world.queueCalls.filter((c) => c.queueName === '__wkf_workflow_waiter')
     ).toHaveLength(1);
   }, 60_000);
+
+  it('holds a call with a large concurrency: the SDK sets no maximum', async () => {
+    const { world } = await setupOrchestratorRun(
+      holdAndRelease.replace('concurrency: 1,', 'concurrency: 1000000,'),
+      ['big'],
+      { runSpecVersion: SPEC_VERSION_LOCKS },
+      engine
+    );
+    await world.runOnClock();
+    expect(dataOf(eventsOf(world, 'lock_acquired')[0])).toMatchObject({
+      key: 'big',
+      concurrency: 1_000_000,
+    });
+    expect(await runResult(world)).toMatchObject({ token: 1, key: 'big' });
+  }, 60_000);
+
+  it.each([
+    [
+      { reason: 'concurrency_too_high', maxConcurrency: 256 },
+      {
+        name: 'LockConcurrencyTooHighError',
+        concurrency: 300,
+        maxConcurrency: 256,
+        message: expect.stringContaining(
+          'Lock "k" asked for concurrency 300, but this World accepts at most 256'
+        ),
+      },
+    ],
+    [
+      { reason: 'concurrency_too_high' },
+      { name: 'LockConcurrencyTooHighError', concurrency: 300 },
+    ],
+    [{ reason: 'waitlist_full' }, { name: 'LockWaitlistFullError' }],
+    [
+      { reason: 'some_future_reason' },
+      { name: 'LockFailedError', reason: 'some_future_reason' },
+    ],
+  ])(
+    'rejects a call the World refuses with %o',
+    async (refusal, expected) => {
+      const { world } = await setupOrchestratorRun(
+        refusedByWorld,
+        ['k'],
+        { runSpecVersion: SPEC_VERSION_LOCKS, refuseLock: () => refusal },
+        engine
+      );
+      await world.runOnClock();
+      expect(eventsOf(world, 'lock_failed')).toHaveLength(1);
+      const result = (await runResult(world)) as Record<string, unknown>;
+      expect(result).toMatchObject({ key: 'k', ...expected });
+      if (!('maxConcurrency' in expected)) {
+        expect(result.maxConcurrency).toBeUndefined();
+      }
+    },
+    60_000
+  );
 
   it('rejects bad calls in the workflow before writing anything', async () => {
     const { world } = await setupOrchestratorRun(
