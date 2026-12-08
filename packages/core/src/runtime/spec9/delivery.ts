@@ -23,7 +23,7 @@ import {
   WorkflowRuntimeError,
   WorkflowWorldError,
 } from '@workflow/errors';
-import { once } from '@workflow/utils';
+import { once, timerDelayMs } from '@workflow/utils';
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type CreateEventParams,
@@ -2519,11 +2519,21 @@ async function runDelivery(
       | { type: 'continue'; retainSession: boolean };
     let progressDirty = false;
     let progressWaiter: (() => void) | undefined;
+    // The timer of the pending progress wait. A caller that stops waiting (a
+    // linger that ends, a rate slot that comes) clears it: left running, it
+    // would hold this delivery in memory until the run's next wait fell due.
+    let progressTimer: ReturnType<typeof setTimeout> | undefined;
     const notifyProgress = (): void => {
       progressDirty = true;
       const waiter = progressWaiter;
       progressWaiter = undefined;
       waiter?.();
+    };
+    /** Stops waiting for progress: drops the waiter and clears its timer. */
+    const stopWaitingForProgress = (): void => {
+      progressWaiter = undefined;
+      clearTimeout(progressTimer);
+      progressTimer = undefined;
     };
     /** Folds the buffered live feed events into the log. */
     const flushFeedEvents = (): void => {
@@ -2567,15 +2577,16 @@ async function runDelivery(
       const delayMs =
         timer.nextTimerAtMs === undefined
           ? undefined
-          : Math.max(0, timer.nextTimerAtMs - Date.now());
+          : timerDelayMs(timer.nextTimerAtMs - Date.now());
       let handle: ReturnType<typeof setTimeout> | undefined;
       await new Promise<void>((resolve) => {
         progressWaiter = resolve;
         if (delayMs !== undefined) {
-          handle = setTimeout(resolve, delayMs);
+          handle = progressTimer = setTimeout(resolve, delayMs);
         }
       });
       if (handle) clearTimeout(handle);
+      if (progressTimer === handle) progressTimer = undefined;
       progressWaiter = undefined;
       progressDirty = false;
     };
@@ -3434,11 +3445,11 @@ async function runDelivery(
           await Promise.race([
             waitForProgress(),
             new Promise<void>((resolve) => {
-              handle = setTimeout(resolve, remainingMs);
+              handle = setTimeout(resolve, timerDelayMs(remainingMs));
             }),
           ]);
           clearTimeout(handle);
-          progressWaiter = undefined;
+          stopWaitingForProgress();
           if (
             pendingFeedEvents.some((event) => !isOwnEvent(event)) ||
             dueWaits(log.events, Date.now(), wakeUpWaits).length > 0
@@ -3525,11 +3536,11 @@ async function runDelivery(
           await Promise.race([
             waitForProgress(),
             new Promise<void>((resolve) => {
-              handle = setTimeout(resolve, remainingMs);
+              handle = setTimeout(resolve, timerDelayMs(remainingMs));
             }),
           ]);
           clearTimeout(handle);
-          progressWaiter = undefined;
+          stopWaitingForProgress();
           const nowMs = Date.now();
           if (
             pendingFeedEvents.some((event) => !isOwnEvent(event)) ||
