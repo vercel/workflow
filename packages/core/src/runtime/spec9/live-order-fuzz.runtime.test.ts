@@ -462,10 +462,13 @@ describe('live-order fuzz', () => {
       const violations = orderViolations(world.events);
       // A replay on the engine a run was lived on gives the same result,
       // clock readings included. Across engines the clocks differ (QuickJS
-      // advances its own on every event it reads). Everything else must
-      // match there: the final count, the winner of each race, how many
-      // payloads the workflow had seen after each op, and the payload array
-      // it returned, whole.
+      // advances its own on every event it reads), which is why a run that
+      // makes speculative decisions records its engine and no run changes
+      // it: `speculative-decisions-engine.runtime.test.ts` covers a
+      // workflow whose path depends on the clock. This workflow's path does
+      // not, so everything else must match across engines: the final count,
+      // the winner of each race, how many payloads the workflow had seen
+      // after each op, and the payload array it returned, whole.
       const exact = engine === replayEngine;
       const decisions = (result: unknown) => {
         if (!Array.isArray(result)) return undefined;

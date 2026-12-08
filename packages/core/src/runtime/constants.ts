@@ -1,6 +1,7 @@
 import { globalSingleton } from '@workflow/utils';
 import { envNumber } from '@workflow/world';
 import { runtimeLogger } from '../logger.js';
+import { recordsWorkflowVm } from './vm-mode.js';
 
 // Maximum number of queue delivery attempts before the handler gives up and
 // gracefully fails the run/step. This must be bounded under the VQS message
@@ -520,6 +521,14 @@ export function getSpeculativeDecisionsEnv(): boolean | undefined {
  * decides ({@link SPECULATIVE_DECISIONS_CONTEXT_KEY}), and a run without one
  * follows the variable on the process that runs it.
  *
+ * Only a run that records its engine makes them
+ * ({@link recordsWorkflowVm}; `start()` records it on every run it stamps
+ * as allowing them). The two engines read the workflow clock by different
+ * rules, and a log written with marks orders events in a way that makes
+ * the readings differ, so a workflow whose path depends on `Date.now()`
+ * replays such a log correctly only on the engine that wrote it. A run
+ * with no recorded engine could change engines between deliveries.
+ *
  * It takes effect on a World that stores `consumedThrough`
  * (`WorldCapabilities.consumedThrough`): each run-ahead write then records
  * how far the orchestrator's log reached, and a replay consumes another
@@ -531,6 +540,7 @@ export function allowsSpeculativeDecisions(
 ): boolean {
   const env = getSpeculativeDecisionsEnv();
   if (env === false) return false;
+  if (!recordsWorkflowVm(executionContext)) return false;
   const stamp = executionContext?.[SPECULATIVE_DECISIONS_CONTEXT_KEY];
   if (typeof stamp === 'boolean') return stamp;
   return env === true;

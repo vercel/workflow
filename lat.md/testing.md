@@ -128,6 +128,18 @@ The delivery reads the log before a pass, and an inline step returns while that 
 
 The workflow is handed the outcome before the payload, as the mark has every replay do, and a replay of the committed log returns what the live run did. The loop takes in a step whose outcome was written ahead before each pass ([[packages/core/src/runtime/spec9/delivery.ts#runDelivery]]).
 
+### Run with no recorded engine
+
+A run that records no engine is lived on node with speculative decisions allowed by the environment, then replayed on QuickJS. Its workflow picks a step from two clock readings around a racing hook payload.
+
+The run makes no speculative decisions: no event carries a mark, and the replay picks the same step ([[packages/core/src/runtime/constants.ts#allowsSpeculativeDecisions]], [[packages/core/src/runtime/vm-mode.ts#recordsWorkflowVm]]). With marks, the QuickJS replay would read a later clock at the payload and pick the other step.
+
+### Run that records its engine
+
+The same workflow on a run that records the node engine: a step's creation is written ahead with a mark below the racing payload, and a replay stays on node when `WORKFLOW_VM` names QuickJS.
+
+The test also replays the log with the stamp changed to QuickJS, which no run reaches: the workflow picks the other step and consumes the first one's recorded outcome. That is the difference the recorded engine guards against ([[packages/core/src/runtime/vm-mode.ts#useQuickJSVm]]).
+
 ### Start of a body that ran ahead
 
 A step body starts while its creation is in flight, and the creation is then refused or loses its answer. The delivery logs which of the two happened, on both engines.

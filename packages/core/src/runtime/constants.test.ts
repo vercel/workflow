@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runtimeLogger } from '../logger.js';
 import {
   _resetReplayTimeoutWarnCacheForTests,
+  allowsSpeculativeDecisions,
   getMaxInlineSteps,
   getMaxQueueDeliveries,
   getReplayTimeoutMs,
@@ -17,8 +18,10 @@ import {
   MIN_RUN_AHEAD_WAIT_ALLOWANCE_MS,
   OPEN_WAIT_CLOCK_SKEW_MS,
   REPLAY_TIMEOUT_MS,
+  SPECULATIVE_DECISIONS_CONTEXT_KEY,
   TURBO_FIRST_DELIVERY_MAX_AGE_MS,
 } from './constants.js';
+import { DEFAULT_WORKFLOW_VM } from './vm-mode.js';
 
 describe('getReplayTimeoutMs', () => {
   const originalEnv = process.env.WORKFLOW_REPLAY_TIMEOUT_MS;
@@ -287,5 +290,55 @@ describe('getRunAheadWaitWindowEndMs', () => {
     );
     vi.stubEnv('WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS', '5000');
     expect(getRunAheadWaitWindowEndMs(1_000, 60_000)).toBe(6_000);
+  });
+});
+
+describe('allowsSpeculativeDecisions', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const recorded = { workflowVm: DEFAULT_WORKFLOW_VM };
+
+  it.each([
+    { stamp: true, env: undefined, allowed: true },
+    { stamp: true, env: '0', allowed: false },
+    { stamp: false, env: '1', allowed: false },
+    { stamp: undefined, env: '1', allowed: true },
+    { stamp: undefined, env: undefined, allowed: false },
+  ])('is $allowed for a run that records its engine, stamped $stamp, with env $env', ({
+    stamp,
+    env,
+    allowed,
+  }) => {
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', env);
+    expect(
+      allowsSpeculativeDecisions({
+        ...recorded,
+        ...(stamp !== undefined
+          ? { [SPECULATIVE_DECISIONS_CONTEXT_KEY]: stamp }
+          : {}),
+      })
+    ).toBe(allowed);
+  });
+
+  // A run with no recorded engine can change engines between deliveries,
+  // and the engines read a marked log's clock differently.
+  it.each([
+    { stamp: true, env: undefined },
+    { stamp: true, env: '1' },
+    { stamp: undefined, env: '1' },
+  ])('is false for a run that records no engine, stamped $stamp, with env $env', ({
+    stamp,
+    env,
+  }) => {
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', env);
+    expect(
+      allowsSpeculativeDecisions(
+        stamp !== undefined
+          ? { [SPECULATIVE_DECISIONS_CONTEXT_KEY]: stamp }
+          : undefined
+      )
+    ).toBe(false);
   });
 });

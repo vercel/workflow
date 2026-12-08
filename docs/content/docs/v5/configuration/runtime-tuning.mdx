@@ -328,9 +328,11 @@ the orchestrator never runs ahead of its writes, and the runtime ignores this se
 
 Whether runs start steps ahead of their event writes while something else could still change what the workflow does next: a payload for a hook it awaits, an `AbortController` it holds, a step running in another invocation, or a sleep about to end.
 
-- `1`: every run this process starts allows it, unless `start()` was given `allowSpeculativeDecisions: false`. A run started elsewhere with no setting of its own follows the process that runs it.
+- `1`: every run this process starts allows it, unless `start()` was given `allowSpeculativeDecisions: false`. A run started elsewhere with no setting of its own follows the process that runs it, when it was started with an engine ([`runtime`](/docs/advanced/quickjs-runtime#choose-the-engine-per-run) or [`WORKFLOW_VM`](#workflow_vm)).
 - `0`: no run this process runs does, whatever it was started with.
 - Unset: only runs started with [`allowSpeculativeDecisions: true`](/docs/advanced/speculative-decisions).
+
+A run started with it on keeps one engine for its whole life: the `runtime` option of `start()`, else [`WORKFLOW_VM`](#workflow_vm) in the process that starts the run, else `node`. `WORKFLOW_VM` in the process that runs the workflow does not change it.
 
 <Callout type="info">
 A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.9.1. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.

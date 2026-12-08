@@ -100,6 +100,7 @@ import {
 import { Run } from './run.js';
 import { wakePendingStartHookHolder } from './start-hook-holder.js';
 import {
+  DEFAULT_WORKFLOW_VM,
   getSnapshotThresholdForStart,
   resolveWorkflowVmForStart,
   type WorkflowVmMode,
@@ -655,7 +656,13 @@ export interface StartOptionsBase {
    *
    * Defaults to `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS` on the process that
    * calls `start()`, and otherwise to that variable on the process that runs
-   * the workflow. It has an effect on the Local, Postgres and Vercel Worlds.
+   * the workflow, for a run started with an engine (`runtime` or
+   * `WORKFLOW_VM`). It has an effect on the Local, Postgres and Vercel
+   * Worlds.
+   *
+   * A run started with this on keeps one engine for its whole life: the
+   * `runtime` option, else `WORKFLOW_VM` on the process that calls
+   * `start()`, else `'node'`.
    */
   allowSpeculativeDecisions?: boolean;
 
@@ -794,7 +801,8 @@ export interface StartOptionsBase {
    * keeps this engine for its whole life, whatever `WORKFLOW_VM` the
    * deployment that executes it sets. Takes precedence over `WORKFLOW_VM`
    * in the calling process. When neither is set, the run uses the workflow
-   * handler's `WORKFLOW_VM`, or `'node'`.
+   * handler's `WORKFLOW_VM`, or `'node'`; a run that allows speculative
+   * decisions records `'node'` instead, so it keeps one engine too.
    *
    * Runs on `'quickjs'` also record a snapshot threshold
    * (`WORKFLOW_SNAPSHOT_THRESHOLD` in the calling process, or the default),
@@ -1485,12 +1493,18 @@ export async function start<TArgs extends unknown[], TResult>(
       // explicit threshold (the default when unset) because the World keys
       // the per-run event limit exemption on it. Unknown values throw; see
       // vm-mode.ts.
-      const snapshotThreshold = getSnapshotThresholdForStart(workflowVm);
-      // The run's own setting, or this process' environment, stamped so the
-      // run keeps it wherever its deliveries run (see
-      // `allowsSpeculativeDecisions`).
+      //
+      // The run's own setting for speculative decisions, or this process'
+      // environment, is stamped so the run keeps it wherever its deliveries
+      // run. A run that allows them is stamped with an engine even when
+      // nothing names one: its log replays correctly only on the engine
+      // that wrote it (see `allowsSpeculativeDecisions`).
       const speculativeDecisions =
         opts.allowSpeculativeDecisions ?? getSpeculativeDecisionsEnv();
+      const stampedVm =
+        workflowVm ??
+        (speculativeDecisions === true ? DEFAULT_WORKFLOW_VM : undefined);
+      const snapshotThreshold = getSnapshotThresholdForStart(stampedVm);
       // The queue namespace the run's messages travel on, recorded so a World
       // that re-enqueues active runs on restart (world-local, world-postgres)
       // sends this run back to its own namespace's consumer.
@@ -1507,7 +1521,7 @@ export async function start<TArgs extends unknown[], TResult>(
         ...(targetHookResumeInputVersion !== undefined
           ? { hookResumeInputVersion: targetHookResumeInputVersion }
           : {}),
-        ...(workflowVm ? { workflowVm } : {}),
+        ...(stampedVm ? { workflowVm: stampedVm } : {}),
         ...(speculativeDecisions !== undefined
           ? { [SPECULATIVE_DECISIONS_CONTEXT_KEY]: speculativeDecisions }
           : {}),

@@ -492,9 +492,12 @@ export class AppendOnlyWorld {
     return false;
   }
 
-  /** Append an event as an out-of-band writer would. */
-  appendOutOfBand(event: Partial<Event>): Event {
-    return this.append(event);
+  /**
+   * Append an event as an out-of-band writer would. `createdAt` is the time
+   * the World gives it, the current time by default.
+   */
+  appendOutOfBand(event: Partial<Event>, createdAt?: Date): Event {
+    return this.append(event, undefined, createdAt);
   }
 
   /**

@@ -54,6 +54,7 @@ import {
 import type { Run } from './run.js';
 import type { WorkflowFunction } from './start.js';
 import { _resetLatestNoOpWarnForTests, start } from './start.js';
+import { DEFAULT_WORKFLOW_VM } from './vm-mode.js';
 import { setWorld } from './world.js';
 
 // Mock @vercel/functions
@@ -2163,6 +2164,43 @@ async function workflow() {
 
       expect(executionContext()).not.toHaveProperty('workflowVm');
       expect(executionContext()).not.toHaveProperty('snapshotThreshold');
+    });
+
+    // A run that allows speculative decisions keeps one engine for its
+    // whole life (see `allowsSpeculativeDecisions`).
+    it.each([
+      { from: 'the option', options: { allowSpeculativeDecisions: true } },
+      { from: 'the environment', options: {} },
+    ])('stamps the default engine on a run that allows speculative decisions by $from', async ({
+      from,
+      options,
+    }) => {
+      if (from === 'the environment') {
+        vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+      }
+      try {
+        await start(validWorkflow, [], options);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+
+      expect(executionContext().workflowVm).toBe(DEFAULT_WORKFLOW_VM);
+      expect(executionContext()).not.toHaveProperty('snapshotThreshold');
+    });
+
+    it('stamps the named engine on a run that allows speculative decisions', async () => {
+      await start(validWorkflow, [], {
+        allowSpeculativeDecisions: true,
+        runtime: 'quickjs',
+      });
+
+      expect(executionContext().workflowVm).toBe('quickjs');
+    });
+
+    it('stamps no engine on a run that forbids speculative decisions', async () => {
+      await start(validWorkflow, [], { allowSpeculativeDecisions: false });
+
+      expect(executionContext()).not.toHaveProperty('workflowVm');
     });
 
     it("stamps workflowVm 'quickjs' and the default snapshot threshold", async () => {
