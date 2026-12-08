@@ -349,7 +349,8 @@ export const lockCalls = schema.table(
     correlationId: varchar('correlation_id').notNull(),
     scope: varchar('scope').notNull(),
     key: varchar('key').notNull(),
-    concurrency: integer('concurrency').notNull(),
+    // bigint: the SDK sets no maximum concurrency, so any safe integer fits.
+    concurrency: bigint('concurrency', { mode: 'number' }).notNull(),
     leaseTtlMs: bigint('lease_ttl_ms', { mode: 'number' }).notNull(),
     closedReason: varchar('closed_reason').$type<LockClosedReason>(),
     fencingToken: bigint('fencing_token', { mode: 'number' }),
