@@ -785,35 +785,34 @@ describe('builtins imported only by dependencies', () => {
 });
 
 describe('createUnavailableBuiltinModule', () => {
-  function load(specifier: string, names: string[]) {
+  function load(specifier: string) {
     const module = { exports: {} as Record<string, any> };
     runInContext(
-      createUnavailableBuiltinModule(specifier, names),
+      createUnavailableBuiltinModule(specifier),
       createContext({ module, exports: module.exports })
     );
     return module.exports;
   }
 
   it('loads without throwing and keeps the named exports', () => {
-    const zlib = load('node:zlib', ['crc32', 'gzipSync']);
-    expect(Object.keys(zlib)).toEqual(['crc32', 'gzipSync']);
+    const zlib = load('node:zlib');
+    expect(typeof zlib).toBe('object');
+    expect(Object.keys(zlib)).toContain('gzipSync');
     // Feature detection at module load keeps working.
     expect(typeof zlib.crc32).toBe('function');
     expect(zlib.crc32.then).toBeUndefined();
   });
 
   it('throws a descriptive error when called, constructed or read through', () => {
-    const { Buffer, EventEmitter } = load('node:buffer', [
-      'Buffer',
-      'EventEmitter',
-    ]);
+    const { Buffer } = load('node:buffer');
+    const { EventEmitter } = load('node:events');
     expect(() => Buffer.from('x')).toThrow(
       /Cannot use node:buffer\.Buffer\.from: "node:buffer" is a Node\.js module/
     );
     expect(() => new EventEmitter()).toThrow(/use step/);
     // Subclassing at module load still works; only instantiation throws.
     class Emitter extends EventEmitter {}
-    expect(() => new Emitter()).toThrow(/node:buffer\.EventEmitter/);
+    expect(() => new Emitter()).toThrow(/node:events\.EventEmitter/);
     expect({} instanceof Buffer).toBe(false);
   });
 });

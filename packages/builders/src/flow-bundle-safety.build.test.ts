@@ -249,6 +249,41 @@ describe('flow bundle sandbox safety (esbuild)', () => {
     ]);
   });
 
+  it.each([
+    {
+      specifier: 'events',
+      source: "exports.Child = class extends require('events') {};",
+    },
+    {
+      specifier: 'node:stream',
+      source:
+        "import Stream from 'node:stream'; export class Child extends Stream {}",
+    },
+  ])('loads a dependency that subclasses the default export of $specifier', async ({
+    specifier,
+    source,
+  }) => {
+    const outputDir = createFixture({
+      ...packageFiles('child-pkg', source),
+      ...packageFiles('wrapper-pkg', "module.exports = require('child-pkg');"),
+      'workflow.ts': [
+        "import { Child } from 'wrapper-pkg';",
+        'export async function wf(construct: boolean) {',
+        '  "use workflow";',
+        '  return construct ? new Child() : "ok";',
+        '}',
+      ].join('\n'),
+    });
+
+    const { interimBundleText } = await buildWorkflow(outputDir);
+    const wf = onlyWorkflow(interimBundleText as string);
+    await expect(wf(false)).resolves.toBe('ok');
+    await expect(wf(true)).rejects.toMatchObject({
+      name: 'NodeJsModuleInWorkflowError',
+      message: expect.stringContaining(`Cannot use ${specifier}:`),
+    });
+  });
+
   it('throws when a workflow calls into a builtin a dependency imports', async () => {
     const outputDir = createFixture({
       ...packageFiles(

@@ -37,7 +37,9 @@ The workflow bundle includes dependencies that import Node.js or Bun modules, wh
   • "node:zlib" imported by node_modules/@smithy/core/dist-es/submodules/checksum/crc32/Crc32Node.js
 ```
 
-If a workflow does call into one, that call throws a `NodeJsModuleInWorkflowError` naming the function, for example `Cannot use node:fs.readFileSync`. Move that code into a step function.
+If a workflow calls a stand-in, the call throws a `NodeJsModuleInWorkflowError` naming the function, for example `Cannot use node:fs.readFileSync`. The same applies at module load. A dependency can declare `class Transport extends EventEmitter {}`, but constructing it or calling `Buffer.alloc(0)` at the top level can stop every workflow in the bundle from loading. Move code that makes these calls into a step.
+
+Stand-in properties can be truthy. For example, a dependency that checks `if (process.env.DEBUG)` on an imported `node:process` can take that branch and throw if it then calls `process.env.DEBUG.split(',')`.
 
 This only applies to modules imported from inside a package. A Node.js module imported from your own code, or a package that needs one and that a workflow file imports directly, still fails the build.
 

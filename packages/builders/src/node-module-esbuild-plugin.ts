@@ -43,40 +43,24 @@ const DOCS_URL = `https://workflow-sdk.dev/err/${ERROR_SLUGS.NODE_JS_MODULE_IN_W
 
 /**
  * Built-ins that print a runtime deprecation warning when loaded. Their export
- * names are not enumerated (see {@link getBuiltinExportNames}), so the build
+ * names are not enumerated (see {@link getBuildTimeBuiltin}), so the build
  * does not print that warning on the user's behalf.
  */
 const DEPRECATED_ON_LOAD = /^(node:)?(punycode|sys|_stream_\w+|_tls_\w+)$/;
 
-const builtinExportNamesCache = new Map<string, string[]>();
-
-/**
- * The names a built-in exports in the Node.js running the build, so the
- * stand-in module can offer the same named exports. Bun modules (and anything
- * this Node.js does not have) get none, and their named imports read as
- * `undefined`.
- */
-function getBuiltinExportNames(specifier: string): string[] {
-  const cached = builtinExportNamesCache.get(specifier);
-  if (cached) return cached;
-  let names: string[] = [];
-  if (!bunModulesRegex.test(specifier) && !DEPRECATED_ON_LOAD.test(specifier)) {
-    try {
-      const mod = process.getBuiltinModule?.(specifier) as
-        | Record<string, unknown>
-        | undefined;
-      if (mod) {
-        names = Object.keys(mod).filter(
-          (name) => name !== 'default' && name !== '__esModule'
-        );
-      }
-    } catch {
-      // Not a built-in in this Node.js version.
-    }
+function getBuildTimeBuiltin(specifier: string): object | undefined {
+  if (bunModulesRegex.test(specifier) || DEPRECATED_ON_LOAD.test(specifier)) {
+    return undefined;
   }
-  builtinExportNamesCache.set(specifier, names);
-  return names;
+  try {
+    return process.getBuiltinModule?.(specifier);
+  } catch {
+    // This Node.js version cannot load the module.
+    return undefined;
+  }
 }
+
+const unavailableBuiltinSources = new Map<string, string>();
 
 /**
  * Source of the CommonJS module that stands in for a Node.js / Bun built-in a
@@ -85,23 +69,29 @@ function getBuiltinExportNames(specifier: string): string[] {
  * The workflow sandbox has no `require`, so leaving the built-in external (a
  * top-level `require("node:crypto")`) would stop the whole bundle from
  * loading, even when no workflow ever reaches the code that needs it. The
- * stand-in loads fine. Each export is a function that throws a descriptive
- * error when it is called or constructed, and so is every property read off
- * one (`Buffer.from`), so only code that really uses the module fails, at the
- * point where it uses it.
+ * stand-in preserves callable module roots for both `require('events')` and
+ * ESM default imports. Named exports and their nested properties are truthy
+ * proxies. Calling or constructing one throws, including at module load.
  */
-export function createUnavailableBuiltinModule(
-  specifier: string,
-  exportNames: string[]
-): string {
+export function createUnavailableBuiltinModule(specifier: string): string {
+  const cached = unavailableBuiltinSources.get(specifier);
+  if (cached) return cached;
+  const builtin = getBuildTimeBuiltin(specifier);
+  const exportNames = Object.keys(builtin ?? {}).filter(
+    (name) => name !== 'default' && name !== '__esModule'
+  );
+  // A plain function can be subclassed. It also leaves __esModule undefined
+  // so esbuild wraps it as the default export when importing it from ESM.
+  const root =
+    typeof builtin === 'function' ? 'function () { fail(specifier); }' : '{}';
   const message = [
     `"${specifier}" is a ${getModuleTypeLabel(specifier)} module, and ${getModuleTypeLabel(specifier)} modules are not available in workflow functions.`,
-    'A dependency of this workflow imports it, which is fine as long as workflow code never calls into it.',
+    'A dependency of this workflow imports it.',
     'Move the code that calls it into a "use step" function.',
     '',
     `Learn more: ${DOCS_URL}`,
   ].join('\n');
-  return `"use strict";
+  const source = `"use strict";
 var specifier = ${JSON.stringify(specifier)};
 var message = ${JSON.stringify(message)};
 function fail(path) {
@@ -124,11 +114,18 @@ function unavailable(path) {
     },
   });
 }
+var root = ${root};
 var names = ${JSON.stringify(exportNames)};
 for (var i = 0; i < names.length; i++) {
-  exports[names[i]] = unavailable(specifier + "." + names[i]);
+  Object.defineProperty(root, names[i], {
+    value: unavailable(specifier + "." + names[i]),
+    enumerable: true, configurable: true, writable: true,
+  });
 }
+module.exports = root;
 `;
+  unavailableBuiltinSources.set(specifier, source);
+  return source;
 }
 
 type PackageViolation = {
@@ -441,8 +438,7 @@ function getUnavailableBuiltinImporters(
 /**
  * Describes the built-ins that dependencies still import after tree-shaking
  * and that the workflow bundle replaced with stand-ins, each with a module
- * that imports it. Returns `undefined` when there are none. The bundle loads
- * either way; this says where to look if a workflow does reach that code.
+ * that imports it. Returns `undefined` when there are none.
  */
 export function formatUnavailableBuiltinWarning(
   metafile: esbuild.Metafile | undefined
@@ -461,7 +457,7 @@ export function formatUnavailableBuiltinWarning(
     'The workflow bundle includes dependencies that import Node.js or Bun modules, which are not available in workflow functions:',
     ...lines,
     '',
-    'Each one is replaced with a stand-in that throws if a workflow calls into it, so the bundle still loads. If a workflow needs that code, move it into a "use step" function.',
+    'Calling a stand-in throws, including during module initialization. Move code that needs these modules into a "use step" function.',
     `Learn more: ${DOCS_URL}`,
   ].join('\n');
 }
@@ -658,10 +654,7 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
       build.onLoad(
         { filter: /.*/, namespace: UNAVAILABLE_BUILTIN_NAMESPACE },
         (args) => ({
-          contents: createUnavailableBuiltinModule(
-            args.path,
-            getBuiltinExportNames(args.path)
-          ),
+          contents: createUnavailableBuiltinModule(args.path),
           loader: 'js',
         })
       );
