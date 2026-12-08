@@ -13,9 +13,11 @@ related:
   - /docs/performance
 ---
 
-By default, the runtime finishes writing each step's events before it starts the next step whenever something else could still change what the workflow does next: a payload for a hook it awaits, an `AbortController` it holds, a step running in another invocation, or a sleep about to end. A workflow that keeps a hook open for its whole life, such as an agent session listening for user messages, pays for those writes on every step.
+By default, the runtime finishes writing each step's events before it starts the next step whenever something else could still change what the workflow does next: an awaited hook being resumed, an open `AbortController`, a step running in another invocation, or a sleep about to end. Any workflow that keeps a hook open and always listens to its events, such as an agent session listening for user messages, will be slowed down by having to wait for these event writes.
 
-`allowSpeculativeDecisions` removes that wait for a run. Steps start as soon as the previous one returns, and their events are written in the background. An event that arrives meanwhile is handed to the workflow after the step results it had already seen, and every replay of the run hands it over at the same point.
+`allowSpeculativeDecisions` removes that wait for a run. Steps start as soon as the previous one returns, and their events are written in the background. The 
+
+We recommend enabling it for most workflows, as it safe to do so. See [downsides to using speculative decisions](#downsides-to-using-speculative-decisions) for a list of cases where we recommend keeping the setting off.
 
 ```typescript lineNumbers
 import { start } from "workflow/api";
@@ -27,9 +29,7 @@ const run = await start(sessionWorkflow, ["session-1"], {
 });
 ```
 
-Set [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=1`](/docs/configuration/runtime-tuning#workflow_allow_speculative_decisions) to turn it on for every run an app starts. The [published benchmarks](/docs/performance) run with it on from v5.9.1.
-
-We recommend it for workflows whose steps are safe to run without being recorded, as described under [Downsides to using speculative decisions](#downsides-to-using-speculative-decisions). Read that section before turning it on.
+Set [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=1`](/docs/configuration/runtime-tuning#workflow_allow_speculative_decisions) to turn it on for every run an app starts. The [published benchmarks](/docs/performance) run with it on from v5.10.0.
 
 It takes effect on the Local, Postgres and Vercel Worlds, and on any third-party World that supports it. On other Worlds the option has no effect.
 
@@ -39,7 +39,7 @@ How much it gains depends on how the World takes event writes. The Vercel World 
 
 With the option on, a step can run for a branch of the workflow that the run never records. That is why the option is off by default.
 
-It takes three things together:
+For the downside to take effect, three things need to happen together:
 
 1. The workflow chooses its next step from something that arrives from outside the invocation: a payload for a hook it awaits, a sleep that ends, or a step running in another invocation.
 2. The invocation starts the step it chose and then loses the events for it. Its process is killed, the response to one of its earlier event writes is lost, or the World stays unreachable after the client's retries.
