@@ -41,9 +41,6 @@
 /** The longest key a call may use, in UTF-8 bytes. */
 export const MAX_LOCK_KEY_BYTES = 512;
 
-/** The most calls a key may admit at once. It may be raised later. */
-export const MAX_LOCK_CONCURRENCY = 1_024;
-
 /** Lease bounds and default. */
 export const MIN_LOCK_LEASE_MS = 60_000;
 export const MAX_LOCK_LEASE_MS = 7 * 24 * 60 * 60_000;
@@ -89,13 +86,11 @@ export function validateLockCall(call: {
       `lock key is ${keyBytes} bytes, over the limit of ${MAX_LOCK_KEY_BYTES}`
     );
   }
-  if (
-    !Number.isSafeInteger(call.concurrency) ||
-    call.concurrency < 1 ||
-    call.concurrency > MAX_LOCK_CONCURRENCY
-  ) {
+  // No upper bound here: a World that has a maximum refuses a call
+  // above it in band, with a `lock_failed` of reason `concurrency_too_high`.
+  if (!Number.isSafeInteger(call.concurrency) || call.concurrency < 1) {
     throw new RangeError(
-      `lock concurrency must be a whole number from 1 to ${MAX_LOCK_CONCURRENCY}, got ${JSON.stringify(call.concurrency)}`
+      `lock concurrency must be a whole number of at least 1, got ${JSON.stringify(call.concurrency)}`
     );
   }
   if (
@@ -592,7 +587,7 @@ export function lockStateEventData(
     case 'waitlist_full':
       return {
         eventType: 'lock_failed',
-        eventData: { ...call, reason: 'waitlist-full' },
+        eventData: { ...call, reason: 'waitlist_full' },
       };
     case 'closed':
       return {

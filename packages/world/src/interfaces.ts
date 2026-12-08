@@ -940,7 +940,10 @@ export interface WorldCapabilities {
    *   decided IN PLACE of the request: `lock_acquired` with `fencingToken`,
    *   `heldAt` and `leaseExpiresAt` when held now, `lock_created` with
    *   `retryAt` when the call waits, `lock_failed` (`reason`) when the
-   *   waitlist is full or the call already ended. Touch no lock for a write
+   *   waitlist is full (`waitlist_full`), the call asks for more concurrency
+   *   than the World accepts (`concurrency_too_high`, with
+   *   `maxConcurrency`; the SDK sets no maximum, so a World may), or the
+   *   call already ended. Touch no lock for a write
    *   the fence or the run's state would refuse. A retry of the same call
    *   converges on its own entry and takes no second slot.
    * - **`lock_acquired`** (in-band only): `eventData.createdSlot` names the

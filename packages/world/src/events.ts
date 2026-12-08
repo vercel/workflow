@@ -764,21 +764,42 @@ const LockReleasedEventSchema = BaseEventSchema.extend({
 });
 
 /**
+ * The reasons a World commits `lock_failed` with that this SDK knows:
+ *
+ * - `waitlist_full`: in place of a `lock_created`, the key's waitlist is full;
+ * - `concurrency_too_high`: in place of a `lock_created`, the call asked for
+ *   more concurrency than the World accepts (`maxConcurrency`, if sent);
+ * - `expired`, `reclaimed`, `released`, `withdrawn`: in place of a
+ *   `lock_acquired`, the call's entry ended before it was claimed.
+ */
+export const LockFailedReasonSchema = z.enum([
+  'waitlist_full',
+  'concurrency_too_high',
+  'expired',
+  'reclaimed',
+  'released',
+  'withdrawn',
+]);
+export type LockFailedReason = z.infer<typeof LockFailedReasonSchema>;
+
+/**
  * World-only: committed in place of a `lock_created` (the key's waitlist is
- * full) or a `lock_acquired` (the call's entry ended before it was claimed:
- * its lease ran out, or the run was reclaimed).
+ * full, or the call asked for more concurrency than the World accepts) or a
+ * `lock_acquired` (the call's entry ended before it was claimed: its lease ran
+ * out, or the run was reclaimed).
+ *
+ * The reason is any string, not only the known ones: a World may refuse a
+ * call for a reason this SDK does not know yet, and that must not make the
+ * run's log unreadable. The runtime rejects such a call with a generic lock
+ * error that carries the reason.
  */
 const LockFailedEventSchema = BaseEventSchema.extend({
   eventType: z.literal('lock_failed'),
   correlationId: z.string(),
   eventData: LockCallSchema.partial().extend({
-    reason: z.enum([
-      'waitlist-full',
-      'expired',
-      'reclaimed',
-      'released',
-      'withdrawn',
-    ]),
+    reason: z.union([LockFailedReasonSchema, z.string()]),
+    /** With `concurrency_too_high`: the maximum concurrency the World accepts. */
+    maxConcurrency: z.number().int().positive().optional(),
     createdSlot: z.number().int().positive().optional(),
   }),
 });
@@ -1031,7 +1052,7 @@ const AllEventsSchema = z.discriminatedUnion('eventType', [
   LockCreatedEventSchema,
   LockAcquiredEventSchema,
   LockReleasedEventSchema,
-  LockFailedEventSchema, // World-only: waitlist full, or the call ended
+  LockFailedEventSchema, // World-only: refused, or the call ended
   NoopEventSchema, // World-only: sealed-log filler for an abandoned slot
 ]);
 
