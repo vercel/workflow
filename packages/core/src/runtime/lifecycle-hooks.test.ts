@@ -28,7 +28,10 @@ import {
 import { Run } from './run.js';
 import * as waitUntil from './wait-until.js';
 
-vi.mock('../version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('../version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 vi.mock('./get-world-lazy.js', () => ({ getWorldLazy: vi.fn() }));
 vi.mock(import('../serialization.js'), async (importOriginal) => {
   const actual = await importOriginal();
