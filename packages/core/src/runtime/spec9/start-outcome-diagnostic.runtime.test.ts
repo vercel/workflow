@@ -1,4 +1,8 @@
-import { EntityConflictError } from '@workflow/errors';
+import {
+  EntityConflictError,
+  ThrottleError,
+  WorkflowWorldError,
+} from '@workflow/errors';
 import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import { runtimeLogger } from '../../logger.js';
 import { registerStepFunction } from '../../private.js';
@@ -14,6 +18,9 @@ import {
 } from './step-executor.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
+
+/** A World status after which the writer sends an in-band write again. */
+const UNAVAILABLE = 503;
 
 let bodies = 0;
 const bodyWaiters: Array<() => void> = [];
@@ -61,6 +68,9 @@ describe.each([
   it.each([
     { fault: 'refused' },
     { fault: 'unanswered' },
+    // The start commits and its answer is lost to an error the writer sends
+    // the write again after. The World refuses the second attempt.
+    { fault: 'unanswered, then refused when sent again' },
   ] as const)('is reported as $fault', async ({ fault }) => {
     vi.stubEnv('VERCEL_URL', 'start-outcome.example.test');
     vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
@@ -68,6 +78,8 @@ describe.each([
     const warn = vi.spyOn(runtimeLogger, 'warn');
     const connectionReset = new Error('connection reset after commit');
     let faulted: string | undefined;
+    /** The second attempt of a start whose first answer was lost. */
+    let resent: 'due' | 'refused' | undefined;
     // The loop's second step is created ahead: its body starts with its
     // creation still in flight.
     const isSecondStart = (event: { eventType: string }) =>
@@ -80,6 +92,10 @@ describe.each([
           eventType: string;
           correlationId?: string;
         }) {
+          if (resent === 'due' && data.correlationId === faulted) {
+            resent = 'refused';
+            throw new ThrottleError('too many requests');
+          }
           if (!isSecondStart(data)) return;
           await bodiesStarted(2);
           if (fault !== 'refused') return;
@@ -88,9 +104,13 @@ describe.each([
         },
         async afterCommit(committed) {
           const started = committed.find(isSecondStart);
-          if (fault !== 'unanswered' || !started) return;
+          if (fault === 'refused' || !started) return;
           faulted = started.correlationId;
-          throw connectionReset;
+          if (fault === 'unanswered') throw connectionReset;
+          resent = 'due';
+          throw new WorkflowWorldError('unavailable after commit', {
+            status: UNAVAILABLE,
+          });
         },
       },
       engine
@@ -103,6 +123,7 @@ describe.each([
         unanswered: [],
       });
     } else {
+      if (fault !== 'unanswered') expect(resent).toBe('refused');
       // The start committed; only its answer was lost.
       expect(
         eventsOf(world, 'step_started').map((e) => e.correlationId)

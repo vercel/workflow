@@ -3100,7 +3100,7 @@ async function runDelivery(
      * creation batch (the others are in the log).
      */
     const committedStarts = new Set<string>();
-    /** Inline steps whose body this delivery has started. */
+    /** Inline steps this delivery entered the user code of. */
     const inlineBodiesStarted = new Set<string>();
     /**
      * What a delivery stopped by a hazard may still write:
@@ -5153,8 +5153,8 @@ async function runDelivery(
                   optimistic && step.attempt === 1 && !writer.drainDue,
                 ...(runReadyBarrier ? { runReadyBarrier } : {}),
                 ...(step.startAfter ? { startAfter: step.startAfter } : {}),
-                beforeBody: () => {
-                  writer.assertActive();
+                beforeBody: () => writer.assertActive(),
+                onBodyEntered: () => {
                   inlineBodiesStarted.add(step.correlationId);
                 },
                 // A retry moves the step to a message of its

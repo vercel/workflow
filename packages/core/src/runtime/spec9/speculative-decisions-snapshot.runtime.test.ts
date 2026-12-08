@@ -1,5 +1,6 @@
 import { type Event, eventIdToSlot, type World } from '@workflow/world';
 import { afterEach, assert, expect, it, vi } from 'vitest';
+import { runtimeLogger } from '../../logger.js';
 import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
 import { dehydrateStepReturnValue } from '../../serialization.js';
@@ -29,6 +30,13 @@ const workflowCode = `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
     await finish();
     return received;
   }${registerWorkflow()}`;
+
+/** What the runtime logs when it leaves a stored heap for a full replay. */
+const DROPPED_FOR_REPLAY = 'ordered before the snapshot cursor';
+/** What it logs when it resumes from a stored heap. */
+const RESTORED = 'restored VM snapshot';
+/** What it logs when a delivery starts over from a fresh load. */
+const RESTARTED = 'continuing in place from a fresh load';
 
 afterEach(() => {
   setWorld(undefined);
@@ -119,11 +127,14 @@ async function snapshotBelowMarkedOutcome(
 
   type Snapshots = NonNullable<World['experimental_snapshots']>;
   let saved: Awaited<ReturnType<Snapshots['load']>> = null;
+  /** How many reads of the store returned a heap. */
+  let heapsLoaded = 0;
   const snapshots: Snapshots = {
     async save(_id, data, metadata) {
       saved = { data, metadata };
     },
     async load() {
+      if (saved) heapsLoaded++;
       return saved;
     },
     async delete() {
@@ -160,6 +171,17 @@ async function snapshotBelowMarkedOutcome(
   });
   await Promise.all(scheduled.mock.calls.map(([pending]) => pending));
   expect(reader.creates).toHaveLength(0);
+  // The second delivery stored its heap at the end of what the heap
+  // consumed, the hook payload, whatever read cursor it was handed.
+  const stored = saved as Awaited<ReturnType<Snapshots['load']>>;
+  assert(stored && stored.data.byteLength > 0);
+  expect(stored.metadata.eventsCursor).toBe(hook.eventId);
+  expect(stored.metadata.eventCount).toBe(prefix.length);
+  const info = vi.spyOn(runtimeLogger, 'info');
+  /** How many `info` lines of the runtime contain `text`. */
+  const logged = (text: string): number =>
+    info.mock.calls.filter(([message]) => String(message).includes(text))
+      .length;
 
   /** Drives the next delivery of the run against `backing`'s log. */
   async function finish(backing: AppendOnlyWorld) {
@@ -176,16 +198,22 @@ async function snapshotBelowMarkedOutcome(
     dropSnapshot: () => {
       saved = null;
     },
+    heapsLoaded: () => heapsLoaded,
+    logged,
   };
 }
 
 // @lat: [[testing#Testing#Speculative decisions#QuickJS snapshot cursor]]
 it('restoring a QuickJS snapshot agrees with full replay when a later write crosses its cursor', async () => {
-  const { history, install, finish, dropSnapshot } =
+  const { history, install, finish, dropSnapshot, heapsLoaded, logged } =
     await snapshotBelowMarkedOutcome();
   // The original delivery's marked outcome has now committed. Drive the
   // next delivery twice against exactly these durable events.
   const fromSnapshot = await finish(install(history));
+  // The delivery read the stored heap and left it for a full replay.
+  expect(heapsLoaded()).toBe(1);
+  expect(logged(DROPPED_FOR_REPLAY)).toBe(1);
+  expect(logged(RESTORED)).toBe(0);
   dropSnapshot();
   const fromCold = await finish(install(history));
   expect(fromCold).toBe(0);
@@ -194,8 +222,15 @@ it('restoring a QuickJS snapshot agrees with full replay when a later write cros
 
 // @lat: [[testing#Testing#Speculative decisions#QuickJS snapshot cursor after restore]]
 it('replays in full when the write that crosses a restored snapshot arrives after the restore', async () => {
-  const { history, prefix, install, finish, dropSnapshot } =
-    await snapshotBelowMarkedOutcome();
+  const {
+    history,
+    prefix,
+    install,
+    finish,
+    dropSnapshot,
+    heapsLoaded,
+    logged,
+  } = await snapshotBelowMarkedOutcome();
   const [outcome, ...rest] = history.slice(prefix.length);
   assert(outcome?.eventType === 'step_completed' && rest.length === 0);
   // The next delivery restores the heap with nothing above its cursor. It
@@ -213,6 +248,11 @@ it('replays in full when the write that crosses a restored snapshot arrives afte
   });
   const fromSnapshot = await finish(backing);
   expect(arrived).toBe(true);
+  // The delivery restored the heap, then restarted from a fresh load when
+  // the outcome reached the live VM.
+  expect(heapsLoaded()).toBeGreaterThan(0);
+  expect(logged(RESTORED)).toBe(1);
+  expect(logged(RESTARTED)).toBe(1);
 
   dropSnapshot();
   const committed = backing.events.slice(
@@ -226,9 +266,14 @@ it('replays in full when the write that crosses a restored snapshot arrives afte
 
 // @lat: [[testing#Testing#Speculative decisions#QuickJS snapshot heap ahead of its cursor]]
 it('restoring a QuickJS snapshot whose heap ran ahead of its read cursor agrees with full replay', async () => {
-  const { history, install, finish, dropSnapshot } =
+  const { history, install, finish, dropSnapshot, heapsLoaded, logged } =
     await snapshotBelowMarkedOutcome({ cursorThrough: 4 });
   const fromSnapshot = await finish(install(history));
+  // Stored at the hook payload, the heap is one the marked outcome crosses:
+  // the delivery read it and left it for a full replay.
+  expect(heapsLoaded()).toBe(1);
+  expect(logged(DROPPED_FOR_REPLAY)).toBe(1);
+  expect(logged(RESTORED)).toBe(0);
   dropSnapshot();
   const fromCold = await finish(install(history));
   expect(fromCold).toBe(0);

@@ -2101,7 +2101,7 @@ async function runQuickJSDelivery(
   const runAheadContexts = new Set<RunAheadContext>();
   /** Steps whose `step_started` is durable (see `mayStillWriteAfterHazard`). */
   const committedStarts = new Set<string>();
-  /** Inline steps whose body this delivery has started. */
+  /** Inline steps this delivery entered the user code of. */
   const inlineBodiesStarted = new Set<string>();
   /** Inline steps whose retry moved to their own message. */
   const retriedInBackground = new Set<string>();
@@ -2911,8 +2911,8 @@ async function runQuickJSDelivery(
           ...(startAfter
             ? { startAfter: startAfter as Promise<CallerStart | undefined> }
             : {}),
-          beforeBody: () => {
-            params.writer?.assertActive();
+          beforeBody: () => params.writer?.assertActive(),
+          onBodyEntered: () => {
             inlineBodiesStarted.add(step.correlationId);
           },
           // A retry moves the step to a message of its own, sent once the

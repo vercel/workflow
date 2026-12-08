@@ -146,7 +146,7 @@ export function warnBatchStartsNotConfirmed(options: {
    * `undefined` when the batch got no answer.
    */
   answered: ReadonlySet<string> | undefined;
-  /** The steps whose body this delivery has started. */
+  /** The steps this delivery entered the user code of. */
   bodiesStarted: ReadonlySet<string>;
   /** What the batch failed with. */
   error: unknown;
@@ -273,11 +273,17 @@ export interface StepExecutorParams {
    */
   retryOutlivesMessage?: (retryAtMs: number) => boolean;
   /**
-   * Called right before user code runs. The orchestrator throws from it when
-   * its in-band writer has stopped, so a superseded orchestrator never starts
-   * a body.
+   * Called before the attempt reads its input, ahead of user code. The
+   * orchestrator throws from it when its in-band writer has stopped, so a
+   * superseded orchestrator never starts a body.
    */
   beforeBody?: () => void;
+  /**
+   * Called as the attempt enters user code. An attempt that fails before
+   * that (an input that does not hydrate, the placeholder of an
+   * unserializable input) never calls it: none of its effects can exist.
+   */
+  onBodyEntered?: () => void;
   /**
    * Start the body before this attempt's `step_started` commits (optimistic
    * start), for a step that allows retries (see {@link mayRunBeforeItsStart}).
@@ -770,6 +776,8 @@ export async function executeStep(
         throw err;
       }
     }
+    /** Whether the attempt entered user code. */
+    let bodyEntered = false;
     /**
      * Waits for the optimistic `step_started`. Returns the result that
      * replaces the attempt's outcome when the start did not commit (the
@@ -797,21 +805,24 @@ export async function executeStep(
         }
         return undefined;
       }
-      // The body ran and its start's write failed: this log line and the
-      // span are the only record that it did.
       const refused = isAnsweredRefusal(settled.err);
       span?.setAttributes(
         refused
           ? { 'workflow.step.start_committed': false }
           : { 'workflow.step.start_outcome_unknown': true }
       );
-      warnStartNotConfirmed(refused, {
-        workflowRunId,
-        stepId,
-        stepName,
-        attempt,
-        message: (settled.err as Error | undefined)?.message,
-      });
+      // The body ran and its start's write failed: this log line and the
+      // span are the only record that it did. An attempt that failed before
+      // it entered user code has no effect to report.
+      if (bodyEntered) {
+        warnStartNotConfirmed(refused, {
+          workflowRunId,
+          stepId,
+          stepName,
+          attempt,
+          message: (settled.err as Error | undefined)?.message,
+        });
+      }
       const mapped = startErrorToResult(settled.err);
       if (!mapped) throw settled.err;
       return mapped;
@@ -992,6 +1003,8 @@ export async function executeStep(
               // The last instant before user code: T7 of the resume window.
               reportResumeTtr();
               world.telemetry?.recordStepExecution?.(stepId);
+              bodyEntered = true;
+              params.onBodyEntered?.();
               return stepFn.apply(thisVal, args);
             }
           );

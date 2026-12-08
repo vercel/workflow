@@ -114,7 +114,9 @@ The writer sends an outcome and the start decided from it in one batch only to a
 
 A step body starts while its creation is in flight, and the creation is then refused or loses its answer. The delivery logs which of the two happened, on both engines.
 
-A refusal says the attempt is not in the log. A lost answer says it may be, and the test checks that the start did commit ([[packages/core/src/runtime/spec9/step-executor.ts#warnBatchStartsNotConfirmed]], [[packages/core/src/runtime/spec9/in-band-writer.ts#isAnsweredRefusal]]).
+A refusal says the attempt is not in the log. A lost answer says it may be, and the test checks that the start did commit ([[packages/core/src/runtime/spec9/step-executor.ts#warnBatchStartsNotConfirmed]], [[packages/core/src/runtime/spec9/in-band-writer.ts#isAnsweredRefusal]]). A start that commits, loses its answer and is refused when the writer sends it again is reported as a lost answer.
+
+Either line is logged only for an attempt that entered user code. An executor test refuses the optimistic start of a step whose stored input is the placeholder of an unserializable argument: the body never runs and nothing is reported.
 
 ### Rate limit call behind a refused outcome
 
@@ -134,11 +136,15 @@ A delivery hands off after observing a hook and before a marked step outcome com
 
 The restore reads the log above the snapshot's cursor, and replays in full when a mark there reaches below the cursor ([[packages/core/src/runtime/spec9/consumption-order.ts#markReachesBelowFirst]]).
 
+The fixture checks that a heap was stored at the hook payload, and each test checks what the next delivery did with it: read it and replayed in full here, restored it and then restarted in the after-restore case.
+
 ### QuickJS snapshot heap ahead of its cursor
 
 A delivery saves a heap that consumed events above its read cursor, and a marked outcome that reaches between the two commits later. The test compares a snapshot restore against a full replay of the same log.
 
 The save stores the heap with a cursor that covers every event it consumed, or not at all ([[packages/core/src/runtime/spec9/snapshot-position.ts#positionCoveringHeap]]), so the restore's check sees the mark reach below it.
+
+The save reads the log above the captured cursor without payloads, follows every continuation (a page may hold nothing while the log goes on), and stops at the first event the heap has not consumed. Unit tests cover each case with a paging World.
 
 ### QuickJS snapshot cursor after restore
 

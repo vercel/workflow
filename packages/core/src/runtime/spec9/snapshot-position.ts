@@ -3,8 +3,10 @@ import {
   FIRST_EVENT_SLOT,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
 } from '@workflow/world';
-import { listRunLogFrom } from '../quickjs-delivery-shared.js';
 import type { getWorld } from '../world.js';
+
+/** Events per page of the read that checks a captured heap's position. */
+const TAIL_PAGE_LIMIT = 1000;
 
 /** Where a captured QuickJS heap stood in the run's log. */
 export interface CapturedLogPosition {
@@ -33,10 +35,12 @@ export interface CapturedLogPosition {
  * event the heap already holds. The read cursor does lag the heap: the live
  * feed, a write's response and the caller's preload deliver events without
  * moving it. A cursor cannot be made from a position, so this reads the log
- * from the captured cursor to its end. When that returns the events up to the
- * heap's highest position and nothing else, the cursor after them is the
- * position. It is not when the log holds an event the heap has not consumed
- * (another writer's, since the capture) or the read stops short of the heap.
+ * from the captured cursor to its end, following every continuation, without
+ * payloads. When that returns the events up to the heap's highest position
+ * and nothing else, the cursor after them is the position. It is not when the
+ * log holds an event the heap has not consumed (another writer's, since the
+ * capture) or the read stops short of the heap, and the read ends at the
+ * first event that shows either.
  *
  * A log whose ids are not positions carries no `consumedThrough`, and its
  * heap is delivered nothing between reads, so the captured position stands.
@@ -52,35 +56,55 @@ export async function positionCoveringHeap(
       eventCount: captured.eventsThroughCursor,
     };
   }
-  const tail = await listRunLogFrom(
-    world,
-    runId,
-    captured.eventsCursor,
-    SPEC_VERSION_SINGLE_ORCHESTRATOR
-  );
-  if (!tail.covered || tail.cursor === null) return undefined;
-  if (tail.events.length === 0) {
+  const fed = captured.fedThroughSlot;
+  // The tail must be the positions up to the heap's highest, one after the
+  // other: an event above it is one the heap has not consumed, and a tail
+  // that ends below it does not reach the heap. Each page is checked as it
+  // arrives, so a log that moved on costs one page of ids.
+  let cursor = captured.eventsCursor;
+  let previous: number | undefined;
+  const requested = new Set<string>();
+  for (;;) {
+    requested.add(cursor);
+    const page = await world.events.list({
+      runId,
+      pagination: {
+        sortOrder: 'asc',
+        cursor,
+        // With nothing delivered above the cursor, one event settles it.
+        limit: fed === undefined ? 1 : TAIL_PAGE_LIMIT,
+      },
+      resolveData: 'none',
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+    });
+    for (const event of page.data) {
+      const slot = eventIdToSlot(event.eventId);
+      if (fed === undefined || slot === null || slot > fed) return undefined;
+      if (previous !== undefined && slot !== previous + 1) return undefined;
+      previous = slot;
+    }
+    // Events without a cursor after them have no position to store.
+    if (page.cursor == null && page.data.length > 0) return undefined;
+    if (!page.hasMore) {
+      cursor = page.cursor ?? cursor;
+      break;
+    }
+    // The log goes on, on a page that may hold nothing (`EventListResponse`):
+    // its end is the page that says so. A continuation that does not move
+    // cannot show that end.
+    if (page.cursor == null || requested.has(page.cursor)) return undefined;
+    cursor = page.cursor;
+  }
+  if (previous === undefined) {
     // Nothing above the cursor, so nothing in the heap is above it either.
     return {
       eventsCursor: captured.eventsCursor,
       eventCount: captured.eventsThroughCursor,
     };
   }
-  const fed = captured.fedThroughSlot;
-  if (fed === undefined) return undefined;
-  // The tail must be the positions up to the heap's highest, one after the
-  // other: an event above it is one the heap has not consumed, and a tail
-  // that ends below it does not reach the heap.
-  let previous: number | undefined;
-  for (const event of tail.events) {
-    const slot = eventIdToSlot(event.eventId);
-    if (slot === null || slot > fed) return undefined;
-    if (previous !== undefined && slot !== previous + 1) return undefined;
-    previous = slot;
-  }
   if (previous !== fed) return undefined;
   return {
-    eventsCursor: tail.cursor,
-    eventCount: fed - FIRST_EVENT_SLOT + 1,
+    eventsCursor: cursor,
+    eventCount: previous - FIRST_EVENT_SLOT + 1,
   };
 }

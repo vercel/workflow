@@ -47,6 +47,8 @@ import {
   executeStep,
   failStepForExhaustedDeliveries,
   failStepForExhaustedRetries,
+  START_REFUSED_WARNING,
+  START_UNANSWERED_WARNING,
   type StepEventWriter,
 } from './step-executor.js';
 
@@ -987,6 +989,55 @@ describe('executeStep — unserializable-argument placeholder guard', () => {
     )) as Error;
     expect(hydrated.name).toBe('SerializationError');
     expect(hydrated.message).toContain('Failed to serialize step arguments');
+  });
+
+  it.each([
+    { input: 'the placeholder', entersBody: false },
+    { input: 'arguments', entersBody: true },
+  ] as const)('reports a refused optimistic start as a body that ran ahead only once user code was entered ($input)', async ({
+    entersBody,
+  }) => {
+    const world = makeLocalWorld();
+    const stepName = uniqueStepName();
+    let bodyRuns = 0;
+    registerStepFunction(stepName, async () => {
+      bodyRuns++;
+      return 'ok';
+    });
+    const { stepId, params } = await setupStep(
+      world,
+      stepName,
+      entersBody ? {} : { input: unserializableStepInputPlaceholder() }
+    );
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const beforeBody = vi.fn();
+    const onBodyEntered = vi.fn();
+    await executeStep({
+      ...params,
+      forceOptimisticStart: true,
+      startAfter: Promise.reject(
+        new EntityConflictError('step is not startable')
+      ),
+      beforeBody,
+      onBodyEntered,
+    }).catch(() => {});
+    const expected = entersBody ? 1 : 0;
+    expect(bodyRuns).toBe(expected);
+    // The fence check comes before the input is read either way.
+    expect(beforeBody).toHaveBeenCalledTimes(1);
+    expect(onBodyEntered).toHaveBeenCalledTimes(expected);
+    expect(
+      warn.mock.calls
+        .filter(
+          ([message]) =>
+            message === START_REFUSED_WARNING ||
+            message === START_UNANSWERED_WARNING
+        )
+        .map(([message, fields]) => [
+          message,
+          (fields as { stepId: string }).stepId,
+        ])
+    ).toEqual(entersBody ? [[START_REFUSED_WARNING, stepId]] : []);
   });
 
   it('does not trip on a genuine input that merely contains the marker string', async () => {

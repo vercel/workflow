@@ -642,12 +642,16 @@ export interface StartOptionsBase {
    * already seen, and every replay of the run hands it over at the same
    * point.
    *
-   * The trade-off: if writing a step's events fails (an outage of the event
-   * store) after its body already started, and such an event is recorded in
-   * the meantime, the retry can take the branch that event selects and never
-   * record the step. Its side effects then happened without a trace in the
-   * run. Steps with `maxRetries: 0` never start before their events are
-   * written.
+   * The trade-off: a step can run for a branch the run never records, so
+   * its side effects happened without a trace in the run. That takes a step
+   * whose body started and whose events were then lost (the process was
+   * killed, the response to an event write was lost, or the event store
+   * stayed unreachable), and such an event recorded before the retry, which
+   * can then take the branch that event selects. It also happens with no
+   * failure when two invocations of the run overlap, as when a queue
+   * delivers a message again while the first invocation still runs: each
+   * can start the step of a different branch, and the run records one.
+   * Steps with `maxRetries: 0` never start before their events are written.
    *
    * Defaults to `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS` on the process that
    * calls `start()`, and otherwise to that variable on the process that runs

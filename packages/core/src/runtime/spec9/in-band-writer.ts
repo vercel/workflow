@@ -1273,7 +1273,8 @@ export class InBandWriter {
   /**
    * A lone run-ahead batch of one event goes out as a single write. A
    * definite refusal reaches `verify` as the batch's refused item, the way a
-   * batch reports it.
+   * batch reports it, unless an earlier attempt of the write got no answer
+   * (`isAnsweredRefusal`).
    */
   private async sendBatchOfOne(write: AheadWrite): Promise<void> {
     const item = write.events[0]!;
@@ -1310,6 +1311,13 @@ export class InBandWriter {
     } catch (error) {
       if (this.stopped || !isDefiniteRefusal(error)) {
         write.reject(error);
+        return;
+      }
+      // A refusal of a write that was sent again says nothing of the attempt
+      // before it, which may have committed. It is no item refusal: the
+      // write fails with it, outcome unknown, as any required write does.
+      if (!isAnsweredRefusal(error)) {
+        write.reject(this.stop(error, true));
         return;
       }
       const status = (error as { status?: unknown }).status;

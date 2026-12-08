@@ -46,7 +46,7 @@ TLC, `MaxOwn = 4`, `MaxForeign = 2` (`Marks_Wide`: 3), `MaxCrashes = 1` (`Marks_
 
 For a violated configuration the count is the states explored until the first counterexample.
 
-Run them with `./check.sh`. `Marks` takes about ten minutes on a laptop and `Marks_Wide` considerably longer; `./check.sh NoMarks.cfg MarkAhead.cfg MixedMarks.cfg` runs the controls in seconds. These results are from TLC 1.7.4; the script downloads 1.8.0, on which `Marks_Reduced` finds the same count. A violated configuration's count changes from run to run, since the search runs on several workers.
+Run them with `./check.sh`. `Marks` takes about ten minutes on a laptop and `Marks_Wide` considerably longer; `./check.sh NoMarks.cfg MarkAhead.cfg MixedMarks.cfg` runs the controls in seconds. The script passes a control or a coverage probe only when TLC reports the invariant it is there for as the violated one: `Fidelity` for `NoMarks` and `MarkAhead`, `Stable` for `MixedMarks`, `Agrees` for the two snapshot controls, and its own for each `Cov_` probe. These results are from TLC 1.7.4; the script downloads 1.8.0, on which `Marks_Reduced` finds the same count. A violated configuration's count changes from run to run, since the search runs on several workers.
 
 The `TLA+ Models` workflow (`.github/workflows/tla-models.yml`) runs `Marks_Reduced`, the controls, the coverage probes, the snapshot configurations and the [failure model](../speculative-decision-failures/)'s matrix whenever a model changes. `Marks` and `Marks_Wide` are run by hand. The workflow uses TLC 1.7.4, whose release jar is fixed and so can be verified by checksum.
 

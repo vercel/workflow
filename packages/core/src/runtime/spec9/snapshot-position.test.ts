@@ -41,6 +41,38 @@ function worldHolding(slots: number[], options: { cursor?: null } = {}): World {
   } as unknown as World;
 }
 
+type ListParams = {
+  pagination?: { cursor?: string; limit?: number };
+  resolveData?: string;
+};
+type Page = { slots: number[]; cursor: string | null; hasMore: boolean };
+
+/**
+ * A World that answers each read after `cursor` with the page stored for it,
+ * and records what every read asked for.
+ */
+function worldPaging(pages: Record<string, Page>): {
+  world: World;
+  reads: ListParams[];
+} {
+  const reads: ListParams[] = [];
+  const world = {
+    events: {
+      list: async (params: ListParams) => {
+        reads.push(params);
+        const page = pages[params.pagination?.cursor ?? ''];
+        if (!page) throw new Error('read past the stored pages');
+        return {
+          data: page.slots.map(slotToEventId).map(event),
+          cursor: page.cursor,
+          hasMore: page.hasMore,
+        };
+      },
+    },
+  } as unknown as World;
+  return { world, reads };
+}
+
 /** A heap captured with its cursor at `cursorSlot` after consuming `fed`. */
 function captured(
   cursorSlot: number,
@@ -135,6 +167,73 @@ describe('positionCoveringHeap', () => {
         captured(cursorSlot, fed)
       )
     ).toBeUndefined();
+  });
+
+  it('follows a continuation through a page that holds nothing', async () => {
+    const position = captured(cursorSlot, fed);
+    const { world, reads } = worldPaging({
+      [position.eventsCursor]: { slots: [], cursor: 'opaque', hasMore: true },
+      opaque: {
+        slots: range(cursorSlot + 1, fed),
+        cursor: slotToEventId(fed),
+        hasMore: false,
+      },
+    });
+    expect(await positionCoveringHeap(world, 'wrun_test', position)).toEqual({
+      eventsCursor: slotToEventId(fed),
+      eventCount: fed - first + 1,
+    });
+    expect(reads).toHaveLength(2);
+  });
+
+  it.each([
+    ['repeats its cursor', (cursor: string) => cursor],
+    ['has no cursor', () => null],
+  ])('gives no position when a continuation %s', async (_, next) => {
+    const position = captured(cursorSlot, cursorSlot);
+    const { world } = worldPaging({
+      [position.eventsCursor]: {
+        slots: [],
+        cursor: next(position.eventsCursor),
+        hasMore: true,
+      },
+    });
+    expect(
+      await positionCoveringHeap(world, 'wrun_test', position)
+    ).toBeUndefined();
+  });
+
+  it('stops reading at the first event the heap has not consumed, and reads no payloads', async () => {
+    const position = captured(cursorSlot, fed);
+    // The log moved on past the heap: the pages after the first are never
+    // read, so none is stored.
+    const { world, reads } = worldPaging({
+      [position.eventsCursor]: {
+        slots: [fed + 1],
+        cursor: slotToEventId(fed + 1),
+        hasMore: true,
+      },
+    });
+    expect(
+      await positionCoveringHeap(world, 'wrun_test', position)
+    ).toBeUndefined();
+    expect(reads).toHaveLength(1);
+    expect(reads[0]?.resolveData).toBe('none');
+  });
+
+  it('asks for a single event when the heap consumed nothing above its cursor', async () => {
+    const position = captured(cursorSlot, undefined);
+    const { world, reads } = worldPaging({
+      [position.eventsCursor]: {
+        slots: [cursorSlot + 1],
+        cursor: slotToEventId(cursorSlot + 1),
+        hasMore: true,
+      },
+    });
+    expect(
+      await positionCoveringHeap(world, 'wrun_test', position)
+    ).toBeUndefined();
+    expect(reads.map((read) => read.pagination?.limit)).toEqual([1]);
   });
 
   it('keeps the captured position of a log whose ids are not positions, without a read', async () => {

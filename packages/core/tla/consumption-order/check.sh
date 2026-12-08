@@ -22,17 +22,21 @@ for cfg in ${@:-*.cfg}; do
   if grep -q 'No error has been found' <<<"$out"; then result=holds
   elif grep -q 'is violated' <<<"$out"; then result=violated
   else result=error; echo "$out" >&2; fi
-  # The controls and the coverage probes are expected to be violated.
-  case "$name:$result" in
-    Snapshot_SlotCursor:violated|Snapshot_LaggingCursor:violated)
-      if grep -q "Invariant Agrees is violated" <<<"$out"; then ok=expected
-      else ok=UNEXPECTED; status=1; fi ;;
-    Snapshot_SlotCursor:*|Snapshot_LaggingCursor:*) ok=UNEXPECTED; status=1 ;;
-    NoMarks:violated|MarkAhead:violated|MixedMarks:violated|Cov_*:violated) ok=expected ;;
-    NoMarks:*|MarkAhead:*|MixedMarks:*|Cov_*:*) ok=UNEXPECTED; status=1 ;;
-    *:holds) ok=expected ;;
-    *) ok=UNEXPECTED; status=1 ;;
+  # The controls and the coverage probes are expected to be violated, each by
+  # the invariant it is a control for: a configuration checks several, and a
+  # violation of another one says nothing about the one meant.
+  case "$name" in
+    Snapshot_SlotCursor|Snapshot_LaggingCursor) violates=Agrees ;;
+    NoMarks|MarkAhead) violates=Fidelity ;;
+    MixedMarks) violates=Stable ;;
+    Cov_*) violates="$name" ;;
+    *) violates= ;;
   esac
+  if [[ -n "$violates" ]]; then
+    if [[ "$result" == violated ]] && grep -q "Invariant $violates is violated" <<<"$out"; then ok=expected
+    else ok=UNEXPECTED; status=1; fi
+  elif [[ "$result" == holds ]]; then ok=expected
+  else ok=UNEXPECTED; status=1; fi
   printf '%-32s %-9s %-10s %s\n' "$name" "$result" "$ok" "${states:-}"
 done
 exit $status
