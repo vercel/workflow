@@ -2,4 +2,4 @@
 '@workflow/web-shared': patch
 ---
 
-Show `LockWaitlistFullError` and `LockLostError` values with their key and reason in the observability UI.
+Show `LockWaitlistFullError`, `LockConcurrencyTooHighError`, `LockLostError` and `LockFailedError` values with their key, concurrency and reason in the observability UI.
