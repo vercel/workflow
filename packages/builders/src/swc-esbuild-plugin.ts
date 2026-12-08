@@ -273,6 +273,10 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           );
 
           if (options.entriesToBundle) {
+            // Reachability is computed once per build and recomputed only
+            // when discovery mutates `importParents` (its `version` changes),
+            // so each resolve is a few set lookups instead of one graph walk
+            // per entry.
             if (reachability?.version !== importParents.version) {
               reachability = {
                 version: importParents.version,
@@ -284,7 +288,13 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             }
             const shouldBundle =
               reachability.entries.has(normalizedResolvedPath) ||
+              // A file that imports an entry (directly or transitively) is
+              // bundled so that the entry can have our transform applied.
               reachability.leadsToEntry.has(normalizedResolvedPath) ||
+              // Project-local source files imported by a step/serde entry are
+              // bundled so direct runtime loaders do not see raw TS
+              // extensionless imports. Package dependencies stay external
+              // unless they are entries or lead to one (checked above).
               (!!options.bundleTransitiveLocalStepDependencies &&
                 isProjectLocalFile(
                   normalizedResolvedPath,

@@ -1,3 +1,9 @@
+/**
+ * Parent -> children import edges. `version` changes on every mutation made
+ * through the Map API or `addEdge`, so consumers can cache values derived from
+ * the graph. Mutating a child Set returned by `get()` directly bypasses it;
+ * write edges through `addEdge`.
+ */
 export class ImportGraph extends Map<string, Set<string>> {
   private changes = 0;
 
@@ -37,6 +43,14 @@ export interface EntryReachability {
   readonly reachedFromEntry: ReadonlySet<string>;
 }
 
+/**
+ * Walks `graph` once in each direction from `entries`. For every file:
+ * `leadsToEntry.has(file)` equals `entries.some((e) => parentHasChild(file, e))`
+ * and `reachedFromEntry.has(file)` equals
+ * `entries.some((e) => parentHasChild(e, file))`. As with `parentHasChild`, a
+ * file is only in a set through an import path of at least one edge, so an
+ * entry is not in either set just for being an entry (see `entries`).
+ */
 export function entryReachability(
   graph: ReadonlyMap<string, ReadonlySet<string>>,
   entries: Iterable<string>
