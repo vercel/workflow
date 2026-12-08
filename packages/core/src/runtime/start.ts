@@ -1826,7 +1826,10 @@ export async function start<TArgs extends unknown[], TResult>(
           'accepted',
           Attribute.WorkflowRunStatus(createdRunStatus)
         );
-        return new Run<TResult>(runId, { resilientStart: false });
+        return new Run<TResult>(runId, {
+          resilientStart: false,
+          parentRunId: completionParentRunId,
+        });
       }
 
       const runCreated = createRun();
