@@ -1,5 +1,22 @@
 # @workflow/core
 
+## 5.9.1
+
+### Patch Changes
+
+- [#5844](https://github.com/vercel/workflow/pull/5844) [`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix a failed step running a second time on Vercel when its `step_failed` was written in a batch with other events.
+
+- [#5857](https://github.com/vercel/workflow/pull/5857) [`5382eb3`](https://github.com/vercel/workflow/commit/5382eb33794c83aafd5fb1131aa88558b7167cf1) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Suggest checking for a missing stop condition first when a run nears the per-run event limit, before recommending QuickJS
+
+- [#5860](https://github.com/vercel/workflow/pull/5860) [`fc05517`](https://github.com/vercel/workflow/commit/fc055173b39b86a77cab82fbf417baa63af3f09c) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Log a warning when one step runs many times in a single run (100, 500 and 1000 times by default), the usual sign of a polling loop with no stop condition. Can be modified with `WORKFLOW_REPEATED_STEP_WARNING_THRESHOLD`.
+
+- [#5858](https://github.com/vercel/workflow/pull/5858) [`25afc6f`](https://github.com/vercel/workflow/commit/25afc6fd316f3a21fae45ad30137072ce2240e84) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Log a warning when steps with the same name run out of retries 10 times in one run, suggesting `FatalError` for errors that retrying won't fix and an idempotency check. Set `WORKFLOW_RETRY_EXHAUSTION_WARNING_THRESHOLD` to change the count, or `0` to turn the warning off.
+- Updated dependencies [[`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7), [`5190415`](https://github.com/vercel/workflow/commit/5190415ff7de30e1fe0b0aec65b7b790be044d8a), [`25e2b12`](https://github.com/vercel/workflow/commit/25e2b125f76f3f0e3d3c471a333f028f20f67569)]:
+  - @workflow/world@5.4.3
+  - @workflow/world-vercel@5.9.1
+  - @workflow/errors@5.2.3
+  - @workflow/world-local@5.6.3
+
 ## 5.9.0
 
 ### Minor Changes
