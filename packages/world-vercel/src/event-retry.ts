@@ -221,7 +221,7 @@ export function isRetryableEventPostError(err: unknown): boolean {
   return collectErrorMarkers(err).some((m) => TRANSIENT_CODES.has(m));
 }
 
-const sleep = (ms: number): Promise<void> =>
+export const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Gated like the rest of world-vercel's HTTP layer (`DEBUG=workflow:*`). Keeps
