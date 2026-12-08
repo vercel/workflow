@@ -273,6 +273,24 @@ describe('fetchRunKey 429 retry', () => {
     );
   });
 
+  it('retries against a custom vercelApiUrl without sending a token', async () => {
+    mockFetch.mockResolvedValueOnce(rateLimited()).mockResolvedValueOnce(ok());
+
+    const result = fetchRunKey(deploymentId, testProjectId, testRunId, {
+      vercelApiUrl: 'http://127.0.0.1:4321',
+    });
+    await vi.runAllTimersAsync();
+    expect(await result).toEqual(Buffer.from(keyBase64, 'base64'));
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    for (const [url, init] of mockFetch.mock.calls) {
+      expect(url).toMatch(
+        /^http:\/\/127\.0\.0\.1:4321\/v1\/workflow\/run-key\//
+      );
+      expect(new Headers(init.headers).get('authorization')).toBeNull();
+    }
+  });
+
   it.each([
     [
       'an HTTP-date Retry-After',

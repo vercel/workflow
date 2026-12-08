@@ -108,7 +108,7 @@ export async function deriveRunKey(
  */
 function requestRunKey(args: {
   url: string;
-  token: string | undefined;
+  token: string | null | undefined;
   dispatcher: unknown;
   runId: string;
   deploymentId: string;
