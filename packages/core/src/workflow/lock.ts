@@ -1,4 +1,6 @@
 import {
+  LockConcurrencyTooHighError,
+  LockFailedError,
   LockLostError,
   LockWaitlistFullError,
   ReplayDivergenceError,
@@ -24,6 +26,34 @@ import { LOCK_SLOT_BRAND } from '../serialization/errors.js';
 import { lockSpecVersionMessage, resolveLockCall } from './lock-call.js';
 
 type ReleaseResult = { released: boolean; leaseExpired: boolean };
+
+/**
+ * The error a `lock_failed` rejects the call with, by its reason. A reason
+ * this SDK does not know is the World's own: the call rejects with a
+ * `LockFailedError` carrying it, rather than claiming the slot was lost.
+ */
+export function lockFailedError(
+  call: { key: string; concurrency: number },
+  eventData: { reason: string; maxConcurrency?: number }
+): Error {
+  switch (eventData.reason) {
+    case 'waitlist_full':
+      return new LockWaitlistFullError(call.key);
+    case 'concurrency_too_high':
+      return new LockConcurrencyTooHighError(
+        call.key,
+        call.concurrency,
+        eventData.maxConcurrency
+      );
+    case 'expired':
+    case 'reclaimed':
+    case 'released':
+    case 'withdrawn':
+      return new LockLostError(call.key, eventData.reason);
+    default:
+      return new LockFailedError(call.key, eventData.reason);
+  }
+}
 
 /**
  * `experimental_lock()` in the workflow VM. One call is one correlation id,
@@ -242,14 +272,8 @@ export function createLock(
 
       if (event.eventType === 'lock_failed') {
         ctx.invocationsQueue.delete(correlationId);
-        const reason = event.eventData.reason;
-        settleInOrder(event, () =>
-          reject(
-            reason === 'waitlist-full'
-              ? new LockWaitlistFullError(call.key)
-              : new LockLostError(call.key, reason)
-          )
-        );
+        const { eventData } = event;
+        settleInOrder(event, () => reject(lockFailedError(call, eventData)));
         return EventConsumerResult.Finished;
       }
 

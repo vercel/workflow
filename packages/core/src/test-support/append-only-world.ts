@@ -311,6 +311,17 @@ export class AppendOnlyWorld {
        */
       lockStore?: Map<string, LockKeyState>;
       /**
+       * Refuses a `lock_created` in band, committing `lock_failed` with this
+       * reason (and any other data) when it returns one, as a World with
+       * limits of its own refuses a call (for example
+       * `{ reason: 'concurrency_too_high', maxConcurrency: 256 }`).
+       */
+      refuseLock?: (call: {
+        key: string;
+        concurrency: number;
+        leaseTtlMs: number;
+      }) => ({ reason: string } & Record<string, unknown>) | undefined;
+      /**
        * Declare `capabilities.rateEventsInBatch` and decide rate events in a
        * batch as a single write does. Without it a batch carrying one is
        * refused whole, as a World without the capability refuses it.
@@ -765,6 +776,16 @@ export class AppendOnlyWorld {
         leaseTtlMs: eventData.leaseTtlMs as number,
       };
       validateLockCall(call);
+      const refusal = this.options.refuseLock?.(call);
+      if (refusal) {
+        return {
+          event: {
+            ...data,
+            eventType: 'lock_failed',
+            eventData: { ...call, ...refusal },
+          } as Partial<Event>,
+        };
+      }
       // Decided against the key as it is now; applied only once accepted.
       const preview = decideLockAcquire(
         keyState(call.key),
