@@ -329,3 +329,8 @@ export type {
   EncryptionKeyEntry,
   GetEncryptionKeyForRun,
 } from './encryption.js';
+export {
+  type MigrateDatabaseOptions,
+  type MigrateDatabaseResult,
+  migrateDatabase,
+} from './migrate-database.js';
