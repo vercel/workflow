@@ -59,8 +59,8 @@ export interface CreatedStep {
    * Why the World refused an inline step's creation-bearing `step_started`
    * (a throttle, a finished run), as the error a single start write would
    * have thrown. The step is not created; the executor acts on the refusal
-   * as on its own start's (a throttle defers the run by the World's backoff,
-   * and the next delivery creates the step again).
+   * as on its own start's (a throttle keeps the step deferred until its
+   * backoff expires, in this delivery or a later one).
    */
   startRefusal?: Error;
 }
@@ -158,6 +158,10 @@ export interface StepWaitCreationPlan {
 
 export interface StepWaitCreationParams {
   suspension: WorkflowSuspension;
+  /** Refused starts still in their per-delivery cooldown; never create or queue. */
+  deferredStepIds?: { has(id: string): boolean };
+  /** Original serialized inputs of creation-bearing starts being retried. */
+  preparedInputs?: ReadonlyMap<string, SerializedData>;
   run: WorkflowRun;
   writer: InBandWriter;
   eventCount: () => number | undefined;
@@ -186,7 +190,9 @@ export async function planStepsAndWaits(
   const runId = run.runId;
   const stepItems = suspension.items.filter(
     (item): item is StepInvocationQueueItem =>
-      item.type === 'step' && !item.hasCreatedEvent
+      item.type === 'step' &&
+      !item.hasCreatedEvent &&
+      !params.deferredStepIds?.has(item.correlationId)
   );
   const waitItems = suspension.items.filter(
     (item): item is WaitInvocationQueueItem =>
@@ -201,6 +207,8 @@ export async function planStepsAndWaits(
     | { item: StepInvocationQueueItem; error: SerializationError };
   const prepared: Prepared[] = await Promise.all(
     stepItems.map(async (item): Promise<Prepared> => {
+      const preparedInput = params.preparedInputs?.get(item.correlationId);
+      if (preparedInput !== undefined) return { item, input: preparedInput };
       const stats: GuestCodeStats = { executions: [] };
       try {
         const input = (await dehydrateStepArguments(
