@@ -13,9 +13,10 @@ CREATE TABLE IF NOT EXISTS "workflow"."workflow_lock_keys" (
 --> statement-breakpoint
 -- Each lock call of a run: which key it is on, so the run's end can close
 -- them all (reclaim) without scanning every key; what it asked for
--- (`concurrency`, `lease_ttl_ms`); and, once it ended, how (`closed_reason`,
--- the `fencing_token` it got, `closed_at_ms`), for as long as its run lives,
--- instead of in its key's state. A key's row then holds only its open calls
+-- (`concurrency`, `lease_ttl_ms`, both `bigint` so any safe integer fits);
+-- and, once it ended, how (`closed_reason`, the `fencing_token` it got,
+-- `closed_at_ms`), for as long as its run lives, instead of in its key's
+-- state. A key's row then holds only its open calls
 -- and its last fencing token, so a write on a busy key costs the same however
 -- many calls the key has seen, and a retry, a replay or a late release of a
 -- call still finds its answer.
@@ -24,7 +25,7 @@ CREATE TABLE IF NOT EXISTS "workflow"."workflow_lock_calls" (
 	"correlation_id" varchar NOT NULL,
 	"scope" varchar NOT NULL,
 	"key" varchar NOT NULL,
-	"concurrency" integer NOT NULL,
+	"concurrency" bigint NOT NULL,
 	"lease_ttl_ms" bigint NOT NULL,
 	"closed_reason" varchar,
 	"fencing_token" bigint,

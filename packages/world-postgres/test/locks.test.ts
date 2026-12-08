@@ -212,6 +212,29 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
     ]);
   });
 
+  it('sets no maximum concurrency of its own, past a 32-bit integer', async () => {
+    const runId = await createRun();
+    for (const concurrency of [257, 2 ** 31, Number.MAX_SAFE_INTEGER]) {
+      const key = `big:${concurrency}`;
+      const correlationId = nextCorrelationId();
+      const held = committed(
+        await inBand(runId, lockCreated({ key, concurrency }, correlationId))
+      );
+      expect(held.eventType).toBe('lock_acquired');
+      expect(held.eventData).toMatchObject({ key, concurrency });
+      // Recorded with the call as asked, past a 32-bit integer.
+      const { rows } = await pool.query(
+        'select concurrency from workflow.workflow_lock_calls where run_id = $1 and correlation_id = $2',
+        [runId, correlationId]
+      );
+      expect(Number(rows[0]?.concurrency)).toBe(concurrency);
+      const released = committed(
+        await inBand(runId, lockReleased(correlationId, tokenOf(held)))
+      );
+      expect(released.eventData).toMatchObject({ released: true });
+    }
+  });
+
   it('commits lock_created with retryAt for a call that has to wait', async () => {
     const a = await createRun();
     const b = await createRun();
@@ -368,7 +391,7 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
         eventType: 'lock_failed',
         specVersion: SPEC_VERSION_LOCKS,
         correlationId: nextCorrelationId(),
-        eventData: { reason: 'waitlist-full' },
+        eventData: { reason: 'waitlist_full' },
       })
     ).rejects.toMatchObject({ status: 400 });
   });
