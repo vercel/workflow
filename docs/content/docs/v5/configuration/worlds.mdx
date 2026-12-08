@@ -118,7 +118,7 @@ The Local World is the default outside Vercel and is intended for development.
 
 - Factory option: none
 - Default: `30`
-- Maximum [`experimental_minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends) accepted by the Local World, in days.
+- Maximum [`minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends) accepted by the Local World, in days.
 - Set this to the same limit as your production World so oversized values fail during local development.
 
 ### `tag`
@@ -203,6 +203,18 @@ The Postgres World is a self-hosted durable backend for long-running server proc
 - `0` turns renewal and release off, and leaves recovery to Graphile Worker's fixed 4 hour reset and to restarts.
 - Set it only once every process that shares the database runs a version that includes this option. A process on an earlier version neither renews its locks nor fences its acknowledgement on the lock holder, so while it shares the database with a process that has this set, its deliveries that run longer than the window are redelivered, and finishing one can delete the redelivered job. The default is safe for this: it never releases the job of a holder that did not register as renewing. See [Postgres World: `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](/worlds/postgres#workflow_postgres_job_lock_stale_seconds).
 
+### `dataRetentionDays`
+
+- Environment variable: `WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`
+- Default: unset. Finished runs keep their data.
+- Days after a run finishes until its data (inputs, outputs, errors, event payloads, stream contents) is deleted. The run stays listed, with its data shown as expired. See [Postgres World: Retention](/worlds/postgres#retention).
+
+### `metadataRetentionDays`
+
+- Environment variable: `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`
+- Default: unset. Finished runs are kept.
+- Days after a run finishes until the run and all its steps, events, hooks and streams are deleted. See [Postgres World: Retention](/worlds/postgres#retention).
+
 ### `maxPoolSize`
 
 - Environment variable: `WORKFLOW_POSTGRES_MAX_POOL_SIZE`
@@ -232,7 +244,7 @@ The Postgres World is a self-hosted durable backend for long-running server proc
 
 - Factory option: none
 - Default: `30`
-- Maximum [`experimental_minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends) accepted by the Postgres World, in days.
+- Maximum [`minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends) accepted by the Postgres World, in days.
 - Set this to the same limit as your production World so oversized values fail during development.
 
 ### `namespace`

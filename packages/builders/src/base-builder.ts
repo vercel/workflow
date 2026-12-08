@@ -43,7 +43,10 @@ import {
   resolveModuleSpecifier,
   stripPackageVersion,
 } from './module-specifier.js';
-import { createNodeModuleErrorPlugin } from './node-module-esbuild-plugin.js';
+import {
+  createNodeModuleErrorPlugin,
+  formatUnavailableBuiltinWarning,
+} from './node-module-esbuild-plugin.js';
 import { createPseudoPackagePlugin } from './pseudo-package-esbuild-plugin.js';
 import { createSwcPlugin } from './swc-esbuild-plugin.js';
 import { detectWorkflowPatterns } from './transform-utils.js';
@@ -229,6 +232,8 @@ export abstract class BaseBuilder {
    * to avoid duplicate warnings across multiple discoverEntries() calls.
    */
   private warnedExternalPackages = new Set<string>();
+  /** Last stand-in warning printed, so watch rebuilds don't repeat it. */
+  private lastUnavailableBuiltinWarning: string | undefined;
   private workflowBuildStartTime: number | undefined;
   private manifestTransformCache = new Map<string, CachedManifestTransform>();
 
@@ -1529,6 +1534,18 @@ export const __steps_registered = ${stepsRegistered};
         metafile: interimBundle.metafile,
         warn: (message) => console.warn(chalk.yellow(message)),
       });
+
+      const unavailableBuiltins = formatUnavailableBuiltinWarning(
+        interimBundle.metafile
+      );
+      if (
+        unavailableBuiltins &&
+        unavailableBuiltins !== this.lastUnavailableBuiltinWarning &&
+        !this.config.suppressCreateWorkflowsBundleWarnings
+      ) {
+        console.warn(chalk.yellow(unavailableBuiltins));
+      }
+      this.lastUnavailableBuiltinWarning = unavailableBuiltins;
 
       // Serde compliance warnings: check if workflow bundle has Node.js imports
       // alongside serde-registered classes (these will fail at runtime in the sandbox)
