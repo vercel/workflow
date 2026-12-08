@@ -14,7 +14,6 @@ import {
   lockEntryId,
   lockGraceRanOut,
   lockStateEventData,
-  MAX_LOCK_CONCURRENCY,
   MAX_LOCK_KEY_BYTES,
   MAX_LOCK_LEASE_MS,
   MIN_LOCK_LEASE_MS,
@@ -113,20 +112,32 @@ describe('validateLockCall', () => {
     expect(() =>
       validateLockCall({ ...ok, leaseTtlMs: MAX_LOCK_LEASE_MS })
     ).not.toThrow();
-    expect(MAX_LOCK_CONCURRENCY).toBe(1_024);
-    expect(() =>
-      validateLockCall({ ...ok, concurrency: MAX_LOCK_CONCURRENCY })
-    ).not.toThrow();
     for (const bad of [
       { ...ok, key: '' },
       { ...ok, key: 'k'.repeat(MAX_LOCK_KEY_BYTES + 1) },
       { ...ok, concurrency: 0 },
+      { ...ok, concurrency: -1 },
       { ...ok, concurrency: 1.5 },
-      { ...ok, concurrency: MAX_LOCK_CONCURRENCY + 1 },
+      { ...ok, concurrency: Number.NaN },
+      { ...ok, concurrency: Number.POSITIVE_INFINITY },
+      { ...ok, concurrency: Number.MAX_SAFE_INTEGER + 1 },
       { ...ok, leaseTtlMs: MIN_LOCK_LEASE_MS - 1 },
       { ...ok, leaseTtlMs: MAX_LOCK_LEASE_MS + 1 },
     ]) {
       expect(() => validateLockCall(bad)).toThrow(RangeError);
+    }
+  });
+
+  it('sets no upper bound on concurrency: the World decides', () => {
+    const ok = { key: 'k', concurrency: 1, leaseTtlMs: MIN_LOCK_LEASE_MS };
+    for (const concurrency of [
+      256,
+      257,
+      1_024,
+      1_025,
+      Number.MAX_SAFE_INTEGER,
+    ]) {
+      expect(() => validateLockCall({ ...ok, concurrency })).not.toThrow();
     }
   });
 });
@@ -357,7 +368,7 @@ describe('lockStateEventData', () => {
       eventData: { retryAt: new Date(T0) },
     });
     expect(lockStateEventData(call, { status: 'waitlist_full' })).toMatchObject(
-      { eventType: 'lock_failed', eventData: { reason: 'waitlist-full' } }
+      { eventType: 'lock_failed', eventData: { reason: 'waitlist_full' } }
     );
   });
 });
