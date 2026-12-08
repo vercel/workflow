@@ -314,6 +314,8 @@ The defaults work for a single process on a local database, so most apps set onl
 | [`WORKFLOW_POSTGRES_BODY_TIMEOUT_MS`](#workflow_postgres_body_timeout_ms) | `0` ms (no deadline) | Stalled response detection |
 | [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](#workflow_postgres_job_lock_stale_seconds) | unset: 300 s for run-lease jobs only | Redelivery after a process dies |
 | [`WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS`](#workflow_postgres_hook_retention_limit_days) | `30` days | Maximum hook retention |
+| [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](#workflow_postgres_data_retention_days) | off | Deletes finished runs' data |
+| [`WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`](#workflow_postgres_metadata_retention_days) | off | Deletes finished runs |
 | [`WORKFLOW_QUEUE_NAMESPACE`](#workflow_queue_namespace) | unset | Queue topic namespace |
 | [`WORKFLOW_STREAM_FLUSH_INTERVAL_MS`](#workflow_stream_flush_interval_ms) | `0` ms | Stream write batching |
 
@@ -464,6 +466,24 @@ Maximum [`minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-u
 
 Change it when: your production World uses a different limit. Set the same limit so oversized values fail during development.
 
+### `WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`
+
+- Default: unset (data is kept)
+- Factory option: `dataRetentionDays`
+
+Days after a run finishes until its data is deleted: inputs, outputs, errors, event payloads, hook metadata, stream contents and VM snapshots. Fractions of a day are accepted. The run itself stays: it is still listed and traceable, and the CLI and web UI show its data as expired, as for a run started with [`experimental_retention: 0`](/docs/api-reference/workflow-api/start), which deletes its data when it finishes whatever this is set to.
+
+See [Retention](#retention) for how it is enforced.
+
+### `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`
+
+- Default: unset (runs are kept)
+- Factory option: `metadataRetentionDays`
+
+Days after a run finishes until the run is deleted, with its steps, events, hooks, waits, streams and every other row of it. Fractions of a day are accepted. A run with a hook whose token is still held by [`minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends) is kept until that retention ends.
+
+Deleting a run deletes its data, so a [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](#workflow_postgres_data_retention_days) at or above this only matters for runs kept for a hook token, whose data is still deleted on time. See [Retention](#retention) for how it is enforced.
+
 ### `WORKFLOW_QUEUE_NAMESPACE`
 
 - Default: unset
@@ -556,6 +576,26 @@ export default createWorld({ pool });
 ```
 
 A pool the World creates from `connectionString` already has these listeners.
+
+### Retention
+
+By default the Postgres World keeps every run forever. [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](#workflow_postgres_data_retention_days) and [`WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`](#workflow_postgres_metadata_retention_days) turn on deleting finished runs' data and finished runs, each on its own, counted from when the run finished. Runs that have not finished are never deleted.
+
+A sweep enforces them every 5 minutes, on Graphile Worker's cron. One sweep runs per tick across every process sharing the database, on any process of the app with workers and retention set, so:
+
+- Set the same values on every process with the same `WORKFLOW_POSTGRES_JOB_PREFIX`. Whichever process claims a tick sweeps with its own values.
+- A process with [`WORKFLOW_POSTGRES_SKIP_WORKERS`](#workflow_postgres_skip_workers) doesn't sweep, and nothing is swept while no process with workers is running, such as a Kubernetes release scaled to zero. A missed tick isn't made up, but the next sweep deletes everything due by then.
+- Each app sweeps only the runs it created (stamped with its job prefix), plus runs created by versions before the stamp, so apps sharing a database keep their own retention.
+
+A deleted run leaves a tombstone, its ID and when it was deleted, so that nothing still on its way to the run can create it again or write to its streams: a start, step or hook still queued for it is refused as it would be for a finished run. Tombstones are kept, because a pinned deployment's queued jobs can arrive whenever its workers come back. Each holds only the run's ID and when it was deleted.
+
+<Callout type="warn">
+  Turn on `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS` only once every process of the app runs a version that supports it, including the workers you keep for older pinned deployments. An earlier version doesn't check tombstones: a start still queued on it can create a deleted run again.
+</Callout>
+
+A sweep deletes at most a minute's worth of runs, in batches of 100, and leaves the rest to the next one. The first sweep after turning retention on for a large database works off the backlog over several ticks. Deleted rows free their space for reuse after Postgres vacuums the tables, which autovacuum does on its own. They don't shrink the files on disk.
+
+The sweep finds due runs through two indexes on `workflow_runs.completed_at`, added by migration `0035_add_run_retention`. Building them blocks writes to `workflow_runs` until they're built, which on a large table can take a while. To avoid that, build them first with `CREATE INDEX CONCURRENTLY`, as the migration file describes, and then migrate.
 
 ### Queue consumers other than the Workflow SDK
 
