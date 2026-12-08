@@ -7,6 +7,7 @@ import {
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
 import { setWorld } from '../world.js';
+import { getInlineStepDeadlineMarginMs } from './deadline.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
@@ -19,9 +20,12 @@ registerStepFunction('imo_victim', async () => {
   return 'done';
 });
 
+registerStepFunction('imo_after', async (value: string) => `${value}, after`);
+
 const workflowCode = `const victim = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("imo_victim");
+  const after = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("imo_after");
   async function workflow() {
-    return await victim();
+    return await after(await victim());
   }${registerWorkflow()}`;
 
 afterEach(() => {
@@ -72,7 +76,15 @@ describe.each([
     await world.runUntilIdle();
 
     expect(bodies).toBe(2);
-    expect(eventsOf(world, 'step_started')).toHaveLength(2);
-    expect(await runResult(world)).toBe('done');
+    // The open step runs again inline: it is not moved to its own message.
+    expect(eventsOf(world, 'step_retrying')).toHaveLength(0);
+    // A step created inside the margin is still queued, so it is the only
+    // one with a `step_created` (an inline step's creation is its start).
+    const insideMargin =
+      getInlineStepDeadlineMarginMs({
+        WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS: margin,
+      }) >= INLINE_WINDOW_MS;
+    expect(eventsOf(world, 'step_created')).toHaveLength(insideMargin ? 1 : 0);
+    expect(await runResult(world)).toBe('done, after');
   });
 });

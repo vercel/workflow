@@ -303,7 +303,7 @@ the runtime ignores this setting.
 
 - Default: `60000`
 
-How long, in milliseconds, before the inline window ([`WORKFLOW_V2_TIMEOUT_MS`](#workflow_v2_timeout_ms)) ends the orchestrator stops starting inline steps. Steps created inside the margin are queued.
+How long, in milliseconds, before the inline window ([`WORKFLOW_V2_TIMEOUT_MS`](#workflow_v2_timeout_ms)) ends the orchestrator stops starting inline steps. Steps created inside the margin are queued. An inline step that an earlier invocation started and never finished (for example because the process crashed) is not new: the next invocation runs it again inline, inside the margin too.
 
 <Spec8Note>
 the runtime ignores this setting.

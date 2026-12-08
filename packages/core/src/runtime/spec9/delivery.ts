@@ -4610,6 +4610,10 @@ async function runDelivery(
           });
         }
       }
+      // The inline-start margin gates new steps only. An open
+      // inline step has no message of its own, so nothing but a
+      // delivery of this run's orchestrator message runs it: it
+      // runs here even inside the margin.
       if (!hookAwaitingConflict) {
         for (const step of runnableInline) {
           if (step.starts > 0) {
