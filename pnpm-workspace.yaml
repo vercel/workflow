@@ -28,10 +28,10 @@ catalog:
 
 catalogs:
   ai-sdk-v7:
-    "@ai-sdk/openai": 4.0.130
-    "@ai-sdk/react": 4.0.196
-    "@ai-sdk/workflow": 2.0.123
-    ai: 7.0.189
+    "@ai-sdk/openai": 4.0.110
+    "@ai-sdk/react": 4.0.167
+    "@ai-sdk/workflow": 2.0.95
+    ai: 7.0.163
 
 overrides:
   # `@vercel/queue` accepts any `@vercel/oidc` in the 3.x line, and 3.3+ pulls in
