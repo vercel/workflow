@@ -5,6 +5,8 @@ export {
   HookForceClaimedError,
   HookNotFoundError,
   InBandSupersededError,
+  LockConcurrencyTooHighError,
+  LockFailedError,
   LockLostError,
   LockWaitlistFullError,
   PreconditionFailedError,
