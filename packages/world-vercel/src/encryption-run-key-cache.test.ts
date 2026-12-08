@@ -29,7 +29,9 @@ function mockRunKeyApi(
   respond?: (
     runId: string,
     attempt: number
-  ) => { statusCode: number; data: unknown } | undefined
+  ) =>
+    | { statusCode: number; data: unknown; headers?: Record<string, string> }
+    | undefined
 ) {
   const agent = new MockAgent();
   agent.disableNetConnect();
@@ -44,14 +46,16 @@ function mockRunKeyApi(
       const runId = new URL(opts.path, ORIGIN).searchParams.get('runId') ?? '';
       const attempt = (requests.get(runId) ?? 0) + 1;
       requests.set(runId, attempt);
-      const { statusCode, data } = respond?.(runId, attempt) ?? {
+      const { statusCode, data, headers } = respond?.(runId, attempt) ?? {
         statusCode: 200,
         data: { key: keyFor(runId).toString('base64') },
       };
       return {
         statusCode,
         data,
-        responseOptions: { headers: { 'content-type': 'application/json' } },
+        responseOptions: {
+          headers: { 'content-type': 'application/json', ...headers },
+        },
       };
     })
     .persist();
@@ -140,13 +144,22 @@ describe('createGetEncryptionKeyForRun cross-deployment key cache', () => {
     ).toEqual(keyFor('wrun_copy'));
   });
 
+  // A 429 from the run-key limiter is retried inside fetchRunKey (see
+  // run-key-retry.ts), so the 429 that reaches the cache as a rejection is the
+  // firewall's, which carries `x-vercel-mitigated`.
+  const firewall429 = { 'x-vercel-mitigated': 'deny' };
+
   it.each([
-    429, 403, 500,
-  ])('does not cache a failed fetch (HTTP %i)', async (statusCode) => {
+    [429, firewall429],
+    [403, undefined],
+    [500, undefined],
+  ])('does not cache a failed fetch (HTTP %i)', async (statusCode, headers) => {
     const { agent, requests } = mockRunKeyApi(
       otherDeployment,
       (_runId, attempt) =>
-        attempt === 1 ? { statusCode, data: { error: 'nope' } } : undefined
+        attempt === 1
+          ? { statusCode, data: { error: 'nope' }, headers }
+          : undefined
     );
     const getKey = createGetKey(agent);
 
@@ -166,7 +179,9 @@ describe('createGetEncryptionKeyForRun cross-deployment key cache', () => {
     const { agent, requests } = mockRunKeyApi(
       otherDeployment,
       (_runId, attempt) =>
-        attempt === 1 ? { statusCode: 429, data: {} } : undefined
+        attempt === 1
+          ? { statusCode: 429, data: {}, headers: firewall429 }
+          : undefined
     );
     const getKey = createGetKey(agent);
 
