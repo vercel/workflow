@@ -61,14 +61,22 @@ export class WorkflowCoreCopyTracker {
 
   constructor(private readonly workingDir: string) {}
 
-  /** Record the `@workflow/core` packages a bundle's inputs came from. */
+  /**
+   * Record the `@workflow/core` packages a bundle's inputs came from. Only
+   * inputs that contribute code to an output count: esbuild lists every
+   * parsed file in `metafile.inputs`, including ones tree-shaking removed
+   * entirely, and a copy that ships no code cannot replay a run.
+   */
   async recordMetafileInputs(metafile: esbuild.Metafile | undefined) {
     if (!metafile) return;
     const dirs = new Set<string>();
-    for (const input of Object.keys(metafile.inputs)) {
-      const path = inputPath(input);
-      if (!path) continue;
-      dirs.add(dirname(resolve(this.workingDir, path)));
+    for (const output of Object.values(metafile.outputs)) {
+      for (const [input, { bytesInOutput }] of Object.entries(output.inputs)) {
+        if (bytesInOutput === 0) continue;
+        const path = inputPath(input);
+        if (!path) continue;
+        dirs.add(dirname(resolve(this.workingDir, path)));
+      }
     }
     await Promise.all(
       [...dirs].map(async (dir) => {

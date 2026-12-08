@@ -241,6 +241,46 @@ export async function record(id: string) {
     expect(error?.message).toContain('5.9.1: ');
   });
 
+  it('passes when an older core is imported but tree-shaken out', async () => {
+    // Re-exports from its nested core 5.7.0, but the step only uses `label`,
+    // so none of 5.7.0's code reaches the bundle.
+    const lib = join(root, 'node_modules', 'legacy-reexport');
+    writeFile(
+      join(lib, 'package.json'),
+      JSON.stringify({
+        name: 'legacy-reexport',
+        type: 'module',
+        main: 'index.js',
+        sideEffects: false,
+      })
+    );
+    writeFile(
+      join(lib, 'index.js'),
+      "export { version as legacyVersion } from '@workflow/core';\nexport const label = () => 'legacy';\n"
+    );
+    writeCore(join(lib, 'node_modules', '@workflow', 'core'), '5.7.0', {
+      marker: false,
+    });
+    writeFile(
+      join(lib, 'node_modules', '@workflow', 'core', 'package.json'),
+      JSON.stringify({
+        name: '@workflow/core',
+        version: '5.7.0',
+        type: 'module',
+        exports: { '.': './dist/index.js' },
+        sideEffects: false,
+      })
+    );
+    const stepFile = writeStep({
+      label: 'legacy-reexport',
+      coreVersion: 'workflow-core-version',
+    });
+
+    await builder.createSteps(stepFile, outfile);
+
+    expect(readFileSync(outfile, 'utf8')).not.toContain('"5.7.0"');
+  });
+
   it('passes when every import resolves to the same core', async () => {
     writeFile(
       join(root, 'node_modules', 'same-core-lib', 'package.json'),

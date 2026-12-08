@@ -264,13 +264,36 @@ export abstract class BaseBuilder {
     if (result.outputFiles) {
       await Promise.all(
         result.outputFiles
-          .filter((file) => /\.[cm]?js$/.test(file.path))
+          // A `write: false` build without an outfile (the interim workflow
+          // bundle) names its single output `<stdout>`.
+          .filter(
+            (file) => /\.[cm]?js$/.test(file.path) || file.path === '<stdout>'
+          )
           .map((file) => tracker.recordOutputFile(file.path, file.contents))
       );
     } else {
       await tracker.recordMetafileOutputs(result.metafile);
     }
     tracker.assertSingleVersion({ warnOnly: Boolean(this.config.watch) });
+  }
+
+  /**
+   * Run the steps bundle's build and its checks. When one fails outside
+   * watch mode, the context is disposed before the error propagates: a live
+   * context keeps esbuild's service running, which would leave a programmatic
+   * caller's process alive after the failed build.
+   */
+  private async rebuildStepsBundle(
+    esbuildCtx: esbuild.BuildContext<{ metafile: true }>
+  ): Promise<void> {
+    try {
+      const stepsResult = await esbuildCtx.rebuild();
+      this.logEsbuildMessages(stepsResult, 'steps bundle creation');
+      await this.checkWorkflowCoreCopies(stepsResult);
+    } catch (error) {
+      if (!this.config.watch) await esbuildCtx.dispose();
+      throw error;
+    }
   }
 
   protected get transformProjectRoot(): string {
@@ -1262,10 +1285,7 @@ export const __steps_registered = ${stepsRegistered};
       metafile: true,
     });
 
-    const stepsResult = await esbuildCtx.rebuild();
-
-    this.logEsbuildMessages(stepsResult, 'steps bundle creation');
-    await this.checkWorkflowCoreCopies(stepsResult);
+    await this.rebuildStepsBundle(esbuildCtx);
     this.logBaseBuilderInfo(
       'Created steps bundle',
       `${Date.now() - stepsBundleStart}ms`
