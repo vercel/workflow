@@ -293,7 +293,10 @@ export function forcedCreationsOwingWake(
  *
  * The owed hooks are woken per victim run: one wake for all of a victim's
  * hooks, keyed on the set ({@link forceClaimWakeKey}) when the victim takes a
- * key. A hook transfer's set republishes under the key its live wake used.
+ * key. A hook transfer's set republishes under the key its live wake used
+ * when it is all the run owes that victim; hooks this run took from the same
+ * victim in other writes join the set, and the new key costs the victim one
+ * more delivery.
  *
  * Self-claims and victims with no recorded `workflowName` are skipped
  * silently: the creating invocation already logged the latter, and a replay
