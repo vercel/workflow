@@ -1,6 +1,6 @@
 ---
-"@workflow/core": patch
-"@workflow/world": patch
+"@workflow/core": minor
+"@workflow/world": minor
 "@workflow/errors": patch
 "@workflow/world-local": patch
 "@workflow/world-postgres": patch

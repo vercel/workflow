@@ -306,7 +306,7 @@ export async function slackChannelWorkflow(
 }
 ```
 
-If the token has moved on by the time the claim lands, for example because the previous run finished and an unrelated run registered the token while this claim was delayed or retried, nothing is taken. The Hook rejects with [`HookConflictError`](/docs/api-reference/workflow-errors/hook-conflict-error) carrying `forceRefusedReason: 'owner-mismatch'`, and `conflictingRunId` names the run that holds the token now, if any. The run that holds it is not disposed and not woken. `hook.getConflict()` resolves with that run, as for an ordinary conflict, or with `null` if no run holds the token.
+If the token has moved on by the time the claim lands, for example because the previous run finished and an unrelated run registered the token while this claim was delayed or retried, nothing is taken. The Hook rejects with [`HookConflictError`](/docs/api-reference/workflow-errors/hook-conflict-error) carrying `forceRefusedReason: 'owner-mismatch'`, and `conflictingRunId` names the run that holds the token now, if any. The run that holds it is not disposed and not woken. `hook.getConflict()` resolves with that run, as for an ordinary conflict. If no run holds the token, it rejects with the same `HookConflictError`.
 
 `fromRunId` succeeds when the named run holds the token while running, and when it has finished but still retains the token under [`minRetention`](#keep-a-token-unavailable-after-the-run-ends). A token the named run has already released is not claimed: the Hook rejects with `owner-mismatch` and no `conflictingRunId`. Everything else about the takeover, including the spec version 8 requirement on the run being taken from, is the same as for `experimental_force: true`.
 
