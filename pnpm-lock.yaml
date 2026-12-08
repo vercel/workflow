@@ -2053,7 +2053,7 @@ importers:
         specifier: ^0.8.2
         version: 0.8.2(@swc/core@1.15.47(@swc/helpers@0.5.23))(chokidar@5.0.0)(supports-color@10.2.2)
       '@swc/core':
-        specifier: ~1.15.47
+        specifier: ~1.15.18
         version: 1.15.47(@swc/helpers@0.5.23)
       '@types/node':
         specifier: ^22.10.7
