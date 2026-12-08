@@ -130,6 +130,21 @@ export interface SerializableSpecial {
     key: string;
     reason: string;
   };
+  LockConcurrencyTooHighError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    key: string;
+    concurrency: number;
+    maxConcurrency?: number;
+  };
+  LockFailedError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    key: string;
+    reason: string;
+  };
   WorkflowStartError: {
     message: string;
     stack?: string;

@@ -3947,7 +3947,7 @@ async function processEvents(
               } else {
                 var reason = ${JSON.stringify((eventData?.reason as string | undefined) ?? null)};
                 var err;
-                if (reason === "waitlist-full") {
+                if (reason === "waitlist_full") {
                   var FullCls = globalThis[Symbol.for('@workflow/errors//LockWaitlistFullError')];
                   if (typeof FullCls === 'function') {
                     err = new FullCls(callKey);
@@ -3955,6 +3955,33 @@ async function processEvents(
                     err = new Error('Lock ' + JSON.stringify(callKey) + ' has too many calls waiting for it already');
                     err.name = 'LockWaitlistFullError';
                     err.key = callKey;
+                  }
+                } else if (reason === "concurrency_too_high") {
+                  // The concurrency the call asked for, and the World's maximum.
+                  var asked = op ? op.concurrency : ${JSON.stringify(eventData?.concurrency ?? null)};
+                  var most = ${JSON.stringify((eventData?.maxConcurrency as number | undefined) ?? null)};
+                  var HighCls = globalThis[Symbol.for('@workflow/errors//LockConcurrencyTooHighError')];
+                  if (typeof HighCls === 'function') {
+                    err = most === null ? new HighCls(callKey, asked) : new HighCls(callKey, asked, most);
+                  } else {
+                    err = new Error(most === null
+                      ? 'Lock ' + JSON.stringify(callKey) + ' asked for concurrency ' + asked + ', which is more than this World accepts'
+                      : 'Lock ' + JSON.stringify(callKey) + ' asked for concurrency ' + asked + ', but this World accepts at most ' + most);
+                    err.name = 'LockConcurrencyTooHighError';
+                    err.key = callKey;
+                    err.concurrency = asked;
+                    if (most !== null) err.maxConcurrency = most;
+                  }
+                } else if (reason !== "expired" && reason !== "reclaimed" && reason !== "released" && reason !== "withdrawn") {
+                  // A reason this SDK does not know: the World's own.
+                  var FailedCls = globalThis[Symbol.for('@workflow/errors//LockFailedError')];
+                  if (typeof FailedCls === 'function') {
+                    err = new FailedCls(callKey, reason);
+                  } else {
+                    err = new Error('Lock ' + JSON.stringify(callKey) + ' failed: the World refused the call (' + reason + ')');
+                    err.name = 'LockFailedError';
+                    err.key = callKey;
+                    err.reason = reason;
                   }
                 } else {
                   var LostCls = globalThis[Symbol.for('@workflow/errors//LockLostError')];
