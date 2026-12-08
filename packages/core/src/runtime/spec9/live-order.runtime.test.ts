@@ -106,6 +106,8 @@ for (const [name, value] of [
 const ABORTED_INCREMENT = 100;
 /** Bodies of `lo_slow` that return at once, before one waits for its signal. */
 const QUICK_BODIES = 2;
+/** How long the outcome of a quick body waits for the body after it. */
+const AHEAD_WAIT_MS = 2_000;
 /** How long that body waits for its signal before it gives up. */
 const ABORT_WAIT_MS = 10_000;
 /** The same, where the signal is expected not to come while the body runs. */
@@ -698,15 +700,30 @@ describe('run-ahead beside an awaited hook, with consumedThrough (node engine)',
     const info = vi.spyOn(runtimeLogger, 'info');
     const error = vi.spyOn(console, 'error');
     const source = pumpWorkflow('lo_slow');
+    /** `step_completed` writes the delivery sent so far. */
+    let outcomesSent = 0;
     const { world, runId } = await setupOrchestratorRun(
       source,
       [6, 1],
       {
         subscribe: true,
         async beforeCreate(data: { eventType: string }) {
-          if (data.eventType === 'step_completed') {
-            await new Promise((r) => setTimeout(r, WRITE_MS));
+          if (data.eventType !== 'step_completed') return;
+          // The outcome of a quick body stays in flight until the body after
+          // it has started, so the delivery is ahead of the write whatever
+          // the pace of the event loop. A delivery that does not run ahead
+          // never starts that body, and the write goes through once the wait
+          // gives up.
+          const outcome = outcomesSent++;
+          if (outcome < QUICK_BODIES) {
+            await vi
+              .waitFor(
+                () => expect(bodies.length).toBeGreaterThan(outcome + 1),
+                { timeout: AHEAD_WAIT_MS, interval: 1 }
+              )
+              .catch(() => {});
           }
+          await new Promise((r) => setTimeout(r, WRITE_MS));
         },
       },
       engine
