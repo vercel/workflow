@@ -6463,6 +6463,44 @@ describe.concurrent('e2e', () => {
       }
     );
 
+    testJsOnly(
+      'aborting a parent wakes suspended child and grandchild workflows',
+      { timeout: 120_000 },
+      async () => {
+        const token = `abort-child-runs-${Math.random().toString(36).slice(2)}`;
+        const parent = await start(await e2e('abortChildRunsWorkflow'), [
+          token,
+        ]);
+
+        await Promise.all(
+          ['batch', 'participant'].map(async (name) => {
+            const { runId } = await waitForHook(`${token}:${name}`);
+            trackRun(getRun(runId));
+            await waitForRunEvents(
+              runId,
+              (event) => event.eventType === 'wait_created'
+            );
+          })
+        );
+        await resumeHook(
+          await waitForHook(token, { runId: parent.runId }),
+          'probe'
+        );
+
+        const expected = {
+          woke: 'abort',
+          workflowAborted: true,
+          workflowReason: 'probe',
+          step: { aborted: true, reason: 'probe' },
+        };
+        expect(await parent.returnValue).toEqual({
+          batch: expected,
+          participant: expected,
+          inFlight: { saw: true, via: 'listener', reason: 'probe' },
+        });
+      }
+    );
+
     test(
       'abortExternalSignalWorkflow: signal passed as workflow input',
       { timeout: 60_000 },

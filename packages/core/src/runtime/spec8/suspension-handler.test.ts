@@ -47,8 +47,18 @@ const run: WorkflowRun = {
   deploymentId: 'test-deployment',
 };
 
+function abortStreams() {
+  return {
+    getChunks: vi.fn().mockResolvedValue({ data: [], done: false }),
+    getInfo: vi.fn().mockResolvedValue({ tailIndex: -1, done: false }),
+    write: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+  };
+}
+
 function createWorld(eventsCreate: ReturnType<typeof vi.fn>): World {
   return {
+    streams: abortStreams(),
     events: {
       create: eventsCreate,
     },
@@ -1012,10 +1022,7 @@ describe('handleSuspension', () => {
       const world = {
         events: { create: eventsCreate },
         getEncryptionKeyForRun: vi.fn().mockResolvedValue(rawKey),
-        streams: {
-          write: vi.fn().mockResolvedValue(undefined),
-          close: vi.fn().mockResolvedValue(undefined),
-        },
+        streams: abortStreams(),
       } as unknown as World;
 
       await handleSuspension({
@@ -2040,7 +2047,7 @@ describe('serializationBlockers', () => {
       {
         type: 'hook',
         correlationId: 'hook_unsafe_abort',
-        token: 'unsafe-abort',
+        token: 'abrt_unsafe',
         hasCreatedEvent: true,
         abortRequested: true,
         abortReason: vmGetterObject(),

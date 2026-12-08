@@ -30,6 +30,7 @@ import {
   hydrateWorkflowReturnValue,
 } from '../../serialization.js';
 import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
+import { getAbortStreamIdFromToken } from '../../util.js';
 import { resumeHook } from '../resume-hook.js';
 import { setWorld } from '../world.js';
 
@@ -310,6 +311,45 @@ describe.each([
   });
 
   describe('hook resume', () => {
+    it('publishes a step-initiated abort before the same delivery completes the run', async () => {
+      const code = `const handle = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("hw_handle");
+        async function workflow() {
+          const controller = new AbortController();
+          const aborted = new Promise(resolve =>
+            controller.signal.addEventListener("abort", () => resolve(controller.signal.reason)));
+          await handle("first");
+          return await aborted;
+        }${transform('workflow')}`;
+      const { world, runId, start } = await setup(code, []);
+      let token = '';
+      // The step that resumes the source can stop after the hook receipt,
+      // before publishing a packet or notifying children.
+      onFirstBody = async () => {
+        const hook = eventsOf(world, 'hook_created')[0];
+        token = data(hook)?.token as string;
+        world.appendOutOfBand({
+          eventType: 'hook_received',
+          correlationId: hook.correlationId,
+          eventData: {
+            token,
+            payload: await dehydrateStepReturnValue(
+              { aborted: true, reason: 'stop' },
+              runId,
+              undefined,
+              []
+            ),
+          },
+        });
+      };
+      await world.deliver(start);
+      expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+      const stream = getAbortStreamIdFromToken(token);
+      expect(await world.asWorld().streams.getInfo(runId, stream)).toEqual({
+        tailIndex: 0,
+        done: true,
+      });
+    });
+
     it('runs each step once when resumes arrive while its orchestrator delivery runs (coalescing queue)', async () => {
       const code = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
         const handle = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("hw_handle");

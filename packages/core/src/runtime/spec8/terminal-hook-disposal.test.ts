@@ -63,7 +63,17 @@ describe.each([
         create,
         list: async () => ({ data: [], cursor: null, hasMore: false }),
       },
-      streams: { write: writeStream },
+      streams: {
+        write: writeStream,
+        close: async () => {},
+        getChunks: async () => ({
+          data: [],
+          cursor: null,
+          hasMore: false,
+          done: false,
+        }),
+        getInfo: async () => ({ tailIndex: -1, done: false }),
+      },
       getEncryptionKeyForRun: async () => undefined,
     } as unknown as World;
     setWorld(world);
@@ -448,6 +458,25 @@ describe.each([
         retryDelay: 100,
       });
     }
+  });
+
+  it.each([
+    'completed',
+    'failed',
+  ] as const)('retries a final abort before recording the run as %s', async (outcome) => {
+    const { create, writeStream, execute } = await setup(`
+        const controller = new AbortController();
+        controller.abort('stop');
+        ${outcome === 'completed' ? 'return "done";' : 'throw new Error("workflow failed");'}
+      `);
+    writeStream.mockRejectedValueOnce(new Error('stream unavailable'));
+    await expect(execute([])).rejects.toMatchObject({
+      name: 'AbortPublicationError',
+    });
+    expect(create.mock.calls.map(([, event]) => event.eventType)).toEqual([
+      'hook_created',
+      'hook_received',
+    ]);
   });
 
   it.each([

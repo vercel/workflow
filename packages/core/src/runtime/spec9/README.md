@@ -74,6 +74,14 @@ On a deployment of this release or newer with `WORKFLOW_SPEC_VERSION=8`, runs al
 - An inline step costs two writes (its first `step_started` and its outcome); the starts go out in one creation batch when the World has `createBatch`.
 - A hook, abort or cancellation that arrives during a long inline step is seen through the live feed or the tail poll; without either it waits for the next delivery, which queues behind the busy one.
 
+When a workflow receives another run's live abort signal through `start()`, it
+opens a system hook and registers that hook's address in a step before entering
+its workflow body. A suspended child consumes no worker while waiting for the
+parent to abort. The source writes its abort receipt before notifying subscribers
+in bounded batches. A child registering concurrently checks the source after
+registering, so it also observes an abort that has already been published.
+Subsequent starts carry the original source run ID.
+
 ### What spec 9 runs no longer use
 
 Lazy inline step start, batched step claims, optimistic inline start outside turbo's first delivery, inline step ownership and its backstop wakes, and the precondition guard. They remain on spec 8 runs (see [Runtime tuning](https://workflow-sdk.dev/docs/configuration/runtime-tuning#replay-and-queue-delivery)).

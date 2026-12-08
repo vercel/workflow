@@ -126,6 +126,7 @@ import {
   ABORT_HOOK_TOKEN,
   ABORT_LISTENER_ATTACHED,
   ABORT_READER_CANCEL,
+  ABORT_SOURCE_RUN_ID,
   ABORT_STREAM_NAME,
   BODY_INIT_SYMBOL,
   STABLE_ULID,
@@ -1982,6 +1983,7 @@ function getAllBaseReducers(
 // ---------------------------------------------------------------------------
 
 type AbortSerializedData = {
+  sourceRunId?: string;
   streamName: string;
   hookToken: string;
   aborted: boolean;
@@ -1994,6 +1996,8 @@ type AbortSerializedData = {
  * native instance has none of them set.
  */
 type AbortInternals = {
+  [ABORT_SOURCE_RUN_ID]?: string;
+  [ABORT_LISTENER_ATTACHED]?: true | Set<string>;
   [ABORT_STREAM_NAME]?: string;
   [ABORT_HOOK_TOKEN]?: string;
   [ABORT_READER_CANCEL]?: AbortController;
@@ -2020,7 +2024,8 @@ function reduceAbortWithListener(
   ops: Promise<void>[],
   runId: string,
   cryptoKey: EncryptionKeyParam,
-  framedAbortStreams: boolean
+  framedAbortStreams: boolean,
+  mirrorForwardedAbort = false
 ): AbortSerializedData {
   let streamName = holder[ABORT_STREAM_NAME];
   let hookToken = holder[ABORT_HOOK_TOKEN];
@@ -2036,17 +2041,27 @@ function reduceAbortWithListener(
     }
   }
 
-  // Deduped via ABORT_LISTENER_ATTACHED marker: see attachAbortListenerOnce.
-  attachAbortListenerOnce(
-    signal as AbortSignal,
-    streamName,
-    runId,
-    cryptoKey,
-    ops,
-    framedAbortStreams
-  );
+  // A workflow-owned signal keeps a single source across starts. Only a
+  // native signal or an older target needs the creating process to mirror it.
+  const sourceRunId = signal[ABORT_SOURCE_RUN_ID];
+  if (sourceRunId && mirrorForwardedAbort) {
+    // Older targets read from their own run. Give each target its own stream
+    // name too, since some Worlds bind a stream name to its first writer.
+    streamName = getAbortStreamId(`${hookToken}_${runId}`);
+  }
+  if (!sourceRunId || mirrorForwardedAbort) {
+    attachAbortListenerOnce(
+      signal as AbortSignal,
+      streamName,
+      runId,
+      cryptoKey,
+      ops,
+      framedAbortStreams
+    );
+  }
 
   return {
+    ...(sourceRunId && !mirrorForwardedAbort && { sourceRunId }),
     streamName,
     hookToken: hookToken!,
     aborted: signal.aborted,
@@ -2069,7 +2084,10 @@ function reduceAbortBySymbol(
   if (!streamName) {
     throw new Error('AbortController/AbortSignal stream name is not set');
   }
+  const sourceRunId =
+    holder[ABORT_SOURCE_RUN_ID] ?? holder.signal?.[ABORT_SOURCE_RUN_ID];
   return {
+    ...(sourceRunId && { sourceRunId }),
     streamName,
     hookToken: hookToken!,
     aborted: signal.aborted,
@@ -2094,8 +2112,12 @@ function attachAbortListenerOnce(
   framedAbortStreams: boolean
 ): void {
   if (signal.aborted) return;
-  if ((signal as any)[ABORT_LISTENER_ATTACHED]) return;
-  (signal as any)[ABORT_LISTENER_ATTACHED] = true;
+  const holder = signal as AbortSignal & AbortInternals;
+  holder[ABORT_LISTENER_ATTACHED] ??= new Set();
+  const destinations = holder[ABORT_LISTENER_ATTACHED];
+  // Older SDK copies in this process used a boolean marker.
+  if (destinations === true || destinations.has(runId)) return;
+  destinations.add(runId);
 
   signal.addEventListener(
     'abort',
@@ -2225,7 +2247,8 @@ export function getExternalReducers(
   // so a refused duplicate never drains a one-shot source such as a webhook
   // `request.body` into a run that does not exist. Undefined everywhere else:
   // pipes start immediately.
-  streamStartGate?: Promise<boolean>
+  streamStartGate?: Promise<boolean>,
+  mirrorForwardedAbort = false
 ): Partial<Reducers> {
   return {
     ...getAllBaseReducers(global),
@@ -2272,7 +2295,8 @@ export function getExternalReducers(
                 runReadyBarrier,
                 readbackOps,
                 framedAbortStreams,
-                streamStartGate
+                streamStartGate,
+                mirrorForwardedAbort
               ),
               cryptoKey
             )
@@ -2350,7 +2374,8 @@ export function getExternalReducers(
         ops,
         runId,
         cryptoKey,
-        framedAbortStreams
+        framedAbortStreams,
+        mirrorForwardedAbort
       );
     },
 
@@ -2368,7 +2393,8 @@ export function getExternalReducers(
         ops,
         runId,
         cryptoKey,
-        framedAbortStreams
+        framedAbortStreams,
+        mirrorForwardedAbort
       );
     },
   };
@@ -2926,11 +2952,15 @@ function setupAbortStreamReader(
  */
 function tagAbortPair(
   controller: AbortController,
-  value: { streamName: string; hookToken: string },
+  value: { streamName: string; hookToken: string; sourceRunId?: string },
   readerCancel?: AbortController
 ): void {
   const taggedController = controller as AbortController & AbortInternals;
   const taggedSignal = controller.signal as AbortSignal & AbortInternals;
+  if (value.sourceRunId) {
+    taggedController[ABORT_SOURCE_RUN_ID] = value.sourceRunId;
+    taggedSignal[ABORT_SOURCE_RUN_ID] = value.sourceRunId;
+  }
   taggedController[ABORT_STREAM_NAME] = value.streamName;
   taggedController[ABORT_HOOK_TOKEN] = value.hookToken;
   taggedSignal[ABORT_STREAM_NAME] = value.streamName;
@@ -2950,6 +2980,9 @@ function tagAbortPair(
 function copyAbortInternals(src: AbortSignal, dest: AbortSignal): void {
   const s = src as AbortSignal & AbortInternals;
   const d = dest as AbortSignal & AbortInternals;
+  if (s[ABORT_SOURCE_RUN_ID] !== undefined) {
+    d[ABORT_SOURCE_RUN_ID] = s[ABORT_SOURCE_RUN_ID];
+  }
   if (s[ABORT_STREAM_NAME] !== undefined) {
     d[ABORT_STREAM_NAME] = s[ABORT_STREAM_NAME];
   }
@@ -2959,6 +2992,22 @@ function copyAbortInternals(src: AbortSignal, dest: AbortSignal): void {
   if (s[ABORT_READER_CANCEL] !== undefined) {
     d[ABORT_READER_CANCEL] = s[ABORT_READER_CANCEL];
   }
+}
+
+// A child step opens the source stream with its owner's key. Resolve it
+// only when a packet arrives; most steps finish without observing an abort.
+function abortSourceEncryptionKey(
+  sourceRunId: string | undefined,
+  runId: string,
+  cryptoKey: EncryptionKeyParam
+): EncryptionKeyParam {
+  if (!sourceRunId || sourceRunId === runId) return cryptoKey;
+  return async () => {
+    const { readAbortSourceKey } = await import(
+      './runtime/abort-subscriptions.js'
+    );
+    return readAbortSourceKey(await getWorldLazy(), sourceRunId);
+  };
 }
 
 /**
@@ -2986,10 +3035,10 @@ function reviveAbortController(
   } else if (value.streamName) {
     const readerCancel = setupAbortStreamReader(
       controller,
-      runId,
+      value.sourceRunId ?? runId,
       value.streamName,
       ops,
-      cryptoKey,
+      abortSourceEncryptionKey(value.sourceRunId, runId, cryptoKey),
       untilCancelled
     );
     tagAbortPair(controller, value, readerCancel);
@@ -3004,7 +3053,39 @@ function reviveAbortController(
     originalAbort(reason);
 
     const ctx = contextStorage.getStore();
-    if (ctx) {
+    if (ctx && value.sourceRunId) {
+      // The owner publishes the first recorded receipt. Racing steps must not
+      // each broadcast their own reason to all children.
+      const sourceRunId = value.sourceRunId;
+      const propagate = async () => {
+        const { resumeHook } = await import('./runtime/resume-hook.js');
+        const notice = { aborted: true, reason };
+        const key = await resolveEncryptionKey(
+          abortSourceEncryptionKey(
+            sourceRunId,
+            ctx.workflowMetadata.workflowRunId,
+            ctx.encryptionKey
+          )
+        );
+        const packet = (await dehydrateStepArguments(
+          notice,
+          sourceRunId,
+          key
+        )) as Uint8Array;
+        // In-flight siblings may be holding the orchestrator open. Let them
+        // react immediately while the durable resume is in flight.
+        publishLocalAbort(sourceRunId, value.streamName, packet);
+        await resumeHook(value.hookToken, notice);
+      };
+      ctx.preCompletionOps.push(
+        propagate().catch((error) => {
+          runtimeLogger.warn('Failed to propagate a step-initiated abort', {
+            workflowRunId: sourceRunId,
+            error,
+          });
+        })
+      );
+    } else if (ctx) {
       ctx.ops.push(
         (async () => {
           try {
@@ -3090,10 +3171,10 @@ function reviveAbortSignal(
   } else if (value.streamName) {
     const readerCancel = setupAbortStreamReader(
       controller,
-      runId,
+      value.sourceRunId ?? runId,
       value.streamName,
       ops,
-      cryptoKey,
+      abortSourceEncryptionKey(value.sourceRunId, runId, cryptoKey),
       untilCancelled
     );
     tagAbortPair(controller, value, readerCancel);
@@ -3545,6 +3626,21 @@ export function getExternalRevivers(
 export function getWorkflowRevivers(
   global: Record<string, any> = globalThis
 ): Partial<Revivers> {
+  function reviveWorkflowAbortSignal(
+    value: SerializableSpecial['AbortSignal']
+  ) {
+    const revive = (global as Record<symbol, unknown>)[
+      Symbol.for('WORKFLOW_REVIVE_ABORT_SIGNAL')
+    ] as ((data: typeof value) => WorkflowAbortSignal) | undefined;
+    if (revive) return revive(value);
+    const signal = new WorkflowAbortSignal(
+      value.streamName,
+      value.hookToken,
+      value.sourceRunId
+    );
+    if (value.aborted) signal._setAborted(value.reason);
+    return signal;
+  }
   return {
     ...getCommonRevivers(global),
     // StepFunction reviver for workflow context - uses the modular reviver
@@ -3653,16 +3749,8 @@ export function getWorkflowRevivers(
       return Object.create(global.WritableStream.prototype, descriptor);
     },
 
-    // AbortController/AbortSignal revived inside the workflow VM. Use the
-    // real WorkflowAbortSignal class so addEventListener('abort', fn) actually
-    // fires when the signal aborts (the previous no-op stub silently dropped
-    // listener registrations, a silent correctness bug for natural patterns
-    // like `signal.addEventListener('abort', fn)` after receiving a deserialized
-    // signal). The signal does not own a hook subscription here; abort state
-    // is delivered via the existing replay machinery on the source side.
     AbortController: (value) => {
-      const signal = new WorkflowAbortSignal(value.streamName, value.hookToken);
-      if (value.aborted) signal._setAborted(value.reason);
+      const signal = reviveWorkflowAbortSignal(value);
       return {
         [ABORT_STREAM_NAME]: value.streamName,
         [ABORT_HOOK_TOKEN]: value.hookToken,
@@ -3670,11 +3758,7 @@ export function getWorkflowRevivers(
         abort: () => {},
       };
     },
-    AbortSignal: (value) => {
-      const signal = new WorkflowAbortSignal(value.streamName, value.hookToken);
-      if (value.aborted) signal._setAborted(value.reason);
-      return signal;
-    },
+    AbortSignal: reviveWorkflowAbortSignal,
   };
 }
 
@@ -4181,7 +4265,9 @@ export async function dehydrateWorkflowArguments(
   readbackOps: Promise<void>[] = ops,
   framedAbortStreams = false,
   // See getExternalReducers. Only `start({ hook })` passes one.
-  streamStartGate?: Promise<boolean>
+  streamStartGate?: Promise<boolean>,
+  // Preserve step delivery on a target whose VM predates cross-run subscriptions.
+  mirrorForwardedAbort = false
 ): Promise<Uint8Array | unknown> {
   if (v1Compat) {
     const str = stringify(
@@ -4195,7 +4281,8 @@ export async function dehydrateWorkflowArguments(
         undefined,
         readbackOps,
         framedAbortStreams,
-        streamStartGate
+        streamStartGate,
+        mirrorForwardedAbort
       )
     );
     return revive(str);
@@ -4218,7 +4305,8 @@ export async function dehydrateWorkflowArguments(
           undefined,
           readbackOps,
           framedAbortStreams,
-          streamStartGate
+          streamStartGate,
+          mirrorForwardedAbort
         )
       ),
       compression,

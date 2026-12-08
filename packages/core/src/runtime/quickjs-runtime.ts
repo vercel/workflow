@@ -442,6 +442,14 @@ globalThis.__releaseDisposedHook = function(correlationId) {
 };
 globalThis.__workflowResult = undefined;
 globalThis.__workflowError = undefined;
+globalThis.__failWorkflow = function(error) {
+  globalThis.__workflowError = {
+    message: error && error.message != null ? String(error.message) : String(error),
+    stack: error && error.stack ? error.stack : "",
+    name: error && error.name ? error.name : (error instanceof Error ? "Error" : typeof error),
+    value: error,
+  };
+};
 // Buffer for hook_received payloads that arrive before the hook is awaited.
 // Keyed by correlationId → array of payloads (preserves delivery order).
 // This mirrors the event-replay runtime's payloadsQueue in hook.ts.
@@ -1197,6 +1205,7 @@ globalThis[Symbol.for("WORKFLOW_SET_ATTRIBUTES")] = function(changes, options) {
 // workflow's own abort() call becomes a no-op.
 var __ABORT_STREAM_NAME = Symbol.for("WORKFLOW_ABORT_STREAM_NAME");
 var __ABORT_HOOK_TOKEN = Symbol.for("WORKFLOW_ABORT_HOOK_TOKEN");
+var __ABORT_SOURCE_RUN_ID = Symbol.for("WORKFLOW_ABORT_SOURCE_RUN_ID");
 var __ABORT_HOOK_CID = Symbol.for("WORKFLOW_ABORT_HOOK_CID");
 
 function __makeAbortError() {
@@ -1208,11 +1217,12 @@ function __makeAbortError() {
   return e;
 }
 
-function WorkflowAbortSignal(streamName, hookToken) {
+function WorkflowAbortSignal(streamName, hookToken, sourceRunId) {
   this.aborted = false;
   this.reason = undefined;
   this[__ABORT_STREAM_NAME] = streamName;
   this[__ABORT_HOOK_TOKEN] = hookToken;
+  this[__ABORT_SOURCE_RUN_ID] = sourceRunId;
   this.__listeners = [];
   this.__onabort = null;
 }
@@ -1257,6 +1267,35 @@ WorkflowAbortSignal.prototype.throwIfAborted = function() {
 // through a handle, at revive time).
 globalThis.__WorkflowAbortSignal = WorkflowAbortSignal;
 
+// The child registers a system hook for each inherited signal, then records
+// its address at the source. See workflow/abort-subscription.ts.
+globalThis.__reviveInputAbortSignal = function(value) {
+  var state = globalThis.__inputAbortSubscriptions;
+  var source = value.sourceRunId;
+  var token = value.hookToken;
+  var existing = state && state.signals.get(token);
+  if (existing) return existing;
+  var signal = new WorkflowAbortSignal(value.streamName, token, source);
+  if (value.aborted) {
+    signal._setAborted(value.reason);
+  } else if (globalThis.__readingWorkflowInput && source && source !== globalThis.__abortRunId) {
+    if (!state) {
+      state = globalThis.__inputAbortSubscriptions = { signals: new Map(), registrations: [] };
+    }
+    state.signals.set(token, signal);
+    var childToken = "__workflow_abort:" + globalThis.__abortRunId + ":" + token;
+    var hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({token: childToken, isSystem: true});
+    hook.then(function(receipt) { signal._setAborted(receipt.reason); }).catch(globalThis.__failWorkflow);
+    state.registrations.push(hook.getConflict().then(async function(conflict) {
+      if (conflict) throw new Error("The child abort subscription token is already in use.");
+      var register = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("__builtin_register_abort_subscription");
+      var receipt = await register(source, token);
+      if (receipt) signal._setAborted(receipt.reason);
+    }));
+  }
+  return signal;
+};
+
 // Registry of live abort signals keyed by their hook correlationId. The
 // host delivers hook_received events for these ids as _setAborted calls.
 globalThis.__abortSignals = {};
@@ -1267,7 +1306,9 @@ globalThis.AbortController = function WorkflowAbortController() {
   var hookToken = "abrt_" + id;
   this[__ABORT_STREAM_NAME] = streamName;
   this[__ABORT_HOOK_TOKEN] = hookToken;
-  this.signal = new WorkflowAbortSignal(streamName, hookToken);
+  var sourceRunId = globalThis.__abortRunId;
+  this[__ABORT_SOURCE_RUN_ID] = sourceRunId;
+  this.signal = new WorkflowAbortSignal(streamName, hookToken, sourceRunId);
   var correlationId = globalThis.__mintHookCorrelationId();
   this[__ABORT_HOOK_CID] = correlationId;
   // Register an internal system hook. Its token is unique by construction.
@@ -2333,7 +2374,8 @@ export async function startQuickJSWorkflow(
   // ---- Phase 2: per-run initialization ----
   async function runWorkflowInVM(): Promise<QuickJSWorkflowSession> {
     vm.evalCode(
-      `globalThis.__worldCapabilities = ${JSON.stringify(options.worldCapabilities)};`
+      `globalThis.__worldCapabilities = ${JSON.stringify(options.worldCapabilities)};` +
+        `globalThis.__abortRunId = ${JSON.stringify(workflowRun.runId)}; globalThis.__readingWorkflowInput = true;`
     ).dispose();
 
     // The run's start Hook (start(workflow, args, { hook })), for the guest's
@@ -2488,27 +2530,18 @@ export async function startQuickJSWorkflow(
         : [];
       delete globalThis.__wdk_input;
       if (!Array.isArray(__args)) __args = [__args];
-      __wfn.apply(null, __args).then(
+      globalThis.__readingWorkflowInput = false;
+      var __registrations = globalThis.__inputAbortSubscriptions && globalThis.__inputAbortSubscriptions.registrations;
+      if (globalThis.__inputAbortSubscriptions) delete globalThis.__inputAbortSubscriptions.registrations;
+      var __body = __registrations
+        ? Promise.all(__registrations).then(function() { return __wfn.apply(null, __args); })
+        : __wfn.apply(null, __args);
+      __body.then(
         function(result) {
-          // Store the RAW result; the host serializes it through a handle.
-          // A separate done flag distinguishes "completed with undefined"
-          // from "not completed".
           globalThis.__workflowDone = true;
           globalThis.__workflowResult = result;
         },
-        function(error) {
-          // Preserve display info on the host-side failed object
-          // (matches the legacy host-visible shape) AND keep the RAW
-          // thrown value so the host can serialize the original
-          // type-identity, cause chain, or non-Error throws verbatim
-          // through the standard error pipeline.
-          globalThis.__workflowError = {
-            message: error && error.message != null ? String(error.message) : String(error),
-            stack: error && error.stack ? error.stack : "",
-            name: error && error.name ? error.name : (error instanceof Error ? "Error" : typeof error),
-            value: error,
-          };
-        }
+        globalThis.__failWorkflow
       );
     `).dispose();
     } catch (err) {

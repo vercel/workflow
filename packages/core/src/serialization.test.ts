@@ -62,6 +62,7 @@ import { hydrateData } from './serialization-format.js';
 import {
   ABORT_HOOK_TOKEN,
   ABORT_READER_CANCEL,
+  ABORT_SOURCE_RUN_ID,
   ABORT_STREAM_NAME,
   STABLE_ULID,
   STREAM_NAME_SYMBOL,
@@ -7170,6 +7171,49 @@ describe('AbortController serialization', () => {
       } finally {
         (globalThis as any)[STABLE_ULID] = originalStableUlid;
       }
+    });
+
+    it('uses the source run directly and mirrors only for older target deployments', async () => {
+      const signal = Object.assign(new AbortController().signal, {
+        [ABORT_STREAM_NAME]: 'strm_source_system_abort',
+        [ABORT_HOOK_TOKEN]: 'abrt_source',
+        [ABORT_SOURCE_RUN_ID]: 'wrun_parent',
+      });
+      const listen = vi.spyOn(signal, 'addEventListener');
+      const forward = async (runId: string, legacy = false) => {
+        const encoded = await dehydrateWorkflowArguments(
+          signal,
+          runId,
+          undefined,
+          [],
+          globalThis,
+          false,
+          false,
+          false,
+          [],
+          true,
+          undefined,
+          legacy
+        );
+        return hydrateWorkflowArguments(
+          encoded,
+          runId,
+          undefined,
+          vmGlobalThis
+        );
+      };
+
+      const child = await forward('wrun_child');
+      expect(child[ABORT_SOURCE_RUN_ID]).toBe('wrun_parent');
+      expect(listen).not.toHaveBeenCalled();
+
+      const first = await forward('wrun_old1', true);
+      await forward('wrun_old1', true);
+      const second = await forward('wrun_old2', true);
+      expect(listen).toHaveBeenCalledTimes(2);
+      expect(first[ABORT_SOURCE_RUN_ID]).toBeUndefined();
+      expect(first[ABORT_STREAM_NAME]).not.toBe(signal[ABORT_STREAM_NAME]);
+      expect(first[ABORT_STREAM_NAME]).not.toBe(second[ABORT_STREAM_NAME]);
     });
 
     it('AbortSignal (standalone) round-trip', async () => {

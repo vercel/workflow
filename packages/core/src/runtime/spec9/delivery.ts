@@ -47,7 +47,6 @@ import {
   type WorkflowInvokePayload,
   type WorkflowRun,
 } from '@workflow/world';
-
 import { decodeTime } from 'ulid';
 import {
   classifyRunError,
@@ -83,6 +82,7 @@ import {
   type WorkflowSession,
   type WorkflowSessionRebase,
 } from '../../workflow.js';
+import { AbortPublicationReplay } from '../abort-publication-replay.js';
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import {
@@ -572,6 +572,7 @@ async function runDelivery(
       return compiledWorkflowScripts;
     }
   );
+  const abortPublications = new AbortPublicationReplay();
   const encryptionKey = once(() => {
     const result = resolveRunEncryptionKey(world, runId);
     void result.catch(() => {});
@@ -3760,6 +3761,13 @@ async function runDelivery(
 
           enforceEventLimit(log.events);
           const replayedEvents = log.events;
+          await abortPublications.checkLog(
+            world,
+            runId,
+            replayedEvents,
+            () => encryptionKey.value
+          );
+
           maybeWarnRepeatedSteps({
             runId,
             workflowName,

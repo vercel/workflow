@@ -98,6 +98,12 @@ describe.each([
         written.push(name);
       },
       async close() {},
+      async getChunks() {
+        return { data: [], cursor: null, hasMore: false, done: false };
+      },
+      async getInfo() {
+        return { tailIndex: -1, done: false };
+      },
     };
     setWorld(asWorld);
     const run = await asWorld.runs.get(runId);

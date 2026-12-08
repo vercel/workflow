@@ -314,6 +314,35 @@ async function cancellableStep(signal: AbortSignal) {
 
 ### Passing AbortSignal as workflow input
 
+A parent workflow can pass its `controller.signal` to children in `start()`, either directly or through a step that starts the children. Each child receives the parent's abort and its reason, even after the spawning step returns. A child can pass the same signal to its own children.
+
+To let an abort wake a child during a long wait, race the wait against the signal. To let work already in progress finish, check `signal.aborted` before starting the next operation.
+
+```typescript lineNumbers
+import { sleep } from "workflow";
+import { start } from "workflow/api";
+
+export async function parent() {
+  "use workflow";
+  const controller = new AbortController();
+  const child = await start(waitForWork, [controller.signal]);
+  await sleep("10s");
+  controller.abort("broadcast stopped");
+  return child.returnValue;
+}
+
+export async function waitForWork(signal: AbortSignal) {
+  "use workflow";
+  if (signal.aborted) return signal.reason;
+  const stopped = new Promise<unknown>((resolve) => {
+    signal.addEventListener("abort", () => resolve(signal.reason), { once: true });
+  });
+  return Promise.race([sleep("1h").then(() => "ready"), stopped]);
+}
+```
+
+#### Signals from an external process
+
 You can pass an `AbortSignal` from external code into a workflow via `start()`:
 
 {/* @skip-typecheck: myWorkflow is not declared, this is a conceptual snippet */}
@@ -370,9 +399,9 @@ Run cancellation does **not** automatically abort any outstanding `AbortSignal`s
 
 | | AbortSignal | Run Cancellation |
 |---|---|---|
-| **Scope** | Individual operations within a step | Entire workflow run |
+| **Scope** | Workflows and steps that receive the signal | Entire workflow run |
 | **Triggered by** | Your code (`controller.abort()`) | External API (`run.cancel()`) |
-| **Cooperative** | Yes. Steps must check the signal | No. The workflow stops at the next suspension point |
+| **Cooperative** | Yes. Code checks the signal or listens for its abort | No. The workflow stops at the next suspension point |
 | **Granularity** | Can target specific steps or operations | All-or-nothing |
 | **In-flight steps** | Aborted immediately if using the signal | Run to completion |
 
