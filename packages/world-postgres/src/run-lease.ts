@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { markUnsent } from './transport-errors.js';
 
 /**
  * Per-run delivery leases: what serializes a spec 9 run's orchestrator
@@ -97,7 +98,9 @@ export interface RunLeases {
    * when there is none (or `jobId` no longer owns the lease, or when
    * `workerId` is given and `jobId` is no longer locked by that worker). An
    * executor wake is not taken: an ordinary delivery's re-run does not drive
-   * the invocation mailbox, so it stays for release to re-add.
+   * the invocation mailbox, so it stays for release to re-add. A failure to
+   * connect is thrown marked as unsent (`markUnsent`): the wake is still on
+   * the row.
    */
   takeWake(
     runId: string,
@@ -363,12 +366,22 @@ export function createRunLeases(
       return { owner: undefined };
     },
     async takeWake(runId, jobId, workerId) {
-      const { rows } = await pool.query<{ wake: LeftJob }>(takeWakeQuery, [
-        runId,
-        jobId,
-        workerId ?? null,
-      ]);
-      return rows[0]?.wake;
+      // Connects apart from the statement, so a failure to connect (nothing
+      // sent) is told apart from one on an open connection, which may follow
+      // a statement that cleared the wake (`isUncommittedConnectionLoss`).
+      const client = await pool.connect().catch((error: unknown) => {
+        throw markUnsent(error);
+      });
+      try {
+        const { rows } = await client.query<{ wake: LeftJob }>(takeWakeQuery, [
+          runId,
+          jobId,
+          workerId ?? null,
+        ]);
+        return rows[0]?.wake;
+      } finally {
+        client.release();
+      }
     },
     async handoff(runId, jobId, continuation) {
       const client = await pool.connect();

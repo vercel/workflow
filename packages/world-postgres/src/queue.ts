@@ -84,10 +84,10 @@ import {
 } from './run-lease.js';
 import {
   connectionLossOf,
-  describeDatabaseError,
   isUncommittedConnectionLoss,
   retryOnConnectionLoss,
 } from './transport-errors.js';
+import { connectionErrorCode } from './util.js';
 
 /**
  * Serialize Graphile Worker log metadata. `JSON.stringify` alone renders an
@@ -664,12 +664,12 @@ export function createQueue(
 
   /**
    * Check for a coalesced wake on the delivery's run lease, retrying only when
-   * the database error proves the statement never ran on the server (connect
-   * refused/unreachable/timed out, `57P03`, etc.).
+   * the database error proves the statement was never sent to the server
+   * (connecting failed, `isUncommittedConnectionLoss`).
    *
    * `takeWake` clears the wake in the statement that returns it, so an
-   * ambiguous mid-flight disconnect (`Connection terminated unexpectedly`,
-   * `ECONNRESET`, `57P01`) is NOT retried: the error falls through to
+   * ambiguous disconnect on an open connection (`Connection terminated
+   * unexpectedly`, `ECONNRESET`, `EHOSTUNREACH`, `57P01`) is not retried: the error falls through to
    * `finally` (which releases the lease once the database is back) and fails
    * the job so Graphile Worker redelivers it, covering any wake that may have
    * been cleared.
@@ -691,7 +691,7 @@ export function createQueue(
           if (warned || process.env.WORKFLOW_JSON_MODE === '1') return;
           warned = true;
           console.warn(
-            `[world-postgres] Could not reach the database while checking run ${runId}'s delivery lease for a wake (job ${jobId}); retrying: ${describeDatabaseError(error)}`
+            `[world-postgres] Could not reach the database while checking run ${runId}'s delivery lease for a wake (job ${jobId}); retrying: ${connectionErrorCode(error)}`
           );
         },
       }
@@ -731,7 +731,7 @@ export function createQueue(
           if (warned || process.env.WORKFLOW_JSON_MODE === '1') return;
           warned = true;
           console.warn(
-            `[world-postgres] Lost the database connection while releasing run ${runId}'s delivery lease (job ${jobId}); retrying: ${describeDatabaseError(error)}`
+            `[world-postgres] Lost the database connection while releasing run ${runId}'s delivery lease (job ${jobId}); retrying: ${connectionErrorCode(error)}`
           );
         },
       }
@@ -782,7 +782,7 @@ export function createQueue(
     if (!isTransientWorkerFatalError(fatalError)) {
       if (process.env.WORKFLOW_JSON_MODE !== '1') {
         console.warn(
-          `[world-postgres] Graphile Worker gave up worker ${worker.workerId} after failing to release job ${jobId ?? '(unknown)'} with a non-transient error (${describeDatabaseError(fatalError)}); leaving the job to the stale-lock sweep or Graphile Worker's 4 hour reset`
+          `[world-postgres] Graphile Worker gave up worker ${worker.workerId} after failing to release job ${jobId ?? '(unknown)'} with a non-transient error (${connectionErrorCode(fatalError)}); leaving the job to the stale-lock sweep or Graphile Worker's 4 hour reset`
         );
       }
       return;
@@ -810,7 +810,7 @@ export function createQueue(
           return;
         }
         console.warn(
-          `[world-postgres] Could not unlock the job of lost Graphile worker ${worker.workerId}; the stale-lock sweep or Graphile Worker's 4 hour reset releases it later: ${describeDatabaseError(error)}`
+          `[world-postgres] Could not unlock the job of lost Graphile worker ${worker.workerId}; the stale-lock sweep or Graphile Worker's 4 hour reset releases it later: ${connectionErrorCode(error)}`
         );
       })
       .finally(() => {

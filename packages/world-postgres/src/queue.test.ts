@@ -1750,6 +1750,18 @@ describe('postgres queue http execution', () => {
   it('retries takeWake only on pre-send connection loss, and always retries lease release fenced on workerId', async () => {
     vi.useFakeTimers();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // takeWake checks a client out first: a failure there sent nothing.
+    let connectCalls = 0;
+    let failConnectTimes = 0;
+    const unreachable = () =>
+      Object.assign(new Error('connect EHOSTUNREACH'), {
+        code: 'EHOSTUNREACH',
+      });
+    pool.connect = vi.fn(async () => {
+      connectCalls++;
+      if (connectCalls <= failConnectTimes) throw unreachable();
+      return { query: pool.query, release: () => {} };
+    });
     try {
       const queue = buildQueue(
         { connectionString: 'postgres://test', jobLockStaleSeconds: 0 },
@@ -1763,11 +1775,9 @@ describe('postgres queue http execution', () => {
       let takeWakeCalls = 0;
       let releaseCalls = 0;
       let releaseParams: unknown[] | undefined;
-      let takeWakeError: Error = Object.assign(
-        new Error('connect ECONNREFUSED'),
-        { code: 'ECONNREFUSED' }
-      );
-      let failTakeWakeTimes = 2;
+      let takeWakeError: Error = unreachable();
+      let failTakeWakeTimes = 0;
+      failConnectTimes = 2;
       let failReleaseTimes = 1;
 
       const handleLeaseQuery = async (sql: string, params?: unknown[]) => {
@@ -1801,7 +1811,8 @@ describe('postgres queue http execution', () => {
           : { rows: [], rowCount: 0 }
       );
 
-      // Pre-send error (ECONNREFUSED) on takeWake is retried; delivery completes cleanly.
+      // EHOSTUNREACH while connecting for takeWake sent nothing: retried, and
+      // the delivery completes cleanly.
       const run1 = getTaskHandler('workflow_flows')(
         buildMessageData('__wkf_workflow_test', {
           runId: 'wrun_retry_wake',
@@ -1819,7 +1830,8 @@ describe('postgres queue http execution', () => {
       );
       await vi.advanceTimersByTimeAsync(1_000);
       await expect(run1).resolves.toBeUndefined();
-      expect(takeWakeCalls).toBe(3);
+      expect(connectCalls).toBe(3);
+      expect(takeWakeCalls).toBe(1);
       expect(releaseCalls).toBe(2);
       expect(releaseParams).toEqual([
         'wrun_retry_wake',
@@ -1827,10 +1839,16 @@ describe('postgres queue http execution', () => {
         'worker-fence-1',
       ]);
 
-      // Ambiguous disconnect on takeWake is NOT retried, but finally still retries release before failing.
+      // The same error on an open connection may follow a commit that cleared
+      // the wake: takeWake is not retried, but the release still is before
+      // the delivery fails.
       takeWakeCalls = 0;
       releaseCalls = 0;
-      takeWakeError = new Error('Connection terminated unexpectedly');
+      connectCalls = 0;
+      failConnectTimes = 0;
+      takeWakeError = Object.assign(new Error('read EHOSTUNREACH'), {
+        code: 'EHOSTUNREACH',
+      });
       failTakeWakeTimes = 1;
       failReleaseTimes = 1;
 
@@ -1849,9 +1867,7 @@ describe('postgres queue http execution', () => {
           },
         }
       );
-      const settled = expect(run2).rejects.toThrow(
-        'Connection terminated unexpectedly'
-      );
+      const settled = expect(run2).rejects.toThrow('read EHOSTUNREACH');
       await vi.advanceTimersByTimeAsync(1_000);
       await settled;
       expect(takeWakeCalls).toBe(1);
@@ -1862,6 +1878,7 @@ describe('postgres queue http execution', () => {
         'worker-fence-2',
       ]);
     } finally {
+      delete pool.connect;
       warn.mockRestore();
     }
   });

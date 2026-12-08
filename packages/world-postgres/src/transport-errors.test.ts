@@ -3,8 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   asTransportError,
   connectionLossOf,
-  describeDatabaseError,
   isUncommittedConnectionLoss,
+  markUnsent,
   retryOnConnectionLoss,
   withTransportErrors,
 } from './transport-errors.js';
@@ -132,7 +132,6 @@ describe('withTransportErrors', () => {
 describe('isUncommittedConnectionLoss', () => {
   it.each([
     ['ECONNREFUSED', pgError('connect ECONNREFUSED', 'ECONNREFUSED')],
-    ['EHOSTUNREACH', pgError('connect EHOSTUNREACH', 'EHOSTUNREACH')],
     ['57P03', pgError('the database system is starting up', '57P03')],
     ['08001', pgError('unable to establish connection', '08001')],
     ['08004', pgError('rejected connection', '08004')],
@@ -161,6 +160,10 @@ describe('isUncommittedConnectionLoss', () => {
     ['57P02', pgError('terminating connection due to crash', '57P02')],
     ['08006', pgError('connection failure', '08006')],
     ['ECONNRESET', pgError('read ECONNRESET', 'ECONNRESET')],
+    // An open connection fails with these when the host goes away after
+    // the statement was sent, possibly after it committed.
+    ['EHOSTUNREACH', pgError('read EHOSTUNREACH', 'EHOSTUNREACH')],
+    ['ENETUNREACH', pgError('read ENETUNREACH', 'ENETUNREACH')],
     ['ETIMEDOUT', pgError('read ETIMEDOUT', 'ETIMEDOUT')],
     [
       'Connection terminated unexpectedly',
@@ -169,6 +172,21 @@ describe('isUncommittedConnectionLoss', () => {
     ['non-connection error', pgError('refused', 'P0001')],
   ])('treats %s as ambiguous or non-connection', (_label, error) => {
     expect(isUncommittedConnectionLoss(error)).toBe(false);
+  });
+
+  it.each([
+    ['EHOSTUNREACH', pgError('connect EHOSTUNREACH', 'EHOSTUNREACH')],
+    ['ETIMEDOUT', pgError('connect ETIMEDOUT', 'ETIMEDOUT')],
+    ['ECONNRESET', pgError('read ECONNRESET', 'ECONNRESET')],
+  ])('recognizes %s thrown while connecting as unsent', (_label, error) => {
+    expect(isUncommittedConnectionLoss(error)).toBe(false);
+    expect(isUncommittedConnectionLoss(markUnsent(error))).toBe(true);
+  });
+
+  it('does not make a statement error marked unsent retryable', () => {
+    expect(
+      isUncommittedConnectionLoss(markUnsent(pgError('refused', 'P0001')))
+    ).toBe(false);
   });
 });
 
@@ -320,32 +338,5 @@ describe('retryOnConnectionLoss', () => {
     });
     await expect(result).rejects.toBe(error);
     expect(operation).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe('describeDatabaseError', () => {
-  it('names only the message and code, not the client or Drizzle statement/params', () => {
-    const error = Object.assign(
-      pgError('connect ECONNREFUSED', 'ECONNREFUSED'),
-      {
-        client: { connectionParameters: { password: 'secret' } },
-      }
-    );
-    expect(describeDatabaseError(error)).toBe(
-      'connect ECONNREFUSED (ECONNREFUSED)'
-    );
-    expect(describeDatabaseError(pgError('refused', 'P0001'))).toBe(
-      'refused (P0001)'
-    );
-    expect(
-      describeDatabaseError(
-        drizzleWrapped(pgError('duplicate key value', '23505'))
-      )
-    ).toBe('duplicate key value (23505)');
-    const agg = Object.assign(new AggregateError([], ''), {
-      code: 'ECONNREFUSED',
-    });
-    expect(describeDatabaseError(agg)).toBe('connection lost (ECONNREFUSED)');
-    expect(describeDatabaseError('nope')).toBe('nope');
   });
 });

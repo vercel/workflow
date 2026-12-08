@@ -1,8 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { makeWorkerUtils, type WorkerUtils } from 'graphile-worker';
+import type { Pool } from 'pg';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createRunLeases, type LeftJob } from '../src/run-lease.js';
+import { isUncommittedConnectionLoss } from '../src/transport-errors.js';
 import { TestPool } from './pool.js';
 
 /**
@@ -568,3 +570,40 @@ describe.skipIf(process.platform === 'win32')(
     });
   }
 );
+
+describe('takeWake connection failures', () => {
+  const lost = (code: string) =>
+    Object.assign(new Error(`connect ${code}`), { code });
+
+  it('marks a failure to connect as unsent, since no statement was sent', async () => {
+    const error = lost('EHOSTUNREACH');
+    const leases = createRunLeases({
+      connect: () => Promise.reject(error),
+    } as unknown as Pool);
+    const thrown = await leases
+      .takeWake('run_x', '1', 'worker')
+      .catch((caught: unknown) => caught);
+    expect(thrown).toBe(error);
+    expect(isUncommittedConnectionLoss(thrown)).toBe(true);
+  });
+
+  it('leaves the same error on an open connection ambiguous, since the wake may be cleared', async () => {
+    const error = lost('EHOSTUNREACH');
+    let released = 0;
+    const leases = createRunLeases({
+      connect: () =>
+        Promise.resolve({
+          query: () => Promise.reject(error),
+          release: () => {
+            released++;
+          },
+        }),
+    } as unknown as Pool);
+    const thrown = await leases
+      .takeWake('run_x', '1', 'worker')
+      .catch((caught: unknown) => caught);
+    expect(thrown).toBe(error);
+    expect(isUncommittedConnectionLoss(thrown)).toBe(false);
+    expect(released).toBe(1);
+  });
+});

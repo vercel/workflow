@@ -34,19 +34,19 @@ const CONNECTION_LOST_MESSAGES = [
 ];
 
 /**
- * Connection-loss codes that guarantee a query never ran on the server (the
- * connection was never opened or was rejected during startup/shutdown).
- * Contrast with mid-flight errors (`ECONNRESET`, `ETIMEDOUT`, `08006`,
- * `57P01`), where an autocommit write may have committed before the reply was
- * lost.
+ * Connection-loss codes that only opening a connection fails with, so no
+ * statement was sent: a refused connection, a failed DNS lookup, or a server
+ * that refused the startup (`57P03` starting up or shutting down, `08001`,
+ * `08004`). A socket error an open connection can also fail with
+ * (`EHOSTUNREACH`, `ENETUNREACH`, `ETIMEDOUT`, `ECONNRESET`), like `57P01` or
+ * `08006`, may follow a statement the server committed; such an error counts
+ * as unsent only when it was thrown while connecting ({@link markUnsent}).
  */
 const UNCOMMITTED_CONNECTION_CODES = new Set([
   '08001',
   '08004',
   '57P03',
   'ECONNREFUSED',
-  'EHOSTUNREACH',
-  'ENETUNREACH',
   'EAI_AGAIN',
 ]);
 
@@ -57,6 +57,21 @@ const UNCOMMITTED_CONNECTION_MESSAGES = [
   'timeout expired',
   'Connection terminated due to connection timeout',
 ];
+
+/** Errors thrown before their statement was sent ({@link markUnsent}). */
+const unsentErrors = new WeakSet<object>();
+
+/**
+ * `error`, recorded as thrown before its statement was sent to PostgreSQL:
+ * checking a connection out of the pool failed. What the World was doing
+ * decides it, not the error code: `EHOSTUNREACH` while connecting sent
+ * nothing, but on an open connection it can follow a statement the server
+ * committed.
+ */
+export function markUnsent<T>(error: T): T {
+  if (typeof error === 'object' && error !== null) unsentErrors.add(error);
+  return error;
+}
 
 /** Drizzle wraps a driver error in one of its own, so causes are followed. */
 const MAX_CAUSE_DEPTH = 5;
@@ -155,12 +170,16 @@ export function withTransportErrors<T extends object>(target: T): T {
 
 /**
  * Whether `error` is a connection loss that guarantees the statement did not
- * commit on PostgreSQL (connecting failed or the client refused to send it).
- * Safe for retrying a non-idempotent statement such as `takeWake`.
+ * commit on PostgreSQL: it was thrown while connecting ({@link markUnsent}),
+ * or its code or message only arises before a statement is sent. Safe for
+ * retrying a non-idempotent statement such as `takeWake`.
  */
 export function isUncommittedConnectionLoss(error: unknown): boolean {
   const lost = connectionLossOf(error);
   if (!lost) return false;
+  if (typeof error === 'object' && error !== null && unsentErrors.has(error)) {
+    return true;
+  }
   if (lost.code && UNCOMMITTED_CONNECTION_CODES.has(lost.code)) return true;
   return UNCOMMITTED_CONNECTION_MESSAGES.some((msg) =>
     lost.message.startsWith(msg)
@@ -244,46 +263,4 @@ function abortableDelay(
     if (unref) timer.unref?.();
     signal?.addEventListener('abort', done, { once: true });
   });
-}
-
-function errorFields(value: unknown): {
-  code?: string;
-  message?: string;
-  cause?: unknown;
-} {
-  if (typeof value !== 'object' || value === null) return {};
-  const { code, message, cause } = value as {
-    code?: unknown;
-    message?: unknown;
-    cause?: unknown;
-  };
-  return {
-    code: typeof code === 'string' ? code : undefined,
-    message:
-      typeof message === 'string' && message !== '' ? message : undefined,
-    cause,
-  };
-}
-
-/**
- * A database error for a log line: its message and SQLSTATE or socket code
- * only. Never the error itself, which for a pg-pool error carries the
- * client's connection parameters, the password included, and for a Drizzle
- * wrapper carries the SQL statement and its parameters.
- */
-export function describeDatabaseError(error: unknown): string {
-  const lost = connectionLossOf(error);
-  if (lost) {
-    const text = lost.message || 'connection lost';
-    return `${text}${lost.code ? ` (${lost.code})` : ''}`;
-  }
-  if (typeof error !== 'object' || error === null) return String(error);
-  let current: unknown = error;
-  for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) {
-    const { code, message, cause } = errorFields(current);
-    if (code) return `${message ?? 'database error'} (${code})`;
-    if (cause === undefined) return message ?? 'unknown error';
-    current = cause;
-  }
-  return errorFields(error).message ?? 'unknown error';
 }
