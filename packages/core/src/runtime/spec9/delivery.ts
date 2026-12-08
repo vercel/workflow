@@ -1111,7 +1111,8 @@ async function runDelivery(
    * Full load: replaces the log and adopts its fence snapshot. The read and
    * the adoption run in the writer's queue (`exclusive`): an inline body's
    * write in flight beside the read would otherwise be counted by the
-   * snapshot and again by its own response.
+   * snapshot and again by its own response. Speculative events with no
+   * answer yet outlive the replacement (see below).
    */
   const fullLoad = async (): Promise<LoadedEventLog> => {
     const loaded = await writer.exclusive(async () => {
@@ -1134,10 +1135,38 @@ async function runDelivery(
       prepareReplayEvent(event);
     }
     logBehind = false;
-    log = { events: loaded.events, cursor: loaded.cursor };
+    if (speculativeEvents.size === 0) {
+      log = { events: loaded.events, cursor: loaded.cursor };
+    } else {
+      // The delivery holds speculative events with no answer
+      // yet: ones the log it replaces held, and ones written
+      // ahead while this read was out (the read holds the
+      // writer's queue, so their writes are behind it). The
+      // loaded log is held to the rule of every other read
+      // (`foldReadEvents`): an event another writer committed
+      // at a speculative event's slot stays out, with all
+      // above it, and a repair is due. The workflow is then
+      // never handed that event before the speculative one,
+      // whose mark places it first, nor under the id the
+      // repair renames. The speculative events the old log
+      // held stay in the new one. With an event left out the
+      // log keeps no read position, so the next read is a
+      // full load again.
+      const unconfirmed = (log?.events ?? []).filter((event) =>
+        speculativeEvents.has(event)
+      );
+      const { fold, displaced, complete } = foldReadEvents(
+        loaded.events,
+        speculativeEventAt
+      );
+      if (displaced) noteDisplacedSpeculation('read');
+      log = { events: fold, cursor: complete ? loaded.cursor : null };
+      indexOf(log.events).merge(unconfirmed);
+    }
     // The load can hold events above the snapshot its first
-    // page carried.
-    writer.observeSlot(indexOf(log.events).maxSlot() ?? 0);
+    // page carried. Every slot it read is allocated, the ones
+    // left out of the log too.
+    writer.observeSlot(maxEventSlot(loaded.events) ?? 0);
     return log;
   };
   /**

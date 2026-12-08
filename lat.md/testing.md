@@ -110,6 +110,12 @@ A World refuses one step's outcome, and a hook arrives before redelivery. The ru
 
 The writer sends an outcome and the start decided from it in one batch only to a World that declares `capabilities.batchOutcomeBarrier` ([[packages/core/src/runtime/spec9/in-band-writer.ts#InBandWriter#enqueueAhead]]). Without it, the refused outcome is sent alone and nothing decided from it is written.
 
+### Full load beside an unanswered outcome
+
+A first delivery that carries the run's input reads its whole log while an inline step's outcome is written ahead, and another delivery's event takes the slot that outcome was placed at.
+
+The workflow is handed the outcome, and a replay of the committed log returns what the live run did. The loaded log is folded by the rule of every other read ([[packages/core/src/runtime/spec9/speculative-placement.ts#foldReadEvents]]), so the other event stays out until the repair.
+
 ### Start of a body that ran ahead
 
 A step body starts while its creation is in flight, and the creation is then refused or loses its answer. The delivery logs which of the two happened, on both engines.
