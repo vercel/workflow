@@ -2,4 +2,4 @@
 '@workflow/errors': minor
 ---
 
-Add `LockWaitlistFullError` and `LockLostError`, thrown by `experimental_lock()`.
+Add `LockWaitlistFullError`, `LockConcurrencyTooHighError`, `LockLostError` and `LockFailedError`, thrown by `experimental_lock()`.
