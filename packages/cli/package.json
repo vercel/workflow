@@ -58,8 +58,8 @@
     }
   },
   "dependencies": {
-    "@oclif/core": "4.11.4",
-    "@oclif/plugin-help": "6.2.37",
+    "@oclif/core": "4.11.14",
+    "@oclif/plugin-help": "6.2.58",
     "@vercel/cli-auth": "0.0.1",
     "@workflow/builders": "workspace:*",
     "@workflow/core": "workspace:*",

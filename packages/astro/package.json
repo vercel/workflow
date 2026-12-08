@@ -34,7 +34,7 @@
   "devDependencies": {
     "@types/node": "catalog:",
     "@workflow/tsconfig": "workspace:*",
-    "astro": "7.4.7",
+    "astro": "7.4.14",
     "typescript": "catalog:"
   }
 }
