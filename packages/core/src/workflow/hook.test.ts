@@ -1969,6 +1969,46 @@ describe('createWebhook', () => {
         });
         expect((error as Error).message).toContain('no run holds it');
       });
+
+      // `getConflict()` resolving `null` means this run owns the token, so a
+      // refused claim with no holder must reject rather than resolve `null`.
+      it('rejects getConflict() with the HookConflictError when no run holds the token any more', async () => {
+        const ctx = setupWorkflowContext([
+          {
+            eventId: 'evnt_0',
+            runId: 'wrun_claimer',
+            eventType: 'hook_conflict',
+            correlationId: HOOK_ID,
+            eventData: {
+              token: 'shared',
+              forceRefusedReason: 'owner-mismatch',
+            },
+            createdAt: new Date(),
+          },
+        ]);
+        ctx.worldCapabilities = guardCapable;
+        const createHook = createCreateHook(ctx);
+        const hook = createHook({
+          token: 'shared',
+          experimental_force: { fromRunId: 'wrun_source' },
+        });
+        const outcome = await hook.getConflict().then(
+          (conflict) => ({ resolved: conflict }),
+          (err: unknown) => ({ rejected: err })
+        );
+        expect(outcome).not.toHaveProperty('resolved');
+        const error = (outcome as { rejected: unknown }).rejected;
+        expect(HookConflictError.is(error)).toBe(true);
+        expect(error).toMatchObject({
+          token: 'shared',
+          forceRefusedReason: 'owner-mismatch',
+          conflictingRunId: undefined,
+        });
+        await hook.then(
+          () => undefined,
+          () => undefined
+        );
+      });
     });
   });
 });
