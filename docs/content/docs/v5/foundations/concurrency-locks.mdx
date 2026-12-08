@@ -9,6 +9,7 @@ related:
   - /docs/api-reference/workflow/lock
   - /docs/foundations/rate-limits
   - /docs/errors/lock-waitlist-full
+  - /docs/errors/lock-concurrency-too-high
   - /docs/foundations/cancellation
 ---
 
@@ -70,6 +71,8 @@ Each key has a number of slots, its `concurrency`, and a queue:
 - **A slot that is given back** goes to the call at the head of the queue, and wakes its run at once.
 
 A key admits about 100,000 waiting calls. Past that, a call rejects at once with [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) instead of joining the queue.
+
+The SDK sets no maximum `concurrency`, but a World may. A call that asks for more than the World accepts rejects at once with [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high), and takes no place in the queue. The Vercel World accepts up to 256; the Local and Postgres Worlds set no maximum.
 
 Under very heavy concurrency on one key, the order is best effort: a call can now and then be served just before one that arrived a moment earlier.
 
@@ -230,5 +233,6 @@ A lock limits how many calls hold a key at once. A [rate limit](/docs/foundation
 
 - [`experimental_lock()` API reference](/docs/api-reference/workflow/lock)
 - [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full)
+- [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high)
 - [Rate Limits](/docs/foundations/rate-limits)
 - [Cancellation](/docs/foundations/cancellation)
