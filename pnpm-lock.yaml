@@ -448,11 +448,11 @@ importers:
   packages/cli:
     dependencies:
       '@oclif/core':
-        specifier: 4.11.14
-        version: 4.11.14
+        specifier: 4.11.4
+        version: 4.11.4
       '@oclif/plugin-help':
-        specifier: 6.2.58
-        version: 6.2.58
+        specifier: 6.2.37
+        version: 6.2.37
       '@vercel/cli-auth':
         specifier: 0.0.1
         version: 0.0.1
@@ -5402,12 +5402,12 @@ packages:
       nuxt: ^4.6.4
       vite: 8.3.8
 
-  '@oclif/core@4.11.14':
-    resolution: {integrity: sha512-cZ5Ktd+rT0PO+o7KBH4vRFTgg+xMLf8F41WK39p8MkXEViZA/Qqe+4lzZT6102zgUxMORET1HtF9t5w8CB3tnQ==}
+  '@oclif/core@4.11.4':
+    resolution: {integrity: sha512-URwiQ5ALx/sJ2iH4vzXEd+H4K6NAI7LRs6Jag3hrgKEpGmaE6alfRC8qjO4GIgb6A3ACaJumqP9twi/M9ywdHQ==}
     engines: {node: '>=18.0.0'}
 
-  '@oclif/plugin-help@6.2.58':
-    resolution: {integrity: sha512-DAYMXZrTWRMLTbpX+rT+ibAmKrZ6IVNGn+fgAGjMoeNlqlSY94eJHocgmqChMwsdWp3H3x+jFmPJiYQt/ifr3Q==}
+  '@oclif/plugin-help@6.2.37':
+    resolution: {integrity: sha512-5N/X/FzlJaYfpaHwDC0YHzOzKDWa41s9t+4FpCDu4f9OMReds4JeNBaaWk9rlIzdKjh2M6AC5Q18ORfECRkHGA==}
     engines: {node: '>=18.0.0'}
 
   '@oozcitak/dom@2.0.2':
@@ -21542,7 +21542,7 @@ snapshots:
       - unplugin
     optional: true
 
-  '@oclif/core@4.11.14':
+  '@oclif/core@4.11.4':
     dependencies:
       ansi-escapes: 4.3.2
       ansis: 3.17.0
@@ -21563,9 +21563,9 @@ snapshots:
       wordwrap: 1.0.0
       wrap-ansi: 7.0.0
 
-  '@oclif/plugin-help@6.2.58':
+  '@oclif/plugin-help@6.2.37':
     dependencies:
-      '@oclif/core': 4.11.14
+      '@oclif/core': 4.11.4
 
   '@oozcitak/dom@2.0.2':
     dependencies:
