@@ -9,6 +9,7 @@ related:
   - /docs/foundations/concurrency-locks
   - /docs/api-reference/workflow/rate-limit
   - /docs/errors/lock-waitlist-full
+  - /docs/errors/lock-concurrency-too-high
   - /docs/errors/lock-lost
 ---
 
@@ -63,7 +64,7 @@ export default LockSlot;`}
 - Calls on one key share it across runs, and wait first come, first served, in the order the World receives them. Under very heavy concurrency on one key, that order is best effort. Use the same `concurrency` everywhere you use a key (see [One key with different settings](#one-key-with-different-settings)).
 - On Vercel, a key is per project and environment: preview and production deployments have separate slots for the same key. On the Local World it is per data directory, and on the Postgres World per [`jobPrefix`](/worlds/postgres).
 - A `key` is 1 character to 512 bytes (UTF-8). Keys are stored as-is in the run's event log. Don't put personal data in them.
-- `concurrency` is a whole number from 1 to 1,024, and defaults to 1.
+- `concurrency` is a whole number of at least 1, and defaults to 1. The SDK sets no maximum, but a World may: a call that asks for more than the World accepts rejects at once with [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high) and takes no place in the queue. The Vercel World accepts up to 256. The Local and Postgres Worlds set no maximum.
 - `lease` is from 1 minute to 7 days, and defaults to 1 hour. It can't be extended. A slot whose lease runs out frees itself for the next waiting call, and its `release()` then resolves with `{ released: false, leaseExpired: true }`.
 - `release()` resolves with `{ released: true, leaseExpired: false }` once the release is recorded. Calling it again returns the same result, and `await using` calls it at the end of the block.
 - `fencingToken` is unique per key, and increases with each slot the key hands out. Under very heavy concurrency on one key, slots handed out close together can get their tokens in either order. Pass it to a resource that must never see two holders at once, so it can refuse a stale one. It is a large number, exact as a JavaScript `number` but too large for a 32-bit integer: store it in a 64-bit integer column, such as Postgres `bigint`.
@@ -72,6 +73,7 @@ export default LockSlot;`}
 - When a run ends (completed, failed or cancelled), every lock call it made is released: its slots go to the next waiting calls, and its places in queues are removed.
 - A key admits about 100,000 waiting calls. Past that, a call rejects at once with [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) and takes no place in the queue.
 - In rare cases a call's place ends before it holds a slot, and it rejects with [`LockLostError`](/docs/errors/lock-lost).
+- A World that refuses a call for a reason this version of the SDK doesn't know rejects it with [`LockFailedError`](/docs/errors/lock-failed), whose `reason` is the World's.
 - Call it in a workflow function, not in a step: a slot is held across the steps it covers.
 
 ## How a waiting call is woken

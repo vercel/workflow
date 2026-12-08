@@ -1,0 +1,28 @@
+---
+title: lock-failed
+description: The World refused an experimental_lock() call for a reason this version of the SDK doesn't know.
+type: troubleshooting
+summary: Handle LockFailedError when a World refuses or ends a lock call for a reason the SDK doesn't recognize.
+prerequisites:
+  - /docs/api-reference/workflow/lock
+related:
+  - /docs/foundations/concurrency-locks
+  - /docs/api-reference/workflow/lock
+---
+
+This error is thrown by [`experimental_lock()`](/docs/api-reference/workflow/lock) when the World refused the call, or ended it before it held a slot, for a reason this version of the SDK doesn't know. The call holds nothing.
+
+## Error message
+
+```text
+Lock "<key>" failed: the World refused the call (<reason>)
+```
+
+## Why this happens
+
+A World says why it refuses a lock call. The SDK turns the reasons it knows into their own errors, such as [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full), [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high) and [`LockLostError`](/docs/errors/lock-lost). A World newer than the SDK can give a reason the SDK doesn't know yet. The run's log stays readable, and the call rejects with this error instead.
+
+## How to fix it
+
+- Upgrade `workflow` so it knows the World's reason, and throws the error that goes with it.
+- Catch it with `LockFailedError.is(error)` from `workflow/errors` and report the work. `error.key` is the lock's key, and `error.reason` is the reason the World gave.
