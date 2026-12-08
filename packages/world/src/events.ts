@@ -291,6 +291,10 @@ const StepFailedEventSchema = BaseEventSchema.extend({
   correlationId: z.string(),
   eventData: z.object({
     stepName: z.string().optional(),
+    // Carried for the same reason as on `step_completed`: a backend that
+    // keys payload refs by workflow name stores the error without a run
+    // lookup. Optional: older runtimes omit it.
+    workflowName: z.string().optional(),
     // The thrown value, serialized via the workflow serialization pipeline.
     // Can be any JavaScript value (string, number, object, Error, etc.)
     error: SerializedDataSchema,

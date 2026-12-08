@@ -606,6 +606,8 @@ Poll interval, in milliseconds, for detecting stream lock release.
 | Variable | Default | What it does |
 | --- | --- | --- |
 | [`WORKFLOW_MAX_EVENTS_OVERRIDE`](#workflow_max_events_override) | unset | Lowers the World's per-run event ceiling |
+| [`WORKFLOW_REPEATED_STEP_WARNING_THRESHOLD`](#workflow_repeated_step_warning_threshold) | `100` | Runs of one step in a run before a warning is logged |
+| [`WORKFLOW_RETRY_EXHAUSTION_WARNING_THRESHOLD`](#workflow_retry_exhaustion_warning_threshold) | `10` | Times one step may run out of retries in a run before the run logs a warning |
 
 ### `WORKFLOW_MAX_EVENTS_OVERRIDE`
 
@@ -618,6 +620,23 @@ Clamp-down only: it never raises the World's limit, and it applies even when the
 The Local and Vercel Worlds both supply a limit; the Local World defaults to 25,000 and is configurable with [`WORKFLOW_MAX_EVENTS`](/docs/configuration/worlds#workflow_max_events). The Vercel World's ceiling is documented under [Workflow run limits](https://vercel.com/docs/workflows/pricing#workflow-run-limits).
 
 QuickJS runs with snapshotting are exempt from the World's default limit, but this override still applies to them.
+
+### `WORKFLOW_REPEATED_STEP_WARNING_THRESHOLD`
+
+- Default: `100`
+
+The runtime logs a warning when one step has run this many times in a single run, and again at 5 and 10 times this value. A loop that keeps calling a step with no stop condition, such as polling a status that never changes, adds events to the run on every pass. The warning names the step, how many times it ran and the run's event count, and links [timeout-in-workflow](/docs/errors/timeout-in-workflow), which shows a bounded polling loop.
+
+Sleeps, hooks and other steps between those runs don't reset the count, so a polling loop that sleeps between checks counts every check. Steps started together with `Promise.all()` count once, so a fan-out over many items does not trigger it. A loop that awaits the step for each item in turn (`for … of` with `await`) counts every pass, so a sequential loop over this many items does trigger it. A run counts only while no other step of that name is still running: the losing side of a `Promise.race()` against `sleep()`, or a step started without `await`, pauses the count for that name until it finishes. A nonnegative integer; `0` turns the warning off. Invalid values fall back to the default with a warning.
+
+### `WORKFLOW_RETRY_EXHAUSTION_WARNING_THRESHOLD`
+
+- Default: `10`
+- `0` turns the warning off
+
+When steps with the same name run out of retries this many times in one run, the run logs one warning for that step. A step counts when it failed on its last allowed attempt (`maxRetries + 1`) after at least one retry. A step that throws [`FatalError`](/docs/api-reference/workflow/fatal-error), on its first attempt or after a retry, doesn't count. Telling a late `FatalError` apart needs the step's `maxRetries`, read from the step registered in the process that runs the workflow; where it isn't registered, any failure after a retry counts. The warning suggests throwing `FatalError` for errors that retrying won't fix and checking that the step is [idempotent](/docs/foundations/idempotency).
+
+The count comes from the event log each invocation replays, checked when the invocation starts. A QuickJS run can keep running within one invocation, so failures during it are counted when the next invocation starts. A QuickJS run restored from a snapshot only sees the events after the snapshot, so it counts only the failures after it.
 
 ## Orchestrator
 
