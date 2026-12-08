@@ -116,6 +116,8 @@ export const ERROR_SLUGS = {
   RATE_LIMIT_MAX_WAIT: 'rate-limit-max-wait',
   LOCK_WAITLIST_FULL: 'lock-waitlist-full',
   LOCK_LOST: 'lock-lost',
+  LOCK_CONCURRENCY_TOO_HIGH: 'lock-concurrency-too-high',
+  LOCK_FAILED: 'lock-failed',
   CORRUPTED_EVENT_LOG: 'corrupted-event-log',
   REPLAY_DIVERGENCE: 'replay-divergence',
   STEP_NOT_REGISTERED: 'step-not-registered',
@@ -1061,7 +1063,8 @@ export class LockWaitlistFullError extends WorkflowError {
 /**
  * Thrown by `experimental_lock()` when the call's place ended before it held a
  * slot: its lease ran out before the slot was claimed, or its run was
- * reclaimed. Rare; the call took no slot.
+ * reclaimed. Rare; the call took no slot. A reason the SDK does not know is a
+ * `LockFailedError` instead.
  */
 export class LockLostError extends WorkflowError {
   key: string;
@@ -1079,6 +1082,60 @@ export class LockLostError extends WorkflowError {
 
   static is(value: unknown): value is LockLostError {
     return isError(value) && value.name === 'LockLostError';
+  }
+}
+
+/**
+ * Thrown by `experimental_lock()` when the call asked for more concurrency
+ * than the World accepts: the World refused it, and the call took no place
+ * in the queue. The SDK sets no maximum of its own; each World may.
+ */
+export class LockConcurrencyTooHighError extends WorkflowError {
+  key: string;
+  /** The concurrency the call asked for. */
+  concurrency: number;
+  /** The maximum concurrency the World accepts, when it said. */
+  maxConcurrency?: number;
+
+  constructor(key: string, concurrency: number, maxConcurrency?: number) {
+    super(
+      maxConcurrency === undefined
+        ? `Lock "${key}" asked for concurrency ${concurrency}, which is more than this World accepts`
+        : `Lock "${key}" asked for concurrency ${concurrency}, but this World accepts at most ${maxConcurrency}`,
+      { slug: ERROR_SLUGS.LOCK_CONCURRENCY_TOO_HIGH }
+    );
+    this.name = 'LockConcurrencyTooHighError';
+    this.key = key;
+    this.concurrency = concurrency;
+    if (maxConcurrency !== undefined) this.maxConcurrency = maxConcurrency;
+  }
+
+  static is(value: unknown): value is LockConcurrencyTooHighError {
+    return isError(value) && value.name === 'LockConcurrencyTooHighError';
+  }
+}
+
+/**
+ * Thrown by `experimental_lock()` when the World refused the call, or ended
+ * it, for a reason this version of the SDK does not know. The call took no
+ * slot. `reason` is the World's own.
+ */
+export class LockFailedError extends WorkflowError {
+  key: string;
+  /** The reason the World gave. */
+  reason: string;
+
+  constructor(key: string, reason: string) {
+    super(`Lock "${key}" failed: the World refused the call (${reason})`, {
+      slug: ERROR_SLUGS.LOCK_FAILED,
+    });
+    this.name = 'LockFailedError';
+    this.key = key;
+    this.reason = reason;
+  }
+
+  static is(value: unknown): value is LockFailedError {
+    return isError(value) && value.name === 'LockFailedError';
   }
 }
 
@@ -1608,6 +1665,10 @@ const LOCK_WAITLIST_FULL_ERROR_KEY = Symbol.for(
   '@workflow/errors//LockWaitlistFullError'
 );
 const LOCK_LOST_ERROR_KEY = Symbol.for('@workflow/errors//LockLostError');
+const LOCK_CONCURRENCY_TOO_HIGH_ERROR_KEY = Symbol.for(
+  '@workflow/errors//LockConcurrencyTooHighError'
+);
+const LOCK_FAILED_ERROR_KEY = Symbol.for('@workflow/errors//LockFailedError');
 const RUNTIME_DECRYPTION_ERROR_KEY = Symbol.for(
   '@workflow/errors//RuntimeDecryptionError'
 );
@@ -1660,6 +1721,22 @@ if (typeof globalThis !== 'undefined') {
   if (!Object.hasOwn(globalThis, LOCK_LOST_ERROR_KEY)) {
     Object.defineProperty(globalThis, LOCK_LOST_ERROR_KEY, {
       value: LockLostError,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+  }
+  if (!Object.hasOwn(globalThis, LOCK_CONCURRENCY_TOO_HIGH_ERROR_KEY)) {
+    Object.defineProperty(globalThis, LOCK_CONCURRENCY_TOO_HIGH_ERROR_KEY, {
+      value: LockConcurrencyTooHighError,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+  }
+  if (!Object.hasOwn(globalThis, LOCK_FAILED_ERROR_KEY)) {
+    Object.defineProperty(globalThis, LOCK_FAILED_ERROR_KEY, {
+      value: LockFailedError,
       writable: false,
       enumerable: false,
       configurable: false,
