@@ -162,7 +162,7 @@ const run = await start(myWorkflow, ["arg1", "arg2"], { // [!code highlight]
 
 ### Allow speculative decisions
 
-Let the run start steps ahead of its event writes while it awaits a hook, holds an `AbortController`, has a step running in another invocation, or has a sleep about to end. Read [Speculative decisions](/docs/advanced/speculative-decisions) for what changes and its [downsides](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions).
+Let the run start steps ahead of its event writes while it awaits a hook, holds an `AbortController`, has a step running in another invocation, or has a sleep about to end. Read [Speculative decisions](/docs/advanced/speculative-decisions) for what changes. We recommend enabling this option unless your workflow uses one of the patterns documented in [this risks section](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions).
 
 ```typescript
 import { start } from "workflow/api";
