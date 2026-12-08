@@ -520,10 +520,18 @@ export class InBandWriter {
   /**
    * Take the snapshot of a full load (see {@link requireLoadSnapshot}). Later
    * full loads replace it.
+   *
+   * `keepFence` leaves the expected count as it was: for a load made while
+   * writes decided before it are still queued. Sent under the count the load
+   * read, they would pass the fence whoever moved it since they were
+   * decided.
    */
-  adoptSnapshot(snapshot: EventLogSnapshot): void {
+  adoptSnapshot(
+    snapshot: EventLogSnapshot,
+    options?: { keepFence?: boolean }
+  ): void {
     if (this.stopped) return;
-    this.expected = snapshot.seqInBand;
+    if (!options?.keepFence) this.expected = snapshot.seqInBand;
     this.loadedSlot = snapshot.seq;
     this.completeThrough = snapshot.seq;
     this.knownMaxSlot = Math.max(this.knownMaxSlot, snapshot.seq);

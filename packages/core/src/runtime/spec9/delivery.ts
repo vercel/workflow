@@ -1124,7 +1124,21 @@ async function runDelivery(
       });
       // Throws a World contract error for a log without a
       // snapshot, except a resilient start's empty one.
-      writer.adoptSnapshot(requireLoadSnapshot(runId, read));
+      const snapshot = requireLoadSnapshot(runId, read);
+      // No write of this delivery is in flight here, so a
+      // count other than the writer's own means another
+      // orchestrator delivery wrote in-band since this one
+      // last read the fence. Speculative writes with no
+      // answer yet were decided before that, and their marks
+      // place them ahead of events that delivery has already
+      // decided from. They keep the fence they were decided
+      // under: the World refuses them, and this delivery ends
+      // as superseded.
+      const fenceMoved =
+        speculativeEvents.size > 0 &&
+        writer.expectedSeqInBand !== undefined &&
+        writer.expectedSeqInBand !== snapshot.seqInBand;
+      writer.adoptSnapshot(snapshot, { keepFence: fenceMoved });
       return read;
     });
     if (loaded.maxEvents !== undefined) {

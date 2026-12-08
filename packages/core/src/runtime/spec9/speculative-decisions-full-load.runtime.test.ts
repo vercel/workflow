@@ -14,7 +14,10 @@ import { ulid } from 'ulid';
 import { afterEach, assert, beforeEach, expect, it, vi } from 'vitest';
 import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
-import { dehydrateWorkflowArguments } from '../../serialization.js';
+import {
+  dehydrateStepReturnValue,
+  dehydrateWorkflowArguments,
+} from '../../serialization.js';
 import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import {
   dataOf,
@@ -33,6 +36,7 @@ vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
  * asserts afterwards that the outcome was decided before the read answered.
  */
 const OUTCOME_PLACED_MS = 100;
+const TOKEN = 'speculative-full-load-hook';
 
 let firstEntered = withResolvers<void>();
 let firstRelease = withResolvers<void>();
@@ -72,6 +76,22 @@ const source = `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
     const a = (async () => { await first(); return await second(); })();
     const k = (async () => { await keeper(); return await afterKeeper(); })();
     return await Promise.all([a, k, trigger(), queued()]);
+  }${registerWorkflow()}`;
+
+// The same branches, with the fourth one waiting on a hook in place of a
+// queued step. Its payload resumes a branch that records a wait.
+const hookSource = `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
+  const first = step("sfl_first"), second = step("sfl_second");
+  const keeper = step("sfl_keeper"), afterKeeper = step("sfl_after_keeper");
+  const trigger = step("sfl_trigger");
+  const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+  const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
+  async function workflow() {
+    const hook = createHook({ token: ${JSON.stringify(TOKEN)} });
+    const h = (async () => { await hook; await sleep("1ms"); return "hook"; })();
+    const a = (async () => { await first(); return await second(); })();
+    const k = (async () => { await keeper(); return await afterKeeper(); })();
+    return await Promise.all([a, k, trigger(), h]);
   }${registerWorkflow()}`;
 
 const slotOf = (event: Event): number => {
@@ -259,4 +279,141 @@ it('keeps an outcome written ahead during a full load ahead of the event read at
   await cold.runUntilIdle();
   expect(eventsOf(cold, 'run_failed')).toEqual([]);
   expect(await runResult(cold)).toEqual(await runResult(world));
+});
+
+/**
+ * The same held full load, with a second orchestrator delivery beside the
+ * first. While the first delivery's read is held:
+ *
+ * 1. a hook's payload commits, and the second delivery consumes it and
+ *    records the wait its branch starts: an in-band write, which moves the
+ *    fence;
+ * 2. `first` returns in the first delivery, and its outcome is written ahead,
+ *    behind the read, with a mark below the payload.
+ *
+ * The read answers with the fence as the second delivery left it. The first
+ * delivery's outcome was decided under the fence before that, and a replay
+ * would consume it ahead of the payload, where the second delivery's wait
+ * does not fit. The World must refuse it, and the run still completes.
+ */
+// @lat: [[testing#Testing#Speculative decisions#Full load beside another orchestrator]]
+it('does not write an outcome decided before a full load under the fence another delivery moved', async () => {
+  const runId = `wrun_${ulid()}`;
+  let staged = false;
+  let secondDelivery: Promise<unknown> | undefined;
+  const waitRecorded = withResolvers<void>();
+  const readAnswered = withResolvers<void>();
+  const world: AppendOnlyWorld = new AppendOnlyWorld({
+    afterCommit(committed) {
+      if (committed.some((event) => event.eventType === 'wait_created')) {
+        waitRecorded.resolve();
+      }
+    },
+    async beforeList(params) {
+      if (staged || params.pagination?.cursor) return;
+      staged = true;
+      try {
+        await firstEntered.promise;
+        await keeperEntered.promise;
+        const hook = eventsOf(world, 'hook_created')[0];
+        assert(hook?.correlationId, 'the first delivery created the hook');
+        world.appendOutOfBand({
+          eventType: 'hook_received',
+          runId,
+          correlationId: hook.correlationId,
+          eventData: {
+            token: TOKEN,
+            payload: await dehydrateStepReturnValue('go', runId, undefined),
+          },
+        } as unknown as Partial<Event>);
+        secondDelivery = world.deliver(
+          world.enqueue(ORCHESTRATOR_QUEUE, { runId })
+        );
+        await waitRecorded.promise;
+        firstRelease.resolve();
+        await new Promise((resolve) => setTimeout(resolve, OUTCOME_PLACED_MS));
+        readAnswered.resolve();
+      } catch (error) {
+        readAnswered.reject(error);
+        throw error;
+      }
+    },
+  });
+  const input = await dehydrateWorkflowArguments([], runId, undefined, []);
+  const executionContext = { workflowVm: 'node' };
+  world.seedRun({
+    runId,
+    workflowName: 'workflow',
+    deploymentId: 'dpl_test',
+    status: 'pending',
+    executionContext,
+    input,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  } as unknown as WorkflowRun);
+  const asWorld = world.asWorld();
+  const incomplete = <R extends object>(answer: R): R => ({
+    ...answer,
+    events: [],
+    hasMore: true,
+  });
+  const triggerStarted = () =>
+    eventsOf(world, 'step_started').find(
+      (event) => dataOf(event)?.stepName === 'sfl_trigger'
+    );
+  const create = asWorld.events.create.bind(asWorld.events);
+  asWorld.events.create = (async (
+    ...args: Parameters<typeof create>
+  ): Promise<Awaited<ReturnType<typeof create>>> => {
+    const answer = await create(...args);
+    return answer.event?.eventType === 'step_completed' &&
+      answer.event.correlationId === triggerStarted()?.correlationId
+      ? incomplete(answer)
+      : answer;
+  }) as typeof create;
+  setWorld(asWorld);
+  await workflowEntrypoint(hookSource)(new Request('https://example.test'));
+  const delivery = world.deliver(
+    world.enqueue(ORCHESTRATOR_QUEUE, {
+      runId,
+      requestedAt: new Date(),
+      runInput: {
+        input,
+        deploymentId: 'dpl_test',
+        workflowName: 'workflow',
+        specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        executionContext,
+      },
+    })
+  );
+
+  await readAnswered.promise;
+  keeperRelease.resolve();
+  await delivery;
+  await secondDelivery;
+  await world.runUntilIdle();
+
+  expect(eventsOf(world, 'run_failed')).toEqual([]);
+  expect(await runResult(world)).toEqual([
+    'second',
+    'after-keeper',
+    'trigger',
+    'hook',
+  ]);
+
+  // The second delivery recorded its wait before the first one's outcome
+  // could commit, and no outcome decided without the payload sits above it.
+  const payload = eventsOf(world, 'hook_received')[0];
+  assert(payload, 'the payload committed');
+  const wait = eventsOf(world, 'wait_created')[0];
+  assert(wait, 'the hook branch recorded its wait');
+  expect(slotOf(wait)).toBeGreaterThan(slotOf(payload));
+  expect(
+    eventsOf(world, 'step_completed').filter(
+      (event) =>
+        slotOf(event) > slotOf(payload) &&
+        event.consumedThrough !== undefined &&
+        event.consumedThrough < slotOf(payload)
+    )
+  ).toEqual([]);
 });
