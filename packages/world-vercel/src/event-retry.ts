@@ -257,8 +257,9 @@ export const EVENT_RETRY_ELIGIBILITY = {
     retryable: false,
     reason: 'server-originated; never POSTed by the SDK',
   },
-  // Server-originated: committed in place of a lock_created (waitlist full)
-  // or a lock_acquired whose call ended.
+  // Server-originated: committed in place of a lock_created (waitlist full,
+  // or concurrency above the World's maximum) or a lock_acquired whose call
+  // ended.
   lock_failed: {
     retryable: false,
     reason: 'server-originated; never POSTed by the SDK',
