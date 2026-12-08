@@ -7,7 +7,9 @@ export interface LockOptions {
   /**
    * How many calls on the key may hold a slot at once. Defaults to 1, a mutex.
    * Each call is admitted against the concurrency it asks for, so use the
-   * same value wherever a key is used.
+   * same value wherever a key is used. A whole number of at least 1; the SDK
+   * sets no maximum, but a World may, and refuses a call above its own with
+   * `LockConcurrencyTooHighError`.
    */
   concurrency?: number;
   /**
@@ -60,7 +62,8 @@ export interface LockSlot {
  * `release()`, or hold it with `await using` so it is released at the end of
  * the block. A slot a run never releases is freed when the run ends, or when
  * its lease runs out. When the key already has about 100,000 calls waiting,
- * the call rejects with `LockWaitlistFullError`.
+ * the call rejects with `LockWaitlistFullError`; when it asks for more
+ * `concurrency` than the World accepts, with `LockConcurrencyTooHighError`.
  *
  * A call keeps its place in the queue even when the workflow stops waiting
  * for it, so don't `Promise.race()` it against a timeout: the call still

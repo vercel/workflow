@@ -14,6 +14,8 @@ import {
   FatalError,
   HookConflictError,
   HookForceClaimedError,
+  LockConcurrencyTooHighError,
+  LockFailedError,
   LockLostError,
   LockWaitlistFullError,
   RateLimitMaxWaitError,
@@ -365,6 +367,35 @@ export function getCommonReducers(
         reason: readProperty(value, 'reason') as LockLostError['reason'],
       } satisfies SerializableSpecial['LockLostError'];
     },
+    LockConcurrencyTooHighError: (value) => {
+      const base = reduceNamedErrorSubclassBase(
+        'LockConcurrencyTooHighError',
+        value
+      );
+      if (!base) return false;
+      const reduced: SerializableSpecial['LockConcurrencyTooHighError'] = {
+        ...base,
+        key: readProperty(value, 'key') as LockConcurrencyTooHighError['key'],
+        concurrency: readProperty(
+          value,
+          'concurrency'
+        ) as LockConcurrencyTooHighError['concurrency'],
+      };
+      const maxConcurrency = readProperty(value, 'maxConcurrency') as
+        | LockConcurrencyTooHighError['maxConcurrency']
+        | undefined;
+      if (maxConcurrency !== undefined) reduced.maxConcurrency = maxConcurrency;
+      return reduced;
+    },
+    LockFailedError: (value) => {
+      const base = reduceNamedErrorSubclassBase('LockFailedError', value);
+      if (!base) return false;
+      return {
+        ...base,
+        key: readProperty(value, 'key') as LockFailedError['key'],
+        reason: readProperty(value, 'reason') as LockFailedError['reason'],
+      } satisfies SerializableSpecial['LockFailedError'];
+    },
     // WorkflowStartError carries the candidate run and the stage that could
     // not be confirmed; `start()` is a step, so it crosses into workflows.
     WorkflowStartError: (value) => {
@@ -637,6 +668,37 @@ export function getCommonRevivers(
         ((global as Record<symbol, unknown>)[
           Symbol.for('@workflow/errors//LockLostError')
         ] as typeof LockLostError | undefined) ?? LockLostError;
+      const error = new Ctor(value.key, value.reason);
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) {
+        (error as Error & { cause?: unknown }).cause = value.cause;
+      }
+      return error;
+    },
+    LockConcurrencyTooHighError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//LockConcurrencyTooHighError')
+        ] as typeof LockConcurrencyTooHighError | undefined) ??
+        LockConcurrencyTooHighError;
+      const error = new Ctor(
+        value.key,
+        value.concurrency,
+        value.maxConcurrency
+      );
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) {
+        (error as Error & { cause?: unknown }).cause = value.cause;
+      }
+      return error;
+    },
+    LockFailedError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//LockFailedError')
+        ] as typeof LockFailedError | undefined) ?? LockFailedError;
       const error = new Ctor(value.key, value.reason);
       error.message = value.message;
       if (value.stack !== undefined) error.stack = value.stack;

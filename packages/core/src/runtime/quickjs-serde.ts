@@ -263,6 +263,8 @@ const SYMBOL_NAMES = [
   '@workflow/errors//FatalError',
   '@workflow/errors//HookConflictError',
   '@workflow/errors//HookForceClaimedError',
+  '@workflow/errors//LockConcurrencyTooHighError',
+  '@workflow/errors//LockFailedError',
   '@workflow/errors//LockLostError',
   '@workflow/errors//LockWaitlistFullError',
   '@workflow/errors//RateLimitMaxWaitError',
@@ -1289,6 +1291,39 @@ export function createQuickJSSerde(
       if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
       return reduced;
     },
+    LockConcurrencyTooHighError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'LockConcurrencyTooHighError')
+        return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        key: own(value, 'key'),
+        concurrency: own(value, 'concurrency'),
+      };
+      const maxConcurrency = own(value, 'maxConcurrency');
+      if (maxConcurrency && !maxConcurrency.isUndefined) {
+        reduced.maxConcurrency = maxConcurrency;
+      } else {
+        maxConcurrency?.dispose();
+      }
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
+    LockFailedError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'LockFailedError') return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        key: own(value, 'key'),
+        reason: own(value, 'reason'),
+      };
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
     WorkflowStartError: (value) => {
       if (!isHandle(value) || !value.isError) return false;
       if (chainedString(value, 'name') !== 'WorkflowStartError') return false;
@@ -1737,7 +1772,11 @@ export function createQuickJSSerde(
    */
   const reviveLockError = (
     value: JSValueHandle,
-    name: 'LockWaitlistFullError' | 'LockLostError',
+    name:
+      | 'LockWaitlistFullError'
+      | 'LockLostError'
+      | 'LockConcurrencyTooHighError'
+      | 'LockFailedError',
     fields: readonly string[]
   ): JSValueHandle => {
     const cls = registeredErrorClass(`@workflow/errors//${name}`);
@@ -2098,6 +2137,14 @@ export function createQuickJSSerde(
       reviveLockError(value, 'LockWaitlistFullError', ['key']),
     LockLostError: (value: JSValueHandle) =>
       reviveLockError(value, 'LockLostError', ['key', 'reason']),
+    LockConcurrencyTooHighError: (value: JSValueHandle) =>
+      reviveLockError(value, 'LockConcurrencyTooHighError', [
+        'key',
+        'concurrency',
+        'maxConcurrency',
+      ]),
+    LockFailedError: (value: JSValueHandle) =>
+      reviveLockError(value, 'LockFailedError', ['key', 'reason']),
     WorkflowStartError: (value: JSValueHandle) => {
       const cls = registeredErrorClass('@workflow/errors//WorkflowStartError');
       let error: JSValueHandle;
