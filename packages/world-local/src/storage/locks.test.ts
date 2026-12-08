@@ -182,6 +182,23 @@ describe('locks on the Local World', () => {
     expect(event.eventData).not.toHaveProperty('creatorMessageId');
   });
 
+  it('sets no maximum concurrency of its own', async () => {
+    const runId = await createRun();
+    for (const concurrency of [257, 2 ** 31, Number.MAX_SAFE_INTEGER]) {
+      const key = `big:${concurrency}`;
+      const correlationId = nextId();
+      const held = committed(
+        await inBand(runId, lockCreated({ key, concurrency }, correlationId))
+      );
+      expect(held.eventType).toBe('lock_acquired');
+      expect(held.eventData).toMatchObject({ key, concurrency });
+      const released = committed(
+        await inBand(runId, lockReleased(correlationId, tokenOf(held)))
+      );
+      expect(released.eventData).toMatchObject({ released: true });
+    }
+  });
+
   it('commits lock_created with retryAt for a call that has to wait', async () => {
     const runId = await createRun();
     committed(await inBand(runId, lockCreated()));
@@ -475,7 +492,7 @@ describe('locks on the Local World', () => {
     expect(failed.eventType).toBe('lock_failed');
     expect(failed.eventData).toMatchObject({
       key: 'full',
-      reason: 'waitlist-full',
+      reason: 'waitlist_full',
     });
     // It took no place in the queue; when its run ends, it is closed anyway
     // (a tombstone), so nothing it asked for later takes a slot.
@@ -592,7 +609,7 @@ describe('locks on the Local World', () => {
         eventType: 'lock_failed',
         specVersion: SPEC_VERSION_LOCKS,
         correlationId: 'lock_x',
-        eventData: { reason: 'waitlist-full' },
+        eventData: { reason: 'waitlist_full' },
       })
     );
     expect(failed.status).toBe(400);
