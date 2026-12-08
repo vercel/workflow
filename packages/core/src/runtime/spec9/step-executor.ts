@@ -133,41 +133,61 @@ export function warnStartNotConfirmed(
 }
 
 /**
- * Reports the starts of a speculative creation batch that failed, for the
- * steps whose body had started by then. Such a body is handed its start
- * before the batch commits (`StepExecutorParams.started`), so the executor
- * has no write of its own to settle and reports nothing.
+ * Reports the starts of the speculative creation batches of a delivery that
+ * failed, for the steps whose body entered user code. Such a body is handed
+ * its start before the batch commits (`StepExecutorParams.started`), so the
+ * executor has no write of its own to settle and reports nothing.
+ *
+ * A batch can fail while a body it started is still reading its input. The
+ * report for that step is kept and made when the body enters user code. A
+ * body that never does (its input does not hydrate) is not reported: none
+ * of its effects can exist.
  */
-export function warnBatchStartsNotConfirmed(options: {
-  workflowRunId: string;
-  starts: Iterable<{ stepId: string; stepName?: string; attempt?: number }>;
-  /**
-   * The steps whose start the World's answer to the batch holds, or
-   * `undefined` when the batch got no answer.
-   */
-  answered: ReadonlySet<string> | undefined;
+export class BatchStartReports {
   /** The steps this delivery entered the user code of. */
-  bodiesStarted: ReadonlySet<string>;
-  /** What the batch failed with. */
-  error: unknown;
-}): void {
-  const { answered, error } = options;
-  for (const start of options.starts) {
-    if (
-      !options.bodiesStarted.has(start.stepId) ||
-      answered?.has(start.stepId)
-    ) {
-      continue;
-    }
+  private readonly entered = new Set<string>();
+  /** Reports kept for the steps of a failed batch that have not entered. */
+  private readonly owed = new Map<string, () => void>();
+
+  constructor(private readonly workflowRunId: string) {}
+
+  /** A step's body is entering user code. */
+  bodyEntered(stepId: string): void {
+    this.entered.add(stepId);
+    const report = this.owed.get(stepId);
+    if (!report) return;
+    this.owed.delete(stepId);
+    report();
+  }
+
+  /** A creation batch failed. */
+  batchFailed(options: {
+    starts: Iterable<{ stepId: string; stepName?: string; attempt?: number }>;
+    /**
+     * The steps whose start the World's answer to the batch holds, or
+     * `undefined` when the batch got no answer.
+     */
+    answered: ReadonlySet<string> | undefined;
+    /** What the batch failed with. */
+    error: unknown;
+  }): void {
+    const { answered, error } = options;
     // An answer that lacks the start refused it, and so does an answer that
     // refuses the batch whole.
-    warnStartNotConfirmed(answered !== undefined || isAnsweredRefusal(error), {
-      workflowRunId: options.workflowRunId,
-      stepId: start.stepId,
-      stepName: start.stepName,
-      attempt: start.attempt,
-      message: (error as Error | undefined)?.message,
-    });
+    const refused = answered !== undefined || isAnsweredRefusal(error);
+    for (const start of options.starts) {
+      if (answered?.has(start.stepId)) continue;
+      const report = () =>
+        warnStartNotConfirmed(refused, {
+          workflowRunId: this.workflowRunId,
+          stepId: start.stepId,
+          stepName: start.stepName,
+          attempt: start.attempt,
+          message: (error as Error | undefined)?.message,
+        });
+      if (this.entered.has(start.stepId)) report();
+      else this.owed.set(start.stepId, report);
+    }
   }
 }
 

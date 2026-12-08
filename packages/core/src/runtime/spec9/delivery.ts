@@ -246,9 +246,9 @@ import {
   speculativeSlotFor,
 } from './speculative-placement.js';
 import {
+  BatchStartReports,
   executeStep,
   mayRunBeforeItsStart,
-  warnBatchStartsNotConfirmed,
 } from './step-executor.js';
 import { handleStepMessage } from './step-handler.js';
 import {
@@ -3100,8 +3100,8 @@ async function runDelivery(
      * creation batch (the others are in the log).
      */
     const committedStarts = new Set<string>();
-    /** Inline steps this delivery entered the user code of. */
-    const inlineBodiesStarted = new Set<string>();
+    /** What became of the start of each body a failed batch started. */
+    const startReports = new BatchStartReports(runId);
     /**
      * What a delivery stopped by a hazard may still write:
      * the outcome of a step whose start committed. Anything
@@ -3511,9 +3511,9 @@ async function runDelivery(
           });
           // Each body of the batch is handed a start that has not committed
           // (`startedFromBatch`), so the executor settles no write of its
-          // own. Say per body that started what became of its start.
-          warnBatchStartsNotConfirmed({
-            workflowRunId: runId,
+          // own. Say per body that enters user code what became of its
+          // start.
+          startReports.batchFailed({
             starts: speculative.flatMap((event) => {
               if (event.eventType !== 'step_started' || !event.correlationId) {
                 return [];
@@ -3530,7 +3530,6 @@ async function runDelivery(
               ];
             }),
             answered: answeredStarts,
-            bodiesStarted: inlineBodiesStarted,
             error,
           });
           if (runAheadFailure === undefined) {
@@ -5155,7 +5154,7 @@ async function runDelivery(
                 ...(step.startAfter ? { startAfter: step.startAfter } : {}),
                 beforeBody: () => writer.assertActive(),
                 onBodyEntered: () => {
-                  inlineBodiesStarted.add(step.correlationId);
+                  startReports.bodyEntered(step.correlationId);
                 },
                 // A retry moves the step to a message of its
                 // own, sent once the retry is written, with a

@@ -43,6 +43,7 @@ import {
 } from '../unserializable-step.js';
 import { setWorld } from '../world.js';
 import {
+  BatchStartReports,
   exceededMaxRetriesMessage,
   executeStep,
   failStepForExhaustedDeliveries,
@@ -1745,5 +1746,63 @@ describe('executeStep — turbo run-ready barrier', () => {
       chunks.push(value);
     }
     expect(chunks).toHaveLength(operation === 'chunk' ? 1 : 0);
+  });
+});
+
+describe('BatchStartReports', () => {
+  const stepId = 'step_reported';
+  const refusal = new EntityConflictError('step is not startable');
+  const fields = { stepId, stepName: 'reported', attempt: 1 };
+  /** The start warnings logged, by message and step. */
+  function logged(warn: { mock: { calls: unknown[][] } }) {
+    return warn.mock.calls
+      .filter(
+        ([message]) =>
+          message === START_REFUSED_WARNING ||
+          message === START_UNANSWERED_WARNING
+      )
+      .map(([message, logFields]) => [
+        message,
+        (logFields as { stepId: string }).stepId,
+      ]);
+  }
+
+  it('reports a failed start once the body enters user code, when the batch failed first', () => {
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const reports = new BatchStartReports('wrun_test');
+    reports.batchFailed({
+      starts: [fields],
+      answered: undefined,
+      error: refusal,
+    });
+    expect(logged(warn)).toEqual([]);
+    reports.bodyEntered(stepId);
+    reports.bodyEntered(stepId);
+    expect(logged(warn)).toEqual([[START_REFUSED_WARNING, stepId]]);
+  });
+
+  it('reports a failed start at once for a body that already entered user code', () => {
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const reports = new BatchStartReports('wrun_test');
+    reports.bodyEntered(stepId);
+    reports.batchFailed({
+      starts: [fields],
+      answered: undefined,
+      error: new Error('connection reset'),
+    });
+    expect(logged(warn)).toEqual([[START_UNANSWERED_WARNING, stepId]]);
+  });
+
+  it('reports nothing for a start the answer holds, or for a body that never enters user code', () => {
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const reports = new BatchStartReports('wrun_test');
+    const other = 'step_never_entered';
+    reports.batchFailed({
+      starts: [fields, { ...fields, stepId: other }],
+      answered: new Set([stepId]),
+      error: refusal,
+    });
+    reports.bodyEntered(stepId);
+    expect(logged(warn)).toEqual([]);
   });
 });

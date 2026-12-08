@@ -89,6 +89,7 @@ import {
   isFirstInvocation,
   latchOversizedSnapshotRun,
   listRunLogFrom,
+  logReadGoesOn,
   noteSnapshotThresholdProgress,
   oversizedSnapshotRuns,
   runsBelowSnapshotThreshold,
@@ -190,11 +191,11 @@ import {
   positionCoveringHeap,
 } from './snapshot-position.js';
 import {
+  BatchStartReports,
   type CallerStart,
   executeStep,
   mayRunBeforeItsStart,
   type StepExecutionResult,
-  warnBatchStartsNotConfirmed,
 } from './step-executor.js';
 import {
   sendStepDispatchMessages,
@@ -1819,11 +1820,13 @@ async function runQuickJSDelivery(
     // by the cursor this read ends at.
     let listed = 0;
     let listedWithoutCursor = false;
+    const requested = new Set<string>();
     let hasMore = true;
     while (hasMore) {
       // Under the orchestrator's read deadline, for the reason
       // `loadAfter` in delivery.ts gives: a held read would hold the run.
       const pageCursor = cursor ?? undefined;
+      if (pageCursor) requested.add(pageCursor);
       const response = await readWithDeadline(
         (signal) =>
           world.events.list({
@@ -1862,7 +1865,7 @@ async function runQuickJSDelivery(
         // invocation).
         listedWithoutCursor = true;
       }
-      hasMore = response.data.length > 0 && response.cursor != null;
+      hasMore = logReadGoesOn(runId, response, requested);
     }
     logView.advanceCursor(cursor, listedWithoutCursor ? undefined : listed);
     logView.markFed(unseen);
@@ -2101,8 +2104,8 @@ async function runQuickJSDelivery(
   const runAheadContexts = new Set<RunAheadContext>();
   /** Steps whose `step_started` is durable (see `mayStillWriteAfterHazard`). */
   const committedStarts = new Set<string>();
-  /** Inline steps this delivery entered the user code of. */
-  const inlineBodiesStarted = new Set<string>();
+  /** What became of the start of each body a failed batch started. */
+  const startReports = new BatchStartReports(runId);
   /** Inline steps whose retry moved to their own message. */
   const retriedInBackground = new Set<string>();
   /** Ids of the events this delivery's writes committed. */
@@ -2591,18 +2594,16 @@ async function runQuickJSDelivery(
     );
     trackSpeculation(placed, commit);
     // Each body of the batch is handed a start that has not committed, so
-    // the executor settles no write of its own. Say per body that started
-    // what became of its start.
+    // the executor settles no write of its own. Say per body that enters
+    // user code what became of its start.
     commit.catch((error: unknown) => {
-      warnBatchStartsNotConfirmed({
-        workflowRunId: runId,
+      startReports.batchFailed({
         starts: creations.map(({ step }) => ({
           stepId: step.correlationId,
           stepName: step.stepId,
           attempt: 1,
         })),
         answered: answeredStarts,
-        bodiesStarted: inlineBodiesStarted,
         error,
       });
     });
@@ -2913,7 +2914,7 @@ async function runQuickJSDelivery(
             : {}),
           beforeBody: () => params.writer?.assertActive(),
           onBodyEntered: () => {
-            inlineBodiesStarted.add(step.correlationId);
+            startReports.bodyEntered(step.correlationId);
           },
           // A retry moves the step to a message of its own, sent once the
           // retry is written, with a step message's retention: a retry that

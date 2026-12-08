@@ -19,17 +19,60 @@ import { runWorkflowWithQuickJS } from './quickjs-entrypoint.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
-const workflowCode = `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
+/**
+ * A workflow that counts the payloads of its inbox hook and returns the
+ * count after its last step. With `stoppable`, a payload for a second hook
+ * ends it as well, whichever the workflow consumes first.
+ */
+const workflowCodeFor = (
+  stoppable: boolean
+): string => `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
   const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
   const warm = step("checkpoint_warm"), finish = step("checkpoint_finish");
   async function workflow() {
     const inbox = createHook({ token: "checkpoint-inbox" });
+    ${stoppable ? 'const stop = createHook({ token: "checkpoint-stop" });' : ''}
     let received = 0;
     (async () => { for await (const message of inbox) received++; })();
     for (let i = 0; i < 3; i++) await warm();
-    await finish();
+    await ${stoppable ? 'Promise.race([finish(), stop.then(() => 0)])' : 'finish()'};
     return received;
   }${registerWorkflow()}`;
+
+/**
+ * `world` with its log read in pages: one that ends at `lastOfPage`, then
+ * one that holds nothing and says more follows, then the rest.
+ */
+function withEmptyPageAfter(world: World, lastOfPage: string): World {
+  const continuation = `after:${lastOfPage}`;
+  return {
+    ...world,
+    events: {
+      ...world.events,
+      async list(params) {
+        const cursor = params.pagination?.cursor;
+        if (cursor === lastOfPage) {
+          return { data: [], cursor: continuation, hasMore: true };
+        }
+        if (cursor === continuation) {
+          return world.events.list({
+            ...params,
+            pagination: { ...params.pagination, cursor: lastOfPage },
+          });
+        }
+        const page = await world.events.list(params);
+        const last = page.data.findIndex((e) => e.eventId === lastOfPage);
+        if (last === -1 || last === page.data.length - 1) return page;
+        return {
+          ...page,
+          data: page.data.slice(0, last + 1),
+          cursor: lastOfPage,
+          hasMore: true,
+        };
+      },
+    },
+  };
+}
 
 /** What the runtime logs when it leaves a stored heap for a full replay. */
 const DROPPED_FOR_REPLAY = 'ordered before the snapshot cursor';
@@ -50,8 +93,16 @@ afterEach(() => {
  * that payload and saved its heap.
  */
 async function snapshotBelowMarkedOutcome(
-  options: { cursorThrough?: number } = {}
+  options: {
+    cursorThrough?: number;
+    /**
+     * The run also awaits a stop hook, whose payload another writer commits
+     * right after the inbox payload.
+     */
+    stoppable?: boolean;
+  } = {}
 ) {
+  const workflowCode = workflowCodeFor(options.stoppable === true);
   vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   vi.stubEnv('WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED', '1');
@@ -74,21 +125,25 @@ async function snapshotBelowMarkedOutcome(
           event.correlationId === finishId &&
           event.eventType === 'step_completed'
         ) {
-          const registration = eventsOf(world, 'hook_created')[0];
-          assert(registration?.correlationId);
-          world.appendOutOfBand({
-            runId,
-            eventType: 'hook_received',
-            correlationId: registration.correlationId,
-            eventData: {
-              token: 'checkpoint-inbox',
-              payload: await dehydrateStepReturnValue(
-                'message',
-                runId,
-                undefined
-              ),
-            },
-          });
+          const tokens = ['checkpoint-inbox'];
+          if (options.stoppable) tokens.push('checkpoint-stop');
+          for (const [index, token] of tokens.entries()) {
+            const registration = eventsOf(world, 'hook_created')[index];
+            assert(registration?.correlationId);
+            world.appendOutOfBand({
+              runId,
+              eventType: 'hook_received',
+              correlationId: registration.correlationId,
+              eventData: {
+                token,
+                payload: await dehydrateStepReturnValue(
+                  'message',
+                  runId,
+                  undefined
+                ),
+              },
+            });
+          }
         }
       },
     },
@@ -143,11 +198,16 @@ async function snapshotBelowMarkedOutcome(
   };
   function install(
     history: Event[],
-    options: ConstructorParameters<typeof AppendOnlyWorld>[0] = {}
+    options: ConstructorParameters<typeof AppendOnlyWorld>[0] = {},
+    /** How the deliveries see the World, when not as it is. */
+    seenAs: (world: World) => World = (world) => world
   ) {
     const backing = new AppendOnlyWorld(options);
     backing.seedLog(run, history);
-    setWorld({ ...backing.asWorld(), experimental_snapshots: snapshots });
+    setWorld({
+      ...seenAs(backing.asWorld()),
+      experimental_snapshots: snapshots,
+    });
     return backing;
   }
   // A second delivery sees only the prefix. Its handoff can persist the
@@ -276,6 +336,34 @@ it('restoring a QuickJS snapshot whose heap ran ahead of its read cursor agrees 
   expect(logged(RESTORED)).toBe(0);
   dropSnapshot();
   const fromCold = await finish(install(history));
+  expect(fromCold).toBe(0);
+  expect(fromSnapshot).toBe(fromCold);
+});
+
+// @lat: [[testing#Testing#Speculative decisions#QuickJS snapshot restore across an empty page]]
+it('restoring a QuickJS snapshot reads past a page that holds nothing to a write that crosses its cursor', async () => {
+  const {
+    history,
+    prefix,
+    install,
+    finish,
+    dropSnapshot,
+    heapsLoaded,
+    logged,
+  } = await snapshotBelowMarkedOutcome({ stoppable: true });
+  // Above the stored heap the log holds the stop payload and then the marked
+  // outcome. The first page of a read ends at the stop payload, which alone
+  // would end the restored workflow after the inbox payload it counted.
+  const [stop, outcome, ...rest] = history.slice(prefix.length);
+  assert(stop?.eventType === 'hook_received');
+  assert(outcome?.eventType === 'step_completed' && rest.length === 0);
+  const paged = (world: World) => withEmptyPageAfter(world, stop.eventId);
+  const fromSnapshot = await finish(install(history, {}, paged));
+  expect(heapsLoaded()).toBe(1);
+  expect(logged(DROPPED_FOR_REPLAY)).toBe(1);
+  expect(logged(RESTORED)).toBe(0);
+  dropSnapshot();
+  const fromCold = await finish(install(history, {}, paged));
   expect(fromCold).toBe(0);
   expect(fromSnapshot).toBe(fromCold);
 });

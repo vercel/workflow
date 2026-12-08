@@ -114,9 +114,11 @@ The writer sends an outcome and the start decided from it in one batch only to a
 
 A step body starts while its creation is in flight, and the creation is then refused or loses its answer. The delivery logs which of the two happened, on both engines.
 
-A refusal says the attempt is not in the log. A lost answer says it may be, and the test checks that the start did commit ([[packages/core/src/runtime/spec9/step-executor.ts#warnBatchStartsNotConfirmed]], [[packages/core/src/runtime/spec9/in-band-writer.ts#isAnsweredRefusal]]). A start that commits, loses its answer and is refused when the writer sends it again is reported as a lost answer.
+A refusal says the attempt is not in the log. A lost answer says it may be, and the test checks that the start did commit ([[packages/core/src/runtime/spec9/step-executor.ts#BatchStartReports]], [[packages/core/src/runtime/spec9/in-band-writer.ts#isAnsweredRefusal]]). A start that commits, loses its answer and is refused when the writer sends it again is reported as a lost answer.
 
 Either line is logged only for an attempt that entered user code. An executor test refuses the optimistic start of a step whose stored input is the placeholder of an unserializable argument: the body never runs and nothing is reported.
+
+A batch can be refused while a body it started still reads its input. The report is kept and made when that body enters user code. One case refuses the start at once and checks that every run of the body without a start in the log is reported, and unit tests cover both orders.
 
 ### Rate limit call behind a refused outcome
 
@@ -145,6 +147,18 @@ A delivery saves a heap that consumed events above its read cursor, and a marked
 The save stores the heap with a cursor that covers every event it consumed, or not at all ([[packages/core/src/runtime/spec9/snapshot-position.ts#positionCoveringHeap]]), so the restore's check sees the mark reach below it.
 
 The save reads the log above the captured cursor without payloads, follows every continuation (a page may hold nothing while the log goes on), and stops at the first event the heap has not consumed. Unit tests cover each case with a paging World.
+
+### QuickJS snapshot restore across an empty page
+
+The log above a stored heap holds a payload that ends the workflow, then a marked outcome that crosses the heap's cursor. A read returns them on two pages with a page between that holds nothing and says more follows.
+
+The restore's read follows that page ([[packages/core/src/runtime/quickjs-delivery-shared.ts#logReadGoesOn]]), sees the mark and replays in full, so the run returns what a cold replay returns. A read that stopped at the empty page would restore the heap and end the run on the payload.
+
+### QuickJS log read across an empty page
+
+The QuickJS engine's log read follows a page that holds nothing and says more follows, and fails when such a page has no cursor or repeats one.
+
+Unit tests of [[packages/core/src/runtime/quickjs-delivery-shared.ts#listRunLogFrom]] with a paging World cover the three cases and a read that ends on an empty last page.
 
 ### QuickJS snapshot cursor after restore
 

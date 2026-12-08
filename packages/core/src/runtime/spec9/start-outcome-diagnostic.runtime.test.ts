@@ -6,6 +6,7 @@ import {
 import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import { runtimeLogger } from '../../logger.js';
 import { registerStepFunction } from '../../private.js';
+import { getStepMetadata } from '../../step/get-step-metadata.js';
 import {
   eventsOf,
   registerWorkflow,
@@ -23,9 +24,12 @@ vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 const UNAVAILABLE = 503;
 
 let bodies = 0;
+/** The step of each body that ran, in order. */
+let bodySteps: string[] = [];
 const bodyWaiters: Array<() => void> = [];
 registerStepFunction('start_outcome_increment', async (n: number) => {
   bodies++;
+  bodySteps.push(getStepMetadata().stepId);
   for (const wake of bodyWaiters.splice(0)) wake();
   return n + 1;
 });
@@ -71,10 +75,14 @@ describe.each([
     // The start commits and its answer is lost to an error the writer sends
     // the write again after. The World refuses the second attempt.
     { fault: 'unanswered, then refused when sent again' },
+    // The World refuses the start at once, so the refusal can reach the
+    // delivery while the body is still reading its input.
+    { fault: 'refused at once' },
   ] as const)('is reported as $fault', async ({ fault }) => {
     vi.stubEnv('VERCEL_URL', 'start-outcome.example.test');
     vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
     bodies = 0;
+    bodySteps = [];
     const warn = vi.spyOn(runtimeLogger, 'warn');
     const connectionReset = new Error('connection reset after commit');
     let faulted: string | undefined;
@@ -97,14 +105,14 @@ describe.each([
             throw new ThrottleError('too many requests');
           }
           if (!isSecondStart(data)) return;
-          await bodiesStarted(2);
-          if (fault !== 'refused') return;
+          if (fault !== 'refused at once') await bodiesStarted(2);
+          if (fault !== 'refused' && fault !== 'refused at once') return;
           faulted = data.correlationId;
           throw new EntityConflictError('step is not startable');
         },
         async afterCommit(committed) {
           const started = committed.find(isSecondStart);
-          if (fault === 'refused' || !started) return;
+          if (fault.startsWith('refused') || !started) return;
           faulted = started.correlationId;
           if (fault === 'unanswered') throw connectionReset;
           resent = 'due';
@@ -120,6 +128,18 @@ describe.each([
     if (fault === 'refused') {
       expect(startWarnings(warn)).toEqual({
         refused: [faulted],
+        unanswered: [],
+      });
+    } else if (fault === 'refused at once') {
+      // Whether the body entered user code under the refused start depends
+      // on when the refusal arrived. Each time it did, one run of the body
+      // has no start in the log, and each of those is reported.
+      const ran = bodySteps.filter((id) => id === faulted).length;
+      const started = eventsOf(world, 'step_started').filter(
+        (e) => e.correlationId === faulted
+      ).length;
+      expect(startWarnings(warn)).toEqual({
+        refused: Array.from({ length: ran - started }, () => faulted),
         unanswered: [],
       });
     } else {
