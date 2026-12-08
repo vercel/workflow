@@ -183,7 +183,7 @@ In `jwt` and `oidc` modes, every write RPC action (cancel, recreate, re-enqueue,
 
 Everything above applies to the [Postgres World](/worlds/postgres). This section covers what is specific to it.
 
-The Postgres World stores run data unencrypted unless you [add encryption](/worlds/postgres-encryption), so everyone the UI lets in reads it in the clear. With encryption, the UI decrypts only if its World module holds the key; see [Decide who can decrypt](/worlds/postgres-encryption#decide-who-can-decrypt).
+The Postgres World stores run data unencrypted unless you [enable encryption](/worlds/postgres-encryption), so everyone the UI lets in reads it in the clear. With encryption, the UI decrypts only if its server has `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`; see [Decide who can decrypt](/worlds/postgres-encryption#decide-who-can-decrypt).
 
 ### Running the server
 
@@ -200,6 +200,7 @@ node node_modules/@workflow/web/server.js
 
 - [`WORKFLOW_POSTGRES_SKIP_WORKERS=1`](/worlds/postgres#workflow_postgres_skip_workers) keeps the UI's process from claiming work; your application's processes run it.
 - Use the same [`WORKFLOW_POSTGRES_JOB_PREFIX`](/worlds/postgres#workflow_postgres_job_prefix) as your application, so the runs the UI wakes up or re-enqueues reach its workers.
+- With [encryption](/worlds/postgres-encryption), give the UI's process the same [`WORKFLOW_POSTGRES_ENCRYPTION_KEYS`](/worlds/postgres#workflow_postgres_encryption_keys) as your application to decrypt runs, or leave it unset to show run structure only.
 - The UI's process needs no [`WORKFLOW_POSTGRES_DEPLOYMENT_ID`](/worlds/postgres#workflow_postgres_deployment_id): a run it recreates keeps the deployment ID of the run it copies.
 - To mount the UI in your application instead, pass your World to `createWorkflowWebHandler({ world })`, for example when its pool authenticates with rotating credentials that `WORKFLOW_POSTGRES_URL` can't express.
 
