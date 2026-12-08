@@ -374,6 +374,7 @@ export function exceededMaxRetriesMessage(
 export async function failStepForExhaustedRetries(params: {
   createEvent: StepEventWriter;
   workflowRunId: string;
+  workflowName: string;
   stepId: string;
   stepName: string;
   attempt: number;
@@ -407,6 +408,7 @@ export async function failStepForExhaustedRetries(params: {
       correlationId: params.stepId,
       eventData: {
         stepName: params.stepName,
+        workflowName: params.workflowName,
         attempt: params.attempt,
         error: await dehydrateStepError(
           new FatalError(message),
@@ -435,6 +437,7 @@ export async function failStepForExhaustedRetries(params: {
 export async function failStepForExhaustedDeliveries(params: {
   createEvent: StepEventWriter;
   workflowRunId: string;
+  workflowName: string;
   stepId: string;
   stepName: string;
   attempt: number;
@@ -467,6 +470,7 @@ export async function failStepForExhaustedDeliveries(params: {
       correlationId: params.stepId,
       eventData: {
         stepName: params.stepName,
+        workflowName: params.workflowName,
         attempt: params.attempt,
         error: await dehydrateStepError(
           new FatalError(message),
@@ -587,6 +591,7 @@ export async function executeStep(
             correlationId: stepId,
             eventData: {
               stepName,
+              workflowName,
               attempt,
               error: await dehydrateStepError(
                 new FatalError(errorMessage),
@@ -625,6 +630,7 @@ export async function executeStep(
       return await failStepForExhaustedRetries({
         createEvent,
         workflowRunId,
+        workflowName,
         stepId,
         stepName,
         attempt,
@@ -1204,6 +1210,7 @@ export async function executeStep(
               correlationId: stepId,
               eventData: {
                 stepName,
+                workflowName,
                 attempt,
                 error: await dehydrateFailure(error, fallback),
                 ...latencyEventData,

@@ -72,6 +72,7 @@
     "@types/node": "catalog:",
     "@types/pg": "8.23.1",
     "@vercel/queue": "catalog:",
+    "@workflow/core": "workspace:*",
     "@workflow/errors": "workspace:*",
     "@workflow/tsconfig": "workspace:*",
     "@workflow/world-testing": "workspace:*",

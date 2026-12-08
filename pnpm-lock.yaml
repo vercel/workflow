@@ -1545,6 +1545,9 @@ importers:
       '@vercel/queue':
         specifier: 'catalog:'
         version: 0.11.1(@opentelemetry/api@1.9.1)
+      '@workflow/core':
+        specifier: workspace:*
+        version: link:../core
       '@workflow/tsconfig':
         specifier: workspace:*
         version: link:../tsconfig

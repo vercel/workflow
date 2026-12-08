@@ -735,15 +735,31 @@ export async function createWorkflowRunEventBatch(
       { status: 400 }
     );
   }
-  const inputs = events.map(
+  const frames = events.map((request) => ({
+    request,
+    ...splitEventDataForV4(request.event),
+  }));
+  // The backend stores a frame's payload under the run's workflow name, and
+  // for a batch it takes that name from the frames alone, read in order: it
+  // refuses a payload frame (400 `v4-missing-workflow-name`) unless that
+  // frame or one before it names the workflow. A batch is one run's, so a
+  // payload frame that does not name the workflow takes the name of any frame
+  // that does, and the batch is accepted whatever order its events are in.
+  const batchWorkflowName = frames.find(
+    ({ meta }) => meta.workflowName !== undefined
+  )?.meta.workflowName;
+  const inputs = frames.map(
     ({
-      event,
-      occurredAt,
-      consumedThrough,
-      computeInstanceId,
-      stepCreatedAt,
+      request: {
+        event,
+        occurredAt,
+        consumedThrough,
+        computeInstanceId,
+        stepCreatedAt,
+      },
+      payload,
+      meta,
     }) => {
-      const { payload, meta } = splitEventDataForV4(event);
       return {
         runId,
         eventType: event.eventType,
@@ -779,6 +795,11 @@ export async function createWorkflowRunEventBatch(
           : {}),
         payload,
         ...meta,
+        ...(payload !== undefined &&
+        meta.workflowName === undefined &&
+        batchWorkflowName !== undefined
+          ? { workflowName: batchWorkflowName }
+          : {}),
         // The batch is one fenced allocation: the backend requires every frame
         // to carry the same fence. Spread after `meta` so nothing derived from
         // the event data can override it.

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import {
+  FatalError,
   InBandSupersededError,
   RetryableError,
   WorkflowWorldError,
@@ -123,6 +124,21 @@ const sequential = `const inc = ${step};
     let n = 0;
     for (let i = 0; i < steps; i++) n = await inc(n);
     return n;
+  }${registerWorkflow()}`;
+
+registerStepFunction('ra_fatal', async () => {
+  throw new FatalError('declined');
+});
+// A step that fails at once, then a step the workflow runs once it caught
+// the failure.
+const failThenContinue = `const fail = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("ra_fatal");
+  const inc = ${step};
+  async function workflow() {
+    try {
+      await fail();
+    } catch {
+      return await inc(0);
+    }
   }${registerWorkflow()}`;
 
 // An open hook nobody awaits until the loop is done.
@@ -604,6 +620,58 @@ describe.each([
     // The log a cold replay reads decides the same way.
     const cold = await coldReplay(world, sequential);
     expect(cold.result).toBe(STEPS);
+  });
+
+  it("names the workflow on a step_failed batched with the next step's creation", async () => {
+    // world-vercel stores a payload under the run's workflow name, and takes
+    // the name of a batch from its events alone: a step_failed that does not
+    // carry it is refused, the delivery fails, and the redelivery runs the
+    // failed step's body again.
+    const batched: { eventType: string; workflowName: unknown }[] = [];
+    const { world } = await run(failThenContinue, [], {
+      beforeCreate: async (data, _params, source) => {
+        if (source?.batch) {
+          batched.push({
+            eventType: data.eventType,
+            workflowName: data.eventData?.workflowName,
+          });
+        }
+        if (
+          data.eventType !== 'step_started' ||
+          data.eventData?.stepName !== 'ra_fatal'
+        ) {
+          return;
+        }
+        // Hold the failing step's creation until the next step's body runs,
+        // so its failure and the next step's creation queue behind it
+        // however slow the machine is. Bounded, so a runtime that stops
+        // running ahead fails the assertions below instead of hanging.
+        const deadline = Date.now() + 2000;
+        while (bodiesStarted < 1 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        // A started body's creation reaches the writer a few ticks earlier
+        // or later.
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      },
+    });
+    await world.runUntilIdle();
+
+    expect(await runResult(world)).toBe(1);
+    expect(world.deliveries).toHaveLength(1);
+    // The failure leads the batch that carries the next step's creation.
+    expect(
+      world.batches.some((batch) => {
+        const failure = batch.indexOf('step_failed');
+        return failure !== -1 && batch.indexOf('step_started', failure) !== -1;
+      })
+    ).toBe(true);
+    const failures = batched.filter((e) => e.eventType === 'step_failed');
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.workflowName).toBe(
+      dataOf(world.events[0]!)?.workflowName
+    );
+    expect(failures[0]?.workflowName).toEqual(expect.any(String));
   });
 
   it('starts a step that allows no retries only once its step_started committed', async () => {

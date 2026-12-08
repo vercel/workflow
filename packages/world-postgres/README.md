@@ -79,15 +79,45 @@ network edge rather than inside the application:
 
 ### Data at rest
 
-This World does not currently implement `getEncryptionKeyForRun()`, so it does
-not participate in Workflow's
-[end-to-end encryption](https://workflow-sdk.dev/docs/how-it-works/encryption):
-workflow and step inputs and return values, hook payloads and metadata, and
-stream chunks are all stored in your database in readable form. A World derived
-from this one can opt in by implementing that single method (see
-[Custom World implementations](https://workflow-sdk.dev/docs/how-it-works/encryption#custom-world-implementations)),
-which is the recommended route if your workflows carry sensitive data. Until
-then, protect the database, its credentials, and its backups accordingly.
+Without encryption keys, workflow and step inputs and return values, hook
+payloads and metadata, and stream chunks are stored in your database in
+readable form, so protect the database, its credentials, and its backups
+accordingly.
+
+To store them encrypted with Workflow's
+[end-to-end encryption](https://workflow-sdk.dev/docs/how-it-works/encryption),
+set `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` (or the `encryptionKeys` option) to a
+JSON list of root keys, each with the run creation time from which it applies
+(an ISO 8601 time with `Z` or a UTC offset):
+
+```bash
+# Generate a root key with: openssl rand -base64 32
+export WORKFLOW_POSTGRES_ENCRYPTION_KEYS='[{ "id": "k1", "from": "2027-01-15T00:00:00Z", "key": "<base64 root key>" }]'
+```
+
+- **Per-run keys.** Each run derives its own AES-256 key from the root key with
+  HKDF-SHA256 and the run ID, so every process derives the same key without I/O.
+- **Cutoffs.** A run uses the newest entry whose `from` is at or before the
+  creation time in its run ID. Runs created before the oldest entry stay
+  unencrypted, and an entry with `"key": null` stores the runs in its window
+  unencrypted. Rotate by adding an entry; remove an entry only when you no
+  longer need to read the runs created in its window.
+- **Rollout.** A process without the list still starts, and fails any
+  encrypted run it picks up, so set each new entry's `from` to a time after
+  every process sharing the database has loaded it, such as a day after the
+  deploy.
+- **Moving off a wrapper module.** A World module that adds
+  `getEncryptionKeyForRun()` with the same HKDF derivation can be replaced by
+  this list without losing access to existing runs. Rename its variable to
+  `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`, and give every `from` a `Z` or UTC
+  offset: a time without one stops the World from starting.
+- **Every process needs the list,** including the
+  [CLI](https://workflow-sdk.dev/docs/observability) and the web UI when they
+  should decrypt. `createWorld()` throws on a malformed list.
+
+For another key scheme, such as a root key unwrapped through a KMS, pass a
+`getEncryptionKeyForRun(runId, context)` function to `createWorld()` instead.
+It returns a run's 32-byte key, or `undefined` to store the run unencrypted.
 
 ### The web UI
 
@@ -155,6 +185,10 @@ export WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN="1"
 # Optional: Maximum Hook minimum retention in days (default: 30)
 export WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS="30"
 
+# Optional: Root keys for end-to-end encryption of workflow payloads
+# (default: unset, payloads are stored unencrypted; see "Data at rest")
+export WORKFLOW_POSTGRES_ENCRYPTION_KEYS='[{ "id": "k1", "from": "2027-01-15T00:00:00Z", "key": "<base64 root key>" }]'
+
 # Optional: Seconds a running delivery's job lock may go unrenewed before
 # another process redelivers the job (default: unset, which releases only
 # spec 9 run-lease jobs of renewing holders after 300s; 30 is a good value
@@ -221,10 +255,12 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | `pool`             | `pg.Pool` | Not applicable                                                                         | Optional. When set, used for Drizzle, Graphile Worker, and stream writes. `world.close()` does not end it, and the World adds no `'error'` listeners to it (see above). |
 | `jobPrefix`        | `string`  | `process.env.WORKFLOW_POSTGRES_JOB_PREFIX` or `'workflow_'`                            | Optional prefix for queue job names. Use a distinct prefix per application sharing a database. |
 | `deploymentId`     | `string`  | `process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID`                                           | Pins each run to the deployment that started it: each deployment claims and recovers only its own runs, and messages for another deployment's runs are routed to it. |
-| `queueConcurrency` | `number`  | `50`                                                                                   | Number of concurrent active step executions per process. A parent workflow awaiting `returnValue` of a child it started suspends on a system hook and holds no slot, but a `returnValue` polled inside a step holds one until the child run terminates, so cover the peak number of those in flight. |
-| `pollInterval`     | `number`  | `500`                                                                                  | Milliseconds between idle job fetches per worker. |
-| `applicationManagedShutdown` | `boolean` | `false`; `WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN=1` enables it for the default package configuration | Whether the application coordinates shutdown and awaits `world.close()` instead of Graphile Worker responding automatically. |
-| `skipWorkers` | `boolean` | `false`; `WORKFLOW_POSTGRES_SKIP_WORKERS=1` enables it for the default package configuration | Run no workers in this process: it can start, resume, cancel and read runs, but claims no jobs and doesn't recover interrupted runs at startup. Its runs execute on processes with workers on the same database, `jobPrefix` and `deploymentId` (when one is set); a run this process created but didn't enqueue is recovered the next time one of them starts. |
+| `queueConcurrency` | `number`  | `process.env.WORKFLOW_POSTGRES_WORKER_CONCURRENCY` or `50`                             | Number of concurrent active step executions per process. A parent workflow awaiting `returnValue` of a child it started suspends on a system hook and holds no slot, but a `returnValue` polled inside a step holds one until the child run terminates, so cover the peak number of those in flight. |
+| `pollInterval`     | `number`  | `process.env.WORKFLOW_POSTGRES_POLL_INTERVAL_MS` or `500`                              | Milliseconds between idle job fetches per worker. |
+| `applicationManagedShutdown` | `boolean` | `WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN=1`, otherwise `false` | Whether the application coordinates shutdown and awaits `world.close()` instead of Graphile Worker responding automatically. |
+| `skipWorkers` | `boolean` | `WORKFLOW_POSTGRES_SKIP_WORKERS=1`, otherwise `false` | Run no workers in this process: it can start, resume, cancel and read runs, but claims no jobs and doesn't recover interrupted runs at startup. Its runs execute on processes with workers on the same database, `jobPrefix` and `deploymentId` (when one is set); a run this process created but didn't enqueue is recovered the next time one of them starts. |
+| `encryptionKeys` | `{ id: string; from: string \| Date \| number; key: string \| Uint8Array \| null }[]` | `process.env.WORKFLOW_POSTGRES_ENCRYPTION_KEYS`, or unset: no encryption | Root keys for end-to-end encryption. Each run uses the newest entry whose `from` is at or before its creation time and derives its own key with HKDF; runs created before the oldest entry, or under a `null` key, are stored unencrypted. See [Data at rest](#data-at-rest). |
+| `getEncryptionKeyForRun` | `(runId: string, context?: { deploymentId?: string }) => Promise<Uint8Array \| undefined>` | Not applicable | Resolves a run's 32-byte key for key schemes `encryptionKeys` doesn't cover. Every process must return the same key for a run. Can't be combined with `encryptionKeys` or `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`. |
 | `jobLockStaleSeconds` | `number` | `process.env.WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`, or unset: renew every delivery and release only spec 9 run-lease jobs of renewing holders after 300 s | Seconds a running delivery's job lock may go unrenewed before another process redelivers any of this World's jobs. `0` turns renewal and the release of stale locks off. `30` is a good value when more than one process shares the database. See [Crash recovery](#crash-recovery). |
 | `dataRetentionDays` | `number` | `process.env.WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`, or unset: kept | Days after a run finishes until its data is deleted. See [Data retention](#data-retention). |
 | `metadataRetentionDays` | `number` | `process.env.WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`, or unset: kept | Days after a run finishes until the run and all its rows are deleted. See [Data retention](#data-retention). |
@@ -243,11 +279,12 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | `WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN` | Set to `1` when the application coordinates shutdown and awaits `world.close()` | unset (`false`) |
 | `WORKFLOW_POSTGRES_SKIP_WORKERS` | Set to `1` to run no workers in this process: it sends work, which processes with workers on the same database, job prefix and deployment ID execute | unset (`false`) |
 | `WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS` | Maximum Hook minimum retention in days | `30` |
+| `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` | JSON list of `{ "id", "from", "key" }` root keys (base64, 32 bytes) for end-to-end encryption; see [Data at rest](#data-at-rest) | unset (no encryption) |
 | `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS` | Seconds a running delivery's job lock may go unrenewed before another process redelivers the job; `0` disables | unset: 300 s, spec 9 run-lease jobs only |
 | `WORKFLOW_POSTGRES_DATA_RETENTION_DAYS` | Days after a run finishes until its data is deleted; the run is kept and reads back as expired | unset (kept) |
 | `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS` | Days after a run finishes until the run and all its rows are deleted | unset (kept) |
 
-When `pool` is omitted, `maxPoolSize` precedence is: `createWorld({ maxPoolSize })`, then `WORKFLOW_POSTGRES_MAX_POOL_SIZE`, then the `pg.Pool` default.
+Every option you leave out of `createWorld()` falls back to its environment variable, and an option you pass wins over it, so a module that passes only `getEncryptionKeyForRun` keeps the deployment's job prefix, deployment ID and `WORKFLOW_POSTGRES_SKIP_WORKERS`. When `pool` is omitted, `maxPoolSize` precedence is: `createWorld({ maxPoolSize })`, then `WORKFLOW_POSTGRES_MAX_POOL_SIZE`, then the `pg.Pool` default.
 
 For higher worker concurrency, Graphile Worker recommends setting `maxPoolSize` to `10` or `queueConcurrency + 2`, whichever is larger.
 
