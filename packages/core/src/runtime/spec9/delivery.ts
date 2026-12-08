@@ -23,7 +23,7 @@ import {
   WorkflowRuntimeError,
   WorkflowWorldError,
 } from '@workflow/errors';
-import { once } from '@workflow/utils';
+import { once, timerDelayMs } from '@workflow/utils';
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type CreateEventParams,
@@ -70,7 +70,6 @@ import {
   getErrorMessage,
   getErrorName,
   getErrorStack,
-  MAX_TIMER_MS,
   normalizeSyncError,
   normalizeUnknownError,
 } from '../../types.js';
@@ -2576,10 +2575,7 @@ async function runDelivery(
       const delayMs =
         timer.nextTimerAtMs === undefined
           ? undefined
-          : Math.min(
-              Math.max(0, timer.nextTimerAtMs - Date.now()),
-              MAX_TIMER_MS
-            );
+          : timerDelayMs(timer.nextTimerAtMs - Date.now());
       let handle: ReturnType<typeof setTimeout> | undefined;
       await new Promise<void>((resolve) => {
         progressWaiter = resolve;
@@ -3447,7 +3443,7 @@ async function runDelivery(
           await Promise.race([
             waitForProgress(),
             new Promise<void>((resolve) => {
-              handle = setTimeout(resolve, remainingMs);
+              handle = setTimeout(resolve, timerDelayMs(remainingMs));
             }),
           ]);
           clearTimeout(handle);
@@ -3538,7 +3534,7 @@ async function runDelivery(
           await Promise.race([
             waitForProgress(),
             new Promise<void>((resolve) => {
-              handle = setTimeout(resolve, remainingMs);
+              handle = setTimeout(resolve, timerDelayMs(remainingMs));
             }),
           ]);
           clearTimeout(handle);

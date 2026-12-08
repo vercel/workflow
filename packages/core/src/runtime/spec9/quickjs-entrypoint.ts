@@ -26,6 +26,7 @@ import {
   WorkflowRuntimeError,
 } from '@workflow/errors';
 
+import { timerDelayMs } from '@workflow/utils';
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type CreateEventParams,
@@ -62,7 +63,6 @@ import {
 import { remapErrorStack, stripInlineSourceMap } from '../../source-map.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { serializeTraceCarrier, trace } from '../../telemetry.js';
-import { MAX_TIMER_MS } from '../../types.js';
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import {
@@ -2842,7 +2842,7 @@ async function runQuickJSDelivery(
       if (dueMs !== undefined) {
         handle = progressTimer = setTimeout(
           resolve,
-          Math.min(Math.max(0, dueMs - Date.now()), MAX_TIMER_MS)
+          timerDelayMs(dueMs - Date.now())
         );
       }
     });
@@ -3073,7 +3073,7 @@ async function runQuickJSDelivery(
         await Promise.race([
           waitForInlineProgress(pendingOperations),
           new Promise<void>((resolve) => {
-            handle = setTimeout(resolve, untilMs - Date.now());
+            handle = setTimeout(resolve, timerDelayMs(untilMs - Date.now()));
           }),
         ]);
         clearTimeout(handle);
