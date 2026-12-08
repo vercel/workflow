@@ -308,6 +308,13 @@ export function getCommonReducers(
         reduced.conflictingRunId = conflictingRunId;
       }
       if (readProperty(value, 'kind') === 'start') reduced.kind = 'start';
+      const forceRefusedReason = readProperty(value, 'forceRefusedReason');
+      if (
+        forceRefusedReason === 'victim-spec-version' ||
+        forceRefusedReason === 'owner-mismatch'
+      ) {
+        reduced.forceRefusedReason = forceRefusedReason;
+      }
       return reduced;
     },
     HookForceClaimedError: (value) => {
@@ -561,8 +568,15 @@ export function getCommonRevivers(
       const error = new Ctor(
         value.token,
         value.conflictingRunId,
-        value.kind === 'start' ? { kind: 'start' } : undefined
+        value.kind === 'start'
+          ? { kind: 'start' }
+          : value.forceRefusedReason !== undefined
+            ? { forceRefusedReason: value.forceRefusedReason }
+            : undefined
       );
+      // A declined forced creation's message names the run it expected,
+      // which the constructor arguments do not carry.
+      if (value.forceRefusedReason !== undefined) error.message = value.message;
       if (value.stack !== undefined) error.stack = value.stack;
       if ('cause' in value) {
         (error as Error & { cause?: unknown }).cause = value.cause;

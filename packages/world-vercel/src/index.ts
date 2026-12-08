@@ -124,6 +124,9 @@ export function createWorld(config?: APIConfig): World {
       // a forced creation is answered with `hook_conflict`, which the
       // runtime reports as an unsupported-World failure rather than a win.
       hookForceClaim: true,
+      // Not `hookForceClaimFromRun`: the takeover is not conditioned on the
+      // token's holder here, so `createHook()` refuses `fromRunId` up front
+      // and the event encoder refuses a `force` object.
       // Stored with the run (inline, or behind `uploadDynamicWorkflowCode`
       // for large definitions). The server refuses a dynamic `run_created`
       // for a project outside its rollout, so `start()` fails at the write.

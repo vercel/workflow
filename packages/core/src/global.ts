@@ -41,6 +41,11 @@ export interface HookInvocationQueueItem {
   tokenRetentionUntil?: Date;
   /** `createHook({ experimental_force })`: take the token over if held. */
   force?: boolean;
+  /**
+   * `createHook({ experimental_force: { fromRunId } })`: take the token over
+   * only from this run. Set only with `force`.
+   */
+  forceFromRunId?: string;
   metadata?: Serializable;
   hasCreatedEvent?: boolean;
   /**

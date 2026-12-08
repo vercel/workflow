@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { CreateEventSchema, EventSchema } from './events';
+import {
+  CreateEventSchema,
+  EventSchema,
+  hookForceFromRunId,
+  isForcedHookCreation,
+} from './events';
 
 describe('dynamic workflow code storage shape', () => {
   const inline = new Uint8Array([1, 2, 3]);
@@ -72,6 +77,33 @@ describe('hook_created token retention', () => {
         new Date('2026-08-01T00:00:00.000Z')
       );
     }
+  });
+});
+
+describe('hook_created force', () => {
+  const parse = (force: unknown) =>
+    CreateEventSchema.safeParse({
+      eventType: 'hook_created',
+      correlationId: 'hook_1',
+      specVersion: 8,
+      eventData: { token: 'order:123', force },
+    });
+
+  it.each([true, false, { fromRunId: 'wrun_1' }])('accepts %j', (force) => {
+    expect(parse(force).success).toBe(true);
+  });
+
+  it.each([{ fromRunId: '' }, {}, 'wrun_1'])('rejects %j', (force) => {
+    expect(parse(force).success).toBe(false);
+  });
+
+  it('reads both forms', () => {
+    expect(isForcedHookCreation(true)).toBe(true);
+    expect(isForcedHookCreation({ fromRunId: 'wrun_1' })).toBe(true);
+    expect(isForcedHookCreation(false)).toBe(false);
+    expect(isForcedHookCreation(undefined)).toBe(false);
+    expect(hookForceFromRunId({ fromRunId: 'wrun_1' })).toBe('wrun_1');
+    expect(hookForceFromRunId(true)).toBeUndefined();
   });
 });
 

@@ -173,4 +173,193 @@ describe('local World hook force-claim', () => {
       hookId: victimHook.hookId,
     });
   });
+
+  describe('experimental_force: { fromRunId }', () => {
+    const guarded = (
+      runId: string,
+      correlationId: string,
+      token: string,
+      fromRunId: string
+    ) =>
+      storage.events.create(runId, {
+        eventType: 'hook_created',
+        specVersion: SPEC_VERSION_CURRENT,
+        correlationId,
+        eventData: { token, force: { fromRunId } },
+      });
+
+    it('takes the token from the named run while it holds it', async () => {
+      const token = 'session:handoff';
+      const source = await runningRun('source');
+      const sourceHook = await createHook(storage, source, {
+        hookId: 'hook_source',
+        token,
+      });
+      const successor = await runningRun('successor');
+
+      const result = await guarded(successor, 'hook_successor', token, source);
+
+      expect(result.event.eventType).toBe('hook_created');
+      expect(result.hook?.claimedFrom).toMatchObject({
+        runId: source,
+        hookId: sourceHook.hookId,
+        workflowName: 'source',
+      });
+      expect((await storage.hooks.getByToken(token)).runId).toBe(successor);
+      expect(await eventTypes(source)).toEqual([
+        'run_created',
+        'run_started',
+        'hook_created',
+        'hook_disposed',
+      ]);
+    });
+
+    it('a delayed claim does not take a token that has moved to an unrelated run', async () => {
+      // The successor checked that the source held the token, then its
+      // claim was held up (429 retries). Meanwhile the source ended, which
+      // released the token, and a fresh run took it.
+      const token = 'session:moved';
+      const source = await runningRun('source');
+      await createHook(storage, source, { hookId: 'hook_source', token });
+      const successor = await runningRun('successor');
+      await updateRun(storage, source, 'run_completed', {
+        result: new Uint8Array(),
+      });
+      const unrelated = await runningRun('unrelated');
+      const unrelatedHook = await createHook(storage, unrelated, {
+        hookId: 'hook_unrelated',
+        token,
+      });
+
+      const result = await guarded(successor, 'hook_successor', token, source);
+
+      expect(result.event.eventType).toBe('hook_conflict');
+      expect(result.event.eventData).toEqual({
+        token,
+        conflictingRunId: unrelated,
+        forceRefusedReason: 'owner-mismatch',
+      });
+      expect(result.hook).toBeUndefined();
+      // The unrelated run keeps the token and hears nothing.
+      const owner = await storage.hooks.getByToken(token);
+      expect(owner).toMatchObject({
+        runId: unrelated,
+        hookId: unrelatedHook.hookId,
+      });
+      expect(owner.claimedFrom).toBeUndefined();
+      expect(await eventTypes(unrelated)).toEqual([
+        'run_created',
+        'run_started',
+        'hook_created',
+      ]);
+    });
+
+    it('does not claim a token that no run holds any more', async () => {
+      const token = 'session:ended';
+      const source = await runningRun('source');
+      await createHook(storage, source, { hookId: 'hook_source', token });
+      const successor = await runningRun('successor');
+      await updateRun(storage, source, 'run_completed', {
+        result: new Uint8Array(),
+      });
+
+      const result = await guarded(successor, 'hook_successor', token, source);
+
+      expect(result.event.eventType).toBe('hook_conflict');
+      expect(result.event.eventData).toEqual({
+        token,
+        forceRefusedReason: 'owner-mismatch',
+      });
+      await expect(storage.hooks.getByToken(token)).rejects.toThrow();
+    });
+
+    it('takes a token the named run retains after it finished', async () => {
+      const token = 'session:retained';
+      const source = await runningRun('source');
+      const sourceHook = await createHook(storage, source, {
+        hookId: 'hook_source',
+        token,
+        tokenRetentionUntil: new Date(Date.now() + 60 * 60 * 1000),
+      });
+      await updateRun(storage, source, 'run_completed', {
+        result: new Uint8Array(),
+      });
+      const successor = await runningRun('successor');
+
+      const result = await guarded(successor, 'hook_successor', token, source);
+
+      expect(result.event.eventType).toBe('hook_created');
+      // A finished run has nothing to wake.
+      expect(result.hook?.claimedFrom).toEqual({
+        runId: source,
+        hookId: sourceHook.hookId,
+      });
+    });
+
+    it('treats a retry of a committed claim as the duplicate it is', async () => {
+      const token = 'session:retry';
+      const source = await runningRun('source');
+      await createHook(storage, source, { hookId: 'hook_source', token });
+      const successor = await runningRun('successor');
+      await guarded(successor, 'hook_successor', token, source);
+
+      // The token is no longer the source's, but it is this hook's.
+      await expect(
+        guarded(successor, 'hook_successor', token, source)
+      ).rejects.toThrow(/already created/);
+      expect((await storage.hooks.getByToken(token)).runId).toBe(successor);
+      expect(await eventTypes(successor)).toEqual([
+        'run_created',
+        'run_started',
+        'hook_created',
+      ]);
+    });
+
+    it('still declines a running victim below the force-claim spec version', async () => {
+      const token = 'session:legacy';
+      const source = await runningRun(
+        'legacy-source',
+        SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM - 1
+      );
+      await createHook(storage, source, { hookId: 'hook_source', token });
+      const successor = await runningRun('successor');
+
+      const result = await guarded(successor, 'hook_successor', token, source);
+
+      expect(result.event.eventData).toMatchObject({
+        conflictingRunId: source,
+        forceRefusedReason: 'victim-spec-version',
+      });
+    });
+
+    it('several guarded claimers racing for one handoff leave one owner and refuse the rest', async () => {
+      const token = 'session:race';
+      const source = await runningRun('source');
+      await createHook(storage, source, { hookId: 'hook_source', token });
+      const claimers = await Promise.all(
+        [1, 2, 3, 4].map((n) => runningRun(`claimer-${n}`))
+      );
+
+      const results = await Promise.all(
+        claimers.map((runId, i) =>
+          guarded(runId, `hook_claimer_${i + 1}`, token, source)
+        )
+      );
+
+      const winners = results.filter(
+        (r) => r.event.eventType === 'hook_created'
+      );
+      expect(winners).toHaveLength(1);
+      const owner = await storage.hooks.getByToken(token);
+      expect(owner.claimedFrom?.runId).toBe(source);
+      for (const result of results) {
+        if (result.event.eventType === 'hook_created') continue;
+        expect(result.event.eventData).toEqual({
+          token,
+          conflictingRunId: owner.runId,
+          forceRefusedReason: 'owner-mismatch',
+        });
+      }
+    });
+  });
 });

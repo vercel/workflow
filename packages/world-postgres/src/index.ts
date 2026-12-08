@@ -181,6 +181,9 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     // `hook_disposed{forceClaimedBy}` and creates the claimer's hook; see
     // the hook_created branch of storage.ts.
     hookForceClaim: true,
+    // `experimental_force: { fromRunId }`: the takeover transaction checks
+    // the token's holder under its row lock before taking it.
+    hookForceClaimFromRun: true,
     // A single-orchestrator run's orchestrator deliveries take one run
     // delivery lease (see run-lease.ts), and the events storage fences
     // in-band writes and stores them at their `occurredAt` (see

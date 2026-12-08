@@ -101,6 +101,8 @@ export interface SerializableSpecial {
     conflictingRunId?: string;
     /** `'start'` for a refused `start({ hook })`; rebuilds its wording. */
     kind?: 'start';
+    /** Why a forced creation was declined; its message is kept as sent. */
+    forceRefusedReason?: 'victim-spec-version' | 'owner-mismatch';
   };
   HookForceClaimedError: {
     message: string;

@@ -495,4 +495,165 @@ describe('hook token claims across concurrent runs (world-postgres)', () => {
       await gatedPool.end();
     }
   });
+
+  // `force: { fromRunId }`: the takeover is conditional on the named run
+  // holding the token when the takeover transaction locks it.
+  describe('forced claims guarded by fromRunId', () => {
+    const guardedClaim = (
+      storage: ReturnType<typeof createEventsStorage>,
+      runId: string,
+      token: string,
+      fromRunId: string,
+      mode: Mode = {},
+      correlationId = `hook_${ulid()}`
+    ) =>
+      storage.create(
+        runId,
+        event('hook_created', {
+          specVersion: specOf(mode),
+          correlationId,
+          eventData: { token, force: { fromRunId } },
+        }),
+        inBandAt(mode, IN_BAND_SEQ_AT_RUN_CREATION + 1)
+      );
+    const complete = (runId: string) =>
+      events.create(
+        runId,
+        event('run_completed', { eventData: { output: new Uint8Array([2]) } })
+      );
+
+    for (const fenced of [false, true]) {
+      test(`takes the token from the named run while it holds it${fenced ? ' (fenced)' : ''}`, async () => {
+        const mode = { fenced };
+        const token = `guard-take-${ulid()}`;
+        const source = await holdToken(token, mode);
+        const successor = await runningRun(mode);
+
+        const result = await guardedClaim(
+          events,
+          successor,
+          token,
+          source,
+          mode
+        );
+
+        expect(result.event?.eventType).toBe('hook_created');
+        expect(forceClaimedFrom(result)).toBe(source);
+        expect((await hookRows(token)).map((r) => r.run_id)).toEqual([
+          successor,
+        ]);
+        expect((await takenBy([source])).get(source)).toBe(successor);
+      });
+    }
+
+    test('a delayed claim does not take a token that has moved to an unrelated run', async () => {
+      const token = `guard-moved-${ulid()}`;
+      const source = await holdToken(token);
+      const successor = await runningRun();
+      // The source ends and releases the token; an unrelated run takes it
+      // before the successor's delayed claim arrives.
+      await complete(source);
+      const unrelated = await holdToken(token);
+
+      const result = await guardedClaim(events, successor, token, source);
+
+      expect(result.event?.eventType).toBe('hook_conflict');
+      expect(result.event?.eventData).toEqual({
+        token,
+        conflictingRunId: unrelated,
+        forceRefusedReason: 'owner-mismatch',
+      });
+      expect(result.hook).toBeUndefined();
+      expect((await hookRows(token)).map((r) => r.run_id)).toEqual([unrelated]);
+      expect((await takenBy([unrelated])).size).toBe(0);
+    });
+
+    test('does not claim a token no run holds any more', async () => {
+      const token = `guard-released-${ulid()}`;
+      const source = await holdToken(token);
+      const successor = await runningRun();
+      await complete(source);
+
+      const result = await guardedClaim(events, successor, token, source);
+
+      expect(result.event?.eventData).toEqual({
+        token,
+        forceRefusedReason: 'owner-mismatch',
+      });
+      expect(await hookRows(token)).toEqual([]);
+    });
+
+    test('takes a token the named run retains after it finished', async () => {
+      const token = `guard-retained-${ulid()}`;
+      const source = await runningRun();
+      await events.create(
+        source,
+        event('hook_created', {
+          correlationId: `hook_${ulid()}`,
+          eventData: {
+            token,
+            tokenRetentionUntil: new Date(Date.now() + 60 * 60 * 1000),
+          },
+        })
+      );
+      await complete(source);
+      const successor = await runningRun();
+
+      const result = await guardedClaim(events, successor, token, source);
+
+      expect(result.event?.eventType).toBe('hook_created');
+      expect(forceClaimedFrom(result)).toBe(source);
+    });
+
+    test('a retry of a committed guarded claim is reported as a duplicate, not a mismatch', async () => {
+      const token = `guard-retry-${ulid()}`;
+      const source = await holdToken(token);
+      const successor = await runningRun();
+      const correlationId = `hook_${ulid()}`;
+      await guardedClaim(events, successor, token, source, {}, correlationId);
+
+      await expect(
+        guardedClaim(events, successor, token, source, {}, correlationId)
+      ).rejects.toThrow();
+      expect((await hookRows(token)).map((r) => r.run_id)).toEqual([successor]);
+    });
+
+    for (const fenced of [false, true]) {
+      test(`guarded claims racing for one handoff leave one owner and refuse the rest${fenced ? ' (fenced)' : ''}`, async () => {
+        const mode = { fenced };
+        for (let round = 0; round < ROUNDS; round++) {
+          const token = `guard-race-${ulid()}`;
+          const source = await holdToken(token, mode);
+          const runIds = await Promise.all(
+            Array.from({ length: CLAIMANTS }, () => runningRun(mode))
+          );
+
+          const results = await Promise.all(
+            runIds.map((runId, i) =>
+              guardedClaim(claimantEvents[i], runId, token, source, mode)
+            )
+          );
+
+          const created = results.filter(
+            (r) => r.event?.eventType === 'hook_created'
+          );
+          expect(created).toHaveLength(1);
+          const rows = await hookRows(token);
+          expect(rows).toHaveLength(1);
+          expect(created[0].event?.runId).toBe(rows[0].run_id);
+          expect(forceClaimedFrom(created[0])).toBe(source);
+          for (const r of results) {
+            if (r === created[0]) continue;
+            expect(r.event?.eventType).toBe('hook_conflict');
+            expect(r.event?.eventData).toEqual({
+              token,
+              conflictingRunId: rows[0].run_id,
+              forceRefusedReason: 'owner-mismatch',
+            });
+          }
+          expect((await takenBy([source])).get(source)).toBe(rows[0].run_id);
+        }
+      });
+    }
+  });
 });

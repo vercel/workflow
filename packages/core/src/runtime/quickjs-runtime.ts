@@ -183,6 +183,11 @@ export interface PendingHook {
   isWebhook: boolean;
   /** `createHook({ experimental_force })`: take the token over if held. */
   force?: boolean;
+  /**
+   * `createHook({ experimental_force: { fromRunId } })`: take the token over
+   * only from this run. Set only with `force`.
+   */
+  forceFromRunId?: string;
   metadata?: unknown;
   hasCreatedEvent: boolean;
   /**
@@ -929,7 +934,7 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
     if (options.minRetention !== undefined) rejectedStartHookOptions.push("minRetention");
     if (options.experimental_minRetention !== undefined) rejectedStartHookOptions.push("experimental_minRetention");
     if (options.isWebhook === true) rejectedStartHookOptions.push("isWebhook");
-    if (options.experimental_force === true) rejectedStartHookOptions.push("experimental_force");
+    if (options.experimental_force !== undefined && options.experimental_force !== null && options.experimental_force !== false) rejectedStartHookOptions.push("experimental_force");
     if (rejectedStartHookOptions.length > 0) {
       throw new Error(globalThis.__startHookOptionsError(rejectedStartHookOptions));
     }
@@ -944,9 +949,19 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
     unsupportedRetentionError.fatal = true;
     throw unsupportedRetentionError;
   }
-  if (options.experimental_force === true) {
+  // Mirrors hook.ts: \`experimental_force\` is \`true\` or \`{ fromRunId }\`.
+  var forceOption = options.experimental_force;
+  var forceFromRunId;
+  if (forceOption !== undefined && forceOption !== null && typeof forceOption !== "boolean") {
+    forceFromRunId = forceOption.fromRunId;
+    if (typeof forceFromRunId !== "string" || forceFromRunId === "") {
+      throw new Error('\`createHook()\` was called with \`experimental_force: { fromRunId }\` but \`fromRunId\` is not a non-empty run ID.');
+    }
+  }
+  var forced = forceOption === true || forceFromRunId !== undefined;
+  if (forced) {
     if (options.token === undefined || options.token === null) {
-      throw new Error('\`createHook()\` was called with \`experimental_force: true\` but no \`token\`. Force-claiming only applies to an explicit token another run may hold.');
+      throw new Error('\`createHook()\` was called with \`experimental_force\` but no \`token\`. Force-claiming only applies to an explicit token another run may hold.');
     }
     if (options.isWebhook === true) {
       throw new Error('Webhook hooks do not support \`experimental_force\`. Use a non-webhook \`createHook()\` with an explicit token.');
@@ -956,6 +971,12 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
       unsupportedForceError.name = "FatalError";
       unsupportedForceError.fatal = true;
       throw unsupportedForceError;
+    }
+    if (forceFromRunId !== undefined && globalThis.__worldCapabilities?.hookForceClaimFromRun !== true) {
+      var unsupportedFromRunError = new Error('The configured World does not support \`experimental_force: { fromRunId }\` for Hooks.');
+      unsupportedFromRunError.name = "FatalError";
+      unsupportedFromRunError.fatal = true;
+      throw unsupportedFromRunError;
     }
   }
   var token = options.token || globalThis.__generateNanoid();
@@ -1014,10 +1035,11 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
     token: token,
     tokenRetentionUntil: tokenRetentionUntil,
     isWebhook: !!options.isWebhook,
-    force: options.experimental_force === true,
+    force: forced,
     metadata: options.metadata,
     hasCreatedEvent: false,
   };
+  if (forceFromRunId !== undefined) pendingOp.forceFromRunId = forceFromRunId;
   // SDK-internal hooks (e.g. the child-run completion hook); see
   // SystemHookOptions on the host.
   if (options.isSystem === true && !options.isWebhook) pendingOp.isSystem = true;
@@ -1041,7 +1063,8 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
     // drained; every await after them rejects with this error. For the start
     // Hook the takeover may precede this call (__startHookForceClaimed).
     forceClaimed: bindsStartHook ? (globalThis.__startHookForceClaimed || null) : null,
-    force: options.experimental_force === true,
+    force: forced,
+    forceFromRunId: forceFromRunId,
     getConflictResolvers: [],
   };
 
@@ -3430,7 +3453,8 @@ async function processEvents(
           | string
           | undefined;
         // A World that declined a forced creation ON PURPOSE (the run holding
-        // the token predates involuntary disposal) marks the conflict; that
+        // the token predates involuntary disposal, or is not the run
+        // `fromRunId` named) marks the conflict; that
         // is the ordinary, catchable conflict. Unmarked, a conflict on a
         // forced hook means the World does not implement forcing at all.
         // Mirrors hook.ts.
@@ -3443,7 +3467,8 @@ async function processEvents(
               var cid = ${JSON.stringify(cid)};
               var token = ${JSON.stringify(conflictToken)};
               var conflictingRunId = ${JSON.stringify(conflictingRunId ?? null)};
-              var forceRefused = ${JSON.stringify(forceRefusedReason !== undefined)};
+              var forceRefusedReason = ${JSON.stringify(forceRefusedReason ?? null)};
+              var forceRefused = forceRefusedReason !== null;
               var ErrCls = globalThis[Symbol.for('@workflow/errors//HookConflictError')];
               var err;
               var hookState = globalThis.__hooks && globalThis.__hooks[cid];
@@ -3453,7 +3478,7 @@ async function processEvents(
               var forced = !!(hookState && hookState.force) && !forceRefused;
               if (forced) {
                 var FatalCls = globalThis[Symbol.for('@workflow/errors//FatalError')];
-                var forcedMessage = 'createHook({ experimental_force: true }) for token "' + token + '" was answered with a hook_conflict: the configured World does not support force-claiming hook tokens' + (conflictingRunId ? ' (run "' + conflictingRunId + '" holds it)' : '') + '.';
+                var forcedMessage = 'createHook({ experimental_force }) for token "' + token + '" was answered with a hook_conflict: the configured World does not support force-claiming hook tokens' + (conflictingRunId ? ' (run "' + conflictingRunId + '" holds it)' : '') + '.';
                 if (typeof FatalCls === 'function') {
                   err = new FatalCls(forcedMessage);
                 } else {
@@ -3462,12 +3487,27 @@ async function processEvents(
                   err.fatal = true;
                 }
               } else if (typeof ErrCls === 'function') {
-                err = new ErrCls(token, conflictingRunId || undefined);
+                err = new ErrCls(
+                  token,
+                  conflictingRunId || undefined,
+                  forceRefused
+                    ? {
+                        forceRefusedReason: forceRefusedReason,
+                        expectedRunId: (hookState && hookState.forceFromRunId) || undefined,
+                      }
+                    : undefined
+                );
               } else {
-                err = new Error('Hook token "' + token + '" is already in use by another workflow');
+                var expectedRunId = (hookState && hookState.forceFromRunId) || undefined;
+                err = new Error(
+                  forceRefusedReason === 'owner-mismatch' && expectedRunId
+                    ? 'Hook token "' + token + '" was not taken over: it is not held by run "' + expectedRunId + '" (' + (conflictingRunId ? 'run "' + conflictingRunId + '" holds it' : 'no run holds it') + ')'
+                    : 'Hook token "' + token + '" is already in use by another workflow'
+                );
                 err.name = 'HookConflictError';
                 err.token = token;
                 if (conflictingRunId) err.conflictingRunId = conflictingRunId;
+                if (forceRefused) err.forceRefusedReason = forceRefusedReason;
               }
               var run = null;
               if (conflictingRunId && !forced) {

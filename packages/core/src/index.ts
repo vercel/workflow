@@ -19,6 +19,7 @@ export {
   createHook,
   createWebhook,
   type Hook,
+  type HookForceOptions,
   type HookOptions,
   type RequestWithResponse,
   type Webhook,

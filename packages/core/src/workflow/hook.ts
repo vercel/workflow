@@ -82,6 +82,33 @@ export function startHookOptionsError(rejected: readonly string[]): string {
   return `\`createHook()\` was called with this run's start token and ${rejected.map((name) => `\`${name}\``).join(', ')}, but the start Hook was already created by \`start()\`, so they cannot apply. Set \`metadata\` and \`minRetention\` on \`start(workflow, args, { hook })\` instead; \`isWebhook\` and \`experimental_force\` are not available for a start Hook.`;
 }
 
+/** Whether `createHook()` was asked to take its token over, in either form. */
+function forcedOptionSet(options: HookOptions): boolean {
+  return (
+    options.experimental_force === true ||
+    hookForceFromRunIdOption(options) !== undefined
+  );
+}
+
+/**
+ * `experimental_force: { fromRunId }`'s run, validated: a `fromRunId` that is
+ * not a non-empty string is a caller mistake, never a reason to force
+ * unconditionally.
+ */
+function hookForceFromRunIdOption(options: HookOptions): string | undefined {
+  const force = options.experimental_force;
+  if (force === undefined || force === null || typeof force === 'boolean') {
+    return undefined;
+  }
+  const fromRunId = (force as { fromRunId?: unknown } | null)?.fromRunId;
+  if (typeof fromRunId !== 'string' || fromRunId === '') {
+    throw new Error(
+      '`createHook()` was called with `experimental_force: { fromRunId }` but `fromRunId` is not a non-empty run ID.'
+    );
+  }
+  return fromRunId;
+}
+
 /**
  * Drops a hook's pending payload awaiter without disposing the hook. Only the
  * child-run completion dispatcher uses it; the QuickJS engine's hooks carry
@@ -124,7 +151,7 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
         options.experimental_minRetention !== undefined &&
           'experimental_minRetention',
         options.isWebhook === true && 'isWebhook',
-        options.experimental_force === true && 'experimental_force',
+        forcedOptionSet(options) && 'experimental_force',
       ].filter((name): name is string => typeof name === 'string');
       if (rejected.length > 0) {
         throw new Error(startHookOptionsError(rejected));
@@ -149,13 +176,15 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       );
     }
 
-    if (options.experimental_force === true) {
+    const forceFromRunId = hookForceFromRunIdOption(options);
+    const forced = forcedOptionSet(options);
+    if (forced) {
       // A generated token is unique by construction and can never be held by
       // another run, so forcing one is a mistake worth surfacing rather than
       // a no-op worth allowing.
       if (options.token === undefined || options.token === null) {
         throw new Error(
-          '`createHook()` was called with `experimental_force: true` but no `token`. Force-claiming only applies to an explicit token another run may hold.'
+          '`createHook()` was called with `experimental_force` but no `token`. Force-claiming only applies to an explicit token another run may hold.'
         );
       }
       if (options.isWebhook === true) {
@@ -166,6 +195,16 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       if (ctx.worldCapabilities?.hookForceClaim !== true) {
         throw new FatalError(
           'The configured World does not support `experimental_force` for Hooks.'
+        );
+      }
+      // Without the World's check, `fromRunId` would be dropped and the token
+      // taken from whichever run holds it: refuse instead.
+      if (
+        forceFromRunId !== undefined &&
+        ctx.worldCapabilities?.hookForceClaimFromRun !== true
+      ) {
+        throw new FatalError(
+          'The configured World does not support `experimental_force: { fromRunId }` for Hooks.'
         );
       }
     }
@@ -214,7 +253,8 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
             correlationId,
             token,
             tokenRetentionUntil,
-            ...(options.experimental_force === true && { force: true }),
+            ...(forced && { force: true }),
+            ...(forceFromRunId !== undefined && { forceFromRunId }),
             metadata: options.metadata,
             isWebhook,
             ...(isSystem && { isSystem: true }),
@@ -413,27 +453,30 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
         const conflictEvent = event as HookConflictEvent;
         // A forced hook asked for a guarantee — this run owns the token — that
         // a `hook_conflict` says the World could not give. Two very different
-        // reasons: the World declined on purpose because the run holding the
-        // token predates involuntary disposal (`forceRefusedReason`), which is
-        // the ordinary conflict the caller can handle like any other; or the
-        // World does not implement forcing at all (an older server, or its
-        // kill switch), which is a misconfiguration worth failing loudly on.
-        const forced =
-          options.experimental_force === true &&
-          conflictEvent.eventData.forceRefusedReason === undefined;
-        const conflictError: Error = forced
+        // reasons: the World declined on purpose (`forceRefusedReason`: the
+        // run holding the token predates involuntary disposal, or it is not
+        // the run `fromRunId` named), which is the ordinary conflict the
+        // caller can handle like any other; or the World does not implement
+        // forcing at all (an older server, or its kill switch), which is a
+        // misconfiguration worth failing loudly on.
+        const { forceRefusedReason } = conflictEvent.eventData;
+        const forcedUnsupported = forced && forceRefusedReason === undefined;
+        const conflictError: Error = forcedUnsupported
           ? new FatalError(
-              `createHook({ experimental_force: true }) for token "${conflictEvent.eventData.token}" was answered with a hook_conflict: the configured World does not support force-claiming hook tokens${conflictEvent.eventData.conflictingRunId ? ` (run "${conflictEvent.eventData.conflictingRunId}" holds it)` : ''}.`
+              `createHook({ experimental_force }) for token "${conflictEvent.eventData.token}" was answered with a hook_conflict: the configured World does not support force-claiming hook tokens${conflictEvent.eventData.conflictingRunId ? ` (run "${conflictEvent.eventData.conflictingRunId}" holds it)` : ''}.`
             )
           : new HookConflictError(
               conflictEvent.eventData.token,
-              conflictEvent.eventData.conflictingRunId
+              conflictEvent.eventData.conflictingRunId,
+              forceRefusedReason === undefined
+                ? undefined
+                : { forceRefusedReason, expectedRunId: forceFromRunId }
             );
 
         // Mark that we have a conflict so future awaits also reject
         hasConflict = true;
         conflictErrorRef = conflictError;
-        conflictRunRef = forced
+        conflictRunRef = forcedUnsupported
           ? null
           : createConflictingRun(ctx, conflictEvent.eventData.conflictingRunId);
 

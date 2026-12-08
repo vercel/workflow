@@ -301,7 +301,12 @@ export async function startSuspensionHookWrites({
             metadata: hookMetadata,
             isWebhook: queueItem.isWebhook ?? false,
             ...(queueItem.isSystem && { isSystem: true }),
-            ...(queueItem.force && { force: true }),
+            ...(queueItem.force && {
+              force:
+                queueItem.forceFromRunId === undefined
+                  ? true
+                  : { fromRunId: queueItem.forceFromRunId },
+            }),
           },
         };
         const result = await createHookEvent({
