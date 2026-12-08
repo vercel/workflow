@@ -67,6 +67,8 @@ overrides:
   'vite@>=8.3.0 <8.3.7': 8.3.8
   # Lift copies that monaco-editor and mermaid pin onto the current patch.
   'dompurify@>=3 <3.4.17': 3.4.17
+  'ws@>=8.0.0 <8.23.0': 8.23.1
+  'cross-spawn@>=7.0.0 <7.1.0': 7.1.2
   # These packages list `@sveltejs/kit` as an optional peer for their SvelteKit
   # entry points, which the docs site and the SWC playground never load. Two of
   # the peer ranges stop at Kit 2, so pnpm would otherwise keep a second, older
