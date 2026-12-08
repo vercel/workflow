@@ -118,6 +118,21 @@ const SERIALIZABLE_PAYLOADS: Record<string, unknown[]> = {
   Int8Array: [['Int8Array', 1], '.'],
   Int16Array: [['Int16Array', 1], '.'],
   Int32Array: [['Int32Array', 1], '.'],
+  LockConcurrencyTooHighError: [
+    ['LockConcurrencyTooHighError', 1],
+    { message: 2, key: 3, concurrency: 4, maxConcurrency: 5 },
+    'Lock "stripe" asked for concurrency 300, but this World accepts at most 256',
+    'stripe',
+    300,
+    256,
+  ],
+  LockFailedError: [
+    ['LockFailedError', 1],
+    { message: 2, key: 3, reason: 4 },
+    'Lock "stripe" failed: the World refused the call (some_future_reason)',
+    'stripe',
+    'some_future_reason',
+  ],
   LockLostError: [
     ['LockLostError', 1],
     { message: 2, key: 3, reason: 4 },
