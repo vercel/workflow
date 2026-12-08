@@ -7,8 +7,15 @@ import type { getWorld } from './world.js';
 type World = Awaited<ReturnType<typeof getWorld>>;
 type Page = { ids: string[]; cursor: string | null; hasMore: boolean };
 
-/** A World that answers each read after `cursor` with the page stored for it. */
-function worldPaging(pages: Record<string, Page>): {
+/**
+ * A World that answers each read after `cursor` with the page stored for it.
+ * The first read takes `first` when given, and the page stored for `''`
+ * otherwise.
+ */
+function worldPaging(
+  pages: Record<string, Page>,
+  first?: Page
+): {
   world: World;
   cursors: (string | undefined)[];
 } {
@@ -17,7 +24,10 @@ function worldPaging(pages: Record<string, Page>): {
     events: {
       list: async ({ pagination }: { pagination?: { cursor?: string } }) => {
         cursors.push(pagination?.cursor);
-        const page = pages[pagination?.cursor ?? ''];
+        const page =
+          pagination?.cursor === undefined && first
+            ? first
+            : pages[pagination?.cursor ?? ''];
         if (!page) throw new Error('read past the stored pages');
         return {
           data: page.ids.map((eventId) => ({ eventId }) as Event),
@@ -57,6 +67,19 @@ describe('listRunLogFrom', () => {
     await expect(
       listRunLogFrom(world, 'wrun_test', null)
     ).rejects.toMatchObject({ code: RUN_ERROR_CODES.WORLD_CONTRACT_ERROR });
+  });
+
+  it('asks with an empty-string cursor', async () => {
+    const { world, cursors } = worldPaging(
+      {
+        '': { ids: [], cursor: 'b', hasMore: true },
+        b: { ids: ['b'], cursor: null, hasMore: false },
+      },
+      { ids: ['a'], cursor: '', hasMore: true }
+    );
+    const read = await listRunLogFrom(world, 'wrun_test', null);
+    expect(read.events.map((e) => e.eventId)).toEqual(['a', 'b']);
+    expect(cursors).toEqual([undefined, '', 'b']);
   });
 
   it('ends at a page that holds nothing and says nothing follows', async () => {

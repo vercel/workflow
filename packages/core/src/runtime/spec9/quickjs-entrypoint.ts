@@ -1826,7 +1826,7 @@ async function runQuickJSDelivery(
       // Under the orchestrator's read deadline, for the reason
       // `loadAfter` in delivery.ts gives: a held read would hold the run.
       const pageCursor = cursor ?? undefined;
-      if (pageCursor) requested.add(pageCursor);
+      if (pageCursor !== undefined) requested.add(pageCursor);
       const response = await readWithDeadline(
         (signal) =>
           world.events.list({
@@ -1856,7 +1856,8 @@ async function runQuickJSDelivery(
         noteSeenEvent(e);
         unseen.push(e);
       }
-      if (response.cursor) {
+      // A cursor is the World's to define, the empty string included.
+      if (response.cursor != null) {
         cursor = response.cursor;
         listed += response.data.length;
       } else if (response.data.length > 0) {

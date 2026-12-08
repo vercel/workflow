@@ -232,7 +232,7 @@ export async function listRunLogFrom(
   const requested = new Set<string>();
   let hasMore = true;
   while (hasMore) {
-    if (cursor) requested.add(cursor);
+    if (cursor !== null) requested.add(cursor);
     const response = await world.events.list({
       runId,
       pagination: {
@@ -247,8 +247,9 @@ export async function listRunLogFrom(
     events.push(...response.data);
     hasMore = logReadGoesOn(runId, response, requested);
     // Only move on a page that returned a cursor: the final empty page
-    // returns `null`, which would reset the read position.
-    if (response.cursor) {
+    // returns `null`, which would reset the read position. Any other
+    // cursor is the World's to define, the empty string included.
+    if (response.cursor != null) {
       cursor = response.cursor;
     } else if (response.data.length > 0) {
       covered = false;

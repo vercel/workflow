@@ -116,6 +116,12 @@ A first delivery that carries the run's input reads its whole log while an inlin
 
 The workflow is handed the outcome, and a replay of the committed log returns what the live run did. The loaded log is folded by the rule of every other read ([[packages/core/src/runtime/spec9/speculative-placement.ts#foldReadEvents]]), so the other event stays out until the repair.
 
+### Full load beside another orchestrator
+
+A second orchestrator delivery consumes a hook payload and records a wait while the first delivery's full load is held, and the first then writes a step's outcome ahead with a mark below the payload.
+
+The World refuses that outcome and the run completes: a full load that finds the fence moved while speculative writes are unanswered keeps the fence they were decided under ([[packages/core/src/runtime/spec9/in-band-writer.ts#InBandWriter#adoptSnapshot]]).
+
 ### Read beside an outcome not yet taken in
 
 The delivery reads the log before a pass, and an inline step returns while that read is held: its outcome is written ahead, with a mark below a hook payload the read then brings.
@@ -170,7 +176,7 @@ The restore's read follows that page ([[packages/core/src/runtime/quickjs-delive
 
 The QuickJS engine's log read follows a page that holds nothing and says more follows, and fails when such a page has no cursor or repeats one.
 
-Unit tests of [[packages/core/src/runtime/quickjs-delivery-shared.ts#listRunLogFrom]] with a paging World cover the three cases and a read that ends on an empty last page.
+Unit tests of [[packages/core/src/runtime/quickjs-delivery-shared.ts#listRunLogFrom]] with a paging World cover the three cases, a read that ends on an empty last page, and a World whose cursor is the empty string.
 
 ### QuickJS snapshot cursor after restore
 
