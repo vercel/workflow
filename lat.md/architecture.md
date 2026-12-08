@@ -111,6 +111,12 @@ runner's process), and private packages such as `world-sim`.
 
 The list comes from the `encryptionKeys` option or the `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` JSON. [[packages/world-postgres/src/index.ts#withEnvDefaults|`withEnvDefaults`]] gives every option a caller leaves out its `WORKFLOW_POSTGRES_*` variable, so a module passing only a callback keeps the deployment's job prefix and deployment ID. [[packages/world-postgres/src/encryption.ts#createKeyListResolver|`createKeyListResolver`]] picks the newest entry whose `from` is at or before the ULID time in the run ID and derives the run key with HKDF-SHA256 (zero salt, `workflow-postgres|<runId>` info). That derivation matches the World module the docs described before the option existed, so changing it makes stored runs unreadable. A malformed list, or a callback combined with keys, throws from `createWorld()` before a connection opens. Without either, the World has no `getEncryptionKeyForRun` and stores payloads unencrypted.
 
+### Vercel World run keys
+
+`@workflow/world-vercel` derives a same-deployment run key locally with HKDF and fetches any other run key from the Vercel API, caching the fetched keys per World instance.
+
+[[packages/world-vercel/src/encryption.ts#createGetEncryptionKeyForRun|`createGetEncryptionKeyForRun`]] keys the cache by deployment, project and run, and stores the in-flight promise, so concurrent reads of a run share one request. Core builds a new `Run` for every `getRun(id)`, so the `Run`'s own key memo does not survive between stream reads; this cache does. A fetched `undefined` is kept, since a deployment without a key never gains one. A rejected fetch is removed, so a 429 or other failure is retried on the next call. Least recently used entries are evicted past [[packages/world-vercel/src/encryption.ts#RUN_KEY_CACHE_MAX_ENTRIES|`RUN_KEY_CACHE_MAX_ENTRIES`]], and every caller receives its own copy of the key. Tests live in [[packages/world-vercel/src/encryption-run-key-cache.test.ts|`encryption-run-key-cache.test.ts`]].
+
 ### Trace context propagation (world-vercel HTTP requests)
 
 Every outgoing HTTP request from `@workflow/world-vercel` to the backend (or the queue) MUST explicitly inject W3C trace context so the server can parent its spans to the caller and traces stay correlated end to end.
