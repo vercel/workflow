@@ -232,6 +232,8 @@ export abstract class BaseBuilder {
    * to avoid duplicate warnings across multiple discoverEntries() calls.
    */
   private warnedExternalPackages = new Set<string>();
+  /** Last stand-in warning printed, so watch rebuilds don't repeat it. */
+  private lastUnavailableBuiltinWarning: string | undefined;
   private workflowBuildStartTime: number | undefined;
   private manifestTransformCache = new Map<string, CachedManifestTransform>();
 
@@ -1538,10 +1540,12 @@ export const __steps_registered = ${stepsRegistered};
       );
       if (
         unavailableBuiltins &&
+        unavailableBuiltins !== this.lastUnavailableBuiltinWarning &&
         !this.config.suppressCreateWorkflowsBundleWarnings
       ) {
         console.warn(chalk.yellow(unavailableBuiltins));
       }
+      this.lastUnavailableBuiltinWarning = unavailableBuiltins;
 
       // Serde compliance warnings: check if workflow bundle has Node.js imports
       // alongside serde-registered classes (these will fail at runtime in the sandbox)

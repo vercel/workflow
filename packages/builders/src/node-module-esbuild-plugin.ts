@@ -42,14 +42,16 @@ export const UNAVAILABLE_BUILTIN_NAMESPACE = 'workflow-unavailable-builtin';
 const DOCS_URL = `https://workflow-sdk.dev/err/${ERROR_SLUGS.NODE_JS_MODULE_IN_WORKFLOW}`;
 
 /**
- * Built-ins that print a runtime deprecation warning when loaded. Their export
- * names are not enumerated (see {@link getBuildTimeBuiltin}), so the build
- * does not print that warning on the user's behalf.
+ * Built-ins that print a deprecation or experimental-feature warning when
+ * loaded. Their export names are not enumerated (see
+ * {@link getBuildTimeBuiltin}), so the build does not print that warning on
+ * the user's behalf.
  */
-const DEPRECATED_ON_LOAD = /^(node:)?(punycode|sys|_stream_\w+|_tls_\w+)$/;
+const WARNS_ON_LOAD =
+  /^(node:)?(punycode|sys|_stream_\w+|_tls_\w+|wasi|sqlite|ffi)$/;
 
 function getBuildTimeBuiltin(specifier: string): object | undefined {
-  if (bunModulesRegex.test(specifier) || DEPRECATED_ON_LOAD.test(specifier)) {
+  if (bunModulesRegex.test(specifier) || WARNS_ON_LOAD.test(specifier)) {
     return undefined;
   }
   try {
@@ -641,6 +643,14 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
         };
       });
 
+      build.onLoad(
+        { filter: /.*/, namespace: UNAVAILABLE_BUILTIN_NAMESPACE },
+        (args) => ({
+          contents: createUnavailableBuiltinModule(args.path),
+          loader: 'js',
+        })
+      );
+
       // Report violations at the end of the build, filtered to only those
       // whose Node.js / Bun builtin imports actually survived tree-shaking.
       //
@@ -651,14 +661,6 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
       // `onResolve` above, esbuild can drop such imports from the output.
       // Here we consult the metafile to see which builtin imports remain
       // in the emitted bundle and only report those.
-      build.onLoad(
-        { filter: /.*/, namespace: UNAVAILABLE_BUILTIN_NAMESPACE },
-        (args) => ({
-          contents: createUnavailableBuiltinModule(args.path),
-          loader: 'js',
-        })
-      );
-
       build.onEnd((result) => {
         if (packageViolations.length === 0) return;
 

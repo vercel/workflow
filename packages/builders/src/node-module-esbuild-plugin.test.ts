@@ -16,7 +16,7 @@ const realTmpdir = realpathSync(tmpdir());
 
 import { createContext, runInContext } from 'node:vm';
 import * as esbuild from 'esbuild';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createNodeModuleErrorPlugin,
   createUnavailableBuiltinModule,
@@ -801,6 +801,22 @@ describe('createUnavailableBuiltinModule', () => {
     // Feature detection at module load keeps working.
     expect(typeof zlib.crc32).toBe('function');
     expect(zlib.crc32.then).toBeUndefined();
+  });
+
+  it.each([
+    'node:wasi',
+    'node:sqlite',
+    'punycode',
+  ])('does not print a load-time warning for %s at build time', (specifier) => {
+    const emitWarning = vi
+      .spyOn(process, 'emitWarning')
+      .mockImplementation(() => {});
+    try {
+      expect(Object.keys(load(specifier))).toEqual([]);
+      expect(emitWarning).not.toHaveBeenCalled();
+    } finally {
+      emitWarning.mockRestore();
+    }
   });
 
   it('throws a descriptive error when called, constructed or read through', () => {
