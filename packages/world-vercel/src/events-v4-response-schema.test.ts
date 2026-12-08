@@ -8,6 +8,7 @@ import {
   createWorkflowRunEventV4,
   eventsApiVersion,
   getCreateEventResponseSchema,
+  VercelEventWireSchema,
 } from './events-v4.js';
 import { WORKFLOW_SERVER_URL_OVERRIDE } from './utils.js';
 
@@ -304,6 +305,28 @@ describe('v4 create-event response schemas', () => {
     );
   });
 
+  it('reads a lock_failed of any reason, so the log stays readable', () => {
+    for (const reason of [
+      'waitlist_full',
+      'concurrency_too_high',
+      'reclaimed',
+      'some_future_reason',
+    ]) {
+      const event = VercelEventWireSchema.safeParse({
+        ...responseBody('lock_failed', {
+          key: 'k',
+          concurrency: 300,
+          leaseTtlMs: 3_600_000,
+          reason,
+          ...(reason === 'concurrency_too_high' && { maxConcurrency: 256 }),
+        }).event,
+        specVersion: 11,
+      });
+      expect(event.success, reason).toBe(true);
+      expect(event.data).toMatchObject({ eventData: { reason } });
+    }
+  });
+
   it('accepts what a lock write commits in its place', async () => {
     const call = { key: 'k', concurrency: 2, leaseTtlMs: 3_600_000 };
     const held = {
@@ -319,14 +342,30 @@ describe('v4 create-event response schemas', () => {
     });
     const failed = responseBody('lock_failed', {
       ...call,
-      reason: 'waitlist-full',
+      reason: 'waitlist_full',
+    });
+    const tooHigh = responseBody('lock_failed', {
+      ...call,
+      reason: 'concurrency_too_high',
+      maxConcurrency: 256,
+    });
+    // A reason this SDK does not know yet still reads.
+    const unknown = responseBody('lock_failed', {
+      ...call,
+      reason: 'some_future_reason',
     });
 
     // A lock_created is answered with what the key's lock decided.
-    for (const body of [acquired, waiting, failed]) {
+    for (const body of [acquired, waiting, failed, tooHigh, unknown]) {
       const result = await postEvent('lock_created', body);
       expect(result.event.eventType).toBe(body.event.eventType);
     }
+    expect((await postEvent('lock_created', tooHigh)).event).toMatchObject({
+      eventData: { reason: 'concurrency_too_high', maxConcurrency: 256 },
+    });
+    expect((await postEvent('lock_created', unknown)).event).toMatchObject({
+      eventData: { reason: 'some_future_reason' },
+    });
     const created = await postEvent('lock_created', waiting);
     expect(created.event).toMatchObject({
       eventData: { ...call, retryAt: new Date(CREATED_AT) },
