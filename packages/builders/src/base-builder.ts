@@ -51,6 +51,7 @@ import { createPseudoPackagePlugin } from './pseudo-package-esbuild-plugin.js';
 import { createSwcPlugin } from './swc-esbuild-plugin.js';
 import { detectWorkflowPatterns } from './transform-utils.js';
 import type { SourcemapMode, WorkflowConfig } from './types.js';
+import { WorkflowCoreCopyTracker } from './workflow-core-copies.js';
 import { extractWorkflowGraphs } from './workflows-extractor.js';
 import { hasSameContent, writeFileIfChanged } from './write-if-changed.js';
 
@@ -236,9 +237,40 @@ export abstract class BaseBuilder {
   private lastUnavailableBuiltinWarning: string | undefined;
   private workflowBuildStartTime: number | undefined;
   private manifestTransformCache = new Map<string, CachedManifestTransform>();
+  /** `@workflow/core` copies seen across every bundle this builder wrote. */
+  private workflowCoreCopies: WorkflowCoreCopyTracker | undefined;
 
   constructor(config: WorkflowConfig) {
     this.config = config;
+  }
+
+  /**
+   * Record the `@workflow/core` copies in an esbuild result, and fail the
+   * build once the bundles this builder produced hold more than one version.
+   *
+   * The bundles of one build are the functions of one deployment, and they
+   * share its runs: a run written by one core release and replayed by another
+   * fails with `CORRUPTED_EVENT_LOG`. See `workflow-core-copies.ts`. In watch
+   * mode it only warns, so a dev server keeps running.
+   */
+  protected async checkWorkflowCoreCopies(
+    result: Pick<esbuild.BuildResult, 'metafile' | 'outputFiles'>
+  ): Promise<void> {
+    this.workflowCoreCopies ??= new WorkflowCoreCopyTracker(
+      this.config.workingDir
+    );
+    const tracker = this.workflowCoreCopies;
+    await tracker.recordMetafileInputs(result.metafile);
+    if (result.outputFiles) {
+      await Promise.all(
+        result.outputFiles
+          .filter((file) => /\.[cm]?js$/.test(file.path))
+          .map((file) => tracker.recordOutputFile(file.path, file.contents))
+      );
+    } else {
+      await tracker.recordMetafileOutputs(result.metafile);
+    }
+    tracker.assertSingleVersion({ warnOnly: Boolean(this.config.watch) });
   }
 
   protected get transformProjectRoot(): string {
@@ -1226,11 +1258,14 @@ export const __steps_registered = ${stepsRegistered};
       // Plugin should catch most things, but this lets users hard override
       // if the plugin misses anything that should be externalized
       external: ['bun', 'bun:*', ...(this.config.externalPackages || [])],
+      // Read by checkWorkflowCoreCopies().
+      metafile: true,
     });
 
     const stepsResult = await esbuildCtx.rebuild();
 
     this.logEsbuildMessages(stepsResult, 'steps bundle creation');
+    await this.checkWorkflowCoreCopies(stepsResult);
     this.logBaseBuilderInfo(
       'Created steps bundle',
       `${Date.now() - stepsBundleStart}ms`
@@ -1534,6 +1569,7 @@ export const __steps_registered = ${stepsRegistered};
         metafile: interimBundle.metafile,
         warn: (message) => console.warn(chalk.yellow(message)),
       });
+      await this.checkWorkflowCoreCopies(interimBundle);
 
       const unavailableBuiltins = formatUnavailableBuiltinWarning(
         interimBundle.metafile
@@ -1650,6 +1686,8 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
             '@aws-sdk/credential-provider-web-identity',
             ...(this.config.externalPackages || []),
           ],
+          // Read by checkWorkflowCoreCopies().
+          metafile: true,
         });
 
         this.logEsbuildMessages(
@@ -1660,6 +1698,7 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
             suppressWarnings: this.config.suppressCreateWorkflowsBundleWarnings,
           }
         );
+        await this.checkWorkflowCoreCopies(finalWorkflowResult);
         this.logCreateWorkflowsBundleInfo(
           'Created final workflow bundle',
           `${Date.now() - bundleStartTime}ms`
@@ -1857,8 +1896,11 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
           '@aws-sdk/credential-provider-web-identity',
           ...(this.config.externalPackages || []),
         ],
+        // Read by checkWorkflowCoreCopies().
+        metafile: true,
       });
       this.logEsbuildMessages(finalResult, 'combined bundle', true);
+      await this.checkWorkflowCoreCopies(finalResult);
       this.logBaseBuilderInfo(
         'Created combined bundle',
         `${Date.now() - bundleStartTime}ms`
@@ -2151,9 +2193,12 @@ export const OPTIONS = handler;`;
       mainFields: ['module', 'main'],
       // Don't externalize anything - bundle everything including workflow packages
       external: [...(this.config.externalPackages || [])],
+      // Read by checkWorkflowCoreCopies().
+      metafile: true,
     });
 
     this.logEsbuildMessages(result, 'webhook bundle creation');
+    await this.checkWorkflowCoreCopies(result);
     this.logCreateWebhookBundleInfo(
       'Created webhook bundle',
       `${Date.now() - webhookBundleStart}ms`
