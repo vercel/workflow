@@ -52,6 +52,11 @@ import {
 import { rateLimitSpecVersionMessage } from '../workflow/rate-limit-call.js';
 import { getWorkflowQueueName, queueMessage } from './helpers.js';
 import { isWorldValidationFailure } from './hook-creation.js';
+import {
+  type HookTransferWrite,
+  hookTransferSets,
+  transferHookSet,
+} from './hook-transfer.js';
 import { publishForceClaimVictimWake } from './hook-wake.js';
 
 import type { EventCreator } from './quickjs-delivery-shared.js';
@@ -170,6 +175,12 @@ export async function dispatchPendingOps(params: {
    * with `createBatch`). See {@link CreationBatches}.
    */
   creationBatches?: CreationBatches;
+  /**
+   * Writes a hook transfer: forced creations naming the same other run take
+   * their tokens together (see `hookTransferSets`). Omitted where the World
+   * takes none, and by the terminal drain.
+   */
+  transferHooks?: HookTransferWrite;
   wfdiag: (checkpoint: string, fields: Record<string, unknown>) => void;
 }): Promise<{
   createdAttributeEvent: boolean;
@@ -242,6 +253,61 @@ export async function dispatchPendingOps(params: {
   const hookDeltaCursor =
     hooksNeedingCreation === 1 ? params.deltaCursor : undefined;
 
+  // Synchronous when the hook has no metadata, so its write is issued in the
+  // same turn as the pass's other writes.
+  const hookCreatedEvent = (
+    hook: PendingHook,
+    encryptedMetadata: unknown
+  ): CreateEventRequest => {
+    return {
+      eventType: 'hook_created',
+      specVersion: params.eventSpecVersion,
+      correlationId: hook.correlationId,
+      eventData: {
+        token: hook.token,
+        tokenRetentionUntil:
+          hook.tokenRetentionUntil === undefined
+            ? undefined
+            : new Date(hook.tokenRetentionUntil),
+        metadata: encryptedMetadata,
+        // Always include isWebhook explicitly. Worlds default it to
+        // `true` when absent, which would break the public webhook
+        // endpoint's 404 guard for hooks created via createHook().
+        isWebhook: hook.isWebhook,
+        // System hooks (AbortController) are exempt from user
+        // token namespace conflict checks.
+        ...(hook.isSystem ? { isSystem: true } : {}),
+        ...(hook.force
+          ? {
+              force:
+                hook.forceFromRunId === undefined
+                  ? true
+                  : { fromRunId: hook.forceFromRunId },
+            }
+          : {}),
+      } as any,
+    };
+  };
+
+  /** Wakes the run so a fresh invocation consumes a `hook_conflict`. */
+  const requeueForHookConflict = async (correlationId: string) => {
+    await queueMessage(
+      world,
+      getWorkflowQueueName(workflowRun.workflowName, params.namespace),
+      {
+        runId,
+        traceCarrier: await params.nextTraceCarrier(),
+        requestedAt: new Date(),
+      },
+      {
+        // A run row with no recorded version is a legacy run, as on
+        // every other spec 8 QuickJS send.
+        specVersion: workflowRun.specVersion ?? SPEC_VERSION_LEGACY,
+        idempotencyKey: `hook_conflict_${correlationId}`,
+      }
+    );
+  };
+
   const processHookOp = async (hook: PendingHook): Promise<void> => {
     runtimeLogger.debug('QuickJS runtime: processing hook op', {
       workflowRunId: runId,
@@ -267,39 +333,13 @@ export async function dispatchPendingOps(params: {
       // EntityConflictError, which we swallow below. This drops one
       // network round-trip per pending hook.
       try {
-        const encryptedMetadata =
-          typeof hook.metadata === 'undefined'
-            ? undefined
-            : await encryptSerializedData(hook.metadata, encryptionKey);
         const result = await createEvent(
-          {
-            eventType: 'hook_created',
-            specVersion: params.eventSpecVersion,
-            correlationId: hook.correlationId,
-            eventData: {
-              token: hook.token,
-              tokenRetentionUntil:
-                hook.tokenRetentionUntil === undefined
-                  ? undefined
-                  : new Date(hook.tokenRetentionUntil),
-              metadata: encryptedMetadata,
-              // Always include isWebhook explicitly. Worlds default it to
-              // `true` when absent, which would break the public webhook
-              // endpoint's 404 guard for hooks created via createHook().
-              isWebhook: hook.isWebhook,
-              // System hooks (AbortController) are exempt from user
-              // token namespace conflict checks.
-              ...(hook.isSystem ? { isSystem: true } : {}),
-              ...(hook.force
-                ? {
-                    force:
-                      hook.forceFromRunId === undefined
-                        ? true
-                        : { fromRunId: hook.forceFromRunId },
-                  }
-                : {}),
-            } as any,
-          },
+          hookCreatedEvent(
+            hook,
+            typeof hook.metadata === 'undefined'
+              ? undefined
+              : await encryptSerializedData(hook.metadata, encryptionKey)
+          ),
           hookDeltaCursor !== undefined
             ? { sinceCursor: hookDeltaCursor }
             : undefined
@@ -330,21 +370,7 @@ export async function dispatchPendingOps(params: {
         if (result.event?.eventType === 'hook_conflict') {
           createdHookConflict = true;
           if (params.requeueOnHookConflict) {
-            await queueMessage(
-              world,
-              getWorkflowQueueName(workflowRun.workflowName, params.namespace),
-              {
-                runId,
-                traceCarrier: await params.nextTraceCarrier(),
-                requestedAt: new Date(),
-              },
-              {
-                // A run row with no recorded version is a legacy run, as on
-                // every other spec 8 QuickJS send.
-                specVersion: workflowRun.specVersion ?? SPEC_VERSION_LEGACY,
-                idempotencyKey: `hook_conflict_${hook.correlationId}`,
-              }
-            );
+            await requeueForHookConflict(hook.correlationId);
           }
         }
       } catch (err) {
@@ -478,6 +504,65 @@ export async function dispatchPendingOps(params: {
       hookOpsByToken.set(key, [op as PendingHook | PendingHookDispose]);
     }
   }
+  // Forced creations naming the same other run take their tokens in one
+  // hook transfer, as on the node engine (`startSuspensionHookWrites`). A
+  // hook disposed in the same pass keeps its ordered path, whichever group
+  // its dispose landed in.
+  const disposedInPass = new Set(
+    pendingOperations.flatMap((op) =>
+      op.type === 'hook_dispose' && !op.hasCreatedEvent
+        ? [op.correlationId]
+        : []
+    )
+  );
+  const transferSets = params.transferHooks
+    ? hookTransferSets(runId, hookOpsByToken.values(), (op) =>
+        op.type === 'hook' &&
+        !op.hasCreatedEvent &&
+        !op.abortRequested &&
+        op.force &&
+        !disposedInPass.has(op.correlationId)
+          ? { token: op.token, fromRunId: op.forceFromRunId }
+          : undefined
+      )
+    : [];
+  for (const set of transferSets) {
+    for (const op of set) hookOpsByToken.delete((op as PendingHook).token);
+  }
+  const runTransfer = async (
+    set: (PendingHook | PendingHookDispose)[]
+  ): Promise<void> => {
+    const hooks = set as PendingHook[];
+    const outcomes = await transferHookSet({
+      runId,
+      events: await Promise.all(
+        hooks.map(async (hook) =>
+          hookCreatedEvent(
+            hook,
+            typeof hook.metadata === 'undefined'
+              ? undefined
+              : await encryptSerializedData(hook.metadata, encryptionKey)
+          )
+        )
+      ),
+      // biome-ignore lint/style/noNonNullAssertion: a set exists only with a writer
+      write: params.transferHooks!,
+      world,
+    });
+    if (outcomes.includes('conflict')) {
+      createdHookConflict = true;
+      if (params.requeueOnHookConflict) {
+        await requeueForHookConflict(hooks[0]!.correlationId);
+      }
+    }
+    if (
+      !outcomes.includes('expired') &&
+      hooks.some((hook) => hook.hasGetConflictAwaiter)
+    ) {
+      createdGetConflictHook = true;
+    }
+  };
+
   const runHookGroup = async (
     group: (PendingHook | PendingHookDispose)[]
   ): Promise<void> => {
@@ -498,6 +583,11 @@ export async function dispatchPendingOps(params: {
   const hookGroups: Promise<void>[] = [];
   for (const group of hookOpsByToken.values()) {
     const running = runHookGroup(group);
+    hookGroups.push(running);
+    opsPromises.push(running);
+  }
+  for (const set of transferSets) {
+    const running = runTransfer(set);
     hookGroups.push(running);
     opsPromises.push(running);
   }

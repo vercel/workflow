@@ -37,6 +37,7 @@ export const WorldCapabilitiesSchema = z
     resolvedHookResume: flag,
     hookForceClaim: flag,
     hookForceClaimFromRun: flag,
+    hookForceClaimTransfer: flag,
     deploymentAffinity: flag,
     dynamicWorkflowCode: flag,
   })

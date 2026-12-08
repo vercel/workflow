@@ -547,6 +547,45 @@ export interface Storage {
       params?: CreateEventBatchParams
     ): Promise<EventBatchResult>;
 
+    /**
+     * OPTIONAL, declared with `WorldCapabilities.hookForceClaimTransfer`:
+     * take a set of hook tokens over from one run, all or none, in one atomic
+     * write. Every event is a `hook_created` with `force: { fromRunId }`
+     * naming the same run (see `invalidHookTransfer` for the request rules,
+     * which a World refuses with a request-level `WorkflowWorldError` status
+     * 400).
+     *
+     * The World evaluates every creation as the single `create` would
+     * (including the `fromRunId` check of
+     * `WorldCapabilities.hookForceClaimFromRun` and the victim spec version
+     * check), against one consistent state, and then commits exactly one of:
+     *
+     * - every creation took its token: one `hook_created{forceClaimedFrom}`
+     *   per item in the claimer's log, one `hook_disposed{forceClaimedBy}`
+     *   per taken hook in the victim's, every token re-pointed;
+     * - at least one creation was refused: one `hook_conflict` per item and
+     *   nothing else. A refused item carries its own `forceRefusedReason`;
+     *   every other item carries `'transfer-refused'`, with
+     *   `conflictingRunId` naming the run that still holds its token.
+     *
+     * Nothing in between commits, whatever fails: a throttled, timed-out or
+     * otherwise failed request leaves no token moved, so a retry starts from
+     * the state the transfer was decided against.
+     *
+     * The events land in request order at consecutive slots, like a
+     * `createBatch`, and the result has one success entry per item in request
+     * order: the committed event, plus the created `hook` on a
+     * `hook_created`. An in-band transfer (`params.inBand`) allocates one
+     * position per item, checked against `params.expectedSeqInBand` once.
+     * A transfer any of whose hooks this run already created (a retry of a
+     * committed transfer) is rejected whole with `EntityConflictError`.
+     */
+    transferHooks?(
+      runId: string,
+      events: BatchEventRequest[],
+      params?: CreateEventBatchParams
+    ): Promise<EventBatchResult>;
+
     get(
       runId: string,
       eventId: string,
@@ -974,6 +1013,18 @@ export interface WorldCapabilities {
    * `force` object rather than take the token unconditionally.
    */
   hookForceClaimFromRun?: boolean;
+
+  /**
+   * Implements `events.transferHooks`: several `createHook({
+   * experimental_force: { fromRunId } })` creations from one run's
+   * suspension take their tokens over together or not at all, in one write
+   * with one victim wake. Without it the runtime writes each forced creation
+   * on its own, so a set of tokens can end up split between the two runs
+   * when one creation is refused or its write fails.
+   *
+   * Requires {@link hookForceClaimFromRun}.
+   */
+  hookForceClaimTransfer?: boolean;
 
   /**
    * Deployments are atomic and immutable: a deployment id names one fixed

@@ -30,8 +30,11 @@ import {
 import { debugLog } from '@workflow/utils';
 import type {
   AnyEventRequest,
+  BatchEventRequest,
+  CreateEventBatchParams,
   CreateEventParams,
   Event,
+  EventBatchResult,
   EventResult,
   EventsResolveData,
   Hook,
@@ -56,6 +59,7 @@ import {
   getMaxEventsPerRun,
   hookForceFromRunId,
   IN_BAND_SEQ_AT_RUN_CREATION,
+  invalidHookTransfer,
   isChildEntityCreationEvent,
   isForcedHookCreation,
   isHookEventRequiringExistence,
@@ -148,6 +152,18 @@ class RecordedRefusal extends Error {
   constructor(refusal: unknown) {
     super('recorded refusal');
     this.refusal = refusal;
+  }
+}
+
+/**
+ * Thrown inside a hook transfer's savepoint to undo its creations when one of
+ * them was refused; carries what each creation would have committed.
+ */
+class HookTransferRefused extends Error {
+  readonly outcomes: EventResult[];
+  constructor(outcomes: EventResult[]) {
+    super('hook transfer refused');
+    this.outcomes = outcomes;
   }
 }
 
@@ -1623,16 +1639,7 @@ export function createEventsStorage(
     // Waits for another process's write lock without blocking the thread.
     const result = await db.transactAsync(() => {
       try {
-        if (fenced) {
-          const current = store.getRun(runId!);
-          const seqInBand = current?.seqInBand ?? IN_BAND_SEQ_AT_RUN_CREATION;
-          if (seqInBand !== params!.expectedSeqInBand) {
-            throw new InBandSupersededError(
-              `In-band write on run ${runId} expected seqInBand ${params!.expectedSeqInBand}, but the run is at ${seqInBand}. Another orchestrator wrote in-band events this one has not seen; stop writing and redeliver.`,
-              { seqInBand, seq: store.topSeq(runId!) }
-            );
-          }
-        }
+        if (fenced) checkFence(runId!, params!.expectedSeqInBand!);
         const seqBefore = fenced ? store.topSeq(runId!) : 0;
         const created = createInTransaction(runId, data, params, effects);
         let result = created;
@@ -1651,6 +1658,148 @@ export function createEventsStorage(
         }
         throw error;
       }
+    });
+    for (const effect of effects) effect();
+    return result;
+  }
+
+  /** The fence check of an in-band write, inside its transaction. */
+  function checkFence(runId: string, expected: number): void {
+    const current = store.getRun(runId);
+    const seqInBand = current?.seqInBand ?? IN_BAND_SEQ_AT_RUN_CREATION;
+    if (seqInBand !== expected) {
+      throw new InBandSupersededError(
+        `In-band write on run ${runId} expected seqInBand ${expected}, but the run is at ${seqInBand}. Another orchestrator wrote in-band events this one has not seen; stop writing and redeliver.`,
+        { seqInBand, seq: store.topSeq(runId) }
+      );
+    }
+  }
+
+  /**
+   * `events.transferHooks`: every creation is decided by the single create's
+   * own code, in a savepoint of one write transaction. If any of them comes
+   * back a `hook_conflict`, the savepoint is rolled back, taking every
+   * takeover, disposal and token move of the transfer with it, and each item
+   * gets a `hook_conflict` instead: its own refusal, or `transfer-refused`
+   * naming the run that still holds its token. The transaction is one SQLite
+   * write lock held without awaiting, so nothing else can move a token
+   * between two creations of the transfer.
+   */
+  async function transferHooks(
+    runId: string,
+    events: BatchEventRequest[],
+    params?: CreateEventBatchParams
+  ): Promise<EventBatchResult> {
+    assertSafeEntityId('runId', runId);
+    const invalid = invalidHookTransfer(runId, events);
+    if (invalid !== undefined) {
+      throw new WorkflowWorldError(`Invalid hook transfer: ${invalid}`, {
+        status: 400,
+      });
+    }
+    for (const { event } of events) {
+      validateRequest(runId, event as AnyEventRequest);
+    }
+    const fenced = params?.inBand === true;
+    const expected = params?.expectedSeqInBand;
+    if (
+      fenced &&
+      (expected === undefined ||
+        !Number.isSafeInteger(expected) ||
+        expected < 0)
+    ) {
+      throw new WorkflowWorldError(
+        `An in-band write to run ${runId} must carry a nonnegative integer expectedSeqInBand`,
+        { status: 400 }
+      );
+    }
+    const resolveData = resolveOf(params);
+    const effects: Array<() => void> = [];
+    const result = await db.transactAsync(() => {
+      if (fenced) checkFence(runId, expected!);
+      const seqBefore = store.topSeq(runId);
+      const itemParams = (index: number): CreateEventParams => ({
+        ...(params?.resolveData !== undefined && {
+          resolveData: params.resolveData,
+        }),
+        ...(fenced && {
+          inBand: true,
+          expectedSeqInBand: expected,
+          ...(events[index]!.occurredAt !== undefined && {
+            occurredAt: events[index]!.occurredAt,
+          }),
+        }),
+      });
+      let outcomes: EventResult[];
+      try {
+        const transferEffects: Array<() => void> = [];
+        outcomes = db.transact(() => {
+          const created = events.map(({ event }, index) =>
+            createInTransaction(
+              runId,
+              event as AnyEventRequest,
+              itemParams(index),
+              transferEffects
+            )
+          );
+          if (created.some((r) => r.event?.eventType === 'hook_conflict')) {
+            throw new HookTransferRefused(created);
+          }
+          return created;
+        });
+        effects.push(...transferEffects);
+      } catch (error) {
+        if (!(error instanceof HookTransferRefused)) throw error;
+        outcomes = events.map(({ event, occurredAt }, index) => {
+          const request = event as HookCreatedEventRequest;
+          const decided = error.outcomes[index]!;
+          const own =
+            decided.event?.eventType === 'hook_conflict'
+              ? (decided.event.eventData as Record<string, unknown>)
+              : undefined;
+          const holder = decided.hook?.claimedFrom?.runId;
+          const stored = store.appendEvent({
+            eventType: 'hook_conflict',
+            correlationId: request.correlationId,
+            eventData: own ?? {
+              token: request.eventData.token,
+              ...(holder !== undefined && { conflictingRunId: holder }),
+              forceRefusedReason: 'transfer-refused',
+            },
+            runId,
+            createdAt:
+              fenced && occurredAt !== undefined
+                ? new Date(occurredAt)
+                : new Date(),
+            specVersion: request.specVersion ?? SPEC_VERSION_CURRENT,
+          } as Event);
+          return { event: stripEventDataRefs(stored, resolveData) };
+        });
+      }
+      const allocated = store.topSeq(runId) - seqBefore;
+      if (fenced) {
+        for (let i = 0; i < allocated; i++) store.advanceInBand(runId);
+      }
+      const results = outcomes.map((outcome) => ({
+        status: 200 as const,
+        event: outcome.event!,
+        ...(outcome.hook && { hook: outcome.hook }),
+      }));
+      const first = results[0]!.event;
+      const report = withSkippedReport(
+        { event: first } as EventResult,
+        params?.eventCount === undefined
+          ? undefined
+          : { eventCount: params.eventCount, resolveData: params.resolveData }
+      );
+      return {
+        results,
+        ...(report.events !== undefined && {
+          events: report.events,
+          hasMore: report.hasMore,
+        }),
+        ...(fenced && { allocated }),
+      } satisfies EventBatchResult;
     });
     for (const effect of effects) effect();
     return result;
@@ -1701,6 +1850,8 @@ export function createEventsStorage(
     ) {
       return create(runId, data, params);
     },
+
+    transferHooks,
 
     async get(runId, eventId, params) {
       assertSafeEntityId('runId', runId);

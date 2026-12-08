@@ -505,10 +505,15 @@ const HookDisposedEventSchema = BaseEventSchema.extend({
  * - `owner-mismatch`: the creation named the run it expected to take the
  *   token from (`force: { fromRunId }`), and that run does not hold it:
  *   another run does (`conflictingRunId`), or no run does.
+ * - `transfer-refused`: the creation was part of a hook transfer
+ *   (`Storage.events.transferHooks`) that another of its creations was
+ *   refused in, so no token of the transfer moved. `conflictingRunId` names
+ *   the run that still holds this token.
  */
 export const HookForceRefusedReasonSchema = z.enum([
   'victim-spec-version',
   'owner-mismatch',
+  'transfer-refused',
 ]);
 export type HookForceRefusedReason = z.infer<
   typeof HookForceRefusedReasonSchema
@@ -969,6 +974,58 @@ export function isForcedHookCreation(
   force: HookCreatedEventRequest['eventData']['force']
 ): boolean {
   return force === true || hookForceFromRunId(force) !== undefined;
+}
+
+/**
+ * The most hook creations one `Storage.events.transferHooks` call may carry.
+ * A World refuses a larger transfer with a request-level error.
+ */
+export const HOOK_TRANSFER_MAX_HOOKS = 25;
+
+/**
+ * Why a `Storage.events.transferHooks` request is malformed, or `undefined`
+ * when it is well formed: between one and {@link HOOK_TRANSFER_MAX_HOOKS}
+ * `hook_created` events, each with `force: { fromRunId }` naming the same
+ * run (never `runId` itself), no two with the same token or correlation id.
+ * Shared so every World refuses the same requests.
+ */
+export function invalidHookTransfer(
+  runId: string,
+  events: readonly { event: { eventType: string } }[]
+): string | undefined {
+  if (events.length === 0) return 'a hook transfer needs at least one hook';
+  if (events.length > HOOK_TRANSFER_MAX_HOOKS) {
+    return `a hook transfer carries at most ${HOOK_TRANSFER_MAX_HOOKS} hooks, got ${events.length}`;
+  }
+  let fromRunId: string | undefined;
+  const tokens = new Set<string>();
+  const correlationIds = new Set<string>();
+  for (const { event } of events) {
+    if (event.eventType !== 'hook_created') {
+      return `a hook transfer carries only hook_created events, got ${event.eventType}`;
+    }
+    const created = event as HookCreatedEventRequest;
+    const from = hookForceFromRunId(created.eventData?.force);
+    if (from === undefined) {
+      return 'every hook of a transfer needs force: { fromRunId }';
+    }
+    if (from === runId) {
+      return 'a hook transfer cannot take tokens from the run it writes to';
+    }
+    if (fromRunId !== undefined && from !== fromRunId) {
+      return 'every hook of a transfer must name the same fromRunId';
+    }
+    fromRunId = from;
+    if (tokens.has(created.eventData.token)) {
+      return 'a hook transfer cannot carry one token twice';
+    }
+    tokens.add(created.eventData.token);
+    if (correlationIds.has(created.correlationId)) {
+      return 'a hook transfer cannot carry one hook twice';
+    }
+    correlationIds.add(created.correlationId);
+  }
+  return undefined;
 }
 export type HookReceivedEvent = z.infer<typeof HookReceivedEventSchema>;
 export type HookConflictEvent = z.infer<typeof HookConflictEventSchema>;
@@ -1534,6 +1591,8 @@ export type BatchEventItemResult =
       run?: WorkflowRun;
       step?: Step;
       wait?: Wait;
+      /** The created hook, on a `hook_created` of a hook transfer. */
+      hook?: Hook;
     }
   | {
       status: number;
@@ -1543,6 +1602,7 @@ export type BatchEventItemResult =
       run?: undefined;
       step?: undefined;
       wait?: undefined;
+      hook?: undefined;
     };
 
 /** Result of {@link Storage.events.createBatch}. */

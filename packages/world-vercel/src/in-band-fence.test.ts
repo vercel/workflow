@@ -266,6 +266,13 @@ describe('in-band writer fence (world-vercel)', () => {
     expect(createWorld(config).capabilities?.inBandFence).toBe(true);
   });
 
+  it('declares no guarded takeover or hook transfer, which it does not implement', () => {
+    const world = createWorld(config);
+    expect(world.capabilities?.hookForceClaimFromRun).toBeUndefined();
+    expect(world.capabilities?.hookForceClaimTransfer).toBeUndefined();
+    expect(world.events.transferHooks).toBeUndefined();
+  });
+
   it('surfaces an in-band write on a run without the fence as a 400, not a refusal', () => {
     // The backend fences sealed-log runs only (spec >= 7). On an older run it
     // answers an in-band write with a 400 rather than writing it unfenced.

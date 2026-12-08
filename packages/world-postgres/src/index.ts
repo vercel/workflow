@@ -184,6 +184,7 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     // `experimental_force: { fromRunId }`: the takeover transaction checks
     // the token's holder under its row lock before taking it.
     hookForceClaimFromRun: true,
+    hookForceClaimTransfer: true,
     // A single-orchestrator run's orchestrator deliveries take one run
     // delivery lease (see run-lease.ts), and the events storage fences
     // in-band writes and stores them at their `occurredAt` (see

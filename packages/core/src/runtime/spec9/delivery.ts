@@ -26,6 +26,7 @@ import {
 import { once } from '@workflow/utils';
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
+  type BatchEventRequest,
   type CreateEventParams,
   type CreateEventRequest,
   type Event,
@@ -1068,6 +1069,29 @@ async function runDelivery(
         : { ...slotSnapshot(), ...params }
     );
     absorbWrite(result);
+    return result;
+  };
+  /**
+   * A hook transfer through the in-band writer, folded into the log as a
+   * creation batch is: the skipped-slot report with the first hook, then
+   * each hook's event.
+   */
+  const transferHooksInBand = async (
+    events: BatchEventRequest[]
+  ): Promise<EventBatchResult> => {
+    const result = await writer.transferHooks(events, {
+      ...(requestId ? { requestId } : {}),
+      ...slotSnapshot(),
+    });
+    for (const [index, item] of result.results.entries()) {
+      if (item.error !== undefined) continue;
+      absorbWrite({
+        event: item.event,
+        ...(index === 0
+          ? { events: result.events, hasMore: result.hasMore }
+          : {}),
+      });
+    }
     return result;
   };
   const createEvent = async <T extends CreateEventRequest>(
@@ -4154,6 +4178,9 @@ async function runDelivery(
             replayRecoveryReporter,
             forceClaimVictimWakes,
             writeEvent: (data, params) => writeInBand(data, params),
+            transferHooks: writer.supportsHookTransfer
+              ? transferHooksInBand
+              : undefined,
           });
         } catch (suspensionError) {
           if (

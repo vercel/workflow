@@ -109,8 +109,13 @@ export async function publishHookWakeWithRetry(
  * idempotency key: a key could be absorbed by an orchestrator delivery that is
  * already exiting and lose the wakeup, while a republish costs the victim one
  * more delivery, which exits without a replay when its log holds nothing new.
- * On an older victim every delivery is a full replay, so the key is the
- * claimer's hook id and the republishes collapse into one wake.
+ * On an older victim every delivery is a full replay, so the key names the
+ * claimer's hooks ({@link forceClaimWakeKey}) and the republishes collapse
+ * into one wake.
+ *
+ * `hookIds` are every hook of the claimer the wake is for, all taken from the
+ * same victim: one for a single claim, the whole set for a hook transfer
+ * (`events.transferHooks`), which wakes its victim once.
  *
  * Skipped when the victim is the claimer itself (a run taking over its own
  * earlier hook is already running) and when the World recorded no
@@ -120,7 +125,8 @@ export async function publishHookWakeWithRetry(
 export async function publishForceClaimVictimWake(
   world: World,
   claimerRunId: string,
-  hook: Pick<Hook, 'hookId' | 'claimedFrom'>
+  hook: Pick<Hook, 'hookId' | 'claimedFrom'>,
+  hookIds: readonly string[] = [hook.hookId]
 ): Promise<'published' | 'skipped' | 'failed'> {
   const from: HookClaimedFrom | undefined = hook.claimedFrom;
   if (!from || from.runId === claimerRunId) return 'skipped';
@@ -132,6 +138,10 @@ export async function publishForceClaimVictimWake(
     return 'skipped';
   }
   try {
+    const keyed =
+      (from.runSpecVersion ?? SPEC_VERSION_LEGACY) <
+      SPEC_VERSION_SINGLE_ORCHESTRATOR;
+    const idempotencyKey = keyed ? await forceClaimWakeKey(hookIds) : undefined;
     await publishHookWakeWithRetry(
       () =>
         world.queue(
@@ -150,10 +160,7 @@ export async function publishForceClaimVictimWake(
               deploymentId: from.deploymentId,
             }),
             specVersion: from.runSpecVersion ?? SPEC_VERSION_LEGACY,
-            ...((from.runSpecVersion ?? SPEC_VERSION_LEGACY) <
-              SPEC_VERSION_SINGLE_ORCHESTRATOR && {
-              idempotencyKey: `hook-force-claim-${hook.hookId}`,
-            }),
+            ...(idempotencyKey !== undefined && { idempotencyKey }),
           }
         ),
       world.isDeploymentUnavailableError?.bind(world)
@@ -170,6 +177,35 @@ export async function publishForceClaimVictimWake(
     );
     return 'failed';
   }
+}
+
+/**
+ * The idempotency key of a keyed force-claim victim wake (one to a run older
+ * than spec 9) for the claimer's hooks `hookIds`.
+ *
+ * One hook keys on its id. A set keys on a digest of its sorted ids, so the
+ * key is the same however the set is ordered and stays well under the queue's
+ * key length limit for any set size. A queue drops a message whose key it has
+ * seen, so a key may only be shared by wakes sent after the same rows
+ * committed: every wake for a set is sent after all of the set's takeovers
+ * committed (a transfer commits them together, and a republish reads them
+ * from the log), so a wake dropped as a duplicate was preceded by one that
+ * woke the victim after its disposals were in its log. A key naming a subset
+ * would not hold this: a single claim's earlier wake could absorb the wake a
+ * later claim from the same victim needs.
+ */
+export async function forceClaimWakeKey(
+  hookIds: readonly string[]
+): Promise<string> {
+  if (hookIds.length === 1) return `hook-force-claim-${hookIds[0]}`;
+  const digest = await globalThis.crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode([...hookIds].sort().join(','))
+  );
+  const hex = Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, '0')
+  ).join('');
+  return `hook-force-claim-set-${hex}`;
 }
 
 /**
@@ -255,6 +291,10 @@ export function forcedCreationsOwingWake(
  * same set every time, so each hook costs one send per invocation. Hooks this
  * call publishes are added to it.
  *
+ * The owed hooks are woken per victim run: one wake for all of a victim's
+ * hooks, keyed on the set ({@link forceClaimWakeKey}) when the victim takes a
+ * key. A hook transfer's set republishes under the key its live wake used.
+ *
  * Self-claims and victims with no recorded `workflowName` are skipped
  * silently: the creating invocation already logged the latter, and a replay
  * repeating it would say nothing new. Never rejects; a publish that fails
@@ -279,19 +319,31 @@ export async function republishOwedForceClaimVictimWakes(
     }
   );
   if (owed.length === 0) return;
+  const byVictim = new Map<string, (typeof owed)[number][]>();
+  for (const event of owed) {
+    alreadyWoken?.add(event.correlationId);
+    const victimRunId = (event.eventData.forceClaimedFrom as HookClaimedFrom)
+      .runId;
+    const group = byVictim.get(victimRunId);
+    if (group) group.push(event);
+    else byVictim.set(victimRunId, [event]);
+  }
   await Promise.all(
-    owed.map(async (event) => {
-      alreadyWoken?.add(event.correlationId);
-      const claimedFrom = event.eventData.forceClaimedFrom as HookClaimedFrom;
-      const outcome = await publishForceClaimVictimWake(world, runId, {
-        hookId: event.correlationId,
-        claimedFrom,
-      });
+    [...byVictim.values()].map(async (events) => {
+      const hookIds = events.map((event) => event.correlationId);
+      const claimedFrom = events[0]!.eventData
+        .forceClaimedFrom as HookClaimedFrom;
+      const outcome = await publishForceClaimVictimWake(
+        world,
+        runId,
+        { hookId: hookIds[0]!, claimedFrom },
+        hookIds
+      );
       runtimeLogger.debug(
         'Republished the wake of a force-claimed hook victim',
         {
           workflowRunId: runId,
-          hookId: event.correlationId,
+          hookIds,
           victimRunId: claimedFrom.runId,
           victimWake: outcome,
         }

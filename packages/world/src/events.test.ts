@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   CreateEventSchema,
   EventSchema,
+  HOOK_TRANSFER_MAX_HOOKS,
   hookForceFromRunId,
+  invalidHookTransfer,
   isForcedHookCreation,
 } from './events';
 
@@ -228,5 +230,61 @@ describe('sealed-log noop events', () => {
       eventData: { sealed: true },
     });
     expect(result.success).toBe(false);
+  });
+});
+
+describe('invalidHookTransfer', () => {
+  const hook = (
+    token: string,
+    force: unknown = { fromRunId: 'wrun_source' },
+    correlationId = `hook_${token}`
+  ) => ({
+    event: {
+      eventType: 'hook_created',
+      correlationId,
+      eventData: { token, force },
+    },
+  });
+
+  it('accepts forced creations of distinct tokens from one run', () => {
+    expect(
+      invalidHookTransfer('wrun_successor', [hook('a'), hook('b')])
+    ).toBeUndefined();
+    expect(
+      invalidHookTransfer(
+        'wrun_successor',
+        Array.from({ length: HOOK_TRANSFER_MAX_HOOKS }, (_, i) => hook(`t${i}`))
+      )
+    ).toBeUndefined();
+  });
+
+  it.each([
+    ['no hooks', []],
+    [
+      'more hooks than the cap',
+      Array.from({ length: HOOK_TRANSFER_MAX_HOOKS + 1 }, (_, i) =>
+        hook(`t${i}`)
+      ),
+    ],
+    [
+      'another event type',
+      [hook('a'), { event: { eventType: 'hook_disposed' } }],
+    ],
+    ['an unconditional force', [hook('a'), hook('b', true)]],
+    ['no force', [hook('a'), hook('b', false)]],
+    ['two source runs', [hook('a'), hook('b', { fromRunId: 'wrun_other' })]],
+    [
+      'the writing run as the source',
+      [hook('a', { fromRunId: 'wrun_successor' })],
+    ],
+    ['one token twice', [hook('a'), hook('a', undefined, 'hook_again')]],
+    ['one hook twice', [hook('a'), hook('b', undefined, 'hook_a')]],
+  ])('refuses %s', (_, events) => {
+    expect(
+      invalidHookTransfer(
+        'wrun_successor',
+        events as Parameters<typeof invalidHookTransfer>[1]
+      )
+    ).toEqual(expect.any(String));
   });
 });

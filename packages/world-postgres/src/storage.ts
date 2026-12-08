@@ -16,9 +16,12 @@ import { debugLog } from '@workflow/utils';
 import type {
   AnyEventRequest,
   AttributeChange,
+  BatchEventRequest,
+  CreateEventBatchParams,
   CreateEventParams,
   DeleteRunDataResult,
   Event,
+  EventBatchResult,
   EventListResponse,
   EventLogSnapshot,
   EventResult,
@@ -57,6 +60,7 @@ import {
   getMaxEventsPerRun,
   HookSchema,
   hookForceFromRunId,
+  invalidHookTransfer,
   isChildEntityCreationEvent,
   isChildEntityCreationEventType,
   isForcedHookCreation,
@@ -1832,9 +1836,219 @@ export function createEventsStorage(
     }
     return result;
   };
+  /**
+   * `events.transferHooks`: one transaction. Every creation is decided by the
+   * single create's own code, in a savepoint; if any of them comes back a
+   * `hook_conflict`, the savepoint is rolled back, taking every takeover,
+   * disposal and hook row of the transfer with it, and each item gets a
+   * `hook_conflict` instead: its own refusal, or `transfer-refused` naming
+   * the run that still holds its token. Each takeover locks the victim's run
+   * row before its hook row (see the `hook_created` branch) and the
+   * savepoint keeps every lock until the commit, so a concurrent claim on
+   * any of the transfer's tokens from the same victim waits for the whole
+   * transfer.
+   */
+  const transferHooks = async (
+    runId: string,
+    transferEvents: BatchEventRequest[],
+    params?: CreateEventBatchParams
+  ): Promise<EventBatchResult> => {
+    const invalid = invalidHookTransfer(runId, transferEvents);
+    if (invalid !== undefined) {
+      throw new WorkflowWorldError(`Invalid hook transfer: ${invalid}`, {
+        status: 400,
+      });
+    }
+    const fenced = params?.inBand === true;
+    const expected = params?.expectedSeqInBand;
+    if (
+      fenced &&
+      (expected === undefined ||
+        !Number.isSafeInteger(expected) ||
+        expected < 0)
+    ) {
+      throw new WorkflowWorldError(
+        `An in-band write to run ${runId} must carry a nonnegative integer expectedSeqInBand`,
+        { status: 400 }
+      );
+    }
+    const resolveData = params?.resolveData ?? 'all';
+    const itemParams: CreateEventParams = {
+      ...(params?.resolveData !== undefined && {
+        resolveData: params.resolveData,
+      }),
+      ...(params?.requestId !== undefined && { requestId: params.requestId }),
+      ...(fenced && { inBand: true }),
+    };
+    /** Runs `write` under the fence of the transfer's `index`th position. */
+    const atPosition = <T>(
+      slotted: boolean,
+      index: number,
+      write: () => Promise<T>
+    ): Promise<T> => {
+      if (!slotted) return write();
+      const occurredAt = transferEvents[index]!.occurredAt;
+      return pendingFence.run(
+        {
+          runId,
+          expected: expected! + index,
+          consumed: false,
+          ...(occurredAt && !Number.isNaN(+occurredAt) ? { occurredAt } : {}),
+        },
+        write
+      );
+    };
+    const REFUSED = Symbol('hook transfer refused');
+    const terminalRuns: DeferredTerminal[] = [];
+    const outcomes = await drizzle.transaction(async (tx) => {
+      // The fence, checked once under the run's slots row lock. No slots
+      // row: a run that predates slot-numbered ids, which the fence does not
+      // cover.
+      let slotted = false;
+      if (fenced) {
+        const [row] = await tx
+          .select({ seqInBand: Schema.eventSlots.seqInBand })
+          .from(Schema.eventSlots)
+          .where(eq(Schema.eventSlots.runId, runId))
+          .for('update')
+          .limit(1);
+        if (row && row.seqInBand !== expected) {
+          throw new InBandSupersededError(
+            `In-band write on run ${runId} expected seqInBand ${expected}, but the run is at ${row.seqInBand}. Another orchestrator wrote in-band events this one has not seen; stop writing and redeliver.`,
+            { seqInBand: row.seqInBand }
+          );
+        }
+        slotted = row !== undefined;
+      }
+      let decided: EventResult[] | undefined;
+      try {
+        return await tx.transaction(async (savepoint) => {
+          const inSavepoint = createUnfencedEventsStorage(savepoint, {
+            jobPrefix,
+            appPrefix,
+            purgeTask,
+            rateLimitScope,
+            deferTerminal: (terminal) => terminalRuns.push(terminal),
+          }).create as (
+            runId: string | null,
+            data: AnyEventRequest,
+            params?: CreateEventParams
+          ) => Promise<EventResult>;
+          const created: EventResult[] = [];
+          for (const [index, { event }] of transferEvents.entries()) {
+            created.push(
+              await atPosition(slotted, index, () =>
+                inSavepoint(runId, event as AnyEventRequest, itemParams)
+              )
+            );
+          }
+          if (created.some((r) => r.event?.eventType === 'hook_conflict')) {
+            decided = created;
+            throw REFUSED;
+          }
+          return created;
+        });
+      } catch (error) {
+        if (error !== REFUSED || !decided) throw error;
+      }
+      const refused: EventResult[] = [];
+      for (const [index, { event }] of transferEvents.entries()) {
+        const request = event as Extract<
+          AnyEventRequest,
+          { eventType: 'hook_created' }
+        >;
+        const outcome = decided[index]!;
+        const holder = outcome.hook?.claimedFrom?.runId;
+        const eventData =
+          outcome.event?.eventType === 'hook_conflict'
+            ? outcome.event.eventData
+            : {
+                token: request.eventData.token,
+                ...(holder !== undefined && { conflictingRunId: holder }),
+                forceRefusedReason: 'transfer-refused' as const,
+              };
+        const specVersion = request.specVersion ?? SPEC_VERSION_CURRENT;
+        const row = await atPosition(slotted, index, async () =>
+          insertEventRow(tx, {
+            runId,
+            eventId: await allocateEventId(tx, runId),
+            correlationId: request.correlationId,
+            eventType: 'hook_conflict',
+            eventData,
+            specVersion,
+          })
+        );
+        if (!row) {
+          throw new EntityConflictError(
+            `hook_conflict for run "${runId}" could not be created`
+          );
+        }
+        refused.push({
+          event: stripEventDataRefs(
+            EventSchema.parse({
+              eventType: 'hook_conflict',
+              correlationId: request.correlationId,
+              eventData,
+              specVersion,
+              ...row,
+              runId,
+            }),
+            resolveData
+          ),
+        });
+      }
+      return refused;
+    }, SLOT_INSERT_TRANSACTION);
+    for (const terminal of terminalRuns) {
+      await purgeRunUserDataIfZeroRetention(
+        drizzle,
+        terminal.runId,
+        terminal.attributes,
+        terminal.purgedAt
+      );
+      await notifyRunTerminal(drizzle, terminal.runId);
+    }
+    // Wakes the live feeds of the spec 9 runs the transfer wrote to: the
+    // claimer, and the victim of every takeover.
+    const announced = new Set<string>();
+    if (
+      (transferEvents[0]!.event.specVersion ?? 0) >=
+      SPEC_VERSION_SINGLE_ORCHESTRATOR
+    ) {
+      announced.add(runId);
+    }
+    for (const outcome of outcomes) {
+      const victimRunId = forceClaimVictimRunId(outcome);
+      if (victimRunId !== undefined) announced.add(victimRunId);
+    }
+    for (const announcedRunId of announced) {
+      announceRunEvents(drizzle, announcedRunId);
+    }
+    const first = outcomes[0]!.event!;
+    const report =
+      params?.eventCount === undefined
+        ? undefined
+        : await reportSkippedSlots(
+            drizzle,
+            runId,
+            first.eventId,
+            params.eventCount,
+            resolveData
+          );
+    return {
+      results: outcomes.map((outcome) => ({
+        status: 200 as const,
+        event: outcome.event!,
+        ...(outcome.hook && { hook: outcome.hook }),
+      })),
+      ...(report && { events: report.events, hasMore: report.hasMore }),
+      ...(fenced && { allocated: transferEvents.length }),
+    };
+  };
   return {
     ...events,
     create,
+    transferHooks,
     ...(runEventsFeed
       ? {
           subscribe: (

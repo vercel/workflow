@@ -155,7 +155,8 @@ export function getCommonReducers(): Partial<Reducers> {
       const forceRefusedReason = (value as any).forceRefusedReason;
       if (
         forceRefusedReason === 'victim-spec-version' ||
-        forceRefusedReason === 'owner-mismatch'
+        forceRefusedReason === 'owner-mismatch' ||
+        forceRefusedReason === 'transfer-refused'
       ) {
         reduced.forceRefusedReason = forceRefusedReason;
       }

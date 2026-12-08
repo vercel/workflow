@@ -311,7 +311,8 @@ export function getCommonReducers(
       const forceRefusedReason = readProperty(value, 'forceRefusedReason');
       if (
         forceRefusedReason === 'victim-spec-version' ||
-        forceRefusedReason === 'owner-mismatch'
+        forceRefusedReason === 'owner-mismatch' ||
+        forceRefusedReason === 'transfer-refused'
       ) {
         reduced.forceRefusedReason = forceRefusedReason;
       }

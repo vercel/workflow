@@ -13,6 +13,7 @@ describe('parseWorldCapabilities', () => {
       resolvedHookResume: true,
       hookForceClaim: true,
       hookForceClaimFromRun: true,
+      hookForceClaimTransfer: true,
       deploymentAffinity: true,
       dynamicWorkflowCode: true,
     };

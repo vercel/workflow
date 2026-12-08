@@ -35,6 +35,7 @@ import {
   slotSnapshotParams,
 } from '../helpers.js';
 import { isWorldValidationFailure } from '../hook-creation.js';
+import type { HookTransferWrite } from '../hook-transfer.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
 import { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
 import { settlePhase, startSuspensionHookWrites } from '../suspension-hooks.js';
@@ -89,6 +90,11 @@ export interface SuspensionHandlerParams {
    * marked in-band and fenced.
    */
   writeEvent?: EventCreator;
+  /**
+   * Writes a hook transfer through the in-band writer (see
+   * `startSuspensionHookWrites`); omitted where the World takes none.
+   */
+  transferHooks?: HookTransferWrite;
 }
 
 /**
@@ -179,6 +185,7 @@ export async function handleSuspension({
   replayRecoveryReporter,
   forceClaimVictimWakes,
   writeEvent,
+  transferHooks,
   terminalDrain,
 }: SuspensionHandlerParams): Promise<SuspensionHandlerResult> {
   const runId = run.runId;
@@ -322,6 +329,7 @@ export async function handleSuspension({
     createGuarded,
     eventSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
     terminalDrain,
+    transferHooks,
   });
   const {
     dehydrateInput,

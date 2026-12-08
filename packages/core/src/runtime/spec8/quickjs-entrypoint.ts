@@ -55,6 +55,10 @@ import {
   runDispatchContext,
   stepDispatchIdempotencyKey,
 } from '../helpers.js';
+import {
+  type HookTransferWrite,
+  worldTransfersHooks,
+} from '../hook-transfer.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
@@ -631,6 +635,26 @@ export async function runWorkflowWithQuickJS(params: {
     return result;
   };
   /**
+   * Writes a hook transfer (see `hookTransferSets`) at the position
+   * {@link createEvent} names, and folds its skipped-slot report into the log
+   * view. Absent without a World that takes a transfer.
+   */
+  const writeHookTransfer: HookTransferWrite | undefined = worldTransfersHooks(
+    world
+  )
+    ? async (transfer) => {
+        const written = await world.events.transferHooks!(runId, transfer, {
+          ...(requestId ? { requestId } : {}),
+          ...logView.snapshotParams(),
+        });
+        logView.absorb({ events: written.events, hasMore: written.hasMore });
+        for (const item of written.results) {
+          if (item.error === undefined) logView.absorb({ event: item.event });
+        }
+        return written;
+      }
+    : undefined;
+  /**
    * The create for writes that end the run (`run_completed`, `run_failed`,
    * and the terminal drain of leftover ops): no position named and no page
    * asked for, because nothing replays a finished run's log. The node
@@ -1153,6 +1177,7 @@ export async function runWorkflowWithQuickJS(params: {
         pendingOperations: opsToDispatch,
         skipStepCreation: inlineClaimCids,
         finalizeUnserializableSteps: true,
+        ...(writeHookTransfer ? { transferHooks: writeHookTransfer } : {}),
         wfdiag,
       });
       if (
