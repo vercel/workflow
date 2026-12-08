@@ -1,0 +1,33 @@
+---
+title: lock-concurrency-too-high
+description: An experimental_lock() call asked for more concurrency than the World accepts.
+type: troubleshooting
+summary: Handle LockConcurrencyTooHighError when a lock call's concurrency is above the World's maximum.
+prerequisites:
+  - /docs/api-reference/workflow/lock
+related:
+  - /docs/foundations/concurrency-locks
+  - /docs/api-reference/workflow/lock
+---
+
+This error is thrown by [`experimental_lock()`](/docs/api-reference/workflow/lock) when the call asked for a `concurrency` higher than the World accepts. The World refused the call at once: it took no place in the queue and holds nothing.
+
+## Error message
+
+```text
+Lock "<key>" asked for concurrency <concurrency>, but this World accepts at most <maxConcurrency>
+```
+
+When the World doesn't say what its maximum is, the message ends with "which is more than this World accepts" instead.
+
+## Why this happens
+
+The SDK sets no maximum `concurrency`, but each World may have its own. The Vercel World accepts up to 256. The Local and Postgres Worlds set no maximum.
+
+Every call with too high a `concurrency` fails the same way, so retrying it doesn't help.
+
+## How to fix it
+
+- Lower `concurrency` to at most the World's maximum. `error.maxConcurrency` is the maximum, when the World says, and `error.concurrency` is what the call asked for.
+- If the resource can take more calls at once than one key allows, split the work across keys, such as one per account, each with its own `concurrency`.
+- Catch it with `LockConcurrencyTooHighError.is(error)` from `workflow/errors` to report the setting. `error.key` is the lock's key.
