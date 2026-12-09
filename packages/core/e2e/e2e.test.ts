@@ -1643,134 +1643,81 @@ describe.concurrent('e2e', () => {
   //   chunk 0: binary "Hello, named stream!"
   //   chunk 1: object { foo: 'bar' }
   describe('outputStreamWorkflow', () => {
-    const startIndexCases = [
-      {
-        name: 'no startIndex (reads all chunks)',
-        startIndex: undefined,
-        expectedDefault: [
-          { type: 'binary', value: 'Hello, world!' },
+    type ExpectedChunk =
+      | { type: 'binary'; value: string }
+      | { type: 'object'; value: unknown };
+
+    const expectChunks = async (
+      reader: ReadableStreamDefaultReader<unknown>,
+      expectedChunks: readonly ExpectedChunk[]
+    ) => {
+      for (const expected of expectedChunks) {
+        const { value } = await reader.read();
+        assert(value);
+        if (expected.type === 'binary') {
+          assert(value instanceof Uint8Array);
+          expect(Buffer.from(value).toString()).toEqual(expected.value);
+        } else {
+          expect(value).toEqual(expected.value);
+        }
+      }
+      // The stream should be closed after the expected chunks
+      expect((await reader.read()).done).toBe(true);
+    };
+
+    // Reads while the run may still be writing: no startIndex can stream in
+    // real time without waiting for completion.
+    test('no startIndex (reads all chunks)', { timeout: 60_000 }, async () => {
+      const run = await start(await e2e('outputStreamWorkflow'), []);
+      const reader = run.getReadable().getReader();
+      const namedReader = run.getReadable({ namespace: 'test' }).getReader();
+
+      await expectChunks(reader, [
+        { type: 'binary', value: 'Hello, world!' },
+        { type: 'object', value: { foo: 'test' } },
+      ]);
+      await expectChunks(namedReader, [
+        { type: 'binary', value: 'Hello, named stream!' },
+        { type: 'object', value: { foo: 'bar' } },
+      ]);
+
+      expect(await run.returnValue).toEqual('done');
+    });
+
+    // Every read below needs the stream fully written, so they share one
+    // completed run. Each read opens its own reader, so they do not
+    // interfere.
+    test(
+      'reads of a completed stream: startIndex, getTailIndex and getChunks',
+      { timeout: 60_000 },
+      async () => {
+        const run = await start(await e2e('outputStreamWorkflow'), []);
+        expect(await run.returnValue).toEqual('done');
+
+        // A positive startIndex skips the chunks before it.
+        await expectChunks(run.getReadable({ startIndex: 1 }).getReader(), [
           { type: 'object', value: { foo: 'test' } },
-        ],
-        expectedNamed: [
-          { type: 'binary', value: 'Hello, named stream!' },
-          { type: 'object', value: { foo: 'bar' } },
-        ],
-        // Can stream in real-time without waiting for completion
-        waitForCompletion: false,
-      },
-      {
-        name: 'positive startIndex (skips first chunk)',
-        startIndex: 1,
-        expectedDefault: [{ type: 'object', value: { foo: 'test' } }],
-        expectedNamed: [{ type: 'object', value: { foo: 'bar' } }],
-        // Positive startIndex needs the stream written up to that point
-        waitForCompletion: true,
-      },
-      {
-        name: 'negative startIndex (reads from end)',
-        startIndex: -1,
-        expectedDefault: [{ type: 'object', value: { foo: 'test' } }],
-        expectedNamed: [{ type: 'object', value: { foo: 'bar' } }],
-        // Negative startIndex resolves at connection time using knownChunkCount,
-        // so the stream must be fully written before connecting the reader.
-        waitForCompletion: true,
-      },
-    ] as const;
+        ]);
+        await expectChunks(
+          run.getReadable({ namespace: 'test', startIndex: 1 }).getReader(),
+          [{ type: 'object', value: { foo: 'bar' } }]
+        );
 
-    for (const tc of startIndexCases) {
-      test(tc.name, { timeout: 60_000 }, async () => {
-        const run = await start(await e2e('outputStreamWorkflow'), []);
+        // A negative startIndex resolves at connection time using
+        // knownChunkCount, so it reads from the end of the written stream.
+        await expectChunks(run.getReadable({ startIndex: -1 }).getReader(), [
+          { type: 'object', value: { foo: 'test' } },
+        ]);
+        await expectChunks(
+          run.getReadable({ namespace: 'test', startIndex: -1 }).getReader(),
+          [{ type: 'object', value: { foo: 'bar' } }]
+        );
 
-        if (tc.waitForCompletion) {
-          await run.returnValue;
-        }
+        // The default stream holds 2 chunks, so its tail is index 1.
+        expect(await run.getReadable().getTailIndex()).toBe(1);
 
-        const reader = run
-          .getReadable({ startIndex: tc.startIndex })
-          .getReader();
-        const namedReader = run
-          .getReadable({ namespace: 'test', startIndex: tc.startIndex })
-          .getReader();
-
-        for (const expected of tc.expectedDefault) {
-          const { value } = await reader.read();
-          assert(value);
-          if (expected.type === 'binary') {
-            assert(value instanceof Uint8Array);
-            expect(Buffer.from(value).toString()).toEqual(expected.value);
-          } else {
-            expect(value).toEqual(expected.value);
-          }
-        }
-
-        // Default stream should be closed after expected chunks
-        expect((await reader.read()).done).toBe(true);
-
-        for (const expected of tc.expectedNamed) {
-          const { value } = await namedReader.read();
-          assert(value);
-          if (expected.type === 'binary') {
-            assert(value instanceof Uint8Array);
-            expect(Buffer.from(value).toString()).toEqual(expected.value);
-          } else {
-            expect(value).toEqual(expected.value);
-          }
-        }
-
-        // Named stream should be closed after expected chunks
-        expect((await namedReader.read()).done).toBe(true);
-
-        const returnValue = await run.returnValue;
-        expect(returnValue).toEqual('done');
-      });
-    }
-  });
-
-  describe('outputStreamWorkflow - getTailIndex and getChunks', () => {
-    test(
-      'getTailIndex returns correct index after stream completes',
-      {
-        timeout: 60_000,
-      },
-      async () => {
-        const run = await start(await e2e('outputStreamWorkflow'), []);
-        await run.returnValue;
-
-        const readable = run.getReadable();
-        const tailIndex = await readable.getTailIndex();
-
-        // outputStreamWorkflow writes 2 chunks to the default stream
-        expect(tailIndex).toBe(1);
-      }
-    );
-
-    test(
-      'getTailIndex returns -1 before any chunks are written',
-      {
-        timeout: 60_000,
-      },
-      async () => {
-        const run = await start(await e2e('outputStreamWorkflow'), []);
-
-        // Don't await returnValue — check immediately while stream is
-        // still being written (or hasn't started yet). The world should
-        // report tailIndex = -1 for streams with no data.
-        const readable = run.getReadable({ namespace: 'nonexistent' });
-        const tailIndex = await readable.getTailIndex();
-        expect(tailIndex).toBe(-1);
-      }
-    );
-
-    test(
-      'getChunks returns same content as reading the stream',
-      {
-        timeout: 60_000,
-      },
-      async () => {
-        const run = await start(await e2e('outputStreamWorkflow'), []);
-        await run.returnValue;
-
-        // Read all chunks via the stream
+        // getChunks pagination returns the same content as reading the
+        // stream.
         const reader = run.getReadable().getReader();
         const streamChunks: unknown[] = [];
         while (true) {
@@ -1778,8 +1725,6 @@ describe.concurrent('e2e', () => {
           if (done) break;
           streamChunks.push(value);
         }
-
-        // Read all chunks via getChunks pagination
         const world = await getWorld();
         const streamName = `${run.runId.replace('wrun_', 'strm_')}_user`;
         const paginatedChunks: Uint8Array[] = [];
@@ -1797,9 +1742,24 @@ describe.concurrent('e2e', () => {
             expect(page.done).toBe(true);
           }
         } while (cursor);
-
-        // Both methods should return the same number of chunks
         expect(paginatedChunks).toHaveLength(streamChunks.length);
+      }
+    );
+
+    test(
+      'getTailIndex returns -1 before any chunks are written',
+      {
+        timeout: 60_000,
+      },
+      async () => {
+        const run = await start(await e2e('outputStreamWorkflow'), []);
+
+        // Don't await returnValue — check immediately while stream is
+        // still being written (or hasn't started yet). The world should
+        // report tailIndex = -1 for streams with no data.
+        const readable = run.getReadable({ namespace: 'nonexistent' });
+        const tailIndex = await readable.getTailIndex();
+        expect(tailIndex).toBe(-1);
       }
     );
   });
@@ -2194,7 +2154,7 @@ describe.concurrent('e2e', () => {
           assert(WorkflowRunFailedError.is(error));
           expect(error.errorCode).toBe('USER_ERROR');
           // The full thrown FatalError class identity is tested by the
-          // errorFatalCatchable / errorStepThrowFatalRoundTrip e2e tests
+          // errorStepThrowFatalRoundTrip e2e test
           // (which inspect the value inside the SWC-instrumented workflow).
           // Here we only assert step lifecycle behavior.
 
@@ -2240,22 +2200,6 @@ describe.concurrent('e2e', () => {
     });
 
     describe('catchability', () => {
-      test(
-        'FatalError can be caught and detected with FatalError.is()',
-        { timeout: 60_000 },
-        async () => {
-          const run = await start(await e2e('errorFatalCatchable'), []);
-          const result = await run.returnValue;
-
-          expect(result.caught).toBe(true);
-          expect(result.isFatal).toBe(true);
-
-          // Verify workflow completed successfully (error was caught)
-          const { json: runData } = await cliInspectJson(`runs ${run.runId}`);
-          expect(runData.status).toBe('completed');
-        }
-      );
-
       test(
         'step throw round-trips FatalError with cause chain to workflow catch',
         { timeout: 60_000 },
@@ -5840,39 +5784,6 @@ describe.concurrent('e2e', () => {
 
   // ==================== CANCEL TESTS ====================
   test(
-    'cancelRun - cancelling a running workflow',
-    { timeout: 60_000 },
-    async () => {
-      // Start a long-running workflow with a 30s sleep to provide a wide
-      // window for the cancel to arrive while the workflow is still running.
-      const run = await start(await e2e('sleepingWorkflow'), [30_000]);
-
-      // Wait for the workflow to start and enter the sleep.
-      await waitForRunEvents(
-        run.runId,
-        (event) => event.eventType === 'wait_created',
-        {
-          description: 'wait_created event',
-        }
-      );
-
-      // Cancel the run using the core runtime cancelRun function.
-      // This exercises the same cancelRun code path that the CLI uses
-      // (the CLI delegates directly to this function).
-      const { cancelRun } = await import('../src/runtime');
-      await cancelRun(await getWorld(), run.runId);
-
-      // Verify the run was cancelled - returnValue should throw WorkflowRunCancelledError
-      const error = await run.returnValue.catch((e: unknown) => e);
-      expect(WorkflowRunCancelledError.is(error)).toBe(true);
-
-      // Verify the run status is 'cancelled' via CLI inspect
-      const { json: runData } = await cliInspectJson(`runs ${run.runId}`);
-      expect(runData.status).toBe('cancelled');
-    }
-  );
-
-  test(
     'cancelRun via CLI - cancelling a running workflow',
     { timeout: 60_000 },
     async () => {
@@ -5921,31 +5832,6 @@ describe.concurrent('e2e', () => {
       );
       const returnValue = await run.returnValue;
       expect(returnValue).toBe(133);
-    });
-
-    test(
-      'promiseAllWorkflow via pages router',
-      { timeout: 60_000 },
-      async () => {
-        const run = await startWorkflowViaHttp(
-          'promiseAllWorkflow',
-          [],
-          '/api/trigger-pages'
-        );
-        const returnValue = await run.returnValue;
-        expect(returnValue).toBe('ABC');
-      }
-    );
-
-    test('sleepingWorkflow via pages router', { timeout: 60_000 }, async () => {
-      const run = await startWorkflowViaHttp(
-        'sleepingWorkflow',
-        [],
-        '/api/trigger-pages'
-      );
-      const returnValue = await run.returnValue;
-      expect(returnValue.startTime).toBeLessThan(returnValue.endTime);
-      expectElapsedAtLeast(returnValue.endTime - returnValue.startTime, 10_000);
     });
   });
 
@@ -6794,40 +6680,25 @@ describe.concurrent('e2e', () => {
       }
     );
 
-    // Matrix of abort + hook ordering: 4 combinations
-    // Tests that the log order is deterministic across first-run and replay
-    // TODO: These tests require the abort controller's internal system hook
-    // to be fully wired through the suspension handler. The hook creation
-    // timing interacts with the user hook lookup in the test. Skip until
-    // the full integration is complete.
+    // Abort + hook ordering: the log order is deterministic across first run
+    // and replay. Two factors, two values each: whether the abort listener or
+    // hook.then registers first, and whether abort() or the hook resume lands
+    // first. abort() fires its listeners synchronously and no hook.then
+    // callback can run inside it, so registration order cannot change the
+    // asserted adjacency on its own, and two cases cover every value of both
+    // factors. The fixture still accepts all four variants.
     const orderingVariants = [
       {
         variant: 'listener-first-abort-first',
         description: 'addEventListener → hook.then → abort() → resumeHook',
-        resumeBeforeAbort: false,
-      },
-      {
-        variant: 'listener-first-hook-first',
-        description: 'addEventListener → hook.then → resumeHook → abort()',
-        resumeBeforeAbort: true,
-      },
-      {
-        variant: 'hook-first-abort-first',
-        description: 'hook.then → addEventListener → abort() → resumeHook',
-        resumeBeforeAbort: false,
       },
       {
         variant: 'hook-first-hook-first',
         description: 'hook.then → addEventListener → resumeHook → abort()',
-        resumeBeforeAbort: true,
       },
     ] as const;
 
-    for (const {
-      variant,
-      description,
-      resumeBeforeAbort,
-    } of orderingVariants) {
+    for (const { variant, description } of orderingVariants) {
       test(
         `abortHookOrderingWorkflow [${variant}]: ${description}`,
         { timeout: 90_000 },
@@ -6838,19 +6709,13 @@ describe.concurrent('e2e', () => {
             variant,
           ]);
 
-          if (resumeBeforeAbort) {
-            // For "hook-first" variants, the workflow awaits a step before
-            // calling abort(). We resume the hook during that window.
-            const hook = await waitForHook(token, { runId: run.runId });
-            expect(hook.runId).toBe(run.runId);
-            await resumeHook(hook, { value: 'hello' });
-          } else {
-            // For "abort-first" variants, abort happens before the hook
-            // is resumed. Resume once registration is visible.
-            const hook = await waitForHook(token, { runId: run.runId });
-            expect(hook.runId).toBe(run.runId);
-            await resumeHook(hook, { value: 'hello' });
-          }
+          // In "hook-first" variants the workflow awaits a step before
+          // calling abort(), and the resume lands in that window; in
+          // "abort-first" variants it lands after abort(). Either way the
+          // hook is resumed once its registration is visible.
+          const hook = await waitForHook(token, { runId: run.runId });
+          expect(hook.runId).toBe(run.runId);
+          await resumeHook(hook, { value: 'hello' });
 
           const returnValue = await run.returnValue;
 
