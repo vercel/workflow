@@ -1048,9 +1048,12 @@ export class LockWaitlistFullError extends WorkflowError {
   key: string;
 
   constructor(key: string) {
-    super(`Lock "${key}" has too many calls waiting for it already`, {
-      slug: ERROR_SLUGS.LOCK_WAITLIST_FULL,
-    });
+    super(
+      `Lock ${JSON.stringify(key)} has too many calls waiting for it already`,
+      {
+        slug: ERROR_SLUGS.LOCK_WAITLIST_FULL,
+      }
+    );
     this.name = 'LockWaitlistFullError';
     this.key = key;
   }
@@ -1072,9 +1075,12 @@ export class LockLostError extends WorkflowError {
   reason: string;
 
   constructor(key: string, reason: string) {
-    super(`Lock "${key}" was lost before it was held (${reason})`, {
-      slug: ERROR_SLUGS.LOCK_LOST,
-    });
+    super(
+      `Lock ${JSON.stringify(key)} was lost before it was held (${reason})`,
+      {
+        slug: ERROR_SLUGS.LOCK_LOST,
+      }
+    );
     this.name = 'LockLostError';
     this.key = key;
     this.reason = reason;
@@ -1100,8 +1106,8 @@ export class LockConcurrencyTooHighError extends WorkflowError {
   constructor(key: string, concurrency: number, maxConcurrency?: number) {
     super(
       maxConcurrency === undefined
-        ? `Lock "${key}" asked for concurrency ${concurrency}, which is more than this World accepts`
-        : `Lock "${key}" asked for concurrency ${concurrency}, but this World accepts at most ${maxConcurrency}`,
+        ? `Lock ${JSON.stringify(key)} asked for concurrency ${concurrency}, which is more than this World accepts`
+        : `Lock ${JSON.stringify(key)} asked for concurrency ${concurrency}, but this World accepts at most ${maxConcurrency}`,
       { slug: ERROR_SLUGS.LOCK_CONCURRENCY_TOO_HIGH }
     );
     this.name = 'LockConcurrencyTooHighError';
@@ -1126,9 +1132,12 @@ export class LockFailedError extends WorkflowError {
   reason: string;
 
   constructor(key: string, reason: string) {
-    super(`Lock "${key}" failed: the World refused the call (${reason})`, {
-      slug: ERROR_SLUGS.LOCK_FAILED,
-    });
+    super(
+      `Lock ${JSON.stringify(key)} failed: the World refused the call (${reason})`,
+      {
+        slug: ERROR_SLUGS.LOCK_FAILED,
+      }
+    );
     this.name = 'LockFailedError';
     this.key = key;
     this.reason = reason;
