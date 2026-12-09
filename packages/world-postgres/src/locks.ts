@@ -150,6 +150,22 @@ interface LockCallRecord {
   closed?: LockClosedCall;
 }
 
+/**
+ * How a call ended, read under its key's lock (after `lockKeyRow`). A write
+ * that held the lock may have closed the call (a lease running out in its
+ * housekeeping, say) while this one waited for it, and committed that to the
+ * call's row: read before the lock, the call would be in neither the key's
+ * state nor its own row, and a release of it would be refused. Each
+ * statement of a read committed transaction sees what committed before it.
+ */
+async function closedUnderKeyLock(
+  db: DrizzleHandle,
+  runId: string,
+  correlationId: string
+): Promise<LockClosedCall | undefined> {
+  return (await lockCallRow(db, runId, correlationId))?.closed;
+}
+
 /** The call of the run, as its `lock_created` recorded it. */
 async function lockCallRow(
   db: DrizzleHandle,
@@ -245,6 +261,9 @@ export async function createLockCall(
       .onConflictDoNothing();
   }
   const state = await lockKeyRow(db, scope, call.key);
+  const closed = recorded
+    ? await closedUnderKeyLock(db, runId, correlationId)
+    : undefined;
   const decision = decideLockAcquire(
     state,
     {
@@ -252,7 +271,7 @@ export async function createLockCall(
       correlationId,
       ...call,
       wake,
-      ...(recorded?.closed && { closed: recorded.closed }),
+      ...(closed && { closed }),
     },
     // The World's clock, read under the lock.
     Date.now()
@@ -358,6 +377,7 @@ export async function acquireLockCall(
     }
   }
   const state = await lockKeyRow(db, recorded.scope, call.key);
+  const closed = await closedUnderKeyLock(db, runId, correlationId);
   const nowMs = Date.now();
   const decision = decideLockAcquire(
     state,
@@ -366,7 +386,7 @@ export async function acquireLockCall(
       correlationId,
       ...call,
       wake,
-      ...(recorded.closed && { closed: recorded.closed }),
+      ...(closed && { closed }),
     },
     nowMs
   );
@@ -422,12 +442,13 @@ export async function releaseLockCall(
     );
   }
   const state = await lockKeyRow(db, recorded.scope, recorded.key);
+  const closed = await closedUnderKeyLock(db, runId, correlationId);
   const decision = decideLockRelease(
     state,
     {
       runId,
       correlationId,
-      ...(recorded.closed && { closed: recorded.closed }),
+      ...(closed && { closed }),
     },
     fencingToken,
     Date.now()

@@ -333,6 +333,67 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
     );
   });
 
+  it('releases a call another write closed while the release waited for the key', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const a = await createRun();
+    const held = committed(
+      await inBand(a, lockCreated({ leaseTtlMs: 60_000 }))
+    );
+    const token = tokenOf(held);
+    vi.setSystemTime(Date.now() + 61_000);
+    // Another write holds the key's row, and in its housekeeping closes A's
+    // call, whose lease ran out: gone from the key's state, closed on its row.
+    const other = await pool.connect();
+    try {
+      await other.query('begin');
+      await other.query(
+        'select state from workflow.workflow_lock_keys where scope = $1 and key = $2 for update',
+        [scope, 'db']
+      );
+      // A's release reads its call's row, then waits for the key's.
+      const release = inBand(a, lockReleased(held.correlationId, token));
+      const outcome = release.then(
+        (result) => ({ result }),
+        (error: unknown) => ({ error })
+      );
+      const deadline = performance.now() + 10_000;
+      for (;;) {
+        const { rows } = await pool.query(
+          `select count(*)::int as n from pg_stat_activity
+           where wait_event_type = 'Lock' and query ilike '%workflow_lock_keys%'`
+        );
+        if (rows[0].n > 0) break;
+        if (performance.now() > deadline)
+          throw new Error('the release never waited');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const state = await keyState('db');
+      delete state.entries[lockEntryId(a, held.correlationId)];
+      await other.query(
+        'update workflow.workflow_lock_keys set state = $3 where scope = $1 and key = $2',
+        [scope, 'db', JSON.stringify(state)]
+      );
+      await other.query(
+        `update workflow.workflow_lock_calls
+         set closed_reason = 'expired', fencing_token = $3, closed_at_ms = $4
+         where run_id = $1 and correlation_id = $2`,
+        [a, held.correlationId, token, Date.now()]
+      );
+      await other.query('commit');
+      const settled = await outcome;
+      expect('error' in settled ? settled.error : undefined).toBeUndefined();
+      expect(
+        committed((settled as { result: EventResult }).result).eventData
+      ).toMatchObject({
+        fencingToken: token,
+        released: false,
+        leaseExpired: true,
+      });
+    } finally {
+      other.release();
+    }
+  });
+
   it('keeps what a 425 decided: a lease run out hands its slot on, returned on the error', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const a = await createRun();
