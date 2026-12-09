@@ -269,7 +269,7 @@ describe('workflow.execute span, QuickJS run-ahead', () => {
   });
 });
 
-describe('workflow.execute span, node run-ahead', () => {
+describe('workflow.execute span, run-ahead contexts', () => {
   // Long enough that a context kept per boundary would show: the old hazard
   // check kept one for every boundary since the last drain, and a sequential
   // run of inert boundaries never drains.
@@ -286,7 +286,10 @@ describe('workflow.execute span, node run-ahead', () => {
     vi.stubEnv('VERCEL_URL', 'span.example.test');
   });
 
-  it('holds the run-ahead contexts of the writes in flight only, however many steps ran ahead', async () => {
+  it.each([
+    'node',
+    'quickjs',
+  ] as const)('holds the run-ahead contexts of the writes in flight only, however many steps ran ahead (%s engine)', async (engine) => {
     const { world, start } = await setupOrchestratorRun(
       loop,
       [STEPS],
@@ -301,7 +304,7 @@ describe('workflow.execute span, node run-ahead', () => {
           }
         },
       },
-      'node'
+      engine
     );
     await world.deliver(start);
     expect(await runResult(world)).toBe(STEPS);
@@ -309,8 +312,11 @@ describe('workflow.execute span, node run-ahead', () => {
     const [span] = executeSpans();
     const depth = span?.attributes['workflow.run_ahead.depth'] as number;
     expect(depth).toBe(10);
-    // Every boundary of the loop ran ahead and none drained.
-    expect(span?.attributes['workflow.run_ahead.boundaries']).toBe(STEPS);
+    // Every boundary of the loop ran ahead and none drained. QuickJS
+    // classifies each turn of its main loop, several per step.
+    const boundaries = span?.attributes['workflow.run_ahead.boundaries'];
+    if (engine === 'node') expect(boundaries).toBe(STEPS);
+    else expect(boundaries).toBeGreaterThanOrEqual(STEPS);
     expect(span?.attributes['workflow.run_ahead.drained_boundaries']).toBe(0);
     expect(span?.attributes['workflow.run_ahead.hazard_stops']).toBe(0);
     // At most one context per speculative write in flight: the creation and
