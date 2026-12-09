@@ -128,6 +128,20 @@ describe('validateLockCall', () => {
     }
   });
 
+  it('refuses a key that is not well-formed UTF-16', () => {
+    const ok = { key: 'k', concurrency: 1, leaseTtlMs: MIN_LOCK_LEASE_MS };
+    // What `slice()` through an emoji leaves: as UTF-8 each would be U+FFFD,
+    // so two such keys would be one.
+    for (const key of ['x\ud800y', 'x\udc00y', '\ud83d', 'a😀'.slice(0, 2)]) {
+      expect(() => validateLockCall({ ...ok, key })).toThrow(
+        'lock key must be well-formed UTF-16 (it contains a lone surrogate)'
+      );
+    }
+    for (const key of ['😀', 'a😀b', 'é', '\ud83d\ude00']) {
+      expect(() => validateLockCall({ ...ok, key })).not.toThrow();
+    }
+  });
+
   it('sets no upper bound on concurrency: the World decides', () => {
     const ok = { key: 'k', concurrency: 1, leaseTtlMs: MIN_LOCK_LEASE_MS };
     for (const concurrency of [
