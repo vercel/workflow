@@ -63,7 +63,7 @@ export default LockSlot;`}
 
 - Calls on one key share it across runs, and wait first come, first served, in the order the World receives them. Under very heavy concurrency on one key, that order is best effort. Use the same `concurrency` everywhere you use a key (see [One key with different settings](#one-key-with-different-settings)).
 - On Vercel, a key is per project and environment: preview and production deployments have separate slots for the same key. On the Local World it is per data directory, and on the Postgres World per [`jobPrefix`](/worlds/postgres).
-- A `key` is 1 character to 512 bytes (UTF-8). Keys are stored as-is in the run's event log. Don't put personal data in them.
+- A `key` is 1 character to 512 bytes (UTF-8), and must be well-formed: a key with a lone surrogate, which `slice()` through an emoji can leave, throws a `RangeError`. Keys are stored as-is in the run's event log. Don't put personal data in them.
 - `concurrency` is a whole number of at least 1, and defaults to 1. The SDK sets no maximum, but a World may: a call that asks for more than the World accepts rejects at once with [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high) and takes no place in the queue. The Vercel World accepts up to 256. The Local and Postgres Worlds set no maximum.
 - `lease` is from 1 minute to 7 days, and defaults to 1 hour. It can't be extended. A slot whose lease runs out frees itself for the next waiting call, and its `release()` then resolves with `{ released: false, leaseExpired: true }`.
 - `release()` resolves with `{ released: true, leaseExpired: false }` once the release is recorded. Calling it again returns the same result, and `await using` calls it at the end of the block.
