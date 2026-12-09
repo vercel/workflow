@@ -47,12 +47,9 @@ describe('swcPluginSpecifierFor', () => {
 
   it('falls back to the newest build for a version with none', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    expect(swcPluginSpecifierFor('1.17.0')).toBe(
-      '@workflow/swc-plugin/swc-1.16'
-    );
-    expect(swcPluginSpecifierFor(undefined)).toBe(
-      '@workflow/swc-plugin/swc-1.16'
-    );
+    const newest = SWC_PLUGIN_BUILDS[SWC_PLUGIN_BUILDS.length - 1].specifier;
+    expect(swcPluginSpecifierFor('1.17.0')).toBe(newest);
+    expect(swcPluginSpecifierFor(undefined)).toBe(newest);
   });
 
   it('warns once per version with no build, naming the supported lines', () => {

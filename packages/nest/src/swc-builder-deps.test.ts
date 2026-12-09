@@ -510,7 +510,7 @@ describe('inspectSwcBuilderPackages in workspaces', () => {
       '@swc/cli and @swc/core are not installed where @nestjs/cli can load them'
     );
     expect(message?.split('\n').at(-1)).toBe(
-      '  cd ../.. && npm i -D @swc/cli @swc/core@~1.16.30'
+      `  cd ../.. && npm i -D @swc/cli ${SWC_CORE_INSTALL_SPEC}`
     );
   });
 
@@ -566,7 +566,7 @@ describe('inspectSwcBuilderPackages in workspaces', () => {
       `\`nest build\` loads them through @nestjs/cli in ${root}, outside this app`
     );
     expect(message?.split('\n').at(-1)).toBe(
-      '  cd ../.. && npm i -D @swc/core@~1.16.30'
+      `  cd ../.. && npm i -D ${SWC_CORE_INSTALL_SPEC}`
     );
   });
 
@@ -577,7 +577,7 @@ describe('inspectSwcBuilderPackages in workspaces', () => {
       'pnpm'
     );
     expect(message?.split('\n').at(-1)).toBe(
-      '  cd ../.. && pnpm add -D -w @swc/core@~1.16.30'
+      `  cd ../.. && pnpm add -D -w ${SWC_CORE_INSTALL_SPEC}`
     );
   });
 });
@@ -643,7 +643,9 @@ describe('describeSwcBuilderProblems', () => {
     expect(message).toContain('@swc/core 1.17.0 is installed');
     expect(message).toContain('only runs on @swc/core 1.15.x or 1.16.x');
     expect(message).toContain('/app/node_modules/@swc/core');
-    expect(message?.split('\n').at(-1)).toBe('  npm i -D @swc/core@~1.16.30');
+    expect(message?.split('\n').at(-1)).toBe(
+      `  npm i -D ${SWC_CORE_INSTALL_SPEC}`
+    );
   });
 
   it('installs both packages, with @swc/core pinned, when both are missing', () => {
@@ -668,17 +670,17 @@ describe('describeSwcBuilderProblems', () => {
     expect(message).toContain('@swc/cli is not installed');
     expect(message).toContain('@swc/core 1.17.0 is installed');
     expect(message?.split('\n').at(-1)).toBe(
-      '  yarn add -D @swc/cli @swc/core@~1.16.30'
+      `  yarn add -D @swc/cli ${SWC_CORE_INSTALL_SPEC}`
     );
   });
 });
 
 describe('devInstallCommand', () => {
   it.each([
-    ['npm', 'npm i -D @swc/core@~1.16.30'],
-    ['pnpm', 'pnpm add -D @swc/core@~1.16.30'],
-    ['yarn', 'yarn add -D @swc/core@~1.16.30'],
-    ['bun', 'bun add -d @swc/core@~1.16.30'],
+    ['npm', `npm i -D ${SWC_CORE_INSTALL_SPEC}`],
+    ['pnpm', `pnpm add -D ${SWC_CORE_INSTALL_SPEC}`],
+    ['yarn', `yarn add -D ${SWC_CORE_INSTALL_SPEC}`],
+    ['bun', `bun add -d ${SWC_CORE_INSTALL_SPEC}`],
   ] as const)('%s', (manager, command) => {
     expect(devInstallCommand(manager, [SWC_CORE_INSTALL_SPEC])).toBe(command);
   });
@@ -686,11 +688,15 @@ describe('devInstallCommand', () => {
 
 describe('devInstallCommand at a workspace root', () => {
   it.each([
-    ['npm', {}, 'cd ../.. && npm i -D @swc/core@~1.16.30'],
-    ['pnpm', {}, 'cd ../.. && pnpm add -D -w @swc/core@~1.16.30'],
-    ['yarn', {}, 'cd ../.. && yarn add -D -W @swc/core@~1.16.30'],
-    ['yarn', { yarnBerry: true }, 'cd ../.. && yarn add -D @swc/core@~1.16.30'],
-    ['bun', {}, 'cd ../.. && bun add -d @swc/core@~1.16.30'],
+    ['npm', {}, `cd ../.. && npm i -D ${SWC_CORE_INSTALL_SPEC}`],
+    ['pnpm', {}, `cd ../.. && pnpm add -D -w ${SWC_CORE_INSTALL_SPEC}`],
+    ['yarn', {}, `cd ../.. && yarn add -D -W ${SWC_CORE_INSTALL_SPEC}`],
+    [
+      'yarn',
+      { yarnBerry: true },
+      `cd ../.. && yarn add -D ${SWC_CORE_INSTALL_SPEC}`,
+    ],
+    ['bun', {}, `cd ../.. && bun add -d ${SWC_CORE_INSTALL_SPEC}`],
   ] as const)('%s %o', (manager, extra, command) => {
     expect(
       devInstallCommand(manager, [SWC_CORE_INSTALL_SPEC], {

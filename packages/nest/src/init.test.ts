@@ -25,6 +25,7 @@ vi.mock('./swc-builder-deps.js', async (importOriginal) => {
 });
 
 const { runInit } = await import('./init.js');
+const { SWC_CORE_INSTALL_SPEC } = await import('./swc-builder-deps.js');
 
 const PLUGIN_PATH = '/plugins/swc_plugin_workflow.wasm';
 const PLUGIN_PATH_SWC116 = '/plugins/swc_plugin_workflow_swc116.wasm';
@@ -108,7 +109,7 @@ describe('runInit', () => {
     );
     expect(output).toContain('@swc/core 1.17.0 is installed');
     expect(output).toContain(join(appDir, 'node_modules', '@swc', 'core'));
-    expect(output).toContain('\n  npm i -D @swc/core@~1.16.30\n');
+    expect(output).toContain(`\n  npm i -D ${SWC_CORE_INSTALL_SPEC}\n`);
     // The warning comes before the next steps, which still print.
     expect(output.indexOf('1.17.0')).toBeLessThan(output.indexOf('Next steps'));
   });
@@ -230,21 +231,25 @@ describe('runInit', () => {
     const { output } = init();
     expect(output).toContain('@swc/core is not installed');
     expect(output).not.toContain('1.15.3');
-    expect(output).toContain('\n  npm i -D @swc/core@~1.16.30\n');
+    expect(output).toContain(`\n  npm i -D ${SWC_CORE_INSTALL_SPEC}\n`);
   });
 
   it('warns about both packages when neither is installed', () => {
     createApp({});
     const { output } = init();
     expect(output).toContain('@swc/cli and @swc/core are not installed');
-    expect(output).toContain('\n  npm i -D @swc/cli @swc/core@~1.16.30\n');
+    expect(output).toContain(
+      `\n  npm i -D @swc/cli ${SWC_CORE_INSTALL_SPEC}\n`
+    );
   });
 
   it('uses the install command of the project package manager', () => {
     createApp({ cli: '0.8.2', core: '1.17.0' });
     rmSync(join(appDir, 'package-lock.json'));
     writeFileSync(join(appDir, 'pnpm-lock.yaml'), '');
-    expect(init().output).toContain('\n  pnpm add -D @swc/core@~1.16.30\n');
+    expect(init().output).toContain(
+      `\n  pnpm add -D ${SWC_CORE_INSTALL_SPEC}\n`
+    );
   });
 
   it('warns in an npm workspace whose root @nestjs/cli loads @swc/core 1.17, with a fix for the root', () => {
@@ -283,7 +288,9 @@ describe('runInit', () => {
     expect(output).toContain(
       `through @nestjs/cli in ${root}, outside this app`
     );
-    expect(output).toContain('\n  cd ../.. && npm i -D @swc/core@~1.16.30\n');
+    expect(output).toContain(
+      `\n  cd ../.. && npm i -D ${SWC_CORE_INSTALL_SPEC}\n`
+    );
   });
 
   it('writes the 1.16 build in an npm workspace whose root @nestjs/cli loads @swc/core 1.16, though the app has 1.15', () => {
