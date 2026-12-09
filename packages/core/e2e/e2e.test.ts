@@ -1080,21 +1080,15 @@ describe.concurrent('e2e', () => {
 
     const returnValue = await run.returnValue;
     expect(returnValue).toHaveLength(3);
-    // The run receives each request with its token replaced, since the
-    // request is stored in the event log.
-    const redactedUrl = workflowWebhookUrl('redacted');
-    expect(returnValue[0].url).toBe(redactedUrl);
-    expect(returnValue[0].url).not.toContain(token);
+    expect(returnValue[0].url).toBe(workflowWebhookUrl(token));
     expect(returnValue[0].method).toBe('POST');
     expect(returnValue[0].body).toBe('{"message":"one"}');
 
-    expect(returnValue[1].url).toBe(redactedUrl);
-    expect(returnValue[1].url).not.toContain(token2);
+    expect(returnValue[1].url).toBe(workflowWebhookUrl(token2));
     expect(returnValue[1].method).toBe('POST');
     expect(returnValue[1].body).toBe('{"message":"two"}');
 
-    expect(returnValue[2].url).toBe(redactedUrl);
-    expect(returnValue[2].url).not.toContain(token3);
+    expect(returnValue[2].url).toBe(workflowWebhookUrl(token3));
     expect(returnValue[2].method).toBe('POST');
     expect(returnValue[2].body).toBe('{"message":"three"}');
   });

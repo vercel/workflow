@@ -53,11 +53,12 @@ const MAX_REDACT_DEPTH = 32;
  * resume the hook through the application's webhook route.
  *
  * `hook_received` events also lose their `payload`. A webhook delivery's
- * payload is the serialized `Request`, and runtimes that predate the token
- * redaction in `resumeWebhook` persisted its URL with the token in it. The
- * payload is opaque (and often encrypted) bytes, so it cannot be scrubbed
- * here, only withheld. Other serialized payloads (byte arrays) and non-plain
- * values are kept as they are. Write access gets the value unchanged.
+ * payload is the serialized `Request`, whose URL carries the token (the
+ * built-in webhook route's path segment, or a query parameter on a custom
+ * route). The event log keeps the request as it arrived; the payload is
+ * opaque (and often encrypted) bytes, so it cannot be scrubbed here, only
+ * withheld. Other serialized payloads (byte arrays) and non-plain values are
+ * kept as they are. Write access gets the value unchanged.
  */
 export function redactForAccess<T>(
   value: T,

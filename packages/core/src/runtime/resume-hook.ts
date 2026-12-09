@@ -1222,76 +1222,6 @@ async function resumeHookAttempt<T = any>(
   }
 }
 
-/** What a webhook's token is replaced with in the persisted request URL. */
-const WEBHOOK_TOKEN_PLACEHOLDER = 'redacted';
-
-/**
- * The request a webhook delivery persists into the run's `hook_received`
- * event, with the hook's token taken out of its URL.
- *
- * The token is a bearer credential: anyone holding it can resume the webhook
- * through the public endpoint. The incoming URL carries it, as a path segment
- * on the built-in `/.well-known/workflow/v1/webhook/{token}` route or as a
- * query parameter on a custom route. `hook_created` and the hook record keep
- * the token too, but as a plain `token` field that a reader with less access
- * (such as the web UI's read-only mode) can strip. Inside the serialized, often
- * encrypted payload bytes it cannot be found that way, so it is kept out of
- * them here instead. The workflow already has the full URL as `webhook.url`,
- * so dropping it here loses nothing.
- *
- * Only a path segment or query value equal to the token is replaced, never a
- * substring, so a short custom token cannot mangle the rest of the URL. When
- * the URL does not contain the token the same `Request` is returned, so the
- * ordinary path neither copies nor touches the body.
- */
-function redactWebhookToken(request: Request, token: string): Request {
-  let url: URL;
-  try {
-    url = new URL(request.url);
-  } catch {
-    return request;
-  }
-  let changed = false;
-  const segments = url.pathname.split('/').map((segment) => {
-    let decoded = segment;
-    try {
-      decoded = decodeURIComponent(segment);
-    } catch {}
-    if (segment !== '' && decoded === token) {
-      changed = true;
-      return WEBHOOK_TOKEN_PLACEHOLDER;
-    }
-    return segment;
-  });
-  // Rebuilt entry by entry, in order: `searchParams.set()` would collapse a
-  // repeated key into one entry and drop its other values. The query is only
-  // re-serialized when it actually held the token.
-  const params = new URLSearchParams();
-  let queryChanged = false;
-  for (const [name, value] of url.searchParams) {
-    const isToken = value === token;
-    if (isToken) queryChanged = true;
-    params.append(name, isToken ? WEBHOOK_TOKEN_PLACEHOLDER : value);
-  }
-  if (queryChanged) {
-    changed = true;
-    url.search = params.toString();
-  }
-  if (!changed) return request;
-  url.pathname = segments.join('/');
-  // The body stream moves to the copy unread: the original is never used
-  // again, and a copy made before the first delivery attempt stays
-  // redirectable exactly as the original would have been.
-  const init: RequestInit & { duplex?: 'half' } = {
-    method: request.method,
-    headers: request.headers,
-    body: request.body,
-    signal: request.signal,
-    duplex: 'half',
-  };
-  return new Request(url, init);
-}
-
 /**
  * Resumes a webhook by sending a {@link https://developer.mozilla.org/en-US/docs/Web/API/Request | Request}
  * object to a hook identified by its token.
@@ -1350,10 +1280,6 @@ export async function resumeWebhook(
     throw new HookNotFoundError(token);
   }
 
-  // What the run receives and persists: the same request without the token in
-  // its URL.
-  const payloadRequest = redactWebhookToken(request, token);
-
   // `respondWith` lives in the hook's metadata, so this is the one resume path
   // that has to read it. Only a webhook that actually stored metadata pays for
   // the hydration: the common default webhook — createWebhook() with no
@@ -1371,7 +1297,7 @@ export async function resumeWebhook(
 
       // The request instance includes the writable stream which will be used
       // to write the response to the client from within the workflow run
-      (payloadRequest as any)[WEBHOOK_RESPONSE_WRITABLE] = writable;
+      (request as any)[WEBHOOK_RESPONSE_WRITABLE] = writable;
     } else if (metadata.respondWith instanceof Response) {
       response = metadata.respondWith;
     } else {
@@ -1396,7 +1322,7 @@ export async function resumeWebhook(
   // exactly once end to end.
   await resumeHookImpl(
     hook,
-    payloadRequest,
+    request,
     metadataEncryptionKey(),
     true,
     resumeRequestedAtMs,
