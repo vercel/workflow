@@ -411,25 +411,28 @@ describe('locks on the Local World', () => {
       return times.sort((x, y) => x - y)[Math.floor(cycles / 2)]!;
     };
     // 10,000 calls of other runs on `busy`, all ended, as a busy week of
-    // history leaves them (written straight to the store, for speed).
+    // history leaves them (written straight to the store in one
+    // transaction, for speed: one commit per write takes minutes on Windows).
     const state = store.getLockState('busy');
-    for (let i = 0; i < 10_000; i++) {
-      state.lastToken += 1;
-      store.recordLockCall(`wrun_past${i}`, 'lock_1', {
-        key: 'busy',
-        concurrency: 1,
-        leaseTtlMs: 60 * 60_000,
-      });
-      store.closeLockCalls([
-        {
-          runId: `wrun_past${i}`,
-          correlationId: 'lock_1',
-          reason: 'released',
-          fencingToken: state.lastToken,
-          closedAtMs: Date.now(),
-        },
-      ]);
-    }
+    store.db.transact(() => {
+      for (let i = 0; i < 10_000; i++) {
+        state.lastToken += 1;
+        store.recordLockCall(`wrun_past${i}`, 'lock_1', {
+          key: 'busy',
+          concurrency: 1,
+          leaseTtlMs: 60 * 60_000,
+        });
+        store.closeLockCalls([
+          {
+            runId: `wrun_past${i}`,
+            correlationId: 'lock_1',
+            reason: 'released',
+            fencingToken: state.lastToken,
+            closedAtMs: Date.now(),
+          },
+        ]);
+      }
+    });
     store.setLockState('busy', state);
     await cycle('empty', 5);
     await cycle('busy', 5);
