@@ -3,6 +3,7 @@ import { makeWorkerUtils, run, type WorkerUtils } from 'graphile-worker';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   createLegacyJobQueues,
+  REPAIR_EVERY_RECLAIMS,
   REPAIRS_AFTER_REMOVAL,
 } from '../src/legacy-job-queues.js';
 import { TestPool } from './pool.js';
@@ -42,9 +43,59 @@ describe.skipIf(process.platform === 'win32')(
     });
 
     const reclaimer = (
-      opts: { batchSize?: number; maxBatches?: number } = {}
+      opts: { jobPrefix?: string; batchSize?: number; maxBatches?: number } = {}
     ) =>
       createLegacyJobQueues(pool as any, { jobPrefix: 'workflow_', ...opts });
+
+    /** A job of `task` naming a queue that no longer exists. */
+    async function strandedJob(task: string) {
+      const job = await utils.addJob(task, {});
+      await pool.query(
+        'UPDATE graphile_worker._private_jobs SET job_queue_id = -1 WHERE id = $1',
+        [job.id]
+      );
+    }
+
+    /**
+     * Adds a job to `queueName` in a transaction that commits only after
+     * `during` ran, as Graphile's `add_job` does when its insert races a
+     * removal.
+     */
+    async function addJobDuring(
+      task: string,
+      queueName: string,
+      during: () => Promise<void>
+    ) {
+      const adder = await pool.connect();
+      try {
+        await adder.query('BEGIN');
+        await adder.query(
+          `SELECT graphile_worker.add_job($1, '{}'::json, queue_name => $2)`,
+          [task, queueName]
+        );
+        await during();
+        await adder.query('COMMIT');
+      } finally {
+        adder.release();
+      }
+    }
+
+    /** Resolves once Graphile Worker has run a job of `task`. */
+    async function runsJob(task: string) {
+      const ran = Promise.withResolvers<void>();
+      const runner = await run({
+        pgPool: pool,
+        concurrency: 1,
+        pollInterval: 50,
+        noHandleSignals: true,
+        taskList: { [task]: async () => ran.resolve() },
+      });
+      try {
+        await ran.promise;
+      } finally {
+        await runner.stop();
+      }
+    }
 
     /** An empty queue row, as Graphile leaves one once its last job is done. */
     async function emptyQueue(name: string, locked = false) {
@@ -79,13 +130,13 @@ describe.skipIf(process.platform === 'win32')(
     }
 
     it("removes this World's empty, unlocked per-run queues and nothing else", async () => {
-      // Left by earlier versions: an orchestrator queue, an executor queue,
-      // and a pinned deployment's.
+      // Left by earlier versions: an orchestrator queue and an executor queue.
       await emptyQueue('workflow_flows:wrun_01AAA');
       await emptyQueue('workflow_flows:wrun_01BBB:executor');
-      await emptyQueue('workflow_dpl-1.2@x_flows:wrun_01CCC:executor');
       // Kept: locked (a job of its queue is running), not empty, another
-      // prefix's, another application's, and not a per-run queue.
+      // prefix's, another application's, not a per-run queue, and a name
+      // with a deployment id, which no version gave a per-run queue.
+      await emptyQueue('workflow_dpl-1.2@x_flows:wrun_01CCC:executor');
       await emptyQueue('workflow_flows:wrun_01LOCKED:executor', true);
       await utils.addJob(
         'workflow_flows',
@@ -98,10 +149,11 @@ describe.skipIf(process.platform === 'win32')(
       await emptyQueue('workflow_flows:wrun_01X:executor:extra');
       await emptyQueue('workflow_flowsextra:wrun_01Y');
 
-      expect(await reclaimer().reclaim()).toEqual({ queues: 3, jobs: 0 });
+      expect(await reclaimer().reclaim()).toEqual({ queues: 2, jobs: 0 });
       expect(await queueNames()).toEqual([
         'billing:wrun_01APP',
         'other_flows:wrun_01OTHER:executor',
+        'workflow_dpl-1.2@x_flows:wrun_01CCC:executor',
         'workflow_flows',
         'workflow_flows:wrun_01BUSY:executor',
         'workflow_flows:wrun_01LOCKED:executor',
@@ -144,19 +196,14 @@ describe.skipIf(process.platform === 'win32')(
     it('lets a job added to a queue while it was removed run', async () => {
       await emptyQueue('workflow_flows:wrun_01RACE:executor');
       const reclaim = reclaimer();
-      const adder = await pool.connect();
-      try {
-        await adder.query('BEGIN');
-        await adder.query(
-          `SELECT graphile_worker.add_job('workflow_flows_executor', '{}'::json,
-             queue_name => 'workflow_flows:wrun_01RACE:executor')`
-        );
-        // The job is not committed yet, so the queue still looks empty.
-        expect(await reclaim.reclaim()).toEqual({ queues: 1, jobs: 0 });
-        await adder.query('COMMIT');
-      } finally {
-        adder.release();
-      }
+      await addJobDuring(
+        'workflow_flows_executor',
+        'workflow_flows:wrun_01RACE:executor',
+        async () => {
+          // The job is not committed yet, so the queue still looks empty.
+          expect(await reclaim.reclaim()).toEqual({ queues: 1, jobs: 0 });
+        }
+      );
       expect(await queueNames()).toEqual([]);
       const [stranded] = await jobQueueIds();
       expect(stranded.job_queue_id).not.toBeNull();
@@ -172,50 +219,128 @@ describe.skipIf(process.platform === 'win32')(
         },
       ]);
       // Graphile Worker now runs it.
-      const ran = Promise.withResolvers<void>();
-      const runner = await run({
-        pgPool: pool,
-        concurrency: 1,
-        pollInterval: 50,
-        noHandleSignals: true,
-        taskList: {
-          workflow_flows_executor: async () => ran.resolve(),
-        },
-      });
-      try {
-        await ran.promise;
-      } finally {
-        await runner.stop();
-      }
+      await runsJob('workflow_flows_executor');
     }, 30_000);
 
-    it('repairs on its first reclaim and on the ones after a removal, not on every one', async () => {
-      // A job naming a queue that no longer exists.
-      const strand = async () => {
-        const job = await utils.addJob('workflow_flows', {});
-        await pool.query(
-          'UPDATE graphile_worker._private_jobs SET job_queue_id = -1 WHERE id = $1',
-          [job.id]
-        );
-      };
-      const reclaim = reclaimer();
-      await strand();
-      // The first reclaim repairs, for a process that exited before its
-      // own repairs ran.
-      expect(await reclaim.reclaim()).toEqual({ queues: 0, jobs: 1 });
-      await strand();
-      // Nothing was removed, so the next one does not read every job.
-      expect(await reclaim.reclaim()).toEqual({ queues: 0, jobs: 0 });
-      // A removal: that reclaim repairs (the job left above), and so do the
-      // next ones.
-      await emptyQueue('workflow_flows:wrun_01AFTER');
-      expect(await reclaim.reclaim()).toEqual({ queues: 1, jobs: 1 });
-      for (let i = 0; i < REPAIRS_AFTER_REMOVAL; i++) {
-        await strand();
-        expect(await reclaim.reclaim()).toEqual({ queues: 0, jobs: 1 });
+    it('lets that job run when the process that removed its queue exits before repairing', async () => {
+      // A process that is already running, and has done its first reclaim.
+      const survivor = reclaimer();
+      expect(await survivor.reclaim()).toEqual({ queues: 0, jobs: 0 });
+
+      await emptyQueue('workflow_flows:wrun_01EXIT:executor');
+      // The process that removes the queue, then exits: it never reclaims
+      // again.
+      const exiting = reclaimer();
+      await addJobDuring(
+        'workflow_flows_executor',
+        'workflow_flows:wrun_01EXIT:executor',
+        async () => {
+          expect(await exiting.reclaim()).toEqual({ queues: 1, jobs: 0 });
+        }
+      );
+      const [stranded] = await jobQueueIds();
+      expect(stranded.queue_name).toBeNull();
+      expect(stranded.job_queue_id).not.toBeNull();
+
+      // The surviving process repairs it within its periodic cadence.
+      let repaired = 0;
+      for (let i = 0; i < REPAIR_EVERY_RECLAIMS && repaired === 0; i++) {
+        repaired = (await survivor.reclaim()).jobs;
       }
-      await strand();
-      expect(await reclaim.reclaim()).toEqual({ queues: 0, jobs: 0 });
+      expect(repaired).toBe(1);
+      await runsJob('workflow_flows_executor');
+    }, 30_000);
+
+    it('lets that job run when no process survives, once the next one starts', async () => {
+      await emptyQueue('workflow_flows:wrun_01RESTART');
+      await addJobDuring(
+        'workflow_flows',
+        'workflow_flows:wrun_01RESTART',
+        async () => {
+          expect(await reclaimer().reclaim()).toEqual({ queues: 1, jobs: 0 });
+        }
+      );
+      // A process started afterwards repairs on its first reclaim.
+      expect(await reclaimer().reclaim()).toEqual({ queues: 0, jobs: 1 });
+      await runsJob('workflow_flows');
+    }, 30_000);
+
+    it('repairs on its first reclaim, periodically, and on the ones after a removal', async () => {
+      const reclaim = reclaimer();
+      // Reclaims at which a queue is removed, and the reclaims expected to
+      // repair: the periodic ones and the ones after a removal.
+      const removals = new Set([1, REPAIR_EVERY_RECLAIMS + 2]);
+      const total = 2 * REPAIR_EVERY_RECLAIMS + REPAIRS_AFTER_REMOVAL + 3;
+      const repairs = new Set<number>();
+      for (let i = 0; i < total; i++) {
+        if (i % REPAIR_EVERY_RECLAIMS === 0) repairs.add(i);
+        if (removals.has(i)) {
+          for (let j = 0; j <= REPAIRS_AFTER_REMOVAL; j++) repairs.add(i + j);
+        }
+      }
+      // Both a reclaim that repairs and one that does not.
+      expect(repairs.size).toBeGreaterThan(0);
+      expect(repairs.size).toBeLessThan(total);
+
+      let pending = 0;
+      for (let i = 0; i < total; i++) {
+        await strandedJob('workflow_flows');
+        pending++;
+        if (removals.has(i)) await emptyQueue(`workflow_flows:wrun_01R${i}`);
+        const expected = repairs.has(i)
+          ? { queues: removals.has(i) ? 1 : 0, jobs: pending }
+          : { queues: 0, jobs: 0 };
+        expect(await reclaim.reclaim(), `reclaim ${i}`).toEqual(expected);
+        if (repairs.has(i)) pending = 0;
+      }
+    });
+
+    it("touches and counts only its own application's queues and jobs, not a longer prefix's", async () => {
+      // Two applications sharing the schema: `billing_` and `billing_admin_`.
+      await emptyQueue('billing_flows:wrun_01MINE');
+      await emptyQueue('billing_flows:wrun_01MINE:executor');
+      await emptyQueue('billing_admin_flows:wrun_01THEIRS');
+      await emptyQueue('billing_admin_flows:wrun_01THEIRS:executor');
+      await strandedJob('billing_flows_executor');
+      await strandedJob('billing_admin_flows');
+      await strandedJob('billing_admin_flows_executor');
+
+      expect(await reclaimer({ jobPrefix: 'billing_' }).reclaim()).toEqual({
+        queues: 2,
+        jobs: 1,
+      });
+      expect(await queueNames()).toEqual([
+        'billing_admin_flows:wrun_01THEIRS',
+        'billing_admin_flows:wrun_01THEIRS:executor',
+      ]);
+      expect(
+        (await jobQueueIds()).map((job) => [
+          job.task_identifier,
+          job.job_queue_id === null,
+        ])
+      ).toEqual([
+        ['billing_flows_executor', true],
+        ['billing_admin_flows', false],
+        ['billing_admin_flows_executor', false],
+      ]);
+
+      // The other application's own reclaim takes its rows.
+      expect(
+        await reclaimer({ jobPrefix: 'billing_admin_' }).reclaim()
+      ).toEqual({ queues: 2, jobs: 2 });
+    });
+
+    it('matches a job prefix literally, not as a pattern', async () => {
+      await emptyQueue('billing_flows:wrun_01LITERAL');
+      await strandedJob('billing_flows');
+      // `_` and `%` are LIKE wildcards, `.` a regular expression's.
+      for (const jobPrefix of ['b_lling_', 'bill%', 'b.lling_']) {
+        expect(await reclaimer({ jobPrefix }).reclaim()).toEqual({
+          queues: 0,
+          jobs: 0,
+        });
+      }
+      expect(await queueNames()).toEqual(['billing_flows:wrun_01LITERAL']);
     });
 
     it("leaves another application's jobs alone, even when their queue is gone", async () => {

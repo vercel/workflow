@@ -5,39 +5,50 @@ import type { Pool } from 'pg';
  *
  * Before run leases (`run-lease.ts`), a spec 9 run's orchestrator deliveries,
  * and invoke mode's executor lane, ran in a Graphile named queue per run,
- * `<task>:<runId>` or `<task>:<runId>:executor`, where `<task>` is this
- * World's task (`<jobPrefix>flows`, or `<jobPrefix><deploymentId>_flows` for
- * a pinned deployment). Graphile Worker never deletes a named queue's row, so
- * those versions left one row per run in `_private_job_queues` for good
+ * `<jobPrefix>flows:<runId>` or `<jobPrefix>flows:<runId>:executor`, on the
+ * tasks `<jobPrefix>flows` and `<jobPrefix>flows_executor`. Those versions
+ * predate pinned deployments, so no per-run queue carries a deployment id.
+ * Graphile Worker never deletes a named queue's row, so those versions left
+ * one row per run in `_private_job_queues` for good
  * (https://github.com/vercel/workflow/issues/5378), and Graphile's `get_job`
  * locks every available queue row on each poll, so every poll got slower as
  * runs accumulated. This version adds no job to a named queue; this removes
  * the rows earlier versions left.
  *
+ * Only this application's rows are touched: a queue name must start with
+ * exactly `<jobPrefix>flows:wrun_`, and a job must be on exactly one of the
+ * two tasks above. Another application sharing the `graphile_worker` schema
+ * under a longer prefix (`billing_admin_` next to `billing_`) never matches,
+ * so its queues are neither removed nor counted in this process's logs.
+ *
  * A row is removed only while it is unlocked and no job is in its queue. It
  * is removed in batches, skipping rows another session has locked (a
  * `get_job` that is about to lock the queue), so the removal never waits on
  * Graphile Worker, and only an `add_job` for one of the queues being removed
- * waits, for that one batch. A process on an earlier version that
- * still adds jobs to per-run queues during a rolling upgrade recreates the
- * row when it adds one.
+ * waits, for that one batch. A process on an earlier version that still adds
+ * jobs to per-run queues during a rolling upgrade recreates the row when it
+ * adds one.
  *
- * One interleaving cannot be fenced without locking the whole table:
- * Graphile's `add_job` first ensures the queue row exists, without locking
- * it, then inserts the job with that row's id (there is no foreign key). A
- * removal that does not see that job yet (it commits after the removal read
- * the queue as empty) leaves the job naming a queue that no longer exists,
- * and `get_job` never picks up such a job. The reclaim
- * therefore also moves this World's jobs whose queue no longer exists out of
- * it (`job_queue_id = NULL`): on a process's first reclaim, and on its next
- * {@link REPAIRS_AFTER_REMOVAL} after any that removed a row, so a job left
- * that way by this process waits at most until one of them (a job left by a
- * process that then exited waits for the next process to start). That
- * statement reads every job of this World that is in a named queue, so it is
- * not run on every reclaim once nothing is being removed. Such a job then runs
- * outside a named queue, as this version's jobs all do; a process on an
- * earlier version that picks up an executor job outside its run's queue
- * transfers it back to that queue, as it does for any job it finds there.
+ * One interleaving cannot be fenced without locking the whole table, which
+ * would pause every `get_job` and `add_job` in the shared schema: Graphile's
+ * `add_job` first ensures the queue row exists, without locking it, then
+ * inserts the job with that row's id (there is no foreign key). A removal
+ * cannot see a job that is not committed yet, so it can remove the queue of
+ * a job that commits right after, leaving the job naming a queue that no
+ * longer exists, which `get_job` never picks up. The reclaim therefore also
+ * moves this application's jobs whose queue no longer exists out of it
+ * (`job_queue_id = NULL`). That repair is idempotent and does not depend on
+ * the process that removed the row: every process repairs on its first
+ * reclaim, on every {@link REPAIR_EVERY_RECLAIMS}th one after, and on the
+ * {@link REPAIRS_AFTER_REMOVAL} after any that removed a row. A job left that
+ * way is therefore repaired by whichever upgraded process reclaims next,
+ * within about {@link REPAIR_EVERY_RECLAIMS} reclaims, even when the process
+ * that removed its queue exits first. The repair reads every job of the two
+ * tasks that is in a named queue, which is why it is not run on every
+ * reclaim. Such a job then runs outside a named queue, as this version's
+ * jobs all do; a process on an earlier version that picks up an executor job
+ * outside its run's queue transfers it back to that queue, as it does for
+ * any job it finds there.
  *
  * Reads Graphile Worker's internal tables, as `job-lease.ts` does, which is
  * why `package.json` pins graphile-worker exactly.
@@ -45,31 +56,20 @@ import type { Pool } from 'pg';
 export interface LegacyJobQueues {
   /**
    * Removes up to `maxBatches` batches of empty per-run queues, then moves
-   * jobs whose queue no longer exists out of it. Returns how many of each.
-   * `stopping` ends the removal between batches (the queue is closing).
+   * jobs whose queue no longer exists out of it, when a repair is due.
+   * Returns how many of each. `stopping` ends the removal between batches
+   * (the queue is closing).
    */
   reclaim(stopping?: () => boolean): Promise<{ queues: number; jobs: number }>;
 }
 
-/**
- * What follows the job prefix in this World's task identifiers and per-run
- * queue names: an optional pinned deployment id (`<deploymentId>_`, see
- * `resolveJobPrefix`), then `flows`. A deployment id is
- * `[A-Za-z0-9._@-]+`.
- */
-const TASK_SUFFIX = '([A-Za-z0-9._@-]+_)?flows';
-/** A per-run queue name after the prefix: `<task>:<runId>[:executor]`. */
-const PER_RUN_QUEUE = `^${TASK_SUFFIX}:wrun_[^:]+(:executor)?$`;
-/** A task identifier after the prefix: `<task>` or `<task>_executor`. */
-const TASK = `^${TASK_SUFFIX}(_executor)?$`;
-
-// The prefix is compared with `starts_with` and the rest with a pattern, so
-// a job prefix needs no escaping.
+// `$1` is `<jobPrefix>flows:wrun_`. Compared with `starts_with` and the rest
+// with a pattern, so a job prefix needs no escaping and matches only itself.
 const removeSql = (schema: string) => `WITH empty_queues AS (
   SELECT job_queues.id
   FROM ${schema}._private_job_queues AS job_queues
   WHERE starts_with(job_queues.queue_name, $1::text)
-    AND substr(job_queues.queue_name, length($1::text) + 1) ~ '${PER_RUN_QUEUE}'
+    AND substr(job_queues.queue_name, length($1::text) + 1) ~ '^[^:]+(:executor)?$'
     AND job_queues.locked_at IS NULL
     AND NOT EXISTS (
       SELECT 1 FROM ${schema}._private_jobs AS jobs
@@ -84,12 +84,12 @@ WHERE job_queues.id = empty_queues.id
   AND job_queues.locked_at IS NULL
 RETURNING job_queues.id`;
 
+// `$1` is the task identifiers that earlier versions put in per-run queues.
 const repairSql = (schema: string) => `UPDATE ${schema}._private_jobs AS jobs
 SET job_queue_id = NULL
 FROM ${schema}._private_tasks AS tasks
 WHERE tasks.id = jobs.task_id
-  AND starts_with(tasks.identifier, $1::text)
-  AND substr(tasks.identifier, length($1::text) + 1) ~ '${TASK}'
+  AND tasks.identifier = ANY($1::text[])
   AND jobs.job_queue_id IS NOT NULL
   AND NOT EXISTS (
     SELECT 1 FROM ${schema}._private_job_queues AS job_queues
@@ -107,6 +107,12 @@ export const DEFAULT_RECLAIM_MAX_BATCHES = 20;
  * when that `add_job` does, after the removal.
  */
 export const REPAIRS_AFTER_REMOVAL = 5;
+/**
+ * Every process repairs on every this-many reclaims, whether or not it
+ * removed anything, so a job left naming a queue that another process
+ * removed before exiting is repaired by a process still running.
+ */
+export const REPAIR_EVERY_RECLAIMS = 10;
 
 export function createLegacyJobQueues(
   pool: Pool,
@@ -128,24 +134,32 @@ export function createLegacyJobQueues(
   );
   const removeQuery = removeSql(schema);
   const repairQuery = repairSql(schema);
-  // The first reclaim repairs: a process that removed rows may have exited
-  // before its own repairs ran.
-  let repairsOwed = 1;
+  // The names earlier versions gave this application's per-run queues and
+  // the tasks of their jobs (`getJobQueueName()` and `executorTask()` there).
+  const queuePrefix = `${jobPrefix}flows:wrun_`;
+  const tasks = [`${jobPrefix}flows`, `${jobPrefix}flows_executor`];
+  // Reclaims after a removal that still repair.
+  let repairsOwed = 0;
+  // Reclaims so far. The first is periodic, so a process repairs as soon as
+  // it starts: one that removed rows may have exited before its repairs ran.
+  let reclaims = 0;
 
   return {
     async reclaim(stopping = () => false) {
       let queues = 0;
       for (let batch = 0; batch < maxBatches && !stopping(); batch++) {
         const removed =
-          (await pool.query(removeQuery, [jobPrefix, batchSize])).rowCount ?? 0;
+          (await pool.query(removeQuery, [queuePrefix, batchSize])).rowCount ??
+          0;
         queues += removed;
         // This reclaim's repair, and the next ones'.
         if (removed > 0) repairsOwed = REPAIRS_AFTER_REMOVAL + 1;
         if (removed < batchSize) break;
       }
-      if (repairsOwed === 0) return { queues, jobs: 0 };
-      const jobs = (await pool.query(repairQuery, [jobPrefix])).rowCount ?? 0;
-      repairsOwed--;
+      const periodic = reclaims++ % REPAIR_EVERY_RECLAIMS === 0;
+      if (repairsOwed === 0 && !periodic) return { queues, jobs: 0 };
+      const jobs = (await pool.query(repairQuery, [tasks])).rowCount ?? 0;
+      if (repairsOwed > 0) repairsOwed--;
       return { queues, jobs };
     },
   };

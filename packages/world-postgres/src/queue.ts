@@ -2081,7 +2081,8 @@ export function createQueue(
   /**
    * Remove the per-run Graphile queues earlier versions left behind (see
    * `legacy-job-queues.ts`). Every process with a runner does, for every
-   * deployment sharing the job prefix, as for orphaned leases.
+   * deployment sharing this World's job prefix and for none other, as for
+   * orphaned leases.
    */
   async function reclaimLegacyJobQueues() {
     try {
