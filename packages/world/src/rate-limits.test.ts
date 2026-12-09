@@ -30,6 +30,9 @@ describe('validateRateLimitCall', () => {
     [{ key: 'x'.repeat(513) }, /513 bytes/],
     // Counted in UTF-8 bytes, not characters.
     [{ key: '€'.repeat(171) }, /513 bytes/],
+    // A lone surrogate would be U+FFFD as UTF-8, so two such keys are one.
+    [{ key: 'x\ud800y' }, /well-formed UTF-16/],
+    [{ key: 'a😀'.slice(0, 2) }, /well-formed UTF-16/],
     [{ limit: 0 }, /positive integer/],
     [{ limit: 1.5 }, /positive integer/],
     [{ periodMs: 0 }, /positive whole number/],
