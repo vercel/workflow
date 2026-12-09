@@ -31,6 +31,8 @@
  * World's backend makes the same decision.
  */
 
+import { hasLoneSurrogate } from './well-formed.js';
+
 /** The longest key a call may use, in UTF-8 bytes. */
 export const MAX_RATE_KEY_BYTES = 512;
 
@@ -195,6 +197,11 @@ export interface RateLimitCall {
 export function validateRateLimitCall(call: RateLimitCall): void {
   if (typeof call.key !== 'string' || call.key.length === 0) {
     throw new RangeError('rate limit key must be a non-empty string');
+  }
+  if (hasLoneSurrogate(call.key)) {
+    throw new RangeError(
+      'rate limit key must be well-formed UTF-16 (it contains a lone surrogate)'
+    );
   }
   const keyBytes = new TextEncoder().encode(call.key).byteLength;
   if (keyBytes > MAX_RATE_KEY_BYTES) {
