@@ -27,7 +27,7 @@ import {
   type GuestCodeStats,
 } from '../serialization/hardened.js';
 import { dehydrateStepArguments } from '../serialization.js';
-import { publishAbortToSubscribers } from './abort-subscriptions.js';
+import { finishAbortPublication } from './abort-subscriptions.js';
 import type { SuspensionSerializationBlocker } from './delivery.js';
 import { createHookEvent } from './hook-creation.js';
 
@@ -378,12 +378,16 @@ export async function startSuspensionHookWrites({
     }
     // The source receipt must pass the World's fence before another run can
     // act on it. A fresh delivery completes publication if this one stops.
-    await publishAbortToSubscribers(
+    await finishAbortPublication(
       world,
       runId,
+      queueItem.correlationId,
       queueItem.token,
       abortPayload as Uint8Array,
-      encryptionKey
+      encryptionKey,
+      createGuarded,
+      eventSpecVersion,
+      true
     );
   };
 

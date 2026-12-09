@@ -1,4 +1,5 @@
 import {
+  EntityConflictError,
   HookNotFoundError,
   RunExpiredError,
   StreamError,
@@ -11,6 +12,7 @@ import {
   isTerminalWorkflowRunStatus,
   type World,
 } from '@workflow/world';
+import { runtimeLogger } from '../logger.js';
 import { publishLocalAbort } from '../serialization/abort-local.js';
 import { frameAbortStreamPayload } from '../serialization/abort-stream.js';
 import {
@@ -23,7 +25,7 @@ import { isEncryptedData } from '../serialization-format.js';
 import { getAbortStreamIdFromToken } from '../util.js';
 import { AbortPublicationError } from './abort-publication-error.js';
 import { childAbortToken } from './abort-subscription-token.js';
-import { resolveRunEncryptionKey } from './helpers.js';
+import { type EventCreator, resolveRunEncryptionKey } from './helpers.js';
 import { resumeHookOnWorld } from './resume-hook.js';
 import { runBounded } from './settle-all.js';
 
@@ -68,7 +70,7 @@ function isExpiredStream(error: unknown): boolean {
   );
 }
 
-function controllerToken(event: Event | undefined): string | undefined {
+export function controllerToken(event: Event | undefined): string | undefined {
   if (
     event?.eventType === 'hook_created' &&
     event.eventData?.isSystem &&
@@ -83,17 +85,26 @@ async function readRecordedAbort(
   world: World,
   runId: string,
   token: string,
+  sourceHookId: string | undefined,
   includeReason = false
 ): Promise<AbortNotice | null> {
   let cursor: string | undefined;
   let hookId: string | undefined;
   try {
     do {
-      const page = await world.events.list({
+      const params = {
         runId,
-        resolveData: 'none',
-        pagination: { cursor, limit: 100, sortOrder: 'asc' },
-      });
+        resolveData: 'none' as const,
+        pagination: { cursor, limit: 100, sortOrder: 'asc' as const },
+      };
+      // Older descriptors didn't carry the controller's hook id. Only those
+      // need to discover its creation in the run's full history.
+      const page = sourceHookId
+        ? await world.events.listByCorrelationId({
+            ...params,
+            correlationId: sourceHookId,
+          })
+        : await world.events.list(params);
       hookId ??= page.data.find(
         (event) => controllerToken(event) === token
       )?.correlationId;
@@ -169,7 +180,8 @@ export async function registerAbortSubscription(
   world: World,
   sourceRunId: string,
   sourceHookToken: string,
-  childRunId: string
+  childRunId: string,
+  sourceHookId?: string
 ): Promise<AbortNotice | null> {
   const stream = getAbortStreamIdFromToken(sourceHookToken);
   let writeError: unknown;
@@ -184,7 +196,12 @@ export async function registerAbortSubscription(
     const { data, done } = await readFirstChunk(world, sourceRunId, stream);
     if (!data[0]) {
       if (done || isExpiredStream(writeError)) {
-        return readRecordedAbort(world, sourceRunId, sourceHookToken);
+        return readRecordedAbort(
+          world,
+          sourceRunId,
+          sourceHookToken,
+          sourceHookId
+        );
       }
       if (writeError !== undefined) {
         // A sealed registry can reject this append while an abandoned source
@@ -200,6 +217,7 @@ export async function registerAbortSubscription(
           world,
           sourceRunId,
           sourceHookToken,
+          sourceHookId,
           true
         );
         if (recorded || isTerminalWorkflowRunStatus(source.status))
@@ -212,7 +230,7 @@ export async function registerAbortSubscription(
     return await hydrateAbortNotice(world, sourceRunId, packet);
   } catch (error) {
     if (!isExpiredStream(error)) throw error;
-    return readRecordedAbort(world, sourceRunId, sourceHookToken);
+    return readRecordedAbort(world, sourceRunId, sourceHookToken, sourceHookId);
   }
 }
 
@@ -232,60 +250,142 @@ async function lastCheckpoint(world: World, runId: string, stream: string) {
   return checkpoint;
 }
 
-async function resumeChild(world: World, token: string, notice: AbortNotice) {
+function permanentlyRejectedChild(world: World, error: unknown): boolean {
+  // Unknown failures (including auth errors, slot conflicts and outages)
+  // retain the page for redelivery. Only abandon a wake we know the target
+  // cannot accept, and report the specific child below.
+  if (world.isDeploymentUnavailableError?.(error)) return true;
+  if (WorkflowWorldError.is(error) && error.code === 'INVALID_ARGUMENT')
+    return true;
+  const { name, status, statusCode } = (error ?? {}) as {
+    name?: string;
+    status?: number;
+    statusCode?: number;
+  };
+  return (
+    [400, 413, 422].includes(status ?? statusCode ?? 0) ||
+    name === 'BadRequestError' ||
+    name === 'PayloadTooLargeError'
+  );
+}
+
+type ChildResumeFailure = { childRunId: string; error: string };
+
+/** One page is the existing durable retry boundary. */
+async function resumeChildren(
+  world: World,
+  sourceRunId: string,
+  sourceHookToken: string,
+  notice: AbortNotice,
+  children: Set<string>
+) {
+  let resumed = 0;
+  let ended = 0;
+  const rejected: ChildResumeFailure[] = [];
+  const retrying: ChildResumeFailure[] = [];
   try {
-    await resumeHookOnWorld(world, token, notice);
-  } catch (error) {
-    // A run that already ended no longer has a receiving hook.
-    if (!HookNotFoundError.is(error) && !RunExpiredError.is(error)) throw error;
+    await runBounded(
+      [...children].map((childRunId) => async () => {
+        try {
+          await resumeHookOnWorld(
+            world,
+            childAbortToken(childRunId, sourceHookToken),
+            notice
+          );
+          resumed++;
+        } catch (error) {
+          if (
+            HookNotFoundError.is(error) ||
+            RunExpiredError.is(error) ||
+            WorkflowRunNotFoundError.is(error)
+          ) {
+            ended++;
+            return;
+          }
+          const failure = {
+            childRunId,
+            error: error instanceof Error ? error.message : String(error),
+          };
+          if (permanentlyRejectedChild(world, error)) {
+            rejected.push(failure);
+            return;
+          }
+          retrying.push(failure);
+          throw error;
+        }
+      }),
+      RESUME_CONCURRENCY
+    );
+  } finally {
+    const counts = {
+      workflowRunId: sourceRunId,
+      subscribers: children.size,
+      resumed,
+      ended,
+      rejected: rejected.length,
+      retrying: retrying.length,
+    };
+    if (rejected.length || retrying.length) {
+      runtimeLogger.warn(
+        'Failed to deliver a workflow abort to some children',
+        {
+          ...counts,
+          rejectedChildren: rejected,
+          retryingChildren: retrying,
+        }
+      );
+    } else {
+      runtimeLogger.debug(
+        'Published a workflow abort to subscribed children',
+        counts
+      );
+    }
   }
 }
 
 /**
- * The source receipt is already committed. Write its packet before scanning
- * subscribers, then close the stream only once every wake has been accepted.
- * A retry can read the open packet and resume fanout at its last checkpoint.
+ * Publish the packet, seal the registry and deliver its pages. Closing the
+ * source marks fanout complete for a retry interrupted before hook disposal.
  */
 export async function publishAbortToSubscribers(
   world: World,
   sourceRunId: string,
   sourceHookToken: string,
   abortPayload: Uint8Array,
-  encryptionKey: EncryptionKeyParam
+  encryptionKey: EncryptionKeyParam,
+  freshReceipt = false
 ): Promise<void> {
   try {
     const stream = getAbortStreamIdFromToken(sourceHookToken);
-    const existing = await readFirstChunk(world, sourceRunId, stream);
-    // Concurrent publishers can append two packets before either closes the
-    // stream. Some Worlds only mark the last page done.
+    // A fresh workflow abort has just committed its receipt. Recovery also
+    // handles a previous publisher that wrote the packet and then stopped.
+    const existing = freshReceipt
+      ? undefined
+      : await readFirstChunk(world, sourceRunId, stream);
     if (
-      existing.done ||
-      (existing.hasMore &&
+      existing?.done ||
+      (existing?.hasMore &&
         (await world.streams.getInfo(sourceRunId, stream)).done)
     )
       return;
-    const packet = existing.data[0]
-      ? abortPacket(existing.data[0].data)
-      : abortPayload;
+    const stored = existing?.data[0];
+    const packet = stored ? abortPacket(stored.data) : abortPayload;
     publishLocalAbort(sourceRunId, stream, packet);
-    if (existing.data.length === 0) {
+    if (!stored) {
       await world.streams.write(
         sourceRunId,
         stream,
-        frameAbortStreamPayload(abortPayload)
+        frameAbortStreamPayload(packet)
       );
     }
-
     const subscribers = `${stream}_subscribers`;
-    // Seal after publishing the packet. This includes every accepted append
-    // and lets Worlds skip abandoned stream positions at EOF. A child that
-    // loses the race to append reads the source abort itself.
+    // A registry can have accepted a child behind a gap in its visible
+    // prefix. Seal before inspecting it, so those children are discoverable.
     await world.streams.close(sourceRunId, subscribers);
     const info = await world.streams.getInfo(sourceRunId, subscribers);
     if (info.tailIndex >= 0) {
-      const checkpointStream = `${subscribers}_cursor`;
-      const checkpoint = existing.data.length
-        ? await lastCheckpoint(world, sourceRunId, checkpointStream)
+      const checkpoint = stored
+        ? await lastCheckpoint(world, sourceRunId, `${subscribers}_cursor`)
         : undefined;
       const notice: AbortNotice = await hydrateStepArguments(
         packet,
@@ -324,13 +424,7 @@ async function deliverPages(
     const children = new Set(
       page.data.map((chunk) => decoder.decode(chunk.data))
     );
-    await runBounded(
-      [...children].map(
-        (id) => () =>
-          resumeChild(world, childAbortToken(id, sourceHookToken), notice)
-      ),
-      RESUME_CONCURRENCY
-    );
+    await resumeChildren(world, sourceRunId, sourceHookToken, notice, children);
     if (!page.hasMore && page.done) break;
     if (!page.cursor) throw new Error('Incomplete abort subscriber stream');
     cursor = page.cursor;
@@ -338,45 +432,41 @@ async function deliverPages(
   }
 }
 
-/** Finish any fanout interrupted after the source hook receipt committed. */
-export async function replayAbortPublications(
+/** A settled one-shot hook is also the durable receipt for publication. */
+export async function finishAbortPublication(
   world: World,
   runId: string,
-  events: readonly Event[],
-  getKey: EncryptionKeyParam
+  correlationId: string,
+  token: string,
+  packet: Uint8Array,
+  key: EncryptionKeyParam,
+  createEvent: EventCreator,
+  eventSpecVersion: number,
+  freshReceipt = false
 ): Promise<void> {
-  const sources = new Map<string, string | undefined>();
-  for (const event of events) {
-    if (event.eventType === 'hook_created') {
-      sources.set(event.correlationId, controllerToken(event));
-    }
-    if (event.eventType !== 'hook_received') continue;
-    let token = sources.get(event.correlationId);
-    const receivedToken = event.eventData?.token;
+  await publishAbortToSubscribers(
+    world,
+    runId,
+    token,
+    packet,
+    key,
+    freshReceipt
+  );
+  try {
+    await createEvent({
+      eventType: 'hook_disposed',
+      specVersion: eventSpecVersion,
+      correlationId,
+      eventData: { token },
+    });
+  } catch (error) {
+    // Another publisher may have finished this one-shot hook already.
     if (
-      !sources.has(event.correlationId) &&
-      receivedToken?.startsWith('abrt_')
-    ) {
-      // A restored VM can load a delta beginning after the source hook was
-      // created. Check its creation to distinguish it from a user hook with
-      // the same token prefix, including after the hook was disposed.
-      try {
-        const page = await world.events.listByCorrelationId({
-          runId,
-          correlationId: event.correlationId,
-          resolveData: 'none',
-          pagination: { limit: 1, sortOrder: 'asc' },
-        });
-        token = controllerToken(page.data[0]);
-      } catch (error) {
-        throw new AbortPublicationError(error);
-      }
-    }
-    if (!token) continue;
-    sources.set(event.correlationId, undefined); // The first abort wins.
-    const packet = event.eventData?.payload;
-    if (packet instanceof Uint8Array) {
-      await publishAbortToSubscribers(world, runId, token, packet, getKey);
-    }
+      EntityConflictError.is(error) ||
+      HookNotFoundError.is(error) ||
+      RunExpiredError.is(error)
+    )
+      return;
+    throw new AbortPublicationError(error);
   }
 }

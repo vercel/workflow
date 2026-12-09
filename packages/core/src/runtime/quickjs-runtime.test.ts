@@ -1,6 +1,7 @@
 import type { Event } from '@workflow/world';
 import { assert, describe, expect, it } from 'vitest';
 import { deserialize, serialize } from '../serialization/workflow-vm.js';
+import { hydrateWorkflowArguments } from '../serialization.js';
 import { runWorkflow } from '../workflow.js';
 import {
   __clearBaselineSnapshotCacheForTests,
@@ -1021,18 +1022,39 @@ describe('AbortController (hook-backed)', () => {
     expect(hookOp.token).toMatch(/^abrt_/);
     expect(hookOp.abortRequested).toBe(true);
     expect(hookOp.abortPayload).toBeInstanceOf(Uint8Array);
-    // The aborted signal was serialized into the step input by symbol.
     const stepOp = ops.find((o) => o.type === 'step');
     expect(stepOp).toBeDefined();
+    // Check the raw input descriptor against the hook actually registered by
+    // the parent, before constructing another signal.
+    const { args } = await hydrateWorkflowArguments(
+      stepOp!.input,
+      run.runId,
+      undefined,
+      globalThis,
+      {
+        AbortSignal: (value) => value,
+      }
+    );
+    expect(args[0]).toMatchObject({
+      sourceRunId: run.runId,
+      sourceHookId: hookOp.correlationId,
+      hookToken: hookOp.token,
+    });
   });
 
-  it('checks the input signal once before child code can start sending', async () => {
+  it.each([
+    'hook_parent',
+    undefined,
+  ])('checks the input signal once before child code starts (source hook id: %s)', async (sourceHookId) => {
     const run = makeRun({ workflowName: 'child' });
     const signal = () => ({
       aborted: false,
       [Symbol.for('WORKFLOW_ABORT_STREAM_NAME')]: 'strm_test_system_abort',
       [Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN')]: 'abrt_test',
       [Symbol.for('WORKFLOW_ABORT_SOURCE_RUN_ID')]: 'wrun_parent',
+      ...(sourceHookId && {
+        [Symbol.for('WORKFLOW_ABORT_HOOK_CID')]: sourceHookId,
+      }),
     });
     const input = runCreatedEvent(run, [signal(), { signal: signal() }]);
     const events: Event[] = [input as Event];
@@ -1069,7 +1091,9 @@ describe('AbortController (hook-backed)', () => {
     );
     expect(step?.stepId).toBe('__builtin_register_abort_subscription');
     expect(unwrapResult(step!.input!)).toMatchObject({
-      args: ['wrun_parent', 'abrt_test'],
+      args: sourceHookId
+        ? ['wrun_parent', 'abrt_test', sourceHookId]
+        : ['wrun_parent', 'abrt_test'],
     });
     events.push(
       {

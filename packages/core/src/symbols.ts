@@ -79,6 +79,7 @@ export const WEBHOOK_RESPONSE_WRITABLE = Symbol.for(
 export const WORKFLOW_CLASS_REGISTRY = Symbol.for('workflow-class-registry');
 
 export const ABORT_STREAM_NAME = Symbol.for('WORKFLOW_ABORT_STREAM_NAME');
+export const ABORT_HOOK_ID = Symbol.for('WORKFLOW_ABORT_HOOK_CID');
 export const ABORT_SOURCE_RUN_ID = Symbol.for('WORKFLOW_ABORT_SOURCE_RUN_ID');
 export const ABORT_HOOK_TOKEN = Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN');
 export const ABORT_LISTENER_ATTACHED = Symbol.for(

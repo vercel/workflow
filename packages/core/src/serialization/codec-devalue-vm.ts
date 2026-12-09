@@ -60,10 +60,12 @@ const stringifyOptions = {
 // evaluated before the bootstrap defines it).
 const ABORT_STREAM_NAME = Symbol.for('WORKFLOW_ABORT_STREAM_NAME');
 const ABORT_HOOK_TOKEN = Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN');
+const ABORT_HOOK_ID = Symbol.for('WORKFLOW_ABORT_HOOK_CID');
 const ABORT_SOURCE_RUN_ID = Symbol.for('WORKFLOW_ABORT_SOURCE_RUN_ID');
 
 type AbortSerialized = {
   sourceRunId?: string;
+  sourceHookId?: string;
   streamName: string;
   hookToken: string;
   aborted: boolean;
@@ -83,10 +85,12 @@ function reduceAbortBySymbol(
   }
   const sourceRunId =
     holder[ABORT_SOURCE_RUN_ID] ?? holder.signal?.[ABORT_SOURCE_RUN_ID];
+  const sourceHookId = holder[ABORT_HOOK_ID] ?? holder.signal?.[ABORT_HOOK_ID];
   return {
     streamName,
     hookToken,
     ...(sourceRunId && { sourceRunId }),
+    ...(sourceHookId && { sourceHookId }),
     aborted: signal.aborted,
     reason: signal.aborted ? signal.reason : undefined,
   };
@@ -102,7 +106,12 @@ function reviveAbortSignalVM(value: AbortSerialized) {
       'WorkflowAbortSignal is not registered in the VM (bootstrap not evaluated)'
     );
   }
-  const signal = new Cls(value.streamName, value.hookToken, value.sourceRunId);
+  const signal = new Cls(
+    value.streamName,
+    value.hookToken,
+    value.sourceRunId,
+    value.sourceHookId
+  );
   if (value.aborted) signal._setAborted(value.reason);
   return signal;
 }
@@ -130,6 +139,7 @@ function getAbortReviversVM(): Partial<Revivers> {
       [ABORT_STREAM_NAME]: value.streamName,
       [ABORT_HOOK_TOKEN]: value.hookToken,
       [ABORT_SOURCE_RUN_ID]: value.sourceRunId,
+      [ABORT_HOOK_ID]: value.sourceHookId,
       signal: reviveAbortSignalVM(value),
       abort: () => {},
     }),

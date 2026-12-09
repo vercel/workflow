@@ -14,7 +14,8 @@ export function createAbortSubscriptions(
   createHook: (options: SystemHookOptions) => Hook<AbortReceipt>,
   register: (
     sourceRunId: string,
-    hookToken: string
+    hookToken: string,
+    sourceHookId?: string
   ) => Promise<AbortReceipt | null>,
   onError: (error: Error) => void
 ) {
@@ -22,13 +23,14 @@ export function createAbortSubscriptions(
   let registrations: Promise<void>[] | undefined = [];
   return {
     revive(value: SerializableSpecial['AbortSignal']) {
-      const { streamName, hookToken, sourceRunId } = value;
+      const { streamName, hookToken, sourceRunId, sourceHookId } = value;
       const existing = signals?.get(hookToken);
       if (existing) return existing;
       const signal = new WorkflowAbortSignal(
         streamName,
         hookToken,
-        sourceRunId
+        sourceRunId,
+        sourceHookId
       );
       if (value.aborted) {
         signal._setAborted(value.reason);
@@ -48,7 +50,11 @@ export function createAbortSubscriptions(
               );
             // Publish our address only after the hook accepts resumes. If the
             // source already aborted, the step returns its recorded reason.
-            const receipt = await register(sourceRunId, hookToken);
+            const receipt = await register(
+              sourceRunId,
+              hookToken,
+              sourceHookId
+            );
             if (receipt) signal._setAborted(receipt.reason);
           })
         );

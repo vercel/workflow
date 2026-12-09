@@ -426,7 +426,6 @@ async function runDelivery(
       return compiledWorkflowScripts;
     }
   );
-  const abortPublications = new AbortPublicationReplay();
   const encryptionKey = once(() => {
     const result = resolveRunEncryptionKey(world, runId);
     void result.catch(() => {});
@@ -477,6 +476,10 @@ async function runDelivery(
     return result;
   };
 
+  const abortPublications = new AbortPublicationReplay(
+    createEvent,
+    SPEC8_EVENT_SPEC_VERSION
+  );
   const traceReplayLoad = <T extends { events?: Event[] }>(
     source: Attribute.WorkflowReplayLoadSource,
     load: (replayEventObserver: (event: Event) => void) => Promise<T>

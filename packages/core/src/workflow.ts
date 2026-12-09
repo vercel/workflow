@@ -1270,10 +1270,15 @@ async function createWorkflowSessionInner(
   const inheritedAborts = createAbortSubscriptions(
     workflowRun.runId,
     createHook,
-    (sourceRunId, token) =>
-      useStep<[string, string], { aborted: true; reason?: unknown } | null>(
-        '__builtin_register_abort_subscription'
-      )(sourceRunId, token),
+    (sourceRunId, token, sourceHookId) => {
+      const register = useStep<
+        [string, string, string?],
+        { aborted: true; reason?: unknown } | null
+      >('__builtin_register_abort_subscription');
+      return sourceHookId
+        ? register(sourceRunId, token, sourceHookId)
+        : register(sourceRunId, token);
+    },
     onWorkflowError
   );
   (vmGlobalThis as Record<symbol, unknown>)[REVIVE_ABORT_SIGNAL] =

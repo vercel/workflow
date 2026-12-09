@@ -1217,12 +1217,13 @@ function __makeAbortError() {
   return e;
 }
 
-function WorkflowAbortSignal(streamName, hookToken, sourceRunId) {
+function WorkflowAbortSignal(streamName, hookToken, sourceRunId, sourceHookId) {
   this.aborted = false;
   this.reason = undefined;
   this[__ABORT_STREAM_NAME] = streamName;
   this[__ABORT_HOOK_TOKEN] = hookToken;
   this[__ABORT_SOURCE_RUN_ID] = sourceRunId;
+  this[__ABORT_HOOK_CID] = sourceHookId;
   this.__listeners = [];
   this.__onabort = null;
 }
@@ -1275,7 +1276,7 @@ globalThis.__reviveInputAbortSignal = function(value) {
   var token = value.hookToken;
   var existing = state && state.signals.get(token);
   if (existing) return existing;
-  var signal = new WorkflowAbortSignal(value.streamName, token, source);
+  var signal = new WorkflowAbortSignal(value.streamName, token, source, value.sourceHookId);
   if (value.aborted) {
     signal._setAborted(value.reason);
   } else if (globalThis.__readingWorkflowInput && source && source !== globalThis.__abortRunId) {
@@ -1289,7 +1290,7 @@ globalThis.__reviveInputAbortSignal = function(value) {
     state.registrations.push(hook.getConflict().then(async function(conflict) {
       if (conflict) throw new Error("The child abort subscription token is already in use.");
       var register = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("__builtin_register_abort_subscription");
-      var receipt = await register(source, token);
+      var receipt = value.sourceHookId ? await register(source, token, value.sourceHookId) : await register(source, token);
       if (receipt) signal._setAborted(receipt.reason);
     }));
   }
@@ -1308,8 +1309,8 @@ globalThis.AbortController = function WorkflowAbortController() {
   this[__ABORT_HOOK_TOKEN] = hookToken;
   var sourceRunId = globalThis.__abortRunId;
   this[__ABORT_SOURCE_RUN_ID] = sourceRunId;
-  this.signal = new WorkflowAbortSignal(streamName, hookToken, sourceRunId);
   var correlationId = globalThis.__mintHookCorrelationId();
+  this.signal = new WorkflowAbortSignal(streamName, hookToken, sourceRunId, correlationId);
   this[__ABORT_HOOK_CID] = correlationId;
   // Register an internal system hook. Its token is unique by construction.
   globalThis.__pushPending({

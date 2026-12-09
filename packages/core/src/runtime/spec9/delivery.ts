@@ -572,7 +572,6 @@ async function runDelivery(
       return compiledWorkflowScripts;
     }
   );
-  const abortPublications = new AbortPublicationReplay();
   const encryptionKey = once(() => {
     const result = resolveRunEncryptionKey(world, runId);
     void result.catch(() => {});
@@ -1083,6 +1082,11 @@ async function runDelivery(
       },
       (p) => writeInBand(data, p)
     );
+
+  const abortPublications = new AbortPublicationReplay(
+    createEvent,
+    SPEC_VERSION_SINGLE_ORCHESTRATOR
+  );
   /**
    * Full load: replaces the log and adopts its fence snapshot. The read and
    * the adoption run in the writer's queue (`exclusive`): an inline body's

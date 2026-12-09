@@ -1044,6 +1044,7 @@ describe('handleSuspension', () => {
       expect(order).toEqual([
         'hook_created:hook_abort',
         'hook_received:hook_abort',
+        'hook_disposed:hook_abort',
       ]);
       const payload = eventsCreate.mock.calls.find(
         ([, event]) => event.eventType === 'hook_received'

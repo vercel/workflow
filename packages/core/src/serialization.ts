@@ -123,6 +123,7 @@ import {
 import * as workflowModule from './serialization/workflow.js';
 import { contextStorage } from './step/context-storage.js';
 import {
+  ABORT_HOOK_ID,
   ABORT_HOOK_TOKEN,
   ABORT_LISTENER_ATTACHED,
   ABORT_READER_CANCEL,
@@ -1982,13 +1983,7 @@ function getAllBaseReducers(
 // Shared abort reducer helpers
 // ---------------------------------------------------------------------------
 
-type AbortSerializedData = {
-  sourceRunId?: string;
-  streamName: string;
-  hookToken: string;
-  aborted: boolean;
-  reason: unknown;
-};
+type AbortSerializedData = SerializableSpecial['AbortSignal'];
 
 /**
  * Symbol-keyed internal fields tagged onto AbortController/AbortSignal
@@ -1997,6 +1992,7 @@ type AbortSerializedData = {
  */
 type AbortInternals = {
   [ABORT_SOURCE_RUN_ID]?: string;
+  [ABORT_HOOK_ID]?: string;
   [ABORT_LISTENER_ATTACHED]?: true | Set<string>;
   [ABORT_STREAM_NAME]?: string;
   [ABORT_HOOK_TOKEN]?: string;
@@ -2044,6 +2040,7 @@ function reduceAbortWithListener(
   // A workflow-owned signal keeps a single source across starts. Only a
   // native signal or an older target needs the creating process to mirror it.
   const sourceRunId = signal[ABORT_SOURCE_RUN_ID];
+  const sourceHookId = signal[ABORT_HOOK_ID];
   if (sourceRunId && mirrorForwardedAbort) {
     // Older targets read from their own run. Give each target its own stream
     // name too, since some Worlds bind a stream name to its first writer.
@@ -2062,6 +2059,7 @@ function reduceAbortWithListener(
 
   return {
     ...(sourceRunId && !mirrorForwardedAbort && { sourceRunId }),
+    ...(sourceHookId && !mirrorForwardedAbort && { sourceHookId }),
     streamName,
     hookToken: hookToken!,
     aborted: signal.aborted,
@@ -2086,8 +2084,10 @@ function reduceAbortBySymbol(
   }
   const sourceRunId =
     holder[ABORT_SOURCE_RUN_ID] ?? holder.signal?.[ABORT_SOURCE_RUN_ID];
+  const sourceHookId = holder[ABORT_HOOK_ID] ?? holder.signal?.[ABORT_HOOK_ID];
   return {
     ...(sourceRunId && { sourceRunId }),
+    ...(sourceHookId && { sourceHookId }),
     streamName,
     hookToken: hookToken!,
     aborted: signal.aborted,
@@ -2952,7 +2952,7 @@ function setupAbortStreamReader(
  */
 function tagAbortPair(
   controller: AbortController,
-  value: { streamName: string; hookToken: string; sourceRunId?: string },
+  value: AbortSerializedData,
   readerCancel?: AbortController
 ): void {
   const taggedController = controller as AbortController & AbortInternals;
@@ -2960,6 +2960,10 @@ function tagAbortPair(
   if (value.sourceRunId) {
     taggedController[ABORT_SOURCE_RUN_ID] = value.sourceRunId;
     taggedSignal[ABORT_SOURCE_RUN_ID] = value.sourceRunId;
+  }
+  if (value.sourceHookId) {
+    taggedController[ABORT_HOOK_ID] = value.sourceHookId;
+    taggedSignal[ABORT_HOOK_ID] = value.sourceHookId;
   }
   taggedController[ABORT_STREAM_NAME] = value.streamName;
   taggedController[ABORT_HOOK_TOKEN] = value.hookToken;
@@ -2983,6 +2987,7 @@ function copyAbortInternals(src: AbortSignal, dest: AbortSignal): void {
   if (s[ABORT_SOURCE_RUN_ID] !== undefined) {
     d[ABORT_SOURCE_RUN_ID] = s[ABORT_SOURCE_RUN_ID];
   }
+  if (s[ABORT_HOOK_ID] !== undefined) d[ABORT_HOOK_ID] = s[ABORT_HOOK_ID];
   if (s[ABORT_STREAM_NAME] !== undefined) {
     d[ABORT_STREAM_NAME] = s[ABORT_STREAM_NAME];
   }
@@ -3636,7 +3641,8 @@ export function getWorkflowRevivers(
     const signal = new WorkflowAbortSignal(
       value.streamName,
       value.hookToken,
-      value.sourceRunId
+      value.sourceRunId,
+      value.sourceHookId
     );
     if (value.aborted) signal._setAborted(value.reason);
     return signal;

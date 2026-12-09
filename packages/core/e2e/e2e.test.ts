@@ -5893,6 +5893,21 @@ describe.concurrent('e2e', () => {
     process.env.APP_NAME === 'nextjs-webpack';
 
   describe.skipIf(!isNextJsApp)('pages router', () => {
+    test('a step can return a child Run via pages router', async () => {
+      const run = await startWorkflowViaHttp(
+        'runClassSerializationWorkflow',
+        [21],
+        '/api/trigger-pages'
+      );
+      const result = await run.returnValue;
+      expect(result.isRunInWorkflow).toBe(true);
+      expect(result.runIdFromStep).toBe(result.childRunId);
+      expect(result.childResult).toEqual({
+        childResult: 42,
+        originalValue: 21,
+      });
+    });
+
     test('addTenWorkflow via pages router', { timeout: 60_000 }, async () => {
       const run = await startWorkflowViaHttp(
         {

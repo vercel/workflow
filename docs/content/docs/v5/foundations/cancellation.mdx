@@ -405,7 +405,7 @@ Run cancellation does **not** automatically abort any outstanding `AbortSignal`s
 | **Triggered by** | Your code (`controller.abort()`) | External API (`run.cancel()`) |
 | **Cooperative** | Yes. Code checks the signal or listens for its abort | No. The workflow stops at the next suspension point |
 | **Granularity** | Can target specific steps or operations | All-or-nothing |
-| **In-flight steps** | Aborted immediately if using the signal | Run to completion |
+| **In-flight steps** | Operations observing the signal can stop when the abort reaches the step | Run to completion |
 
 Use `AbortSignal` when you need fine-grained, in-flight cancellation of specific operations. Use run cancellation when you want to stop the entire workflow.
 

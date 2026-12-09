@@ -500,6 +500,7 @@ describe.each([
     expect(create.mock.calls.map(([, event]) => event.eventType)).toEqual([
       'hook_created',
       'hook_received',
+      'hook_disposed',
       ...(engine === 'quickjs' ? [`run_${outcome}`] : []),
     ]);
     expect(writeStream).toHaveBeenCalledOnce();

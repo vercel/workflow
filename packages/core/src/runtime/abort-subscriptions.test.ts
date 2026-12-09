@@ -1,19 +1,20 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { HookNotFoundError } from '@workflow/errors';
+import { HookNotFoundError, WorkflowWorldError } from '@workflow/errors';
 import { type Event, SPEC_VERSION_CURRENT, type World } from '@workflow/world';
 import { createWorld } from '@workflow/world-local';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { runtimeLogger } from '../logger.js';
 import { frameAbortStreamPayload } from '../serialization/abort-stream.js';
 import { deriveRunPayloadKeys } from '../serialization/encryption.js';
 import { dehydrateStepArguments } from '../serialization.js';
 import { getAbortStreamIdFromToken } from '../util.js';
+import { AbortPublicationReplay } from './abort-publication-replay.js';
 import { childAbortToken } from './abort-subscription-token.js';
 import {
   publishAbortToSubscribers,
   registerAbortSubscription,
-  replayAbortPublications,
 } from './abort-subscriptions.js';
 import { resumeHookOnWorld } from './resume-hook.js';
 
@@ -110,13 +111,14 @@ it('requires either an accepted registration or a published abort', async () => 
   );
 });
 
-it('catches up after the publisher has scanned subscribers and before it can close the stream', async () => {
-  const close = world.streams.close.bind(world.streams);
+it('catches up after the publisher finds an empty registry', async () => {
+  const getInfo = world.streams.getInfo.bind(world.streams);
   const late = vi.fn();
-  vi.spyOn(world.streams, 'close').mockImplementation(async (runId, name) => {
-    if (name === stream)
+  vi.spyOn(world.streams, 'getInfo').mockImplementation(async (runId, name) => {
+    const info = await getInfo(runId, name);
+    if (name === `${stream}_subscribers`)
       late(await registerAbortSubscription(world, source, token, 'late'));
-    await close(runId, name);
+    return info;
   });
   await publishAbortToSubscribers(world, source, token, packet, undefined);
   expect(late).toHaveBeenCalledWith({ aborted: true, reason: 'stop' });
@@ -126,6 +128,7 @@ it('catches up after the publisher has scanned subscribers and before it can clo
 it('checkpoints full pages, retries a failed page and skips already finished children', async () => {
   const ids = Array.from({ length: 102 }, (_, i) => `child-${i}`);
   await world.streams.writeMulti?.(source, `${stream}_subscribers`, ids);
+  const warn = vi.spyOn(runtimeLogger, 'warn').mockImplementation(() => {});
   let fail = true;
   resume.mockImplementation(async (_world, childToken) => {
     if (childToken === childAbortToken(ids[0], token)) {
@@ -142,6 +145,16 @@ it('checkpoints full pages, retries a failed page and skips already finished chi
     name: 'AbortPublicationError',
     cause: new Error('queue unavailable'),
   });
+  expect(warn).toHaveBeenCalledExactlyOnceWith(
+    expect.any(String),
+    expect.objectContaining({
+      workflowRunId: source,
+      subscribers: 2,
+      resumed: 1,
+      retrying: 1,
+      retryingChildren: [{ childRunId: ids[101], error: 'queue unavailable' }],
+    })
+  );
   expect(await world.streams.getInfo(source, stream)).toEqual({
     done: false,
     tailIndex: 0,
@@ -156,9 +169,65 @@ it('checkpoints full pages, retries a failed page and skips already finished chi
     done: true,
     tailIndex: 0,
   });
+});
+
+it('finishes fanout across pages when individual children cannot accept the wake', async () => {
+  const ids = Array.from({ length: 102 }, (_, i) => `child-${i}`);
+  await world.streams.writeMulti?.(source, `${stream}_subscribers`, ids);
+  const warn = vi.spyOn(runtimeLogger, 'warn').mockImplementation(() => {});
+  const deploymentGone = new Error('deployment is gone');
+  world.isDeploymentUnavailableError = (error) => error === deploymentGone;
+  resume.mockImplementation(async (_world, childToken) => {
+    if (childToken === childAbortToken(ids[0], token)) throw deploymentGone;
+    if (childToken === childAbortToken(ids[1], token))
+      throw new WorkflowWorldError('invalid child payload', { status: 422 });
+    if (childToken === childAbortToken(ids[2], token))
+      throw new WorkflowWorldError('invalid argument', {
+        code: 'INVALID_ARGUMENT',
+      });
+    return {} as Awaited<ReturnType<typeof resumeHookOnWorld>>;
+  });
+
+  await publishAbortToSubscribers(world, source, token, packet, undefined);
+  expect(resume).toHaveBeenCalledTimes(102);
+  expect(resume).toHaveBeenCalledWith(world, childAbortToken(ids[101], token), {
+    aborted: true,
+    reason: 'stop',
+  });
+  expect(warn).toHaveBeenCalledExactlyOnceWith(
+    expect.any(String),
+    expect.objectContaining({
+      workflowRunId: source,
+      subscribers: 100,
+      resumed: 97,
+      rejected: 3,
+      retrying: 0,
+      rejectedChildren: expect.arrayContaining([
+        { childRunId: ids[0], error: deploymentGone.message },
+        { childRunId: ids[1], error: 'invalid child payload' },
+        { childRunId: ids[2], error: 'invalid argument' },
+      ]),
+    })
+  );
+  expect((await world.streams.getInfo(source, stream)).done).toBe(true);
   resume.mockClear();
   await publishAbortToSubscribers(world, source, token, packet, undefined);
   expect(resume).not.toHaveBeenCalled();
+});
+
+it.each([
+  401, 403, 409, 429, 503,
+])('keeps the abort pending when a child wake returns %i', async (status) => {
+  await registerAbortSubscription(world, source, token, 'child');
+  vi.spyOn(runtimeLogger, 'warn').mockImplementation(() => {});
+  const failure = new WorkflowWorldError('child wake failed', { status });
+  resume.mockRejectedValueOnce(failure);
+  await expect(
+    publishAbortToSubscribers(world, source, token, packet, undefined)
+  ).rejects.toMatchObject({ cause: failure });
+  expect((await world.streams.getInfo(source, stream)).done).toBe(false);
+  await publishAbortToSubscribers(world, source, token, packet, undefined);
+  expect((await world.streams.getInfo(source, stream)).done).toBe(true);
 });
 
 it('recovers only the first receipt for an SDK-created source', async () => {
@@ -186,7 +255,12 @@ it('recovers only the first receipt for an SDK-created source', async () => {
     received('source'),
     received('source'),
   ];
-  await replayAbortPublications(world, source, events, undefined);
+  await new AbortPublicationReplay(vi.fn(), SPEC_VERSION_CURRENT).checkBatch(
+    world,
+    source,
+    events,
+    undefined
+  );
   expect(read.mock.calls.filter(([, name]) => name === stream)).toHaveLength(1);
   expect(resume).toHaveBeenCalledExactlyOnceWith(
     world,
@@ -195,7 +269,13 @@ it('recovers only the first receipt for an SDK-created source', async () => {
   );
 });
 
-it('lets a late child start when its unaborted parent completed before registry admission', async () => {
+it('looks up only the owning hook for a late child of an unaborted, completed parent', async () => {
+  await world.events.create(source, {
+    eventType: 'hook_created',
+    correlationId: 'hook_source',
+    specVersion: SPEC_VERSION_CURRENT,
+    eventData: { token, isSystem: true },
+  });
   await world.events.create(source, {
     eventType: 'run_started',
     specVersion: SPEC_VERSION_CURRENT,
@@ -208,9 +288,19 @@ it('lets a late child start when its unaborted parent completed before registry 
   vi.spyOn(world.streams, 'write').mockRejectedValueOnce(
     new Error('Run is already completed')
   );
+  const history = vi.spyOn(world.events, 'list');
+  const hook = vi.spyOn(world.events, 'listByCorrelationId');
   expect(
-    await registerAbortSubscription(world, source, token, 'late')
+    await registerAbortSubscription(world, source, token, 'late', 'hook_source')
   ).toBeNull();
+  expect(history).not.toHaveBeenCalled();
+  expect(hook).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      runId: source,
+      correlationId: 'hook_source',
+      resolveData: 'none',
+    })
+  );
 });
 
 it('keeps an unaborted input live when the source has already ended', async () => {
@@ -242,7 +332,12 @@ async function commitSourceReceipt() {
 it('checks the source hook creation when recovering from a snapshot delta', async () => {
   const receipt = await commitSourceReceipt();
   await registerAbortSubscription(world, source, token, 'child');
-  await replayAbortPublications(world, source, [receipt, receipt], undefined);
+  await new AbortPublicationReplay(vi.fn(), SPEC_VERSION_CURRENT).checkBatch(
+    world,
+    source,
+    [receipt, receipt],
+    undefined
+  );
   expect(resume).toHaveBeenCalledExactlyOnceWith(
     world,
     childAbortToken('child', token),
@@ -272,14 +367,21 @@ it('delivers the sealed registry even if a failed append burned a position', asy
   expect((await world.streams.getInfo(source, stream)).done).toBe(true);
 });
 
-it('reads the committed source receipt when its packet is hidden behind an abandoned position', async () => {
+it.each([
+  'hook_source',
+  undefined,
+])('reads the committed receipt behind an abandoned position (source hook id: %s)', async (sourceHookId) => {
   await commitSourceReceipt();
+  const history = vi.spyOn(world.events, 'list');
+  const hook = vi.spyOn(world.events, 'listByCorrelationId');
   vi.spyOn(world.streams, 'write').mockRejectedValueOnce(
     new Error('registry sealed')
   );
-  expect(await registerAbortSubscription(world, source, token, 'late')).toEqual(
-    { aborted: true, reason: 'stop' }
-  );
+  expect(
+    await registerAbortSubscription(world, source, token, 'late', sourceHookId)
+  ).toEqual({ aborted: true, reason: 'stop' });
+  expect(history).toHaveBeenCalledTimes(sourceHookId ? 0 : 1);
+  expect(hook).toHaveBeenCalledTimes(sourceHookId ? 1 : 0);
 });
 
 it('reads a stored source packet beyond an empty first page', async () => {
@@ -307,4 +409,80 @@ it('does not re-publish a finished abort with multiple packets', async () => {
   ).toMatchObject({ hasMore: true, done: false });
   await publishAbortToSubscribers(world, source, token, packet, undefined);
   expect(resume).not.toHaveBeenCalled();
+});
+
+it('seals a registry before checking for children beyond its open prefix', async () => {
+  await registerAbortSubscription(world, source, token, 'parked-behind-gap');
+  const getInfo = world.streams.getInfo.bind(world.streams);
+  vi.spyOn(world.streams, 'getInfo').mockImplementation(async (id, name) => {
+    const info = await getInfo(id, name);
+    return name === `${stream}_subscribers` && !info.done
+      ? { tailIndex: -1, done: false }
+      : info;
+  });
+  await publishAbortToSubscribers(
+    world,
+    source,
+    token,
+    packet,
+    undefined,
+    true
+  );
+  expect(resume).toHaveBeenCalledExactlyOnceWith(
+    world,
+    childAbortToken('parked-behind-gap', token),
+    { aborted: true, reason: 'stop' }
+  );
+});
+
+it('settles a legacy completed publication once and skips its streams on the next cold replay', async () => {
+  const receipt = await commitSourceReceipt();
+  await publishAbortToSubscribers(world, source, token, packet, undefined);
+  const read = vi.spyOn(world.streams, 'getChunks');
+  const create = vi.fn((event: Parameters<World['events']['create']>[1]) =>
+    world.events.create(source, event)
+  );
+  const replay = new AbortPublicationReplay(create, SPEC_VERSION_CURRENT);
+  await replay.checkBatch(world, source, [receipt], undefined);
+  expect(read).toHaveBeenCalledOnce();
+  expect(create).toHaveBeenCalledExactlyOnceWith({
+    eventType: 'hook_disposed',
+    correlationId: receipt.correlationId,
+    eventData: { token },
+    specVersion: SPEC_VERSION_CURRENT,
+  });
+
+  const { data: history } = await world.events.list({ runId: source });
+  read.mockClear();
+  create.mockClear();
+  await new AbortPublicationReplay(create, SPEC_VERSION_CURRENT).checkBatch(
+    world,
+    source,
+    history,
+    undefined
+  );
+  expect(read).not.toHaveBeenCalled();
+  expect(create).not.toHaveBeenCalled();
+});
+
+it('leaves a receipt recoverable after failure and marks only a successful fanout', async () => {
+  const receipt = await commitSourceReceipt();
+  await registerAbortSubscription(world, source, token, 'child');
+  const create = vi.fn();
+  const replay = new AbortPublicationReplay(create, SPEC_VERSION_CURRENT);
+  resume.mockRejectedValueOnce(new Error('queue interrupted'));
+  await expect(
+    replay.checkLog(world, source, [receipt], undefined)
+  ).rejects.toMatchObject({
+    name: 'AbortPublicationError',
+  });
+  expect(create).not.toHaveBeenCalled();
+  await replay.checkLog(world, source, [receipt], undefined);
+  expect(resume).toHaveBeenCalledTimes(2);
+  expect(create).toHaveBeenCalledExactlyOnceWith({
+    eventType: 'hook_disposed',
+    correlationId: receipt.correlationId,
+    specVersion: SPEC_VERSION_CURRENT,
+    eventData: { token },
+  });
 });

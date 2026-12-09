@@ -193,7 +193,12 @@ async function output(world: AppendOnlyWorld, runId: string) {
  * Replay `world`'s log up to (not including) its terminal event in a fresh
  * World and return the result that replay reaches.
  */
-async function coldReplay(world: AppendOnlyWorld, runId: string, code: string) {
+async function coldReplay(
+  world: AppendOnlyWorld,
+  runId: string,
+  code: string,
+  configure?: (world: World) => void
+) {
   const cold = new AppendOnlyWorld({});
   const run = await world.asWorld().runs.get(runId);
   cold.seedRun({ ...run, status: 'running' });
@@ -205,7 +210,9 @@ async function coldReplay(world: AppendOnlyWorld, runId: string, code: string) {
   cold.events.push(...world.events.slice(0, terminal));
   cold.seq = cold.events.length;
   cold.seqInBand = cold.seq;
-  setWorld(view(cold, runId));
+  const coldView = view(cold, runId);
+  configure?.(coldView);
+  setWorld(coldView);
   await workflowEntrypoint(code)(new Request('https://example.test'));
   await cold.deliver(cold.enqueue(QUEUE, { runId }));
   return output(cold, runId);
@@ -311,6 +318,47 @@ describe.each([
   });
 
   describe('hook resume', () => {
+    it.each([
+      1, 10, 40,
+    ])('keeps %i settled aborts off the cold replay path', async (count) => {
+      const code = `const tick = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("hw_tick");
+        async function workflow(count) {
+          for (let i = 0; i < count; i++) {
+            const controller = new AbortController();
+            await tick(i);
+            controller.abort();
+          }
+          return count;
+        }${transform('workflow')}`;
+      const { world, runId, start } = await setup(code, [count]);
+      const current = view(world, runId);
+      setWorld(current);
+      const operations = ['getChunks', 'write', 'close', 'getInfo'] as const;
+      const warm = operations.map((op) => vi.spyOn(current.streams, op));
+      await world.deliver(start);
+      await world.runUntilIdle();
+      expect(await output(world, runId)).toBe(count);
+      expect(warm.map((spy) => spy.mock.calls.length)).toEqual([
+        0,
+        count,
+        2 * count,
+        count,
+      ]);
+      expect(eventsOf(world, 'hook_disposed')).toHaveLength(count);
+
+      // A cold worker has no stream cache. A settled abort should need no
+      // World stream reads or writes, including in the next live VM pass.
+      const coldOperations: ReturnType<typeof vi.fn>[] = [];
+      const result = await coldReplay(world, runId, code, (cold) => {
+        for (const op of operations)
+          coldOperations.push(vi.spyOn(cold.streams, op));
+      });
+      expect(result).toBe(count);
+      expect(coldOperations.map((spy) => spy.mock.calls.length)).toEqual([
+        0, 0, 0, 0,
+      ]);
+    });
+
     it('publishes a step-initiated abort before the same delivery completes the run', async () => {
       const code = `const handle = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("hw_handle");
         async function workflow() {

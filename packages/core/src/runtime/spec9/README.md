@@ -80,7 +80,17 @@ its workflow body. A suspended child consumes no worker while waiting for the
 parent to abort. The source writes its abort receipt before notifying subscribers
 in bounded batches. A child registering concurrently checks the source after
 registering, so it also observes an abort that has already been published.
-Subsequent starts carry the original source run ID.
+Subsequent starts carry the original source run and controller hook IDs. If
+the stream is unavailable, a late child can look up the controller's own
+events. Signals serialized without the hook ID require a search of the
+source run's log.
+
+Once publication finishes, the source disposes the controller's one-shot
+hook. A cold delivery can recognize a settled abort from that event and
+skip its streams. A receipt without a matching disposal is recovered before
+the workflow acts on it. A permanently rejected child wake is logged with
+the child's run ID, and fanout continues. A transient failure retries from
+the last completed page.
 
 ### What spec 9 runs no longer use
 

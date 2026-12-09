@@ -71,14 +71,19 @@ export type { DeleteRunDataResult, DeleteRunsDataResult, Event, WorkflowRun };
 // runs only once per live source signal received by a child workflow.
 registerStepFunction(
   '__builtin_register_abort_subscription',
-  async (sourceRunId: string, sourceHookToken: string) => {
+  async (
+    sourceRunId: string,
+    sourceHookToken: string,
+    sourceHookId?: string
+  ) => {
     const context = contextStorage.getStore();
     if (!context) throw new Error('Abort registration requires a running step');
     return registerAbortSubscription(
       await getWorld(),
       sourceRunId,
       sourceHookToken,
-      context.workflowMetadata.workflowRunId
+      context.workflowMetadata.workflowRunId,
+      sourceHookId
     );
   }
 );

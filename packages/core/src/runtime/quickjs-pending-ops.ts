@@ -46,7 +46,7 @@ import {
   dehydrateStepError,
 } from './../serialization.js';
 import { rateLimitSpecVersionMessage } from '../workflow/rate-limit-call.js';
-import { publishAbortToSubscribers } from './abort-subscriptions.js';
+import { finishAbortPublication } from './abort-subscriptions.js';
 import { getWorkflowQueueName, queueMessage } from './helpers.js';
 import { isWorldValidationFailure } from './hook-creation.js';
 import { publishForceClaimVictimWake } from './hook-wake.js';
@@ -374,12 +374,16 @@ export async function dispatchPendingOps(params: {
         throw err;
       }
       if (hook.token.startsWith('abrt_') && abortPayload) {
-        await publishAbortToSubscribers(
+        await finishAbortPublication(
           world,
           runId,
+          hook.correlationId,
           hook.token,
           abortPayload,
-          encryptionKey
+          encryptionKey,
+          createEvent,
+          params.eventSpecVersion,
+          true
         );
       }
       wfdiag('abort_recorded', {

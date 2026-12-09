@@ -267,6 +267,8 @@ export interface SerializableSpecial {
   AbortController: {
     /** Owning workflow run. Absent on external signals and older inputs. */
     sourceRunId?: string;
+    /** Correlation ID of the source controller’s system hook. */
+    sourceHookId?: string;
     streamName: string;
     hookToken: string;
     aborted: boolean;
@@ -275,6 +277,8 @@ export interface SerializableSpecial {
   AbortSignal: {
     /** Owning workflow run. Absent on external signals and older inputs. */
     sourceRunId?: string;
+    /** Correlation ID of the source controller’s system hook. */
+    sourceHookId?: string;
     streamName: string;
     hookToken: string;
     aborted: boolean;

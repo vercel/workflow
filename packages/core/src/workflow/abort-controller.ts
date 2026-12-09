@@ -9,6 +9,7 @@ import { replayPayloadEventKey } from '../replay-payload-cache.js';
 import { mintHookCorrelationId } from '../runtime/start-hook-binding.js';
 import { hydrateStepReturnValue } from '../serialization.js';
 import {
+  ABORT_HOOK_ID,
   ABORT_HOOK_TOKEN,
   ABORT_SOURCE_RUN_ID,
   ABORT_STREAM_NAME,
@@ -33,6 +34,7 @@ export class WorkflowAbortSignal {
   readonly [ABORT_STREAM_NAME]: string;
   readonly [ABORT_HOOK_TOKEN]: string;
   readonly [ABORT_SOURCE_RUN_ID]?: string;
+  readonly [ABORT_HOOK_ID]?: string;
 
   #listeners: Array<() => void> = [];
   #onabort: ((this: WorkflowAbortSignal) => void) | null = null;
@@ -48,10 +50,16 @@ export class WorkflowAbortSignal {
     }
   }
 
-  constructor(streamName: string, hookToken: string, sourceRunId?: string) {
+  constructor(
+    streamName: string,
+    hookToken: string,
+    sourceRunId?: string,
+    sourceHookId?: string
+  ) {
     this[ABORT_STREAM_NAME] = streamName;
     this[ABORT_HOOK_TOKEN] = hookToken;
     this[ABORT_SOURCE_RUN_ID] = sourceRunId;
+    this[ABORT_HOOK_ID] = sourceHookId;
   }
 
   /**
@@ -126,13 +134,18 @@ export function createCreateAbortController(ctx: WorkflowOrchestratorContext) {
 
       this[ABORT_STREAM_NAME] = streamName;
       this[ABORT_HOOK_TOKEN] = hookToken;
-      this.signal = new WorkflowAbortSignal(streamName, hookToken, ctx.runId);
 
       // Register an internal system hook in the invocations queue. Its token
       // is unique by construction. Never the run's start Hook id (see `mintHookCorrelationId`).
       const correlationId = mintHookCorrelationId(
         ctx.generateUlid,
         ctx.startHook
+      );
+      this.signal = new WorkflowAbortSignal(
+        streamName,
+        hookToken,
+        ctx.runId,
+        correlationId
       );
       ctx.invocationsQueue.set(correlationId, {
         type: 'hook',

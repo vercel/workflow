@@ -250,6 +250,7 @@ const SYMBOL_NAMES = [
   'WORKFLOW_ABORT_STREAM_NAME',
   'WORKFLOW_ABORT_HOOK_TOKEN',
   'WORKFLOW_ABORT_SOURCE_RUN_ID',
+  'WORKFLOW_ABORT_HOOK_CID',
   'BODY_INIT',
   'WORKFLOW_STREAM_NAME',
   'WORKFLOW_STREAM_TYPE',
@@ -1022,11 +1023,13 @@ export function createQuickJSSerde(
       (holder !== value
         ? ownSymbolString(holder, 'WORKFLOW_ABORT_SOURCE_RUN_ID')
         : undefined);
+    const sourceHookId = ownSymbolString(holder, 'WORKFLOW_ABORT_HOOK_CID');
     if (signal && holder !== value) signal.dispose();
     return {
       streamName,
       hookToken,
       ...(sourceRunId && { sourceRunId }),
+      ...(sourceHookId && { sourceHookId }),
       aborted,
       reason: aborted ? reason : undefined,
     };
@@ -1709,11 +1712,18 @@ export function createQuickJSSerde(
       );
     }
     try {
-      const streamName = own(value, 'streamName') ?? vm.undefined;
-      const hookToken = own(value, 'hookToken') ?? vm.undefined;
-      const signal = vm.construct(cls, streamName, hookToken);
-      if (streamName !== vm.undefined) streamName.dispose();
-      if (hookToken !== vm.undefined) hookToken.dispose();
+      const args = [
+        'streamName',
+        'hookToken',
+        'sourceRunId',
+        'sourceHookId',
+      ].map((key) => own(value, key) ?? vm.undefined);
+      let signal: JSValueHandle;
+      try {
+        signal = vm.construct(cls, ...args);
+      } finally {
+        for (const arg of args) if (arg !== vm.undefined) arg.dispose();
+      }
       const aborted = own(value, 'aborted');
       if (aborted?.toBoolean()) {
         const setAborted = chained(signal, '_setAborted');

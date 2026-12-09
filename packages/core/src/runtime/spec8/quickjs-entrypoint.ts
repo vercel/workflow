@@ -572,9 +572,6 @@ export async function runWorkflowWithQuickJS(params: {
   // one, so it is republished under the hook's idempotency key (see
   // `forcedCreationsOwingWake`). Once per invocation, on the log as loaded;
   // the forced creations this invocation makes publish their own.
-  const abortPublications = new AbortPublicationReplay();
-  const checkAbortPublications = (batch: Event[]) =>
-    abortPublications.checkBatch(world, runId, batch, encryptionKey);
   await republishOwedForceClaimVictimWakes(world, runId, events);
 
   // How many events `loadedCursor` covers: the snapshot's count plus
@@ -635,6 +632,13 @@ export async function runWorkflowWithQuickJS(params: {
     }
     return result;
   };
+
+  const abortPublications = new AbortPublicationReplay(
+    createEvent,
+    SPEC8_EVENT_SPEC_VERSION
+  );
+  const checkAbortPublications = (batch: Event[]) =>
+    abortPublications.checkBatch(world, runId, batch, encryptionKey);
   /**
    * The create for writes that end the run (`run_completed`, `run_failed`,
    * and the terminal drain of leftover ops): no position named and no page
