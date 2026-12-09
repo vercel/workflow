@@ -550,6 +550,22 @@
       "services": [],
       "requiresCredentials": true,
       "credentialsNote": "Requires a Supabase project with the better-supabase workflow-sdk and jobs blocks installed (Postgres, Supabase Queues, Vault)"
+    },
+    {
+      "id": "floo",
+      "type": "community",
+      "package": "@workflow/world-postgres",
+      "name": "Floo",
+      "description": "World over Floo managed Postgres, built on the Postgres World, with the workflow app hosted on Floo.",
+      "docs": "/worlds/floo",
+      "features": [],
+      "env": {
+        "WORKFLOW_TARGET_WORLD": "@workflow/world-postgres",
+        "WORKFLOW_POSTGRES_URL": ""
+      },
+      "services": [],
+      "requiresCredentials": true,
+      "credentialsNote": "Requires a Floo account and the Postgres connection string of a Floo app database, used as WORKFLOW_POSTGRES_URL"
     }
   ]
 }
