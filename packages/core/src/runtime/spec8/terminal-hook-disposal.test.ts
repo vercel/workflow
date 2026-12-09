@@ -1,12 +1,14 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { HookNotFoundError } from '@workflow/errors';
 import type {
   CreateEventRequest,
   Event,
   WorkflowRun,
   World,
 } from '@workflow/world';
+import { slotToEventId } from '@workflow/world';
 import { createWorld } from '@workflow/world-local';
 import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import { ReplayPayloadCache } from '../../replay-payload-cache.js';
@@ -50,9 +52,15 @@ describe.each([
       async function workflow() { ${body} }
       globalThis.__private_workflows = new Map([['workflow', workflow]]);
     `;
+    let slot = 0;
     const create = vi.fn(
       async (_runId: string, request: CreateEventRequest) => ({
-        event: { ...request, runId, eventId: 'evnt_written', createdAt: now },
+        event: {
+          ...request,
+          runId,
+          eventId: slotToEventId(++slot),
+          createdAt: now,
+        },
       })
     );
     const writeStream = vi.fn();
@@ -458,6 +466,25 @@ describe.each([
         retryDelay: 100,
       });
     }
+  });
+
+  it('lets a stale abort finish after a competing publisher disposed the hook', async () => {
+    const { create, writeStream, execute } = await setup(`
+      const controller = new AbortController();
+      controller.abort('stale');
+      return 'done';
+    `);
+    const commit = create.getMockImplementation()!;
+    create.mockImplementation(async (runId, event) => {
+      if (event.eventType === 'hook_received')
+        throw new HookNotFoundError(event.correlationId);
+      return await commit(runId, event);
+    });
+    await execute([]);
+    expect(writeStream).not.toHaveBeenCalled();
+    expect(
+      create.mock.calls.some(([, event]) => event.eventType === 'hook_disposed')
+    ).toBe(false);
   });
 
   it.each([

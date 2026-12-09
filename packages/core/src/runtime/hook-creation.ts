@@ -60,6 +60,7 @@ export async function createHookEvent({
 }): Promise<{
   hasHookConflict: boolean;
   hasAwaitedHookCreation: boolean;
+  createdEventId?: string;
 }> {
   try {
     const result = await createEvent(hookEvent, {
@@ -106,6 +107,9 @@ export async function createHookEvent({
 
     return {
       hasHookConflict: false,
+      ...(result.event?.eventType === 'hook_created' && {
+        createdEventId: result.event.eventId,
+      }),
       hasAwaitedHookCreation: queueItem.hasConflictAwaiter === true,
     };
   } catch (err) {

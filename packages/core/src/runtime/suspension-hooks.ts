@@ -29,6 +29,7 @@ import {
 import { dehydrateStepArguments } from '../serialization.js';
 import { finishAbortPublication } from './abort-subscriptions.js';
 import type { SuspensionSerializationBlocker } from './delivery.js';
+import { selectDirectAbortReceipt } from './direct-abort-receipt.js';
 import { createHookEvent } from './hook-creation.js';
 
 /**
@@ -269,6 +270,7 @@ export async function startSuspensionHookWrites({
       ? eventLog.cursor
       : undefined;
 
+  const newAbortHooks = new Map<string, string>();
   const processHookGroup = async (
     items: HookInvocationQueueItem[]
   ): Promise<void> => {
@@ -312,6 +314,8 @@ export async function startSuspensionHookWrites({
           world,
           forceClaimVictimWakes,
         });
+        if (queueItem.abortRequested && result.createdEventId)
+          newAbortHooks.set(queueItem.correlationId, result.createdEventId);
         if (result.hasHookConflict) {
           hookConflictCorrelationIds.push(queueItem.correlationId);
         }
@@ -354,9 +358,10 @@ export async function startSuspensionHookWrites({
       }
     );
 
+    let result: EventResult;
     try {
       // Create hook_received event with abort payload
-      await createGuarded({
+      result = await createGuarded({
         eventType: 'hook_received' as const,
         specVersion: eventSpecVersion,
         correlationId: queueItem.correlationId,
@@ -366,28 +371,43 @@ export async function startSuspensionHookWrites({
         },
       });
     } catch (err) {
-      if (EntityConflictError.is(err) || RunExpiredError.is(err)) {
-        runtimeLogger.info('Workflow run already completed, skipping abort', {
-          workflowRunId: runId,
-          correlationId: queueItem.correlationId,
-          message: err.message,
-        });
+      if (
+        EntityConflictError.is(err) ||
+        RunExpiredError.is(err) ||
+        HookNotFoundError.is(err)
+      ) {
+        runtimeLogger.info(
+          'Abort hook already settled, skipping duplicate abort',
+          {
+            workflowRunId: runId,
+            correlationId: queueItem.correlationId,
+            message: err.message,
+          }
+        );
         return;
       }
       throw err;
     }
     // The source receipt must pass the World's fence before another run can
     // act on it. A fresh delivery completes publication if this one stops.
+    const selected = await selectDirectAbortReceipt(
+      world,
+      runId,
+      queueItem.correlationId,
+      newAbortHooks.get(queueItem.correlationId),
+      result.event,
+      abortPayload as Uint8Array
+    );
     await finishAbortPublication(
       world,
       runId,
       queueItem.correlationId,
       queueItem.token,
-      abortPayload as Uint8Array,
+      selected.packet,
       encryptionKey,
       createGuarded,
       eventSpecVersion,
-      true
+      selected.fresh
     );
   };
 

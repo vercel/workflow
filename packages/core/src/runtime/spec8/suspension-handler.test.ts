@@ -61,6 +61,17 @@ function createWorld(eventsCreate: ReturnType<typeof vi.fn>): World {
     streams: abortStreams(),
     events: {
       create: eventsCreate,
+      listByCorrelationId: async ({
+        correlationId,
+      }: {
+        correlationId: string;
+      }) => ({
+        data: eventsCreate.mock.calls
+          .map(([, event]) => event)
+          .filter((event) => event.correlationId === correlationId),
+        hasMore: false,
+        cursor: null,
+      }),
     },
     getEncryptionKeyForRun: vi.fn().mockResolvedValue(undefined),
   } as unknown as World;
@@ -1017,7 +1028,7 @@ describe('handleSuspension', () => {
       const order: string[] = [];
       const eventsCreate = vi.fn(async (_runId, event) => {
         order.push(`${event.eventType}:${event.correlationId}`);
-        return { event };
+        return { event: { ...event, eventId: slotToEventId(order.length) } };
       });
       const world = {
         events: { create: eventsCreate },

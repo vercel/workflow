@@ -242,6 +242,11 @@ it('frames QuickJS abort streams while keeping the encrypted hook event unchange
     events: {
       list: async () => ({ data: [], cursor: null, hasMore: false }),
       create: createEvent,
+      listByCorrelationId: async () => ({
+        data: [{ eventType: 'hook_received', eventId: 'evnt_failed' }],
+        cursor: null,
+        hasMore: false,
+      }),
     },
     streams: {
       write,

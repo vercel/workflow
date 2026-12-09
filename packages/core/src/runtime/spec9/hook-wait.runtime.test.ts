@@ -345,6 +345,7 @@ describe.each([
         count,
       ]);
       expect(eventsOf(world, 'hook_disposed')).toHaveLength(count);
+      expect(world.correlationListCalls).toHaveLength(count);
 
       // A cold worker has no stream cache. A settled abort should need no
       // World stream reads or writes, including in the next live VM pass.
@@ -357,6 +358,69 @@ describe.each([
       expect(coldOperations.map((spy) => spy.mock.calls.length)).toEqual([
         0, 0, 0, 0,
       ]);
+    });
+
+    it('uses adjacent hook creation and receipt slots without an indexed read', async () => {
+      const code = `async function workflow() {
+        const controller = new AbortController();
+        controller.abort('immediate');
+        return 'done';
+      }${transform('workflow')}`;
+      const { world, runId, start } = await setup(code, []);
+      setWorld(view(world, runId));
+      await world.deliver(start);
+      await world.runUntilIdle();
+      expect(await output(world, runId)).toBe('done');
+      expect(eventsOf(world, 'hook_disposed')).toHaveLength(1);
+      expect(world.correlationListCalls).toHaveLength(0);
+    });
+
+    it('publishes the first committed reason when an external abort beats a stale owner write', async () => {
+      const code = `async function workflow() {
+        const controller = new AbortController();
+        controller.abort('owner');
+        return 'done';
+      }${transform('workflow')}`;
+      const { world, runId, start } = await setup(code, []);
+      const current = view(world, runId);
+      setWorld(current);
+      const commit = current.events.create.bind(current.events);
+      const earlier = await dehydrateStepReturnValue(
+        { aborted: true, reason: 'external' },
+        runId,
+        undefined,
+        []
+      );
+      let injected = false;
+      vi.spyOn(current.events, 'create').mockImplementation(
+        async (id, event, params) => {
+          if (!injected && event.eventType === 'hook_received') {
+            injected = true;
+            world.appendOutOfBand({
+              eventType: 'hook_received',
+              runId,
+              correlationId: event.correlationId,
+              eventData: { token: event.eventData.token, payload: earlier },
+            });
+          }
+          return commit(id, event, params);
+        }
+      );
+      await world.deliver(start);
+      await world.runUntilIdle();
+      expect(injected).toBe(true);
+      expect(await output(world, runId)).toBe('done');
+      const [external, owner] = eventsOf(world, 'hook_received');
+      expect(data(external)?.payload).toEqual(earlier);
+      expect(data(owner)?.payload).not.toEqual(earlier);
+      const chunks = await current.streams.getChunks(
+        runId,
+        getAbortStreamIdFromToken(data(external)?.token as string),
+        {}
+      );
+      expect(chunks.data[0].data.slice(4)).toEqual(earlier);
+      expect(eventsOf(world, 'hook_disposed')).toHaveLength(1);
+      expect(world.correlationListCalls).toHaveLength(1);
     });
 
     it('publishes a step-initiated abort before the same delivery completes the run', async () => {

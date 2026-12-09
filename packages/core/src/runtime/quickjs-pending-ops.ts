@@ -30,6 +30,7 @@ import {
 import {
   type CreateEventRequest,
   type EventBatchResult,
+  type EventResult,
   SPEC_VERSION_LEGACY,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SUPPORTS_COMPRESSION,
@@ -47,6 +48,7 @@ import {
 } from './../serialization.js';
 import { rateLimitSpecVersionMessage } from '../workflow/rate-limit-call.js';
 import { finishAbortPublication } from './abort-subscriptions.js';
+import { selectDirectAbortReceipt } from './direct-abort-receipt.js';
 import { getWorkflowQueueName, queueMessage } from './helpers.js';
 import { isWorldValidationFailure } from './hook-creation.js';
 import { publishForceClaimVictimWake } from './hook-wake.js';
@@ -251,6 +253,7 @@ export async function dispatchPendingOps(params: {
       abortRequested: hook.abortRequested,
     });
 
+    let createdEventId: string | undefined;
     if (!hook.hasCreatedEvent) {
       // `hook.metadata` is the format-prefixed devalue bytes
       // produced by `globalThis[Symbol.for('workflow-serialize')]
@@ -295,6 +298,8 @@ export async function dispatchPendingOps(params: {
             : undefined
         );
 
+        if (result.event?.eventType === 'hook_created')
+          createdEventId = result.event.eventId;
         // A forced creation that took the token over: wake the run it was
         // taken from so its replay reads the hook_disposed the World
         // journaled there. Same contract as the node:vm suspension handler;
@@ -359,8 +364,9 @@ export async function dispatchPendingOps(params: {
               encryptionKey
             )) as Uint8Array)
           : undefined;
+      let result: EventResult;
       try {
-        await createEvent({
+        result = await createEvent({
           eventType: 'hook_received',
           specVersion: params.eventSpecVersion,
           correlationId: hook.correlationId,
@@ -370,20 +376,33 @@ export async function dispatchPendingOps(params: {
           } as any,
         });
       } catch (err) {
-        if (EntityConflictError.is(err)) return;
+        if (
+          EntityConflictError.is(err) ||
+          RunExpiredError.is(err) ||
+          HookNotFoundError.is(err)
+        )
+          return;
         throw err;
       }
       if (hook.token.startsWith('abrt_') && abortPayload) {
+        const selected = await selectDirectAbortReceipt(
+          world,
+          runId,
+          hook.correlationId,
+          createdEventId,
+          result.event,
+          abortPayload
+        );
         await finishAbortPublication(
           world,
           runId,
           hook.correlationId,
           hook.token,
-          abortPayload,
+          selected.packet,
           encryptionKey,
           createEvent,
           params.eventSpecVersion,
-          true
+          selected.fresh
         );
       }
       wfdiag('abort_recorded', {

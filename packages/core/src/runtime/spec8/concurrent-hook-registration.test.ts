@@ -56,6 +56,7 @@ function setup(count = 2) {
     ])
   );
   let slot = 3;
+  const stored: Event[] = [];
   const answer = (data: CreateEventRequest): EventResult => {
     const event = {
       ...data,
@@ -63,6 +64,7 @@ function setup(count = 2) {
       runId: run.runId,
       createdAt: new Date(),
     } as Event;
+    stored.push(event);
     return { event, eventCursor: `eid:${event.eventId}` };
   };
   const create = vi.fn(
@@ -73,7 +75,19 @@ function setup(count = 2) {
     ) => answer(data)
   );
   const world = {
-    events: { create, list: vi.fn() },
+    events: {
+      create,
+      list: vi.fn(),
+      listByCorrelationId: async ({
+        correlationId,
+      }: {
+        correlationId: string;
+      }) => ({
+        data: stored.filter((event) => event.correlationId === correlationId),
+        cursor: null,
+        hasMore: false,
+      }),
+    },
     getEncryptionKeyForRun: vi.fn(async () => undefined),
   } as unknown as World;
   const span = { setAttributes: vi.fn() };

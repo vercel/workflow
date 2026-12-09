@@ -85,6 +85,11 @@ the stream is unavailable, a late child can look up the controller's own
 events. Signals serialized without the hook ID require a search of the
 source run's log.
 
+If a step and the owner both abort, the first stored receipt supplies the
+published reason. When the owner's receipt immediately follows creation of
+the controller hook in numbered slots, the owner already knows it was
+first. Otherwise it reads the hook's first two events by correlation ID.
+
 Once publication finishes, the source disposes the controller's one-shot
 hook. A cold delivery can recognize a settled abort from that event and
 skip its streams. A receipt without a matching disposal is recovered before
