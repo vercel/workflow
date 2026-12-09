@@ -38,6 +38,8 @@
  * waiters' runs.
  */
 
+import { hasLoneSurrogate } from './well-formed.js';
+
 /** The longest key a call may use, in UTF-8 bytes. */
 export const MAX_LOCK_KEY_BYTES = 512;
 
@@ -79,6 +81,11 @@ export function validateLockCall(call: {
 }): void {
   if (typeof call.key !== 'string' || call.key.length === 0) {
     throw new RangeError('lock key must be a non-empty string');
+  }
+  if (hasLoneSurrogate(call.key)) {
+    throw new RangeError(
+      'lock key must be well-formed UTF-16 (it contains a lone surrogate)'
+    );
   }
   const keyBytes = new TextEncoder().encode(call.key).length;
   if (keyBytes > MAX_LOCK_KEY_BYTES) {
