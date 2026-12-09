@@ -1,5 +1,19 @@
 # @workflow/world-vercel
 
+## 5.9.2
+
+### Patch Changes
+
+- [#5902](https://github.com/vercel/workflow/pull/5902) [`30135a2`](https://github.com/vercel/workflow/commit/30135a2d6246487b0c7a703d058d5c2e82689bd9) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Cache run keys fetched for runs from other deployments, so repeated stream reads no longer re-fetch them.
+
+- [#5875](https://github.com/vercel/workflow/pull/5875) [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f) Thanks [@simonechiarlo](https://github.com/simonechiarlo)! - Fix deliveries waking every millisecond while their run holds a `sleep()` more than about 24.8 days away
+
+- [#4891](https://github.com/vercel/workflow/pull/4891) [`877a569`](https://github.com/vercel/workflow/commit/877a569d7b48408ddd5867b0b772e4be1d394d1c) Thanks [@pranaygp](https://github.com/pranaygp)! - Retry a rate-limited (429) run-key fetch after its `Retry-After`, with jitter and a bounded budget, instead of failing the cross-deployment `resumeHook()` or key lookup that needed it.
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/utils@5.2.1
+  - @workflow/errors@5.2.4
+  - @workflow/world@5.4.4
+
 ## 5.9.1
 
 ### Patch Changes

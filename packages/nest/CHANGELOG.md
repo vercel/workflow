@@ -1,5 +1,13 @@
 # @workflow/nest
 
+## 5.2.2
+
+### Patch Changes
+
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f), [`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9), [`e41a04a`](https://github.com/vercel/workflow/commit/e41a04ac8d0cf59416baf1b46fcbb94f158fba13)]:
+  - @workflow/utils@5.2.1
+  - @workflow/builders@5.1.11
+
 ## 5.2.1
 
 ### Patch Changes
