@@ -1,5 +1,6 @@
 import type { Attributes, Span } from '@opentelemetry/api';
 import { getVercelOidcToken } from '@vercel/oidc';
+import { timerDelayMs } from '@workflow/utils';
 import type { StreamWriteSession } from '@workflow/world';
 import type { WebSocket } from 'ws';
 import { createThrottleWaiter } from './event-retry.js';
@@ -962,21 +963,18 @@ class VercelStreamWriteSession implements StreamWriteSession {
       this.releaseDrainWait = resolve;
     });
     const socket = this.socket;
-    this.drainTimer = setTimeout(
-      () => {
-        this.drainTimer = undefined;
-        if (this.mode !== 'draining' || socket !== this.socket) return;
-        if (this.pending) {
-          this.failUnknown(
-            new Error('stream WebSocket drain expired before request reply')
-          );
-          return;
-        }
-        socket?.close(1001, 'stream drain grace expired');
-        this.handleSocketClose(1001, socket);
-      },
-      Math.min(graceMs, 2_147_483_647)
-    );
+    this.drainTimer = setTimeout(() => {
+      this.drainTimer = undefined;
+      if (this.mode !== 'draining' || socket !== this.socket) return;
+      if (this.pending) {
+        this.failUnknown(
+          new Error('stream WebSocket drain expired before request reply')
+        );
+        return;
+      }
+      socket?.close(1001, 'stream drain grace expired');
+      this.handleSocketClose(1001, socket);
+    }, timerDelayMs(graceMs));
     this.drainTimer.unref?.();
   }
 

@@ -1,3 +1,4 @@
+import { timerDelayMs } from '@workflow/utils';
 import type { Pool } from 'pg';
 import { graphileSchemaIdentifier } from './run-lease.js';
 
@@ -249,9 +250,6 @@ function warn(...args: unknown[]): void {
 type GraphileTask = (payload: unknown, helpers: unknown) => Promise<void>;
 type RenewedRow = { id: string; worker: string };
 
-// Node runs a timer whose delay does not fit in a signed 32-bit integer after
-// 1 ms, which would turn a very long stale window into a busy loop.
-const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 // Job ids are digits, so the separator cannot be ambiguous.
 const holder = (id: string, workerId: string) => `${id}:${workerId}`;
 
@@ -491,10 +489,9 @@ export function createJobLeases(
 
   function scheduleSweep() {
     if (stopped || sweepTimer || !sweepIdentifiers) return;
-    const delay = Math.min(
-      MAX_TIMER_DELAY_MS,
-      sweepIntervalMs * (0.8 + 0.4 * random())
-    );
+    // Capped at the longest timer: a longer delay would run after 1 ms and
+    // turn a very long stale window into a busy loop.
+    const delay = timerDelayMs(sweepIntervalMs * (0.8 + 0.4 * random()));
     sweepTimer = setTimeout(() => {
       sweepTimer = undefined;
       sweeping = sweep().finally(() => {

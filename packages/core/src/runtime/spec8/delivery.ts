@@ -133,6 +133,7 @@ import {
   type OutOfBandObservation,
   observeOutOfBandWriters,
 } from '../out-of-band-observation.js';
+import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
 import {
   ReplayRecoveryReporter,
@@ -2934,6 +2935,19 @@ async function runDelivery(
           isQuickJS: false,
         });
       }
+      // Runs with no event ceiling (QuickJS snapshot runs) are the ones
+      // most in need of this, so it runs whatever the limit.
+      const replayedEvents = eventLog.events;
+      maybeWarnRepeatedSteps({
+        runId,
+        workflowName,
+        events: replayedEvents,
+        eventCount: () =>
+          replayedEvents.reduce(
+            (n, e) => (isSealedNoopEvent(e) ? n : n + 1),
+            0
+          ),
+      });
       maybeWarnRepeatedRetryExhaustion({
         runId,
         workflowName,

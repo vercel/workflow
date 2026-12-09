@@ -446,6 +446,8 @@ Use the same value on every process that shares the database. Keep it well above
 
 Setting it is a choice to make after a rolling upgrade. Processes on an earlier version don't renew their locks, so an upgraded process would redeliver any of their deliveries that run longer than the window, and when the earlier-version process finishes such a delivery, its acknowledgement isn't fenced on the lock holder and can delete the redelivered job's row. So set it only once every process that shares the database runs a version that includes `jobLockStaleSeconds`, and set the same value on all of them. `0` turns renewal and release off entirely.
 
+A database outage (a failover, a restart, a server moving to another host) doesn't leave a run waiting for the stale window. A delivery that loses its connection while it checks for a coalesced wake (when the error proves no wake was cleared) or releases its run's delivery lease retries until the database is back, fenced on the worker holding the job lock. When Graphile Worker gives up a worker because a transient database failure kept it from recording the outcome of the worker's job, the queue unlocks that job, so it's redelivered within a poll interval rather than after Graphile Worker's 4 hours.
+
 ### Experimental synchronous invocation
 
 Enable synchronous hook-input delivery with `WORKFLOW_POSTGRES_INVOKE=1` when

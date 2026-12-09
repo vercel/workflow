@@ -1,5 +1,24 @@
 # @workflow/sveltekit
 
+## 5.0.20
+
+### Patch Changes
+
+- [#5482](https://github.com/vercel/workflow/pull/5482) [`02e618e`](https://github.com/vercel/workflow/commit/02e618e0ff0c901037e5460c6baed2dc6a5c1c4d) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Read SvelteKit's options from its Vite plugin in a `config` hook instead of loading the config again, so `svelte-check` and the Svelte language server no longer hang and exit silently with SvelteKit 3. A custom `files.routes` in SvelteKit 3 is now honored too.
+- Updated dependencies [[`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9), [`e41a04a`](https://github.com/vercel/workflow/commit/e41a04ac8d0cf59416baf1b46fcbb94f158fba13)]:
+  - @workflow/builders@5.1.11
+  - @workflow/rollup@5.0.20
+  - @workflow/vite@5.0.20
+
+## 5.0.19
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.10
+  - @workflow/rollup@5.0.19
+  - @workflow/vite@5.0.19
+
 ## 5.0.18
 
 ### Patch Changes

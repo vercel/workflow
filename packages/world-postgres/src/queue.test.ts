@@ -1689,6 +1689,257 @@ describe('postgres queue http execution', () => {
     const [, , options] = vi.mocked(workerUtilsMock.addJob).mock.calls[0];
     expect(options?.maxAttempts).toBeGreaterThan(49);
   });
+
+  it('unlocks a lost worker on transient worker:fatalError and retries through connection loss', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+      await startQueue(queue);
+      const events = vi.mocked(run).mock.calls[0]?.[0]?.events;
+      expect(events).toBeDefined();
+
+      let unlockCalls = 0;
+      pool.query.mockImplementation(async (sql: string) => {
+        if (typeof sql === 'string' && sql.includes('force_unlock_workers')) {
+          unlockCalls++;
+          if (unlockCalls <= 2) {
+            throw Object.assign(new Error('connect ECONNREFUSED'), {
+              code: 'ECONNREFUSED',
+            });
+          }
+          return { rows: [] };
+        }
+        return { rows: [{ exists: false }] };
+      });
+
+      events?.emit('worker:fatalError', {
+        worker: {
+          workerId: 'worker-lost-1',
+          getActiveJob: () => ({ id: '42' }),
+        } as any,
+        error: Object.assign(new Error('terminating connection'), {
+          code: '57P01',
+        }),
+        jobError: null,
+      });
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(unlockCalls).toBe(3);
+      const unlockCall = pool.query.mock.calls.find(
+        ([sql]: [unknown]) =>
+          typeof sql === 'string' && sql.includes('force_unlock_workers')
+      );
+      expect(unlockCall?.[1]).toEqual([['worker-lost-1']]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('aborts an in-flight lost-worker unlock on close() without launching another query', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+      await startQueue(queue);
+      const events = vi.mocked(run).mock.calls[0]?.[0]?.events;
+
+      let unlockCalls = 0;
+      pool.query.mockImplementation(async (sql: string) => {
+        if (typeof sql === 'string' && sql.includes('force_unlock_workers')) {
+          unlockCalls++;
+          throw Object.assign(new Error('connect ECONNREFUSED'), {
+            code: 'ECONNREFUSED',
+          });
+        }
+        return { rows: [{ exists: false }] };
+      });
+
+      events?.emit('worker:fatalError', {
+        worker: {
+          workerId: 'worker-lost-2',
+          getActiveJob: () => ({ id: '43' }),
+        } as any,
+        error: Object.assign(new Error('terminating connection'), {
+          code: '57P01',
+        }),
+        jobError: new Error('task failed'),
+      });
+
+      await vi.advanceTimersByTimeAsync(20);
+      expect(unlockCalls).toBe(1);
+
+      await queue.close();
+      expect(unlockCalls).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('does not immediately unlock a lost worker after a permanent statement error', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+      await startQueue(queue);
+      const events = vi.mocked(run).mock.calls[0]?.[0]?.events;
+
+      events?.emit('worker:fatalError', {
+        worker: {
+          workerId: 'worker-poison',
+          getActiveJob: () => ({ id: '44' }),
+        } as any,
+        error: Object.assign(
+          new Error('invalid byte sequence for encoding "UTF8": 0x00'),
+          { code: '22021' }
+        ),
+        jobError: new Error('bad\0msg'),
+      });
+
+      const unlockCalls = pool.query.mock.calls.filter(
+        ([sql]: [unknown]) =>
+          typeof sql === 'string' && sql.includes('force_unlock_workers')
+      );
+      expect(unlockCalls).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('retries takeWake only on pre-send connection loss, and always retries lease release fenced on workerId', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // takeWake checks a client out first: a failure there sent nothing.
+    let connectCalls = 0;
+    let failConnectTimes = 0;
+    const unreachable = () =>
+      Object.assign(new Error('connect EHOSTUNREACH'), {
+        code: 'EHOSTUNREACH',
+      });
+    pool.connect = vi.fn(async () => {
+      connectCalls++;
+      if (connectCalls <= failConnectTimes) throw unreachable();
+      return { query: pool.query, release: () => {} };
+    });
+    try {
+      const queue = buildQueue(
+        { connectionString: 'postgres://test', jobLockStaleSeconds: 0 },
+        pool
+      );
+      queue.registerHandler('__wkf_workflow_', async () =>
+        Response.json({ ok: true })
+      );
+      await startQueue(queue);
+
+      let takeWakeCalls = 0;
+      let releaseCalls = 0;
+      let releaseParams: unknown[] | undefined;
+      let takeWakeError: Error = unreachable();
+      let failTakeWakeTimes = 0;
+      failConnectTimes = 2;
+      let failReleaseTimes = 1;
+
+      const handleLeaseQuery = async (sql: string, params?: unknown[]) => {
+        if (
+          sql.includes('INSERT INTO "workflow"."workflow_run_delivery_leases"')
+        ) {
+          return { rows: [{ '?column?': 1 }], rowCount: 1 };
+        }
+        if (sql.includes('SET wake = NULL')) {
+          takeWakeCalls++;
+          if (takeWakeCalls <= failTakeWakeTimes) throw takeWakeError;
+          return { rows: [], rowCount: 0 };
+        }
+        if (
+          sql.includes('DELETE FROM "workflow"."workflow_run_delivery_leases"')
+        ) {
+          releaseCalls++;
+          releaseParams = params;
+          if (releaseCalls <= failReleaseTimes) {
+            throw Object.assign(new Error('terminating connection'), {
+              code: '57P01',
+            });
+          }
+          return { rows: [{ '?column?': 1 }], rowCount: 1 };
+        }
+        return { rows: [{ exists: false }], rowCount: 0 };
+      };
+      pool.query.mockImplementation(async (sql: string, params?: unknown[]) =>
+        typeof sql === 'string'
+          ? handleLeaseQuery(sql, params)
+          : { rows: [], rowCount: 0 }
+      );
+
+      // EHOSTUNREACH while connecting for takeWake sent nothing: retried, and
+      // the delivery completes cleanly.
+      const run1 = getTaskHandler('workflow_flows')(
+        buildMessageData('__wkf_workflow_test', {
+          runId: 'wrun_retry_wake',
+          runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        }),
+        {
+          abortSignal: new AbortController().signal,
+          job: {
+            id: '101',
+            attempts: 1,
+            locked_by: 'worker-fence-1',
+            task_identifier: 'workflow_flows',
+          },
+        }
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(run1).resolves.toBeUndefined();
+      expect(connectCalls).toBe(3);
+      expect(takeWakeCalls).toBe(1);
+      expect(releaseCalls).toBe(2);
+      expect(releaseParams).toEqual([
+        'wrun_retry_wake',
+        '101',
+        'worker-fence-1',
+      ]);
+
+      // The same error on an open connection may follow a commit that cleared
+      // the wake: takeWake is not retried, but the release still is before
+      // the delivery fails.
+      takeWakeCalls = 0;
+      releaseCalls = 0;
+      connectCalls = 0;
+      failConnectTimes = 0;
+      takeWakeError = Object.assign(new Error('read EHOSTUNREACH'), {
+        code: 'EHOSTUNREACH',
+      });
+      failTakeWakeTimes = 1;
+      failReleaseTimes = 1;
+
+      const run2 = getTaskHandler('workflow_flows')(
+        buildMessageData('__wkf_workflow_test', {
+          runId: 'wrun_ambiguous_wake',
+          runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        }),
+        {
+          abortSignal: new AbortController().signal,
+          job: {
+            id: '102',
+            attempts: 1,
+            locked_by: 'worker-fence-2',
+            task_identifier: 'workflow_flows',
+          },
+        }
+      );
+      const settled = expect(run2).rejects.toThrow('read EHOSTUNREACH');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await settled;
+      expect(takeWakeCalls).toBe(1);
+      expect(releaseCalls).toBe(2);
+      expect(releaseParams).toEqual([
+        'wrun_ambiguous_wake',
+        '102',
+        'worker-fence-2',
+      ]);
+    } finally {
+      delete pool.connect;
+      warn.mockRestore();
+    }
+  });
 });
 
 function buildQueue(
