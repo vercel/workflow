@@ -890,7 +890,7 @@ export function createQueue(
      * The run lease this job continues, as a handoff: the job is added and
      * handed the lease in one transaction (see `RunLeases.handoff`).
      */
-    handoffLease?: { runId: string; jobId: string };
+    handoffLease?: { runId: string; jobId: string; workerId?: string };
     /** Another deployment's task ({@link deploymentTask}); default this World's. */
     task?: string;
   }): Promise<{ handedOff: boolean }> {
@@ -932,7 +932,8 @@ export function createQueue(
           maxAttempts,
           priority,
           runAt,
-        }
+        },
+        handoffLease.workerId
       );
       return { handedOff };
     }
@@ -1874,7 +1875,13 @@ export function createQueue(
               // wakes left on it, so the run's other deliveries keep waiting
               // for it rather than starting between the two.
               ...(handoff && leased && leaseRunId && ownJobId
-                ? { handoffLease: { runId: leaseRunId, jobId: ownJobId } }
+                ? {
+                    handoffLease: {
+                      runId: leaseRunId,
+                      jobId: ownJobId,
+                      workerId: ownWorkerId,
+                    },
+                  }
                 : {}),
             });
             handedOff = next.handedOff;

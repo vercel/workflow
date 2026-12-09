@@ -372,18 +372,19 @@ globalThis.__private_workflows = new Map([['resumed', resumed]]);
       );
     }, 60_000);
 
-    it('unlocks a job left locked when completeJob fails with a lost connection', async () => {
-      // Release succeeds, then Graphile Worker's completeJob hits 57P01 and
-      // commits seppuku with the job still locked.
+    it('retries an acknowledgement refused by a lost connection instead of leaving the job locked', async () => {
+      // The delivery acknowledges its own job, fenced on its lock, before
+      // Graphile Worker's completeJob, which then has no row to delete. The
+      // refused delete is the delivery's acknowledgement: it is retried, so
+      // the job is neither left locked (Graphile Worker giving up the worker)
+      // nor failed and redelivered.
       await refuseCompleteJob('57P01', 1);
+      await refuseFailJob('57P01', 1);
       const { runId, token } = await startRunWaitingOnHook();
       await until(
-        async () => stderr.some((line) => line.includes(SEPPUKU)),
-        Boolean
+        () => refusals('complete_job_refusals'),
+        (count) => count >= 1
       );
-
-      // The lost worker's job is unlocked and redelivered instead of staying
-      // locked for Graphile Worker's 4 hour reset.
       await until(
         () => lockedJobs(),
         (count) => count === 0,
@@ -399,6 +400,8 @@ globalThis.__private_workflows = new Map([['resumed', resumed]]);
         RESUMED_WITHIN_MS
       );
       expect(run.status).toBe('completed');
+      expect(await refusals('fail_job_refusals')).toBe(0);
+      expect(stderr.some((line) => line.includes(SEPPUKU))).toBe(false);
     }, 60_000);
   }
 );
