@@ -34,3 +34,7 @@ next-env.d.ts
 _pagefind/
 
 .env*.local
+
+# Release-pinned docs, written by scripts/sync-versioned-docs.mjs
+content/versions/*
+!content/versions/.gitkeep

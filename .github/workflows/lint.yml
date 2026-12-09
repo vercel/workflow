@@ -92,7 +92,7 @@ jobs:
       # Suites under `scripts/` are named file by file: the rest of that
       # directory is vitest files, which `node --test` cannot import.
       - name: Run CI script unit tests
-        run: node --test ".github/scripts/**/*.test.js" ".github/actions/**/*.test.js" "scripts/trusted-sources-headers.test.mjs"
+        run: node --test ".github/scripts/**/*.test.js" ".github/actions/**/*.test.js" "scripts/trusted-sources-headers.test.mjs" "docs/scripts/sync-versioned-docs.test.mjs"
 
   changesets:
     name: Changesets

@@ -44,6 +44,27 @@ export const v5docs = defineDocs({
   },
 });
 
+// Release-pinned docs written by scripts/sync-versioned-docs.mjs before a
+// build: content/versions/<id>/docs/** for each earlier minor (`v5.8`, ...) and,
+// on production, `canary` for the unreleased docs on main. Served at
+// /<id>/docs/*. Empty (only .gitkeep) until the sync script runs.
+export const pinnedDocs = defineDocs({
+  dir: 'content/versions',
+  docs: {
+    // Page bodies load on first request, so none of these pages are
+    // prerendered. They are still compiled at build time: each pinned version
+    // adds roughly a docs tree's worth of MDX to the build.
+    async: true,
+    schema: docsSchema,
+    postprocess: {
+      includeProcessedMarkdown: true,
+    },
+  },
+  meta: {
+    schema: geistdocsMetaSchema,
+  },
+});
+
 // Canonical World docs rendered at /worlds/* (v5/current) and /v4/worlds/*
 // (the docs trees only keep the Deploying overview; world pages live outside
 // the docs, versioned with the same v4/v5 strategy).

@@ -2,6 +2,7 @@ import {
   collectVersionPaths,
   type GeistdocsVersionPaths,
 } from '@vercel/geistdocs/source';
+import { getPinnedVersionSwitchPaths } from './pinned-versions';
 import {
   cookbookSource,
   geistdocsSource,
@@ -38,4 +39,5 @@ export const getVersionSwitchPaths = (
       sources: [v4GeistdocsSource, v4CookbookSource, v4WorldsSourceBundle],
     }),
   },
+  ...getPinnedVersionSwitchPaths(lang),
 });

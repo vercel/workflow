@@ -18,6 +18,20 @@ Package READMEs and public SDK documentation must describe their audience and cu
 - When modifying skill files in [[skills/|`skills/`]], always bump the `version` field in the frontmatter metadata
 - [[skills/|`skills/`]] holds skills published for SDK users. Skills for contributors working in this repository live in [[.agents/skills/|`.agents/skills/`]] and are not published. Read [[.agents/skills/web-guidelines/SKILL.md|`web-guidelines`]] before changing [[packages/web|`packages/web`]] or [[packages/web-shared|`packages/web-shared`]].
 
+## Release-pinned docs
+
+Production docs describe what is published on npm, not what is on `main`. Before `next build`, [[docs/scripts/sync-versioned-docs.mjs|`docs/scripts/sync-versioned-docs.mjs`]] fetches the published `workflow` tarballs (whose `docs/` is `docs/content/docs/v<major>` at release time, copied by `prepack`) and writes:
+
+- On production (`WORKFLOW_DOCS_CHANNEL=release`, the default when `VERCEL_ENV=production`): `docs/content/docs/v<major>` and `docs/content/worlds/v<major>` are replaced with the `latest` release, so `/docs` and `/worlds` never race ahead of a release. The working tree's docs move to `docs/content/versions/canary`, served at `/canary/docs`.
+- Everywhere (production, previews, local `pnpm build`): the newest patch of every earlier minor of the latest major goes to `docs/content/versions/v<major>.<minor>`, served at `/v<major>.<minor>/docs` (`WORKFLOW_DOCS_ARCHIVED_MINORS` caps how many).
+- Previews and local builds (`WORKFLOW_DOCS_CHANNEL=main`) keep the working tree at `/docs`, so a PR preview shows the change under review.
+
+A docs fix for released behavior reaches `/docs` with the next release. Until then it is visible at `/canary/docs`; to publish it sooner, redeploy production with `WORKFLOW_DOCS_CHANNEL=main`.
+
+`docs/content/versions/` is generated and gitignored. Its pages render through [[docs/lib/geistdocs/pinned-versions.ts|`docs/lib/geistdocs/pinned-versions.ts`]] on first request (none are prerendered), are `noindex` with the canonical pointing at the current page, and stay out of search, `llms.txt` and the sitemap. Agents get the version-matched docs from `node_modules/workflow/docs` instead.
+
+The collection uses fumadocs-mdx `async` mode, so every pinned version is still compiled at build time and the build grows with each minor (about 6 seconds of compile time per version, measured with nine minors plus canary). Lower `WORKFLOW_DOCS_ARCHIVED_MINORS` if the build gets too slow. fumadocs-mdx `dynamic` mode, which compiles on request, would remove that cost, but its generated module is broken in 14.0.4 (fixed in 14.3, which needs a newer fumadocs-core).
+
 ## SWC plugin
 
 When modifying the SWC compiler plugin ([[packages/swc-plugin-workflow|`packages/swc-plugin-workflow`]]), you must also update the specification document at [[packages/swc-plugin-workflow/spec.md|`packages/swc-plugin-workflow/spec.md`]] to reflect any changes to the transformation behavior.

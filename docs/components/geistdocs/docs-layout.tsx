@@ -1,7 +1,9 @@
+import { IconWorkflow } from '@vercel/geistdocs/assets/icons/icon-workflow';
 import { GeistdocsDocsLayout as PackageDocsLayout } from '@vercel/geistdocs/layout';
 import { GeistdocsVersionSelect } from '@vercel/geistdocs/versions';
 import type { ComponentProps, ReactNode } from 'react';
 import { config } from '@/lib/geistdocs/config';
+import { getPinnedVersions } from '@/lib/geistdocs/pinned-versions';
 import { getVersionSwitchPaths } from '@/lib/geistdocs/version-switch-paths';
 
 type DocsTree = ComponentProps<typeof PackageDocsLayout>['tree'];
@@ -128,6 +130,31 @@ const addSidebarBadgesToTree = (tree: DocsTree): DocsTree => ({
   children: addSidebarBadges(withFallbackFolderIndex(tree.children)),
 });
 
+type VersionsConfig = NonNullable<typeof config.versions>;
+
+/**
+ * The configured versions (latest, maintenance) plus the release-pinned ones
+ * synced at build time, listed between them: canary, then each earlier minor
+ * of the latest major, newest first.
+ */
+const withPinnedVersions = (
+  versions: VersionsConfig,
+  lang: string
+): VersionsConfig => {
+  const [latest, ...rest] = versions.items;
+  const pinned = getPinnedVersions(lang).map((version) => ({
+    id: version.id,
+    label: version.label,
+    description: version.description,
+    routePrefix: version.routePrefix,
+    icon: <IconWorkflow size={20} />,
+  }));
+  return {
+    ...versions,
+    items: latest ? [latest, ...pinned, ...rest] : pinned,
+  };
+};
+
 interface DocsLayoutProps {
   /** Slug of the active page, used to tune sidebar drill-in behavior. */
   activeSlug?: string[];
@@ -159,7 +186,7 @@ export const DocsLayout = ({
         <GeistdocsVersionSelect
           current={currentVersion}
           paths={getVersionSwitchPaths(lang)}
-          versions={config.versions}
+          versions={withPinnedVersions(config.versions, lang)}
         />
       ) : null
     }
