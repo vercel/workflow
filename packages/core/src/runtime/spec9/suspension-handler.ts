@@ -40,7 +40,11 @@ import {
 } from '../helpers.js';
 import { isWorldValidationFailure } from '../hook-creation.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
-import { isLockRefusal } from '../lock-wake.js';
+import {
+  isLockRefusal,
+  isReleaseAfterRunEnded,
+  RELEASE_AFTER_RUN_ENDED_MESSAGE,
+} from '../lock-wake.js';
 import { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
 import { settlePhase, startSuspensionHookWrites } from '../suspension-hooks.js';
 
@@ -669,6 +673,12 @@ export async function handleSuspension({
               workflowRunId: runId,
               correlationId: queueItem.correlationId,
               message: err.message,
+            });
+          } else if (await isReleaseAfterRunEnded(world, runId, err)) {
+            runtimeLogger.info(RELEASE_AFTER_RUN_ENDED_MESSAGE, {
+              workflowRunId: runId,
+              correlationId: queueItem.correlationId,
+              message: err instanceof Error ? err.message : String(err),
             });
           } else if (isWorldValidationFailure(err) || isLockRefusal(err)) {
             lockRefusal(err, 'release');
