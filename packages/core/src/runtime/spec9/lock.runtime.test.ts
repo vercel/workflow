@@ -873,6 +873,23 @@ describe('a terminal write outside the delivery (node)', () => {
 
 registerStepFunction('lk_take_slot', async () => 'taken');
 
+/** Cancels the run from inside its step, as `run.cancel()` mid-step does. */
+let cancelMidStep: (() => Promise<void>) | undefined;
+registerStepFunction('lk_cancelled_mid_step', async () => {
+  await cancelMidStep?.();
+  return 'done';
+});
+
+/** Hold a key across a step the run is cancelled in, then give it back. */
+const releasedAfterCancel = `${header}
+  const work = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("lk_cancelled_mid_step");
+  async function workflow(key) {
+    const slot = await lock(key);
+    await work();
+    await slot.release();
+    return "released";
+  }${registerWorkflow()}`;
+
 /** Return the slot itself. */
 const returnsTheSlot = `${header}
   async function workflow(key) {
@@ -899,6 +916,47 @@ describe.each(ENGINES)('a lock slot leaving its run (%s)', (engine) => {
     vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
     vi.useFakeTimers({ toFake: ['Date'], now: T0 });
   });
+
+  it('lets a release go that comes after the run was cancelled', async () => {
+    const errors = vi.spyOn(runtimeLogger, 'error');
+    const warnings = vi.spyOn(runtimeLogger, 'warn');
+    const infos = vi.spyOn(runtimeLogger, 'info');
+    const { world, runId } = await setupOrchestratorRun(
+      releasedAfterCancel,
+      ['cancelled'],
+      { runSpecVersion: SPEC_VERSION_LOCKS },
+      engine
+    );
+    cancelMidStep = async () => {
+      await world.asWorld().events.create(runId, {
+        eventType: 'run_cancelled',
+        specVersion: SPEC_VERSION_LOCKS,
+      } as never);
+    };
+    try {
+      await world.runOnClock();
+    } finally {
+      cancelMidStep = undefined;
+    }
+    // The cancel reclaimed the slot, so the release had nothing to give back.
+    expect(world.run.status).toBe('cancelled');
+    expect(eventsOf(world, 'lock_released')).toHaveLength(0);
+    expect(eventsOf(world, 'run_failed')).toHaveLength(0);
+    // The node engine sees the cancel when the step ends and writes no
+    // release; QuickJS runs on to the release, which the World refuses.
+    if (engine === 'quickjs') {
+      expect(infos).toHaveBeenCalledWith(
+        'experimental_lock() release came after the run ended, so its lock was already released',
+        expect.objectContaining({ workflowRunId: runId })
+      );
+    }
+    const refusedRelease = (spy: typeof errors) =>
+      spy.mock.calls.some((call) =>
+        JSON.stringify(call).includes('release was refused by the World')
+      );
+    expect(refusedRelease(errors)).toBe(false);
+    expect(refusedRelease(warnings)).toBe(false);
+  }, 60_000);
 
   it('fails the run with an error that names the slot when returned', async () => {
     const { world, runId } = await setupOrchestratorRun(

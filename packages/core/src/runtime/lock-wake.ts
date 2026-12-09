@@ -1,5 +1,6 @@
 import { LOCK_REFUSAL_CODES, WorkflowWorldError } from '@workflow/errors';
 import {
+  isTerminalWorkflowRunStatus,
   type LockHandoff,
   SPEC_VERSION_LOCKS,
   type WorkflowInvokePayload,
@@ -24,6 +25,37 @@ export function isLockRefusal(error: unknown): boolean {
     LOCK_REFUSALS.has(error.code)
   );
 }
+
+/**
+ * Whether the World refused a `lock_released` because the run had already
+ * ended: a run cancelled while a step ran, say, whose release comes after the
+ * end of the run released its calls. The release has nothing left to do, so
+ * the caller logs it and goes on rather than failing a run that has ended.
+ * Reads the run only for a `NOT_HELD` refusal; a run it can't read counts as
+ * running, so the refusal stands.
+ */
+export async function isReleaseAfterRunEnded(
+  world: World,
+  runId: string,
+  error: unknown
+): Promise<boolean> {
+  if (
+    !WorkflowWorldError.is(error) ||
+    error.code !== LOCK_REFUSAL_CODES.NOT_HELD
+  ) {
+    return false;
+  }
+  try {
+    const run = await world.runs.get(runId, { resolveData: 'none' });
+    return isTerminalWorkflowRunStatus(run.status);
+  } catch {
+    return false;
+  }
+}
+
+/** The log message for a release {@link isReleaseAfterRunEnded} let go. */
+export const RELEASE_AFTER_RUN_ENDED_MESSAGE =
+  'experimental_lock() release came after the run ended, so its lock was already released';
 
 /**
  * Wake the runs a lock write handed slots to (`EventResult.lockHandoffs`),

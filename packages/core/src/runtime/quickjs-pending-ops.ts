@@ -55,7 +55,11 @@ import { rateLimitSpecVersionMessage } from '../workflow/rate-limit-call.js';
 import { getWorkflowQueueName, queueMessage } from './helpers.js';
 import { isWorldValidationFailure } from './hook-creation.js';
 import { publishForceClaimVictimWake } from './hook-wake.js';
-import { isLockRefusal } from './lock-wake.js';
+import {
+  isLockRefusal,
+  isReleaseAfterRunEnded,
+  RELEASE_AFTER_RUN_ENDED_MESSAGE,
+} from './lock-wake.js';
 
 import type { EventCreator } from './quickjs-delivery-shared.js';
 import { QuickJSLogView } from './quickjs-log-view.js';
@@ -912,6 +916,14 @@ export async function dispatchPendingOps(params: {
                 workflowRunId: runId,
                 correlationId: release.correlationId,
                 message: err.message,
+              });
+              return;
+            }
+            if (await isReleaseAfterRunEnded(world, runId, err)) {
+              runtimeLogger.info(RELEASE_AFTER_RUN_ENDED_MESSAGE, {
+                workflowRunId: runId,
+                correlationId: release.correlationId,
+                message: err instanceof Error ? err.message : String(err),
               });
               return;
             }
