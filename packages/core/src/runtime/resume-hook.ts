@@ -1260,11 +1260,19 @@ function redactWebhookToken(request: Request, token: string): Request {
     }
     return segment;
   });
-  for (const [name, value] of [...url.searchParams]) {
-    if (value === token) {
-      changed = true;
-      url.searchParams.set(name, WEBHOOK_TOKEN_PLACEHOLDER);
-    }
+  // Rebuilt entry by entry, in order: `searchParams.set()` would collapse a
+  // repeated key into one entry and drop its other values. The query is only
+  // re-serialized when it actually held the token.
+  const params = new URLSearchParams();
+  let queryChanged = false;
+  for (const [name, value] of url.searchParams) {
+    const isToken = value === token;
+    if (isToken) queryChanged = true;
+    params.append(name, isToken ? WEBHOOK_TOKEN_PLACEHOLDER : value);
+  }
+  if (queryChanged) {
+    changed = true;
+    url.search = params.toString();
   }
   if (!changed) return request;
   url.pathname = segments.join('/');

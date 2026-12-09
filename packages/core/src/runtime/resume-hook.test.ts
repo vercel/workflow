@@ -1272,6 +1272,20 @@ describe('resumeWebhook request URL', () => {
     await vi.waitFor(() => expect(written()).toContain('payload'));
   });
 
+  it('keeps the other values of a repeated query parameter, in order', async () => {
+    const token = 'tok_repeat';
+    const delivered = await deliver(
+      token,
+      new Request(
+        `https://app.example/hooks?token=first&token=${token}&token=last&tag=a`
+      )
+    );
+    const params = new URL(delivered.url).searchParams;
+    expect(params.getAll('token')).toEqual(['first', 'redacted', 'last']);
+    expect(params.getAll('tag')).toEqual(['a']);
+    expect(delivered.url).not.toContain(token);
+  });
+
   it('replaces only whole segments and values, never a substring', async () => {
     const delivered = await deliver(
       'x',
