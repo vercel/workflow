@@ -73,9 +73,14 @@ export function workflowTransformPlugin(
     // This transform applies the "use workflow"/"use step"
     // step transformation
     async transform(code: string, id: string) {
-      // Skip generated workflow route files to avoid re-processing them
+      // Generated workflow route files are not re-processed. They are marked
+      // side-effectful instead: the flow route imports its step registrations
+      // module only for the registrations it runs, and the generated files sit
+      // under the app's `package.json`, so a root `"sideEffects": false`
+      // would let Rollup/Rolldown drop that module. A transform hook's
+      // `moduleSideEffects` takes precedence over `package.json`.
       if (isGeneratedWorkflowFile(id)) {
-        return null;
+        return { moduleSideEffects: true };
       }
 
       // Skip files in excluded directories (e.g., pre-built workflow bundles)
