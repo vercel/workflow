@@ -1,6 +1,6 @@
 import * as vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
-import { createContext } from './index.js';
+import { createContext, pinTemporalNow } from './index.js';
 
 const seed = 'entropy seed';
 const fixedTimestamp = 1234567890000;
@@ -312,5 +312,161 @@ describe('createContext', () => {
 
     const result = vm.runInContext('typeof Buffer', context);
     expect(result).toBe('undefined');
+  });
+});
+
+describe('Temporal.Now', () => {
+  /** A `Temporal.Now` shaped like the draft behind Node 24's flag. */
+  function fakeTemporal(clock: () => number) {
+    const zone = { id: 'Europe/Berlin' };
+    const instant = (ms: number) => ({
+      ms,
+      toZonedDateTimeISO: (timeZone: unknown) => ({
+        ms,
+        timeZone,
+        toPlainDateTime: () => ({ kind: 'PlainDateTime', ms, timeZone }),
+        toPlainDate: () => ({ kind: 'PlainDate', ms, timeZone }),
+        toPlainTime: () => ({ kind: 'PlainTime', ms, timeZone }),
+      }),
+    });
+    const Now = {
+      timeZone: () => zone,
+      instant: () => instant(clock()),
+      plainDateTime: () => clock(),
+      plainDateISO: () => clock(),
+      notAFunction: 42,
+    };
+    return {
+      zone,
+      g: {
+        Temporal: { Instant: { fromEpochMilliseconds: instant }, Now },
+      } as unknown as typeof globalThis,
+      Now: Now as Record<string, any>,
+    };
+  }
+
+  it('derives every clock-reading function from the given clock', () => {
+    let logical = fixedTimestamp;
+    const { g, Now, zone } = fakeTemporal(() => Date.now());
+    pinTemporalNow(g, () => logical);
+
+    expect(Now.instant().ms).toBe(fixedTimestamp);
+    expect(Now.plainDateISO()).toEqual({
+      kind: 'PlainDate',
+      ms: fixedTimestamp,
+      timeZone: zone,
+    });
+    expect(Now.plainDateISO('UTC').timeZone).toBe('UTC');
+    logical += 1000;
+    expect(Now.instant().ms).toBe(fixedTimestamp + 1000);
+    // The time zone reads no clock and is left alone.
+    expect(Now.timeZone()).toBe(zone);
+    expect(Now.notAFunction).toBe(42);
+  });
+
+  it('throws for a clock-reading function it does not recognize', () => {
+    const { g, Now } = fakeTemporal(() => Date.now());
+    pinTemporalNow(g, () => fixedTimestamp);
+
+    expect(() => Now.plainDateTime()).toThrow(
+      '`Temporal.Now.plainDateTime()` is not available inside a workflow function.'
+    );
+    expect(Now.plainDateTime.name).toBe('plainDateTime');
+    expect(Object.getOwnPropertyDescriptor(Now, 'plainDateTime')).toMatchObject(
+      { writable: true, enumerable: false, configurable: true }
+    );
+  });
+
+  it('does nothing in a realm without Temporal', () => {
+    const g = {} as typeof globalThis;
+    expect(() => pinTemporalNow(g, () => fixedTimestamp)).not.toThrow();
+  });
+
+  // Native Temporal ships in Node 26, and in older Node behind
+  // --harmony-temporal.
+  const nativeTemporal =
+    vm.runInContext('typeof Temporal', vm.createContext()) === 'object';
+
+  describe.runIf(nativeTemporal)('native', () => {
+    it('reads the logical clock and follows timestamp updates', () => {
+      const { context, updateTimestamp } = createContext({
+        seed,
+        fixedTimestamp,
+      });
+
+      expect(
+        vm.runInContext('Temporal.Now.instant().epochMilliseconds', context)
+      ).toBe(fixedTimestamp);
+      expect(
+        vm.runInContext(
+          'Temporal.Now.zonedDateTimeISO("UTC").toString()',
+          context
+        )
+      ).toBe('2009-02-13T23:31:30+00:00[UTC]');
+      expect(
+        vm.runInContext('Temporal.Now.plainDateISO("UTC").toString()', context)
+      ).toBe('2009-02-13');
+      expect(
+        vm.runInContext(
+          'Temporal.Now.plainDateTimeISO("UTC").toString()',
+          context
+        )
+      ).toBe('2009-02-13T23:31:30');
+      expect(
+        vm.runInContext('Temporal.Now.plainTimeISO("UTC").toString()', context)
+      ).toBe('23:31:30');
+
+      updateTimestamp(fixedTimestamp + 60_000);
+      expect(
+        vm.runInContext('Temporal.Now.instant().epochMilliseconds', context)
+      ).toBe(fixedTimestamp + 60_000);
+    });
+
+    it('defaults to the time zone Date uses for local time', () => {
+      const { context } = createContext({ seed, fixedTimestamp });
+      expect(
+        vm.runInContext(
+          'Temporal.Now.zonedDateTimeISO().offsetNanoseconds / 6e10 === -new Date().getTimezoneOffset()',
+          context
+        )
+      ).toBe(true);
+    });
+
+    it('returns values of the context realm and leaves the host Temporal alone', () => {
+      const { context } = createContext({ seed, fixedTimestamp });
+      expect(
+        vm.runInContext(
+          'Temporal.Now.instant() instanceof Temporal.Instant',
+          context
+        )
+      ).toBe(true);
+      expect(
+        vm.runInContext('Object.prototype.toString.call(Temporal.Now)', context)
+      ).toBe('[object Temporal.Now]');
+      const host = vm.runInContext('globalThis', vm.createContext());
+      expect(
+        Math.abs(host.Temporal.Now.instant().epochMilliseconds - Date.now())
+      ).toBeLessThan(60_000);
+    });
+
+    it('pins every clock-reading function the engine ships', () => {
+      const { context } = createContext({ seed, fixedTimestamp });
+      // Every value a pinned function returns, read at the logical time.
+      const leaks = vm.runInContext(
+        `const zoned = Temporal.Instant.fromEpochMilliseconds(${fixedTimestamp}).toZonedDateTimeISO('UTC');
+        const expected = new Set([
+          zoned.toInstant(), zoned, zoned.toPlainDateTime(), zoned.toPlainDate(), zoned.toPlainTime(),
+        ].map(String));
+        Object.getOwnPropertyNames(Temporal.Now)
+          .filter((n) => n !== 'timeZoneId' && n !== 'timeZone')
+          .filter((n) => {
+            let value;
+            try { value = Temporal.Now[n]('UTC'); } catch { return false; }
+            return !expected.has(String(value));
+          })`,
+        context
+      );
+      expect(leaks).toEqual([]);
+    });
   });
 });
