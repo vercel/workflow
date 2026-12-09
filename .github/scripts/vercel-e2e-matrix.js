@@ -99,8 +99,9 @@ const VMS = ['node', 'quickjs'];
 //                      express, fastify and tanstack-start
 const QUICKJS_APPS = ['example', 'nextjs-turbopack', 'nextjs-webpack', 'vite'];
 
-// Apps whose WebSocket-transport deployments the WS lane asserts on: Next.js
-// (the only fixture emitting OTEL spans) and Vite. Vite is here because it resolves `ws`'s absent optional accelerators to a stub
+// Apps whose WebSocket-transport deployments the WS lane asserts on:
+// nextjs-turbopack (the only fixture emitting OTEL spans) and Vite. Vite is
+// here because it resolves `ws`'s absent optional accelerators to a stub
 // instead of failing the require, so a build check cannot see the breakage
 // and only a masked frame of 48 bytes or more trips it (see
 // WORKFLOW_OPTIONAL_WS_NATIVE_MODULES). Every CBOR event frame clears that.
