@@ -1,4 +1,6 @@
+import { timerDelayMs } from '@workflow/utils';
 import type { Pool } from 'pg';
+import { graphileSchemaIdentifier } from './run-lease.js';
 
 /**
  * The stale window when neither `jobLockStaleSeconds` nor
@@ -284,9 +286,6 @@ function warn(...args: unknown[]): void {
 type GraphileTask = (payload: unknown, helpers: unknown) => Promise<void>;
 type RenewedRow = { id: string; worker: string };
 
-// Node runs a timer whose delay does not fit in a signed 32-bit integer after
-// 1 ms, which would turn a very long stale window into a busy loop.
-const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 // Job ids are digits, so the separator cannot be ambiguous.
 const holder = (id: string, workerId: string) => `${id}:${workerId}`;
 
@@ -366,11 +365,7 @@ export function createJobLeases(
   const renewIntervalMs = Math.min(10_000, Math.max(250, staleMs / 4));
   const sweepIntervalMs = Math.max(500, staleMs / 2);
 
-  // The schema Graphile Worker itself resolves when no `schema` option is
-  // passed, which this World never passes.
-  const schema = escapeIdentifier(
-    process.env.GRAPHILE_WORKER_SCHEMA || 'graphile_worker'
-  );
+  const schema = graphileSchemaIdentifier();
   const renewQuery = renewSql(schema);
   const acknowledgeQuery = acknowledgeSql(schema);
   const jobHolderQuery = jobHolderSql(schema);
@@ -564,10 +559,9 @@ export function createJobLeases(
 
   function scheduleSweep() {
     if (stopped || sweepTimer || !sweepIdentifiers) return;
-    const delay = Math.min(
-      MAX_TIMER_DELAY_MS,
-      sweepIntervalMs * (0.8 + 0.4 * random())
-    );
+    // Capped at the longest timer: a longer delay would run after 1 ms and
+    // turn a very long stale window into a busy loop.
+    const delay = timerDelayMs(sweepIntervalMs * (0.8 + 0.4 * random()));
     sweepTimer = setTimeout(() => {
       sweepTimer = undefined;
       sweeping = sweep().finally(() => {
@@ -667,11 +661,6 @@ export function createJobLeases(
       await Promise.all([renewing, sweeping, ...registering]);
     },
   };
-}
-
-/** Quote an SQL identifier, as `pg`'s `escapeIdentifier` does. */
-function escapeIdentifier(identifier: string): string {
-  return `"${identifier.replace(/"/g, '""')}"`;
 }
 
 function jobIdentity(

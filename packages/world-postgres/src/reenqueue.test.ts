@@ -1,9 +1,12 @@
 import { getWorkflowPort } from '@workflow/utils/get-port';
+import { MessageId, QueuePrefix } from '@workflow/world';
 import { createWorld as createLocalTestWorld } from '@workflow/world-local';
 import { makeWorkerUtils, run, type WorkerUtils } from 'graphile-worker';
 import { Pool } from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolveJobPrefix } from './config.js';
 import { createWorld } from './index.js';
+import { MessageData } from './message.js';
 import {
   createEventsStorage,
   createHooksStorage,
@@ -125,6 +128,7 @@ describe('re-enqueue active runs on start', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    pool.query.mockImplementation(async () => ({ rows: [{ exists: false }] }));
     runnerMock.promise = Promise.resolve();
     vi.mocked(makeWorkerUtils).mockResolvedValue(workerUtilsMock);
     vi.mocked(getWorkflowPort).mockResolvedValue(undefined);
@@ -148,6 +152,8 @@ describe('re-enqueue active runs on start', () => {
     delete process.env.DATABASE_URL;
     delete process.env.PORT;
     delete process.env.WORKFLOW_POSTGRES_JOB_PREFIX;
+    delete process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID;
+    delete process.env.WORKFLOW_POSTGRES_SKIP_WORKERS;
   });
 
   it('falls back to DATABASE_URL when WORKFLOW_POSTGRES_URL is unset', async () => {
@@ -227,6 +233,89 @@ describe('re-enqueue active runs on start', () => {
     await world.close();
   });
 
+  it('keys each recovery job by run, outside the message idempotency key', async () => {
+    mockRunsList({
+      running: [{ runId: 'wrun_AAA', workflowName: 'wfA' }],
+    });
+
+    for (let boot = 0; boot < 2; boot++) {
+      const world = createWorld({ connectionString: 'postgres://test', pool });
+      await world.start();
+      await world.close();
+    }
+
+    const calls = vi.mocked(workerUtilsMock.addJob).mock.calls as unknown as [
+      string,
+      MessageData,
+      { jobKey?: string; jobKeyMode?: string },
+    ][];
+    expect(calls).toHaveLength(2);
+    for (const [, data, options] of calls) {
+      expect(data.idempotencyKey).toBeUndefined();
+      expect(options.jobKey).toBe('startup-recovery:wrun_AAA');
+      expect(options.jobKeyMode).toBe('preserve_run_at');
+    }
+  });
+
+  it('passes the runs with a locked orchestrator job to the recovery listing', async () => {
+    const job = (prefix: string, body: Record<string, unknown>) => ({
+      payload: MessageData.encode({
+        id: 'wfA',
+        prefix: QueuePrefix.parse(prefix),
+        data: Buffer.from(JSON.stringify(body)),
+        attempt: 1,
+        messageId: MessageId.parse('msg_01ABC'),
+      }),
+    });
+    pool.query.mockImplementation(async (sql: string) =>
+      sql.includes('locked_at IS NOT NULL')
+        ? {
+            rows: [
+              job('__wkf_workflow_', { runId: 'wrun_LOCKED' }),
+              // A step delivery is not an orchestrator delivery.
+              job('__wkf_workflow_', { runId: 'wrun_STEP', stepId: 'step_1' }),
+              // Nor is another queue consumer's job.
+              job('__agent_wkf_workflow_', { runId: 'wrun_OTHER' }),
+            ],
+          }
+        : { rows: [{ exists: false }] }
+    );
+
+    const world = createWorld({ connectionString: 'postgres://test', pool });
+    await world.start();
+
+    expect(createRecoverableRunsList).toHaveBeenCalledWith(
+      expect.anything(),
+      'workflow_',
+      ['wrun_LOCKED']
+    );
+    await world.close();
+  });
+
+  it('skips no parked run when the locked jobs cannot be read', async () => {
+    pool.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('locked_at IS NOT NULL')) {
+        throw new Error('connection reset');
+      }
+      return { rows: [{ exists: false }] };
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const world = createWorld({ connectionString: 'postgres://test', pool });
+    await world.start();
+
+    expect(createRecoverableRunsList).toHaveBeenCalledWith(
+      expect.anything(),
+      'workflow_',
+      undefined
+    );
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('Could not read locked jobs')
+    );
+    warn.mockRestore();
+    await world.close();
+  });
+
   it('recovers through the jobPrefix-scoped listing, not the public runs.list', async () => {
     mockRunsList(
       { pending: [{ runId: 'wrun_OURS', workflowName: 'wfOurs' }] },
@@ -243,9 +332,12 @@ describe('re-enqueue active runs on start', () => {
 
     expect(createRecoverableRunsList).toHaveBeenCalledWith(
       expect.anything(),
-      'workflow_'
+      'workflow_',
+      []
     );
-    expect(world.runs.list).not.toHaveBeenCalled();
+    // The public listing, as storage created it (the World wraps it).
+    const publicList = vi.mocked(createRunsStorage).mock.results[0]?.value.list;
+    expect(publicList).not.toHaveBeenCalled();
     expect(workerUtilsMock.addJob).toHaveBeenCalledTimes(1);
     expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
       'workflow_flows',
@@ -272,7 +364,8 @@ describe('re-enqueue active runs on start', () => {
     );
     expect(createRecoverableRunsList).toHaveBeenCalledWith(
       expect.anything(),
-      'myapp_'
+      'myapp_',
+      []
     );
     expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
       'myapp_flows',
@@ -295,8 +388,62 @@ describe('re-enqueue active runs on start', () => {
     );
     expect(createRecoverableRunsList).toHaveBeenCalledWith(
       expect.anything(),
-      'envapp_'
+      'envapp_',
+      []
     );
+
+    await world.close();
+  });
+
+  it('keeps the WORKFLOW_POSTGRES_* settings a passed config leaves out', async () => {
+    process.env.WORKFLOW_POSTGRES_JOB_PREFIX = 'envapp_';
+    process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID = 'v1';
+    process.env.WORKFLOW_POSTGRES_SKIP_WORKERS = '1';
+    process.env.WORKFLOW_POSTGRES_URL = 'postgres://env-url';
+
+    // Only an option of its own, the way an encryption callback is passed
+    const world = createWorld({
+      getEncryptionKeyForRun: async () => undefined,
+    });
+    await world.start();
+
+    expect(Pool).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectionString: 'postgres://env-url',
+      })
+    );
+    expect(createEventsStorage).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        jobPrefix: resolveJobPrefix({
+          jobPrefix: 'envapp_',
+          deploymentId: 'v1',
+        }),
+      })
+    );
+    expect(await world.getDeploymentId()).toBe('v1');
+    expect(run).not.toHaveBeenCalled();
+
+    await world.close();
+  });
+
+  it('lets a passed option win over its environment variable', async () => {
+    process.env.WORKFLOW_POSTGRES_JOB_PREFIX = 'envapp_';
+    process.env.WORKFLOW_POSTGRES_SKIP_WORKERS = '1';
+
+    const world = createWorld({
+      connectionString: 'postgres://test',
+      pool,
+      jobPrefix: 'passed_',
+      skipWorkers: false,
+    });
+    await world.start();
+
+    expect(createEventsStorage).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ jobPrefix: 'passed_' })
+    );
+    expect(run).toHaveBeenCalled();
 
     await world.close();
   });

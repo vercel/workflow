@@ -1,5 +1,70 @@
 # @workflow/nuxt
 
+## 5.0.20
+
+### Patch Changes
+
+- [#5904](https://github.com/vercel/workflow/pull/5904) [`e0c9e83`](https://github.com/vercel/workflow/commit/e0c9e834df018e9a9ae98897c045afe885a55346) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Stop installing `@nuxt/kit` in non-Nuxt apps, which split `workflow` into several pnpm variants
+- Updated dependencies []:
+  - @workflow/nitro@5.0.20
+
+## 5.0.19
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/nitro@5.0.19
+
+## 5.0.18
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/nitro@5.0.18
+
+## 5.0.17
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/nitro@5.0.17
+
+## 5.0.16
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/nitro@5.0.16
+
+## 5.0.15
+
+### Patch Changes
+
+- [#5676](https://github.com/vercel/workflow/pull/5676) [`7b2fc6c`](https://github.com/vercel/workflow/commit/7b2fc6c49436b8f86d8334f17f756c4ec34add15) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Bump dev dependency `vite` to patched releases (7.3.8, 8.3.8) to pick up a security fix.
+- Updated dependencies [[`7b2fc6c`](https://github.com/vercel/workflow/commit/7b2fc6c49436b8f86d8334f17f756c4ec34add15)]:
+  - @workflow/nitro@5.0.15
+
+## 5.0.14
+
+### Patch Changes
+
+- Updated dependencies [[`c989836`](https://github.com/vercel/workflow/commit/c989836f14d9f4e9b59d151ce706db94a064cc60)]:
+  - @workflow/nitro@5.0.14
+
+## 5.0.13
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/nitro@5.0.13
+
+## 5.0.12
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/nitro@5.0.12
+
 ## 5.0.11
 
 ### Patch Changes

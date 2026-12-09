@@ -2,7 +2,8 @@
  * VM engine selection for workflow execution.
  *
  * The Node.js `node:vm` engine is the default. The QuickJS WASM engine is
- * opt-in via the `WORKFLOW_VM` env var or `executionContext.workflowVm`.
+ * opt-in per run via the `runtime` start option or the `WORKFLOW_VM` env
+ * var, both recorded as `executionContext.workflowVm`.
  *
  * Both engines implement the same event-replay execution model: on every
  * workflow handler invocation the workflow function is re-executed from the
@@ -14,6 +15,7 @@
  */
 
 import { WorkflowRuntimeError } from '@workflow/errors';
+import { inspectValue } from '@workflow/utils/inspect-value';
 import type { WorkflowRun } from '@workflow/world';
 
 /**
@@ -47,10 +49,35 @@ export function getWorkflowVmFromEnv(
 }
 
 /**
+ * The engine `start()` stamps into a new run's `executionContext`: the
+ * `runtime` start option when given, otherwise the calling process's
+ * `WORKFLOW_VM`. Returns `undefined` when neither is set, so the run uses
+ * the workflow handler's `WORKFLOW_VM` (or the default).
+ *
+ * Throws {@link WorkflowRuntimeError} for an unknown option or env value.
+ */
+export function resolveWorkflowVmForStart(
+  option: unknown,
+  env: NodeJS.ProcessEnv = process.env
+): WorkflowVmMode | undefined {
+  if (option === undefined) return getWorkflowVmFromEnv(env);
+  if (
+    typeof option === 'string' &&
+    (WORKFLOW_VMS as readonly string[]).includes(option)
+  ) {
+    return option as WorkflowVmMode;
+  }
+  throw new WorkflowRuntimeError(
+    `Invalid start() runtime option: ${inspectValue(option)}. ` +
+      `Expected one of: ${WORKFLOW_VMS.join(', ')}.`
+  );
+}
+
+/**
  * Whether to use the QuickJS WASM VM for a given run.
  *
  * The run's `executionContext.workflowVm` (stamped by the SDK at `start()`
- * when `WORKFLOW_VM` is set on the client) takes precedence so a run keeps
+ * from the `runtime` option or the client's `WORKFLOW_VM`) takes precedence so a run keeps
  * executing on the engine it started on. When the run doesn't specify an
  * engine, the `WORKFLOW_VM` env var on the workflow handler decides.
  * The default is the `node:vm` engine.
@@ -190,6 +217,29 @@ export function getConfiguredSnapshotThreshold(
 }
 
 /**
+ * Whether the run's snapshot threshold was explicitly configured rather
+ * than falling back to {@link DEFAULT_QUICKJS_SNAPSHOT_THRESHOLD}. Never
+ * throws: an invalid value counts as configured.
+ *
+ * `start()` stamps the default into QuickJS runs (see
+ * {@link getSnapshotThresholdForStart}), so a stamped value equal to the
+ * default is treated as unconfigured unless `WORKFLOW_SNAPSHOT_THRESHOLD`
+ * is also set on the handler.
+ */
+export function isSnapshotThresholdConfigured(
+  workflowRun: WorkflowRun
+): boolean {
+  try {
+    const configured = getConfiguredSnapshotThreshold(workflowRun);
+    if (configured === undefined) return false;
+    if (configured !== DEFAULT_QUICKJS_SNAPSHOT_THRESHOLD) return true;
+    return getSnapshotThresholdFromEnv() !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * {@link getSnapshotThreshold} for the workflow handler: an invalid value
  * disables snapshotting (with a warning through `onInvalid`) instead of
  * throwing. Snapshotting is an optimization, and a throw here would fail
@@ -207,4 +257,18 @@ export function getSnapshotThresholdForHandler(
     onInvalid((err as Error).message);
     return 0;
   }
+}
+
+/**
+ * Whether `WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED` opts the handler into
+ * persisting VM snapshots for runs without an encryption key. A snapshot is
+ * executable VM state that also holds the run's in-memory data, so by
+ * default the runtime only snapshots runs whose World supplies an
+ * encryption key (which also authenticates the snapshot on restore).
+ */
+export function isUnencryptedSnapshottingAllowed(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const raw = env.WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED;
+  return raw === '1' || raw === 'true';
 }

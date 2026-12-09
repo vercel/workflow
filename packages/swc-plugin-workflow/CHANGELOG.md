@@ -1,5 +1,11 @@
 # @workflow/swc-plugin
 
+## 5.1.0
+
+### Minor Changes
+
+- [#5707](https://github.com/vercel/workflow/pull/5707) [`42b5f2e`](https://github.com/vercel/workflow/commit/42b5f2e7a93afa893a55e9663192785bd53f25ff) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Add `@workflow/swc-plugin/swc-1.16`, a build of the plugin for `@swc/core` 1.16.
+
 ## 5.0.2
 
 ### Patch Changes

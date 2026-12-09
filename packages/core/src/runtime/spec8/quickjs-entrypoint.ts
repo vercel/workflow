@@ -85,8 +85,14 @@ import {
   SnapshotRejectedError,
   sealSnapshot,
 } from '../quickjs-snapshot-codec.js';
+import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
-import { getSnapshotThresholdForHandler } from '../vm-mode.js';
+import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
+import {
+  getSnapshotThresholdForHandler,
+  isSnapshotThresholdConfigured,
+  isUnencryptedSnapshottingAllowed,
+} from '../vm-mode.js';
 import { getWaitContinuationDispatch } from '../wait-continuation.js';
 import { safeWaitUntil } from '../wait-until.js';
 import { getWorld } from '../world.js';
@@ -368,16 +374,16 @@ export async function runWorkflowWithQuickJS(params: {
   // `snapshotThreshold` events have been processed since the last one,
   // and resumptions restore the VM and replay only the delta events.
   //
-  // Forced to 0 (pure full replay, always correct) when the World doesn't
-  // provide `experimental_snapshots` (optional). A run without an encryption
-  // key (world-local, world-postgres, or any World that doesn't implement
-  // `getEncryptionKeyForRun`) is snapshotted in plaintext, the same as its
-  // event log and payloads; a run with a key always seals its snapshot, and
-  // `openSnapshot` rejects a plaintext snapshot for it on restore.
+  // Forced to 0 (pure full replay, always correct) when:
+  // - the World doesn't provide `experimental_snapshots` (optional);
+  // - the run has no encryption key and the handler hasn't opted in with
+  //   WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED. A snapshot is executable VM
+  //   state holding the run's in-memory data; the key is what keeps it
+  //   confidential at rest and authenticates it on restore.
   // An invalid policy value disables snapshotting with a warning rather
   // than failing every invocation (see getSnapshotThresholdForHandler).
   const snapshotsStorage = world.experimental_snapshots;
-  const snapshotThreshold = snapshotsStorage
+  let snapshotThreshold = snapshotsStorage
     ? getSnapshotThresholdForHandler(workflowRun, (message) =>
         warnOnce(`snapshot-threshold:${message}`, () =>
           runtimeLogger.warn(
@@ -387,6 +393,30 @@ export async function runWorkflowWithQuickJS(params: {
         )
       )
     : 0;
+  // The configured policy, before the encryption gate below: terminal
+  // cleanup keys on it, so snapshots saved while the gate was open are
+  // still deleted after it closes.
+  const snapshotPolicyThreshold = snapshotThreshold;
+  if (
+    snapshotThreshold > 0 &&
+    !encryptionKey &&
+    !isUnencryptedSnapshottingAllowed()
+  ) {
+    // Only warn when snapshotting was explicitly configured: with the
+    // default threshold, worlds without run encryption keys (world-local,
+    // world-postgres) would otherwise warn on every QuickJS deployment.
+    if (isSnapshotThresholdConfigured(workflowRun)) {
+      warnOnce('snapshot-unencrypted', () =>
+        runtimeLogger.warn(
+          'QuickJS runtime: VM snapshotting is configured but this run has no encryption key; ' +
+            'snapshots are disabled. Set WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED=1 to store them unencrypted.',
+          { workflowRunId: runId }
+        )
+      );
+    }
+    snapshotThreshold = 0;
+  }
+
   // Try to load a persisted snapshot. Skipped on the first invocation
   // (nothing can have been saved yet) and on any load/decode failure —
   // the fresh-boot full replay below is always a correct fallback (the
@@ -639,6 +669,14 @@ export async function runWorkflowWithQuickJS(params: {
     limit: maxEventsLimit,
     isQuickJS: true,
   });
+  maybeWarnRepeatedSteps({
+    runId,
+    workflowName,
+    events,
+    partial: existingSnapshot !== null,
+    eventCount: () => restoredEventCount + events.length,
+  });
+  maybeWarnRepeatedRetryExhaustion({ runId, workflowName, events });
 
   parentSpan?.setAttributes({
     ...Attribute.QuickJSEventsPreloaded(usePreloaded),
@@ -849,6 +887,8 @@ export async function runWorkflowWithQuickJS(params: {
   for (const e of events) {
     if (e.eventId) seenEventIds.add(e.eventId);
   }
+  // Events first seen after the initial log, for the repeated-step warning.
+  const fedEvents: Event[] = [];
   // Events processed since the restored snapshot (or since run start when
   // booting fresh) — compared against snapshotThreshold at suspension
   // exit to decide whether to persist a new snapshot.
@@ -970,6 +1010,7 @@ export async function runWorkflowWithQuickJS(params: {
         if (e.eventId && seenEventIds.has(e.eventId)) continue;
         if (e.eventId) seenEventIds.add(e.eventId);
         unseen.push(e);
+        fedEvents.push(e);
       }
       if (response.cursor) {
         cursor = response.cursor;
@@ -1000,6 +1041,7 @@ export async function runWorkflowWithQuickJS(params: {
   const takeQueuedEvents = (): Event[] => {
     const queued = logView.takeContiguous();
     for (const e of queued) {
+      if (e.eventId && !seenEventIds.has(e.eventId)) fedEvents.push(e);
       if (e.eventId) seenEventIds.add(e.eventId);
     }
     observeEventsForOwnership(queued);
@@ -1024,6 +1066,18 @@ export async function runWorkflowWithQuickJS(params: {
           restoredEventCount + seenEventIds.size,
           maxEventsLimit
         );
+      }
+      // The VM runs on in this invocation, so count the steps it was fed
+      // since the last turn (the call before the VM started saw only the
+      // initial log).
+      if (fedEvents.length > 0) {
+        maybeWarnRepeatedSteps({
+          runId,
+          workflowName,
+          events: fedEvents.splice(0),
+          partial: true,
+          eventCount: () => restoredEventCount + seenEventIds.size,
+        });
       }
       const pendingOperations = result.suspended.pendingOperations;
 
@@ -1717,8 +1771,8 @@ export async function runWorkflowWithQuickJS(params: {
     if (!snapshotsStorage) return;
     const mayExist =
       snapshotStored ||
-      (snapshotThreshold > 0 &&
-        restoredEventCount + seenEventIds.size >= snapshotThreshold);
+      (snapshotPolicyThreshold > 0 &&
+        restoredEventCount + seenEventIds.size >= snapshotPolicyThreshold);
     if (!mayExist) return;
     safeWaitUntil(
       Promise.resolve().then(() => snapshotsStorage.delete(runId)),

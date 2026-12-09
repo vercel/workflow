@@ -1,5 +1,76 @@
 # @workflow/nest
 
+## 5.2.2
+
+### Patch Changes
+
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f), [`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9), [`e41a04a`](https://github.com/vercel/workflow/commit/e41a04ac8d0cf59416baf1b46fcbb94f158fba13)]:
+  - @workflow/utils@5.2.1
+  - @workflow/builders@5.1.11
+
+## 5.2.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.10
+
+## 5.2.0
+
+### Minor Changes
+
+- [#5707](https://github.com/vercel/workflow/pull/5707) [`42b5f2e`](https://github.com/vercel/workflow/commit/42b5f2e7a93afa893a55e9663192785bd53f25ff) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - `workflow-nest init` points `.swcrc` at the SWC plugin build that matches the installed `@swc/core` (1.15 or 1.16).
+
+### Patch Changes
+
+- Updated dependencies [[`42b5f2e`](https://github.com/vercel/workflow/commit/42b5f2e7a93afa893a55e9663192785bd53f25ff), [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0)]:
+  - @workflow/swc-plugin@5.1.0
+  - @workflow/utils@5.2.0
+  - @workflow/builders@5.1.9
+
+## 5.1.15
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.8
+
+## 5.1.14
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.7
+
+## 5.1.13
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.6
+
+## 5.1.12
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.5
+
+## 5.1.11
+
+### Patch Changes
+
+- [#5438](https://github.com/vercel/workflow/pull/5438) [`5dc1c88`](https://github.com/vercel/workflow/commit/5dc1c88faaf5cbb3fc38f93b82a93a740b8f7b21) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - `workflow-nest init` warns when the `@swc/core` that `nest build` uses is missing or is not 1.15.x, and prints the install command for the project's package manager, run where `@nestjs/cli` is installed (the workspace root, in a monorepo that installs it there)
+- Updated dependencies []:
+  - @workflow/builders@5.1.4
+
+## 5.1.10
+
+### Patch Changes
+
+- Updated dependencies [[`953e917`](https://github.com/vercel/workflow/commit/953e9174b116e8897ca802fcb1158c4f80ffe1cc)]:
+  - @workflow/builders@5.1.3
+
 ## 5.1.9
 
 ### Patch Changes

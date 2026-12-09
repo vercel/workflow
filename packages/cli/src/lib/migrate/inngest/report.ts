@@ -215,7 +215,7 @@ function suggest(
     for (const ref of triggers.get(name) ?? []) {
       const idempotency = ref.fn.config.idempotency ?? ref.fn.config.singleton;
       out.push(
-        `\`${name}\` started \`${ref.fn.workflowName}\`: call \`start(${ref.fn.workflowName}, [{ name: '${name}', data }])\` from \`workflow/api\`, importing \`${ref.fn.workflowName}\` from \`${ref.file}\`${idempotency ? `, and pass \`{ experimental_hook: { token } }\` built from ${idempotency} so duplicates are refused` : ''}.`
+        `\`${name}\` started \`${ref.fn.workflowName}\`: call \`start(${ref.fn.workflowName}, [{ name: '${name}', data }])\` from \`workflow/api\`, importing \`${ref.fn.workflowName}\` from \`${ref.file}\`${idempotency ? `, and pass \`{ hook: { token } }\` built from ${idempotency} so duplicates are refused` : ''}.`
       );
     }
     for (const ref of waits.get(name) ?? []) {

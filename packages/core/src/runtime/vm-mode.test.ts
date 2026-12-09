@@ -8,6 +8,9 @@ import {
   getSnapshotThresholdForStart,
   getSnapshotThresholdFromEnv,
   getWorkflowVmFromEnv,
+  isSnapshotThresholdConfigured,
+  isUnencryptedSnapshottingAllowed,
+  resolveWorkflowVmForStart,
   useQuickJSVm,
   WORKFLOW_VMS,
 } from './vm-mode.js';
@@ -66,6 +69,60 @@ describe('getWorkflowVmFromEnv', () => {
         expect((err as Error).message).toContain(mode);
       }
     }
+  });
+});
+
+describe('resolveWorkflowVmForStart', () => {
+  it('returns undefined when neither the option nor WORKFLOW_VM is set', () => {
+    expect(resolveWorkflowVmForStart(undefined, {})).toBeUndefined();
+  });
+
+  it('falls back to WORKFLOW_VM when the option is omitted', () => {
+    expect(
+      resolveWorkflowVmForStart(undefined, { WORKFLOW_VM: 'quickjs' })
+    ).toBe('quickjs');
+  });
+
+  it('returns the option when WORKFLOW_VM is unset', () => {
+    expect(resolveWorkflowVmForStart('quickjs', {})).toBe('quickjs');
+    expect(resolveWorkflowVmForStart('node', {})).toBe('node');
+  });
+
+  it('the option wins over WORKFLOW_VM', () => {
+    expect(resolveWorkflowVmForStart('node', { WORKFLOW_VM: 'quickjs' })).toBe(
+      'node'
+    );
+    expect(resolveWorkflowVmForStart('quickjs', { WORKFLOW_VM: 'node' })).toBe(
+      'quickjs'
+    );
+  });
+
+  it('a valid option does not read an invalid WORKFLOW_VM', () => {
+    expect(resolveWorkflowVmForStart('quickjs', { WORKFLOW_VM: 'bogus' })).toBe(
+      'quickjs'
+    );
+  });
+
+  it('throws WorkflowRuntimeError on unknown option values', () => {
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    for (const value of ['bogus', 'QUICKJS', '', 1, 1n, null, circular]) {
+      expect(() => resolveWorkflowVmForStart(value, {})).toThrow(
+        WorkflowRuntimeError
+      );
+    }
+    expect(() => resolveWorkflowVmForStart('bogus', {})).toThrow(
+      /Invalid start\(\) runtime option: 'bogus'/
+    );
+    expect(() => resolveWorkflowVmForStart(1n, {})).toThrow(
+      /Invalid start\(\) runtime option: 1n\./
+    );
+  });
+
+  it('throws on an invalid WORKFLOW_VM when the option is omitted', () => {
+    expect(() =>
+      resolveWorkflowVmForStart(undefined, { WORKFLOW_VM: 'bogus' })
+    ).toThrow(WorkflowRuntimeError);
   });
 });
 
@@ -170,14 +227,19 @@ describe('getSnapshotThreshold', () => {
   it('defaults to DEFAULT_QUICKJS_SNAPSHOT_THRESHOLD (1000)', () => {
     expect(DEFAULT_QUICKJS_SNAPSHOT_THRESHOLD).toBe(1000);
     expect(getSnapshotThreshold(makeRun())).toBe(1000);
+    expect(isSnapshotThresholdConfigured(makeRun())).toBe(false);
   });
 
   it('WORKFLOW_SNAPSHOT_THRESHOLD=0 explicitly opts out', () => {
     process.env.WORKFLOW_SNAPSHOT_THRESHOLD = '0';
     expect(getSnapshotThreshold(makeRun())).toBe(0);
+    expect(isSnapshotThresholdConfigured(makeRun())).toBe(true);
   });
 
-  it('honors a stamped policy', () => {
+  it('treats a stamped policy as configured', () => {
+    expect(
+      isSnapshotThresholdConfigured(makeRun({ snapshotThreshold: 0 }))
+    ).toBe(true);
     expect(getSnapshotThreshold(makeRun({ snapshotThreshold: 0 }))).toBe(0);
   });
 
@@ -190,6 +252,17 @@ describe('getSnapshotThreshold', () => {
     process.env.WORKFLOW_SNAPSHOT_THRESHOLD = '100';
     expect(getSnapshotThreshold(makeRun({ snapshotThreshold: 5 }))).toBe(5);
     expect(getSnapshotThreshold(makeRun({ snapshotThreshold: 0 }))).toBe(0);
+  });
+
+  it('treats a stamped default as unconfigured (start() stamps it for QuickJS runs)', () => {
+    const run = makeRun({
+      snapshotThreshold: DEFAULT_QUICKJS_SNAPSHOT_THRESHOLD,
+    });
+    expect(isSnapshotThresholdConfigured(run)).toBe(false);
+    process.env.WORKFLOW_SNAPSHOT_THRESHOLD = String(
+      DEFAULT_QUICKJS_SNAPSHOT_THRESHOLD
+    );
+    expect(isSnapshotThresholdConfigured(run)).toBe(true);
   });
 
   it('throws on invalid stamped values', () => {
@@ -249,5 +322,21 @@ describe('getSnapshotThresholdForHandler', () => {
     expect(warnings).toEqual([
       expect.stringContaining('Invalid WORKFLOW_SNAPSHOT_THRESHOLD'),
     ]);
+  });
+});
+
+describe('isUnencryptedSnapshottingAllowed', () => {
+  it('is off unless explicitly enabled', () => {
+    expect(isUnencryptedSnapshottingAllowed({})).toBe(false);
+    expect(
+      isUnencryptedSnapshottingAllowed({
+        WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED: '0',
+      })
+    ).toBe(false);
+    expect(
+      isUnencryptedSnapshottingAllowed({
+        WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED: '1',
+      })
+    ).toBe(true);
   });
 });

@@ -58,6 +58,15 @@ function deriveSpanSelection(
       runId: waitData?.runId,
     };
   }
+  if (resource === 'rate') {
+    if (!selectedSpan.spanId) return null;
+    const rateData = data as { runId?: string } | undefined;
+    return {
+      resource: 'rate',
+      resourceId: selectedSpan.spanId,
+      runId: rateData?.runId,
+    };
+  }
   return null;
 }
 

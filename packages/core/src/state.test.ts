@@ -1,7 +1,7 @@
 import { runInNewContext } from 'node:vm';
 import { produce } from 'immer';
 import { describe, expect, it } from 'vitest';
-import { applyStateOps, diffState, sameState } from './state.js';
+import { applyStateOps, diffState, sameState, shareState } from './state.js';
 
 describe('recorded changes', () => {
   it('records growth at the end of an array as one append and other changes per path', () => {
@@ -267,5 +267,86 @@ describe('key order', () => {
     expect(diffState({ a: 1 }, dict)).toEqual([
       { op: 'set', path: [], value: dict },
     ]);
+  });
+});
+
+describe('sharing a rebuilt value', () => {
+  it('reuses equal items by position even when an earlier item changed and the array grew', () => {
+    const previous = Object.freeze([
+      Object.freeze({ role: 'user', content: Object.freeze(['hello']) }),
+      Object.freeze({ role: 'assistant', content: Object.freeze(['hi']) }),
+    ]);
+    const next = [
+      { role: 'user', content: ['hello'] },
+      { role: 'assistant', content: ['hi', 'edited'] },
+      { role: 'user', content: ['more'] },
+    ];
+    const shared = shareState(previous, next) as typeof next;
+    expect(shared).toBe(next);
+    expect(shared[0]).toBe(previous[0]);
+    expect(shared[1]).not.toBe(previous[1]);
+    expect(shared[1]!.role).toBe('assistant');
+    expect(shared).toStrictEqual([
+      { role: 'user', content: ['hello'] },
+      { role: 'assistant', content: ['hi', 'edited'] },
+      { role: 'user', content: ['more'] },
+    ]);
+  });
+
+  it('returns the previous value when the two are equal', () => {
+    const previous = Object.freeze({ a: Object.freeze([1, 2]), b: 'x' });
+    expect(shareState(previous, { a: [1, 2], b: 'x' })).toBe(previous);
+  });
+
+  it('leaves frozen parts of the new value as they are', () => {
+    const previous = Object.freeze({
+      a: Object.freeze({ n: 1 }),
+      b: Object.freeze({ n: 2 }),
+    });
+    const frozenChanged = Object.freeze({ n: 3 });
+    const next = { a: Object.freeze({ n: 1 }), b: frozenChanged };
+    const shared = shareState(previous, next) as typeof next;
+    expect(shared.a).toBe(previous.a);
+    expect(shared.b).toBe(frozenChanged);
+  });
+
+  it('keeps pinned objects and shares the entries around them', () => {
+    const previous = Object.freeze({
+      log: Object.freeze([
+        Object.freeze({ t: 'a' }),
+        Object.freeze({ t: 'b' }),
+      ]),
+    });
+    const held = { t: 'a' };
+    const next = { log: [held, { t: 'b' }] };
+    const shared = shareState(
+      previous,
+      next,
+      new WeakSet<object>([next, next.log, held])
+    ) as typeof next;
+    expect(shared).toBe(next);
+    expect(shared.log).toBe(next.log);
+    expect(shared.log[0]).toBe(held);
+    expect(shared.log[1]).toBe(previous.log[1]);
+  });
+
+  it('keeps -0 apart from 0', () => {
+    const previous = Object.freeze({ a: 0, list: Object.freeze([0]) });
+    const shared = shareState(previous, { a: -0, list: [-0] }) as {
+      a: number;
+      list: number[];
+    };
+    expect(shared).not.toBe(previous);
+    expect(Object.is(shared.a, -0)).toBe(true);
+    expect(Object.is(shared.list[0], -0)).toBe(true);
+  });
+
+  it('stops at cycles in the new value', () => {
+    const previous = Object.freeze({ items: Object.freeze([1]) });
+    const next: Record<string, unknown> = { items: [1] };
+    next.self = next;
+    const shared = shareState(previous, next) as Record<string, unknown>;
+    expect(shared.items).toBe(previous.items);
+    expect(shared.self).toBe(shared);
   });
 });

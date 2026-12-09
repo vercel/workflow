@@ -17,6 +17,7 @@ import type {
   AnyEventRequest,
   AttributeChange,
   CreateEventParams,
+  DeleteRunDataResult,
   Event,
   EventListResponse,
   EventLogSnapshot,
@@ -42,6 +43,10 @@ import type {
 import {
   ATTRIBUTE_MAX_PER_RUN,
   AttributeValidationError,
+  assertRateLimitKeyAllowed,
+  DeleteRunsDataRequestSchema,
+  decideRateLimit,
+  decideRateWake,
   EVENT_ID_BODY_LENGTH,
   EVENT_ID_PREFIX,
   EventSchema,
@@ -54,16 +59,21 @@ import {
   isChildEntityCreationEventType,
   isHookEventRequiringExistence,
   isLegacySpecVersion,
+  isRateEventType,
   isStartHookId,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
-  RETENTION_ATTRIBUTE,
-  RETENTION_ZERO,
+  MAX_RATE_WAIT_MS,
+  RATE_MAX_LATE_WAKES,
+  rateLimitIntervalUs,
+  rateLimitToleranceUs,
+  readRunRetention,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_LEGACY,
   SPEC_VERSION_MAX_SUPPORTED,
+  SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   StepSchema,
@@ -72,6 +82,7 @@ import {
   TERMINAL_STEP_STATUSES,
   TERMINAL_WORKFLOW_RUN_STATUSES,
   validateAttributeChanges,
+  validateRateLimitCall,
   validateUlidTimestamp,
   WorkflowRunSchema,
 } from '@workflow/world';
@@ -88,6 +99,7 @@ import {
   isNull,
   lt,
   lte,
+  not,
   notExists,
   notInArray,
   or,
@@ -102,9 +114,12 @@ import {
   invocationExpiredError,
 } from './invocation-retention.js';
 import {
+  addPurgeBackstop,
+  purgeRunUserData,
   purgeRunUserDataIfZeroRetention,
   scrubStepWriteIfRunPurged,
 } from './retention.js';
+import { wasSwept } from './retention-sweep.js';
 import { announceRunEvents, type RunEventsFeed } from './run-events.js';
 import {
   notifyRunTerminal,
@@ -119,6 +134,7 @@ import {
   type StartHookDecision,
   startHookConflict,
 } from './start-hook.js';
+import { parseStoredEvent, parseStoredEvents } from './stored-event.js';
 import { compact } from './util.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -229,15 +245,21 @@ function nextSlotId(runId: string): SQL<string> {
 }
 
 /**
- * RETURNING columns of a step write: the step row, and whether its run asked
- * for zero retention (fixed when the run starts), so a write that may land
- * after the run's purge is checked (`scrubStepWriteIfRunPurged`) without a
- * query for every other run.
+ * RETURNING columns of a step write: the step row, and whether its run has
+ * finished. Only a finished run's data can have been deleted (by zero
+ * retention or on demand), so only then is a step write that may land after
+ * the deletion checked (`scrubStepWriteIfRunPurged`), without a query for
+ * every running run. A run that finishes while the step write is still open
+ * cannot have its data deleted under it: the deletion updates the step row,
+ * so it waits for this write to commit and then clears it.
  */
-function stepRowAndRetention(runId: string) {
+function stepRowAndRunFinished(runId: string) {
   return {
     ...getTableColumns(Schema.steps),
-    zeroRetention: sql<boolean>`coalesce((select r.attributes ->> ${RETENTION_ATTRIBUTE} = ${RETENTION_ZERO} from ${Schema.runs} r where r.id = ${runId}), false)`,
+    runFinished: sql<boolean>`coalesce((select r.status in (${sql.join(
+      TERMINAL_WORKFLOW_RUN_STATUSES.map((status) => sql`${status}`),
+      sql`, `
+    )}) from ${Schema.runs} r where r.id = ${runId}), false)`,
   };
 }
 
@@ -458,6 +480,282 @@ async function fencedInsertAttempt(
   }
 }
 
+/**
+ * Records that `runId` is owed an orchestrator delivery
+ * (`workflow_runs.wake_pending`, cleared in queue.ts when one completes), in
+ * the transaction of the event that wakes it: `hook_received`,
+ * `hook_disposed`, `wait_completed`, `step_completed` or `step_failed`.
+ * (`run_started` sets it in its own run update, for a first delivery that
+ * dies after creating its hook or wait.) Called once the run row is locked,
+ * or before the hook, wait or step row is, so the run row is always locked
+ * first, as every other writer of both does.
+ */
+// ---------------------------------------------------------- rate limits
+
+/** What a `rate_created` (or a call reserved again) asks for. */
+interface RateCallRequest {
+  key: string;
+  limit: number;
+  periodMs: number;
+  burst?: number;
+  expiresAt: Date | string;
+  creatorMessageId?: string;
+}
+
+/** The event committed in place of a rate write. */
+interface RateCommit {
+  eventType: 'rate_created' | 'rate_acquired' | 'rate_failed';
+  eventData: Record<string, unknown>;
+}
+
+/**
+ * Reserves one call's slot on its key, under the key row's lock, in the
+ * caller's transaction, and returns the event to commit in place of the
+ * request: `rate_acquired` (the slot is now), `rate_created` with
+ * `acquireAt` (later), or `rate_failed` (past its deadline, nothing
+ * reserved). The same decision as world-local's `decideRateCreated` and the
+ * Vercel World's backend.
+ *
+ * Race-free across runs: the row is inserted (idle) if missing, then locked
+ * `FOR UPDATE` before it is read, and the new `tat` is written before the
+ * transaction commits. Two transactions inserting a new key serialize on its
+ * primary key (the second's insert waits for the first, then does nothing),
+ * and every reservation of a key reads, under the lock, the `tat` the last
+ * one committed. Taken after the run's fence lock, one key per transaction,
+ * so it cannot deadlock against another run's write.
+ */
+async function reserveRateSlot(
+  db: DrizzleLike,
+  scope: string,
+  request: RateCallRequest,
+  // The World's own count of late wakes, for a call reserved again.
+  lateWakes: number,
+  // The committed event's createdAt: an in-place `rate_acquired` is never
+  // after it.
+  createdAt: Date
+): Promise<RateCommit> {
+  const call = {
+    key: request.key,
+    limit: request.limit,
+    periodMs: request.periodMs,
+    ...(request.burst !== undefined &&
+      request.burst > 1 && { burst: request.burst }),
+  };
+  try {
+    // The burst as sent, so a 0 or a fraction is refused rather than read as
+    // no burst.
+    validateRateLimitCall({
+      ...call,
+      ...(request.burst !== undefined && { burst: request.burst }),
+    });
+  } catch (error) {
+    throw new WorkflowWorldError((error as Error).message, { status: 400 });
+  }
+  const requested = new Date(request.expiresAt);
+  if (!Number.isFinite(requested.getTime())) {
+    throw new WorkflowWorldError('rate_created requires expiresAt as a date', {
+      status: 400,
+    });
+  }
+  await db
+    .insert(Schema.rateLimits)
+    .values({ scope, key: call.key, tatUs: null })
+    .onConflictDoNothing();
+  const [row] = await db
+    .select({ tatUs: Schema.rateLimits.tatUs })
+    .from(Schema.rateLimits)
+    .where(
+      and(
+        eq(Schema.rateLimits.scope, scope),
+        eq(Schema.rateLimits.key, call.key)
+      )
+    )
+    .for('update')
+    .limit(1);
+  // The World's clock, read under the lock, not the orchestrator's
+  // `occurredAt`.
+  const nowMs = Date.now();
+  const nowUs = nowMs * 1000;
+  // Capped at 30 days, and recorded capped.
+  const expiresAt = new Date(
+    Math.min(requested.getTime(), nowMs + MAX_RATE_WAIT_MS)
+  );
+  const decision = decideRateLimit({
+    tatUs: row?.tatUs ?? undefined,
+    intervalUs: rateLimitIntervalUs(call),
+    toleranceUs: rateLimitToleranceUs(call),
+    nowUs,
+    deadlineUs: expiresAt.getTime() * 1000,
+  });
+  const recorded = {
+    ...call,
+    expiresAt,
+    ...(lateWakes > 0 && { lateWakes }),
+  };
+  if (decision.status === 'deadline_exceeded') {
+    return {
+      eventType: 'rate_failed',
+      eventData: {
+        ...recorded,
+        reason: 'max_wait',
+        acquireAt: new Date(Math.ceil(decision.wouldAcquireAtUs / 1000)),
+      },
+    };
+  }
+  await db
+    .update(Schema.rateLimits)
+    .set({ tatUs: decision.tatUs })
+    .where(
+      and(
+        eq(Schema.rateLimits.scope, scope),
+        eq(Schema.rateLimits.key, call.key)
+      )
+    );
+  if (decision.acquireAtUs <= nowUs) {
+    // Never after the event's own createdAt: rounded down, and capped.
+    return {
+      eventType: 'rate_acquired',
+      eventData: {
+        ...recorded,
+        acquireAt: new Date(
+          Math.min(Math.floor(decision.acquireAtUs / 1000), createdAt.getTime())
+        ),
+      },
+    };
+  }
+  // Rounded up, so the run never wakes before its slot.
+  return {
+    eventType: 'rate_created',
+    eventData: {
+      ...recorded,
+      acquireAt: new Date(Math.ceil(decision.acquireAtUs / 1000)),
+      ...(request.creatorMessageId !== undefined && {
+        creatorMessageId: request.creatorMessageId,
+      }),
+    },
+  };
+}
+
+/**
+ * Checks a `rate_acquired` against the `rate_created` its `createdSlot`
+ * names and returns what to commit: the recorded `acquireAt` within the
+ * call's grace, or, woken past it, what reserving the call again decided
+ * (see `decideRateWake`). The same checks as world-local's `acquireRate`.
+ */
+async function acquireRateSlot(
+  db: DrizzleLike,
+  scope: string,
+  runId: string,
+  correlationId: string,
+  eventData: { createdSlot?: unknown },
+  createdAt: Date
+): Promise<RateCommit> {
+  const createdSlot = eventData.createdSlot;
+  if (
+    typeof createdSlot !== 'number' ||
+    !Number.isSafeInteger(createdSlot) ||
+    createdSlot < 1
+  ) {
+    throw new WorkflowWorldError(
+      'rate_acquired requires eventData.createdSlot as a positive integer',
+      { status: 400 }
+    );
+  }
+  const createdEventId = slotToEventId(createdSlot);
+  const [row] = await db
+    .select()
+    .from(Schema.events)
+    .where(
+      and(
+        eq(Schema.events.runId, runId),
+        eq(Schema.events.eventId, createdEventId)
+      )
+    )
+    .limit(1);
+  let created: Event | undefined;
+  if (row) created = await parseStoredEvent(db, row);
+  if (
+    created?.eventType !== 'rate_created' ||
+    created.correlationId !== correlationId ||
+    created.eventData.acquireAt === undefined
+  ) {
+    throw new EntityConflictError(
+      `Slot ${createdSlot} does not hold the rate_created of ${correlationId}`
+    );
+  }
+  // Settled: acquired, failed, or reserved again past its grace window
+  // (anything of the call's after it in the log).
+  const [later] = await db
+    .select({ eventId: Schema.events.eventId })
+    .from(Schema.events)
+    .where(
+      and(
+        eq(Schema.events.runId, runId),
+        eq(Schema.events.correlationId, correlationId),
+        gt(Schema.events.eventId, createdEventId)
+      )
+    )
+    .limit(1);
+  if (later) {
+    throw new EntityConflictError(`${correlationId} was already acquired`);
+  }
+  const acquireAt = new Date(created.eventData.acquireAt);
+  const waitMs = acquireAt.getTime() - Date.now();
+  if (waitMs > 0) {
+    throw new TooEarlyError(
+      `Cannot acquire ${correlationId} before ${acquireAt.toISOString()}`,
+      { retryAfter: Math.ceil(waitMs / 1000) }
+    );
+  }
+  const lateWakes = created.eventData.lateWakes ?? 0;
+  const wake = decideRateWake({
+    acquireAt,
+    nowMs: Date.now(),
+    periodMs: created.eventData.periodMs,
+    lateWakes,
+    expiresAt: new Date(created.eventData.expiresAt),
+  });
+  if (wake === 'reserve_again') {
+    // Woken past its grace window: reserved again from what the call
+    // recorded, with one more late wake.
+    return reserveRateSlot(
+      db,
+      scope,
+      created.eventData,
+      Math.min(lateWakes + 1, RATE_MAX_LATE_WAKES),
+      createdAt
+    );
+  }
+  const {
+    creatorMessageId: _creator,
+    lateWakes: _lateWakes,
+    ...call
+  } = created.eventData;
+  if (wake === 'fail') {
+    // Late past its largest grace and past its own deadline: it fails as a
+    // call past its maxWait would, rather than going ahead after it.
+    return {
+      eventType: 'rate_failed',
+      eventData: {
+        ...call,
+        ...(lateWakes > 0 && { lateWakes }),
+        reason: 'max_wait',
+        acquireAt,
+      },
+    };
+  }
+  return { eventType: 'rate_acquired', eventData: { ...call, createdSlot } };
+}
+
+async function markWakePending(db: DrizzleLike, runId: string): Promise<void> {
+  await db
+    .update(Schema.runs)
+    .set({ wakePending: true })
+    .where(
+      and(eq(Schema.runs.runId, runId), eq(Schema.runs.wakePending, false))
+    );
+}
+
 /** Puts back the count a fenced attempt advanced before losing its slot. */
 async function revertFenceAdvance(
   db: DrizzleLike,
@@ -609,10 +907,9 @@ async function reportSkippedSlots(
       )
     )
     .orderBy(Schema.events.eventId);
-  const events = rows.map((row) => {
-    row.eventData ||= row.eventDataJson;
-    return stripEventDataRefs(EventSchema.parse(compact(row)), resolveData);
-  });
+  const events = (await parseStoredEvents(db, rows)).map((event) =>
+    stripEventDataRefs(event, resolveData)
+  );
   return {
     events,
     hasMore: events.length < committedSlot - askedFor - 1,
@@ -677,9 +974,7 @@ async function createHookResume(
       )
       .limit(1);
     if (prior) {
-      const parsed = EventSchema.parse(
-        compact({ ...prior, eventData: prior.eventData ?? prior.eventDataJson })
-      );
+      const parsed = await parseStoredEvent(tx, prior);
       if (
         parsed.eventType !== 'hook_received' ||
         prior.correlationId !== data.correlationId ||
@@ -713,6 +1008,7 @@ async function createHookResume(
     ) {
       throw new HookNotFoundError(data.correlationId);
     }
+    await markWakePending(tx, runId);
     const created = await insertEventRow(tx, {
       runId,
       eventId: await allocateEventId(tx, runId),
@@ -746,16 +1042,8 @@ async function createHookResume(
       )
       .orderBy(Schema.events.eventId)
       .limit(101);
-    const events = rows.slice(0, 100).map((row) =>
-      stripEventDataRefs(
-        EventSchema.parse(
-          compact({
-            ...row,
-            eventData: row.eventData ?? row.eventDataJson,
-          })
-        ),
-        resolveData
-      )
+    const events = (await parseStoredEvents(drizzle, rows.slice(0, 100))).map(
+      (event) => stripEventDataRefs(event, resolveData)
     );
     return {
       ...result,
@@ -804,10 +1092,37 @@ function parseErrorJson(_errorJson: string | null): SerializedData | null {
  * (Uint8Array) on the entity, and any legacy `errorStack` / `errorCode`
  * fields are no longer populated by the current write path.
  */
+/**
+ * The error for an event on a run the retention sweep deleted. The sweep
+ * only deletes terminal runs, so this throws what the same event gets on a
+ * terminal run: `RunExpiredError` for `run_started`, a bare `step_started`
+ * and `hook_received` (the runtime drops the message instead of retrying
+ * it), and `EntityConflictError` for transitions, attributes and anything
+ * that creates a step, hook or wait.
+ */
+function sweptRunError(runId: string, data: AnyEventRequest): Error {
+  const message = `Workflow run "${runId}" was deleted by retention`;
+  if (
+    data.eventType === 'run_started' ||
+    data.eventType === 'hook_received' ||
+    (data.eventType === 'step_started' && !isChildEntityCreationEvent(data))
+  ) {
+    return new RunExpiredError(message);
+  }
+  return new EntityConflictError(message);
+}
+
 function deserializeRunError(run: any): WorkflowRun {
   // Drop any stale legacy-only fields we might still encounter on read, and
-  // the internal `jobPrefix` routing column, which is not part of a run.
-  const { errorStack: _errorStack, jobPrefix: _jobPrefix, ...rest } = run;
+  // the internal `jobPrefix` / `appPrefix` / `wakePending` columns, which are not part of
+  // a run.
+  const {
+    errorStack: _errorStack,
+    jobPrefix: _jobPrefix,
+    appPrefix: _appPrefix,
+    wakePending: _wakePending,
+    ...rest
+  } = run;
   return rest as WorkflowRun;
 }
 
@@ -886,15 +1201,67 @@ function createRunsList(
  * and this World's runner then drives it. Listing every active run in a
  * shared database would hand other apps' runs to this runner on every boot,
  * whatever their `jobPrefix`. The public `runs.list` stays unscoped.
+ *
+ * It also leaves out a running run that is parked: one with an open hook or
+ * a wait that is not yet due, no unfinished step, and no wake stored since
+ * its last completed orchestrator delivery (`wake_pending`). Its next wake is
+ * a hook delivery or wait timer that writes its own event and queues its own
+ * job, so replaying it on every boot only adds load. Every other active run
+ * is listed, including a legacy one, which never sets `wake_pending`.
+ *
+ * A parked run in `inFlightRunIds` is listed too: it has an orchestrator job
+ * a worker holds locked, a delivery that may have been cut off. On a spec 8
+ * run, whose deliveries are not serialized, another delivery of the run that
+ * completed meanwhile cleared `wake_pending` (as does a first delivery that
+ * hands the run to a continuation), so the flag alone would skip the run,
+ * and a dead worker's lock is otherwise released only after Graphile
+ * Worker's 4 hours. `undefined` (the jobs could not be read) skips no run.
  */
 export function createRecoverableRunsList(
   drizzle: Drizzle,
-  jobPrefix: string
+  jobPrefix: string,
+  inFlightRunIds: readonly string[] | undefined
 ): Storage['runs']['list'] {
-  const { runs } = Schema;
+  const { runs, steps, waits, hooks } = Schema;
+  const rowsOf = (table: typeof steps | typeof waits | typeof hooks) =>
+    drizzle.select({ runId: table.runId }).from(table);
+  const openWaits = and(
+    eq(waits.runId, runs.runId),
+    eq(waits.status, 'waiting')
+  );
+  // `and` is typed `SQL | undefined` only because it accepts undefined
+  // arguments; its first argument here is always defined.
+  const parked = and(
+    eq(runs.status, 'running'),
+    inFlightRunIds?.length
+      ? notInArray(runs.runId, [...inFlightRunIds])
+      : undefined,
+    eq(runs.wakePending, false),
+    gt(runs.specVersion, SPEC_VERSION_LEGACY),
+    or(
+      exists(rowsOf(hooks).where(eq(hooks.runId, runs.runId))),
+      exists(rowsOf(waits).where(openWaits))
+    ),
+    notExists(
+      rowsOf(steps).where(
+        and(
+          eq(steps.runId, runs.runId),
+          inArray(steps.status, ['pending', 'running'])
+        )
+      )
+    ),
+    notExists(
+      rowsOf(waits).where(and(openWaits, lte(waits.resumeAt, sql`now()`)))
+    )
+  ) as SQL;
   return createRunsList(
     drizzle,
-    or(eq(runs.jobPrefix, jobPrefix), isNull(runs.jobPrefix))
+    and(
+      or(eq(runs.jobPrefix, jobPrefix), isNull(runs.jobPrefix)),
+      inFlightRunIds === undefined
+        ? undefined
+        : or(isNull(runs.specVersion), not(parked))
+    )
   );
 }
 
@@ -986,6 +1353,86 @@ export function createRunsStorage(
       return ids.map((id) => runsById.get(id) ?? null);
     }) as NonNullable<Storage['runs']['getMany']>,
     list: createRunsList(drizzle),
+
+    /**
+     * Delete the data of many finished runs. See
+     * `Storage['runs'].deleteDataMany`.
+     *
+     * Each finished run is cleared exactly as a zero-retention run is when
+     * it finishes, in its own transaction, which also deletes its VM
+     * snapshot. Reading the status first is race-free: a terminal run never
+     * leaves its terminal state, and a run read as unfinished is left
+     * untouched.
+     */
+    deleteDataMany: (async (request) => {
+      const { runIds } = DeleteRunsDataRequestSchema.parse(request);
+      const rows = await drizzle
+        .select({
+          runId: runs.runId,
+          status: runs.status,
+          expiredAt: runs.expiredAt,
+        })
+        .from(runs)
+        .where(inArray(runs.runId, runIds));
+      const rowsById = new Map(rows.map((row) => [row.runId, row]));
+      const now = new Date();
+
+      const results = await Promise.all(
+        runIds.map(async (runId): Promise<DeleteRunDataResult> => {
+          const row = rowsById.get(runId);
+          if (!row) return { runId, outcome: 'not_found' };
+          if (!isTerminalWorkflowRunStatus(row.status)) {
+            return {
+              runId,
+              outcome: 'skipped',
+              reason: 'run_not_terminal',
+              status: row.status,
+            };
+          }
+          const alreadyDeleted =
+            row.expiredAt !== null && row.expiredAt.getTime() <= now.getTime();
+          try {
+            // Also for an already deleted run: whatever an earlier pass left
+            // behind goes too, and its original `expired_at` is kept.
+            await purgeRunUserData(
+              drizzle,
+              runId,
+              alreadyDeleted && row.expiredAt ? row.expiredAt : now
+            );
+          } catch (cause) {
+            console.error(
+              `[workflow] failed to delete the data of run "${runId}"`,
+              cause
+            );
+            return {
+              runId,
+              outcome: 'failed',
+              code: 'internal_error',
+              retryable: true,
+            };
+          }
+          return {
+            runId,
+            outcome: alreadyDeleted ? 'already_deleted' : 'deleted',
+          };
+        })
+      );
+
+      const count = (outcome: DeleteRunDataResult['outcome']) =>
+        results.filter((result) => result.outcome === outcome).length;
+      return {
+        summary: {
+          requested: runIds.length,
+          deleted: count('deleted'),
+          alreadyDeleted: count('already_deleted'),
+          skipped: count('skipped'),
+          notCreated: count('not_created'),
+          notFound: count('not_found'),
+          failed: count('failed'),
+        },
+        results,
+      };
+    }) as NonNullable<Storage['runs']['deleteDataMany']>,
 
     experimentalSetAttributes: async (
       runId: string,
@@ -1229,14 +1676,41 @@ export function createEventsStorage(
      */
     jobPrefix?: string;
     /**
+     * Stamped on every run this storage creates as its app: the scope of the
+     * retention sweep (`retention-sweep.ts`). `createWorld` passes its base
+     * `jobPrefix`, without the deployment. Omitted, runs are created without
+     * one and the sweep scopes them by `jobPrefix`.
+     */
+    appPrefix?: string;
+    /**
+     * The task of the purge backstop a zero-retention run's terminal write
+     * adds (see `purgeTask` in retention.ts). `createWorld` passes its
+     * `worldPurgeTask`. Omitted, no backstop is added.
+     */
+    purgeTask?: string;
+    /**
      * The live feed behind `events.subscribe`. Omitted, the storage offers
      * no `subscribe`. Writes announce spec 9 runs on it either way.
      */
     runEventsFeed?: RunEventsFeed;
+    /**
+     * What `experimental_rateLimit()` keys are shared within: every run
+     * created with the same scope shares a key's rate. `createWorld` passes
+     * its base `jobPrefix` (without the deployment), so the deployments of
+     * one app share their keys and apps sharing a database do not. Omitted,
+     * every run on the database shares them.
+     */
+    rateLimitScope?: string;
   } = {}
 ): Storage['events'] {
-  const { jobPrefix, runEventsFeed } = options;
-  const events = createUnfencedEventsStorage(drizzle, { jobPrefix });
+  const { jobPrefix, appPrefix, purgeTask, runEventsFeed, rateLimitScope } =
+    options;
+  const events = createUnfencedEventsStorage(drizzle, {
+    jobPrefix,
+    appPrefix,
+    purgeTask,
+    rateLimitScope,
+  });
   const unfencedCreate = events.create as (
     runId: string | null,
     data: AnyEventRequest,
@@ -1247,6 +1721,14 @@ export function createEventsStorage(
     data: AnyEventRequest,
     params?: CreateEventParams
   ): Promise<EventResult> => {
+    // Rate limit calls (spec >= 10): decided in the fenced write's
+    // transaction (see the rate branch of `create` below). Not a request
+    // type, but a client can still send one.
+    if ((data.eventType as string) === 'rate_failed') {
+      throw new WorkflowWorldError('rate_failed is written only by the World', {
+        status: 400,
+      });
+    }
     const result = await createFenced(runId, data, params);
     // Wakes the live feed (see run-events.ts), in any process, of every
     // spec 9 run the write committed an event to. Only a spec 9 run has
@@ -1293,7 +1775,7 @@ export function createEventsStorage(
     // holding the same count only the first through the lock writes
     // anything: the others find the count moved. Only in-band writers take
     // this lock, so out-of-band writes never wait on it.
-    const terminalRuns: string[] = [];
+    const terminalRuns: DeferredTerminal[] = [];
     const result = await drizzle.transaction(async (tx) => {
       const [row] = await tx
         .select({ seqInBand: Schema.eventSlots.seqInBand })
@@ -1311,8 +1793,10 @@ export function createEventsStorage(
       }
       const inTransaction = createUnfencedEventsStorage(tx, {
         jobPrefix,
-        deferTerminalNotify: (terminalRunId) =>
-          terminalRuns.push(terminalRunId),
+        appPrefix,
+        purgeTask,
+        rateLimitScope,
+        deferTerminal: (terminal) => terminalRuns.push(terminal),
       }).create as (
         runId: string | null,
         data: AnyEventRequest,
@@ -1332,8 +1816,16 @@ export function createEventsStorage(
         () => inTransaction(runId, data, params)
       );
     }, SLOT_INSERT_TRANSACTION);
-    for (const terminalRunId of terminalRuns) {
-      await notifyRunTerminal(drizzle, terminalRunId);
+    // The terminal write has committed: purge, then announce, on the pool,
+    // as an unfenced terminal write does (see `DeferredTerminal`).
+    for (const terminal of terminalRuns) {
+      await purgeRunUserDataIfZeroRetention(
+        drizzle,
+        terminal.runId,
+        terminal.attributes,
+        terminal.purgedAt
+      );
+      await notifyRunTerminal(drizzle, terminal.runId);
     }
     return result;
   };
@@ -1414,6 +1906,29 @@ async function readEventLogSnapshot(
 }
 
 /**
+ * A run-terminal transition whose zero-retention purge and `NOTIFY` its
+ * write handed off to run after the commit. A fenced create runs in a
+ * transaction, and neither belongs inside it:
+ * - The purge needs the run's step rows, while the transaction holds the
+ *   event slot its terminal event took. A step outcome settling at the same
+ *   time (a race's loser) takes its step row and then waits for that slot,
+ *   so the two would deadlock, and Postgres would break the deadlock by
+ *   failing the purge while the terminal write committed, leaving the data
+ *   of a run that asked to keep none. After the commit, the slot is free.
+ * - A failed `NOTIFY` (or one that fails at commit) would fail the write
+ *   itself.
+ * Run in that order, the purge before the announcement, as an unfenced
+ * terminal write runs them. Only in memory, the purge would be lost to a
+ * process that stops after the commit; the backstop job the terminal
+ * transaction adds runs it then (see `purgeTask` in retention.ts).
+ */
+type DeferredTerminal = {
+  runId: string;
+  attributes: Record<string, string> | undefined;
+  purgedAt: Date;
+};
+
+/**
  * The events storage without the fence, on the pool or, for a fenced
  * in-band create, on that create's transaction (nested transactions inside
  * become savepoints).
@@ -1423,15 +1938,18 @@ function createUnfencedEventsStorage(
   options: {
     /** See `createEventsStorage`. */
     jobPrefix?: string;
-    /**
-     * Takes the run-terminal `NOTIFY` off this handle. A fenced create runs
-     * in a transaction, where a failed `NOTIFY` (or one that fails at commit)
-     * would fail the write itself; it announces after the commit instead.
-     */
-    deferTerminalNotify?: (runId: string) => void;
+    /** See `createEventsStorage`. */
+    appPrefix?: string;
+    /** See `createEventsStorage`. */
+    purgeTask?: string;
+    /** See `DeferredTerminal`. */
+    deferTerminal?: (terminal: DeferredTerminal) => void;
+    /** See `createEventsStorage`. */
+    rateLimitScope?: string;
   } = {}
 ): Storage['events'] {
-  const { jobPrefix } = options;
+  const { jobPrefix, appPrefix, purgeTask } = options;
+  const rateLimitScope = options.rateLimitScope ?? '';
   const hookRetentionLimitMs = getHookRetentionLimitMs();
   const ulid = monotonicFactory();
   const { events } = Schema;
@@ -1678,6 +2196,15 @@ function createUnfencedEventsStorage(
             const { deploymentId, workflowName } = runInputData;
             let startHookDecision: StartHookDecision | undefined;
             const createdRun = await drizzle.transaction(async (tx) => {
+              // A run the retention sweep deleted is not created again: its
+              // queued start may outlive it. Read after the run was found
+              // missing, so a sweep that deleted it has committed its
+              // tombstone too. The run reads as not found below. (A direct
+              // `run_created` does not check: `start()` mints a new run id
+              // for it, and checking would add a query to every start.)
+              if (await wasSwept(tx, effectiveRunId)) {
+                return undefined;
+              }
               // The queued copy of an atomic start admits its candidate here
               // when it beats the direct `run_created`; both reach the one
               // decision recorded for the candidate.
@@ -1713,6 +2240,7 @@ function createUnfencedEventsStorage(
                   encryptionPublicKey: runInputData.encryptionPublicKey,
                   dynamicWorkflowCode: runInputData.dynamicWorkflowCode,
                   jobPrefix,
+                  appPrefix,
                   startHook:
                     startHook && runStartHook(effectiveRunId, startHook),
                   status: 'pending',
@@ -1771,6 +2299,14 @@ function createUnfencedEventsStorage(
               currentRun = runValue ?? null;
             }
           }
+        }
+
+        // A run the retention sweep deleted was terminal, and is refused as
+        // a terminal run is: without its row, nothing below would stop a
+        // late message from creating a step, hook or wait for it, or a
+        // step from starting. Only a missing run pays for the check.
+        if (!currentRun && (await wasSwept(drizzle, effectiveRunId))) {
+          throw sweptRunError(effectiveRunId, data);
         }
       }
 
@@ -1835,22 +2371,28 @@ function createUnfencedEventsStorage(
           data.eventType === 'run_cancelled' &&
           currentRun.status === 'cancelled'
         ) {
-          // Get full run for return value
-          const [fullRun] = await drizzle
-            .select()
-            .from(Schema.runs)
-            .where(eq(Schema.runs.runId, effectiveRunId))
-            .limit(1);
-
-          // Create the event (still record it)
-          const value = await insertEventRow(drizzle, {
-            runId: effectiveRunId,
-            eventId: await getEventId(),
-            correlationId: data.correlationId,
-            eventType: data.eventType,
-            eventData: 'eventData' in data ? data.eventData : undefined,
-            specVersion: effectiveSpecVersion,
-          });
+          // The event is recorded under the run's row lock, held until it
+          // commits: the retention sweep, which deletes a finished run with
+          // its events, skips a run whose row is locked, and a cancel that
+          // waits for a sweep finds no run once it commits. Without the lock
+          // the event could commit after the sweep deleted the run's events.
+          const { fullRun, value } = await drizzle.transaction(async (tx) => {
+            const [fullRun] = await tx
+              .select()
+              .from(Schema.runs)
+              .where(eq(Schema.runs.runId, effectiveRunId))
+              .for('share');
+            if (!fullRun) throw sweptRunError(effectiveRunId, data);
+            const value = await insertEventRow(tx, {
+              runId: effectiveRunId,
+              eventId: await getEventId(tx),
+              correlationId: data.correlationId,
+              eventType: data.eventType,
+              eventData: 'eventData' in data ? data.eventData : undefined,
+              specVersion: effectiveSpecVersion,
+            });
+            return { fullRun, value };
+          }, SLOT_INSERT_TRANSACTION);
 
           if (!value) {
             throw new EntityConflictError(
@@ -1866,7 +2408,7 @@ function createUnfencedEventsStorage(
           const resolveData = params?.resolveData ?? 'all';
           return {
             event: stripEventDataRefs(parsed, resolveData),
-            run: fullRun ? deserializeRunError(compact(fullRun)) : undefined,
+            run: deserializeRunError(compact(fullRun)),
           };
         }
 
@@ -1902,6 +2444,40 @@ function createUnfencedEventsStorage(
         }
       }
 
+      // Rate limit calls (spec >= 10): below the in-band fence (a fenced
+      // write took the run's slots lock before getting here) and the
+      // terminal-run checks above, so a write either refuses reserves
+      // nothing. See `rateLimits` on `WorldCapabilities` for the contract.
+      if (isRateEventType(data.eventType)) {
+        if ((currentRun?.specVersion ?? 0) < SPEC_VERSION_RATE_LIMITS) {
+          throw new WorkflowWorldError(
+            `${data.eventType} can only be written to a run stamped at spec version ${SPEC_VERSION_RATE_LIMITS} or later`,
+            { status: 400 }
+          );
+        }
+        if (params?.inBand !== true) {
+          throw new WorkflowWorldError(
+            `${data.eventType} is written only by the run's orchestrator (in-band)`,
+            { status: 400 }
+          );
+        }
+      }
+
+      // A single-orchestrator run's waits are completed only by its
+      // orchestrator, which runs ahead of far-off waits on that assumption;
+      // an out-of-band completion could land below its speculative writes.
+      // Waking the run asks the orchestrator to write it instead.
+      if (
+        data.eventType === 'wait_completed' &&
+        params?.inBand !== true &&
+        (currentRun?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR
+      ) {
+        throw new WorkflowWorldError(
+          "On a single-orchestrator run, wait_completed is written only by the run's orchestrator. Wake the run instead; its orchestrator completes the wait.",
+          { status: 409, code: 'wait-completion-in-band-only' }
+        );
+      }
+
       // Step-related event validation (ordering and terminal state)
       // Fetch status + startedAt so we can reuse for step_started (avoid double read)
       // Skip validation for step_completed/step_failed - use conditional UPDATE instead
@@ -1926,6 +2502,11 @@ function createUnfencedEventsStorage(
         // Event ordering: step must exist before these events, except on the
         // lazy-start path, where step_started creates the step itself.
         if (!validatedStep && !lazyStepStart) {
+          // Retention deletes a run's steps with it; `step_retrying` skips
+          // the run check above, so it learns of the sweep here.
+          if (await wasSwept(drizzle, effectiveRunId)) {
+            throw sweptRunError(effectiveRunId, data);
+          }
           throw new WorkflowWorldError(
             `Step "${data.correlationId}" not found`
           );
@@ -2110,6 +2691,7 @@ function createUnfencedEventsStorage(
               encryptionPublicKey: eventData.encryptionPublicKey,
               dynamicWorkflowCode: eventData.dynamicWorkflowCode,
               jobPrefix,
+              appPrefix,
               startHook: startHook && runStartHook(effectiveRunId, startHook),
               status: 'pending',
             })
@@ -2295,6 +2877,7 @@ function createUnfencedEventsStorage(
               status: 'running',
               startedAt: now,
               updatedAt: now,
+              wakePending: true,
             })
             .where(
               and(
@@ -2361,6 +2944,14 @@ function createUnfencedEventsStorage(
             .returning();
           if (runValue) {
             run = deserializeRunError(compact(runValue));
+            // The purge of a zero-retention run runs after this commits;
+            // its backstop commits with it (see `purgeTask`).
+            if (
+              purgeTask !== undefined &&
+              readRunRetention(runValue.attributes ?? undefined).mode === 'none'
+            ) {
+              await addPurgeBackstop(tx, purgeTask, effectiveRunId);
+            }
           } else {
             const [existing] = await tx
               .select({ status: Schema.runs.status })
@@ -2667,8 +3258,9 @@ function createUnfencedEventsStorage(
                 error: data.eventData.error as SerializedData,
                 completedAt: now,
               };
-        let zeroRetention = false;
+        let runFinished = false;
         value = await drizzle.transaction(async (tx) => {
+          await markWakePending(tx, effectiveRunId);
           const [stepValue] = await tx
             .update(Schema.steps)
             .set(terminalSet)
@@ -2679,11 +3271,11 @@ function createUnfencedEventsStorage(
                 notInArray(Schema.steps.status, terminalStepStatuses)
               )
             )
-            .returning(stepRowAndRetention(effectiveRunId));
+            .returning(stepRowAndRunFinished(effectiveRunId));
 
           if (stepValue) {
-            const { zeroRetention: zero, ...row } = stepValue;
-            zeroRetention = zero;
+            const { runFinished: finished, ...row } = stepValue;
+            runFinished = finished;
             step = deserializeStepError(compact(row));
           } else {
             // Step not updated - check if it exists and why
@@ -2698,6 +3290,10 @@ function createUnfencedEventsStorage(
               )
               .limit(1);
             if (!existing) {
+              // Retention deletes a run's steps with it.
+              if (await wasSwept(tx, effectiveRunId)) {
+                throw sweptRunError(effectiveRunId, data);
+              }
               throw new WorkflowWorldError(
                 `Step "${data.correlationId}" not found`
               );
@@ -2726,7 +3322,7 @@ function createUnfencedEventsStorage(
           eventId = eventValue.eventId;
           return { createdAt: eventValue.createdAt };
         }, SLOT_INSERT_TRANSACTION);
-        if (zeroRetention)
+        if (runFinished)
           await scrubStepWriteIfRunPurged(
             drizzle,
             effectiveRunId,
@@ -2746,7 +3342,7 @@ function createUnfencedEventsStorage(
         // One transaction with its event, as step_started does: a step put
         // back to pending without its step_retrying would retry with no
         // record of the failed attempt in the log.
-        let zeroRetention = false;
+        let runFinished = false;
         value = await drizzle.transaction(async (tx) => {
           const [stepValue] = await tx
             .update(Schema.steps)
@@ -2762,10 +3358,10 @@ function createUnfencedEventsStorage(
                 notInArray(Schema.steps.status, terminalStepStatuses)
               )
             )
-            .returning(stepRowAndRetention(effectiveRunId));
+            .returning(stepRowAndRunFinished(effectiveRunId));
           if (stepValue) {
-            const { zeroRetention: zero, ...row } = stepValue;
-            zeroRetention = zero;
+            const { runFinished: finished, ...row } = stepValue;
+            runFinished = finished;
             step = deserializeStepError(compact(row));
           } else {
             // Step not updated - check if it exists and why
@@ -2780,6 +3376,10 @@ function createUnfencedEventsStorage(
               )
               .limit(1);
             if (!existing) {
+              // Retention deletes a run's steps with it.
+              if (await wasSwept(tx, effectiveRunId)) {
+                throw sweptRunError(effectiveRunId, data);
+              }
               throw new WorkflowWorldError(
                 `Step "${data.correlationId}" not found`
               );
@@ -2792,7 +3392,7 @@ function createUnfencedEventsStorage(
           }
           return insertOwnEvent(tx);
         }, SLOT_INSERT_TRANSACTION);
-        if (zeroRetention)
+        if (runFinished)
           await scrubStepWriteIfRunPurged(
             drizzle,
             effectiveRunId,
@@ -2894,7 +3494,7 @@ function createUnfencedEventsStorage(
                   isSystem: eventData.isSystem ?? false,
                   // Every Hook claims its token: the claim index, not the
                   // read above, decides between concurrent creations
-                  // (another run's Hook, or a `start({ experimental_hook })` admission).
+                  // (another run's Hook, or a `start({ hook })` admission).
                   claimsToken: true,
                 })
                 // Only a duplicate of this same hook (its id) is skipped;
@@ -3139,6 +3739,7 @@ function createUnfencedEventsStorage(
                   };
                 }
                 if (victimRunning) {
+                  await markWakePending(tx, victim.runId);
                   const disposed = await insertEventRow(tx, {
                     runId: victim.runId,
                     eventId: await allocateEventId(tx, victim.runId),
@@ -3344,6 +3945,7 @@ function createUnfencedEventsStorage(
       if (data.eventType === 'hook_disposed' && data.correlationId) {
         const disposedHookId = data.correlationId;
         value = await drizzle.transaction(async (tx) => {
+          await markWakePending(tx, effectiveRunId);
           const [deleted] = await tx
             .delete(Schema.hooks)
             .where(eq(Schema.hooks.hookId, disposedHookId))
@@ -3441,6 +4043,7 @@ function createUnfencedEventsStorage(
               throw new HookNotFoundError(data.correlationId);
             }
           }
+          await markWakePending(tx, effectiveRunId);
 
           // Allocate the position only after the row locks are acquired,
           // matching step_started's ordering guarantee: a writer blocked
@@ -3461,6 +4064,119 @@ function createUnfencedEventsStorage(
             );
           }
           eventId = eventValue.eventId;
+          return { createdAt: eventValue.createdAt };
+        }, SLOT_INSERT_TRANSACTION);
+      }
+
+      // Rate limit calls: reserve the call's slot on its key and commit what
+      // that decided IN PLACE of the request, in one transaction with the
+      // event (the fenced write's, which holds the run's slots lock). A
+      // refused or failed write reserves nothing.
+      let rateCommittedType: RateCommit['eventType'] | undefined;
+      if (
+        data.eventType === 'rate_created' ||
+        data.eventType === 'rate_acquired'
+      ) {
+        const correlationId = data.correlationId;
+        const rateEventData = (data as { eventData: Record<string, unknown> })
+          .eventData;
+        const occurredAt =
+          params?.occurredAt !== undefined &&
+          !Number.isNaN(+new Date(params.occurredAt))
+            ? new Date(params.occurredAt)
+            : undefined;
+        value = await drizzle.transaction(async (tx) => {
+          // The run row's lock, as a terminal transition takes it, so a run
+          // cancelled out of band in the meantime reserves nothing for a
+          // late wake (a `rate_created` on a finished run is already
+          // refused as a new entity, above).
+          const [runRow] = await tx
+            .select({
+              status: Schema.runs.status,
+              // The transaction's `now()`, the createdAt of an event it
+              // inserts without an `occurredAt`.
+              dbNow: sql<Date | string>`now()`,
+            })
+            .from(Schema.runs)
+            .where(eq(Schema.runs.runId, effectiveRunId))
+            .for('update')
+            .limit(1);
+          if (!runRow) throw new WorkflowRunNotFoundError(effectiveRunId);
+          // The committed event's createdAt: an in-band write is stored at
+          // its `occurredAt` (see `fencedInsertAttempt`), otherwise at the
+          // transaction's `now()`.
+          const createdAt = occurredAt ?? new Date(runRow.dbNow);
+          if (isTerminalWorkflowRunStatus(runRow.status)) {
+            throw new EntityConflictError(
+              data.eventType === 'rate_acquired'
+                ? `Cannot acquire a rate limit slot on run in terminal state "${runRow.status}"`
+                : `Cannot create new entities on run in terminal state "${runRow.status}"`
+            );
+          }
+          let committed: RateCommit;
+          if (data.eventType === 'rate_created') {
+            // One call is one rate_created request: a second for the same
+            // id would reserve another slot for a call already decided.
+            const [existing] = await tx
+              .select({ eventId: events.eventId })
+              .from(events)
+              .where(
+                and(
+                  eq(events.runId, effectiveRunId),
+                  eq(events.correlationId, correlationId)
+                )
+              )
+              .limit(1);
+            if (existing) {
+              throw new EntityConflictError(
+                `Rate limit call "${correlationId}" already exists`
+              );
+            }
+            // The reserved `$` namespace, checked on the request only: a
+            // call reserved again was checked when it was made.
+            try {
+              assertRateLimitKeyAllowed(
+                rateEventData.key as string,
+                rateEventData.allowReservedKey as boolean | undefined
+              );
+            } catch (error) {
+              throw new WorkflowWorldError((error as Error).message, {
+                status: 400,
+              });
+            }
+            committed = await reserveRateSlot(
+              tx,
+              rateLimitScope,
+              rateEventData as unknown as RateCallRequest,
+              0,
+              createdAt
+            );
+          } else {
+            committed = await acquireRateSlot(
+              tx,
+              rateLimitScope,
+              effectiveRunId,
+              correlationId,
+              rateEventData,
+              createdAt
+            );
+          }
+          const eventValue = await insertEventRow(tx, {
+            runId: effectiveRunId,
+            eventId: await getEventId(tx),
+            correlationId,
+            eventType: committed.eventType,
+            eventData: committed.eventData,
+            specVersion: effectiveSpecVersion,
+          });
+          if (!eventValue) {
+            throw new EntityConflictError(
+              `${data.eventType} for run "${effectiveRunId}" could not be created`
+            );
+          }
+          eventId = eventValue.eventId;
+          storedEventData = committed.eventData;
+          rateCommittedType = committed.eventType;
           return { createdAt: eventValue.createdAt };
         }, SLOT_INSERT_TRANSACTION);
       }
@@ -3551,6 +4267,7 @@ function createUnfencedEventsStorage(
       if (data.eventType === 'wait_completed') {
         const waitId = `${effectiveRunId}-${data.correlationId}`;
         value = await drizzle.transaction(async (tx) => {
+          await markWakePending(tx, effectiveRunId);
           let [waitValue] = await tx
             .update(Schema.waits)
             .set({
@@ -3725,6 +4442,10 @@ function createUnfencedEventsStorage(
         ...(storedEventData !== undefined
           ? { eventData: storedEventData }
           : {}),
+        // What a rate write committed in place of the request.
+        ...(rateCommittedType !== undefined
+          ? { eventType: rateCommittedType }
+          : {}),
       };
       // Strip eventData leaked by ...data spread for run_started events.
       // The eventData (run input for resilient start) belongs on
@@ -3772,11 +4493,9 @@ function createUnfencedEventsStorage(
           .from(Schema.events)
           .where(eq(Schema.events.runId, effectiveRunId))
           .orderBy(Schema.events.eventId);
-        const data = eventRows.map((e) => {
-          e.eventData ||= e.eventDataJson;
-          const parsed = EventSchema.parse(compact(e));
-          return stripEventDataRefs(parsed, resolveData);
-        });
+        const data = (await parseStoredEvents(drizzle, eventRows)).map(
+          (event) => stripEventDataRefs(event, resolveData)
+        );
         eventPage = {
           data,
           cursor: data.at(-1)?.eventId ?? null,
@@ -3805,10 +4524,9 @@ function createUnfencedEventsStorage(
           .orderBy(Schema.events.eventId)
           .limit(limit + 1);
         const page = deltaRows.slice(0, limit);
-        const data = page.map((e) => {
-          e.eventData ||= e.eventDataJson;
-          return stripEventDataRefs(EventSchema.parse(compact(e)), resolveData);
-        });
+        const data = (await parseStoredEvents(drizzle, page)).map((event) =>
+          stripEventDataRefs(event, resolveData)
+        );
         eventPage = {
           data,
           cursor: data.at(-1)?.eventId ?? null,
@@ -3834,15 +4552,23 @@ function createUnfencedEventsStorage(
         // of catching the output on its way out. `run` is only set on the
         // writer that won the conditional terminal UPDATE, so this fires once
         // per run rather than on every idempotent retry.
-        await purgeRunUserDataIfZeroRetention(
-          drizzle,
-          effectiveRunId,
-          run.attributes,
-          now
-        );
-        if (options.deferTerminalNotify) {
-          options.deferTerminalNotify(effectiveRunId);
+        //
+        // A fenced write is still inside its transaction here, so it hands
+        // both to its caller, which runs them after the commit (see
+        // `DeferredTerminal`).
+        if (options.deferTerminal) {
+          options.deferTerminal({
+            runId: effectiveRunId,
+            attributes: run.attributes,
+            purgedAt: now,
+          });
         } else {
+          await purgeRunUserDataIfZeroRetention(
+            drizzle,
+            effectiveRunId,
+            run.attributes,
+            now
+          );
           await notifyRunTerminal(drizzle, effectiveRunId);
         }
       }
@@ -3880,10 +4606,11 @@ function createUnfencedEventsStorage(
         throw new WorkflowWorldError(`Event not found: ${eventId}`);
       }
 
-      value.eventData ||= value.eventDataJson;
-      const parsed = EventSchema.parse(compact(value));
       const resolveData = params?.resolveData ?? 'all';
-      return stripEventDataRefs(parsed, resolveData);
+      return stripEventDataRefs(
+        await parseStoredEvent(drizzle, value),
+        resolveData
+      );
     },
     async list(params: ListEventsParams): Promise<EventListResponse> {
       const limit = params.pagination?.limit ?? getMaxEventsPerRun();
@@ -3915,9 +4642,7 @@ function createUnfencedEventsStorage(
           .limit(pageLimit + 1);
         const page = rows.slice(0, pageLimit);
 
-        for (const row of page) {
-          row.eventData ||= row.eventDataJson;
-          const event = EventSchema.parse(compact(row));
+        for (const event of await parseStoredEvents(drizzle, page)) {
           data.push(stripEventDataRefs(event, resolveData));
         }
 
@@ -3965,11 +4690,9 @@ function createUnfencedEventsStorage(
 
       const resolveData = params?.resolveData ?? 'all';
       return {
-        data: values.map((v) => {
-          v.eventData ||= v.eventDataJson;
-          const parsed = EventSchema.parse(compact(v));
-          return stripEventDataRefs(parsed, resolveData);
-        }),
+        data: (await parseStoredEvents(drizzle, values)).map((event) =>
+          stripEventDataRefs(event, resolveData)
+        ),
         cursor: values.at(-1)?.eventId ?? null,
         hasMore: all.length > limit,
       };

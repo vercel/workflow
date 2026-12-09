@@ -88,18 +88,18 @@ export const WorkflowExecutionMode = SemanticConvention<'replay' | 'retained'>(
  */
 export const WorkflowDynamic = SemanticConvention<boolean>('workflow.dynamic');
 
-/** Set on a `start()` that reserves a Hook token (`start({ experimental_hook })`). */
+/** Set on a `start()` that reserves a Hook token (`start({ hook })`). */
 export const WorkflowStartHook = SemanticConvention<boolean>(
   'workflow.start_hook'
 );
 
-/** The absolute retention a `start({ experimental_hook })` asked for, ISO 8601. */
+/** The absolute retention a `start({ hook })` asked for, ISO 8601. */
 export const WorkflowStartHookRetentionUntil = SemanticConvention<string>(
   'workflow.start_hook.retention_until'
 );
 
 /**
- * How a `start({ experimental_hook })` ended: `accepted` (the candidate is the token's
+ * How a `start({ hook })` ended: `accepted` (the candidate is the token's
  * owner), `rejected` (another run owns it; no run was created), `uncertain`
  * (queueing or admission could not be confirmed: `WorkflowStartError`), or
  * `failed` (a deterministic World answer or contract error).
@@ -108,13 +108,13 @@ export const WorkflowStartHookOutcome = SemanticConvention<
   'accepted' | 'rejected' | 'uncertain' | 'failed'
 >('workflow.start_hook.outcome');
 
-/** The run that owns the token, on a `rejected` `start({ experimental_hook })`. */
+/** The run that owns the token, on a `rejected` `start({ hook })`. */
 export const WorkflowStartHookConflictingRunId = SemanticConvention<string>(
   'workflow.start_hook.conflicting_run_id'
 );
 
 /**
- * Why the World refused a `start({ experimental_hook })` request it will never admit
+ * Why the World refused a `start({ hook })` request it will never admit
  * (`WorkflowWorldError.reason`): `invalid`, `expired`, `token_mismatch`,
  * `ordinary_run` or `disabled`. `disabled` also marks an answer given while
  * admission was switched off.
@@ -125,7 +125,7 @@ export const WorkflowStartHookRejectionReason = SemanticConvention<string>(
 
 /**
  * The error code (or, without one, the error name) a `failed` or `uncertain`
- * `start({ experimental_hook })` ended on. `WORLD_CONTRACT_ERROR` marks a World answer
+ * `start({ hook })` ended on. `WORLD_CONTRACT_ERROR` marks a World answer
  * that broke the admission contract, such as a refusal naming no owner;
  * `WorkflowStartError:queue` and `WorkflowStartError:admission` mark the
  * stage an `uncertain` start could not confirm.
@@ -135,7 +135,7 @@ export const WorkflowStartHookErrorCode = SemanticConvention<string>(
 );
 
 /**
- * How many times `start({ experimental_hook })` re-posted its candidate's `run_created`
+ * How many times `start({ hook })` re-posted its candidate's `run_created`
  * to confirm an uncertain admission in place. `0` when the first answer
  * settled it.
  */
@@ -144,7 +144,7 @@ export const WorkflowStartHookConfirmAttempts = SemanticConvention<number>(
 );
 
 /**
- * Set when publishing a `start({ experimental_hook })` candidate's queue message failed
+ * Set when publishing a `start({ hook })` candidate's queue message failed
  * without a permanent answer. An `accepted` outcome alongside it means the
  * message was published again after admission.
  */
@@ -218,7 +218,7 @@ export const WorkflowParkedEventType = SemanticConvention<string>(
 );
 
 /**
- * Payloads resumed into the run's start Hook (`start(workflow, args, { experimental_hook
+ * Payloads resumed into the run's start Hook (`start(workflow, args, { hook
  * })`) that the workflow had not opened with `createHook` when the replay
  * stopped. Counted apart from {@link WorkflowParkedEventsCount}: the workflow
  * may claim them later, or never (a start token used only as an idempotency
@@ -322,6 +322,31 @@ export const WorkflowTraceMode = SemanticConvention<'linked' | 'continuous'>(
 /** Whether this workflow invocation is using the turbo first-delivery path */
 export const WorkflowTurbo = SemanticConvention<boolean>('workflow.turbo');
 
+/**
+ * Whether this delivery is a start Hook candidate's first delivery, which
+ * writes `run_started` before loading the log
+ */
+export const WorkflowStartHookFirstDelivery = SemanticConvention<boolean>(
+  'workflow.start_hook.first_delivery'
+);
+
+/**
+ * Why a start Hook candidate's first delivery fell back to a full load: its
+ * `run_started` was refused by the in-band fence (`fence`) or with a conflict,
+ * which does not say whether the run finished (`conflict`), or the write's
+ * skipped-slot report stopped short or left a hole (`report`)
+ */
+export const WorkflowStartHookFirstDeliveryFallback = SemanticConvention<
+  'fence' | 'conflict' | 'report'
+>('workflow.start_hook.first_delivery.fallback');
+
+/**
+ * A start Hook candidate's first delivery acknowledged its message without
+ * loading the log, because its `run_started` found the run already ended
+ */
+export const WorkflowStartHookFirstDeliveryRunEnded =
+  SemanticConvention<boolean>('workflow.start_hook.first_delivery.run_ended');
+
 /** The delivery found nothing new since the last consumed position. */
 export const WorkflowNoopDelivery = SemanticConvention<boolean>(
   'workflow.noop_delivery'
@@ -349,6 +374,14 @@ export const WorkflowLingerStepMs = SemanticConvention<number>(
 /** Time this delivery lingered for open hooks, in milliseconds. */
 export const WorkflowLingerHookMs = SemanticConvention<number>(
   'workflow.linger.hook_ms'
+);
+
+/**
+ * The delivery's wake named an event above the last consumed position
+ * (`wakeEventId`), so it skipped the tail read that decides a no-op delivery.
+ */
+export const WorkflowNoopCheckSkipped = SemanticConvention<boolean>(
+  'workflow.noop_check_skipped'
 );
 
 /** The in-band fence refused this orchestrator delivery's write. */

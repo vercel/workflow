@@ -878,7 +878,7 @@ export async function POST() {
     expect(m.report('send.ts').changed).toBe(false);
     const markdown = renderMarkdown(m.reports);
     expect(markdown).toContain(
-      "call `start(myFn, [{ name: 'app/thing', data }])` from `workflow/api`, importing `myFn` from `functions.ts`, and pass `{ experimental_hook: { token } }`"
+      "call `start(myFn, [{ name: 'app/thing', data }])` from `workflow/api`, importing `myFn` from `functions.ts`, and pass `{ hook: { token } }`"
     );
     expect(markdown).toContain(
       '`app/approved` resumed a waiting `myFn` run: call `resumeHook(token, event)` from `workflow/api`, where `event` is the object you sent and the token is `` `app/approved:myFn:${event.data.id}` ``.'

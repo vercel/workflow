@@ -64,7 +64,7 @@ There's no automated migration skill for Cloudflare specifically, but the mappin
 | `step.waitForEvent` | `createHook()` / `createWebhook()` |
 | Per-step `retries` config (`limit`, `delay`, `backoff`) | `maxRetries` caps attempts; any backoff curve via [`RetryableError`](/docs/api-reference/workflow/retryable-error)'s `retryAfter` derived from [`getStepMetadata().attempt`](/docs/api-reference/workflow/get-step-metadata); `FatalError` stops retries. See [Errors & Retrying](/docs/foundations/errors-and-retries#advanced-example) |
 | `env.MY_WORKFLOW.create(...)` binding | `start(workflow, [args])` from your app |
-| Custom instance `id` on `create({ id })` | `start(workflow, args, { experimental_hook: { token } })`; a duplicate start throws `HookConflictError` naming the owner. See [Run idempotency](/docs/foundations/idempotency#run-idempotency) |
+| Custom instance `id` on `create({ id })` | `start(workflow, args, { hook: { token } })`; a duplicate start throws `HookConflictError` naming the owner. See [Run idempotency](/docs/foundations/idempotency#run-idempotency) |
 | `instance.sendEvent({ type, payload })` | `resumeHook(token, payload)` for a `createHook({ token })` in the workflow |
 | `instance.terminate()` | `run.cancel({ cancelReason })` |
 
