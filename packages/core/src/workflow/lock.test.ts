@@ -117,7 +117,18 @@ describe('createLock', () => {
     ],
     ['k', { concurrency: 0 }, /concurrency/],
     ['k', { concurrency: 1.5 }, /concurrency/],
-    ['k', { concurrency: Number.NaN }, /at least 1/],
+    ['k', { concurrency: Number.NaN }, /at least 1, got NaN$/],
+    ['k', { concurrency: Number.POSITIVE_INFINITY }, /got Infinity$/],
+    // Only an absent concurrency takes the default.
+    ['k', { concurrency: null }, /at least 1, got null$/],
+    ['k', { concurrency: '2' }, /at least 1, got "2"$/],
+    ['x\ud800y', undefined, /well-formed UTF-16/],
+    [
+      'k',
+      { concurrency: 2, priority: 5 },
+      /unknown option "priority"\. The options are concurrency and lease\./,
+    ],
+    ['k', { lease: Number.NaN }, /invalid lease NaN\./],
     ['k', { lease: MIN_LOCK_LEASE_MS - 1 }, /1 minute to 7 days/],
     ['k', { lease: MAX_LOCK_LEASE_MS + 1 }, /1 minute to 7 days/],
     ['k', { lease: 'soon' }, /invalid lease/],
@@ -127,11 +138,7 @@ describe('createLock', () => {
   ])('refuses %o %o', async (key, options, message) => {
     const { lock, ctx } = lockFor([]);
     await expect(lock(key, options as never)).rejects.toThrow(message);
-    if (
-      options !== undefined &&
-      typeof options === 'object' &&
-      'lease' in options
-    ) {
+    if (options !== undefined && typeof options === 'object') {
       await expect(lock(key, options as never)).rejects.toBeInstanceOf(
         RangeError
       );
@@ -160,6 +167,16 @@ describe('createLock', () => {
     expect(ctx.invocationsQueue.get(CID)).toMatchObject({
       concurrency: 5,
       leaseTtlMs: 600_000,
+    });
+  });
+
+  it('takes the defaults for options given as undefined', async () => {
+    const { lock, ctx } = lockFor([]);
+    void lock('stripe', { concurrency: undefined, lease: undefined });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(ctx.invocationsQueue.get(CID)).toMatchObject({
+      concurrency: 1,
+      leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
     });
   });
 
