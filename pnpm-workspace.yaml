@@ -73,8 +73,8 @@ overrides:
   # `@vercel/static-config` pins `ajv` 8.6.3, which is affected by
   # GHSA-2g4f-4pwh-qvx6 (ReDoS with `$data`).
   'ajv@>=8.0.0 <8.18.0': 8.20.0
-  # miniflare pins sharp 0.35.4 (GHSA-wq5f-xc86-pv6w); 0.35.5 is the patched release.
-  'miniflare>sharp': 0.35.5
+  # sharp before 0.35.5 has GHSA-wq5f-xc86-pv6w (miniflare pins 0.35.4).
+  'sharp@>=0.35.0 <0.35.5': 0.35.5
   # These packages list `@sveltejs/kit` as an optional peer for their SvelteKit
   # entry points, which the docs site and the SWC playground never load. Two of
   # the peer ranges stop at Kit 2, so pnpm would otherwise keep a second, older

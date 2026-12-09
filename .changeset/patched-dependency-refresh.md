@@ -1,6 +1,4 @@
 ---
-'@workflow/builders': patch
-'@workflow/cli': patch
 '@workflow/core': patch
 '@workflow/nest': patch
 '@workflow/next': patch
