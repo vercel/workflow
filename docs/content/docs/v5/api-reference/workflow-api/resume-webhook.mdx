@@ -62,7 +62,7 @@ Returns a `Promise<Response>` that resolves to one of:
 
 Throws [`HookNotFoundError`](/docs/api-reference/workflow-errors/hook-not-found-error) if the token does not match an active webhook.
 
-The workflow receives the request with the token taken out of its URL: a path segment or query parameter equal to `token` is replaced with `redacted`, so the token is never stored in the run's event log.
+The workflow receives the request with the token taken out of its URL: a path segment or query parameter equal to `token` is replaced with `redacted`, so the stored copy of the request in the run's `hook_received` event does not contain the token.
 
 ## Usage note
 

@@ -1232,9 +1232,12 @@ const WEBHOOK_TOKEN_PLACEHOLDER = 'redacted';
  * The token is a bearer credential: anyone holding it can resume the webhook
  * through the public endpoint. The incoming URL carries it, as a path segment
  * on the built-in `/.well-known/workflow/v1/webhook/{token}` route or as a
- * query parameter on a custom route, and the event log is readable by more
- * people (and tools) than should be able to resume the hook. The workflow
- * already has the full URL as `webhook.url`, so dropping it here loses nothing.
+ * query parameter on a custom route. `hook_created` and the hook record keep
+ * the token too, but as a plain `token` field that a reader with less access
+ * (such as the web UI's read-only mode) can strip. Inside the serialized, often
+ * encrypted payload bytes it cannot be found that way, so it is kept out of
+ * them here instead. The workflow already has the full URL as `webhook.url`,
+ * so dropping it here loses nothing.
  *
  * Only a path segment or query value equal to the token is replaced, never a
  * substring, so a short custom token cannot mangle the rest of the URL. When
