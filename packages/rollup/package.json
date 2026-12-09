@@ -37,7 +37,7 @@
   "devDependencies": {
     "@types/node": "catalog:",
     "@workflow/tsconfig": "workspace:*",
-    "rollup": "^4.68.0",
+    "rollup": "^4.68.9",
     "typescript": "catalog:",
     "vitest": "catalog:"
   }
