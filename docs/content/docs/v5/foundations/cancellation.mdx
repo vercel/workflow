@@ -325,9 +325,9 @@ import { start } from "workflow/api";
 export async function parent() {
   "use workflow";
   const controller = new AbortController();
-  const child = await start(waitForWork, [controller.signal]);
+  const child = await start(waitForWork, [controller.signal]); // [!code highlight]
   await sleep("10s");
-  controller.abort("broadcast stopped");
+  controller.abort("broadcast stopped"); // [!code highlight]
   return child.returnValue;
 }
 
@@ -335,9 +335,9 @@ export async function waitForWork(signal: AbortSignal) {
   "use workflow";
   if (signal.aborted) return signal.reason;
   const stopped = new Promise<unknown>((resolve) => {
-    signal.addEventListener("abort", () => resolve(signal.reason), { once: true });
+    signal.addEventListener("abort", () => resolve(signal.reason), { once: true }); // [!code highlight]
   });
-  return Promise.race([sleep("1h").then(() => "ready"), stopped]);
+  return Promise.race([sleep("1h").then(() => "ready"), stopped]); // [!code highlight]
 }
 ```
 
