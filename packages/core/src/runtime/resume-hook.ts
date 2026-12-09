@@ -1222,6 +1222,65 @@ async function resumeHookAttempt<T = any>(
   }
 }
 
+/** What a webhook's token is replaced with in the persisted request URL. */
+const WEBHOOK_TOKEN_PLACEHOLDER = 'redacted';
+
+/**
+ * The request a webhook delivery persists into the run's `hook_received`
+ * event, with the hook's token taken out of its URL.
+ *
+ * The token is a bearer credential: anyone holding it can resume the webhook
+ * through the public endpoint. The incoming URL carries it, as a path segment
+ * on the built-in `/.well-known/workflow/v1/webhook/{token}` route or as a
+ * query parameter on a custom route, and the event log is readable by more
+ * people (and tools) than should be able to resume the hook. The workflow
+ * already has the full URL as `webhook.url`, so dropping it here loses nothing.
+ *
+ * Only a path segment or query value equal to the token is replaced, never a
+ * substring, so a short custom token cannot mangle the rest of the URL. When
+ * the URL does not contain the token the same `Request` is returned, so the
+ * ordinary path neither copies nor touches the body.
+ */
+function redactWebhookToken(request: Request, token: string): Request {
+  let url: URL;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return request;
+  }
+  let changed = false;
+  const segments = url.pathname.split('/').map((segment) => {
+    let decoded = segment;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {}
+    if (segment !== '' && decoded === token) {
+      changed = true;
+      return WEBHOOK_TOKEN_PLACEHOLDER;
+    }
+    return segment;
+  });
+  for (const [name, value] of [...url.searchParams]) {
+    if (value === token) {
+      changed = true;
+      url.searchParams.set(name, WEBHOOK_TOKEN_PLACEHOLDER);
+    }
+  }
+  if (!changed) return request;
+  url.pathname = segments.join('/');
+  // The body stream moves to the copy unread: the original is never used
+  // again, and a copy made before the first delivery attempt stays
+  // redirectable exactly as the original would have been.
+  const init: RequestInit & { duplex?: 'half' } = {
+    method: request.method,
+    headers: request.headers,
+    body: request.body,
+    signal: request.signal,
+    duplex: 'half',
+  };
+  return new Request(url, init);
+}
+
 /**
  * Resumes a webhook by sending a {@link https://developer.mozilla.org/en-US/docs/Web/API/Request | Request}
  * object to a hook identified by its token.
@@ -1280,6 +1339,10 @@ export async function resumeWebhook(
     throw new HookNotFoundError(token);
   }
 
+  // What the run receives and persists: the same request without the token in
+  // its URL.
+  const payloadRequest = redactWebhookToken(request, token);
+
   // `respondWith` lives in the hook's metadata, so this is the one resume path
   // that has to read it. Only a webhook that actually stored metadata pays for
   // the hydration: the common default webhook — createWebhook() with no
@@ -1297,7 +1360,7 @@ export async function resumeWebhook(
 
       // The request instance includes the writable stream which will be used
       // to write the response to the client from within the workflow run
-      (request as any)[WEBHOOK_RESPONSE_WRITABLE] = writable;
+      (payloadRequest as any)[WEBHOOK_RESPONSE_WRITABLE] = writable;
     } else if (metadata.respondWith instanceof Response) {
       response = metadata.respondWith;
     } else {
@@ -1322,7 +1385,7 @@ export async function resumeWebhook(
   // exactly once end to end.
   await resumeHookImpl(
     hook,
-    request,
+    payloadRequest,
     metadataEncryptionKey(),
     true,
     resumeRequestedAtMs,

@@ -50,9 +50,14 @@ const MAX_REDACT_DEPTH = 32;
  * The value a read-only caller receives: a copy without any `token` property,
  * at any depth of plain objects and arrays. Hooks carry their token, and
  * `hook_created` events carry it in their data, and a token is enough to
- * resume the hook through the application's webhook route. Serialized
- * payloads (byte arrays) and other non-plain values are kept as they are.
- * Write access gets the value unchanged.
+ * resume the hook through the application's webhook route.
+ *
+ * `hook_received` events also lose their `payload`. A webhook delivery's
+ * payload is the serialized `Request`, and runtimes that predate the token
+ * redaction in `resumeWebhook` persisted its URL with the token in it. The
+ * payload is opaque (and often encrypted) bytes, so it cannot be scrubbed
+ * here, only withheld. Other serialized payloads (byte arrays) and non-plain
+ * values are kept as they are. Write access gets the value unchanged.
  */
 export function redactForAccess<T>(
   value: T,
@@ -70,11 +75,23 @@ function redactTokens(value: unknown, depth: number): unknown {
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return value;
   const out: Record<string, unknown> = {};
+  const hookReceived =
+    (value as { eventType?: unknown }).eventType === 'hook_received';
   for (const [key, v] of Object.entries(value)) {
     if (key === 'token') continue;
-    out[key] = redactTokens(v, depth + 1);
+    out[key] =
+      hookReceived && key === 'eventData'
+        ? withoutPayload(redactTokens(v, depth + 1))
+        : redactTokens(v, depth + 1);
   }
   return out;
+}
+
+function withoutPayload(eventData: unknown): unknown {
+  if (eventData === null || typeof eventData !== 'object') return eventData;
+  if (Array.isArray(eventData) || !('payload' in eventData)) return eventData;
+  const { payload: _payload, ...rest } = eventData as Record<string, unknown>;
+  return rest;
 }
 
 /**

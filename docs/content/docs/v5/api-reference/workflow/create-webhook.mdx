@@ -60,6 +60,8 @@ The returned `Webhook` object has:
 
 When using `createWebhook({ respondWith: 'manual' })`, the resolved request type is `RequestWithResponse`, which extends the standard `Request` interface with a `respondWith(response: Response): Promise<void>` method for sending custom responses back to the caller.
 
+The token is removed from the URL of the request the workflow receives: a path segment or query parameter equal to the token reads `redacted` in `request.url`, because the request is stored in the run's event log. Method, headers, body and the rest of the URL arrive unchanged. Use `webhook.url` or `webhook.token` when the workflow needs them.
+
 <Callout type="info">
 Use the simplest option that satisfies the prompt:
 
