@@ -1,5 +1,6 @@
 ---
 "@workflow/core": patch
+"@workflow/web": patch
 ---
 
-Remove the webhook token from the URL of the request a webhook delivery stores in the event log.
+Keep webhook tokens out of stored `hook_received` request URLs, and withhold `hook_received` payloads from read-only users of the self-hosted web UI.
