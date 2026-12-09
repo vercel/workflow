@@ -4007,6 +4007,23 @@ export async function awaitChildrenFanOutWorkflow(
 }
 
 /**
+ * Parent that starts `gatedChildWorkflow` with a start Hook on `token` and
+ * awaits its `returnValue`. The child opens that start Hook as its gate, so
+ * it finishes only once the test resumes `token`.
+ */
+export async function awaitStartHookedChildWorkflow(
+  token: string,
+  value: number
+) {
+  'use workflow';
+  const childRun = await start(gatedChildWorkflow, [token, value], {
+    hook: { token },
+  });
+  const childResult = await childRun.returnValue;
+  return { childRunId: childRun.runId, childResult };
+}
+
+/**
  * Recursive Fibonacci workflow. start() is called directly to spawn
  * child workflows for fib(n-1) and fib(n-2).
  *

@@ -26,6 +26,7 @@ import {
   WorkflowRuntimeError,
 } from '@workflow/errors';
 
+import { timerDelayMs } from '@workflow/utils';
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type CreateEventParams,
@@ -117,6 +118,7 @@ import {
   SnapshotRejectedError,
   sealSnapshot,
 } from '../quickjs-snapshot-codec.js';
+import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
 import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runBounded } from '../settle-all.js';
@@ -1290,6 +1292,13 @@ async function runQuickJSDelivery(
     limit: maxEventsLimit,
     isQuickJS: true,
   });
+  maybeWarnRepeatedSteps({
+    runId,
+    workflowName,
+    events,
+    partial: existingSnapshot !== null,
+    eventCount: () => restoredEventCount + workflowEventCount,
+  });
   maybeWarnRepeatedRetryExhaustion({ runId, workflowName, events });
 
   parentSpan?.setAttributes({
@@ -1649,14 +1658,21 @@ async function runQuickJSDelivery(
   // gone.
   const seenEventIds = new Set<string>();
   const seenNoopIds = new Set<string>();
+  // Events first seen after the initial log, for the repeated-step warning.
+  const fedEvents: Event[] = [];
+  let collectFedEvents = false;
   const noteSeenEvent = (event: Event): void => {
     if (!event.eventId) return;
+    if (collectFedEvents && !seenEventIds.has(event.eventId)) {
+      fedEvents.push(event);
+    }
     seenEventIds.add(event.eventId);
     if (isSealedNoopEvent(event)) seenNoopIds.add(event.eventId);
   };
   for (const e of events) {
     noteSeenEvent(e);
   }
+  collectFedEvents = true;
   // Events processed since the restored snapshot (or since run start when
   // booting fresh) — compared against snapshotThreshold at suspension
   // exit to decide whether to persist a new snapshot.
@@ -1890,11 +1906,21 @@ async function runQuickJSDelivery(
   };
   let progressDirty = false;
   let progressWaiter: (() => void) | undefined;
+  // The timer of the pending progress wait. A caller that stops waiting (a
+  // linger that ends, a rate slot that comes) clears it: left running, it
+  // would hold this delivery in memory until the run's next wait fell due.
+  let progressTimer: ReturnType<typeof setTimeout> | undefined;
   const notifyProgress = (): void => {
     progressDirty = true;
     const waiter = progressWaiter;
     progressWaiter = undefined;
     waiter?.();
+  };
+  /** Stops waiting for progress: drops the waiter and clears its timer. */
+  const stopWaitingForProgress = (): void => {
+    progressWaiter = undefined;
+    clearTimeout(progressTimer);
+    progressTimer = undefined;
   };
 
   // ---- Run-ahead (runtime/out-of-band-observation.ts) ----
@@ -2831,10 +2857,14 @@ async function runQuickJSDelivery(
     await new Promise<void>((resolve) => {
       progressWaiter = resolve;
       if (dueMs !== undefined) {
-        handle = setTimeout(resolve, Math.max(0, dueMs - Date.now()));
+        handle = progressTimer = setTimeout(
+          resolve,
+          timerDelayMs(dueMs - Date.now())
+        );
       }
     });
     if (handle) clearTimeout(handle);
+    if (progressTimer === handle) progressTimer = undefined;
     progressWaiter = undefined;
     progressDirty = false;
   };
@@ -3060,11 +3090,11 @@ async function runQuickJSDelivery(
         await Promise.race([
           waitForInlineProgress(pendingOperations),
           new Promise<void>((resolve) => {
-            handle = setTimeout(resolve, untilMs - Date.now());
+            handle = setTimeout(resolve, timerDelayMs(untilMs - Date.now()));
           }),
         ]);
         clearTimeout(handle);
-        progressWaiter = undefined;
+        stopWaitingForProgress();
         const waitDue = pendingOperations.some(
           (op) =>
             op.type === 'wait' &&
@@ -3117,6 +3147,19 @@ async function runQuickJSDelivery(
           restoredEventCount + seenEventIds.size - seenNoopIds.size,
           maxEventsLimit
         );
+      }
+      // The VM runs on in this invocation, so count the steps it was fed
+      // since the last turn (the call before the VM started saw only the
+      // initial log).
+      if (fedEvents.length > 0) {
+        maybeWarnRepeatedSteps({
+          runId,
+          workflowName,
+          events: fedEvents.splice(0),
+          partial: true,
+          eventCount: () =>
+            restoredEventCount + seenEventIds.size - seenNoopIds.size,
+        });
       }
       // Hand off before the function's deadline, as the node engine does: a
       // turn that begins past it starts nothing more, and the next delivery

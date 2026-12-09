@@ -3,11 +3,13 @@ export const DEFAULT_INLINE_STEP_DEADLINE_MARGIN_MS = 60_000;
 
 /**
  * How long before the function's max duration the orchestrator stops
- * starting inline steps (`WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS`, default
- * {@link DEFAULT_INLINE_STEP_DEADLINE_MARGIN_MS}). A step created inside the
- * margin is handed to the queue instead, so the platform does not cut a body
- * off at the deadline; a body killed that way is retried and counts as a
- * platform re-execution.
+ * starting new inline steps (`WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS`,
+ * default {@link DEFAULT_INLINE_STEP_DEADLINE_MARGIN_MS}). A step created
+ * inside the margin is handed to the queue instead, so the platform does not
+ * cut a body off at the deadline; a body killed that way is retried and counts
+ * as a platform re-execution. An inline step an earlier delivery left open is
+ * not gated by the margin: only the orchestrator's message runs it, so it runs
+ * again inline.
  */
 export function getInlineStepDeadlineMarginMs(
   env: Record<string, string | undefined> = process.env
@@ -22,7 +24,7 @@ export function getInlineStepDeadlineMarginMs(
     : DEFAULT_INLINE_STEP_DEADLINE_MARGIN_MS;
 }
 
-/** Whether an inline step may still start at `nowMs`. */
+/** Whether a new inline step may still start at `nowMs`. */
 export function mayStartInlineStep(params: {
   nowMs: number;
   deadlineMs: number | undefined;

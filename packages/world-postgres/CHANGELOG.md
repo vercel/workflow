@@ -1,5 +1,34 @@
 # @workflow/world-postgres
 
+## 5.6.1
+
+### Patch Changes
+
+- [#5875](https://github.com/vercel/workflow/pull/5875) [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f) Thanks [@simonechiarlo](https://github.com/simonechiarlo)! - Fix deliveries waking every millisecond while their run holds a `sleep()` more than about 24.8 days away
+
+- [#5818](https://github.com/vercel/workflow/pull/5818) [`20e4f92`](https://github.com/vercel/workflow/commit/20e4f927a608a54d1d8e1439cafd324885ef9c6d) Thanks [@rodrigoehlers](https://github.com/rodrigoehlers)! - Keep a database outage from holding a run's messages until the stale-lock sweep
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/utils@5.2.1
+  - @workflow/world-local@5.6.4
+  - @workflow/errors@5.2.4
+  - @workflow/world@5.4.4
+
+## 5.6.0
+
+### Minor Changes
+
+- [#5867](https://github.com/vercel/workflow/pull/5867) [`e62f620`](https://github.com/vercel/workflow/commit/e62f620cc99c0504677b1ddebd6d98f61bb93d89) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add end-to-end encryption through `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`, the `encryptionKeys` option, or a `getEncryptionKeyForRun` callback, and make `createWorld()` options left out fall back to their environment variables
+
+- [#5865](https://github.com/vercel/workflow/pull/5865) [`c4cec00`](https://github.com/vercel/workflow/commit/c4cec009193085f61dc01f8f68edb1b6bc37ff42) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add opt-in data and metadata retention for finished runs (`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`, `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`)
+
+### Patch Changes
+
+- [#5869](https://github.com/vercel/workflow/pull/5869) [`1b0ad31`](https://github.com/vercel/workflow/commit/1b0ad31c6eb192b21a6ee6ba664d6a2e59ada553) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix rate limits of pinned Postgres deployments not being shared across deployments
+- Updated dependencies [[`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7)]:
+  - @workflow/world@5.4.3
+  - @workflow/errors@5.2.3
+  - @workflow/world-local@5.6.3
+
 ## 5.5.3
 
 ### Patch Changes

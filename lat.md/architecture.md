@@ -105,6 +105,24 @@ impossible: `next`, `builders` and `sveltekit` (build-time code), `cli` (its own
 process), `web` and `web-shared` (the observability UI), `vitest` (the test
 runner's process), and private packages such as `world-sim`.
 
+### One @workflow/core release per deployment
+
+A deployment must bundle one release of `@workflow/core`: a run written by one release and replayed by another can fail with `CORRUPTED_EVENT_LOG`.
+
+Every function in a deployment shares its runs, so the copy that calls `start()` and the copies that replay the run in the flow and step routes must agree on step IDs, event shapes and the default spec version. Two releases end up side by side when a dependency pins its own `workflow` (installed as a nested copy) or when a package that vendors core into its `dist`, such as eve, is installed at more than one version.
+
+Each release carries a copy marker, the literal `__WORKFLOW_CORE_COPY__@<version>__`, written into `src/version.ts` by [[packages/core/scripts/write-version.mjs]]. [[packages/core/src/runtime/core-copy.ts#registerWorkflowCoreCopy]] registers it on `globalThis` at module load, which keeps the literal in every bundle that includes the runtime (bundlers rename bindings but keep string literals) and logs once when one process loads two releases. [[packages/core/src/copy-marker.ts#findWorkflowCoreCopyVersions]] (exported as `@workflow/core/copy-marker`) reads markers back out of build output.
+
+[[packages/builders/src/base-builder.ts#BaseBuilder#checkWorkflowCoreCopies]] runs after every bundle a builder writes and fails the build once the bundles hold more than one version. [[packages/builders/src/workflow-core-copies.ts#WorkflowCoreCopyTracker]] combines two sources: the `@workflow/core` `package.json` nearest to each metafile input, which also sees releases older than the marker, and markers in the written output, which also see copies vendored without a `package.json`. Watch builds only warn, and [[packages/builders/src/workflow-core-copies.ts#ALLOW_MIXED_WORKFLOW_CORE_VERSIONS_ENV]] downgrades the error to a warning.
+
+The check covers the bundles a workflow builder writes itself. Output another bundler finishes, such as a Next.js app route that calls `start()`, is outside it; tooling that sees the whole deployment output can scan it for markers with the same helper.
+
+### Postgres World encryption keys
+
+`@workflow/world-postgres` implements `getEncryptionKeyForRun()` from a root key list or a user callback, chosen once in [[packages/world-postgres/src/index.ts#resolveEncryptionKeyFunction|`resolveEncryptionKeyFunction`]].
+
+The list comes from the `encryptionKeys` option or the `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` JSON. [[packages/world-postgres/src/index.ts#withEnvDefaults|`withEnvDefaults`]] gives every option a caller leaves out its `WORKFLOW_POSTGRES_*` variable, so a module passing only a callback keeps the deployment's job prefix and deployment ID. [[packages/world-postgres/src/encryption.ts#createKeyListResolver|`createKeyListResolver`]] picks the newest entry whose `from` is at or before the ULID time in the run ID and derives the run key with HKDF-SHA256 (zero salt, `workflow-postgres|<runId>` info). That derivation matches the World module the docs described before the option existed, so changing it makes stored runs unreadable. A malformed list, or a callback combined with keys, throws from `createWorld()` before a connection opens. Without either, the World has no `getEncryptionKeyForRun` and stores payloads unencrypted.
+
 ### Trace context propagation (world-vercel HTTP requests)
 
 Every outgoing HTTP request from `@workflow/world-vercel` to the backend (or the queue) MUST explicitly inject W3C trace context so the server can parent its spans to the caller and traces stay correlated end to end.
