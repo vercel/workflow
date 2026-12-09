@@ -248,6 +248,54 @@ describe('getRunUsage', () => {
     expect((await getRunUsage(RUN_ID)).dataRetained).toBeNull();
   });
 
+  it('reads a null dataWritten as an unknown size, keeping the event counts', async () => {
+    respond({
+      ...run,
+      usage: { ...usage, dataWritten: null, dataRetained: null },
+    });
+    const result = await getRunUsage(RUN_ID);
+    expect(result.dataWritten).toBeNull();
+    expect(result.dataRetained).toBeNull();
+    // 5 run and hook events, 8 step events: unchanged by the missing size.
+    expect(result.events).toBe(13);
+    // Absent is still rejected: the backend has to say it does not know.
+    const { dataWritten: _omit, ...withoutDataWritten } = usage;
+    expect(
+      AnalyticsRunWithUsageSchema.safeParse({
+        ...run,
+        usage: withoutDataWritten,
+      }).success
+    ).toBe(false);
+  });
+
+  it('accepts per-step dataWritten, which leaves the totals as sent', async () => {
+    const [chargeCard, reserveInventory] = usage.stepGroups;
+    respond({
+      ...run,
+      usage: {
+        ...usage,
+        stepGroups: [
+          { ...chargeCard, dataWritten: 100 },
+          { ...reserveInventory, dataWritten: 60 },
+        ],
+      },
+    });
+    expect((await getRunUsage(RUN_ID)).dataWritten?.byEntity.step).toBe(168);
+    const withStepBytes = (dataWritten: unknown) => ({
+      ...run,
+      usage: {
+        ...usage,
+        stepGroups: [{ ...chargeCard, dataWritten }, reserveInventory],
+      },
+    });
+    expect(
+      AnalyticsRunWithUsageSchema.safeParse(withStepBytes(-1)).success
+    ).toBe(false);
+    expect(
+      AnalyticsRunWithUsageSchema.safeParse(withStepBytes(1.5)).success
+    ).toBe(false);
+  });
+
   it('reads counts of 2^32 or more that arrive as bigint', async () => {
     respond({
       ...run,

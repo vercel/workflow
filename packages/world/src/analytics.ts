@@ -87,7 +87,12 @@ const UsageAmountSchema = z.preprocess(
  * - `dataWritten`: the Data Written the backend bills for the run, by
  *   entity. Bytes are totals per entity, not per event type or per step.
  *   Writes for sleeps and attributes count under `run`, as on the Local
- *   World.
+ *   World. `null` when the backend has no storage record for the run (a run
+ *   older than its storage records), which is not the same as nothing
+ *   written.
+ * - `stepGroups[].dataWritten`: optional, the bytes the steps with that name
+ *   wrote. Their sum can be less than `dataWritten.step`, since bytes a
+ *   backend cannot tie to a named step count only in the total.
  * - `dataRetained`: Data Retained, or `null`/absent when there is none.
  */
 export const AnalyticsRunUsageSchema = z
@@ -119,17 +124,20 @@ export const AnalyticsRunUsageSchema = z
         failed: UsageCountSchema,
         retries: UsageCountSchema,
         restarts: UsageCountSchema,
+        dataWritten: UsageCountSchema.optional(),
       })
     ),
     hookGroups: z
       .array(z.object({ hookId: z.string(), events: UsageCountSchema }))
       .optional(),
-    dataWritten: z.object({
-      run: UsageCountSchema,
-      step: UsageCountSchema,
-      hook: UsageCountSchema,
-      stream: UsageCountSchema,
-    }),
+    dataWritten: z
+      .object({
+        run: UsageCountSchema,
+        step: UsageCountSchema,
+        hook: UsageCountSchema,
+        stream: UsageCountSchema,
+      })
+      .nullable(),
     dataRetained: z
       .object({
         byteMonths: UsageAmountSchema,

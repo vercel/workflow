@@ -4,6 +4,7 @@ import {
   formatCount,
   formatDataPurgedNote,
   formatDataWrittenHeading,
+  formatDataWrittenUnavailableNote,
   formatLocalDataWrittenNote,
   formatOtherSteps,
   formatRunEventsLine,
@@ -329,6 +330,28 @@ describe('usage formatting', () => {
         })
       ).dataWritten.bytes
     ).toBe(999);
+  });
+
+  it('keeps an unknown size unknown instead of reporting zero', () => {
+    const usage = buildRunUsage(
+      aggregates({
+        eventGroups: [{ eventType: 'run_created', events: 1, bytes: 999 }],
+        dataWritten: null,
+      })
+    );
+    // Not the groups' bytes, and not zero: the backend has no record.
+    expect(usage.dataWritten).toBeNull();
+    expect(usage.events).toBe(1);
+    expect(formatDataWrittenUnavailableNote(usage)).toBe(
+      "This run's storage isn't recorded, so its size is unknown."
+    );
+    expect(formatDataPurgedNote(usage)).toBeNull();
+    // A known size, zero included, has no such note.
+    const empty = buildRunUsage(
+      aggregates({ dataWritten: { run: 0, step: 0, hook: 0, stream: 0 } })
+    );
+    expect(empty.dataWritten?.bytes).toBe(0);
+    expect(formatDataWrittenUnavailableNote(empty)).toBeNull();
   });
 
   it('carries asOf only when the backend sets it', () => {

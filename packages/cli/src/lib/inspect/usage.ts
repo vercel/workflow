@@ -3,6 +3,7 @@ import {
   formatCount,
   formatDataPurgedNote,
   formatDataWrittenHeading,
+  formatDataWrittenUnavailableNote,
   formatUsageAsOf,
   formatUsageBytes,
   formatUsageFooter,
@@ -155,10 +156,7 @@ export function formatRunUsageText(
   // Summary block. Retries are on the step rows.
   const summary: [string, string][] = [
     ['Events', usage.events.toLocaleString('en-US')],
-    [
-      formatDataWrittenHeading(usage),
-      formatUsageBytes(usage.dataWritten.bytes),
-    ],
+    [formatDataWrittenHeading(usage), storageSize(usage)],
   ];
   const labelWidth = Math.max(...summary.map(([label]) => label.length));
   for (const [label, value] of summary) {
@@ -265,29 +263,8 @@ export function formatRunUsageText(
   lines.push('');
   lines.push(c.dim(`How usage is counted: ${USAGE_DOCS_URL}`));
 
-  // Storage, without the entities that wrote nothing.
   lines.push('');
-  const dataRows = RUN_USAGE_ENTITIES.filter(
-    (entity) => usage.dataWritten.byEntity[entity] > 0
-  ).map((entity) => [
-    ENTITY_LABELS[entity],
-    formatUsageBytes(usage.dataWritten.byEntity[entity]),
-  ]);
-  const dataTable = [
-    [formatDataWrittenHeading(usage).toUpperCase(), 'SIZE'],
-    ...dataRows,
-    ['TOTAL', formatUsageBytes(usage.dataWritten.bytes)],
-  ];
-  const dataWidth = [
-    Math.max(...dataTable.map((row) => row[0].length)),
-    Math.max(...dataTable.map((row) => row[1].length)),
-  ];
-  dataTable.forEach((row, i) => {
-    const text = `${row[0].padEnd(dataWidth[0])}  ${row[1].padStart(dataWidth[1])}`;
-    lines.push(
-      i === 0 ? c.dim(text) : i === dataTable.length - 1 ? c.bold(text) : text
-    );
-  });
+  lines.push(...storageLines(usage, c));
   const purged = formatDataPurgedNote(usage);
   if (purged) lines.push(c.dim(purged));
   if (usage.dataRetained) {
@@ -302,4 +279,46 @@ export function formatRunUsageText(
   if (pricing) lines.push(`See pricing: ${WORKFLOW_PRICING_DOCS_URL}`);
   lines.push(c.dim('Machine-readable: --json'));
   return lines.join('\n');
+}
+
+/**
+ * The run's storage, without the entities that wrote nothing. A run whose
+ * size the backend does not know gets a note instead of a table of zeros.
+ */
+function storageLines(usage: RunUsage, c: ChalkInstance): string[] {
+  const dataWritten = usage.dataWritten;
+  if (!dataWritten) {
+    const unavailable = formatDataWrittenUnavailableNote(usage);
+    return unavailable ? [c.dim(unavailable)] : [];
+  }
+  const dataRows = RUN_USAGE_ENTITIES.filter(
+    (entity) => dataWritten.byEntity[entity] > 0
+  ).map((entity) => [
+    ENTITY_LABELS[entity],
+    formatUsageBytes(dataWritten.byEntity[entity]),
+  ]);
+  const dataTable = [
+    [formatDataWrittenHeading(usage).toUpperCase(), 'SIZE'],
+    ...dataRows,
+    ['TOTAL', formatUsageBytes(dataWritten.bytes)],
+  ];
+  const dataWidth = [
+    Math.max(...dataTable.map((row) => row[0].length)),
+    Math.max(...dataTable.map((row) => row[1].length)),
+  ];
+  return dataTable.map((row, i) => {
+    const text = `${row[0].padEnd(dataWidth[0])}  ${row[1].padStart(dataWidth[1])}`;
+    return i === 0
+      ? c.dim(text)
+      : i === dataTable.length - 1
+        ? c.bold(text)
+        : text;
+  });
+}
+
+/** The run's storage size, or `unknown` when the backend does not know it. */
+function storageSize(usage: RunUsage): string {
+  return usage.dataWritten
+    ? formatUsageBytes(usage.dataWritten.bytes)
+    : 'unknown';
 }

@@ -10,6 +10,7 @@ import {
   formatCount,
   formatDataPurgedNote,
   formatDataWrittenHeading,
+  formatDataWrittenUnavailableNote,
   formatLocalDataWrittenNote,
   formatUsageBytes,
   formatUsageFooter,
@@ -287,6 +288,37 @@ function HeaderFigure({
 }
 
 /**
+ * The header's Storage figure: the size, or a dash when the read has not
+ * answered, failed, or the backend does not know the run's size.
+ */
+function storageFigure(
+  usage: RunUsage | undefined,
+  label: string,
+  failedTooltip: string | undefined
+): { text: string; label: string; tooltip: string | undefined } {
+  if (!usage) {
+    return {
+      text: UNAVAILABLE,
+      label: `${label} unavailable, open usage`,
+      tooltip: failedTooltip,
+    };
+  }
+  if (!usage.dataWritten) {
+    return {
+      text: UNAVAILABLE,
+      label: `${label} unknown, open usage`,
+      tooltip: formatDataWrittenUnavailableNote(usage) ?? undefined,
+    };
+  }
+  const text = formatUsageBytes(usage.dataWritten.bytes);
+  return {
+    text,
+    label: `${text} ${label.toLowerCase()}, open usage`,
+    tooltip: undefined,
+  };
+}
+
+/**
  * The run header's Events and Storage figures, from the World's count
  * of the whole run (not the events this page has loaded). Both open the
  * run's Usage page. Until the first read answers they are placeholders; if
@@ -313,7 +345,7 @@ export function RunUsageHeaderStats({
   const to = runUsagePath(runId);
   const label = dataWrittenLabel(usage, isLocalBackend);
   const events = usage ? usage.events.toLocaleString('en-US') : UNAVAILABLE;
-  const bytes = usage ? formatUsageBytes(usage.dataWritten.bytes) : UNAVAILABLE;
+  const storage = storageFigure(usage, label, failedTooltip);
   return (
     <>
       <div className="flex flex-col gap-1">
@@ -364,15 +396,11 @@ export function RunUsageHeaderStats({
           <HeaderFigure
             to={to}
             onUsagePage={onUsagePage}
-            label={
-              usage
-                ? `${bytes} ${label.toLowerCase()}, open usage`
-                : `${label} unavailable, open usage`
-            }
-            tooltip={failedTooltip}
+            label={storage.label}
+            tooltip={storage.tooltip}
             testId="run-usage-data-written"
           >
-            {bytes}
+            {storage.text}
           </HeaderFigure>
         ) : (
           <Skeleton className="w-[50px] h-[20px]" />
@@ -682,6 +710,21 @@ function UsageTable({ usage }: { usage: RunUsage }) {
 /** The run's storage, by entity, with the total. */
 function DataWrittenTable({ usage }: { usage: RunUsage }) {
   const purgedNote = formatDataPurgedNote(usage);
+  const dataWritten = usage.dataWritten;
+  if (!dataWritten) {
+    // The backend does not know this run's size: a note, not a table of zeros.
+    return (
+      <div className="space-y-3">
+        <p
+          className="text-copy-13 text-gray-900"
+          data-testid="run-usage-data-unavailable"
+        >
+          {formatDataWrittenUnavailableNote(usage)}
+        </p>
+        <DataRetained usage={usage} />
+      </div>
+    );
+  }
   return (
     <div className="space-y-3">
       <table className="w-full text-copy-13" data-testid="run-usage-data">
@@ -699,7 +742,7 @@ function DataWrittenTable({ usage }: { usage: RunUsage }) {
         <tbody>
           {RUN_USAGE_ENTITIES.filter(
             // Like the CLI: only the entities that wrote something.
-            (entity) => usage.dataWritten.byEntity[entity] > 0
+            (entity) => dataWritten.byEntity[entity] > 0
           ).map((entity) => (
             <tr
               key={entity}
@@ -710,7 +753,7 @@ function DataWrittenTable({ usage }: { usage: RunUsage }) {
                 {ENTITY_LABELS[entity]}
               </td>
               <td className="py-2 text-right tabular-nums">
-                {formatUsageBytes(usage.dataWritten.byEntity[entity])}
+                {formatUsageBytes(dataWritten.byEntity[entity])}
               </td>
             </tr>
           ))}
@@ -720,7 +763,7 @@ function DataWrittenTable({ usage }: { usage: RunUsage }) {
               className="py-2 text-right tabular-nums"
               data-testid="run-usage-total"
             >
-              {formatUsageBytes(usage.dataWritten.bytes)}
+              {formatUsageBytes(dataWritten.bytes)}
             </td>
           </tr>
         </tbody>
@@ -733,17 +776,23 @@ function DataWrittenTable({ usage }: { usage: RunUsage }) {
           {purgedNote}
         </p>
       )}
-      {usage.dataRetained && (
-        <div data-testid="run-usage-retained">
-          <div className="text-label-12 text-gray-900">Data retained</div>
-          <div className="text-copy-14 text-gray-1000">
-            {formatUsageBytes(usage.dataRetained.byteMonths)}-months
-          </div>
-          <div className="text-copy-13 text-gray-900">
-            Storage × {usage.dataRetained.retentionMonths} month retention
-          </div>
-        </div>
-      )}
+      <DataRetained usage={usage} />
+    </div>
+  );
+}
+
+/** Data Retained, when the backend reports it. */
+function DataRetained({ usage }: { usage: RunUsage }) {
+  if (!usage.dataRetained) return null;
+  return (
+    <div data-testid="run-usage-retained">
+      <div className="text-label-12 text-gray-900">Data retained</div>
+      <div className="text-copy-14 text-gray-1000">
+        {formatUsageBytes(usage.dataRetained.byteMonths)}-months
+      </div>
+      <div className="text-copy-13 text-gray-900">
+        {usage.dataRetained.retentionMonths} month storage retention
+      </div>
     </div>
   );
 }

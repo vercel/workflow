@@ -270,6 +270,7 @@ export {
   formatCount,
   formatDataPurgedNote,
   formatDataWrittenHeading,
+  formatDataWrittenUnavailableNote,
   formatLocalDataWrittenNote,
   formatOtherSteps,
   formatRunEventsLine,

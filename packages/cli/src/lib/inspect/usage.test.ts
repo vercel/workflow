@@ -209,6 +209,29 @@ describe('formatRunUsageText', () => {
     ).toBeLessThan(lines.findIndex((line) => line.startsWith('Events')));
   });
 
+  it('prints an unknown storage size as unknown, with a note instead of a table', () => {
+    const text = formatRunUsageText(
+      usageOf({ billed: true, dataWritten: null })
+    );
+    expect(text).toMatch(/^Storage +unknown$/m);
+    expect(text).toContain(
+      "This run's storage isn't recorded, so its size is unknown."
+    );
+    // No table of zeros.
+    expect(text).not.toMatch(/^STORAGE +SIZE/m);
+    // The same run with a known size has that table.
+    expect(
+      formatRunUsageText(
+        usageOf({
+          billed: true,
+          dataWritten: { run: 0, step: 0, hook: 0, stream: 0 },
+        })
+      )
+    ).toMatch(/^STORAGE +SIZE/m);
+    // The events are still printed.
+    expect(text).toMatch(/^Events +\d/m);
+  });
+
   it('prints a local run exactly as before: no as-of line and no storage note', () => {
     const text = formatRunUsageText(usageOf());
     expect(text).not.toContain('Counted as of');

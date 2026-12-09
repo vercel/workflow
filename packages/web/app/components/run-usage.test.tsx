@@ -267,6 +267,43 @@ describe('RunUsageHeaderStats', () => {
   });
 });
 
+describe('a run whose storage size is unknown', () => {
+  const unknownSize = () =>
+    runOf({
+      eventGroups: [{ eventType: 'run_created', events: 1, bytes: 400 }],
+      stepGroups: [stepGroup(step('a'), 1)],
+      billed: true,
+      dataWritten: null,
+    });
+
+  it('shows a dash in the header, not 0 B, and says why', () => {
+    render(
+      <RunUsageHeaderStats
+        runId="wrun_1"
+        usage={unknownSize()}
+        error={null}
+        isLocalBackend={false}
+      />
+    );
+    const figure = screen.getByTestId('run-usage-data-written');
+    expect(figure.textContent).toBe('—');
+    expect(figure.getAttribute('aria-label')).toBe(
+      'Storage unknown, open usage'
+    );
+    // The events are still counted.
+    expect(screen.getByTestId('run-usage-events').textContent).toBe('4');
+  });
+
+  it('replaces the storage table with a note on the Usage page', () => {
+    render(<RunUsagePage runId="wrun_1" usage={unknownSize()} error={null} />);
+    expect(screen.queryByTestId('run-usage-data')).toBeNull();
+    expect(screen.queryByTestId('run-usage-total')).toBeNull();
+    expect(screen.getByTestId('run-usage-data-unavailable').textContent).toBe(
+      "This run's storage isn't recorded, so its size is unknown."
+    );
+  });
+});
+
 describe('the usage table', () => {
   it('heads its first column “Type”, never “Span”', () => {
     render(<RunUsagePage runId="wrun_1" usage={bigRun()} error={null} />);

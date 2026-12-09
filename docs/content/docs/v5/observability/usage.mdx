@@ -83,7 +83,7 @@ Set [`WORKFLOW_EXPERIMENTAL_VERCEL_USAGE`](/docs/configuration/runtime-tuning#wo
 WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1 npx workflow inspect run <run_id> --usage --backend vercel
 ```
 
-The counts come from the backend's analytics. **Storage** is the Workflow Data Written Vercel bills for the run, and **Data retained** is shown when the backend reports it. The output says when the counts were taken: analytics can lag, so the newest events may be missing. Hooks are listed by id rather than by token. It needs backend support, and until the backend has it the command says usage isn't available. Its output may change.
+The counts come from the backend's analytics. **Storage** is the Workflow Data Written Vercel bills for the run; for a run older than the backend's storage records, its size is shown as unknown. **Data retained** is shown when the backend reports it, as the byte-months billed for the run, which include a per-event storage charge, so it isn't the run's storage times its retention. The output says when the counts were taken: analytics can lag, so the newest events may be missing. Hooks are listed by id rather than by token. It needs backend support, and until the backend has it the command says usage isn't available. Its output may change.
 
 ## Reduce a run's usage
 

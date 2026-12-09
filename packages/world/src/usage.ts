@@ -136,7 +136,9 @@ export interface RunUsage {
    * Workflow Data Written, in bytes, which the CLI labels `Storage (local)`
    * for a local run: the run's payloads as the SDK sent them (compressed or
    * encrypted when those apply), not event metadata, plus its stream bytes.
-   * QuickJS VM snapshots are not counted yet.
+   * QuickJS VM snapshots are not counted yet. `null` when the backend has no
+   * storage record for the run (on Vercel, a run older than its storage
+   * records): the size is unknown, which is not the same as nothing written.
    */
   dataWritten: {
     bytes: number;
@@ -149,7 +151,7 @@ export interface RunUsage {
      * (`left-after-purge`).
      */
     source: RunUsageDataWrittenSource;
-  };
+  } | null;
   /**
    * The run's data was deleted: when it finished (`experimental_retention:
    * 0`), or on demand. Its event counts are unaffected; see
@@ -157,12 +159,21 @@ export interface RunUsage {
    */
   dataPurged: boolean;
   /**
-   * Workflow Data Retained: data written times the retention period.
-   * `null` where there is no plan retention to multiply by (world-local).
+   * Workflow Data Retained. `null` where there is no plan retention to
+   * multiply by (world-local), or where the backend has no storage record
+   * for the run.
+   *
+   * On the Vercel backend, `byteMonths` is the billed byte-time: the
+   * byte-milliseconds billed for the run divided by a 30-day month. It has
+   * two parts with different durations: the run's payload and stream bytes,
+   * billed for the storage retention period, and a fixed per-event storage
+   * charge, billed for the observability retention period plus the run's
+   * duration. So `byteMonths` is not `dataWritten.bytes × retentionMonths`.
    */
   dataRetained: {
-    /** Byte-months, `dataWritten.bytes × retentionMonths`. */
+    /** Byte-months billed for the run. */
     byteMonths: number;
+    /** The storage retention period, in 30-day months. */
     retentionMonths: number;
   } | null;
   /**
@@ -308,9 +319,11 @@ export interface RunUsageAggregates {
    * Data Written by entity, from a backend that knows the totals but not
    * the bytes of each event type or step (world-vercel). When set, it is
    * reported instead of the sum of the groups' `bytes`. Ignored for a run
-   * whose data was deleted, which reports `savedDataWritten`.
+   * whose data was deleted, which reports `savedDataWritten`. `null` when
+   * the backend has no storage record for the run, which reports
+   * `dataWritten: null`.
    */
-  dataWritten?: Record<RunUsageEntity, number>;
+  dataWritten?: Record<RunUsageEntity, number> | null;
 }
 
 const UNKNOWN_STEP_NAME = '(unknown step)';
@@ -547,6 +560,7 @@ function dataWrittenOf(
   input: RunUsageAggregates,
   measured: Record<RunUsageEntity, number>
 ): RunUsage['dataWritten'] {
+  if (!input.dataPurged && input.dataWritten === null) return null;
   const saved = input.dataPurged
     ? input.savedDataWritten
     : (input.dataWritten ?? undefined);
@@ -695,10 +709,21 @@ export function formatRunEventsLine(usage: RunUsage): string | null {
  * `null` for a run whose data is kept.
  */
 export function formatDataPurgedNote(usage: RunUsage): string | null {
-  if (!usage.dataPurged) return null;
+  if (!usage.dataPurged || !usage.dataWritten) return null;
   return usage.dataWritten.source === 'saved-at-purge'
     ? "This run's data was deleted; sizes show what it wrote."
     : "This run's data was deleted before its sizes were kept; sizes show what is left.";
+}
+
+/**
+ * For a run whose size the backend does not know (`dataWritten: null`): what
+ * the storage figures show instead of a size. `null` when the size is known.
+ */
+export function formatDataWrittenUnavailableNote(
+  usage: RunUsage
+): string | null {
+  if (usage.dataWritten) return null;
+  return "This run's storage isn't recorded, so its size is unknown.";
 }
 
 /** What a group of rows holds, in the order the table lists them. */
