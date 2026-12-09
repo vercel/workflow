@@ -1,17 +1,17 @@
 {
-  "lastUpdated": "2026-12-09T16:37:43.346Z",
-  "commit": "c4ee4154a1bdf72a6e908c03abea0f529b6ff22d",
+  "lastUpdated": "2026-12-09T17:48:24.971Z",
+  "commit": "0e4ab31e31e7b746c22489dcd30fa68242b4d6a3",
   "branch": "main",
   "type": "e2e",
   "worlds": {
     "local": {
-      "status": "partial",
+      "status": "passing",
       "total": 13020,
-      "passed": 11236,
-      "failed": 2,
-      "skipped": 1782,
+      "passed": 11425,
+      "failed": 0,
+      "skipped": 1595,
       "frameworks": {},
-      "progress": 86
+      "progress": 88
     },
     "postgres": {
       "status": "passing",
