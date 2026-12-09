@@ -177,7 +177,7 @@ async function uploadData(data: ArrayBuffer, signal: AbortSignal) {
 
 ### Step-initiated abort
 
-A step can receive the full `AbortController` and call `abort()` to cancel parallel work. This is useful for watchdog/monitor patterns where one step observes an external condition and cancels other in-flight steps:
+A step can receive the full `AbortController` and call `abort()` to cancel parallel work. Steps in the same process can observe the abort immediately. Steps in other function instances receive it after the owning workflow processes the abort and publishes the first recorded reason.
 
 ```typescript lineNumbers
 export async function processWithQuotaCheck(userId: string, dataUrl: string) {
@@ -315,6 +315,8 @@ async function cancellableStep(signal: AbortSignal) {
 ### Passing AbortSignal as workflow input
 
 A parent workflow can pass its `controller.signal` to children in `start()`, either directly or through a step that starts the children. Each child receives the parent's abort and its reason, even after the spawning step returns. A child can pass the same signal to its own children.
+
+Before its workflow code starts, each child creates one system hook and runs one registration step per distinct live signal. These add startup latency and count toward the child's [event usage](/docs/observability/usage). A suspended child uses no compute while waiting for the abort.
 
 To let an abort wake a child during a long wait, race the wait against the signal. To let work already in progress finish, check `signal.aborted` before starting the next operation.
 
