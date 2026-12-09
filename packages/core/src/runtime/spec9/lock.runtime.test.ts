@@ -90,12 +90,16 @@ const refused = `${header}
       ["k", { concurrency: 0 }],
       ["k", { lease: "10s" }],
       ["k", { lease: "8d" }],
+      ["x\\ud800y", undefined],
+      ["k", { concurrency: null }],
+      ["k", { concurrency: NaN }],
+      ["k", { concurrency: 2, priority: 5 }],
     ]) {
       try {
         await lock(key, options);
         out.push("held");
       } catch (error) {
-        out.push(error.name);
+        out.push(error.name + ": " + error.message);
       }
     }
     return out;
@@ -493,10 +497,18 @@ describe.each(
     );
     await world.runOnClock();
     expect(await runResult(world)).toEqual([
-      'RangeError',
-      'RangeError',
-      'RangeError',
-      'RangeError',
+      expect.stringMatching(/^RangeError: .*non-empty/),
+      expect.stringMatching(/^RangeError: .*at least 1, got 0$/),
+      expect.stringMatching(/^RangeError: .*1 minute to 7 days/),
+      expect.stringMatching(/^RangeError: .*1 minute to 7 days/),
+      // A lone surrogate, as `slice()` through an emoji leaves.
+      expect.stringMatching(/^RangeError: .*well-formed UTF-16/),
+      // Only an absent concurrency takes the default.
+      expect.stringMatching(/^RangeError: .*at least 1, got null$/),
+      expect.stringMatching(/^RangeError: .*at least 1, got NaN$/),
+      expect.stringMatching(
+        /^RangeError: .*unknown option "priority"\. The options are concurrency and lease\.$/
+      ),
     ]);
     expect(world.events.some((e) => e.eventType.startsWith('lock_'))).toBe(
       false

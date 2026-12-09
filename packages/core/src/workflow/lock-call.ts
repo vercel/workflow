@@ -7,6 +7,21 @@ import ms from 'ms';
 import type { LockOptions } from '../lock.js';
 
 /**
+ * The options `experimental_lock()` accepts. A call with any other option is
+ * refused, so a misspelled or not yet supported one can't seem to take
+ * effect. Add a new option here when it is supported.
+ */
+export const LOCK_OPTION_NAMES = [
+  'concurrency',
+  'lease',
+] as const satisfies readonly (keyof LockOptions)[];
+
+/** A refused value as a message shows it: `NaN` and `Infinity` as themselves. */
+function describeValue(value: unknown): string {
+  return typeof value === 'number' ? String(value) : JSON.stringify(value);
+}
+
+/**
  * The call as its `lock_created` carries it, checked the way the World checks
  * it.
  */
@@ -22,7 +37,19 @@ export function resolveLockCall(
       'experimental_lock() expects an options object: { concurrency, lease }'
     );
   }
-  const concurrency = options?.concurrency ?? 1;
+  if (options !== undefined) {
+    for (const name of Object.keys(options)) {
+      if (!(LOCK_OPTION_NAMES as readonly string[]).includes(name)) {
+        throw new RangeError(
+          `experimental_lock(): unknown option ${JSON.stringify(name)}. The options are ${LOCK_OPTION_NAMES.join(' and ')}.`
+        );
+      }
+    }
+  }
+  // Only an absent option takes the default: `null` is refused like any
+  // other value that is not a whole number.
+  const concurrency =
+    options?.concurrency === undefined ? 1 : options.concurrency;
   let leaseTtlMs = DEFAULT_LOCK_LEASE_MS;
   if (options?.lease !== undefined) {
     let parsed: unknown;
@@ -36,7 +63,7 @@ export function resolveLockCall(
     }
     if (typeof parsed !== 'number' || !Number.isFinite(parsed)) {
       throw new RangeError(
-        `experimental_lock(): invalid lease ${JSON.stringify(options.lease)}. Expected a duration like "10m" or "1h", or milliseconds.`
+        `experimental_lock(): invalid lease ${describeValue(options.lease)}. Expected a duration like "10m" or "1h", or milliseconds.`
       );
     }
     leaseTtlMs = Math.round(parsed);
