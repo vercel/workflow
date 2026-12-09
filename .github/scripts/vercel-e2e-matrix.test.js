@@ -3,6 +3,7 @@ const test = require('node:test');
 
 const {
   PROJECTS,
+  QUICKJS_APPS,
   buildMatrices,
   toGithubOutput,
 } = require('./vercel-e2e-matrix.js');
@@ -22,10 +23,18 @@ test('project names, IDs, and slugs are unique', () => {
   }
 });
 
-test('the prod lane runs every app on both VMs, except Python on node only', () => {
+test('the prod lane runs every app on node, and its QuickJS apps on QuickJS', () => {
   const prod = names(matrices['vercel-prod-matrix']);
-  assert.equal(prod.length, PROJECTS.length * 2 - 1);
-  assert.ok(prod.includes('python/node'));
+  assert.deepEqual(
+    prod.filter((name) => name.endsWith('/node')),
+    PROJECTS.map((app) => `${app.name}/node`)
+  );
+  assert.deepEqual(
+    prod.filter((name) => name.endsWith('/quickjs')),
+    PROJECTS.filter((app) => QUICKJS_APPS.includes(app.name)).map(
+      (app) => `${app.name}/quickjs`
+    )
+  );
   assert.ok(!prod.includes('python/quickjs'));
   const advisory = matrices['vercel-prod-matrix'].include
     .filter(({ app }) => app.advisory)
@@ -35,18 +44,13 @@ test('the prod lane runs every app on both VMs, except Python on node only', () 
 
 test('the transport lanes run their fixed app subsets', () => {
   assert.deepEqual(names(matrices['vercel-ws-transport-matrix']), [
-    'example',
     'nextjs-turbopack',
-    'express',
     'vite',
   ]);
   assert.deepEqual(names(matrices['vercel-http-transport-matrix']), [
     'example',
     'nextjs-turbopack',
     'vite',
-    'express',
-    'nitro',
-    'hono',
   ]);
 });
 

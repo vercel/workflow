@@ -81,133 +81,87 @@ const DEV_TEST_CONFIGS = {
   },
 };
 
-function createMatrixEntry(name, project, config, overrides = {}) {
-  const canary = overrides.canary === true;
+const STABLE_APPS = [
+  { name: 'nextjs-turbopack', project: 'example-nextjs-workflow-turbopack' },
+  { name: 'nextjs-webpack', project: 'example-nextjs-workflow-webpack' },
+  { name: 'nitro', project: 'workbench-nitro-workflow' },
+  { name: 'sveltekit', project: 'workbench-sveltekit-workflow' },
+  { name: 'nuxt', project: 'workbench-nuxt-workflow' },
+  { name: 'hono', project: 'workbench-hono-workflow' },
+  { name: 'vite', project: 'workbench-vite-workflow' },
+  { name: 'express', project: 'workbench-express-workflow' },
+  { name: 'fastify', project: 'workbench-fastify-workflow' },
+  { name: 'nest', project: 'workbench-nest-workflow' },
+  { name: 'astro', project: 'workbench-astro-workflow' },
+];
 
+// Apps with a Next.js canary leg alongside the stable one.
+const CANARY_APPS = ['nextjs-turbopack', 'nextjs-webpack'];
+
+// Each axis of the local matrix is tested where it varies, rather than as a
+// full cross-product:
+//
+// - Framework: every app runs the full suite on the default node:vm engine,
+//   in dev and in a production build. This is where bundler and dev-server
+//   behaviour differs.
+// - VM engine: QuickJS runs the workflow body from a bundle that embeds its
+//   WASM (see packages/core/scripts/build-quickjs-assets.js), so it does not
+//   vary by framework. It runs on one app, nextjs-turbopack, plus the
+//   snapshot leg. E2E Vercel Prod keeps QuickJS on a wider set of apps, where
+//   the deployed bundle is the real one.
+// - World: world-postgres is the same package whichever framework loads it,
+//   so the Postgres lane runs the engines on nextjs-turbopack and one app per
+//   other build pipeline (nitro, express).
+// - Next.js canary: dev and prod, node only.
+function entry(app, { vm = 'node', canary = false, ...overrides } = {}) {
+  const variant = canary ? 'canary' : 'stable';
+  // tanstack-start has always been labelled without a stable/canary part.
+  const unlabelled = app.name === 'tanstack-start';
   return {
-    name,
-    project,
-    ...config,
-    runLabel: canary ? 'canary' : 'stable',
-    artifactSuffix: canary ? 'canary' : 'stable',
+    name: app.name,
+    project: app.project,
+    ...DEV_TEST_CONFIGS[app.name],
+    ...(canary ? { canary: true } : {}),
+    vm,
+    runLabel: unlabelled ? vm : `${variant} ${vm}`,
+    artifactSuffix: unlabelled ? vm : `${variant}-${vm}`,
     ...overrides,
   };
 }
 
-// dev.test.ts exercises the framework's dev server: HMR rebuilds, workflow
-// rediscovery, and generated step registrations. That is the same on both VM
-// engines, so the E2E Local Dev lane runs it on every node leg and on one
-// QuickJS leg (stable nextjs-turbopack), which still covers a QuickJS run
-// picking up a hot-rebuilt workflow bundle. The other QuickJS legs go straight
-// to the e2e suite.
-function runsDevTests({ name, vm, canary }) {
-  return vm !== 'quickjs' || (name === 'nextjs-turbopack' && !canary);
-}
+const ALL_APPS = [
+  ...STABLE_APPS,
+  { name: 'tanstack-start', project: 'workbench-tanstack-start-workflow' },
+];
+const app = (name) => ALL_APPS.find((candidate) => candidate.name === name);
 
-const matrix = {
-  app: [],
-};
-
-for (const app of [
-  {
-    name: 'nextjs-turbopack',
-    project: 'example-nextjs-workflow-turbopack',
-  },
-  {
-    name: 'nextjs-webpack',
-    project: 'example-nextjs-workflow-webpack',
-  },
-]) {
-  matrix.app.push(
-    createMatrixEntry(app.name, app.project, DEV_TEST_CONFIGS[app.name])
-  );
-  matrix.app.push(
-    createMatrixEntry(app.name, app.project, DEV_TEST_CONFIGS[app.name], {
-      canary: true,
-    })
-  );
-}
-
-matrix.app.push(
-  createMatrixEntry('nitro', 'workbench-nitro-workflow', DEV_TEST_CONFIGS.nitro)
-);
-matrix.app.push(
-  createMatrixEntry(
-    'sveltekit',
-    'workbench-sveltekit-workflow',
-    DEV_TEST_CONFIGS.sveltekit
-  )
-);
-matrix.app.push(
-  createMatrixEntry('nuxt', 'workbench-nuxt-workflow', DEV_TEST_CONFIGS.nuxt)
-);
-matrix.app.push(
-  createMatrixEntry('hono', 'workbench-hono-workflow', DEV_TEST_CONFIGS.hono)
-);
-matrix.app.push(
-  createMatrixEntry('vite', 'workbench-vite-workflow', DEV_TEST_CONFIGS.vite)
-);
-matrix.app.push(
-  createMatrixEntry(
-    'express',
-    'workbench-express-workflow',
-    DEV_TEST_CONFIGS.express
-  )
-);
-matrix.app.push(
-  createMatrixEntry(
-    'fastify',
-    'workbench-fastify-workflow',
-    DEV_TEST_CONFIGS.fastify
-  )
-);
-matrix.app.push(
-  createMatrixEntry('nest', 'workbench-nest-workflow', DEV_TEST_CONFIGS.nest)
-);
-matrix.app.push(
-  createMatrixEntry('astro', 'workbench-astro-workflow', DEV_TEST_CONFIGS.astro)
-);
-
-matrix.app.push({
-  name: 'tanstack-start',
-  project: 'workbench-tanstack-start-workflow',
-  ...DEV_TEST_CONFIGS['tanstack-start'],
+const nodeLegs = ALL_APPS.flatMap((a) => [
+  entry(a),
+  ...(CANARY_APPS.includes(a.name) ? [entry(a, { canary: true })] : []),
+]);
+const quickjsLeg = entry(app('nextjs-turbopack'), { vm: 'quickjs' });
+// QuickJS with VM-memory snapshotting at maximum churn
+// (WORKFLOW_SNAPSHOT_THRESHOLD=1 snapshots at every qualifying suspension):
+// exercises save/restore/delete and restore + partial-replay determinism.
+const snapshotLeg = entry(app('nextjs-turbopack'), {
+  vm: 'quickjs',
+  snapshotThreshold: '1',
+  runLabel: 'quickjs-snapshot',
+  artifactSuffix: 'quickjs-snapshot',
 });
 
-// Cross-product with the workflow VM engine axis: every app is tested
-// against both the default node:vm engine and the opt-in QuickJS WASM
-// engine (WORKFLOW_VM=quickjs). Each engine gets its own artifactSuffix
-// and runLabel so CI artifacts and job names are unique. The `vm` field
-// is surfaced to the workflow dev server via the WORKFLOW_VM env var in
-// tests.yml.
-const VMS = ['node', 'quickjs'];
-matrix.app = matrix.app.flatMap((app) =>
-  VMS.map((vm) => ({
-    ...app,
-    vm,
-    runLabel: [app.runLabel, vm].filter(Boolean).join(' '),
-    artifactSuffix: [app.artifactSuffix, vm].filter(Boolean).join('-'),
-    devTests: runsDevTests({ ...app, vm }),
-  }))
-);
+const matrices = {
+  dev: { app: [...nodeLegs, quickjsLeg] },
+  prod: { app: [...nodeLegs, quickjsLeg, snapshotLeg] },
+  postgres: {
+    app: [
+      entry(app('nextjs-turbopack')),
+      quickjsLeg,
+      snapshotLeg,
+      entry(app('nitro')),
+      entry(app('express')),
+    ],
+  },
+};
 
-// QuickJS engine with VM-memory snapshotting at maximum churn
-// (WORKFLOW_SNAPSHOT_THRESHOLD=1 snapshots at every qualifying
-// suspension) — exercises the save/restore/delete lifecycle and the
-// restore + partial-replay determinism on every run.
-matrix.app.push(
-  createMatrixEntry(
-    'nextjs-turbopack',
-    'example-nextjs-workflow-turbopack',
-    DEV_TEST_CONFIGS['nextjs-turbopack'],
-    {
-      vm: 'quickjs',
-      snapshotThreshold: '1',
-      runLabel: 'quickjs-snapshot',
-      artifactSuffix: 'quickjs-snapshot',
-      devTests: false,
-    }
-  )
-);
-
-console.log(JSON.stringify(matrix));
+console.log(JSON.stringify(matrices));

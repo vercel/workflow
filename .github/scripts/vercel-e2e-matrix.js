@@ -88,24 +88,28 @@ const PROJECTS = [
 // executionContext so the deployed handler runs each workflow on that engine.
 const VMS = ['node', 'quickjs'];
 
-// Apps whose WebSocket-transport deployments the WS lane asserts on. Vite is
-// here because it resolves `ws`'s absent optional accelerators to a stub
+// Apps the prod lane also runs on QuickJS; every app runs on node. QuickJS
+// embeds its WASM in the bundle (packages/core/scripts/build-quickjs-assets.js),
+// so what varies by app is only how each build pipeline bundles the lazily
+// loaded engine: one app per pipeline covers that.
+//   example          - the plain builder, no framework
+//   nextjs-turbopack - Next.js on Turbopack
+//   nextjs-webpack   - Next.js on webpack
+//   vite             - the Nitro/Rollup pipeline shared by nitro, nuxt, hono,
+//                      express, fastify and tanstack-start
+const QUICKJS_APPS = ['example', 'nextjs-turbopack', 'nextjs-webpack', 'vite'];
+
+// Apps whose WebSocket-transport deployments the WS lane asserts on: Next.js
+// (the only fixture emitting OTEL spans) and Vite. Vite is here because it resolves `ws`'s absent optional accelerators to a stub
 // instead of failing the require, so a build check cannot see the breakage
 // and only a masked frame of 48 bytes or more trips it (see
 // WORKFLOW_OPTIONAL_WS_NATIVE_MODULES). Every CBOR event frame clears that.
-const WS_TRANSPORT_APPS = ['example', 'nextjs-turbopack', 'express', 'vite'];
+const WS_TRANSPORT_APPS = ['nextjs-turbopack', 'vite'];
 
-// One fixture per server shape; see the e2e-vercel-http-transport job for why
-// each shape is here and the others are omitted. The first four match the WS
-// lane so a failure on one transport can be compared against the other.
-const HTTP_TRANSPORT_APPS = [
-  'example',
-  'nextjs-turbopack',
-  'vite',
-  'express',
-  'nitro',
-  'hono',
-];
+// One fixture per build pipeline; see the e2e-vercel-http-transport job for
+// why. The last two match the WS lane so a failure on one transport can be
+// compared against the other.
+const HTTP_TRANSPORT_APPS = ['example', 'nextjs-turbopack', 'vite'];
 
 // Apps whose dedicated deployment pins spec 8 runs (WORKFLOW_SPEC_VERSION=8),
 // for backwards compatibility. Every other Vercel lane runs the default,
@@ -132,7 +136,9 @@ function buildMatrices() {
     ),
     'vercel-prod-matrix': {
       include: PROJECTS.flatMap((app) =>
-        (app.vms ?? VMS).map((vm) => ({ app: appEntry(app), vm }))
+        (app.vms ?? VMS)
+          .filter((vm) => vm === 'node' || QUICKJS_APPS.includes(app.name))
+          .map((vm) => ({ app: appEntry(app), vm }))
       ),
     },
     'vercel-ws-transport-matrix': {
@@ -167,4 +173,10 @@ if (require.main === module) {
   console.log(toGithubOutput(buildMatrices()));
 }
 
-module.exports = { PROJECTS, TEAM_ID, buildMatrices, toGithubOutput };
+module.exports = {
+  PROJECTS,
+  QUICKJS_APPS,
+  TEAM_ID,
+  buildMatrices,
+  toGithubOutput,
+};
