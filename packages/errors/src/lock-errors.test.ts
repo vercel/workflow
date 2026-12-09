@@ -89,3 +89,26 @@ describe('LockFailedError', () => {
     ).toBe(LockFailedError);
   });
 });
+
+describe('a lock key in an error message', () => {
+  test('is escaped, so a key with line breaks forges no log line', () => {
+    const esc = String.fromCharCode(27);
+    const key = `k\n[workflow-sdk] forged\r${esc}[2K`;
+    for (const err of [
+      new LockWaitlistFullError(key),
+      new LockLostError(key, 'expired'),
+      new LockConcurrencyTooHighError(key, 300),
+      new LockConcurrencyTooHighError(key, 300, 256),
+      new LockFailedError(key, 'some_reason'),
+    ]) {
+      // The message's own lines: what it says, then its docs link.
+      const [said, ...rest] = err.message.split('\n');
+      expect(said).toContain(JSON.stringify(key));
+      expect(rest.every((line) => line.includes('docs:'))).toBe(true);
+      expect(err.message).not.toContain('\r');
+      expect(err.message).not.toContain(esc);
+      // The key itself is kept as it was.
+      expect(err.key).toBe(key);
+    }
+  });
+});
