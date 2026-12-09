@@ -1,5 +1,22 @@
 # @workflow/cli
 
+## 5.4.0
+
+### Minor Changes
+
+- [#5889](https://github.com/vercel/workflow/pull/5889) [`a208b0d`](https://github.com/vercel/workflow/commit/a208b0d6c88517f1889498fe57574808bca3762d) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Add `--attribute key=value` to `workflow cancel` so bulk cancel can target runs by attribute, alone or with `--status` and `--workflowName`
+
+### Patch Changes
+
+- Updated dependencies [[`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7), [`5190415`](https://github.com/vercel/workflow/commit/5190415ff7de30e1fe0b0aec65b7b790be044d8a), [`5382eb3`](https://github.com/vercel/workflow/commit/5382eb33794c83aafd5fb1131aa88558b7167cf1), [`fc05517`](https://github.com/vercel/workflow/commit/fc055173b39b86a77cab82fbf417baa63af3f09c), [`25afc6f`](https://github.com/vercel/workflow/commit/25afc6fd316f3a21fae45ad30137072ce2240e84), [`25e2b12`](https://github.com/vercel/workflow/commit/25e2b125f76f3f0e3d3c471a333f028f20f67569)]:
+  - @workflow/core@5.9.1
+  - @workflow/world@5.4.3
+  - @workflow/world-vercel@5.9.1
+  - @workflow/builders@5.1.10
+  - @workflow/web@5.6.1
+  - @workflow/errors@5.2.3
+  - @workflow/world-local@5.6.3
+
 ## 5.3.6
 
 ### Patch Changes

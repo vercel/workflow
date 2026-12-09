@@ -30,7 +30,10 @@ import { isUnserializableStepInputPlaceholder } from '../unserializable-step.js'
 import { SPEC8_EVENT_SPEC_VERSION } from './constants.js';
 import { handleSuspension } from './suspension-handler.js';
 
-vi.mock('../version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('../version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 
 vi.mock('@vercel/functions', () => ({
   waitUntil: vi.fn(),

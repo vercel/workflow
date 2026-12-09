@@ -30,7 +30,54 @@ const CONNECTION_LOST_MESSAGES = [
   'Connection terminated',
   'Client has encountered a connection error and is not queryable',
   'timeout exceeded when trying to connect',
+  'timeout expired',
 ];
+
+/**
+ * Connection-loss codes that only opening a connection fails with, so no
+ * statement was sent: a refused connection, a failed DNS lookup, or a server
+ * that refused the startup (`57P03` starting up or shutting down, `08001`,
+ * `08004`). A socket error an open connection can also fail with
+ * (`EHOSTUNREACH`, `ENETUNREACH`, `ETIMEDOUT`, `ECONNRESET`), like `57P01` or
+ * `08006`, may follow a statement the server committed; such an error counts
+ * as unsent only when it was thrown while connecting ({@link markUnsent}).
+ */
+const UNCOMMITTED_CONNECTION_CODES = new Set([
+  '08001',
+  '08004',
+  '57P03',
+  'ECONNREFUSED',
+  'EAI_AGAIN',
+]);
+
+/** Messages `pg` / pg-pool throw before a query is ever sent to the server. */
+const UNCOMMITTED_CONNECTION_MESSAGES = [
+  'Client has encountered a connection error and is not queryable',
+  'timeout exceeded when trying to connect',
+  'timeout expired',
+  'Connection terminated due to connection timeout',
+];
+
+/** Marks an error thrown before its statement was sent ({@link markUnsent}). */
+const UNSENT = Symbol.for('@workflow/world-postgres/unsent');
+
+/**
+ * `error`, recorded as thrown before its statement was sent to PostgreSQL:
+ * checking a connection out of the pool failed. What the World was doing
+ * decides it, not the error code: `EHOSTUNREACH` while connecting sent
+ * nothing, but on an open connection it can follow a statement the server
+ * committed.
+ */
+export function markUnsent<T>(error: T): T {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    Object.isExtensible(error)
+  ) {
+    Object.defineProperty(error, UNSENT, { value: true });
+  }
+  return error;
+}
 
 /** Drizzle wraps a driver error in one of its own, so causes are followed. */
 const MAX_CAUSE_DEPTH = 5;
@@ -125,4 +172,105 @@ export function withTransportErrors<T extends object>(target: T): T {
     };
   }
   return wrapped as T;
+}
+
+/**
+ * Whether `error` is a connection loss that guarantees the statement did not
+ * commit on PostgreSQL: it was thrown while connecting ({@link markUnsent}),
+ * or its code or message only arises before a statement is sent. Safe for
+ * retrying a non-idempotent statement such as `takeWake`.
+ */
+export function isUncommittedConnectionLoss(error: unknown): boolean {
+  const lost = connectionLossOf(error);
+  if (!lost) return false;
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { [UNSENT]?: unknown })[UNSENT] === true
+  ) {
+    return true;
+  }
+  if (lost.code && UNCOMMITTED_CONNECTION_CODES.has(lost.code)) return true;
+  return UNCOMMITTED_CONNECTION_MESSAGES.some((msg) =>
+    lost.message.startsWith(msg)
+  );
+}
+
+/** First wait of {@link retryOnConnectionLoss}, doubled after each try. */
+const RETRY_FIRST_DELAY_MS = 100;
+/** Longest wait between two tries of {@link retryOnConnectionLoss}. */
+const RETRY_MAX_DELAY_MS = 5_000;
+
+/**
+ * Run `operation` again while `shouldRetry(error)` holds (by default,
+ * {@link connectionLossOf}), waiting 100 ms, doubling to 5 s (with ±20%
+ * jitter), between tries. Any other error is thrown at once. A retryable error
+ * is thrown once the next try would start more than `forMs` after the first
+ * one, or once `signal` aborts. Only for an operation safe to repeat under
+ * `shouldRetry`: with the default predicate, the server may have committed a
+ * try whose reply was lost.
+ */
+export async function retryOnConnectionLoss<T>(
+  operation: () => Promise<T>,
+  {
+    forMs,
+    signal,
+    onRetry,
+    shouldRetry = (error) => connectionLossOf(error) !== undefined,
+    now = () => performance.now(),
+    random = Math.random,
+    unref = false,
+  }: {
+    forMs: number;
+    signal?: AbortSignal;
+    /** Called with the error before each wait. */
+    onRetry?: (error: unknown) => void;
+    /** Whether a thrown error should be retried. Defaults to {@link connectionLossOf}. */
+    shouldRetry?: (error: unknown) => boolean;
+    /** Monotonic clock in milliseconds; injectable for tests. */
+    now?: () => number;
+    /** Uniform random in `[0, 1)`; injectable for tests. */
+    random?: () => number;
+    /** Unref the retry timer so background retries do not keep the process alive. */
+    unref?: boolean;
+  }
+): Promise<T> {
+  const startedAt = now();
+  for (let baseDelayMs = RETRY_FIRST_DELAY_MS; ; ) {
+    try {
+      return await operation();
+    } catch (error) {
+      const delayMs = Math.round(baseDelayMs * (0.8 + 0.4 * random()));
+      if (
+        !shouldRetry(error) ||
+        signal?.aborted ||
+        now() + delayMs - startedAt > forMs
+      ) {
+        throw error;
+      }
+      onRetry?.(error);
+      await abortableDelay(delayMs, signal, unref);
+      if (signal?.aborted) throw error;
+      baseDelayMs = Math.min(baseDelayMs * 2, RETRY_MAX_DELAY_MS);
+    }
+  }
+}
+
+/** Resolves after `ms`, or as soon as `signal` aborts. */
+function abortableDelay(
+  ms: number,
+  signal?: AbortSignal,
+  unref = false
+): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    if (unref) timer.unref?.();
+    signal?.addEventListener('abort', done, { once: true });
+  });
 }

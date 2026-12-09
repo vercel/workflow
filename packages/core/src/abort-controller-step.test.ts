@@ -32,7 +32,10 @@ const mockStreamReads = vi.hoisted(() => ({
 const mockResumeHook = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 
 // Mock version module
-vi.mock('./version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('./version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 
 // Mock @vercel/functions
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
