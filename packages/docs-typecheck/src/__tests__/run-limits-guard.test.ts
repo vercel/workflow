@@ -219,14 +219,14 @@ describe('run-limit guidance in user-facing docs', () => {
     }
   });
 
-  it('tells agents that the step ceiling exists too', () => {
-    // The skill previously said deep runs were unbounded. Steps per run are
-    // capped separately from events, so the skill must size both.
+  it('does not tell agents that steps per run are capped', () => {
+    // The managed service caps events per run, not steps. The skill must size
+    // runs by events and point at the published limits.
     const skill = read('skills/workflow/SKILL.md');
     expect(skill).toContain(PRICING_LIMITS_URL);
     expect(
       skill.toLowerCase(),
-      'skills/workflow/SKILL.md must tell agents that steps per run are capped, not only events'
-    ).toContain('steps per run');
+      'skills/workflow/SKILL.md must not describe a steps-per-run cap'
+    ).not.toContain('steps per run');
   });
 });
