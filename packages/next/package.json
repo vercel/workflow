@@ -1,6 +1,6 @@
 {
   "name": "@workflow/next",
-  "version": "5.1.6",
+  "version": "5.1.12",
   "description": "Next.js integration for Workflow SDK",
   "type": "commonjs",
   "main": "dist/index.js",
@@ -40,7 +40,7 @@
     "@workflow/builders": "workspace:*",
     "@workflow/core": "workspace:*",
     "@workflow/swc-plugin": "workspace:*",
-    "ignore": "7.0.14",
+    "ignore": "7.0.17",
     "semver": "catalog:",
     "watchpack": "2.6.4"
   },
@@ -48,7 +48,7 @@
     "@types/node": "catalog:",
     "@types/semver": "7.8.0",
     "@workflow/tsconfig": "workspace:*",
-    "next": "16.4.5",
+    "next": "16.4.6",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },

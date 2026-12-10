@@ -36,6 +36,7 @@ import {
   SerializationFormat,
   sealTo,
 } from '../serialization.js';
+import { contextStorage } from '../step/context-storage.js';
 import { WEBHOOK_RESPONSE_WRITABLE } from '../symbols.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { linkToTraceCarrier, trace } from '../telemetry.js';
@@ -323,7 +324,7 @@ export async function getHookByToken(token: string): Promise<Hook> {
 
 /**
  * `world.hooks.getByToken`, recording what the lookup found on the
- * `hook.resume` span. A start Hook (`start(workflow, args, { experimental_hook })`) is an
+ * `hook.resume` span. A start Hook (`start(workflow, args, { hook })`) is an
  * ordinary Hook here: it resolves from the moment its run is admitted.
  */
 async function lookupByToken(
@@ -507,6 +508,26 @@ async function resumeHookImpl<T = any>(
   resumeRequestedAtMs: number,
   webhookOnly = false,
   worldOverride?: World
+): Promise<ResumedHook> {
+  return resumeHookOnce(
+    tokenOrHook,
+    payload,
+    encryptionKeyOverride,
+    hookFreshlyLookedUp,
+    resumeRequestedAtMs,
+    webhookOnly,
+    worldOverride
+  );
+}
+
+async function resumeHookOnce<T = any>(
+  tokenOrHook: string | ResumableHook,
+  payload: T,
+  encryptionKeyOverride: PayloadKey | undefined,
+  hookFreshlyLookedUp: boolean,
+  resumeRequestedAtMs: number,
+  webhookOnly: boolean,
+  worldOverride: World | undefined
 ): Promise<ResumedHook> {
   return await waitedUntil(() => {
     return trace('hook.resume', async (span) => {
@@ -893,6 +914,20 @@ async function resumeHookAttempt<T = any>(
         error: err instanceof Error ? err.message : String(err),
       });
     });
+
+    // A step that resumes a hook of its own run puts an event in the log
+    // that the workflow must consume before the step's outcome (see
+    // `StepContext.ownRunWrites`). Counted before either transport sends the
+    // resume: the event can be in the log although this resume then throws,
+    // when the answer is lost or the wake that follows the commit is
+    // refused, and the run's executor commits it before `invoke` answers.
+    const stepContext = contextStorage.getStore();
+    if (
+      stepContext?.ownRunWrites &&
+      hook.runId === stepContext.workflowMetadata.workflowRunId
+    ) {
+      stepContext.ownRunWrites.count++;
+    }
 
     if (
       world.capabilities?.invoke === true &&

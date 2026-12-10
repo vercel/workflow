@@ -402,6 +402,12 @@ export class LiveLogFeed {
        * has no `events.subscribe` (the feed is then never live).
        */
       onFeedDown?: () => void;
+      /**
+       * Called with every error a call to the World gave the feed: a poll
+       * that failed or ran out of time, a push subscription that went down.
+       * Not called for {@link stop}.
+       */
+      onWorldError?: (error: unknown) => void;
     }
   ) {
     this.nextSlot = options.afterSlot + 1;
@@ -414,6 +420,7 @@ export class LiveLogFeed {
     this.currentIntervalMs = options.pollIntervalMs;
     this.onEvents = options.onEvents;
     this.onFeedDown = options.onFeedDown;
+    this.onWorldError = options.onWorldError;
   }
 
   /**
@@ -435,6 +442,13 @@ export class LiveLogFeed {
   private readonly feedPollIntervalMs: number;
   private readonly onEvents: (events: Event[]) => void;
   private readonly onFeedDown: (() => void) | undefined;
+  private readonly onWorldError: ((error: unknown) => void) | undefined;
+
+  /** Reports a World error, unless the feed is stopped. */
+  private worldError(error: unknown): void {
+    if (this.stopped) return;
+    this.onWorldError?.(error);
+  }
 
   start(): void {
     const subscribe = this.world.events.subscribe;
@@ -458,6 +472,7 @@ export class LiveLogFeed {
                 error: error instanceof Error ? error.message : String(error),
               });
               if (wasLive) this.feedDown();
+              this.worldError(error);
             },
           }
         );
@@ -469,6 +484,7 @@ export class LiveLogFeed {
           error: error instanceof Error ? error.message : String(error),
         });
         if (wasLive) this.feedDown();
+        this.worldError(error);
       }
     }
     if (this.feedLive) this.currentIntervalMs = this.feedPollIntervalMs;
@@ -537,6 +553,7 @@ export class LiveLogFeed {
         workflowRunId: this.runId,
         error: error instanceof Error ? error.message : String(error),
       });
+      this.worldError(error);
     } finally {
       this.polling = false;
     }

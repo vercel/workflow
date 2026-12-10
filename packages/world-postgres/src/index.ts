@@ -7,11 +7,17 @@ import {
 import { Pool } from 'pg';
 import {
   type PostgresWorldConfig,
+  type PostgresWorldOptions,
   resolveJobPrefix,
   UNPINNED_DEPLOYMENT_ID,
 } from './config.js';
 import { handleConnectionErrors } from './connection-errors.js';
 import { createClient, type Drizzle } from './drizzle/index.js';
+import {
+  createKeyListResolver,
+  parseEncryptionKeysEnv,
+  toWorldKeyFunction,
+} from './encryption.js';
 import { createQueue } from './queue.js';
 import { worldPurgeTask } from './retention.js';
 import { createRunEventsFeed, type RunEventsFeed } from './run-events.js';
@@ -28,26 +34,38 @@ import {
   createStepsStorage,
 } from './storage.js';
 import { createStreamer } from './streamer.js';
+import { withTransportErrors } from './transport-errors.js';
 
+/**
+ * The World's storage. A lost database connection surfaces from every method
+ * as a retryable transport error (see `withTransportErrors`), not as the raw
+ * `pg` error, so the runtime retries the delivery instead of failing a run.
+ */
 function createStorage(
   drizzle: Drizzle,
   runStatusListener: RunStatusListener,
   jobPrefix: string,
+  appPrefix: string,
   purgeTask: string,
   runEventsFeed: RunEventsFeed,
   rateLimitScope: string
 ): Storage {
   return {
-    runs: createRunsStorage(drizzle, runStatusListener),
-    events: createEventsStorage(drizzle, {
-      jobPrefix,
-      purgeTask,
-      runEventsFeed,
-      rateLimitScope,
-    }),
-    hooks: createHooksStorage(drizzle),
-    steps: createStepsStorage(drizzle),
-    experimental_snapshots: createSnapshotsStorage(drizzle),
+    runs: withTransportErrors(createRunsStorage(drizzle, runStatusListener)),
+    events: withTransportErrors(
+      createEventsStorage(drizzle, {
+        jobPrefix,
+        appPrefix,
+        purgeTask,
+        runEventsFeed,
+        rateLimitScope,
+      })
+    ),
+    hooks: withTransportErrors(createHooksStorage(drizzle)),
+    steps: withTransportErrors(createStepsStorage(drizzle)),
+    experimental_snapshots: withTransportErrors(
+      createSnapshotsStorage(drizzle)
+    ),
   };
 }
 
@@ -65,24 +83,48 @@ function getDefaultConnectionString(): string {
   );
 }
 
-export function createWorld(
-  config: PostgresWorldConfig = {
-    connectionString: getDefaultConnectionString(),
-    jobPrefix: process.env.WORKFLOW_POSTGRES_JOB_PREFIX,
-    deploymentId: process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID || undefined,
+/**
+ * `options` with every option it leaves out taken from its environment
+ * variable, so a caller can pass the options it cares about (an encryption
+ * callback, say) and keep the deployment's `WORKFLOW_POSTGRES_*` settings.
+ * An option passed explicitly, `false` included, wins over its variable.
+ */
+function withEnvDefaults(options: PostgresWorldOptions): PostgresWorldConfig {
+  const settings = {
+    jobPrefix: options.jobPrefix ?? process.env.WORKFLOW_POSTGRES_JOB_PREFIX,
+    deploymentId:
+      options.deploymentId ??
+      (process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID || undefined),
     queueConcurrency:
-      parseInt(process.env.WORKFLOW_POSTGRES_WORKER_CONCURRENCY || '50', 10) ||
-      50,
-    pollInterval: getPositiveIntEnv('WORKFLOW_POSTGRES_POLL_INTERVAL_MS'),
+      options.queueConcurrency ??
+      (parseInt(process.env.WORKFLOW_POSTGRES_WORKER_CONCURRENCY || '50', 10) ||
+        50),
+    pollInterval:
+      options.pollInterval ??
+      getPositiveIntEnv('WORKFLOW_POSTGRES_POLL_INTERVAL_MS'),
     applicationManagedShutdown:
+      options.applicationManagedShutdown ??
       process.env.WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN === '1',
-    skipWorkers: process.env.WORKFLOW_POSTGRES_SKIP_WORKERS === '1',
-    enableInvoke: process.env.WORKFLOW_POSTGRES_INVOKE === '1',
-  }
-): World &
+    skipWorkers:
+      options.skipWorkers ?? process.env.WORKFLOW_POSTGRES_SKIP_WORKERS === '1',
+    enableInvoke:
+      options.enableInvoke ?? process.env.WORKFLOW_POSTGRES_INVOKE === '1',
+  };
+  if (options.pool !== undefined) return { ...options, ...settings };
+  return {
+    ...options,
+    ...settings,
+    connectionString: options.connectionString ?? getDefaultConnectionString(),
+  };
+}
+
+export function createWorld(options: PostgresWorldOptions = {}): World &
   Required<Pick<Queue, 'registerHandler' | 'registerRoute'>> & {
     start(): Promise<void>;
   } {
+  const config = withEnvDefaults(options);
+  // Before anything opens a connection, so a bad key list fails fast.
+  const getEncryptionKeyForRun = resolveEncryptionKeyFunction(config);
   const maxPoolSize =
     config.maxPoolSize ?? getPositiveIntEnv('WORKFLOW_POSTGRES_MAX_POOL_SIZE');
   let closing = false;
@@ -110,21 +152,24 @@ export function createWorld(
     drizzle,
     runStatusListener,
     jobPrefix,
+    // The app a run belongs to, whichever deployment created it: the scope
+    // of the retention sweep.
+    resolveJobPrefix({ jobPrefix: config.jobPrefix }),
     worldPurgeTask(config),
     runEventsFeed,
     // Rate limit keys are shared by every deployment of this app (its base
     // `jobPrefix`, without the deployment), as on the Vercel World, where a
     // key is shared by the project's deployments in one environment.
-    resolveJobPrefix(config, undefined)
+    resolveJobPrefix({ jobPrefix: config.jobPrefix })
   );
   const streamer = createStreamer(pool, drizzle);
 
   const capabilities = {
     hookRetention: { active: true },
-    // `start({ experimental_hook })`: the decision, the start Hook and the run it
+    // `start({ hook })`: the decision, the start Hook and the run it
     // admits commit in one transaction; see start-hook.ts. Every worker
     // serving the database must run a version with start Hook support before
-    // a caller passes `experimental_hook` (an older one would create a candidate's run
+    // a caller passes `hook` (an older one would create a candidate's run
     // without its start Hook).
     atomicStartHook: { active: true },
     // Stored in the runs table's `dynamic_workflow_code_cbor` column; no
@@ -143,6 +188,9 @@ export function createWorld(
     maxConcurrency: true,
     // Required by the runtime; see in-band-fence.test.ts for conformance.
     inBandFence: true,
+    // An in-band write's `consumedThrough` is a column of its event row
+    // (migration 0036), set by the fenced insert and read back with the row.
+    consumedThrough: true,
     // `experimental_rateLimit()`: each key's next free slot is a row of
     // `workflow_rate_limits`, reserved under its lock in the fenced
     // `rate_created` write's transaction (see `reserveRateSlot` in
@@ -166,6 +214,7 @@ export function createWorld(
     ...storage,
     ...streamer,
     ...queue,
+    ...(getEncryptionKeyForRun && { getEncryptionKeyForRun }),
     ...(config.streamFlushIntervalMs !== undefined && {
       streamFlushIntervalMs: config.streamFlushIntervalMs,
     }),
@@ -225,6 +274,29 @@ export function createWorld(
 }
 
 /**
+ * The World's `getEncryptionKeyForRun()`, or `undefined` when encryption is
+ * off: no callback and no key list in the config or in
+ * WORKFLOW_POSTGRES_ENCRYPTION_KEYS. Throws on a malformed key list, or when
+ * a callback and a key list are both configured, so a misconfigured process
+ * refuses to start instead of failing every encrypted run it claims.
+ */
+function resolveEncryptionKeyFunction(config: PostgresWorldConfig) {
+  const keys =
+    config.encryptionKeys ??
+    parseEncryptionKeysEnv(process.env.WORKFLOW_POSTGRES_ENCRYPTION_KEYS);
+  if (config.getEncryptionKeyForRun) {
+    if (keys !== undefined) {
+      throw new Error(
+        'Postgres World: pass either getEncryptionKeyForRun or encryption keys (encryptionKeys or WORKFLOW_POSTGRES_ENCRYPTION_KEYS), not both'
+      );
+    }
+    return toWorldKeyFunction(config.getEncryptionKeyForRun);
+  }
+  if (keys === undefined || keys.length === 0) return undefined;
+  return toWorldKeyFunction(createKeyListResolver(keys));
+}
+
+/**
  * The pool the World creates when the caller passes none.
  *
  * It listens for connection errors on the pool and on every client it
@@ -251,5 +323,12 @@ function createOwnedPool(
 }
 
 // Re-export schema for users who want to extend or inspect the database schema
-export type { PostgresWorldConfig } from './config.js';
+export type {
+  PostgresWorldConfig,
+  PostgresWorldOptions,
+} from './config.js';
 export * from './drizzle/schema.js';
+export type {
+  EncryptionKeyEntry,
+  GetEncryptionKeyForRun,
+} from './encryption.js';
