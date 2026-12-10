@@ -61,7 +61,7 @@ afterEach(() => {
 describe('sendLockTick', () => {
   it('sends to this deployment’s lock tick queue, keyed by id and grid point', async () => {
     const { world, queue } = tickWorld(async () => ({ lockHandoffs: [] }));
-    await sendLockTick(world, { id: 'lt:1', at: T + 11_200 }, () => T);
+    await sendLockTick(world, { id: 'lt:1', at: T + 11_200 }, { now: () => T });
     expect(queue).toHaveBeenCalledWith(TICK_QUEUE, message, {
       deploymentId: 'dpl_current',
       idempotencyKey: `lock-tick:lt:1:${T + 15_000}`,
@@ -73,21 +73,40 @@ describe('sendLockTick', () => {
   it('gives sends within one grid step one key, and a due tick no delay', async () => {
     const { world, queue } = tickWorld(async () => ({ lockHandoffs: [] }));
     for (const at of [T + 100, T + 2_500, T + 5_000]) {
-      await sendLockTick(world, { id: 'lt:1', at }, () => T);
+      await sendLockTick(world, { id: 'lt:1', at }, { now: () => T });
     }
     const keys = queue.mock.calls.map(
       ([, , opts]) => (opts as { idempotencyKey: string }).idempotencyKey
     );
     expect(new Set(keys)).toEqual(new Set([`lock-tick:lt:1:${T + 5_000}`]));
-    await sendLockTick(world, { id: 'lt:1', at: T }, () => T + 60_000);
+    await sendLockTick(world, { id: 'lt:1', at: T }, { now: () => T + 60_000 });
     expect(queue.mock.calls.at(-1)?.[2]).not.toHaveProperty('delaySeconds');
   });
 
-  it('uses the queue namespace', async () => {
+  it('falls back to WORKFLOW_QUEUE_NAMESPACE when it is given no namespace', async () => {
     vi.stubEnv('WORKFLOW_QUEUE_NAMESPACE', 'custom');
     const { world, queue } = tickWorld(async () => ({ lockHandoffs: [] }));
-    await sendLockTick(world, { id: 'lt:1', at: T }, () => T);
+    await sendLockTick(world, { id: 'lt:1', at: T }, { now: () => T });
     expect(queue.mock.calls[0]?.[0]).toBe('__custom_wkf_workflow_$lock-ticks');
+  });
+
+  it('sends on the namespace it is given, with none or another in the env', async () => {
+    const { world, queue } = tickWorld(async () => ({ lockHandoffs: [] }));
+    await sendLockTick(
+      world,
+      { id: 'lt:1', at: T },
+      { namespace: 'app', now: () => T }
+    );
+    vi.stubEnv('WORKFLOW_QUEUE_NAMESPACE', 'other');
+    await sendLockTick(
+      world,
+      { id: 'lt:1', at: T },
+      { namespace: 'app', now: () => T }
+    );
+    expect(queue.mock.calls.map(([name]) => name)).toEqual([
+      '__app_wkf_workflow_$lock-ticks',
+      '__app_wkf_workflow_$lock-ticks',
+    ]);
   });
 });
 
@@ -113,7 +132,7 @@ describe('handleLockTick', () => {
         { runId: 'wrun_c', correlationId: 'lock_c', fencingToken: 5 },
       ],
     }));
-    await handleLockTick(world, message, meta, () => T);
+    await handleLockTick(world, message, meta, { now: () => T });
     expect(tick).toHaveBeenCalledWith({
       id: 'lt:1',
       deploymentId: 'dpl_current',
@@ -135,7 +154,7 @@ describe('handleLockTick', () => {
       lockHandoffs: [],
       next: { at: T + 12_000 },
     }));
-    await handleLockTick(world, message, meta, () => T);
+    await handleLockTick(world, message, meta, { now: () => T });
     expect(rearms()).toEqual([
       {
         message,
@@ -156,12 +175,9 @@ describe('handleLockTick', () => {
       lockHandoffs: [],
       next: { at: T + LOCK_TICK_GRID_MS },
     }));
-    await handleLockTick(
-      world,
-      message,
-      meta,
-      () => T + LOCK_TICK_GRID_MS + 300
-    );
+    await handleLockTick(world, message, meta, {
+      now: () => T + LOCK_TICK_GRID_MS + 300,
+    });
     expect(rearms()[0]?.opts).toMatchObject({
       idempotencyKey: `lock-tick:lt:1:${T + 2 * LOCK_TICK_GRID_MS}`,
     });
@@ -173,7 +189,7 @@ describe('handleLockTick', () => {
       next: { at: T },
     }));
     // The receiving clock is a few ms behind the sender's.
-    await handleLockTick(world, message, meta, () => T - 5);
+    await handleLockTick(world, message, meta, { now: () => T - 5 });
     expect(rearms()[0]?.opts).toMatchObject({
       idempotencyKey: `lock-tick:lt:1:${T + LOCK_TICK_GRID_MS}`,
     });
@@ -185,7 +201,7 @@ describe('handleLockTick', () => {
       throw new WorkflowWorldError('bad lock tick id', { status: 400 });
     });
     await expect(
-      handleLockTick(world, message, meta, () => T)
+      handleLockTick(world, message, meta, { now: () => T })
     ).resolves.toBeUndefined();
     expect(error).toHaveBeenCalledWith(
       expect.stringContaining('refused a lock tick'),
@@ -198,16 +214,16 @@ describe('handleLockTick', () => {
     const { world, rearms } = tickWorld(async () => {
       throw new WorkflowWorldError('busy', { status: 503 });
     });
-    await expect(handleLockTick(world, message, meta, () => T)).rejects.toThrow(
-      'busy'
-    );
+    await expect(
+      handleLockTick(world, message, meta, { now: () => T })
+    ).rejects.toThrow('busy');
     expect(rearms()).toEqual([]);
 
     const network = tickWorld(async () => {
       throw new TypeError('fetch failed');
     });
     await expect(
-      handleLockTick(network.world, message, meta, () => T)
+      handleLockTick(network.world, message, meta, { now: () => T })
     ).rejects.toThrow('fetch failed');
   });
 
@@ -217,9 +233,32 @@ describe('handleLockTick', () => {
       next: { at: T + 5_000 },
     }));
     queue.mockRejectedValueOnce(new Error('queue unavailable'));
-    await expect(handleLockTick(world, message, meta, () => T)).rejects.toThrow(
-      'queue unavailable'
-    );
+    await expect(
+      handleLockTick(world, message, meta, { now: () => T })
+    ).rejects.toThrow('queue unavailable');
+  });
+
+  it('re-arms and wakes on the namespace it is given, not the env’s', async () => {
+    const { world, queue } = tickWorld(async () => ({
+      lockHandoffs: [
+        {
+          runId: 'wrun_a',
+          correlationId: 'lock_a',
+          fencingToken: 3,
+          deploymentId: 'dpl_old',
+          workflowName: 'wf',
+        },
+      ],
+      next: { at: T + 5_000 },
+    }));
+    await handleLockTick(world, message, meta, {
+      namespace: 'app',
+      now: () => T,
+    });
+    expect(queue.mock.calls.map(([name]) => name).sort()).toEqual([
+      '__app_wkf_workflow_$lock-ticks',
+      '__app_wkf_workflow_wf',
+    ]);
   });
 
   it('acknowledges a tick on a World that runs none', async () => {
@@ -235,6 +274,12 @@ describe('handleLockTick', () => {
 });
 
 describe('armLockTick', () => {
+  it('arms on the namespace it is given', async () => {
+    const { world, queue } = tickWorld(async () => ({ lockHandoffs: [] }));
+    await armLockTick(world, { id: 'lt:1', at: T }, {}, 'app');
+    expect(queue.mock.calls[0]?.[0]).toBe('__app_wkf_workflow_$lock-ticks');
+  });
+
   it('logs and throws a failed arm, so the delivery is retried', async () => {
     const warn = vi.spyOn(runtimeLogger, 'warn').mockImplementation(() => {});
     const { world, queue } = tickWorld(async () => ({ lockHandoffs: [] }));
@@ -310,5 +355,54 @@ describe('the flow route', () => {
     );
     expect(tick).toHaveBeenCalledTimes(1);
     expect(runsGet).not.toHaveBeenCalled();
+  });
+
+  it('re-arms a tick and wakes on the namespace it was built with, with none in the env', async () => {
+    const { world, queue } = tickWorld(async () => ({
+      lockHandoffs: [
+        {
+          runId: 'wrun_a',
+          correlationId: 'lock_a',
+          fencingToken: 3,
+          deploymentId: 'dpl_old',
+          workflowName: 'wf',
+        },
+      ],
+      next: { at: T + 5_000 },
+    }));
+    let deliver:
+      | ((message: unknown, meta: Record<string, unknown>) => Promise<unknown>)
+      | undefined;
+    let consumed: string | undefined;
+    Object.assign(world, {
+      createQueueHandler: (
+        prefix: string,
+        handler: (
+          message: unknown,
+          meta: Record<string, unknown>
+        ) => Promise<unknown>
+      ) => {
+        consumed = prefix;
+        deliver = handler;
+        return async () => new Response(null, { status: 204 });
+      },
+    });
+    setWorld(world);
+    // As a generated route passes it: resolved at build time.
+    await workflowEntrypoint('', { namespace: 'app' })(
+      new Request('https://app/.well-known/workflow/v1/flow', {
+        method: 'POST',
+      })
+    );
+    expect(consumed).toBe('__app_wkf_workflow_');
+    await deliver?.(message, {
+      queueName: '__app_wkf_workflow_$lock-ticks',
+      messageId: 'msg_1',
+      attempt: 1,
+    });
+    expect(queue.mock.calls.map(([name]) => name).sort()).toEqual([
+      '__app_wkf_workflow_$lock-ticks',
+      '__app_wkf_workflow_wf',
+    ]);
   });
 });

@@ -145,6 +145,8 @@ export async function handleReplayBudgetExhausted(args: {
    * without one the event goes straight to the World.
    */
   writeEvent?: EventCreator;
+  /** The flow route's queue namespace, for the lock handoff wakes. */
+  namespace?: string;
 }): Promise<void> {
   const { runId, workflowName, requestId, attempt, limitMs, slotSnapshot } =
     args;
@@ -211,7 +213,12 @@ export async function handleReplayBudgetExhausted(args: {
   if (!args.writeEvent) {
     // The World reclaimed the run's lock slots on this write: wake the runs
     // it handed them to.
-    await publishLockHandoffWakes(world, runId, failed?.lockHandoffs);
+    await publishLockHandoffWakes(
+      world,
+      runId,
+      failed?.lockHandoffs,
+      args.namespace
+    );
   }
   await afterRunFailed(
     world,

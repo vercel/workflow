@@ -127,6 +127,7 @@ export async function guardDeploymentAffinity({
   isDeploymentUnavailableError,
   beforeStop,
   writeEvent,
+  namespace,
 }: {
   world: World;
   run: Pick<WorkflowRun, 'runId' | 'deploymentId' | 'specVersion'>;
@@ -159,6 +160,8 @@ export async function guardDeploymentAffinity({
    * written out-of-band.
    */
   writeEvent?: EventCreator;
+  /** The flow route's queue namespace, for the lock handoff wakes. */
+  namespace?: string;
 }): Promise<DeploymentAffinityResult> {
   // Deployment affinity is only meaningful in worlds whose deployments are
   // atomic and immutable, which the World declares (world-vercel does) and
@@ -231,7 +234,12 @@ export async function guardDeploymentAffinity({
         });
         // The World reclaimed the run's lock slots on this write: wake the
         // runs it handed them to.
-        await publishLockHandoffWakes(world, run.runId, written?.lockHandoffs);
+        await publishLockHandoffWakes(
+          world,
+          run.runId,
+          written?.lockHandoffs,
+          namespace
+        );
       }
     } catch (failError) {
       // Run already reached a terminal state (a concurrent writer failed it, or

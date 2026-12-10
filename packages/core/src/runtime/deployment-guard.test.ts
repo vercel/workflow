@@ -237,12 +237,19 @@ describe('guardDeploymentAffinity', () => {
     ];
     eventsCreate.mockResolvedValueOnce({ event: {}, lockHandoffs });
     await expect(
-      guardDeploymentAffinity({ world, run, workflowName: 'wf' })
+      guardDeploymentAffinity({
+        world,
+        run,
+        workflowName: 'wf',
+        namespace: 'app',
+      })
     ).resolves.toMatchObject({ outcome: 'failed' });
+    // On the flow route's own queue namespace.
     expect(publishLockHandoffWakes).toHaveBeenCalledExactlyOnceWith(
       world,
       run.runId,
-      lockHandoffs
+      lockHandoffs,
+      'app'
     );
   });
 
