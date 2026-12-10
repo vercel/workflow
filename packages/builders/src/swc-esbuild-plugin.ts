@@ -161,6 +161,26 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
       build.onResolve({ filter: /.*/ }, async (args) => {
         if (args.pluginData?.skipSwcPlugin) return null;
 
+        // esbuild applies Node's rule to package.json subpath imports
+        // (`#lib/server/emails`): their targets get no extension or `index`
+        // lookup. Vite does both, and SvelteKit 3 apps use `#lib` the way
+        // they used `$lib`, so resolve these here, against the importer's own
+        // package.json. Step bundles (`entriesToBundle`) keep the handling
+        // below, which leaves them to the framework when they are external.
+        if (!options.entriesToBundle && args.path.startsWith('#')) {
+          const resolvedPath = await enhancedResolve(
+            args.resolveDir,
+            args.path
+          ).catch(() => undefined);
+          if (!resolvedPath) return null;
+          return {
+            path: resolvedPath,
+            sideEffects:
+              normalizedSideEffectEntries.has(normalizePath(resolvedPath)) ||
+              undefined,
+          };
+        }
+
         if (
           !options.entriesToBundle &&
           normalizedSideEffectEntries.size === 0
