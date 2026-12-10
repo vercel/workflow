@@ -236,6 +236,28 @@ describe('throwForErrorResponse', () => {
       ).toBeUndefined();
     });
 
+    it('maps 425 lock-not-granted with a lockTick and no retryAt to TooEarlyError without a retry time', () => {
+      // A World that runs lock ticks answers a call that sent `lockTicks`
+      // with the tick alone: the call has no timer of its own.
+      const lockTick = { id: 'lt:p1:3f:07', at: 1_781_049_605_000 };
+      const err = thrown(() =>
+        throwForErrorResponse(
+          425,
+          { 'retry-after': '5' },
+          JSON.stringify({
+            ...notGranted,
+            details: { waitMs: 5_000 },
+            lockTick,
+          }),
+          'createEvent',
+          'http://x'
+        )
+      ) as TooEarlyError;
+      expect(TooEarlyError.is(err)).toBe(true);
+      expect(err.lockTick).toEqual(lockTick);
+      expect(err.retryAt).toBeUndefined();
+    });
+
     it('maps 425 lock-not-granted with no handoffs to TooEarlyError without any', () => {
       const { lockHandoffs: _, ...alone } = notGranted;
       const err = thrown(() =>

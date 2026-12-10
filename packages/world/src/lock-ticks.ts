@@ -3,18 +3,22 @@ import type { LockHandoff } from './locks.js';
 /**
  * Lock ticks (`WorldCapabilities.lockTicks`): one recurring wake per waiting
  * lock queue and deployment, run by the runtime on the workflow queue,
- * instead of a short backstop timer per waiting call.
+ * instead of a backstop timer per waiting call.
  *
- * When a World that declares the capability answers a lock call that waits
- * (a committed `lock_created` with `retryAt`, or a `TooEarlyError` for a
- * claim that still waits), it may name the tick that serves the call's queue
- * ({@link LockTickRef}). The waiting run sends that tick's message
- * ({@link LockTickPayload}) to its own deployment's lock tick queue
- * (`getLockTickQueueName`), which the flow route consumes, and its own timer
- * then only backs it up: the World's `retryAt` is a long fallback. Each tick
- * asks the World which waiting calls it owes a slot (`WorldLocks.tick`), the
- * runtime wakes their runs, and re-arms the tick while the World names a
- * next one.
+ * When a World that declares the capability answers a lock call, it may name
+ * the tick that serves the key's queue ({@link LockTickRef}): on a waiting
+ * call's answer (a committed `lock_created`, or a `TooEarlyError` for a
+ * claim that still waits), and on any other lock answer while the
+ * deployment still has calls waiting on the queue. A waiting call that sent
+ * `lockTicks: true` is then answered without a `retryAt`, and has no timer
+ * of its own: handoff wakes and the tick wake it. The run sends the tick's
+ * message ({@link LockTickPayload}) to its own deployment's lock tick queue
+ * (`getLockTickQueueName`), which the flow route consumes, before its
+ * delivery acknowledges; a failed send fails the delivery, so it is
+ * retried. Each tick asks the World which waiting calls it owes a slot
+ * (`WorldLocks.tick`), the runtime wakes their runs, and re-arms the tick
+ * while the World names a next one. An answer with a `retryAt` (a World
+ * that sets one beside the tick) keeps the call's own timer as well.
  */
 
 /** A tick the World named in a waiting call's answer. */
@@ -123,8 +127,8 @@ export function isLockTickId(value: unknown): value is string {
 
 /**
  * The {@link LockTickRef} in a World's answer, or `undefined` when it is
- * absent or malformed: a malformed tick is dropped, and the waiter keeps its
- * own fallback timer.
+ * absent or malformed: a malformed tick is dropped, as if the World named
+ * none.
  */
 export function decodeLockTickRef(value: unknown): LockTickRef | undefined {
   if (typeof value !== 'object' || value === null) return undefined;

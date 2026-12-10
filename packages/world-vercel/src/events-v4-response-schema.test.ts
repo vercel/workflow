@@ -500,6 +500,31 @@ describe('v4 create-event response schemas', () => {
     const plain = await postEvent('lock_created', queued);
     expect(plain.lockTick).toBeUndefined();
   });
+
+  it('surfaces a lock tick on a waiting call answered without a retryAt, and on any lock answer', async () => {
+    const lockTick = { id: 'lt:p1:3f:07', at: 1_781_049_605_000 };
+    // Queued with no retry time: the tick alone wakes the call.
+    const untimed = await postEvent('lock_created', {
+      ...responseBody('lock_created', {
+        key: 'k',
+        concurrency: 1,
+        leaseTtlMs: 60_000,
+      }),
+      lockTick,
+    });
+    expect(untimed.lockTick).toEqual(lockTick);
+    expect(untimed.event.eventType).toBe('lock_created');
+    expect(
+      (untimed.event as { eventData: Record<string, unknown> }).eventData
+    ).not.toHaveProperty('retryAt');
+    // Held, or released, while this deployment still has calls waiting on
+    // the key: the answer names the tick too.
+    const released = await postEvent('lock_released', {
+      ...responseBody('lock_released', { fencingToken: 65, released: true }),
+      lockTick,
+    });
+    expect(released.lockTick).toEqual(lockTick);
+  });
 });
 
 describe('response schema boundaries', () => {

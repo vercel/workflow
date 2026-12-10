@@ -632,10 +632,10 @@ const CreateEventV4BodyBaseSchema = z.object({
   // Read leniently: the write committed, so a malformed entry is dropped
   // (its waiter still has its backstop) rather than failing the answer.
   lockHandoffs: z.unknown().transform(decodeLockHandoffs).optional(),
-  // On a committed lock_created for a call that waits, from a World that
-  // runs lock ticks: the tick serving the call's queue, which the runtime
-  // arms (`EventResult.lockTick`). Read leniently, like the handoffs: a
-  // malformed tick is dropped, and the waiter keeps its fallback timer.
+  // On a lock answer, from a World that runs lock ticks: the tick serving
+  // the key's queue, which the runtime arms (`EventResult.lockTick`). Read
+  // leniently, like the handoffs: a malformed tick is dropped, as if the
+  // World named none.
   lockTick: z.unknown().transform(decodeLockTickRef).optional(),
 });
 

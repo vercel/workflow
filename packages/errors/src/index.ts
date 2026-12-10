@@ -1363,7 +1363,8 @@ export class TooEarlyError extends WorkflowWorldError {
   /**
    * A lock call still waiting, on a World that runs lock ticks: the tick
    * that serves its queue (`id`, and `at` in epoch ms), which the runtime
-   * arms. `retryAt` is then a long fallback.
+   * arms. Without a `retryAt` beside it the call has no timer of its own:
+   * the tick and handoff wakes wake it.
    */
   lockTick?: { id: string; at: number };
 
