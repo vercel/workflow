@@ -95,7 +95,7 @@ Key points:
 `WorkflowAgent` writes `ModelCallStreamPart` chunks to the same stream, and your route converts them with `createModelCallToUIChunkTransform()`. The transform forwards `data-*` chunks unchanged, so they reach the client live and are replayed when [`WorkflowChatTransport`](/docs/api-reference/workflow-ai/workflow-chat-transport) reconnects. Use the same transform in the route that starts the run and in the reconnect route.
 
 <Callout type="warn">
-`@ai-sdk/workflow` 2.0.102 and earlier drop `data-*` chunks in `createModelCallToUIChunkTransform()`. Upgrade, or wrap the exported `toUIMessageChunk()` in your own transform:
+`@ai-sdk/workflow` 2.0.126 and earlier don't forward `data-*` chunks: up to 2.0.122 `createModelCallToUIChunkTransform()` drops them, and from 2.0.123 it fails the stream on the first one. Upgrade, or wrap the exported `toUIMessageChunk()` in your own transform. The wrapper below doesn't replace the parts of a model call that ran more than once, as the stock transform does, so remove it once you upgrade:
 
 {/* @skip-typecheck: incomplete code sample */}
 ```typescript title="lib/chat-stream.ts" lineNumbers
