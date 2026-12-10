@@ -63,6 +63,7 @@ export {
   HOOK_EVENTS_REQUIRING_EXISTENCE,
   HOOK_LIFECYCLE_EVENT_TYPES,
   HookCreatedEventSchema,
+  IN_BAND_BATCH_OUTCOME_EVENT_TYPES,
   IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
   isChildEntityCreationEventType,
