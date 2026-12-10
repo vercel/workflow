@@ -169,9 +169,24 @@ In order of impact:
 2. **Keep the hot path inline.** An invocation runs a few new steps inline in parallel (`WORKFLOW_MAX_INLINE_STEPS`) and queues the rest; a queued step pays a queue round trip before it starts. Sequential steps, or narrow parallel groups, stay inline. Wide fan-outs are for throughput, not latency.
 3. **Don't block run-ahead.** When nothing else can change what the workflow does next, the runtime hands a step's result to the workflow before its write commits and starts the next steps immediately (`WORKFLOW_RUN_AHEAD_DEPTH`). It stops at a boundary that has an awaited hook, an `AbortController`, a step still running in another invocation, or a `sleep()` about to come due. Await hooks only where the workflow needs the value.
 4. **Avoid `maxRetries = 0` on hot-path steps.** Such a step waits for its start to be recorded before its body runs, which adds a round trip each time (some agent libraries set it on model calls). Use it only where a retry would be harmful.
-5. **Don't poll.** A loop of check-step plus `sleep()` costs a step and its events on every iteration, and each check is billed. Use `createWebhook()` or a hook that the external system resumes. If you must poll, cap the attempts.
-6. **Use QuickJS for long runs**, and keep the log small (next section).
+5. **Replace polling loops with hooks** (next section).
+6. **Use QuickJS for long runs**, and keep the log small (see [Run size & concurrency](#run-size--concurrency-know-when-to-split)).
 7. **Measure.** `npx workflow inspect run <run_id> --json` and the observability dashboard show where the time went: in step bodies (your code) or between steps (the runtime).
+
+## Replace polling loops with hooks
+
+Treat every polling loop as a design smell to investigate before writing it. That includes any loop that checks external state and then calls `sleep()`: "wait until the job is done", "wait until the record exists", "check again in 30s". Each iteration costs a step and its events, is billed on Vercel, and adds up to a full sleep interval of latency after the state actually changes. A hook costs nothing while it waits and resumes the workflow as soon as the event happens.
+
+Before writing a loop, find out who can notify the workflow:
+
+| Who changes the state | Use |
+|---|---|
+| A run this workflow started | `await childRun.returnValue`, which suspends on a system hook without polling |
+| Your own code: another route, workflow, job or database trigger | `createHook({ token })` in the workflow, with a deterministic token, and `resumeHook(token, payload)` in the code that makes the change |
+| A third-party service that supports callbacks | `createWebhook()`, with `webhook.url` passed to the service when you submit the work |
+| A service that can't call back | A capped polling loop: a check step plus `sleep()`, a maximum attempt count, and a `Promise.race` against `sleep()` for an overall deadline |
+
+Read the "Polling with delays" section of `errors/timeout-in-workflow.mdx` in the bundled docs ([online](https://workflow-sdk.dev/docs/errors/timeout-in-workflow#polling-with-delays)) before writing any polling loop. It shows the capped loop, and `cookbook/common-patterns/webhooks.mdx` and `cookbook/common-patterns/timeouts.mdx` show the alternatives. If you keep a loop, say in a code comment why a hook can't work there.
 
 ## Run size & concurrency: know when to split
 
