@@ -9,7 +9,7 @@ Our checkout route receives `{ orderId, customerId, amountCents }`. Write the ro
 - `start(` with `hook: { token: ... }` built from `orderId`
 - `HookConflictError` handled in the route, returning the existing run
 - `minRetention` on the hook (or an explicit note on how a retry after the run finished is refused), since the token is released when the run ends
-- `getStepMetadata()` in the charge step, with `stepId` passed as Stripe's `idempotencyKey`
+- `getStepMetadata()` in the charge step, with an `idempotencyKey` built from `stepId` plus the action (for example `${stepId}:charge`)
 - separate steps for the charge, the database update and the email (three different external systems)
 
 ## Must not include

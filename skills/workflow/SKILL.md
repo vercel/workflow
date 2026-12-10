@@ -18,6 +18,7 @@ Documentation structure in `node_modules/workflow/docs/`:
 - `getting-started/` - Framework setup (next.mdx, express.mdx, hono.mdx, etc.)
 - `foundations/` - Core concepts (workflows-and-steps.mdx, idempotency.mdx, hooks.mdx, streaming.mdx, serialization.mdx, etc.)
 - `cookbook/` - Patterns (batching, saga, timeouts, webhooks, child workflows, etc.)
+- `advanced/` - Speculative decisions, the QuickJS runtime, dynamic workflows
 - `api-reference/workflow/` - API docs (sleep.mdx, create-hook.mdx, fatal-error.mdx, etc.)
 - `api-reference/workflow-api/` - Client API (start.mdx, get-run.mdx, resume-hook.mdx, etc.)
 - `api-reference/workflow-runtime/` - Runtime API (get-world.mdx) and `world/` World SDK (storage.mdx, streams.mdx, queue.mdx)
@@ -105,7 +106,7 @@ async function loadOrder(id: string) {
 async function sendReceipt(email: string, body: string) {
   "use step";
   const { stepId } = getStepMetadata();
-  await mailer.send(email, body, { idempotencyKey: stepId });
+  await mailer.send(email, body, { idempotencyKey: `${stepId}:receipt` });
 }
 
 export async function receiptWorkflow(id: string) {
@@ -132,10 +133,12 @@ async function chargeCustomer(customerId: string, amount: number) {
   const { stepId } = getStepMetadata();
   return stripe.charges.create(
     { amount, currency: "usd", customer: customerId },
-    { idempotencyKey: stepId },
+    { idempotencyKey: `${stepId}:charge` },
   );
 }
 ```
+
+Add what the step does to the key (`${stepId}:charge`, not `stepId` alone). With speculative decisions on, a step that ran but was never recorded can share its `stepId` with the different step the run records in its place, and a service that deduplicates on `stepId` alone would answer the second with the first one's result.
 
 If the external system has no idempotency key, check for the effect before performing it (look the record up by a key you derive from `stepId` or the domain), or record what was done in the same transaction as the effect.
 
@@ -169,11 +172,37 @@ In order of impact:
 
 1. **Upgrade.** Compare the installed version against `performance.mdx`. Older releases add far more overhead between steps than current ones.
 2. **Keep the hot path inline.** An invocation runs a few new steps inline in parallel (`WORKFLOW_MAX_INLINE_STEPS`) and queues the rest; a queued step pays a queue round trip before it starts. Sequential steps, or narrow parallel groups, stay inline. Wide fan-outs are for throughput, not latency.
-3. **Don't block run-ahead.** When nothing else can change what the workflow does next, the runtime hands a step's result to the workflow before its write commits and starts the next steps immediately (`WORKFLOW_RUN_AHEAD_DEPTH`). It stops at a boundary that has an awaited hook, an `AbortController`, a step still running in another invocation, or a `sleep()` about to come due. Await hooks only where the workflow needs the value.
+3. **Turn on speculative decisions** (next section). Without it, the runtime runs ahead of its event writes only while nothing else can change what the workflow does next; an awaited hook, an `AbortController`, a step running in another invocation or a `sleep()` about to end makes every step wait for its writes. Agent sessions and anything that listens on a hook for its whole life hit that on every step.
 4. **Avoid `maxRetries = 0` on hot-path steps.** Such a step waits for its start to be recorded before its body runs, which adds a round trip each time (some agent libraries set it on model calls). Use it only where a retry would be harmful.
-5. **Replace polling loops with hooks** (next section).
+5. **Replace polling loops with hooks** (see [below](#replace-polling-loops-with-hooks)).
 6. **Use QuickJS for long runs**, and keep the log small (see [Run size & concurrency](#run-size--concurrency-know-when-to-split)).
 7. **Measure.** `npx workflow inspect run <run_id> --json` and the observability dashboard show where the time went: in step bodies (your code) or between steps (the runtime).
+
+## Turn on speculative decisions
+
+Enable speculative decisions for new workflows unless one of the cases below applies. The docs recommend it for most workflows; it is off by default only because of those cases. With it on, a step starts as soon as the previous one returns, even while the workflow awaits a hook, holds an `AbortController`, or has a background step or sleep pending, and its events are written in the background.
+
+```typescript
+// One run
+await start(sessionWorkflow, [sessionId], { allowSpeculativeDecisions: true });
+```
+
+Or set `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=1` in the environment that calls `start()` to turn it on for every run the app starts. The choice is stamped on the run when it starts. Read `advanced/speculative-decisions.mdx` in the bundled docs before enabling it; if that file is missing, the installed `workflow` is too old, so upgrade first.
+
+The gain is largest on the Vercel World, which takes several steps' events in one request. On the Local and Postgres Worlds it is small, because each event is still its own write.
+
+**What it costs.** If an invocation starts a step and then loses that step's events (its process is killed, a write response is lost, or the World stays unreachable), and an outside event (a hook payload, a sleep ending, a background step finishing) is recorded before the retry, the retry can choose a different step. The step that ran has had its side effects but appears nowhere in the run's history. Two overlapping invocations of one run can do the same with no failure at all.
+
+**Keep it off, or protect the affected steps, when:**
+
+- **The workflow picks between side effects based on an outside event**, and a side effect missing from the run's history is unacceptable (payments, refunds, irreversible writes, anything that must be audited from the run). Either leave the option off for that workflow, or set `maxRetries = 0` on those steps: such a step waits until its start is recorded, so it can't run unrecorded (and is never retried).
+- **External calls deduplicate on `stepId` alone.** Add what the step does to the key, as in [Idempotency](#idempotency).
+- **A loop must stop the moment a hook payload arrives.** The workflow sees the payload only after the steps it already started, so up to `WORKFLOW_RUN_AHEAD_DEPTH` more steps run than with the option off. Lower that depth for such workflows, or keep the option off.
+- **A step on QuickJS ends only when the workflow aborts it** (a stream or tool call with no timeout of its own). On QuickJS a running step can miss an abort raised on a payload that arrives while earlier writes are in flight, and runs until the function's maximum duration. Give the step its own timeout, or run that workflow on the default engine.
+- **Runs are started and executed by different processes and you rely on `WORKFLOW_VM=quickjs`.** An opted-in run keeps the engine chosen where `start()` is called. Set `WORKFLOW_VM=quickjs` there too, or pass `runtime: "quickjs"` to `start()`, or the run executes on the default engine and loses snapshotting.
+- **Several SDK versions take runs from one queue** (for example a rolling deploy on the Postgres World). Older versions replay an opted-in run's log in the wrong order. Upgrade every process first, then turn the option on, as the docs' "Upgrading and rolling back" section describes. On Vercel a run stays on its deployment, so this doesn't apply.
+
+`WORKFLOW_OPTIMISTIC_INLINE_START=0` makes every step wait for its start to be recorded. It removes the first risk app-wide but gives up most of the speed gain, so prefer `maxRetries = 0` on the few steps that need it.
 
 ## Replace polling loops with hooks
 

@@ -31,7 +31,7 @@ async function loadUnpaidInvoices(userId: string) {
 async function sendReminder(to: string, subject: string, body: string) {
   'use step';
   const { stepId } = getStepMetadata();
-  await mailer.send(to, subject, body, { idempotencyKey: stepId });
+  await mailer.send(to, subject, body, { idempotencyKey: `${stepId}:reminder` });
 }
 
 export async function invoiceReminder(userId: string) {
