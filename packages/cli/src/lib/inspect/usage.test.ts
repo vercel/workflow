@@ -263,7 +263,7 @@ describe('formatRunUsageText', () => {
       })
     );
     expect(text).toContain(
-      'Workflow Storage Retention: 1.07 KB-months (0.23 month storage retention)'
+      'Workflow Storage Retention: 1.07 KB-months (0.23 months storage retention)'
     );
     expect(text).not.toContain('0.2333');
   });

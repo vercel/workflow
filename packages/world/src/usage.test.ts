@@ -404,12 +404,16 @@ describe('usage formatting', () => {
 
   it('rounds a retention in months for reading', () => {
     // Bill days / 30, as the Vercel backend sends them.
-    expect(formatRetentionMonths(7 / 30)).toBe('0.23 month storage retention');
+    expect(formatRetentionMonths(7 / 30)).toBe('0.23 months storage retention');
     expect(formatRetentionMonths(30 / 30)).toBe('1 month storage retention');
-    expect(formatRetentionMonths(1 / 30)).toBe('0.03 month storage retention');
-    expect(formatRetentionMonths(2.5)).toBe('2.5 month storage retention');
+    expect(formatRetentionMonths(1 / 30)).toBe('0.03 months storage retention');
+    expect(formatRetentionMonths(2.5)).toBe('2.5 months storage retention');
+    // Plural for anything but exactly 1, whole numbers included.
+    expect(formatRetentionMonths(60 / 30)).toBe('2 months storage retention');
+    // 1.001 rounds to 1, so it reads as one month.
+    expect(formatRetentionMonths(1.001)).toBe('1 month storage retention');
     // Too small for two decimals: one significant digit, never 0.
-    expect(formatRetentionMonths(0.001)).toBe('0.001 month storage retention');
+    expect(formatRetentionMonths(0.001)).toBe('0.001 months storage retention');
   });
 
   it('carries asOf only when the backend sets it', () => {

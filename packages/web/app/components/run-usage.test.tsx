@@ -718,7 +718,7 @@ describe('the storage table', () => {
       />
     );
     const retained = screen.getByTestId('run-usage-retained').textContent;
-    expect(retained).toContain('0.23 month storage retention');
+    expect(retained).toContain('0.23 months storage retention');
     expect(retained).not.toContain('0.2333');
   });
 

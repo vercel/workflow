@@ -700,13 +700,14 @@ export function formatDataWrittenHeading(
 
 /**
  * A storage retention in months, rounded for reading: 7 days (`0.2333…`)
- * reads `0.23 month storage retention`, 30 days `1 month storage retention`.
+ * reads `0.23 months storage retention`, 30 days `1 month storage retention`.
  * A retention under 0.005 months keeps one significant digit instead of
  * reading as 0.
  */
 export function formatRetentionMonths(months: number): string {
   const rounded = Number(months.toFixed(2)) || Number(months.toPrecision(1));
-  return `${rounded.toLocaleString('en-US')} month storage retention`;
+  const unit = rounded === 1 ? 'month' : 'months';
+  return `${rounded.toLocaleString('en-US')} ${unit} storage retention`;
 }
 
 /** A step row's Workflow Storage Writes: `1.2 KB Storage Writes`. */
