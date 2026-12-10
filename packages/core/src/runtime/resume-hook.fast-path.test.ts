@@ -207,9 +207,8 @@ describe('resumeHook (resumeContext fast path)', () => {
   it('does not resolve the key again when one is passed in (resumeHook override)', async () => {
     const hook = { ...baseHook, resumeContext } satisfies Hook;
     const { runsGet, getEncryptionKeyForRun } = makeWorld(hook);
-    const override = {} as unknown as Awaited<
-      ReturnType<typeof import('../encryption.js').importKey>
-    >;
+    const { importKey } = await import('../encryption.js');
+    const override = await importKey(new Uint8Array(32));
 
     await resumeHook(hook, { foo: 'bar' }, override);
 

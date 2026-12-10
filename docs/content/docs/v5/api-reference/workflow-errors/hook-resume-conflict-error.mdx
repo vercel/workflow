@@ -1,0 +1,62 @@
+---
+title: HookResumeConflictError
+description: Thrown when resumeHook() reuses an idempotencyKey with a different payload.
+type: reference
+summary: Catch HookResumeConflictError when resumeHook() is called with an idempotencyKey the run already recorded with a different payload.
+related:
+  - /docs/api-reference/workflow-api/resume-hook
+  - /docs/foundations/idempotency
+---
+
+`HookResumeConflictError` is thrown by [`resumeHook()`](/docs/api-reference/workflow-api/resume-hook#retry-safely-with-an-idempotency-key) when the hook's run already recorded a resume under the same `idempotencyKey` with a different payload. Nothing was delivered by the call. A key names one resume: use a new key for a new payload.
+
+```typescript lineNumbers
+import { resumeHook } from "workflow/api";
+import { HookResumeConflictError } from "workflow/errors";
+
+export async function POST(request: Request) {
+  const { token, approved, requestId } = await request.json();
+
+  try {
+    const hook = await resumeHook(token, { approved }, { idempotencyKey: requestId });
+    return Response.json({ runId: hook.runId });
+  } catch (error) {
+    if (HookResumeConflictError.is(error)) { // [!code highlight]
+      return new Response("Request ID already used for a different payload", { status: 409 });
+    }
+    throw error;
+  }
+}
+```
+
+## API signature
+
+### Properties
+
+<TSDoc
+definition={`
+interface HookResumeConflictError {
+  /** The hook token the resume was sent to. */
+  token: string;
+  /** The key the earlier resume was recorded under. */
+  idempotencyKey: string;
+  /** The error message. */
+  message: string;
+}
+export default HookResumeConflictError;`}
+/>
+
+### Static methods
+
+#### `HookResumeConflictError.is(value)`
+
+Type-safe check for `HookResumeConflictError` instances. Preferred over `instanceof` because it works across module boundaries and virtual machine contexts.
+
+```typescript
+import { HookResumeConflictError } from "workflow/errors"
+declare const error: unknown; // @setup
+
+if (HookResumeConflictError.is(error)) {
+  // error is typed as HookResumeConflictError
+}
+```

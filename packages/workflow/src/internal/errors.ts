@@ -4,6 +4,7 @@ export {
   HookConflictError,
   HookForceClaimedError,
   HookNotFoundError,
+  HookResumeConflictError,
   InBandSupersededError,
   PreconditionFailedError,
   RateLimitMaxWaitError,
