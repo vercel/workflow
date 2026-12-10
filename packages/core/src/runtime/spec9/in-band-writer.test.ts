@@ -1,6 +1,8 @@
 import {
   EntityConflictError,
+  InBandSupersededError,
   RUN_ERROR_CODES,
+  ThrottleError,
   TooEarlyError,
   WorkflowWorldError,
 } from '@workflow/errors';
@@ -18,6 +20,7 @@ import {
 } from '../constants.js';
 import {
   InBandWriter,
+  isAnsweredRefusal,
   OrchestratorSupersededError,
   RESILIENT_START_SNAPSHOT,
   requireLoadSnapshot,
@@ -1016,3 +1019,315 @@ describe('a rate limit write beside run-ahead writes', () => {
     expect(writer.isStopped).toBe(false);
   });
 });
+
+describe('a write whose outcome the World left unknown', () => {
+  const unavailable = () =>
+    new WorkflowWorldError('unavailable', { status: 503 });
+
+  /**
+   * A World whose next `failures` write calls throw `error()`, before the
+   * write commits or after.
+   */
+  async function flaky(options: {
+    failures: number;
+    when?: 'before-commit' | 'after-commit';
+    error?: () => unknown;
+    resend?: { windowMs: number; deadlineMs?: number } | false;
+  }) {
+    const world = seeded({});
+    const base = world.asWorld();
+    let failuresLeft = options.failures;
+    let attempts = 0;
+    const fail = async <R>(write: () => Promise<R>): Promise<R> => {
+      attempts++;
+      if (failuresLeft <= 0) return write();
+      failuresLeft--;
+      if (options.when === 'after-commit') await write();
+      throw (options.error ?? unavailable)();
+    };
+    const wrapped = {
+      capabilities: base.capabilities,
+      events: {
+        ...base.events,
+        create: (...args: Parameters<typeof base.events.create>) =>
+          fail(() => base.events.create(...args)),
+        createBatch: (
+          ...args: Parameters<NonNullable<typeof base.events.createBatch>>
+        ) => fail(() => base.events.createBatch!(...args)),
+      },
+    } as typeof base;
+    const writer = new InBandWriter(wrapped, RUN, {
+      ...(options.resend === false
+        ? {}
+        : { resend: options.resend ?? { windowMs: 60_000 } }),
+    });
+    writer.adoptSnapshot(
+      requireLoadSnapshot(RUN, await loadWorkflowRunEventsFrom(base, RUN))
+    );
+    return { world, writer, attempts: () => attempts };
+  }
+
+  it('sends it again with the same count, holding every later write behind it', async () => {
+    const { world, writer, attempts } = await flaky({ failures: 2 });
+
+    const writes = Promise.all([
+      writer.create(waitCreated('a')),
+      writer.createAhead(waitCreated('b'), {}, () => {}),
+      writer.create(waitCreated('c')),
+    ]);
+    expect(writer.drainDue).toBe(false);
+    await writes;
+
+    expect(writer.isStopped).toBe(false);
+    expect(attempts()).toBe(5);
+    expect(world.events.slice(1).map((e) => e.correlationId)).toEqual([
+      'a',
+      'b',
+      'c',
+    ]);
+    expect(writer.expectedSeqInBand).toBe(4);
+    expect(writer.worldErrorStats).toMatchObject({
+      errors: 2,
+      resends: 2,
+      recovered: 1,
+    });
+    // The failures made a drain due; draining clears it.
+    expect(writer.drainDue).toBe(true);
+    await writer.drain();
+    expect(writer.drainDue).toBe(false);
+  });
+
+  it('tells a refusal that answers a write from one that follows an unanswered attempt', async () => {
+    const conflict = () => new WorkflowWorldError('conflict', { status: 409 });
+    const failure = (run: Awaited<ReturnType<typeof flaky>>) =>
+      run.writer.create(waitCreated('a')).then(
+        () => assert.fail('the write fails'),
+        (error: unknown) => error
+      );
+
+    // Refused on its only attempt: the World committed nothing.
+    const refused = await flaky({ failures: 1, error: conflict });
+    expect(isAnsweredRefusal(await failure(refused))).toBe(true);
+    expect(refused.world.events.slice(1)).toEqual([]);
+
+    // Committed, and the answer was lost.
+    const lost = await flaky({
+      failures: 1,
+      when: 'after-commit',
+      resend: false,
+    });
+    expect(isAnsweredRefusal(await failure(lost))).toBe(false);
+    expect(lost.world.events.slice(1)).toHaveLength(1);
+
+    // Committed without an answer, then sent again: the World refuses the
+    // second attempt because the first one took its place. That refusal
+    // does not say the write is absent.
+    const resent = await flaky({ failures: 1, when: 'after-commit' });
+    const error = await failure(resent);
+    expect(resent.attempts()).toBe(2);
+    expect(OrchestratorSupersededError.is(error)).toBe(true);
+    expect(isAnsweredRefusal(error)).toBe(false);
+    expect(resent.world.events.slice(1)).toHaveLength(1);
+
+    // The fence refuses the only attempt: another writer took its place.
+    const fenced = await flaky({
+      failures: 1,
+      error: () => new InBandSupersededError('stale'),
+    });
+    const superseded = await failure(fenced);
+    expect(OrchestratorSupersededError.is(superseded)).toBe(true);
+    expect(isAnsweredRefusal(superseded)).toBe(true);
+    expect(fenced.world.events.slice(1)).toEqual([]);
+  });
+
+  it('sends a run-ahead batch again, and the writes behind it still go out', async () => {
+    const world = seeded({});
+    const base = world.asWorld();
+    let failBatch = true;
+    const gate = withGate();
+    const wrapped = {
+      capabilities: base.capabilities,
+      events: {
+        ...base.events,
+        create: async (...args: Parameters<typeof base.events.create>) => {
+          // Holds the first write so the run-ahead writes form a group.
+          if (args[1].correlationId === 'first') await gate.wait;
+          return base.events.create(...args);
+        },
+        createBatch: async (
+          ...args: Parameters<NonNullable<typeof base.events.createBatch>>
+        ) => {
+          if (failBatch) {
+            failBatch = false;
+            throw unavailable();
+          }
+          return base.events.createBatch!(...args);
+        },
+      },
+    } as typeof base;
+    const writer = new InBandWriter(wrapped, RUN, {
+      resend: { windowMs: 60_000 },
+    });
+    writer.adoptSnapshot(
+      requireLoadSnapshot(RUN, await loadWorkflowRunEventsFrom(base, RUN))
+    );
+
+    const writes = Promise.all([
+      writer.create(waitCreated('first')),
+      writer.createAhead(waitCreated('w1'), {}, () => {}),
+      writer.createAhead(waitCreated('w2'), {}, () => {}),
+      writer.create(waitCreated('after')),
+    ]);
+    gate.open();
+    await writes;
+
+    expect(writer.isStopped).toBe(false);
+    expect(world.events.slice(1).map((e) => e.correlationId)).toEqual([
+      'first',
+      'w1',
+      'w2',
+      'after',
+    ]);
+    expect(writer.worldErrorStats.recovered).toBe(1);
+  });
+
+  it('is refused by the fence when its first attempt did commit', async () => {
+    const { world, writer } = await flaky({
+      failures: 1,
+      when: 'after-commit',
+    });
+
+    const first = writer.create(waitCreated('a'));
+    const behind = writer.create(waitCreated('b'));
+    await expect(first).rejects.toSatisfy(OrchestratorSupersededError.is);
+    await expect(behind).rejects.toSatisfy(OrchestratorSupersededError.is);
+
+    expect(writer.isSuperseded).toBe(true);
+    // Committed once, by the first attempt.
+    expect(world.events.slice(1).map((e) => e.correlationId)).toEqual(['a']);
+  });
+
+  it('stops the writer once its window runs out', async () => {
+    const { world, writer, attempts } = await flaky({
+      failures: Number.POSITIVE_INFINITY,
+      resend: { windowMs: 600 },
+    });
+
+    await expect(writer.create(waitCreated('a'))).rejects.toThrow(
+      'unavailable'
+    );
+    expect(writer.isStopped).toBe(true);
+    expect(attempts()).toBeGreaterThan(1);
+    await expect(writer.create(waitCreated('b'))).rejects.toThrow(
+      'unavailable'
+    );
+    expect(world.events).toHaveLength(1);
+  });
+
+  it('is not sent again when its backoff timer fires past the window', async () => {
+    const { writer, attempts } = await flaky({
+      failures: Number.POSITIVE_INFINITY,
+      resend: { windowMs: 300 },
+    });
+    // A body that blocks the event loop holds the backoff timer past the
+    // window.
+    setTimeout(() => {
+      const until = Date.now() + 400;
+      while (Date.now() < until) {
+        // busy
+      }
+    }, 10);
+
+    await expect(writer.create(waitCreated('a'))).rejects.toThrow(
+      'unavailable'
+    );
+    expect(attempts()).toBe(1);
+    expect(writer.isStopped).toBe(true);
+  });
+
+  it('is not sent again past the deadline, nor without a policy', async () => {
+    for (const resend of [
+      { windowMs: 60_000, deadlineMs: Date.now() },
+      false as const,
+    ]) {
+      const { writer, attempts } = await flaky({ failures: 1, resend });
+      await expect(writer.create(waitCreated('a'))).rejects.toThrow(
+        'unavailable'
+      );
+      expect(attempts()).toBe(1);
+      expect(writer.isStopped).toBe(true);
+      expect(writer.drainDue).toBe(true);
+    }
+  });
+
+  it.each([
+    ['a 429', () => new ThrottleError('busy', { retryAfter: 1 }), true],
+    ['a 400', () => new WorkflowWorldError('bad', { status: 400 }), true],
+    [
+      'an error that is not a World error',
+      () => new TypeError('terminated'),
+      true,
+    ],
+    // Answers about the write itself, not World trouble: no drain.
+    ['a 409', () => new EntityConflictError('conflict'), false],
+    ['a 425', () => new TooEarlyError('slot later', { retryAfter: 1 }), false],
+  ] as const)('is not sent again after %s', async (_label, error, drains) => {
+    const { writer, attempts } = await flaky({ failures: 1, error });
+    await expect(writer.create(waitCreated('a'))).rejects.toThrow();
+    expect(attempts()).toBe(1);
+    expect(writer.worldErrorStats.resends).toBe(0);
+    expect(writer.drainDue).toBe(drains);
+    expect(writer.worldErrorStats.errors).toBe(drains ? 1 : 0);
+  });
+
+  it('drains every write queued while it waits, also those queued during the drain', async () => {
+    const world = seeded({});
+    const base = world.asWorld();
+    const gate = withGate();
+    const wrapped = {
+      capabilities: base.capabilities,
+      events: {
+        ...base.events,
+        create: async (...args: Parameters<typeof base.events.create>) => {
+          if (args[1].correlationId === 'a') await gate.wait;
+          return base.events.create(...args);
+        },
+      },
+    } as typeof base;
+    const writer = new InBandWriter(wrapped, RUN, {
+      resend: { windowMs: 60_000 },
+    });
+    writer.adoptSnapshot(
+      requireLoadSnapshot(RUN, await loadWorkflowRunEventsFrom(base, RUN))
+    );
+    writer.noteWorldError(new Error('feed poll failed'));
+    expect(writer.drainDue).toBe(true);
+
+    const a = writer.create(waitCreated('a'));
+    let drained = false;
+    const drain = writer.drain().then(() => {
+      drained = true;
+    });
+    // A write queued during the drain (an inline body that finished).
+    const b = writer.create(waitCreated('b'));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(drained).toBe(false);
+    gate.open();
+    await Promise.all([a, b, drain]);
+
+    expect(writer.hasQueuedWork).toBe(false);
+    expect(writer.drainDue).toBe(false);
+    expect(world.events.slice(1).map((e) => e.correlationId)).toEqual([
+      'a',
+      'b',
+    ]);
+  });
+});
+
+function withGate() {
+  let open!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { wait, open };
+}

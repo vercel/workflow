@@ -18,8 +18,11 @@ import type {
   World,
 } from '@workflow/world';
 import { eventIdToSlot, IN_BAND_SEQ_AT_RUN_CREATION } from '@workflow/world';
+import { isRetryableWorldError } from '../../classify-error.js';
 import { runtimeLogger } from '../../logger.js';
 import {
+  IN_BAND_WRITE_RESEND_BASE_DELAY_MS,
+  IN_BAND_WRITE_RESEND_MAX_DELAY_MS,
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
 } from '../constants.js';
@@ -73,12 +76,107 @@ const REFUSAL_ERROR_NAMES = new Set([
   'AttributeValidationError',
 ]);
 
+/**
+ * A refusal that answers the write rather than reporting trouble with the
+ * World: a 409 conflict (an entity or hook already in another state) or a 425
+ * (a rate call's slot is later). It makes no drain due: rate-limited runs
+ * meet a 425 routinely, and a drain would turn optimistic starts off and can
+ * cost a cold replay for no World pressure.
+ */
+function isWorldAnswer(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const name = (error as { name?: unknown }).name;
+  if (
+    name === 'EntityConflictError' ||
+    name === 'HookConflictError' ||
+    name === 'TooEarlyError'
+  ) {
+    return true;
+  }
+  const status = (error as { status?: unknown }).status;
+  return status === 409 || status === 425;
+}
+
 function isDefiniteRefusal(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   const name = (error as { name?: unknown }).name;
   if (typeof name === 'string' && REFUSAL_ERROR_NAMES.has(name)) return true;
   const status = (error as { status?: unknown }).status;
   return typeof status === 'number' && status >= 400 && status < 500;
+}
+
+/**
+ * Marks an error a write ended with after an earlier attempt of it got no
+ * answer (see {@link InBandWriter}'s resends): the World refused the last
+ * attempt, and an earlier one may have committed. Carried on the error, so
+ * every copy of this module in a process reads the same mark.
+ */
+const AFTER_UNANSWERED_ATTEMPT = Symbol.for(
+  'WORKFLOW_WRITE_AFTER_UNANSWERED_ATTEMPT'
+);
+
+/**
+ * Whether `error`, which a write through an {@link InBandWriter} failed
+ * with, is the World's answer that it committed nothing for the write.
+ * Otherwise what became of the write is unknown: a transport error, a
+ * timeout or a 5xx can follow a commit, and so can a refusal of a write that
+ * was sent again after one of those.
+ */
+export function isAnsweredRefusal(error: unknown): boolean {
+  // A fence refusal reaches the caller wrapped.
+  const answer = OrchestratorSupersededError.is(error) ? error.cause : error;
+  return (
+    isDefiniteRefusal(answer) &&
+    !(
+      typeof answer === 'object' &&
+      answer !== null &&
+      (answer as Record<symbol, unknown>)[AFTER_UNANSWERED_ATTEMPT] === true
+    )
+  );
+}
+
+/**
+ * When a write that failed with a retryable World error is sent again (see
+ * {@link InBandWriter}). Without one, such a failure stops the writer.
+ */
+export interface InBandWriteResendPolicy {
+  /** How long after a write's first failed attempt it may be sent again. */
+  windowMs: number;
+  /**
+   * No attempt is sent at or after this time: the invocation's deadline, less
+   * what the delivery needs to end. Undefined when the World reports none.
+   */
+  deadlineMs?: number;
+}
+
+/**
+ * What the World's errors did to one writer, for the delivery's span: every
+ * rejected call, the attempts sent again, the writes that committed on a later
+ * attempt, and the drains the delivery made.
+ */
+export interface WorldErrorStats {
+  errors: number;
+  resends: number;
+  recovered: number;
+  drains: number;
+  drainMs: number;
+}
+
+export function newWorldErrorStats(): WorldErrorStats {
+  return { errors: 0, resends: 0, recovered: 0, drains: 0, drainMs: 0 };
+}
+
+/** {@link WorldErrorStats} as the delivery span's attributes. */
+export function worldErrorSpanAttributes(
+  stats: WorldErrorStats
+): Record<string, number> {
+  return {
+    'workflow.world_errors': stats.errors,
+    'workflow.world_errors.write_resends': stats.resends,
+    'workflow.world_errors.writes_recovered': stats.recovered,
+    'workflow.world_errors.drains': stats.drains,
+    'workflow.world_errors.drain_ms': stats.drainMs,
+  };
 }
 
 /**
@@ -149,9 +247,22 @@ export const RESILIENT_START_SNAPSHOT: EventLogSnapshot = Object.freeze({
  *   the error carries is never adopted.
  * - A write that fails without a definite answer (a transport error, a 5xx)
  *   may or may not have allocated positions, so the count is no longer
- *   known. The writer stops in the same way and the error propagates, so the
- *   delivery is retried and loads the log afresh. A definite refusal (any
- *   other 4xx) leaves the count as it was.
+ *   known. With a {@link InBandWriteResendPolicy}, a write that failed with a
+ *   retryable World error of unknown outcome is sent again with the same
+ *   count, after a backoff, until the policy's window or deadline runs out,
+ *   while every later write waits behind it. Sending it again is safe because
+ *   of the fence: when the first attempt did commit, the count moved past
+ *   the one sent, and the World refuses the second attempt as superseded,
+ *   which stops the delivery as any refusal does. Once the window runs out,
+ *   or for any other unknown outcome, the writer stops in the same way and
+ *   the error propagates, so the delivery is retried and loads the log
+ *   afresh. A definite refusal (any other 4xx) leaves the count as it was.
+ * - Any error from the World, a write's or one the delivery reports through
+ *   {@link noteWorldError}, makes a drain due ({@link drainDue}), except an
+ *   answer about the write itself ({@link isWorldAnswer}): the
+ *   delivery lets every queued write settle before it replays or decides
+ *   anything more, so a World that recovers finds as few decisions made
+ *   ahead of their writes as possible.
  * - In-band writes on a spec >= 9 run all go through one writer per delivery.
  *   A write made outside it would move the World's count without this one
  *   knowing, and the next write here would be refused.
@@ -226,9 +337,178 @@ export class InBandWriter {
   /** Throws for a World that does not declare the fence. */
   constructor(
     private readonly world: Pick<World, 'events' | 'capabilities'>,
-    private readonly runId: string
+    private readonly runId: string,
+    private readonly options: {
+      resend?: InBandWriteResendPolicy;
+      /** Counts to add to, shared by the writers of one delivery. */
+      stats?: WorldErrorStats;
+    } = {}
   ) {
     assertWorldSupportsInBandFence(world);
+    this.worldErrorStats = options.stats ?? newWorldErrorStats();
+  }
+
+  readonly worldErrorStats: WorldErrorStats;
+  private worldErrorSeen = false;
+  /** Operations queued in this writer (writes and exclusive reads) not yet settled. */
+  private queuedOperations = 0;
+
+  /**
+   * Whether a call to the World failed since the last {@link drain}: one of
+   * this writer's attempts, or a call the delivery reported through
+   * {@link noteWorldError}. The delivery then drains this writer before it
+   * replays or handles a suspension, and starts no inline body ahead of its
+   * start meanwhile.
+   */
+  get drainDue(): boolean {
+    return this.worldErrorSeen;
+  }
+
+  /** Whether a write or an exclusive read is queued and not yet settled. */
+  get hasQueuedWork(): boolean {
+    return this.queuedOperations > 0;
+  }
+
+  /** A call to the World outside this writer failed (a read, the live feed). */
+  noteWorldError(_error: unknown): void {
+    this.worldErrorStats.errors++;
+    this.worldErrorSeen = true;
+  }
+
+  /**
+   * A write's attempt failed: a drain is due unless the World answered it
+   * ({@link isWorldAnswer}).
+   */
+  private noteFailedAttempt(error: unknown): void {
+    if (!isWorldAnswer(error)) this.noteWorldError(error);
+  }
+
+  /**
+   * Waits until every write queued in this writer has settled, also those
+   * queued while it waits, and `settleMore` (the delivery's speculative
+   * writes) has nothing left, then clears {@link drainDue}. A World error
+   * during the wait keeps it going. Settled includes refused or failed: a
+   * stopped writer drains at once.
+   */
+  async drain(settleMore?: () => Promise<void>): Promise<void> {
+    const startedAtMs = Date.now();
+    this.worldErrorStats.drains++;
+    do {
+      this.worldErrorSeen = false;
+      await settleMore?.();
+      await this.idle();
+    } while (this.worldErrorSeen || this.queuedOperations > 0);
+    this.worldErrorStats.drainMs += Date.now() - startedAtMs;
+  }
+
+  /**
+   * Handles the failed first attempt of a write's call to the World: makes a
+   * drain due, and either throws `error` at once (synchronously, so a write
+   * that is not sent again fails exactly as it did without a policy) or sends
+   * the call again under the {@link InBandWriteResendPolicy} while it keeps
+   * failing with a retryable World error of unknown outcome. Every failed
+   * attempt makes a drain due. Rejects with the last attempt's error once no
+   * further attempt may go out.
+   */
+  private afterFailedSend<R>(
+    error: unknown,
+    call: () => Promise<R>
+  ): Promise<R> {
+    this.noteFailedAttempt(error);
+    const firstFailureAtMs = Date.now();
+    const delayMs = this.resendDelayMs(error, 1, firstFailureAtMs);
+    if (delayMs === undefined) throw error;
+    return this.resend(call, error, delayMs, firstFailureAtMs);
+  }
+
+  private async resend<R>(
+    call: () => Promise<R>,
+    firstError: unknown,
+    firstDelayMs: number,
+    firstFailureAtMs: number
+  ): Promise<R> {
+    let error = firstError;
+    let delayMs: number | undefined = firstDelayMs;
+    for (let attempt = 1; delayMs !== undefined; attempt++) {
+      this.worldErrorStats.resends++;
+      runtimeLogger.warn('In-band write failed; sending it again', {
+        workflowRunId: this.runId,
+        attempt,
+        delayMs,
+        errorName: error instanceof Error ? error.name : undefined,
+        errorMessage: error instanceof Error ? error.message : String(error),
+        status: (error as { status?: unknown }).status,
+      });
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      // Stopped meanwhile (`halt`), or the timer fired late (a busy event
+      // loop) past the window or the deadline: nothing more goes out.
+      if (this.stopped || !this.mayResendAt(Date.now(), firstFailureAtMs)) {
+        break;
+      }
+      try {
+        const result = await call();
+        this.worldErrorStats.recovered++;
+        runtimeLogger.info('In-band write committed after sending it again', {
+          workflowRunId: this.runId,
+          attempts: attempt + 1,
+          failingMs: Date.now() - firstFailureAtMs,
+        });
+        return result;
+      } catch (next) {
+        this.noteFailedAttempt(next);
+        error = next;
+        // The attempt before this one got no answer and may have committed.
+        if (typeof next === 'object' && next !== null) {
+          Reflect.defineProperty(next, AFTER_UNANSWERED_ATTEMPT, {
+            value: true,
+          });
+        }
+        delayMs = this.resendDelayMs(next, attempt + 1, firstFailureAtMs);
+      }
+    }
+    throw error;
+  }
+
+  /**
+   * How long to wait before attempt `attempt + 1` of a write that failed with
+   * `error`, or `undefined` when it is not sent again: no resend policy, an
+   * error that is not a retryable World error of unknown outcome (a fence
+   * refusal or a 429 is a definite answer), or
+   * an attempt that would go out past the policy's window or deadline.
+   */
+  private resendDelayMs(
+    error: unknown,
+    attempt: number,
+    firstFailureAtMs: number
+  ): number | undefined {
+    const policy = this.options.resend;
+    if (!policy || this.stopped) return undefined;
+    // Only a write whose outcome is unknown: a definite refusal (a 429
+    // included, which world-vercel has already waited out) committed
+    // nothing, and its caller handles it.
+    if (isDefiniteRefusal(error) || !isRetryableWorldError(error)) {
+      return undefined;
+    }
+    const backoffMs = Math.min(
+      IN_BAND_WRITE_RESEND_BASE_DELAY_MS * 2 ** (attempt - 1),
+      IN_BAND_WRITE_RESEND_MAX_DELAY_MS
+    );
+    const retryAfter = (error as { retryAfter?: unknown }).retryAfter;
+    const delayMs =
+      typeof retryAfter === 'number' && retryAfter > 0
+        ? Math.max(backoffMs, retryAfter * 1000)
+        : backoffMs;
+    return this.mayResendAt(Date.now() + delayMs, firstFailureAtMs)
+      ? delayMs
+      : undefined;
+  }
+
+  /** Whether the resend policy lets an attempt go out at `sendAtMs`. */
+  private mayResendAt(sendAtMs: number, firstFailureAtMs: number): boolean {
+    const policy = this.options.resend;
+    if (!policy) return false;
+    if (sendAtMs > firstFailureAtMs + policy.windowMs) return false;
+    return policy.deadlineMs === undefined || sendAtMs < policy.deadlineMs;
   }
 
   private accepted(event: Event | undefined): void {
@@ -240,10 +520,18 @@ export class InBandWriter {
   /**
    * Take the snapshot of a full load (see {@link requireLoadSnapshot}). Later
    * full loads replace it.
+   *
+   * `keepFence` leaves the expected count as it was: for a load made while
+   * writes decided before it are still queued. Sent under the count the load
+   * read, they would pass the fence whoever moved it since they were
+   * decided.
    */
-  adoptSnapshot(snapshot: EventLogSnapshot): void {
+  adoptSnapshot(
+    snapshot: EventLogSnapshot,
+    options?: { keepFence?: boolean }
+  ): void {
     if (this.stopped) return;
-    this.expected = snapshot.seqInBand;
+    if (!options?.keepFence) this.expected = snapshot.seqInBand;
     this.loadedSlot = snapshot.seq;
     this.completeThrough = snapshot.seq;
     this.knownMaxSlot = Math.max(this.knownMaxSlot, snapshot.seq);
@@ -252,6 +540,27 @@ export class InBandWriter {
   /** Whether a snapshot was adopted, so the writer has a count to send. */
   get hasSnapshot(): boolean {
     return this.expected !== undefined;
+  }
+
+  /**
+   * The highest slot this writer knows is allocated: the load's, and those
+   * of its own writes that were answered.
+   */
+  get highestKnownSlot(): number {
+    return this.knownMaxSlot;
+  }
+
+  /**
+   * Positions held by writes that are queued or in flight on the awaited
+   * path: every write but the run-ahead ones ({@link createAhead},
+   * {@link createBatchAhead}). The workflow consumes such a write's event
+   * only once it committed. An engine that feeds its VM in slot order must
+   * not hand the VM a run-ahead event made while one of these is
+   * unanswered: that event's `consumedThrough` cannot name it, so a replay
+   * would consume the two in the other order.
+   */
+  get awaitedWritesInFlight(): number {
+    return this.pendingPositions - this.aheadPositions;
   }
 
   /** Whether a refusal or an unknown allocation stopped this writer. */
@@ -292,6 +601,18 @@ export class InBandWriter {
   /** Whether the World can take a batch write. */
   get supportsBatch(): boolean {
     return typeof this.world.events.createBatch === 'function';
+  }
+
+  /**
+   * Whether run-ahead writes made one after another may share a batch: a
+   * later one is decided from an earlier one's outcome, so the World must
+   * commit nothing behind an outcome it refuses
+   * (`WorldCapabilities.batchOutcomeBarrier`). Without that guarantee each
+   * goes out alone, behind the answer of the one before, and a refusal
+   * stops the writer before the next is sent.
+   */
+  private get coalescesAhead(): boolean {
+    return this.world.capabilities?.batchOutcomeBarrier === true;
   }
 
   /** The current expected count, for diagnostics and tests. */
@@ -350,10 +671,14 @@ export class InBandWriter {
    * Sends a rate limit call's write in a group rather than in a turn of its
    * own:
    *
-   * - It joins the open group when it fits: after the speculative outcome of
-   *   the step before it (which saves the call a whole round trip), or after
-   *   the writes of the calls made beside it (`Promise.all`), so several
-   *   calls go out in one batch rather than one round trip after another.
+   * - It joins the open group when it fits: after the writes of the calls
+   *   made beside it (`Promise.all`), so several calls go out in one batch
+   *   rather than one round trip after another, or after the speculative
+   *   outcome of the step before it, which saves the call a whole round
+   *   trip. The call was made by a workflow that consumed that outcome, so
+   *   it joins a run-ahead write only on a World that commits nothing behind
+   *   an outcome it refuses ({@link coalescesAhead}). On another World it
+   *   waits for that write's answer in a group of its own.
    * - Otherwise it opens a group of its own, which the next calls' writes
    *   join until its turn comes. Alone in it, it goes out as a single write.
    *
@@ -399,6 +724,10 @@ export class InBandWriter {
       const group = this.openGroup;
       if (
         group &&
+        // Behind a run-ahead write only with the outcome barrier. A rate
+        // write is never followed by one (see enqueueAhead), so the last
+        // member tells which kind the group holds.
+        (group.at(-1)?.own === true || this.coalescesAhead) &&
         groupSize(group) + 1 <= MAX_BATCH_EVENTS &&
         groupBytes(group) + creationBatchBytes(data) <=
           MAX_IN_BAND_CREATION_BATCH_BYTES
@@ -581,11 +910,15 @@ export class InBandWriter {
         const position = this.sendPosition(params?.eventCount);
         const fence = this.fenceParams();
         this.beginSend([data]);
-        const written = await this.world.events.create(this.runId, data, {
-          ...params,
-          ...position,
-          ...fence,
-        });
+        const request = { ...params, ...position, ...fence };
+        const call = (): Promise<EventResult<T['eventType']>> =>
+          this.world.events.create(this.runId, data, request);
+        let written: EventResult<T['eventType']>;
+        try {
+          written = await call();
+        } catch (error) {
+          written = await this.afterFailedSend(error, call);
+        }
         this.noteComplete(position, written, [written.event]);
         const inferred = this.allocatedBy([written.event], knownAtSend);
         this.answerSend();
@@ -643,7 +976,11 @@ export class InBandWriter {
     params: CreateEventParams,
     verify: (result: EventResult) => void
   ): Promise<EventResult> {
-    if (!this.supportsBatch) return this.createRequired(data, params, verify);
+    if (!this.supportsBatch) {
+      return this.countedAhead(1, () =>
+        this.createRequired(data, params, verify)
+      );
+    }
     return this.enqueueAhead({
       kind: 'single',
       events: [
@@ -651,6 +988,9 @@ export class InBandWriter {
           event: data,
           ...(params.occurredAt !== undefined
             ? { occurredAt: new Date(params.occurredAt) }
+            : {}),
+          ...(params.consumedThrough !== undefined
+            ? { consumedThrough: params.consumedThrough }
             : {}),
           ...(params.computeInstanceId !== undefined
             ? { computeInstanceId: params.computeInstanceId }
@@ -672,7 +1012,9 @@ export class InBandWriter {
     verify: (result: EventBatchResult) => void
   ): Promise<EventBatchResult> {
     if (!this.supportsBatch) {
-      return this.createBatchRequired(events, params, verify);
+      return this.countedAhead(events.length, () =>
+        this.createBatchRequired(events, params, verify)
+      );
     }
     return this.enqueueAhead({
       kind: 'batch',
@@ -682,14 +1024,27 @@ export class InBandWriter {
     }) as Promise<EventBatchResult>;
   }
 
+  /** A run-ahead write a World without `createBatch` takes one by one. */
+  private countedAhead<T>(
+    positions: number,
+    write: () => Promise<T>
+  ): Promise<T> {
+    this.aheadPositions += positions;
+    return write().finally(() => {
+      this.aheadPositions -= positions;
+    });
+  }
+
   private enqueueAhead(
     write: Omit<AheadWrite, 'resolve' | 'reject'>
   ): Promise<EventResult | EventBatchResult> {
     return new Promise((resolve, reject) => {
       const member: AheadWrite = { ...write, resolve, reject };
       this.pendingPositions += member.events.length;
+      this.aheadPositions += member.events.length;
       if (
         this.openGroup &&
+        this.coalescesAhead &&
         // Never behind a rate limit call's write (see writeRate).
         this.openGroup.at(-1)?.own !== true &&
         groupSize(this.openGroup) + member.events.length <= MAX_BATCH_EVENTS &&
@@ -759,19 +1114,26 @@ export class InBandWriter {
       let result: EventBatchResult;
       this.beginSend(events.map(({ event }) => event));
       try {
-        result = await this.world.events.createBatch!.call(
-          this.world.events,
-          this.runId,
-          events,
-          {
-            ...position,
-            ...(first.params.requestId !== undefined
-              ? { requestId: first.params.requestId }
-              : {}),
-            ...(resolveData !== undefined ? { resolveData } : {}),
-            ...this.fenceParams(),
-          }
-        );
+        const request = {
+          ...position,
+          ...(first.params.requestId !== undefined
+            ? { requestId: first.params.requestId }
+            : {}),
+          ...(resolveData !== undefined ? { resolveData } : {}),
+          ...this.fenceParams(),
+        };
+        const call = () =>
+          this.world.events.createBatch!.call(
+            this.world.events,
+            this.runId,
+            events,
+            request
+          );
+        try {
+          result = await call();
+        } catch (error) {
+          result = await this.afterFailedSend(error, call);
+        }
       } catch (error) {
         this.answerSend();
         const stopped = this.stop(error, true);
@@ -908,6 +1270,10 @@ export class InBandWriter {
       }
     } finally {
       this.pendingPositions -= total;
+      this.aheadPositions -= all.reduce(
+        (sum, write) => sum + (write.own === true ? 0 : write.events.length),
+        0
+      );
       this.sending = undefined;
     }
   }
@@ -915,7 +1281,8 @@ export class InBandWriter {
   /**
    * A lone run-ahead batch of one event goes out as a single write. A
    * definite refusal reaches `verify` as the batch's refused item, the way a
-   * batch reports it.
+   * batch reports it, unless an earlier attempt of the write got no answer
+   * (`isAnsweredRefusal`).
    */
   private async sendBatchOfOne(write: AheadWrite): Promise<void> {
     const item = write.events[0]!;
@@ -934,6 +1301,9 @@ export class InBandWriter {
           ...(item.occurredAt !== undefined
             ? { occurredAt: item.occurredAt }
             : {}),
+          ...(item.consumedThrough !== undefined
+            ? { consumedThrough: item.consumedThrough }
+            : {}),
           ...(item.computeInstanceId !== undefined
             ? { computeInstanceId: item.computeInstanceId }
             : {}),
@@ -949,6 +1319,13 @@ export class InBandWriter {
     } catch (error) {
       if (this.stopped || !isDefiniteRefusal(error)) {
         write.reject(error);
+        return;
+      }
+      // A refusal of a write that was sent again says nothing of the attempt
+      // before it, which may have committed. It is no item refusal: the
+      // write fails with it, outcome unknown, as any required write does.
+      if (!isAnsweredRefusal(error)) {
+        write.reject(this.stop(error, true));
         return;
       }
       const status = (error as { status?: unknown }).status;
@@ -991,16 +1368,15 @@ export class InBandWriter {
       const position = this.sendPosition(params?.eventCount);
       try {
         this.beginSend(events.map(({ event }) => event));
-        const result = await createBatch.call(
-          this.world.events,
-          this.runId,
-          events,
-          {
-            ...params,
-            ...position,
-            ...this.fenceParams(),
-          }
-        );
+        const request = { ...params, ...position, ...this.fenceParams() };
+        const call = () =>
+          createBatch.call(this.world.events, this.runId, events, request);
+        let result: EventBatchResult;
+        try {
+          result = await call();
+        } catch (error) {
+          result = await this.afterFailedSend(error, call);
+        }
         this.noteComplete(
           position,
           result,
@@ -1165,13 +1541,17 @@ export class InBandWriter {
 
   /** Positions of the writes queued in this writer and not yet settled. */
   private pendingPositions = 0;
+  /** The part of {@link pendingPositions} that run-ahead writes hold. */
+  private aheadPositions = 0;
 
   private serialize<T>(positions: number, fn: () => Promise<T>): Promise<T> {
     // A write queued behind an open group of run-ahead writes closes it: a
     // later run-ahead write must not be sent ahead of this one.
     this.openGroup = undefined;
     this.pendingPositions += positions;
+    this.queuedOperations++;
     const settle = () => {
+      this.queuedOperations--;
       this.pendingPositions -= positions;
       // A run-ahead group leaves `pendingPositions` in `sendGroup`, and has
       // cleared this there.

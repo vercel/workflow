@@ -637,7 +637,10 @@ export async function dispatchPendingOps(params: {
                 eventData: {
                   stepName: step.stepId,
                   // Never started: this is the step's first and only attempt.
-                  ...(params.stampCreations && { attempt: 1 }),
+                  ...(params.stampCreations && {
+                    workflowName: workflowRun.workflowName,
+                    attempt: 1,
+                  }),
                   error: await dehydrateStepError(
                     step.serializationError,
                     runId,

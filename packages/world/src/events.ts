@@ -291,6 +291,10 @@ const StepFailedEventSchema = BaseEventSchema.extend({
   correlationId: z.string(),
   eventData: z.object({
     stepName: z.string().optional(),
+    // Carried for the same reason as on `step_completed`: a backend that
+    // keys payload refs by workflow name stores the error without a run
+    // lookup. Optional: older runtimes omit it.
+    workflowName: z.string().optional(),
     // The thrown value, serialized via the workflow serialization pipeline.
     // Can be any JavaScript value (string, number, object, Error, etc.)
     error: SerializedDataSchema,
@@ -506,7 +510,7 @@ const HookConflictEventSchema = BaseEventSchema.extend({
      * understand the involuntary disposal — the forced hook gets the
      * ordinary `HookConflictError` it opted out of instead of stranding
      * that run. Absent on a conflict answered by a World that does not
-     * implement forcing at all. (A run's `start({ experimental_hook })` Hook is taken like
+     * implement forcing at all. (A run's `start({ hook })` Hook is taken like
      * any other Hook, so it is never a reason to refuse.)
      */
     forceRefusedReason: z.literal('victim-spec-version').optional(),
@@ -909,6 +913,13 @@ export const EventSchema = AllEventsSchema.and(
      * on legacy (non-lazy) resumes.
      */
     resumeId: z.string().optional(),
+    /**
+     * On an event the run's orchestrator wrote while running ahead: the
+     * highest slot the orchestrator held a committed event at when the
+     * workflow consumed this one. Mirrors {@link CreateEventParams.consumedThrough};
+     * see there for what a replay does with it. Absent on every other event.
+     */
+    consumedThrough: z.number().int().nonnegative().optional(),
   })
 );
 
@@ -1135,6 +1146,21 @@ export interface CreateEventParams {
    * when the backing service accepted or stored the event.
    */
   occurredAt?: Date;
+  /**
+   * Sent with an in-band write the workflow consumed before it committed (a
+   * run-ahead write): the highest slot the orchestrator held a committed
+   * event at when the workflow consumed the write. A World that declares
+   * `WorldCapabilities.consumedThrough` stores it on the event and returns it
+   * unchanged wherever it returns the event; it gives the value no meaning.
+   *
+   * A replay consumes a run's events in slot order, with one exception this
+   * field defines: an event without the field that sits above an event's
+   * `consumedThrough` and below that event's own slot is consumed after it.
+   * Another writer committed it there while the orchestrator's write was in
+   * flight, so the workflow consumed it later than its slot says (see
+   * `consumptionOrder` in `@workflow/core`).
+   */
+  consumedThrough?: number;
   /**
    * Number of consecutive replay divergences resolved by this event write.
    *
@@ -1377,6 +1403,20 @@ export type EventResult<T extends EventType = EventType> = {
         : unknown);
 
 /**
+ * The outcomes a workflow consumes before it decides what follows them: a
+ * step's result or its retry, a sleep's end, and the end of a rate limit
+ * call's wait. A World that declares `capabilities.batchOutcomeBarrier`
+ * refuses every item of an in-band batch behind one of these it refused.
+ */
+export const IN_BAND_BATCH_OUTCOME_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'step_completed',
+  'step_failed',
+  'step_retrying',
+  'wait_completed',
+  'rate_acquired',
+]);
+
+/**
  * One event of a batch write ({@link Storage.events.createBatch}), in request
  * order, which is the order the events land in the run's log.
  */
@@ -1390,6 +1430,11 @@ export interface BatchEventRequest {
    * instant the event logically occurred.
    */
   occurredAt?: Date;
+  /**
+   * This event's {@link CreateEventParams.consumedThrough}. Per item: the
+   * writes of one batch can have been consumed at different points.
+   */
+  consumedThrough?: number;
   /**
    * Compute-instance attribution for this event, same as the single create's
    * {@link CreateEventParams.computeInstanceId}. Set on the `step_started`

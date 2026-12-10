@@ -878,7 +878,25 @@ if (typeof Request === "undefined") {
 globalThis.__startHookOptionsError = function(rejected) {
   return "\`createHook()\` was called with this run's start token and " +
     rejected.map(function(name) { return "\`" + name + "\`"; }).join(", ") +
-    ", but the start Hook was already created by \`start()\`, so they cannot apply. Set \`metadata\` and \`experimental_minRetention\` on \`start(workflow, args, { experimental_hook })\` instead; \`isWebhook\` and \`experimental_force\` are not available for a start Hook.";
+    ", but the start Hook was already created by \`start()\`, so they cannot apply. Set \`metadata\` and \`minRetention\` on \`start(workflow, args, { hook })\` instead; \`isWebhook\` and \`experimental_force\` are not available for a start Hook.";
+};
+// Resolves createHook's minRetention and its deprecated alias
+// experimental_minRetention. Mirrors resolveMinRetention in
+// min-retention-option.ts, message included.
+globalThis.__resolveMinRetention = function(options) {
+  var a = options.minRetention;
+  var b = options.experimental_minRetention;
+  if (a !== undefined && b !== undefined && a !== b) {
+    var aTime = a && typeof a.getTime === "function" ? a.getTime() : undefined;
+    var bTime = b && typeof b.getTime === "function" ? b.getTime() : undefined;
+    if (aTime === undefined || aTime !== bTime) {
+      throw new Error("\`createHook()\` was called with both \`minRetention\` and \`experimental_minRetention\` set to different values. \`experimental_minRetention\` is a deprecated alias for \`minRetention\`; pass only \`minRetention\`.");
+    }
+  }
+  return {
+    value: a !== undefined ? a : b,
+    name: a === undefined && b !== undefined ? "experimental_minRetention" : "minRetention",
+  };
 };
 // Hook correlation ids are minted from the run's ULID sequence, skipping the
 // one id a run must never mint: its start Hook's (see __startHook). A redraw is
@@ -898,7 +916,7 @@ globalThis.__mintHookCorrelationId = function() {
 // The promise is resolved when a hook_received event arrives.
 globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
   options = options || {};
-  // The run's start Hook (start(workflow, args, { experimental_hook })), injected by the
+  // The run's start Hook (start(workflow, args, { hook })), injected by the
   // host as __startHook, was created by the run's admission: the first
   // createHook with its token opens it (no hook_created, no suspension).
   // Mirrors workflow/hook.ts.
@@ -908,6 +926,7 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
   if (bindsStartHook) {
     var rejectedStartHookOptions = [];
     if (options.metadata !== undefined) rejectedStartHookOptions.push("metadata");
+    if (options.minRetention !== undefined) rejectedStartHookOptions.push("minRetention");
     if (options.experimental_minRetention !== undefined) rejectedStartHookOptions.push("experimental_minRetention");
     if (options.isWebhook === true) rejectedStartHookOptions.push("isWebhook");
     if (options.experimental_force === true) rejectedStartHookOptions.push("experimental_force");
@@ -915,11 +934,12 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
       throw new Error(globalThis.__startHookOptionsError(rejectedStartHookOptions));
     }
   }
-  if (options.isWebhook === true && options.experimental_minRetention !== undefined) {
-    throw new Error('Webhook hooks do not support \`experimental_minRetention\`. Use a non-webhook \`createHook()\` with \`resumeHook()\`.');
+  var resolvedRetention = globalThis.__resolveMinRetention(options);
+  if (options.isWebhook === true && resolvedRetention.value !== undefined) {
+    throw new Error('Webhook hooks do not support \`' + resolvedRetention.name + '\`. Use a non-webhook \`createHook()\` with \`resumeHook()\`.');
   }
-  if (options.experimental_minRetention !== undefined && globalThis.__worldCapabilities?.hookRetention?.active !== true) {
-    var unsupportedRetentionError = new Error('The configured World does not support \`experimental_minRetention\` for Hooks.');
+  if (resolvedRetention.value !== undefined && globalThis.__worldCapabilities?.hookRetention?.active !== true) {
+    var unsupportedRetentionError = new Error('The configured World does not support \`' + resolvedRetention.name + '\` for Hooks.');
     unsupportedRetentionError.name = "FatalError";
     unsupportedRetentionError.fatal = true;
     throw unsupportedRetentionError;
@@ -951,8 +971,8 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
   var isDisposed = false;
   var hasCreatedEvent = false;
   var tokenRetentionUntil;
-  if (options.experimental_minRetention !== undefined) {
-    var minRetention = options.experimental_minRetention;
+  if (resolvedRetention.value !== undefined) {
+    var minRetention = resolvedRetention.value;
     if (typeof minRetention === "number") {
       if (minRetention < 0 || !isFinite(minRetention)) {
         throw new Error("Invalid duration: " + minRetention + ". Expected a non-negative finite number of milliseconds.");
@@ -1934,7 +1954,7 @@ export async function startQuickJSWorkflow(
 
   const interruptBudget: InterruptBudget = { start: Date.now() };
 
-  // The run's start Hook (start(workflow, args, { experimental_hook })), or undefined.
+  // The run's start Hook (start(workflow, args, { hook })), or undefined.
   const runStartHook = (): RunStartHook | undefined =>
     options.startHook === undefined
       ? resolveRunStartHook({
@@ -2151,7 +2171,7 @@ export async function startQuickJSWorkflow(
         vm.registerHostCallback(callback.name, callback.fn(vm));
       }
 
-      // A start({ experimental_hook }) run's heap must have booted with the start Hook
+      // A start({ hook }) run's heap must have booted with the start Hook
       // binding (and the run's __startHook). One captured by an older engine
       // build would mint a fresh id for the start token, so it is refused
       // here and the entrypoint falls back to a full replay. Checked only for
@@ -2316,7 +2336,7 @@ export async function startQuickJSWorkflow(
       `globalThis.__worldCapabilities = ${JSON.stringify(options.worldCapabilities)};`
     ).dispose();
 
-    // The run's start Hook (start(workflow, args, { experimental_hook })), for the guest's
+    // The run's start Hook (start(workflow, args, { hook })), for the guest's
     // createHook binding. Not set at all for a run without one, which boots
     // exactly as before.
     const startHook = runStartHook();
@@ -2763,9 +2783,38 @@ async function processEvents(
   inert: TerminalInertBatch,
   encryptionKey?: DecryptionKey
 ): Promise<boolean> {
+  // Whether the event before this one resolved something in the VM, and
+  // whether any event of this pass did.
   let resolved = false;
+  let anyResolved = false;
+  // Once the workflow function has returned or thrown, the run consumes
+  // nothing more: the rule the node:vm engine follows, whose replay ends
+  // there. Work the function left running (an unawaited loop over a hook)
+  // must not take a later event, or it could change the returned value,
+  // which the host reads by reference after the pass. Only a delivery can
+  // settle the function, so it is checked after each one, and on entry for
+  // a pass that scans the batch again.
+  let settled = workflowSettled(vm);
   for (let index = 0; index < events.length; index++) {
     const event = events[index];
+    if (resolved) {
+      anyResolved = true;
+      resolved = false;
+      settled = workflowSettled(vm);
+    }
+    if (settled) {
+      // Inert for the workflow. The pending-op bookkeeping still applies,
+      // as for an entity's events after its terminal one below.
+      const settledCid = event.correlationId;
+      if (settledCid && !isSealedNoopEvent(event)) {
+        const settledCidJs = JSON.stringify(settledCid);
+        markCreated(vm, settledCidJs);
+        if (event.eventType === 'hook_disposed') {
+          markCreated(vm, settledCidJs, 'hook_dispose');
+        }
+      }
+      continue;
+    }
     // A sealed-log noop occupies a slot whose writer died; the run never
     // observed it. Step over it BEFORE the clock line below, not at the
     // switch: its `createdAt` is the sealer's wall clock and can postdate
@@ -3607,7 +3656,15 @@ async function processEvents(
       }
     }
   }
-  return resolved;
+  return anyResolved || resolved;
+}
+
+/** Whether the workflow function has returned or thrown. */
+function workflowSettled(vm: QuickJS): boolean {
+  using settled = vm.evalCode(
+    'globalThis.__workflowDone === true || globalThis.__workflowError !== undefined'
+  );
+  return settled.toBoolean();
 }
 
 /**

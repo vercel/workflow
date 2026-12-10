@@ -23,7 +23,7 @@ import {
   WorkflowRuntimeError,
   WorkflowWorldError,
 } from '@workflow/errors';
-import { once } from '@workflow/utils';
+import { once, timerDelayMs } from '@workflow/utils';
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type CreateEventParams,
@@ -65,9 +65,12 @@ import { remapErrorStack } from '../../source-map.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { bindActiveTraceContext } from '../../telemetry.js';
 import {
+  dehydrateOrPlainCopy,
   formatErrorCauseChain,
+  getErrorMessage,
   getErrorName,
   getErrorStack,
+  normalizeSyncError,
   normalizeUnknownError,
 } from '../../types.js';
 import { buildWorkflowSuspensionMessage } from '../../util.js';
@@ -83,11 +86,13 @@ import {
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import {
+  allowsSpeculativeDecisions,
   DEFAULT_STEP_MAX_RETRIES,
   getMaxInlineSteps,
   getReplayDivergenceMaxRetries,
   getRunAheadDepth,
   getRunAheadWaitWindowEndMs,
+  IN_BAND_WRITE_RESEND_WINDOW_MS,
   isOptimisticInlineStartExplicitlyDisabled,
   isTurboEnabled,
   isTurboFirstDeliveryAgeAdmitted,
@@ -134,12 +139,14 @@ import {
   slotSnapshotParams,
 } from '../helpers.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
+import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
 import {
   ReplayRecoveryReporter,
   reportedDivergenceEventIds,
 } from '../replay-recovery-reporter.js';
 import { resumeTimingForMessage } from '../resume-latency.js';
+import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
 import { runBounded } from '../settle-all.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
@@ -163,6 +170,7 @@ import {
   recordConsumedPosition,
   recordTerminalRun,
 } from './consumed-position.js';
+import { createConsumptionOrderer } from './consumption-order.js';
 import {
   chainTimersBeforeCompletion,
   invocationResends,
@@ -186,9 +194,11 @@ import {
 } from './fence-refusals.js';
 import {
   InBandWriter,
+  newWorldErrorStats,
   OrchestratorSupersededError,
   RESILIENT_START_SNAPSHOT,
   requireLoadSnapshot,
+  worldErrorSpanAttributes,
 } from './in-band-writer.js';
 import {
   getOrchestratorFeedPollIntervalMs,
@@ -220,7 +230,9 @@ import {
 import {
   admitBelowSpeculation,
   disableRunAheadFor,
+  disableRunAheadLiveOrderFor,
   isRunAheadDisabledFor,
+  isRunAheadLiveOrderDisabledFor,
   type RunAheadContext,
   RunAheadStopError,
   runAheadContextFor,
@@ -233,7 +245,11 @@ import {
   settledOutcomeFold,
   speculativeSlotFor,
 } from './speculative-placement.js';
-import { executeStep, mayRunBeforeItsStart } from './step-executor.js';
+import {
+  BatchStartReports,
+  executeStep,
+  mayRunBeforeItsStart,
+} from './step-executor.js';
 import { handleStepMessage } from './step-handler.js';
 import {
   sendStepDispatchMessages,
@@ -498,6 +514,13 @@ async function runDelivery(
     world,
     invocationStartTime
   );
+  // An in-band write is sent again after a retryable World error only while
+  // the invocation has time left to end the delivery once it gives up.
+  const runtimeDeadlineMs = (await world.getRuntimeDeadline?.())?.getTime();
+  const writeResendDeadlineMs =
+    runtimeDeadlineMs === undefined || Number.isNaN(runtimeDeadlineMs)
+      ? undefined
+      : runtimeDeadlineMs - getInlineStepDeadlineMarginMs();
   let loopIteration = 0;
   // Hooks whose force-claim victim wake this invocation has
   // already sent (its own forced creations, and the replay's
@@ -602,6 +625,12 @@ async function runDelivery(
   const ownOpenWaits = new Map<string, Event>();
   /** Each step's creation this delivery committed, by step. */
   const ownCreationEventIds = new Map<string, string>();
+  /**
+   * For each step, the highest slot of a `step_created` or `step_started`
+   * this delivery's writer had accepted: what the step's outcome must be
+   * consumed after (see `consumedThroughNow`).
+   */
+  const ownStepStartSlots = new Map<string, number>();
   /** Waits whose timer message this delivery sent. */
   const timedWaits = new Set<string>();
   /**
@@ -623,6 +652,15 @@ async function runDelivery(
     const creation = stepCreationOf(event);
     if (creation && !ownCreationEventIds.has(id)) {
       ownCreationEventIds.set(id, event.eventId);
+    }
+    if (
+      event.eventType === 'step_created' ||
+      event.eventType === 'step_started'
+    ) {
+      const slot = eventIdToSlot(event.eventId);
+      if (slot !== null && slot > (ownStepStartSlots.get(id) ?? 0)) {
+        ownStepStartSlots.set(id, slot);
+      }
     }
     if (event.eventType === 'step_created' && creation && !creation.inline) {
       unsentStepMessages.set(id, {
@@ -682,9 +720,21 @@ async function runDelivery(
   // writer, which marks it in-band, carries the fence count
   // taken from the delivery's full log load, and stops the
   // delivery for good once the World refuses it as
-  // superseded. A run-ahead restart takes a fresh one.
+  // superseded. It sends a write again after a retryable
+  // World error, holding every later write behind it, and
+  // any World error makes a drain due (see `InBandWriter`).
+  // A run-ahead restart takes a fresh one.
+  const worldErrorStats = newWorldErrorStats();
   const newWriter = (): InBandWriter => {
-    const created = new InBandWriter(world, runId);
+    const created = new InBandWriter(world, runId, {
+      resend: {
+        windowMs: IN_BAND_WRITE_RESEND_WINDOW_MS,
+        ...(writeResendDeadlineMs !== undefined
+          ? { deadlineMs: writeResendDeadlineMs }
+          : {}),
+      },
+      stats: worldErrorStats,
+    });
     created.onAccepted = noteCommitted;
     return created;
   };
@@ -714,7 +764,7 @@ async function runDelivery(
   // does a re-run of a delivery whose queue coalesced other
   // messages into it, which the World reports as one too.
   // A restart in place (see `MAX_RUN_AHEAD_RESTARTS`) is not turbo.
-  // Never for a `start({ experimental_hook })` candidate: its `run_started`
+  // Never for a `start({ hook })` candidate: its `run_started`
   // may refuse it, and turbo runs inline step bodies before that
   // write returns (see `admitsTurboStart`).
   // The delivery count alone does not prove a first delivery: a platform
@@ -760,7 +810,7 @@ async function runDelivery(
   }
   span?.setAttributes(Attribute.WorkflowTurbo(turbo));
   /**
-   * The first delivery of a `start({ experimental_hook })` candidate's first
+   * The first delivery of a `start({ hook })` candidate's first
    * message, which turbo never takes (see `admitsTurboStart`): it writes
    * `run_started` without loading the log first.
    * A restart in place has written it already, so takes the normal path.
@@ -947,6 +997,8 @@ async function runDelivery(
   // decided, so the delivery must not suspend past it.
   const ownSlots = new Set<number>();
   let passConsumedSlot = 0;
+  /** Orders the loaded log for the workflow, folding in what each pass adds. */
+  const orderConsumed = createConsumptionOrderer();
   /**
    * Folds an accepted in-band write into the loaded log: its
    * skipped-slot report, then its own event, in position
@@ -1059,7 +1111,8 @@ async function runDelivery(
    * Full load: replaces the log and adopts its fence snapshot. The read and
    * the adoption run in the writer's queue (`exclusive`): an inline body's
    * write in flight beside the read would otherwise be counted by the
-   * snapshot and again by its own response.
+   * snapshot and again by its own response. Speculative events with no
+   * answer yet outlive the replacement (see below).
    */
   const fullLoad = async (): Promise<LoadedEventLog> => {
     const loaded = await writer.exclusive(async () => {
@@ -1071,7 +1124,21 @@ async function runDelivery(
       });
       // Throws a World contract error for a log without a
       // snapshot, except a resilient start's empty one.
-      writer.adoptSnapshot(requireLoadSnapshot(runId, read));
+      const snapshot = requireLoadSnapshot(runId, read);
+      // No write of this delivery is in flight here, so a
+      // count other than the writer's own means another
+      // orchestrator delivery wrote in-band since this one
+      // last read the fence. Speculative writes with no
+      // answer yet were decided before that, and their marks
+      // place them ahead of events that delivery has already
+      // decided from. They keep the fence they were decided
+      // under: the World refuses them, and this delivery ends
+      // as superseded.
+      const fenceMoved =
+        speculativeEvents.size > 0 &&
+        writer.expectedSeqInBand !== undefined &&
+        writer.expectedSeqInBand !== snapshot.seqInBand;
+      writer.adoptSnapshot(snapshot, { keepFence: fenceMoved });
       return read;
     });
     if (loaded.maxEvents !== undefined) {
@@ -1082,10 +1149,38 @@ async function runDelivery(
       prepareReplayEvent(event);
     }
     logBehind = false;
-    log = { events: loaded.events, cursor: loaded.cursor };
+    if (speculativeEvents.size === 0) {
+      log = { events: loaded.events, cursor: loaded.cursor };
+    } else {
+      // The delivery holds speculative events with no answer
+      // yet: ones the log it replaces held, and ones written
+      // ahead while this read was out (the read holds the
+      // writer's queue, so their writes are behind it). The
+      // loaded log is held to the rule of every other read
+      // (`foldReadEvents`): an event another writer committed
+      // at a speculative event's slot stays out, with all
+      // above it, and a repair is due. The workflow is then
+      // never handed that event before the speculative one,
+      // whose mark places it first, nor under the id the
+      // repair renames. The speculative events the old log
+      // held stay in the new one. With an event left out the
+      // log keeps no read position, so the next read is a
+      // full load again.
+      const unconfirmed = (log?.events ?? []).filter((event) =>
+        speculativeEvents.has(event)
+      );
+      const { fold, displaced, complete } = foldReadEvents(
+        loaded.events,
+        speculativeEventAt
+      );
+      if (displaced) noteDisplacedSpeculation('read');
+      log = { events: fold, cursor: complete ? loaded.cursor : null };
+      indexOf(log.events).merge(unconfirmed);
+    }
     // The load can hold events above the snapshot its first
-    // page carried.
-    writer.observeSlot(indexOf(log.events).maxSlot() ?? 0);
+    // page carried. Every slot it read is allocated, the ones
+    // left out of the log too.
+    writer.observeSlot(maxEventSlot(loaded.events) ?? 0);
     return log;
   };
   /**
@@ -1117,6 +1212,7 @@ async function runDelivery(
         timeoutMs: getOrchestratorReadTimeoutMs(),
         label: 'Incremental event log read',
         runId,
+        onTimeout: (error) => writer.noteWorldError(error),
       }
     );
     // The writer predicts speculative slots from the
@@ -1735,7 +1831,7 @@ async function runDelivery(
               // Without the key, a run this event creates could never
               // receive sealed writes.
               encryptionPublicKey: runInput.encryptionPublicKey,
-              // The queued copy of `start({ experimental_hook })`: this write may
+              // The queued copy of `start({ hook })`: this write may
               // be the one that admits or refuses the candidate.
               startHook: runInput.startHook,
             },
@@ -2026,7 +2122,7 @@ async function runDelivery(
             resumeTracking.setupSource = 'run_started';
           }
         } catch (err) {
-          // A refused `start({ experimental_hook })` candidate: nothing ran and
+          // A refused `start({ hook })` candidate: nothing ran and
           // it never becomes a run. Narrowed to the two admission
           // answers; every other error keeps its handling below.
           if (ackRefusedStartHookCandidate(err, runInput, runId, span)) {
@@ -2320,6 +2416,15 @@ async function runDelivery(
             isRunAheadDisabledFor(world) || runAheadRestarts > 0
               ? 0
               : getRunAheadDepth(),
+          // As on the node engine below.
+          speculativeDecisions:
+            world.capabilities?.consumedThrough === true &&
+            !isRunAheadLiveOrderDisabledFor(world) &&
+            allowsSpeculativeDecisions(
+              workflowRun.executionContext as
+                | Record<string, unknown>
+                | undefined
+            ),
           onStepMessageSent: noteStepMessageSent,
           onWaitTimerSent: (correlationId) => timedWaits.add(correlationId),
           completedWaits,
@@ -2404,10 +2509,24 @@ async function runDelivery(
      * its inline steps (only this delivery writes those, until
      * a retry moves the step to its own message), or one
      * already in the log.
+     *
+     * On a run that allows speculative decisions another
+     * writer's event can take the position the log holds one of
+     * this delivery's speculative events at, and the workflow
+     * may be waiting on it (a payload that aborts the step in
+     * flight): the position alone does not make it known.
      */
     const isOwnEvent = (event: Event): boolean => {
       const slot = eventIdToSlot(event.eventId);
       if (slot !== null && ownSlots.has(slot)) return true;
+      if (speculativeDecisions && slot !== null && speculativeSlots.has(slot)) {
+        const own = speculationsBySlot.get(slot)?.event;
+        return (
+          own !== undefined &&
+          own.eventType === event.eventType &&
+          own.correlationId === event.correlationId
+        );
+      }
       // Turbo: the run's creation and this delivery's
       // backgrounded start, echoed before they joined the log.
       if (
@@ -2491,11 +2610,21 @@ async function runDelivery(
       | { type: 'continue'; retainSession: boolean };
     let progressDirty = false;
     let progressWaiter: (() => void) | undefined;
+    // The timer of the pending progress wait. A caller that stops waiting (a
+    // linger that ends, a rate slot that comes) clears it: left running, it
+    // would hold this delivery in memory until the run's next wait fell due.
+    let progressTimer: ReturnType<typeof setTimeout> | undefined;
     const notifyProgress = (): void => {
       progressDirty = true;
       const waiter = progressWaiter;
       progressWaiter = undefined;
       waiter?.();
+    };
+    /** Stops waiting for progress: drops the waiter and clears its timer. */
+    const stopWaitingForProgress = (): void => {
+      progressWaiter = undefined;
+      clearTimeout(progressTimer);
+      progressTimer = undefined;
     };
     /** Folds the buffered live feed events into the log. */
     const flushFeedEvents = (): void => {
@@ -2539,15 +2668,16 @@ async function runDelivery(
       const delayMs =
         timer.nextTimerAtMs === undefined
           ? undefined
-          : Math.max(0, timer.nextTimerAtMs - Date.now());
+          : timerDelayMs(timer.nextTimerAtMs - Date.now());
       let handle: ReturnType<typeof setTimeout> | undefined;
       await new Promise<void>((resolve) => {
         progressWaiter = resolve;
         if (delayMs !== undefined) {
-          handle = setTimeout(resolve, delayMs);
+          handle = progressTimer = setTimeout(resolve, delayMs);
         }
       });
       if (handle) clearTimeout(handle);
+      if (progressTimer === handle) progressTimer = undefined;
       progressWaiter = undefined;
       progressDirty = false;
     };
@@ -2569,6 +2699,7 @@ async function runDelivery(
         },
         // Ends a linger waiting on a push that will not come.
         onFeedDown: notifyProgress,
+        onWorldError: (error) => writer.noteWorldError(error),
       });
       liveFeed.start();
       // Without a push, the poll's backoff starts over on each write of
@@ -2633,6 +2764,107 @@ async function runDelivery(
       isRunAheadDisabledFor(world) || runAheadRestarts > 0
         ? 0
         : getRunAheadDepth();
+    /**
+     * Whether this delivery decides ahead of its writes
+     * beside other writers: the run allows speculative
+     * decisions (`allowsSpeculativeDecisions`), and the World
+     * stores `consumedThrough`, so a replay consumes another
+     * writer's event that lands below run-ahead writes where
+     * this delivery did (`./consumption-order.ts`). Every
+     * run-ahead write of the delivery then carries a mark;
+     * otherwise none does, and the log replays in slot order.
+     * Read once: a log must not hold an unmarked speculative
+     * event beside marked ones.
+     */
+    const speculativeDecisions =
+      world.capabilities?.consumedThrough === true &&
+      !isRunAheadLiveOrderDisabledFor(world) &&
+      allowsSpeculativeDecisions(
+        workflowRun?.executionContext as Record<string, unknown> | undefined
+      );
+    const marksOn = speculativeDecisions;
+    /**
+     * Inline steps whose body wrote an event to this run's log
+     * itself: a step-initiated abort, or `resumeHook()` on a
+     * hook of this run. The event committed before the body
+     * returned, so no run-ahead hands the step's outcome to
+     * the workflow ahead of it.
+     */
+    const wroteToOwnRun = new Set<string>();
+    /** The last `consumedThrough` sent: marks never decrease. */
+    let lastConsumedThrough = 0;
+    /**
+     * The `consumedThrough` of a write the workflow consumes
+     * now, ahead of its commit: the highest slot the log holds
+     * a committed event at. Every one of those precedes the
+     * write in the consumption order, and each is in the log
+     * before the pass that hands the write to the workflow.
+     * Whatever commits above it and below the slot the write
+     * takes (another writer's event, or a write of this
+     * delivery whose answer has not been folded in) the
+     * workflow consumes afterwards.
+     *
+     * Read from the log, not from the writer's own count of
+     * what it was answered: an answer reaches the log a few
+     * turns of the event loop after the writer has it, and a
+     * mark that named it could cover an event the workflow has
+     * not been handed yet.
+     *
+     * `atLeast` raises it to an event the write depends on
+     * that is committed but not folded in yet: a step's outcome
+     * names its own start, so no replay consumes the outcome
+     * before the step's creation.
+     */
+    const consumedThroughNow = (atLeast = 0): { consumedThrough?: number } => {
+      if (!marksOn) return {};
+      lastConsumedThrough = Math.max(
+        lastConsumedThrough,
+        slotSnapshot().eventCount ?? 0,
+        atLeast
+      );
+      return { consumedThrough: lastConsumedThrough };
+    };
+    /**
+     * Steps whose creation this delivery wrote ahead: that
+     * event carries a mark of its own, so it precedes the
+     * step's outcome by its slot.
+     */
+    const createdAhead = new Set<string>();
+    /**
+     * The inline steps whose outcome was written ahead and is
+     * not in the log yet: its copy joins the log once the
+     * step's body has settled and the delivery takes the step
+     * in (`awaitInlineProgress`). No pass runs before that
+     * (see the loop).
+     */
+    const outcomesAheadNotTaken = new Set<string>();
+    /**
+     * What a step's outcome names at least: the slot of the
+     * step's own creation and start, written on the awaited
+     * path and answered. They committed before the outcome
+     * was made, and their answer joins the log before the
+     * next pass, so no replay consumes the outcome before
+     * them.
+     */
+    const ownStartSlotOf = (correlationId: string | undefined): number =>
+      correlationId === undefined || createdAhead.has(correlationId)
+        ? 0
+        : (ownStepStartSlots.get(correlationId) ?? 0);
+    /**
+     * Stops a delivery whose World answered a marked write
+     * without its mark: a replay of that log would consume in
+     * slot order. Never again in this process for this World.
+     */
+    const checkConsumedThrough = (
+      committed: Event,
+      sent: number | undefined
+    ): void => {
+      if (sent === undefined || committed.consumedThrough === sent) return;
+      disableRunAheadLiveOrderFor(world);
+      throw new RunAheadStopError(
+        'the World does not return the consumedThrough of an in-band write'
+      );
+    };
     /** A speculative write in flight, by the slot it holds. */
     type Speculation = {
       event: Event;
@@ -2778,6 +3010,7 @@ async function runDelivery(
       });
     const outOfBandBoundaries = {
       inert: 0,
+      speculative: 0,
       observedHook: 0,
       unknownHook: 0,
       abortSignal: 0,
@@ -2788,6 +3021,9 @@ async function runDelivery(
     const recordRunAheadSpan = (): void => {
       span?.setAttributes({
         'workflow.out_of_band.inert_boundaries': outOfBandBoundaries.inert,
+        'workflow.out_of_band.speculative_boundaries':
+          outOfBandBoundaries.speculative,
+        'workflow.run_ahead.speculative_decisions': speculativeDecisions,
         'workflow.out_of_band.observed_hook_boundaries':
           outOfBandBoundaries.observedHook,
         'workflow.out_of_band.unknown_hook_boundaries':
@@ -2834,6 +3070,10 @@ async function runDelivery(
      */
     function checkRunAheadHazard(event: Event, source: string): void {
       if (speculationsBySlot.size === 0) return;
+      // The writes carry `consumedThrough`: whatever another
+      // writer placed below them is consumed after them, live
+      // and on replay, so it changes no decision already made.
+      if (speculativeDecisions) return;
       // Every step this delivery runs inline writes its own
       // events, until a retry moves it to its own message; the
       // hooks are those any boundary still in flight was
@@ -2922,6 +3162,8 @@ async function runDelivery(
      * creation batch (the others are in the log).
      */
     const committedStarts = new Set<string>();
+    /** What became of the start of each body a failed batch started. */
+    const startReports = new BatchStartReports(runId);
     /**
      * What a delivery stopped by a hazard may still write:
      * the outcome of a step whose start committed. Anything
@@ -2978,6 +3220,42 @@ async function runDelivery(
           [...speculationsBySlot.values()].map((s) => s.settled)
         );
       }
+    }
+    /**
+     * Called when a call to the World failed since the last
+     * drain (`writer.drainDue`), before the next pass replays
+     * and before a suspension is handled: every write queued
+     * in the writer settles, speculative ones included, also
+     * those inline bodies still running queue meanwhile (a
+     * write the World failed is sent again, see
+     * `InBandWriter`). Nothing is decided ahead of the writes
+     * of a World that is failing, so when it recovers as few
+     * decisions as possible were made from writes it never
+     * took, and as few bodies run again. Not charged to the
+     * replay budget. Resolves whether anything was in flight
+     * when it began.
+     */
+    async function drainAfterWorldError(): Promise<boolean> {
+      const hadWork = writer.hasQueuedWork || speculationsBySlot.size > 0;
+      // Debug: a definite refusal (a rate call's 425, say) is routine; an
+      // outage shows as the writer's warn on each write it sends again.
+      runtimeLogger.debug(
+        'World error; draining queued in-band writes before deciding more',
+        {
+          workflowRunId: runId,
+          queuedWrites: writer.hasQueuedWork,
+          speculativeWrites: speculationsBySlot.size,
+          inlineStepsRunning: inFlight.size,
+        }
+      );
+      replayBudget.pause();
+      try {
+        await writer.drain(settleRunAhead);
+      } finally {
+        replayBudget.resume();
+      }
+      span?.setAttributes(worldErrorSpanAttributes(worldErrorStats));
+      return hadWork;
     }
     /**
      * Drains run-ahead before a decision that must not be
@@ -3093,15 +3371,18 @@ async function runDelivery(
     ): EventResult {
       const occurredAt = new Date();
       const slot = nextSpeculativeSlot();
+      const mark = consumedThroughNow(ownStartSlotOf(data.correlationId));
       const event = {
         ...data,
         runId,
         eventId: slotToEventId(slot),
         createdAt: occurredAt,
+        ...mark,
       } as Event;
       speculativeSlots.add(slot);
       speculativeEvents.add(event);
       everSpeculative.add(event);
+      if (data.correlationId) outcomesAheadNotTaken.add(data.correlationId);
       const releaseContext = noteRunAheadContext(context);
       const commit = writer.createAhead(
         data,
@@ -3110,6 +3391,7 @@ async function runDelivery(
           ...slotSnapshot(),
           resolveData: REPLAY_RESOLVE_DATA,
           occurredAt,
+          ...mark,
         },
         (result) => {
           const committed = result.event;
@@ -3126,6 +3408,7 @@ async function runDelivery(
               'the World does not record an in-band write at its occurredAt'
             );
           }
+          checkConsumedThrough(committed, mark.consumedThrough);
           if (eventIdToSlot(committed.eventId) !== slot) {
             repairAliases.set(event.eventId, committed.eventId);
             markRunAheadRepair('outcome');
@@ -3174,6 +3457,7 @@ async function runDelivery(
       assert(log, 'The event log is loaded to run ahead');
       const occurredAt = new Date();
       const first = nextSpeculativeSlot();
+      const mark = consumedThroughNow();
       const speculative = events.map(
         (data, index) =>
           ({
@@ -3181,11 +3465,27 @@ async function runDelivery(
             runId,
             eventId: slotToEventId(first + index),
             createdAt: occurredAt,
+            ...mark,
           }) as Event
       );
+      for (const event of events) {
+        if (event.correlationId) createdAhead.add(event.correlationId);
+      }
       const releaseContext = noteRunAheadContext(context);
       const postSentAtMs = Date.now();
+      // The steps whose start the World answered this batch with, once it
+      // answered at all.
+      let answeredStarts: Set<string> | undefined;
       const verifyCreation = (result: EventBatchResult) => {
+        answeredStarts = new Set(
+          result.results.flatMap((item) =>
+            item.error === undefined &&
+            item.event.eventType === 'step_started' &&
+            item.event.correlationId
+              ? [item.event.correlationId]
+              : []
+          )
+        );
         for (const below of result.events ?? []) {
           checkRunAheadHazard(below, 'skipped-slot report');
         }
@@ -3208,6 +3508,7 @@ async function runDelivery(
               'the World does not record an in-band write at its occurredAt'
             );
           }
+          checkConsumedThrough(item.event, mark.consumedThrough);
           if (eventIdToSlot(item.event.eventId) !== first + index) {
             const predicted = speculative[index];
             if (predicted) {
@@ -3221,6 +3522,7 @@ async function runDelivery(
         events.map((event) => ({
           event,
           occurredAt,
+          ...mark,
           ...(event.eventType === 'step_started'
             ? { computeInstanceId: getComputeInstanceId() }
             : {}),
@@ -3269,6 +3571,29 @@ async function runDelivery(
           releaseContext();
           speculative.forEach((_, index) => {
             speculationsBySlot.delete(first + index);
+          });
+          // Each body of the batch is handed a start that has not committed
+          // (`startedFromBatch`), so the executor settles no write of its
+          // own. Say per body that enters user code what became of its
+          // start.
+          startReports.batchFailed({
+            starts: speculative.flatMap((event) => {
+              if (event.eventType !== 'step_started' || !event.correlationId) {
+                return [];
+              }
+              const data = event.eventData as
+                | { stepName?: string; attempt?: number }
+                | undefined;
+              return [
+                {
+                  stepId: event.correlationId,
+                  stepName: data?.stepName,
+                  attempt: data?.attempt,
+                },
+              ];
+            }),
+            answered: answeredStarts,
+            error,
           });
           if (runAheadFailure === undefined) {
             runAheadStats.failureStops++;
@@ -3369,11 +3694,11 @@ async function runDelivery(
           await Promise.race([
             waitForProgress(),
             new Promise<void>((resolve) => {
-              handle = setTimeout(resolve, remainingMs);
+              handle = setTimeout(resolve, timerDelayMs(remainingMs));
             }),
           ]);
           clearTimeout(handle);
-          progressWaiter = undefined;
+          stopWaitingForProgress();
           if (
             pendingFeedEvents.some((event) => !isOwnEvent(event)) ||
             dueWaits(log.events, Date.now(), wakeUpWaits).length > 0
@@ -3460,11 +3785,11 @@ async function runDelivery(
           await Promise.race([
             waitForProgress(),
             new Promise<void>((resolve) => {
-              handle = setTimeout(resolve, remainingMs);
+              handle = setTimeout(resolve, timerDelayMs(remainingMs));
             }),
           ]);
           clearTimeout(handle);
-          progressWaiter = undefined;
+          stopWaitingForProgress();
           const nowMs = Date.now();
           if (
             pendingFeedEvents.some((event) => !isOwnEvent(event)) ||
@@ -3544,6 +3869,7 @@ async function runDelivery(
 
         let replayStart = 0;
         try {
+          if (writer.drainDue) await drainAfterWorldError();
           await repairRunAheadIfDue();
           flushPending();
           // A write folded in just now can have committed where
@@ -3564,7 +3890,34 @@ async function runDelivery(
           // Complete elapsed waits. `wait_completed` resolves a
           // promise, so it is consumed only after it commits,
           // behind whatever its report says landed below it.
-          const due = dueWaits(log.events, Date.now(), wakeUpWaits);
+          let due = dueWaits(log.events, Date.now(), wakeUpWaits);
+          // A run that allows speculative decisions runs ahead
+          // past a wait about to come due. Once one is due, its
+          // completion is decided from a confirmed log: the
+          // speculative writes settle first, and whatever they
+          // report is folded in, as at a boundary that is not
+          // inert.
+          if (
+            due.length > 0 &&
+            (speculationsBySlot.size > 0 || runAheadRepair)
+          ) {
+            if ((await drainRunAhead()) === 'repair') {
+              await repairRunAhead();
+            }
+            await writer.idle();
+            flushPending();
+            await repairRunAheadIfDue();
+            if (logBehind) {
+              await loadAfter();
+              await repairRunAheadIfDue();
+            }
+            assert(log, 'The event log is loaded in the loop');
+            if (hasRecordedTerminalRunEvent(log.events, runId)) {
+              recordTerminalRun(world, runId);
+              return undefined;
+            }
+            due = dueWaits(log.events, Date.now(), wakeUpWaits);
+          }
           // Each completed wait's chain gets its next timer before the
           // completion commits (`chainTimersBeforeCompletion`): a
           // failure after the commit would leave the redelivery not
@@ -3681,7 +4034,35 @@ async function runDelivery(
             return undefined;
           }
 
+          // An outcome written ahead since the last pass is not
+          // in the log until its step is taken in. Its mark
+          // names what the log held when it was made, so the
+          // workflow consumes it before whatever joined the log
+          // since: an awaited write's answer, or an event a
+          // read brought (the outcome can be made while that
+          // read is out). A pass over the log without it
+          // would hand the workflow those events first, which
+          // no replay of the committed log does. The step is
+          // taken in first.
+          if (outcomesAheadNotTaken.size > 0) {
+            const taken = await awaitInlineProgress(workflowRun);
+            if (taken.type === 'return') return taken.result;
+            if (taken.type === 'reload-full') await reloadAfterInline();
+            continue;
+          }
           enforceEventLimit(log.events);
+          const replayedEvents = log.events;
+          maybeWarnRepeatedSteps({
+            runId,
+            workflowName,
+            events: replayedEvents,
+            eventCount: () => countWorkflowEvents(replayedEvents),
+          });
+          maybeWarnRepeatedRetryExhaustion({
+            runId,
+            workflowName,
+            events: log.events,
+          });
 
           runtimeLogger.debug('Starting workflow execution', {
             workflowRunId: runId,
@@ -3705,8 +4086,12 @@ async function runDelivery(
           passConsumedSlot = indexOf(log.events).maxSlot() ?? 0;
           const rebase = pendingRebase;
           pendingRebase = undefined;
+          // The workflow consumes the log in the order the
+          // run consumed it, which a run-ahead write's
+          // `consumedThrough` can place apart from slot order.
+          const consumed = orderConsumed(log.events);
           let workflowResult: WorkflowResumeResult = session
-            ? await resumeWorkflow(session, log.events, rebase)
+            ? await resumeWorkflow(session, consumed, rebase)
             : { type: 'replay' };
           if (rebase && workflowResult.type !== 'replay') {
             runAheadStats.repairsRetained++;
@@ -3724,7 +4109,7 @@ async function runDelivery(
             workflowResult = await replayWorkflow({
               workflowCode: effectiveWorkflowCode,
               workflowRun,
-              events: log.events,
+              events: consumed,
               encryptionKey: await encryptionKey.value,
               replayPayloadCache,
               ...((compiled ?? dynamicWorkflowScripts)
@@ -3737,7 +4122,7 @@ async function runDelivery(
               drainPendingQueue: pendingQueueDrain(world, (data, params) =>
                 writeInBand(data, params)
               ),
-              // `start({ experimental_hook })` runs: the body's createHook with the start
+              // `start({ hook })` runs: the body's createHook with the start
               // token binds to the Hook the admission created. Undefined for
               // every other run.
               startHook: resolveRunStartHook({
@@ -3814,6 +4199,15 @@ async function runDelivery(
             runtimeLogger.debug(suspensionMessage);
           }
 
+          // A World error during the pass: what it decided
+          // may rest on writes that had not committed, and
+          // their answers may bring events it has not seen.
+          // Once they settle, a cold pass decides again.
+          if (writer.drainDue && (await drainAfterWorldError())) {
+            session = null;
+            pendingRebase = undefined;
+            continue;
+          }
           const outcome = await handleOrchestratorSuspension(
             suspension,
             workflowRun,
@@ -3825,20 +4219,7 @@ async function runDelivery(
             return outcome.result;
           }
           if (outcome.type === 'reload-full') {
-            // Speculative writes settle first. A repair they
-            // made due rebuilds the log itself and may keep
-            // the retained session (see `repairRunAhead`); a
-            // full load replaces the log and the session.
-            await settleRunAhead();
-            if (runAheadFailure !== undefined) {
-              throw runAheadFailure;
-            }
-            if (runAheadRepair) {
-              await repairRunAhead();
-            } else {
-              session = null;
-              await fullLoad();
-            }
+            await reloadAfterInline();
           } else if (outcome.type === 'reload') {
             if (!outcome.retainSession) session = null;
             await loadAfter();
@@ -3903,6 +4284,26 @@ async function runDelivery(
       }
     } finally {
       await drainInline();
+    }
+
+    /**
+     * Reloads the log after inline steps whose outcomes could
+     * not be folded into it. Speculative writes settle first.
+     * A repair they made due rebuilds the log itself and may
+     * keep the retained session (see `repairRunAhead`); a full
+     * load replaces the log and the session.
+     */
+    async function reloadAfterInline(): Promise<void> {
+      await settleRunAhead();
+      if (runAheadFailure !== undefined) {
+        throw runAheadFailure;
+      }
+      if (runAheadRepair) {
+        await repairRunAhead();
+      } else {
+        session = null;
+        await fullLoad();
+      }
     }
 
     /**
@@ -3977,8 +4378,8 @@ async function runDelivery(
         ...gateNewSteps.slice(0, gateSlots),
       ]);
       const schedulesInline =
-        gateMayInline &&
-        (gateRunnable.length > 0 || (gateSlots > 0 && gateNewSteps.length > 0));
+        (!hookAwaitingConflict && gateRunnable.length > 0) ||
+        (gateMayInline && gateSlots > 0 && gateNewSteps.length > 0);
       const waitWindowEndMs = getRunAheadWaitWindowEndMs(
         Date.now(),
         inlineDeadlineMs
@@ -3987,6 +4388,7 @@ async function runDelivery(
         items: suspension.items,
         observedHookIds: suspension.observedHookIds,
         selfExecutedStepIds: selfStepIds,
+        speculativeDecisions,
         waitDue:
           openWaits(replayedEvents).some(
             (wait) => wait.resumeAtMs <= waitWindowEndMs
@@ -3999,9 +4401,12 @@ async function runDelivery(
       });
       let boundaryRunAhead: RunAheadContext | undefined;
       if (schedulesInline) {
-        if (observation.inert) {
+        // A boundary run ahead of on a speculative decision is counted by
+        // what was open at it, like one that waits for its writes.
+        if (observation.inert && !observation.speculative) {
           outOfBandBoundaries.inert++;
         } else {
+          if (observation.speculative) outOfBandBoundaries.speculative++;
           if (observation.observedHookCount > 0) {
             outOfBandBoundaries.observedHook++;
           }
@@ -4028,6 +4433,7 @@ async function runDelivery(
             ),
             observedHookIds: suspension.observedHookIds,
             selfStepIds,
+            speculativeDecisions,
           });
         } else if (runAheadDepth > 0) {
           runAheadStats.drained++;
@@ -4253,11 +4659,14 @@ async function runDelivery(
       let creationGate: Promise<Map<string, CreatedStep>> | undefined;
       // Run-ahead: the same shape of suspension writes its
       // creations ahead instead, when the World takes them
-      // as one batch and the depth allows.
+      // as one batch and the depth allows. Its bodies start
+      // before their `step_started` commits, so an explicit
+      // `WORKFLOW_OPTIMISTIC_INLINE_START=0` commits first.
       const speculativeCreation =
         boundaryRunAhead !== undefined &&
         mayInline &&
         startsAhead &&
+        !isOptimisticInlineStartExplicitlyDisabled() &&
         writer.supportsBatch &&
         plan.steps.length > 0 &&
         plan.failedCount === 0 &&
@@ -4482,7 +4891,8 @@ async function runDelivery(
       // the first dispatched step carries the boundaries to
       // the invocation that runs it.
       const willRunInline =
-        mayInline && (newInline.length > 0 || runnableInline.length > 0);
+        (mayInline && newInline.length > 0) ||
+        (!hookAwaitingConflict && runnableInline.length > 0);
       let dispatchedTiming: HookResumeTiming | undefined;
       if (!willRunInline && toEnqueue.length > 0) {
         dispatchedTiming = resumeTimingForMessage(resumeTracking);
@@ -4521,6 +4931,12 @@ async function runDelivery(
               : {}),
           });
         }
+      }
+      // The inline-start margin gates new steps only. An open
+      // inline step has no message of its own, so nothing but a
+      // delivery of this run's orchestrator message runs it: it
+      // runs here even inside the margin.
+      if (!hookAwaitingConflict) {
         for (const step of runnableInline) {
           if (step.starts > 0) {
             runtimeLogger.debug('Re-running an open inline step', {
@@ -4738,6 +5154,20 @@ async function runDelivery(
                   }
                   if (
                     runAhead &&
+                    // An outcome behind an event the body wrote
+                    // itself goes the awaited way: its write
+                    // reports that event, and the workflow
+                    // consumes it first.
+                    !wroteToOwnRun.has(step.correlationId) &&
+                    // So does one made while a write on the
+                    // awaited path is unanswered (a sleep's
+                    // completion, a creation batch): the workflow
+                    // consumes that write's event when it commits,
+                    // before a pass hands it this outcome, and a
+                    // mark made now could not name it.
+                    !(
+                      speculativeDecisions && writer.awaitedWritesInFlight > 0
+                    ) &&
                     (data.eventType === 'step_completed' ||
                       data.eventType === 'step_failed')
                   ) {
@@ -4783,6 +5213,7 @@ async function runDelivery(
                   pendingAbsorbs.push(result);
                   return result;
                 },
+                onOwnRunWrite: () => wroteToOwnRun.add(step.correlationId),
                 workflowRunId: runId,
                 workflowDeploymentId: run.deploymentId,
                 workflowName,
@@ -4806,11 +5237,18 @@ async function runDelivery(
                   ? { startRefusal: step.startRefusal }
                   : {}),
                 // Turbo: optimistic for a step's first
-                // attempt while turbo still allows it.
-                forceOptimisticStart: optimistic && step.attempt === 1,
+                // attempt while turbo still allows it. Not
+                // while a drain is due: a World that just
+                // failed may not take the start, and a body
+                // that waits for it never runs without one.
+                forceOptimisticStart:
+                  optimistic && step.attempt === 1 && !writer.drainDue,
                 ...(runReadyBarrier ? { runReadyBarrier } : {}),
                 ...(step.startAfter ? { startAfter: step.startAfter } : {}),
                 beforeBody: () => writer.assertActive(),
+                onBodyEntered: () => {
+                  startReports.bodyEntered(step.correlationId);
+                },
                 // A retry moves the step to a message of its
                 // own, sent once the retry is written, with a
                 // step message's retention: a retry that would
@@ -4905,6 +5343,9 @@ async function runDelivery(
       flushPending();
       if (runAheadFailure !== undefined) throw runAheadFailure;
       const settled = settledInline.splice(0);
+      for (const item of settled) {
+        outcomesAheadNotTaken.delete(item.spec.correlationId);
+      }
       // Supersession wins over any other failure; the outer
       // drain lets the remaining bodies settle.
       const failures = settled.flatMap((item) =>
@@ -5547,19 +5988,24 @@ async function runDelivery(
     replayDivergence?: { count: number; eventIds: readonly string[] },
     extraLogFields: Record<string, unknown> = {}
   ): Promise<undefined> {
-    if (terminalError instanceof Error) {
-      span?.recordException?.(terminalError);
-    }
     const normalizedError = await normalizeUnknownError(terminalError);
-    const errorName = normalizedError.name || getErrorName(terminalError);
+    // A thrown thenable is recorded by its settled reason, as a step's is.
+    const thrown =
+      'unwrapped' in normalizedError
+        ? normalizedError.unwrapped
+        : terminalError;
+    if (thrown instanceof Error) {
+      span?.recordException?.(thrown);
+    }
+    const errorName = normalizedError.name || getErrorName(thrown);
     const errorMessage = normalizedError.message;
-    let errorStack = normalizedError.stack || getErrorStack(terminalError);
+    let errorStack = normalizedError.stack || getErrorStack(thrown);
     if (errorStack) {
       const parsedName = parseWorkflowName(workflowName);
       const filename = parsedName?.moduleSpecifier || workflowName;
       errorStack = remapErrorStack(errorStack, filename, effectiveWorkflowCode);
     }
-    const errorCode = classifyRunError(terminalError);
+    const errorCode = classifyRunError(thrown);
     runtimeLogger.error('Error while running workflow', {
       ...extraLogFields,
       workflowRunId: runId,
@@ -5567,22 +6013,33 @@ async function runDelivery(
       errorName,
       errorMessage,
       errorStack,
-      errorCause: formatErrorCauseChain(terminalError) || undefined,
+      errorCause: formatErrorCauseChain(thrown) || undefined,
     });
-    if (types.isNativeError(terminalError) && errorStack) {
-      setErrorStack(terminalError, errorStack);
+    if (types.isNativeError(thrown) && errorStack) {
+      setErrorStack(thrown, errorStack);
     }
     let failureKey: PayloadKey | undefined;
     let dehydratedError: Uint8Array;
     let failedResult: EventResult | undefined;
     try {
       failureKey = await encryptionKey.value;
-      dehydratedError = await dehydrateRunError(
-        terminalError,
-        runId,
-        failureKey,
-        globalThis,
-        (workflowRun?.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+      const key = failureKey;
+      dehydratedError = await dehydrateOrPlainCopy(
+        thrown,
+        { ...normalizeSyncError(thrown), stack: errorStack },
+        (error) =>
+          dehydrateRunError(
+            error,
+            runId,
+            key,
+            globalThis,
+            (workflowRun?.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+          ),
+        (error) =>
+          runtimeLogger.warn(
+            'Run error could not be serialized, recording it as plain errors',
+            { workflowRunId: runId, message: getErrorMessage(error) }
+          )
       );
       failedResult = await createEvent(
         {

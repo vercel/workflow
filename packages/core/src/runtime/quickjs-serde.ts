@@ -171,7 +171,6 @@ const CAPTURE_INTRINSICS = `(() => {
     stringValueOf: String.prototype.valueOf,
     booleanValueOf: Boolean.prototype.valueOf,
     bigIntValueOf: BigInt.prototype.valueOf,
-    bigIntToString: BigInt.prototype.toString,
     setForEach: Set.prototype.forEach,
     mapForEach: Map.prototype.forEach,
     headersForEach: g.Headers ? g.Headers.prototype.forEach : undefined,
@@ -418,7 +417,6 @@ export function createQuickJSSerde(
     stringValueOf: at('stringValueOf'),
     booleanValueOf: at('booleanValueOf'),
     bigIntValueOf: at('bigIntValueOf'),
-    bigIntToString: at('bigIntToString'),
     setForEach: at('setForEach'),
     mapForEach: at('mapForEach'),
     headersForEach: optional('headersForEach'),
@@ -701,7 +699,7 @@ export function createQuickJSSerde(
 
   /**
    * `HookConflictError`'s third constructor argument for a reduced value:
-   * `{ kind: 'start' }` for a refused `start({ experimental_hook })`, else undefined.
+   * `{ kind: 'start' }` for a refused `start({ hook })`, else undefined.
    */
   const startConflictOptions = (value: JSValueHandle): JSValueHandle => {
     if (ownString(value, 'kind') !== 'start') return vm.undefined;
@@ -778,16 +776,9 @@ export function createQuickJSSerde(
     if (handle.isNull) return null;
     if (handle.isBool) return handle.toBoolean();
     if (handle.isNumber) return handle.toNumber();
-    if (handle.isBigInt) return guestBigInt(handle);
+    if (handle.isBigInt) return handle.toBigInt();
     return handle.toString();
   };
-
-  /**
-   * Extract a guest bigint via the captured `BigInt.prototype.toString`,
-   * since `handle.toBigInt()` truncates to 64 bits.
-   */
-  const guestBigInt = (handle: JSValueHandle): bigint =>
-    BigInt(call(i.bigIntToString, handle).consume((h) => h.toString()));
 
   // --- hybrid stringify operations ---
   // Handles take the introspection path; host values (reducer outputs)
@@ -1140,7 +1131,7 @@ export function createQuickJSSerde(
     },
     BigInt: (value) => {
       if (!isHandle(value) || !value.isBigInt) return false;
-      return guestBigInt(value).toString();
+      return value.toBigInt().toString();
     },
     BigInt64Array: (value) =>
       isHandle(value) && tagOfHandle(value) === 'BigInt64Array'
