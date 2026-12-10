@@ -12,6 +12,7 @@ import {
   formatDataWrittenHeading,
   formatDataWrittenUnavailableNote,
   formatLocalDataWrittenNote,
+  formatRetentionMonths,
   formatStepStorageWrites,
   formatUsageBytes,
   formatUsageFooter,
@@ -803,7 +804,7 @@ function DataRetained({ usage }: { usage: RunUsage }) {
         {formatUsageBytes(usage.dataRetained.byteMonths)}-months
       </div>
       <div className="text-copy-13 text-gray-900">
-        {usage.dataRetained.retentionMonths} month storage retention
+        {formatRetentionMonths(usage.dataRetained.retentionMonths)}
       </div>
     </div>
   );

@@ -273,6 +273,7 @@ export {
   formatDataWrittenUnavailableNote,
   formatLocalDataWrittenNote,
   formatOtherSteps,
+  formatRetentionMonths,
   formatRunEventsLine,
   formatStepStorageWrites,
   formatUsageAsOf,

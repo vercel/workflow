@@ -706,6 +706,22 @@ describe('the storage table', () => {
     );
   });
 
+  it('shows the storage retention rounded, not as the raw fraction of months', () => {
+    render(
+      <RunUsagePage
+        runId="wrun_1"
+        usage={bigRun({
+          billed: true,
+          dataRetained: { byteMonths: 1072.87, retentionMonths: 7 / 30 },
+        })}
+        error={null}
+      />
+    );
+    const retained = screen.getByTestId('run-usage-retained').textContent;
+    expect(retained).toContain('0.23 month storage retention');
+    expect(retained).not.toContain('0.2333');
+  });
+
   it('says when a run’s data was deleted and its sizes are what it wrote', () => {
     const usage = runOf({
       eventGroups: [{ eventType: 'run_created', events: 1, bytes: 40 }],

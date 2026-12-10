@@ -4,6 +4,7 @@ import {
   formatDataPurgedNote,
   formatDataWrittenHeading,
   formatDataWrittenUnavailableNote,
+  formatRetentionMonths,
   formatStepStorageWrites,
   formatUsageAsOf,
   formatUsageBytes,
@@ -275,7 +276,7 @@ export function formatRunUsageText(
   if (purged) lines.push(c.dim(purged));
   if (usage.dataRetained) {
     lines.push(
-      `${USAGE_LABELS.storageRetention}: ${formatUsageBytes(usage.dataRetained.byteMonths)}-months (${usage.dataRetained.retentionMonths} month storage retention)`
+      `${USAGE_LABELS.storageRetention}: ${formatUsageBytes(usage.dataRetained.byteMonths)}-months (${formatRetentionMonths(usage.dataRetained.retentionMonths)})`
     );
   }
 

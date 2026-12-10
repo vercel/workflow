@@ -254,6 +254,20 @@ describe('formatRunUsageText', () => {
     expect(formatRunUsageText(usageOf())).not.toMatch(/─ .*Storage Writes/);
   });
 
+  it('prints the storage retention rounded, not as the raw fraction of months', () => {
+    const text = formatRunUsageText(
+      usageOf({
+        billed: true,
+        dataWritten: { run: 1000, step: 0, hook: 0, stream: 0 },
+        dataRetained: { byteMonths: 1072.87, retentionMonths: 7 / 30 },
+      })
+    );
+    expect(text).toContain(
+      'Workflow Storage Retention: 1.07 KB-months (0.23 month storage retention)'
+    );
+    expect(text).not.toContain('0.2333');
+  });
+
   it('prints a local run exactly as before: no as-of line and no storage note', () => {
     const text = formatRunUsageText(usageOf());
     expect(text).not.toContain('Counted as of');
