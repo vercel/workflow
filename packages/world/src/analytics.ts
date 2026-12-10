@@ -84,7 +84,7 @@ const UsageAmountSchema = z.preprocess(
  *   namespace: no token (a token resumes its hook), so hooks are labelled by
  *   their id. Each hook appears once, and together they hold no more events
  *   than the `hook_*` event groups.
- * - `dataWritten`: the Data Written the backend bills for the run, by
+ * - `dataWritten`: the Workflow Storage Writes the backend bills for the run, by
  *   entity. Bytes are totals per entity, not per event type or per step.
  *   Writes for sleeps and attributes count under `run`, as on the Local
  *   World. `null` when the backend has no storage record for the run (a run
@@ -93,7 +93,8 @@ const UsageAmountSchema = z.preprocess(
  * - `stepGroups[].dataWritten`: optional, the bytes the steps with that name
  *   wrote. Their sum can be less than `dataWritten.step`, since bytes a
  *   backend cannot tie to a named step count only in the total.
- * - `dataRetained`: Data Retained, or `null`/absent when there is none.
+ * - `dataRetained`: Workflow Storage Retention, or `null`/absent when there
+ *   is none.
  */
 export const AnalyticsRunUsageSchema = z
   .object({

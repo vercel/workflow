@@ -52,8 +52,8 @@ describe('formatRunUsageText', () => {
     expect(formatRunUsageText(usageOf())).toMatchInlineSnapshot(`
       "processOrder  wrun_01K5WAJZ8W367CV2RFKDSDNWB8  ● completed
 
-      Events           25
-      Storage (local)  1.11 KB
+      Workflow Events                  25
+      Workflow Storage Writes (local)  1.11 KB
 
       TYPE    NAME                               EVENTS  SHARE
       Steps   6 calls  ↻ 1 retry                     20    80%  ████████░░
@@ -65,10 +65,10 @@ describe('formatRunUsageText', () => {
 
       How usage is counted: https://workflow-sdk.dev/docs/observability/usage
 
-      STORAGE (LOCAL)     SIZE
-      Run                510 B
-      Steps              600 B
-      TOTAL            1.11 KB
+      STORAGE WRITES (LOCAL)     SIZE
+      Run                       510 B
+      Steps                     600 B
+      TOTAL                   1.11 KB
 
       Local runs aren't billed. Counted from this run's log in your local data directory.
       Machine-readable: --json"
@@ -86,7 +86,7 @@ describe('formatRunUsageText', () => {
 
   it('prints the events without retries, and the retries on step rows', () => {
     const text = formatRunUsageText(usageOf());
-    expect(text).toMatch(/^Events +25$/m);
+    expect(text).toMatch(/^Workflow Events +25$/m);
     expect(text).toMatch(/^Steps .*↻ 1 retry/m);
     expect(text).toMatch(/└─ chargeCard {2}2 calls {2}↻ 1 retry/);
   });
@@ -130,8 +130,8 @@ describe('formatRunUsageText', () => {
     expect(text).not.toContain('On Vercel');
     expect(text).not.toContain('(local)');
     expect(text).toContain('Not your final bill.');
-    expect(text).toContain('STORAGE  ');
-    expect(text).toMatch(/^Storage {2}/m);
+    expect(text).toMatch(/^STORAGE WRITES +SIZE$/m);
+    expect(text).toMatch(/^Workflow Storage Writes {2}/m);
   });
 
   it('folds the steps past five into one row and ends the tree there', () => {
@@ -168,10 +168,10 @@ describe('formatRunUsageText', () => {
     expect(rows).toEqual(['├─ send (./src/a)', '└─ send (./src/b)']);
   });
 
-  it('labels a local run’s storage "Storage (local)", not "Data written"', () => {
+  it('labels a local run’s storage with the pricing page name, marked (local)', () => {
     const text = formatRunUsageText(usageOf());
-    expect(text).toMatch(/^Storage \(local\) {2}1\.11 KB$/m);
-    expect(text).toMatch(/^STORAGE \(LOCAL\) +SIZE$/m);
+    expect(text).toMatch(/^Workflow Storage Writes \(local\) {2}1\.11 KB$/m);
+    expect(text).toMatch(/^STORAGE WRITES \(LOCAL\) +SIZE$/m);
     expect(text).not.toMatch(/data written/i);
   });
 
@@ -206,19 +206,21 @@ describe('formatRunUsageText', () => {
     const lines = text.split('\n');
     expect(
       lines.findIndex((line) => line.startsWith('Counted as of'))
-    ).toBeLessThan(lines.findIndex((line) => line.startsWith('Events')));
+    ).toBeLessThan(
+      lines.findIndex((line) => line.startsWith('Workflow Events'))
+    );
   });
 
   it('prints an unknown storage size as unknown, with a note instead of a table', () => {
     const text = formatRunUsageText(
       usageOf({ billed: true, dataWritten: null })
     );
-    expect(text).toMatch(/^Storage +unknown$/m);
+    expect(text).toMatch(/^Workflow Storage Writes +unknown$/m);
     expect(text).toContain(
       "This run's storage isn't recorded, so its size is unknown."
     );
     // No table of zeros.
-    expect(text).not.toMatch(/^STORAGE +SIZE/m);
+    expect(text).not.toMatch(/^STORAGE WRITES +SIZE/m);
     // The same run with a known size has that table.
     expect(
       formatRunUsageText(
@@ -227,9 +229,29 @@ describe('formatRunUsageText', () => {
           dataWritten: { run: 0, step: 0, hook: 0, stream: 0 },
         })
       )
-    ).toMatch(/^STORAGE +SIZE/m);
+    ).toMatch(/^STORAGE WRITES +SIZE/m);
     // The events are still printed.
-    expect(text).toMatch(/^Events +\d/m);
+    expect(text).toMatch(/^Workflow Events +\d/m);
+  });
+
+  it('prints a step’s Storage Writes on its row only when the backend sends them', () => {
+    const text = formatRunUsageText(
+      usageOf({
+        billed: true,
+        stepGroups: [
+          { ...step('chargeCard', 2, 1), dataWritten: 1200 },
+          step('sendEmail', 4),
+        ],
+        dataWritten: { run: 0, step: 1500, hook: 0, stream: 0 },
+      })
+    );
+    expect(text).toMatch(
+      /└─ chargeCard {2}2 calls {2}1\.2 KB Storage Writes {2}↻ 1 retry/
+    );
+    expect(text).toMatch(/├─ sendEmail {2}4 calls *\d/);
+    expect(text).not.toMatch(/sendEmail.*Storage Writes/);
+    // A local run never has them.
+    expect(formatRunUsageText(usageOf())).not.toMatch(/─ .*Storage Writes/);
   });
 
   it('prints a local run exactly as before: no as-of line and no storage note', () => {

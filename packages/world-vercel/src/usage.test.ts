@@ -280,7 +280,17 @@ describe('getRunUsage', () => {
         ],
       },
     });
-    expect((await getRunUsage(RUN_ID)).dataWritten?.byEntity.step).toBe(168);
+    const result = await getRunUsage(RUN_ID);
+    expect(result.dataWritten?.byEntity.step).toBe(168);
+    // Each step's own figure reaches its span, for its row.
+    expect(
+      result.eventsBySpan
+        .filter((span) => span.kind === 'step')
+        .map((span) => [span.name, span.dataWritten])
+    ).toEqual([
+      ['step//./src/workflows/order//chargeCard', 100],
+      ['step//./src/workflows/order//reserveInventory', 60],
+    ]);
     const withStepBytes = (dataWritten: unknown) => ({
       ...run,
       usage: {

@@ -12,6 +12,7 @@ import {
   formatDataWrittenHeading,
   formatDataWrittenUnavailableNote,
   formatLocalDataWrittenNote,
+  formatStepStorageWrites,
   formatUsageBytes,
   formatUsageFooter,
   formatUsageShare,
@@ -20,6 +21,7 @@ import {
   type RunUsage,
   type RunUsageEntity,
   USAGE_DOCS_URL,
+  USAGE_LABELS,
   USAGE_ROW_TYPE_LABELS,
   type UsageRow,
   type UsageRowGroup,
@@ -45,7 +47,7 @@ import { Link } from 'react-router';
 import { Skeleton } from './ui/skeleton';
 
 /** The Usage docs page's section on what a run's storage counts. */
-export const STORAGE_DOCS_URL = `${USAGE_DOCS_URL}#storage`;
+export const STORAGE_DOCS_URL = `${USAGE_DOCS_URL}#workflow-storage-writes`;
 
 /**
  * A link that opens in a new tab: the icon the header's Docs button uses,
@@ -227,7 +229,8 @@ export function usageVisible(
 const UNAVAILABLE = '—';
 
 /**
- * `Storage (local)` on a run that is not billed, `Storage` on one that is.
+ * `Workflow Storage Writes (local)` on a run that is not billed, `Workflow
+ * Storage Writes` on one that is.
  * Before the first read answers, the backend decides: only the Local World
  * shows the field then.
  */
@@ -236,7 +239,7 @@ export function dataWrittenLabel(
   isLocalBackend: boolean
 ): string {
   if (usage) return formatDataWrittenHeading(usage);
-  return isLocalBackend ? 'Storage (local)' : 'Storage';
+  return formatDataWrittenHeading({ billed: !isLocalBackend });
 }
 
 const failedMessage = (error: Error) =>
@@ -349,7 +352,9 @@ export function RunUsageHeaderStats({
   return (
     <>
       <div className="flex flex-col gap-1">
-        <div className="text-xs text-muted-foreground">Events</div>
+        <div className="text-xs text-muted-foreground">
+          {USAGE_LABELS.events}
+        </div>
         {usage || failed ? (
           <HeaderFigure
             to={to}
@@ -357,7 +362,7 @@ export function RunUsageHeaderStats({
             label={
               usage
                 ? `${formatCount(usage.events, 'event', 'events')}, open usage`
-                : 'Events unavailable, open usage'
+                : `${USAGE_LABELS.events} unavailable, open usage`
             }
             tooltip={failedTooltip}
             testId="run-usage-events"
@@ -641,6 +646,11 @@ function UsageGroup({
                       {formatCount(child.calls, 'call', 'calls')}
                     </RowDetail>
                   )}
+                  {child.dataWritten !== undefined && (
+                    <RowDetail testId="run-usage-step-storage-writes">
+                      {formatStepStorageWrites(child.dataWritten)}
+                    </RowDetail>
+                  )}
                 </span>
                 <InlineRetryBadge retries={child.retries} />
               </td>
@@ -734,7 +744,7 @@ function DataWrittenTable({ usage }: { usage: RunUsage }) {
               className={cn(CELL, 'text-left font-medium')}
               data-testid="run-usage-data-heading"
             >
-              {formatDataWrittenHeading(usage)}
+              {formatDataWrittenHeading(usage, { short: true })}
             </th>
             <th className="py-2 text-right font-medium">Size</th>
           </tr>
@@ -781,12 +791,14 @@ function DataWrittenTable({ usage }: { usage: RunUsage }) {
   );
 }
 
-/** Data Retained, when the backend reports it. */
+/** Workflow Storage Retention, when the backend reports it. */
 function DataRetained({ usage }: { usage: RunUsage }) {
   if (!usage.dataRetained) return null;
   return (
     <div data-testid="run-usage-retained">
-      <div className="text-label-12 text-gray-900">Data retained</div>
+      <div className="text-label-12 text-gray-900">
+        {USAGE_LABELS.storageRetention}
+      </div>
       <div className="text-copy-14 text-gray-1000">
         {formatUsageBytes(usage.dataRetained.byteMonths)}-months
       </div>

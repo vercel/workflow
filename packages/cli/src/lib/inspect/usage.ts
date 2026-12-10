@@ -4,6 +4,7 @@ import {
   formatDataPurgedNote,
   formatDataWrittenHeading,
   formatDataWrittenUnavailableNote,
+  formatStepStorageWrites,
   formatUsageAsOf,
   formatUsageBytes,
   formatUsageFooter,
@@ -12,6 +13,7 @@ import {
   type RunUsage,
   type RunUsageEntity,
   USAGE_DOCS_URL,
+  USAGE_LABELS,
   USAGE_ROW_TYPE_LABELS,
   type UsageRowGroup,
   usageRows,
@@ -155,7 +157,7 @@ export function formatRunUsageText(
 
   // Summary block. Retries are on the step rows.
   const summary: [string, string][] = [
-    ['Events', usage.events.toLocaleString('en-US')],
+    [USAGE_LABELS.events, usage.events.toLocaleString('en-US')],
     [formatDataWrittenHeading(usage), storageSize(usage)],
   ];
   const labelWidth = Math.max(...summary.map(([label]) => label.length));
@@ -184,6 +186,10 @@ export function formatRunUsageText(
             // A hook is one hook: only a step function has calls to count.
             group.type === 'steps'
               ? formatCount(child.calls, 'call', 'calls')
+              : '',
+            // Only when the backend reports a step's storage writes.
+            child.dataWritten !== undefined
+              ? formatStepStorageWrites(child.dataWritten)
               : '',
             retryTag(child.retries)
           ),
@@ -269,7 +275,7 @@ export function formatRunUsageText(
   if (purged) lines.push(c.dim(purged));
   if (usage.dataRetained) {
     lines.push(
-      `Data retained: ${formatUsageBytes(usage.dataRetained.byteMonths)}-months (${usage.dataRetained.retentionMonths} month retention)`
+      `${USAGE_LABELS.storageRetention}: ${formatUsageBytes(usage.dataRetained.byteMonths)}-months (${usage.dataRetained.retentionMonths} month storage retention)`
     );
   }
 
@@ -298,7 +304,7 @@ function storageLines(usage: RunUsage, c: ChalkInstance): string[] {
     formatUsageBytes(dataWritten.byEntity[entity]),
   ]);
   const dataTable = [
-    [formatDataWrittenHeading(usage).toUpperCase(), 'SIZE'],
+    [formatDataWrittenHeading(usage, { short: true }).toUpperCase(), 'SIZE'],
     ...dataRows,
     ['TOTAL', formatUsageBytes(dataWritten.bytes)],
   ];

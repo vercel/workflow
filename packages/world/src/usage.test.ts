@@ -8,6 +8,7 @@ import {
   formatLocalDataWrittenNote,
   formatOtherSteps,
   formatRunEventsLine,
+  formatStepStorageWrites,
   formatUsageAsOf,
   formatUsageBytes,
   formatUsageFooter,
@@ -274,7 +275,11 @@ describe('usage formatting', () => {
     );
     expect(usage.billed).toBe(true);
     expect(formatUsageFooter(usage)).toBe('Not your final bill.');
-    expect(formatDataWrittenHeading(usage)).toBe('Storage');
+    // The pricing page's names: full on its own, short in a table heading.
+    expect(formatDataWrittenHeading(usage)).toBe('Workflow Storage Writes');
+    expect(formatDataWrittenHeading(usage, { short: true })).toBe(
+      'Storage Writes'
+    );
     expect(formatLocalDataWrittenNote(usage)).toBeNull();
   });
 
@@ -295,9 +300,14 @@ describe('usage formatting', () => {
     expect(formatUsageFooter(usage)).toBe(
       "Local runs aren't billed. Counted from this run's log in your local data directory."
     );
-    expect(formatDataWrittenHeading(usage)).toBe('Storage (local)');
+    expect(formatDataWrittenHeading(usage)).toBe(
+      'Workflow Storage Writes (local)'
+    );
+    expect(formatDataWrittenHeading(usage, { short: true })).toBe(
+      'Storage Writes (local)'
+    );
     expect(formatLocalDataWrittenNote(usage)).toBe(
-      "The bytes of the run's payloads as the SDK sent them, plus the bytes it wrote to streams, counted the way Vercel counts Data Written. It doesn't include QuickJS VM snapshots or a dynamic workflow's code."
+      "The bytes of the run's payloads as the SDK sent them, plus the bytes it wrote to streams, counted the way Vercel counts Workflow Storage Writes. It doesn't include QuickJS VM snapshots or a dynamic workflow's code."
     );
   });
 
@@ -352,6 +362,43 @@ describe('usage formatting', () => {
     );
     expect(empty.dataWritten?.bytes).toBe(0);
     expect(formatDataWrittenUnavailableNote(empty)).toBeNull();
+  });
+
+  it('puts a step’s Storage Writes on its row only when the backend sends them', () => {
+    const usage = buildRunUsage(
+      aggregates({
+        stepGroups: [
+          {
+            ...stepGroup('step//./src/w//charge', { steps: 2, created: 2 }),
+            dataWritten: 1200,
+          },
+          stepGroup('step//./src/w//email', { steps: 1, created: 1 }),
+        ],
+        dataWritten: { run: 0, step: 1500, hook: 0, stream: 0 },
+      })
+    );
+    const steps = usageRows(usage).find((group) => group.type === 'steps');
+    const [charge, email] = steps?.children ?? [];
+    expect(charge).toMatchObject({ label: 'charge', dataWritten: 1200 });
+    // No per-step figure for a step the backend did not report.
+    expect(email?.label).toBe('email');
+    expect(email && 'dataWritten' in email).toBe(false);
+    // The run's total is still the backend's total, not the steps' sum.
+    expect(usage.dataWritten?.byEntity.step).toBe(1500);
+    expect(formatStepStorageWrites(1200)).toBe('1.2 KB Storage Writes');
+    // The Local World never sends them, so its rows carry none.
+    const local = buildRunUsage(
+      aggregates({
+        stepGroups: [
+          stepGroup('step//./src/w//charge', { steps: 1, bytes: 900 }),
+        ],
+      })
+    );
+    expect(
+      usageRows(local)
+        .flatMap((group) => group.children)
+        .some((row) => 'dataWritten' in row)
+    ).toBe(false);
   });
 
   it('carries asOf only when the backend sets it', () => {
