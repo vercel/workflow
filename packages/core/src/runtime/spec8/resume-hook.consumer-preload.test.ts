@@ -61,10 +61,11 @@ vi.mock('@workflow/utils/get-port', () => ({
 // attributes (setup source, run status) — the runtime writes them via the
 // global tracer provider.
 const spanExporter = new InMemorySpanExporter();
-const tracerProvider = new BasicTracerProvider();
+const tracerProvider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(spanExporter)],
+});
 
 beforeAll(() => {
-  tracerProvider.addSpanProcessor(new SimpleSpanProcessor(spanExporter));
   otelTrace.setGlobalTracerProvider(tracerProvider);
 });
 
