@@ -61,7 +61,7 @@
  *
  * A `503 start-hook-run-pending` has a third policy, also for every event type.
  * The backend answers it to a write that reaches a run's start Hook (the
- * Hook a `start({ experimental_hook })` admission created) while the run itself is not
+ * Hook a `start({ hook })` admission created) while the run itself is not
  * stored yet: admission across regions is two writes, and the second one has
  * not landed. Like a 429 it is a definitive no-write, and the run appears
  * shortly, so the POST is re-sent in-process after each Retry-After for up to
@@ -208,6 +208,16 @@ export const EVENT_RETRY_ELIGIBILITY = {
     retryable: true,
     reason: 'conditional delete (exists) → 409, no duplicate row',
   },
+  // Rate limit calls are in-band only: a retry whose original landed carries
+  // a stale fence count, so the backend refuses it (412) before it reserves.
+  rate_created: {
+    retryable: true,
+    reason: 'in-band fence → 412 before reserving, no duplicate row or slot',
+  },
+  rate_acquired: {
+    retryable: true,
+    reason: 'in-band fence → 412, or already-acquired guard → 409',
+  },
   // True idempotency via a correlationId constraint that reuses the eventId.
   attr_set: {
     retryable: true,
@@ -232,6 +242,11 @@ export const EVENT_RETRY_ELIGIBILITY = {
   },
   // Server-originated; the SDK never POSTs it.
   hook_conflict: {
+    retryable: false,
+    reason: 'server-originated; never POSTed by the SDK',
+  },
+  // Server-originated: committed in place of a rate_created past its deadline.
+  rate_failed: {
     retryable: false,
     reason: 'server-originated; never POSTed by the SDK',
   },
@@ -539,7 +554,8 @@ export interface EventPostRetryOptions {
  */
 export type ThrottleBudget = 'bounded' | 'invocation';
 
-async function resolveDeadlineMs(): Promise<number | undefined> {
+/** The invocation's deadline in epoch ms, or `undefined` when unknowable. */
+export async function resolveDeadlineMs(): Promise<number | undefined> {
   try {
     const deadline = await getDeadline();
     const ms = deadline?.getTime();

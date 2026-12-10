@@ -204,10 +204,14 @@ export async function handleStepMessage(
       const failed = await failStepForExhaustedRetries({
         createEvent,
         workflowRunId: runId,
+        workflowName,
         stepId,
         stepName,
         attempt: decision.attempt,
         maxRetries,
+        ...(decision.lastStartedAt
+          ? { lastStartedAt: decision.lastStartedAt }
+          : {}),
         encryptionKey: await getEncryptionKey(),
         runSpecVersion: runIdentity.specVersion,
       });
@@ -422,6 +426,7 @@ async function failPastDeliveryCap(params: {
         ...(ctx.requestId ? { requestId: ctx.requestId } : {}),
       }),
     workflowRunId: runId,
+    workflowName: ctx.workflowName,
     stepId,
     stepName,
     attempt: params.attempt,

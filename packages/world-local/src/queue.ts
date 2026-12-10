@@ -8,6 +8,7 @@ import {
   getQueueAuthKey,
   isQueueAuthRefusal,
   QUEUE_AUTH_HEADER,
+  timerDelayMs,
 } from '@workflow/utils';
 import {
   isNodeHttpEnabled,
@@ -72,12 +73,6 @@ class TypedJsonTransport implements Transport<unknown> {
 const LOCAL_QUEUE_MAX_VISIBILITY =
   parseInt(process.env.WORKFLOW_LOCAL_QUEUE_MAX_VISIBILITY ?? '0', 10) ||
   Infinity;
-
-// Maximum safe delay for setTimeout in Node.js (2^31 - 1 milliseconds ≈ 24.85 days)
-// Larger values cause "TimeoutOverflowWarning: X does not fit into a 32-bit signed integer"
-// When the clamped timeout fires, the handler will recalculate remaining time from
-// persistent state and return another timeoutSeconds if needed.
-export const MAX_SAFE_TIMEOUT_MS = 2147483647;
 
 // How long close() waits for first delivery attempts already under way (see
 // `firstAttempts` in createQueue) before it aborts them. The app's handler
@@ -301,10 +296,11 @@ export const MAX_LOCAL_COALESCED_RERUNS = 32;
 export const INVOCATION_STARTED_AT_HEADER =
   'x-workflow-local-invocation-started-at';
 
-/** A hook resume's timing, carried from a coalesced wake to the re-run. */
+/** A coalesced hook wake's resume timing and event, for the re-run. */
 export interface CoalescedResume {
   hookResumeTiming: unknown;
   traceCarrier?: unknown;
+  wakeEventId?: unknown;
 }
 
 /** One hold of a run's orchestrator gate. */
@@ -463,6 +459,9 @@ function resumeOf(
     ...(message.traceCarrier !== undefined && {
       traceCarrier: message.traceCarrier,
     }),
+    ...(message.wakeEventId !== undefined && {
+      wakeEventId: message.wakeEventId,
+    }),
   };
 }
 
@@ -606,15 +605,17 @@ export function createQueue(
    * `hookResumeTiming` of the message it handles, and the re-run is what
    * consumes the absorbed resume. Its own timing is dropped either way: the
    * first run consumed it, and a re-run must not report that resume again.
+   * The same goes for its `wakeEventId`, which the first run consumed.
    */
   const rerunBody = (
     message: unknown,
     resume: CoalescedResume | undefined
   ): Uint8Array => {
-    const { hookResumeTiming: _consumed, ...rest } = message as Record<
-      string,
-      unknown
-    >;
+    const {
+      hookResumeTiming: _consumed,
+      wakeEventId: _consumedWake,
+      ...rest
+    } = message as Record<string, unknown>;
     return transport.serialize(
       resume
         ? {
@@ -622,6 +623,9 @@ export function createQueue(
             hookResumeTiming: resume.hookResumeTiming,
             ...(resume.traceCarrier !== undefined && {
               traceCarrier: resume.traceCarrier,
+            }),
+            ...(resume.wakeEventId !== undefined && {
+              wakeEventId: resume.wakeEventId,
             }),
           }
         : rest
@@ -713,7 +717,8 @@ export function createQueue(
       // VQS-side queues honor delaySeconds at the broker, so this brings
       // world-local in line with production behavior.
       if (opts?.delaySeconds && opts.delaySeconds > 0) {
-        const delayMs = Math.min(opts.delaySeconds * 1000, MAX_SAFE_TIMEOUT_MS);
+        // Capped at the longest timer: a longer delay is delivered early.
+        const delayMs = timerDelayMs(opts.delaySeconds * 1000);
         await setTimeout(delayMs, undefined, { signal: closeSignal });
       }
 
@@ -959,14 +964,11 @@ export function createQueue(
             try {
               const timeoutSeconds = Number(JSON.parse(text).timeoutSeconds);
               if (Number.isFinite(timeoutSeconds) && timeoutSeconds >= 0) {
-                // Clamp to MAX_SAFE_TIMEOUT_MS to avoid Node.js setTimeout overflow warning.
-                // When this fires early, the handler recalculates remaining time from
+                // Capped at the longest timer (`timerDelayMs`). When this
+                // fires early, the handler recalculates remaining time from
                 // persistent state and returns another timeoutSeconds if needed.
                 if (timeoutSeconds > 0) {
-                  const timeoutMs = Math.min(
-                    timeoutSeconds * 1000,
-                    MAX_SAFE_TIMEOUT_MS
-                  );
+                  const timeoutMs = timerDelayMs(timeoutSeconds * 1000);
                   await setTimeout(timeoutMs, undefined, {
                     signal: closeSignal,
                   });

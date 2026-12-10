@@ -1,17 +1,20 @@
 {
   "name": "workflow",
-  "version": "5.5.0",
+  "version": "5.9.3",
   "description": "Workflow SDK - Build durable, resilient, and observable workflows",
   "main": "dist/typescript-plugin.cjs",
   "type": "module",
   "bin": {
     "workflow": "./bin/run.js",
-    "wf": "./bin/run.js"
+    "wf": "./bin/run.js",
+    "vercel-workflow": "./bin/vercel-workflow.js"
   },
   "files": [
     "dist",
     "bin",
-    "docs/**/*"
+    "docs/**/*",
+    "!dist/**/*.test.*",
+    "!dist/**/*.d.ts.map"
   ],
   "directories": {
     "doc": "./docs"

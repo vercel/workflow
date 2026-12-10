@@ -48,8 +48,13 @@ import { contextStorage } from '../../step/context-storage.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { recordStepExecutionDuration, trace } from '../../telemetry.js';
 import {
+  dehydrateOrPlainCopy,
+  getErrorMessage,
   getErrorName,
   getErrorStack,
+  markThrownPromiseHandled,
+  type NormalizedUnknownError,
+  normalizeSyncError,
   normalizeUnknownError,
   promoteAbortErrorToFatal,
 } from '../../types.js';
@@ -149,6 +154,11 @@ export interface StepExecutorParams {
    * `stepStartedAt` is the step's first start, not this attempt's.
    */
   firstStartedAt?: Date;
+  /**
+   * When the step's latest attempt started, for an attempt after one that
+   * left no outcome. Reported if this attempt exceeds the retry budget.
+   */
+  lastStartedAt?: Date;
   /** The step's serialized input, as written on its creation. */
   input: SerializedData;
   /**
@@ -254,12 +264,22 @@ export type StepExecutionResult =
   | { type: 'gone' }
   | { type: 'throttled'; timeoutSeconds: number };
 
-/** Message of the `step_failed` written when a step exhausts its retries. */
+/**
+ * Message of the `step_failed` written when a step exhausts its retries.
+ *
+ * The step's final attempt wrote `step_started` and then no outcome, so no
+ * error from its body exists to report. When the log shows that attempt's
+ * start, the message says so, which tells the reader to look at the logs of
+ * the invocation that ran it rather than for an error thrown by the step.
+ */
 export function exceededMaxRetriesMessage(
   stepName: string,
-  maxRetries: number
+  maxRetries: number,
+  lastAttempt?: { attempt: number; startedAt: Date }
 ): string {
-  return `Step "${stepName}" exceeded max retries (${maxRetries} ${pluralize('retry', 'retries', maxRetries)})`;
+  const base = `Step "${stepName}" exceeded max retries (${maxRetries} ${pluralize('retry', 'retries', maxRetries)})`;
+  if (!lastAttempt) return base;
+  return `${base}: attempt ${lastAttempt.attempt} started at ${lastAttempt.startedAt.toISOString()} and never recorded a result. The invocation running it likely crashed, ran out of memory, hit its timeout, or was stopped before it could record the result. Check that invocation's logs for the cause.`;
 }
 
 /**
@@ -271,20 +291,32 @@ export function exceededMaxRetriesMessage(
 export async function failStepForExhaustedRetries(params: {
   createEvent: StepEventWriter;
   workflowRunId: string;
+  workflowName: string;
   stepId: string;
   stepName: string;
   attempt: number;
   maxRetries: number;
+  /** When the attempt before `attempt`, which left no outcome, started. */
+  lastStartedAt?: Date;
   encryptionKey: PayloadKey | undefined;
   runSpecVersion?: number;
 }): Promise<StepExecutionResult> {
-  const message = exceededMaxRetriesMessage(params.stepName, params.maxRetries);
+  const message = exceededMaxRetriesMessage(
+    params.stepName,
+    params.maxRetries,
+    params.lastStartedAt
+      ? { attempt: params.attempt - 1, startedAt: params.lastStartedAt }
+      : undefined
+  );
   stepLogger.error('Step exceeded max retries', {
     workflowRunId: params.workflowRunId,
     stepName: params.stepName,
     stepId: params.stepId,
     attempt: params.attempt,
     maxRetries: params.maxRetries,
+    ...(params.lastStartedAt
+      ? { lastStartedAt: params.lastStartedAt.toISOString() }
+      : {}),
   });
   try {
     const result = await params.createEvent({
@@ -293,6 +325,7 @@ export async function failStepForExhaustedRetries(params: {
       correlationId: params.stepId,
       eventData: {
         stepName: params.stepName,
+        workflowName: params.workflowName,
         attempt: params.attempt,
         error: await dehydrateStepError(
           new FatalError(message),
@@ -321,6 +354,7 @@ export async function failStepForExhaustedRetries(params: {
 export async function failStepForExhaustedDeliveries(params: {
   createEvent: StepEventWriter;
   workflowRunId: string;
+  workflowName: string;
   stepId: string;
   stepName: string;
   attempt: number;
@@ -353,6 +387,7 @@ export async function failStepForExhaustedDeliveries(params: {
       correlationId: params.stepId,
       eventData: {
         stepName: params.stepName,
+        workflowName: params.workflowName,
         attempt: params.attempt,
         error: await dehydrateStepError(
           new FatalError(message),
@@ -473,6 +508,7 @@ export async function executeStep(
             correlationId: stepId,
             eventData: {
               stepName,
+              workflowName,
               attempt,
               error: await dehydrateStepError(
                 new FatalError(errorMessage),
@@ -511,10 +547,14 @@ export async function executeStep(
       return await failStepForExhaustedRetries({
         createEvent,
         workflowRunId,
+        workflowName,
         stepId,
         stepName,
         attempt,
         maxRetries,
+        ...(params.lastStartedAt
+          ? { lastStartedAt: params.lastStartedAt }
+          : {}),
         encryptionKey: params.encryptionKey ?? (await getEncryptionKey()),
         runSpecVersion: params.runSpecVersion,
       });
@@ -960,6 +1000,7 @@ export async function executeStep(
         await Promise.all(preCompletionOps).catch(() => {});
       }
     } catch (err: unknown) {
+      markThrownPromiseHandled(err);
       // The run's log could not be read to rebuild this step's frozen state
       // input: retry the delivery, not the user's step (its body has not run).
       if (WorkflowStateRecoveryError.is(err)) throw err;
@@ -973,20 +1014,57 @@ export async function executeStep(
       const normalizedStack =
         normalizedError.stack || getErrorStack(effectiveErr) || '';
 
-      if (effectiveErr instanceof Error) {
-        span?.recordException?.(effectiveErr);
+      const thrown =
+        'unwrapped' in normalizedError
+          ? promoteAbortErrorToFatal(normalizedError.unwrapped)
+          : effectiveErr;
+      // Describes `thrown` itself: for a thrown thenable `normalizedError`
+      // describes it as `Promise rejection: <reason>`, but the event records
+      // the reason.
+      const thrownFallback: NormalizedUnknownError = {
+        ...normalizeSyncError(thrown),
+        stack: normalizedStack,
+      };
+
+      const dehydrateFailure = async (
+        value: unknown,
+        fallback: NormalizedUnknownError
+      ) => {
+        const key = await getEncryptionKey();
+        return dehydrateOrPlainCopy(
+          value,
+          fallback,
+          (error) =>
+            dehydrateStepError(
+              error,
+              workflowRunId,
+              key,
+              [],
+              globalThis,
+              compression
+            ),
+          (error) =>
+            stepLogger.warn(
+              'Step error could not be serialized, recording it as plain errors',
+              { workflowRunId, stepName, message: getErrorMessage(error) }
+            )
+        );
+      };
+
+      if (thrown instanceof Error) {
+        span?.recordException?.(thrown);
       }
 
-      const isFatal = FatalError.is(effectiveErr);
+      const isFatal = FatalError.is(thrown);
 
       span?.setAttributes({
-        ...Attribute.StepErrorName(getErrorName(effectiveErr)),
+        ...Attribute.StepErrorName(getErrorName(thrown)),
         ...Attribute.StepErrorMessage(normalizedError.message),
-        ...Attribute.ErrorType(getErrorName(effectiveErr)),
+        ...Attribute.ErrorType(getErrorName(thrown)),
         ...Attribute.ErrorCategory(
           isFatal
             ? 'fatal'
-            : RetryableError.is(effectiveErr)
+            : RetryableError.is(thrown)
               ? 'retryable'
               : 'transient'
         ),
@@ -1014,6 +1092,7 @@ export async function executeStep(
 
       const writeFailed = async (
         error: unknown,
+        fallback: NormalizedUnknownError,
         attributes: Parameters<NonNullable<typeof span>['setAttributes']>[0]
       ): Promise<StepExecutionResult> => {
         try {
@@ -1024,15 +1103,9 @@ export async function executeStep(
               correlationId: stepId,
               eventData: {
                 stepName,
+                workflowName,
                 attempt,
-                error: await dehydrateStepError(
-                  error,
-                  workflowRunId,
-                  await getEncryptionKey(),
-                  [],
-                  globalThis,
-                  compression
-                ),
+                error: await dehydrateFailure(error, fallback),
                 ...latencyEventData,
               },
             },
@@ -1055,10 +1128,14 @@ export async function executeStep(
           'Encountered FatalError while executing step, bubbling up to parent workflow',
           { workflowRunId, stepName, errorStack: normalizedStack }
         );
-        if (types.isNativeError(effectiveErr) && normalizedStack) {
-          setErrorStack(effectiveErr, normalizedStack);
+        if (types.isNativeError(thrown) && normalizedStack) {
+          setErrorStack(thrown, normalizedStack);
         }
-        return writeFailed(effectiveErr, Attribute.StepFatalError(true));
+        return writeFailed(
+          thrown,
+          thrownFallback,
+          Attribute.StepFatalError(true)
+        );
       }
 
       span?.setAttributes({
@@ -1066,11 +1143,15 @@ export async function executeStep(
         ...Attribute.StepMaxRetries(maxRetries),
       });
 
-      const wrapExhausted = (message: string): FatalError => {
+      const writeExhausted = (message: string) => {
         const wrappedError = new FatalError(message);
-        (wrappedError as Error).cause = err;
+        (wrappedError as Error).cause = thrown;
         if (normalizedStack) wrappedError.stack = normalizedStack;
-        return wrappedError;
+        return writeFailed(
+          wrappedError,
+          { name: wrappedError.name, message, stack: normalizedStack },
+          Attribute.StepRetryExhausted(true)
+        );
       };
 
       if (attempt >= maxRetries + 1) {
@@ -1084,36 +1165,30 @@ export async function executeStep(
             errorStack: normalizedStack,
           }
         );
-        return writeFailed(
-          wrapExhausted(
-            `Step "${stepName}" failed after ${maxRetries} ${pluralize('retry', 'retries', maxRetries)}: ${normalizedError.message}`
-          ),
-          Attribute.StepRetryExhausted(true)
+        return writeExhausted(
+          `Step "${stepName}" failed after ${maxRetries} ${pluralize('retry', 'retries', maxRetries)}: ${normalizedError.message}`
         );
       }
 
-      const retryAt = RetryableError.is(err)
-        ? new Date(err.retryAfter)
+      const retryAt = RetryableError.is(thrown)
+        ? new Date(thrown.retryAfter)
         : new Date(Date.now() + 1000);
       if (params.retryOutlivesMessage?.(retryAt.getTime())) {
         stepLogger.error(
           'Step retry would outlive its queue message, failing the step',
           { workflowRunId, stepName, attempt, retryAt: retryAt.toISOString() }
         );
-        return writeFailed(
-          wrapExhausted(
-            `Step "${stepName}" could not be retried: its next attempt at ${retryAt.toISOString()} is past the retention of its queue message: ${normalizedError.message}`
-          ),
-          Attribute.StepRetryExhausted(true)
+        return writeExhausted(
+          `Step "${stepName}" could not be retried: its next attempt at ${retryAt.toISOString()} is past the retention of its queue message: ${normalizedError.message}`
         );
       }
 
-      if (RetryableError.is(err)) {
+      if (RetryableError.is(thrown)) {
         stepLogger.info('Encountered RetryableError, step will be retried', {
           workflowRunId,
           stepName,
           attempt,
-          message: err.message,
+          message: thrown.message,
         });
       } else {
         stepLogger.info('Encountered Error, step will be retried', {
@@ -1124,8 +1199,8 @@ export async function executeStep(
         });
       }
 
-      if (types.isNativeError(err) && normalizedStack) {
-        setErrorStack(err, normalizedStack);
+      if (types.isNativeError(thrown) && normalizedStack) {
+        setErrorStack(thrown, normalizedStack);
       }
       let retrying: EventResult;
       try {
@@ -1136,14 +1211,7 @@ export async function executeStep(
           eventData: {
             stepName,
             attempt,
-            error: await dehydrateStepError(
-              err,
-              workflowRunId,
-              await getEncryptionKey(),
-              [],
-              globalThis,
-              compression
-            ),
+            error: await dehydrateFailure(thrown, thrownFallback),
             retryAfter: retryAt,
           },
         });

@@ -12,6 +12,7 @@ import {
 } from '@workflow/world';
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   bigserial,
   boolean,
   customType,
@@ -165,7 +166,27 @@ export const runs = schema.table(
      */
     jobPrefix: varchar('job_prefix'),
     /**
-     * The start Hook this run was admitted with through `start({ experimental_hook })`,
+     * The base `jobPrefix` (without a deployment) of the World that created
+     * the run: the app the run belongs to, and the scope of the retention
+     * sweep (`retention-sweep.ts`) that may delete it. Internal, stripped
+     * from the run returned to callers.
+     *
+     * Null on runs created before this column existed (migration 0035), and
+     * on runs written by storage constructed without a World. The sweep
+     * scopes those by `jobPrefix` instead.
+     */
+    appPrefix: varchar('app_prefix'),
+    /**
+     * Whether an orchestrator delivery is owed: set in the transaction of an
+     * event that wakes the run (or of `run_started`), cleared when an
+     * orchestrator delivery completes. Startup recovery skips a run parked
+     * on a hook or wait only while it is clear, so a wake whose job was
+     * never queued (the process died between the two) still recovers.
+     * Internal, stripped from the run returned to callers.
+     */
+    wakePending: boolean('wake_pending').notNull().default(false),
+    /**
+     * The start Hook this run was admitted with through `start({ hook })`,
      * without its metadata (which lives on the start Hook's own row in
      * `workflow_hooks`). Echo only: the Hook row is what holds the token.
      * Null on every other run.
@@ -183,9 +204,24 @@ export const runs = schema.table(
     Cborized<
       Omit<WorkflowRun, 'input'> & { input?: unknown },
       'input' | 'output' | 'executionContext' | 'error'
-    > & { dynamicWorkflowCode?: SerializedData; jobPrefix?: string }
+    > & {
+      dynamicWorkflowCode?: SerializedData;
+      jobPrefix?: string;
+      appPrefix?: string;
+      wakePending?: boolean;
+    }
   >,
-  (tb) => [index().on(tb.workflowName), index().on(tb.status)]
+  (tb) => [
+    index().on(tb.workflowName),
+    index().on(tb.status),
+    // The retention sweep's scans (`retention-sweep.ts`, migration 0035).
+    index('workflow_runs_retention_idx')
+      .on(tb.completedAt)
+      .where(sql`${tb.completedAt} IS NOT NULL`),
+    index('workflow_runs_data_retention_idx')
+      .on(tb.completedAt)
+      .where(sql`${tb.completedAt} IS NOT NULL AND ${tb.expiredAt} IS NULL`),
+  ]
 );
 
 export const events = schema.table(
@@ -265,7 +301,23 @@ export const eventSlots = schema.table('workflow_event_slots', {
 });
 
 /**
- * One immutable `start({ experimental_hook })` admission decision per candidate run (see
+ * `experimental_rateLimit()`: each key's next free slot (GCRA's `tat`), in
+ * epoch microseconds, per app (`scope`, the World's base `jobPrefix`).
+ * NULL is an idle key. Reserved in the `rate_created` write's transaction,
+ * under this row's lock (see `reserveRateSlot` in storage.ts).
+ */
+export const rateLimits = schema.table(
+  'workflow_rate_limits',
+  {
+    scope: varchar('scope').notNull(),
+    key: varchar('key').notNull(),
+    tatUs: bigint('tat_us', { mode: 'number' }),
+  },
+  (tb) => [primaryKey({ columns: [tb.scope, tb.key] })]
+);
+
+/**
+ * One immutable `start({ hook })` admission decision per candidate run (see
  * `start-hook.ts` in @workflow/world, and `../start-hook.ts` here).
  *
  * - `accepted` rows are written in the same transaction as the run they
@@ -362,7 +414,7 @@ export const hooks = schema.table(
     // each by-token lookup, never persisted), so it must not become a column.
     /**
      * This row's claim on `token` is unique: at most one row per token has
-     * it (`workflow_hooks_token_claim_unique`), so two `start({ experimental_hook })`
+     * it (`workflow_hooks_token_claim_unique`), so two `start({ hook })`
      * admissions racing for a token conflict on the insert instead of both
      * winning, and an admission racing another run's `createHook` leaves
      * one owner. Every Hook written since migration 0028 sets it; rows
@@ -450,14 +502,41 @@ export const snapshots = schema.table('workflow_snapshots', {
 
 /**
  * Graphile workers of processes that renew their job locks (`job-lease.ts`).
- * The default stale-lock sweep releases a per-run named-queue job only when
- * its holder is listed here, so a process on an earlier version, which
+ * The default stale-lock sweep releases a job that owns a run's delivery
+ * lease only when its holder is listed here, so a process on an earlier version, which
  * neither renews nor fences its acknowledgement, is never released under.
  * `renewed_at` only ages out the rows of workers that hold no job.
  */
 export const jobLockHolders = schema.table('workflow_job_lock_holders', {
   workerId: text('worker_id').primaryKey(),
   renewedAt: timestamptz('renewed_at').default(sql`now()`).notNull(),
+});
+
+/**
+ * The runs the retention sweep deleted, by id (`retention-sweep.ts`,
+ * migration 0035). A deleted run's row no longer records that it finished,
+ * so its tombstone is what refuses what could still arrive for it: a queued
+ * start carrying the run's input, which would otherwise create the run
+ * again (resilient start), and stream chunks from a producer still open.
+ * Never deleted by the sweep: see `deleteRunBatch` in retention-sweep.ts.
+ */
+export const sweptRuns = schema.table('workflow_swept_runs', {
+  runId: varchar('run_id').primaryKey(),
+  sweptAt: timestamptz('swept_at').default(sql`now()`).notNull(),
+});
+
+/**
+ * Per-run delivery leases (`run-lease.ts`): a run's row exists only while a
+ * delivery drives it. `ownerJobId` is the Graphile job that owns it; `wake`
+ * and `deferred` are the messages other deliveries left for that owner.
+ */
+export const runDeliveryLeases = schema.table('workflow_run_delivery_leases', {
+  runId: varchar('run_id').primaryKey(),
+  ownerJobId: bigint('owner_job_id', { mode: 'bigint' }).notNull(),
+  wake: jsonb('wake'),
+  wakeResume: boolean('wake_resume').default(false).notNull(),
+  deferred: jsonb('deferred').default(sql`'[]'::jsonb`).notNull(),
+  claimedAt: timestamptz('claimed_at').default(sql`now()`).notNull(),
 });
 
 export const streams = schema.table(

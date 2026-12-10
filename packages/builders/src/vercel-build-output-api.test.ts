@@ -190,4 +190,36 @@ export async function gaxWorkflow(): Promise<string> {
       ).toHaveLength(1);
     }
   );
+
+  it(
+    'keeps step registrations when the app root package.json has sideEffects: false',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+
+      // The generated steps file is written under the app root, so the root
+      // `"sideEffects": false` applies to it in the final esbuild pass.
+      await write(
+        join(workingDir, 'package.json'),
+        JSON.stringify({ name: 'app', type: 'module', sideEffects: false })
+      );
+      await write(
+        join(workingDir, 'src/workflows/hello.ts'),
+        `export async function hello(): Promise<string> {
+  'use step';
+  return 'hi';
+}
+
+export async function helloWorkflow(): Promise<string> {
+  'use workflow';
+  return hello();
+}
+`
+      );
+
+      await createBuilder(workingDir).build();
+
+      expect(executeStep(workingDir, 'hello')).toBe('hi');
+    }
+  );
 });

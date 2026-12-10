@@ -221,9 +221,23 @@ interface SplitEventData {
     optimizations?: string[];
     /** step_created: the step's execution mode (spec >= 9). */
     inline?: boolean;
-    /** step_created / wait_created: the creating orchestrator delivery's
-     *  queue message id (spec >= 9). */
+    /** step_created / wait_created / rate_created: the creating
+     *  orchestrator delivery's queue message id (spec >= 9). */
     creatorMessageId?: string;
+    /** rate_created: the rate-limited key. */
+    rateKey?: string;
+    /** rate_created: how many calls the key admits per `ratePeriodMs`. */
+    rateLimit?: number;
+    ratePeriodMs?: number;
+    /** rate_created: how many calls may go at once. Absent for no burst. */
+    rateBurst?: number;
+    /** rate_created: the call's deadline. */
+    rateExpiresAt?: Date;
+    /** rate_acquired after a wait: the log slot of the call's rate_created. */
+    rateCreatedSlot?: number;
+    /** rate_created: the call opted in to a key in the reserved `$`
+     *  namespace. */
+    rateAllowReservedKey?: boolean;
   };
 }
 
@@ -274,7 +288,24 @@ type MetaSourceField =
   | 'finalSchedulingReplay'
   | 'optimizations'
   | 'inline'
-  | 'creatorMessageId';
+  | 'creatorMessageId'
+  // Rate limit calls (spec >= 10), renamed on the wire: `key` → `rateKey`,
+  // `limit` → `rateLimit`, `periodMs` → `ratePeriodMs`, `burst` →
+  // `rateBurst`, `expiresAt` → `rateExpiresAt`, `createdSlot` →
+  // `rateCreatedSlot`, `allowReservedKey` → `rateAllowReservedKey`.
+  | 'key'
+  | 'limit'
+  | 'periodMs'
+  | 'burst'
+  | 'expiresAt'
+  | 'createdSlot'
+  | 'allowReservedKey'
+  // World-written on the committed rate event (never sent by the SDK): the
+  // reserved slot, and the late wakes of a call reserved again. Listed so the
+  // exhaustiveness guard knows they are accounted for; `splitEventDataForV4`
+  // never puts them on the wire.
+  | 'acquireAt'
+  | 'lateWakes';
 
 /**
  * Compile-time guard that the v4 `eventData` wire allowlist is exhaustive
@@ -513,6 +544,27 @@ export function splitEventDataForV4(data: AnyEventRequest): SplitEventData {
   if (typeof eventData.creatorMessageId === 'string') {
     meta.creatorMessageId = eventData.creatorMessageId;
   }
+  // Rate limit calls (spec >= 10). Only these two event types carry them:
+  // `key`, `limit` and the rest are generic names.
+  if (data.eventType === 'rate_created') {
+    meta.rateKey = eventData.key as string;
+    meta.rateLimit = eventData.limit as number;
+    meta.ratePeriodMs = eventData.periodMs as number;
+    if (typeof eventData.burst === 'number') {
+      meta.rateBurst = eventData.burst;
+    }
+    if (eventData.allowReservedKey === true) {
+      meta.rateAllowReservedKey = true;
+    }
+    const expiresAt = eventData.expiresAt;
+    meta.rateExpiresAt =
+      expiresAt instanceof Date ? expiresAt : new Date(expiresAt as string);
+  } else if (
+    data.eventType === 'rate_acquired' &&
+    typeof eventData.createdSlot === 'number'
+  ) {
+    meta.rateCreatedSlot = eventData.createdSlot;
+  }
 
   let payload: Uint8Array | undefined;
   if (payloadField && payloadField in eventData) {
@@ -615,6 +667,8 @@ export async function getWorkflowRunEvents(
     // The in-band fence's counters, read before the listing, when the
     // backend reports them (see `capabilities.inBandFence` in index.ts).
     ...(result.snapshot ? { snapshot: result.snapshot } : {}),
+    // The run's event ceiling, when the backend reports it on a list.
+    ...(result.maxEvents !== undefined ? { maxEvents: result.maxEvents } : {}),
   };
 }
 
@@ -681,9 +735,25 @@ export async function createWorkflowRunEventBatch(
       { status: 400 }
     );
   }
-  const inputs = events.map(
-    ({ event, occurredAt, computeInstanceId, stepCreatedAt }) => {
-      const { payload, meta } = splitEventDataForV4(event);
+  const frames = events.map((request) => ({
+    request,
+    ...splitEventDataForV4(request.event),
+  }));
+  // The backend stores a frame's payload under the run's workflow name, and
+  // for a batch it takes that name from the frames alone, read in order: it
+  // refuses a payload frame (400 `v4-missing-workflow-name`) unless that
+  // frame or one before it names the workflow. A batch is one run's, so a
+  // payload frame that does not name the workflow takes the name of any frame
+  // that does, and the batch is accepted whatever order its events are in.
+  const batchWorkflowName = frames.find(
+    ({ meta }) => meta.workflowName !== undefined
+  )?.meta.workflowName;
+  const inputs = frames.map(
+    ({
+      request: { event, occurredAt, computeInstanceId, stepCreatedAt },
+      payload,
+      meta,
+    }) => {
       return {
         runId,
         eventType: event.eventType,
@@ -716,6 +786,11 @@ export async function createWorkflowRunEventBatch(
           : {}),
         payload,
         ...meta,
+        ...(payload !== undefined &&
+        meta.workflowName === undefined &&
+        batchWorkflowName !== undefined
+          ? { workflowName: batchWorkflowName }
+          : {}),
         // The batch is one fenced allocation: the backend requires every frame
         // to carry the same fence. Spread after `meta` so nothing derived from
         // the event data can override it.
@@ -943,7 +1018,7 @@ async function createWorkflowRunEventInner(
   if (data.eventType === 'run_created') {
     const validationError = validateWorkflowRunIdTimestamp(id);
     if (validationError) {
-      // A `start({ experimental_hook })` candidate gets the answer the backend gives it
+      // A `start({ hook })` candidate gets the answer the backend gives it
       // (a permanent admission rejection), so its queued copy stops retrying.
       if ((data.eventData as { startHook?: unknown }).startHook) {
         throw new WorkflowWorldError(validationError, {
@@ -997,6 +1072,7 @@ async function createWorkflowRunEventInner(
       ? { expectedSeqInBand: params.expectedSeqInBand }
       : {}),
     replayDivergenceCount: params?.replayDivergenceCount,
+    replayDivergenceEventIds: params?.replayDivergenceEventIds,
     // In-band writer fence. The backend refuses a stale in-band write with
     // 412 `in-band-superseded` (InBandSupersededError).
     ...(params?.inBand !== undefined ? { inBand: params.inBand } : {}),
@@ -1175,7 +1251,7 @@ function reconstructRunFromReplayEvents(events: Event[]) {
       input: runCreated.eventData.input,
       attributes,
       encryptionPublicKey: runCreated.eventData.encryptionPublicKey,
-      // The start Hook echo (`start({ experimental_hook })`): the backend keeps it on
+      // The start Hook echo (`start({ hook })`): the backend keeps it on
       // `run_created`, without its metadata.
       ...(runCreated.eventData.startHook
         ? { startHook: runCreated.eventData.startHook }
