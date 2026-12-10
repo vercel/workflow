@@ -79,9 +79,11 @@ export default LockSlot;`}
 
 ## How a waiting call is woken
 
-A release, or the end of a run that completes or fails, hands the freed slot to the call at the head of the queue and wakes that call's run at once. A waiting call also checks back on its own, which covers a wake that was lost and a slot freed any other way, such as a lease running out or a run being cancelled. A call near the head of the queue checks back at most about a minute later, or just after the next lease runs out, and a slot handed to it is kept for it until then. A call further back checks less often, from every 5 minutes up to every hour, since it can't be served before the calls ahead of it.
+A release, or the end of a run that completes or fails, hands the freed slot to the call at the head of the queue and wakes that call's run at once.
 
-On Vercel, a key's queue is also checked regularly while it has waiting calls, from the deployments of their runs, and every call a slot was freed for is woken, however the slot was freed, such as by a cancellation or a lease running out. A waiting call's own check-back is then only a fallback, about every 15 minutes.
+On Vercel, a waiting call doesn't check back on its own. While a key's queue has waiting calls, the queue is checked regularly from the deployments of their runs, and every call a slot was freed for is woken, however the slot was freed, such as by a cancellation or a lease running out. Waiting calls are woken by these handoffs and checks alone.
+
+On other Worlds, such as the Local and Postgres Worlds, a waiting call also checks back on its own, which covers a wake that was lost and a slot freed any other way, such as a lease running out or a run being cancelled. A call near the head of the queue checks back at most about a minute later, or just after the next lease runs out, and a slot handed to it is kept for it until then. A call further back checks less often, from every 5 minutes up to every hour, since it can't be served before the calls ahead of it.
 
 ## One key with different settings
 
