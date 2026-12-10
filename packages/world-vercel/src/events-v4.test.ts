@@ -236,26 +236,25 @@ describe('throwForErrorResponse', () => {
       ).toBeUndefined();
     });
 
-    it('maps 425 lock-not-granted with a lockTick and no retryAt to TooEarlyError without a retry time', () => {
-      // A World that runs lock ticks answers a call that sent `lockTicks`
-      // with the tick alone: the call has no timer of its own.
+    it('maps 425 lock-not-granted with a lockTick and no details or Retry-After to TooEarlyError with no retry time', () => {
+      // A World that runs lock ticks answers a still-queued call that sent
+      // `lockTicks` with the tick alone, beside the handoffs and the error:
+      // no `details`, no `retryAt`, and no Retry-After header.
       const lockTick = { id: 'lt:p1:3f:07', at: 1_781_049_605_000 };
-      const err = thrown(() =>
-        throwForErrorResponse(
-          425,
-          { 'retry-after': '5' },
-          JSON.stringify({
-            ...notGranted,
-            details: { waitMs: 5_000 },
-            lockTick,
-          }),
-          'createEvent',
-          'http://x'
-        )
-      ) as TooEarlyError;
-      expect(TooEarlyError.is(err)).toBe(true);
-      expect(err.lockTick).toEqual(lockTick);
-      expect(err.retryAt).toBeUndefined();
+      const { details: _details, ...bare } = notGranted;
+      for (const [headers, body] of [
+        [{}, JSON.stringify({ ...bare, lockTick })],
+        [{ 'content-type': 'application/cbor' }, encode({ ...bare, lockTick })],
+      ] as const) {
+        const err = thrown(() =>
+          throwForErrorResponse(425, headers, body, 'createEvent', 'http://x')
+        ) as TooEarlyError;
+        expect(TooEarlyError.is(err)).toBe(true);
+        expect(err.lockTick).toEqual(lockTick);
+        expect(err.lockHandoffs).toEqual([handoff]);
+        expect(err.retryAt).toBeUndefined();
+        expect(err.retryAfter).toBeUndefined();
+      }
     });
 
     it('maps 425 lock-not-granted with no handoffs to TooEarlyError without any', () => {
@@ -2398,6 +2397,23 @@ describe('v4 POST frame meta forwards every field the splitter produces', () => 
     expect(ticked.wireMeta).toMatchObject({
       lockConcurrency: 5,
       lockLeaseTtlMs: 3_600_000,
+      lockTicks: true,
+    });
+    const plain = await postAndCaptureMeta(request({}));
+    expect(plain.wireMeta).not.toHaveProperty('lockTicks');
+  });
+
+  it('carries lockTicks on a lock_acquired claim when the runtime sets it', async () => {
+    const request = (extra: Record<string, unknown>) =>
+      ({
+        eventType: 'lock_acquired',
+        specVersion: 11,
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: { createdSlot: 7, ...extra },
+      }) as unknown as Parameters<typeof splitEventDataForV4>[0];
+    const ticked = await postAndCaptureMeta(request({ lockTicks: true }));
+    expect(ticked.wireMeta).toMatchObject({
+      lockCreatedSlot: 7,
       lockTicks: true,
     });
     const plain = await postAndCaptureMeta(request({}));

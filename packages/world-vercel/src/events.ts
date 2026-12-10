@@ -245,8 +245,9 @@ interface SplitEventData {
     lockConcurrency?: number;
     /** lock_created: how long a held slot lasts, in milliseconds. */
     lockLeaseTtlMs?: number;
-    /** lock_created: the runtime arms the lock ticks the World names
-     *  (`WorldCapabilities.lockTicks`). Sent only as `true`. */
+    /** lock_created, and a lock_acquired claim: the runtime arms the lock
+     *  ticks the World names (`WorldCapabilities.lockTicks`). Sent only as
+     *  `true`. */
     lockTicks?: boolean;
     /** lock_acquired after a wait: the log slot of the call's lock_created. */
     lockCreatedSlot?: number;
@@ -613,6 +614,8 @@ export function splitEventDataForV4(data: AnyEventRequest): SplitEventData {
     typeof eventData.createdSlot === 'number'
   ) {
     meta.lockCreatedSlot = eventData.createdSlot;
+    // A claim marks it too: the World ORs it with the call's lock_created.
+    if (eventData.lockTicks === true) meta.lockTicks = true;
   } else if (data.eventType === 'lock_released') {
     meta.lockFencingToken = eventData.fencingToken as number;
     if (typeof eventData.acquiredSlot === 'number') {
