@@ -80,6 +80,16 @@ envFrom: {{- toYaml . | nindent 2 }}
 {{- end }}
 {{- end -}}
 
+{{/*
+How long world.close() lets running deliveries finish before it aborts them:
+the pod's termination grace period, less the drain's propagation delay
+(createLifecycle's 5s default) and 10s for the rest of the shutdown, and no
+less than world-postgres's own 5s default.
+*/}}
+{{- define "workflow-postgres.shutdownGraceMs" -}}
+{{- max 5000 (mul (sub (int .Values.terminationGracePeriodSeconds) 15) 1000) -}}
+{{- end -}}
+
 {{/* Env of every container: how @workflow/world-postgres's createWorld() reads its configuration. */}}
 {{- define "workflow-postgres.baseEnv" -}}
 - name: PORT
@@ -89,6 +99,10 @@ envFrom: {{- toYaml . | nindent 2 }}
 {{- if .Values.versionPinning.enabled }}
 - name: WORKFLOW_POSTGRES_DEPLOYMENT_ID
   value: {{ include "workflow-postgres.tag" . | quote }}
+{{- end }}
+{{- if not (hasKey .Values.env "WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS") }}
+- name: WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS
+  value: {{ include "workflow-postgres.shutdownGraceMs" . | quote }}
 {{- end }}
 {{- range $name, $value := .Values.env }}
 - name: {{ $name }}
@@ -102,6 +116,10 @@ envFrom: {{- toYaml . | nindent 2 }}
   value: {{ .Values.port | quote }}
 - name: WORKFLOW_POSTGRES_JOB_PREFIX
   value: {{ include "workflow-postgres.jobPrefix" . | quote }}
+{{- if not (hasKey .Values.env "WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS") }}
+- name: WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS
+  value: {{ include "workflow-postgres.shutdownGraceMs" . | quote }}
+{{- end }}
 {{- range $name, $value := .Values.env }}
 - name: {{ $name }}
   value: {{ $value | quote }}

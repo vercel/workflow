@@ -185,6 +185,13 @@ The Postgres World is a self-hosted durable backend for long-running server proc
 - Set to `true` only when the application awaits `world.close()` before closing its workflow HTTP server and caller-owned pool.
 - Prevents Graphile Worker's default handler from terminating the process before the application's remaining cleanup finishes.
 
+### `shutdownGraceMs`
+
+- Environment variable: `WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS`
+- Default: `5000`
+- Milliseconds `world.close()` lets running deliveries finish before it aborts them. An aborted delivery is retried, and its step runs again.
+- Set it a little below the time your platform gives a stopping process, such as a Kubernetes pod's `terminationGracePeriodSeconds`.
+
 ### `skipWorkers`
 
 - Environment variable: `WORKFLOW_POSTGRES_SKIP_WORKERS` (`1` enables)

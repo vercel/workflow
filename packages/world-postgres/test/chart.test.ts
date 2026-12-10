@@ -95,6 +95,35 @@ describe.skipIf(!hasHelm)('Helm chart', () => {
     expect(role).not.toContain('secrets');
   });
 
+  it('lets running deliveries finish within the termination grace period', () => {
+    const graceMs = (doc: string) =>
+      [
+        ...doc.matchAll(
+          /- name: WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS\s+value: "(\d+)"/g
+        ),
+      ].map((match) => Number(match[1]));
+    const seconds = 120;
+    const docs = documents({
+      terminationGracePeriodSeconds: String(seconds),
+      'unpinnedWorker.enabled': 'true',
+    });
+    for (const name of [
+      'billing',
+      `billing-wf-${SHA}`,
+      'billing-wf-unpinned',
+    ]) {
+      const [ms] = graceMs(get(docs, `Deployment/${name}`));
+      expect(ms).toBeGreaterThan(0);
+      expect(ms).toBeLessThan(seconds * 1000);
+    }
+    // `env` wins, without a second entry.
+    const overridden = get(
+      documents({ 'env.WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS': '1234' }),
+      'Deployment/billing'
+    );
+    expect(graceMs(overridden)).toEqual([1234]);
+  });
+
   it('runs migrations in an init container of every pod when enabled', () => {
     const docs = documents({
       'migrations.enabled': 'true',

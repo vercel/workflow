@@ -25,6 +25,7 @@ import {
   createQueue,
   DEFAULT_DELIVERY_BODY_TIMEOUT_MS,
   DEFAULT_DELIVERY_HEADERS_TIMEOUT_MS,
+  DEFAULT_SHUTDOWN_GRACE_MS,
   getDeliveryTimeouts,
 } from './queue.js';
 
@@ -245,6 +246,43 @@ describe('postgres queue http execution', () => {
     expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ noHandleSignals: true })
     );
+  });
+
+  it("gives running jobs Graphile Worker's 5s before a stop aborts them by default", async () => {
+    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+
+    await queue.start();
+
+    expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({
+        gracefulShutdownAbortTimeout: DEFAULT_SHUTDOWN_GRACE_MS,
+      })
+    );
+  });
+
+  it('gives running jobs the configured shutdown grace before a stop aborts them', async () => {
+    const shutdownGraceMs = DEFAULT_SHUTDOWN_GRACE_MS * 12;
+    const queue = buildQueue(
+      { connectionString: 'postgres://test', shutdownGraceMs },
+      pool
+    );
+
+    await queue.start();
+
+    expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ gracefulShutdownAbortTimeout: shutdownGraceMs })
+    );
+  });
+
+  it.each([
+    -1,
+    1.5,
+    Number.NaN,
+    2 ** 31,
+  ])('rejects shutdownGraceMs %s when the queue is created', (shutdownGraceMs) => {
+    expect(() =>
+      buildQueue({ connectionString: 'postgres://test', shutdownGraceMs }, pool)
+    ).toThrow(RangeError);
   });
 
   it('aborts while waiting for an HTTP response without scheduling a replacement', async () => {

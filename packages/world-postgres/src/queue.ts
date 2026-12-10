@@ -163,6 +163,29 @@ const graphileLogger = createGraphileLogger();
 export const DEFAULT_DELIVERY_HEADERS_TIMEOUT_MS = 0;
 export const DEFAULT_DELIVERY_BODY_TIMEOUT_MS = 0;
 
+/**
+ * How long `close()` lets running deliveries finish before it aborts them, when
+ * neither `shutdownGraceMs` nor WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS is set:
+ * Graphile Worker's own `gracefulShutdownAbortTimeout` default.
+ */
+export const DEFAULT_SHUTDOWN_GRACE_MS = 5000;
+/** The longest delay Node's timers keep: Graphile Worker arms one with it. */
+const MAX_SHUTDOWN_GRACE_MS = 2 ** 31 - 1;
+
+export function resolveShutdownGraceMs(configured?: number): number {
+  if (configured === undefined) return DEFAULT_SHUTDOWN_GRACE_MS;
+  if (
+    !Number.isInteger(configured) ||
+    configured < 0 ||
+    configured > MAX_SHUTDOWN_GRACE_MS
+  ) {
+    throw new RangeError(
+      `shutdownGraceMs must be an integer from 0 to ${MAX_SHUTDOWN_GRACE_MS}, got ${configured}`
+    );
+  }
+  return configured;
+}
+
 function envTimeoutMs(name: string, fallback: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw === '') return fallback;
@@ -339,6 +362,7 @@ export function createQueue(
   // Resolved here, so that a malformed retention setting fails `createWorld`
   // rather than the first sweep.
   const retentionPolicy = resolveRetentionPolicy(config);
+  const shutdownGraceMs = resolveShutdownGraceMs(config.shutdownGraceMs);
   const port = process.env.PORT ? Number(process.env.PORT) : undefined;
   // Only for its queue handler. 'read' so a Postgres app never creates a
   // queue auth key file or a `.workflow-data` directory: this World declares
@@ -1990,6 +2014,10 @@ export function createQueue(
       ...(config.applicationManagedShutdown === true && {
         noHandleSignals: true,
       }),
+      // How long a stop (from `close()` or Graphile Worker's signal handler)
+      // waits for running jobs before it aborts their signals, which abort
+      // the deliveries.
+      gracefulShutdownAbortTimeout: shutdownGraceMs,
       pollInterval: config.pollInterval ?? 500, // per worker; LISTEN/NOTIFY only wakes idle workers early
       taskList,
       ...(retentionPolicy && {

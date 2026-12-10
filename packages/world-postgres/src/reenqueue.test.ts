@@ -154,6 +154,7 @@ describe('re-enqueue active runs on start', () => {
     delete process.env.WORKFLOW_POSTGRES_JOB_PREFIX;
     delete process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID;
     delete process.env.WORKFLOW_POSTGRES_SKIP_WORKERS;
+    delete process.env.WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS;
   });
 
   it('falls back to DATABASE_URL when WORKFLOW_POSTGRES_URL is unset', async () => {
@@ -207,6 +208,24 @@ describe('re-enqueue active runs on start', () => {
     );
 
     await world.close();
+  });
+
+  it('takes the shutdown grace from WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS, and an option over it', async () => {
+    process.env.WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS = '90000';
+
+    const fromEnv = createWorld();
+    await fromEnv.start();
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({ gracefulShutdownAbortTimeout: 90_000 })
+    );
+    await fromEnv.close();
+
+    const fromOption = createWorld({ shutdownGraceMs: 0 });
+    await fromOption.start();
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({ gracefulShutdownAbortTimeout: 0 })
+    );
+    await fromOption.close();
   });
 
   it('re-enqueues active runs via graphile-worker on start', async () => {
