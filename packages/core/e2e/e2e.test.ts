@@ -2154,7 +2154,7 @@ describe.concurrent('e2e', () => {
           assert(WorkflowRunFailedError.is(error));
           expect(error.errorCode).toBe('USER_ERROR');
           // The full thrown FatalError class identity is tested by the
-          // errorStepThrowFatalRoundTrip e2e test
+          // errorFatalCatchable / errorStepThrowFatalRoundTrip e2e tests
           // (which inspect the value inside the SWC-instrumented workflow).
           // Here we only assert step lifecycle behavior.
 
@@ -2200,6 +2200,22 @@ describe.concurrent('e2e', () => {
     });
 
     describe('catchability', () => {
+      test(
+        'FatalError can be caught and detected with FatalError.is()',
+        { timeout: 60_000 },
+        async () => {
+          const run = await start(await e2e('errorFatalCatchable'), []);
+          const result = await run.returnValue;
+
+          expect(result.caught).toBe(true);
+          expect(result.isFatal).toBe(true);
+
+          // Verify workflow completed successfully (error was caught)
+          const { json: runData } = await cliInspectJson(`runs ${run.runId}`);
+          expect(runData.status).toBe('completed');
+        }
+      );
+
       test(
         'step throw round-trips FatalError with cause chain to workflow catch',
         { timeout: 60_000 },
@@ -6680,25 +6696,40 @@ describe.concurrent('e2e', () => {
       }
     );
 
-    // Abort + hook ordering: the log order is deterministic across first run
-    // and replay. Two factors, two values each: whether the abort listener or
-    // hook.then registers first, and whether abort() or the hook resume lands
-    // first. abort() fires its listeners synchronously and no hook.then
-    // callback can run inside it, so registration order cannot change the
-    // asserted adjacency on its own, and two cases cover every value of both
-    // factors. The fixture still accepts all four variants.
+    // Matrix of abort + hook ordering: 4 combinations
+    // Tests that the log order is deterministic across first-run and replay
+    // TODO: These tests require the abort controller's internal system hook
+    // to be fully wired through the suspension handler. The hook creation
+    // timing interacts with the user hook lookup in the test. Skip until
+    // the full integration is complete.
     const orderingVariants = [
       {
         variant: 'listener-first-abort-first',
         description: 'addEventListener → hook.then → abort() → resumeHook',
+        resumeBeforeAbort: false,
+      },
+      {
+        variant: 'listener-first-hook-first',
+        description: 'addEventListener → hook.then → resumeHook → abort()',
+        resumeBeforeAbort: true,
+      },
+      {
+        variant: 'hook-first-abort-first',
+        description: 'hook.then → addEventListener → abort() → resumeHook',
+        resumeBeforeAbort: false,
       },
       {
         variant: 'hook-first-hook-first',
         description: 'hook.then → addEventListener → resumeHook → abort()',
+        resumeBeforeAbort: true,
       },
     ] as const;
 
-    for (const { variant, description } of orderingVariants) {
+    for (const {
+      variant,
+      description,
+      resumeBeforeAbort,
+    } of orderingVariants) {
       test(
         `abortHookOrderingWorkflow [${variant}]: ${description}`,
         { timeout: 90_000 },
@@ -6709,13 +6740,19 @@ describe.concurrent('e2e', () => {
             variant,
           ]);
 
-          // In "hook-first" variants the workflow awaits a step before
-          // calling abort(), and the resume lands in that window; in
-          // "abort-first" variants it lands after abort(). Either way the
-          // hook is resumed once its registration is visible.
-          const hook = await waitForHook(token, { runId: run.runId });
-          expect(hook.runId).toBe(run.runId);
-          await resumeHook(hook, { value: 'hello' });
+          if (resumeBeforeAbort) {
+            // For "hook-first" variants, the workflow awaits a step before
+            // calling abort(). We resume the hook during that window.
+            const hook = await waitForHook(token, { runId: run.runId });
+            expect(hook.runId).toBe(run.runId);
+            await resumeHook(hook, { value: 'hello' });
+          } else {
+            // For "abort-first" variants, abort happens before the hook
+            // is resumed. Resume once registration is visible.
+            const hook = await waitForHook(token, { runId: run.runId });
+            expect(hook.runId).toBe(run.runId);
+            await resumeHook(hook, { value: 'hello' });
+          }
 
           const returnValue = await run.returnValue;
 
