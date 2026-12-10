@@ -121,19 +121,25 @@ describe('createLock', () => {
     ['k', { concurrency: Number.POSITIVE_INFINITY }, /got Infinity$/],
     // Only an absent concurrency takes the default.
     ['k', { concurrency: null }, /at least 1, got null$/],
-    ['k', { concurrency: '2' }, /at least 1, got "2"$/],
+    // A refused value is shown only when it is a number: anything else by
+    // its type, as it may come from encrypted input.
+    ['k', { concurrency: '2' }, /at least 1, got a string$/],
+    ['k', { concurrency: true }, /at least 1, got a boolean$/],
+    ['k', { concurrency: {} }, /at least 1, got an object$/],
     ['x\ud800y', undefined, /well-formed UTF-16/],
     [
       'k',
       { concurrency: 2, priority: 5 },
-      /unknown option "priority"\. The options are concurrency and lease\./,
+      /unknown option\. The options are concurrency and lease\./,
     ],
-    ['k', { lease: Number.NaN }, /invalid lease NaN\./],
+    ['k', { lease: Number.NaN }, /invalid lease, got NaN\./],
+    ['k', { lease: 1 }, /got 1 ms$/],
     ['k', { lease: MIN_LOCK_LEASE_MS - 1 }, /1 minute to 7 days/],
     ['k', { lease: MAX_LOCK_LEASE_MS + 1 }, /1 minute to 7 days/],
-    ['k', { lease: 'soon' }, /invalid lease/],
-    ['k', { lease: '' }, /invalid lease ""/],
-    ['k', { lease: {} }, /invalid lease/],
+    ['k', { lease: 'soon' }, /invalid lease, got a string\./],
+    ['k', { lease: '' }, /invalid lease, got a string\./],
+    ['k', { lease: {} }, /invalid lease, got an object\./],
+    ['k', { lease: null }, /invalid lease, got null\./],
     ['k', 'fast', /options object/],
   ])('refuses %o %o', async (key, options, message) => {
     const { lock, ctx } = lockFor([]);
@@ -144,6 +150,23 @@ describe('createLock', () => {
       );
     }
     expect(ctx.invocationsQueue.size).toBe(0);
+  });
+
+  it('never shows a refused value that is not a number, nor an unknown option name', async () => {
+    const secret = 'sk_live_secret';
+    for (const options of [
+      { lease: secret },
+      { lease: { token: secret } },
+      { concurrency: secret },
+      { concurrency: [secret] },
+      { [secret]: 1 },
+    ]) {
+      const { lock } = lockFor([]);
+      const error = await lock('k', options as never).catch((e: Error) => e);
+      expect(error).toBeInstanceOf(RangeError);
+      expect((error as Error).message).not.toContain(secret);
+      expect((error as Error).stack).not.toContain(secret);
+    }
   });
 
   it('queues the call with its defaults, and suspends when the log holds nothing', async () => {

@@ -34,7 +34,11 @@ describe('validateRateLimitCall', () => {
     [{ key: 'x\ud800y' }, /well-formed UTF-16/],
     [{ key: 'a😀'.slice(0, 2) }, /well-formed UTF-16/],
     [{ limit: 0 }, /positive integer/],
-    [{ limit: 1.5 }, /positive integer/],
+    [{ limit: 1.5 }, /positive integer, got 1\.5$/],
+    // A refused value that is not a number is shown by its type alone.
+    [{ limit: 'sk_secret' }, /positive integer, got a string$/],
+    [{ periodMs: { s: 'sk_secret' } }, /milliseconds, got an object$/],
+    [{ burst: 'sk_secret' }, /at least 1, got a string$/],
     [{ periodMs: 0 }, /positive whole number/],
     [{ periodMs: 0.5 }, /positive whole number/],
     [{ periodMs: MAX_RATE_PERIOD_MS + 1 }, /24 hours/],
