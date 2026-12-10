@@ -1,5 +1,47 @@
 # @workflow/cli
 
+## 5.4.2
+
+### Patch Changes
+
+- Updated dependencies [[`6cc9d55`](https://github.com/vercel/workflow/commit/6cc9d55137cae1e2459e396e0c7e588bff0c64dd), [`bd78795`](https://github.com/vercel/workflow/commit/bd78795a9b93ef262c32111d2cca4b84794b2b2c), [`4331190`](https://github.com/vercel/workflow/commit/4331190e50b521a1a7338f9cb55037bcebb41096), [`8237806`](https://github.com/vercel/workflow/commit/8237806a25e2639482bd23143201916e9c66a46a), [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`558faa4`](https://github.com/vercel/workflow/commit/558faa47c82677d11910242173b777f13ced4b1b), [`5098b84`](https://github.com/vercel/workflow/commit/5098b84153044199ce5e74feb584db550003d35a), [`61f0fcf`](https://github.com/vercel/workflow/commit/61f0fcf8db874ae968831c78397f93eb990978ae), [`360bb0e`](https://github.com/vercel/workflow/commit/360bb0e32b30657bd1025a0ccaf6873e742a8fbb), [`c4ee415`](https://github.com/vercel/workflow/commit/c4ee4154a1bdf72a6e908c03abea0f529b6ff22d)]:
+  - @workflow/builders@5.2.0
+  - @workflow/world-vercel@5.9.3
+  - @workflow/core@5.9.3
+  - @workflow/web@5.6.3
+  - @workflow/world-local@5.6.5
+
+## 5.4.1
+
+### Patch Changes
+
+- Updated dependencies [[`30135a2`](https://github.com/vercel/workflow/commit/30135a2d6246487b0c7a703d058d5c2e82689bd9), [`c37705c`](https://github.com/vercel/workflow/commit/c37705c1bbf9e6362cb80c4ef7eda135d1677871), [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f), [`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9), [`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9), [`8f96aba`](https://github.com/vercel/workflow/commit/8f96abac023112d1ecb1ba9298527874ca7847c2), [`877a569`](https://github.com/vercel/workflow/commit/877a569d7b48408ddd5867b0b772e4be1d394d1c), [`1a9fbef`](https://github.com/vercel/workflow/commit/1a9fbefacd6b1f916daba0aac4cc74745ab47bcd), [`e41a04a`](https://github.com/vercel/workflow/commit/e41a04ac8d0cf59416baf1b46fcbb94f158fba13)]:
+  - @workflow/world-vercel@5.9.2
+  - @workflow/core@5.9.2
+  - @workflow/utils@5.2.1
+  - @workflow/world-local@5.6.4
+  - @workflow/builders@5.1.11
+  - @workflow/web@5.6.2
+  - @workflow/errors@5.2.4
+  - @workflow/world@5.4.4
+
+## 5.4.0
+
+### Minor Changes
+
+- [#5889](https://github.com/vercel/workflow/pull/5889) [`a208b0d`](https://github.com/vercel/workflow/commit/a208b0d6c88517f1889498fe57574808bca3762d) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Add `--attribute key=value` to `workflow cancel` so bulk cancel can target runs by attribute, alone or with `--status` and `--workflowName`
+
+### Patch Changes
+
+- Updated dependencies [[`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7), [`5190415`](https://github.com/vercel/workflow/commit/5190415ff7de30e1fe0b0aec65b7b790be044d8a), [`5382eb3`](https://github.com/vercel/workflow/commit/5382eb33794c83aafd5fb1131aa88558b7167cf1), [`fc05517`](https://github.com/vercel/workflow/commit/fc055173b39b86a77cab82fbf417baa63af3f09c), [`25afc6f`](https://github.com/vercel/workflow/commit/25afc6fd316f3a21fae45ad30137072ce2240e84), [`25e2b12`](https://github.com/vercel/workflow/commit/25e2b125f76f3f0e3d3c471a333f028f20f67569)]:
+  - @workflow/core@5.9.1
+  - @workflow/world@5.4.3
+  - @workflow/world-vercel@5.9.1
+  - @workflow/builders@5.1.10
+  - @workflow/web@5.6.1
+  - @workflow/errors@5.2.3
+  - @workflow/world-local@5.6.3
+
 ## 5.3.6
 
 ### Patch Changes

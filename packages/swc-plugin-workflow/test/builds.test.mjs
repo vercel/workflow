@@ -1,5 +1,5 @@
 // Runs both builds of the plugin inside real @swc/core releases: the main
-// export on @swc/core 1.15 (the catalog version) and `./swc-1.16` on 1.16.
+// export on @swc/core 1.15 and `./swc-1.16` on 1.16 (the catalog version).
 //
 // The Rust fixture tests compile the transform natively and print its AST
 // directly, so they cannot see what only happens inside a host: swc running
@@ -13,8 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const require = createRequire(import.meta.url);
-const swc115 = require('@swc/core');
-const swc116 = require('swc-core-1-16');
+const swc115 = require('swc-core-1-15');
+const swc116 = require('@swc/core');
 const plugin115 = require.resolve('@workflow/swc-plugin');
 const plugin116 = require.resolve('@workflow/swc-plugin/swc-1.16');
 
@@ -127,5 +127,32 @@ describe('in the swc Next.js ships', () => {
       ]);
       expect(inNext.code).toBe(onSwc116.code);
     });
+  });
+});
+
+// The custom-integration example in the docs picks the build from the
+// `version` of the app's @swc/core; that choice has to load on both lines.
+describe('the framework-integrations docs example', () => {
+  const docs = readFileSync(
+    fileURLToPath(
+      new URL(
+        '../../../docs/content/docs/v5/how-it-works/framework-integrations.mdx',
+        import.meta.url
+      )
+    ),
+    'utf-8'
+  );
+  const selection =
+    /const workflowSwcPlugin = require\.resolve\(([\s\S]*?)\);/.exec(docs)?.[1];
+  const pick = new Function('version', `return (${selection});`);
+
+  it.each([
+    ['1.15', swc115],
+    ['1.16', swc116],
+  ])('picks a build that loads on @swc/core %s', async (_, swc) => {
+    expect(selection).toBeDefined();
+    const plugin = require.resolve(pick(swc.version));
+    const { code } = await transform(swc, plugin, 'step', inputs[0][1]);
+    expect(code).toContain('__internal_workflows');
   });
 });

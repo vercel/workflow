@@ -7,23 +7,23 @@ packages:
 
 catalog:
   "@biomejs/biome": ^2.4.4
-  "@swc/core": 1.15.3
+  "@swc/core": 1.16.30
   "@types/json-schema": ^7.0.15
   "@types/node": 22.19.21
-  "@vercel/functions": ^3.11.1
+  "@vercel/functions": ^3.11.4
   "@vercel/oidc": 5.0.2
   "@vercel/queue": 0.11.1
-  "@vitest/coverage-v8": ^5.1.0
-  ai: 6.0.325
-  enhanced-resolve: 5.26.1
+  "@vitest/coverage-v8": ^5.1.2
+  ai: 6.0.343
+  enhanced-resolve: 5.26.2
   esbuild: ^0.28.2
   nitro: ^3.0.260610-beta
   quickjs-wasi: 3.7.1
   semver: 7.8.6
   typescript: ^6.0.3
   ulid: ~3.0.2
-  undici: 7.30.2
-  vitest: ^5.1.0
+  undici: 7.30.5
+  vitest: ^5.1.2
   zod: ~4.6.7
 
 catalogs:
@@ -60,15 +60,21 @@ overrides:
   'postcss@<8.5.18': 8.5.32
   # Known vulnerabilities in these releases. Force transitive copies onto
   # patched releases within their existing major/minor lines.
-  'undici@>=7.0.0 <7.30.1': 7.30.2
+  'undici@>=7.0.0 <7.30.5': 7.30.5
   'zod@>=4.0.0 <4.6.6': 4.6.7
   'vite@>=7.0.0 <7.3.8': 7.3.8
   'vite@>=8.0.0 <8.1.7': 8.1.7
   'vite@>=8.3.0 <8.3.7': 8.3.8
-  # Lift copies that monaco-editor and mermaid pin onto the current patch.
-  'dompurify@>=3 <3.4.17': 3.4.17
+  # Lift copies that monaco-editor and mermaid pin onto a patched release
+  # (GHSA-hrxw-jjj6-2g2j, GHSA-qm7q-q8h9-jg8q).
+  'dompurify@>=3 <3.5.1': 3.5.1
   'ws@>=8.0.0 <8.23.0': 8.23.1
   'cross-spawn@>=7.0.0 <7.1.0': 7.1.2
+  # `@vercel/static-config` pins `ajv` 8.6.3, which is affected by
+  # GHSA-2g4f-4pwh-qvx6 (ReDoS with `$data`).
+  'ajv@>=8.0.0 <8.18.0': 8.20.0
+  # sharp before 0.35.5 has GHSA-wq5f-xc86-pv6w (miniflare pins 0.35.4).
+  'sharp@>=0.35.0 <0.35.5': 0.35.5
   # These packages list `@sveltejs/kit` as an optional peer for their SvelteKit
   # entry points, which the docs site and the SWC playground never load. Two of
   # the peer ranges stop at Kit 2, so pnpm would otherwise keep a second, older

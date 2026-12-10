@@ -1,6 +1,6 @@
 {
   "name": "@workflow/world",
-  "version": "5.4.2",
+  "version": "5.4.4",
   "description": "The Workflows World interface",
   "type": "module",
   "files": [
