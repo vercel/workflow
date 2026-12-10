@@ -197,8 +197,9 @@ export async function dispatchPendingOps(params: {
   resolvedRateCorrelationIds: Set<string>;
   /**
    * `experimental_lock()` calls whose `lock_created` committed as written,
-   * with the backstop (`retryAt`, epoch ms) the World set: each waits in its
-   * key's queue. This delivery just heard where each stands.
+   * with the backstop (`retryAt`, epoch ms) the World set, or `Infinity`
+   * when it set none: each waits in its key's queue. This delivery just
+   * heard where each stands.
    */
   waitingLockRetryAtMs: Map<string, number>;
   createdGetConflictHook: boolean;
@@ -867,13 +868,14 @@ export async function dispatchPendingOps(params: {
               },
             });
             const committed = result.event;
-            if (
-              committed?.eventType === 'lock_created' &&
-              committed.eventData.retryAt !== undefined
-            ) {
+            if (committed?.eventType === 'lock_created') {
+              // No retry time: a handoff's wake, or the World's lock tick,
+              // wakes the call, so this delivery does not ask again.
               waitingLockRetryAtMs.set(
                 lock.correlationId,
-                new Date(committed.eventData.retryAt).getTime()
+                committed.eventData.retryAt !== undefined
+                  ? new Date(committed.eventData.retryAt).getTime()
+                  : Number.POSITIVE_INFINITY
               );
             }
           } catch (err) {

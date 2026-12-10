@@ -12,6 +12,7 @@ import {
   decideLockRelease,
   emptyLockKeyState,
   eventIdToSlot,
+  type LockHandoff,
   type LockKeyState,
   lockEntryId,
   SPEC_VERSION_LOCKS,
@@ -338,10 +339,12 @@ describe.each(
         delaySeconds: 10,
       },
     ]);
-    // The call's own timer is armed as before, at the World's `retryAt`.
+    // An answer with a `retryAt` (a World that sets one beside the tick):
+    // the call's own timer is armed as before, at that time.
     expect(dataOf(eventsOf(world, 'lock_created')[0])?.retryAt).toEqual(
       expect.any(Date)
     );
+    expect(lockTimers(world)).toHaveLength(1);
 
     // A delivery that asks while the call still waits is refused with a
     // 425 that names the tick too, and arms it again (the queue collapses
@@ -387,32 +390,114 @@ describe.each(
     expect(world.lockTickSends).toEqual([]);
   }, 60_000);
 
-  it('falls back to its own timer when the lock tick cannot be armed', async () => {
+  /** The timers the runtime sent for lock calls. */
+  const lockTimers = (world: { queueCalls: readonly { message: unknown }[] }) =>
+    world.queueCalls.filter((call) =>
+      (
+        call.message as { waitContinuation?: { correlationId?: string } }
+      ).waitContinuation?.correlationId?.startsWith('lock_')
+    );
+
+  it('waits with no timer of its own when the World answers without a retryAt, and the tick wakes it', async () => {
+    const store = new Map<string, LockKeyState>();
+    const holder = otherRun(store, 'untimed');
+    const owed: LockHandoff[] = [];
+    const { world, runId } = await setupOrchestratorRun(
+      holdAndRelease,
+      ['untimed'],
+      {
+        runSpecVersion: SPEC_VERSION_LOCKS,
+        lockStore: store,
+        lockTicks: { untimed: true, onTick: () => owed.splice(0) },
+      },
+      engine
+    );
+    await deliverNext(world);
+    const [created] = eventsOf(world, 'lock_created');
+    expect(dataOf(created)).not.toHaveProperty('retryAt');
+    expect(world.lockTickSends).toHaveLength(1);
+    expect(lockTimers(world)).toEqual([]);
+
+    // A delivery that asks while the call still waits is refused with a
+    // 425 that names the tick and no retry time: the tick is armed again,
+    // and still no timer.
+    world.enqueue('__wkf_workflow_workflow', {
+      runId,
+      runSpecVersion: SPEC_VERSION_LOCKS,
+    });
+    await deliverNext(world);
+    expect(eventsOf(world, 'lock_acquired')).toHaveLength(0);
+    expect(world.lockTickSends).toHaveLength(2);
+    expect(lockTimers(world)).toEqual([]);
+
+    // A slot freed with no wake behind it: the tick hands it on.
+    owed.push(...holder.release());
+    await world.runOnClock();
+    expect(world.lockTickRuns).not.toHaveLength(0);
+    expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+    expect(lockTimers(world)).toEqual([]);
+  }, 60_000);
+
+  it('fails the delivery when the lock tick cannot be armed, and arms it on the redelivery', async () => {
     const warn = vi.spyOn(runtimeLogger, 'warn');
     const store = new Map<string, LockKeyState>();
     const holder = otherRun(store, 'unarmed');
+    const owed: LockHandoff[] = [];
     const { world } = await setupOrchestratorRun(
       holdAndRelease,
       ['unarmed'],
       {
         runSpecVersion: SPEC_VERSION_LOCKS,
         lockStore: store,
-        lockTicks: { failArm: true },
+        lockTicks: { untimed: true, failArm: 1, onTick: () => owed.splice(0) },
       },
       engine
     );
-    await deliverNext(world);
+    await expect(world.runOnClock({ limit: 1 })).rejects.toThrow(
+      'queue unavailable'
+    );
     expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('Could not arm a lock tick'),
+      expect.stringContaining('the delivery will be retried'),
       expect.objectContaining({ lockTickId: 'lt-unarmed' })
     );
-    // The delivery went on: the call waits on its backstop, which finds
-    // the slot once the holder gives it back.
     expect(eventsOf(world, 'lock_created')).toHaveLength(1);
-    holder.release();
+    expect(world.lockTickSends).toEqual([]);
+
+    // The redelivery asks the World again, which names the tick again, and
+    // arms it. Its call is not written twice.
+    await deliverNext(world);
+    expect(eventsOf(world, 'lock_created')).toHaveLength(1);
+    expect(world.lockTickSends).toHaveLength(1);
+    expect(lockTimers(world)).toEqual([]);
+
+    owed.push(...holder.release());
     await world.runOnClock();
     expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+    expect(eventsOf(world, 'lock_created')).toHaveLength(1);
+    expect(eventsOf(world, 'lock_acquired')).toHaveLength(1);
     warn.mockRestore();
+  }, 60_000);
+
+  it('arms the tick a held lock_acquired or a lock_released names', async () => {
+    const { world } = await setupOrchestratorRun(
+      holdAndRelease,
+      ['answered'],
+      {
+        runSpecVersion: SPEC_VERSION_LOCKS,
+        lockStore: new Map(),
+        lockTicks: { untimed: true, everyAnswer: true },
+      },
+      engine
+    );
+    await world.runOnClock();
+    expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+    // Held at once (a lock_acquired in place of the lock_created), then
+    // released: each answer named the tick, and each was armed.
+    expect(eventsOf(world, 'lock_created')).toHaveLength(0);
+    expect(world.lockTickSends.map((send) => send.id)).toEqual([
+      'lt-answered',
+      'lt-answered',
+    ]);
   }, 60_000);
 
   it('finds a slot nobody woke it for at its backstop', async () => {

@@ -235,17 +235,18 @@ describe('handleLockTick', () => {
 });
 
 describe('armLockTick', () => {
-  it('logs a failed arm rather than throwing', async () => {
+  it('logs and throws a failed arm, so the delivery is retried', async () => {
     const warn = vi.spyOn(runtimeLogger, 'warn').mockImplementation(() => {});
     const { world, queue } = tickWorld(async () => ({ lockHandoffs: [] }));
     queue.mockRejectedValueOnce(new Error('queue unavailable'));
     await expect(
       armLockTick(world, { id: 'lt:1', at: T }, { workflowRunId: 'wrun_1' })
-    ).resolves.toBeUndefined();
+    ).rejects.toThrow('queue unavailable');
     expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('fallback timer'),
+      expect.stringContaining('the delivery will be retried'),
       expect.objectContaining({ lockTickId: 'lt:1', workflowRunId: 'wrun_1' })
     );
+    warn.mockRestore();
   });
 
   it('does nothing on a World without the capability', async () => {

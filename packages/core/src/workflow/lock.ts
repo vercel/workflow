@@ -62,7 +62,7 @@ export function lockFailedError(
  * - `lock_acquired`: the call holds a slot. The World committed it in place
  *   of the `lock_created` (held at once), or the orchestrator wrote it to
  *   claim the slot a handoff gave it. The call resolves with its slot.
- * - `lock_created` with `retryAt`: the call waits in the key's queue. It
+ * - `lock_created`: the call waits in the key's queue. It
  *   stays pending, and the run suspends until a slot is handed to it.
  * - `lock_failed`: the key's waitlist was full, or the call ended before it
  *   held a slot. The call rejects.

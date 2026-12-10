@@ -260,10 +260,13 @@ export function awaitsExternalWork(
 export interface OpenWait {
   /**
    * A `lock` wait is an `experimental_lock()` call waiting in its key's
-   * queue: its `lock_created` carries `retryAt`, its backstop, and the
-   * orchestrator that completes it writes `lock_acquired` naming that
-   * `lock_created`'s slot. Unlike a sleep it may be completed before its
-   * `resumeAt`, when a handoff wakes the run (see `dueWaits`).
+   * queue: its committed `lock_created`, and the orchestrator that completes
+   * it writes `lock_acquired` naming that `lock_created`'s slot. Unlike a
+   * sleep it may be completed before its `resumeAt`, when a handoff wakes the
+   * run (see `dueWaits`). Its `resumeAt` is the `lock_created`'s `retryAt`,
+   * its backstop; a call the World answered without one (it is woken by
+   * handoffs and the World's lock ticks alone) has no timer: its
+   * `resumeAtMs` is `Infinity` (see {@link isUntimedWait}).
    */
   kind: 'wait' | 'rate' | 'lock';
   correlationId: string;
@@ -271,6 +274,23 @@ export interface OpenWait {
   resumeAtMs: number;
   /** The `wait_created`, or the `rate_created` of a rate call. */
   event: Event;
+}
+
+/**
+ * The `resumeAt` of a waiting lock call whose `lock_created` carries no
+ * `retryAt`: the latest date there is, never due. Its `resumeAtMs` is
+ * `Infinity`.
+ */
+const UNTIMED_RESUME_AT = new Date(8.64e15);
+
+/**
+ * Whether an open wait has no timer: a waiting lock call the World answered
+ * without a `retryAt`, on a World that runs lock ticks
+ * (`WorldCapabilities.lockTicks`). Only a handoff's wake, or the World's lock
+ * tick, wakes it; no delivery arms a timer for it.
+ */
+export function isUntimedWait(wait: { resumeAtMs: number }): boolean {
+  return !Number.isFinite(wait.resumeAtMs);
 }
 
 export function openWaits(events: readonly Event[]): OpenWait[] {
@@ -302,12 +322,14 @@ export function openWaits(events: readonly Event[]): OpenWait[] {
     ) {
       kind = 'rate';
       resumeAt = new Date(event.eventData.acquireAt);
-    } else if (
-      event.eventType === 'lock_created' &&
-      event.eventData.retryAt !== undefined
-    ) {
+    } else if (event.eventType === 'lock_created') {
+      // Only a call that waits commits its `lock_created`: one held at once
+      // or refused commits `lock_acquired` or `lock_failed` in its place.
       kind = 'lock';
-      resumeAt = new Date(event.eventData.retryAt);
+      resumeAt =
+        event.eventData.retryAt !== undefined
+          ? new Date(event.eventData.retryAt)
+          : UNTIMED_RESUME_AT;
     } else {
       continue;
     }
@@ -316,7 +338,10 @@ export function openWaits(events: readonly Event[]): OpenWait[] {
       kind,
       correlationId: event.correlationId,
       resumeAt,
-      resumeAtMs: resumeAt.getTime(),
+      resumeAtMs:
+        resumeAt === UNTIMED_RESUME_AT
+          ? Number.POSITIVE_INFINITY
+          : resumeAt.getTime(),
       event,
     };
     if (seen.has(event.correlationId)) {
@@ -378,6 +403,8 @@ export function nextTimerAt(
   let earliest: number | undefined;
   for (const wait of openWaits(events)) {
     const atMs = dueAtMs(wait);
+    // A waiting lock call with no timer is never due by the clock.
+    if (!Number.isFinite(atMs)) continue;
     if (earliest === undefined || atMs < earliest) {
       earliest = atMs;
     }

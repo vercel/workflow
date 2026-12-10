@@ -15,7 +15,7 @@ import { publishLockHandoffWakes } from './lock-wake.js';
 /**
  * Lock ticks (`WorldCapabilities.lockTicks`, see `lock-ticks.ts` in
  * `@workflow/world`): one recurring wake per waiting lock queue and
- * deployment, instead of a short backstop timer per waiting call. A tick is
+ * deployment, instead of a backstop timer per waiting call. A tick is
  * a message on the workflow queue (`getLockTickQueueName`), so the flow route
  * runs it with no route or queue trigger of its own.
  */
@@ -68,11 +68,14 @@ export async function sendLockTick(
 }
 
 /**
- * Arm the tick the World named in a waiting lock call's answer, on this
- * deployment. Every waiter arms it: the queue collapses the sends for one
- * tick and grid point into one message. Best effort, never thrown: a tick
- * that can't be armed leaves the waiter on its own fallback timer (the
- * answer's `retryAt`), which the run arms as usual.
+ * Arm the tick the World named in a lock call's answer, on this deployment.
+ * The World names one on any lock answer while this deployment has calls
+ * waiting on the key's queue, and a waiting call it answers without a
+ * `retryAt` has no timer of its own: the tick is what wakes it. So the arm
+ * is not best effort: a failed send throws, and the caller fails its
+ * delivery, whose redelivery asks the World again and arms the tick again.
+ * Every waiter arms it: the queue collapses the sends for one tick and grid
+ * point into one message.
  */
 export async function armLockTick(
   world: LockTickWorld,
@@ -84,7 +87,7 @@ export async function armLockTick(
     await sendLockTick(world, tick);
   } catch (error) {
     runtimeLogger.warn(
-      'Could not arm a lock tick; the waiting lock call relies on its fallback timer',
+      'Could not arm a lock tick; the delivery will be retried to arm it again',
       {
         ...context,
         lockTickId: tick.id,
@@ -92,6 +95,7 @@ export async function armLockTick(
         error: error instanceof Error ? error.message : String(error),
       }
     );
+    throw error;
   }
 }
 
