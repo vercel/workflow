@@ -868,6 +868,23 @@ describe.concurrent('e2e', () => {
     expect(returnValue).toBe('B');
   });
 
+  // A `using` block whose disposer throws while the block is already
+  // throwing reaches the `catch` as a SuppressedError carrying both errors.
+  // swc 1.15.46 to 1.16.29 lowered `using` with a helper that threw a
+  // ReferenceError there instead (swc-project/swc#12531).
+  test('usingDisposalErrorWorkflow', { timeout: 60_000 }, async () => {
+    const run = await start(await e2e('usingDisposalErrorWorkflow'), []);
+    const suppressedError = {
+      name: 'SuppressedError',
+      error: 'dispose failed',
+      suppressed: 'body failed',
+    };
+    expect(await run.returnValue).toEqual({
+      inWorkflow: suppressedError,
+      inStep: suppressedError,
+    });
+  });
+
   test('promiseAnyWorkflow', { timeout: 60_000 }, async () => {
     const run = await start(await e2e('promiseAnyWorkflow'), []);
     const returnValue = await run.returnValue;

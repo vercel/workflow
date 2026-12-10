@@ -117,6 +117,17 @@ Each release carries a copy marker, the literal `__WORKFLOW_CORE_COPY__@<version
 
 The check covers the bundles a workflow builder writes itself. Output another bundler finishes, such as a Next.js app route that calls `start()`, is outside it; tooling that sees the whole deployment output can scan it for markers with the same helper.
 
+### Step registrations under "sideEffects": false
+
+The flow route imports its step registrations module only for the registrations it runs, so every bundler in the chain must treat it as side-effectful even when the app's `package.json` says `"sideEffects": false`.
+
+The generated module and the user's step files sit under the app's `package.json`, and bundlers drop modules nothing reads from when it declares `"sideEffects": false`. Each framework path opts out:
+
+- Next.js (webpack and Turbopack) consumes the source registrations file from [[packages/builders/src/base-builder.ts#BaseBuilder#createStepSourceRegistrationFile]] directly. It imports every step and serde-only file as a namespace that the `__steps_registered` sentinel export references, because a bare `import "./file"` of such a module is dropped.
+- Vite and Rollup integrations (SvelteKit among them) get `moduleSideEffects: true` for every generated `.well-known/workflow/` file from [[packages/rollup/src/index.ts#workflowTransformPlugin]]'s transform hook, which takes precedence over `package.json`.
+
+[[packages/core/e2e/side-effects-false-build.test.ts]] builds minimal Next.js (both bundlers) and SvelteKit apps with a root `"sideEffects": false` and checks the flow route registers their step.
+
 ### Postgres World encryption keys
 
 `@workflow/world-postgres` implements `getEncryptionKeyForRun()` from a root key list or a user callback, chosen once in [[packages/world-postgres/src/index.ts#resolveEncryptionKeyFunction|`resolveEncryptionKeyFunction`]].
@@ -139,6 +150,6 @@ The self-hosted UI authenticates every request in [[packages/web/auth.js|`auth.j
 
 Both entry points, the standalone server ([[packages/web/server.js#startServer|`startServer`]]) and the embedded handler ([[packages/web/handler.js#createWorkflowWebHandler|`createWorkflowWebHandler`]]), build it with [[packages/web/auth.js#createAuth|`createAuth`]], which throws for an invalid configuration so the server never starts with less protection than configured. Without `WORKFLOW_WEB_AUTH` it serves loopback clients only, by socket address (srvx's `request.ip`) and `Host`; `jwt` verifies a token per request, `oidc` runs an authorization code login with PKCE and seals the session in an encrypted cookie.
 
-The decision travels to the React Router app as `auth` in the load context ([[packages/web/server/app.ts#createFetchHandler|`createFetchHandler`]]'s second argument). The RPC route refuses the methods in [[packages/web/app/lib/rpc-access.ts#WRITE_RPC_METHODS|`WRITE_RPC_METHODS`]] to read access. The route accepts only a string that is an own key of its handler map ([[packages/web/app/lib/rpc-access.ts#isRpcMethod|`isRpcMethod`]]), so the check and the dispatch see the same name, and strips every `token` property from responses to read access ([[packages/web/app/lib/rpc-access.ts#redactForAccess|`redactForAccess`]]): hooks and `hook_created` event data carry the token, which resumes the hook. A new RPC method that changes a run or a hook, or hands out such a capability, belongs in that set. The UI does not hide its buttons for read access; the server's `403` is the enforcement.
+The decision travels to the React Router app as `auth` in the load context ([[packages/web/server/app.ts#createFetchHandler|`createFetchHandler`]]'s second argument). The RPC route refuses the methods in [[packages/web/app/lib/rpc-access.ts#WRITE_RPC_METHODS|`WRITE_RPC_METHODS`]] to read access. The route accepts only a string that is an own key of its handler map ([[packages/web/app/lib/rpc-access.ts#isRpcMethod|`isRpcMethod`]]), so the check and the dispatch see the same name, and strips every `token` property from responses to read access ([[packages/web/app/lib/rpc-access.ts#redactForAccess|`redactForAccess`]]): hooks and `hook_created` event data carry the token, which resumes the hook. It also withholds `hook_received` payloads from read access: a webhook delivery's payload is the serialized `Request`, whose URL carries the token (as the `/.well-known/workflow/v1/webhook/{token}` path segment or a query parameter on a custom route) inside opaque, often encrypted bytes the server cannot scrub. The event log keeps the full request; only the read-access response drops it. A new RPC method that changes a run or a hook, or hands out such a capability, belongs in that set. The UI does not hide its buttons for read access; the server's `403` is the enforcement.
 
 An embedding application can hand the dashboard its own World (`createWorkflowWebHandler({ world })`). [[packages/web/handler.js|`handler.js`]] registers it under `Symbol.for('@workflow/web//world')`, and the server build's data access reads it before building a World from env vars; the server build keeps that access in module scope, so a process has one provided World.
