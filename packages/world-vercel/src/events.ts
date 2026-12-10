@@ -413,6 +413,14 @@ export function splitEventDataForV4(data: AnyEventRequest): SplitEventData {
   // the persisted row and is never part of a request.
   if (eventData.force === true) {
     meta.hookForce = true;
+  } else if (typeof eventData.force === 'object' && eventData.force !== null) {
+    // `force: { fromRunId }` (a takeover conditional on the token's holder)
+    // is not part of the wire format. Sending a plain `hookForce` instead
+    // would take the token from whichever run holds it, so refuse.
+    throw new WorkflowWorldError(
+      'world-vercel does not support `experimental_force: { fromRunId }` for Hooks',
+      { status: 400 }
+    );
   }
   if (typeof eventData.errorCode === 'string') {
     meta.errorCode = eventData.errorCode;

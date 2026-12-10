@@ -1406,6 +1406,120 @@ describe('hook_conflict on a forced hook', () => {
   });
 });
 
+describe('hook_conflict on a hook forced with { fromRunId }', () => {
+  // Mirrors the node:vm `{ fromRunId }` tests in workflow/hook.test.ts.
+  const code = `
+    async function workflow() {
+      var hook;
+      try {
+        hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
+          token: "shared",
+          experimental_force: { fromRunId: "wrun_source" },
+        });
+      } catch (error) {
+        return { created: { name: error.name, fatal: !!error.fatal, message: error.message } };
+      }
+      try {
+        await hook;
+        return { awaited: "resolved" };
+      } catch (error) {
+        return {
+          awaited: {
+            name: error.name,
+            fatal: !!error.fatal,
+            conflictingRunId: error.conflictingRunId,
+            forceRefusedReason: error.forceRefusedReason,
+            message: error.message,
+          },
+        };
+      }
+    }
+    workflow.workflowId = "workflow//test//workflow";
+    globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+  `;
+  const guardCapable = { hookForceClaim: true, hookForceClaimFromRun: true };
+
+  it('suspends on a pending hook carrying the run to take over from', async () => {
+    const first = await runQuickJSWorkflow({
+      workflowCode: code,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: makeRun(),
+      worldCapabilities: guardCapable,
+      events: [],
+    });
+    expect(
+      first.suspended!.pendingOperations.find((o) => o.type === 'hook')
+    ).toMatchObject({
+      token: 'shared',
+      force: true,
+      forceFromRunId: 'wrun_source',
+    });
+  });
+
+  it('fails the run instead of forcing unconditionally when the World lacks the guard', async () => {
+    const result = await runQuickJSWorkflow({
+      workflowCode: code,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: makeRun(),
+      worldCapabilities: { hookForceClaim: true },
+      events: [],
+    });
+    expect(unwrapResult(result.completed!.result)).toEqual({
+      created: {
+        name: 'FatalError',
+        fatal: true,
+        message:
+          'The configured World does not support `experimental_force: { fromRunId }` for Hooks.',
+      },
+    });
+  });
+
+  it('is a catchable HookConflictError on owner-mismatch', async () => {
+    const run = makeRun();
+    const first = await runQuickJSWorkflow({
+      workflowCode: code,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: run,
+      worldCapabilities: guardCapable,
+      events: [],
+    });
+    const hookOp = first.suspended!.pendingOperations.find(
+      (o) => o.type === 'hook'
+    )!;
+    const second = await runQuickJSWorkflow({
+      workflowCode: code,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: run,
+      worldCapabilities: guardCapable,
+      events: [
+        runCreatedEvent(run),
+        {
+          eventId: 'evnt_001',
+          runId: run.runId,
+          eventType: 'hook_conflict',
+          correlationId: hookOp.correlationId,
+          eventData: {
+            token: 'shared',
+            conflictingRunId: 'wrun_unrelated',
+            forceRefusedReason: 'owner-mismatch',
+          },
+          createdAt: new Date('2025-01-01T00:00:01Z'),
+        },
+      ],
+    });
+    const { awaited } = unwrapResult(second.completed!.result) as {
+      awaited: Record<string, unknown>;
+    };
+    expect(awaited).toMatchObject({
+      name: 'HookConflictError',
+      fatal: false,
+      conflictingRunId: 'wrun_unrelated',
+      forceRefusedReason: 'owner-mismatch',
+    });
+    expect(awaited.message).toContain('wrun_unrelated');
+  });
+});
+
 describe('sealed (encp) hook payloads', () => {
   it('opens a payload sealed to the run public key, as cross-deployment resumeHook writes it', async () => {
     // Regression: on Vercel, `resumeHook()` seals hook payloads to the

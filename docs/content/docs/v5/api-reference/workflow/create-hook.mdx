@@ -279,6 +279,41 @@ Senders on an older SDK release are not redirected. A `resumeHook()` from a depl
 Webhook requests are not redirected either. [`resumeWebhook()`](/docs/api-reference/workflow-api/resume-webhook) streams the request body once, and buffering a copy of every webhook body on the chance that its token is being taken over at that moment would be a cost paid by everyone who never uses this option. A webhook delivery that lands inside the handoff window fails with a retryable error naming the takeover; nothing is delivered anywhere, and the sender's retry reaches the new owner. A forced `createHook()` can take over a token that a webhook holds, but the token then belongs to a Hook that is not a webhook, so `resumeWebhook()` answers every later request for it as not found, exactly as it does for any `createHook()` token, and never redirects one into it.
 </Callout>
 
+### Take over a token from a specific run
+
+`experimental_force: true` takes the token from whichever run holds it when the claim commits. When this run is meant to replace one particular run, pass that run's ID as `experimental_force: { fromRunId }` instead. The takeover then happens only if that run still holds the token at the moment the World commits it:
+
+```typescript lineNumbers
+import { createHook } from "workflow";
+
+declare function processMessage(message: SlackMessage): Promise<void>; // @setup
+type SlackMessage = { text: string }; // @setup
+
+export async function slackChannelWorkflow(
+  channelId: string,
+  previousRunId: string
+) {
+  "use workflow";
+
+  const hook = createHook<SlackMessage>({
+    token: `slack_messages:${channelId}`,
+    experimental_force: { fromRunId: previousRunId }, // [!code highlight]
+  });
+
+  for await (const message of hook) {
+    await processMessage(message);
+  }
+}
+```
+
+If the token has moved on by the time the claim lands, for example because the previous run finished and an unrelated run registered the token while this claim was delayed or retried, nothing is taken. The Hook rejects with [`HookConflictError`](/docs/api-reference/workflow-errors/hook-conflict-error) carrying `forceRefusedReason: 'owner-mismatch'`, and `conflictingRunId` names the run that holds the token now, if any. The run that holds it is not disposed and not woken. `hook.getConflict()` resolves with that run, as for an ordinary conflict. If no run holds the token, it rejects with the same `HookConflictError`.
+
+`fromRunId` succeeds when the named run holds the token while running, and when it has finished but still retains the token under [`minRetention`](#keep-a-token-unavailable-after-the-run-ends). A token the named run has already released is not claimed: the Hook rejects with `owner-mismatch` and no `conflictingRunId`. Everything else about the takeover, including the spec version 8 requirement on the run being taken from, is the same as for `experimental_force: true`.
+
+<Callout type="warn">
+The Local and Postgres Worlds support `fromRunId`. A World that does not, including the Vercel World for now, fails the workflow when it registers the Hook, rather than taking the token from whichever run holds it.
+</Callout>
+
 ### Waiting for multiple payloads
 
 You can also wait for multiple payloads by using the `for await...of` syntax.

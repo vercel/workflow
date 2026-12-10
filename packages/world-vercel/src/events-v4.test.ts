@@ -2774,3 +2774,29 @@ describe('resolved hook delivery endpoint', () => {
     }
   });
 });
+
+describe('splitEventDataForV4 hook_created force', () => {
+  const hookCreated = (force: unknown) =>
+    ({
+      eventType: 'hook_created',
+      specVersion: 8,
+      correlationId: 'hook_01M7TV42E3D71ZYRJNTZ91XWA1',
+      eventData: { token: 'shared', force },
+    }) as unknown as Parameters<typeof splitEventDataForV4>[0];
+
+  it('lifts `force: true` into the frame metadata', () => {
+    expect(splitEventDataForV4(hookCreated(true)).meta.hookForce).toBe(true);
+  });
+
+  it('refuses `force: { fromRunId }` rather than sending an unconditional takeover', () => {
+    let error: unknown;
+    try {
+      splitEventDataForV4(hookCreated({ fromRunId: 'wrun_source' }));
+    } catch (err) {
+      error = err;
+    }
+    expect(WorkflowWorldError.is(error)).toBe(true);
+    expect((error as WorkflowWorldError).status).toBe(400);
+    expect((error as Error).message).toContain('fromRunId');
+  });
+});

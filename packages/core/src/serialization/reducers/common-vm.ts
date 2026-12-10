@@ -152,6 +152,13 @@ export function getCommonReducers(): Partial<Reducers> {
         reduced.conflictingRunId = (value as any).conflictingRunId;
       }
       if ((value as any).kind === 'start') reduced.kind = 'start';
+      const forceRefusedReason = (value as any).forceRefusedReason;
+      if (
+        forceRefusedReason === 'victim-spec-version' ||
+        forceRefusedReason === 'owner-mismatch'
+      ) {
+        reduced.forceRefusedReason = forceRefusedReason;
+      }
       if ('cause' in value) reduced.cause = (value as any).cause;
       return reduced;
     },
@@ -470,8 +477,16 @@ export function getCommonRevivers(): Partial<Revivers> {
         error = new Cls(
           value.token,
           value.conflictingRunId,
-          value.kind === 'start' ? { kind: 'start' } : undefined
+          value.kind === 'start'
+            ? { kind: 'start' }
+            : value.forceRefusedReason !== undefined
+              ? { forceRefusedReason: value.forceRefusedReason }
+              : undefined
         );
+        // See the host-side reviver: the message names the expected run.
+        if (value.forceRefusedReason !== undefined) {
+          error.message = value.message;
+        }
       } else {
         error = new Error(value.message);
         error.name = 'HookConflictError';
@@ -480,6 +495,9 @@ export function getCommonRevivers(): Partial<Revivers> {
           (error as any).conflictingRunId = value.conflictingRunId;
         }
         if (value.kind === 'start') (error as any).kind = 'start';
+        if (value.forceRefusedReason !== undefined) {
+          (error as any).forceRefusedReason = value.forceRefusedReason;
+        }
       }
       if (value.stack !== undefined) error.stack = value.stack;
       if ('cause' in value) (error as any).cause = (value as any).cause;

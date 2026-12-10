@@ -1456,6 +1456,8 @@ A `hook_created` for a token another run holds is answered with a `hook_conflict
 
 `createHook({ token, experimental_force: true })` takes a token from another run. The World writes `hook_disposed{forceClaimedBy}` into the victim's log and records the victim on the new hook (`claimedFrom`). The World has no queue, so the claimer's runtime wakes the victim, whose `await hook` throws `HookForceClaimedError`. A claimer that dies before that wake repays it on every replay within 24 hours of the creation. A `resumeHook()` aimed at the old hook gets `HookForceClaimedError`, looks the token up again and follows it to the new owner, up to 3 times. A legacy victim with no recorded `workflowName` gets no wake and reads the disposal on its next invocation.
 
+`experimental_force: { fromRunId }` makes the takeover conditional: the `hook_created` carries `force: { fromRunId }`, and a World that advertises `hookForceClaimFromRun` takes the token only if that run holds it when the takeover commits. Otherwise it writes nothing to any other run and answers `hook_conflict` with `forceRefusedReason: 'owner-mismatch'`, which the workflow sees as an ordinary `HookConflictError`. Without the capability, `createHook()` throws a `FatalError` at registration rather than send an unconditional takeover.
+
 #### Terminal hook disposal
 
 The end-of-run drain skips `hook_disposed` for non-retained hooks, since the terminal event releases them. It still writes one for a disposed hook with `tokenRetentionUntil` (releasing the retained token early) and for a disposed hook created before a later creation in the same drain (so that same-token registration does not conflict with this run's own hook). A system hook never created and with no abort request is not created at all.

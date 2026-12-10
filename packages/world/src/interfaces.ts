@@ -956,6 +956,26 @@ export interface WorldCapabilities {
   hookForceClaim?: boolean;
 
   /**
+   * Honors a conditional forced creation, `createHook({ experimental_force:
+   * { fromRunId } })`: a `hook_created` whose `eventData.force` is
+   * `{ fromRunId }` takes the token over (as {@link hookForceClaim} does) only
+   * when `fromRunId` holds it at the moment the World decides: a live hook of
+   * that run, or one it retains after it finished. When another run holds
+   * the token, or none does, the World writes nothing but the claimer's
+   * `hook_conflict`, with `forceRefusedReason: 'owner-mismatch'` and
+   * `conflictingRunId` naming the holder if there is one. The decision is part
+   * of the same atomic step that would re-point the token, so a claim that is
+   * delayed or retried can never take a token that has since moved to another
+   * run. A creation whose hook already holds the token (an earlier attempt of
+   * the same write committed) is the idempotent duplicate it always is.
+   *
+   * Requires {@link hookForceClaim}. Without this, the runtime rejects
+   * `fromRunId` at `createHook()` time, and the World must refuse a
+   * `force` object rather than take the token unconditionally.
+   */
+  hookForceClaimFromRun?: boolean;
+
+  /**
    * Deployments are atomic and immutable: a deployment id names one fixed
    * build for its whole lifetime, so a run pinned to one may only execute
    * there. Worlds that declare this get the runtime's deployment-affinity

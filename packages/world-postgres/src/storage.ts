@@ -27,6 +27,7 @@ import type {
   ExperimentalSetAttributesResult,
   GetEventParams,
   Hook,
+  HookForceRefusedReason,
   ListEventsParams,
   ListHooksParams,
   PaginatedResponse,
@@ -55,8 +56,10 @@ import {
   FIRST_EVENT_SLOT,
   getMaxEventsPerRun,
   HookSchema,
+  hookForceFromRunId,
   isChildEntityCreationEvent,
   isChildEntityCreationEventType,
+  isForcedHookCreation,
   isHookEventRequiringExistence,
   isLegacySpecVersion,
   isRateEventType,
@@ -3425,7 +3428,10 @@ function createUnfencedEventsStorage(
         // Set when the create ends in a `hook_conflict`: `null` for the plain
         // conflict of an unforced create, a reason when a forced create was
         // declined on purpose. Left `undefined` when the hook was created.
-        let forceRefusedReason: 'victim-spec-version' | null | undefined;
+        let forceRefusedReason: HookForceRefusedReason | null | undefined;
+        // `force: { fromRunId }`: the token is taken only from that run.
+        const forceFromRunId = hookForceFromRunId(eventData.force);
+        const forced = isForcedHookCreation(eventData.force);
         // The run named on that `hook_conflict`: the owner the read below
         // found, or the one a forced takeover found holding the token when it
         // declined.
@@ -3564,7 +3570,7 @@ function createUnfencedEventsStorage(
         // A forced create goes to the takeover below even when the read found
         // no owner, so that losing the token to a concurrent claim takes it
         // over from the winner instead of answering a plain conflict.
-        if (existingHook || eventData.force === true) {
+        if (existingHook || forced) {
           // Idempotency: if the existing hook is the *same* (runId, hookId)
           // we are trying to create, this is either a duplicate / replayed
           // processing of the same hook_created (not a real conflict), or
@@ -3613,7 +3619,7 @@ function createUnfencedEventsStorage(
               recoveredHookValue.metadata ||= recoveredHookValue.metadataJson;
               hook = HookSchema.parse(compact(recoveredHookValue));
             }
-          } else if (eventData.force !== true) {
+          } else if (!forced) {
             forceRefusedReason = null;
           } else {
             // `createHook({ experimental_force: true })`: take the token over.
@@ -3661,6 +3667,21 @@ function createUnfencedEventsStorage(
                 if (!candidate) {
                   return { free: true as const };
                 }
+                // Another run holds it: not `fromRunId`'s to give. Checked
+                // again under the lock below, since the token can move first.
+                if (
+                  forceFromRunId !== undefined &&
+                  candidate.runId !== forceFromRunId &&
+                  !(
+                    candidate.runId === effectiveRunId &&
+                    candidate.hookId === data.correlationId
+                  )
+                ) {
+                  return {
+                    refused: 'owner-mismatch' as const,
+                    conflictingRunId: candidate.runId,
+                  };
+                }
                 const [victimRun] = await tx
                   .select({
                     status: Schema.runs.status,
@@ -3705,6 +3726,22 @@ function createUnfencedEventsStorage(
                 const victimRunning =
                   victimRun !== undefined &&
                   !isTerminalWorkflowRunStatus(victimRun.status);
+                if (forceFromRunId !== undefined) {
+                  // Decided under the victim's row lock, so the token cannot
+                  // move between this check and the takeover. A finished run
+                  // whose retention ended no longer holds the token, whatever
+                  // row is left behind.
+                  const released =
+                    !victimRunning &&
+                    (victim.tokenRetentionUntil === null ||
+                      victim.tokenRetentionUntil.getTime() <= Date.now());
+                  if (victim.runId !== forceFromRunId || released) {
+                    return {
+                      refused: 'owner-mismatch' as const,
+                      conflictingRunId: released ? undefined : victim.runId,
+                    };
+                  }
+                }
                 // Wake-targeting fields only for a victim that is still
                 // running: a finished one has no row to read and nothing to
                 // wake, and an invoke of a completed run can race its own
@@ -3832,6 +3869,11 @@ function createUnfencedEventsStorage(
               let restart: TakeoverRestartReason;
               if ('restart' in takeover && takeover.restart) {
                 restart = takeover.restart;
+              } else if ('free' in takeover && forceFromRunId !== undefined) {
+                // Nobody holds the token, so `fromRunId` does not either.
+                forceRefusedReason = 'owner-mismatch';
+                conflictingRunId = undefined;
+                break;
               } else if ('free' in takeover) {
                 // No owner: an ordinary creation after all. A concurrent
                 // claim that wins the claim index has committed, so take the

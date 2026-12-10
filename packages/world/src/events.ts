@@ -426,13 +426,22 @@ export const HookCreatedEventSchema = BaseEventSchema.extend({
     isWebhook: z.boolean().optional(),
     isSystem: z.boolean().optional(),
     /**
-     * `createHook({ experimental_force: true })`: when the token belongs to
+     * `createHook({ experimental_force })`: when the token belongs to
      * another live run, the World takes it over — journaling
      * `hook_disposed{forceClaimedBy}` in that run's log and re-pointing the
      * token — instead of answering `hook_conflict`. Requires the
      * `hookForceClaim` capability.
+     *
+     * `{ fromRunId }` makes the takeover conditional: the World takes the
+     * token only while `fromRunId` holds it (a live hook, or one retained
+     * after that run finished), and otherwise answers `hook_conflict` with
+     * `forceRefusedReason: 'owner-mismatch'`, writing nothing else. Requires
+     * the `hookForceClaimFromRun` capability. A World that does not know the
+     * object form must refuse it rather than take the token unconditionally.
      */
-    force: z.boolean().optional(),
+    force: z
+      .union([z.boolean(), z.object({ fromRunId: z.string().min(1) })])
+      .optional(),
     /**
      * World-written on a forced creation that did take a token over: the
      * run and hook it was taken from, plus what a queue message to that run
@@ -487,6 +496,25 @@ const HookDisposedEventSchema = BaseEventSchema.extend({
 });
 
 /**
+ * Why a World declined a forced `hook_created` (`hook_conflict.eventData.forceRefusedReason`):
+ *
+ * - `victim-spec-version`: the run holding the token was started at a spec
+ *   version below `SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM`, so its runtime
+ *   would not understand the involuntary disposal. Declined rather than
+ *   stranding that run.
+ * - `owner-mismatch`: the creation named the run it expected to take the
+ *   token from (`force: { fromRunId }`), and that run does not hold it:
+ *   another run does (`conflictingRunId`), or no run does.
+ */
+export const HookForceRefusedReasonSchema = z.enum([
+  'victim-spec-version',
+  'owner-mismatch',
+]);
+export type HookForceRefusedReason = z.infer<
+  typeof HookForceRefusedReasonSchema
+>;
+
+/**
  * Event created by World implementations when a hook_created request
  * conflicts with an existing hook token. This event is NOT user-creatable -
  * it is only returned by the World when a token conflict is detected.
@@ -504,16 +532,13 @@ const HookConflictEventSchema = BaseEventSchema.extend({
     conflictingRunId: z.string().optional(),
     /**
      * Set when the creation asked for `force` and the World declined to take
-     * the token over. `victim-spec-version`: the run holding the token was
-     * started at a spec version below
-     * `SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM`, so its runtime would not
-     * understand the involuntary disposal — the forced hook gets the
-     * ordinary `HookConflictError` it opted out of instead of stranding
-     * that run. Absent on a conflict answered by a World that does not
-     * implement forcing at all. (A run's `start({ hook })` Hook is taken like
-     * any other Hook, so it is never a reason to refuse.)
+     * the token over (see {@link HookForceRefusedReason}): the forced hook
+     * gets the ordinary `HookConflictError` instead. Absent on a conflict
+     * answered by a World that does not implement forcing at all. (A run's
+     * `start({ hook })` Hook is taken like any other Hook, so it is never a
+     * reason to refuse.)
      */
-    forceRefusedReason: z.literal('victim-spec-version').optional(),
+    forceRefusedReason: HookForceRefusedReasonSchema.optional(),
   }),
 });
 
@@ -925,6 +950,26 @@ export type EventRequestOfType<T extends EventType> = Extract<
 >;
 export type HookCreatedEvent = EventOfType<'hook_created'>;
 export type HookCreatedEventRequest = EventRequestOfType<'hook_created'>;
+
+/**
+ * The run a forced `hook_created` may take its token from
+ * (`eventData.force: { fromRunId }`), or `undefined` when the creation is not
+ * forced or forces unconditionally (`force: true`).
+ */
+export function hookForceFromRunId(
+  force: HookCreatedEventRequest['eventData']['force']
+): string | undefined {
+  return typeof force === 'object' && force !== null
+    ? force.fromRunId
+    : undefined;
+}
+
+/** Whether a `hook_created` asks to take its token over (`force`, in either form). */
+export function isForcedHookCreation(
+  force: HookCreatedEventRequest['eventData']['force']
+): boolean {
+  return force === true || hookForceFromRunId(force) !== undefined;
+}
 export type HookReceivedEvent = z.infer<typeof HookReceivedEventSchema>;
 export type HookConflictEvent = z.infer<typeof HookConflictEventSchema>;
 

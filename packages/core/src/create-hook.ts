@@ -215,9 +215,19 @@ export interface HookOptions {
    * declines and the hook rejects with the ordinary `HookConflictError`,
    * as if this option had not been set.
    *
+   * Pass `{ fromRunId }` instead of `true` to take the token only from that
+   * run. The World checks who holds the token in the same atomic step that
+   * would move it, so a claim that is delayed or retried cannot take a token
+   * that has since passed to another run. If `fromRunId` does not hold the
+   * token (another run does, or none does), nothing is taken and the hook
+   * rejects with `HookConflictError` (`forceRefusedReason:
+   * 'owner-mismatch'`). Use it to hand a token over from a run you have
+   * checked, without racing whatever claims it next.
+   *
    * Requires an explicit `token` (a generated token can never conflict) and
    * is not available on `createWebhook()`. `createHook()` throws if the
-   * configured World does not support this experimental option.
+   * configured World does not support this experimental option, or does not
+   * support `fromRunId`.
    *
    * @example
    *
@@ -227,9 +237,15 @@ export interface HookOptions {
    *   token: `slack_webhook:${channelId}`,
    *   experimental_force: true,
    * });
+   *
+   * // Take the token over only from the run that is handing it to us.
+   * const handedOver = createHook<SlackMessage>({
+   *   token: `slack_webhook:${channelId}`,
+   *   experimental_force: { fromRunId: previousRunId },
+   * });
    * ```
    */
-  experimental_force?: boolean;
+  experimental_force?: boolean | HookForceOptions;
 
   /**
    * Additional user-defined data to include with the hook payload.
@@ -263,6 +279,17 @@ export interface HookOptions {
    * @default false
    */
   isWebhook?: boolean;
+}
+
+/**
+ * The conditional form of {@link HookOptions.experimental_force}.
+ */
+export interface HookForceOptions {
+  /**
+   * The run expected to hold the token. The token is taken only from this
+   * run; otherwise the hook rejects with `HookConflictError`.
+   */
+  fromRunId: string;
 }
 
 export interface WebhookOptions

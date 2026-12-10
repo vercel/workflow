@@ -938,17 +938,32 @@ export class HookConflictError extends WorkflowError {
   conflictingRunId?: string;
   /** `'start'` when a `start({ hook })` was refused; no run was created. */
   kind?: 'start';
+  /**
+   * Set when `createHook({ experimental_force })` was declined:
+   * `'owner-mismatch'` when the hook named the run to take the token from
+   * (`experimental_force: { fromRunId }`) and that run did not hold it, so
+   * nothing was taken; `'victim-spec-version'` when the run holding the token
+   * is too old to be taken from.
+   */
+  forceRefusedReason?: 'victim-spec-version' | 'owner-mismatch';
 
   constructor(
     token: string,
     conflictingRunId?: string,
-    options?: { kind?: 'start' }
+    options?: {
+      kind?: 'start';
+      forceRefusedReason?: 'victim-spec-version' | 'owner-mismatch';
+      /** The run `experimental_force: { fromRunId }` expected to hold the token. */
+      expectedRunId?: string;
+    }
   ) {
     super(
       options?.kind === 'start'
         ? // Without the token: this message becomes the start span's status.
           `No run was created: workflow run "${conflictingRunId}" already owns this hook token`
-        : `Hook token "${token}" is already in use by another workflow${conflictingRunId ? ` (run "${conflictingRunId}")` : ''}`,
+        : options?.forceRefusedReason === 'owner-mismatch'
+          ? `Hook token "${token}" was not taken over: it is not held by ${options.expectedRunId ? `run "${options.expectedRunId}"` : 'the expected run'}${conflictingRunId ? ` (run "${conflictingRunId}" holds it)` : ' (no run holds it)'}`
+          : `Hook token "${token}" is already in use by another workflow${conflictingRunId ? ` (run "${conflictingRunId}")` : ''}`,
       {
         slug: ERROR_SLUGS.HOOK_CONFLICT,
       }
@@ -959,6 +974,9 @@ export class HookConflictError extends WorkflowError {
       this.conflictingRunId = conflictingRunId;
     }
     if (options?.kind !== undefined) this.kind = options.kind;
+    if (options?.forceRefusedReason !== undefined) {
+      this.forceRefusedReason = options.forceRefusedReason;
+    }
   }
 
   static is(value: unknown): value is HookConflictError {

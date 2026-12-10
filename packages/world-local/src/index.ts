@@ -135,6 +135,9 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
     // `createHook({ experimental_force: true })` takes a token over in one
     // transaction, writing the holder's `hook_disposed`.
     hookForceClaim: true,
+    // `experimental_force: { fromRunId }`: the same transaction checks the
+    // token's holder before taking it.
+    hookForceClaimFromRun: true,
     // The queue delivers a single-orchestrator run's orchestrator messages
     // one at a time (a per-run gate where they are sent and one where they
     // are handled, see queue.ts): with the fence, the two halves of the

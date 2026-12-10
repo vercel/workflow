@@ -1637,7 +1637,7 @@ describe('createWebhook', () => {
       ctx.worldCapabilities = forceCapable;
       const createHook = createCreateHook(ctx);
       expect(() => createHook({ experimental_force: true })).toThrow(
-        /`experimental_force: true` but no `token`/
+        /`experimental_force` but no `token`/
       );
       expect(ctx.invocationsQueue.size).toBe(0);
     });
@@ -1847,6 +1847,168 @@ describe('createWebhook', () => {
       );
       const conflict = await hook.getConflict();
       expect(conflict?.runId).toBe('wrun_legacy_victim');
+    });
+
+    describe('{ fromRunId }', () => {
+      const guardCapable = { ...forceCapable, hookForceClaimFromRun: true };
+
+      it('threads `fromRunId` onto the queue item', () => {
+        const ctx = setupWorkflowContext([]);
+        ctx.worldCapabilities = guardCapable;
+        const createHook = createCreateHook(ctx);
+        createHook({
+          token: 'shared',
+          experimental_force: { fromRunId: 'wrun_source' },
+        });
+        const queueItem = ctx.invocationsQueue.values().next().value;
+        expect(queueItem?.type).toBe('hook');
+        if (queueItem?.type === 'hook') {
+          expect(queueItem.force).toBe(true);
+          expect(queueItem.forceFromRunId).toBe('wrun_source');
+        }
+      });
+
+      it.each([
+        ['missing', forceCapable],
+        ['false', { ...forceCapable, hookForceClaimFromRun: false }],
+      ])('refuses to force unconditionally when the guard capability is %s', (_state, capabilities) => {
+        const ctx = setupWorkflowContext([]);
+        ctx.worldCapabilities = capabilities;
+        const createHook = createCreateHook(ctx);
+        expect(() =>
+          createHook({
+            token: 'shared',
+            experimental_force: { fromRunId: 'wrun_source' },
+          })
+        ).toThrow(
+          'The configured World does not support `experimental_force: { fromRunId }` for Hooks.'
+        );
+        expect(ctx.invocationsQueue.size).toBe(0);
+      });
+
+      it.each([
+        ['empty', { fromRunId: '' }],
+        ['missing', {}],
+        ['not a string', { fromRunId: 42 }],
+      ])('rejects a `fromRunId` that is %s', (_case, force) => {
+        const ctx = setupWorkflowContext([]);
+        ctx.worldCapabilities = guardCapable;
+        const createHook = createCreateHook(ctx);
+        expect(() =>
+          createHook({ token: 'shared', experimental_force: force as never })
+        ).toThrow(/`fromRunId` is not a non-empty run ID/);
+        expect(ctx.invocationsQueue.size).toBe(0);
+      });
+
+      it('rejects with a catchable HookConflictError naming the run that holds the token on owner-mismatch', async () => {
+        const ctx = setupWorkflowContext([
+          {
+            eventId: 'evnt_0',
+            runId: 'wrun_claimer',
+            eventType: 'hook_conflict',
+            correlationId: HOOK_ID,
+            eventData: {
+              token: 'shared',
+              conflictingRunId: 'wrun_unrelated',
+              forceRefusedReason: 'owner-mismatch',
+            },
+            createdAt: new Date(),
+          },
+        ]);
+        ctx.worldCapabilities = guardCapable;
+        const createHook = createCreateHook(ctx);
+        const hook = createHook({
+          token: 'shared',
+          experimental_force: { fromRunId: 'wrun_source' },
+        });
+        const error = await hook.then(
+          () => undefined,
+          (err: unknown) => err
+        );
+        expect(HookConflictError.is(error)).toBe(true);
+        expect(error).not.toBeInstanceOf(FatalError);
+        expect(error).toMatchObject({
+          token: 'shared',
+          conflictingRunId: 'wrun_unrelated',
+          forceRefusedReason: 'owner-mismatch',
+        });
+        expect((error as Error).message).toContain('wrun_source');
+        expect((error as Error).message).toContain('wrun_unrelated');
+        const conflict = await hook.getConflict();
+        expect(conflict?.runId).toBe('wrun_unrelated');
+      });
+
+      it('rejects with a HookConflictError when no run holds the token any more', async () => {
+        const ctx = setupWorkflowContext([
+          {
+            eventId: 'evnt_0',
+            runId: 'wrun_claimer',
+            eventType: 'hook_conflict',
+            correlationId: HOOK_ID,
+            eventData: {
+              token: 'shared',
+              forceRefusedReason: 'owner-mismatch',
+            },
+            createdAt: new Date(),
+          },
+        ]);
+        ctx.worldCapabilities = guardCapable;
+        const createHook = createCreateHook(ctx);
+        const hook = createHook({
+          token: 'shared',
+          experimental_force: { fromRunId: 'wrun_source' },
+        });
+        const error = await hook.then(
+          () => undefined,
+          (err: unknown) => err
+        );
+        expect(HookConflictError.is(error)).toBe(true);
+        expect(error).toMatchObject({
+          forceRefusedReason: 'owner-mismatch',
+          conflictingRunId: undefined,
+        });
+        expect((error as Error).message).toContain('no run holds it');
+      });
+
+      // `getConflict()` resolving `null` means this run owns the token, so a
+      // refused claim with no holder must reject rather than resolve `null`.
+      it('rejects getConflict() with the HookConflictError when no run holds the token any more', async () => {
+        const ctx = setupWorkflowContext([
+          {
+            eventId: 'evnt_0',
+            runId: 'wrun_claimer',
+            eventType: 'hook_conflict',
+            correlationId: HOOK_ID,
+            eventData: {
+              token: 'shared',
+              forceRefusedReason: 'owner-mismatch',
+            },
+            createdAt: new Date(),
+          },
+        ]);
+        ctx.worldCapabilities = guardCapable;
+        const createHook = createCreateHook(ctx);
+        const hook = createHook({
+          token: 'shared',
+          experimental_force: { fromRunId: 'wrun_source' },
+        });
+        const outcome = await hook.getConflict().then(
+          (conflict) => ({ resolved: conflict }),
+          (err: unknown) => ({ rejected: err })
+        );
+        expect(outcome).not.toHaveProperty('resolved');
+        const error = (outcome as { rejected: unknown }).rejected;
+        expect(HookConflictError.is(error)).toBe(true);
+        expect(error).toMatchObject({
+          token: 'shared',
+          forceRefusedReason: 'owner-mismatch',
+          conflictingRunId: undefined,
+        });
+        await hook.then(
+          () => undefined,
+          () => undefined
+        );
+      });
     });
   });
 });

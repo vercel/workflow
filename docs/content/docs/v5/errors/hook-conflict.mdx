@@ -178,6 +178,8 @@ export async function processPayment(orderId: string) {
 
 A run started at a Workflow spec version below 8, including runs started by older SDK releases, can't be taken from, so the forced hook still gets `HookConflictError` in that case.
 
+To replace one particular run rather than whichever run holds the token, pass [`experimental_force: { fromRunId }`](/docs/api-reference/workflow/create-hook#take-over-a-token-from-a-specific-run). If that run no longer holds the token when the claim lands, nothing is taken and the hook gets `HookConflictError` with `forceRefusedReason: 'owner-mismatch'`.
+
 ## When hook tokens are released
 
 Hook tokens are automatically released when:

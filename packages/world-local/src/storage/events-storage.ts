@@ -36,6 +36,7 @@ import type {
   EventsResolveData,
   Hook,
   HookCreatedEventRequest,
+  HookForceRefusedReason,
   PaginatedResponse,
   SerializedData,
   StartHook,
@@ -53,8 +54,10 @@ import {
   getEventDataRefFields,
   getMaxEventsForRun,
   getMaxEventsPerRun,
+  hookForceFromRunId,
   IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
+  isForcedHookCreation,
   isHookEventRequiringExistence,
   isRateEventType,
   isStartHookId,
@@ -1444,28 +1447,36 @@ export function createEventsStorage(
         }
       | undefined;
     const owner = store.getTokenOwner(hookData.token);
+    if (owner?.runId === runId && owner.hookId === hookId) {
+      throw new EntityConflictError(`Hook "${hookId}" already created`);
+    }
+    const held = owner && !isTokenReleasable(owner) ? owner : undefined;
+    const conflict = (forceRefusedReason?: HookForceRefusedReason) =>
+      ({
+        kind: 'conflict',
+        event: store.appendEvent({
+          eventType: 'hook_conflict',
+          correlationId: hookId,
+          eventData: {
+            token: hookData.token,
+            ...(held && { conflictingRunId: held.runId }),
+            ...(forceRefusedReason !== undefined && { forceRefusedReason }),
+          },
+          runId,
+          createdAt: now,
+          specVersion,
+        } as Event),
+      }) as const;
+    // `force: { fromRunId }` takes the token only from that run: one that has
+    // since released it, or that never held it, is not taken from, and
+    // nothing but this run's conflict is written.
+    const fromRunId = hookForceFromRunId(hookData.force);
+    if (fromRunId !== undefined && held?.runId !== fromRunId) {
+      return conflict('owner-mismatch');
+    }
     if (owner) {
-      if (owner.runId === runId && owner.hookId === hookId) {
-        throw new EntityConflictError(`Hook "${hookId}" already created`);
-      }
-      if (!isTokenReleasable(owner)) {
-        const conflict = (forceRefusedReason?: 'victim-spec-version') =>
-          ({
-            kind: 'conflict',
-            event: store.appendEvent({
-              eventType: 'hook_conflict',
-              correlationId: hookId,
-              eventData: {
-                token: hookData.token,
-                conflictingRunId: owner.runId,
-                ...(forceRefusedReason !== undefined && { forceRefusedReason }),
-              },
-              runId,
-              createdAt: now,
-              specVersion,
-            } as Event),
-          }) as const;
-        if (hookData.force !== true) return conflict();
+      if (held) {
+        if (!isForcedHookCreation(hookData.force)) return conflict();
         const victim = store.getRunAnyTag(owner.runId);
         const victimRunning =
           victim !== null && !isTerminalWorkflowRunStatus(victim.run.status);

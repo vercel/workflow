@@ -290,7 +290,14 @@ export async function dispatchPendingOps(params: {
               // System hooks (AbortController) are exempt from user
               // token namespace conflict checks.
               ...(hook.isSystem ? { isSystem: true } : {}),
-              ...(hook.force ? { force: true } : {}),
+              ...(hook.force
+                ? {
+                    force:
+                      hook.forceFromRunId === undefined
+                        ? true
+                        : { fromRunId: hook.forceFromRunId },
+                  }
+                : {}),
             } as any,
           },
           hookDeltaCursor !== undefined
