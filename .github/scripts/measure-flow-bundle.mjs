@@ -193,10 +193,10 @@ function walkFiles(dir) {
  * Reads the per-app generated bundle paths out of scripts/create-test-matrix.mjs
  * rather than restating them here. That script is the repo's single source of
  * truth for where each framework adapter writes its flow bundle (it feeds the
- * E2E dev-test matrix). It exports nothing and prints one matrix per local
- * lane (`{"dev":{"app":[...]},...}`) to stdout, so we spawn it and read the dev
- * lane, which has every app. Entries are duplicated across the canary and VM
- * axes with identical paths, so the first name match is fine.
+ * E2E dev-test matrix). Run as a script it prints one matrix per local lane
+ * (`{"dev":{"app":[...]},...}`) to stdout; we spawn it and read the dev lane,
+ * which has every app. Entries are duplicated across the canary and VM axes
+ * with identical paths, so the first name match is fine.
  */
 function loadMatrixEntry(app) {
   let stdout;
