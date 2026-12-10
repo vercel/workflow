@@ -16,6 +16,7 @@ import type {
   EventLogSnapshot,
   EventResult,
   LockHandoff,
+  LockTickRef,
   World,
 } from '@workflow/world';
 import { eventIdToSlot, IN_BAND_SEQ_AT_RUN_CREATION } from '@workflow/world';
@@ -329,6 +330,13 @@ export class InBandWriter {
    * terminal write the World reclaims on. The delivery wakes their runs.
    */
   onLockHandoffs: ((handoffs: LockHandoff[]) => void) | undefined;
+
+  /**
+   * Called with the lock tick a World that runs them named in a waiting
+   * lock call's answer (`EventResult.lockTick` on a committed `lock_created`,
+   * or a refused claim's `TooEarlyError.lockTick`). The delivery arms it.
+   */
+  onLockTick: ((tick: LockTickRef, correlationId: string) => void) | undefined;
 
   private readonly commitListeners = new Set<() => void>();
 
@@ -947,11 +955,17 @@ export class InBandWriter {
         if (TooEarlyError.is(error) && error.lockHandoffs !== undefined) {
           this.onLockHandoffs?.(error.lockHandoffs);
         }
+        if (TooEarlyError.is(error) && error.lockTick !== undefined) {
+          this.onLockTick?.(error.lockTick, correlationIdOf(data));
+        }
         throw this.stop(error, required);
       }
       this.accepted(result.event);
       if (result.lockHandoffs !== undefined && result.lockHandoffs.length > 0) {
         this.onLockHandoffs?.(result.lockHandoffs);
+      }
+      if (result.lockTick !== undefined) {
+        this.onLockTick?.(result.lockTick, correlationIdOf(data));
       }
       if (verify) {
         try {
@@ -1704,4 +1718,10 @@ function refusalOf(
   if (item.status === 409) return new EntityConflictError(message);
   if (item.status === 425) return new TooEarlyError(message, { retryAfter: 1 });
   return new WorkflowWorldError(message, { status: item.status });
+}
+
+/** A write's correlation id, for log lines; `''` for one without. */
+function correlationIdOf(data: CreateEventRequest): string {
+  const { correlationId } = data as { correlationId?: unknown };
+  return typeof correlationId === 'string' ? correlationId : '';
 }
