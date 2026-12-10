@@ -153,7 +153,8 @@ export interface SuspensionHandlerResult {
    * (held now) or `lock_failed`, and every `lock_released` (as
    * `<correlationId>#released`). The workflow goes
    * on over the committed event in this delivery; a call that has to wait got
-   * a `lock_created` with `retryAt` instead, and waits like a sleep.
+   * a `lock_created` instead, and waits like a sleep (with no timer when the
+   * World set no `retryAt`).
    *
    * By id for the same reason as {@link awaitedHookCorrelationIds}.
    */

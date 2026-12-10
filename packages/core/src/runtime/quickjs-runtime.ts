@@ -193,12 +193,17 @@ export interface PendingLock {
   /** Whether the call's `lock_created` (or what the World committed in its place) is in the log. */
   hasCreatedEvent: boolean;
   /**
-   * ISO string of the call's backstop, once the VM has read its waiting
-   * `lock_created` (`retryAt`): the call is then an open wait until its
-   * `lock_acquired` or `lock_failed`.
+   * ISO string of the call's backstop (`retryAt`), once the VM has read its
+   * waiting `lock_created`, when the World set one. A call the World
+   * answered without one has no timer: a handoff's wake, or the World's lock
+   * tick, wakes it.
    */
   retryAt?: string;
-  /** The log slot of that `lock_created`, which its `lock_acquired` names. */
+  /**
+   * The log slot of the call's waiting `lock_created`, which its
+   * `lock_acquired` names, once the VM has read it: the call is then an open
+   * wait until its `lock_acquired` or `lock_failed`.
+   */
   createdSlot?: number;
 }
 
@@ -3928,8 +3933,8 @@ async function processEvents(
               }
               if (type === "lock_created") {
                 var at = ${JSON.stringify(retryAt === undefined ? null : new Date(retryAt).toISOString())};
-                if (op && at !== null) {
-                  op.retryAt = at;
+                if (op) {
+                  if (at !== null) op.retryAt = at;
                   op.createdSlot = ${JSON.stringify(createdSlot)};
                 }
                 return "pending";

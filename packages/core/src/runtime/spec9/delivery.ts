@@ -374,8 +374,17 @@ function startedFromBatch(
 export async function runSpec9Delivery(
   delivery: WorkflowDelivery
 ): Promise<DeliveryResult> {
-  const continuation: { handoff: boolean; exit?: string } = { handoff: false };
+  const continuation: DeliveryContinuation = {
+    handoff: false,
+    lockTickArms: [],
+  };
   const result = await runDelivery(delivery, continuation);
+  // The lock ticks this delivery's lock answers named are armed before it
+  // acknowledges, whichever way it ended: a waiting call the World answered
+  // without a retry time has no timer of its own, so the tick is what wakes
+  // it. A failed arm fails the delivery; its redelivery asks the World again
+  // and arms the tick again (one message per tick and grid point).
+  await awaitLockTickArms(continuation.lockTickArms);
   // Why the delivery ended early, if it did. The reason's prefix goes on the
   // span (bounded values); the full reason, which can carry an error message,
   // only reaches the debug log.
@@ -409,9 +418,31 @@ function countWorkflowEvents(events: readonly Event[]): number {
   return events.reduce((n, e) => (isSealedNoopEvent(e) ? n : n + 1), 0);
 }
 
+/** How a delivery ended, beside its result (see {@link runSpec9Delivery}). */
+interface DeliveryContinuation {
+  handoff: boolean;
+  exit?: string;
+  /** The arms of the lock ticks the delivery's lock answers named. */
+  lockTickArms: Promise<void>[];
+}
+
+/**
+ * Waits for every lock tick arm of a delivery, and throws the first failure
+ * (`armLockTick` logged it), so the queue delivers the message again.
+ */
+async function awaitLockTickArms(
+  arms: readonly Promise<void>[]
+): Promise<void> {
+  if (arms.length === 0) return;
+  const settled = await Promise.allSettled(arms);
+  for (const outcome of settled) {
+    if (outcome.status === 'rejected') throw outcome.reason;
+  }
+}
+
 async function runDelivery(
   delivery: WorkflowDelivery,
-  continuation: { handoff: boolean; exit?: string }
+  continuation: DeliveryContinuation
 ): Promise<DeliveryResult> {
   const {
     workflowCode,
@@ -753,15 +784,19 @@ async function runDelivery(
         event.eventData.acquireAt !== undefined)
     ) {
       ownOpenWaits.set(id, event);
-    } else if (
-      event.eventType === 'lock_created' &&
-      event.eventData.retryAt !== undefined
-    ) {
+    } else if (event.eventType === 'lock_created') {
       // A lock call that has to wait: open like a wait until its
       // `lock_acquired` (see `openWaits`). This delivery just heard where
-      // it stands, so it doesn't ask again before its retry time.
+      // it stands, so it doesn't ask again before its retry time, nor at
+      // all when the World named none (a handoff's wake, or the World's
+      // lock tick, wakes it).
       ownOpenWaits.set(id, event);
-      lockNotBeforeMs.set(id, new Date(event.eventData.retryAt).getTime());
+      lockNotBeforeMs.set(
+        id,
+        event.eventData.retryAt !== undefined
+          ? new Date(event.eventData.retryAt).getTime()
+          : Number.POSITIVE_INFINITY
+      );
     } else if (
       event.eventType === 'wait_completed' ||
       event.eventType === 'rate_acquired' ||
@@ -811,18 +846,22 @@ async function runDelivery(
       waitUntil(wake);
       void wake.finally(() => pendingLockWakes.delete(wake));
     };
-    // A waiting lock call's answer named the tick serving its queue: arm it
-    // on this deployment, best effort, before the delivery acknowledges
-    // (with the handoff wakes). The call's own timer is armed as usual, at
-    // the World's `retryAt`, which is then a long fallback.
+    // A lock answer named a tick of the World's: arm it on this deployment
+    // before the delivery acknowledges (with the handoff wakes). A waiting
+    // call the World answered without a `retryAt` has no timer of its own,
+    // so the arm is not best effort: a failed one fails the delivery
+    // (`awaitLockTickArms` throws it), and the queue delivers it again, which
+    // asks the World again and arms again.
     created.onLockTick = (tick, correlationId) => {
       const armed = armLockTick(world, tick, {
         workflowRunId: runId,
         correlationId,
       });
-      pendingLockWakes.add(armed);
-      waitUntil(armed);
-      void armed.finally(() => pendingLockWakes.delete(armed));
+      // Thrown where the delivery awaits it (`awaitLockTickArms`), never
+      // unhandled here.
+      armed.catch(() => {});
+      continuation.lockTickArms.push(armed);
+      waitUntil(armed.catch(() => {}));
     };
     return created;
   };
@@ -6226,6 +6265,13 @@ async function runDelivery(
         );
       } catch (error) {
         if (TooEarlyError.is(error)) {
+          if (error.retryAt === undefined && error.lockTick !== undefined) {
+            // Still waiting, with no retry time: the World's lock tick (armed
+            // from this answer by the writer) or a handoff's wake asks next.
+            // No timer, and not asked again in this delivery.
+            lockNotBeforeMs.set(wait.correlationId, Number.POSITIVE_INFINITY);
+            return undefined;
+          }
           const retryAtMs =
             error.retryAt?.getTime() ??
             Date.now() + Math.max(1, error.retryAfter ?? 1) * 1000;
@@ -6290,6 +6336,8 @@ async function runDelivery(
       options: { nearDue?: boolean } = {}
     ): Promise<void> {
       timedWaits.add(wait.correlationId);
+      // A waiting lock call with no retry time has no timer (`isUntimedWait`).
+      if (!Number.isFinite(wait.resumeAtMs)) return;
       const now = Date.now();
       // The wait this timer delivery is for is still open: its timer came
       // before the wait was due and spent its key, so the re-arm takes the

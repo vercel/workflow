@@ -161,6 +161,8 @@ export class AppendOnlyWorld {
   }[] = [];
   /** The ticks the runtime ran (`World.locks.tick`). */
   readonly lockTickRuns: { id: string; deploymentId: string }[] = [];
+  /** Lock tick sends refused so far (`lockTicks.failArm`). */
+  private lockTickArmFailures = 0;
   /** The `eventData` of every `lock_created` the runtime sent. */
   readonly lockCreatedRequests: Record<string, unknown>[] = [];
   readonly queueCalls: RecordedQueueCall[] = [];
@@ -368,10 +370,22 @@ export class AppendOnlyWorld {
        * (a queued `lock_created`, or a claim refused with `TooEarlyError`)
        * with the tick `lt-<key>`, due `tickInMs` (default 5 s) after now.
        * A send to the lock tick queue is recorded in `lockTickSends` (and
-       * then queued as usual), or refused when `failArm` is set; each tick
-       * the runtime runs is recorded in `lockTickRuns`.
+       * then queued as usual), or refused when `failArm` is set (`true`
+       * for every send, a number for that many first sends); each tick the
+       * runtime runs is recorded in `lockTickRuns`, and hands on the slots
+       * `onTick` returns. With `untimed`, a waiting call is answered without
+       * a `retryAt` (its queued `lock_created`, and the 425 of a claim that
+       * still waits), as a World that runs ticks answers a call that sent
+       * `lockTicks: true`. With `everyAnswer`, every lock answer names the
+       * tick, not only a waiting one's.
        */
-      lockTicks?: { tickInMs?: number; failArm?: boolean };
+      lockTicks?: {
+        tickInMs?: number;
+        failArm?: boolean | number;
+        untimed?: boolean;
+        everyAnswer?: boolean;
+        onTick?: () => LockHandoff[];
+      };
       /**
        * Refuses a rate event in a batch before deciding it, reserving
        * nothing, when this returns a refusal: as the backend answers one it
@@ -737,6 +751,32 @@ export class AppendOnlyWorld {
    * and returns its handoffs; the caller runs it only once the fence accepted
    * the write.
    */
+  /**
+   * The `lockTick` a lock answer carries: a waiting call's (a committed
+   * `lock_created`), or, with `lockTicks.everyAnswer`, any lock event's.
+   */
+  lockTickOfAnswer(event: Event): { lockTick?: LockTickRef } {
+    if (!event.eventType.startsWith('lock_')) return {};
+    if (
+      event.eventType !== 'lock_created' &&
+      !this.options.lockTicks?.everyAnswer
+    ) {
+      return {};
+    }
+    const key =
+      (event.eventData as { key?: string } | undefined)?.key ??
+      (
+        this.events.find(
+          (e) =>
+            e.correlationId === event.correlationId &&
+            typeof (e.eventData as { key?: unknown } | undefined)?.key ===
+              'string'
+        )?.eventData as { key?: string } | undefined
+      )?.key;
+    const tick = key !== undefined ? this.lockTickFor(key) : undefined;
+    return tick ? { lockTick: tick } : {};
+  }
+
   /** The tick a World with `options.lockTicks` names for a waiter. */
   lockTickFor(key: string): LockTickRef | undefined {
     const ticks = this.options.lockTicks;
@@ -827,6 +867,12 @@ export class AppendOnlyWorld {
         Date.now()
       );
       const committed = lockStateEventData(call, preview.result);
+      if (
+        this.options.lockTicks?.untimed &&
+        committed.eventType === 'lock_created'
+      ) {
+        delete (committed.eventData as { retryAt?: unknown }).retryAt;
+      }
       return {
         event: {
           ...data,
@@ -892,7 +938,9 @@ export class AppendOnlyWorld {
           `${correlationId} is still waiting for a slot`,
           {
             retryAfter: Math.max(1, Math.ceil((retryAtMs - Date.now()) / 1000)),
-            retryAt: new Date(retryAtMs),
+            ...(!this.options.lockTicks?.untimed && {
+              retryAt: new Date(retryAtMs),
+            }),
             lockHandoffs: decision.handoffs,
             ...(this.lockTickFor(call.key) && {
               lockTick: this.lockTickFor(call.key),
@@ -1687,14 +1735,7 @@ export class AppendOnlyWorld {
           event: self.responseEvent(event),
           run: self.run,
           ...(lockHandoffs.length > 0 && { lockHandoffs }),
-          ...(event.eventType === 'lock_created' &&
-            self.lockTickFor(
-              (event as { eventData: { key: string } }).eventData.key
-            ) && {
-              lockTick: self.lockTickFor(
-                (event as { eventData: { key: string } }).eventData.key
-              ),
-            }),
+          ...self.lockTickOfAnswer(event),
           ...(data.eventType === 'run_started' && self.maxEvents !== undefined
             ? { maxEvents: self.maxEvents }
             : {}),
@@ -1875,7 +1916,12 @@ export class AppendOnlyWorld {
         }
         const options = opts as Record<string, unknown> | undefined;
         if (isLockTickQueueName(queueName)) {
-          if (self.options.lockTicks?.failArm) {
+          const failArm = self.options.lockTicks?.failArm;
+          if (
+            failArm === true ||
+            (typeof failArm === 'number' && self.lockTickArmFailures < failArm)
+          ) {
+            self.lockTickArmFailures++;
             throw new Error('queue unavailable');
           }
           const tick = message as { id: string; deploymentId: string };
@@ -1964,7 +2010,9 @@ export class AppendOnlyWorld {
         locks: {
           async tick(params: { id: string; deploymentId: string }) {
             self.lockTickRuns.push(params);
-            return { lockHandoffs: [] };
+            return {
+              lockHandoffs: self.options.lockTicks?.onTick?.() ?? [],
+            };
           },
         },
       }),
