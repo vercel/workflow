@@ -10,15 +10,15 @@ npm install @workflow/nest
 pnpm add @workflow/nest
 ```
 
-You also need to install the SWC packages required by NestJS's SWC builder. The Workflow SWC plugin has a build for `@swc/core` 1.15 and one for 1.16, and `npx @workflow/nest init` points `.swcrc` at the one that matches the installed version. These commands pin `@swc/core` to 1.15.x:
+You also need to install the SWC packages required by NestJS's SWC builder. The Workflow SWC plugin has a build for `@swc/core` 1.16 and one for 1.15, and `npx @workflow/nest init` points `.swcrc` at the one that matches the installed version. These commands pin `@swc/core` to 1.16.x:
 
 ```bash
-npm install -D @swc/cli @swc/core@~1.15.18
+npm install -D @swc/cli @swc/core@~1.16.30
 # or
-pnpm add -D @swc/cli @swc/core@~1.15.18
+pnpm add -D @swc/cli @swc/core@~1.16.30
 ```
 
-Moving `@swc/core` to 1.16 works too; run `npx @workflow/nest init --force` afterwards (a `prebuild` script running it does) so `.swcrc` switches to the 1.16 build. Don't upgrade past 1.16 (for example with `pnpm update --latest`, Dependabot or Renovate) until the plugin supports the next line; `npx @workflow/nest init` warns if the installed version isn't 1.15.x or 1.16.x.
+An app on `@swc/core` 1.15 works too. After moving between 1.15 and 1.16, run `npx @workflow/nest init --force` (a `prebuild` script running it does) so `.swcrc` switches to the matching build. Don't upgrade past 1.16 (for example with `pnpm update --latest`, Dependabot or Renovate) until the plugin supports the next line; `npx @workflow/nest init` warns if the installed version isn't 1.15.x or 1.16.x.
 
 <a id="quick-start"></a>
 

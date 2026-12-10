@@ -207,6 +207,37 @@ function moduleIdentityKey(file: string, moduleSpecifierRoot: string): string {
   return file.replace(/\\/g, '/');
 }
 
+/**
+ * Marks the generated steps bundle as side-effectful when the combined route
+ * imports it.
+ *
+ * The route only references the import through `void __steps_registered`,
+ * which esbuild treats as unused. The steps file is written under the app
+ * root, so a root `package.json` with `"sideEffects": false` would otherwise
+ * let esbuild drop the whole module, including the step registrations.
+ */
+function createStepRegistrationsSideEffectsPlugin(
+  stepsOutfile: string
+): esbuild.Plugin {
+  const stepsPath = resolve(stepsOutfile);
+  const stepsBasename = basename(stepsPath);
+  const escapedBasename = stepsBasename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return {
+    name: 'workflow-step-registrations-side-effects',
+    setup(build) {
+      build.onResolve(
+        { filter: new RegExp(`(^|[\\\\/])${escapedBasename}$`) },
+        (args) => {
+          if (resolve(args.resolveDir, args.path) !== stepsPath) {
+            return undefined;
+          }
+          return { path: stepsPath, sideEffects: true };
+        }
+      );
+    },
+  };
+}
+
 type CachedManifestTransform = {
   size: number;
   mtimeMs: number;
@@ -1916,6 +1947,7 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
           '@aws-sdk/credential-provider-web-identity',
           ...(this.config.externalPackages || []),
         ],
+        plugins: [createStepRegistrationsSideEffectsPlugin(stepsOutfile)],
         // Read by checkWorkflowCoreCopies().
         metafile: true,
       });

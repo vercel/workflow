@@ -7,7 +7,7 @@ packages:
 
 catalog:
   "@biomejs/biome": ^2.4.4
-  "@swc/core": 1.15.47
+  "@swc/core": 1.16.30
   "@types/json-schema": ^7.0.15
   "@types/node": 22.19.21
   "@vercel/functions": ^3.11.4
