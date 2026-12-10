@@ -936,19 +936,20 @@ export abstract class BaseBuilder {
     });
 
     const emittedImportIdentities = new Set<string>([builtInSteps]);
-    const importStatements: string[] = [];
-    // Serde-only files are imported as namespaces that the sentinel export
-    // references. The framework bundler consumes this file directly, and for
-    // a package with `"sideEffects": false` (AI SDK providers, for one) it
-    // drops a bare `import "pkg"`, taking the class registrations with it.
-    const serdeNamespaces: string[] = [];
+    const importStatements: string[] = [
+      `import ${JSON.stringify(builtInSteps)};`,
+    ];
+    // Step and serde files are imported as namespaces that the sentinel
+    // export references. The framework bundler consumes this file directly,
+    // and when the module sits under a `package.json` with
+    // `"sideEffects": false` (the app root, or a package such as an AI SDK
+    // provider) it drops a bare `import "./file"`, taking the step and class
+    // registrations with it.
+    const registrationNamespaces: string[] = [];
     const routeDir = dirname(outfile);
-    const addRegistrationImport = (specifier: string): void => {
-      importStatements.push(`import ${JSON.stringify(specifier)};`);
-    };
     const addRegistrationFileImport = (
       file: string,
-      { keepWithoutSideEffects }: { keepWithoutSideEffects: boolean }
+      namespacePrefix: '__wf_step_' | '__wf_serde_'
     ): void => {
       const identity = moduleIdentityKey(file, this.moduleSpecifierRoot);
       if (emittedImportIdentities.has(identity)) {
@@ -956,27 +957,24 @@ export abstract class BaseBuilder {
       }
       emittedImportIdentities.add(identity);
       const specifier = this.createRouteImportSpecifier(file, routeDir);
-      if (!keepWithoutSideEffects) {
-        addRegistrationImport(specifier);
-        return;
-      }
-      const namespace = `__wf_serde_${serdeNamespaces.length}`;
-      serdeNamespaces.push(namespace);
+      const namespace = `${namespacePrefix}${registrationNamespaces.length}`;
+      registrationNamespaces.push(namespace);
       importStatements.push(
         `import * as ${namespace} from ${JSON.stringify(specifier)};`
       );
     };
 
-    addRegistrationImport(builtInSteps);
     for (const file of stepFiles) {
-      addRegistrationFileImport(file, { keepWithoutSideEffects: false });
+      addRegistrationFileImport(file, '__wf_step_');
     }
     for (const file of serdeOnlyFiles) {
-      addRegistrationFileImport(file, { keepWithoutSideEffects: true });
+      addRegistrationFileImport(file, '__wf_serde_');
     }
 
     const stepsRegistered =
-      serdeNamespaces.length > 0 ? `[${serdeNamespaces.join(', ')}]` : 'true';
+      registrationNamespaces.length > 0
+        ? `[${registrationNamespaces.join(', ')}]`
+        : 'true';
     const output = `// biome-ignore-all lint: generated file
 /* eslint-disable */
 ${importStatements.join('\n')}
