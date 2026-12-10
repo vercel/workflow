@@ -18,7 +18,10 @@ DAG, width above the inline step limit so waves mix inline and dispatched
 steps, whose worker nodes bind a hook and await `hook.getConflict()` mid-fan-out;
 it needs no racing driver, only worker callbacks, and is the shape of a
 production runner whose single-writer logs failed to replay), plus a
-`hook-sleep` control that provides the calibration baseline. Any outcome
+`hook-sleep` control that provides the calibration baseline. Every other run
+is started with `allowSpeculativeDecisions`, so each scenario races both the
+default orchestrator and the one that runs ahead of its writes beside awaited
+hooks, background steps and sleeps and orders replay by `consumedThrough`. Any outcome
 other than `completed` fails the run, except `infra`, which means the harness
 could not reach the deployment.
 
@@ -60,7 +63,7 @@ The in-band fence refuses each overlap (logged as "keep being refused by the
 in-band fence"), so the run stays correct but slower: on a 4-core box,
 `hook-storm` took about 300s a run at spec 9 against 150s at spec 8, and the
 same two-run `step-storm` logged 60 refusals on world-local and none on
-world-postgres, whose named queue gates across processes.
+world-postgres, whose run delivery lease gates across processes.
 
 Scale is controlled entirely by `EVENT_LOG_RACE_REPRO_*` environment variables.
 Their defaults live only in [[packages/core/e2e/event-log-race-repro.test.ts|`event-log-race-repro.test.ts`]]; neither the CI

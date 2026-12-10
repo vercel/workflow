@@ -1,5 +1,15 @@
 # @workflow/web-shared
 
+## 5.6.3
+
+### Patch Changes
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+
+- [#5930](https://github.com/vercel/workflow/pull/5930) [`0e4ab31`](https://github.com/vercel/workflow/commit/0e4ab31e31e7b746c22489dcd30fa68242b4d6a3) Thanks [@gustavo-fior](https://github.com/gustavo-fior)! - Fix the clipped top border on the Resolve Hook and Wake Up Sleep buttons in the trace viewer's detail panel
+- Updated dependencies [[`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`558faa4`](https://github.com/vercel/workflow/commit/558faa47c82677d11910242173b777f13ced4b1b), [`61f0fcf`](https://github.com/vercel/workflow/commit/61f0fcf8db874ae968831c78397f93eb990978ae)]:
+  - @workflow/core@5.9.3
+
 ## 5.6.2
 
 ### Patch Changes

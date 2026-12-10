@@ -75,13 +75,15 @@ Read by the deployment calling `start()` from a workflow. A child already marked
 | [`WORKFLOW_REPLAY_TIMEOUT_MAX_RETRIES`](#workflow_replay_timeout_max_retries) | `3` | Replay timeouts before the run fails with `REPLAY_TIMEOUT` |
 | [`WORKFLOW_MAX_QUEUE_DELIVERIES`](#workflow_max_queue_deliveries) | `48` | Orchestrator delivery attempts before a run fails |
 | [`WORKFLOW_QUEUE_AUTH`](#workflow_queue_auth) | `on` | Local and loopback Worlds only: flow route accepts only the app's own deliveries |
-| [`WORKFLOW_MAX_EVENTS`](#workflow_max_events) | `25000` | Local World event limit and default `events.list()` page size |
+| [`WORKFLOW_MAX_EVENTS`](#workflow_max_events) | `25000`\* | Local World event limit and default `events.list()` page size |
 | [`WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES`](#workflow_replay_divergence_max_retries) | `3` | Recovery replays before replay divergence is recorded as corruption |
 | [`WORKFLOW_DEPLOYMENT_MISMATCH_MAX_RETRIES`](#workflow_deployment_mismatch_max_retries) | `3` | Re-routes to a run's pinned deployment before the run fails |
 | [`WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS`](#workflow_open_wait_clock_skew_ms) | `30000` ms | Clock-skew allowance when a pending wait decides whether the orchestrator runs ahead |
 | [`WORKFLOW_PRECONDITION_MAX_INPROCESS_RESTARTS`](#workflow_precondition_max_inprocess_restarts) | `3` | In-process replay restarts after a rejected event creation |
 | [`WORKFLOW_PRECONDITION_MAX_REINVOCATIONS`](#workflow_precondition_max_reinvocations) | `5` | Re-invocations per run after rejected event creations |
 | [`WORKFLOW_PRECONDITION_REINVOKE_DELAY_SECONDS`](#workflow_precondition_reinvoke_delay_seconds) | `2` s | Delay before such a re-invocation |
+
+\* This limit is removed when using the [QuickJS runtime](/docs/advanced/quickjs-runtime) with snapshotting.
 
 ### `WORKFLOW_REPLAY_TIMEOUT_MS`
 
@@ -139,7 +141,7 @@ Each refusal increments the OpenTelemetry counter `workflow.queue.delivery.refus
 
 ### `WORKFLOW_MAX_EVENTS`
 
-- Default: `25000`
+- Default: `25000`\*
 
 Positive-integer event limit reported by the Local World and enforced by the runtime as `MAX_EVENTS_EXCEEDED`. Invalid or non-positive values fall back to the default.
 
@@ -147,7 +149,7 @@ The Local and Postgres Worlds also use it as the maximum number of events return
 
 The Vercel World receives its event limit from the service; this environment variable does not override that service-owned value. See [Vercel World limits](/worlds/vercel#per-run-limits).
 
-Runs started on the QuickJS engine with snapshotting enabled (see [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold)) are exempt from this limit on the Local and Vercel Worlds. See [max-events-exceeded](/docs/errors/max-events-exceeded).
+\* This limit is removed when using the [QuickJS runtime](/docs/advanced/quickjs-runtime) with snapshotting (see [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold)) on the Local and Vercel Worlds.
 
 ### `WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES`
 
@@ -236,6 +238,7 @@ Unlike an in-process restart, which re-reads immediately, a re-invocation only h
 | [`WORKFLOW_OPTIMISTIC_BACKGROUND_START`](#workflow_optimistic_background_start) | unset | Starts background step bodies before `step_started` commits |
 | [`WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS`](#workflow_inline_step_deadline_margin_ms) | `60000` ms | When the orchestrator stops starting inline steps |
 | [`WORKFLOW_RUN_AHEAD_DEPTH`](#workflow_run_ahead_depth) | `10` | Unconfirmed inline step outcomes allowed at once |
+| [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`](#workflow_allow_speculative_decisions) | unset | `1` lets steps start ahead of their writes beside hooks, background steps and sleeps (recommended) |
 | [`WORKFLOW_RETAINED_VM`](#workflow_retained_vm) | enabled | Keeps the Node.js workflow VM alive across inline steps |
 | [`WORKFLOW_INLINE_OWNERSHIP_LEASE_SECONDS`](#workflow_inline_ownership_lease_seconds) | `860` s | How long an inline step's owner is assumed to still be running it |
 
@@ -315,7 +318,29 @@ the runtime ignores this setting.
 
 Maximum number of inline step outcomes that may be unconfirmed at once while the orchestrator runs ahead of its writes. Clamped to `0`-`16`; `0` disables run-ahead. Node.js VM engine only.
 
-When no other writer could change what the workflow does next (no awaited hook, no `AbortController`, no step running elsewhere, no wait due), an inline step's outcome reaches the workflow when its body returns, before its write commits. Writes still land in order.
+When no other writer could change what the workflow does next (no awaited hook, no `AbortController`, no step running elsewhere, no wait due), an inline step's outcome reaches the workflow when its body returns, before its write commits. Writes still land in order. A run that [allows speculative decisions](#workflow_allow_speculative_decisions) does this in those situations too.
+
+<Spec8Note>
+the orchestrator never runs ahead of its writes, and the runtime ignores this setting.
+</Spec8Note>
+
+### `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`
+
+- Default: unset
+
+Whether runs start steps ahead of their event writes while something else could still change what the workflow does next: a payload for a hook it awaits, an `AbortController` it holds, a step running in another invocation, or a sleep about to end.
+
+- `1`: every run this process starts allows it, unless `start()` was given `allowSpeculativeDecisions: false`. A run started elsewhere with no setting of its own follows the process that runs it, when it was started with an engine ([`runtime`](/docs/advanced/quickjs-runtime#choose-the-engine-per-run) or [`WORKFLOW_VM`](#workflow_vm)).
+- `0`: no run this process runs does, whatever it was started with.
+- Unset: only runs started with [`allowSpeculativeDecisions: true`](/docs/advanced/speculative-decisions).
+
+A run started with it on keeps one engine for its whole life: the `runtime` option of `start()`, else [`WORKFLOW_VM`](#workflow_vm) in the process that starts the run, else `node`. `WORKFLOW_VM` in the process that runs the workflow does not change it.
+
+<Callout type="info">
+A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.9.1. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.
+</Callout>
+
+Takes effect on the Local, Postgres and Vercel Worlds.
 
 <Spec8Note>
 the orchestrator never runs ahead of its writes, and the runtime ignores this setting.
@@ -617,9 +642,9 @@ Lowers the per-run event ceiling supplied by the World. A run whose event log re
 
 Clamp-down only: it never raises the World's limit, and it applies even when the World supplies none. With no World limit and no override, nothing is enforced.
 
-The Local and Vercel Worlds both supply a limit; the Local World defaults to 25,000 and is configurable with [`WORKFLOW_MAX_EVENTS`](/docs/configuration/worlds#workflow_max_events). The Vercel World's ceiling is documented under [Workflow run limits](https://vercel.com/docs/workflows/pricing#workflow-run-limits).
+The Local and Vercel Worlds both supply a limit; the Local World defaults to 25,000\* and is configurable with [`WORKFLOW_MAX_EVENTS`](/docs/configuration/worlds#workflow_max_events). The Vercel World's ceiling is documented under [Workflow run limits](https://vercel.com/docs/workflows/pricing#workflow-run-limits).
 
-QuickJS runs with snapshotting are exempt from the World's default limit, but this override still applies to them.
+\* This limit is removed when using the [QuickJS runtime](/docs/advanced/quickjs-runtime) with snapshotting, but this override still applies to those runs.
 
 ### `WORKFLOW_REPEATED_STEP_WARNING_THRESHOLD`
 

@@ -114,12 +114,16 @@ export interface RunLeases {
    * still held, leave its message on the row and complete, and the lease
    * would pass to a job that no longer exists, leaving the run nothing to
    * run. Returns whether the lease was handed over (`false` when `jobId` no
-   * longer owns it; the continuation is added either way).
+   * longer owns it, or when `workerId` is given and `jobId` is no longer
+   * locked by that worker; the continuation is added either way). The
+   * `workerId` fence keeps a delivery whose job was swept and redelivered
+   * under the same job id from handing its successor's lease away.
    */
   handoff(
     runId: string,
     jobId: string,
-    continuation: ContinuationJob
+    continuation: ContinuationJob,
+    workerId?: string
   ): Promise<boolean>;
   /**
    * Release the lease, re-adding as jobs what was left on it. When `workerId`
@@ -226,9 +230,12 @@ UPDATE ${LEASES_TABLE} AS leases SET wake = NULL, wake_resume = false
 FROM old WHERE leases.run_id = old.run_id
 RETURNING old.wake`;
 
-const transferSql = `UPDATE ${LEASES_TABLE}
+const transferSql = (
+  graphileSchema: string
+) => `UPDATE ${LEASES_TABLE} AS leases
 SET owner_job_id = $3::bigint, claimed_at = now()
-WHERE run_id = $1 AND owner_job_id = $2::bigint
+WHERE leases.run_id = $1 AND leases.owner_job_id = $2::bigint
+  AND ${heldByWorker(graphileSchema, 'leases', '$4')}
 RETURNING 1`;
 
 // The common release: nothing was left on the lease, so one statement does.
@@ -314,6 +321,7 @@ export function createRunLeases(
   const leaveQuery = leaveSql(graphileSchema);
   const fullQuery = fullSql(graphileSchema);
   const takeWakeQuery = takeWakeSql(graphileSchema);
+  const transferQuery = transferSql(graphileSchema);
   const releaseEmptyQuery = releaseEmptySql(graphileSchema);
   const releaseQuery = releaseSql(graphileSchema);
   const addJobQuery = addJobSql(graphileSchema);
@@ -383,7 +391,7 @@ export function createRunLeases(
         client.release();
       }
     },
-    async handoff(runId, jobId, continuation) {
+    async handoff(runId, jobId, continuation, workerId) {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -399,10 +407,11 @@ export function createRunLeases(
             continuation.jobKeyMode,
           ]
         );
-        const moved = await client.query(transferSql, [
+        const moved = await client.query(transferQuery, [
           runId,
           jobId,
           rows[0]!.id,
+          workerId ?? null,
         ]);
         await client.query('COMMIT');
         return Boolean(moved.rowCount);

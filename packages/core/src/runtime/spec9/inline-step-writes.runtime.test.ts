@@ -6,11 +6,12 @@ import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
 import { dehydrateStepReturnValue } from '../../serialization.js';
 import { setAttributes } from '../../set-attributes.js';
-import type { AppendOnlyWorld } from '../../test-support/append-only-world.js';
+import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import {
   creationsOf,
   dataOf,
   eventsOf,
+  ORCHESTRATOR_QUEUE,
   orchestratorMessagesOf,
   registerWorkflow,
   runResult,
@@ -376,7 +377,19 @@ describe.each([
     expect(stepMessagesOf(world)).toEqual([]);
   });
 
-  it('feeds an out-of-band event that landed below an inline outcome before the outcome', async () => {
+  // Where the app allows speculative decisions the orchestrator runs ahead
+  // beside an awaited hook: the step's outcome is made when the body
+  // returns, before the orchestrator can know of the payload, and every
+  // replay consumes the two in that order (`./consumption-order.ts`).
+  // Otherwise the outcome waits for its commit, and slot order decides.
+  it.each([
+    { speculative: false, winner: 'hook' },
+    { speculative: true, winner: 'step' },
+  ])('consumes an out-of-band event that landed below an inline outcome in the order every replay does (speculative decisions $speculative)', async ({
+    speculative,
+    winner,
+  }) => {
+    if (speculative) vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
     const { world, runId, start } = await setupOrchestratorRun(
       hookRaceWorkflow,
       [],
@@ -402,8 +415,7 @@ describe.each([
     await world.runUntilIdle();
 
     // The step outcome's write named the delivery's position, and its
-    // skipped-slot report carried the hook payload, which the workflow
-    // consumed first, as every later replay does.
+    // skipped-slot report carried the hook payload.
     const outcome = world.creates.find(
       (c) => c.event.eventType === 'step_completed'
     );
@@ -411,7 +423,26 @@ describe.each([
       inBand: true,
       eventCount: expect.any(Number),
     });
-    expect(await runResult(world)).toBe('hook');
+    expect(await runResult(world)).toBe(winner);
+    expect(calls.iw_gated).toBe(1);
+
+    // A cold replay of the committed log settles the race the same way.
+    const cold = new AppendOnlyWorld();
+    const run = await world.asWorld().runs.get(runId);
+    cold.seedLog(
+      { ...run, status: 'running' },
+      world.events.slice(
+        0,
+        world.events.findIndex((event) => event.eventType === 'run_completed')
+      )
+    );
+    setWorld(cold.asWorld());
+    await workflowEntrypoint(hookRaceWorkflow)(
+      new Request('https://example.test')
+    );
+    await cold.deliver(cold.enqueue(ORCHESTRATOR_QUEUE, { runId }));
+    await cold.runUntilIdle();
+    expect(await runResult(cold)).toBe(winner);
     expect(calls.iw_gated).toBe(1);
   });
 
