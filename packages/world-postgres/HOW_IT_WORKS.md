@@ -28,7 +28,7 @@ Real-time data streaming via **PostgreSQL LISTEN/NOTIFY**:
 - `pg_notify` triggers sent on writes to `workflow_event_chunk` topic
 - Subscribers receive notifications and fetch chunk data
 - ULID-based ordering ensures correct sequence
-- One long-lived dedicated `LISTEN` client, with an in-process EventEmitter for distributing events to multiple subscribers
+- One long-lived dedicated `LISTEN` client, opened by the first `streams.get()` (a World that never reads a stream opens none), with an in-process EventEmitter for distributing events to multiple subscribers
 
 ## Spec 9 runs
 

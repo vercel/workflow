@@ -230,6 +230,8 @@ describe('postgres streamer reader listener cleanup', () => {
       const stream = await streamer.streams.get('run_1', 'stream-cancel-early');
       const reader = stream.getReader();
       expect(listenerCount('stream-cancel-early')).toBe(1);
+      // The query starts once the LISTEN subscription is up.
+      await vi.waitFor(() => expect(resolveQuery).toBeTypeOf('function'));
       await reader.cancel();
       expect(listenerCount('stream-cancel-early')).toBe(0);
 
@@ -547,5 +549,118 @@ describe('postgres streamer listenChannel credentials', () => {
     ]);
     expect(lines.join('\n')).not.toContain('password authentication');
     await sub.close();
+  });
+});
+
+describe('postgres streamer LISTEN subscription', () => {
+  const defaultClient = vi.mocked(Client).getMockImplementation();
+  const eof = [
+    {
+      id: 'chnk_00000000000000000000000001',
+      eof: true,
+      data: Buffer.from([]),
+    },
+  ];
+  beforeEach(() => {
+    vi.mocked(Client).mockClear();
+  });
+  afterEach(() => {
+    vi.mocked(Client).mockReset();
+    if (defaultClient) vi.mocked(Client).mockImplementation(defaultClient);
+  });
+
+  it('opens no LISTEN client until the first read', async () => {
+    const streamer = createStreamer(
+      fakePool,
+      createFakeDrizzle(async () => eof)
+    );
+    try {
+      expect(Client).not.toHaveBeenCalled();
+      await Promise.all([
+        new Response(await streamer.streams.get('run_1', 'a')).text(),
+        new Response(await streamer.streams.get('run_1', 'b')).text(),
+      ]);
+      // Concurrent first reads share one subscription, and later reads keep it.
+      await new Response(await streamer.streams.get('run_1', 'c')).text();
+      expect(Client).toHaveBeenCalledTimes(1);
+    } finally {
+      await streamer.close();
+    }
+    expect(Client).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes without connecting when nothing was read', async () => {
+    const streamer = createStreamer(
+      fakePool,
+      createFakeDrizzle(async () => eof)
+    );
+    await streamer.close();
+    expect(Client).not.toHaveBeenCalled();
+  });
+
+  it('fails the read that needs a failed subscription, and lets the next read retry it', async () => {
+    const refused = Object.assign(new Error('too many connections'), {
+      code: '53300',
+    });
+    let failures = 1;
+    vi.mocked(Client).mockImplementation(function Client() {
+      return {
+        connect: vi.fn(async () => {
+          if (failures-- > 0) throw refused;
+        }),
+        query: vi.fn(async () => {}),
+        on: vi.fn(),
+        removeListener: vi.fn(),
+        end: vi.fn(async () => {}),
+      };
+    } as any);
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    const streamer = createStreamer(
+      fakePool,
+      createFakeDrizzle(async () => eof)
+    );
+    try {
+      const failed = await streamer.streams.get('run_1', 'a');
+      await expect(new Response(failed).text()).rejects.toBe(refused);
+
+      const retried = await streamer.streams.get('run_1', 'a');
+      await expect(new Response(retried).text()).resolves.toBe('');
+      expect(Client).toHaveBeenCalledTimes(2);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+      await streamer.close();
+    }
+  });
+
+  it('fails a read still subscribing when the streamer closes, and ends the client', async () => {
+    const connected = Promise.withResolvers<void>();
+    const end = vi.fn(async () => {});
+    vi.mocked(Client).mockImplementation(function Client() {
+      return {
+        connect: vi.fn(() => connected.promise),
+        query: vi.fn(async () => {}),
+        on: vi.fn(),
+        removeListener: vi.fn(),
+        end,
+      };
+    } as any);
+    const streamer = createStreamer(
+      fakePool,
+      createFakeDrizzle(async () => eof)
+    );
+    const pending = new Response(
+      await streamer.streams.get('run_1', 'a')
+    ).text();
+    const closing = streamer.close();
+    connected.resolve();
+    await closing;
+    await expect(pending).rejects.toThrow('streamer has been closed');
+    expect(end).toHaveBeenCalled();
+    await expect(streamer.streams.get('run_1', 'a')).rejects.toThrow(
+      'streamer has been closed'
+    );
   });
 });

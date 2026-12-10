@@ -294,7 +294,7 @@ This package uses PostgreSQL with the following components:
 
 - **Graphile Worker**: For queue processing and job management
 - **Drizzle ORM**: For database operations and schema management
-- **pg** (node-postgres): For PostgreSQL client connections. Drizzle and Graphile Worker share a `pg.Pool`, while LISTEN uses a dedicated `pg.Client` created from the same connection options.
+- **pg** (node-postgres): For PostgreSQL client connections. Drizzle and Graphile Worker share a `pg.Pool`, while stream reads LISTEN on a dedicated `pg.Client` created from the same connection options, which the first `streams.get()` opens.
 
 ### Quick setup with CLI
 
