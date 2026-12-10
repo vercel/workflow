@@ -1456,6 +1456,10 @@ A `hook_created` for a token another run holds is answered with a `hook_conflict
 
 `createHook({ token, experimental_force: true })` takes a token from another run. The World writes `hook_disposed{forceClaimedBy}` into the victim's log and records the victim on the new hook (`claimedFrom`). The World has no queue, so the claimer's runtime wakes the victim, whose `await hook` throws `HookForceClaimedError`. A claimer that dies before that wake repays it on every replay within 24 hours of the creation. A `resumeHook()` aimed at the old hook gets `HookForceClaimedError`, looks the token up again and follows it to the new owner, up to 3 times. A legacy victim with no recorded `workflowName` gets no wake and reads the disposal on its next invocation.
 
+#### Closing a hook
+
+`hook.close()` queues the same `hook_disposed` as `dispose()`, but the hook keeps delivering every `hook_received` that sits before that `hook_disposed` in the log. The drain ends only when the replay consumes the hook's own `hook_disposed`, never when the loaded log runs out: a resume can commit after the load and before the disposal write, and the write's skipped-slot report puts it below the disposal, so ending earlier would make the next replay disagree. Close versus dispose is decided by workflow code on every replay, so `hook_disposed` carries no marker. A closed hook whose awaiter waits for the disposal flags its queue item (`hasCloseAwaiter`, or the QuickJS `hook_dispose` op); the suspension that writes the `hook_disposed` then continues in place like an awaited `hook_created`, once per hook per delivery, keyed apart from that hook's `hook_created` continuation.
+
 #### Terminal hook disposal
 
 The end-of-run drain skips `hook_disposed` for non-retained hooks, since the terminal event releases them. It still writes one for a disposed hook with `tokenRetentionUntil` (releasing the retained token early) and for a disposed hook created before a later creation in the same drain (so that same-token registration does not conflict with this run's own hook). A system hook never created and with no abort request is not created at all.

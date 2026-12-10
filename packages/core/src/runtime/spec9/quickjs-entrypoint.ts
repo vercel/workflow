@@ -3485,6 +3485,7 @@ async function runQuickJSDelivery(
       if (
         dispatched.createdAttributeEvent ||
         dispatched.createdGetConflictHook ||
+        dispatched.createdClosedHookDisposal ||
         dispatched.createdHookConflict
       ) {
         pendingRequeueSignal = true;
