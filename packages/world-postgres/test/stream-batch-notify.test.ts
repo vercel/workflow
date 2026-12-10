@@ -45,7 +45,7 @@ describe('Postgres stream batch notifications', () => {
     await container.stop();
   });
 
-  test('a batch costs one NOTIFY and one range SELECT per listening process', async () => {
+  test('a batch costs one notifying statement and one range SELECT per listening process', async () => {
     await expect
       .poll(async () => {
         const result = await pool.query(
