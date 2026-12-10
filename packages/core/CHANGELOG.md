@@ -1,5 +1,112 @@
 # @workflow/core
 
+## 5.9.3
+
+### Patch Changes
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+
+- [#5927](https://github.com/vercel/workflow/pull/5927) [`558faa4`](https://github.com/vercel/workflow/commit/558faa47c82677d11910242173b777f13ced4b1b) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix QuickJS workflows slowing down per step as long runs grow
+
+- [#5925](https://github.com/vercel/workflow/pull/5925) [`61f0fcf`](https://github.com/vercel/workflow/commit/61f0fcf8db874ae968831c78397f93eb990978ae) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Make `Temporal.Now` inside workflow functions read the workflow's logical clock, like `Date`
+- Updated dependencies [[`bd78795`](https://github.com/vercel/workflow/commit/bd78795a9b93ef262c32111d2cca4b84794b2b2c), [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`c4ee415`](https://github.com/vercel/workflow/commit/c4ee4154a1bdf72a6e908c03abea0f529b6ff22d)]:
+  - @workflow/world-vercel@5.9.3
+  - @workflow/world-local@5.6.5
+
+## 5.9.2
+
+### Patch Changes
+
+- [#5877](https://github.com/vercel/workflow/pull/5877) [`c37705c`](https://github.com/vercel/workflow/commit/c37705c1bbf9e6362cb80c4ef7eda135d1677871) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Fix runs stuck in `running` when a redelivery finds an unfinished inline step close to the inline deadline
+
+- [#5875](https://github.com/vercel/workflow/pull/5875) [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f) Thanks [@simonechiarlo](https://github.com/simonechiarlo)! - Fix deliveries waking every millisecond while their run holds a `sleep()` more than about 24.8 days away
+
+- [#5911](https://github.com/vercel/workflow/pull/5911) [`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9) Thanks [@pranaygp](https://github.com/pranaygp)! - Embed a version marker that build tools can scan for (`@workflow/core/copy-marker`), and log an error when one process loads two versions of `@workflow/core`.
+
+- [#5819](https://github.com/vercel/workflow/pull/5819) [`8f96aba`](https://github.com/vercel/workflow/commit/8f96abac023112d1ecb1ba9298527874ca7847c2) Thanks [@Ultranmus](https://github.com/Ultranmus)! - Fix native `Temporal` step arguments discarding the retained workflow VM
+
+- [#5897](https://github.com/vercel/workflow/pull/5897) [`1a9fbef`](https://github.com/vercel/workflow/commit/1a9fbefacd6b1f916daba0aac4cc74745ab47bcd) Thanks [@Ultranmus](https://github.com/Ultranmus)! - Fix awaiting `returnValue` of a child run started with a start Hook, which polled instead of waiting on the child-run completion hook
+- Updated dependencies [[`30135a2`](https://github.com/vercel/workflow/commit/30135a2d6246487b0c7a703d058d5c2e82689bd9), [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f), [`877a569`](https://github.com/vercel/workflow/commit/877a569d7b48408ddd5867b0b772e4be1d394d1c)]:
+  - @workflow/world-vercel@5.9.2
+  - @workflow/utils@5.2.1
+  - @workflow/world-local@5.6.4
+  - @workflow/errors@5.2.4
+  - @workflow/world@5.4.4
+
+## 5.9.1
+
+### Patch Changes
+
+- [#5844](https://github.com/vercel/workflow/pull/5844) [`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix a failed step running a second time on Vercel when its `step_failed` was written in a batch with other events.
+
+- [#5857](https://github.com/vercel/workflow/pull/5857) [`5382eb3`](https://github.com/vercel/workflow/commit/5382eb33794c83aafd5fb1131aa88558b7167cf1) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Suggest checking for a missing stop condition first when a run nears the per-run event limit, before recommending QuickJS
+
+- [#5860](https://github.com/vercel/workflow/pull/5860) [`fc05517`](https://github.com/vercel/workflow/commit/fc055173b39b86a77cab82fbf417baa63af3f09c) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Log a warning when one step runs many times in a single run (100, 500 and 1000 times by default), the usual sign of a polling loop with no stop condition. Can be modified with `WORKFLOW_REPEATED_STEP_WARNING_THRESHOLD`.
+
+- [#5858](https://github.com/vercel/workflow/pull/5858) [`25afc6f`](https://github.com/vercel/workflow/commit/25afc6fd316f3a21fae45ad30137072ce2240e84) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Log a warning when steps with the same name run out of retries 10 times in one run, suggesting `FatalError` for errors that retrying won't fix and an idempotency check. Set `WORKFLOW_RETRY_EXHAUSTION_WARNING_THRESHOLD` to change the count, or `0` to turn the warning off.
+- Updated dependencies [[`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7), [`5190415`](https://github.com/vercel/workflow/commit/5190415ff7de30e1fe0b0aec65b7b790be044d8a), [`25e2b12`](https://github.com/vercel/workflow/commit/25e2b125f76f3f0e3d3c471a333f028f20f67569)]:
+  - @workflow/world@5.4.3
+  - @workflow/world-vercel@5.9.1
+  - @workflow/errors@5.2.3
+  - @workflow/world-local@5.6.3
+
+## 5.9.0
+
+### Minor Changes
+
+- [#5821](https://github.com/vercel/workflow/pull/5821) [`ea6b3f5`](https://github.com/vercel/workflow/commit/ea6b3f541e04e8bf0c7fad98202f89ddeb293caf) Thanks [@pranaygp](https://github.com/pranaygp)! - Hook retention and idempotent start settings are now stable. Renamed `start(workflow, args, { experimental_hook })` to `start(workflow, args, { hook })`, and Hook retention `experimental_minRetention` to `minRetention` on both `start({ hook })` and `createHook()`. The old names keep working as deprecated aliases; passing both names with different values throws.
+
+- [#5827](https://github.com/vercel/workflow/pull/5827) [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add a `runtime` option to `start()` that chooses the engine (`node` or `quickjs`) for a single run. It takes precedence over `WORKFLOW_VM` in the calling process.
+
+### Patch Changes
+
+- [#5572](https://github.com/vercel/workflow/pull/5572) [`e39b8a1`](https://github.com/vercel/workflow/commit/e39b8a1b59b060881a514a7d245f9cbc8c5e2604) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Keep the retained workflow VM when a step argument is an instance of a class with a custom `[WORKFLOW_SERIALIZE]` (for example an AI SDK model passed to a step), so agent loops no longer replay the whole event log once per iteration. For top-level step arguments the serializer now runs when the step is called, on every replay, rather than when the step input is written: the step receives the instance as it was at the call, and a serializer's side effects are seen identically by retained and cold replays. Instances nested inside other arguments, step receivers (`instance.someStep()`) and closure variables are serialized as before.
+
+- [#5827](https://github.com/vercel/workflow/pull/5827) [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Describe thrown non-error values with `util.inspect` (for example `{ status: 503 }` instead of `{"status":503}`), bounding their size and never running their own code.
+
+- [#5811](https://github.com/vercel/workflow/pull/5811) [`9a57d83`](https://github.com/vercel/workflow/commit/9a57d8397fdcd8af0225882efa13d44a6cfbc1a1) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix workflows that throw a promise, a thenable, or an error that cannot be serialized never recording their run failure
+
+- [#5794](https://github.com/vercel/workflow/pull/5794) [`2f9d021`](https://github.com/vercel/workflow/commit/2f9d021a29bc5af3937a219d4871170cc98b91b4) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Reduce repeated step executions runs using spec 9 (or above) during World unavailability
+
+- [#5843](https://github.com/vercel/workflow/pull/5843) [`2c74120`](https://github.com/vercel/workflow/commit/2c74120ecaf1f02b4f81d18c0e96627090728d22) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Reduce replay memory use for frozen state
+
+- [#5127](https://github.com/vercel/workflow/pull/5127) [`eb003f0`](https://github.com/vercel/workflow/commit/eb003f05bd3b9c7ef3904655802e5370e99e18e9) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Fix steps that throw a promise, a thenable, or an error that cannot be serialized never recording their retry or failure
+- Updated dependencies [[`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0)]:
+  - @workflow/utils@5.2.0
+  - @workflow/errors@5.2.2
+  - @workflow/world@5.4.2
+  - @workflow/world-local@5.6.2
+  - @workflow/world-vercel@5.9.0
+
+## 5.8.2
+
+### Patch Changes
+
+- [#5784](https://github.com/vercel/workflow/pull/5784) [`a80ddd1`](https://github.com/vercel/workflow/commit/a80ddd17a9f96b7c5628b69a9b795b2f197073d2) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Update `quickjs-wasi` to 3.7.1, so with `WORKFLOW_VM=quickjs` distinct doubles no longer collapse into one another and bigints outside int64 stay exact at workflow and step boundaries.
+- Updated dependencies [[`2a1f643`](https://github.com/vercel/workflow/commit/2a1f643cebeb42e81011453e4da3904f924549ef)]:
+  - @workflow/world-vercel@5.8.2
+
+## 5.8.1
+
+### Patch Changes
+
+- [#5682](https://github.com/vercel/workflow/pull/5682) [`a306cb1`](https://github.com/vercel/workflow/commit/a306cb1455e55e6407ca80e1bb06da5b983781b4) Thanks [@pranaygp](https://github.com/pranaygp)! - Decode a legacy unframed abort packet once per pause in the stream instead of once per chunk read.
+
+- [#5777](https://github.com/vercel/workflow/pull/5777) [`e6a08b6`](https://github.com/vercel/workflow/commit/e6a08b6bde4c28c218476952fbfcc93c0f2fb302) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Fix replay divergence when a force-claimed hook's rejection races an earlier step result
+
+- [#5699](https://github.com/vercel/workflow/pull/5699) [`294de1b`](https://github.com/vercel/workflow/commit/294de1bc328280b06e345378fae9788d9b44184d) Thanks [@ruiconti](https://github.com/ruiconti)! - Deliver events such as hook resumes to a run whose inline step is still running past the invocation's inline budget.
+
+- [#5756](https://github.com/vercel/workflow/pull/5756) [`67e7ebe`](https://github.com/vercel/workflow/commit/67e7ebed1c7a520354b40eeeda24fdb5c5e68aaf) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - `Run.returnValue` does not count a wait that failed with a transient World error toward `WORKFLOW_RETURN_VALUE_MAX_LONG_POLLS`.
+
+- [#5684](https://github.com/vercel/workflow/pull/5684) [`7a412ca`](https://github.com/vercel/workflow/commit/7a412cae8d575b56df23f1e3652c9432261bcc2f) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Retry transient World errors (timeouts, 5xx, 429) up to 10 times in a row while `run.returnValue` waits for a run, instead of rejecting on the first one.
+
+- [#5659](https://github.com/vercel/workflow/pull/5659) [`26cd490`](https://github.com/vercel/workflow/commit/26cd4906289854399168f476a0d545f329223d77) Thanks [@benpankow](https://github.com/benpankow)! - Run-ahead keeps going past an open `sleep()` that comes due more than `WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS` (at least 1 s) from now.
+- Updated dependencies [[`9da279d`](https://github.com/vercel/workflow/commit/9da279d38f37ff0e62f4d4e10c1b6ea4406eeb20), [`bce2bf8`](https://github.com/vercel/workflow/commit/bce2bf82e78de774bb9d9508a5ef78db6ea58b3a), [`26cd490`](https://github.com/vercel/workflow/commit/26cd4906289854399168f476a0d545f329223d77)]:
+  - @workflow/world-vercel@5.8.1
+  - @workflow/world@5.4.1
+  - @workflow/world-local@5.6.1
+  - @workflow/errors@5.2.1
+
 ## 5.8.0
 
 ### Minor Changes

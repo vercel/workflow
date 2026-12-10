@@ -1,6 +1,6 @@
 {
   "name": "@workflow/nuxt",
-  "version": "5.0.15",
+  "version": "5.0.21",
   "description": "Nuxt integration for Workflow SDK",
   "license": "Apache-2.0",
   "type": "module",
@@ -37,11 +37,19 @@
     "clean": "nuxi cleanup && rm -rf dist/"
   },
   "dependencies": {
-    "@nuxt/kit": "4.6.4",
     "@workflow/nitro": "workspace:*"
   },
+  "peerDependencies": {
+    "@nuxt/kit": "^3.0.0 || ^4.0.0 || ^5.0.0-0"
+  },
+  "peerDependenciesMeta": {
+    "@nuxt/kit": {
+      "optional": true
+    }
+  },
   "devDependencies": {
-    "@nuxt/module-builder": "1.0.3",
+    "@nuxt/kit": "4.6.4",
+    "@nuxt/module-builder": "1.0.4",
     "@nuxt/schema": "4.6.4",
     "@types/node": "catalog:",
     "@workflow/tsconfig": "workspace:*",

@@ -42,6 +42,95 @@ function toDigestInput(
   return new Uint8Array(data);
 }
 
+/** `Temporal.Now` functions that report the time zone rather than read the clock. */
+const TEMPORAL_NOW_TIME_ZONE_FUNCTIONS = new Set(['timeZoneId', 'timeZone']);
+
+/**
+ * Makes `Temporal.Now` read the same logical clock as `Date`, on engines whose
+ * realm has `Temporal` (Node 26 without a flag, older Node with
+ * `--harmony-temporal`). Each context gets its own `Temporal`, so the
+ * replacements are built from the context's classes and return values of that
+ * realm, and the host's `Temporal` is left untouched.
+ *
+ * `instant()` and the `*ISO()` functions derive from the logical clock. The
+ * time zone functions read no clock and keep returning the process time zone,
+ * which is also the zone `Date`'s local-time methods use. Any other function an
+ * engine ships, such as the calendar-taking `plainDateTime()` of the draft
+ * behind `--harmony-temporal` on Node 24, throws instead of reading the host
+ * clock.
+ */
+export function pinTemporalNow(g: typeof globalThis, now: () => number): void {
+  const Temporal = (g as unknown as { Temporal?: TemporalNamespace }).Temporal;
+  const Now = Temporal?.Now;
+  if (!Temporal || !Now) return;
+  const zoneOf = Now.timeZoneId ?? Now.timeZone;
+  const instant = () => Temporal.Instant.fromEpochMilliseconds(now());
+  const zoned = (timeZone?: unknown) =>
+    instant().toZonedDateTimeISO(
+      timeZone === undefined ? zoneOf?.call(Now) : timeZone
+    );
+  // Method syntax gives each function its spec name and makes it
+  // non-constructible, like the originals.
+  const pinned: Record<string, (...args: never[]) => unknown> = {
+    instant() {
+      return instant();
+    },
+    zonedDateTimeISO(timeZone?: unknown) {
+      return zoned(timeZone);
+    },
+    plainDateTimeISO(timeZone?: unknown) {
+      return zoned(timeZone).toPlainDateTime();
+    },
+    plainDateISO(timeZone?: unknown) {
+      return zoned(timeZone).toPlainDate();
+    },
+    plainTimeISO(timeZone?: unknown) {
+      return zoned(timeZone).toPlainTime();
+    },
+  };
+  for (const name of Object.getOwnPropertyNames(Now)) {
+    if (
+      TEMPORAL_NOW_TIME_ZONE_FUNCTIONS.has(name) ||
+      typeof Now[name] !== 'function'
+    ) {
+      continue;
+    }
+    const value =
+      pinned[name] ??
+      {
+        [name]() {
+          throw new WorkflowRuntimeError(
+            `\`Temporal.Now.${name}()\` is not available inside a workflow function. Use \`Temporal.Now.instant()\` or the \`Temporal.Now.*ISO()\` functions, which read the workflow's logical clock, or call it in a step function.`
+          );
+        },
+      }[name];
+    // Keeps the descriptor shape the spec gives these functions.
+    Object.defineProperty(Now, name, {
+      value,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+}
+
+/** The parts of a realm's `Temporal` that {@link pinTemporalNow} uses. */
+interface TemporalNamespace {
+  Instant: {
+    fromEpochMilliseconds(ms: number): {
+      toZonedDateTimeISO(timeZone: unknown): {
+        toPlainDateTime(): unknown;
+        toPlainDate(): unknown;
+        toPlainTime(): unknown;
+      };
+    };
+  };
+  Now: Record<string, unknown> & {
+    timeZoneId?: () => unknown;
+    timeZone?: () => unknown;
+  };
+}
+
 /**
  * Creates a Node.js `vm.Context` configured to be usable for
  * executing workflow logic in a deterministic environment.
@@ -81,6 +170,8 @@ export function createContext(options: CreateContextOptions) {
   // Preserve static methods
   Object.setPrototypeOf(g.Date, Date_);
   g.Date.now = () => fixedTimestamp;
+
+  pinTemporalNow(g, () => fixedTimestamp);
 
   // Deterministic `crypto` using Proxy to avoid mutating global objects
   const originalCrypto = globalThis.crypto;

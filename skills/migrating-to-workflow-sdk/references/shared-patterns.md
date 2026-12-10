@@ -8,7 +8,7 @@
 - `getWritable()` obtainable in workflow, but interact with stream only in step context
 - External side effects -> `getStepMetadata().stepId` as idempotency key
 - Child workflows -> `start()` called directly in the workflow; keep the returned `Run` and `await run.returnValue`
-- Duplicate-start protection -> `start(wf, args, { experimental_hook: { token } })`
+- Duplicate-start protection -> `start(wf, args, { hook: { token } })`
 - Searchable run metadata -> `setAttributes()` / `start(wf, args, { attributes })`
 - In-flight cancellation -> pass an `AbortSignal` into the step; cancel whole runs with `run.cancel()`
 
@@ -309,11 +309,11 @@ export async function POST(request: Request) {
 
   try {
     const run = await start(processOrder, [orderId], {
-      experimental_hook: {
+      hook: {
         token: `order:${orderId}`,
         // Omit to release the key when the run ends; set it to keep refusing
         // duplicates for a window (Trigger.dev idempotencyKeyTTL, Inngest's 24h).
-        experimental_minRetention: '24h',
+        minRetention: '24h',
       },
     });
     return Response.json({ runId: run.runId, duplicate: false });
@@ -325,9 +325,9 @@ export async function POST(request: Request) {
 ```
 
 - Exactly one run owns the token. A duplicate `start()` throws `HookConflictError` naming the owner and never becomes a run.
-- Without `experimental_minRetention`, the token is released when the run ends (like Temporal's default reuse policy after completion). With it, duplicates are refused until the retention passes (like `REJECT_DUPLICATE` for that window).
+- Without `minRetention`, the token is released when the run ends (like Temporal's default reuse policy after completion). With it, duplicates are refused until the retention passes (like `REJECT_DUPLICATE` for that window).
 - The owner can read payloads sent to the same token with `createHook({ token })` in the workflow, so a duplicate request can be routed to the running owner with `resumeHook(token, payload)` instead of being dropped.
-- To replace the current owner instead (Temporal `TERMINATE_EXISTING`, Inngest `singleton: { mode: 'cancel' }`), cancel the conflicting run with `await getRun(error.conflictingRunId).cancel()` and start again (a token with `experimental_minRetention` stays refused until the retention passes, even after cancellation). For a long-lived run that should hand its token to the newest run, start without `experimental_hook` and open `createHook({ token, experimental_force: true })` in the workflow: the previous owner's `await hook` rejects with `HookForceClaimedError`, and `resumeHook()` callers are routed to the new owner. A start Hook itself cannot force-claim.
+- To replace the current owner instead (Temporal `TERMINATE_EXISTING`, Inngest `singleton: { mode: 'cancel' }`), cancel the conflicting run with `await getRun(error.conflictingRunId).cancel()` and start again (a token with `minRetention` stays refused until the retention passes, even after cancellation). For a long-lived run that should hand its token to the newest run, start without `hook` and open `createHook({ token, experimental_force: true })` in the workflow: the previous owner's `await hook` rejects with `HookForceClaimedError`, and `resumeHook()` callers are routed to the new owner. A start Hook itself cannot force-claim.
 
 ## Run attributes (searchable metadata)
 

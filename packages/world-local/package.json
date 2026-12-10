@@ -1,6 +1,6 @@
 {
   "name": "@workflow/world-local",
-  "version": "5.6.0",
+  "version": "5.6.5",
   "description": "Local development World implementation for Workflow SDK",
   "type": "module",
   "main": "dist/index.js",
@@ -44,7 +44,7 @@
     "zod": "catalog:"
   },
   "devDependencies": {
-    "@opentelemetry/api": "1.9.0",
+    "@opentelemetry/api": "1.9.1",
     "@types/ms": "0.7.34",
     "@types/node": "catalog:",
     "@vercel/queue": "catalog:",

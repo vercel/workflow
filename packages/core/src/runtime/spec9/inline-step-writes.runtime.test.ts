@@ -6,11 +6,12 @@ import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
 import { dehydrateStepReturnValue } from '../../serialization.js';
 import { setAttributes } from '../../set-attributes.js';
-import type { AppendOnlyWorld } from '../../test-support/append-only-world.js';
+import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import {
   creationsOf,
   dataOf,
   eventsOf,
+  ORCHESTRATOR_QUEUE,
   orchestratorMessagesOf,
   registerWorkflow,
   runResult,
@@ -376,7 +377,19 @@ describe.each([
     expect(stepMessagesOf(world)).toEqual([]);
   });
 
-  it('feeds an out-of-band event that landed below an inline outcome before the outcome', async () => {
+  // Where the app allows speculative decisions the orchestrator runs ahead
+  // beside an awaited hook: the step's outcome is made when the body
+  // returns, before the orchestrator can know of the payload, and every
+  // replay consumes the two in that order (`./consumption-order.ts`).
+  // Otherwise the outcome waits for its commit, and slot order decides.
+  it.each([
+    { speculative: false, winner: 'hook' },
+    { speculative: true, winner: 'step' },
+  ])('consumes an out-of-band event that landed below an inline outcome in the order every replay does (speculative decisions $speculative)', async ({
+    speculative,
+    winner,
+  }) => {
+    if (speculative) vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
     const { world, runId, start } = await setupOrchestratorRun(
       hookRaceWorkflow,
       [],
@@ -402,8 +415,7 @@ describe.each([
     await world.runUntilIdle();
 
     // The step outcome's write named the delivery's position, and its
-    // skipped-slot report carried the hook payload, which the workflow
-    // consumed first, as every later replay does.
+    // skipped-slot report carried the hook payload.
     const outcome = world.creates.find(
       (c) => c.event.eventType === 'step_completed'
     );
@@ -411,7 +423,26 @@ describe.each([
       inBand: true,
       eventCount: expect.any(Number),
     });
-    expect(await runResult(world)).toBe('hook');
+    expect(await runResult(world)).toBe(winner);
+    expect(calls.iw_gated).toBe(1);
+
+    // A cold replay of the committed log settles the race the same way.
+    const cold = new AppendOnlyWorld();
+    const run = await world.asWorld().runs.get(runId);
+    cold.seedLog(
+      { ...run, status: 'running' },
+      world.events.slice(
+        0,
+        world.events.findIndex((event) => event.eventType === 'run_completed')
+      )
+    );
+    setWorld(cold.asWorld());
+    await workflowEntrypoint(hookRaceWorkflow)(
+      new Request('https://example.test')
+    );
+    await cold.deliver(cold.enqueue(ORCHESTRATOR_QUEUE, { runId }));
+    await cold.runUntilIdle();
+    expect(await runResult(cold)).toBe(winner);
     expect(calls.iw_gated).toBe(1);
   });
 
@@ -732,8 +763,9 @@ describe.each([
   );
 
   // A creation batch the World refuses after the batch before it committed
-  // and sent its steps: no step is sent before its creation committed, the
-  // steps sent are sent once, and the redelivery finishes the run.
+  // and sent its steps, with no time left to send it again: no step is sent
+  // before its creation committed, the steps sent are sent once, and the
+  // redelivery finishes the run.
   it(
     'redelivers a fan-out whose third creation batch failed after the second was sent',
     async () => {
@@ -763,6 +795,8 @@ describe.each([
       // Every step message names a step whose creation is in the log.
       const uncreated: string[] = [];
       const asWorld = world.asWorld();
+      // No time to send the failed batch again (`InBandWriteResendPolicy`).
+      asWorld.getRuntimeDeadline = async () => new Date();
       const queue = asWorld.queue.bind(asWorld);
       asWorld.queue = (async (...args: Parameters<typeof queue>) => {
         const stepId = (args[1] as { stepId?: string }).stepId;
@@ -811,6 +845,48 @@ describe.each([
       expect(calls.iw_a).toBeLessThanOrEqual(
         THREE_BATCH_FAN_OUT + getMaxInlineSteps()
       );
+    },
+    THREE_BATCH_FAN_OUT_TIMEOUT_MS
+  );
+
+  // The same failure with time left: the writer sends the batch again with
+  // the same fence count, the delivery finishes the run, and no step body
+  // runs twice.
+  it(
+    'finishes a fan-out in one delivery when its third creation batch fails once and is sent again',
+    async () => {
+      let current: AppendOnlyWorld | undefined;
+      let refused = false;
+      const { world, start } = await setupOrchestratorRun(
+        fanOutWorkflow,
+        [THREE_BATCH_FAN_OUT],
+        {
+          async beforeCreate(_data, _params, source) {
+            if (
+              refused ||
+              !source?.batch ||
+              (current?.batches.length ?? 0) < 3
+            ) {
+              return;
+            }
+            refused = true;
+            throw new WorkflowWorldError('unavailable', { status: 503 });
+          },
+        },
+        engine
+      );
+      current = world;
+      vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+
+      await world.deliver(start);
+      expect(refused).toBe(true);
+      await world.runUntilIdle(4 * THREE_BATCH_FAN_OUT);
+
+      expect(await runResult(world)).toBe(THREE_BATCH_FAN_OUT);
+      const created = creationsOf(world).map((event) => event.correlationId);
+      expect(created).toHaveLength(THREE_BATCH_FAN_OUT);
+      expect(new Set(created).size).toBe(THREE_BATCH_FAN_OUT);
+      expect(calls.iw_a).toBe(THREE_BATCH_FAN_OUT);
     },
     THREE_BATCH_FAN_OUT_TIMEOUT_MS
   );

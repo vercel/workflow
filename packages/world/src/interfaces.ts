@@ -459,7 +459,10 @@ export interface Storage {
    *   `correlationId` too, so a step's outcome never commits behind its
    *   refused creation. The runtime relies on this to let one batch carry
    *   several writes for one step. A World without `createBatch` meets it
-   *   trivially.
+   *   trivially. A World that also orders an in-band batch at outcomes
+   *   declares `WorldCapabilities.batchOutcomeBarrier`; the runtime sends
+   *   writes of different steps that depend on each other in one batch only
+   *   to a World that does.
    */
   events: {
     /**
@@ -727,7 +730,7 @@ export interface WorldCapabilities {
   invoke?: boolean;
 
   /**
-   * Supports `experimental_minRetention` for Hooks. Missing or inactive means
+   * Supports `minRetention` for Hooks. Missing or inactive means
    * the runtime rejects retained Hooks before registration.
    */
   hookRetention?: {
@@ -735,14 +738,14 @@ export interface WorldCapabilities {
   };
 
   /**
-   * Admits `start({ experimental_hook })`: `events.create` creates the start Hook
+   * Admits `start({ hook })`: `events.create` creates the start Hook
    * `startHookId(runId)` for `eventData.startHook.token` atomically with
    * creating the run on `run_created` and on a resilient `run_started`
    * (resumable at once, even while the run is pending), makes one immutable
    * accept-or-reject decision per candidate `runId`, and refuses a duplicate
    * with `HookConflictError` naming the owner. The full contract is in
    * `start-hook.ts`; `test-support/atomic-start-hook-conformance.ts` checks
-   * it. Missing or inactive means `start({ experimental_hook })` fails before it publishes
+   * it. Missing or inactive means `start({ hook })` fails before it publishes
    * anything. A start that also sets a retention requires `hookRetention`.
    *
    * Like every capability, this describes the complete World: a World whose
@@ -826,6 +829,44 @@ export interface WorldCapabilities {
   inBandFence?: boolean;
 
   /**
+   * The World stores `consumedThrough` of an in-band write
+   * (`CreateEventParams.consumedThrough`, and per item of a batch) on the
+   * event and returns it unchanged on every path that returns the event: the
+   * write's answer, its skipped-slot report, a list page, and
+   * `events.subscribe`. It requires {@link inBandFence}.
+   *
+   * With it a run that allows speculative decisions
+   * (`start({ allowSpeculativeDecisions })`, or
+   * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`) runs ahead while another writer
+   * could still change its path (a payload for an awaited hook, a step in
+   * another invocation), because a replay can then consume that writer's
+   * event where the live run did. Without it such a run waits for its
+   * writes there, like any other.
+   */
+  consumedThrough?: boolean;
+
+  /**
+   * The World's in-band `events.createBatch` is ordered at outcomes: once it
+   * refuses an item that is an outcome
+   * (`IN_BAND_BATCH_OUTCOME_EVENT_TYPES`: `step_completed`, `step_failed`,
+   * `step_retrying`, `wait_completed`, `rate_acquired`), it refuses every
+   * later item of the batch, whatever its `correlationId`, and writes none
+   * of them. A batch that fails as a whole after committing some items must
+   * have committed nothing above an outcome it did not commit. It requires
+   * {@link inBandFence}.
+   *
+   * While it runs ahead of its writes, the runtime decides a step from the
+   * outcome of the one before, with that outcome's write still in flight.
+   * With this capability both go out in one batch. A later step's start
+   * above an outcome the log lacks is a log no replay can consume, so
+   * without the capability the runtime sends each run-ahead write in a
+   * request of its own, behind the answer of the one before. Per-entity
+   * ordering (see `Storage.events`) does not cover it: the two events belong
+   * to different steps.
+   */
+  batchOutcomeBarrier?: boolean;
+
+  /**
    * The World reserves rate limit slots for `experimental_rateLimit()`, and
    * so may mint runs at `SPEC_VERSION_RATE_LIMITS` (pass it to
    * `mintedSpecVersion`, which then creates spec 10 runs by default). It
@@ -876,9 +917,10 @@ export interface WorldCapabilities {
    * `rate-batch-deferred` or `rate-decision-failed` (503) had nothing
    * committed, and the runtime sends it again; a slot the World reserved for
    * it before failing is wasted, never admitted twice. The runtime sends
-   * a rate limit call's write in the same batch as the speculative step
-   * outcomes queued before it, which saves the call a round trip, and the
-   * writes of calls made at once in one batch. Requires {@link rateLimits}.
+   * the writes of calls made at once in one batch. To a World that also
+   * declares {@link batchOutcomeBarrier}, it sends a call's write in the
+   * same batch as the speculative step outcomes queued before it, which
+   * saves the call a round trip. Requires {@link rateLimits}.
    */
   rateEventsInBatch?: boolean;
 
