@@ -163,6 +163,30 @@ describe('run_cancelled cancelReason', () => {
   });
 });
 
+describe('lock_created lockTicks', () => {
+  const lockCreated = (eventData: Record<string, unknown>) =>
+    EventSchema.safeParse({
+      eventType: 'lock_created',
+      runId: 'wrun_00000000000000000000000000',
+      eventId: 'evnt_00000000000000000000000000',
+      correlationId: 'lock_00000000000000000000000000',
+      createdAt: new Date().toISOString(),
+      specVersion: 11,
+      eventData: { key: 'k', concurrency: 1, leaseTtlMs: 60_000, ...eventData },
+    });
+
+  it('is optional, and kept when set', () => {
+    expect(lockCreated({}).success).toBe(true);
+    const parsed = lockCreated({ lockTicks: true });
+    expect(parsed.success).toBe(true);
+    expect(
+      (parsed.data as { eventData: { lockTicks?: boolean } }).eventData
+        .lockTicks
+    ).toBe(true);
+    expect(lockCreated({ lockTicks: 'yes' }).success).toBe(false);
+  });
+});
+
 describe('lock_failed reason', () => {
   const lockFailed = (eventData: Record<string, unknown>) =>
     EventSchema.safeParse({

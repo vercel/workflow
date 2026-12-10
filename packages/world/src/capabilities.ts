@@ -36,6 +36,7 @@ export const WorldCapabilitiesSchema = z
     rateLimits: flag,
     rateEventsInBatch: flag,
     locks: flag,
+    lockTicks: flag,
     hookResumeDedup: flag,
     resolvedHookResume: flag,
     hookForceClaim: flag,
