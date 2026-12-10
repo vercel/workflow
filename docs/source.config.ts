@@ -44,16 +44,16 @@ export const v5docs = defineDocs({
   },
 });
 
-// Release-pinned docs written by scripts/sync-versioned-docs.mjs before a
-// build: content/versions/<id>/docs/** for each earlier minor (`v5.8`, ...) and,
-// on production, `canary` for the unreleased docs on main. Served at
-// /<id>/docs/*. Empty (only .gitkeep) until the sync script runs.
-export const pinnedDocs = defineDocs({
-  dir: 'content/versions',
+// Canary docs: on production, scripts/sync-release-docs.mjs pins /docs to the
+// latest published release and moves the working tree's docs (unreleased, from
+// main) to content/canary/docs/**. Served at /canary/docs/*. Empty (only
+// .gitkeep) everywhere else, where /docs already renders the working tree.
+export const canaryDocs = defineDocs({
+  dir: 'content/canary',
   docs: {
     // Page bodies load on first request, so none of these pages are
-    // prerendered. They are still compiled at build time: each pinned version
-    // adds roughly a docs tree's worth of MDX to the build.
+    // prerendered. They are still compiled at build time, which adds one docs
+    // tree's worth of MDX to a production build.
     async: true,
     schema: docsSchema,
     postprocess: {

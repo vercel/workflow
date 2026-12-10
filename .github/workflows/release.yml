@@ -124,6 +124,17 @@ jobs:
         if: ${{ !cancelled() && steps.mode.outcome == 'success' }}
         run: node scripts/check-published.mjs
 
+      # Production docs render the `latest` npm release, not `main` (see
+      # docs/scripts/sync-release-docs.mjs). The production deployment of this
+      # commit started before the publish above finished, so it still shows the
+      # previous release: deploy the docs again now that the new one is on npm.
+      # Only `main` moves `latest`. Skipped until the secret is configured.
+      - name: Redeploy docs on the new release
+        if: steps.publish.outputs.published == 'true' && github.ref_name == 'main' && env.DOCS_DEPLOY_HOOK_URL != ''
+        env:
+          DOCS_DEPLOY_HOOK_URL: ${{ secrets.DOCS_DEPLOY_HOOK_URL }}
+        run: curl --fail --silent --show-error --request POST "$DOCS_DEPLOY_HOOK_URL"
+
       - name: Create GitHub Release
         if: steps.publish.outputs.published == 'true'
         env:

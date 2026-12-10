@@ -7,10 +7,10 @@
     "node": "24.x"
   },
   "scripts": {
-    "build": "node ./scripts/sync-versioned-docs.mjs && next build",
+    "build": "node ./scripts/sync-release-docs.mjs && next build",
     "dev": "next dev --turbo",
     "start": "next start",
-    "sync:versions": "node ./scripts/sync-versioned-docs.mjs",
+    "sync:release-docs": "node ./scripts/sync-release-docs.mjs",
     "postinstall": "fumadocs-mdx",
     "lint": "biome check",
     "lint:links": "bun ./scripts/lint.ts",

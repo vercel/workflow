@@ -2,8 +2,13 @@ import { IconWorkflow } from '@vercel/geistdocs/assets/icons/icon-workflow';
 import { GeistdocsDocsLayout as PackageDocsLayout } from '@vercel/geistdocs/layout';
 import { GeistdocsVersionSelect } from '@vercel/geistdocs/versions';
 import type { ComponentProps, ReactNode } from 'react';
+import {
+  CANARY_ROUTE_PREFIX,
+  CANARY_VERSION_ID,
+  docsReleaseVersion,
+  hasCanaryDocs,
+} from '@/lib/geistdocs/canary-docs';
 import { config } from '@/lib/geistdocs/config';
-import { getPinnedVersions } from '@/lib/geistdocs/pinned-versions';
 import { getVersionSwitchPaths } from '@/lib/geistdocs/version-switch-paths';
 
 type DocsTree = ComponentProps<typeof PackageDocsLayout>['tree'];
@@ -133,25 +138,34 @@ const addSidebarBadgesToTree = (tree: DocsTree): DocsTree => ({
 type VersionsConfig = NonNullable<typeof config.versions>;
 
 /**
- * The configured versions (latest, maintenance) plus the release-pinned ones
- * synced at build time, listed between them: canary, then each earlier minor
- * of the latest major, newest first.
+ * The configured versions (latest, maintenance), following the nextjs.org
+ * switcher: one entry per major, with the latest naming the exact release it
+ * describes, plus Canary for the unreleased docs when `/docs` is pinned to a
+ * release. Minors and patches get no entry of their own.
  */
-const withPinnedVersions = (
+const withReleaseVersions = (
   versions: VersionsConfig,
   lang: string
 ): VersionsConfig => {
   const [latest, ...rest] = versions.items;
-  const pinned = getPinnedVersions(lang).map((version) => ({
-    id: version.id,
-    label: version.label,
-    description: version.description,
-    routePrefix: version.routePrefix,
-    icon: <IconWorkflow size={20} />,
-  }));
+  if (!latest || !hasCanaryDocs(lang)) {
+    return versions;
+  }
   return {
     ...versions,
-    items: latest ? [latest, ...pinned, ...rest] : pinned,
+    items: [
+      docsReleaseVersion
+        ? { ...latest, description: `Workflow ${docsReleaseVersion}` }
+        : latest,
+      {
+        id: CANARY_VERSION_ID,
+        label: 'Canary',
+        description: 'Unreleased docs from main',
+        routePrefix: CANARY_ROUTE_PREFIX,
+        icon: <IconWorkflow size={20} />,
+      },
+      ...rest,
+    ],
   };
 };
 
@@ -186,7 +200,7 @@ export const DocsLayout = ({
         <GeistdocsVersionSelect
           current={currentVersion}
           paths={getVersionSwitchPaths(lang)}
-          versions={withPinnedVersions(config.versions, lang)}
+          versions={withReleaseVersions(config.versions, lang)}
         />
       ) : null
     }

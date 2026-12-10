@@ -35,6 +35,6 @@ _pagefind/
 
 .env*.local
 
-# Release-pinned docs, written by scripts/sync-versioned-docs.mjs
-content/versions/*
-!content/versions/.gitkeep
+# Unreleased docs served at /canary/docs, written by scripts/sync-release-docs.mjs
+content/canary/*
+!content/canary/.gitkeep

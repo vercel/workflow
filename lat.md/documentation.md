@@ -20,17 +20,20 @@ Package READMEs and public SDK documentation must describe their audience and cu
 
 ## Release-pinned docs
 
-Production docs describe what is published on npm, not what is on `main`. Before `next build`, [[docs/scripts/sync-versioned-docs.mjs|`docs/scripts/sync-versioned-docs.mjs`]] fetches the published `workflow` tarballs (whose `docs/` is `docs/content/docs/v<major>` at release time, copied by `prepack`) and writes:
+Production docs describe what is published on npm, not what is on `main`, the way nextjs.org builds its docs. There is one copy of the docs per major (`/docs`, `/v4/docs`) plus `/canary/docs`; minors and patches get no copy of their own.
 
-- On production (`WORKFLOW_DOCS_CHANNEL=release`, the default when `VERCEL_ENV=production`): `docs/content/docs/v<major>` and `docs/content/worlds/v<major>` are replaced with the `latest` release, so `/docs` and `/worlds` never race ahead of a release. The working tree's docs move to `docs/content/versions/canary`, served at `/canary/docs`.
-- Everywhere (production, previews, local `pnpm build`): the newest patch of every earlier minor of the latest major goes to `docs/content/versions/v<major>.<minor>`, served at `/v<major>.<minor>/docs` (`WORKFLOW_DOCS_ARCHIVED_MINORS` caps how many).
-- Previews and local builds (`WORKFLOW_DOCS_CHANNEL=main`) keep the working tree at `/docs`, so a PR preview shows the change under review.
+Before `next build`, [[docs/scripts/sync-release-docs.mjs|`docs/scripts/sync-release-docs.mjs`]] picks a channel from `WORKFLOW_DOCS_CHANNEL`:
+
+- `release` (the default when `VERCEL_ENV=production`): it fetches the `latest` `workflow` tarball from npm, whose `docs/` is `docs/content/docs/v<major>` at release time (copied by `prepack`), and replaces `docs/content/docs/v<major>` and `docs/content/worlds/v<major>` with it, so `/docs` and `/worlds` never race ahead of a release. The working tree's docs move to `docs/content/canary/docs`, served at `/canary/docs`, and the release's version is written to [[docs/lib/geistdocs/docs-release.json|`docs/lib/geistdocs/docs-release.json`]] for the version switcher. The build fails if npm cannot be reached.
+- `main` (the default everywhere else): `/docs` renders the working tree, so a PR preview shows the change under review. Nothing is fetched and `/canary/docs` answers 404. To see the release channel on a preview or locally, set `WORKFLOW_DOCS_CHANNEL=release` (locally also pass `--allow-overwrite`, since it rewrites tracked files).
+
+The production deployment of a release commit builds before that release is on npm, so the Release workflow ([[.github/workflows/release.yml|`.github/workflows/release.yml`]]) calls the docs project's deploy hook (`DOCS_DEPLOY_HOOK_URL` secret) after publishing from `main`. Without the secret, `/docs` picks up a release on the next push to `main`.
 
 A docs fix for released behavior reaches `/docs` with the next release. Until then it is visible at `/canary/docs`; to publish it sooner, redeploy production with `WORKFLOW_DOCS_CHANNEL=main`.
 
-`docs/content/versions/` is generated and gitignored. Its pages render through [[docs/lib/geistdocs/pinned-versions.ts|`docs/lib/geistdocs/pinned-versions.ts`]] on first request (none are prerendered), are `noindex` with the canonical pointing at the current page, and stay out of search, `llms.txt` and the sitemap. Agents get the version-matched docs from `node_modules/workflow/docs` instead.
+`docs/content/canary/` is generated and gitignored. Its pages render through [[docs/lib/geistdocs/canary-docs.ts|`docs/lib/geistdocs/canary-docs.ts`]] on first request (none are prerendered), are `noindex` with the canonical pointing at the released page, and stay out of search, `llms.txt` and the sitemap. The collection uses fumadocs-mdx `async` mode, so the canary tree is still compiled at build time: a production build compiles one more docs tree than a preview.
 
-The collection uses fumadocs-mdx `async` mode, so every pinned version is still compiled at build time and the build grows with each minor (about 6 seconds of compile time per version, measured with nine minors plus canary). Lower `WORKFLOW_DOCS_ARCHIVED_MINORS` if the build gets too slow. fumadocs-mdx `dynamic` mode, which compiles on request, would remove that cost, but its generated module is broken in 14.0.4 (fixed in 14.3, which needs a newer fumadocs-core).
+The docs of an earlier minor are not on the site. They ship in that release's npm package (`node_modules/workflow/docs`), which is what agents read, and `/changelog` lists what each release changed.
 
 ## SWC plugin
 

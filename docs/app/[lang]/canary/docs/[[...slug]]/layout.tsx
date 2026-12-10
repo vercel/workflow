@@ -1,10 +1,11 @@
 import { notFound } from 'next/navigation';
+import { CanaryBanner } from '@/components/geistdocs/canary-banner';
 import { DocsLayout } from '@/components/geistdocs/docs-layout';
-import { PinnedVersionBanner } from '@/components/geistdocs/pinned-version-banner';
 import {
-  getPinnedDocsTree,
-  getPinnedVersion,
-} from '@/lib/geistdocs/pinned-versions';
+  CANARY_VERSION_ID,
+  getCanaryDocsTree,
+  hasCanaryDocs,
+} from '@/lib/geistdocs/canary-docs';
 import { geistdocsSource } from '@/lib/geistdocs/source';
 
 // This layout lives inside `[[...slug]]` rather than next to it so that
@@ -13,10 +14,10 @@ import { geistdocsSource } from '@/lib/geistdocs/source';
 const Layout = async ({
   children,
   params,
-}: LayoutProps<'/[lang]/[version]/docs/[[...slug]]'>) => {
-  const { lang, slug, version: versionId } = await params;
-  const version = getPinnedVersion(versionId, lang);
-  if (!version) {
+}: LayoutProps<'/[lang]/canary/docs/[[...slug]]'>) => {
+  const { lang, slug } = await params;
+  // No canary docs when `/docs` already renders the working tree.
+  if (!hasCanaryDocs(lang)) {
     notFound();
   }
 
@@ -29,12 +30,12 @@ const Layout = async ({
 
   return (
     <div className="bg-background-200">
-      <PinnedVersionBanner latestHref={latestHref} version={version} />
+      <CanaryBanner latestHref={latestHref} />
       <DocsLayout
         activeSlug={slug}
-        currentVersion={version.id}
+        currentVersion={CANARY_VERSION_ID}
         lang={lang}
-        tree={getPinnedDocsTree(lang, version.id)}
+        tree={getCanaryDocsTree(lang)}
       >
         {children}
       </DocsLayout>
