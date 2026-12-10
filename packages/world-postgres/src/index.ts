@@ -191,6 +191,9 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     // An in-band write's `consumedThrough` is a column of its event row
     // (migration 0036), set by the fenced insert and read back with the row.
     consumedThrough: true,
+    // `runs.list({ attributes })`: a containment match on the runs table's
+    // `attributes` column, served by its GIN index (migration 0037).
+    runAttributeFilter: true,
     // `experimental_rateLimit()`: each key's next free slot is a row of
     // `workflow_rate_limits`, reserved under its lock in the fenced
     // `rate_created` write's transaction (see `reserveRateSlot` in

@@ -14,6 +14,7 @@ import type {
 import {
   applyAttributeChanges,
   DeleteRunsDataRequestSchema,
+  hasRunAttributeFilter,
   isTerminalWorkflowRunStatus,
   validateAttributeChanges,
 } from '@workflow/world';
@@ -67,6 +68,20 @@ export interface LocalRunsStorage {
     options?: { allowReservedAttributes?: boolean }
   ): Promise<ExperimentalSetAttributesResult>;
   deleteDataMany: NonNullable<Storage['runs']['deleteDataMany']>;
+}
+
+/**
+ * `runs.list`'s attribute filter: one lookup per key on
+ * `run_attributes_by_value`, ANDed.
+ */
+function attributeClauses(
+  attributes: Record<string, string> | undefined
+): { sql: string; params: string[] }[] {
+  if (!hasRunAttributeFilter(attributes)) return [];
+  return Object.entries(attributes).map(([key, value]) => ({
+    sql: 'run_id IN (SELECT run_id FROM run_attributes WHERE key = ? AND value = ?)',
+    params: [key, value],
+  }));
 }
 
 export function createRunsStorage(
@@ -174,6 +189,10 @@ export function createRunsStorage(
         }
         clauses.push(`status IN (${statuses.map(() => '?').join(', ')})`);
         values.push(...statuses);
+      }
+      for (const clause of attributeClauses(params?.attributes)) {
+        clauses.push(clause.sql);
+        values.push(...clause.params);
       }
       const cursor = entityCursorClause(
         params?.pagination?.cursor,

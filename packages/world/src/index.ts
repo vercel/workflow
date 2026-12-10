@@ -165,6 +165,7 @@ export {
   DeleteRunDataResultSchema,
   DeleteRunsDataRequestSchema,
   DeleteRunsDataResultSchema,
+  hasRunAttributeFilter,
   isTerminalWorkflowRunStatus,
   TERMINAL_WORKFLOW_RUN_STATUSES,
   TerminalWorkflowRunStatusSchema,

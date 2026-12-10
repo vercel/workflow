@@ -2,6 +2,7 @@ import {
   EntityConflictError,
   HookNotFoundError,
   RunExpiredError,
+  WorkflowWorldError,
 } from '@workflow/errors';
 import { SPEC_VERSION_SINGLE_ORCHESTRATOR } from '@workflow/world';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -49,6 +50,21 @@ describe('sim store', () => {
 
   beforeEach(() => {
     ({ store, tick } = setup());
+  });
+
+  it('refuses a runs.list attribute filter it cannot apply', async () => {
+    await createRun(store, RUN);
+    const error = await store.runs
+      .list({ attributes: { order: '7' } })
+      .catch((e: unknown) => e);
+    expect(WorkflowWorldError.is(error)).toBe(true);
+    expect(error).toMatchObject({
+      code: 'INVALID_ARGUMENT',
+      field: 'attributes',
+    });
+    // An empty filter is no filter.
+    const page = await store.runs.list({ attributes: {} });
+    expect(page.data.map((r) => r.runId)).toEqual([RUN]);
   });
 
   it('materializes the run entity from run lifecycle events', async () => {

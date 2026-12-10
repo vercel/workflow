@@ -146,6 +146,9 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
     // An in-band write's `consumedThrough` is stored on its event, so a
     // replay consumes the log in the order the live run did.
     consumedThrough: true,
+    // `runs.list({ attributes })`: the `run_attributes` table, written in
+    // the same transaction as the run.
+    runAttributeFilter: true,
     // `experimental_rateLimit()`: each key's next free slot is a row of the
     // database, reserved in the `rate_created` write's transaction.
     rateLimits: true,
@@ -286,6 +289,7 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
             'start_hook_rejections',
             'stream_chunks',
             'snapshots',
+            'run_attributes',
             'runs',
           ]) {
             db.run(`DELETE FROM ${table}`);
@@ -304,6 +308,7 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
           'hook_disposals',
           'hook_resumes',
           'snapshots',
+          'run_attributes',
         ]) {
           db.run(`DELETE FROM ${table} WHERE run_id IN (${runs})`, tag);
         }

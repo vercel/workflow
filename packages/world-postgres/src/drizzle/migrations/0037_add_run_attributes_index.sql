@@ -1,0 +1,11 @@
+-- runs.list({ attributes }) matches with `attributes @> $1::jsonb`, which a
+-- jsonb_path_ops GIN index serves. `IF NOT EXISTS` because two `bootstrap`
+-- processes started together can both apply a migration.
+--
+-- LOCKING. Building the index takes a SHARE lock on `workflow.workflow_runs`,
+-- which blocks writes (not reads) until the build finishes. On a large table,
+-- build it first, outside the migrator, and this migration keeps it:
+--
+--   CREATE INDEX CONCURRENTLY "workflow_runs_attributes_index"
+--     ON "workflow"."workflow_runs" USING gin ("attributes" jsonb_path_ops);
+CREATE INDEX IF NOT EXISTS "workflow_runs_attributes_index" ON "workflow"."workflow_runs" USING gin ("attributes" jsonb_path_ops);

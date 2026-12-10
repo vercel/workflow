@@ -55,6 +55,7 @@ import {
   FIRST_EVENT_SLOT,
   getMaxEventsPerRun,
   HookSchema,
+  hasRunAttributeFilter,
   isChildEntityCreationEvent,
   isChildEntityCreationEventType,
   isHookEventRequiringExistence,
@@ -1174,7 +1175,12 @@ function createRunsList(
           map(params?.workflowName, (wf) => eq(runs.workflowName, wf)),
           map(params?.status, (s) =>
             Array.isArray(s) ? inArray(runs.status, s) : eq(runs.status, s)
-          )
+          ),
+          // Containment: every listed key with exactly its value. Served by
+          // the GIN index on `attributes` (migration 0037).
+          hasRunAttributeFilter(params?.attributes)
+            ? sql`${runs.attributes} @> ${JSON.stringify(params.attributes)}::jsonb`
+            : undefined
         )
       )
       .orderBy(orderFn(runs.runId))

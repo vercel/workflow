@@ -260,6 +260,13 @@
       "when": 1790812800000,
       "tag": "0036_add_event_consumed_through",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1790899200000,
+      "tag": "0037_add_run_attributes_index",
+      "breakpoints": true
     }
   ]
 }
