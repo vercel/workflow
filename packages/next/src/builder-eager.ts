@@ -10,6 +10,7 @@ import {
 } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
+  ASSET_EXTENSIONS,
   assertFlowBundleIsSandboxSafe,
   type NextConfig as BuilderNextConfig,
   type WorkflowManifest,
@@ -276,6 +277,7 @@ export async function getNextBuilderEager(
           '.cts',
           '.cjs',
           '.mjs',
+          ...ASSET_EXTENSIONS,
         ]);
         const normalizedGeneratedDir = workflowGeneratedDir.replace(/\\/g, '/');
         const normalizedDistDir = normalizePath(this.config.distDir);

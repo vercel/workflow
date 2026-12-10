@@ -120,6 +120,22 @@ async function read(filePath: string) {
 }
 ```
 
+### Markdown files
+
+To use a Markdown file that ships with your code, such as a prompt, import it instead of reading it from disk. The workflow and step bundles inline a static `.md` import as its text, so it works inside `"use workflow"` functions:
+
+```typescript lineNumbers
+import instructions from "./instructions.md";
+
+export async function agentWorkflow() {
+  "use workflow";
+
+  return instructions; // the file's content, as a string
+}
+```
+
+If your framework also bundles the file (for example a Next.js route that imports the same module), configure its bundler to load `.md` files as raw text as well. TypeScript needs a `declare module "*.md" { const content: string; export default content; }` declaration.
+
 ## Common Node.js modules
 
 These common Node.js core modules cannot be used in workflow functions:

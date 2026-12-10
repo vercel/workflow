@@ -1,4 +1,6 @@
 import { readFile } from 'node:fs/promises';
+import { extname } from 'node:path';
+import { ASSET_EXTENSIONS } from '@workflow/builders';
 
 export interface DiscoveredEntriesLike {
   discoveredSteps: Set<string>;
@@ -223,6 +225,19 @@ export const createSourceSnapshotFromSource = (
   };
 };
 
+/**
+ * A text asset (e.g. Markdown) is inlined into the bundle that imports it and
+ * declares nothing itself. Its snapshot is empty, so an edit is a plain
+ * content change that hot-rebuilds the bundles importing it, even when the
+ * text quotes an import or a directive.
+ */
+const ASSET_SOURCE_SNAPSHOT: SourceSnapshot = {
+  importSignature: '',
+  definitionSignature: '',
+  hasDirective: false,
+  hasSerde: false,
+};
+
 export const createSourceSnapshot = async ({
   file,
   detectWorkflowPatterns,
@@ -230,10 +245,12 @@ export const createSourceSnapshot = async ({
   file: string;
   detectWorkflowPatterns: SourcePatternDetector;
 }): Promise<SourceSnapshot> =>
-  createSourceSnapshotFromSource(
-    await readFile(file, 'utf8'),
-    detectWorkflowPatterns
-  );
+  ASSET_EXTENSIONS.has(extname(file))
+    ? ASSET_SOURCE_SNAPSHOT
+    : createSourceSnapshotFromSource(
+        await readFile(file, 'utf8'),
+        detectWorkflowPatterns
+      );
 
 export const getRelevantFiles = ({
   discoveredEntries,

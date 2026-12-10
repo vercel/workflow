@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import enhancedResolveOriginal from 'enhanced-resolve';
 import { findUp } from 'find-up';
 import JSON5 from 'json5';
+import { ASSET_EXTENSIONS } from './asset-loaders.js';
 import { importParents } from './discover-entries-esbuild-plugin.js';
 import {
   detectWorkflowPatterns,
@@ -56,7 +57,8 @@ export interface DiscoveredEntries {
   discoveredWorkflows: Set<string>;
   discoveredSerdeFiles: Set<string>;
   /**
-   * All JS/TS files visited while walking the workflow import graph.
+   * All JS/TS files visited while walking the workflow import graph, plus the
+   * text assets (e.g. Markdown) they import.
    * Watch-mode integrations use this to distinguish relevant HMR changes from
    * unrelated application file edits.
    */
@@ -579,7 +581,8 @@ export async function fastDiscoverEntries({
 
   /** Every source path `resolvePathLikeSpecifier` would accept for `basePath`. */
   const pathLikeCandidates = (basePath: string): string[] =>
-    FAST_DISCOVERY_SOURCE_EXTENSION_SET.has(extname(basePath))
+    FAST_DISCOVERY_SOURCE_EXTENSION_SET.has(extname(basePath)) ||
+    ASSET_EXTENSIONS.has(extname(basePath))
       ? [basePath]
       : [
           ...FAST_DISCOVERY_SOURCE_EXTENSIONS.map(
@@ -939,6 +942,12 @@ export async function fastDiscoverEntries({
     }
 
     addImportParent(filePath, resolved);
+    if (ASSET_EXTENSIONS.has(extname(resolved))) {
+      // Inlined into the bundle as text: part of the graph the build
+      // consumed, but nothing to scan.
+      processedFiles.add(normalizePath(resolved));
+      return;
+    }
     if (!isJsTsFile(resolved) || isGeneratedBuildArtifactPath(resolved)) {
       return;
     }

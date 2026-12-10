@@ -104,6 +104,39 @@ describe('fast workflow discovery', () => {
     );
   });
 
+  it('records imported Markdown files in the graph without scanning them', async () => {
+    const entryFile = join(testRoot, 'src', 'entry.ts');
+    const promptFile = join(testRoot, 'src', 'prompt.md');
+
+    // The Markdown quotes a directive and an import. Neither must register an
+    // entry or extend the graph: the file is inlined as text.
+    writeFile(
+      promptFile,
+      "Write `'use step'` and `import { x } from './missing'`.\n"
+    );
+    writeFile(
+      entryFile,
+      `import prompt from './prompt.md';
+export async function run() {
+  'use workflow';
+  return prompt;
+}
+`
+    );
+
+    const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+      [entryFile],
+      join(testRoot, 'out')
+    );
+
+    expect(discovered.discoveredFiles?.has(normalize(promptFile))).toBe(true);
+    expect(discovered.discoveredSteps.size).toBe(0);
+    expect(discovered.unresolvedImportCandidates?.size ?? 0).toBe(0);
+    expect(parentHasChild(normalize(entryFile), normalize(promptFile))).toBe(
+      true
+    );
+  });
+
   it('discovers relative JS imports whose basename includes .step', async () => {
     const entryFile = join(testRoot, 'src', 'entry.ts');
     const workflowFile = join(testRoot, 'src', 'hello.step.js');
