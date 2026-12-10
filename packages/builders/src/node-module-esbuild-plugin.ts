@@ -248,8 +248,10 @@ function findIdentifierUsage(
   startIndex: number,
   identifiers: string[]
 ) {
+  // `\b` treats `$` as a non-word character, so it can't bound identifiers
+  // such as Bun's `$`; look around for identifier characters instead.
   const usageRegex = new RegExp(
-    `\\b(?:${identifiers.map(escapeRegExp).join('|')})\\b`
+    `(?<![\\w$])(?:${identifiers.map(escapeRegExp).join('|')})(?![\\w$])`
   );
   let inBlockComment = false;
 

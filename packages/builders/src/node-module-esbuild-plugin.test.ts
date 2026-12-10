@@ -1206,6 +1206,25 @@ export const second = b;
       }
     });
 
+    it('should find an identifier that contains `$`', async () => {
+      const tempDir = mkdtempSync(join(realTmpdir, 'violation-location-'));
+      writeFileSync(
+        join(tempDir, 'file.ts'),
+        'import { $ } from "bun";\n\nexport const list = () => $`ls`;\n'
+      );
+
+      try {
+        const location = await getViolationLocation(tempDir, 'file.ts', 'bun');
+        expect(location).toMatchObject({
+          line: 3,
+          column: 'export const list = () => '.length,
+          length: 1,
+        });
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
     it('should find a multi-line import that follows another statement on the same line', async () => {
       const tempDir = mkdtempSync(join(realTmpdir, 'violation-location-'));
       writeFileSync(
