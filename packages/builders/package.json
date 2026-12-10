@@ -1,6 +1,6 @@
 {
   "name": "@workflow/builders",
-  "version": "5.1.0",
+  "version": "5.2.0",
   "description": "Shared builder infrastructure for Workflow SDK",
   "type": "module",
   "main": "./dist/index.js",
@@ -13,10 +13,16 @@
     "./base-builder": {
       "types": "./dist/base-builder.d.ts",
       "default": "./dist/base-builder.js"
+    },
+    "./swc-plugin-build": {
+      "types": "./dist/swc-plugin-build.d.ts",
+      "default": "./dist/swc-plugin-build.js"
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*",
+    "!dist/**/*.d.ts.map"
   ],
   "publishConfig": {
     "access": "public"

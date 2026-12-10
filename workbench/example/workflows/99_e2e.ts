@@ -4,6 +4,7 @@ import { pathsAliasHelper } from '@repo/lib/steps/paths-alias-test';
 import {
   createHook,
   createWebhook,
+  experimental_rateLimit,
   FatalError,
   fetch,
   getStepMetadata,
@@ -15,7 +16,11 @@ import {
   sleep,
 } from 'workflow';
 import { getHookByToken, getRun, Run, resumeHook, start } from 'workflow/api';
-import { HookConflictError, HookForceClaimedError } from 'workflow/errors';
+import {
+  HookConflictError,
+  HookForceClaimedError,
+  RateLimitMaxWaitError,
+} from 'workflow/errors';
 import { importedStepOnly } from './_imported_step_only';
 import { callThrower, stepThatThrowsFromHelper } from './helpers';
 
@@ -326,6 +331,22 @@ export async function nullByteWorkflow() {
   'use workflow';
   const a = await nullByteStep();
   return a;
+}
+
+//////////////////////////////////////////////////////////
+
+/**
+ * Reports which engine runs the workflow body. QuickJS has no ICU, so its
+ * `Intl` constructors throw; the `node:vm` engine formats normally.
+ */
+export async function workflowRuntimeWorkflow() {
+  'use workflow';
+  try {
+    new Intl.NumberFormat('en-US').format(1);
+    return 'node';
+  } catch {
+    return 'quickjs';
+  }
 }
 
 //////////////////////////////////////////////////////////
@@ -829,7 +850,7 @@ export async function hookMinRetentionWorkflow(
 
   const hook = createHook({
     token,
-    experimental_minRetention: minRetentionMs,
+    minRetention: minRetentionMs,
   });
   const conflict = await hook.getConflict();
   if (conflict) {
@@ -937,7 +958,7 @@ export async function hookSignalOwnerWorkflow(token: string, message: string) {
 }
 
 /**
- * The owner of a `start({ experimental_hook })` token. The start Hook exists from
+ * The owner of a `start({ hook })` token. The start Hook exists from
  * admission; `createHook()` with the start token binds this run to it (no
  * write, never a conflict) and collects `expected` payloads, including any
  * resumed before the body got here.
@@ -962,7 +983,7 @@ export async function startHookOwnerWorkflow(token: string, expected: number) {
 }
 
 /**
- * A `start({ experimental_hook })` run that waits on a separate gate token before it opens
+ * A `start({ hook })` run that waits on a separate gate token before it opens
  * its start Hook, then reads `expected` payloads from it: payloads resumed
  * before the gate opens are already in the log when `createHook()` runs.
  */
@@ -987,7 +1008,7 @@ export async function startHookGateThenClaimWorkflow(
 }
 
 /**
- * A `start({ experimental_hook })` run that never opens its start Hook: the token is only
+ * A `start({ hook })` run that never opens its start Hook: the token is only
  * its idempotency key. It waits on a separate gate token so a test can
  * observe it while it runs.
  */
@@ -1003,7 +1024,7 @@ export async function startHookUnclaimedWorkflow(
 }
 
 /**
- * A `start({ experimental_hook })` run that opens its start Hook late: it first waits on
+ * A `start({ hook })` run that opens its start Hook late: it first waits on
  * a gate token, then calls `createHook()` with the start token and awaits one
  * payload. If another run force-claimed the token meanwhile, the await
  * rejects with HookForceClaimedError, which this reports.
@@ -1035,7 +1056,7 @@ export async function startHookLateClaimWorkflow(
 }
 
 /**
- * A `start({ experimental_hook })` run that reads one payload from its start Hook and
+ * A `start({ hook })` run that reads one payload from its start Hook and
  * disposes it (which frees the token), waits on a gate token, then calls
  * `createHook()` with the same token again: an ordinary new Hook, which
  * conflicts if another run took the token in between.
@@ -1065,7 +1086,7 @@ export async function startHookReclaimWorkflow(
 }
 
 /**
- * A `start({ experimental_hook })` run that opens its start Hook but never reads from it:
+ * A `start({ hook })` run that opens its start Hook but never reads from it:
  * payloads resumed to it stay unconsumed, and the run still completes.
  */
 export async function startHookClaimUnreadWorkflow(
@@ -1082,7 +1103,7 @@ export async function startHookClaimUnreadWorkflow(
 
 /**
  * Reads one payload from its start Hook and ends without disposing it, so a
- * retention set on `start({ experimental_hook })` keeps the token past the run's end.
+ * retention set on `start({ hook })` keeps the token past the run's end.
  */
 export async function startHookRetainedOwnerWorkflow(token: string) {
   'use workflow';
@@ -1094,7 +1115,7 @@ export async function startHookRetainedOwnerWorkflow(token: string) {
 }
 
 /**
- * Passes an option that belongs on `start({ experimental_hook })` to `createHook()` with
+ * Passes an option that belongs on `start({ hook })` to `createHook()` with
  * the start token, which throws.
  */
 export async function startHookOptionsOnStartTokenWorkflow(
@@ -1108,7 +1129,7 @@ export async function startHookOptionsOnStartTokenWorkflow(
       ? createHook<{ message: string }>({ token, metadata: { late: true } })
       : createHook<{ message: string }>({
           token,
-          experimental_minRetention: '1h',
+          minRetention: '1h',
         });
   const payload = await hook;
   return { message: payload.message };
@@ -1289,7 +1310,7 @@ export async function hookForceClaimCollectorWorkflow(
 }
 
 /**
- * Holds `token` past its own completion (`experimental_minRetention`), so a
+ * Holds `token` past its own completion (`minRetention`), so a
  * later forced creation takes it from a finished run.
  */
 export async function hookForceClaimRetainedVictimWorkflow(token: string) {
@@ -1299,7 +1320,7 @@ export async function hookForceClaimRetainedVictimWorkflow(token: string) {
   // exit, and the point is a token that outlives its run.
   const hook = createHook<{ message: string }>({
     token,
-    experimental_minRetention: '1h',
+    minRetention: '1h',
   });
   const payload = await hook;
   return { received: payload.message };
@@ -3986,6 +4007,23 @@ export async function awaitChildrenFanOutWorkflow(
 }
 
 /**
+ * Parent that starts `gatedChildWorkflow` with a start Hook on `token` and
+ * awaits its `returnValue`. The child opens that start Hook as its gate, so
+ * it finishes only once the test resumes `token`.
+ */
+export async function awaitStartHookedChildWorkflow(
+  token: string,
+  value: number
+) {
+  'use workflow';
+  const childRun = await start(gatedChildWorkflow, [token, value], {
+    hook: { token },
+  });
+  const childResult = await childRun.returnValue;
+  return { childRunId: childRun.runId, childResult };
+}
+
+/**
  * Recursive Fibonacci workflow. start() is called directly to spawn
  * child workflows for fib(n-1) and fib(n-2).
  *
@@ -4748,4 +4786,192 @@ export async function stateRefsWorkflow(
     last: chat.history.at(-2)?.content.slice(0, 7),
     fan,
   };
+}
+
+//////////////////////////////////////////////////////////
+// experimental_rateLimit()
+//
+// Every fixture takes its key from the test, which makes one up per test:
+// a key's rate is shared by every run of the project and environment, so a
+// fixed key would couple concurrent tests, and CI runs, to each other.
+
+type RateLimitFixtureOptions = {
+  limit: number;
+  periodMs: number;
+  burst?: number;
+};
+
+/** Wall-clock time, from a step: the workflow's own clock is deterministic. */
+async function rateLimitNow() {
+  'use step';
+  return Date.now();
+}
+
+/**
+ * Calls `experimental_rateLimit()` `calls` times on one key, one after the
+ * other, and reports when the run got past each call.
+ */
+export async function rateLimitSequentialWorkflow(
+  key: string,
+  calls: number,
+  options: RateLimitFixtureOptions
+) {
+  'use workflow';
+  const startedAt = await rateLimitNow();
+  const passedAt: number[] = [];
+  for (let i = 0; i < calls; i++) {
+    await experimental_rateLimit({
+      key,
+      limit: options.limit,
+      period: options.periodMs,
+      ...(options.burst !== undefined && { burst: options.burst }),
+    });
+    passedAt.push(await rateLimitNow());
+  }
+  return { startedAt, passedAt };
+}
+
+/**
+ * Calls `experimental_rateLimit()` `calls` times on one key at once, so the
+ * calls reach the World together, and reports when each branch got past its
+ * call.
+ */
+export async function rateLimitParallelWorkflow(
+  key: string,
+  calls: number,
+  options: RateLimitFixtureOptions
+) {
+  'use workflow';
+  const startedAt = await rateLimitNow();
+  const passedAt = await Promise.all(
+    Array.from({ length: calls }, async () => {
+      await experimental_rateLimit({
+        key,
+        limit: options.limit,
+        period: options.periodMs,
+        ...(options.burst !== undefined && { burst: options.burst }),
+      });
+      return rateLimitNow();
+    })
+  );
+  return { startedAt, passedAt };
+}
+
+/**
+ * Takes the key's slot, then calls again with a `maxWait` shorter than the
+ * wait for the next slot and catches the rejection, then calls a third time
+ * without one: a rejected call reserves nothing, so the third call gets the
+ * slot the second was refused.
+ */
+export async function rateLimitMaxWaitWorkflow(
+  key: string,
+  options: RateLimitFixtureOptions,
+  maxWaitMs: number
+) {
+  'use workflow';
+  await experimental_rateLimit({
+    key,
+    limit: options.limit,
+    period: options.periodMs,
+  });
+  const firstPassedAt = await rateLimitNow();
+
+  let rejected:
+    | { isRateLimitMaxWaitError: boolean; name: string; key?: string }
+    | undefined;
+  try {
+    await experimental_rateLimit({
+      key,
+      limit: options.limit,
+      period: options.periodMs,
+      maxWait: maxWaitMs,
+    });
+  } catch (error) {
+    rejected = {
+      isRateLimitMaxWaitError: RateLimitMaxWaitError.is(error),
+      name: (error as Error).name,
+      key: RateLimitMaxWaitError.is(error) ? error.key : undefined,
+    };
+  }
+  const rejectedAt = await rateLimitNow();
+
+  await experimental_rateLimit({
+    key,
+    limit: options.limit,
+    period: options.periodMs,
+  });
+  const thirdPassedAt = await rateLimitNow();
+  return { firstPassedAt, rejected, rejectedAt, thirdPassedAt };
+}
+
+/**
+ * Calls with a `maxWait` that cannot be met and lets the rejection escape,
+ * so the run fails with it.
+ */
+export async function rateLimitMaxWaitUncaughtWorkflow(
+  key: string,
+  options: RateLimitFixtureOptions,
+  maxWaitMs: number
+) {
+  'use workflow';
+  await experimental_rateLimit({
+    key,
+    limit: options.limit,
+    period: options.periodMs,
+  });
+  await experimental_rateLimit({
+    key,
+    limit: options.limit,
+    period: options.periodMs,
+    maxWait: maxWaitMs,
+  });
+  return 'unreachable';
+}
+
+//////////////////////////////////////////////////////////
+
+/**
+ * Runs a `using` block whose disposer throws while the block is already
+ * throwing, and reports the error that reaches the `catch`: a
+ * `SuppressedError` carrying both. Written out in the workflow and in a step,
+ * since each is compiled by its own pipeline.
+ */
+async function usingDisposalErrorStep() {
+  'use step';
+  try {
+    using _resource = {
+      [Symbol.dispose]() {
+        throw new Error('dispose failed');
+      },
+    };
+    throw new Error('body failed');
+  } catch (error) {
+    const e = error as Error & { error?: Error; suppressed?: Error };
+    return {
+      name: e.name,
+      error: e.error?.message,
+      suppressed: e.suppressed?.message,
+    };
+  }
+}
+
+export async function usingDisposalErrorWorkflow() {
+  'use workflow';
+  let inWorkflow: Record<string, string | undefined>;
+  try {
+    using _resource = {
+      [Symbol.dispose]() {
+        throw new Error('dispose failed');
+      },
+    };
+    throw new Error('body failed');
+  } catch (error) {
+    const e = error as Error & { error?: Error; suppressed?: Error };
+    inWorkflow = {
+      name: e.name,
+      error: e.error?.message,
+      suppressed: e.suppressed?.message,
+    };
+  }
+  return { inWorkflow, inStep: await usingDisposalErrorStep() };
 }

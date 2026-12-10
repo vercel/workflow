@@ -1,5 +1,23 @@
 # @workflow/swc-plugin
 
+## 5.1.1
+
+### Patch Changes
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+
+## 5.1.0
+
+### Minor Changes
+
+- [#5707](https://github.com/vercel/workflow/pull/5707) [`42b5f2e`](https://github.com/vercel/workflow/commit/42b5f2e7a93afa893a55e9663192785bd53f25ff) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Add `@workflow/swc-plugin/swc-1.16`, a build of the plugin for `@swc/core` 1.16.
+
+## 5.0.2
+
+### Patch Changes
+
+- [#5503](https://github.com/vercel/workflow/pull/5503) [`e6f5bc7`](https://github.com/vercel/workflow/commit/e6f5bc7251f0c8daa8f03c1dd29fce04b6f57fa5) Thanks [@pranaygp](https://github.com/pranaygp)! - A `"use step"` function expression bound to a variable inside a workflow or another function (`const send = async function () { "use step"; ... }`) is now a nested step like the arrow form: hoisted, namespaced by the enclosing function and given the variables it captures. It was treated as a module-level step, so its step was never registered and the run failed with "Step ... is not registered".
+
 ## 5.0.1
 
 ### Patch Changes

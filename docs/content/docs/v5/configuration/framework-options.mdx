@@ -81,6 +81,12 @@ Configure Workflow through the Nitro `workflow` module options.
 - Default: `inline` in development, `false` in production
 - Controls source maps for generated workflow bundles.
 
+### `workflow.dashboard`
+
+- Environment overrides: `WORKFLOW_WEB_ALLOWED_HOSTS` (for `allowedHosts`), `WORKFLOW_WEB_AUTH`, `WORKFLOW_WEB_AUTH_*`, `WORKFLOW_WEB_READ_ONLY`
+- Default: enabled in development, disabled in production builds, never mounted on Vercel
+- Embeds the observability web UI in the Nitro server at `/_workflow`. Pass `true` or `false` to force it on or off, or an object `{ enabled, path, allowedHosts }`. `allowedHosts` lists host names the dashboard accepts in the `Host` header besides `localhost`, `*.localhost`, and IP addresses (`.example.com` matches the domain and its subdomains, `true` accepts any host); requests under any other name get a `403`. By default the embedded dashboard serves loopback clients only and answers `403` to other clients until `WORKFLOW_WEB_AUTH` is configured; see [`--webAllowedHosts`](/docs/configuration/cli-and-web-ui#--weballowedhosts) and [Self-hosting the web UI](/worlds/self-hosted-web-ui).
+
 ## NestJS
 
 Configure Workflow through `WorkflowModule.forRoot()`.

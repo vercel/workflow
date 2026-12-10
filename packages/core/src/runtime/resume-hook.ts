@@ -1,3 +1,5 @@
+// Design notes for `resumeHook()`: `./durable-hook-resume.md` (the current
+// design) and `./resilient-hook-resume.md` (the earlier one it superseded).
 import type { Span } from '@opentelemetry/api';
 import {
   ERROR_SLUGS,
@@ -34,6 +36,7 @@ import {
   SerializationFormat,
   sealTo,
 } from '../serialization.js';
+import { contextStorage } from '../step/context-storage.js';
 import { WEBHOOK_RESPONSE_WRITABLE } from '../symbols.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { linkToTraceCarrier, trace } from '../telemetry.js';
@@ -321,7 +324,7 @@ export async function getHookByToken(token: string): Promise<Hook> {
 
 /**
  * `world.hooks.getByToken`, recording what the lookup found on the
- * `hook.resume` span. A start Hook (`start(workflow, args, { experimental_hook })`) is an
+ * `hook.resume` span. A start Hook (`start(workflow, args, { hook })`) is an
  * ordinary Hook here: it resolves from the moment its run is admitted.
  */
 async function lookupByToken(
@@ -505,6 +508,26 @@ async function resumeHookImpl<T = any>(
   resumeRequestedAtMs: number,
   webhookOnly = false,
   worldOverride?: World
+): Promise<ResumedHook> {
+  return resumeHookOnce(
+    tokenOrHook,
+    payload,
+    encryptionKeyOverride,
+    hookFreshlyLookedUp,
+    resumeRequestedAtMs,
+    webhookOnly,
+    worldOverride
+  );
+}
+
+async function resumeHookOnce<T = any>(
+  tokenOrHook: string | ResumableHook,
+  payload: T,
+  encryptionKeyOverride: PayloadKey | undefined,
+  hookFreshlyLookedUp: boolean,
+  resumeRequestedAtMs: number,
+  webhookOnly: boolean,
+  worldOverride: World | undefined
 ): Promise<ResumedHook> {
   return await waitedUntil(() => {
     return trace('hook.resume', async (span) => {
@@ -892,6 +915,20 @@ async function resumeHookAttempt<T = any>(
       });
     });
 
+    // A step that resumes a hook of its own run puts an event in the log
+    // that the workflow must consume before the step's outcome (see
+    // `StepContext.ownRunWrites`). Counted before either transport sends the
+    // resume: the event can be in the log although this resume then throws,
+    // when the answer is lost or the wake that follows the commit is
+    // refused, and the run's executor commits it before `invoke` answers.
+    const stepContext = contextStorage.getStore();
+    if (
+      stepContext?.ownRunWrites &&
+      hook.runId === stepContext.workflowMetadata.workflowRunId
+    ) {
+      stepContext.ownRunWrites.count++;
+    }
+
     if (
       world.capabilities?.invoke === true &&
       !v1Compat &&
@@ -1052,8 +1089,12 @@ async function resumeHookAttempt<T = any>(
           ...(resolved ? { requireHookResumeDedup: true } : {}),
         }
       );
+    // The event this resume committed, named on its wake (`wakeEventId`).
+    let committedEventId: string | undefined;
     try {
-      await write(canClaimResume, resolvedHandle && canClaimResume);
+      committedEventId = (
+        await write(canClaimResume, resolvedHandle && canClaimResume)
+      )?.event?.eventId;
     } catch (err) {
       // Only explicit pre-write refusals permit another delivery attempt.
       // Transport errors, timeouts, and lost responses may follow a commit.
@@ -1142,7 +1183,7 @@ async function resumeHookAttempt<T = any>(
             HOOK_RESUME_DEDUP_VERSION ||
           world.capabilities?.hookResumeDedup === true;
         try {
-          await write(freshDedup, false);
+          committedEventId = (await write(freshDedup, false))?.event?.eventId;
         } catch (fallbackError) {
           if (isHookGoneError(fallbackError))
             throw new HookNotFoundError(hook.token);
@@ -1176,6 +1217,9 @@ async function resumeHookAttempt<T = any>(
               runSpecVersion: resumeContext.runSpecVersion,
             }),
             traceCarrier: resumeContext.traceCarrier ?? undefined,
+            ...(committedEventId !== undefined && {
+              wakeEventId: committedEventId,
+            }),
             hookResumeTiming: {
               resumeRequestedAtMs,
               queuePublishRequestedAtMs,

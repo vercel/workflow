@@ -239,6 +239,47 @@ const assertChangelogData = async () => {
   }
 };
 
+/**
+ * `// @setup` lines are type-check-only declarations in code samples, stripped
+ * at build time (lib/remark-strip-setup-lines.ts). A page whose source has
+ * them must show none, in its HTML or its markdown export.
+ */
+const assertNoSetupLines = async (path) => {
+  for (const url of [path, `${path}.md`]) {
+    const res = await fetchWithTrustedSources(`${BASE_URL}${url}`);
+    if (!res.ok) {
+      throw new Error(`${url} returned ${res.status}`);
+    }
+    const body = await res.text();
+    if (body.includes('@setup')) {
+      throw new Error(
+        `${url} renders a // @setup line, which should be stripped at build time`
+      );
+    }
+  }
+};
+
+/**
+ * `<Spec8Note>` is expanded into a callout with a fixed lead at build time
+ * (lib/remark-spec8-note.ts). A page that uses it must show the lead and no
+ * raw tag, in its HTML and its markdown export.
+ */
+const assertSpec8NotesExpanded = async (path) => {
+  for (const url of [path, `${path}.md`]) {
+    const res = await fetchWithTrustedSources(`${BASE_URL}${url}`);
+    if (!res.ok) {
+      throw new Error(`${url} returned ${res.status}`);
+    }
+    const body = await res.text();
+    if (body.includes('Spec8Note')) {
+      throw new Error(`${url} renders a raw <Spec8Note> tag`);
+    }
+    if (!body.includes('For runs started before v5.8.0')) {
+      throw new Error(`${url} is missing the <Spec8Note> lead`);
+    }
+  }
+};
+
 const checks = [
   {
     name: 'Deployment protection',
@@ -277,6 +318,18 @@ const checks = [
       ),
   },
   {
+    name: 'No @setup lines - foundations rate limits',
+    run: () => assertNoSetupLines('/docs/foundations/rate-limits'),
+  },
+  {
+    name: 'No @setup lines - cookbook rate limiting',
+    run: () => assertNoSetupLines('/cookbook/common-patterns/rate-limiting'),
+  },
+  {
+    name: 'Spec 8 notes expanded - runtime tuning',
+    run: () => assertSpec8NotesExpanded('/docs/configuration/runtime-tuning'),
+  },
+  {
     name: 'HTML meta - worlds index',
     run: () => assertHtmlMeta('/worlds', '/og/worlds'),
   },
@@ -299,6 +352,14 @@ const checks = [
   {
     name: 'HTML meta - worlds upgrading-to-v5',
     run: () => assertHtmlMeta('/worlds/upgrading-to-v5', '/og/worlds'),
+  },
+  {
+    name: 'HTML meta - worlds self-hosted-web-ui',
+    run: () => assertHtmlMeta('/worlds/self-hosted-web-ui', '/og/worlds'),
+  },
+  {
+    name: 'HTML meta - worlds postgres-encryption',
+    run: () => assertHtmlMeta('/worlds/postgres-encryption', '/og/worlds'),
   },
   {
     name: 'HTML meta - world vercel (v4)',

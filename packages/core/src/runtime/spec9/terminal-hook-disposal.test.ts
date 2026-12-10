@@ -326,7 +326,7 @@ describe.each([
       const code = `
         var createHook = globalThis[Symbol.for('WORKFLOW_CREATE_HOOK')];
         async function workflow() {
-          var hook = createHook({ token: 'retained', experimental_minRetention: 60000 });
+          var hook = createHook({ token: 'retained', minRetention: 60000 });
           ${replayed ? 'await hook;' : ''}
           hook.dispose();
           ${outcome === 'failed' ? 'throw new Error("workflow failed");' : 'return "done";'}
@@ -443,7 +443,14 @@ describe.each([
       expect(claim.event?.eventType).toBe('hook_created');
     } finally {
       setWorld(undefined);
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, {
+        recursive: true,
+        force: true,
+        // Windows: world-local closes its connection to the database a moment
+        // after the last operation; until then the file cannot be deleted.
+        maxRetries: 10,
+        retryDelay: 100,
+      });
     }
   });
 

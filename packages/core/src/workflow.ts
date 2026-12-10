@@ -49,6 +49,7 @@ import {
   STABLE_ULID,
   WORKFLOW_CREATE_HOOK,
   WORKFLOW_GET_STREAM_ID,
+  WORKFLOW_RATE_LIMIT,
   WORKFLOW_SET_ATTRIBUTES,
   WORKFLOW_SLEEP,
   WORKFLOW_USE_STEP,
@@ -71,6 +72,7 @@ import { createSetAttributes } from './workflow/attribute-dispatcher.js';
 import type { WorkflowMetadata } from './workflow/get-workflow-metadata.js';
 import { WORKFLOW_CONTEXT_SYMBOL } from './workflow/get-workflow-metadata.js';
 import { createCreateHook } from './workflow/hook.js';
+import { createRateLimit } from './workflow/rate-limit.js';
 import { createSleep } from './workflow/sleep.js';
 
 /**
@@ -716,6 +718,7 @@ async function createWorkflowSessionInner(
   const useStep = createUseStep(workflowContext);
   const createHook = createCreateHook(workflowContext);
   const sleep = createSleep(workflowContext);
+  const rateLimit = createRateLimit(workflowContext, workflowRun.specVersion);
   const setAttributes = createSetAttributes(workflowContext);
 
   // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
@@ -726,6 +729,8 @@ async function createWorkflowSessionInner(
   vmGlobalThis[WORKFLOW_CREATE_HOOK] = createHook;
   // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
   vmGlobalThis[WORKFLOW_SLEEP] = sleep;
+  // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
+  vmGlobalThis[WORKFLOW_RATE_LIMIT] = rateLimit;
   // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
   vmGlobalThis[WORKFLOW_GET_STREAM_ID] = (namespace?: string) =>
     getWorkflowRunStreamId(workflowRun.runId, namespace);
@@ -1372,17 +1377,19 @@ async function createWorkflowSessionInner(
     workflowFn(...args)
   );
 
-  /** Ids consumed ahead of their write, mapped to the ids they committed at. */
-  const aliases = new Map<string, string>();
+  /**
+   * For each event this session consumed ahead of its write, at an id other
+   * than the one it committed under: that id. Keyed by the consumed event,
+   * not by its id: the id it was consumed at now belongs to the event another
+   * writer committed there, which this session may consume too.
+   */
+  const committedIds = new WeakMap<Event, string>();
+  /** Whether a rebase ever applied: the log may no longer extend by index. */
+  let rebased = false;
   /** Events admitted below events consumed before them (see the rebase). */
   const admittedBelow = new Set<string>();
-  const committedId = (eventId: string): string => {
-    let id = eventId;
-    for (let hops = 0; hops < 16 && aliases.has(id); hops++) {
-      id = aliases.get(id)!;
-    }
-    return id;
-  };
+  const committedId = (event: Event): string =>
+    committedIds.get(event) ?? event.eventId;
   /**
    * The events of `nextEvents` this session has not consumed, when the rest
    * of it is what the session consumed under the rebase: every consumed
@@ -1394,6 +1401,16 @@ async function createWorkflowSessionInner(
     nextEvents: Event[],
     rebase: WorkflowSessionRebase | undefined
   ): Event[] | undefined => {
+    if (rebase) {
+      // Only an event consumed before this rebase can be one it renames: the
+      // event that committed at a renamed id reaches the session with this
+      // rebase at the earliest.
+      for (const event of eventsConsumer.events) {
+        if (committedIds.has(event)) continue;
+        const committed = rebase.aliases.get(event.eventId);
+        if (committed !== undefined) committedIds.set(event, committed);
+      }
+    }
     const indexById = new Map<string, number>();
     for (const [index, event] of nextEvents.entries()) {
       indexById.set(event.eventId, index);
@@ -1401,9 +1418,12 @@ async function createWorkflowSessionInner(
     const consumedIds = new Set<string>();
     let last = -1;
     for (const event of eventsConsumer.events) {
-      const id = committedId(event.eventId);
+      const id = committedId(event);
       const index = indexById.get(id);
       if (index === undefined) return undefined;
+      // Two consumed events at one committed id: not a log this session
+      // can be matched against.
+      if (consumedIds.has(id)) return undefined;
       consumedIds.add(id);
       if (admittedBelow.has(id)) continue;
       if (index < last) return undefined;
@@ -1427,10 +1447,8 @@ async function createWorkflowSessionInner(
     async resume(nextEvents, rebase) {
       switch (state.type) {
         case 'suspended': {
-          if (rebase || aliases.size > 0 || admittedBelow.size > 0) {
-            for (const [from, to] of rebase?.aliases ?? []) {
-              aliases.set(from, to);
-            }
+          if (rebase || rebased) {
+            rebased = true;
             const fresh = rebasedExtension(nextEvents, rebase);
             if (!fresh) {
               state = { type: 'replay' };

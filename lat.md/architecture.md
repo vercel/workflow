@@ -1,0 +1,155 @@
+# Architecture
+
+Workflow SDK is a durable functions framework for JavaScript/TypeScript that enables writing long-running, stateful application logic on top of stateless compute.
+
+The runtime persists progress as an event log and deterministically replays code to reconstruct state after cold starts, failures, or scale events.
+
+This repository contains the client-side SDK code for workflows, along with example apps that showcase Workflow SDK in action.
+
+## Core components
+
+These packages provide the runtime, integrations, backends and example applications.
+
+- **packages/core**: Core workflow runtime and primitives (`@workflow/core`)
+- **packages/next**: Next.js integration (`@workflow/next`)
+- **packages/cli**: Command-line interface (`@workflow/cli`)
+- **packages/world**: Core interfaces and types for workflow storage backends (`@workflow/world`)
+- **packages/world-local**: Filesystem-based workflow backend for local development and testing (`@workflow/world-local`)
+- **packages/world-vercel**: Production workflow backend for Vercel platform deployments (`@workflow/world-vercel`)
+- **packages/swc-plugin-workflow**: SWC compiler plugin for workflow transformations
+- **workbench/example**: Basic workflow examples using the CLI (aka "standalone mode")
+- **workbench/nextjs-turbopack**: Workflow examples using the Next.js integration
+
+## Workflow execution model
+
+Workflows consist of two types of functions:
+
+1. **Workflow functions** (`"use workflow"`): Orchestrators that run in a sandboxed VM without full Node.js access
+2. **Step functions** (`"use step"`): Individual pieces of logic with full Node.js runtime access
+
+The framework uses compiler transformations to split workflow files into separate bundles for client, workflow, and step execution contexts.
+
+New runs default to spec 10 (a single orchestrator per run behind the World's in-band fence, plus `experimental_rateLimit()`) on Worlds that declare both the fence and rate limits (Vercel, Local, Postgres), to spec 9 on Worlds that declare only the fence, and to spec 8 on Worlds without it; `WORKFLOW_SPEC_VERSION=8` opts out. Spec 10 is capability-only on top of spec 9, so it runs on the spec 9 runtime. The spec 9 runtime lives in [[packages/core/src/runtime/spec9/|`packages/core/src/runtime/spec9/`]], and the spec 8 one in [[packages/core/src/runtime/spec8/|`packages/core/src/runtime/spec8/`]].
+
+Design notes live as markdown next to the code they describe, not in the docs site, which never links to source files: [[packages/core/src/runtime/spec9/README.md|`packages/core/src/runtime/spec9/README.md`]] (the spec 9 reference), `packages/core/src/runtime/spec8/*.md` (turbo mode, lazy inline step start, inline step message ownership, batched event writes), `packages/core/src/runtime/*.md` (eager processing, resilient start, durable and resilient hook resume) and [[packages/core/src/attributes-mvp.md|`packages/core/src/attributes-mvp.md`]]. Read the relevant note before changing that behaviour, and update it in the same change.
+
+## Key workflow concepts
+
+**These are only relevant when writing code using the Workflow SDK**
+
+- Workflow functions orchestrate step execution but have limited runtime access
+- Step functions handle side effects, API calls, and complex logic with full Node.js access
+- All function inputs/outputs are serialized to the event log for replay
+- Built-in retry semantics for step functions with [[packages/errors/src/index.ts#FatalError|`FatalError`]]/[[packages/errors/src/index.ts#RetryableError|`RetryableError`]] controls
+- Standard JavaScript async patterns work: `Promise.all()`, `Promise.race()`, etc.
+
+## File structure conventions
+
+**These are only relevant when writing code using the Workflow SDK**
+
+- Workflow files go in `workflows/` directory (or `src/workflows/` if using src)
+- Generated API routes appear in `app/.well-known/workflow/v1/` (Next.js integration)
+- Workflow files must contain `"use workflow"` or `"use step"` directives to be processed
+- Add `.swc` directory to `.gitignore` for SWC plugin cache artifacts
+
+## Architecture notes
+
+These notes describe shared runtime state, observability data and trace propagation constraints.
+
+### executionContext field
+
+The `executionContext` field on workflow runs is a flexible JSONB/CBOR object that can store arbitrary data without schema changes. It flows through all worlds (local, postgres, vercel).
+
+### Observability data hydration
+
+[[packages/core/src/serialization-format.ts|`packages/core/src/serialization-format.ts`]] contains [[packages/core/src/serialization-format.ts#hydrateResourceIO|`hydrateResourceIO`]] which strips certain fields (like `executionContext`) before UI display. If you need to display data from stripped fields, extract it before the stripping occurs.
+
+### World packages must not hold mutable module state
+
+`@workflow/world-local` and `@workflow/world-vercel` are bundled into the host
+application's server build (see [[packages/next/src/index.ts#VERCEL_WORLD_DEPENDENCY_PACKAGES|`VERCEL_WORLD_DEPENDENCY_PACKAGES`]] in
+[[packages/next/src/index.ts|`packages/next/src/index.ts`]]).
+
+Bundlers key module identity on
+`(resource, layer)`, and Next.js alone compiles `instrument`, app-route, `ssr`
+and `edge` as separate module graphs, so one process holds one copy of every
+module in these packages **per bundler layer**. A top-level `let`, or a `const`
+holding a `Map`, is per-copy state, not the process singleton it reads as. A
+duplicated mutex stops mutually excluding; a duplicated registry is a
+deterministic miss; duplicated ID generators can fork a sequence.
+
+Hold such state on the World instance where it is per-World, or on `globalThis`
+via [[packages/utils/src/global-singleton.ts#globalSingleton|`globalSingleton()`]] from `@workflow/utils` where it is genuinely
+process-wide. State that is deliberately per-copy needs a
+`// per-copy-ok: <why>` annotation. [[scripts/lint/module-scope-state.mjs|`scripts/lint/module-scope-state.mjs`]]
+enforces this across every published `packages/world-*`, run from
+`@workflow/utils`'s test suite (with a local mirror in each world package), so
+adding a new world package is covered automatically.
+
+Custom worlds loaded through `WORKFLOW_TARGET_WORLD` are deduped by Node's
+module cache and are safe today, but that is a property of how they are loaded,
+not of how they are written, and it changed for world-vercel in #3493. Keep them
+clean too. The author-facing version of this rule is in
+`docs/content/worlds/{v4,v5}/building-a-world.mdx`; keep both versions in sync.
+
+The sweep covers every package that ends up inside the host application's
+server build: all published `packages/world-*` (discovered at runtime, so a new
+world is covered the day it is added) plus `core`, `world`, `ai` and `nest`,
+which are named in [[packages/utils/src/module-scope-state.test.ts#BUNDLED_RUNTIME_PACKAGES|`BUNDLED_RUNTIME_PACKAGES`]] in
+[[packages/utils/src/module-scope-state.test.ts|`packages/utils/src/module-scope-state.test.ts`]]. Adding a package that runs in
+the host server means adding it to that list: "does this run inside the host's
+server bundle" is a judgement, not something to infer from a directory name.
+
+Deliberately outside the sweep, because a single module graph makes the hazard
+impossible: `next`, `builders` and `sveltekit` (build-time code), `cli` (its own
+process), `web` and `web-shared` (the observability UI), `vitest` (the test
+runner's process), and private packages such as `world-sim`.
+
+### One @workflow/core release per deployment
+
+A deployment must bundle one release of `@workflow/core`: a run written by one release and replayed by another can fail with `CORRUPTED_EVENT_LOG`.
+
+Every function in a deployment shares its runs, so the copy that calls `start()` and the copies that replay the run in the flow and step routes must agree on step IDs, event shapes and the default spec version. Two releases end up side by side when a dependency pins its own `workflow` (installed as a nested copy) or when a package that vendors core into its `dist`, such as eve, is installed at more than one version.
+
+Each release carries a copy marker, the literal `__WORKFLOW_CORE_COPY__@<version>__`, written into `src/version.ts` by [[packages/core/scripts/write-version.mjs]]. [[packages/core/src/runtime/core-copy.ts#registerWorkflowCoreCopy]] registers it on `globalThis` at module load, which keeps the literal in every bundle that includes the runtime (bundlers rename bindings but keep string literals) and logs once when one process loads two releases. [[packages/core/src/copy-marker.ts#findWorkflowCoreCopyVersions]] (exported as `@workflow/core/copy-marker`) reads markers back out of build output.
+
+[[packages/builders/src/base-builder.ts#BaseBuilder#checkWorkflowCoreCopies]] runs after every bundle a builder writes and fails the build once the bundles hold more than one version. [[packages/builders/src/workflow-core-copies.ts#WorkflowCoreCopyTracker]] combines two sources: the `@workflow/core` `package.json` nearest to each metafile input, which also sees releases older than the marker, and markers in the written output, which also see copies vendored without a `package.json`. Watch builds only warn, and [[packages/builders/src/workflow-core-copies.ts#ALLOW_MIXED_WORKFLOW_CORE_VERSIONS_ENV]] downgrades the error to a warning.
+
+The check covers the bundles a workflow builder writes itself. Output another bundler finishes, such as a Next.js app route that calls `start()`, is outside it; tooling that sees the whole deployment output can scan it for markers with the same helper.
+
+### Step registrations under "sideEffects": false
+
+The flow route imports its step registrations module only for the registrations it runs, so every bundler in the chain must treat it as side-effectful even when the app's `package.json` says `"sideEffects": false`.
+
+The generated module and the user's step files sit under the app's `package.json`, and bundlers drop modules nothing reads from when it declares `"sideEffects": false`. Each framework path opts out:
+
+- Next.js (webpack and Turbopack) consumes the source registrations file from [[packages/builders/src/base-builder.ts#BaseBuilder#createStepSourceRegistrationFile]] directly. It imports every step and serde-only file as a namespace that the `__steps_registered` sentinel export references, because a bare `import "./file"` of such a module is dropped.
+- Vite and Rollup integrations (SvelteKit among them) get `moduleSideEffects: true` for every generated `.well-known/workflow/` file from [[packages/rollup/src/index.ts#workflowTransformPlugin]]'s transform hook, which takes precedence over `package.json`.
+
+[[packages/core/e2e/side-effects-false-build.test.ts]] builds minimal Next.js (both bundlers) and SvelteKit apps with a root `"sideEffects": false` and checks the flow route registers their step.
+
+### Postgres World encryption keys
+
+`@workflow/world-postgres` implements `getEncryptionKeyForRun()` from a root key list or a user callback, chosen once in [[packages/world-postgres/src/index.ts#resolveEncryptionKeyFunction|`resolveEncryptionKeyFunction`]].
+
+The list comes from the `encryptionKeys` option or the `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` JSON. [[packages/world-postgres/src/index.ts#withEnvDefaults|`withEnvDefaults`]] gives every option a caller leaves out its `WORKFLOW_POSTGRES_*` variable, so a module passing only a callback keeps the deployment's job prefix and deployment ID. [[packages/world-postgres/src/encryption.ts#createKeyListResolver|`createKeyListResolver`]] picks the newest entry whose `from` is at or before the ULID time in the run ID and derives the run key with HKDF-SHA256 (zero salt, `workflow-postgres|<runId>` info). That derivation matches the World module the docs described before the option existed, so changing it makes stored runs unreadable. A malformed list, or a callback combined with keys, throws from `createWorld()` before a connection opens. Without either, the World has no `getEncryptionKeyForRun` and stores payloads unencrypted.
+
+### Trace context propagation (world-vercel HTTP requests)
+
+Every outgoing HTTP request from `@workflow/world-vercel` to the backend (or the queue) MUST explicitly inject W3C trace context so the server can parent its spans to the caller and traces stay correlated end to end.
+
+Call [[packages/world-vercel/src/telemetry.ts#injectTraceContextIntoHeaders|`injectTraceContextIntoHeaders(headers)`]] (from [[packages/world-vercel/src/telemetry.ts|`packages/world-vercel/src/telemetry.ts`]]) on the outgoing headers, inside the client span when one exists. [[packages/world-vercel/src/utils.ts#makeRequest|`makeRequest`]] in [[packages/world-vercel/src/utils.ts|`utils.ts`]] is the reference implementation. It is a no-op when no OpenTelemetry SDK is registered.
+
+Do **not** rely on ambient OpenTelemetry auto-instrumentation to do this: world-vercel's request paths use custom undici dispatchers / `global fetch`, which auto-instrumentation does not reliably hook. When you add a new request path or API version (e.g. a future v5 events API), wire the injection in the same place you build the request headers. The v4 events path ([[packages/world-vercel/src/events-v4.ts#fetchV4|`fetchV4`]] in [[packages/world-vercel/src/events-v4.ts|`events-v4.ts`]]) regressed cross-service correlation precisely by routing around [[packages/world-vercel/src/utils.ts#makeRequest|`makeRequest`]] and skipping this step. Backend spans stopped joining the flow-route invocation trace until the injection was added back. Cover new paths with a test in [[packages/world-vercel/src/trace-propagation.test.ts|`trace-propagation.test.ts`]].
+
+The same rule covers a request path that is not an HTTP request. A non-`fetch` transport must still open the client span callers read a trace through: use [[packages/world-vercel/src/http-core.ts#withHttpClientSpan|`withHttpClientSpan`]] ([[packages/world-vercel/src/http-core.ts|`http-core.ts`]]), the envelope [[packages/world-vercel/src/http-core.ts#instrumentedFetch|`instrumentedFetch`]] is built on, so the span carries the same name, kind, and attributes rather than a hand-rolled parallel shape. The WS events transport is the worked example. [[packages/world-vercel/src/events-v4.ts#postEventFrameOverWs|`postEventFrameOverWs`]] synthesizes an `http POST` span per frame and tags it `workflow.events.transport: 'ws'`, and the handshake gets its own `workflow.events.ws.connect` span ([[packages/world-vercel/src/ws-transport-spans.test.ts|`ws-transport-spans.test.ts`]]). Adding a transport that writes events without one silently deletes the per-event view of a run.
+
+### Observability UI authentication
+
+The self-hosted UI authenticates every request in [[packages/web/auth.js|`auth.js`]], after the host guard and before static assets, SSR, RPC and streams.
+
+Both entry points, the standalone server ([[packages/web/server.js#startServer|`startServer`]]) and the embedded handler ([[packages/web/handler.js#createWorkflowWebHandler|`createWorkflowWebHandler`]]), build it with [[packages/web/auth.js#createAuth|`createAuth`]], which throws for an invalid configuration so the server never starts with less protection than configured. Without `WORKFLOW_WEB_AUTH` it serves loopback clients only, by socket address (srvx's `request.ip`) and `Host`; `jwt` verifies a token per request, `oidc` runs an authorization code login with PKCE and seals the session in an encrypted cookie.
+
+The decision travels to the React Router app as `auth` in the load context ([[packages/web/server/app.ts#createFetchHandler|`createFetchHandler`]]'s second argument). The RPC route refuses the methods in [[packages/web/app/lib/rpc-access.ts#WRITE_RPC_METHODS|`WRITE_RPC_METHODS`]] to read access. The route accepts only a string that is an own key of its handler map ([[packages/web/app/lib/rpc-access.ts#isRpcMethod|`isRpcMethod`]]), so the check and the dispatch see the same name, and strips every `token` property from responses to read access ([[packages/web/app/lib/rpc-access.ts#redactForAccess|`redactForAccess`]]): hooks and `hook_created` event data carry the token, which resumes the hook. It also withholds `hook_received` payloads from read access: a webhook delivery's payload is the serialized `Request`, whose URL carries the token (as the `/.well-known/workflow/v1/webhook/{token}` path segment or a query parameter on a custom route) inside opaque, often encrypted bytes the server cannot scrub. The event log keeps the full request; only the read-access response drops it. A new RPC method that changes a run or a hook, or hands out such a capability, belongs in that set. The UI does not hide its buttons for read access; the server's `403` is the enforcement.
+
+An embedding application can hand the dashboard its own World (`createWorkflowWebHandler({ world })`). [[packages/web/handler.js|`handler.js`]] registers it under `Symbol.for('@workflow/web//world')`, and the server build's data access reads it before building a World from env vars; the server build keeps that access in module scope, so a process has one provided World.

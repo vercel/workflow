@@ -32,9 +32,15 @@ import { SPEC_VERSION_SINGLE_ORCHESTRATOR } from '../spec-version.js';
  *   `creatorMessageId` of an inline step's `step_retrying`.
  * - An in-band write is stored with the `occurredAt` it was sent with as its
  *   `createdAt`.
+ * - An out-of-band `wait_completed` is refused with a 409
+ *   (`wait-completion-in-band-only`) and allocates nothing: only the
+ *   orchestrator completes a spec 9 run's waits.
  *
  * Import it from a World's own test file (by relative path, like the other
  * test-support modules) and call it at module level.
+ *
+ * The rules come from "The in-band fence" and "Implementing spec 9 in a World"
+ * in `packages/core/src/runtime/spec9/README.md`.
  */
 export interface InBandFenceConformanceOptions {
   /** Describe-block name, usually the World's name. */
@@ -222,6 +228,46 @@ export function inBandFenceConformance(
           expectedSeqInBand: before.snapshot?.seqInBand,
         })
       ).resolves.toBeDefined();
+    });
+
+    test('refuses an out-of-band wait_completed and allocates nothing', async () => {
+      const events = options.events();
+      const runId = await createRun(events);
+      const waitId = uniqueId('wait');
+      await (events.create as CreateAny)(runId, runStarted, {
+        inBand: true,
+        expectedSeqInBand: atRunCreation,
+      });
+      await (events.create as CreateAny)(runId, waitCreated(waitId), {
+        inBand: true,
+        expectedSeqInBand: atRunCreation + 1,
+      });
+      const before = await load(events, runId);
+      const waitCompleted = {
+        eventType: 'wait_completed',
+        correlationId: waitId,
+        specVersion: SPEC,
+        eventData: { resumeAt: new Date() },
+      } as AnyEventRequest;
+
+      const error = await (events.create as CreateAny)(runId, waitCompleted, {
+        inBand: false,
+      }).catch((err: unknown) => err);
+
+      expect(error).toMatchObject({
+        status: 409,
+        code: 'wait-completion-in-band-only',
+      });
+      expect(await load(events, runId)).toEqual(before);
+      // The orchestrator still completes it, at the very next slot.
+      const completed = await (events.create as CreateAny)(
+        runId,
+        waitCompleted,
+        { inBand: true, expectedSeqInBand: before.snapshot?.seqInBand }
+      );
+      expect(eventIdToSlot(completed.event?.eventId ?? '')).toBe(
+        (before.snapshot?.seq ?? 0) + 1
+      );
     });
 
     test('of concurrent in-band writers holding the same count, exactly one wins', async () => {
@@ -473,6 +519,95 @@ export function inBandFenceConformance(
       const input = (started?.eventData as { input?: unknown }).input;
       expect(input).toBeDefined();
       expect([...new Uint8Array(input as Uint8Array)]).toEqual([7, 8]);
+    });
+
+    // `capabilities.consumedThrough`: a replay orders the log by this field
+    // (`consumptionOrder` in `@workflow/core`), so a World that declares the
+    // capability and loses the value on any read path corrupts replays.
+    describe('consumedThrough', () => {
+      const stepWith = (
+        stepId: string,
+        eventType: 'step_started' | 'step_completed'
+      ) =>
+        ({
+          eventType,
+          correlationId: stepId,
+          specVersion: SPEC,
+          eventData:
+            eventType === 'step_started'
+              ? {
+                  stepName: 'add',
+                  workflowName: 'fenceConformance',
+                  input: new Uint8Array([7]),
+                  inline: true,
+                  attempt: 1,
+                }
+              : { stepName: 'add', result: new Uint8Array([9]) },
+        }) as AnyEventRequest;
+
+      // The capability is read inside each test: a World under test may
+      // only exist once the suite's setup has run.
+      test("stores an in-band write's consumedThrough and returns it on the answer and on a list", async (context) => {
+        if (options.capabilities()?.consumedThrough !== true) context.skip();
+        const events = options.events();
+        const runId = await createRun(events);
+        const stepId = uniqueId('step');
+        const started = await (events.create as CreateAny)(
+          runId,
+          stepWith(stepId, 'step_started'),
+          {
+            inBand: true,
+            expectedSeqInBand: atRunCreation,
+            eventCount: 1,
+            consumedThrough: 1,
+          }
+        );
+        expect(started.event?.consumedThrough).toBe(1);
+        // Another writer's event lands below the outcome.
+        await (events.create as CreateAny)(runId, attrSet('a'), {
+          inBand: false,
+        });
+        const completed = await (events.create as CreateAny)(
+          runId,
+          stepWith(stepId, 'step_completed'),
+          {
+            inBand: true,
+            expectedSeqInBand: atRunCreation + 1,
+            eventCount: 2,
+            consumedThrough: 2,
+          }
+        );
+        expect(completed.event?.consumedThrough).toBe(2);
+        const page = await events.list({ runId });
+        expect(
+          page.data.map((event) => [event.eventType, event.consumedThrough])
+        ).toEqual([
+          ['run_created', undefined],
+          ['step_started', 1],
+          ['attr_set', undefined],
+          ['step_completed', 2],
+        ]);
+      });
+
+      test('stores no consumedThrough for a write that sends none, or that is not in-band', async (context) => {
+        if (options.capabilities()?.consumedThrough !== true) context.skip();
+        const events = options.events();
+        const runId = await createRun(events);
+        await (events.create as CreateAny)(runId, runStarted, {
+          inBand: true,
+          expectedSeqInBand: atRunCreation,
+        });
+        await (events.create as CreateAny)(runId, attrSet('a'), {
+          inBand: false,
+          consumedThrough: 1,
+        } as never);
+        const page = await events.list({ runId });
+        expect(page.data.map((event) => event.consumedThrough)).toEqual([
+          undefined,
+          undefined,
+          undefined,
+        ]);
+      });
     });
   });
 }

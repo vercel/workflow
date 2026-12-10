@@ -7,7 +7,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getWorldLazy } from './get-world-lazy.js';
 import { Run } from './run.js';
 
-vi.mock('../version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('../version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 vi.mock('./get-world-lazy.js', () => ({ getWorldLazy: vi.fn() }));
 
 const RUN_ID = 'wrun_01JB0000000000000000000000';
@@ -70,7 +73,14 @@ describe('Run metadata getters', () => {
       expect(filtered.input).toBeUndefined();
       expect(filtered.output).toBeUndefined();
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, {
+        recursive: true,
+        force: true,
+        // Windows: world-local closes its connection to the database a moment
+        // after the last operation; until then the file cannot be deleted.
+        maxRetries: 10,
+        retryDelay: 100,
+      });
     }
   });
 

@@ -61,6 +61,15 @@ const MAX_EVENTS_PER_RUN = 25_000;
 
 const DEFAULT_PAGE_LIMIT = 20;
 
+/**
+ * Store-internal `events.create` params, supplied by a World facade rather
+ * than by the runtime under test.
+ */
+export interface SimCreateParams extends CreateEventParams {
+  /** See the `hook_created` case: a token owner held outside this store. */
+  externalTokenOwner?: string;
+}
+
 export interface SimStoreOptions {
   now(): number;
   ids: IdFactory;
@@ -671,6 +680,19 @@ export function createSimStore(options: SimStoreOptions): SimStore {
     } else {
       runId = runIdArg;
     }
+    // A single-orchestrator run's waits are completed only by its
+    // orchestrator (`@workflow/world`'s in-band fence conformance). Refused
+    // before a position is taken, so the refusal allocates nothing.
+    if (
+      data.eventType === 'wait_completed' &&
+      params?.inBand !== true &&
+      (runs.get(runId)?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR
+    ) {
+      throw new WorkflowWorldError(
+        "On a single-orchestrator run, wait_completed is written only by the run's orchestrator. Wake the run instead; its orchestrator completes the wait.",
+        { status: 409, code: 'wait-completion-in-band-only' }
+      );
+    }
     const inBandAt =
       params?.inBand === true && params.occurredAt
         ? new Date(params.occurredAt)
@@ -830,6 +852,11 @@ export function createSimStore(options: SimStoreOptions): SimStore {
       runId,
       ...position,
       specVersion,
+      // How far the workflow had consumed the log when it consumed this
+      // event ahead of its commit (`capabilities.consumedThrough`).
+      ...(params?.inBand === true && params.consumedThrough !== undefined
+        ? { consumedThrough: params.consumedThrough }
+        : {}),
     } as Event;
 
     // `run_started`'s eventData is a bootstrap payload for the resilient path
@@ -910,7 +937,15 @@ export function createSimStore(options: SimStoreOptions): SimStore {
       case 'hook_created': {
         const { token } = data.eventData;
         const owner = tokenOwners.get(token);
-        if (owner && owner !== data.correlationId) {
+        // The run that holds this token in a token registry *outside* this
+        // store. A store that holds a single run (one per Durable Object, in
+        // world-cloudflare) cannot see other runs' hooks, so its facade claims
+        // the token first and passes the current owner here. Journals a
+        // `hook_conflict` naming that run, exactly as a conflict this store
+        // detected itself would.
+        const externalOwner = (params as SimCreateParams | undefined)
+          ?.externalTokenOwner;
+        if ((owner && owner !== data.correlationId) || externalOwner) {
           // Someone else holds the token. This is not an error for the
           // *caller* (the workflow needs to observe it and fail its awaited
           // hook), so it is journaled as a `hook_conflict` event instead.
@@ -923,7 +958,8 @@ export function createSimStore(options: SimStoreOptions): SimStore {
             correlationId: data.correlationId,
             eventData: {
               token,
-              conflictingRunId: hooks.get(owner)?.runId,
+              conflictingRunId:
+                externalOwner ?? (owner ? hooks.get(owner)?.runId : undefined),
             },
           } as Event);
           // The conflict answers the inline delta the same way the

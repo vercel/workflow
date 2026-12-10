@@ -2,6 +2,18 @@
  * The spec 8 (and below) delivery: several orchestrator invocations of a run
  * may write at once, steps keep entities, and the World's precondition guard
  * keeps their writes consistent. See `../delivery.ts`.
+ *
+ * Design notes for this runtime, next to it:
+ *
+ * - `../eager-processing.md`: inline step execution and incremental replay.
+ * - `./turbo-mode.md`: the fast path for a run's first delivery.
+ * - `./lazy-inline-step-start.md`: folding an inline step's `step_created`
+ *   into its `step_started`, parallel inline steps and optimistic start.
+ * - `./step-message-ownership.md`: inline step ownership and its lease.
+ * - `./batched-event-writes.md`: a suspension's writes as one batch.
+ *
+ * Read the relevant one before changing that behaviour, and update it in the
+ * same change.
  */
 import assert from 'node:assert/strict';
 import { types } from 'node:util';
@@ -17,7 +29,7 @@ import {
   RunExpiredError,
   WorkflowRuntimeError,
 } from '@workflow/errors';
-import { once } from '@workflow/utils';
+import { once, withResolvers } from '@workflow/utils';
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type CreateEventParams,
@@ -53,9 +65,12 @@ import { remapErrorStack } from '../../source-map.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { bindActiveTraceContext, trace } from '../../telemetry.js';
 import {
+  dehydrateOrPlainCopy,
   formatErrorCauseChain,
+  getErrorMessage,
   getErrorName,
   getErrorStack,
+  normalizeSyncError,
   normalizeUnknownError,
 } from '../../types.js';
 import { buildWorkflowSuspensionMessage } from '../../util.js';
@@ -118,9 +133,14 @@ import {
   type OutOfBandObservation,
   observeOutOfBandWriters,
 } from '../out-of-band-observation.js';
+import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
-import { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
+import {
+  ReplayRecoveryReporter,
+  reportedDivergenceEventIds,
+} from '../replay-recovery-reporter.js';
 import { resumeTimingForMessage } from '../resume-latency.js';
+import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
 import {
@@ -233,6 +253,38 @@ function isEarlyAdvanceOutcome(
   );
 }
 
+/**
+ * Per inline step execution of one delivery, a promise that settles once the
+ * delivery published the step's delayed retry under its dispatch key, or
+ * ended without publishing it. A queued delivery of the step that carries
+ * that retry waits on it (see `carryFoldedRetry` in `./step-single-flight.ts`).
+ */
+class InlineRetryPublications {
+  readonly #release = new Map<string, () => void>();
+
+  /** The promise for the execution of `correlationId` about to start. */
+  track(correlationId: string): Promise<void> {
+    this.#release.get(correlationId)?.();
+    const { promise, resolve } = withResolvers<void>();
+    this.#release.set(correlationId, resolve);
+    return promise;
+  }
+
+  /** The retries of `correlationIds` are published. */
+  published(correlationIds: readonly string[]): void {
+    for (const id of correlationIds) {
+      this.#release.get(id)?.();
+      this.#release.delete(id);
+    }
+  }
+
+  /** The delivery ended: nothing it did not publish yet will be. */
+  releaseAll(): void {
+    for (const release of this.#release.values()) release();
+    this.#release.clear();
+  }
+}
+
 /** Runs one delivery of a spec 8 (or older) run's queue message. */
 export async function runSpec8Delivery(
   delivery: WorkflowDelivery
@@ -244,16 +296,26 @@ export async function runSpec8Delivery(
     InlineStepRef,
     InlineStepResult
   >();
+  const inlineRetryPublications = new InlineRetryPublications();
   try {
-    return await runDelivery(delivery, inlineStepsInFlight);
+    return await runDelivery(
+      delivery,
+      inlineStepsInFlight,
+      inlineRetryPublications
+    );
   } finally {
-    await inlineStepsInFlight.settleAll();
+    try {
+      await inlineStepsInFlight.settleAll();
+    } finally {
+      inlineRetryPublications.releaseAll();
+    }
   }
 }
 
 async function runDelivery(
   delivery: WorkflowDelivery,
-  inlineStepsInFlight: InlineStepsInFlight<InlineStepRef, InlineStepResult>
+  inlineStepsInFlight: InlineStepsInFlight<InlineStepRef, InlineStepResult>,
+  inlineRetryPublications: InlineRetryPublications
 ): Promise<DeliveryResult> {
   const {
     workflowCode,
@@ -327,7 +389,10 @@ async function runDelivery(
   // not send them again. See `forcedCreationsOwingWake`.
   const forceClaimVictimWakes = new Set<string>();
   const replayRecoveryReporter = replayDivergence
-    ? new ReplayRecoveryReporter(replayDivergence.count)
+    ? new ReplayRecoveryReporter(
+        replayDivergence.count,
+        replayDivergence.eventIds ?? [replayDivergence.eventId]
+      )
     : ReplayRecoveryReporter.inert();
   // Compilation is useful only for the Node VM. Wait until the
   // run's engine selection is known so QuickJS deliveries never
@@ -751,6 +816,9 @@ async function runDelivery(
           }
         )
       )
+    );
+    inlineRetryPublications.published(
+      retries.map(({ step }) => step.correlationId)
     );
   };
 
@@ -1240,7 +1308,10 @@ async function runDelivery(
         stepResult = await runStepSingleFlight(
           runId,
           incomingStepId,
-          executeQueuedStep
+          executeQueuedStep,
+          // This message may be the one an inline winner's retry was
+          // folded into; if so, carry it.
+          { carryFoldedRetry: true }
         );
       } finally {
         replayBudget.resume();
@@ -1752,7 +1823,7 @@ async function runDelivery(
               // Without the key, a run this event creates could never
               // receive sealed writes.
               encryptionPublicKey: runInput.encryptionPublicKey,
-              // The queued copy of `start({ experimental_hook })`: this
+              // The queued copy of `start({ hook })`: this
               // write may be the one that admits or refuses
               // the candidate.
               startHook: runInput.startHook,
@@ -1951,7 +2022,7 @@ async function runDelivery(
         }
         startWorkflowCompile(workflowRun);
       } catch (err) {
-        // A refused `start({ experimental_hook })` candidate's queued copy: nothing
+        // A refused `start({ hook })` candidate's queued copy: nothing
         // ran, ack. Narrowed to the two admission answers.
         if (ackRefusedStartHookCandidate(err, runInput, runId, span)) {
           return;
@@ -2181,8 +2252,9 @@ async function runDelivery(
   //
   // A refusal to execute stored code (opt-in off, a marker
   // that does not match the run, missing or undecodable code)
-  // is a WorkflowRuntimeError and fails the run: every
-  // redelivery would reach the same verdict.
+  // fails the run: every redelivery would reach the same
+  // verdict. The opt-in is recorded as USER_ERROR, the rest
+  // as RUNTIME_ERROR (see `getWorkflowSetupErrorCode`).
   let resolvedWorkflowCode: ResolvedWorkflowCode;
   try {
     resolvedWorkflowCode = await resolveWorkflowCodeForRun(
@@ -2863,6 +2935,24 @@ async function runDelivery(
           isQuickJS: false,
         });
       }
+      // Runs with no event ceiling (QuickJS snapshot runs) are the ones
+      // most in need of this, so it runs whatever the limit.
+      const replayedEvents = eventLog.events;
+      maybeWarnRepeatedSteps({
+        runId,
+        workflowName,
+        events: replayedEvents,
+        eventCount: () =>
+          replayedEvents.reduce(
+            (n, e) => (isSealedNoopEvent(e) ? n : n + 1),
+            0
+          ),
+      });
+      maybeWarnRepeatedRetryExhaustion({
+        runId,
+        workflowName,
+        events: eventLog.events,
+      });
 
       // Latency telemetry: judge TTFS eligibility against the
       // invocation's first snapshot. Waits completed above
@@ -2958,7 +3048,7 @@ async function runDelivery(
             inlineStepsInFlight.ids
           ),
           worldCapabilities: world.capabilities,
-          // `start({ experimental_hook })` runs: the body's createHook with the start
+          // `start({ hook })` runs: the body's createHook with the start
           // token binds to the Hook the admission created. Undefined for
           // every other run.
           startHook: resolveRunStartHook({
@@ -4554,12 +4644,14 @@ async function runDelivery(
           // matching quickjs-entrypoint.
           const isFreshClaim =
             s.lazyStepInput !== undefined || s.preclaimedStart !== undefined;
-          const executed = runStepSingleFlight(
-            runId,
-            s.correlationId,
-            run,
-            isFreshClaim ? 'debug' : 'warn'
-          );
+          const executed = runStepSingleFlight(runId, s.correlationId, run, {
+            logLevel: isFreshClaim ? 'debug' : 'warn',
+            // A `retry` is published under the step's dispatch key
+            // (publishInlineRetries), or the delivery ends without it.
+            retryPublishedUnderDispatchKeyAfter: inlineRetryPublications.track(
+              s.correlationId
+            ),
+          });
           const tracked = executed.finally(() =>
             inFlightOwnedSteps.delete(s.correlationId)
           );
@@ -4770,7 +4862,9 @@ async function runDelivery(
           throw err;
         }
 
-        let replayDivergenceCountForFailure: number | undefined;
+        let replayDivergenceForFailure:
+          | { count: number; eventIds: readonly string[] }
+          | undefined;
         // Populated for a divergence so the terminal log below
         // carries the same context the WARN does.
         let divergenceFields: Record<string, unknown> = {};
@@ -4849,7 +4943,10 @@ async function runDelivery(
             return;
           }
 
-          replayDivergenceCountForFailure = divergenceCount;
+          replayDivergenceForFailure = {
+            count: divergenceCount,
+            eventIds: divergenceEventIds,
+          };
           terminalError = new CorruptedEventLogError(
             `Workflow replay diverged ${divergenceCount} times after ${maxRecoveryReplays} recovery replays; latest divergent event was ${err.eventId}; divergent event ids: ${divergenceEventIds.join(', ')}. Last divergence: ${err.message}`,
             { cause: err }
@@ -4859,14 +4956,19 @@ async function runDelivery(
         }
 
         // User code errors and terminal runtime errors fail the run.
-        if (terminalError instanceof Error) {
-          span?.recordException?.(terminalError);
-        }
-
         const normalizedError = await normalizeUnknownError(terminalError);
-        const errorName = normalizedError.name || getErrorName(terminalError);
+        // A thrown thenable is recorded by its settled reason, as a
+        // step's is.
+        const thrown =
+          'unwrapped' in normalizedError
+            ? normalizedError.unwrapped
+            : terminalError;
+        if (thrown instanceof Error) {
+          span?.recordException?.(thrown);
+        }
+        const errorName = normalizedError.name || getErrorName(thrown);
         const errorMessage = normalizedError.message;
-        let errorStack = normalizedError.stack || getErrorStack(terminalError);
+        let errorStack = normalizedError.stack || getErrorStack(thrown);
 
         if (errorStack) {
           const parsedName = parseWorkflowName(workflowName);
@@ -4881,7 +4983,7 @@ async function runDelivery(
         // Classify the error: WorkflowRuntimeError indicates
         // an SDK/runtime issue, and selected subclasses use
         // more specific codes for backend tracking.
-        const errorCode = classifyRunError(terminalError);
+        const errorCode = classifyRunError(thrown);
 
         runtimeLogger.error('Error while running workflow', {
           // Divergence context first so the classified code
@@ -4904,7 +5006,7 @@ async function runDelivery(
           // rather than what failed about it. Undefined
           // when there is no cause, so the row disappears
           // for an ordinary user throw.
-          errorCause: formatErrorCauseChain(terminalError) || undefined,
+          errorCause: formatErrorCauseChain(thrown) || undefined,
         });
 
         // Apply the source-map-remapped stack to the thrown
@@ -4915,8 +5017,8 @@ async function runDelivery(
         // class is distinct from the host's, so `instanceof
         // Error` is `false` for VM-thrown errors. The V8
         // type tag works across realms.
-        if (types.isNativeError(terminalError) && errorStack) {
-          setErrorStack(terminalError, errorStack);
+        if (types.isNativeError(thrown) && errorStack) {
+          setErrorStack(thrown, errorStack);
         }
 
         // Fail the workflow run via event (event-sourced).
@@ -4939,12 +5041,24 @@ async function runDelivery(
           // backgrounded run_started so the run exists.
           await awaitRunReady();
           failureKey = await encryptionKey.value;
-          dehydratedError = await dehydrateRunError(
-            terminalError,
-            runId,
-            failureKey,
-            globalThis,
-            (workflowRun?.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+          const key = failureKey;
+          dehydratedError = await dehydrateOrPlainCopy(
+            thrown,
+            { ...normalizeSyncError(thrown), stack: errorStack },
+            (error) =>
+              dehydrateRunError(
+                error,
+                runId,
+                key,
+                globalThis,
+                (workflowRun?.specVersion ?? 0) >=
+                  SPEC_VERSION_SUPPORTS_COMPRESSION
+              ),
+            (error) =>
+              runtimeLogger.warn(
+                'Run error could not be serialized, recording it as plain errors',
+                { workflowRunId: runId, message: getErrorMessage(error) }
+              )
           );
           await createEvent(
             {
@@ -4957,9 +5071,12 @@ async function runDelivery(
             },
             {
               requestId,
-              ...(replayDivergenceCountForFailure !== undefined
+              ...(replayDivergenceForFailure !== undefined
                 ? {
-                    replayDivergenceCount: replayDivergenceCountForFailure,
+                    replayDivergenceCount: replayDivergenceForFailure.count,
+                    ...reportedDivergenceEventIds(
+                      replayDivergenceForFailure.eventIds
+                    ),
                   }
                 : {}),
             }

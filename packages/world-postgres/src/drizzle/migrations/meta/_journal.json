@@ -218,6 +218,48 @@
       "when": 1790294400000,
       "tag": "0030_add_job_lock_holders",
       "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1790380800000,
+      "tag": "0031_add_run_delivery_leases",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1790467200000,
+      "tag": "0032_add_run_wake_pending",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1790553600000,
+      "tag": "0033_add_rate_limits",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1790640000000,
+      "tag": "0034_invocation_snapshot_timestamps_with_time_zone",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1790726400000,
+      "tag": "0035_add_run_retention",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1790812800000,
+      "tag": "0036_add_event_consumed_through",
+      "breakpoints": true
     }
   ]
 }
