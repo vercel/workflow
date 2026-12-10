@@ -1390,7 +1390,7 @@ A plain first delivery re-sends nothing. The span records `workflow.reenqueue.co
 
 #### Steps on world-vercel
 
-On spec 9 runs world-vercel derives step state from the event log by the same terminal-inert rules replay applies, and checks no step state on write. `steps.list` and `steps.get` can lag the log (a step written moments ago can be missing or behind), and with payloads requested a step it cannot settle from the log is left out of a list, or a 404 for a get.
+On spec 9 runs world-vercel derives step state from the event log by the same terminal-inert rules replay applies, and checks no step state on write. On a live run `steps.list` and `steps.get` can lag the log (a step written moments ago can be missing or behind), and with payloads requested a step it cannot settle from the log is left out of a list, or a 404 for a get. For a run that ended in the last 5 minutes and whose log holds at most 1,000 events, they are current as soon as the run's terminal event is written.
 
 #### Step edge cases
 
@@ -2025,11 +2025,11 @@ Keys make a duplicate harmless, not free: without ownership every delivery of a 
 
 ## Known limitations
 
-### Step listings on world-vercel trail the event log
+### Step listings on world-vercel trail the event log of a live run
 
-On a spec 9 run, world-vercel's `steps.list` and `steps.get` are a view derived from the run's event log (see [Steps on world-vercel](#steps-on-world-vercel)), and they can trail it with no stated bound. CI has seen a finished run whose log held every step's terminal event while the listing still showed a step `running` or `pending`, or left it out, 30 to 60 seconds later. Spec 8 runs are not affected: their listing is current once the step's event is written.
+On a live spec 9 run, world-vercel's `steps.list` and `steps.get` are a view derived from the run's event log (see [Steps on world-vercel](#steps-on-world-vercel)) that typically trails it by 10 to 20 seconds. A run that ended in the last 5 minutes is current once its terminal event is written, unless its log holds more than 1,000 events. Spec 8 runs are not affected: their listing is current once the step's event is written.
 
-The runtime never reads the listing. Replay, the fence, retries and the re-send rule all fold step state from the log, so a run's behaviour and result do not depend on it. What trails is what reads steps through the World: `world.steps.list` / `world.steps.get` in user code, the observability API, `workflow inspect` and the web UI's step views. To read a step's settled state right after a run ends, read the run's events (`world.events.list`), which are current. The e2e suite does that on the spec 9 lanes and checks the listing on the spec 8 lanes. Bounding the lag is a world-vercel follow-up (see [Follow-ups](#follow-ups)).
+The runtime never reads the listing. Replay, the fence, retries and the re-send rule all fold step state from the log, so a run's behaviour and result do not depend on it. What trails is what reads steps through the World: `world.steps.list` / `world.steps.get` in user code, the observability API, `workflow inspect` and the web UI's step views. To read a live step's state without the lag, read the run's events (`world.events.list`), which are current.
 
 ### `run.wakeUp()` is best-effort on Vercel and Postgres
 
@@ -2102,7 +2102,7 @@ world-vercel logs what the queue did with each handoff (`accepted`, `not_immedia
 
 Open work, not scheduled:
 
-- **Bound how far world-vercel's spec 9 step listing trails the log.** `steps.list` and `steps.get` on a spec 9 run can trail the event log by tens of seconds (see [Step listings on world-vercel trail the event log](#step-listings-on-world-vercel-trail-the-event-log)). Bound it, or serve a spec 9 run's steps from the log on the client.
+- **Bound how far world-vercel's spec 9 step listing trails the log of a live run.** `steps.list` and `steps.get` on a live spec 9 run trail the event log by 10 to 20 seconds (see [Step listings on world-vercel trail the event log of a live run](#step-listings-on-world-vercel-trail-the-event-log-of-a-live-run)), and so does a run that ended with more than 1,000 events, for up to 5 minutes.
 - **Stop coalescing speculative creations under run-ahead (measure first).** The hazard check runs on committed writes, and a coalesced run-ahead write can commit an outcome together with the next boundary's speculative creation, so a stop detects a classification gap (logged at error level with `possibleLogCorruption: true`) but cannot undo what committed with it. Keeping speculative creations out of coalesced writes would turn the stop back into a recovery, at the cost of run-ahead's per-turn batching, its latency win. Measure that cost first, and add a test that injects a path-changing event below a speculative write.
 - **A required host contract for the QuickJS orchestrator.** `runWorkflowWithQuickJS` takes its writer, loaded log, message identity, re-send policy and continuation callback as optional parameters, whose unfenced fallbacks only standalone tests use. One required host argument would make a missing fence or handoff a type error, once those tests move to a fence-capable World.
 - **Share timer sends between the engines.** The timer message and key (`waitTimerMessage`) and the ownership rules are shared, but each engine still runs its own sending: owned-chain filtering, sends before the completing commit, the near-due sweep and its bookkeeping. A shared sender, as background step messages have, with the before-commit ordering kept visible at each call site.
