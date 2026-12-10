@@ -33,6 +33,13 @@ registerStepFunction('terminalCloseWriteOpen', async () => {
   writer.releaseLock();
 });
 
+// Writes three chunks and returns still holding its writer, so the chunks
+// flush after the step returns.
+registerStepFunction('terminalCloseWriteHeld', async () => {
+  const writer = getWritable<string>().getWriter();
+  for (const chunk of ['a', 'b', 'c']) await writer.write(chunk);
+});
+
 // Writes one chunk and closes the stream itself.
 registerStepFunction('terminalCloseWriteClosed', async () => {
   const writer = getWritable<string>().getWriter();
@@ -58,6 +65,9 @@ const FAILS = workflowCode(`
 const WAITS = workflowCode(`
   await step("terminalCloseWriteOpen")();
   await sleep("1h");
+  return 1;`);
+const HOLDS_WRITER = workflowCode(`
+  await step("terminalCloseWriteHeld")();
   return 1;`);
 const CLOSES_ITSELF = workflowCode(`
   await step("terminalCloseWriteClosed")();
@@ -109,9 +119,10 @@ describe("a finished run's streams", () => {
     });
   });
 
-  async function start(code: string) {
+  async function start(code: string, patch?: (world: LocalWorld) => void) {
     const local = createWorld({ dataDir });
     world = local;
+    patch?.(local);
     local.registerHandler('__wkf_workflow_', workflowEntrypoint(code));
     setWorld(local as unknown as World);
     await local.start();
@@ -179,6 +190,27 @@ describe("a finished run's streams", () => {
       done: true,
     });
     expect(await readToEnd(local, runId, name)).toBe(1);
+  });
+
+  it('a step that returns holding its writer keeps every chunk it wrote', async () => {
+    const { local, runId, name } = await start(HOLDS_WRITER, (world) => {
+      // A slow World: each append lands well after the step returns.
+      const slow =
+        <A extends unknown[]>(fn: (...args: A) => Promise<void>) =>
+        async (...args: A) => {
+          await new Promise((resolve) => setTimeout(resolve, 1_000));
+          await fn(...args);
+        };
+      world.streams.write = slow(world.streams.write.bind(world.streams));
+      world.streams.writeMulti = slow(
+        world.streams.writeMulti.bind(world.streams)
+      );
+    });
+    await waitForStatus(local, runId, 'completed');
+    await vi.waitFor(async () => {
+      expect((await local.streams.getInfo(runId, name)).done).toBe(true);
+    }, WAIT);
+    expect(await readToEnd(local, runId, name)).toBe(3);
   });
 
   it('a write after the run ended is dropped without an error', async () => {
