@@ -548,7 +548,7 @@ Stop workers running a previous version before your app passes `hook` to `start(
 
 ### Concurrency locks
 
-Migration `0036_add_locks` adds the `workflow_lock_keys` and `workflow_lock_calls` tables that [`experimental_lock()`](/docs/api-reference/workflow/lock) keeps its keys in. It is required for every Postgres World on this version, because the end of every run releases the lock calls it made. It only creates tables, so it takes no locks on existing ones. Apply it with the rest of the migrations before deploying this version.
+Migration `0037_add_locks` adds the `workflow_lock_keys` and `workflow_lock_calls` tables that [`experimental_lock()`](/docs/api-reference/workflow/lock) keeps its keys in. It is required for every Postgres World on this version, because the end of every run releases the lock calls it made. It only creates tables, so it takes no locks on existing ones. Apply it with the rest of the migrations before deploying this version.
 
 ## Advanced
 
