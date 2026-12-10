@@ -1,5 +1,17 @@
 # @workflow/world-testing
 
+## 5.1.13
+
+### Patch Changes
+
+- [#5972](https://github.com/vercel/workflow/pull/5972) [`e32ffad`](https://github.com/vercel/workflow/commit/e32ffad30080ba531fc44ae1bfe69808063433b4) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update `@hono/node-server` to 2.x
+- Updated dependencies [[`e5afd16`](https://github.com/vercel/workflow/commit/e5afd166b2278e3168c54bed60e01a92b390739d), [`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d)]:
+  - @workflow/core@5.10.0
+  - @workflow/world@5.4.5
+  - @workflow/world-local@5.6.6
+  - @workflow/cli@5.4.3
+  - workflow@5.10.0
+
 ## 5.1.12
 
 ### Patch Changes

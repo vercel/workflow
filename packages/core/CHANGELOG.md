@@ -1,5 +1,20 @@
 # @workflow/core
 
+## 5.10.0
+
+### Minor Changes
+
+- [#5785](https://github.com/vercel/workflow/pull/5785) [`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add new performance opt-in feature: `allowSpeculativeDecisions` option on `start()`. Can also be enabled for the whole deployment using `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`. This option lets a run start steps ahead of its event writes beside awaited hooks, background steps and sleeps.
+
+### Patch Changes
+
+- [#4329](https://github.com/vercel/workflow/pull/4329) [`e5afd16`](https://github.com/vercel/workflow/commit/e5afd166b2278e3168c54bed60e01a92b390739d) Thanks [@pranaygp](https://github.com/pranaygp)! - Fix an unrunnable run crashing the process with an unhandled `ReplayDivergenceError`
+- Updated dependencies [[`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d)]:
+  - @workflow/world@5.4.5
+  - @workflow/world-local@5.6.6
+  - @workflow/world-vercel@5.10.0
+  - @workflow/errors@5.2.5
+
 ## 5.9.3
 
 ### Patch Changes
