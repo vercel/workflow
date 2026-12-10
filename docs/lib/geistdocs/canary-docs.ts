@@ -13,9 +13,11 @@ import { hasPathPrefix } from './path-prefix';
  * Canary docs: the unreleased docs from `main`, served at `/canary/docs/...`.
  *
  * On production `/docs` renders the latest published release, so
- * `scripts/sync-release-docs.mjs` moves the working tree's docs to
- * `content/canary/docs` before the build. Everywhere else `/docs` already is
- * the working tree and this collection is empty.
+ * `scripts/sync-release-docs.mjs` copies the working tree's docs to
+ * `content/canary/docs` before the build. It does the same on every preview
+ * deployment, where `/docs` is the working tree too, so a pull request's
+ * preview always has the canary docs to review. A local build has none unless
+ * asked, and this collection is empty.
  *
  * Canary pages stay out of search, llms.txt and the sitemap (the source is not
  * part of `allSources`) and are marked noindex: they are a preview of the next
@@ -113,7 +115,7 @@ const canarySource = rawCanarySourceBundle.source;
 
 const DEFAULT_LANG = config.defaultLanguage ?? 'en';
 
-/** True when this build has canary docs, i.e. `/docs` is pinned to a release. */
+/** True when this build has canary docs: every Vercel deployment does. */
 export const hasCanaryDocs = (lang = DEFAULT_LANG): boolean =>
   canarySource.getPages(lang).length > 0;
 

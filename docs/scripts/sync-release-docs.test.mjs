@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { parseStableVersion, resolveChannel } from './sync-release-docs.mjs';
+import {
+  parseStableVersion,
+  resolveChannel,
+  shouldSyncCanary,
+} from './sync-release-docs.mjs';
 
 describe('parseStableVersion', () => {
   it('parses x.y.z', () => {
@@ -41,5 +45,33 @@ describe('resolveChannel', () => {
       'release'
     );
     assert.throws(() => resolveChannel({ WORKFLOW_DOCS_CHANNEL: 'beta' }));
+  });
+});
+
+describe('shouldSyncCanary', () => {
+  it('serves canary on every Vercel deployment, previews included', () => {
+    assert.equal(
+      shouldSyncCanary({ channel: 'main', env: { VERCEL: '1' }, argv: [] }),
+      true
+    );
+    assert.equal(
+      shouldSyncCanary({ channel: 'release', env: { VERCEL: '1' }, argv: [] }),
+      true
+    );
+  });
+
+  it('skips canary for a local main-channel build unless asked', () => {
+    assert.equal(
+      shouldSyncCanary({ channel: 'main', env: {}, argv: [] }),
+      false
+    );
+    assert.equal(
+      shouldSyncCanary({ channel: 'main', env: {}, argv: ['--canary'] }),
+      true
+    );
+    assert.equal(
+      shouldSyncCanary({ channel: 'release', env: {}, argv: [] }),
+      true
+    );
   });
 });

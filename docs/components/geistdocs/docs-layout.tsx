@@ -160,7 +160,7 @@ const withReleaseVersions = (
       {
         id: CANARY_VERSION_ID,
         label: 'Canary',
-        description: 'Unreleased docs from main',
+        description: 'Unreleased docs',
         routePrefix: CANARY_ROUTE_PREFIX,
         icon: <IconWorkflow size={20} />,
       },

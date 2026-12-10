@@ -13,13 +13,17 @@
  * `docs/worlds/` is `docs/content/worlds/v<major>`) at release time, so `/docs`
  * can never describe something that has not shipped.
  *
- * Channels (`WORKFLOW_DOCS_CHANNEL`):
+ * Channels (`WORKFLOW_DOCS_CHANNEL`), which decide what `/docs` renders:
  *   - `release` (default on production deployments): `/docs` and `/worlds`
- *     render the `latest` release, and the working tree's docs move to
- *     `content/canary/docs`, served at `/canary/docs`.
+ *     render the `latest` release.
  *   - `main` (default everywhere else): `/docs` renders the working tree, so
- *     previews show the change under review. Nothing is fetched and there is
- *     no `/canary`.
+ *     previews show the change under review. Nothing is fetched.
+ *
+ * Canary (`/canary/docs`) is a copy of the working tree's docs in
+ * `content/canary/docs`. Every Vercel deployment has it, previews included, so
+ * each pull request's preview shows the canary docs as production will serve
+ * them after the merge, and the preview smoke checks cover the route. Local
+ * builds on the `main` channel skip it unless run with `--canary`.
  *
  * `WORKFLOW_DOCS_SKIP_VERSION_SYNC=1` skips the script entirely.
  *
@@ -62,6 +66,21 @@ export function parseStableVersion(version) {
     minor: Number(minor),
     patch: Number(patch),
   };
+}
+
+/**
+ * Whether to serve the working tree's docs at `/canary/docs`: always on the
+ * release channel (where `/docs` no longer shows them) and on every Vercel
+ * deployment, and on request for a local build.
+ */
+export function shouldSyncCanary({
+  channel,
+  env = process.env,
+  argv = process.argv,
+}) {
+  return (
+    channel === 'release' || env.VERCEL === '1' || argv.includes('--canary')
+  );
 }
 
 /** Resolve the channel from the environment, defaulting by deployment type. */
@@ -135,6 +154,27 @@ function cleanCanaryDir() {
   }
 }
 
+/** Copy the working tree's docs to `content/canary/docs`. */
+function syncCanary(workingTreeDocsDir) {
+  fs.cpSync(workingTreeDocsDir, path.join(canaryDir, 'docs'), {
+    recursive: true,
+  });
+}
+
+/** The working tree's docs for the newest major: the highest `docs/v<N>`. */
+function currentMajorDocsDir() {
+  const docsDir = path.join(contentDir, 'docs');
+  const majors = fs
+    .readdirSync(docsDir)
+    .map((entry) => /^v(\d+)$/.exec(entry)?.[1])
+    .filter(Boolean)
+    .map(Number);
+  if (majors.length === 0) {
+    throw new Error('content/docs has no v<major> directory');
+  }
+  return path.join(docsDir, `v${Math.max(...majors)}`);
+}
+
 async function main() {
   if (process.env.WORKFLOW_DOCS_SKIP_VERSION_SYNC === '1') {
     console.log('[docs release] WORKFLOW_DOCS_SKIP_VERSION_SYNC=1, skipping');
@@ -143,8 +183,18 @@ async function main() {
 
   cleanCanaryDir();
 
-  if (resolveChannel() === 'main') {
-    console.log('[docs release] /docs serves the working tree (main channel)');
+  const channel = resolveChannel();
+  if (channel === 'main') {
+    if (shouldSyncCanary({ channel })) {
+      syncCanary(currentMajorDocsDir());
+      console.log(
+        '[docs release] /docs serves the working tree (main channel), also copied to /canary/docs'
+      );
+    } else {
+      console.log(
+        '[docs release] /docs serves the working tree (main channel)'
+      );
+    }
     return;
   }
 
@@ -184,9 +234,7 @@ async function main() {
 
     // Keep the unreleased docs reachable under /canary/docs before the
     // working tree is replaced by the published release.
-    fs.cpSync(currentDocsDir, path.join(canaryDir, 'docs'), {
-      recursive: true,
-    });
+    syncCanary(currentDocsDir);
 
     copyDocsTree(publishedDocs, currentDocsDir);
     const publishedWorlds = path.join(publishedDocs, 'worlds');

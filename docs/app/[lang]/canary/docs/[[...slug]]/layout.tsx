@@ -16,7 +16,7 @@ const Layout = async ({
   params,
 }: LayoutProps<'/[lang]/canary/docs/[[...slug]]'>) => {
   const { lang, slug } = await params;
-  // No canary docs when `/docs` already renders the working tree.
+  // A local build has no canary docs unless it asked for them.
   if (!hasCanaryDocs(lang)) {
     notFound();
   }
