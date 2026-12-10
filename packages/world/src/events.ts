@@ -752,6 +752,13 @@ const LockAcquiredEventSchema = BaseEventSchema.extend({
      * `lock_created`.
      */
     createdSlot: z.number().int().positive().optional(),
+    /**
+     * Set by the runtime on a claim (as on `lock_created`) when the World
+     * declares `WorldCapabilities.lockTicks`. A World ORs it with the call's
+     * `lock_created`, so a call created without it may be answered as one
+     * created with it.
+     */
+    lockTicks: z.boolean().optional(),
   }),
 });
 
