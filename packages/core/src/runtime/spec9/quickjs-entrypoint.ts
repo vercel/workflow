@@ -649,6 +649,8 @@ async function runQuickJSDelivery(
     resumeAtMs: number,
     options: { nearDue?: boolean } = {}
   ): Promise<void> => {
+    // A waiting lock call with no retry time has no timer (see `timerOf`).
+    if (!Number.isFinite(resumeAtMs)) return;
     const nowMs = Date.now();
     // A lock call's timers are keyed by their point on its grid alone,
     // which a timer delivery never picks again (`lockTimerAtMs`), so that
@@ -1472,11 +1474,11 @@ async function runQuickJSDelivery(
     if (op.type === 'lock') {
       // A lock call waiting in its key's queue: its timer is its backstop,
       // or the retry time the World last answered this delivery with; a
-      // slot this run's own write handed it is due now.
+      // slot this run's own write handed it is due now. A call the World
+      // answered without a retry time has none (`Infinity`): a handoff's
+      // wake, or the World's lock tick, wakes it, and no timer is armed.
       const lock = op as PendingLock;
-      if (lock.retryAt === undefined || lock.createdSlot === undefined) {
-        return undefined;
-      }
+      if (lock.createdSlot === undefined) return undefined;
       if (claimedLocks.has(lock.correlationId)) return undefined;
       return {
         kind: 'lock',
@@ -1484,7 +1486,9 @@ async function runQuickJSDelivery(
         resumeAtMs: ownLockHandoffs.has(lock.correlationId)
           ? Date.now()
           : (lockNotBeforeMs.get(lock.correlationId) ??
-            new Date(lock.retryAt).getTime()),
+            (lock.retryAt !== undefined
+              ? new Date(lock.retryAt).getTime()
+              : Number.POSITIVE_INFINITY)),
         createdSlot: lock.createdSlot,
       };
     }
@@ -1590,6 +1594,13 @@ async function runQuickJSDelivery(
     } catch (err) {
       if (TooEarlyError.is(err)) {
         claimedLocks.delete(correlationId);
+        if (err.retryAt === undefined && err.lockTick !== undefined) {
+          // Still waiting, with no retry time: the World's lock tick (armed
+          // from this answer by the writer) or a handoff's wake asks next.
+          // No timer, and not asked again in this delivery.
+          lockNotBeforeMs.set(correlationId, Number.POSITIVE_INFINITY);
+          return;
+        }
         const retryAtMs =
           err.retryAt?.getTime() ??
           Date.now() + Math.max(1, err.retryAfter ?? 1) * 1000;
@@ -3263,7 +3274,7 @@ async function runQuickJSDelivery(
     let dueMs: number | undefined;
     for (const op of pendingOperations) {
       const timer = timerOf(op);
-      if (timer === undefined) continue;
+      if (timer === undefined || !Number.isFinite(timer.resumeAtMs)) continue;
       // A rate limit call's slot a moment later, so a World clock a few
       // milliseconds behind this one does not refuse it as too early.
       const at =
@@ -3334,7 +3345,8 @@ async function runQuickJSDelivery(
     }[] = [];
     for (const op of pendingOperations) {
       const timer = timerOf(op);
-      if (timer === undefined) continue;
+      // A waiting lock call with no retry time has no timer.
+      if (timer === undefined || !Number.isFinite(timer.resumeAtMs)) continue;
       timers.push({
         correlationId: timer.correlationId,
         resumeAtMs: timer.resumeAtMs,
@@ -3976,7 +3988,11 @@ async function runQuickJSDelivery(
             timer.correlationId,
             timer.createdSlot,
             timer.resumeAtMs,
-            new Date((op as PendingLock).retryAt!).getTime()
+            // No anchor without a logged retry time (`lockTimerAtMs` then
+            // uses the answered one as it is).
+            (op as PendingLock).retryAt !== undefined
+              ? new Date((op as PendingLock).retryAt!).getTime()
+              : Number.NaN
           )
         );
       }
