@@ -9,6 +9,8 @@ related:
 
 `RunNotSupportedError` is thrown when reading a workflow run whose data was written with a newer workflow spec version than the running SDK supports. This typically means the run was created by a newer version of the `workflow` package. Upgrade the package to process it.
 
+A deployment never executes such a run, on any World: its queue message is acknowledged without writing to the run, the error is logged, and the run stays in its current state. This also covers a run started with an explicit `specVersion` above what the executing deployment supports.
+
 ```typescript lineNumbers
 import { RunNotSupportedError } from "workflow/errors"
 declare function readRun(runId: string): Promise<unknown>; // @setup

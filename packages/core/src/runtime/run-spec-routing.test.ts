@@ -1,6 +1,7 @@
 import { WorkflowRunNotFoundError } from '@workflow/errors';
 import {
   SPEC_VERSION_LEGACY,
+  SPEC_VERSION_MAX_SUPPORTED,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   type WorkflowInvokePayload,
@@ -201,5 +202,42 @@ describe('handOffToRunOrchestrator', () => {
       })
     ).resolves.toBe(false);
     expect(queue).not.toHaveBeenCalled();
+  });
+
+  it('re-sends a run above the supported spec version with its own version, so routing refuses it', async () => {
+    const unsupported = SPEC_VERSION_MAX_SUPPORTED + 1;
+    const { world, queue } = worldWithRun(unsupported);
+    const runId = freshRunId();
+    // A lower hint routes it to the single orchestrator, which this run's
+    // version would otherwise keep.
+    await expect(
+      handOffToRunOrchestrator({
+        world,
+        message: {
+          runId,
+          runSpecVersion: SPEC_VERSION_MAX_SUPPORTED,
+        } as WorkflowInvokePayload,
+        metadata,
+        run: run(unsupported, runId),
+        singleOrchestrator: true,
+      })
+    ).resolves.toBe(true);
+    expect(queue).toHaveBeenCalledTimes(1);
+    const sent = (
+      queue.mock.calls[0] as unknown as [string, WorkflowInvokePayload]
+    )[1];
+    expect((await resolveRunSpec(sent)).specVersion).toBe(unsupported);
+
+    // Once the hint matches the row, routing refuses it: no second hand-off.
+    await expect(
+      handOffToRunOrchestrator({
+        world,
+        message: sent,
+        metadata,
+        run: run(unsupported, runId),
+        singleOrchestrator: true,
+      })
+    ).resolves.toBe(false);
+    expect(queue).toHaveBeenCalledTimes(1);
   });
 });

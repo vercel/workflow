@@ -3,6 +3,7 @@ import {
   FatalError,
   RUN_ERROR_CODES,
   RunExpiredError,
+  RunNotSupportedError,
 } from '@workflow/errors';
 import {
   resolveWorkflowTargetWorld,
@@ -15,7 +16,9 @@ import {
   type Event,
   getQueueTopicPrefix,
   type RunInput,
+  requiresNewerWorld,
   resolveQueueNamespace,
+  SPEC_VERSION_MAX_SUPPORTED,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   WORKFLOW_FLOW_ROUTE,
   WorkflowInvokePayloadSchema,
@@ -75,10 +78,22 @@ let spec9OrchestratorModule: Promise<Orchestrator> | undefined;
  * `runtime/delivery.ts`). The spec 9 one is loaded on the first spec 9
  * delivery: spec 9 runs are opt-in, so a process that only drives spec 8 runs
  * never evaluates it.
+ *
+ * A run stamped above `SPEC_VERSION_MAX_SUPPORTED` has no orchestrator here,
+ * on every World. Its log follows rules this runtime does not know, and
+ * driving it with older ones can strand it (a hook force-claimed under spec 8
+ * is never seen by a spec 7 `await hook`). Such a stamp comes from an explicit
+ * `start({ specVersion })`, a replay, or a CLI fallback above the executing
+ * deployment's version. This throws `RunNotSupportedError`, and the caller
+ * acknowledges the message without writing to the run. The bound is the one
+ * this core was built against; the World package in use can be newer.
  */
 async function orchestratorForSpecVersion(
   specVersion: number
 ): Promise<Orchestrator> {
+  if (requiresNewerWorld(specVersion)) {
+    throw new RunNotSupportedError(specVersion, SPEC_VERSION_MAX_SUPPORTED);
+  }
   if (specVersion < SPEC_VERSION_SINGLE_ORCHESTRATOR) return spec8Orchestrator;
   spec9OrchestratorModule ??= import('./runtime/spec9/delivery.js').then(
     (module) => module.spec9Orchestrator,
@@ -397,6 +412,21 @@ export function workflowEntrypoint(
         try {
           orchestrator = await orchestratorForSpecVersion(runSpec.specVersion);
         } catch (err) {
+          if (RunNotSupportedError.is(err)) {
+            // This deployment's code cannot change, so no redelivery can
+            // drive the run: acknowledge without writing to it.
+            runLogger.error(
+              `Run is stamped with spec version ${runSpec.specVersion}, above the highest this runtime supports (${SPEC_VERSION_MAX_SUPPORTED}). ` +
+                'The message is being acknowledged without executing the run, which remains in its current state. ' +
+                'Upgrade the workflow packages of the deployment that executes it, or start the run with a supported spec version.',
+              {
+                attempt: metadata.attempt,
+                specVersion: runSpec.specVersion,
+                maxSupportedSpecVersion: SPEC_VERSION_MAX_SUPPORTED,
+              }
+            );
+            return;
+          }
           // The spec 9 orchestrator is loaded on demand, so a bundle whose
           // spec 9 chunk cannot load fails here on every delivery, before the
           // max-deliveries check below (which needs the orchestrator to write
