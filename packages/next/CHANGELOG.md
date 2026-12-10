@@ -1,5 +1,46 @@
 # @workflow/next
 
+## 5.1.11
+
+### Patch Changes
+
+- Updated dependencies [[`c37705c`](https://github.com/vercel/workflow/commit/c37705c1bbf9e6362cb80c4ef7eda135d1677871), [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f), [`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9), [`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9), [`8f96aba`](https://github.com/vercel/workflow/commit/8f96abac023112d1ecb1ba9298527874ca7847c2), [`1a9fbef`](https://github.com/vercel/workflow/commit/1a9fbefacd6b1f916daba0aac4cc74745ab47bcd), [`e41a04a`](https://github.com/vercel/workflow/commit/e41a04ac8d0cf59416baf1b46fcbb94f158fba13)]:
+  - @workflow/core@5.9.2
+  - @workflow/builders@5.1.11
+
+## 5.1.10
+
+### Patch Changes
+
+- Updated dependencies [[`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7), [`5382eb3`](https://github.com/vercel/workflow/commit/5382eb33794c83aafd5fb1131aa88558b7167cf1), [`fc05517`](https://github.com/vercel/workflow/commit/fc055173b39b86a77cab82fbf417baa63af3f09c), [`25afc6f`](https://github.com/vercel/workflow/commit/25afc6fd316f3a21fae45ad30137072ce2240e84)]:
+  - @workflow/core@5.9.1
+  - @workflow/builders@5.1.10
+
+## 5.1.9
+
+### Patch Changes
+
+- Updated dependencies [[`e39b8a1`](https://github.com/vercel/workflow/commit/e39b8a1b59b060881a514a7d245f9cbc8c5e2604), [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0), [`9a57d83`](https://github.com/vercel/workflow/commit/9a57d8397fdcd8af0225882efa13d44a6cfbc1a1), [`2f9d021`](https://github.com/vercel/workflow/commit/2f9d021a29bc5af3937a219d4871170cc98b91b4), [`ea6b3f5`](https://github.com/vercel/workflow/commit/ea6b3f541e04e8bf0c7fad98202f89ddeb293caf), [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0), [`2c74120`](https://github.com/vercel/workflow/commit/2c74120ecaf1f02b4f81d18c0e96627090728d22), [`42b5f2e`](https://github.com/vercel/workflow/commit/42b5f2e7a93afa893a55e9663192785bd53f25ff), [`eb003f0`](https://github.com/vercel/workflow/commit/eb003f05bd3b9c7ef3904655802e5370e99e18e9)]:
+  - @workflow/core@5.9.0
+  - @workflow/swc-plugin@5.1.0
+  - @workflow/builders@5.1.9
+
+## 5.1.8
+
+### Patch Changes
+
+- Updated dependencies [[`a80ddd1`](https://github.com/vercel/workflow/commit/a80ddd17a9f96b7c5628b69a9b795b2f197073d2)]:
+  - @workflow/core@5.8.2
+  - @workflow/builders@5.1.8
+
+## 5.1.7
+
+### Patch Changes
+
+- Updated dependencies [[`a306cb1`](https://github.com/vercel/workflow/commit/a306cb1455e55e6407ca80e1bb06da5b983781b4), [`e6a08b6`](https://github.com/vercel/workflow/commit/e6a08b6bde4c28c218476952fbfcc93c0f2fb302), [`294de1b`](https://github.com/vercel/workflow/commit/294de1bc328280b06e345378fae9788d9b44184d), [`67e7ebe`](https://github.com/vercel/workflow/commit/67e7ebed1c7a520354b40eeeda24fdb5c5e68aaf), [`7a412ca`](https://github.com/vercel/workflow/commit/7a412cae8d575b56df23f1e3652c9432261bcc2f), [`26cd490`](https://github.com/vercel/workflow/commit/26cd4906289854399168f476a0d545f329223d77)]:
+  - @workflow/core@5.8.1
+  - @workflow/builders@5.1.7
+
 ## 5.1.6
 
 ### Patch Changes

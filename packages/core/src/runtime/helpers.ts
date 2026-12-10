@@ -39,9 +39,9 @@ import {
 } from '../serialization/encryption.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { getSpanKind, trace } from '../telemetry.js';
-import { version as workflowCoreVersion } from '../version.js';
 import { CHILD_RUN_COMPLETION_VERSION } from './child-run-completion.js';
 import { isDynamicWorkflowsEnabled } from './constants.js';
+import { workflowCoreVersion } from './core-copy.js';
 import { getWorldLazy } from './get-world-lazy.js';
 import { withRunSpecVersion } from './run-spec-routing.js';
 
@@ -160,7 +160,7 @@ export interface HealthCheckResult {
   /**
    * The responding deployment's `World.capabilities`, so a cross-deployment
    * `start()` can check that the World which will execute the run supports a
-   * feature before relying on it (`start({ experimental_hook })` checks
+   * feature before relying on it (`start({ hook })` checks
    * `atomicStartHook`). Parsed tolerantly: an unknown capability is dropped
    * and a malformed one reads as unsupported, so a peer on a different SDK
    * version can only ever lose a feature, never its health. Omitted when the

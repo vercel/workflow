@@ -1,5 +1,57 @@
 # @workflow/web
 
+## 5.6.2
+
+### Patch Changes
+
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/world-local@5.6.4
+
+## 5.6.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/world-local@5.6.3
+
+## 5.6.0
+
+### Patch Changes
+
+- [#5813](https://github.com/vercel/workflow/pull/5813) [`40d25d5`](https://github.com/vercel/workflow/commit/40d25d5d89c952c1192b5941cd0828adb41b6fd3) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Render rate limit events (`rate_created`, `rate_acquired`, `rate_failed`) as spans in the trace viewer with metadata and error details, clickable docs links in error cards, Events tab formatting, `rate_` exact-ID search, and a fix for trace zoom controls on zero-duration spans.
+- Updated dependencies []:
+  - @workflow/world-local@5.6.2
+
+## 5.5.0
+
+### Minor Changes
+
+- [#5786](https://github.com/vercel/workflow/pull/5786) [`ce719c8`](https://github.com/vercel/workflow/commit/ce719c8e293d0372a7bce0c8948fa405305ad187) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add JWT and OIDC authentication to the self-hosted web UI, which serves only loopback clients until it is configured
+
+### Patch Changes
+
+- [#5543](https://github.com/vercel/workflow/pull/5543) [`34e790c`](https://github.com/vercel/workflow/commit/34e790c0ab6ef3afcfa8f8d08039ae1ad3b8af0f) Thanks [@mitul-s](https://github.com/mitul-s)! - Remove unused components, hooks, server actions, styles and dependencies.
+
+- [#5399](https://github.com/vercel/workflow/pull/5399) [`2a1f643`](https://github.com/vercel/workflow/commit/2a1f643cebeb42e81011453e4da3904f924549ef) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add `vercelApiUrl` to the Vercel World config: the Vercel REST API base URL, `https://api.vercel.com` by default. Point it at an API proxy that authenticates requests itself, such as Vercel CLI's extension API proxy; `token` is then optional. The web UI takes it from `WORKFLOW_VERCEL_API_URL`.
+
+## 5.4.0
+
+### Patch Changes
+
+- [#5711](https://github.com/vercel/workflow/pull/5711) [`9aa9934`](https://github.com/vercel/workflow/commit/9aa9934e555dd248a62f3d0f5fd9ff04867df564) Thanks [@mitul-s](https://github.com/mitul-s)! - Remove the icons from the run page's Trace, Events, Streams, and Usage tabs.
+
+- [#5741](https://github.com/vercel/workflow/pull/5741) [`55870da`](https://github.com/vercel/workflow/commit/55870da4eae072051af152a666b1b5106974c454) Thanks [@mitul-s](https://github.com/mitul-s)! - Export `STATUS_DOT` from `@workflow/web-shared` and use it for the run status badge and runs status filter. Remove the run header's Live indicator.
+
+- [#5710](https://github.com/vercel/workflow/pull/5710) [`c646464`](https://github.com/vercel/workflow/commit/c6464641779b77fcab03787146372d6e11cd1207) Thanks [@mitul-s](https://github.com/mitul-s)! - Keep the run header from shifting when a run finishes loading.
+
+- [#5744](https://github.com/vercel/workflow/pull/5744) [`e09942a`](https://github.com/vercel/workflow/commit/e09942aba555f0ac57d8c96f4ea475e5de6f6f0a) Thanks [@mitul-s](https://github.com/mitul-s)! - Replace native `title` hover text with the shared Tooltip, which no longer needs a `TooltipProvider`.
+
+- [#5720](https://github.com/vercel/workflow/pull/5720) [`cefba4c`](https://github.com/vercel/workflow/commit/cefba4cac5eae5b57c4bd22b314b9ca191382c4c) Thanks [@mitul-s](https://github.com/mitul-s)! - Restyle tooltips on an inverted surface and open them all after the same delay.
+
+- [#5566](https://github.com/vercel/workflow/pull/5566) [`0fbcc2f`](https://github.com/vercel/workflow/commit/0fbcc2ffbe2554fd977c0f9952fa8c575c6b90e1) Thanks [@mitul-s](https://github.com/mitul-s)! - Align error copy in the observability UI: "Failed to …" instead of "Unable to …", error cards and toasts that name what failed instead of "An error occurred", and `…` instead of `...`.
+- Updated dependencies [[`26cd490`](https://github.com/vercel/workflow/commit/26cd4906289854399168f476a0d545f329223d77)]:
+  - @workflow/world-local@5.6.1
+
 ## 5.3.3
 
 ### Patch Changes

@@ -37,7 +37,7 @@ export const syncContacts = inngest.createFunction(
 - a step function for `push-${contact.id}` that receives `contact` and the account ID as arguments
 - the count computed in the workflow (for example `synced++` after the step returns, or `synced = contacts.length`), not inside the step
 - `maxRetries = 4` on the step functions
-- `experimental_hook` with a token built from `accountId` in the app-boundary `start()` call
+- `hook` with a token built from `accountId` in the app-boundary `start()` call
 
 ## Must not include
 

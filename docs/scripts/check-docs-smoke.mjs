@@ -354,6 +354,14 @@ const checks = [
     run: () => assertHtmlMeta('/worlds/upgrading-to-v5', '/og/worlds'),
   },
   {
+    name: 'HTML meta - worlds self-hosted-web-ui',
+    run: () => assertHtmlMeta('/worlds/self-hosted-web-ui', '/og/worlds'),
+  },
+  {
+    name: 'HTML meta - worlds postgres-encryption',
+    run: () => assertHtmlMeta('/worlds/postgres-encryption', '/og/worlds'),
+  },
+  {
     name: 'HTML meta - world vercel (v4)',
     run: () => assertHtmlMeta('/v4/worlds/vercel', '/og/worlds/vercel'),
   },

@@ -1,6 +1,6 @@
 {
   "name": "@workflow/astro",
-  "version": "5.0.15",
+  "version": "5.0.20",
   "description": "Astro integration for Workflow SDK",
   "type": "module",
   "main": "dist/index.js",
@@ -34,7 +34,7 @@
   "devDependencies": {
     "@types/node": "catalog:",
     "@workflow/tsconfig": "workspace:*",
-    "astro": "7.4.7",
+    "astro": "7.4.14",
     "typescript": "catalog:"
   }
 }

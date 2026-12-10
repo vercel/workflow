@@ -166,6 +166,17 @@ export const runs = schema.table(
      */
     jobPrefix: varchar('job_prefix'),
     /**
+     * The base `jobPrefix` (without a deployment) of the World that created
+     * the run: the app the run belongs to, and the scope of the retention
+     * sweep (`retention-sweep.ts`) that may delete it. Internal, stripped
+     * from the run returned to callers.
+     *
+     * Null on runs created before this column existed (migration 0035), and
+     * on runs written by storage constructed without a World. The sweep
+     * scopes those by `jobPrefix` instead.
+     */
+    appPrefix: varchar('app_prefix'),
+    /**
      * Whether an orchestrator delivery is owed: set in the transaction of an
      * event that wakes the run (or of `run_started`), cleared when an
      * orchestrator delivery completes. Startup recovery skips a run parked
@@ -175,7 +186,7 @@ export const runs = schema.table(
      */
     wakePending: boolean('wake_pending').notNull().default(false),
     /**
-     * The start Hook this run was admitted with through `start({ experimental_hook })`,
+     * The start Hook this run was admitted with through `start({ hook })`,
      * without its metadata (which lives on the start Hook's own row in
      * `workflow_hooks`). Echo only: the Hook row is what holds the token.
      * Null on every other run.
@@ -196,10 +207,21 @@ export const runs = schema.table(
     > & {
       dynamicWorkflowCode?: SerializedData;
       jobPrefix?: string;
+      appPrefix?: string;
       wakePending?: boolean;
     }
   >,
-  (tb) => [index().on(tb.workflowName), index().on(tb.status)]
+  (tb) => [
+    index().on(tb.workflowName),
+    index().on(tb.status),
+    // The retention sweep's scans (`retention-sweep.ts`, migration 0035).
+    index('workflow_runs_retention_idx')
+      .on(tb.completedAt)
+      .where(sql`${tb.completedAt} IS NOT NULL`),
+    index('workflow_runs_data_retention_idx')
+      .on(tb.completedAt)
+      .where(sql`${tb.completedAt} IS NOT NULL AND ${tb.expiredAt} IS NULL`),
+  ]
 );
 
 export const events = schema.table(
@@ -295,7 +317,7 @@ export const rateLimits = schema.table(
 );
 
 /**
- * One immutable `start({ experimental_hook })` admission decision per candidate run (see
+ * One immutable `start({ hook })` admission decision per candidate run (see
  * `start-hook.ts` in @workflow/world, and `../start-hook.ts` here).
  *
  * - `accepted` rows are written in the same transaction as the run they
@@ -392,7 +414,7 @@ export const hooks = schema.table(
     // each by-token lookup, never persisted), so it must not become a column.
     /**
      * This row's claim on `token` is unique: at most one row per token has
-     * it (`workflow_hooks_token_claim_unique`), so two `start({ experimental_hook })`
+     * it (`workflow_hooks_token_claim_unique`), so two `start({ hook })`
      * admissions racing for a token conflict on the insert instead of both
      * winning, and an admission racing another run's `createHook` leaves
      * one owner. Every Hook written since migration 0028 sets it; rows
@@ -488,6 +510,19 @@ export const snapshots = schema.table('workflow_snapshots', {
 export const jobLockHolders = schema.table('workflow_job_lock_holders', {
   workerId: text('worker_id').primaryKey(),
   renewedAt: timestamptz('renewed_at').default(sql`now()`).notNull(),
+});
+
+/**
+ * The runs the retention sweep deleted, by id (`retention-sweep.ts`,
+ * migration 0035). A deleted run's row no longer records that it finished,
+ * so its tombstone is what refuses what could still arrive for it: a queued
+ * start carrying the run's input, which would otherwise create the run
+ * again (resilient start), and stream chunks from a producer still open.
+ * Never deleted by the sweep: see `deleteRunBatch` in retention-sweep.ts.
+ */
+export const sweptRuns = schema.table('workflow_swept_runs', {
+  runId: varchar('run_id').primaryKey(),
+  sweptAt: timestamptz('swept_at').default(sql`now()`).notNull(),
 });
 
 /**

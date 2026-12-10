@@ -1,5 +1,71 @@
 # @workflow/world-postgres
 
+## 5.6.1
+
+### Patch Changes
+
+- [#5875](https://github.com/vercel/workflow/pull/5875) [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f) Thanks [@simonechiarlo](https://github.com/simonechiarlo)! - Fix deliveries waking every millisecond while their run holds a `sleep()` more than about 24.8 days away
+
+- [#5818](https://github.com/vercel/workflow/pull/5818) [`20e4f92`](https://github.com/vercel/workflow/commit/20e4f927a608a54d1d8e1439cafd324885ef9c6d) Thanks [@rodrigoehlers](https://github.com/rodrigoehlers)! - Keep a database outage from holding a run's messages until the stale-lock sweep
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/utils@5.2.1
+  - @workflow/world-local@5.6.4
+  - @workflow/errors@5.2.4
+  - @workflow/world@5.4.4
+
+## 5.6.0
+
+### Minor Changes
+
+- [#5867](https://github.com/vercel/workflow/pull/5867) [`e62f620`](https://github.com/vercel/workflow/commit/e62f620cc99c0504677b1ddebd6d98f61bb93d89) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add end-to-end encryption through `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`, the `encryptionKeys` option, or a `getEncryptionKeyForRun` callback, and make `createWorld()` options left out fall back to their environment variables
+
+- [#5865](https://github.com/vercel/workflow/pull/5865) [`c4cec00`](https://github.com/vercel/workflow/commit/c4cec009193085f61dc01f8f68edb1b6bc37ff42) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add opt-in data and metadata retention for finished runs (`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`, `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`)
+
+### Patch Changes
+
+- [#5869](https://github.com/vercel/workflow/pull/5869) [`1b0ad31`](https://github.com/vercel/workflow/commit/1b0ad31c6eb192b21a6ee6ba664d6a2e59ada553) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix rate limits of pinned Postgres deployments not being shared across deployments
+- Updated dependencies [[`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7)]:
+  - @workflow/world@5.4.3
+  - @workflow/errors@5.2.3
+  - @workflow/world-local@5.6.3
+
+## 5.5.3
+
+### Patch Changes
+
+- [#5807](https://github.com/vercel/workflow/pull/5807) [`06bbc6f`](https://github.com/vercel/workflow/commit/06bbc6fcd6b479995ffc00ac0c6c707dfa8df530) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Report lost database connections as retryable transport errors
+- Updated dependencies [[`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0)]:
+  - @workflow/utils@5.2.0
+  - @workflow/errors@5.2.2
+  - @workflow/world@5.4.2
+  - @workflow/world-local@5.6.2
+
+## 5.5.2
+
+### Patch Changes
+
+- [#5786](https://github.com/vercel/workflow/pull/5786) [`ce719c8`](https://github.com/vercel/workflow/commit/ce719c8e293d0372a7bce0c8948fa405305ad187) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add an optional web UI Deployment to the Helm chart
+
+- [#5787](https://github.com/vercel/workflow/pull/5787) [`3bdf3da`](https://github.com/vercel/workflow/commit/3bdf3dac54872c7e160283635c29710df70e11bf) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix `bootstrap` skipping migrations when upgrading a database set up by 4.3 or 4.4
+
+## 5.5.1
+
+### Patch Changes
+
+- [#5756](https://github.com/vercel/workflow/pull/5756) [`67e7ebe`](https://github.com/vercel/workflow/commit/67e7ebed1c7a520354b40eeeda24fdb5c5e68aaf) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Log the error code, such as `28P01` for a rejected password, when a LISTEN connection fails to reconnect.
+
+- [#5459](https://github.com/vercel/workflow/pull/5459) [`7f3f946`](https://github.com/vercel/workflow/commit/7f3f9462d0fd7c1d025dee79146500e0987de508) Thanks [@Potrock](https://github.com/Potrock)! - Fix reading the events of a run whose data was deleted (`experimental_retention: 0` or `deleteRuns()`): they now read back without `eventData` instead of failing to parse, which made every later message for the run fail and retry.
+
+- [#5753](https://github.com/vercel/workflow/pull/5753) [`85249fb`](https://github.com/vercel/workflow/commit/85249fb9cd01f685b72fe497bd5b093f763118c8) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Live stream readers no longer drop or repeat chunks when several writers write one stream at the same time.
+
+- [#5659](https://github.com/vercel/workflow/pull/5659) [`26cd490`](https://github.com/vercel/workflow/commit/26cd4906289854399168f476a0d545f329223d77) Thanks [@benpankow](https://github.com/benpankow)! - Refuse an out-of-band `wait_completed` on a single-orchestrator run with 409 `wait-completion-in-band-only`.
+
+- [#5453](https://github.com/vercel/workflow/pull/5453) [`85db315`](https://github.com/vercel/workflow/commit/85db315152fa2af64b1f7cc0d1fdc38619b089fa) Thanks [@vishalrajofficial](https://github.com/vishalrajofficial)! - Fix LISTEN connections failing to authenticate when the World is given a `pg.Pool` that sets `password` or a password callback.
+- Updated dependencies [[`26cd490`](https://github.com/vercel/workflow/commit/26cd4906289854399168f476a0d545f329223d77)]:
+  - @workflow/world@5.4.1
+  - @workflow/world-local@5.6.1
+  - @workflow/errors@5.2.1
+
 ## 5.5.0
 
 ### Minor Changes

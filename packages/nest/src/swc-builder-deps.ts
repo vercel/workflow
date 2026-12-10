@@ -1,20 +1,35 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import {
+  SUPPORTED_SWC_CORE_LINES_TEXT,
+  SWC_PLUGIN_BUILDS,
+  type SwcPluginBuild,
+  swcPluginBuildFor,
+} from '@workflow/builders/swc-plugin-build';
 import { dirname, join, relative, resolve } from 'pathe';
 
-/**
- * The `@swc/core` minor line the Workflow SWC plugin runs on. On any other
- * line (1.16 included), `nest build` fails every file with "failed to invoke
- * plugin ... Failed to deserialize program received from host".
- */
-export const SUPPORTED_SWC_CORE_LINE = '1.15';
+export {
+  SUPPORTED_SWC_CORE_LINES_TEXT,
+  SWC_PLUGIN_BUILDS,
+  type SwcPluginBuild,
+  swcPluginBuildFor,
+} from '@workflow/builders/swc-plugin-build';
 
 /**
- * What to install to get a supported `@swc/core`. 1.15.18 is the lowest
- * version the NestJS CLI 12 peer range (`^1.15.18`) accepts, and `~` keeps the
- * package manager on 1.15.x.
+ * The build `init` writes when the app's `@swc/core` is missing, unsupported
+ * or can't be inspected: the package's main export, which every
+ * `@workflow/swc-plugin` has.
  */
-export const SWC_CORE_INSTALL_SPEC = '@swc/core@~1.15.18';
+export const DEFAULT_SWC_PLUGIN_BUILD: SwcPluginBuild = SWC_PLUGIN_BUILDS[0];
+
+/**
+ * What to install to get a supported `@swc/core`: the line `@workflow/builders`
+ * uses. The NestJS CLI 12 peer range (`^1.15.18`) accepts it, and `~` keeps
+ * the package manager on 1.16.x, the newest line with a build. 1.16.30 is the
+ * first 1.16 release whose `using` lowering keeps both errors when a disposer
+ * throws during an error (swc-project/swc#12531).
+ */
+export const SWC_CORE_INSTALL_SPEC = '@swc/core@~1.16.30';
 
 export type SwcCoreStatus =
   | { state: 'missing' }
@@ -114,10 +129,25 @@ function readVersion(packageJsonPath: string): string {
 }
 
 export function isSupportedSwcCoreVersion(version: string): boolean {
-  const match = /^(\d+)\.(\d+)\./.exec(version);
-  return (
-    match !== null && `${match[1]}.${match[2]}` === SUPPORTED_SWC_CORE_LINE
+  return swcPluginBuildFor(version) !== undefined;
+}
+
+/**
+ * The plugin build a `.swcrc` plugin entry points at: an absolute path, from
+ * its wasm file name, or a hand-written package specifier
+ * (`@workflow/swc-plugin`, `@workflow/swc-plugin/swc-1.16`). `undefined` for
+ * anything else.
+ */
+export function swcPluginBuildOfPath(
+  pluginPath: string
+): SwcPluginBuild | undefined {
+  const normalized = pluginPath.replace(/\\/g, '/');
+  const bySpecifier = SWC_PLUGIN_BUILDS.find(
+    (build) => build.specifier === normalized
   );
+  if (bySpecifier) return bySpecifier;
+  const file = normalized.split('/').pop();
+  return SWC_PLUGIN_BUILDS.find((build) => build.wasm === file);
 }
 
 /**
@@ -262,13 +292,13 @@ export function describeSwcBuilderProblems(
     lines.push(
       `⚠ ${missing.join(' and ')} ${missing.length === 1 ? 'is' : 'are'} ` +
         `not installed${where}. The NestJS SWC builder needs @swc/cli and ` +
-        `@swc/core ${SUPPORTED_SWC_CORE_LINE}.x as dev dependencies.`
+        `@swc/core ${SUPPORTED_SWC_CORE_LINES_TEXT} as dev dependencies.`
     );
   }
   if (core.state === 'unsupported') {
     lines.push(
       `⚠ @swc/core ${core.version} is installed, but the Workflow SWC ` +
-        `plugin only runs on @swc/core ${SUPPORTED_SWC_CORE_LINE}.x, so ` +
+        `plugin only runs on @swc/core ${SUPPORTED_SWC_CORE_LINES_TEXT}, so ` +
         '`nest build` fails with "failed to invoke plugin".',
       `  Resolved from: ${core.path}`
     );

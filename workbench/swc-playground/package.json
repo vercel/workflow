@@ -26,13 +26,13 @@
     "lucide-react": "^0.454.0",
     "monaco-editor": "0.55.1",
     "monaco-vim": "0.4.4",
-    "next": "16.4.5",
+    "next": "16.4.6",
     "next-themes": "latest",
-    "radix-ui": "^1.8.1",
+    "radix-ui": "^1.8.2",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "react-resizable-panels": "^2.1.7",
-    "tailwind-merge": "^2.6.1",
+    "react-resizable-panels": "^2.1.9",
+    "tailwind-merge": "^2.6.2",
     "workflow": "workspace:*"
   },
   "devDependencies": {
@@ -40,7 +40,7 @@
     "@types/node": "^22",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "postcss": "^8.5.32",
+    "postcss": "^8.5.34",
     "tailwindcss": "^4.3.5",
     "tw-animate-css": "^1.3.3",
     "typescript": "^5"
