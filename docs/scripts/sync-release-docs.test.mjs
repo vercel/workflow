@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   parseStableVersion,
   resolveChannel,
+  resolvePublishedRelease,
   shouldSyncCanary,
 } from './sync-release-docs.mjs';
 
@@ -73,5 +74,53 @@ describe('shouldSyncCanary', () => {
       shouldSyncCanary({ channel: 'release', env: {}, argv: [] }),
       true
     );
+  });
+});
+
+describe('resolvePublishedRelease', () => {
+  const run = (treeVersion, latests, timeoutMs = 60_000) => {
+    let calls = 0;
+    const sleeps = [];
+    return resolvePublishedRelease({
+      treeVersion,
+      fetchLatest: async () => ({
+        latest: latests[Math.min(calls++, latests.length - 1)],
+      }),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      timeoutMs,
+      intervalMs: 15_000,
+      log: () => {},
+    }).then((result) => ({ version: result.current.version, calls, sleeps }));
+  };
+
+  it('does not wait when the working tree matches or trails npm', async () => {
+    assert.deepEqual(await run('5.9.3', ['5.9.3']), {
+      version: '5.9.3',
+      calls: 1,
+      sleeps: [],
+    });
+    assert.equal((await run('5.9.2', ['5.9.3'])).calls, 1);
+  });
+
+  it('waits for a release commit to be published', async () => {
+    const result = await run('5.10.0', ['5.9.3', '5.9.3', '5.10.0']);
+    assert.equal(result.version, '5.10.0');
+    assert.deepEqual(result.sleeps, [15_000, 15_000]);
+  });
+
+  it('falls back to the published release when the publish never lands', async () => {
+    const result = await run('5.10.0', ['5.9.3'], 30_000);
+    assert.equal(result.version, '5.9.3');
+    assert.deepEqual(result.sleeps, [15_000, 15_000]);
+  });
+
+  it('never waits for a prerelease working tree', async () => {
+    assert.equal((await run('6.0.0-beta.1', ['5.9.3'])).calls, 1);
+  });
+
+  it('rejects a prerelease latest tag', async () => {
+    await assert.rejects(run('5.9.3', ['6.0.0-beta.1']));
   });
 });

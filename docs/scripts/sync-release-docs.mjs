@@ -19,6 +19,10 @@
  *   - `main` (default everywhere else): `/docs` renders the working tree, so
  *     previews show the change under review. Nothing is fetched.
  *
+ * A release commit's production build starts while that release is still being
+ * published, so when the working tree's `workflow` version is newer than npm's
+ * `latest`, the release channel waits for npm to catch up before reading it.
+ *
  * Canary (`/canary/docs`) is a copy of the working tree's docs in
  * `content/canary/docs`. Every Vercel deployment has it, previews included, so
  * each pull request's preview shows the canary docs as production will serve
@@ -53,6 +57,19 @@ const releaseFile = path.join(
   'docs-release.json'
 );
 
+const workflowPackageJson = path.resolve(
+  docsRoot,
+  '..',
+  'packages',
+  'workflow',
+  'package.json'
+);
+
+// A Release workflow run takes about 11 minutes end to end, and the publish
+// is not its last step.
+const RELEASE_WAIT_TIMEOUT_MS = 20 * 60_000;
+const RELEASE_WAIT_INTERVAL_MS = 15_000;
+
 const STABLE_VERSION_RE = /^(\d+)\.(\d+)\.(\d+)$/;
 
 /** Parse a stable `x.y.z` version; prereleases and malformed versions are null. */
@@ -66,6 +83,60 @@ export function parseStableVersion(version) {
     minor: Number(minor),
     patch: Number(patch),
   };
+}
+
+/** True when stable version `a` is newer than stable version `b`. */
+export function isNewerVersion(a, b) {
+  return (a.major - b.major || a.minor - b.minor || a.patch - b.patch) > 0;
+}
+
+/**
+ * The npm `latest` release to pin `/docs` to, waiting for a release that is
+ * mid-publish.
+ *
+ * The production deployment of a release commit and the Release workflow that
+ * publishes it start from the same push, and the build reaches npm first. The
+ * working tree then carries a `workflow` version newer than npm's `latest`,
+ * which only happens between a version bump landing and its publish, so poll
+ * until npm has it. If it never arrives (the publish failed), fall back to the
+ * release that is on npm: `/docs` still describes what is published.
+ */
+export async function resolvePublishedRelease({
+  treeVersion,
+  fetchLatest,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  timeoutMs = RELEASE_WAIT_TIMEOUT_MS,
+  intervalMs = RELEASE_WAIT_INTERVAL_MS,
+  log = console.log,
+}) {
+  const expected = parseStableVersion(treeVersion);
+  let waitedMs = 0;
+  for (;;) {
+    const result = await fetchLatest();
+    const current = parseStableVersion(result.latest);
+    if (!current) {
+      throw new Error(
+        `The "latest" dist-tag (${result.latest}) is not a stable x.y.z version`
+      );
+    }
+    // A prerelease working tree (a new major baking on main) never waits.
+    if (!expected || !isNewerVersion(expected, current)) {
+      return { ...result, current };
+    }
+    if (waitedMs >= timeoutMs) {
+      log(
+        `[docs release] ${PACKAGE_NAME}@${expected.version} did not reach npm within ${Math.round(timeoutMs / 60_000)} minutes; pinning /docs to ${current.version}`
+      );
+      return { ...result, current };
+    }
+    if (waitedMs === 0) {
+      log(
+        `[docs release] waiting for ${PACKAGE_NAME}@${expected.version} to be published (npm latest is ${current.version})`
+      );
+    }
+    await sleep(intervalMs);
+    waitedMs += intervalMs;
+  }
 }
 
 /**
@@ -207,14 +278,14 @@ async function main() {
     );
   }
 
-  const packument = await fetchPackument();
-  const latest = packument['dist-tags']?.latest;
-  const current = parseStableVersion(latest);
-  if (!current) {
-    throw new Error(
-      `The "latest" dist-tag (${latest}) is not a stable x.y.z version`
-    );
-  }
+  const { packument, current } = await resolvePublishedRelease({
+    treeVersion: JSON.parse(fs.readFileSync(workflowPackageJson, 'utf8'))
+      .version,
+    fetchLatest: async () => {
+      const fetched = await fetchPackument();
+      return { packument: fetched, latest: fetched['dist-tags']?.latest };
+    },
+  });
 
   const currentDocsDir = path.join(contentDir, 'docs', `v${current.major}`);
   const currentWorldsDir = path.join(contentDir, 'worlds', `v${current.major}`);
