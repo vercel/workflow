@@ -429,6 +429,10 @@ describe.each(
     expect(eventsOf(world, 'lock_acquired')).toHaveLength(0);
     expect(world.lockTickSends).toHaveLength(2);
     expect(lockTimers(world)).toEqual([]);
+    // The claim is marked too, as the World reads it with the call's.
+    expect(world.lockAcquiredRequests).toEqual([
+      expect.objectContaining({ lockTicks: true }),
+    ]);
 
     // A slot freed with no wake behind it: the tick hands it on.
     owed.push(...holder.release());
