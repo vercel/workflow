@@ -61,6 +61,7 @@ import {
   startTraceSpan,
   trace,
 } from './telemetry.js';
+import { annotateUnavailableGlobalError } from './unavailable-global-error.js';
 import { getWorkflowRunStreamId } from './util.js';
 import { createContext } from './vm/index.js';
 import { getCachedWorkflowScript } from './vm/script-cache.js';
@@ -1290,7 +1291,14 @@ async function createWorkflowSessionInner(
     compiledWorkflowScripts ??
     (await compileWorkflowBundle(workflowCode, workflowRun.workflowName));
   const workflowFn = await trace('workflow.bundle.evaluate', async () => {
-    bundleScript.runInContext(context);
+    try {
+      bundleScript.runInContext(context);
+    } catch (error) {
+      // Module-scope code of a dependency can need a Node.js global the
+      // sandbox lacks (`class extends EventTarget`).
+      annotateUnavailableGlobalError(error);
+      throw error;
+    }
     return workflowLookupScript.runInContext(context);
   });
 
@@ -1336,6 +1344,7 @@ async function createWorkflowSessionInner(
       throw error;
     }
     state = { type: 'completed' };
+    annotateUnavailableGlobalError(error);
 
     await drainPendingQueueItems(
       workflowRun.runId,
