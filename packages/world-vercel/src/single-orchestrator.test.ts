@@ -1109,4 +1109,9 @@ describe('capabilities', () => {
       if (previous !== undefined) process.env.WORKFLOW_SPEC_VERSION = previous;
     }
   });
+  it('declares lock ticks and implements them', () => {
+    const world = createWorld();
+    expect(world.capabilities?.lockTicks).toBe(true);
+    expect(typeof world.locks?.tick).toBe('function');
+  });
 });

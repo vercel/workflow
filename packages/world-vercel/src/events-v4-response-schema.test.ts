@@ -468,6 +468,38 @@ describe('v4 create-event response schemas', () => {
     );
     expect(plain.lockHandoffs).toBeUndefined();
   });
+
+  it('surfaces the lock tick a waiting call is answered with', async () => {
+    const queued = responseBody('lock_created', {
+      key: 'k',
+      concurrency: 1,
+      leaseTtlMs: 60_000,
+      retryAt: new Date('2026-06-10T00:15:00.000Z'),
+    });
+    const lockTick = { id: 'lt:p1:3f:07', at: 1_781_049_605_000 };
+    const ticked = await postEvent('lock_created', { ...queued, lockTick });
+    expect(ticked.lockTick).toEqual(lockTick);
+
+    // A malformed tick is dropped, not a failed (committed) write: the
+    // waiter keeps its fallback timer.
+    for (const bad of [
+      { id: 'has space', at: 1 },
+      { id: 'lt:1', at: 'soon' },
+      { id: 'lt:1' },
+      'lt:1',
+    ]) {
+      const lenient = await postEvent('lock_created', {
+        ...queued,
+        lockTick: bad,
+      });
+      expect(lenient.lockTick).toBeUndefined();
+      expect(lenient.event.eventType).toBe('lock_created');
+    }
+
+    // An older World sends none.
+    const plain = await postEvent('lock_created', queued);
+    expect(plain.lockTick).toBeUndefined();
+  });
 });
 
 describe('response schema boundaries', () => {

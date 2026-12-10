@@ -194,6 +194,48 @@ describe('throwForErrorResponse', () => {
       }
     });
 
+    it('maps 425 lock-not-granted with a top-level lockTick to TooEarlyError carrying it', () => {
+      const lockTick = { id: 'lt:p1:3f:07', at: 1_781_049_605_000 };
+      for (const [headers, body] of [
+        [{ 'retry-after': '900' }, JSON.stringify({ ...notGranted, lockTick })],
+        [
+          { 'retry-after': '900', 'content-type': 'application/cbor' },
+          encode({ ...notGranted, lockTick }),
+        ],
+        // Also read from `details`, though the World sends it at the top.
+        [
+          { 'retry-after': '900' },
+          JSON.stringify({
+            ...notGranted,
+            details: { ...notGranted.details, lockTick },
+          }),
+        ],
+      ] as const) {
+        const err = thrown(() =>
+          throwForErrorResponse(425, headers, body, 'createEvent', 'http://x')
+        ) as TooEarlyError;
+        expect(TooEarlyError.is(err)).toBe(true);
+        expect(err.lockTick).toEqual(lockTick);
+        expect(err.retryAt).toEqual(new Date(retryAt));
+        expect(err.lockHandoffs).toEqual([handoff]);
+      }
+      // Absent (an older World) or malformed: no tick.
+      expect(
+        (thrown(() => call(425, JSON.stringify(notGranted))) as TooEarlyError)
+          .lockTick
+      ).toBeUndefined();
+      expect(
+        (
+          thrown(() =>
+            call(
+              425,
+              JSON.stringify({ ...notGranted, lockTick: { id: 'a b', at: 1 } })
+            )
+          ) as TooEarlyError
+        ).lockTick
+      ).toBeUndefined();
+    });
+
     it('maps 425 lock-not-granted with no handoffs to TooEarlyError without any', () => {
       const { lockHandoffs: _, ...alone } = notGranted;
       const err = thrown(() =>
@@ -2314,6 +2356,30 @@ describe('v4 POST frame meta forwards every field the splitter produces', () => 
     for (const field of ['rateKey', 'lockCreatedSlot', 'lockFencingToken']) {
       expect(wireMeta).not.toHaveProperty(field);
     }
+  });
+
+  it('carries lockTicks on lock_created when the runtime sets it, and nothing without it', async () => {
+    const request = (extra: Record<string, unknown>) =>
+      ({
+        eventType: 'lock_created',
+        specVersion: 11,
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: {
+          key: 'stripe:acct_1',
+          concurrency: 5,
+          leaseTtlMs: 3_600_000,
+          ...extra,
+        },
+      }) as unknown as Parameters<typeof splitEventDataForV4>[0];
+    const ticked = await postAndCaptureMeta(request({ lockTicks: true }));
+    expect(ticked.meta).toMatchObject({ lockTicks: true });
+    expect(ticked.wireMeta).toMatchObject({
+      lockConcurrency: 5,
+      lockLeaseTtlMs: 3_600_000,
+      lockTicks: true,
+    });
+    const plain = await postAndCaptureMeta(request({}));
+    expect(plain.wireMeta).not.toHaveProperty('lockTicks');
   });
 
   it('carries the lock_created slot on lock_acquired, and nothing without it', async () => {
