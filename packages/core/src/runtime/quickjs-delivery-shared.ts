@@ -26,7 +26,10 @@ import type {
   EventResult,
 } from '@workflow/world';
 
-import { REPLAY_RESOLVE_DATA } from './helpers.js';
+import {
+  assertEventPaginationProgress,
+  REPLAY_RESOLVE_DATA,
+} from './helpers.js';
 
 import { QuickJSLogView } from './quickjs-log-view.js';
 
@@ -180,9 +183,34 @@ export function __resetSnapshotLatchesForTests(): void {
  * not carry.
  */
 /**
+ * Whether a read of a run's log goes on after `page`. `requested` holds the
+ * cursors this read has asked with.
+ *
+ * A page that says more follows is followed, whether or not it holds events:
+ * the log ends at the page that says so (`EventListResponse`), and an event
+ * on a later page can be ordered before one on this page
+ * (`consumedThrough`). Such a page with no cursor, or with one already
+ * asked with, throws: the rest of the log cannot be read. A page that holds
+ * events and says nothing follows is still asked after once.
+ */
+export function logReadGoesOn(
+  runId: string,
+  page: { data: readonly unknown[]; cursor: string | null; hasMore?: boolean },
+  requested: Set<string>
+): boolean {
+  const hasMore = page.hasMore === true;
+  assertEventPaginationProgress(runId, hasMore, page.cursor, requested);
+  return (
+    hasMore ||
+    (page.data.length > 0 && page.cursor != null && !requested.has(page.cursor))
+  );
+}
+
+/**
  * Read a run's event log in order from `cursor` (the start when `null`) to
- * its end. Returns the events, the cursor after the last page (`cursor` when
- * nothing new was read), and how many pages it took.
+ * its end (see {@link logReadGoesOn}). Returns the events, the cursor after
+ * the last page (`cursor` when nothing new was read), and how many pages it
+ * took.
  */
 export async function listRunLogFrom(
   world: Awaited<ReturnType<typeof getWorld>>,
@@ -201,8 +229,10 @@ export async function listRunLogFrom(
   const events: Event[] = [];
   let pages = 0;
   let covered = true;
+  const requested = new Set<string>();
   let hasMore = true;
   while (hasMore) {
+    if (cursor !== null) requested.add(cursor);
     const response = await world.events.list({
       runId,
       pagination: {
@@ -215,14 +245,15 @@ export async function listRunLogFrom(
     });
     pages++;
     events.push(...response.data);
+    hasMore = logReadGoesOn(runId, response, requested);
     // Only move on a page that returned a cursor: the final empty page
-    // returns `null`, which would reset the read position.
-    if (response.cursor) {
+    // returns `null`, which would reset the read position. Any other
+    // cursor is the World's to define, the empty string included.
+    if (response.cursor != null) {
       cursor = response.cursor;
     } else if (response.data.length > 0) {
       covered = false;
     }
-    hasMore = response.data.length > 0 && response.cursor != null;
   }
   return { events, cursor, pages, covered };
 }

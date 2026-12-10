@@ -18,6 +18,7 @@ const PurgedEventSchema = z.object({
   createdAt: z.coerce.date(),
   specVersion: z.number().optional(),
   resumeId: z.string().optional(),
+  consumedThrough: z.number().optional(),
 });
 
 type StoredEventParse =

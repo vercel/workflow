@@ -160,6 +160,19 @@ const run = await start(myWorkflow, ["arg1", "arg2"], { // [!code highlight]
 }); // [!code highlight]
 ```
 
+### Allow speculative decisions
+
+Let the run start steps ahead of its event writes while it awaits a hook, holds an `AbortController`, has a step running in another invocation, or has a sleep about to end. Read [Speculative decisions](/docs/advanced/speculative-decisions) for what changes. We recommend enabling this option unless your workflow uses one of the patterns documented in [this risks section](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions).
+
+```typescript
+import { start } from "workflow/api";
+import { myWorkflow } from "./workflows/my-workflow";
+
+const run = await start(myWorkflow, ["arg1", "arg2"], {
+  allowSpeculativeDecisions: true, // [!code highlight]
+});
+```
+
 ### Using `deploymentId: "latest"`
 
 Set `deploymentId` to `"latest"` to automatically resolve the most recent deployment for the current environment. This is useful when you want to ensure a workflow run targets the latest deployed version of your application rather than the deployment that initiated the call. For when to use this and how it fits with default run pinning, see [Versioning](/docs/foundations/versioning).
