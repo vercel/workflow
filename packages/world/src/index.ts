@@ -188,6 +188,7 @@ export {
   validateRateLimitCall,
 } from './rate-limits.js';
 export { reenqueueActiveRuns } from './recovery.js';
+export { describeRefusedValue } from './refused-value.js';
 export type * from './runs.js';
 export {
   BULK_CANCEL_MAX_RUN_IDS,

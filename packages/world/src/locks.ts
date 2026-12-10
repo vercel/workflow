@@ -38,6 +38,7 @@
  * waiters' runs.
  */
 
+import { describeRefusedValue } from './refused-value.js';
 import { hasLoneSurrogate } from './well-formed.js';
 
 /** The longest key a call may use, in UTF-8 bytes. */
@@ -73,11 +74,6 @@ export const LOCK_BACKSTOP_MS = 5 * 60_000;
 export const LOCK_BACKSTOP_SPREAD = 1_000;
 export const LOCK_MAX_BACKSTOP_MS = 60 * 60_000;
 
-/** A refused value as a message shows it: `NaN` and `Infinity` as themselves. */
-function describeValue(value: unknown): string {
-  return typeof value === 'number' ? String(value) : JSON.stringify(value);
-}
-
 /** Throws a `RangeError` unless the call is one a World accepts. */
 export function validateLockCall(call: {
   key: string;
@@ -102,7 +98,7 @@ export function validateLockCall(call: {
   // above it in band, with a `lock_failed` of reason `concurrency_too_high`.
   if (!Number.isSafeInteger(call.concurrency) || call.concurrency < 1) {
     throw new RangeError(
-      `lock concurrency must be a whole number of at least 1, got ${describeValue(call.concurrency)}`
+      `lock concurrency must be a whole number of at least 1, got ${describeRefusedValue(call.concurrency)}`
     );
   }
   if (
@@ -111,7 +107,7 @@ export function validateLockCall(call: {
     call.leaseTtlMs > MAX_LOCK_LEASE_MS
   ) {
     throw new RangeError(
-      `lock lease must be from 1 minute to 7 days, got ${describeValue(call.leaseTtlMs)} ms`
+      `lock lease must be from 1 minute to 7 days, got ${typeof call.leaseTtlMs === 'number' ? `${call.leaseTtlMs} ms` : describeRefusedValue(call.leaseTtlMs)}`
     );
   }
 }

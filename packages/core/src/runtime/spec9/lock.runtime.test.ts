@@ -507,7 +507,7 @@ describe.each(
       expect.stringMatching(/^RangeError: .*at least 1, got null$/),
       expect.stringMatching(/^RangeError: .*at least 1, got NaN$/),
       expect.stringMatching(
-        /^RangeError: .*unknown option "priority"\. The options are concurrency and lease\.$/
+        /^RangeError: .*unknown option\. The options are concurrency and lease\.$/
       ),
     ]);
     expect(world.events.some((e) => e.eventType.startsWith('lock_'))).toBe(

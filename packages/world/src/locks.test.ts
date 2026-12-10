@@ -128,6 +128,33 @@ describe('validateLockCall', () => {
     }
   });
 
+  it('shows a refused number, and only the type of anything else', () => {
+    const ok = { key: 'k', concurrency: 1, leaseTtlMs: MIN_LOCK_LEASE_MS };
+    const refused = (call: object) => {
+      try {
+        validateLockCall(call as never);
+      } catch (error) {
+        return (error as Error).message;
+      }
+      throw new Error('not refused');
+    };
+    expect(refused({ ...ok, concurrency: 0 })).toMatch(/got 0$/);
+    expect(refused({ ...ok, concurrency: 1.5 })).toMatch(/got 1\.5$/);
+    expect(refused({ ...ok, concurrency: Number.NaN })).toMatch(/got NaN$/);
+    expect(refused({ ...ok, concurrency: 'sk_secret' })).toMatch(
+      /got a string$/
+    );
+    expect(refused({ ...ok, concurrency: null })).toMatch(/got null$/);
+    expect(refused({ ...ok, concurrency: undefined })).toMatch(
+      /got undefined$/
+    );
+    expect(refused({ ...ok, leaseTtlMs: 1 })).toMatch(/got 1 ms$/);
+    expect(refused({ ...ok, leaseTtlMs: { s: 'sk_secret' } })).toMatch(
+      /got an object$/
+    );
+    expect(refused({ ...ok, leaseTtlMs: false })).toMatch(/got a boolean$/);
+  });
+
   it('refuses a key that is not well-formed UTF-16', () => {
     const ok = { key: 'k', concurrency: 1, leaseTtlMs: MIN_LOCK_LEASE_MS };
     // What `slice()` through an emoji leaves: as UTF-8 each would be U+FFFD,
