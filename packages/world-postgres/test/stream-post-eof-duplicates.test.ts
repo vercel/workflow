@@ -109,4 +109,22 @@ describe('Postgres stream reads after a retried terminal write', () => {
     expect(info.tailIndex).toBe(4);
     expect(info.done).toBe(true);
   });
+
+  test('closing an ended stream records no second end marker', async () => {
+    const runId = `run_${randomUUID()}`;
+    const name = `stream_${randomUUID()}`;
+    await streamer.streams.write(runId, name, 'a');
+    await streamer.streams.close(runId, name);
+    // The runtime closes a finished run's streams, which its writer may
+    // already have closed.
+    await streamer.streams.close(runId, name);
+
+    const { rows } = await pool.query<{ ends: number }>(
+      'SELECT count(*)::int AS ends FROM workflow.workflow_stream_chunks WHERE stream_id = $1 AND eof',
+      [name]
+    );
+    expect(rows[0].ends).toBe(1);
+    const info = await streamer.streams.getInfo(runId, name);
+    expect(info).toEqual({ tailIndex: 0, done: true });
+  });
 });

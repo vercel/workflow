@@ -25,7 +25,10 @@ export class StreamObject extends DurableObject {
   async append(chunks: Uint8Array[]) {
     return serve(() => {
       const meta = this.#meta();
-      if (meta.closed) throw new Error('Cannot write to a closed stream');
+      // An ended stream takes nothing more. A step can still be writing when
+      // its run ends and the runtime closes the run's streams; its late
+      // chunks are dropped, as on world-local and world-postgres.
+      if (meta.closed) return;
       for (const chunk of chunks) {
         this.ctx.storage.kv.put(chunkKey(meta.count++), chunk);
       }
