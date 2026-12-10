@@ -23,6 +23,7 @@ import {
 import { createWatchIgnorePredicate } from './watch-ignore.js';
 import {
   classifyRebuild,
+  createFileChangeScheduler,
   createSourceSnapshot,
   type FileChanges,
   getRelevantFiles,
@@ -408,15 +409,6 @@ export async function getNextBuilderEager(
           );
         };
 
-        let rebuildQueue = Promise.resolve();
-
-        const enqueue = (task: () => Promise<void>) => {
-          rebuildQueue = rebuildQueue.then(task).catch((error) => {
-            console.error('Failed to process file change', error);
-          });
-          return rebuildQueue;
-        };
-
         const readSourceSnapshot = (file: string) =>
           createSourceSnapshot({ file, detectWorkflowPatterns });
 
@@ -564,18 +556,6 @@ export async function getNextBuilderEager(
           return { files, aliases, addKnownFile };
         };
 
-        const mergeFileChanges = (
-          left: FileChanges,
-          right: FileChanges
-        ): FileChanges => ({
-          addedFiles: unique([...left.addedFiles, ...right.addedFiles]),
-          modifiedFiles: unique([
-            ...left.modifiedFiles,
-            ...right.modifiedFiles,
-          ]),
-          removedFiles: unique([...left.removedFiles, ...right.removedFiles]),
-        });
-
         const unique = (paths: string[]) => [...new Set(paths)];
 
         const classifyFileChanges = ({
@@ -711,32 +691,14 @@ export async function getNextBuilderEager(
           }
         };
 
-        let pendingFileChanges: FileChanges = {
-          addedFiles: [],
-          modifiedFiles: [],
-          removedFiles: [],
-        };
-        let flushTimer: ReturnType<typeof setTimeout> | undefined;
-
-        const scheduleFileChanges = (fileChanges: FileChanges) => {
-          pendingFileChanges = mergeFileChanges(
-            pendingFileChanges,
-            fileChanges
-          );
-          if (flushTimer) {
-            return;
-          }
-          flushTimer = setTimeout(() => {
-            const fileChanges = pendingFileChanges;
-            pendingFileChanges = {
-              addedFiles: [],
-              modifiedFiles: [],
-              removedFiles: [],
-            };
-            flushTimer = undefined;
-            enqueue(() => processFileChanges(fileChanges));
-          }, 10);
-        };
+        const fileChangeScheduler = createFileChangeScheduler({
+          delayMs: 10,
+          processChanges: processFileChanges,
+          onError: (error) => {
+            console.error('Failed to process file change', error);
+          },
+        });
+        const scheduleFileChanges = fileChangeScheduler.schedule;
 
         const resolveExistingEventPath = async (pathname: string) => {
           const normalizedPath = normalizePath(pathname);

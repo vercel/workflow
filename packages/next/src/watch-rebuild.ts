@@ -741,3 +741,62 @@ export const classifyRebuild = async ({
     return { kind: 'full' };
   }
 };
+
+const uniquePaths = (paths: string[]) => [...new Set(paths)];
+
+export const mergeFileChanges = (
+  left: FileChanges,
+  right: FileChanges
+): FileChanges => ({
+  addedFiles: uniquePaths([...left.addedFiles, ...right.addedFiles]),
+  modifiedFiles: uniquePaths([...left.modifiedFiles, ...right.modifiedFiles]),
+  removedFiles: uniquePaths([...left.removedFiles, ...right.removedFiles]),
+});
+
+/**
+ * Runs `process` for watched file changes one batch at a time, with at most
+ * one batch waiting behind the one that runs.
+ *
+ * Changes are collected for `delayMs` after the first one, then queued. A
+ * queued batch that has not started yet decides what to rebuild only when it
+ * starts, from the files as they are then, so every change that arrives while
+ * it waits is merged into it rather than queuing a rebuild of its own. A
+ * change that arrives after it started queues exactly one more batch, so no
+ * change is missed, and any number of changes made during one rebuild cost
+ * one follow-up rebuild rather than one each.
+ */
+export const createFileChangeScheduler = ({
+  delayMs,
+  processChanges,
+  onError,
+}: {
+  delayMs: number;
+  processChanges: (fileChanges: FileChanges) => Promise<void>;
+  onError: (error: unknown) => void;
+}) => {
+  let pending: FileChanges | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let queued = false;
+  let queue = Promise.resolve();
+
+  const runPending = () => {
+    queued = false;
+    const fileChanges = pending;
+    pending = undefined;
+    return fileChanges ? processChanges(fileChanges) : undefined;
+  };
+
+  return {
+    schedule(fileChanges: FileChanges) {
+      pending = pending ? mergeFileChanges(pending, fileChanges) : fileChanges;
+      if (timer || queued) {
+        return;
+      }
+      timer = setTimeout(() => {
+        timer = undefined;
+        queued = true;
+        queue = queue.then(runPending).catch(onError);
+      }, delayMs);
+    },
+  };
+};
