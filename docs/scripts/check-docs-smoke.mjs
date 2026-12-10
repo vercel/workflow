@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { getTrustedSourcesHeaders } from '../../scripts/trusted-sources-headers.mjs';
+import { fetchWithTrustedSources } from '../../scripts/trusted-sources-headers.mjs';
 
 /**
  * Docs smoke checks.
@@ -31,9 +31,8 @@ const NEXT_CLI = fileURLToPath(
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const assertNoProtection = async (path) => {
-  const res = await fetch(`${BASE_URL}${path}`, {
+  const res = await fetchWithTrustedSources(`${BASE_URL}${path}`, {
     redirect: 'manual',
-    headers: await getTrustedSourcesHeaders(),
   });
   const location = res.headers.get('location') || '';
   if (
@@ -58,9 +57,7 @@ const waitForServer = async (url, timeoutMs = 30_000) => {
   let lastVercelId = null;
   while (Date.now() - startedAt < timeoutMs) {
     try {
-      const res = await fetch(url, {
-        headers: await getTrustedSourcesHeaders(),
-      });
+      const res = await fetchWithTrustedSources(url);
       if (res.ok) return;
       lastStatus = res.status;
       lastVercelId = res.headers.get('x-vercel-id');
@@ -82,9 +79,7 @@ const waitForServer = async (url, timeoutMs = 30_000) => {
 };
 
 const assertPngResponse = async (path) => {
-  const res = await fetch(`${BASE_URL}${path}`, {
-    headers: await getTrustedSourcesHeaders(),
-  });
+  const res = await fetchWithTrustedSources(`${BASE_URL}${path}`);
   if (!res.ok) {
     throw new Error(`${path} returned ${res.status}`);
   }
@@ -101,9 +96,7 @@ const assertPngResponse = async (path) => {
 };
 
 const assertHtmlMeta = async (path, expectedOgImagePath) => {
-  const res = await fetch(`${BASE_URL}${path}`, {
-    headers: await getTrustedSourcesHeaders(),
-  });
+  const res = await fetchWithTrustedSources(`${BASE_URL}${path}`);
   if (!res.ok) {
     throw new Error(`${path} returned ${res.status}`);
   }
@@ -166,9 +159,7 @@ const assertHtmlMeta = async (path, expectedOgImagePath) => {
  * components/worlds/world-detail-page.tsx.
  */
 const assertWorldVersionMarkers = async (path, { maintenance }) => {
-  const res = await fetch(`${BASE_URL}${path}`, {
-    headers: await getTrustedSourcesHeaders(),
-  });
+  const res = await fetchWithTrustedSources(`${BASE_URL}${path}`);
   if (!res.ok) {
     throw new Error(`${path} returned ${res.status}`);
   }
@@ -199,9 +190,8 @@ const assertWorldVersionMarkers = async (path, { maintenance }) => {
  * self-redirect loops, so assert a plain 200 with no redirect.
  */
 const assertServesDirectly = async (path) => {
-  const res = await fetch(`${BASE_URL}${path}`, {
+  const res = await fetchWithTrustedSources(`${BASE_URL}${path}`, {
     redirect: 'manual',
-    headers: await getTrustedSourcesHeaders(),
   });
   if (res.status !== 200) {
     const location = res.headers.get('location');
@@ -217,9 +207,7 @@ const assertTextResponse = async (
   expectedText,
   headers = {}
 ) => {
-  const res = await fetch(`${BASE_URL}${path}`, {
-    headers: { ...(await getTrustedSourcesHeaders()), ...headers },
-  });
+  const res = await fetchWithTrustedSources(`${BASE_URL}${path}`, { headers });
   if (!res.ok) {
     throw new Error(`${path} returned ${res.status}`);
   }
@@ -235,9 +223,7 @@ const assertTextResponse = async (
 
 const assertChangelogData = async () => {
   const path = '/changelog/data/2';
-  const res = await fetch(`${BASE_URL}${path}`, {
-    headers: await getTrustedSourcesHeaders(),
-  });
+  const res = await fetchWithTrustedSources(`${BASE_URL}${path}`);
   if (!res.ok) {
     throw new Error(`${path} returned ${res.status}`);
   }
@@ -250,6 +236,47 @@ const assertChangelogData = async () => {
     result.total <= result.entries.length
   ) {
     throw new Error(`${path} returned an invalid changelog total`);
+  }
+};
+
+/**
+ * `// @setup` lines are type-check-only declarations in code samples, stripped
+ * at build time (lib/remark-strip-setup-lines.ts). A page whose source has
+ * them must show none, in its HTML or its markdown export.
+ */
+const assertNoSetupLines = async (path) => {
+  for (const url of [path, `${path}.md`]) {
+    const res = await fetchWithTrustedSources(`${BASE_URL}${url}`);
+    if (!res.ok) {
+      throw new Error(`${url} returned ${res.status}`);
+    }
+    const body = await res.text();
+    if (body.includes('@setup')) {
+      throw new Error(
+        `${url} renders a // @setup line, which should be stripped at build time`
+      );
+    }
+  }
+};
+
+/**
+ * `<Spec8Note>` is expanded into a callout with a fixed lead at build time
+ * (lib/remark-spec8-note.ts). A page that uses it must show the lead and no
+ * raw tag, in its HTML and its markdown export.
+ */
+const assertSpec8NotesExpanded = async (path) => {
+  for (const url of [path, `${path}.md`]) {
+    const res = await fetchWithTrustedSources(`${BASE_URL}${url}`);
+    if (!res.ok) {
+      throw new Error(`${url} returned ${res.status}`);
+    }
+    const body = await res.text();
+    if (body.includes('Spec8Note')) {
+      throw new Error(`${url} renders a raw <Spec8Note> tag`);
+    }
+    if (!body.includes('For runs started before v5.8.0')) {
+      throw new Error(`${url} is missing the <Spec8Note> lead`);
+    }
   }
 };
 
@@ -291,6 +318,18 @@ const checks = [
       ),
   },
   {
+    name: 'No @setup lines - foundations rate limits',
+    run: () => assertNoSetupLines('/docs/foundations/rate-limits'),
+  },
+  {
+    name: 'No @setup lines - cookbook rate limiting',
+    run: () => assertNoSetupLines('/cookbook/common-patterns/rate-limiting'),
+  },
+  {
+    name: 'Spec 8 notes expanded - runtime tuning',
+    run: () => assertSpec8NotesExpanded('/docs/configuration/runtime-tuning'),
+  },
+  {
     name: 'HTML meta - worlds index',
     run: () => assertHtmlMeta('/worlds', '/og/worlds'),
   },
@@ -313,6 +352,14 @@ const checks = [
   {
     name: 'HTML meta - worlds upgrading-to-v5',
     run: () => assertHtmlMeta('/worlds/upgrading-to-v5', '/og/worlds'),
+  },
+  {
+    name: 'HTML meta - worlds self-hosted-web-ui',
+    run: () => assertHtmlMeta('/worlds/self-hosted-web-ui', '/og/worlds'),
+  },
+  {
+    name: 'HTML meta - worlds postgres-encryption',
+    run: () => assertHtmlMeta('/worlds/postgres-encryption', '/og/worlds'),
   },
   {
     name: 'HTML meta - world vercel (v4)',
@@ -416,9 +463,7 @@ const checks = [
 ];
 
 const assertXmlResponse = async (path) => {
-  const res = await fetch(`${BASE_URL}${path}`, {
-    headers: await getTrustedSourcesHeaders(),
-  });
+  const res = await fetchWithTrustedSources(`${BASE_URL}${path}`);
   if (!res.ok) {
     throw new Error(`${path} returned ${res.status}`);
   }

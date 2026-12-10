@@ -45,11 +45,14 @@ import {
   NODE_HTTP_HEADERS_TIMEOUT_MS,
   noteEventsTransportOutcome,
   QUEUE_AGENT_CONNECTIONS,
+  QUEUE_AGENT_KEEP_ALIVE_TIMEOUT_MS,
   QUEUE_REQUEST_TIMEOUT_MS,
   STREAM_AGENT_OPTIONS,
   STREAM_CLOSE_RETRY_OPTIONS,
   STREAM_RETRY_OPTIONS,
 } from './http-client.js';
+import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
+import { WORKFLOW_SERVER_URL_OVERRIDE } from './utils.js';
 
 // Everything below this line asserts the undici wiring. `WORKFLOW_NODE_HTTP`
 // takes requests off undici entirely and makes every dispatcher getter return
@@ -257,68 +260,73 @@ JSsW5YzWatjMPka0HLgfbf7gv0+QFF7vGd9TqUO7ZD7NuPDuKuT5BMa6XxoQYkIO
 TTVKDw9WMB6CyIX5kV0cOG/S8OO+1l3ZPaogkzj0P5OnJaYPvpp2kpGrlQ==
 -----END CERTIFICATE-----`;
 
-describe('stream append retries over real TLS HTTP/2', () => {
-  it('resends the complete body after an early 429', async () => {
-    const httpClient = await import('./http-client.js');
-    const { createStreamer } = await import('./streamer.js');
-    let attempts = 0;
-    const received: Buffer[] = [];
-    const saved: Buffer[] = [];
-    const protocols = new Set<string | false | null | undefined>();
-    const server = createSecureServer({ key: TEST_KEY, cert: TEST_CERT });
-    // close() waits for open sessions, and a failed append can leave one
-    // open. Track them so a regression fails fast instead of hanging cleanup.
-    const sessions = new Set<ServerHttp2Session>();
-    server.on('session', (session) => sessions.add(session));
-    server.on('stream', (stream) => {
-      stream.on('error', () => {});
-      const attempt = ++attempts;
-      protocols.add(
-        (stream.session?.socket as TLSSocket | undefined)?.alpnProtocol
-      );
-      const chunks: Buffer[] = [];
-      stream.on('data', (chunk: Buffer) => chunks.push(chunk));
-      stream.on('end', () => {
-        const body = Buffer.concat(chunks);
-        received.push(body);
-        if (attempt > 1) {
-          saved.push(body);
-          stream.respond({ ':status': 200 });
+// The inline WORKFLOW_SERVER_URL_OVERRIDE wins over the loopback server's
+// `VERCEL_WORKFLOW_SERVER_URL`, so these run only when it is empty.
+describe.skipIf(WORKFLOW_SERVER_URL_OVERRIDE !== '')(
+  'stream append retries over real TLS HTTP/2',
+  () => {
+    it('resends the complete body after an early 429', async () => {
+      const httpClient = await import('./http-client.js');
+      const { createStreamer } = await import('./streamer.js');
+      let attempts = 0;
+      const received: Buffer[] = [];
+      const saved: Buffer[] = [];
+      const protocols = new Set<string | false | null | undefined>();
+      const server = createSecureServer({ key: TEST_KEY, cert: TEST_CERT });
+      // close() waits for open sessions, and a failed append can leave one
+      // open. Track them so a regression fails fast instead of hanging cleanup.
+      const sessions = new Set<ServerHttp2Session>();
+      server.on('session', (session) => sessions.add(session));
+      server.on('stream', (stream) => {
+        stream.on('error', () => {});
+        const attempt = ++attempts;
+        protocols.add(
+          (stream.session?.socket as TLSSocket | undefined)?.alpnProtocol
+        );
+        const chunks: Buffer[] = [];
+        stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+        stream.on('end', () => {
+          const body = Buffer.concat(chunks);
+          received.push(body);
+          if (attempt > 1) {
+            saved.push(body);
+            stream.respond({ ':status': 200 });
+            stream.end();
+          }
+        });
+        if (attempt === 1) {
+          stream.respond({ ':status': 429, 'retry-after': '1' });
           stream.end();
         }
       });
-      if (attempt === 1) {
-        stream.respond({ ':status': 429, 'retry-after': '1' });
-        stream.end();
+      const dispatcher = createStreamDispatcher(STREAM_RETRY_OPTIONS, {
+        connect: { rejectUnauthorized: false },
+      });
+      vi.spyOn(httpClient, 'getStreamDispatcher').mockReturnValue(dispatcher);
+      try {
+        await new Promise<void>((resolve) =>
+          server.listen(0, '127.0.0.1', resolve)
+        );
+        vi.stubEnv(
+          'VERCEL_WORKFLOW_SERVER_URL',
+          `https://127.0.0.1:${(server.address() as AddressInfo).port}`
+        );
+        const payload = new TextEncoder().encode('Hello, 世界 👋');
+        await createStreamer().streams.write('wrun_test', 'data', payload);
+        const expected = Buffer.from(payload);
+        expect(protocols).toEqual(new Set(['h2']));
+        expect(attempts).toBe(2);
+        expect(received).toEqual([expected, expected]);
+        expect(saved).toEqual([expected]);
+      } finally {
+        vi.restoreAllMocks();
+        await dispatcher.destroy();
+        for (const session of sessions) session.destroy();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     });
-    const dispatcher = createStreamDispatcher(STREAM_RETRY_OPTIONS, {
-      connect: { rejectUnauthorized: false },
-    });
-    vi.spyOn(httpClient, 'getStreamDispatcher').mockReturnValue(dispatcher);
-    try {
-      await new Promise<void>((resolve) =>
-        server.listen(0, '127.0.0.1', resolve)
-      );
-      vi.stubEnv(
-        'VERCEL_WORKFLOW_SERVER_URL',
-        `https://127.0.0.1:${(server.address() as AddressInfo).port}`
-      );
-      const payload = new TextEncoder().encode('Hello, 世界 👋');
-      await createStreamer().streams.write('wrun_test', 'data', payload);
-      const expected = Buffer.from(payload);
-      expect(protocols).toEqual(new Set(['h2']));
-      expect(attempts).toBe(2);
-      expect(received).toEqual([expected, expected]);
-      expect(saved).toEqual([expected]);
-    } finally {
-      vi.restoreAllMocks();
-      await dispatcher.destroy();
-      for (const session of sessions) session.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  });
-});
+  }
+);
 
 // Proves the exact mechanism the v4 events path relies on: a request issued
 // through the *global* `fetch` with an `allowH2` undici dispatcher actually
@@ -782,9 +790,14 @@ describe('wedged HTTP/2 session', () => {
   // Any value above the pool's connection count, so the loop cannot pass merely
   // by exhausting the poisoned connection.
   const REQUESTS_AFTER_BLACKHOLE = 12;
-  // Long enough that a healthy loopback request never hits it, short enough that
-  // a wedged one gives up quickly. This is the timeout that turns a black hole
-  // into the UND_ERR_INFO stream timeout seen in production.
+  // The deadline a request sent into the black hole gives up at: the timeout
+  // that turns the black hole into the stream timeout seen in production. It is
+  // carried by those requests alone (see `attempt`), never by the agent. A
+  // stream deadline is a wall-clock timer, and Node runs expired timers before
+  // it reads sockets, so a process that is descheduled for longer than the
+  // deadline times out a response that has already arrived. An agent-wide
+  // short deadline therefore fails healthy requests on a busy machine, and a
+  // single such failure is indistinguishable from the fault under test.
   const STREAM_TIMEOUT_MS = 300;
 
   let server: Http2SecureServer;
@@ -794,12 +807,11 @@ describe('wedged HTTP/2 session', () => {
   let holed: Set<number>;
   let httpVersions: string[];
 
-  /** Options that point an events agent at the loopback proxy. */
-  const AGENT_OVERRIDES = {
-    connect: { rejectUnauthorized: false },
-    bodyTimeout: STREAM_TIMEOUT_MS,
-    headersTimeout: STREAM_TIMEOUT_MS,
-  };
+  /**
+   * Options that point an events agent at the loopback proxy. The agent keeps
+   * its production deadlines.
+   */
+  const AGENT_OVERRIDES = { connect: { rejectUnauthorized: false } };
 
   beforeAll(async () => {
     // allowHTTP1 so the same origin can serve the kill-switch case, which takes
@@ -862,13 +874,37 @@ describe('wedged HTTP/2 session', () => {
     httpVersions = [];
   });
 
-  /** One request through `dispatcher`; resolves to the error, or undefined. */
-  async function attempt(dispatcher: unknown): Promise<unknown> {
+  /**
+   * One request through `dispatcher`; resolves to the error, or undefined.
+   *
+   * `blackHoled` marks a request the test is sending at a connection it has
+   * black-holed, and gives that request STREAM_TIMEOUT_MS to fail in. Every
+   * other request runs on the agent's own deadline.
+   */
+  async function attempt(
+    dispatcher: RetryAgent,
+    { blackHoled = false } = {}
+  ): Promise<unknown> {
     try {
       const response = await fetch(`${origin}/`, {
         method: 'POST',
         body: 'x',
-        dispatcher,
+        dispatcher: blackHoled
+          ? {
+              dispatch: (
+                opts: Parameters<RetryAgent['dispatch']>[0],
+                handler: Parameters<RetryAgent['dispatch']>[1]
+              ) =>
+                dispatcher.dispatch(
+                  {
+                    ...opts,
+                    headersTimeout: STREAM_TIMEOUT_MS,
+                    bodyTimeout: STREAM_TIMEOUT_MS,
+                  },
+                  handler
+                ),
+            }
+          : dispatcher,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- undici dispatcher type doesn't match @types/node's RequestInit
       } as any);
       await response.text();
@@ -876,6 +912,18 @@ describe('wedged HTTP/2 session', () => {
     } catch (error) {
       return error;
     }
+  }
+
+  /**
+   * The undici error code behind a failed attempt (`fetch` wraps it as the
+   * `cause` of its own TypeError), for assertion messages.
+   */
+  function errorCode(error: unknown): string {
+    const { code, name } = ((error as { cause?: unknown })?.cause ?? error) as {
+      code?: string;
+      name?: string;
+    };
+    return code ?? name ?? String(error);
   }
 
   // Establishes the premise. Without the failure accounting, an events agent
@@ -889,7 +937,7 @@ describe('wedged HTTP/2 session', () => {
 
       const errors: unknown[] = [];
       for (let i = 0; i < REQUESTS_AFTER_BLACKHOLE; i++) {
-        const error = await attempt(agent);
+        const error = await attempt(agent, { blackHoled: true });
         if (error) errors.push(error);
       }
       // Every single one, and every one for the reason we key the rebuild off.
@@ -913,19 +961,31 @@ describe('wedged HTTP/2 session', () => {
       holed.add(1);
 
       const failures: number[] = [];
+      const failureCodes: string[] = [];
       const successes: number[] = [];
       for (let i = 0; i < REQUESTS_AFTER_BLACKHOLE; i++) {
         // Re-resolved per request, exactly as fetchV4 does — caching the
         // dispatcher across requests would pin the caller to the retired pool.
         const dispatcher = recycler.get();
-        const error = await attempt(dispatcher);
+        // Only `first` owns the black-holed connection. A request routed to
+        // its replacement keeps the agent's deadline, so the only failures
+        // this loop can see are the black hole's.
+        const error = await attempt(dispatcher, {
+          blackHoled: dispatcher === first,
+        });
         recycler.note(dispatcher, error);
         (error ? failures : successes).push(i);
+        if (error) {
+          const pool = dispatcher === first ? 'first' : 'rebuilt';
+          failureCodes.push(`#${i} ${errorCode(error)} on the ${pool} pool`);
+        }
       }
 
       // Bounded, not merely eventually-fine: the threshold is the entire cost of
       // the fault, and everything after it succeeds on the rebuilt pool.
-      expect(failures).toHaveLength(EVENTS_RECYCLE_AFTER_CONSECUTIVE_FAILURES);
+      expect(failures, failureCodes.join('; ')).toHaveLength(
+        EVENTS_RECYCLE_AFTER_CONSECUTIVE_FAILURES
+      );
       expect(successes[0]).toBe(EVENTS_RECYCLE_AFTER_CONSECUTIVE_FAILURES);
       expect(recycler.get()).not.toBe(first);
       expect(flows).toBeGreaterThan(1);
@@ -952,7 +1012,12 @@ describe('wedged HTTP/2 session', () => {
 
       const errors: unknown[] = [];
       for (let i = 0; i < REQUESTS_AFTER_BLACKHOLE; i++) {
-        const error = await attempt(agent);
+        // The request the black hole swallows needs the short deadline, and
+        // which one that is depends on the connection the pool picks, so every
+        // request carries it. One sent on a fresh connection can therefore
+        // also time out if the process stalls, which the assertion below
+        // allows for: it bounds the failures rather than counting them.
+        const error = await attempt(agent, { blackHoled: true });
         if (error) errors.push(error);
       }
       // A handful of connections are lost to the black hole; the point is that
@@ -1038,6 +1103,8 @@ describe('dispatcher recycling accounting', () => {
       'ERR_HTTP2_INVALID_SESSION',
       'ERR_HTTP2_SESSION_ERROR',
       'ERR_HTTP2_STREAM_ERROR',
+      // No response within `responseTimeoutMs`, even with no stream to time out.
+      RESPONSE_DEADLINE_CODE,
     ]) {
       expect(
         isRecyclableTransportError(Object.assign(new Error(code), { code }))
@@ -1115,6 +1182,28 @@ describe('queue client transport', () => {
     expect(getQueueRequestTimeoutMs()).toBe(45_000);
     vi.stubEnv('WORKFLOW_VERCEL_QUEUE_TIMEOUT_MS', '1');
     expect(getQueueRequestTimeoutMs()).toBe(5_000);
+  });
+
+  // Instances publish every few seconds to minutes; a gap above the idle
+  // timeout reopens the connection inside the send. See
+  // QUEUE_AGENT_KEEP_ALIVE_TIMEOUT_MS.
+  it('keeps idle queue connections longer than the shared pool', () => {
+    const options = getQueueAgentOptions();
+    expect(options.keepAliveTimeout).toBe(QUEUE_AGENT_KEEP_ALIVE_TIMEOUT_MS);
+    expect(options.keepAliveTimeout).toBeGreaterThan(
+      DEFAULT_AGENT_OPTIONS.keepAliveTimeout
+    );
+    // Bounded well below the queue endpoint's idle timeout.
+    expect(options.keepAliveTimeout).toBeLessThanOrEqual(240_000);
+  });
+
+  it('reads the keep-alive override, clamped', () => {
+    vi.stubEnv('WORKFLOW_VERCEL_QUEUE_KEEP_ALIVE_MS', '30000');
+    expect(getQueueAgentOptions().keepAliveTimeout).toBe(30_000);
+    vi.stubEnv('WORKFLOW_VERCEL_QUEUE_KEEP_ALIVE_MS', '900000');
+    expect(getQueueAgentOptions().keepAliveTimeout).toBe(240_000);
+    vi.stubEnv('WORKFLOW_VERCEL_QUEUE_KEEP_ALIVE_MS', '1');
+    expect(getQueueAgentOptions().keepAliveTimeout).toBe(1_000);
   });
 
   it('reads the connection override', () => {

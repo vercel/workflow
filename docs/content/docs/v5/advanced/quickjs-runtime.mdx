@@ -1,0 +1,128 @@
+---
+title: QuickJS Runtime
+description: Keep long-running workflows fast by resuming from a saved snapshot instead of replaying every event.
+type: guide
+summary: Run workflow functions on the QuickJS runtime with snapshotting so resume cost stays flat and runs are exempt from the per-run event limit.
+prerequisites:
+  - /docs/how-it-works/event-sourcing
+related:
+  - /docs/configuration/runtime-tuning#workflow_vm
+  - /docs/errors/max-events-exceeded
+  - /docs/errors/replay-timeout
+---
+
+Every time a workflow resumes, it re-executes from the top and replays its [event log](/docs/how-it-works/event-sourcing) to get back to where it left off. That takes milliseconds for most runs. For agents, chat sessions, and loops that run for days, the log keeps growing, so each resume gets slower and the run eventually fails with [`MAX_EVENTS_EXCEEDED`](/docs/errors/max-events-exceeded) or [`REPLAY_TIMEOUT`](/docs/errors/replay-timeout).
+
+The QuickJS runtime fixes this. It runs your workflow functions in a [QuickJS](https://github.com/quickjs-ng/quickjs) VM compiled to WebAssembly (via [`quickjs-wasi`](https://github.com/vercel-labs/quickjs-wasi)) instead of the default [`node:vm`](https://nodejs.org/api/vm.html) context and, once a run has processed 1,000 events, saves the VM's memory when the run suspends. The next resume restores that snapshot and replays only the events recorded since, so resume cost stays roughly flat however long the run gets. Runs on the QuickJS runtime with snapshotting are also exempt from the default per-run event limit. QuickJS also runs on platforms that do not implement `node:vm`.
+
+Step functions are not affected. They always run with full Node.js access.
+
+## Enable it
+
+Set `WORKFLOW_VM=quickjs` in the environment that starts runs, which is the process that calls [`start()`](/docs/api-reference/workflow-api/start), or pass `runtime: 'quickjs'` to `start()` to [choose the engine per run](#choose-the-engine-per-run):
+
+```bash
+WORKFLOW_VM=quickjs
+```
+
+On the Vercel World, snapshotting is on by default under QuickJS, so that is the only variable you need. On the Local and Postgres Worlds, see [World support](#world-support). See [Tuning](#tuning) to change how often a run snapshots.
+
+<Callout type="info">
+The exemption from the per-run event limit needs `workflow` 5.2.3 or later. Earlier versions snapshot the same way, but only record the snapshot policy on the run when you also set `WORKFLOW_SNAPSHOT_THRESHOLD`.
+</Callout>
+
+Only runs started after the change use the QuickJS runtime. The engine and snapshot policy are stamped into the run's `executionContext` when it starts, so a run keeps them even if the deployment's `WORKFLOW_VM` changes. Runs already in progress are not changed, and a run that already failed is not revived; start it again. Runs without a stamped engine use the handler's `WORKFLOW_VM` value.
+
+The variable applies to every workflow the process starts.
+
+### Choose the engine per run
+
+To run only some workflows on QuickJS, pass `runtime` to [`start()`](/docs/api-reference/workflow-api/start) instead of setting `WORKFLOW_VM`:
+
+```typescript
+import { start } from 'workflow/api';
+import { campaignWorkflow } from '@/workflows/campaign';
+declare const campaignId: string; // @setup
+
+const run = await start(campaignWorkflow, [campaignId], {
+  runtime: 'quickjs',
+});
+```
+
+The run executes on QuickJS with snapshotting even when the deployment doesn't set `WORKFLOW_VM`. The option takes precedence over `WORKFLOW_VM` in the process that calls `start()`, so `runtime: 'node'` keeps a run on `node:vm` in a deployment that sets `WORKFLOW_VM=quickjs`.
+
+[Child workflows](/docs/cookbook/advanced/child-workflows) don't inherit their parent's engine: each `start()` call chooses its own. This suits a large fan-out, where the parent run collects enough events to need snapshotting and its children are short enough to run on `node:vm`.
+
+### World support
+
+Snapshots are stored by your World, next to the run's event log:
+
+| World | Snapshots | Notes |
+| --- | --- | --- |
+| Vercel World | Encrypted | Each run has an encryption key, and its snapshots are encrypted and authenticated with it. |
+| Local World, Postgres World | Off unless you opt in | Runs have no encryption key. Set [`WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED=1`](/docs/configuration/runtime-tuning#workflow_snapshot_allow_unencrypted) on the workflow handler to store plaintext snapshots. A snapshot holds the handler's environment variables, so protect snapshot storage like the deployment's secrets. Without the opt-in, runs replay the full log on every resume. |
+| Other Worlds | Depends on the World | A World that implements snapshot storage and provides a run encryption key snapshots by default, encrypted with that key. Without a key, it snapshots only with the opt-in above. Without snapshot storage, runs still execute on QuickJS and replay the full log on every resume. |
+
+The exemption from the per-run event limit applies on the Local World and the Vercel World.
+
+## Check your workflow code first
+
+Both engines implement the same event-replay execution model (seeded PRNG, deterministic clock, and correlation-ID sequences are identical), so workflow code that sticks to plain JavaScript and the Workflow APIs runs unchanged. QuickJS does not provide a few globals inside workflow functions. If your workflow functions use any of these, move the call into a step:
+
+| Not available in workflow functions | What to do |
+| --- | --- |
+| `Intl.*`, and `toLocaleString()`-style methods called with an explicit locale | Format in a step |
+| `crypto.subtle.*`, including `digest` | Hash or sign in a step |
+| `WebAssembly`, `Atomics` | Use them in a step |
+
+In detail:
+
+- `Intl` is not available, because QuickJS has no ICU. The `Intl.*` constructors throw, and `toLocaleString`-family methods (including `localeCompare`) throw when called **with an explicit locale**. Calling them without arguments keeps the engine default.
+- All `crypto.subtle.*` methods, including `digest`, throw with guidance to move to a step function. The `node` engine supports `digest`.
+- `crypto.getRandomValues()` and `crypto.randomUUID()` still work and stay deterministic, seeded like the `node` engine's.
+- `process` exposes only a frozen copy of `env`, matching the `node` engine.
+
+These differences apply to workflow functions only.
+
+## Tuning
+
+Snapshotting needs no configuration on Worlds that provide run encryption keys. To change how often a run snapshots, set [`WORKFLOW_SNAPSHOT_THRESHOLD`](/docs/configuration/runtime-tuning#workflow_snapshot_threshold) (default `1000`, `0` disables).
+
+A run's invocations restore the VM from its latest snapshot and replay only the events recorded since, instead of re-executing the workflow from the top against the full event log. Short-lived runs below the threshold never pay the snapshot cost; long-running or unbounded runs stop scaling their resume cost with total event-log length.
+
+Like the engine, the snapshot policy is stamped into the run's `executionContext` at start, so a run keeps the policy it started with. Runs started on QuickJS, with `WORKFLOW_VM=quickjs` or `runtime: 'quickjs'`, are stamped with the calling process's threshold, or the default when unset. Runs without a stamped policy use the handler's value, or the default. Runs stamped with `workflowVm: "quickjs"` and a positive threshold are exempt from the default [per-run event limit](/docs/errors/max-events-exceeded) on the Local and Vercel Worlds.
+
+Snapshots are an optimization, not a source of truth: the event log remains authoritative, and a missing, corrupt, oversized, or incompatible snapshot automatically falls back to a full replay. Snapshots over 32 MB uncompressed are not saved.
+
+### Choosing a threshold
+
+A restore costs roughly the same regardless of log length (tens of milliseconds to decompress and restore the heap, plus fetching the snapshot), while a full replay grows with the log (tens of milliseconds at a few hundred events, seconds at several thousand). Restoring starts to pay off at a few hundred events, so values in the hundreds suit most long-running workflows. Very low values mostly add snapshot saves to runs that replay quickly anyway.
+
+### Startup snapshot
+
+By default ([`WORKFLOW_QUICKJS_BASELINE_SNAPSHOT`](/docs/configuration/runtime-tuning#workflow_quickjs_baseline_snapshot)), the runtime evaluates the workflow bundle once per function instance, snapshots the resulting VM, and restores that snapshot at the start of every invocation instead of re-evaluating the bundle. This is the dominant share of QuickJS VM startup: roughly 77 ms to 3 ms to first suspension for a 1.3 MB bundle.
+
+A bundle whose module scope consumes randomness or reads the clock cannot be snapshotted safely. The runtime detects these cases when preparing the snapshot and falls back to per-invocation evaluation. Patching a built-in at module scope, such as a polyfill for `Date.prototype.toISOString`, does not prevent the snapshot.
+
+## What a snapshot contains
+
+- A snapshot is the workflow VM's memory: the workflow's code and in-memory state, including step results and hook payloads it holds, and the copy of `process.env` the VM exposes. It is executable state, so write access to snapshot storage is equivalent to running code in the workflow VM.
+- Snapshots are compressed and then encrypted with the run's encryption key. The encryption also authenticates the snapshot: on restore, the runtime rejects any snapshot that isn't encrypted with the run's key, or whose stored metadata doesn't match the metadata sealed inside it.
+- By default, runs without an encryption key are never snapshotted. world-local and world-postgres provide no run encryption keys. Set `WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED=1` on the workflow handler to snapshot those runs anyway. Their snapshots are stored in plaintext (in the Local World's `world.db` or the `workflow_snapshots` table) and are not authenticated. Because a snapshot holds the VM's copy of `process.env`, anyone who can read snapshot storage can read the handler's environment variables, including credentials your workflows never use. Only enable this where snapshot storage is as trusted as the deployment's environment.
+- A restored run sees `process.env` as of the current invocation, the same as a full replay.
+- Snapshots are deleted after the run reaches a terminal state. world-local and world-postgres have no separate retention for them, so a snapshot of a run that ends without any invocation observing it (for example, one cancelled externally) stays until you remove it. The exception is a run started with [`experimental_retention: 0`](/docs/api-reference/workflow-api/start): when it finishes, the World deletes its data, snapshot included.
+
+## Upgrading
+
+A snapshot can only be restored by the exact QuickJS engine build that captured it. On Vercel, runs keep executing on the deployment they started on, so deploys don't affect in-flight snapshots. If your deployment serves in-flight runs from new code (for example, a self-hosted rolling update), an upgrade that changes the embedded engine or the snapshot format makes every in-flight run fall back to a full replay at its next resume, all at once, before re-snapshotting at its next qualifying suspension. Plan for that one-time replay load when upgrading.
+
+## On Vercel
+
+Add `WORKFLOW_VM=quickjs` to your project's environment variables, then redeploy. You can add it in two ways:
+
+- **From a run.** When a run fails at the event limit, times out while replaying, or passes 20,000 events, its page in the Workflows observability tab shows an **Optimize Long Runs** button. It adds the variable to Production and prompts you to redeploy.
+- **From project settings.** Open **Settings**, then **Environment Variables**, add the variable, and redeploy.
+
+Runs on Vercel keep executing on the deployment they started on, so the redeploy does not affect runs in progress.
+
+For a summary of every QuickJS setting, see [Runtime tuning](/docs/configuration/runtime-tuning#workflow-vm-engine).

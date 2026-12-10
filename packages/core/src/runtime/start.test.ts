@@ -1,4 +1,5 @@
 import {
+  DynamicWorkflowsNotEnabledError,
   EntityConflictError,
   FatalError,
   ThrottleError,
@@ -6,11 +7,16 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import {
+  mintedSpecVersion,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_DEFAULT_MINTED,
   SPEC_VERSION_LEGACY,
   SPEC_VERSION_MAX_SUPPORTED,
+  SPEC_VERSION_RATE_LIMITS,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_ATTRIBUTES,
   SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT,
+  SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   WorkflowInvokePayloadSchema,
   type World,
@@ -40,6 +46,7 @@ import {
   SerializationFormat,
 } from '../serialization.js';
 import { serializeTraceCarrier } from '../telemetry.js';
+import { version as workflowCoreVersion } from '../version.js';
 import { DYNAMIC_WORKFLOWS_ENV } from './constants.js';
 import type { Run } from './run.js';
 import type { WorkflowFunction } from './start.js';
@@ -56,6 +63,8 @@ vi.mock('../telemetry.js', () => ({
   serializeTraceCarrier: vi.fn().mockResolvedValue({}),
   trace: vi.fn((_name, fn) => fn(undefined)),
   getActiveSpan: vi.fn().mockResolvedValue(undefined),
+  recordElapsedSpan: vi.fn().mockResolvedValue(undefined),
+  getSpanKind: vi.fn().mockResolvedValue(2),
 }));
 
 describe('start', () => {
@@ -83,7 +92,7 @@ describe('start', () => {
         return {
           specVersion: SPEC_VERSION_CURRENT,
           getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
-          capabilities: { dynamicWorkflowCode: true },
+          capabilities: { inBandFence: true, dynamicWorkflowCode: true },
           getEncryptionKeyForRun: vi.fn(),
           uploadDynamicWorkflowCode: upload,
           events: { create: eventsCreate },
@@ -112,9 +121,18 @@ describe('start', () => {
           },
         }).catch((err: unknown) => err);
 
-        expect(WorkflowRuntimeError.is(error)).toBe(true);
-        expect((error as Error).message).toMatch(
-          /Dynamic workflows are disabled on this deployment.*WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS=1/
+        // The project's configuration, not an SDK failure: its own class,
+        // deliberately not a WorkflowRuntimeError, so a run it fails is
+        // classified USER_ERROR.
+        expect(DynamicWorkflowsNotEnabledError.is(error)).toBe(true);
+        expect(WorkflowRuntimeError.is(error)).toBe(false);
+        expect(FatalError.is(error)).toBe(true);
+        expect((error as Error).message).toBe(
+          [
+            'Dynamic workflows are not enabled for this project, so start() did not create a run for the given workflow source.',
+            '├▶ hint: Set the WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS=1 environment variable on your project, then redeploy (or restart your dev server) so the new value takes effect.',
+            '╰▶ docs: https://workflow-sdk.dev/docs/advanced/dynamic-workflows#enabling-dynamic-workflows',
+          ].join('\n')
         );
         expect(world.getDeploymentId).not.toHaveBeenCalled();
         expect(world.getEncryptionKeyForRun).not.toHaveBeenCalled();
@@ -171,7 +189,7 @@ describe('start', () => {
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
-        capabilities: { dynamicWorkflowCode: true },
+        capabilities: { inBandFence: true, dynamicWorkflowCode: true },
         uploadDynamicWorkflowCode: upload,
         events: { create: eventsCreate },
         queue,
@@ -193,7 +211,7 @@ describe('start', () => {
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
-        capabilities: { dynamicWorkflowCode: true },
+        capabilities: { inBandFence: true, dynamicWorkflowCode: true },
         uploadDynamicWorkflowCode: upload,
         events: { create: eventsCreate },
         queue,
@@ -212,9 +230,41 @@ describe('start', () => {
       expect(queue).not.toHaveBeenCalled();
     });
 
+    it('refuses a spec 10 run on a World that does not reserve rate limit slots', async () => {
+      const getDeploymentId = vi.fn().mockResolvedValue('deploy_123');
+      const workflow = Object.assign(async () => undefined, {
+        workflowId: 'workflow//./test//rateLimited',
+      });
+      // A World that declares spec 10 some other way than mintedSpecVersion.
+      setWorld({
+        capabilities: { inBandFence: true },
+        specVersion: SPEC_VERSION_RATE_LIMITS,
+        getDeploymentId,
+        events: { create: eventsCreate },
+        queue,
+      } as any);
+      await expect(start(workflow as never, [])).rejects.toThrow(
+        /capabilities\.rateLimits/
+      );
+      // An explicit spec 10 on a World with the fence but no rate limits.
+      setWorld({
+        capabilities: { inBandFence: true },
+        specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        getDeploymentId,
+        events: { create: eventsCreate },
+        queue,
+      } as any);
+      await expect(
+        start(workflow as never, [], { specVersion: SPEC_VERSION_RATE_LIMITS })
+      ).rejects.toThrow(/capabilities\.rateLimits/);
+      expect(eventsCreate).not.toHaveBeenCalled();
+      expect(queue).not.toHaveBeenCalled();
+    });
+
     it('validates the queue name before start side effects', async () => {
       const getDeploymentId = vi.fn().mockResolvedValue('deploy_123');
       setWorld({
+        capabilities: { inBandFence: true },
         specVersion: SPEC_VERSION_CURRENT,
         getDeploymentId,
         events: { create: eventsCreate },
@@ -241,7 +291,7 @@ describe('start', () => {
         return {
           specVersion: SPEC_VERSION_CURRENT,
           getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
-          capabilities: { dynamicWorkflowCode: true },
+          capabilities: { inBandFence: true, dynamicWorkflowCode: true },
           getEncryptionKeyForRun: vi.fn(),
           uploadDynamicWorkflowCode: upload,
           events: { create: eventsCreate },
@@ -294,6 +344,7 @@ describe('start', () => {
 
       it('rejects a concrete target when the current deployment is unknown', async () => {
         const world = dynamicWorld({
+          capabilities: { inBandFence: true },
           getDeploymentId: vi
             .fn()
             .mockRejectedValue(new Error('no current deployment')),
@@ -354,7 +405,7 @@ describe('start', () => {
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
-        capabilities: { dynamicWorkflowCode: true },
+        capabilities: { inBandFence: true, dynamicWorkflowCode: true },
         uploadDynamicWorkflowCode: upload,
         events: { create: eventsCreate },
         queue,
@@ -396,7 +447,7 @@ describe('start', () => {
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
-        capabilities: { dynamicWorkflowCode: true },
+        capabilities: { inBandFence: true, dynamicWorkflowCode: true },
         uploadDynamicWorkflowCode: upload,
         events: { create: eventsCreate },
         queue,
@@ -433,7 +484,7 @@ async function workflow() {
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
-        capabilities: { dynamicWorkflowCode: true },
+        capabilities: { inBandFence: true, dynamicWorkflowCode: true },
         events: { create: eventsCreate },
         queue,
       } as any);
@@ -450,8 +501,11 @@ async function workflow() {
     });
 
     it.each([
-      ['no capabilities', undefined],
-      ['capabilities without the flag', { hookRetention: { active: true } }],
+      ['only the in-band fence', { inBandFence: true }],
+      [
+        'capabilities without the flag',
+        { inBandFence: true, hookRetention: { active: true } },
+      ],
     ])('rejects a World with %s before start side effects', async (_label, capabilities) => {
       // A World with an upload path but no declared capability is still
       // refused: the upload is an optional size escape hatch, not the signal.
@@ -481,7 +535,7 @@ async function workflow() {
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
-        capabilities: { dynamicWorkflowCode: true },
+        capabilities: { inBandFence: true, dynamicWorkflowCode: true },
         validateRunExecutionContext: vi.fn(() => {
           throw new Error('execution context too large');
         }),
@@ -513,7 +567,7 @@ async function workflow() {
         return {
           specVersion: SPEC_VERSION_CURRENT,
           getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
-          capabilities: { dynamicWorkflowCode: true },
+          capabilities: { inBandFence: true, dynamicWorkflowCode: true },
           events: { create: eventsCreate },
           queue,
           ...overrides,
@@ -639,7 +693,7 @@ async function workflow() {
         return {
           specVersion: SPEC_VERSION_CURRENT,
           getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
-          capabilities: { dynamicWorkflowCode: true },
+          capabilities: { inBandFence: true, dynamicWorkflowCode: true },
           events: { create: eventsCreate },
           queue,
           ...overrides,
@@ -647,14 +701,6 @@ async function workflow() {
       }
 
       it.each<[string, () => Promise<unknown>, RegExp]>([
-        [
-          'the opt-in is off',
-          () => {
-            vi.stubEnv(DYNAMIC_WORKFLOWS_ENV, undefined);
-            return start(source, { experimental_dynamic: { steps } });
-          },
-          /Dynamic workflows are disabled on this deployment/,
-        ],
         [
           'experimental_dynamic is missing',
           () => start(source as never, []),
@@ -685,7 +731,7 @@ async function workflow() {
         [
           'the World lacks the capability',
           () => {
-            setWorld(refusingWorld({ capabilities: undefined }));
+            setWorld(refusingWorld({ capabilities: { inBandFence: true } }));
             return start(source, { experimental_dynamic: { steps } });
           },
           /capabilities\.dynamicWorkflowCode/,
@@ -710,7 +756,8 @@ async function workflow() {
         const error = await startIt().catch((err: unknown) => err);
 
         // Same type and message as before; `fatal` is what makes a step that
-        // calls `start()` fail instead of retrying a refusal.
+        // calls `start()` fail instead of retrying a refusal. (The opt-in
+        // refusal has its own class; see 'deployment opt-in' above.)
         expect(WorkflowRuntimeError.is(error)).toBe(true);
         expect((error as Error).message).toMatch(message);
         expect(FatalError.is(error)).toBe(true);
@@ -750,6 +797,7 @@ async function workflow() {
         // confirmed mismatch is a refusal.
         setWorld(
           refusingWorld({
+            capabilities: { inBandFence: true },
             getDeploymentId: vi
               .fn()
               .mockRejectedValue(new Error('lookup unavailable')),
@@ -778,6 +826,7 @@ async function workflow() {
       queue.mockResolvedValue(undefined);
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         validateRunExecutionContext,
         events: { create: eventsCreate },
@@ -874,6 +923,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -891,6 +941,7 @@ async function workflow() {
       });
 
       setWorld({
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -929,6 +980,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -948,6 +1000,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_MAX_SUPPORTED + 1,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -961,10 +1014,10 @@ async function workflow() {
     });
 
     it('accepts a world switched back to the pre-sealed-log version', async () => {
-      // What `WORKFLOW_SEALED_LOG=0` produces: `mintedSpecVersion()` answers
+      // What `WORKFLOW_SPEC_VERSION=6` produces: `mintedSpecVersion()` answers
       // the slot-identity version, so the World declares one BELOW the version
       // this runtime stamps by default. The runtime has to admit it, or the
-      // kill switch would reject the very World it selects and a rollback
+      // setting would reject the very World it selects and a rollback
       // would surface as a startup failure instead.
       const rolledBack = Object.assign(() => Promise.resolve('result'), {
         workflowId: 'test-workflow',
@@ -972,6 +1025,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -999,6 +1053,8 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_MAX_SUPPORTED,
+        // The ceiling is spec 10, which needs both.
+        capabilities: { inBandFence: true, rateLimits: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1062,6 +1118,7 @@ async function workflow() {
       });
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1100,6 +1157,7 @@ async function workflow() {
       });
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         getEnvironment: () => 'preview',
         events: { create: mockEventsCreate },
@@ -1123,6 +1181,7 @@ async function workflow() {
       });
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         getEnvironment: () => undefined,
         events: { create: mockEventsCreate },
@@ -1144,6 +1203,7 @@ async function workflow() {
       });
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1175,6 +1235,7 @@ async function workflow() {
       });
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1194,6 +1255,7 @@ async function workflow() {
       });
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1211,6 +1273,7 @@ async function workflow() {
       });
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1249,6 +1312,7 @@ async function workflow() {
       });
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1269,6 +1333,7 @@ async function workflow() {
       });
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1312,6 +1377,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_resolved'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1484,6 +1550,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1522,6 +1589,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1553,6 +1621,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1595,6 +1664,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1625,6 +1695,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1654,6 +1725,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('dpl_default_789'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1693,6 +1765,7 @@ async function workflow() {
     const createWorld = (overrides: Record<string, unknown> = {}) =>
       ({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: mockGetDeploymentId,
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1716,6 +1789,75 @@ async function workflow() {
     afterEach(() => {
       setWorld(undefined);
       vi.clearAllMocks();
+    });
+
+    it('starts a spec 8 run on a World that declares spec 8, which needs no fence', async () => {
+      const world = createWorld({
+        specVersion: SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
+        capabilities: {},
+      });
+      await start(validWorkflow, [], {
+        deploymentId: 'dpl_target_456',
+        world,
+        specVersion: SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
+      });
+      expect(mockEventsCreate.mock.calls[0]?.[1]).toMatchObject({
+        eventType: 'run_created',
+        specVersion: SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
+      });
+      // The first delivery routes to the spec 8 orchestrator off its runInput.
+      expect(mockQueue.mock.calls[0]?.[1]).toMatchObject({
+        runInput: { specVersion: SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM },
+      });
+    });
+
+    it.each([
+      undefined,
+      String(SPEC_VERSION_SINGLE_ORCHESTRATOR),
+    ])('starts a spec 8 run on a World written to the earlier guide (WORKFLOW_SPEC_VERSION=%s)', async (requested) => {
+      // The earlier "Building a World" guide: `specVersion:
+      // mintedSpecVersion()` and no fence. Opting in to spec 9 does not
+      // reach such a World, so it keeps creating spec 8 runs.
+      vi.stubEnv('WORKFLOW_SPEC_VERSION', requested);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const world = createWorld({
+          specVersion: mintedSpecVersion(),
+          capabilities: {},
+        });
+        expect(world.specVersion).toBe(SPEC_VERSION_DEFAULT_MINTED);
+        await start(validWorkflow, [], {
+          deploymentId: 'dpl_target_456',
+          world,
+        });
+        // An explicit target with no probe channel is stamped below spec 8
+        // (see the cross-deployment tests); never spec 9.
+        const created = mockEventsCreate.mock.calls[0]?.[1];
+        expect(created).toMatchObject({ eventType: 'run_created' });
+        expect(created.specVersion).toBeLessThanOrEqual(
+          SPEC_VERSION_DEFAULT_MINTED
+        );
+      } finally {
+        warn.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('refuses a World without the in-band fence for a spec 9 run, before any write', async () => {
+      await expect(
+        start(validWorkflow, [], {
+          deploymentId: 'dpl_target_456',
+          specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+          // A World that declares spec 9 without implementing the fence.
+          world: createWorld({
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            capabilities: { maxConcurrency: true },
+          }),
+        })
+      ).rejects.toThrow(/capabilities\.inBandFence/);
+      expect(mockGetDeploymentId).not.toHaveBeenCalled();
+      expect(mockEventsCreate).not.toHaveBeenCalled();
+      expect(mockQueue).not.toHaveBeenCalled();
     });
 
     it('starts a run targeted at an explicit deploymentId', async () => {
@@ -1813,6 +1955,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1845,6 +1988,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1864,6 +2008,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1891,6 +2036,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -1965,6 +2111,103 @@ async function workflow() {
     });
   });
 
+  describe('runtime option (executionContext.workflowVm)', () => {
+    let mockEventsCreate: ReturnType<typeof vi.fn>;
+    let mockQueue: ReturnType<typeof vi.fn>;
+    let previousVm: string | undefined;
+    let previousThreshold: string | undefined;
+
+    const validWorkflow = Object.assign(() => Promise.resolve('result'), {
+      workflowId: 'test-workflow',
+    });
+
+    const executionContext = () =>
+      mockEventsCreate.mock.calls[0]?.[1]?.eventData?.executionContext;
+
+    beforeEach(() => {
+      previousVm = process.env.WORKFLOW_VM;
+      previousThreshold = process.env.WORKFLOW_SNAPSHOT_THRESHOLD;
+      delete process.env.WORKFLOW_VM;
+      delete process.env.WORKFLOW_SNAPSHOT_THRESHOLD;
+      mockEventsCreate = vi.fn().mockImplementation((runId) => {
+        return Promise.resolve({
+          run: { runId: runId ?? 'wrun_test123', status: 'pending' },
+        });
+      });
+      mockQueue = vi.fn().mockResolvedValue(undefined);
+
+      setWorld({
+        specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
+        getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
+        events: { create: mockEventsCreate },
+        queue: mockQueue,
+      });
+    });
+
+    afterEach(() => {
+      if (previousVm === undefined) delete process.env.WORKFLOW_VM;
+      else process.env.WORKFLOW_VM = previousVm;
+      if (previousThreshold === undefined)
+        delete process.env.WORKFLOW_SNAPSHOT_THRESHOLD;
+      else process.env.WORKFLOW_SNAPSHOT_THRESHOLD = previousThreshold;
+      setWorld(undefined);
+      vi.clearAllMocks();
+    });
+
+    it('stamps nothing when neither the option nor WORKFLOW_VM is set', async () => {
+      await start(validWorkflow, []);
+
+      expect(executionContext()).not.toHaveProperty('workflowVm');
+      expect(executionContext()).not.toHaveProperty('snapshotThreshold');
+    });
+
+    it("stamps workflowVm 'quickjs' and the default snapshot threshold", async () => {
+      await start(validWorkflow, [], { runtime: 'quickjs' });
+
+      expect(executionContext()).toMatchObject({
+        workflowVm: 'quickjs',
+        snapshotThreshold: 1000,
+      });
+    });
+
+    it('uses the client WORKFLOW_SNAPSHOT_THRESHOLD with the option', async () => {
+      process.env.WORKFLOW_SNAPSHOT_THRESHOLD = '250';
+      await start(validWorkflow, [], { runtime: 'quickjs' });
+
+      expect(executionContext()).toMatchObject({
+        workflowVm: 'quickjs',
+        snapshotThreshold: 250,
+      });
+    });
+
+    it('the option wins over the client WORKFLOW_VM', async () => {
+      process.env.WORKFLOW_VM = 'quickjs';
+      await start(validWorkflow, [], { runtime: 'node' });
+
+      expect(executionContext().workflowVm).toBe('node');
+      expect(executionContext()).not.toHaveProperty('snapshotThreshold');
+    });
+
+    it('falls back to the client WORKFLOW_VM when the option is omitted', async () => {
+      process.env.WORKFLOW_VM = 'quickjs';
+      await start(validWorkflow, []);
+
+      expect(executionContext().workflowVm).toBe('quickjs');
+    });
+
+    it('rejects an unknown option value before creating the run', async () => {
+      await expect(
+        start(validWorkflow, [], {
+          // Types forbid this, but JS callers can still pass it.
+          runtime: 'bogus' as unknown as 'node',
+        })
+      ).rejects.toThrow(/Invalid start\(\) runtime option: 'bogus'/);
+      expect(mockEventsCreate).not.toHaveBeenCalled();
+      expect(mockQueue).not.toHaveBeenCalled();
+    });
+  });
+
   describe('overload type inference', () => {
     // Type-only assertions that don't execute start() at runtime.
     // We use expectTypeOf on the function signature's return type directly.
@@ -2035,6 +2278,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -2064,6 +2308,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -2089,6 +2334,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -2111,6 +2357,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -2130,6 +2377,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -2165,6 +2413,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -2235,6 +2484,7 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -2283,13 +2533,17 @@ async function workflow() {
           workflowCoreVersion: '0.0.0-test',
           ...extra,
         });
+        const write = vi.fn().mockResolvedValue(undefined);
         setWorld({
           specVersion: SPEC_VERSION_CURRENT,
+          capabilities: { inBandFence: true },
           getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
           events: { create: mockEventsCreate },
           queue: mockQueue,
           getEncryptionKeyForRun,
           streams: {
+            write,
+            close: vi.fn().mockResolvedValue(undefined),
             get: vi.fn(
               async () =>
                 new ReadableStream<Uint8Array>({
@@ -2301,7 +2555,28 @@ async function workflow() {
             ),
           },
         });
+        return write;
       }
+
+      it.each([
+        undefined,
+        '5.2.3',
+        '5.3.0',
+      ])('uses the probed target for abort framing without changing the recorded client version: %s', async (targetVersion) => {
+        const write = worldWithProbe({ workflowCoreVersion: targetVersion });
+        const source = new AbortController();
+        await start(validWorkflow, [source.signal], {
+          deploymentId: 'dpl_other',
+        });
+        const executionContext =
+          mockEventsCreate.mock.calls[0][1].eventData.executionContext;
+        expect(executionContext.workflowCoreVersion).toBe(workflowCoreVersion);
+        source.abort('cancel');
+        await vi.waitFor(() => expect(write).toHaveBeenCalled());
+        expect(peekFormatPrefix(write.mock.calls[0][2])).toBe(
+          targetVersion === '5.3.0' ? null : SerializationFormat.DEVALUE_V1
+        );
+      });
 
       it('asks the probe for the run it is about to create', async () => {
         // The runId has to be minted before the probe for this to work, so

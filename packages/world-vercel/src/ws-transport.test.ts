@@ -34,6 +34,8 @@ import {
   resetWsEventsTransportsForTest,
   resolveWsTransport,
   toEventsWsUrl,
+  WS_PROBE_DELAY_MS,
+  WS_PROBE_PONG_TIMEOUT_MS,
 } from './ws-transport.js';
 
 type Listener = (...args: unknown[]) => void;
@@ -55,6 +57,14 @@ const { FakeWebSocket, sockets } = vi.hoisted(() => {
     /** Queued outcomes for upcoming `send` calls: an error fails that send,
      *  `undefined` lets it through. */
     readonly sendErrors: Array<Error | undefined> = [];
+    pings = 0;
+    pingError: Error | undefined;
+    /** When true, `ping()` immediately replies with a `'pong'` event once written. */
+    autoPong = false;
+    /** When true, `ping()` holds its write callback until `flushPingWrite()` is called. */
+    deferPingWrite = false;
+    private readonly pendingPingCallbacks: Array<(err?: Error) => void> = [];
+    terminated = false;
     private readonly listeners = new Map<string, Listener[]>();
 
     constructor(url: string, options?: { headers?: Record<string, string> }) {
@@ -84,10 +94,43 @@ const { FakeWebSocket, sockets } = vi.hoisted(() => {
       cb?.();
     }
 
+    ping(_data?: unknown, _mask?: boolean, cb?: (err?: Error) => void): void {
+      if (this.pingError) {
+        cb?.(this.pingError);
+        return;
+      }
+      this.pings++;
+      if (this.deferPingWrite) {
+        if (cb) this.pendingPingCallbacks.push(cb);
+        return;
+      }
+      cb?.();
+      if (this.autoPong) {
+        this.emit('pong');
+      }
+    }
+
+    flushPingWrite(err?: Error): void {
+      const cb = this.pendingPingCallbacks.shift();
+      cb?.(err);
+      if (!err && this.autoPong) {
+        this.emit('pong');
+      }
+    }
+
     close(code = 1000): void {
       if (this.readyState === FakeSocket.CLOSED) return;
       this.readyState = FakeSocket.CLOSED;
       this.emit('close', code);
+    }
+
+    terminate(): void {
+      this.terminated = true;
+      if (this.readyState === FakeSocket.CONNECTING) {
+        this.failHandshake(new Error('terminated while connecting'));
+        return;
+      }
+      this.close(1006);
     }
 
     // ---- test drivers ----
@@ -284,6 +327,33 @@ describe('request/reply', () => {
   });
 });
 
+describe('isConnected', () => {
+  // `run_started` takes HTTP while this is false (events-v4.ts), so it must
+  // not report a socket that is still connecting, or one that closed.
+  it('is false until the handshake completes, and false again once closed', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    expect(transport.isConnected()).toBe(false);
+
+    const { promise, socket } = await connectAndSend(transport);
+    expect(transport.isConnected()).toBe(true);
+    socket.deliver(ackFrame(1, 201));
+    await tick();
+    await promise;
+
+    socket.close();
+    await tick();
+    expect(transport.isConnected()).toBe(false);
+  });
+
+  it('is false while the socket is still connecting', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const pending = transport.request(eventFrame);
+    void pending.catch(() => {});
+    await nextSocket();
+    expect(transport.isConnected()).toBe(false);
+  });
+});
+
 describe('large frames', () => {
   /** Byte equality without a deep diff, which is slow on multi-MiB arrays. */
   const sameBytes = (a: Uint8Array | undefined, b: Uint8Array) =>
@@ -332,10 +402,12 @@ describe('large frames', () => {
     });
   });
 
-  it('offers the frame-parts flag on every upgrade', async () => {
+  it('offers the frame-parts and run-heartbeat flags on every upgrade', async () => {
     const transport = getWsEventsTransport(WS_URL, headers);
     const { socket } = await connectAndSend(transport);
-    expect(socket.headers['x-workflow-ws-flags']).toBe('frame-parts');
+    expect(socket.headers['x-workflow-ws-flags']).toBe(
+      'frame-parts, run-heartbeat'
+    );
   });
 
   it('fails the request when a later part cannot be sent', async () => {
@@ -668,10 +740,11 @@ describe('failures are never silent', () => {
     void promise.catch(() => {});
 
     await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1);
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(30_000);
 
-    // A socket that swallowed a request is not the one to send the retry on.
-    expect(latest()).not.toBe(socket);
+    expect(socket.readyState).toBe(3);
+    expect(sockets).toHaveLength(1);
+    expect(getWsEventsTransport(WS_URL, headers)).not.toBe(transport);
   });
 
   it('disarms the deadline once a reply lands', async () => {
@@ -685,7 +758,245 @@ describe('failures are never silent', () => {
     // A deadline left armed would later fail a connection the caller is long
     // done with — and on a reused socket, the unrelated writes riding it.
     await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1000);
+    expect(socket.pings).toBe(0);
     expect(loggedErrors()).not.toContain('timed out');
+  });
+
+  it('probes a silent socket and terminates it early when no pong arrives', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise, socket } = await connectAndSend(transport);
+    let settled = false;
+    void promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      }
+    );
+
+    // Before the probe delay elapses, no ping is sent and the request waits.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS - 1);
+    expect(socket.pings).toBe(0);
+    expect(settled).toBe(false);
+
+    // At the probe delay, one control-frame ping goes out.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(socket.pings).toBe(1);
+    expect(settled).toBe(false);
+
+    // With no pong before WS_PROBE_PONG_TIMEOUT_MS, the black-holed socket is
+    // terminated well before the 60s request deadline.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_PONG_TIMEOUT_MS);
+    await expect(promise).rejects.toThrow(
+      /timed out after .* with no reply or keepalive pong/
+    );
+    expect(socket.terminated).toBe(true);
+    expect(WS_PROBE_DELAY_MS + WS_PROBE_PONG_TIMEOUT_MS).toBeLessThan(
+      REQUEST_TIMEOUT_MS
+    );
+
+    // Evicts the channel so retries fall back to HTTP rather than reopening a
+    // socket on the same broken path.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sockets).toHaveLength(1);
+    expect(getWsEventsTransport(WS_URL, headers)).not.toBe(transport);
+  });
+
+  it('keeps waiting on a slow write when the server answers liveness probes', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise, socket } = await connectAndSend(transport);
+    socket.autoPong = true;
+
+    // Survives past the 15s probe window because pongs prove the TCP pipe is
+    // alive, even though the server write takes 25s.
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(socket.pings).toBe(2);
+    expect(socket.terminated).toBe(false);
+
+    socket.deliver(ackFrame(1));
+    await tick();
+    await expect(promise).resolves.toMatchObject({ meta: { reqId: 1 } });
+  });
+
+  it('still enforces REQUEST_TIMEOUT_MS if a server pongs forever without replying', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise, socket } = await connectAndSend(transport);
+    socket.autoPong = true;
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1);
+    await expect(promise).rejects.toThrow(
+      /timed out after 60000ms with no reply/
+    );
+    expect(socket.terminated).toBe(true);
+  });
+
+  it('fails and terminates the connection immediately if the probe ping fails', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise, socket } = await connectAndSend(transport);
+    socket.pingError = new Error('EPIPE');
+
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS);
+    await expect(promise).rejects.toThrow(/keepalive probe .* failed: EPIPE/);
+    expect(socket.terminated).toBe(true);
+  });
+
+  it('does not start the pong timer until ws confirms the ping was written', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise, socket } = await connectAndSend(transport);
+    socket.deferPingWrite = true;
+    let settled = false;
+    void promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      }
+    );
+
+    // At WS_PROBE_DELAY_MS the ping is queued behind a backpressured send.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS);
+    expect(socket.pings).toBe(1);
+
+    // Waiting longer than WS_PROBE_PONG_TIMEOUT_MS while the ping is still
+    // queued must NOT tear down the socket prematurely.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_PONG_TIMEOUT_MS * 2);
+    expect(settled).toBe(false);
+    expect(socket.terminated).toBe(false);
+    expect(socket.pings).toBe(1);
+
+    // Once ws confirms the ping frame was written, the 5s pong countdown begins.
+    socket.flushPingWrite();
+    await vi.advanceTimersByTimeAsync(WS_PROBE_PONG_TIMEOUT_MS - 1);
+    expect(settled).toBe(false);
+    expect(socket.terminated).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(promise).rejects.toThrow(
+      /timed out after .* with no reply or keepalive pong/
+    );
+    expect(socket.terminated).toBe(true);
+  });
+
+  it('shares one probe across concurrent requests and cleans up only when all settle', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise: first, socket } = await connectAndSend(transport);
+    const second = transport.request(eventFrame);
+    await tick();
+    expect(socket.sent).toHaveLength(2);
+
+    // Both requests share a single probe ping at WS_PROBE_DELAY_MS.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS);
+    expect(socket.pings).toBe(1);
+
+    // When the first request receives its reply, inbound activity clears the
+    // active pong deadline and re-arms the probe for the still-pending second
+    // request.
+    socket.deliver(ackFrame(1));
+    await tick();
+    await expect(first).resolves.toMatchObject({ meta: { reqId: 1 } });
+
+    // No failure during the old pong window, and no second probe yet.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_PONG_TIMEOUT_MS);
+    expect(socket.terminated).toBe(false);
+    expect(socket.pings).toBe(1);
+
+    // After a full WS_PROBE_DELAY_MS of silence since the first reply, the
+    // second request triggers a fresh probe and replies before pong timeout.
+    await vi.advanceTimersByTimeAsync(
+      WS_PROBE_DELAY_MS - WS_PROBE_PONG_TIMEOUT_MS
+    );
+    expect(socket.pings).toBe(2);
+
+    socket.deliver(ackFrame(2));
+    await tick();
+    await expect(second).resolves.toMatchObject({ meta: { reqId: 2 } });
+
+    // With all requests settled, probe timers are cleared and no further pings
+    // fire even across the full request timeout window.
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1000);
+    expect(socket.pings).toBe(2);
+    expect(socket.terminated).toBe(false);
+  });
+
+  it('ignores a stale probe write callback so it cannot arm a leaked timer for a later probe', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise: first, socket } = await connectAndSend(transport);
+    const second = transport.request(eventFrame);
+    socket.deferPingWrite = true;
+    await tick();
+    expect(socket.sent).toHaveLength(2);
+
+    // Ping A is queued at WS_PROBE_DELAY_MS; its write callback has not fired.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS);
+    expect(socket.pings).toBe(1);
+
+    // ACK 1 arrives while Ping A is still queued, clearing Ping A and arming
+    // the next probe window for Request 2.
+    socket.deliver(ackFrame(1));
+    await tick();
+    await expect(first).resolves.toMatchObject({ meta: { reqId: 1 } });
+
+    // Ping B is queued WS_PROBE_DELAY_MS later for Request 2.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS);
+    expect(socket.pings).toBe(2);
+
+    // Ping A's late write callback fires while Ping B is active, then Ping B's
+    // write callback fires. Without per-probe identity, Ping A would arm a
+    // pong timer that Ping B then overwrites and leaks.
+    socket.flushPingWrite();
+    socket.flushPingWrite();
+
+    // ACK 2 arrives before Ping B's pong deadline expires.
+    await vi.advanceTimersByTimeAsync(1_000);
+    socket.deliver(ackFrame(2));
+    await tick();
+    await expect(second).resolves.toMatchObject({ meta: { reqId: 2 } });
+
+    // Advancing past both pong deadlines and the full request timeout must
+    // leave the healthy socket open — no stale timer from Ping A may fire.
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1000);
+    expect(socket.terminated).toBe(false);
+    expect(socket.readyState).toBe(1);
+    expect(socket.pings).toBe(2);
+  });
+
+  it('does not close a healthy replacement socket when a superseded socket probe times out', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise: stalledReq, socket: firstSocket } =
+      await connectAndSend(transport);
+
+    // First socket enters probe pong-wait at WS_PROBE_DELAY_MS.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_DELAY_MS);
+    expect(firstSocket.pings).toBe(1);
+
+    // First socket begins closing (close handshake still pending), so a new
+    // write opens a healthy replacement socket before firstSocket emits 'close'.
+    firstSocket.stall();
+    const healthyReq = transport.request(eventFrame);
+    await tick();
+    const replacementSocket = latest();
+    expect(replacementSocket).not.toBe(firstSocket);
+    replacementSocket.open();
+    await tick();
+    expect(replacementSocket.sent).toHaveLength(1);
+
+    // First socket's probe deadline fires. It must fail/terminate only
+    // firstSocket and leave replacementSocket and its in-flight request intact.
+    await vi.advanceTimersByTimeAsync(WS_PROBE_PONG_TIMEOUT_MS);
+    await expect(stalledReq).rejects.toThrow(
+      /timed out after .* with no reply or keepalive pong/
+    );
+    expect(firstSocket.terminated).toBe(true);
+    expect(replacementSocket.terminated).toBe(false);
+    expect(replacementSocket.readyState).toBe(1);
+    expect(getWsEventsTransport(WS_URL, headers)).toBe(transport);
+
+    // Replacement socket completes its in-flight request normally.
+    replacementSocket.deliver(ackFrame(1));
+    await tick();
+    await expect(healthyReq).resolves.toMatchObject({ meta: { reqId: 1 } });
   });
 
   it('logs a drain notice under DEBUG without settling in-flight work', async () => {
@@ -721,6 +1032,128 @@ describe('failures are never silent', () => {
     await tick();
 
     expect(loggedWithoutDebug()).not.toContain('drain notice');
+  });
+});
+
+describe('handshake deadline', () => {
+  it('fails a write waiting on a handshake that never completes', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    transport.open();
+    const promise = transport.request(eventFrame);
+    void promise.catch(() => {});
+    const socket = await nextSocket();
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1);
+
+    await expect(promise).rejects.toThrow(/handshake .* timed out after/);
+    expect(socket.readyState).toBe(3);
+    expect(socket.sent).toHaveLength(0);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('terminates a stalled socket whose channel was already released, without an error log', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    transport.open();
+    const socket = await nextSocket();
+    transport.release('invocation complete');
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1);
+
+    expect(socket.readyState).toBe(3);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it('closes the channel so later writes take HTTP', async () => {
+    const config = { token: 'test-token' };
+    openWsChannel('wrun_1', config);
+    await nextSocket();
+    expect(resolveWsTransport('wrun_1', config).kind).toBe('open');
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1);
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(resolveWsTransport('wrun_1', config).kind).toBe('no_channel');
+    expect(sockets).toHaveLength(1);
+  });
+
+  it('covers a token fetch that never resolves', async () => {
+    let release: (value: Record<string, string>) => void = () => {};
+    const stalledHeaders = () =>
+      new Promise<Record<string, string>>((resolve) => {
+        release = resolve;
+      });
+    const transport = getWsEventsTransport(WS_URL, stalledHeaders);
+    transport.open();
+    const promise = transport.request(eventFrame);
+    void promise.catch(() => {});
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1);
+
+    await expect(promise).rejects.toThrow(/handshake .* timed out after/);
+    expect(getWsEventsTransport(WS_URL, headers)).not.toBe(transport);
+
+    release({ authorization: 'Bearer late' });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sockets).toHaveLength(0);
+  });
+
+  it('honours WORKFLOW_REQUEST_TIMEOUT_MS', async () => {
+    process.env.WORKFLOW_REQUEST_TIMEOUT_MS = '15000';
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const promise = transport.request(eventFrame);
+    void promise.catch(() => {});
+    const socket = await nextSocket();
+
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect(socket.readyState).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(1_001);
+    await expect(promise).rejects.toThrow(/timed out after 15000ms/);
+  });
+
+  it('is disarmed once the handshake completes', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise, socket } = await connectAndSend(transport);
+    socket.deliver(ackFrame(1));
+    await expect(promise).resolves.toMatchObject({ meta: { reqId: 1 } });
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS * 2);
+
+    expect(socket.readyState).toBe(1);
+    expect(getWsEventsTransport(WS_URL, headers)).toBe(transport);
+    expect(loggedErrors()).not.toContain('timed out');
+  });
+
+  it('is disarmed once a handshake fails on its own', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const promise = transport.request(eventFrame);
+    void promise.catch(() => {});
+    (await nextSocket()).failHandshake();
+    await expect(promise).rejects.toThrow('ECONNREFUSED');
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS * 2);
+
+    expect(loggedErrors()).not.toContain('handshake');
+  });
+
+  it('bounds a stalled eager reconnect and stops reconnecting', async () => {
+    const transport = getWsEventsTransport(WS_URL, headers);
+    const { promise, socket } = await connectAndSend(transport);
+    socket.close(1006);
+    await expect(promise).rejects.toThrow();
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sockets).toHaveLength(2);
+    const joined = transport.request(eventFrame);
+    void joined.catch(() => {});
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1);
+    await expect(joined).rejects.toThrow(/handshake .* timed out/);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].readyState).toBe(3);
+    expect(getWsEventsTransport(WS_URL, headers)).not.toBe(transport);
   });
 });
 
@@ -1045,7 +1478,7 @@ describe('open', () => {
 });
 
 /**
- * workflow-server tags a `drain` with why it is closing. `max_duration` means
+ * The backend tags a `drain` with why it is closing. `max_duration` means
  * the socket aged out and a plain reconnect is right; `auth_expiry` means the
  * *bearer* ran out, and reconnecting with the same one just earns a 401.
  */
@@ -1209,11 +1642,13 @@ describe('transport selection', () => {
    * "did this invocation open a channel", and every `null` means write over HTTP.
    */
   describe('resolveWsTransport', () => {
-    it('returns null for a run with no open channel', () => {
+    it('finds no channel for a run nothing opened one for', () => {
       // The default for every writer that isn't the flow route — `start()`
       // writing `run_created` most of all, where one write would not repay a
       // handshake.
-      expect(resolveWsTransport('wrun_1', directConfig)).toBeNull();
+      expect(resolveWsTransport('wrun_1', directConfig)).toEqual({
+        kind: 'no_channel',
+      });
       expect(sockets).toHaveLength(0);
     });
 
@@ -1222,35 +1657,42 @@ describe('transport selection', () => {
       openWsChannel('wrun_1', directConfig);
       openWsChannel('wrun_2', directConfig);
 
-      const first = resolveWsTransport('wrun_1', directConfig);
-      const second = resolveWsTransport('wrun_1', directConfig);
+      const open = (runId: string) => {
+        const resolved = resolveWsTransport(runId, directConfig);
+        if (resolved.kind !== 'open') throw new Error(`no channel: ${runId}`);
+        return resolved;
+      };
+      const first = open('wrun_1');
+      const second = open('wrun_1');
 
-      expect(first?.wsUrl).toContain('/websockets/v1/runs/wrun_1');
-      expect(second?.transport).toBe(first?.transport);
-      expect(resolveWsTransport('wrun_2', directConfig)?.transport).not.toBe(
-        first?.transport
-      );
+      expect(first.wsUrl).toContain('/websockets/v1/runs/wrun_1');
+      expect(second.transport).toBe(first.transport);
+      expect(open('wrun_2').transport).not.toBe(first.transport);
     });
 
-    it('returns null once the channel is closed', () => {
+    it('finds no channel once the channel is closed', () => {
       // What makes a late write — one the runtime issues after the invocation
       // that opened the channel has returned — fall back instead of failing.
       process.env.WORKFLOW_EVENTS_TRANSPORT = 'ws';
       const release = openWsChannel('wrun_1', directConfig);
-      expect(resolveWsTransport('wrun_1', directConfig)).not.toBeNull();
+      expect(resolveWsTransport('wrun_1', directConfig).kind).toBe('open');
 
       release?.();
 
-      expect(resolveWsTransport('wrun_1', directConfig)).toBeNull();
+      expect(resolveWsTransport('wrun_1', directConfig).kind).toBe(
+        'no_channel'
+      );
     });
 
-    it('returns null for a World behind the api-workflow proxy', () => {
+    it('says proxy for a World behind the api-workflow proxy', () => {
       // That gateway does not forward a raw upgrade, so the caller has to fall
       // back to HTTP rather than attempt a connection it can't serve.
       process.env.WORKFLOW_EVENTS_TRANSPORT = 'ws';
       openWsChannel('wrun_1', proxyConfig);
 
-      expect(resolveWsTransport('wrun_1', proxyConfig)).toBeNull();
+      expect(resolveWsTransport('wrun_1', proxyConfig)).toEqual({
+        kind: 'proxy',
+      });
       expect(sockets).toHaveLength(0);
     });
 
@@ -1318,7 +1760,9 @@ describe('transport selection', () => {
       expect(sockets).toHaveLength(0);
       // And nothing registered, so writes resolve no channel either.
       process.env.WORKFLOW_EVENTS_TRANSPORT = 'ws';
-      expect(resolveWsTransport('wrun_1', directConfig)).toBeNull();
+      expect(resolveWsTransport('wrun_1', directConfig).kind).toBe(
+        'no_channel'
+      );
     });
 
     it('does nothing for a World behind the api-workflow proxy', async () => {
@@ -1397,7 +1841,9 @@ describe('transport selection', () => {
       await tick();
       sockets[0].failHandshake();
       await tick();
-      expect(resolveWsTransport('wrun_1', directConfig)).toBeNull();
+      expect(resolveWsTransport('wrun_1', directConfig).kind).toBe(
+        'no_channel'
+      );
 
       openWsChannel('wrun_1', directConfig);
       await tick();
@@ -1409,7 +1855,7 @@ describe('transport selection', () => {
       await tick();
 
       expect(sockets[1].readyState).toBe(1);
-      expect(resolveWsTransport('wrun_1', directConfig)).not.toBeNull();
+      expect(resolveWsTransport('wrun_1', directConfig).kind).toBe('open');
     });
 
     it('is inert when called twice', async () => {
@@ -1452,7 +1898,7 @@ describe('transport selection', () => {
       expect(latest().readyState).toBe(1);
       // Registered, so this invocation's writes take the socket rather than
       // silently spending the whole invocation on the HTTP fallback.
-      expect(resolveWsTransport('wrun_1', directConfig)).not.toBeNull();
+      expect(resolveWsTransport('wrun_1', directConfig).kind).toBe('open');
     });
 
     it('is undefined when the gate is off', () => {

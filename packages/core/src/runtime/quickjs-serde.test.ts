@@ -19,7 +19,12 @@
 
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import { StreamError } from '@workflow/errors';
+import {
+  HookConflictError,
+  RateLimitMaxWaitError,
+  StreamError,
+  WorkflowStartError,
+} from '@workflow/errors';
 import { QuickJS } from 'quickjs-wasi';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { serialize as nodeEngineSerialize } from '../serialization/workflow.js';
@@ -87,10 +92,42 @@ describe('wire parity: guest serialize matches the reference codec', () => {
       '123456789012345678901234567890n',
       () => 123456789012345678901234567890n,
     ],
+    // Doubles whose low 32 bits match (0.1 and 0.2, 8104.4 and 30925.6)
+    // must stay distinct values, not devalue back-references (#5774).
+    // quickjs-wasi < 3.7.1 gave doubles a non-zero handle identity.
+    ['doubles sharing low words', '[0.1, 0.2]', () => [0.1, 0.2]],
+    [
+      'repeated doubles sharing low words',
+      '[31260, 8104.4, 16056, 30925.6, 4400]',
+      () => [31260, 8104.4, 16056, 30925.6, 4400],
+    ],
+    [
+      'integers held as doubles',
+      '[2 ** 32 + 1, 1, 2 ** 53]',
+      () => [2 ** 32 + 1, 1, 2 ** 53],
+    ],
+    [
+      'doubles next to objects',
+      '[{a: 1}, 1.5, {b: 2}, 2.5, [3.5]]',
+      () => [{ a: 1 }, 1.5, { b: 2 }, 2.5, [3.5]],
+    ],
     [
       'plain object',
       '({a: 1, b: "two", c: null})',
       () => ({ a: 1, b: 'two', c: null }),
+    ],
+    // fetch options as the AI SDK passes them: an own `signal` key holding
+    // no AbortSignal must stay a plain object, not trip the Abort reducers.
+    [
+      'object with signal: undefined',
+      '({method: "POST", body: "{}", signal: undefined})',
+      () => ({ method: 'POST', body: '{}', signal: undefined }),
+    ],
+    ['object with signal: null', '({signal: null})', () => ({ signal: null })],
+    [
+      'object with a primitive signal',
+      '({signal: "not a signal"})',
+      () => ({ signal: 'not a signal' }),
     ],
     ['nested arrays', '[1, [2, [3, [4]]]]', () => [1, [2, [3, [4]]]]],
     [
@@ -192,6 +229,40 @@ describe('wire parity: guest serialize matches the reference codec', () => {
           url: 'https://workflow.example/stream',
         });
         error.stack = 'stream-stack';
+        return error;
+      },
+    ],
+    [
+      'WorkflowStartError',
+      '(() => { const cause = new Error("gateway timed out"); cause.stack = "cause-stack"; const e = new Error(\'Could not confirm whether workflow run "wrun_c" was admitted: gateway timed out. Retrying with the same hook token is safe while the token is held: it never admits a second run while the first one holds it.\', { cause }); e.name = "WorkflowStartError"; e.stack = "start-stack"; e.runId = "wrun_c"; e.stage = "admission"; return e; })()',
+      () => {
+        const cause = new Error('gateway timed out');
+        cause.stack = 'cause-stack';
+        const error = new WorkflowStartError('wrun_c', 'admission', cause);
+        error.stack = 'start-stack';
+        return error;
+      },
+    ],
+    [
+      'RateLimitMaxWaitError',
+      '(() => { const e = new Error(\'Rate limit "openai" has no slot within the call\\\'s maxWait (next slot at 2026-01-01T00:05:00.000Z)\\n\u2570\u25b6 docs: https://workflow-sdk.dev/err/rate-limit-max-wait\', { cause: undefined }); e.name = "RateLimitMaxWaitError"; e.stack = "rate-stack"; e.key = "openai"; e.wouldAcquireAt = new Date("2026-01-01T00:05:00.000Z"); return e; })()',
+      () => {
+        const error = new RateLimitMaxWaitError(
+          'openai',
+          new Date('2026-01-01T00:05:00.000Z')
+        );
+        error.stack = 'rate-stack';
+        return error;
+      },
+    ],
+    [
+      'HookConflictError of a refused start',
+      '(() => { const e = new Error(\'No run was created: workflow run "wrun_owner" already owns this hook token\\n\u2570\u25b6 docs: https://workflow-sdk.dev/err/hook-conflict\', { cause: undefined }); e.name = "HookConflictError"; e.stack = "conflict-stack"; e.token = "order:1"; e.conflictingRunId = "wrun_owner"; e.kind = "start"; return e; })()',
+      () => {
+        const error = new HookConflictError('order:1', 'wrun_owner', {
+          kind: 'start',
+        });
+        error.stack = 'conflict-stack';
         return error;
       },
     ],
@@ -335,6 +406,37 @@ describe('wire parity: reference-codec bytes revive correctly in the VM', () => 
 });
 
 describe('full round trip through the host serde only', () => {
+  // quickjs-wasi < 3.7.1 wrapped these to 64 bits (#5774).
+  it('revives bigints outside int64 exactly', () => {
+    const values = [
+      2n ** 70n,
+      -(2n ** 70n),
+      2n ** 63n,
+      -(2n ** 63n) - 1n,
+      123456789012345678901234567890n,
+      42n,
+    ];
+    const check = `function (v) {
+      return v.map((x) => typeof x + ":" + x.toString());
+    }`;
+    const expected = values.map((x) => `bigint:${x}`);
+    // Reference-codec bytes, then the host serde's own round trip.
+    expect(checkInGuest(referenceSerialize(values), check)).toEqual(expected);
+    expect(
+      checkInGuest(
+        serializeGuest(`[${values.map((x) => `${x}n`).join(', ')}]`),
+        check
+      )
+    ).toEqual(expected);
+    // Boxed BigInt objects take the BigInt reviver.
+    expect(
+      checkInGuest(
+        referenceSerialize([Object(2n ** 70n)]),
+        `function (v) { return typeof v[0] + ":" + v[0].valueOf(); }`
+      )
+    ).toBe(`object:${2n ** 70n}`);
+  });
+
   it('guest → bytes → guest preserves values and identity', () => {
     const bytes = serializeGuest(
       `(() => {
@@ -391,6 +493,33 @@ describe('full round trip through the host serde only', () => {
       first: 3,
       last: 5,
     });
+  });
+
+  it('carries the engine-captured stack of a thrown Error', () => {
+    // No manual `e.stack = ...`: the trace is the one QuickJS captured
+    // when the Error was constructed (behind the Error.prototype.stack
+    // accessor on QuickJS-NG >= 0.16, not an own data property).
+    const bytes = serializeGuest(
+      `(() => {
+        function innerThrower() { throw new TypeError('deep'); }
+        function outerCaller() { innerThrower(); }
+        try { outerCaller(); } catch (e) { return e; }
+      })()`
+    );
+    const revived = checkInGuest(
+      bytes,
+      `function (e) {
+        return {
+          isTypeError: e instanceof TypeError,
+          message: e.message,
+          stack: e.stack,
+        };
+      }`
+    ) as { isTypeError: boolean; message: string; stack: string };
+    expect(revived.isTypeError).toBe(true);
+    expect(revived.message).toBe('deep');
+    expect(revived.stack).toContain('innerThrower');
+    expect(revived.stack).toContain('outerCaller');
   });
 
   it('revives a pre-existing DataView payload with its bounds', () => {
@@ -881,6 +1010,42 @@ describe('side-effect freedom', () => {
     vm.evalCode(`
       delete Map.prototype[Symbol.iterator];
     `).dispose();
+  });
+
+  it('reading an Error stack does not run a patched Error.prototype.stack', () => {
+    vm.evalCode(`
+      globalThis.__stackSpyCalls = 0;
+      globalThis.__originalStackDescriptor =
+        Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
+      Object.defineProperty(Error.prototype, 'stack', {
+        configurable: true,
+        get() { globalThis.__stackSpyCalls++; return 'spoofed'; },
+        set(v) {},
+      });
+    `).dispose();
+    try {
+      const bytes = serializeGuest(
+        `(() => { function namedFrame() { return new Error('x'); } return namedFrame(); })()`
+      );
+      const spyCalls = vm
+        .evalCode('globalThis.__stackSpyCalls')
+        .consume((h) => h.toNumber());
+      expect(spyCalls).toBe(0);
+      const stack = checkInGuest(
+        bytes,
+        `function (e) { return Object.getOwnPropertyDescriptor(e, 'stack').value; }`
+      );
+      expect(stack).not.toBe('spoofed');
+      expect(stack).toContain('namedFrame');
+    } finally {
+      vm.evalCode(`
+        if (globalThis.__originalStackDescriptor) {
+          Object.defineProperty(Error.prototype, 'stack', globalThis.__originalStackDescriptor);
+        } else {
+          delete Error.prototype.stack;
+        }
+      `).dispose();
+    }
   });
 
   it('a Symbol.toStringTag spoof does not reclassify a plain object', () => {
