@@ -36,7 +36,12 @@ import {
   TooEarlyError,
   WorkflowWorldError,
 } from '@workflow/errors';
-import { envNumber, START_HOOK_WIRE_CODES } from '@workflow/world';
+import {
+  decodeLockTickRef,
+  envNumber,
+  type LockTickRef,
+  START_HOOK_WIRE_CODES,
+} from '@workflow/world';
 import { nodeHttpFetch } from '@workflow/world/node-http.js';
 import { createThrottleWaiter, sleep } from './event-retry.js';
 import {
@@ -437,19 +442,26 @@ export function decodeLockHandoffs(value: unknown): LockHandoffs | undefined {
 function decodeLockNotGrantedDetails(details: unknown): {
   retryAt?: Date;
   lockHandoffs?: LockHandoffs;
+  lockTick?: LockTickRef;
 } {
   if (typeof details !== 'object' || details === null) return {};
-  const d = details as { retryAt?: unknown; lockHandoffs?: unknown };
+  const d = details as {
+    retryAt?: unknown;
+    lockHandoffs?: unknown;
+    lockTick?: unknown;
+  };
   const retryAt =
     typeof d.retryAt === 'string' || typeof d.retryAt === 'number'
       ? new Date(d.retryAt)
       : undefined;
   const lockHandoffs = decodeLockHandoffs(d.lockHandoffs);
+  const lockTick = decodeLockTickRef(d.lockTick);
   return {
     ...(retryAt !== undefined && !Number.isNaN(retryAt.getTime())
       ? { retryAt }
       : {}),
     ...(lockHandoffs !== undefined ? { lockHandoffs } : {}),
+    ...(lockTick !== undefined ? { lockTick } : {}),
   };
 }
 
@@ -482,7 +494,8 @@ export function inBandCounter(value: unknown): number | undefined {
  *     snapshot, the optimistic-concurrency guard on event creation; `details`
  *     carries the events the backend returned inline, when it did)
  *   - 425 with code `lock-not-granted` → TooEarlyError + retryAfter, plus the
- *     call's `retryAt` and the `lockHandoffs` the refused write still made
+ *     call's `retryAt`, the `lockHandoffs` the refused write still made, and
+ *     the `lockTick` serving the call's queue (from a World with lock ticks)
  *   - other 425 → TooEarlyError + retryAfter (step retry pacing; see #1806 for
  *     what happens when a 425 degrades into an untyped error)
  *   - 429 → ThrottleError + retryAfter, EXCEPT a firewall challenge (429 +
@@ -640,11 +653,13 @@ export function errorForResponse(
     // A lock_acquired whose call still waits: nothing was committed. The
     // answer says when to ask again to the millisecond, and which waiting
     // calls this write's housekeeping still handed a slot to.
-    const { retryAt, lockHandoffs } = decodeLockNotGrantedDetails(details);
+    const { retryAt, lockHandoffs, lockTick } =
+      decodeLockNotGrantedDetails(details);
     return new TooEarlyError(message, {
       retryAfter,
       ...(retryAt !== undefined ? { retryAt } : {}),
       ...(lockHandoffs !== undefined ? { lockHandoffs } : {}),
+      ...(lockTick !== undefined ? { lockTick } : {}),
     });
   }
   if (status === 425) return new TooEarlyError(message, { retryAfter });

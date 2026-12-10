@@ -7,6 +7,7 @@ import { createGetEncryptionKeyForRun } from './encryption.js';
 import { validateRunExecutionContext } from './execution-context.js';
 import { getDeadline } from './get-deadline.js';
 import { instrumentObject } from './instrumentObject.js';
+import { createLockTick } from './lock-ticks.js';
 import { createQueue, recordStepExecution } from './queue.js';
 import { createResolveLatestDeploymentId } from './resolve-latest-deployment.js';
 import { createStorage } from './storage.js';
@@ -136,6 +137,14 @@ export function createWorld(config?: APIConfig): World {
       // below spec 11. Lock writes are never batched (`createBatch` refuses
       // them), so `rateEventsInBatch` above stays rate-only.
       locks: true,
+      // Lock ticks (`locks.tick` below): the runtime marks each
+      // `lock_created` with `lockTicks`, and the World may answer a waiting
+      // call with the tick serving its queue. The runtime arms it on this
+      // deployment's lock tick queue, inside the flow topics, and the flow
+      // route runs it. Tick messages carry `lock-tick:<id>` as their
+      // concurrency key (`concurrencyKeyOf` in queue.ts). Against a World
+      // that names no tick, nothing changes.
+      lockTicks: true,
       // The server implements the takeover protocol behind
       // `createHook({ experimental_force: true })`. Static rather than
       // attested per lookup,
@@ -159,6 +168,7 @@ export function createWorld(config?: APIConfig): World {
     validateRunExecutionContext,
     getRuntimeDeadline: getDeadline,
     ...createQueue(config),
+    locks: { tick: createLockTick(config) },
     ...createStorage(config),
     analytics: createAnalytics(config),
     ...instrumentObject('world.streams', createStreamer(config)),
