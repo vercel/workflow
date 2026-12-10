@@ -18,7 +18,10 @@ DAG, width above the inline step limit so waves mix inline and dispatched
 steps, whose worker nodes bind a hook and await `hook.getConflict()` mid-fan-out;
 it needs no racing driver, only worker callbacks, and is the shape of a
 production runner whose single-writer logs failed to replay), plus a
-`hook-sleep` control that provides the calibration baseline. Any outcome
+`hook-sleep` control that provides the calibration baseline. Every other run
+is started with `allowSpeculativeDecisions`, so each scenario races both the
+default orchestrator and the one that runs ahead of its writes beside awaited
+hooks, background steps and sleeps and orders replay by `consumedThrough`. Any outcome
 other than `completed` fails the run, except `infra`, which means the harness
 could not reach the deployment.
 
