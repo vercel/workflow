@@ -107,6 +107,20 @@ export type {
   SerializedWorkflowError,
 } from './invocation.js';
 export {
+  decodeLockTickRef,
+  isLockTickId,
+  LOCK_TICK_GRID_MS,
+  LOCK_TICK_REARM_MARGIN_MS,
+  type LockTickParams,
+  type LockTickRef,
+  type LockTickResult,
+  lockTickConcurrencyKey,
+  lockTickGridTime,
+  lockTickMessageKeys,
+  lockTickRearmAt,
+  type WorldLocks,
+} from './lock-ticks.js';
+export {
   DEFAULT_LOCK_LEASE_MS,
   decideLockAcquire,
   decideLockClose,
@@ -143,11 +157,16 @@ export {
 } from './node-http-flag.js';
 export type * from './queue.js';
 export {
+  getLockTickQueueName,
   getQueueTopicPrefix,
   getRunQueueNamespace,
   HealthCheckPayloadSchema,
   isIntermediateWaitHop,
+  isLockTickPayload,
+  isLockTickQueueName,
   isSingleOrchestratorMessage,
+  LOCK_TICK_QUEUE_ID,
+  LockTickPayloadSchema,
   MessageId,
   messageRunSpecVersion,
   orchestratorRunIdOf,

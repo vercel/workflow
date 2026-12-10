@@ -9,6 +9,8 @@ describe('parseWorldCapabilities', () => {
       atomicStartHook: { active: true },
       maxConcurrency: true,
       inBandFence: true,
+      locks: true,
+      lockTicks: true,
       hookResumeDedup: false,
       resolvedHookResume: true,
       hookForceClaim: true,
@@ -34,6 +36,7 @@ describe('parseWorldCapabilities', () => {
         atomicStartHook: true,
         inBandFence: 'true',
         resolvedHookResume: 'true',
+        lockTicks: 'yes',
         deploymentAffinity: true,
       })
     ).toEqual({ deploymentAffinity: true });

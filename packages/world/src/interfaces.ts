@@ -19,6 +19,7 @@ import type {
   RunCreatedEventRequest,
 } from './events.js';
 import type { GetHookParams, Hook, ListHooksParams } from './hooks.js';
+import type { WorldLocks } from './lock-ticks.js';
 import type { Queue } from './queue.js';
 import type {
   BulkCancelWorkflowRunsRequest,
@@ -969,6 +970,27 @@ export interface WorldCapabilities {
   locks?: boolean;
 
   /**
+   * The World runs lock ticks for {@link locks} (see `lock-ticks.ts`), and
+   * implements {@link World.locks}. The runtime then marks each
+   * `lock_created` it writes with `lockTicks: true`, and the World may
+   * answer a waiting call with `lockTick` (`EventResult.lockTick`, or
+   * `TooEarlyError.lockTick` on a claim that still waits): the tick that
+   * serves the call's queue. Its `retryAt` is then a long fallback. The
+   * runtime arms the tick on its deployment by sending a
+   * `LockTickPayload` to `getLockTickQueueName()` with `Queue.queue`, keyed
+   * by `lockTickMessageKeys` (the idempotency key in the options; a queue
+   * with concurrency keys should give every message of a tick
+   * `lockTickConcurrencyKey(id)`, so one delivery per tick runs at a time).
+   * The flow route runs each tick: it asks the World which waiting calls it
+   * owes a slot, wakes their runs, and re-arms the tick while the World
+   * names a next one.
+   *
+   * A World that never names a tick (or does not declare this) behaves as
+   * without it: every waiter keeps its own backstop timer.
+   */
+  lockTicks?: boolean;
+
+  /**
    * The World's `events.create` deduplicates concurrent `hook_received` writes
    * that carry the same `(runId, resumeId)`, collapsing them onto a single
    * committed event and returning the canonical one to every caller. Two
@@ -1307,6 +1329,12 @@ export interface World extends Queue, Streamer, Storage {
     | Record<string, string | null>
     | null
     | Promise<Record<string, string | null> | null>;
+
+  /**
+   * Lock ticks, for a World that declares
+   * {@link WorldCapabilities.lockTicks}. See {@link WorldLocks}.
+   */
+  locks?: WorldLocks;
 
   /**
    * Optional telemetry write namespace for non-critical observability signals.
