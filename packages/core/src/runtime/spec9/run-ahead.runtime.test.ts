@@ -1,5 +1,10 @@
 import { randomBytes } from 'node:crypto';
-import { InBandSupersededError, RetryableError } from '@workflow/errors';
+import {
+  FatalError,
+  InBandSupersededError,
+  RetryableError,
+  WorkflowWorldError,
+} from '@workflow/errors';
 import { withResolvers } from '@workflow/utils';
 import {
   type Event,
@@ -119,6 +124,21 @@ const sequential = `const inc = ${step};
     let n = 0;
     for (let i = 0; i < steps; i++) n = await inc(n);
     return n;
+  }${registerWorkflow()}`;
+
+registerStepFunction('ra_fatal', async () => {
+  throw new FatalError('declined');
+});
+// A step that fails at once, then a step the workflow runs once it caught
+// the failure.
+const failThenContinue = `const fail = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("ra_fatal");
+  const inc = ${step};
+  async function workflow() {
+    try {
+      await fail();
+    } catch {
+      return await inc(0);
+    }
   }${registerWorkflow()}`;
 
 // An open hook nobody awaits until the loop is done.
@@ -249,6 +269,23 @@ const sleepThenStep = `const inc = ${step};
   async function workflow() {
     await sleep("1h");
     return await inc(41);
+  }${registerWorkflow()}`;
+
+// An inline step that keeps running beside a loop of steps that run ahead.
+let gateBodies = 0;
+registerStepFunction('ra_gate_counted', async () => {
+  gateBodies++;
+  gateEntered.resolve();
+  await gate.promise;
+  return 'gated';
+});
+const gatedBesideLoop = `const inc = ${step};
+  const gated = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("ra_gate_counted");
+  async function workflow(steps) {
+    const pending = gated();
+    let n = 0;
+    for (let i = 0; i < steps; i++) n = await inc(n);
+    return [await pending, n];
   }${registerWorkflow()}`;
 
 // Two inline steps at once: one's outcome can run ahead while the other's
@@ -585,6 +622,58 @@ describe.each([
     expect(cold.result).toBe(STEPS);
   });
 
+  it("names the workflow on a step_failed batched with the next step's creation", async () => {
+    // world-vercel stores a payload under the run's workflow name, and takes
+    // the name of a batch from its events alone: a step_failed that does not
+    // carry it is refused, the delivery fails, and the redelivery runs the
+    // failed step's body again.
+    const batched: { eventType: string; workflowName: unknown }[] = [];
+    const { world } = await run(failThenContinue, [], {
+      beforeCreate: async (data, _params, source) => {
+        if (source?.batch) {
+          batched.push({
+            eventType: data.eventType,
+            workflowName: data.eventData?.workflowName,
+          });
+        }
+        if (
+          data.eventType !== 'step_started' ||
+          data.eventData?.stepName !== 'ra_fatal'
+        ) {
+          return;
+        }
+        // Hold the failing step's creation until the next step's body runs,
+        // so its failure and the next step's creation queue behind it
+        // however slow the machine is. Bounded, so a runtime that stops
+        // running ahead fails the assertions below instead of hanging.
+        const deadline = Date.now() + 2000;
+        while (bodiesStarted < 1 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        // A started body's creation reaches the writer a few ticks earlier
+        // or later.
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      },
+    });
+    await world.runUntilIdle();
+
+    expect(await runResult(world)).toBe(1);
+    expect(world.deliveries).toHaveLength(1);
+    // The failure leads the batch that carries the next step's creation.
+    expect(
+      world.batches.some((batch) => {
+        const failure = batch.indexOf('step_failed');
+        return failure !== -1 && batch.indexOf('step_started', failure) !== -1;
+      })
+    ).toBe(true);
+    const failures = batched.filter((e) => e.eventType === 'step_failed');
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.workflowName).toBe(
+      dataOf(world.events[0]!)?.workflowName
+    );
+    expect(failures[0]?.workflowName).toEqual(expect.any(String));
+  });
+
   it('starts a step that allows no retries only once its step_started committed', async () => {
     const { world } = await run(onceSequential, [STEPS], {
       async beforeCreate(data) {
@@ -695,6 +784,80 @@ describe.each([
     for (const completed of eventsOf(world, 'step_completed')) {
       expect(created.has(completed.correlationId)).toBe(true);
     }
+  });
+
+  // The World fails every write for a while once run-ahead has outcomes in
+  // flight. The writer sends the failed write again with the same count and
+  // the delivery decides nothing until the writes queued behind it commit, so
+  // the run finishes in the same delivery with every body run once.
+  it('drains its writes while the World fails, and runs every step body once', async () => {
+    const steps = 4 * RUN_AHEAD_DEPTH;
+    let outcomeWrites = 0;
+    let failuresLeft = 3;
+    let bodiesAtFailure: number | undefined;
+    let bodiesAtRecovery: number | undefined;
+    const { world } = await run(sequential, [steps], {
+      async beforeCreate(data) {
+        if (data.eventType === 'step_completed') outcomeWrites++;
+        // Fails once run-ahead has outcomes in flight, with bodies left.
+        if (outcomeWrites < 2) return;
+        if (failuresLeft > 0) {
+          failuresLeft--;
+          bodiesAtFailure ??= bodiesStarted;
+          throw new WorkflowWorldError('unavailable', { status: 503 });
+        }
+        bodiesAtRecovery ??= bodiesStarted;
+      },
+    });
+    await world.runUntilIdle();
+
+    expect(failuresLeft).toBe(0);
+    expect(bodiesAtFailure).toBeLessThan(steps);
+    expect(await runResult(world)).toBe(steps);
+    expect(world.deliveries).toHaveLength(1);
+    expect(bodiesStarted).toBe(steps);
+    expect(eventsOf(world, 'step_started')).toHaveLength(steps);
+    // No body started while the World was failing.
+    expect(bodiesAtRecovery).toBe(bodiesAtFailure);
+    const cold = await coldReplay(world, sequential);
+    expect(cold.result).toBe(steps);
+    expect(eventsOf(cold.world, 'step_started')).toHaveLength(steps);
+  });
+
+  // A body still running when the World starts failing keeps running, and its
+  // outcome commits once the World recovers, in the same delivery.
+  it('writes the outcome of a body that ran through a World outage, and runs it once', async () => {
+    gate = withResolvers<void>();
+    gateEntered = withResolvers<void>();
+    gateBodies = 0;
+    let outage = false;
+    let failedWrites = 0;
+    const { world } = await run(gatedBesideLoop, [STEPS], {
+      async beforeCreate() {
+        if (!outage) return;
+        failedWrites++;
+        throw new WorkflowWorldError('unavailable', { status: 503 });
+      },
+    });
+    const delivered = world.runUntilIdle();
+    await gateEntered.promise;
+    outage = true;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    gate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    outage = false;
+    await delivered;
+
+    expect(failedWrites).toBeGreaterThan(0);
+    expect(await runResult(world)).toEqual(['gated', STEPS]);
+    expect(world.deliveries).toHaveLength(1);
+    expect(gateBodies).toBe(1);
+    expect(bodiesStarted).toBe(STEPS);
+    expect(
+      eventsOf(world, 'step_completed').filter(
+        (e) => dataOf(e)?.stepName === 'ra_gate_counted'
+      )
+    ).toHaveLength(1);
   });
 
   it('keeps at most WORKFLOW_RUN_AHEAD_DEPTH steps unconfirmed', async () => {

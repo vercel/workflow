@@ -291,6 +291,10 @@ const StepFailedEventSchema = BaseEventSchema.extend({
   correlationId: z.string(),
   eventData: z.object({
     stepName: z.string().optional(),
+    // Carried for the same reason as on `step_completed`: a backend that
+    // keys payload refs by workflow name stores the error without a run
+    // lookup. Optional: older runtimes omit it.
+    workflowName: z.string().optional(),
     // The thrown value, serialized via the workflow serialization pipeline.
     // Can be any JavaScript value (string, number, object, Error, etc.)
     error: SerializedDataSchema,
@@ -506,7 +510,7 @@ const HookConflictEventSchema = BaseEventSchema.extend({
      * understand the involuntary disposal — the forced hook gets the
      * ordinary `HookConflictError` it opted out of instead of stranding
      * that run. Absent on a conflict answered by a World that does not
-     * implement forcing at all. (A run's `start({ experimental_hook })` Hook is taken like
+     * implement forcing at all. (A run's `start({ hook })` Hook is taken like
      * any other Hook, so it is never a reason to refuse.)
      */
     forceRefusedReason: z.literal('victim-spec-version').optional(),
