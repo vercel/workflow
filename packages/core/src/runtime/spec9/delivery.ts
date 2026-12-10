@@ -813,11 +813,14 @@ async function runDelivery(
     });
     created.onAccepted = noteCommitted;
     created.onLockHandoffs = (handoffs) => {
-      const wake = publishLockHandoffWakes(world, runId, handoffs).then(
-        (own) => {
-          for (const correlationId of own) ownLockHandoffs.add(correlationId);
-        }
-      );
+      const wake = publishLockHandoffWakes(
+        world,
+        runId,
+        handoffs,
+        namespace
+      ).then((own) => {
+        for (const correlationId of own) ownLockHandoffs.add(correlationId);
+      });
       pendingLockWakes.add(wake);
       waitUntil(wake);
       void wake.finally(() => pendingLockWakes.delete(wake));
@@ -829,10 +832,12 @@ async function runDelivery(
     // (`awaitLockTickArms` throws it), and the queue delivers it again, which
     // asks the World again and arms again.
     created.onLockTick = (tick, correlationId) => {
-      const armed = armLockTick(world, tick, {
-        workflowRunId: runId,
-        correlationId,
-      });
+      const armed = armLockTick(
+        world,
+        tick,
+        { workflowRunId: runId, correlationId },
+        namespace
+      );
       // Thrown where the delivery awaits it (`awaitLockTickArms`), never
       // unhandled here.
       armed.catch(() => {});
@@ -1371,6 +1376,7 @@ async function runDelivery(
       err,
       errorCode,
       logMessage: 'Fatal runtime error during workflow setup',
+      namespace,
     });
     return true;
   };
@@ -1427,6 +1433,7 @@ async function runDelivery(
       retryCount: deploymentMismatchRetryCount,
       beforeStop,
       writeEvent,
+      namespace,
       isDeploymentUnavailableError: world.isDeploymentUnavailableError,
       reenqueue: async ({
         deploymentId,
@@ -1565,6 +1572,7 @@ async function runDelivery(
         err,
         errorCode,
         logMessage: 'Fatal error while preparing background workflow step',
+        namespace,
       });
       return;
     }
@@ -3945,6 +3953,7 @@ async function runDelivery(
             slotSnapshot: slotSnapshot(),
             runSpecVersion: run.specVersion,
             writeEvent: (data, params) => writeInBand(data, params),
+            namespace,
           });
           return undefined;
         }
@@ -6324,7 +6333,13 @@ export const spec9Orchestrator: Orchestrator = {
   // when no delivery got it started for a long while
   // (`handleStepMessage`).
   countsTowardMaxDeliveries: (message) => message.stepId === undefined,
-  async writeMaxDeliveriesFailure(world, runId, eventData, requestId) {
+  async writeMaxDeliveriesFailure(
+    world,
+    runId,
+    eventData,
+    requestId,
+    namespace
+  ) {
     // The orchestrator's own terminal write, so in-band: load the log for the
     // fence count first. A step message never reaches here (it is exempt
     // from the cap).
@@ -6344,7 +6359,12 @@ export const spec9Orchestrator: Orchestrator = {
       );
       // A writer of its own, with no delivery to wake the runs the World
       // handed this run's lock slots to on the write: woken here.
-      await publishLockHandoffWakes(world, runId, written?.lockHandoffs);
+      await publishLockHandoffWakes(
+        world,
+        runId,
+        written?.lockHandoffs,
+        namespace
+      );
       return { run: written?.run };
     } catch (err) {
       if (OrchestratorSupersededError.is(err)) return 'superseded';
