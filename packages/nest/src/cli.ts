@@ -60,6 +60,10 @@ Build options:
                          instead of bundling, for dependencies resolved at
                          runtime behind try/catch (ORM database drivers,
                          optional logger transports, ...)
+  --instrumentation <path>
+                         Module to run first in the Vercel workflow function,
+                         before any step module, e.g. to set up OpenTelemetry
+                         or error reporting (Vercel only)
 
 'init' writes the .swcrc settings the Workflow SWC plugin needs, preserving any
 other configuration already in the file, and warns when @swc/cli or @swc/core
@@ -162,6 +166,7 @@ type BuildFlags = {
   maxDuration?: number;
   appFunctionName?: string;
   external?: string[];
+  instrumentation?: string;
 };
 
 /** Split a comma-separated flag, dropping empty entries from stray commas. */
@@ -186,6 +191,7 @@ function parseBuildFlags(args: string[]): BuildFlags {
     maxDuration: parseNumberArg(args, '--max-duration'),
     appFunctionName: parseArg(args, '--app-function'),
     external: parseListArg(args, '--external'),
+    instrumentation: parseArg(args, '--instrumentation'),
   };
 }
 
@@ -233,6 +239,7 @@ async function buildVercelOutput(
       maxDuration: flags.maxDuration,
       appFunctionName: flags.appFunctionName,
       external: flags.external,
+      instrumentation: flags.instrumentation,
     }),
   });
   await builder.build();
