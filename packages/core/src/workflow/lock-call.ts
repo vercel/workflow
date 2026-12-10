@@ -1,5 +1,6 @@
 import {
   DEFAULT_LOCK_LEASE_MS,
+  describeRefusedValue,
   SPEC_VERSION_LOCKS,
   validateLockCall,
 } from '@workflow/world';
@@ -15,11 +16,6 @@ export const LOCK_OPTION_NAMES = [
   'concurrency',
   'lease',
 ] as const satisfies readonly (keyof LockOptions)[];
-
-/** A refused value as a message shows it: `NaN` and `Infinity` as themselves. */
-function describeValue(value: unknown): string {
-  return typeof value === 'number' ? String(value) : JSON.stringify(value);
-}
 
 /**
  * The call as its `lock_created` carries it, checked the way the World checks
@@ -40,8 +36,10 @@ export function resolveLockCall(
   if (options !== undefined) {
     for (const name of Object.keys(options)) {
       if (!(LOCK_OPTION_NAMES as readonly string[]).includes(name)) {
+        // The option's name is not shown: it is the caller's data too, and
+        // may come from the workflow's encrypted input.
         throw new RangeError(
-          `experimental_lock(): unknown option ${JSON.stringify(name)}. The options are ${LOCK_OPTION_NAMES.join(' and ')}.`
+          `experimental_lock(): unknown option. The options are ${LOCK_OPTION_NAMES.join(' and ')}.`
         );
       }
     }
@@ -58,12 +56,12 @@ export function resolveLockCall(
         typeof options.lease === 'number' ? options.lease : ms(options.lease);
     } catch {
       // `ms` throws on an empty string and on anything but a string or a
-      // number: the same invalid lease.
+      // number, with the value in its message: the same invalid lease.
       parsed = undefined;
     }
     if (typeof parsed !== 'number' || !Number.isFinite(parsed)) {
       throw new RangeError(
-        `experimental_lock(): invalid lease ${describeValue(options.lease)}. Expected a duration like "10m" or "1h", or milliseconds.`
+        `experimental_lock(): invalid lease, got ${describeRefusedValue(options.lease)}. Expected a duration like "10m" or "1h", or milliseconds.`
       );
     }
     leaseTtlMs = Math.round(parsed);

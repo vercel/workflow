@@ -116,11 +116,14 @@ describe('createRateLimit', () => {
   it.each([
     [{ ...CALL, key: '' }, /non-empty/],
     [{ ...CALL, limit: 0 }, /positive integer/],
-    [{ ...CALL, period: 'soon' }, /invalid period/],
+    [{ ...CALL, period: 'soon' }, /invalid period, got a string\./],
+    [{ ...CALL, period: { ms: 1 } }, /invalid period, got an object\./],
+    [{ ...CALL, period: Number.NaN }, /invalid period, got NaN\./],
     [{ ...CALL, period: '2d' }, /24 hours/],
-    [{ ...CALL, maxWait: -1 }, /invalid maxWait/],
-    [{ ...CALL, burst: 'yes' }, /burst must be a whole number/],
-    [{ ...CALL, burst: true }, /burst must be a whole number/],
+    [{ ...CALL, maxWait: -1 }, /invalid maxWait, got -1\./],
+    [{ ...CALL, limit: '5' }, /positive integer, got a string$/],
+    [{ ...CALL, burst: 'yes' }, /burst must be a whole number.*got a string$/],
+    [{ ...CALL, burst: true }, /burst must be a whole number.*got a boolean$/],
     [{ ...CALL, burst: 0 }, /burst must be a whole number/],
     [{ ...CALL, burst: 2.5 }, /burst must be a whole number/],
     [{ ...CALL, burst: 86_402 }, /more than 24 hours/],
@@ -130,11 +133,34 @@ describe('createRateLimit', () => {
       { ...CALL, key: '$sdk.internal', allowReservedKey: false },
       /reserved prefix/,
     ],
-    [{ ...CALL, allowReservedKey: 'yes' }, /allowReservedKey must be/],
+    [
+      { ...CALL, allowReservedKey: 'yes' },
+      /allowReservedKey must be.*got a string$/,
+    ],
   ])('refuses %o', async (options, message) => {
     const { rateLimit, ctx } = rateLimitFor([]);
     await expect(rateLimit(options as never)).rejects.toThrow(message);
     expect(ctx.invocationsQueue.size).toBe(0);
+  });
+
+  it('never shows a refused value that is not a number', async () => {
+    const secret = 'sk_live_secret';
+    for (const bad of [
+      { period: secret },
+      { period: { token: secret } },
+      { maxWait: secret },
+      { limit: secret },
+      { burst: secret },
+      { allowReservedKey: secret },
+    ]) {
+      const { rateLimit } = rateLimitFor([]);
+      const error = await rateLimit({ ...CALL, ...bad } as never).catch(
+        (e: Error) => e
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).not.toContain(secret);
+      expect((error as Error).stack).not.toContain(secret);
+    }
   });
 
   it('queues the call and suspends when the log holds nothing for it', async () => {
