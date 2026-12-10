@@ -1,5 +1,18 @@
 # @workflow/core
 
+## 5.9.3
+
+### Patch Changes
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+
+- [#5927](https://github.com/vercel/workflow/pull/5927) [`558faa4`](https://github.com/vercel/workflow/commit/558faa47c82677d11910242173b777f13ced4b1b) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix QuickJS workflows slowing down per step as long runs grow
+
+- [#5925](https://github.com/vercel/workflow/pull/5925) [`61f0fcf`](https://github.com/vercel/workflow/commit/61f0fcf8db874ae968831c78397f93eb990978ae) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Make `Temporal.Now` inside workflow functions read the workflow's logical clock, like `Date`
+- Updated dependencies [[`bd78795`](https://github.com/vercel/workflow/commit/bd78795a9b93ef262c32111d2cca4b84794b2b2c), [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`c4ee415`](https://github.com/vercel/workflow/commit/c4ee4154a1bdf72a6e908c03abea0f529b6ff22d)]:
+  - @workflow/world-vercel@5.9.3
+  - @workflow/world-local@5.6.5
+
 ## 5.9.2
 
 ### Patch Changes
