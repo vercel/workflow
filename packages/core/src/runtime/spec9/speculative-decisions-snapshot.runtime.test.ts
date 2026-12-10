@@ -100,10 +100,17 @@ async function snapshotBelowMarkedOutcome(
      * right after the inbox payload.
      */
     stoppable?: boolean;
+    /**
+     * The run was started with speculative decisions off, so no delivery of
+     * it writes a mark, and the second delivery runs while the log already
+     * holds the first one's last outcome, which its heap has not consumed.
+     */
+    neverSpeculative?: boolean;
   } = {}
 ) {
   const workflowCode = workflowCodeFor(options.stoppable === true);
-  vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+  const speculative = options.neverSpeculative !== true;
+  if (speculative) vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   vi.stubEnv('WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED', '1');
   let finishId: string | undefined;
@@ -157,11 +164,15 @@ async function snapshotBelowMarkedOutcome(
     executionContext: {
       workflowVm: 'quickjs',
       snapshotThreshold: 1,
-      allowSpeculativeDecisions: true,
+      allowSpeculativeDecisions: speculative,
     },
   };
   await world.runUntilIdle();
-  expect(await runResult(world)).toBe(0);
+  // The payload sits below the last step's outcome. A run that decides
+  // ahead has returned by the time it could consume it; one that does not
+  // consumes it first.
+  const live = await runResult(world);
+  expect(live).toBe(speculative ? 0 : 1);
   const history = world.events.slice(
     0,
     world.events.findIndex((e) => e.eventType === 'run_completed')
@@ -178,7 +189,10 @@ async function snapshotBelowMarkedOutcome(
       .some(
         (e) => e.consumedThrough !== undefined && e.consumedThrough < hookSlot
       )
-  ).toBe(true);
+  ).toBe(speculative);
+  expect(history.some((e) => e.consumedThrough !== undefined)).toBe(
+    speculative
+  );
 
   type Snapshots = NonNullable<World['experimental_snapshots']>;
   let saved: Awaited<ReturnType<Snapshots['load']>> = null;
@@ -212,7 +226,13 @@ async function snapshotBelowMarkedOutcome(
   }
   // A second delivery sees only the prefix. Its handoff can persist the
   // suspended heap without advancing the in-band fence of the first delivery.
-  const reader = install(prefix);
+  /** Reads of the log that ask for no payloads: the save's position check. */
+  let positionReads = 0;
+  const reader = install(speculative ? prefix : history, {
+    beforeList(params) {
+      if (params.resolveData === 'none') positionReads++;
+    },
+  });
   const scheduled = vi.spyOn(background, 'safeWaitUntil');
   await runWorkflowWithQuickJS({
     workflowCode,
@@ -231,12 +251,19 @@ async function snapshotBelowMarkedOutcome(
   });
   await Promise.all(scheduled.mock.calls.map(([pending]) => pending));
   expect(reader.creates).toHaveLength(0);
-  // The second delivery stored its heap at the end of what the heap
-  // consumed, the hook payload, whatever read cursor it was handed.
   const stored = saved as Awaited<ReturnType<Snapshots['load']>>;
   assert(stored && stored.data.byteLength > 0);
-  expect(stored.metadata.eventsCursor).toBe(hook.eventId);
-  expect(stored.metadata.eventCount).toBe(prefix.length);
+  if (speculative) {
+    // The second delivery stored its heap at the end of what the heap
+    // consumed, the hook payload, whatever read cursor it was handed.
+    expect(stored.metadata.eventsCursor).toBe(hook.eventId);
+    expect(stored.metadata.eventCount).toBe(prefix.length);
+  } else {
+    // It stored its heap at the read cursor it was handed, below events
+    // the heap consumed.
+    const through = options.cursorThrough ?? prefix.length;
+    expect(stored.metadata.eventsCursor).toBe(prefix[through - 1]?.eventId);
+  }
   const info = vi.spyOn(runtimeLogger, 'info');
   /** How many `info` lines of the runtime contain `text`. */
   const logged = (text: string): number =>
@@ -251,6 +278,8 @@ async function snapshotBelowMarkedOutcome(
     return runResult(backing);
   }
   return {
+    live,
+    positionReads: () => positionReads,
     history,
     prefix,
     install,
@@ -337,6 +366,34 @@ it('restoring a QuickJS snapshot whose heap ran ahead of its read cursor agrees 
   dropSnapshot();
   const fromCold = await finish(install(history));
   expect(fromCold).toBe(0);
+  expect(fromSnapshot).toBe(fromCold);
+});
+
+// @lat: [[testing#Testing#Speculative decisions#QuickJS snapshot of a run that never writes a mark]]
+it('stores the heap of a run that can never write a mark at its read cursor, without reading the log', async () => {
+  const {
+    live,
+    positionReads,
+    history,
+    install,
+    finish,
+    dropSnapshot,
+    heapsLoaded,
+    logged,
+  } = await snapshotBelowMarkedOutcome({
+    cursorThrough: 4,
+    neverSpeculative: true,
+  });
+  // The heap was stored although the log held an event it had not consumed,
+  // and nothing read the log to place it.
+  expect(positionReads()).toBe(0);
+  const fromSnapshot = await finish(install(history));
+  expect(heapsLoaded()).toBe(1);
+  expect(logged(RESTORED)).toBe(1);
+  expect(logged(DROPPED_FOR_REPLAY)).toBe(0);
+  dropSnapshot();
+  const fromCold = await finish(install(history));
+  expect(fromCold).toBe(live);
   expect(fromSnapshot).toBe(fromCold);
 });
 

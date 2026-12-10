@@ -17,6 +17,11 @@ export interface CapturedLogPosition {
   /** Whether the log's event ids are positions. */
   slotTracked: boolean;
   /**
+   * Whether the run's log can never hold a `consumedThrough` mark
+   * (`neverAllowsSpeculativeDecisions`).
+   */
+  neverMarked: boolean;
+  /**
    * The highest position delivered to the heap by this invocation, which can
    * lie above the read cursor. `undefined` when it delivered none.
    */
@@ -44,13 +49,16 @@ export interface CapturedLogPosition {
  *
  * A log whose ids are not positions carries no `consumedThrough`, and its
  * heap is delivered nothing between reads, so the captured position stands.
+ * It also stands, without the read, for a run whose log can never hold a
+ * mark (`neverMarked`): every replay of that log is in slot order, and
+ * giving the heap an event it already consumed changes nothing.
  */
 export async function positionCoveringHeap(
   world: Awaited<ReturnType<typeof getWorld>>,
   runId: string,
   captured: CapturedLogPosition
 ): Promise<{ eventsCursor: string; eventCount: number } | undefined> {
-  if (!captured.slotTracked) {
+  if (!captured.slotTracked || captured.neverMarked) {
     return {
       eventsCursor: captured.eventsCursor,
       eventCount: captured.eventsThroughCursor,

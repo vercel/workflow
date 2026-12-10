@@ -82,9 +82,19 @@ function captured(
     eventsCursor: slotToEventId(cursorSlot),
     eventsThroughCursor: cursorSlot - FIRST_EVENT_SLOT + 1,
     slotTracked: true,
+    neverMarked: false,
     fedThroughSlot: fed,
   };
 }
+
+/** A World whose log is not to be read. */
+const unread = {
+  events: {
+    list: async () => {
+      throw new Error('read');
+    },
+  },
+} as unknown as World;
 
 const range = (first: number, last: number): number[] =>
   Array.from({ length: last - first + 1 }, (_, i) => first + i);
@@ -241,15 +251,17 @@ describe('positionCoveringHeap', () => {
       eventsCursor: 'evnt_01HZZZZZZZZZZZZZZZZZZZZZZZ',
       eventsThroughCursor: 7,
       slotTracked: false,
+      neverMarked: false,
       fedThroughSlot: undefined,
     };
-    const unread = {
-      events: {
-        list: async () => {
-          throw new Error('read');
-        },
-      },
-    } as unknown as World;
+    expect(await positionCoveringHeap(unread, 'wrun_test', position)).toEqual({
+      eventsCursor: position.eventsCursor,
+      eventCount: position.eventsThroughCursor,
+    });
+  });
+
+  it('keeps the captured position of a heap ahead of its cursor when the log can never hold a mark, without a read', async () => {
+    const position = { ...captured(cursorSlot, fed), neverMarked: true };
     expect(await positionCoveringHeap(unread, 'wrun_test', position)).toEqual({
       eventsCursor: position.eventsCursor,
       eventCount: position.eventsThroughCursor,

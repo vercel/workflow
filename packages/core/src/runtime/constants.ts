@@ -546,6 +546,24 @@ export function allowsSpeculativeDecisions(
   return env === true;
 }
 
+/**
+ * Whether no delivery of the run can make speculative decisions, whatever
+ * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS` says where one runs
+ * ({@link allowsSpeculativeDecisions}): the run was started with them off,
+ * or it records no engine. The log of such a run never holds a
+ * `consumedThrough` mark.
+ *
+ * A run that records an engine and no setting of its own is not one of
+ * them: it follows the variable on the process that runs it, and that can
+ * differ from one delivery to the next.
+ */
+export function neverAllowsSpeculativeDecisions(
+  executionContext: Record<string, unknown> | undefined
+): boolean {
+  if (!recordsWorkflowVm(executionContext)) return true;
+  return executionContext?.[SPECULATIVE_DECISIONS_CONTEXT_KEY] === false;
+}
+
 /** Default {@link getRunAheadDepth}. */
 export const RUN_AHEAD_DEPTH = 10;
 /** Upper bound of {@link getRunAheadDepth}. */

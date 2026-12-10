@@ -72,6 +72,7 @@ import {
   isOptimisticInlineStartExplicitlyDisabled,
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
+  neverAllowsSpeculativeDecisions,
   WAIT_TIMER_SEND_CONCURRENCY,
 } from '../constants.js';
 import { maybeWarnApproachingEventLimit } from '../event-limit-warning.js';
@@ -4059,7 +4060,7 @@ async function runQuickJSDelivery(
     // yet), and the count must be known. The heap may hold events above the
     // cursor (the live feed and a write's response deliver events without
     // moving it), so the save first moves the position up to the heap (see
-    // `positionCoveringHeap`).
+    // `positionCoveringHeap`), unless the run's log can never hold a mark.
     const positionCursor = logView.logCursor;
     const positionCount = logView.eventsThroughCursor;
     if (
@@ -4083,6 +4084,9 @@ async function runQuickJSDelivery(
           eventsCursor: positionCursor,
           eventsThroughCursor: positionCount,
           slotTracked: logView.tracking,
+          neverMarked: neverAllowsSpeculativeDecisions(
+            workflowRun.executionContext as Record<string, unknown> | undefined
+          ),
           fedThroughSlot: logView.fedThroughSlot,
         };
         if (capturedSnapshot.data.byteLength > MAX_SNAPSHOT_PLAINTEXT_BYTES) {

@@ -178,6 +178,12 @@ The save stores the heap with a cursor that covers every event it consumed, or n
 
 The save reads the log above the captured cursor without payloads, follows every continuation (a page may hold nothing while the log goes on), and stops at the first event the heap has not consumed. Unit tests cover each case with a paging World.
 
+### QuickJS snapshot of a run that never writes a mark
+
+A run started with speculative decisions off saves a heap that consumed events above its read cursor, while the log holds an event the heap has not consumed. The test compares a snapshot restore against a full replay of the same log.
+
+The save reads nothing and stores the heap at the read cursor ([[packages/core/src/runtime/constants.ts#neverAllowsSpeculativeDecisions]]): no delivery of such a run writes a mark, so its log replays in slot order. Unit tests cover which runs those are under every setting of the variable.
+
 ### QuickJS snapshot restore across an empty page
 
 The log above a stored heap holds a payload that ends the workflow, then a marked outcome that crosses the heap's cursor. A read returns them on two pages with a page between that holds nothing and says more follows.

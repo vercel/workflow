@@ -16,6 +16,7 @@ import {
   MIN_MAX_INLINE_STEPS,
   MIN_REPLAY_TIMEOUT_MS,
   MIN_RUN_AHEAD_WAIT_ALLOWANCE_MS,
+  neverAllowsSpeculativeDecisions,
   OPEN_WAIT_CLOCK_SKEW_MS,
   REPLAY_TIMEOUT_MS,
   SPECULATIVE_DECISIONS_CONTEXT_KEY,
@@ -340,5 +341,49 @@ describe('allowsSpeculativeDecisions', () => {
           : undefined
       )
     ).toBe(false);
+  });
+});
+
+describe('neverAllowsSpeculativeDecisions', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const recorded = { workflowVm: DEFAULT_WORKFLOW_VM };
+  /** Whether the run decides ahead under each setting of the variable. */
+  const allowedUnder = (context: Record<string, unknown> | undefined) =>
+    [undefined, '0', '1'].map((env) => {
+      vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', env);
+      return allowsSpeculativeDecisions(context);
+    });
+
+  it.each([
+    {
+      run: 'started with them off',
+      context: { ...recorded, [SPECULATIVE_DECISIONS_CONTEXT_KEY]: false },
+    },
+    {
+      run: 'that records no engine',
+      context: { [SPECULATIVE_DECISIONS_CONTEXT_KEY]: true },
+    },
+    { run: 'with no execution context', context: undefined },
+  ])('is true for a run $run, which decides ahead under no setting of the variable', ({
+    context,
+  }) => {
+    expect(neverAllowsSpeculativeDecisions(context)).toBe(true);
+    expect(allowedUnder(context)).not.toContain(true);
+  });
+
+  it.each([
+    {
+      run: 'started with them on',
+      context: { ...recorded, [SPECULATIVE_DECISIONS_CONTEXT_KEY]: true },
+    },
+    { run: 'that records an engine and no setting', context: recorded },
+  ])('is false for a run $run, which decides ahead under some setting of the variable', ({
+    context,
+  }) => {
+    expect(neverAllowsSpeculativeDecisions(context)).toBe(false);
+    expect(allowedUnder(context)).toContain(true);
   });
 });

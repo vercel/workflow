@@ -15,9 +15,9 @@ related:
 
 By default, the runtime finishes writing each step's events before it starts the next step whenever something else could still change what the workflow does next: an awaited hook being resumed, an open `AbortController`, a step running in another invocation, or a sleep about to end. Any workflow that keeps a hook open and always listens to its events, such as an agent session listening for user messages, will be slowed down by having to wait for these event writes.
 
-`allowSpeculativeDecisions` removes that wait for a run. Steps start as soon as the previous one returns, and their events are written in the background. The 
+`allowSpeculativeDecisions` removes that wait for a run. Steps start as soon as the previous one returns, and their events are written in the background.
 
-We recommend enabling it for most workflows, as it safe to do so. See [downsides to using speculative decisions](#downsides-to-using-speculative-decisions) for a list of cases where we recommend keeping the setting off.
+We recommend enabling it for most workflows. It is off by default because of a few cases where we recommend keeping it off: see [downsides to using speculative decisions](#downsides-to-using-speculative-decisions).
 
 ```typescript lineNumbers
 import { start } from "workflow/api";
@@ -89,6 +89,12 @@ The same can happen with no failure at all when two invocations of one run overl
 A workflow that runs ahead has already started its next steps when a hook payload or an abort arrives. It sees the event after the results of those steps, so a loop that stops on a hook payload can start up to [`WORKFLOW_RUN_AHEAD_DEPTH`](/docs/configuration/runtime-tuning#workflow_run_ahead_depth) more steps (10 by default) than it does with the option off.
 
 On the [QuickJS runtime](/docs/advanced/quickjs-runtime), a step that is already running can miss its abort. When the payload is stored while the invocation is still writing the events of earlier steps, the workflow only sees it once the running step has returned, so an abort the workflow would raise on that payload does not reach the step. A step that ends only on that abort, such as a stream or a tool call with no timeout of its own, keeps running until the function's maximum duration. Lowering `WORKFLOW_RUN_AHEAD_DEPTH` does not prevent this. Give such a step its own timeout, or run it on the default runtime, where the abort reaches the running step.
+
+### A run keeps the engine it was started with
+
+A run started with the option on executes on one engine for its whole life: the [`runtime`](/docs/advanced/quickjs-runtime#choose-the-engine-per-run) option of `start()`, else [`WORKFLOW_VM`](/docs/configuration/runtime-tuning#workflow_vm) in the process that calls `start()`, else the default runtime. `WORKFLOW_VM` in the process that runs the workflow does not change it.
+
+This matters when runs are started by a process that does not set `WORKFLOW_VM` and executed by one that sets `WORKFLOW_VM=quickjs`. With the option off, those runs execute on the [QuickJS runtime](/docs/advanced/quickjs-runtime). With it on, they execute on the default runtime, which takes no snapshots and replays the whole event log on every invocation. To keep them on QuickJS, set `WORKFLOW_VM=quickjs` where `start()` is called as well, or pass `runtime: 'quickjs'`.
 
 ### Steps that must be recorded before they run
 
