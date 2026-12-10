@@ -27,8 +27,13 @@ import { isTerminalWorkflowRunStatus } from './runs.js';
  * Pure (no Node.js imports), so a browser UI can bundle it.
  */
 
-export const WORKFLOW_PRICING_DOCS_URL =
-  'https://vercel.com/docs/workflows/pricing';
+/**
+ * The pricing page the CLI and web Usage views link. vercel.com/pricing names
+ * the resources as {@link USAGE_LABELS} does; the Workflow pricing docs still
+ * use the older Data Written / Data Retained names. The export keeps its name
+ * because it is public API.
+ */
+export const WORKFLOW_PRICING_DOCS_URL = 'https://vercel.com/pricing';
 
 /**
  * Error code a World's `experimental_usage.getRun` rejects with when its

@@ -20,6 +20,7 @@ import {
   usageEntityOfEventType,
   usageRows,
   usageSpanLabel,
+  WORKFLOW_PRICING_DOCS_URL,
 } from './usage.js';
 
 const WORKFLOW = 'workflow//./src/w//wf';
@@ -1100,5 +1101,11 @@ describe('folding steps in the usage rows', () => {
     const [group] = usageRows(steps(6));
     expect(group.children).toHaveLength(6);
     expect(group.otherChildren).toBeNull();
+  });
+});
+
+describe('WORKFLOW_PRICING_DOCS_URL', () => {
+  it('links the pricing page that uses the names the Usage views show', () => {
+    expect(WORKFLOW_PRICING_DOCS_URL).toBe('https://vercel.com/pricing');
   });
 });
