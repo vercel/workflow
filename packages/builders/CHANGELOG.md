@@ -1,5 +1,22 @@
 # @workflow/builders
 
+## 5.2.0
+
+### Minor Changes
+
+- [#5839](https://github.com/vercel/workflow/pull/5839) [`5098b84`](https://github.com/vercel/workflow/commit/5098b84153044199ce5e74feb584db550003d35a) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Upgrade `@swc/core` to 1.16
+
+### Patch Changes
+
+- [#5644](https://github.com/vercel/workflow/pull/5644) [`6cc9d55`](https://github.com/vercel/workflow/commit/6cc9d55137cae1e2459e396e0c7e588bff0c64dd) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Improve steps bundle build time for apps with many step files
+
+- [#5939](https://github.com/vercel/workflow/pull/5939) [`4331190`](https://github.com/vercel/workflow/commit/4331190e50b521a1a7338f9cb55037bcebb41096) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Keep step registrations in the Next.js and SvelteKit flow route when the app's root `package.json` sets `"sideEffects": false`.
+
+- [#5764](https://github.com/vercel/workflow/pull/5764) [`8237806`](https://github.com/vercel/workflow/commit/8237806a25e2639482bd23143201916e9c66a46a) Thanks [@bluepegasus123](https://github.com/bluepegasus123)! - Keep step registrations in the Vercel Build Output and standalone bundles when the app's root `package.json` sets `"sideEffects": false`.
+- Updated dependencies [[`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`558faa4`](https://github.com/vercel/workflow/commit/558faa47c82677d11910242173b777f13ced4b1b), [`61f0fcf`](https://github.com/vercel/workflow/commit/61f0fcf8db874ae968831c78397f93eb990978ae)]:
+  - @workflow/core@5.9.3
+  - @workflow/swc-plugin@5.1.1
+
 ## 5.1.11
 
 ### Patch Changes
