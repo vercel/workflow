@@ -86,6 +86,7 @@ import {
   REPLAY_RESOLVE_DATA,
 } from '../helpers.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import { worldRunsLockTicks } from '../lock-tick.js';
 import { isLockRefusal } from '../lock-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
@@ -1589,7 +1590,11 @@ async function runQuickJSDelivery(
         eventType: 'lock_acquired',
         specVersion: SPEC_VERSION_LOCKS,
         correlationId,
-        eventData: { createdSlot },
+        eventData: {
+          createdSlot,
+          // The runtime arms the lock ticks this World names.
+          ...(worldRunsLockTicks(world) && { lockTicks: true }),
+        },
       });
     } catch (err) {
       if (TooEarlyError.is(err)) {

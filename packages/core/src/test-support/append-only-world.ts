@@ -165,6 +165,8 @@ export class AppendOnlyWorld {
   private lockTickArmFailures = 0;
   /** The `eventData` of every `lock_created` the runtime sent. */
   readonly lockCreatedRequests: Record<string, unknown>[] = [];
+  /** The `eventData` of every `lock_acquired` claim the runtime sent. */
+  readonly lockAcquiredRequests: Record<string, unknown>[] = [];
   readonly queueCalls: RecordedQueueCall[] = [];
   /** `queue` calls in flight, with {@link options.queueDelayMs}. */
   queueInFlight = 0;
@@ -899,6 +901,7 @@ export class AppendOnlyWorld {
       });
     }
     if (eventType === 'lock_acquired') {
+      this.lockAcquiredRequests.push(eventData);
       const slot = eventData.createdSlot as number | undefined;
       const named = this.events.find(
         (event) => eventIdToSlot(event.eventId) === slot
@@ -937,8 +940,13 @@ export class AppendOnlyWorld {
         throw new TooEarlyError(
           `${correlationId} is still waiting for a slot`,
           {
-            retryAfter: Math.max(1, Math.ceil((retryAtMs - Date.now()) / 1000)),
+            // A World that runs ticks answers a call that sent `lockTicks`
+            // with the tick alone: no retry time of any kind.
             ...(!this.options.lockTicks?.untimed && {
+              retryAfter: Math.max(
+                1,
+                Math.ceil((retryAtMs - Date.now()) / 1000)
+              ),
               retryAt: new Date(retryAtMs),
             }),
             lockHandoffs: decision.handoffs,

@@ -138,7 +138,7 @@ import {
   settleEventSlotGap,
   slotSnapshotParams,
 } from '../helpers.js';
-import { armLockTick } from '../lock-tick.js';
+import { armLockTick, worldRunsLockTicks } from '../lock-tick.js';
 import { isLockRefusal, publishLockHandoffWakes } from '../lock-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
@@ -5911,7 +5911,11 @@ async function runDelivery(
             eventType: 'lock_acquired' as const,
             specVersion: SPEC_VERSION_LOCKS,
             correlationId: wait.correlationId,
-            eventData: { createdSlot },
+            eventData: {
+              createdSlot,
+              // The runtime arms the lock ticks this World names.
+              ...(worldRunsLockTicks(world) && { lockTicks: true }),
+            },
           },
           { requestId }
         );
