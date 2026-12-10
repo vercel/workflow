@@ -246,4 +246,57 @@ describe('reenqueueActiveRuns', () => {
       })
     );
   });
+
+  describe('defaultPrefix', () => {
+    function runsOf(executionContexts: unknown[]): Storage['runs'] {
+      return {
+        list: vi.fn(async () => ({
+          data: executionContexts.map((executionContext, i) => ({
+            runId: `wrun_${i}`,
+            workflowName: 'wf',
+            status: 'running',
+            executionContext,
+          })),
+          hasMore: false,
+          cursor: null,
+        })),
+      } as unknown as Storage['runs'];
+    }
+
+    it('sends a run that recorded no namespace to defaultPrefix instead of namespace', async () => {
+      const enqueue = vi.fn<Queue['queue']>();
+
+      await reenqueueActiveRuns(
+        runsOf([undefined, { queueNamespace: 'recorded' }]),
+        enqueue,
+        'test',
+        'world',
+        { defaultPrefix: '__handler_wkf_workflow_' }
+      );
+
+      expect(enqueue.mock.calls.map(([name]) => name)).toEqual([
+        '__handler_wkf_workflow_wf',
+        '__recorded_wkf_workflow_wf',
+      ]);
+    });
+
+    it('does not read WORKFLOW_QUEUE_NAMESPACE when defaultPrefix is set', async () => {
+      vi.stubEnv('WORKFLOW_QUEUE_NAMESPACE', 'Not-Valid');
+      const enqueue = vi.fn<Queue['queue']>();
+
+      await reenqueueActiveRuns(
+        runsOf([undefined]),
+        enqueue,
+        'test',
+        undefined,
+        {
+          defaultPrefix: '__wkf_workflow_',
+        }
+      );
+
+      expect(enqueue).toHaveBeenCalledWith('__wkf_workflow_wf', {
+        runId: 'wrun_0',
+      });
+    });
+  });
 });

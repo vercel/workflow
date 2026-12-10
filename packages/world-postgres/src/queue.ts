@@ -402,6 +402,14 @@ export type PostgresQueue = Omit<Queue, 'queue'> & {
    * `createRecoverableRunsList`). `undefined` when the jobs cannot be read.
    */
   lockedOrchestratorRunIds(): Promise<string[] | undefined>;
+  /**
+   * The queue prefix the Workflow SDK's flow handler (one with the in-process
+   * entry) is registered under in this process, or `undefined` when none is:
+   * this World's own prefix when it is registered there, else the first other
+   * one. The route registers under the prefix it was built with, which
+   * differs from this World's own when the two namespaces differ.
+   */
+  flowHandlerPrefix(): QueuePrefix | undefined;
 };
 
 export function createQueue(
@@ -543,12 +551,19 @@ export function createQueue(
    * which is this World's own unless the two namespaces differ (see
    * `registerHandler`). A worker runs wherever that handler is.
    */
-  const hasFlowHandler = () => {
-    for (const handler of directHandlers.values()) {
-      if (typeof handler[IN_PROCESS_QUEUE_HANDLER] === 'function') return true;
+  const flowHandlerPrefix = (): QueuePrefix | undefined => {
+    const own = directHandlers.get(ownPrefix());
+    if (typeof own?.[IN_PROCESS_QUEUE_HANDLER] === 'function') {
+      return ownPrefix();
     }
-    return false;
+    for (const [prefix, handler] of directHandlers) {
+      if (typeof handler[IN_PROCESS_QUEUE_HANDLER] === 'function') {
+        return prefix as QueuePrefix;
+      }
+    }
+    return undefined;
   };
+  const hasFlowHandler = () => flowHandlerPrefix() !== undefined;
   /** HTTP delivery routes by queue prefix (`registerRoute`). */
   const routes = new Map<string, string>();
   /**
@@ -2347,6 +2362,7 @@ export function createQueue(
 
   return {
     lockedOrchestratorRunIds,
+    flowHandlerPrefix,
     // The Workflow SDK's messages are delivered in process, to the flow
     // handler the app registered (`registerHandler`), never over HTTP, so the
     // flow route refuses every HTTP delivery (the `?__health` probe still
@@ -2385,7 +2401,7 @@ export function createQueue(
         // that registers before it starts the World).
         namespaceMismatchNoted = true;
         operatorLog.warn(
-          `The flow handler is registered for queue prefix "${parsed}", but this World's namespace gives "${ownPrefix()}", so the Workflow SDK's messages are delivered as a queue consumer's, without the per-run ordering kept for the World's own prefix, and the runs this World re-enqueues at startup go to "${ownPrefix()}", which no handler here takes. Set WORKFLOW_QUEUE_NAMESPACE at build time to the World's namespace option, so both name the same prefix.`
+          `The flow handler is registered for queue prefix "${parsed}", but this World's namespace gives "${ownPrefix()}", so the Workflow SDK's messages are delivered as a queue consumer's, without the per-run ordering kept for the World's own prefix. Set WORKFLOW_QUEUE_NAMESPACE at build time to the World's namespace option, so both name the same prefix.`
         );
       }
       directHandlers.set(parsed, handler);
