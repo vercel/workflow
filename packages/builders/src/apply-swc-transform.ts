@@ -99,9 +99,20 @@ export async function applySwcTransform(
    * Optional project root used for package/workspace module-specifier
    * resolution. Defaults to projectRoot for backwards compatibility.
    */
-  moduleSpecifierRoot?: string
+  moduleSpecifierRoot?: string,
+  {
+    sourceMaps = false,
+  }: {
+    /**
+     * Return a source map from the original file to `code`, combined with the
+     * map the file already references. Off by default: only a bundle that
+     * emits source maps reads it, and generating it slows the transform.
+     */
+    sourceMaps?: boolean;
+  } = {}
 ): Promise<{
   code: string;
+  /** Set when `sourceMaps` is on. */
   map?: string;
   workflowManifest: WorkflowManifest;
 }> {
@@ -170,9 +181,11 @@ export async function applySwcTransform(
         decoratorMetadata: decoratorOptions.decoratorMetadata,
       },
     },
-    sourceMaps: true,
-    sourceFileName: basename(absoluteFilename),
-    inputSourceMap: await readInputSourceMap(source, absoluteFilename),
+    sourceMaps,
+    ...(sourceMaps && {
+      sourceFileName: basename(absoluteFilename),
+      inputSourceMap: await readInputSourceMap(source, absoluteFilename),
+    }),
     minify: false,
   });
 

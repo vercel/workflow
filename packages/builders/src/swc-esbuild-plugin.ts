@@ -451,7 +451,9 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             options.mode,
             args.path, // Pass absolute path for module specifier resolution
             projectRoot,
-            moduleSpecifierRoot
+            moduleSpecifierRoot,
+            // esbuild combines the map with its own only when it emits one.
+            { sourceMaps: Boolean(build.initialOptions.sourcemap) }
           );
 
           if (!options.workflowManifest) {
