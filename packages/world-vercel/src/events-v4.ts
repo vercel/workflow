@@ -32,6 +32,7 @@ import {
 } from '@workflow/errors';
 import { globalSingleton } from '@workflow/utils';
 import {
+  decodeLockTickRef,
   type Event,
   type EventLogSnapshot,
   type EventResult,
@@ -485,6 +486,8 @@ interface CreateEventV4InputBase {
   lockKey?: string;
   lockConcurrency?: number;
   lockLeaseTtlMs?: number;
+  /** lock_created: the runtime arms the lock ticks the World names. */
+  lockTicks?: boolean;
   /** lock_acquired after a wait: the log slot of the call's lock_created. */
   lockCreatedSlot?: number;
   /** lock_released: the fencing token of the slot given back. */
@@ -629,6 +632,11 @@ const CreateEventV4BodyBaseSchema = z.object({
   // Read leniently: the write committed, so a malformed entry is dropped
   // (its waiter still has its backstop) rather than failing the answer.
   lockHandoffs: z.unknown().transform(decodeLockHandoffs).optional(),
+  // On a committed lock_created for a call that waits, from a World that
+  // runs lock ticks: the tick serving the call's queue, which the runtime
+  // arms (`EventResult.lockTick`). Read leniently, like the handoffs: a
+  // malformed tick is dropped, and the waiter keeps its fallback timer.
+  lockTick: z.unknown().transform(decodeLockTickRef).optional(),
 });
 
 const CreateEventV4PageSchema = z.union([
@@ -960,6 +968,7 @@ function buildPostFrameMeta(
   if (input.lockLeaseTtlMs !== undefined) {
     meta.lockLeaseTtlMs = input.lockLeaseTtlMs;
   }
+  if (input.lockTicks === true) meta.lockTicks = true;
   if (input.lockCreatedSlot !== undefined) {
     meta.lockCreatedSlot = input.lockCreatedSlot;
   }
@@ -1039,11 +1048,13 @@ function errorFromV4Response(
       // `retryAt` is in the body's `details`, the handoffs beside it.
       const lockDetails =
         typeof record.details === 'object' && record.details !== null
-          ? (record.details as { retryAt?: unknown })
+          ? (record.details as { retryAt?: unknown; lockTick?: unknown })
           : undefined;
       details = {
         retryAt: lockDetails?.retryAt,
         lockHandoffs: record.lockHandoffs,
+        // Beside the handoffs, at the top level; read from `details` too.
+        lockTick: record.lockTick ?? lockDetails?.lockTick,
       };
     }
   } else if (text) {
@@ -1086,6 +1097,9 @@ interface V4ErrorBody {
   /** 425 lock-not-granted: the waiting calls the refused write handed a
    *  slot to (its `details` carry `{ retryAt, waitMs }`). */
   lockHandoffs?: unknown;
+  /** 425 lock-not-granted: the tick serving the still-waiting call's
+   *  queue, from a World that runs lock ticks. */
+  lockTick?: unknown;
 }
 
 /**

@@ -245,6 +245,9 @@ interface SplitEventData {
     lockConcurrency?: number;
     /** lock_created: how long a held slot lasts, in milliseconds. */
     lockLeaseTtlMs?: number;
+    /** lock_created: the runtime arms the lock ticks the World names
+     *  (`WorldCapabilities.lockTicks`). Sent only as `true`. */
+    lockTicks?: boolean;
     /** lock_acquired after a wait: the log slot of the call's lock_created. */
     lockCreatedSlot?: number;
     /** lock_released: the fencing token of the slot given back. */
@@ -329,6 +332,8 @@ type MetaSourceField =
   | 'leaseTtlMs'
   | 'fencingToken'
   | 'acquiredSlot'
+  // lock_created: the runtime arms lock ticks (`lockTicks` on the wire too).
+  | 'lockTicks'
   // World-written on the committed lock event (never sent by the SDK): the
   // waiter's backstop, the held slot's times, and how a release went. Listed
   // so the exhaustiveness guard knows they are accounted for;
@@ -602,6 +607,7 @@ export function splitEventDataForV4(data: AnyEventRequest): SplitEventData {
     meta.lockKey = eventData.key as string;
     meta.lockConcurrency = eventData.concurrency as number;
     meta.lockLeaseTtlMs = eventData.leaseTtlMs as number;
+    if (eventData.lockTicks === true) meta.lockTicks = true;
   } else if (
     data.eventType === 'lock_acquired' &&
     typeof eventData.createdSlot === 'number'
