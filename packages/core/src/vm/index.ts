@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import { types } from 'node:util';
-import { runInContext, createContext as vmCreateContext } from 'node:vm';
+import {
+  runInContext,
+  constants as vmConstants,
+  createContext as vmCreateContext,
+} from 'node:vm';
 import { WorkflowRuntimeError } from '@workflow/errors';
 import seedrandom from 'seedrandom';
 import { installUint8ArrayBase64 } from './uint8array-base64.js';
@@ -142,7 +146,15 @@ export function createContext(options: CreateContextOptions) {
   let { fixedTimestamp } = options;
   const { seed } = options;
   const rng = seedrandom(seed);
-  const context = vmCreateContext();
+  // `DONT_CONTEXTIFY` (Node >= 22.8) makes the context's global an ordinary
+  // object instead of a contextified host object. Workflow bundles are classic
+  // scripts, so every module-level name and every builtin (`Math`, `JSON`, ...)
+  // is a global read; on a contextified global each one goes through Node's
+  // named-property interceptor, which V8 cannot inline-cache, and CPU-bound
+  // workflow code runs about 20x slower. The returned object is the VM's own
+  // `globalThis`. On older Node the constant is `undefined`, which keeps the
+  // contextified default.
+  const context = vmCreateContext(vmConstants?.DONT_CONTEXTIFY);
 
   const g: typeof globalThis = runInContext('globalThis', context);
 
