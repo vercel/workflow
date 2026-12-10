@@ -311,6 +311,110 @@ describe.each(
     });
   }, 60_000);
 
+  it('arms the lock tick a World that runs them names, and marks its lock_created', async () => {
+    const store = new Map<string, LockKeyState>();
+    const holder = otherRun(store, 'ticked');
+    const { world, runId } = await setupOrchestratorRun(
+      holdAndRelease,
+      ['ticked'],
+      {
+        runSpecVersion: SPEC_VERSION_LOCKS,
+        lockStore: store,
+        lockTicks: { tickInMs: 7_000 },
+      },
+      engine
+    );
+    await deliverNext(world);
+    expect(world.lockCreatedRequests).toEqual([
+      expect.objectContaining({ key: 'ticked', lockTicks: true }),
+    ]);
+    // The queued answer named the tick: armed once, on this deployment's
+    // lock tick queue, for the first grid point at or after the World's time.
+    expect(world.lockTickSends).toEqual([
+      {
+        id: 'lt-ticked',
+        deploymentId: 'dpl_test',
+        idempotencyKey: `lock-tick:lt-ticked:${T0 + 10_000}`,
+        delaySeconds: 10,
+      },
+    ]);
+    // The call's own timer is armed as before, at the World's `retryAt`.
+    expect(dataOf(eventsOf(world, 'lock_created')[0])?.retryAt).toEqual(
+      expect.any(Date)
+    );
+
+    // A delivery that asks while the call still waits is refused with a
+    // 425 that names the tick too, and arms it again (the queue collapses
+    // the duplicate).
+    world.enqueue('__wkf_workflow_workflow', {
+      runId,
+      runSpecVersion: SPEC_VERSION_LOCKS,
+    });
+    await deliverNext(world);
+    expect(eventsOf(world, 'lock_acquired')).toHaveLength(0);
+    expect(world.lockTickSends).toHaveLength(2);
+    expect(world.lockTickSends[1]?.id).toBe('lt-ticked');
+
+    holder.release();
+    world.enqueue('__wkf_workflow_workflow', {
+      runId,
+      runSpecVersion: SPEC_VERSION_LOCKS,
+    });
+    await world.runOnClock();
+    expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+    // The flow route ran the tick message it was sent, on this deployment.
+    expect(world.lockTickRuns).toContainEqual({
+      id: 'lt-ticked',
+      deploymentId: 'dpl_test',
+    });
+  }, 60_000);
+
+  it('sends no lockTicks and arms nothing on a World without lock ticks', async () => {
+    const store = new Map<string, LockKeyState>();
+    const holder = otherRun(store, 'plain');
+    const { world } = await setupOrchestratorRun(
+      holdAndRelease,
+      ['plain'],
+      { runSpecVersion: SPEC_VERSION_LOCKS, lockStore: store },
+      engine
+    );
+    await deliverNext(world);
+    expect(world.lockCreatedRequests).toHaveLength(1);
+    expect(world.lockCreatedRequests[0]).not.toHaveProperty('lockTicks');
+    holder.release();
+    await world.runOnClock();
+    expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+    expect(world.lockTickSends).toEqual([]);
+  }, 60_000);
+
+  it('falls back to its own timer when the lock tick cannot be armed', async () => {
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const store = new Map<string, LockKeyState>();
+    const holder = otherRun(store, 'unarmed');
+    const { world } = await setupOrchestratorRun(
+      holdAndRelease,
+      ['unarmed'],
+      {
+        runSpecVersion: SPEC_VERSION_LOCKS,
+        lockStore: store,
+        lockTicks: { failArm: true },
+      },
+      engine
+    );
+    await deliverNext(world);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('Could not arm a lock tick'),
+      expect.objectContaining({ lockTickId: 'lt-unarmed' })
+    );
+    // The delivery went on: the call waits on its backstop, which finds
+    // the slot once the holder gives it back.
+    expect(eventsOf(world, 'lock_created')).toHaveLength(1);
+    holder.release();
+    await world.runOnClock();
+    expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+    warn.mockRestore();
+  }, 60_000);
+
   it('finds a slot nobody woke it for at its backstop', async () => {
     const store = new Map<string, LockKeyState>();
     const holder = otherRun(store, 'quiet');

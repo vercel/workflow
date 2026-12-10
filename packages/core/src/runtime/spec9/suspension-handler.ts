@@ -40,6 +40,7 @@ import {
 } from '../helpers.js';
 import { isWorldValidationFailure } from '../hook-creation.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import { worldRunsLockTicks } from '../lock-tick.js';
 import {
   isLockRefusal,
   isReleaseAfterRunEnded,
@@ -620,6 +621,9 @@ export async function handleSuspension({
                 concurrency: queueItem.concurrency,
                 leaseTtlMs: queueItem.leaseTtlMs,
                 ...(creatorMessageId !== undefined && { creatorMessageId }),
+                // The runtime arms the lock ticks this World names
+                // (`EventResult.lockTick`, through the delivery's writer).
+                ...(worldRunsLockTicks(world) && { lockTicks: true }),
               },
             },
             { requestId }

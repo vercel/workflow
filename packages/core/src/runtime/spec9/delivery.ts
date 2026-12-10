@@ -140,6 +140,7 @@ import {
   shouldRetryWithoutEventCursor,
   slotSnapshotParams,
 } from '../helpers.js';
+import { armLockTick } from '../lock-tick.js';
 import { isLockRefusal, publishLockHandoffWakes } from '../lock-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
 import {
@@ -809,6 +810,19 @@ async function runDelivery(
       pendingLockWakes.add(wake);
       waitUntil(wake);
       void wake.finally(() => pendingLockWakes.delete(wake));
+    };
+    // A waiting lock call's answer named the tick serving its queue: arm it
+    // on this deployment, best effort, before the delivery acknowledges
+    // (with the handoff wakes). The call's own timer is armed as usual, at
+    // the World's `retryAt`, which is then a long fallback.
+    created.onLockTick = (tick, correlationId) => {
+      const armed = armLockTick(world, tick, {
+        workflowRunId: runId,
+        correlationId,
+      });
+      pendingLockWakes.add(armed);
+      waitUntil(armed);
+      void armed.finally(() => pendingLockWakes.delete(armed));
     };
     return created;
   };
