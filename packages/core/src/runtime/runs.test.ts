@@ -1,16 +1,29 @@
 import {
   EntityConflictError,
   FatalError,
+  RetryableError,
+  START_HOOK_CANDIDATE_CANCELLED,
+  ThrottleError,
   WorkflowRunFailedError,
   WorkflowRunNotFoundError,
   WorkflowWorldError,
 } from '@workflow/errors';
 import { WORKFLOW_DESERIALIZE, WORKFLOW_SERIALIZE } from '@workflow/serde';
-import { type Event, SPEC_VERSION_CURRENT, type World } from '@workflow/world';
+import {
+  type Event,
+  SPEC_VERSION_CURRENT,
+  SPEC_VERSION_LEGACY,
+  SPEC_VERSION_MAX_SUPPORTED,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  type World,
+} from '@workflow/world';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // Mock version module to avoid missing generated file
-vi.mock('../version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('../version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 
 // Stub `start` so recreateRunFromExisting can be tested for the options it
 // forwards without exercising the full run-creation pipeline (serialization,
@@ -33,9 +46,13 @@ import {
   getSerializeStream,
   hydrateStepReturnValue,
 } from '../serialization.js';
+import { contextStorage, type StepContext } from '../step/context-storage.js';
 import { getReturnValuePollIntervalMs, Run } from './run.js';
 import {
+  cancelRun,
   cancelRuns,
+  deleteRuns,
+  pendingWakeUpWaits,
   recreateRunFromExisting,
   reenqueueRun,
   wakeUpRun,
@@ -109,6 +126,8 @@ describe('wakeUpRun', () => {
       runId: 'wrun_123',
       pagination: { sortOrder: 'asc' },
       resolveData: 'none',
+      // The run's own version, as the World's read hint.
+      specVersion: 2,
     });
     expect(world.queue).toHaveBeenCalled();
   });
@@ -164,7 +183,8 @@ describe('reenqueueRun', () => {
 
     expect(world.queue).toHaveBeenCalledWith(
       '__wkf_workflow_test-workflow',
-      { runId: 'wrun_123' },
+      // The routing hint is the run's own spec version.
+      { runId: 'wrun_123', runSpecVersion: 2 },
       expect.anything()
     );
   });
@@ -175,9 +195,184 @@ describe('reenqueueRun', () => {
 
     expect(world.queue).toHaveBeenCalledWith(
       '__eve_wkf_workflow_test-workflow',
-      { runId: 'wrun_123' },
+      // The routing hint is the run's own spec version.
+      { runId: 'wrun_123', runSpecVersion: 2 },
       expect.anything()
     );
+  });
+});
+
+describe('cancelRun of a run that does not exist', () => {
+  function missingRunWorld(
+    cancelAnswer: () => Promise<unknown>,
+    atomicStartHook = true
+  ) {
+    const world = createMockWorld();
+    if (atomicStartHook) {
+      (world as { capabilities?: unknown }).capabilities = {
+        atomicStartHook: { active: true },
+      };
+    }
+    vi.mocked(world.runs.get).mockRejectedValue(
+      new WorkflowRunNotFoundError('wrun_123')
+    );
+    vi.mocked(world.events.create).mockImplementation(
+      cancelAnswer as typeof world.events.create
+    );
+    return world;
+  }
+
+  it('still posts run_cancelled, at this SDK version, and succeeds for a fenced start Hook candidate', async () => {
+    const world = missingRunWorld(async () => {
+      throw new WorkflowWorldError('cancelled before it was created', {
+        status: 409,
+        code: START_HOOK_CANDIDATE_CANCELLED,
+      });
+    });
+
+    await cancelRun(world, 'wrun_123');
+
+    expect(vi.mocked(world.events.create).mock.calls[0][1]).toMatchObject({
+      eventType: 'run_cancelled',
+      specVersion: SPEC_VERSION_CURRENT,
+    });
+  });
+
+  it('posts nothing on a World without start Hooks', async () => {
+    const world = missingRunWorld(async () => undefined, false);
+
+    await expect(cancelRun(world, 'wrun_123')).rejects.toThrow(
+      /Failed to cancel run/
+    );
+    expect(world.events.create).not.toHaveBeenCalled();
+  });
+
+  it('throws a typed WorkflowRunNotFoundError when the World has no such run either', async () => {
+    const world = missingRunWorld(async () => {
+      throw new WorkflowRunNotFoundError('wrun_123');
+    });
+
+    const error = await cancelRun(world, 'wrun_123').catch((e: unknown) => e);
+    expect(WorkflowRunNotFoundError.is(error)).toBe(true);
+  });
+});
+
+// A run started by a newer SDK: this one cannot write that version's format,
+// so everything it writes to the run is capped at the highest it supports.
+const NEWER_THAN_THIS_SDK = SPEC_VERSION_MAX_SUPPORTED + 1;
+
+describe('writes to a run started by a newer SDK', () => {
+  const waitCreated: Event = {
+    eventId: 'evnt_0',
+    runId: 'wrun_123',
+    eventType: 'wait_created',
+    correlationId: 'wait_abc',
+    eventData: { resumeAt: new Date('2024-01-01T00:00:01.000Z') },
+    createdAt: new Date(),
+  };
+
+  it("caps cancelRun's run_cancelled at this SDK's version", async () => {
+    const world = createMockWorld({
+      run: { specVersion: NEWER_THAN_THIS_SDK },
+    });
+    await cancelRun(world, 'wrun_123');
+
+    expect(vi.mocked(world.events.create).mock.calls[0][1]).toMatchObject({
+      eventType: 'run_cancelled',
+      specVersion: SPEC_VERSION_MAX_SUPPORTED,
+    });
+  });
+
+  it("caps wakeUpRun's wake at this SDK's version, and leaves the wait to the orchestrator", async () => {
+    const world = createMockWorld({
+      run: { specVersion: NEWER_THAN_THIS_SDK },
+      events: [waitCreated],
+    });
+    await wakeUpRun(world, 'wrun_123');
+
+    // A single-orchestrator run's waits are completed in-band by its
+    // orchestrator: the wake names them instead.
+    expect(world.events.create).not.toHaveBeenCalled();
+    expect(vi.mocked(world.queue).mock.calls[0][1]).toMatchObject({
+      runId: 'wrun_123',
+      completeWaits: [waitCreated.correlationId],
+    });
+    // An ordinary orchestrator message: best-effort on a queue that
+    // coalesces it into a running delivery.
+    expect(vi.mocked(world.queue).mock.calls[0][2]).toEqual({
+      deploymentId: expect.any(String),
+      specVersion: SPEC_VERSION_MAX_SUPPORTED,
+    });
+  });
+
+  it("caps reenqueueRun's queue spec version at this SDK's", async () => {
+    const world = createMockWorld({
+      run: { specVersion: NEWER_THAN_THIS_SDK },
+    });
+    await reenqueueRun(world, 'wrun_123');
+
+    expect(vi.mocked(world.queue).mock.calls[0][2]).toMatchObject({
+      specVersion: SPEC_VERSION_MAX_SUPPORTED,
+    });
+  });
+
+  it('still treats a run with no recorded version as legacy', async () => {
+    const world = createMockWorld({ run: { specVersion: undefined } });
+    await reenqueueRun(world, 'wrun_123');
+    await cancelRun(world, 'wrun_123');
+
+    expect(vi.mocked(world.queue).mock.calls[0][2]).toMatchObject({
+      specVersion: SPEC_VERSION_LEGACY,
+    });
+    expect(vi.mocked(world.events.create).mock.calls[0][1]).toMatchObject({
+      specVersion: SPEC_VERSION_LEGACY,
+    });
+  });
+});
+
+describe('wakeUpRun pending-wake marks', () => {
+  const openWait = (runId: string, correlationId: string): Event =>
+    ({
+      eventId: `evnt_${correlationId}`,
+      runId,
+      eventType: 'wait_created',
+      correlationId,
+      eventData: { resumeAt: new Date(Date.now() + 3_600_000) },
+      createdAt: new Date(),
+    }) as Event;
+
+  function singleOrchestratorWorld(runId: string, events: Event[]) {
+    const world = createMockWorld({
+      run: { runId, specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR },
+      events,
+    });
+    return world;
+  }
+
+  it('leaves a sleep open to waitForSleep after a wake whose publish failed', async () => {
+    const runId = 'wrun_wake_publish_failed';
+    const world = singleOrchestratorWorld(runId, [openWait(runId, 'wait_a')]);
+    vi.mocked(world.queue).mockRejectedValueOnce(new Error('queue down'));
+
+    await expect(wakeUpRun(world, runId)).rejects.toThrow('queue down');
+
+    expect(world.events.create).not.toHaveBeenCalled();
+    expect(pendingWakeUpWaits(runId).has('wait_a')).toBe(false);
+  });
+
+  it('keeps the mark of an earlier published wake when a later one fails', async () => {
+    const runId = 'wrun_wake_earlier_mark';
+    const world = singleOrchestratorWorld(runId, [
+      openWait(runId, 'wait_a'),
+      openWait(runId, 'wait_b'),
+    ]);
+    await wakeUpRun(world, runId, { correlationIds: ['wait_a'] });
+    expect(pendingWakeUpWaits(runId).has('wait_a')).toBe(true);
+
+    vi.mocked(world.queue).mockRejectedValueOnce(new Error('queue down'));
+    await expect(wakeUpRun(world, runId)).rejects.toThrow('queue down');
+
+    expect([...pendingWakeUpWaits(runId)]).toEqual(['wait_a']);
   });
 });
 
@@ -203,6 +398,151 @@ describe('recreateRunFromExisting', () => {
         deploymentId: 'deploy_source',
       })
     );
+  });
+
+  it("never forwards the source run's start Hook", async () => {
+    // A re-run is a new run by intent; forwarding the reservation would make
+    // it a duplicate of the source and refuse it with HookConflictError.
+    const world = createMockWorld({
+      run: {
+        runId: 'wrun_source',
+        deploymentId: 'deploy_source',
+        startHook: { token: 'order:1' },
+      },
+    });
+    vi.mocked(start).mockResolvedValue({ runId: 'wrun_new' } as Run<unknown>);
+
+    await recreateRunFromExisting(world, 'wrun_source');
+
+    const opts = vi.mocked(start).mock.calls[0][2] as Record<string, unknown>;
+    expect(opts).not.toHaveProperty('hook');
+    expect(JSON.stringify(opts)).not.toContain('order:1');
+  });
+
+  it('pins the source run spec version for a replay on its own deployment', async () => {
+    const world = createMockWorld({
+      run: { deploymentId: 'deploy_source', specVersion: 6 },
+    });
+    vi.mocked(start).mockResolvedValue({ runId: 'wrun_new' } as Run<unknown>);
+
+    await recreateRunFromExisting(world, 'wrun_source', {
+      deploymentId: 'deploy_source',
+    });
+
+    expect(vi.mocked(start).mock.calls[0][2]).toMatchObject({
+      deploymentId: 'deploy_source',
+      specVersion: 6,
+    });
+  });
+
+  it('leaves the spec version to start() when the replay targets another deployment', async () => {
+    // The source run's version describes its own deployment, not the one
+    // the replay is redirected to; start() probes the target instead.
+    const world = createMockWorld({
+      run: { deploymentId: 'deploy_source', specVersion: 6 },
+    });
+    vi.mocked(start).mockResolvedValue({ runId: 'wrun_new' } as Run<unknown>);
+
+    await recreateRunFromExisting(world, 'wrun_source', {
+      deploymentId: 'deploy_other',
+    });
+
+    const opts = vi.mocked(start).mock.calls[0][2];
+    expect(opts).toMatchObject({ deploymentId: 'deploy_other' });
+    expect(opts?.specVersion).toBeUndefined();
+  });
+
+  it('still honours an explicit specVersion on a redirected replay', async () => {
+    const world = createMockWorld({
+      run: { deploymentId: 'deploy_source', specVersion: 6 },
+    });
+    vi.mocked(start).mockResolvedValue({ runId: 'wrun_new' } as Run<unknown>);
+
+    await recreateRunFromExisting(world, 'wrun_source', {
+      deploymentId: 'deploy_other',
+      specVersion: 7,
+    });
+
+    expect(vi.mocked(start).mock.calls[0][2]?.specVersion).toBe(7);
+  });
+
+  it("defaults the region to the source run's region", async () => {
+    const world = createMockWorld({ run: { runId: 'wrun_source' } });
+    const regionForRunId = vi.fn().mockReturnValue('cle1');
+    Object.assign(world, { regionForRunId });
+    vi.mocked(start).mockResolvedValue({ runId: 'wrun_new' } as Run<unknown>);
+
+    await recreateRunFromExisting(world, 'wrun_source');
+
+    expect(regionForRunId).toHaveBeenCalledWith('wrun_source');
+    expect(vi.mocked(start).mock.calls[0][2]?.region).toBe('cle1');
+  });
+
+  it('prefers an explicit region over the source run region', async () => {
+    const world = createMockWorld();
+    Object.assign(world, { regionForRunId: vi.fn().mockReturnValue('cle1') });
+    vi.mocked(start).mockResolvedValue({ runId: 'wrun_new' } as Run<unknown>);
+
+    await recreateRunFromExisting(world, 'wrun_source', { region: 'fra1' });
+
+    expect(vi.mocked(start).mock.calls[0][2]?.region).toBe('fra1');
+  });
+
+  it("leaves the region to start() when the world can't derive one", async () => {
+    const world = createMockWorld();
+    vi.mocked(start).mockResolvedValue({ runId: 'wrun_new' } as Run<unknown>);
+
+    await recreateRunFromExisting(world, 'wrun_source');
+
+    expect(vi.mocked(start).mock.calls[0][2]).not.toHaveProperty('region');
+  });
+
+  it('keeps a world-vercel run in its own region rather than the caller region', async () => {
+    // The observability dashboard replays runs from whatever region its own
+    // function runs in. Without this, a replay was tagged (and its data
+    // stored) in that region instead of the original run's.
+    const { createRunId, regionForRunId } = await import(
+      '@workflow/world-vercel'
+    );
+    vi.stubEnv('VERCEL_REGION', 'sfo1');
+    try {
+      const sourceRunId = `wrun_${createRunId({ region: 'cle1' })}`;
+      const world = createMockWorld({ run: { runId: sourceRunId } });
+      Object.assign(world, { regionForRunId });
+      vi.mocked(start).mockResolvedValue({
+        runId: 'wrun_new',
+      } as Run<unknown>);
+
+      await recreateRunFromExisting(world, sourceRunId);
+
+      expect(vi.mocked(start).mock.calls[0][2]?.region).toBe('cle1');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('refuses a dynamic run rather than creating one with no code behind it', async () => {
+    // Starting by name alone would create a run carrying the dynamic
+    // workflow id and none of the stored code, which no delivery could run.
+    const world = createMockWorld({
+      run: {
+        runId: 'wrun_dynamic',
+        workflowName: 'workflow//dynamic/abc123//workflow',
+        executionContext: {
+          dynamicWorkflow: {
+            version: 1,
+            sourceHash: 'abc123',
+            exportName: 'workflow',
+            steps: {},
+          },
+        },
+      },
+    });
+
+    await expect(
+      recreateRunFromExisting(world, 'wrun_dynamic')
+    ).rejects.toThrow(/dynamic workflow run; re-running it is not supported/);
+    expect(start).not.toHaveBeenCalled();
   });
 });
 
@@ -932,5 +1272,305 @@ describe('cancelRuns', () => {
     const world = { runs: {}, events: {} } as unknown as World;
     const runIds = Array.from({ length: 501 }, (_, i) => `wrun_${i}`);
     await expect(cancelRuns(world, runIds)).rejects.toThrow(/at most 500/i);
+  });
+});
+
+describe('deleteRuns', () => {
+  const emptySummary = {
+    requested: 0,
+    deleted: 0,
+    alreadyDeleted: 0,
+    skipped: 0,
+    notCreated: 0,
+    notFound: 0,
+    failed: 0,
+  };
+  const summary = { ...emptySummary, requested: 2, deleted: 1, skipped: 1 };
+  const results = [
+    { runId: 'a', outcome: 'deleted' },
+    {
+      runId: 'b',
+      outcome: 'skipped',
+      reason: 'run_not_terminal',
+      status: 'running',
+    },
+  ];
+  const retryableFailure = {
+    summary: { ...emptySummary, requested: 2, deleted: 1, failed: 1 },
+    results: [
+      { runId: 'a', outcome: 'deleted' },
+      {
+        runId: 'b',
+        outcome: 'failed',
+        code: 'internal_error',
+        retryable: true,
+      },
+    ],
+  };
+
+  /** Runs `fn` as if inside a step body. */
+  function inStep<T>(fn: () => Promise<T>): Promise<T> {
+    return contextStorage.run({} as StepContext, fn);
+  }
+
+  it('delegates the whole batch to world.runs.deleteDataMany once, and writes no event', async () => {
+    const deleteDataMany = vi.fn().mockResolvedValue({ summary, results });
+    const world = {
+      runs: { get: vi.fn(), deleteDataMany },
+      events: { create: vi.fn() },
+    } as unknown as World;
+
+    const result = await deleteRuns(world, ['a', 'b']);
+
+    expect(deleteDataMany).toHaveBeenCalledTimes(1);
+    expect(deleteDataMany).toHaveBeenCalledWith({ runIds: ['a', 'b'] });
+    // Deleting never cancels: an unfinished run is the World's to skip.
+    expect(world.events.create).not.toHaveBeenCalled();
+    expect(result).toEqual({ summary, results });
+  });
+
+  it('answers results in request order', async () => {
+    const deleteDataMany = vi
+      .fn()
+      .mockResolvedValue({ summary, results: [...results].reverse() });
+    const world = { runs: { deleteDataMany } } as unknown as World;
+
+    const result = await deleteRuns(world, ['a', 'b']);
+    expect(result.results.map((r) => r.runId)).toEqual(['a', 'b']);
+  });
+
+  it.each([
+    ['no result', []],
+    ['a result for a different run', [{ runId: 'other', outcome: 'deleted' }]],
+    [
+      'two results for the run',
+      [
+        { runId: 'a', outcome: 'deleted' },
+        { runId: 'a', outcome: 'deleted' },
+      ],
+    ],
+  ])('throws when the World answers %s', async (_, answered) => {
+    const deleteDataMany = vi.fn().mockResolvedValue({
+      summary: { ...emptySummary, requested: 1 },
+      results: answered,
+    });
+    const world = { runs: { deleteDataMany } } as unknown as World;
+
+    await expect(deleteRuns(world, ['a'])).rejects.toThrow(
+      /The World did not answer the deletion of the data of run a/
+    );
+  });
+
+  it('throws when the World cannot delete run data, rather than reporting success', async () => {
+    const world = {
+      runs: { get: vi.fn() },
+      events: { create: vi.fn() },
+    } as unknown as World;
+
+    const error = await deleteRuns(world, ['a']).catch((cause) => cause);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(
+      'The configured World does not support deleting run data.'
+    );
+    // Fatal, so `Run.delete()` (a step) fails at once instead of retrying.
+    expect(FatalError.is(error)).toBe(true);
+  });
+
+  it('rejects an empty, duplicated, or oversized list before calling the World', async () => {
+    const deleteDataMany = vi.fn();
+    const world = { runs: { deleteDataMany } } as unknown as World;
+
+    await expect(deleteRuns(world, [])).rejects.toSatisfy(
+      (error: unknown) =>
+        FatalError.is(error) && /at least one run ID/.test(error.message)
+    );
+    await expect(deleteRuns(world, ['a', 'a'])).rejects.toThrow(
+      'unique run IDs'
+    );
+    await expect(
+      deleteRuns(
+        world,
+        Array.from({ length: 101 }, (_, index) => `wrun_${index}`)
+      )
+    ).rejects.toThrow('at most 100 run IDs');
+    expect(deleteDataMany).not.toHaveBeenCalled();
+  });
+
+  it('returns retryable failures outside a step', async () => {
+    const deleteDataMany = vi.fn().mockResolvedValue(retryableFailure);
+    const world = { runs: { deleteDataMany } } as unknown as World;
+
+    await expect(deleteRuns(world, ['a', 'b'])).resolves.toEqual(
+      retryableFailure
+    );
+  });
+
+  /** A World answering each request per run, with `outcomeFor(runId, call)`. */
+  function worldAnswering(
+    outcomeFor: (runId: string, call: number) => Record<string, unknown>
+  ) {
+    let call = 0;
+    const deleteDataMany = vi.fn(async ({ runIds }: { runIds: string[] }) => {
+      call++;
+      return {
+        summary: { ...emptySummary, requested: runIds.length },
+        results: runIds.map((runId) => ({ runId, ...outcomeFor(runId, call) })),
+      };
+    });
+    return {
+      world: { runs: { deleteDataMany } } as unknown as World,
+      deleteDataMany,
+    };
+  }
+  const failedRetryably = {
+    outcome: 'failed',
+    code: 'internal_error',
+    retryable: true,
+  };
+
+  it('re-sends only the retryably failed runs once inside a step, and answers their new outcome', async () => {
+    const { world, deleteDataMany } = worldAnswering((runId, call) =>
+      runId === 'b' && call === 1 ? failedRetryably : { outcome: 'deleted' }
+    );
+
+    const result = await inStep(() => deleteRuns(world, ['a', 'b']));
+
+    expect(deleteDataMany.mock.calls.map(([r]) => r.runIds)).toEqual([
+      ['a', 'b'],
+      ['b'],
+    ]);
+    expect(result).toEqual({
+      summary: { ...emptySummary, requested: 2, deleted: 2 },
+      results: [
+        { runId: 'a', outcome: 'deleted' },
+        { runId: 'b', outcome: 'deleted' },
+      ],
+    });
+  });
+
+  it('throws RetryableError, 10 seconds out, when a run still fails inside a step', async () => {
+    const { world, deleteDataMany } = worldAnswering((runId) =>
+      runId === 'b' ? failedRetryably : { outcome: 'deleted' }
+    );
+
+    const before = Date.now();
+    const error = await inStep(() => deleteRuns(world, ['a', 'b'])).catch(
+      (cause) => cause
+    );
+    expect(RetryableError.is(error)).toBe(true);
+    expect((error as Error).message).toContain('run b failed (internal_error)');
+    expect(deleteDataMany).toHaveBeenCalledTimes(2);
+    const delayMs = (error as RetryableError).retryAfter.getTime() - before;
+    expect(delayMs).toBeGreaterThanOrEqual(10_000);
+    expect(delayMs).toBeLessThan(12_000);
+  });
+
+  it('returns a non-retryable failure inside a step', async () => {
+    const answer = {
+      summary: { ...emptySummary, requested: 1, failed: 1 },
+      results: [
+        { runId: 'a', outcome: 'failed', code: 'forbidden', retryable: false },
+      ],
+    };
+    const deleteDataMany = vi.fn().mockResolvedValue(answer);
+    const world = { runs: { deleteDataMany } } as unknown as World;
+
+    await expect(inStep(() => deleteRuns(world, ['a']))).resolves.toEqual(
+      answer
+    );
+  });
+
+  it("turns a rate limit inside a step into RetryableError honouring the World's retryAfter", async () => {
+    const deleteDataMany = vi
+      .fn()
+      .mockRejectedValue(new ThrottleError('429', { retryAfter: 30 }));
+    const world = { runs: { deleteDataMany } } as unknown as World;
+
+    const before = Date.now();
+    const error = await inStep(() => deleteRuns(world, ['a'])).catch(
+      (cause) => cause
+    );
+    expect(RetryableError.is(error)).toBe(true);
+    const delayMs = (error as RetryableError).retryAfter.getTime() - before;
+    expect(delayMs).toBeGreaterThanOrEqual(30_000);
+    expect(delayMs).toBeLessThan(31_000);
+  });
+
+  it('waits 10 seconds after a rate limit inside a step when the World gives no retryAfter', async () => {
+    const deleteDataMany = vi.fn().mockRejectedValue(new ThrottleError('429'));
+    const world = { runs: { deleteDataMany } } as unknown as World;
+
+    const before = Date.now();
+    const error = await inStep(() => deleteRuns(world, ['a'])).catch(
+      (cause) => cause
+    );
+    expect(RetryableError.is(error)).toBe(true);
+    const delayMs = (error as RetryableError).retryAfter.getTime() - before;
+    expect(delayMs).toBeGreaterThanOrEqual(10_000);
+    expect(delayMs).toBeLessThan(11_000);
+  });
+
+  it('rethrows a rate limit outside a step as the ThrottleError', async () => {
+    const throttle = new ThrottleError('429', { retryAfter: 30 });
+    const deleteDataMany = vi.fn().mockRejectedValue(throttle);
+    const world = { runs: { deleteDataMany } } as unknown as World;
+
+    await expect(deleteRuns(world, ['a'])).rejects.toBe(throttle);
+  });
+});
+
+describe('Run.delete', () => {
+  afterEach(() => {
+    setWorld(undefined as unknown as World);
+  });
+
+  function worldAnswering(results: unknown[]) {
+    const deleteDataMany = vi.fn().mockResolvedValue({
+      summary: {
+        requested: 1,
+        deleted: 0,
+        alreadyDeleted: 0,
+        skipped: 0,
+        notCreated: 0,
+        notFound: 0,
+        failed: 0,
+      },
+      results,
+    });
+    const world = createMockWorld();
+    Object.assign(world.runs, { deleteDataMany });
+    setWorld(world);
+    return deleteDataMany;
+  }
+
+  it("deletes the run's data through the World and answers its outcome", async () => {
+    const deleteDataMany = worldAnswering([
+      {
+        runId: 'wrun_123',
+        outcome: 'skipped',
+        reason: 'run_not_terminal',
+        status: 'running',
+      },
+    ]);
+
+    await expect(new Run('wrun_123').delete()).resolves.toEqual({
+      runId: 'wrun_123',
+      outcome: 'skipped',
+      reason: 'run_not_terminal',
+      status: 'running',
+    });
+    expect(deleteDataMany).toHaveBeenCalledWith({ runIds: ['wrun_123'] });
+  });
+
+  it('throws when the World answers no result, or one for another run', async () => {
+    worldAnswering([]);
+    await expect(new Run('wrun_123').delete()).rejects.toThrow(
+      /did not answer the deletion of the data of run wrun_123/
+    );
+
+    worldAnswering([{ runId: 'wrun_other', outcome: 'deleted' }]);
+    await expect(new Run('wrun_123').delete()).rejects.toThrow(
+      /did not answer the deletion of the data of run wrun_123/
+    );
   });
 });

@@ -2,41 +2,47 @@
 title: CLI and Web UI
 description: CLI flags and environment variables for inspecting local, Postgres, and Vercel Workflow runs.
 type: reference
-summary: Configure workflow inspect, workflow cancel, workflow web, workflow health, and observability tooling.
+summary: Configure workflow inspect, workflow cancel, workflow delete, workflow web, workflow health, workflow migrate, and observability tooling.
 related:
   - /docs/observability
   - /docs/configuration/worlds
 ---
 
+The Workflow CLI is installed with the `workflow` package as `workflow` (alias `wf`). It is also installed as `vercel-workflow`, so in a project that depends on `workflow`, Vercel CLI runs it as `vercel workflow` (or `vc workflow`) — for example, `vc workflow inspect runs`. Vercel CLI runs the copy in your project's `node_modules`, so the commands always match the version of the SDK you deploy. Run this way, the CLI targets the Vercel backend unless `--backend` or `WORKFLOW_TARGET_WORLD` says otherwise, and it reaches the Vercel API through Vercel CLI, which authenticates the requests with whatever Vercel CLI is logged in with (`vc login`, `--token`, or `VERCEL_TOKEN`). An explicit `--authToken` is used as given instead.
+
 The Workflow CLI uses flags first, then environment variables, then defaults or local inference.
 
-Vercel project and auth settings can often be inferred from `.vercel/project.json` and your Vercel CLI login.
+Vercel project and auth settings can often be inferred from `.vercel/project.json` and your Vercel CLI login. In a monorepo, the CLI uses the nearest `.vercel/project.json` before the repository's `.vercel/repo.json`.
+
+Whichever way they are resolved, the CLI ends up building a Vercel World from an auth token plus a project ID, team ID, and environment — the same four values any external client needs. Set them explicitly when there is no interactive `vercel login` to infer from, or when writing your own script instead of using the CLI; see [Connecting from outside a deployment](/worlds/vercel#connecting-from-outside-a-deployment).
 
 ## Target backend
 
 ### `--backend` / `-b`
 
 - Environment variable: `WORKFLOW_TARGET_WORLD`
-- Default: `local`
+- Default: `local`, or `vercel` when run as `vercel workflow`
 - Backend to inspect: `local`, `vercel`, or a World package.
 
 ### `--authToken` / `-a`
 
 - Environment variable: `WORKFLOW_VERCEL_AUTH_TOKEN`
-- Default: Vercel CLI login
+- Default: Vercel CLI login (under `vercel workflow`, Vercel CLI authenticates the requests itself)
 - Vercel token for `--backend vercel`.
 
 ### `--project`
 
 - Environment variable: `WORKFLOW_VERCEL_PROJECT`
 - Default: inferred when possible
-- Vercel project ID for `--backend vercel`.
+- Vercel project ID or slug for `--backend vercel`.
+- Takes precedence over the project in the `.vercel` link. When `--project` names a different project, pass `--team` too, or the CLI uses the linked team and logs a warning.
 
 ### `--team`
 
 - Environment variable: `WORKFLOW_VERCEL_TEAM`
 - Default: inferred when possible
 - Vercel team ID for `--backend vercel`.
+- Takes precedence over the team in the `.vercel` link.
 
 ### `WORKFLOW_VERCEL_PROJECT_NAME`
 
@@ -49,7 +55,7 @@ Vercel project and auth settings can often be inferred from `.vercel/project.jso
 - Environment variable: `WORKFLOW_VERCEL_ENV`
 - Default: `production`
 - Vercel environment for `--backend vercel`.
-- Accepts `production` or `preview`.
+- Accepts `production` or `preview`; any other value, including one set through `WORKFLOW_VERCEL_ENV`, is rejected. To reach a custom environment, configure the World programmatically with the environment's slug instead; see [Connecting from outside a deployment](/worlds/vercel#connecting-from-outside-a-deployment).
 
 ## Web UI
 
@@ -64,6 +70,24 @@ Vercel project and auth settings can often be inferred from `.vercel/project.jso
 - Environment variable: `WORKFLOW_WEB_PORT`
 - Default: `3456`
 - Port for the local web UI server.
+
+### `--webAllowedHosts`
+
+- Environment variable: `WORKFLOW_WEB_ALLOWED_HOSTS`
+- Default: none
+- Comma-separated host names the local web UI accepts in the `Host` header, in addition to `localhost`, `*.localhost`, and IP addresses, which are always accepted. An entry starting with a dot (`.example.com`) matches the domain and all of its subdomains; `*` accepts any host name. Requests under any other host name are rejected with `403`, which protects the UI from DNS rebinding by web pages you visit. Set this alongside `WORKFLOW_WEB_AUTH` when you reach the UI under a domain name, for example behind a reverse proxy or through a hostname on your network.
+
+### `WORKFLOW_WEB_BASENAME`
+
+- CLI flag: none
+- Default: `/`
+- Mount path for the standalone web UI server (`@workflow/web/server`), such as `/workflows`, when a reverse proxy forwards a path prefix without rewriting it.
+
+### Web UI authentication
+
+- Environment variables: `WORKFLOW_WEB_AUTH`, `WORKFLOW_WEB_AUTH_*`, `WORKFLOW_WEB_READ_ONLY`
+- Default: loopback clients only
+- The local web UI server serves clients on the same machine only, unless `WORKFLOW_WEB_AUTH` is `jwt`, `oidc` or `none`. See [Self-hosting the web UI](/worlds/self-hosted-web-ui) for every setting.
 
 ### `--noBrowser`
 
@@ -107,7 +131,7 @@ Vercel project and auth settings can often be inferred from `.vercel/project.jso
 
 - Environment variable: none
 - Default: unset
-- Pagination cursor for list commands.
+- Pagination cursor for list commands. A `workflow inspect` listing that stops with more rows prints the next page's cursor: in its `--json` page object for `runs`, `hooks`, and `attributes`, and on stderr for `steps`, `events`, and `sleeps`, whose `--json` output is an array.
 
 ### `--interactive` / `-i`
 
@@ -125,12 +149,20 @@ per flag.
 - Command: `workflow inspect`
 - Default: unset
 - Scopes the listing to one run. Required for `steps`, `events`, and `sleeps`; optional for `hooks`. Must be a run ID: `wrun_` followed by a 26-character ULID.
+- Also required to read one step, event, or stream, as in `workflow inspect step <step-id> --runId=<run-id>`: their IDs and names are scoped to their run.
 
 ### `--limit` (inspect)
 
 - Command: `workflow inspect`
 - Default: `20`
-- Must be an integer between 1 and 100, the smallest page any inspect listing accepts. Larger pages are reachable by paging: pass `--cursor`, or `--interactive` to walk them.
+- Must be an integer between 1 and 100, the smallest page any inspect listing accepts. Larger pages are reachable by paging: pass `--cursor`, `--all` to read every page, or `--interactive` to walk them.
+
+### `--all`
+
+- Command: `workflow inspect steps`, `workflow inspect events`, `workflow inspect sleeps`
+- Default: disabled
+- Follows cursors to the last page and prints every row: one table, or with `--json` one array. `--limit` sets the size of each page it fetches and `--cursor` where it starts.
+- Cannot be combined with `--interactive`, an ID, or `--url`/`--web`. The `runs`, `hooks`, and `attributes` listings take `--cursor` instead: their `--json` output carries it.
 
 ### `--stepId` / `-s`
 
@@ -146,11 +178,12 @@ per flag.
 
 ### `--attribute`
 
-- Command: `workflow inspect runs`
+- Command: `workflow inspect runs`, `workflow cancel`
 - Default: unset
 - Filters runs to those whose [attributes](/docs/observability/attributes) match every `key=value` pair given. Repeatable up to 8 times, and splits on the first `=` so a value may contain one.
-- Requires a backend with the analytics read path; ignored with a warning otherwise.
-- Cannot be combined with `--url` or `--web`, which hand off to the dashboard, or with `--withData`, which reads payloads from storage. Storage carries no attribute index.
+- Requires a backend with the analytics read path. `workflow inspect runs` ignores it with a warning otherwise; `workflow cancel` fails without cancelling anything, since dropping the filter would cancel runs you didn't select.
+- With `workflow cancel`, it narrows a [bulk cancel](#bulk-cancel) and combines with `--status` and `--workflowName`, such as `workflow cancel --attribute campaignRunId=cmp_123`. It matches the analytics index, which can trail execution, so a run started moments ago may not be listed yet and a batch you just cancelled can briefly reappear as already cancelled; wait a few seconds before running the command again for the next batch. It cannot be combined with a run ID.
+- With `workflow inspect runs`, cannot be combined with `--url` or `--web`, which hand off to the dashboard, or with `--withData`, which reads payloads from storage. Storage carries no attribute index.
 - Use `workflow inspect attributes` to discover which keys exist.
 
 ### `--since` / `--until`
@@ -172,9 +205,18 @@ per flag.
 - Default: disabled
 - Decrypts encrypted values. Triggers an audit-logged key retrieval.
 
+### `--usage`
+
+- Command: `workflow inspect run <run-id>`
+- Default: disabled
+- Prints the run's [usage](/docs/observability/usage) instead of the run: its events by type, and its storage. With `--json`, prints the same numbers as JSON.
+- Only the Local World counts usage; on other backends the command fails rather than printing the run.
+- Cannot be combined with `--url`/`--web`, `--withData`, or `--decrypt`.
+- Prints in color only to a terminal; output is plain text when piped, with `NO_COLOR` set, or with `TERM=dumb`.
+
 ## Bulk cancel
 
-`workflow cancel <run-id>` cancels one run. Given a filter instead, it bulk-cancels a batch; bulk mode requires `--status` or `--workflowName`.
+`workflow cancel <run-id>` cancels one run. Given a filter instead, it bulk-cancels a batch; bulk mode requires `--status`, `--workflowName`, or [`--attribute`](#--attribute).
 
 ### `--status`
 
@@ -187,8 +229,8 @@ per flag.
 
 - Command: `workflow cancel`
 - Default: unset
-- Restricts the batch to one workflow. Expects the generated workflow ID from `workflow inspect runs`, not the short function name.
-- Also filters `workflow inspect runs` and `workflow inspect attributes`.
+- Restricts the batch to one workflow. Expects the generated workflow ID from `workflow inspect runs --json`, not the short function name.
+- Also filters `workflow inspect runs` and `workflow inspect attributes`. These also accept the short name the runs table shows, such as `processOrder`: it is looked up among the workflows of the 500 most recent runs (in the `--since` window when given) and replaced by the full name. A short name that more than one of those workflows share is rejected with the candidates, and one that none of them has is used as given.
 
 ### `--limit` (cancel)
 
@@ -198,9 +240,66 @@ per flag.
 
 ### `--confirm` / `-y`
 
-- Command: `workflow cancel`
+- Command: `workflow cancel`, `workflow delete`
 - Default: disabled
 - Skips the interactive confirmation prompt.
+
+## Delete
+
+`workflow delete <runId>...` deletes the stored data of finished runs: their inputs, outputs and errors, their steps' and events' payloads, their hook payloads, and their stream contents. Metadata is not deleted: the runs, steps, events and hooks stay listed with their IDs, names, statuses, timestamps and attributes, and only the payloads read back as expired. This cannot be undone, so the command asks for confirmation unless you pass [`--confirm` / `-y`](#--confirm---y), and aborts without a terminal to ask on. The local [Web UI](#web-ui) doesn't offer it. For runs on Vercel, you can also delete run data from the [Vercel dashboard](https://vercel.com/docs/workflows/retention#delete-the-data-of-finished-runs).
+
+```bash
+pnpx workflow delete <runId>
+```
+
+Pass several run IDs to delete the data of several runs, and [`--backend`](#--backend---b) to pick the World, such as `--backend vercel`. To delete many runs, pass `-` to read the run IDs from stdin, one per line or separated by whitespace. Reading from stdin requires `-y`.
+
+```bash
+cat run-ids.txt | pnpx workflow delete - -y --strict
+```
+
+- Only finished runs have their data deleted. A run that hasn't finished is reported as skipped and keeps running; cancel it first to delete its data now.
+- Run IDs are sent in batches of 100, the most the World accepts in one request.
+- A run that fails with a retryable error is retried, as is a rate-limited request, up to four attempts in all, after the delay the World asks for when it gives one.
+- The command prints a line for each run that was skipped, not found, or failed, then a summary. The summary counts runs that were cancelled before they were created (`not_created`) as deleted. With `--json`, it prints the per-run results instead, which keep them separate.
+- It exits with `1` when a run still failed after its retries, and `0` otherwise, including when runs were skipped or not found. Running it again is safe: runs already handled are reported as already deleted.
+- The configured World must support deleting run data; see [Data retention](/docs/observability/retention#deleting-a-finished-runs-data).
+
+### `--strict`
+
+- Command: `workflow delete`
+- Default: disabled
+- Exits with `1` unless the data of every run is gone: also when a run isn't found (a mistyped ID, or a run from another project) or hasn't finished. Use it in scripts that must delete every run they name.
+
+## Migrate from Inngest
+
+`workflow migrate inngest [paths...]` rewrites Inngest functions as Workflow SDK code in place: each `createFunction()` becomes a `"use workflow"` function, and each `step.run()` closure becomes a `"use step"` function whose parameters are the variables the closure captured. It prints every step it lifted with its captured variables, and marks what needs a decision with `TODO(workflow-migrate)` comments. See [Migrating from Inngest](/docs/comparisons/workflow-sdk-vs-inngest#run-the-codemod) for what it changes.
+
+Without paths, it migrates the files of the project's `tsconfig.json` (its `include` and `exclude`), plus JavaScript files outside `node_modules` and the build output directories. It parses them with the project's own `typescript` package, so install it as a dev dependency first, or run `npx -p typescript -p workflow workflow migrate inngest`. It refuses to overwrite files with uncommitted changes, and leaves a file unchanged if its migrated code does not parse.
+
+### `--dry-run`
+
+- Command: `workflow migrate`
+- Default: disabled
+- Prints what would change without writing any files.
+
+### `--report`
+
+- Command: `workflow migrate`
+- Default: unset
+- Writes a Markdown report to this file: each lifted step with its captured variables, each TODO, and every `inngest.send()` and `serve()` call in the project with the `start()` or `resumeHook()` call that replaces it.
+
+### `--tsconfig`
+
+- Command: `workflow migrate`
+- Default: the nearest `tsconfig.json`
+- The tsconfig to read the files and compiler options from.
+
+### `--force`
+
+- Command: `workflow migrate`
+- Default: disabled
+- Writes files even if they have uncommitted changes.
 
 ## Health checks
 
@@ -211,6 +310,14 @@ per flag.
 - Default: `3000` when neither env var is set
 - Local server port for health checks.
 - The flag writes `WORKFLOW_LOCAL_BASE_URL`.
+
+### `--base-path`
+
+- Command: `workflow health`
+- Environment variable: none
+- Default: unset, so the check targets `/.well-known/workflow/v1/flow` at the server root
+- Path the workflow routes are served under on the local server: Next.js' `basePath` followed by [`workflows.experimentalRoutePrefix`](/docs/api-reference/workflow-next/with-workflow#workflow-route-prefix). For example, `--base-path /v2/dashboard` checks `/v2/dashboard/.well-known/workflow/v1/flow`.
+- Appended to the URL from `--port`, `WORKFLOW_LOCAL_BASE_URL` or `PORT`.
 
 ## Verbose logging and updates
 
@@ -239,3 +346,4 @@ per flag.
 - CLI flag: none
 - Default: inferred
 - Explicit path to the workflow manifest for the web UI.
+- Inferred from `app/`, `src/app/` and `.well-known/` at the project root first, then from a manifest generated below a [route prefix](/docs/api-reference/workflow-next/with-workflow#workflow-route-prefix), such as `app/dashboard/.well-known/workflow/v1/manifest.json`. Set it when more than one prefixed manifest exists.

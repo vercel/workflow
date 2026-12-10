@@ -8,15 +8,16 @@ prerequisites:
 related:
   - /docs/observability
   - /worlds/vercel
+  - /worlds/postgres-encryption
 ---
 
 <Callout>
-Workflow SDK automatically encrypts user data in the event log without requiring code changes. To start using workflows, see the [getting started](/docs/getting-started) guide for your framework.
+On a World that supports encryption, such as the [Vercel World](/worlds/vercel), Workflow SDK encrypts user data in the event log without code changes. To encrypt data stored by the Postgres World, see [Encrypting Postgres World data](/worlds/postgres-encryption).
 </Callout>
 
 Workflow SDK supports automatic end-to-end encryption of all user data before writing it to the event log. When a `World` implementation provides encryption support, you can pass sensitive data, such as API keys, tokens, or user credentials, as workflow inputs, step arguments, and return values. The storage backend only sees ciphertext.
 
-Encryption support varies by `World` implementation. See the [Worlds](/worlds) page to check which Worlds support this feature. `World` implementations opt into encryption by providing a `getEncryptionKeyForRun()` method. The core runtime uses it automatically when present.
+Encryption support varies by `World` implementation. See the [Worlds](/worlds) page to check which Worlds support this feature. `World` implementations opt into encryption by providing a `getEncryptionKeyForRun()` method, which the core runtime uses automatically when present (see [Custom World implementations](#custom-world-implementations)).
 
 ## What is encrypted
 
@@ -29,20 +30,42 @@ All user data flowing through the event log is encrypted:
 - **Hook metadata**: Data attached when creating a hook
 - **Hook payloads**: Data received by hooks and webhooks
 - **Stream data**: Each frame in a `ReadableStream` or `WritableStream`
+- **Errors**: Values thrown by workflows and steps
 
-Metadata such as workflow names, step names, entity IDs, timestamps, and lifecycle states are **not** encrypted. This allows the observability tools to display run structure and timelines without requiring decryption.
+Metadata stays plaintext, so the storage backend and the observability tools can display run structure and timelines without a key:
+
+- Workflow and step names, and run, step, hook and event IDs
+- Lifecycle states, error codes and timestamps
+- The run's deployment ID and execution context
+- Hook tokens
+- Run [attributes](/docs/observability/attributes)
+- The run's public key (see [Writes from other processes](#writes-from-other-processes))
+
+## What encryption protects against
+
+Encryption protects payloads against anyone who can read the storage backend but doesn't hold the key, such as someone with a leaked database credential, a backup, or a snapshot. Encryption doesn't protect against:
+
+- **Anyone who holds the key.** Every process that runs your workflows needs the key, and so do the web UI and the CLI if they decrypt.
+- **Someone who can write to the storage backend.** The runtime reads plaintext payloads in an encrypted run, because each payload carries a format prefix and runs created before a World enabled encryption stay plaintext. Anyone can also seal a payload to a run's public key. A storage writer can therefore insert inputs that the workflow reads. Encryption provides confidentiality, not integrity against storage writers.
+- **Hook token use.** Hook tokens are plaintext, so a storage reader who can reach your application can resume a hook by its token, for example through a [`createWebhook()`](/docs/api-reference/workflow/create-webhook) URL.
 
 ## How it works
 
 ### Compression
 
-Payloads are compressed before encryption. A format prefix on the stored value records the compression codec (gzip, with zstd support in the format), and the inner payload keeps its own serialization format prefix after decompression. Repetitive payloads compress heavily. AI token streams average around 80% smaller, reducing storage and network transfer. Like encryption, compression is automatic and requires no code changes.
+Payloads are compressed before encryption. A format prefix on the stored value records the compression codec, and the inner payload keeps its own serialization format prefix after decompression. Repetitive payloads compress heavily. AI token streams average around 80% smaller, reducing storage and network transfer. Like encryption, compression is automatic and requires no code changes.
+
+The codec is zstd when both the writer and the run's deployment run Node.js 22.15+ (or 23.8+), and gzip otherwise. Runs started on an older Node.js version stay readable after you upgrade the project's Node.js version. To force a codec, set [`WORKFLOW_COMPRESSION_CODEC`](/docs/configuration/runtime-tuning#workflow_compression_codec).
 
 ### Key management
 
 Each workflow run is encrypted with its own unique key, provided by the `World` implementation via `getEncryptionKeyForRun()`. How the key is generated and stored is up to the `World`.
 
 For example, the [Vercel World](/worlds/vercel) provides unique keys per run and execution environment, ensuring that a given run can only decrypt data from that run itself.
+
+### Writes from other processes
+
+The runtime derives an X25519 keypair from each run's key and stores the public key on the run. A process that writes into a run it doesn't hold the key for, such as a `resumeHook()` call from another deployment, seals the payload to that public key. The run can read the sealed payload, and the writer can't read anything from the run.
 
 ### Encryption algorithm
 
@@ -97,13 +120,19 @@ getEncryptionKeyForRun?(
 ): Promise<Uint8Array | undefined>;
 ```
 
-Use `getEncryptionKeyForRun(run)` when the run entity already exists. Use `getEncryptionKeyForRun(runId, context?)` in runtime paths like `start()` where the run has not been created yet but the world may still need context such as `deploymentId`.
+Use `getEncryptionKeyForRun(run)` when the runtime already holds the run entity. Use `getEncryptionKeyForRun(runId, context?)` everywhere else: in paths like `start()` where the run does not exist yet, and in paths that have a run id but no reason to load the run's payloads, such as resolving the key for a stream read. Either way `context` carries whatever the World needs to find the key, such as `deploymentId`.
 
 To add encryption support to a custom `World`:
 
 1. Implement `getEncryptionKeyForRun()` on your `World` class, handling both call shapes
-2. Return the raw 32-byte key as a `Uint8Array`. The core runtime uses it for AES-256-GCM operations
-3. Ensure the same key is returned for the same run ID across invocations (for decryption during replay)
+2. Return the raw 32-byte key as a `Uint8Array`, or `undefined` to store that run unencrypted. The core runtime uses the key for AES-256-GCM operations
+3. Ensure the same key is returned for the same run ID across invocations and processes, in both call shapes. A run is started by one process, executed by workers, resumed by others, and read by the web UI and the CLI
+
+The runtime relies on these properties of the key function:
+
+- **The key is resolved several times per run.** The runtime caches the key for one invocation only, so each workflow or step delivery resolves it again. A key function that does I/O needs its own cache.
+- **Errors are not swallowed.** If `getEncryptionKeyForRun()` throws, the operation fails. The runtime never falls back to plaintext for a run that has a key.
+- **A missing key fails the run.** A process whose World returns no key for a run with encrypted payloads throws `RuntimeDecryptionError` ("Encrypted data encountered but no encryption key is available"), which fails the run. A process with the key reads plaintext payloads, so a World can enable encryption for new runs while older runs stay readable.
 
 ```typescript
 import type { WorkflowRun, World } from "@workflow/world";
@@ -131,4 +160,4 @@ async function lookupRunKey(
 }
 ```
 
-The [Vercel World](/worlds/vercel) implementation uses HKDF derivation from a deployment-scoped key, but any consistent key management scheme will work.
+The [Vercel World](/worlds/vercel) implementation uses HKDF derivation from a deployment-scoped key, but any consistent key management scheme will work. For a self-hosted World, [Encrypting Postgres World data](/worlds/postgres-encryption) walks through a root key with per-run HKDF keys, key rotation, and enabling encryption without failing runs in flight.

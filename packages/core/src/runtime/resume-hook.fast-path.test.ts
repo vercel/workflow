@@ -128,11 +128,16 @@ describe('resumeHook (resumeContext fast path)', () => {
       specVersion: SPEC_VERSION_CURRENT,
     } as unknown as WorkflowRun;
     const runsGet = vi.fn().mockResolvedValue(run);
-    const { queue } = makeWorld(hook, { runsGet });
+    const { queue, getEncryptionKeyForRun } = makeWorld(hook, { runsGet });
 
     await resumeHook(hook.token, { foo: 'bar' });
 
-    expect(runsGet).toHaveBeenCalledWith(hook.runId);
+    // Metadata only: the fallback needs the run's deploymentId and status,
+    // not its payloads (#4645).
+    expect(runsGet).toHaveBeenCalledWith(hook.runId, { resolveData: 'none' });
+    expect(getEncryptionKeyForRun).toHaveBeenCalledWith(hook.runId, {
+      deploymentId: 'deployment_fallback',
+    });
     expect(queue).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ runId: hook.runId }),
@@ -215,7 +220,7 @@ describe('resumeHook (resumeContext fast path)', () => {
 
   it('resumeWebhook default (no metadata) pays no key lookup and seals to the run', async () => {
     // The common default webhook — createWebhook() with no `respondWith` —
-    // stores no metadata, so getHookByTokenWithKey resolves no key and
+    // stores no metadata, so awaiting `hook.metadata` resolves no key and
     // resumeHook seals to the run's public key carried in the resume context.
     // Zero run reads, zero `run-key` API round trips. (Byte-level `encp` is
     // asserted with real serialization in resume-hook.test.ts.)

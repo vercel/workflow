@@ -344,7 +344,13 @@ async function decompressAsync(
   return out;
 }
 
+export { stateSourceId } from './serialization/state-refs.js';
 // ---------------------------------------------------------------------------
+export {
+  createStateResolver,
+  type StateResolver,
+} from './state-resolver.js';
+
 // Revivers type (shared across all environments)
 // ---------------------------------------------------------------------------
 
@@ -373,6 +379,29 @@ export type Revivers = Record<string, (value: any) => any>;
  * renders an "Encrypted" card with a Decrypt button that triggers
  * client-side decryption on demand.
  */
+/**
+ * The field a step input from the Node VM workflow carries to say its
+ * workflow reads state records (`STATE_REFS_FIELD` in
+ * `serialization/state-refs.ts`). It's internal, so displays leave it out.
+ */
+const STATE_REFS_MARK = 'stateRefs';
+
+function withoutStateRefsMark(value: unknown): unknown {
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    (value as Record<string, unknown>)[STATE_REFS_MARK] !== 1 ||
+    !('args' in value)
+  )
+    return value;
+  const { [STATE_REFS_MARK]: _mark, ...rest } = value as Record<
+    string,
+    unknown
+  >;
+  return rest;
+}
+
 export function hydrateData(value: unknown, revivers: Revivers): unknown {
   if (value instanceof Uint8Array) {
     // Encrypted data passes through untouched: o11y layers detect it with
@@ -385,7 +414,7 @@ export function hydrateData(value: unknown, revivers: Revivers): unknown {
     const { format, payload } = decodeFormatPrefix(value);
     if (format === SerializationFormat.DEVALUE_V1) {
       const str = new TextDecoder().decode(payload);
-      return parse(str, revivers);
+      return withoutStateRefsMark(parse(str, revivers));
     }
     if (
       format === SerializationFormat.GZIP ||
@@ -434,6 +463,19 @@ export async function hydrateDataWithKey(
   revivers: Revivers,
   key: import('./serialization/encryption.js').DecryptionKey | undefined
 ): Promise<unknown> {
+  // Delegate the (decrypted/decompressed) result to sync hydrateData
+  return hydrateData(await decodePayloadWithKey(value, key), revivers);
+}
+
+/**
+ * Decrypts (when `key` opens it) and decompresses a persisted payload, without
+ * hydrating it. A value that is not encrypted or compressed is returned as is;
+ * one `key` cannot open stays encrypted.
+ */
+export async function decodePayloadWithKey(
+  value: unknown,
+  key: import('./serialization/encryption.js').DecryptionKey | undefined
+): Promise<unknown> {
   let data = value;
   if (data instanceof Uint8Array && isEncryptedData(data) && key) {
     // Envelope-aware decrypt: handles both `encr` (AES-GCM under the run's
@@ -458,8 +500,7 @@ export async function hydrateDataWithKey(
     const { format, payload } = decodeFormatPrefix(data);
     data = await decompressAsync(format, payload);
   }
-  // Delegate the (decrypted/decompressed) result to sync hydrateData
-  return hydrateData(data, revivers);
+  return data;
 }
 
 // ---------------------------------------------------------------------------
@@ -674,6 +715,24 @@ export const observabilityRevivers: Revivers = {
     `<workflow:${value.workflowId}>`,
   Instance: serializedInstanceToRef,
   Class: serializedClassToString,
+  // frozen state records. A whole value displays as itself, as does a
+  // `source` record (hook payloads and run inputs written by earlier previews
+  // of this feature; current ones are stored unwrapped). A reference or a
+  // change needs the run's log to rebuild, so it displays as what it points to.
+  StateRefV1: (record: {
+    kind: string;
+    value?: unknown;
+    version?: string;
+    base?: string;
+    ops?: unknown;
+  }) =>
+    record.kind === 'source' || record.kind === 'full'
+      ? record.value
+      : record.kind === 'patch'
+        ? { [`<state change from ${record.base}>`]: record.ops }
+        : `<state ${record.version}>`,
+  StateSrcV1: ([id, path]: [string, (string | number)[]]) =>
+    `<same as ${id}${path.length ? `.${path.join('.')}` : ''}>`,
 };
 
 // ---------------------------------------------------------------------------
@@ -729,11 +788,17 @@ function hydrateStepIO<
  * Hydrate the data fields of a workflow run resource.
  */
 function hydrateWorkflowIO<
-  T extends { input?: any; output?: any; error?: any },
+  T extends {
+    input?: any;
+    output?: any;
+    error?: any;
+    dynamicWorkflowCode?: any;
+  },
 >(resource: T, revivers: Revivers): T {
   let hydratedInput = resource.input;
   let hydratedOutput = resource.output;
   let hydratedError = resource.error;
+  let hydratedDynamicWorkflowCode = resource.dynamicWorkflowCode;
 
   if (resource.input != null) {
     try {
@@ -762,11 +827,27 @@ function hydrateWorkflowIO<
     }
   }
 
+  // A dynamic run's own workflow code, stored through the same pipeline as
+  // `input`. Absent on every static run, so this is a no-op for them.
+  if (resource.dynamicWorkflowCode != null) {
+    try {
+      hydratedDynamicWorkflowCode = hydrateData(
+        resource.dynamicWorkflowCode,
+        revivers
+      );
+    } catch {
+      // Leave un-hydrated
+    }
+  }
+
   return {
     ...resource,
     input: hydratedInput,
     output: hydratedOutput,
     error: hydratedError,
+    ...(resource.dynamicWorkflowCode != null
+      ? { dynamicWorkflowCode: hydratedDynamicWorkflowCode }
+      : {}),
   };
 }
 
@@ -846,19 +927,27 @@ export function hydrateResourceIO<
     hydrated = hydrateWorkflowIO(resource, revivers);
   }
 
-  // Strip executionContext, preserving only workflowCoreVersion for display
+  // Strip executionContext, preserving only display-safe fields:
+  // workflowCoreVersion, and the VM engine + snapshot policy (which UIs use
+  // to tell whether a run was eligible for the QuickJS event limit
+  // exemption).
   if ('executionContext' in hydrated) {
     const { executionContext, ...rest } = hydrated;
-    const workflowCoreVersion =
-      executionContext &&
-      typeof executionContext === 'object' &&
-      'workflowCoreVersion' in executionContext
-        ? executionContext.workflowCoreVersion
+    const ctx =
+      executionContext && typeof executionContext === 'object'
+        ? (executionContext as Record<string, unknown>)
         : undefined;
-    if (workflowCoreVersion) {
-      return { ...rest, workflowCoreVersion } as unknown as T;
+    const preserved: Record<string, unknown> = {};
+    if (ctx?.workflowCoreVersion) {
+      preserved.workflowCoreVersion = ctx.workflowCoreVersion;
     }
-    return rest as T;
+    if (typeof ctx?.workflowVm === 'string') {
+      preserved.workflowVm = ctx.workflowVm;
+    }
+    if (typeof ctx?.snapshotThreshold === 'number') {
+      preserved.snapshotThreshold = ctx.snapshotThreshold;
+    }
+    return { ...rest, ...preserved } as unknown as T;
   }
 
   return hydrated;

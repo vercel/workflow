@@ -1,12 +1,14 @@
 {
   "name": "@workflow/utils",
   "description": "Utility functions for Workflow SDK",
-  "version": "5.0.0-beta.10",
+  "version": "5.2.1",
   "type": "module",
   "sideEffects": false,
   "main": "dist/index.js",
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*",
+    "!dist/**/*.d.ts.map"
   ],
   "publishConfig": {
     "access": "public"
@@ -30,6 +32,10 @@
       "types": "./dist/check-data-dir.d.ts",
       "default": "./dist/check-data-dir.js"
     },
+    "./inspect-value": {
+      "types": "./dist/inspect-value.d.ts",
+      "default": "./dist/inspect-value.js"
+    },
     "./parse-name": {
       "types": "./dist/parse-name.d.ts",
       "default": "./dist/parse-name.js"
@@ -39,7 +45,7 @@
     "build": "tsc",
     "dev": "tsc --watch",
     "clean": "tsc --build --clean && rm -rf dist",
-    "test": "vitest run src",
+    "test": "vitest run --config=../../vitest.config.ts src",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

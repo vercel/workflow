@@ -43,12 +43,16 @@ export { Output };
 
 /**
  * Infer the type of the tools of a durable agent.
+ *
+ * @deprecated Use `InferWorkflowAgentTools` from `@ai-sdk/workflow` for Workflow 5 applications.
  */
 export type InferDurableAgentTools<DURABLE_AGENT> =
   DURABLE_AGENT extends DurableAgent<infer TOOLS> ? TOOLS : never;
 
 /**
  * Infer the UI message type of a durable agent.
+ *
+ * @deprecated Use `InferWorkflowAgentUIMessage` from `@ai-sdk/workflow` for Workflow 5 applications.
  */
 export type InferDurableAgentUIMessage<
   DURABLE_AGENT,
@@ -62,6 +66,8 @@ export type InferDurableAgentUIMessage<
 /**
  * Output specification interface for structured outputs.
  * Use `Output.object({ schema })` or `Output.text()` to create an output specification.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export interface OutputSpecification<OUTPUT, PARTIAL> {
   readonly name: string;
@@ -81,11 +87,15 @@ export interface OutputSpecification<OUTPUT, PARTIAL> {
 
 /**
  * Provider-specific options type. This is equivalent to SharedV3ProviderOptions from @ai-sdk/provider.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export type ProviderOptions = SharedV3ProviderOptions;
 
 /**
  * Telemetry settings for observability.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export interface TelemetrySettings {
   /**
@@ -135,6 +145,8 @@ export interface TelemetrySettings {
 
 /**
  * A transformation that is applied to the stream.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export type StreamTextTransform<TTools extends ToolSet> = (options: {
   tools: TTools;
@@ -143,6 +155,8 @@ export type StreamTextTransform<TTools extends ToolSet> = (options: {
 
 /**
  * Function to repair a tool call that failed to parse.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export type ToolCallRepairFunction<TTools extends ToolSet> = (options: {
   toolCall: LanguageModelV3ToolCall;
@@ -155,6 +169,8 @@ export type ToolCallRepairFunction<TTools extends ToolSet> = (options: {
  * Custom download function for URLs.
  * The function receives an array of URLs with information about whether
  * the model supports them directly.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export type DownloadFunction = (
   options: {
@@ -168,6 +184,8 @@ export type DownloadFunction = (
 /**
  * Generation settings that can be passed to the model.
  * These map directly to LanguageModelV3CallOptions.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export interface GenerationSettings {
   /**
@@ -251,6 +269,8 @@ export interface GenerationSettings {
 
 /**
  * Information passed to the prepareStep callback.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export interface PrepareStepInfo<TTools extends ToolSet = ToolSet> {
   /**
@@ -284,6 +304,8 @@ export interface PrepareStepInfo<TTools extends ToolSet = ToolSet> {
 /**
  * Return type from the prepareStep callback.
  * All properties are optional - only return the ones you want to override.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export interface PrepareStepResult extends Partial<GenerationSettings> {
   /**
@@ -324,6 +346,8 @@ export interface PrepareStepResult extends Partial<GenerationSettings> {
 /**
  * Callback function called before each step in the agent loop.
  * Use this to modify settings, manage context, or implement dynamic behavior.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export type PrepareStepCallback<TTools extends ToolSet = ToolSet> = (
   info: PrepareStepInfo<TTools>
@@ -331,13 +355,15 @@ export type PrepareStepCallback<TTools extends ToolSet = ToolSet> = (
 
 /**
  * Configuration options for creating a {@link DurableAgent} instance.
+ *
+ * @deprecated Use `WorkflowAgentOptions` from `@ai-sdk/workflow` for Workflow 5 applications.
  */
 export interface DurableAgentOptions<TTools extends ToolSet = ToolSet>
   extends GenerationSettings {
   /**
    * The model provider to use for the agent.
    *
-   * This should be a string compatible with the Vercel AI Gateway (e.g., 'anthropic/claude-opus'),
+   * This should be a string compatible with the Vercel AI Gateway (e.g., 'spacexai/grok-4.6'),
    * or a step function that returns a LanguageModelV3 instance.
    */
   model: string | (() => Promise<CompatibleLanguageModel>);
@@ -402,6 +428,8 @@ export interface DurableAgentOptions<TTools extends ToolSet = ToolSet>
 
 /**
  * Callback that is called when the LLM response and all request tool executions are finished.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export type StreamTextOnFinishCallback<
   TTools extends ToolSet = ToolSet,
@@ -446,6 +474,8 @@ export type StreamTextOnFinishCallback<
 
 /**
  * Callback that is invoked when an error occurs during streaming.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export type StreamTextOnErrorCallback = (event: {
   error: unknown;
@@ -453,6 +483,8 @@ export type StreamTextOnErrorCallback = (event: {
 
 /**
  * Callback that is set using the `onAbort` option.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export type StreamTextOnAbortCallback<TTools extends ToolSet = ToolSet> =
   (event: {
@@ -464,6 +496,8 @@ export type StreamTextOnAbortCallback<TTools extends ToolSet = ToolSet> =
 
 /**
  * Options for the {@link DurableAgent.stream} method.
+ *
+ * @deprecated Use `WorkflowAgentStreamOptions` from `@ai-sdk/workflow` for Workflow 5 applications.
  */
 export interface DurableAgentStreamOptions<
   TTools extends ToolSet = ToolSet,
@@ -663,6 +697,8 @@ export interface DurableAgentStreamOptions<
 
 /**
  * A tool call made by the model. Matches the AI SDK's tool call shape.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export interface ToolCall {
   /** Discriminator for content part arrays */
@@ -677,6 +713,8 @@ export interface ToolCall {
 
 /**
  * A tool result from executing a tool. Matches the AI SDK's tool result shape.
+ *
+ * @deprecated `DurableAgent` is deprecated; use `WorkflowAgent` and its types from `@ai-sdk/workflow`.
  */
 export interface ToolResult {
   /** Discriminator for content part arrays */
@@ -693,6 +731,8 @@ export interface ToolResult {
 
 /**
  * Result of the DurableAgent.stream method.
+ *
+ * @deprecated Use `WorkflowAgentStreamResult` from `@ai-sdk/workflow` for Workflow 5 applications.
  */
 export interface DurableAgentStreamResult<
   TTools extends ToolSet = ToolSet,
@@ -769,7 +809,7 @@ export interface DurableAgentStreamResult<
  * @example
  * ```typescript
  * const agent = new DurableAgent({
- *   model: 'anthropic/claude-opus',
+ *   model: 'spacexai/grok-4.6',
  *   tools: {
  *     getWeather: {
  *       description: 'Get weather for a location',
@@ -785,6 +825,8 @@ export interface DurableAgentStreamResult<
  *   writable: getWritable<UIMessageChunk>(),
  * });
  * ```
+ *
+ * @deprecated Use `WorkflowAgent` from `@ai-sdk/workflow` for Workflow 5 applications. `DurableAgent` remains supported for Workflow 4 maintenance applications.
  */
 export class DurableAgent<TBaseTools extends ToolSet = ToolSet> {
   private model: string | (() => Promise<CompatibleLanguageModel>);

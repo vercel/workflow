@@ -1,13 +1,13 @@
-import type { Step, WorkflowRun } from '@workflow/world';
-import { Check, Copy } from 'lucide-react';
-import { useState } from 'react';
-import { Button } from '~/components/ui/button';
 import {
+  CopyButton,
+  cn,
+  STATUS_DOT,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
-} from '~/components/ui/tooltip';
-import { cn, formatDuration } from '~/lib/utils';
+} from '@workflow/web-shared';
+import type { Step, WorkflowRun } from '@workflow/world';
+import { formatDuration } from '~/lib/utils';
 
 /** Extract the error code from an unknown error value (StructuredError shape). */
 function getErrorCode(error: unknown): string | undefined {
@@ -24,7 +24,7 @@ function getErrorCode(error: unknown): string | undefined {
 
 interface StatusBadgeProps {
   status: WorkflowRun['status'] | Step['status'];
-  context?: { error?: unknown };
+  context?: { error?: unknown; cancelReason?: string };
   className?: string;
   /** Duration in milliseconds to display below status */
   durationMs?: number;
@@ -36,35 +36,18 @@ export function StatusBadge({
   className,
   durationMs,
 }: StatusBadgeProps) {
-  const getCircleColor = () => {
-    switch (status) {
-      case 'running':
-        return 'bg-blue-500';
-      case 'completed':
-        return 'bg-emerald-500';
-      case 'failed':
-        return 'bg-red-500';
-      case 'cancelled':
-        return 'bg-yellow-500';
-      case 'pending':
-        return 'bg-gray-400';
-      default:
-        return 'bg-gray-400';
-    }
-  };
-
   const content = (
     <span className={cn('flex flex-row gap-2', className)}>
       <span className="flex items-center gap-1.5">
         <span
-          className={cn('size-2 rounded-full shrink-0', getCircleColor())}
+          className={cn('size-2 rounded-full shrink-0', STATUS_DOT[status])}
         />
         <span className="text-muted-foreground text-xs font-medium capitalize">
           {status}
         </span>
       </span>
       {durationMs !== undefined && (
-        <span className="text-muted-foreground/70 text-xs">
+        <span className="text-gray-700 text-xs">
           ({formatDuration(durationMs)})
         </span>
       )}
@@ -78,6 +61,25 @@ export function StatusBadge({
     return <ErrorCodeBadge content={content} errorCode={errorCode} />;
   }
 
+  const cancelReason = context?.cancelReason?.trim();
+  if (status === 'cancelled' && cancelReason) {
+    return (
+      <Tooltip delayDuration={200}>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            className="cursor-help appearance-none border-0 bg-transparent p-0 text-left"
+          >
+            {content}
+          </button>
+        </TooltipTrigger>
+        <TooltipContent className="max-w-xs whitespace-pre-wrap break-words">
+          {cancelReason}
+        </TooltipContent>
+      </Tooltip>
+    );
+  }
+
   return content;
 }
 
@@ -88,19 +90,6 @@ function ErrorCodeBadge({
   content: React.ReactNode;
   errorCode: string;
 }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    try {
-      await navigator.clipboard.writeText(errorCode);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Clipboard API can fail on unfocused pages or non-HTTPS contexts
-    }
-  };
-
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -109,18 +98,12 @@ function ErrorCodeBadge({
       <TooltipContent className="p-0">
         <div className="flex items-center gap-2 p-1.5">
           <span className="text-xs font-mono">{errorCode}</span>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-5 w-5 shrink-0"
-            onClick={handleCopy}
-          >
-            {copied ? (
-              <Check className="h-2.5 w-2.5 text-muted-foreground" />
-            ) : (
-              <Copy className="h-2.5 w-2.5 text-muted-foreground" />
-            )}
-          </Button>
+          <CopyButton
+            textToCopy={errorCode}
+            aria-label="Copy error code"
+            size="small"
+            className="-my-0.5 text-inherit enabled:hover:text-inherit focus-visible:text-inherit"
+          />
         </div>
       </TooltipContent>
     </Tooltip>

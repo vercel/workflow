@@ -135,6 +135,20 @@ export interface WorkflowOrchestratorContext {
   runId: string;
   encryptionKey: PayloadKey | undefined;
   worldCapabilities?: WorldCapabilities;
+  /**
+   * The run's start Hook (`start(workflow, args, { hook })`), fixed when the
+   * session is created; `undefined` for a run started without one. The first
+   * `createHook({ token })` with this token binds to `hookId` (setting
+   * `bound`) instead of minting an id and writing `hook_created`: the
+   * admission that created the run created this Hook.
+   */
+  startHook?: {
+    token: string;
+    hookId: string;
+    /** `start({ hook })`'s retention deadline, when one was set. */
+    tokenRetentionUntil?: Date;
+    bound: boolean;
+  };
   globalThis: typeof globalThis;
   /**
    * Increments when a suspension is accepted and on every retained-session
@@ -144,12 +158,31 @@ export interface WorkflowOrchestratorContext {
    * into boundary N+1.
    */
   suspensionGeneration: number;
+  /**
+   * The {@link suspensionGeneration} whose idle poll
+   * ({@link scheduleWorkflowSuspension}) is running, if one is. Every pending
+   * consumer signals the end of the log, so one boundary of an N-wide fan-out
+   * raises N signals; they share this one poll instead of each running its
+   * own. Optional so lightweight test contexts need not set it.
+   */
+  suspensionPollGeneration?: number;
   eventsConsumer: EventsConsumer;
   /**
    * Map of pending invocations keyed by correlationId.
    * Using Map instead of Array for O(1) lookup/delete operations.
    */
   invocationsQueue: Map<string, QueueItem>;
+  /**
+   * Per open hook, a probe for whether workflow code is currently waiting on
+   * its next payload (an `await hook`, a pending `for await` iteration, or a
+   * `.then` on it). Registered by `createHook` and dropped once the hook can
+   * receive nothing more. Snapshotted into
+   * {@link WorkflowSuspension.observedHookIds} when a suspension is raised.
+   *
+   * Optional so older/out-of-tree contexts (and lightweight test harnesses)
+   * degrade to "every open hook is observed".
+   */
+  hookPayloadAwaiters?: Map<string, () => boolean>;
   onWorkflowError: (error: Error) => void;
   /**
    * Mints the ULID body of a correlation id. Every entity a replay creates
@@ -185,10 +218,10 @@ export interface WorkflowOrchestratorContext {
   /**
    * Ordered registry of in-flight "branch-deciding" deliveries: the
    * resolutions a workflow typically `Promise.race`s on, or awaits from
-   * independent concurrent branches: hook payloads (`hook_received`), wait
-   * completions (`wait_completed`), and step results (`step_completed` /
-   * `step_failed`). Keyed by the delivery's position (index) in the consumed
-   * event log.
+   * independent concurrent branches: hook payloads (`hook_received`), hook
+   * registration outcomes (`hook_created` / `hook_conflict`), wait completions
+   * (`wait_completed`), and step results (`step_completed` / `step_failed`).
+   * Keyed by the delivery's position (index) in the consumed event log.
    *
    * The problem: each of these resolutions reaches workflow code after a
    * different, workload-dependent number of microtask hops. A buffered hook
@@ -221,6 +254,29 @@ export interface WorkflowOrchestratorContext {
    */
   pendingDeliveryBarriers?: Map<number, DeliveryBarrierEntry>;
   /**
+   * Advance the workflow's deterministic clock (`Date.now()` inside the VM)
+   * to `at`, never backwards. Called by {@link registerDeliveryBarrier} when a
+   * branch-deciding delivery is handed to the workflow, so the clock a
+   * cascade observes is the timestamp of the delivery that woke it.
+   *
+   * The clock is NOT advanced when an event is merely consumed. The
+   * `EventsConsumer` walks ahead of delivery: within one drain window it
+   * consumes every event whose consumer exists, so a `hook_received` for a
+   * hook the workflow has not read, or a `wait_completed` the body is still
+   * hops away from observing, is consumed while an earlier delivery is
+   * still parked on its barrier. Advancing the clock at consumption let those
+   * later timestamps leak into the earlier delivery's cascade, and the value
+   * `Date.now()` returned at a body position then depended on how much log
+   * the replay had loaded: the execution that wrote the log saw the
+   * heartbeat's time, a later replay holding one more payload saw the
+   * payload's. A workflow whose control flow reads the clock (an idle loop
+   * budgeted by `Date.now()`, a deadline) then drew different ordinals in
+   * different replays and died `CORRUPTED_EVENT_LOG`.
+   *
+   * Optional so older/out-of-tree contexts degrade gracefully.
+   */
+  advanceClock?: (at: number) => void;
+  /**
    * Invocation-scoped cache of prepared serialized payloads and immutable final
    * values. Prepared bytes survive fresh replay VMs; object graphs do not.
    */
@@ -228,7 +284,7 @@ export interface WorkflowOrchestratorContext {
 }
 
 /** The kind of branch-deciding delivery a barrier represents. */
-export type DeliveryKind = 'hook' | 'wait' | 'step';
+export type DeliveryKind = 'hook' | 'wait' | 'step' | 'attribute';
 
 interface DeliveryBarrierEntry {
   kind: DeliveryKind;
@@ -266,7 +322,13 @@ interface DeliveryBarrierEntry {
  *  - a hook defers behind earlier HOOKS, WAITS and STEPS;
  *  - a wait defers behind earlier HOOKS and STEPS (not earlier waits, since a
  *    wait never needs to queue behind another wait);
- *  - a step defers behind earlier WAITS, HOOKS and STEPS.
+ *  - a step defers behind earlier WAITS, HOOKS and STEPS;
+ *  - an attribute (the `attr_set` acknowledgement that resolves
+ *    `setAttributes()`) defers behind every earlier kind, and every kind
+ *    defers behind an earlier attribute. Resolving `setAttributes()` resumes a
+ *    branch that may draw the next correlation ID, so it is as branch-deciding
+ *    as a step result; gating only one direction would still let a later
+ *    delivery overtake a branch resuming from an attribute write (#4770).
  *
  * The step-behind-step edge is not redundant with the serial `promiseQueue`.
  * The queue fixes the order in which step results are HYDRATED, but a step no
@@ -286,9 +348,10 @@ interface DeliveryBarrierEntry {
  * wait-for graph can never contain a cycle.
  */
 const DEFER_BEHIND: Record<DeliveryKind, readonly DeliveryKind[]> = {
-  hook: ['hook', 'wait', 'step'],
-  wait: ['hook', 'step'],
-  step: ['wait', 'hook', 'step'],
+  hook: ['hook', 'wait', 'step', 'attribute'],
+  wait: ['hook', 'step', 'attribute'],
+  step: ['wait', 'hook', 'step', 'attribute'],
+  attribute: ['hook', 'wait', 'step', 'attribute'],
 };
 
 /**
@@ -316,11 +379,11 @@ function gatesOn(
   if (otherIndex >= index || !DEFER_BEHIND[kind].includes(other.kind)) {
     return false;
   }
-  // A step skips an UNARMED earlier entry (an unclaimed buffered hook
-  // payload). See the asymmetry described on `awaitEarlierDeliveries`. The
-  // skip is direct, never transitive: armed entries are still gated on, even
-  // when they are themselves parked behind such a payload.
-  return !(kind === 'step' && !other.armed);
+  // A step or attribute skips an UNARMED earlier entry (an unclaimed buffered
+  // hook payload). See the asymmetry described on `awaitEarlierDeliveries`.
+  // The skip is direct, never transitive: armed entries are still gated on,
+  // even when they are themselves parked behind such a payload.
+  return !((kind === 'step' || kind === 'attribute') && !other.armed);
 }
 
 /**
@@ -411,7 +474,8 @@ function computeResolvesOnItsOwn(
  * What counts as "defers behind" is {@link gatesOn}, shared with
  * {@link computeResolvesOnItsOwn} so the two cannot drift.
  *
- * One asymmetry: a STEP result skips any earlier delivery that is UNARMED,
+ * One asymmetry: a STEP result (and, for the same reason, an ATTRIBUTE
+ * acknowledgement) skips any earlier delivery that is UNARMED,
  * i.e. a buffered hook payload no consumer has claimed. Such a payload is
  * delivered only when the workflow next reads the hook, and reaching that read
  * often requires the step result itself (`await stepX()` before the
@@ -447,27 +511,6 @@ function computeResolvesOnItsOwn(
  * loaded. storm-log-replay.test.ts replays a production log corrupted exactly
  * that way.)
  */
-/**
- * Whether correlation-id draw order is pinned to event-log order. Default ON:
- * only the literal string `WORKFLOW_LOG_ORDER_DRAWS=0` opts out. `=false`,
- * `=off`, and every other value keep it enabled. Read per call so tests can
- * flip it.
- *
- * Off, a delivery that had to defer yields ONE macrotask after its
- * predecessors resolve. This is enough for short consumers, but a woken branch
- * whose path to its next draw crosses more hops (a `Promise.race` resolution, a
- * user-level semaphore, an async-iterator read) can still be overtaken by a
- * later-in-log delivery's shorter cascade, so the run's draw order, including
- * its correlation ids, depends on how much log this replay loaded.
- * On, the yield becomes a fixpoint: the delivery resolves only once every
- * earlier cascade has quiesced, making the draw sequence a pure function of
- * the dense log, stable under prefix extension, and concurrent writers'
- * duplicate creates identical (deduped) instead of colliding.
- */
-function isLogOrderDrawsEnabled(): boolean {
-  return process.env.WORKFLOW_LOG_ORDER_DRAWS !== '0';
-}
-
 /**
  * One quiescence turn: lets the entire pending microtask queue drain, then
  * yields to the event loop once. `setImmediate` (check phase) is used where
@@ -581,34 +624,16 @@ export async function awaitEarlierDeliveries(
   if (earlier.length > 0) {
     await Promise.all(earlier);
   }
-  if (isLogOrderDrawsEnabled()) {
-    // Unconditional, not just when a barrier was still registered: an earlier
-    // delivery's barrier deregisters when its resolve() runs, but the branch
-    // it woke may still be hops away from its next draw. A later delivery
-    // consumed after that deregistration sees an empty gate set, and without
-    // this it would resolve mid-cascade and overtake the draw. This is the exact
-    // arrival-order dependence this mode exists to remove. Costs one quiet
-    // macrotask turn when nothing is in flight.
-    await quiesceEarlierCascades(ctx, eventIndex);
-    return;
-  }
-  if (earlier.length > 0) {
-    // An earlier delivery being "delivered" only means its `resolve()` ran.
-    // The branch it woke may need an arbitrary number of further microtask
-    // hops before it reaches its next `useStep` call and draws a ULID: a
-    // `for await` over a hook, for instance, resumes the generator, settles
-    // the promise from `next()`, and only then runs the loop body. Resolving
-    // this delivery on a microtask would let it overtake that branch and
-    // reorder the ULID allocation anyway, turning the guarantee below into a
-    // hop-count race that holds only for the shortest consumers.
-    //
-    // Yielding a macrotask lets the earlier branch's entire microtask chain
-    // drain first, whatever its length, so log order survives regardless of
-    // how the workflow consumes the earlier delivery. Only deliveries that
-    // actually had to defer pay this, so the common single-delivery drain is
-    // unaffected.
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-  }
+  // Unconditional, not just when a barrier was still registered: an earlier
+  // delivery's barrier deregisters when its resolve() runs, but the branch it
+  // woke may still be hops away from its next draw. A later delivery consumed
+  // after that deregistration sees an empty gate set, and without this it
+  // would resolve mid-cascade and overtake the draw, making the run's
+  // correlation ids depend on how much log this replay loaded. Waiting for
+  // every earlier cascade to quiesce makes the draw sequence a pure function
+  // of the dense log, stable under prefix extension. Costs one quiet
+  // macrotask turn when nothing is in flight.
+  await quiesceEarlierCascades(ctx, eventIndex);
 }
 
 /** Handle for a registered branch-deciding delivery barrier. */
@@ -654,11 +679,43 @@ export function registerDeliveryBarrier(
   ctx: WorkflowOrchestratorContext,
   eventIndex: number | undefined,
   kind: DeliveryKind,
-  options: { armed?: boolean } = {}
+  options: {
+    armed?: boolean;
+    /**
+     * The delivered event's `createdAt`. On `markDelivered` the workflow
+     * clock advances to it (see {@link WorkflowOrchestratorContext.advanceClock}),
+     * so `Date.now()` in the cascade this delivery wakes reads the delivery's
+     * own time, whatever the consumer walk has read ahead of it. Required so
+     * that a new delivery site cannot forget the clock: a delivery that does
+     * not move it leaves the cascade it wakes reading a stale time. `null`
+     * opts out explicitly; attribute acknowledgements use it because they
+     * have never moved the clock, and recorded histories may branch on it.
+     */
+    deliveredAt: number | null;
+  }
 ): DeliveryBarrier {
+  // Idempotent like the handle it backs; `advanceClock` never moves backwards,
+  // so a repeat is a no-op either way.
+  let deliveredToWorkflow = false;
+  const deliver = () => {
+    if (deliveredToWorkflow) {
+      return false;
+    }
+    deliveredToWorkflow = true;
+    if (options.deliveredAt !== null) {
+      ctx.advanceClock?.(options.deliveredAt);
+    }
+    return true;
+  };
+
   const barriers = ctx.pendingDeliveryBarriers;
   if (!barriers || eventIndex === undefined) {
-    return { markDelivered: () => {}, arm: () => {} };
+    return {
+      markDelivered: () => {
+        deliver();
+      },
+      arm: () => {},
+    };
   }
 
   const install = (armed: boolean): DeliveryBarrierEntry => {
@@ -699,14 +756,12 @@ export function registerDeliveryBarrier(
   };
 
   let entry = install(options.armed ?? true);
-  let deliveredToWorkflow = false;
 
   return {
     markDelivered: () => {
-      if (deliveredToWorkflow) {
+      if (!deliver()) {
         return;
       }
-      deliveredToWorkflow = true;
       entry.retire();
     },
     arm: () => {
@@ -949,9 +1004,15 @@ export function isDeliveryIdle(ctx: WorkflowOrchestratorContext): boolean {
  */
 export function scheduleWhenIdle(
   ctx: WorkflowOrchestratorContext,
-  fn: () => void
+  fn: () => void,
+  /**
+   * Checked before every poll: once it returns true the poll ends without
+   * calling `fn`, instead of polling on until idle only to drop the call.
+   */
+  isStale?: () => boolean
 ): void {
   const check = () => {
+    if (isStale?.()) return;
     if (!isDeliveryIdle(ctx)) {
       // A delivery is still hydrating, or is committed but parked behind its
       // deferral (whose resolve runs on a detached timer, not this queue).
@@ -966,15 +1027,57 @@ export function scheduleWhenIdle(
   setTimeout(check, 0);
 }
 
-/** Schedule a generation-guarded suspension after deliveries settle. */
+/**
+ * Schedule a generation-guarded suspension after deliveries settle.
+ *
+ * At most one idle poll runs per generation: a signal raised while that
+ * generation's poll runs joins it, and the poll ends as soon as the
+ * generation moves on. The poll that runs is the earliest one of its
+ * generation, so the suspension is raised no earlier than the first of N
+ * independent polls would have raised it. Before this, each pending consumer
+ * at the end of the log started its own poll, and polls of past generations
+ * kept polling until idle: a lingering orchestrator resuming a 1024-wide
+ * fan-out once per incoming outcome ran about 10^8 timers, which kept the
+ * process busy for over a minute after the last outcome arrived.
+ */
 export function scheduleWorkflowSuspension(
   ctx: WorkflowOrchestratorContext
 ): void {
   const generation = ctx.suspensionGeneration;
-  scheduleWhenIdle(ctx, () => {
-    if (generation !== ctx.suspensionGeneration) return;
-    ctx.onWorkflowError(
-      new WorkflowSuspension(ctx.invocationsQueue, ctx.globalThis)
-    );
-  });
+  if (generation !== undefined && ctx.suspensionPollGeneration === generation) {
+    return;
+  }
+  ctx.suspensionPollGeneration = generation;
+  const release = () => {
+    if (ctx.suspensionPollGeneration === generation) {
+      ctx.suspensionPollGeneration = undefined;
+    }
+  };
+  const isStale = () => {
+    if (generation === ctx.suspensionGeneration) return false;
+    release();
+    return true;
+  };
+  scheduleWhenIdle(
+    ctx,
+    () => {
+      release();
+      if (generation !== ctx.suspensionGeneration) return;
+      const suspension = new WorkflowSuspension(
+        ctx.invocationsQueue,
+        ctx.globalThis
+      );
+      // Taken at idle, the same instant the queue is: the awaiters that are
+      // pending now are exactly the ones this suspension's outcome depends on.
+      if (ctx.hookPayloadAwaiters) {
+        const observed = new Set<string>();
+        for (const [correlationId, isAwaited] of ctx.hookPayloadAwaiters) {
+          if (isAwaited()) observed.add(correlationId);
+        }
+        suspension.observedHookIds = observed;
+      }
+      ctx.onWorkflowError(suspension);
+    },
+    isStale
+  );
 }

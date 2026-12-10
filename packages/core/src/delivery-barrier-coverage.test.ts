@@ -52,7 +52,6 @@
 import { WorkflowRuntimeError } from '@workflow/errors';
 import { withResolvers } from '@workflow/utils';
 import type { Event } from '@workflow/world';
-import * as nanoid from 'nanoid';
 import { monotonicFactory } from 'ulid';
 import { describe, expect, it, vi } from 'vitest';
 import { EventsConsumer } from './events-consumer.js';
@@ -64,6 +63,7 @@ import {
   type WorkflowOrchestratorContext,
 } from './private.js';
 import { ReplayPayloadCache } from './replay-payload-cache.js';
+import { createSeededNanoid } from './seeded-nanoid.js';
 import { dehydrateStepReturnValue } from './serialization.js';
 import { createUseStep } from './step.js';
 import { createContext } from './vm/index.js';
@@ -110,9 +110,7 @@ function setupWorkflowContext(events: Event[]): WorkflowOrchestratorContext {
     get mintCount() {
       return mintCount;
     },
-    generateNanoid: nanoid.customRandom(nanoid.urlAlphabet, 21, (size) =>
-      new Uint8Array(size).map(() => 256 * context.globalThis.Math.random())
-    ),
+    generateNanoid: createSeededNanoid(() => context.globalThis.Math.random()),
     onWorkflowError: vi.fn(),
     get promiseQueue() {
       return promiseQueueHolder.current;
@@ -644,9 +642,9 @@ describe('delivery-barrier idle reachability', () => {
     // it. The wait and the step get the unconditional chain their real call
     // sites attach at event-consumption time, as the INVARIANT on
     // `registerDeliveryBarrier` requires of any armed barrier.
-    registerDeliveryBarrier(ctx, 0, 'hook', { armed: false });
-    const wait = registerDeliveryBarrier(ctx, 1, 'wait');
-    const step = registerDeliveryBarrier(ctx, 2, 'step');
+    registerDeliveryBarrier(ctx, 0, 'hook', { armed: false, deliveredAt: 0 });
+    const wait = registerDeliveryBarrier(ctx, 1, 'wait', { deliveredAt: 0 });
+    const step = registerDeliveryBarrier(ctx, 2, 'step', { deliveredAt: 0 });
     const chains = [
       awaitEarlierDeliveries(ctx, 1, 'wait').then(() => {
         order.push('wait');
@@ -682,7 +680,7 @@ describe('delivery-barrier idle reachability', () => {
     // queue slots have released `pendingDeliveries` and their detached
     // `resolve()` calls have not run yet.
     for (let index = 0; index < 3; index++) {
-      registerDeliveryBarrier(ctx, index, 'step');
+      registerDeliveryBarrier(ctx, index, 'step', { deliveredAt: 0 });
     }
 
     expect(await reachesIdle(ctx)).toBe(false);
@@ -905,24 +903,7 @@ describe('log-order draws turnstile above a parked chain', () => {
     expectSuspendedWithPendingSteps(ctx, error, ['afterBoth']);
   };
 
-  it('terminates and suspends with log-order draws on', async () => {
-    // Pin the flag rather than inherit the ambient environment: a suite-wide
-    // WORKFLOW_LOG_ORDER_DRAWS=0 sweep would otherwise silently run the off
-    // path twice and this test would prove nothing about the turnstile.
-    vi.stubEnv('WORKFLOW_LOG_ORDER_DRAWS', '1');
-    try {
-      await scenario();
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
-
-  it('terminates and suspends with log-order draws off', async () => {
-    vi.stubEnv('WORKFLOW_LOG_ORDER_DRAWS', '0');
-    try {
-      await scenario();
-    } finally {
-      vi.unstubAllEnvs();
-    }
+  it('terminates and suspends', async () => {
+    await scenario();
   });
 });

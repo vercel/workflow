@@ -245,6 +245,16 @@ const typedArrayByteLength = protoGetter<number>(
   'byteLength'
 );
 const typedArrayLength = protoGetter<number>(TypedArrayPrototype, 'length');
+// `%TypedArray%.prototype.set` copies by internal slots and, unlike `slice`,
+// never consults a species constructor.
+const typedArraySet = uncurryThis(
+  (TypedArrayPrototype as Uint8Array).set as (
+    this: Uint8Array,
+    source: ArrayLike<number>
+  ) => void
+);
+const HostArrayBuffer = ArrayBuffer;
+const HostUint8Array = Uint8Array;
 const dataViewBuffer = protoGetter<ArrayBufferLike>(
   DataView.prototype,
   'buffer'
@@ -277,6 +287,57 @@ const urlSearchParamsToStringMethod = uncurryThis(
 const { isProxy } = types;
 
 const functionToString = uncurryThis(Function.prototype.toString);
+
+/**
+ * Native `Temporal.<Type>.prototype.toString`, keyed by the type's
+ * `Symbol.toStringTag`, for the Temporal types devalue serializes. Like the
+ * Date intrinsics they read internal slots: they serialize a value from any
+ * realm, throw for any other brand, and ignore a prototype patched in the
+ * sandbox. Unlike the table above they are optional, since only some engines
+ * ship Temporal; without it the record is empty and values take the
+ * `toString()` path in `toStringValue`.
+ *
+ * Only engine (native-code) methods are captured. A polyfill installed on the
+ * host `globalThis` before this module loads is JavaScript whose behavior on a
+ * foreign receiver is up to the polyfill (and older ones call user-defined
+ * calendar and time zone protocol methods), so its values keep the recorded
+ * `toString()` path.
+ */
+const temporalToString: Record<string, (value: unknown) => string> =
+  Object.create(null);
+{
+  const temporal = (globalThis as { Temporal?: Record<string, unknown> })
+    .Temporal;
+  for (const name of [
+    'Duration',
+    'Instant',
+    'PlainDate',
+    'PlainDateTime',
+    'PlainMonthDay',
+    'PlainTime',
+    'PlainYearMonth',
+    'ZonedDateTime',
+  ]) {
+    const prototype = (temporal?.[name] as { prototype?: object } | undefined)
+      ?.prototype;
+    const intrinsicToString = prototype
+      ? Object.getOwnPropertyDescriptor(prototype, 'toString')?.value
+      : undefined;
+    if (
+      typeof intrinsicToString === 'function' &&
+      !isProxy(intrinsicToString) &&
+      // A bound function also stringifies as native code; its name gives it
+      // away (`bound toString`).
+      Object.getOwnPropertyDescriptor(intrinsicToString, 'name')?.value ===
+        'toString' &&
+      functionToString(intrinsicToString).endsWith('{ [native code] }')
+    ) {
+      temporalToString[`Temporal.${name}`] = uncurryThis(
+        intrinsicToString as (this: unknown) => string
+      );
+    }
+  }
+}
 
 /**
  * Whether an accessor is provided by the engine or the host, rather than
@@ -439,13 +500,27 @@ export function urlSearchParamsToString(value: URLSearchParams): string {
 /**
  * Iterates a Headers instance through the captured host iterator, so the
  * iterator object, and its `next`, are host-realm.
+ *
+ * Some server runtimes hand out Headers look-alikes: objects that inherit
+ * from `Headers.prototype` and forward every method to a wrapped native
+ * instance (srvx, used by Nitro, does this for incoming request headers).
+ * They carry no native header state, so the host iterator rejects them with
+ * a TypeError on runtimes whose undici keeps that state in private fields
+ * (Node 24+). Those fall back to the object's own iterator, which runs
+ * non-intrinsic code and is recorded as such.
  */
 export function headersToEntries(value: Headers): [string, string][] {
   if (isProxy(value)) {
     recordProxy(value);
     return Array.from(value) as [string, string][];
   }
-  return [...headersIterator(value)] as [string, string][];
+  try {
+    return [...headersIterator(value)] as [string, string][];
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    recordGuestCode('method', 'Headers[Symbol.iterator]');
+    return Array.from(value) as [string, string][];
+  }
 }
 
 /**
@@ -575,6 +650,26 @@ function readToStringTag(value: object): string | undefined {
   return typeof tag === 'string' ? tag : undefined;
 }
 
+/**
+ * The string form of a native Temporal value read through the host
+ * intrinsic for its tag, so no workflow code runs. `undefined` when the tag
+ * names no native Temporal type here, or the value is not a native value of
+ * that type (e.g. a polyfill using the same tag).
+ */
+function nativeTemporalString(
+  value: object,
+  tag: string | undefined
+): string | undefined {
+  const intrinsicToString =
+    tag === undefined ? undefined : temporalToString[tag];
+  if (!intrinsicToString) return undefined;
+  try {
+    return intrinsicToString(value);
+  } catch {
+    return undefined;
+  }
+}
+
 export const hardenedStringifyOperations: Partial<StringifyOperations> = {
   tagOf: (value: object) => {
     if (isProxy(value)) {
@@ -612,18 +707,20 @@ export const hardenedStringifyOperations: Partial<StringifyOperations> = {
   toStringValue: (value: object) => {
     // Reached for URL / URLSearchParams (when the reducers did not claim
     // them, e.g. instances of a different realm's classes) and for
-    // toStringTag-branded objects like Temporal polyfills, whose string
-    // form only their own toString() can produce.
+    // toStringTag-branded objects. Native Temporal values are read through
+    // the captured engine intrinsics; anything else carrying a Temporal tag
+    // (e.g. a polyfill) has a string form only its own toString() can
+    // produce.
     if (isInstanceOfPrototype(value, URL.prototype)) {
       return urlHref(value as URL);
     }
     if (isInstanceOfPrototype(value, URLSearchParams.prototype)) {
       return urlSearchParamsToString(value as URLSearchParams);
     }
-    recordGuestCode(
-      'method',
-      `toString (${readToStringTag(value) ?? 'unknown'})`
-    );
+    const tag = readToStringTag(value);
+    const native = nativeTemporalString(value, tag);
+    if (native !== undefined) return native;
+    recordGuestCode('method', `toString (${tag ?? 'unknown'})`);
     return (value as { toString(): string }).toString();
   },
 
@@ -638,14 +735,33 @@ export const hardenedStringifyOperations: Partial<StringifyOperations> = {
 
   viewInfo: (view: ArrayBufferView) => {
     const info = viewInfo(view);
+    // devalue only reads `length` for typed-array subviews; DataView
+    // subviews are encoded from `byteLength`.
+    const length = types.isDataView(view) ? 0 : typedArrayLength(view);
+    const bufferByteLength = types.isSharedArrayBuffer(info.buffer)
+      ? sharedArrayBufferByteLength(info.buffer)
+      : arrayBufferByteLength(info.buffer);
+    if (info.byteLength === bufferByteLength) {
+      return { ...info, length, bufferByteLength };
+    }
+    // Reached only for views the reducers did not claim (e.g. `Float16Array`,
+    // which no reducer set handles). devalue's built-in encoding emits the
+    // view's *whole* backing buffer plus offset/length, and a view onto
+    // Node's shared `Buffer` pool (`Buffer.allocUnsafe`, small `Buffer.from`)
+    // would put 8 KiB of unrelated, possibly sensitive allocations into the
+    // event log. Copy just the viewed bytes into a fresh buffer, so devalue
+    // encodes the compact `[tag, buffer]` form, which every reader accepts.
+    const copy = new HostArrayBuffer(info.byteLength);
+    typedArraySet(
+      new HostUint8Array(copy),
+      new HostUint8Array(info.buffer, info.byteOffset, info.byteLength)
+    );
     return {
-      ...info,
-      // devalue only reads `length` for typed-array subviews; DataView
-      // subviews are encoded from `byteLength`.
-      length: types.isDataView(view) ? 0 : typedArrayLength(view),
-      bufferByteLength: types.isSharedArrayBuffer(info.buffer)
-        ? sharedArrayBufferByteLength(info.buffer)
-        : arrayBufferByteLength(info.buffer),
+      buffer: copy,
+      byteOffset: 0,
+      byteLength: info.byteLength,
+      length,
+      bufferByteLength: info.byteLength,
     };
   },
 

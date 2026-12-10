@@ -2,6 +2,7 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -128,8 +129,8 @@ describe('formatVersionFile', () => {
 });
 
 describe('upgradeVersion', () => {
-  it('should log upgrade message', () => {
-    const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+  it('should log upgrade message on stderr', () => {
+    const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     const oldVersion = parseVersion('3.0.0');
     const newVersion = parseVersion('4.0.1-beta.20');
@@ -164,6 +165,85 @@ describe('ensureDataDir', () => {
     } catch {
       // Ignore cleanup errors
     }
+  });
+
+  describe('concurrent checks', () => {
+    // Real file operations. On Windows a probe file two calls share fails one
+    // of them with EPERM (see init-write-probe.test.ts for that rule on every
+    // OS); here they must simply all succeed and leave no probe behind.
+    it('20 concurrent checks of one directory all succeed', async () => {
+      const dataDir = path.join(testBaseDir, 'shared');
+      await expect(
+        Promise.all(Array.from({ length: 20 }, () => ensureDataDir(dataDir)))
+      ).resolves.toHaveLength(20);
+      expect(
+        readdirSync(dataDir).filter((name) =>
+          name.startsWith('.workflow-write-test-')
+        )
+      ).toEqual([]);
+    });
+
+    it('createWorld() followed at once by start() succeeds', async () => {
+      const { createWorld } = await import('./index.js');
+      const dataDir = path.join(testBaseDir, 'world');
+      const world = createWorld({ dataDir });
+      try {
+        await expect(world.start?.()).resolves.toBeUndefined();
+        expect(existsSync(path.join(dataDir, 'queue-auth-key'))).toBe(true);
+      } finally {
+        await world.close?.();
+      }
+    });
+  });
+
+  describe('.gitignore', () => {
+    const gitignore = (dir: string) => path.join(dir, '.gitignore');
+
+    it('writes one ignoring everything into a directory it creates', async () => {
+      const dataDir = path.join(testBaseDir, 'new-data-dir');
+
+      await ensureDataDir(dataDir);
+
+      expect(readFileSync(gitignore(dataDir), 'utf8')).toBe('*\n');
+    });
+
+    it('writes one into an existing directory that has none', async () => {
+      // A data directory from a release that wrote no `.gitignore`.
+      const dataDir = path.join(testBaseDir, 'existing');
+      mkdirSync(path.join(dataDir, 'runs'), { recursive: true });
+
+      await ensureDataDir(dataDir);
+
+      expect(readFileSync(gitignore(dataDir), 'utf8')).toBe('*\n');
+    });
+
+    it('never overwrites an existing one', async () => {
+      const dataDir = path.join(testBaseDir, 'existing');
+      mkdirSync(dataDir, { recursive: true });
+      writeFileSync(gitignore(dataDir), 'mine\n');
+
+      await ensureDataDir(dataDir);
+      await ensureDataDir(dataDir);
+
+      expect(readFileSync(gitignore(dataDir), 'utf8')).toBe('mine\n');
+    });
+
+    it('writes it again after it is deleted', async () => {
+      const dataDir = path.join(testBaseDir, 'existing');
+      await ensureDataDir(dataDir);
+      rmSync(gitignore(dataDir));
+
+      await ensureDataDir(dataDir);
+
+      expect(readFileSync(gitignore(dataDir), 'utf8')).toBe('*\n');
+    });
+
+    it('does not fail when the path is taken by a directory', async () => {
+      const dataDir = path.join(testBaseDir, 'existing');
+      mkdirSync(gitignore(dataDir), { recursive: true });
+
+      await expect(ensureDataDir(dataDir)).resolves.toBeUndefined();
+    });
   });
 
   describe('directory creation', () => {
@@ -386,7 +466,7 @@ describe('initDataDir', () => {
     const currentVersion = `${packageInfo.name}@${packageInfo.version}`;
     writeFileSync(versionPath, currentVersion);
 
-    const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     await initDataDir(dataDir);
 
@@ -406,7 +486,7 @@ describe('initDataDir', () => {
     const versionPath = path.join(dataDir, 'version.txt');
     writeFileSync(versionPath, '@workflow/world-local@3.0.0');
 
-    const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     await initDataDir(dataDir);
 
@@ -426,18 +506,78 @@ describe('initDataDir', () => {
     mkdirSync(dataDir, { recursive: true });
 
     // Write a newer version (simulating downgrade scenario)
+    const packageInfo = await getPackageInfo();
+    const newerVersion = `${parseVersion(packageInfo.version).major + 1}.0.0`;
     const versionPath = path.join(dataDir, 'version.txt');
-    writeFileSync(versionPath, '@workflow/world-local@5.0.0');
+    writeFileSync(versionPath, `${packageInfo.name}@${newerVersion}`);
 
-    const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     // This will call upgradeVersion which just logs for now
     await initDataDir(dataDir);
 
     // Should log the upgrade message (even for "downgrades")
     expect(consoleSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Upgrading from version 5.0.0')
+      expect.stringContaining(`Upgrading from version ${newerVersion}`)
     );
+  });
+});
+
+describe('initDataDir legacy JSON layout', () => {
+  let dataDir: string;
+
+  beforeEach(() => {
+    dataDir = path.join(
+      tmpdir(),
+      `workflow-init-layout-test-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(
+      path.join(dataDir, 'version.txt'),
+      '@workflow/world-local@4.1.0'
+    );
+    mkdirSync(path.join(dataDir, 'runs'));
+    writeFileSync(path.join(dataDir, 'runs', 'wrun_A.json'), '{}');
+  });
+
+  afterEach(() => {
+    rmSync(dataDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  it('leaves the JSON data of earlier releases in place', async () => {
+    mkdirSync(path.join(dataDir, 'events', 'wrun_A'), { recursive: true });
+    writeFileSync(
+      path.join(dataDir, 'events', 'wrun_A', 'wrun_A-evnt_1.json'),
+      '{}'
+    );
+    mkdirSync(path.join(dataDir, '.locks', 'runs'), { recursive: true });
+    writeFileSync(path.join(dataDir, '.locks', 'runs', 'wrun_A.terminal'), '');
+    mkdirSync(path.join(dataDir, 'streams'));
+    writeFileSync(path.join(dataDir, 'streams', 'user-notes.txt'), 'x');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await initDataDir(dataDir);
+
+    for (const kept of [
+      path.join('runs', 'wrun_A.json'),
+      path.join('events', 'wrun_A', 'wrun_A-evnt_1.json'),
+      path.join('.locks', 'runs', 'wrun_A.terminal'),
+      path.join('streams', 'user-notes.txt'),
+    ]) {
+      expect(existsSync(path.join(dataDir, kept))).toBe(true);
+    }
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.stringContaining('Deleting local workflow data')
+    );
+  });
+
+  it('starts next to the JSON data, with or without a version file or database', async () => {
+    rmSync(path.join(dataDir, 'version.txt'));
+    writeFileSync(path.join(dataDir, 'world.db'), '');
+
+    await expect(initDataDir(dataDir)).resolves.toBeUndefined();
+    expect(existsSync(path.join(dataDir, 'runs', 'wrun_A.json'))).toBe(true);
   });
 });
 

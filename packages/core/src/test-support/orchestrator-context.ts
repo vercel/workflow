@@ -1,12 +1,13 @@
 import { WorkflowRuntimeError } from '@workflow/errors';
 import { withResolvers } from '@workflow/utils';
 import type { Event } from '@workflow/world';
-import * as nanoid from 'nanoid';
 import { monotonicFactory } from 'ulid';
 import { vi } from 'vitest';
 import { EventsConsumer } from '../events-consumer.js';
 import type { WorkflowOrchestratorContext } from '../private.js';
+import { describeDivergenceContext } from '../replay-divergence.js';
 import { ReplayPayloadCache } from '../replay-payload-cache.js';
+import { createSeededNanoid } from '../seeded-nanoid.js';
 import { createContext } from '../vm/index.js';
 
 /**
@@ -44,9 +45,13 @@ export function setupWorkflowContext(
       // Fake context: no deliveries are modeled, so the gate is a no-op here.
       isDeliveryIdle: () => true,
       onUnconsumedEvent: (event) => {
-        ctxRef.current?.onWorkflowError(
+        const current = ctxRef.current;
+        if (!current) return;
+        // Same detail the production path appends (see `onUnconsumedEvent` in
+        // workflow.ts), so a test can assert on what a user would read.
+        current.onWorkflowError(
           new WorkflowRuntimeError(
-            `Unconsumed event in event log: eventType=${event.eventType}, correlationId=${event.correlationId}, eventId=${event.eventId}. This indicates a corrupted or invalid event log.`
+            `Unconsumed event in event log: eventType=${event.eventType}, correlationId=${event.correlationId}, eventId=${event.eventId}. This indicates a corrupted or invalid event log. ${describeDivergenceContext(event, current.invocationsQueue, current.eventsConsumer)}`
           )
         );
       },
@@ -61,9 +66,7 @@ export function setupWorkflowContext(
     get mintCount() {
       return mintCount;
     },
-    generateNanoid: nanoid.customRandom(nanoid.urlAlphabet, 21, (size) =>
-      new Uint8Array(size).map(() => 256 * context.globalThis.Math.random())
-    ),
+    generateNanoid: createSeededNanoid(() => context.globalThis.Math.random()),
     onWorkflowError: vi.fn(),
     get promiseQueue() {
       return promiseQueueHolder.current;

@@ -94,6 +94,16 @@ function createMatrixEntry(name, project, config, overrides = {}) {
   };
 }
 
+// dev.test.ts exercises the framework's dev server: HMR rebuilds, workflow
+// rediscovery, and generated step registrations. That is the same on both VM
+// engines, so the E2E Local Dev lane runs it on every node leg and on one
+// QuickJS leg (stable nextjs-turbopack), which still covers a QuickJS run
+// picking up a hot-rebuilt workflow bundle. The other QuickJS legs go straight
+// to the e2e suite.
+function runsDevTests({ name, vm, canary }) {
+  return vm !== 'quickjs' || (name === 'nextjs-turbopack' && !canary);
+}
+
 const matrix = {
   app: [],
 };
@@ -177,7 +187,27 @@ matrix.app = matrix.app.flatMap((app) =>
     vm,
     runLabel: [app.runLabel, vm].filter(Boolean).join(' '),
     artifactSuffix: [app.artifactSuffix, vm].filter(Boolean).join('-'),
+    devTests: runsDevTests({ ...app, vm }),
   }))
+);
+
+// QuickJS engine with VM-memory snapshotting at maximum churn
+// (WORKFLOW_SNAPSHOT_THRESHOLD=1 snapshots at every qualifying
+// suspension) — exercises the save/restore/delete lifecycle and the
+// restore + partial-replay determinism on every run.
+matrix.app.push(
+  createMatrixEntry(
+    'nextjs-turbopack',
+    'example-nextjs-workflow-turbopack',
+    DEV_TEST_CONFIGS['nextjs-turbopack'],
+    {
+      vm: 'quickjs',
+      snapshotThreshold: '1',
+      runLabel: 'quickjs-snapshot',
+      artifactSuffix: 'quickjs-snapshot',
+      devTests: false,
+    }
+  )
 );
 
 console.log(JSON.stringify(matrix));

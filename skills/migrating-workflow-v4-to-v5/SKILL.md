@@ -1,10 +1,10 @@
 ---
 name: migrating-workflow-v4-to-v5
 description: >-
-  Upgrades an app from Workflow SDK 4.x to 5.0. Use when bumping the `workflow` / `@workflow/*` dependencies to v5, or when hitting removed v4 APIs — `runStep`, `stepEntrypoint`, `workflow/internal/private`, `@workflow/core/private`, `writeToStream` / `closeStream` / `readFromStream` on a World, `world.steps.get` without a runId, `hook.getConflict()` returning `{ runId }`, `experimental_setAttributes`, `createLocalWorld` / `createVercelWorld`, `NestLocalBuilder` imported from `@workflow/nest`, or an SWC transform invoked with `mode: 'client'`.
+  Upgrades an app from Workflow SDK 4.x to 5.0. Use when bumping the `workflow` / `@workflow/*` dependencies to v5, or when hitting removed v4 APIs — `runStep`, `stepEntrypoint`, `workflow/internal/private`, `@workflow/core/private`, `writeToStream` / `closeStream` / `readFromStream` on a World, `world.steps.get` without a runId, `hook.getConflict()` returning `{ runId }`, `hook.metadata` read synchronously off a `getHookByToken()` result, `experimental_setAttributes`, `createLocalWorld` / `createVercelWorld`, `NestLocalBuilder` imported from `@workflow/nest`, or an SWC transform invoked with `mode: 'client'`.
 metadata:
   author: Vercel Inc.
-  version: '0.2.9'
+  version: '0.2.12'
 ---
 
 # Migrating Workflow SDK 4.x to 5.0
@@ -28,10 +28,11 @@ Before editing, establish:
 3. **Whether the app implements a custom World.** Grep for `implements World`, `: World`, `createLocalWorld`, `createVercelWorld`, `startWorkflowWorld`.
 4. **Which framework integration is in use.** `@workflow/next`, `@workflow/nest`, `@workflow/nitro`, `@workflow/sveltekit`, `@workflow/vite`, `@workflow/nuxt`, `@workflow/astro`, or the CLI.
 5. **Whether `hook.getConflict()` is used.** Grep for `getConflict`.
-6. **Whether the app calls the compiler directly.** Grep for `mode: 'client'`, `transformSync`, `swc-plugin-workflow`. Only custom build integrations do this.
-7. **Whether `experimental_setAttributes` is used.** Grep for `experimental_setAttributes`.
+6. **Whether hook metadata is read outside a workflow.** Grep for `getHookByToken` and `resumeHook`, then for `.metadata` on their results.
+7. **Whether the app calls the compiler directly.** Grep for `mode: 'client'`, `transformSync`, `swc-plugin-workflow`. Only custom build integrations do this.
+8. **Whether `experimental_setAttributes` is used.** Grep for `experimental_setAttributes`.
 
-Report anything in 2–7 that the app does not use as "not applicable" rather than silently skipping it.
+Report anything in 2–8 that the app does not use as "not applicable" rather than silently skipping it.
 
 ## Step 1 — bump the dependencies
 
@@ -132,7 +133,9 @@ const step = await world.steps.get(runId, stepId);
 
 ### `events.listByCorrelationId()` requires a `runId`
 
-A correlation ID identifies a step, hook or wait within its run, not across runs. The lookup is scoped to one run, so pass the run that owns the ID. The same applies to `analytics.events.listByCorrelationId()`.
+A correlation ID identifies a step, hook or wait within its run, not across runs. The lookup is scoped to one run, so pass the run that owns the ID.
+
+`analytics.events.listByCorrelationId()` took the same `runId`, and is deprecated on top of it: with a `runId` required it is a special case of `analytics.events.list({ runId, correlationId })`, and it goes away in the next major. Add the `runId` for now and move the call to `list` while you are in the file. The **storage** `events.listByCorrelationId()` is not deprecated.
 
 ```ts
 // v4
@@ -162,6 +165,27 @@ if (conflict) {
 ```
 
 `await conflict.status` and `await conflict.cancel()` are available on the same handle. Do not remove the `if (conflict)` null check — `getConflict()` still resolves `null` when the token was claimed cleanly.
+
+### `hook.metadata` is a Promise
+
+On the hook returned by `getHookByToken()` and `resumeHook()`, `metadata` is now a getter that returns a memoized Promise, the same shape as `run.returnValue`. Looking a hook up by token is a single read; hydrating the metadata can add network round trips, and those are paid only by code that awaits it.
+
+```ts
+// v4
+const hook = await getHookByToken(token);
+if (hook.metadata?.allowedUserId !== userId) {
+  return new Response('Forbidden', { status: 403 });
+}
+
+// v5
+const hook = await getHookByToken(token);
+const metadata = (await hook.metadata) as { allowedUserId?: string } | undefined;
+if (metadata?.allowedUserId !== userId) {
+  return new Response('Forbidden', { status: 403 });
+}
+```
+
+Awaiting it on a hook that stored no metadata resolves `undefined` with no I/O, so the `await` needs no guard. `{ ...hook }` and `JSON.stringify(hook)` no longer carry `metadata`, so a handler that forwarded the whole hook object must forward the awaited value explicitly. `hook.runId`, `hook.token`, and the other fields are unchanged, and `world.hooks.getByToken()` still returns the raw `Hook` record. Under TypeScript the old shape fails the build; in plain JavaScript `hook.metadata.allowedUserId` reads `undefined` off a Promise, so a check like the one above silently rejects every request.
 
 ### `experimental_setAttributes` renamed to `setAttributes`
 
@@ -200,7 +224,8 @@ These are not code edits. Report each one that applies, and do not "fix" them si
 - **Turbo mode is on by default.** The first invocation of a run backgrounds `run_started` and skips the initial event-log load. `WORKFLOW_TURBO=0` disables it.
 - **Errors keep their type.** `WorkflowRunFailedError.cause` now preserves the original class identity and cause chain. Code that pattern-matched on `error.message` because the class was flattened in 4.x can use `instanceof` — but flag it rather than rewriting error handling unprompted.
 - **Event IDs are slot numbers, not ULIDs.** An event ID is now its 1-based position in the run's log (`evnt_00000000000000000000000042`), unique only within a run and carrying no timestamp. Report any app code that uses an event ID as a global key (pair it with the `runId`) or decodes a time out of one (read `createdAt` off the event). Other entity IDs are unchanged.
-- **A per-run event limit is enforced.** The World supplies the ceiling (25,000 events on the Local and Vercel Worlds) and a run that reaches it fails with `MAX_EVENTS_EXCEEDED`. Flag any workflow with an unbounded loop; the fix is a child run per batch, which is a design change, not a migration edit.
+- **A per-run event limit is enforced.** The World supplies the ceiling (25,000\* events on the Local and Vercel Worlds) and a run that reaches it fails with `MAX_EVENTS_EXCEEDED`. Flag any workflow with an unbounded loop; the fix is a child run per batch, which is a design change, not a migration edit.
+  - \* This limit is removed when using the [QuickJS runtime](https://workflow-sdk.dev/docs/advanced/quickjs-runtime).
 - **Stream writes flush the leading chunk immediately.** The flush window default went from 10ms to 0. An app that relied on the window to coalesce a burst of tiny chunks can set `streamFlushIntervalMs` or `WORKFLOW_STREAM_FLUSH_INTERVAL_MS`.
 - **Generated step, workflow and webhook bundles are ESM** (the VM-executed workflow bundle stays CJS). Only matters for a host that post-processes build output.
 - **Duplicate step or workflow IDs now fail the build.** In 4.x, two identically named non-exported functions across workspace files collided last-write-wins. If the build fails on this, rename one of them — do not suppress the check.
@@ -272,6 +297,7 @@ Fail the migration if any of these are true:
 - [ ] `world.steps.get` was called with `undefined` as its first argument
 - [ ] `NestLocalBuilder` is imported from `@workflow/nest` instead of `workflow/nest/builder`
 - [ ] a compiler call still passes `mode: 'client'`
+- [ ] `metadata` is read off a `getHookByToken()` or `resumeHook()` result without `await`
 - [ ] a behavior change from step 3 was silently "fixed" instead of reported
 - [ ] workflow or step bodies were restructured beyond the rules above
 - [ ] generated output under `.well-known/workflow/v1/` was hand-edited

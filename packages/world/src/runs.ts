@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { type SerializedData, SerializedDataSchema } from './serialization.js';
 import type { PaginationOptions, ResolveData } from './shared.js';
+import { StartHookSchema } from './start-hook.js';
 
 // Workflow run schemas
 export const WorkflowRunStatusSchema = z.enum([
@@ -69,6 +70,13 @@ export const WorkflowRunBaseSchema = z.object({
   input: SerializedDataSchema.optional(),
   output: SerializedDataSchema.optional(),
   /**
+   * A dynamic run's workflow VM code, serialized through the run-payload
+   * pipeline. Compression is conditional on protocol support and benefit;
+   * encryption is conditional on the World supplying run key material.
+   * Replay reads this opaque payload from the run rather than creation events.
+   */
+  dynamicWorkflowCode: SerializedDataSchema.optional(),
+  /**
    * The thrown value from a run_failed event, serialized via the workflow
    * serialization pipeline. To display the error to a user, hydrate it via
    * `hydrateRunError` (with the encryption key if encryption is enabled).
@@ -120,6 +128,14 @@ export const WorkflowRunBaseSchema = z.object({
    * implement `getEncryptionKeyForRun` (encryption disabled).
    */
   encryptionPublicKey: z.string().optional(),
+  /**
+   * The start Hook this run was admitted with through `start({ hook })`,
+   * echoed by a World that admitted it (see `start-hook.ts`), with its
+   * `hookId` (`startHookId(runId)`). Required on the `run_created` response,
+   * on `runs.get` and on the `run_started` response. Never forwarded when a
+   * run is re-run: a re-run is a new run by intent.
+   */
+  startHook: StartHookSchema.optional(),
   expiredAt: z.coerce.date().optional(),
   startedAt: z.coerce.date().optional(),
   completedAt: z.coerce.date().optional(),
@@ -165,12 +181,17 @@ export type WorkflowRun = z.infer<typeof WorkflowRunSchema>;
 export type StartedWorkflowRun = WorkflowRun & { startedAt: Date };
 
 /**
- * WorkflowRun with input/output fields excluded (when resolveData='none').
+ * WorkflowRun with its payload fields excluded (when resolveData='none'):
+ * input, output, and a dynamic run's stored workflow code.
  * Used for listing runs without fetching the full serialized data.
  */
-export type WorkflowRunWithoutData = Omit<WorkflowRun, 'input' | 'output'> & {
+export type WorkflowRunWithoutData = Omit<
+  WorkflowRun,
+  'input' | 'output' | 'dynamicWorkflowCode'
+> & {
   input: undefined;
   output: undefined;
+  dynamicWorkflowCode?: undefined;
 };
 
 // Request types
@@ -212,7 +233,18 @@ export interface WaitForTerminalRunStatusParams extends GetWorkflowRunParams {
 
 export interface ListWorkflowRunsParams {
   workflowName?: string;
-  status?: WorkflowRunStatus;
+  /**
+   * Filter by run status. Accepts a single status or an array of statuses;
+   * with an array, runs matching *any* of the listed statuses are returned.
+   * The array form lets callers express set filters (e.g. "not terminal")
+   * without restating the status vocabulary in application code — see
+   * `TERMINAL_WORKFLOW_RUN_STATUSES` for the complement.
+   *
+   * **Empty-array semantics:** `status: []` matches no runs (mirrors SQL
+   * `IN ()`). To leave the filter unset, omit the field entirely — that
+   * behaviour is unchanged from single-status callers.
+   */
+  status?: WorkflowRunStatus | WorkflowRunStatus[];
   pagination?: PaginationOptions;
   resolveData?: ResolveData;
 }
@@ -301,3 +333,88 @@ export const BulkCancelWorkflowRunsResultSchema = z.object({
 export type BulkCancelWorkflowRunsResult = z.infer<
   typeof BulkCancelWorkflowRunsResultSchema
 >;
+
+/**
+ * Maximum number of run IDs that a single delete-data (`deleteDataMany`) request may carry.
+ * world-vercel enforces the same limit on its side.
+ */
+export const DELETE_RUNS_DATA_MAX_RUN_IDS = 100;
+
+/**
+ * Request payload for deleting the data of many finished runs in a single
+ * operation. `runIds` must contain 1–{@link DELETE_RUNS_DATA_MAX_RUN_IDS}
+ * unique IDs.
+ */
+export const DeleteRunsDataRequestSchema = z.object({
+  runIds: z
+    .array(z.string())
+    .min(1)
+    .max(DELETE_RUNS_DATA_MAX_RUN_IDS)
+    .refine((ids) => new Set(ids).size === ids.length, {
+      message: 'runIds must not contain duplicates',
+    }),
+});
+export type DeleteRunsDataRequest = z.infer<typeof DeleteRunsDataRequestSchema>;
+
+/**
+ * Per-run outcome of deleting a run's data. Deleting data never deletes the
+ * run's metadata: the run, step, event and hook records, with their IDs,
+ * names, statuses, timestamps and the run's attributes, stay.
+ *
+ * - `deleted`: the run's data was deleted by this request.
+ * - `already_deleted`: the run's data was already gone (an earlier deletion,
+ *   a run started with `experimental_retention: 0`, or a World-side
+ *   expiry). Anything an earlier pass left behind is deleted too.
+ * - `skipped`: the run has not finished, so nothing was deleted; `reason` is
+ *   machine-readable (`run_not_terminal`) and `status` reports the observed
+ *   status. Cancel the run first to delete its data.
+ * - `not_created`: the ID named a run that was cancelled before it was ever
+ *   created (a `start()` with a start Hook); what it held is deleted.
+ * - `not_found`: no run exists for this ID.
+ * - `failed`: the deletion did not complete; `code` is a machine-readable
+ *   error code and `retryable` indicates whether retrying may succeed.
+ *   Deletion is idempotent, so a retry finishes what this one left.
+ *
+ * The union is closed, as bulk cancel's is: a client rejects the whole
+ * response when it meets an outcome it doesn't know. So adding an outcome is
+ * a breaking change for older clients, which would report an error for a
+ * deletion the World had already carried out (safe to retry, but
+ * misleading). Add one only alongside a client that understands it.
+ */
+export const DeleteRunDataResultSchema = z.discriminatedUnion('outcome', [
+  z.object({ runId: z.string(), outcome: z.literal('deleted') }),
+  z.object({ runId: z.string(), outcome: z.literal('already_deleted') }),
+  z.object({
+    runId: z.string(),
+    outcome: z.literal('skipped'),
+    reason: z.string(),
+    status: z.string(),
+  }),
+  z.object({ runId: z.string(), outcome: z.literal('not_created') }),
+  z.object({ runId: z.string(), outcome: z.literal('not_found') }),
+  z.object({
+    runId: z.string(),
+    outcome: z.literal('failed'),
+    code: z.string(),
+    retryable: z.boolean(),
+  }),
+]);
+export type DeleteRunDataResult = z.infer<typeof DeleteRunDataResultSchema>;
+
+/**
+ * Aggregate result of deleting the data of many runs. `results` preserves
+ * the order of the requested `runIds`; `summary` counts each outcome.
+ */
+export const DeleteRunsDataResultSchema = z.object({
+  summary: z.object({
+    requested: z.number(),
+    deleted: z.number(),
+    alreadyDeleted: z.number(),
+    skipped: z.number(),
+    notCreated: z.number(),
+    notFound: z.number(),
+    failed: z.number(),
+  }),
+  results: z.array(DeleteRunDataResultSchema),
+});
+export type DeleteRunsDataResult = z.infer<typeof DeleteRunsDataResultSchema>;

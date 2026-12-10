@@ -1,10 +1,21 @@
-import { FatalError, RUN_ERROR_CODES } from '@workflow/errors';
-import { SPEC_VERSION_CURRENT } from '@workflow/world';
+import {
+  ERROR_SLUGS,
+  FatalError,
+  formatErrorMessageWithDetails,
+  QUICKJS_SNAPSHOT_REMEDIATION,
+  RUN_ERROR_CODES,
+} from '@workflow/errors';
 import { describeError } from '../describe-error.js';
 import { runtimeLogger } from '../logger.js';
 import { dehydrateRunError } from '../serialization.js';
+import { afterRunFailed } from './after-terminal-write.js';
 import { getReplayTimeoutMaxRetries, getReplayTimeoutMs } from './constants.js';
-import { memoizeEncryptionKey, type SlotSnapshotParams } from './helpers.js';
+import {
+  type EventCreator,
+  memoizeEncryptionKey,
+  type SlotSnapshotParams,
+} from './helpers.js';
+import { specVersionForRunWrite } from './run-spec-version.js';
 import { getWorld } from './world.js';
 
 /**
@@ -126,6 +137,13 @@ export async function handleReplayBudgetExhausted(args: {
    * World should be told which view.
    */
   slotSnapshot?: SlotSnapshotParams;
+  /** The run's spec version, which the terminal event is stamped with. */
+  runSpecVersion: number | undefined;
+  /**
+   * Writes the terminal event. The orchestrator passes its in-band writer;
+   * without one the event goes straight to the World.
+   */
+  writeEvent?: EventCreator;
 }): Promise<void> {
   const { runId, workflowName, requestId, attempt, limitMs, slotSnapshot } =
     args;
@@ -162,22 +180,38 @@ export async function handleReplayBudgetExhausted(args: {
 
   const getEncryptionKey = memoizeEncryptionKey(world, runId);
   const timeoutErr = new FatalError(
-    `Workflow replay exceeded maximum duration (${limitMs / 1000}s) after ${attempt} attempts`
+    formatErrorMessageWithDetails(
+      `Workflow replay exceeded maximum duration (${limitMs / 1000}s) after ${attempt} attempts`,
+      {
+        hint: `Replay time grows with the size of the event log. ${QUICKJS_SNAPSHOT_REMEDIATION}`,
+        slug: ERROR_SLUGS.REPLAY_TIMEOUT,
+      }
+    )
   );
-  await world.events.create(
+  const encryptionKey = await getEncryptionKey();
+  const dehydratedError = await dehydrateRunError(
+    timeoutErr,
     runId,
-    {
-      eventType: 'run_failed',
-      specVersion: SPEC_VERSION_CURRENT,
-      eventData: {
-        error: await dehydrateRunError(
-          timeoutErr,
-          runId,
-          await getEncryptionKey()
-        ),
-        errorCode: RUN_ERROR_CODES.REPLAY_TIMEOUT,
-      },
+    encryptionKey
+  );
+  const runFailed = {
+    eventType: 'run_failed',
+    specVersion: specVersionForRunWrite(args.runSpecVersion),
+    eventData: {
+      error: dehydratedError,
+      errorCode: RUN_ERROR_CODES.REPLAY_TIMEOUT,
     },
-    { requestId, ...slotSnapshot }
+  } as const;
+  const params = { requestId, ...slotSnapshot };
+  const failed = await (args.writeEvent
+    ? args.writeEvent(runFailed, params)
+    : world.events.create(runId, runFailed, params));
+  await afterRunFailed(
+    world,
+    failed?.run ?? runId,
+    workflowName,
+    dehydratedError,
+    encryptionKey,
+    RUN_ERROR_CODES.REPLAY_TIMEOUT
   );
 }

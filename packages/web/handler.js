@@ -1,7 +1,7 @@
 /**
  * Framework-agnostic, in-process entry point for @workflow/web.
  *
- * Unlike `server.js` (which starts a standalone Express HTTP server), this
+ * Unlike `server.js` (which starts a standalone HTTP server of its own), this
  * exports a single Web-standard fetch handler that another server can mount
  * under an arbitrary base path — e.g. `@workflow/nitro` mounting the dashboard
  * at `/_workflow` without spawning a second server/port.
@@ -17,40 +17,17 @@
  */
 
 import { existsSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createAuth } from './auth.js';
+import { checkRequest, normalizeAllowedHosts } from './host-guard.js';
 import { recordDashboard } from './registry.js';
+import { createStaticHandler } from './static.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const buildDir = path.resolve(__dirname, 'build');
 const clientDir = path.join(buildDir, 'client');
 const serverEntry = path.join(buildDir, 'server', 'index.js');
-
-// Minimal extension -> MIME map for serving the static client build. A wrong
-// Content-Type on the entry module breaks the whole app, so be explicit.
-const MIME_TYPES = {
-  '.js': 'text/javascript',
-  '.mjs': 'text/javascript',
-  '.css': 'text/css',
-  '.json': 'application/json',
-  '.map': 'application/json',
-  '.html': 'text/html',
-  '.ico': 'image/x-icon',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.avif': 'image/avif',
-  '.woff': 'font/woff',
-  '.woff2': 'font/woff2',
-  '.ttf': 'font/ttf',
-  '.otf': 'font/otf',
-  '.txt': 'text/plain',
-  '.wasm': 'application/wasm',
-};
 
 /** Normalize a mount path: `/` or empty -> "" (root); otherwise strip trailing slash. */
 function normalizeBasename(basename) {
@@ -63,11 +40,30 @@ function normalizeBasename(basename) {
 const handlerCache = new Map();
 
 /**
- * @param {{ basename?: string }} [options]
+ * @param {import('./handler.js').CreateWorkflowWebHandlerOptions} [options]
+ *   `allowedHosts`: host names, besides `localhost`, `*.localhost` and IP
+ *   literals, that requests may address the dashboard by (see `host-guard.js`).
+ *   Defaults to `WORKFLOW_WEB_ALLOWED_HOSTS`; `true` or `"*"` disables the
+ *   check. `auth` and `readOnly`: see `auth.js`; they default to the
+ *   `WORKFLOW_WEB_AUTH*` variables and `WORKFLOW_WEB_READ_ONLY`.
  * @returns {Promise<(request: Request) => Promise<Response>>}
  */
 export async function createWorkflowWebHandler(options = {}) {
   const basename = normalizeBasename(options.basename ?? '/');
+  const allowedHosts = normalizeAllowedHosts(
+    options.allowedHosts ?? process.env.WORKFLOW_WEB_ALLOWED_HOSTS
+  );
+  // Throws for an invalid configuration, so the host never serves the
+  // dashboard with less protection than it was configured with.
+  const auth = await createAuth({
+    auth: options.auth,
+    readOnly: options.readOnly,
+    basename,
+  });
+  if (auth.config.mode !== 'local') {
+    console.info(`[workflow-web] ${basename || '/'}: ${auth.describe}`);
+  }
+  if (options.world !== undefined) provideWorld(options.world);
   let promise = handlerCache.get(basename);
   if (!promise) {
     promise = buildHandler(basename).catch((err) => {
@@ -76,7 +72,49 @@ export async function createWorkflowWebHandler(options = {}) {
     });
     handlerCache.set(basename, promise);
   }
-  return promise;
+  const handler = await promise;
+  // The host server owns the connection and usually listens on every
+  // interface without validating `Host` itself, so the dashboard applies the
+  // same guard and authentication as the standalone server. Both run before
+  // the registry records the request's origin, so a rejected request never
+  // advertises its host.
+  return async (request) => {
+    const rejection = checkRequest(request, allowedHosts);
+    if (rejection) return rejection;
+    const result = await auth.handle(request, { allowedHosts });
+    if ('response' in result) return result.response;
+    return handler(request, result.context);
+  };
+}
+
+/**
+ * Read by `getWorldFromEnv` in the server build
+ * (`app/server/workflow-server-actions.server.ts`).
+ */
+const PROVIDED_WORLD_KEY = Symbol.for('@workflow/web//world');
+
+/**
+ * Register the World every dashboard in this process reads. The server build
+ * keeps its data access in module scope, so there is one per process.
+ *
+ * @param {object | (() => object | Promise<object>)} world
+ */
+function provideWorld(world) {
+  if (
+    (typeof world !== 'object' && typeof world !== 'function') ||
+    world === null
+  ) {
+    throw new TypeError(
+      'createWorkflowWebHandler: `world` must be a World or a function returning one'
+    );
+  }
+  const current = globalThis[PROVIDED_WORLD_KEY];
+  if (current !== undefined && current !== world) {
+    throw new Error(
+      'createWorkflowWebHandler: a different `world` was already provided in this process; every dashboard in a process shares one World'
+    );
+  }
+  globalThis[PROVIDED_WORLD_KEY] = world;
 }
 
 async function buildHandler(basename) {
@@ -94,8 +132,18 @@ async function buildHandler(basename) {
     );
   }
   const ssr = mod.createFetchHandler(basename || '/');
+  const serveStatic = createStaticHandler({
+    dir: clientDir,
+    basename,
+    // The host owns the connection and may compress the response itself. Even
+    // where it doesn't, this runs inside someone else's process — spending its
+    // CPU and libuv threads on brotli for what is almost always a localhost
+    // dev server is a bad trade. `server.js` leaves compression on, since it
+    // can be self-hosted over a real network.
+    compress: false,
+  });
 
-  return async (request) => {
+  return async (request, authContext) => {
     // Advertise this dashboard so the CLI can defer to it (best-effort, once).
     // Done on first request because that's when the public origin is known.
     try {
@@ -111,76 +159,8 @@ async function buildHandler(basename) {
       // ignore — registration must never affect request handling
     }
 
-    const staticResponse = await tryServeStatic(request, basename);
+    const staticResponse = await serveStatic(request);
     if (staticResponse) return staticResponse;
-    return ssr(request);
+    return ssr(request, { auth: authContext });
   };
-}
-
-/**
- * Resolve a request to a path-within-the-client-build (relative to `clientDir`),
- * stripping `basename` and guarding against traversal. Returns null when the
- * request can't map to a client file (so it should fall through to the SSR
- * handler) — e.g. the index, a directory, or an out-of-tree path.
- */
-function resolveClientFile(request, basename) {
-  if (request.method !== 'GET' && request.method !== 'HEAD') return null;
-
-  let pathname;
-  try {
-    pathname = decodeURIComponent(new URL(request.url).pathname);
-  } catch {
-    return null;
-  }
-
-  if (basename) {
-    if (!pathname.startsWith(`${basename}/`)) return null; // index/other -> SSR
-    pathname = pathname.slice(basename.length);
-  }
-
-  const relative = pathname.replace(/^\/+/, '');
-  if (!relative || relative.endsWith('/')) return null;
-
-  const filePath = path.join(clientDir, relative);
-  // Guard against path traversal escaping the client build directory.
-  if (filePath !== clientDir && !filePath.startsWith(clientDir + path.sep)) {
-    return null;
-  }
-  return { filePath, relative };
-}
-
-/**
- * Serve a file from the prebuilt client bundle if the request maps to one;
- * otherwise return null so the request falls through to the SSR handler.
- */
-async function tryServeStatic(request, basename) {
-  const resolved = resolveClientFile(request, basename);
-  if (!resolved) return null;
-  const { filePath, relative } = resolved;
-
-  let stats;
-  try {
-    stats = await stat(filePath);
-  } catch {
-    return null;
-  }
-  if (!stats.isFile()) return null;
-
-  const ext = path.extname(filePath).toLowerCase();
-  const headers = new Headers({
-    'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
-    // Hashed assets are content-addressed and safe to cache forever; other
-    // client files (e.g. favicon) get a short cache.
-    'Cache-Control': relative.startsWith('assets/')
-      ? 'public, max-age=31536000, immutable'
-      : 'public, max-age=3600',
-  });
-
-  if (request.method === 'HEAD') {
-    headers.set('Content-Length', String(stats.size));
-    return new Response(null, { status: 200, headers });
-  }
-
-  const body = await readFile(filePath);
-  return new Response(body, { status: 200, headers });
 }

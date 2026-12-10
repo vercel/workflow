@@ -1,10 +1,12 @@
 import { relative } from 'node:path';
-import { transform } from '@swc/core';
+import { version as swcVersion, transform } from '@swc/core';
 import {
   detectWorkflowPatterns,
+  getCachedDecoratorOptions,
   isGeneratedWorkflowFile,
   resolveModuleSpecifier,
   shouldTransformFile,
+  swcPluginSpecifierFor,
   WORKFLOW_OPTIONAL_OTEL_API_MODULE,
   WORKFLOW_OPTIONAL_WS_NATIVE_MODULES,
 } from '@workflow/builders';
@@ -71,9 +73,14 @@ export function workflowTransformPlugin(
     // This transform applies the "use workflow"/"use step"
     // step transformation
     async transform(code: string, id: string) {
-      // Skip generated workflow route files to avoid re-processing them
+      // Generated workflow route files are not re-processed. They are marked
+      // side-effectful instead: the flow route imports its step registrations
+      // module only for the registrations it runs, and the generated files sit
+      // under the app's `package.json`, so a root `"sideEffects": false`
+      // would let Rollup/Rolldown drop that module. A transform hook's
+      // `moduleSideEffects` takes precedence over `package.json`.
       if (isGeneratedWorkflowFile(id)) {
-        return null;
+        return { moduleSideEffects: true };
       }
 
       // Skip files in excluded directories (e.g., pre-built workflow bundles)
@@ -97,7 +104,7 @@ export function workflowTransformPlugin(
         id.endsWith('.mts') ||
         id.endsWith('.cts');
 
-      const swcPlugin = resolveModulePath('@workflow/swc-plugin', {
+      const swcPlugin = resolveModulePath(swcPluginSpecifierFor(swcVersion), {
         from: [import.meta.url],
       });
 
@@ -142,6 +149,7 @@ export function workflowTransformPlugin(
 
       // Resolve module specifier for packages (node_modules or workspace packages)
       const { moduleSpecifier } = resolveModuleSpecifier(id, workingDir);
+      const decoratorOptions = await getCachedDecoratorOptions(workingDir);
 
       // Transform with SWC
       const result = await transform(code, {
@@ -157,6 +165,7 @@ export function workflowTransformPlugin(
                   syntax: 'ecmascript',
                   jsx: id.endsWith('.jsx'),
                 }),
+            decorators: decoratorOptions.decorators,
           },
           target: 'es2022',
           experimental: {
@@ -166,9 +175,14 @@ export function workflowTransformPlugin(
             react: {
               runtime: 'preserve',
             },
+            legacyDecorator: decoratorOptions.legacyDecorator,
+            decoratorMetadata: decoratorOptions.decoratorMetadata,
           },
         },
         minify: false,
+        // Rollup composes transform maps itself. Do not let SWC separately
+        // resolve sourceMappingURL comments against this normalized module id.
+        inputSourceMap: false,
         sourceMaps: true,
         inlineSourcesContent: true,
       });

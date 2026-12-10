@@ -2,25 +2,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runtimeLogger } from '../logger.js';
 import {
   _resetReplayTimeoutWarnCacheForTests,
-  getInlineOwnershipLeaseSeconds,
+  allowsSpeculativeDecisions,
   getMaxInlineSteps,
   getMaxQueueDeliveries,
   getReplayTimeoutMs,
-  INLINE_OWNERSHIP_LEASE_SECONDS,
-  isInlineOwnershipEnabled,
-  isOptimisticInlineStartEnabled,
-  isOptimisticInlineStartExplicitlyDisabled,
-  isTurboEnabled,
-  MAX_BATCH_FANOUT_EVENTS,
-  MAX_INLINE_OWNERSHIP_LEASE_SECONDS,
+  getRunAheadWaitWindowEndMs,
+  isOptimisticBackgroundStartEnabled,
+  isTurboFirstDeliveryAgeAdmitted,
   MAX_INLINE_STEPS,
   MAX_MAX_INLINE_STEPS,
   MAX_QUEUE_DELIVERIES,
   MAX_REPLAY_TIMEOUT_MS,
   MIN_MAX_INLINE_STEPS,
   MIN_REPLAY_TIMEOUT_MS,
+  MIN_RUN_AHEAD_WAIT_ALLOWANCE_MS,
+  neverAllowsSpeculativeDecisions,
+  OPEN_WAIT_CLOCK_SKEW_MS,
   REPLAY_TIMEOUT_MS,
+  SPECULATIVE_DECISIONS_CONTEXT_KEY,
+  TURBO_FIRST_DELIVERY_MAX_AGE_MS,
 } from './constants.js';
+import { DEFAULT_WORKFLOW_VM } from './vm-mode.js';
 
 describe('getReplayTimeoutMs', () => {
   const originalEnv = process.env.WORKFLOW_REPLAY_TIMEOUT_MS;
@@ -153,8 +155,8 @@ describe('getMaxInlineSteps', () => {
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it('clamps to the minimum (1 = single inline step)', () => {
-    process.env.WORKFLOW_MAX_INLINE_STEPS = '1';
+  it('accepts the minimum (0 = every step is enqueued)', () => {
+    process.env.WORKFLOW_MAX_INLINE_STEPS = String(MIN_MAX_INLINE_STEPS);
     expect(getMaxInlineSteps()).toBe(MIN_MAX_INLINE_STEPS);
   });
 
@@ -176,117 +178,9 @@ describe('getMaxInlineSteps', () => {
     expect(warnSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('falls back to the default on a non-positive value', () => {
-    process.env.WORKFLOW_MAX_INLINE_STEPS = '0';
+  it('falls back to the default on a negative value', () => {
+    process.env.WORKFLOW_MAX_INLINE_STEPS = '-1';
     expect(getMaxInlineSteps()).toBe(MAX_INLINE_STEPS);
-  });
-});
-
-describe('isOptimisticInlineStartEnabled', () => {
-  const originalEnv = process.env.WORKFLOW_OPTIMISTIC_INLINE_START;
-
-  afterEach(() => {
-    if (originalEnv === undefined) {
-      delete process.env.WORKFLOW_OPTIMISTIC_INLINE_START;
-    } else {
-      process.env.WORKFLOW_OPTIMISTIC_INLINE_START = originalEnv;
-    }
-  });
-
-  it('defaults to disabled when unset', () => {
-    delete process.env.WORKFLOW_OPTIMISTIC_INLINE_START;
-    expect(isOptimisticInlineStartEnabled()).toBe(false);
-  });
-
-  it('is enabled by an explicit "1"', () => {
-    process.env.WORKFLOW_OPTIMISTIC_INLINE_START = '1';
-    expect(isOptimisticInlineStartEnabled()).toBe(true);
-  });
-
-  it('is enabled by "true" (case-insensitive)', () => {
-    process.env.WORKFLOW_OPTIMISTIC_INLINE_START = 'TRUE';
-    expect(isOptimisticInlineStartEnabled()).toBe(true);
-  });
-
-  it('stays disabled for any other value', () => {
-    process.env.WORKFLOW_OPTIMISTIC_INLINE_START = 'yes';
-    expect(isOptimisticInlineStartEnabled()).toBe(false);
-  });
-});
-
-describe('isOptimisticInlineStartExplicitlyDisabled', () => {
-  const originalEnv = process.env.WORKFLOW_OPTIMISTIC_INLINE_START;
-
-  afterEach(() => {
-    if (originalEnv === undefined) {
-      delete process.env.WORKFLOW_OPTIMISTIC_INLINE_START;
-    } else {
-      process.env.WORKFLOW_OPTIMISTIC_INLINE_START = originalEnv;
-    }
-  });
-
-  it('is false when unset (off-by-default, but not an explicit opt-out)', () => {
-    delete process.env.WORKFLOW_OPTIMISTIC_INLINE_START;
-    expect(isOptimisticInlineStartExplicitlyDisabled()).toBe(false);
-  });
-
-  it('is false when empty', () => {
-    process.env.WORKFLOW_OPTIMISTIC_INLINE_START = '';
-    expect(isOptimisticInlineStartExplicitlyDisabled()).toBe(false);
-  });
-
-  it('is true for an explicit "0"', () => {
-    process.env.WORKFLOW_OPTIMISTIC_INLINE_START = '0';
-    expect(isOptimisticInlineStartExplicitlyDisabled()).toBe(true);
-  });
-
-  it('is true for "false" (case-insensitive)', () => {
-    process.env.WORKFLOW_OPTIMISTIC_INLINE_START = 'False';
-    expect(isOptimisticInlineStartExplicitlyDisabled()).toBe(true);
-  });
-
-  it('is false when enabled', () => {
-    process.env.WORKFLOW_OPTIMISTIC_INLINE_START = '1';
-    expect(isOptimisticInlineStartExplicitlyDisabled()).toBe(false);
-  });
-});
-
-describe('isTurboEnabled', () => {
-  const originalEnv = process.env.WORKFLOW_TURBO;
-
-  afterEach(() => {
-    if (originalEnv === undefined) {
-      delete process.env.WORKFLOW_TURBO;
-    } else {
-      process.env.WORKFLOW_TURBO = originalEnv;
-    }
-  });
-
-  it('defaults to enabled when unset', () => {
-    delete process.env.WORKFLOW_TURBO;
-    expect(isTurboEnabled()).toBe(true);
-  });
-
-  it('defaults to enabled when empty', () => {
-    process.env.WORKFLOW_TURBO = '';
-    expect(isTurboEnabled()).toBe(true);
-  });
-
-  it('is disabled by an explicit "0"', () => {
-    process.env.WORKFLOW_TURBO = '0';
-    expect(isTurboEnabled()).toBe(false);
-  });
-
-  it('is disabled by "false" (case-insensitive)', () => {
-    process.env.WORKFLOW_TURBO = 'FALSE';
-    expect(isTurboEnabled()).toBe(false);
-  });
-
-  it('stays enabled for "1" and other truthy values', () => {
-    process.env.WORKFLOW_TURBO = '1';
-    expect(isTurboEnabled()).toBe(true);
-    process.env.WORKFLOW_TURBO = 'yes';
-    expect(isTurboEnabled()).toBe(true);
   });
 });
 
@@ -319,96 +213,177 @@ describe('getMaxQueueDeliveries', () => {
   });
 });
 
-describe('isInlineOwnershipEnabled', () => {
-  const originalEnv = process.env.WORKFLOW_INLINE_OWNERSHIP;
-
+describe('isOptimisticBackgroundStartEnabled', () => {
   afterEach(() => {
-    if (originalEnv === undefined) {
-      delete process.env.WORKFLOW_INLINE_OWNERSHIP;
-    } else {
-      process.env.WORKFLOW_INLINE_OWNERSHIP = originalEnv;
-    }
+    vi.unstubAllEnvs();
   });
 
-  it('defaults to enabled when unset', () => {
-    delete process.env.WORKFLOW_INLINE_OWNERSHIP;
-    expect(isInlineOwnershipEnabled()).toBe(true);
+  it('is off unless set', () => {
+    vi.stubEnv('WORKFLOW_OPTIMISTIC_BACKGROUND_START', '');
+    expect(isOptimisticBackgroundStartEnabled()).toBe(false);
   });
 
-  it('defaults to enabled when empty', () => {
-    process.env.WORKFLOW_INLINE_OWNERSHIP = '';
-    expect(isInlineOwnershipEnabled()).toBe(true);
+  it.each(['1', 'true', 'TRUE'])('is on for %s', (value) => {
+    vi.stubEnv('WORKFLOW_OPTIMISTIC_BACKGROUND_START', value);
+    expect(isOptimisticBackgroundStartEnabled()).toBe(true);
   });
 
-  it('is disabled by an explicit "0" (kill switch)', () => {
-    process.env.WORKFLOW_INLINE_OWNERSHIP = '0';
-    expect(isInlineOwnershipEnabled()).toBe(false);
-  });
-
-  it('is disabled by "false" (case-insensitive)', () => {
-    process.env.WORKFLOW_INLINE_OWNERSHIP = 'FALSE';
-    expect(isInlineOwnershipEnabled()).toBe(false);
-  });
-
-  it('stays enabled for "1" and other truthy values', () => {
-    process.env.WORKFLOW_INLINE_OWNERSHIP = '1';
-    expect(isInlineOwnershipEnabled()).toBe(true);
-    process.env.WORKFLOW_INLINE_OWNERSHIP = 'yes';
-    expect(isInlineOwnershipEnabled()).toBe(true);
+  it.each(['0', 'false', 'yes'])('is off for %s', (value) => {
+    vi.stubEnv('WORKFLOW_OPTIMISTIC_BACKGROUND_START', value);
+    expect(isOptimisticBackgroundStartEnabled()).toBe(false);
   });
 });
 
-describe('getInlineOwnershipLeaseSeconds', () => {
-  const ENV = 'WORKFLOW_INLINE_OWNERSHIP_LEASE_SECONDS';
+describe('isTurboFirstDeliveryAgeAdmitted', () => {
+  const now = 1_800_000_000_000;
 
-  beforeEach(() => {
-    delete process.env[ENV];
+  it('admits a message enqueued within the bound, including exactly at it', () => {
+    expect(isTurboFirstDeliveryAgeAdmitted(new Date(now), now)).toBe(true);
+    expect(
+      isTurboFirstDeliveryAgeAdmitted(
+        new Date(now - TURBO_FIRST_DELIVERY_MAX_AGE_MS),
+        now
+      )
+    ).toBe(true);
   });
 
-  afterEach(() => {
-    delete process.env[ENV];
+  it('refuses a message older than the bound', () => {
+    expect(
+      isTurboFirstDeliveryAgeAdmitted(
+        new Date(now - TURBO_FIRST_DELIVERY_MAX_AGE_MS - 1),
+        now
+      )
+    ).toBe(false);
   });
 
-  it('returns the default when unset', () => {
-    expect(getInlineOwnershipLeaseSeconds()).toBe(
-      INLINE_OWNERSHIP_LEASE_SECONDS
+  it('admits a message whose enqueue time the queue does not report', () => {
+    expect(isTurboFirstDeliveryAgeAdmitted(undefined, now)).toBe(true);
+    expect(isTurboFirstDeliveryAgeAdmitted(new Date(Number.NaN), now)).toBe(
+      true
     );
   });
 
-  it('allows a custom override', () => {
-    process.env[ENV] = '120';
-    expect(getInlineOwnershipLeaseSeconds()).toBe(120);
-  });
-
-  it('clamps above the queue max-delay ceiling', () => {
-    // Backstops must fit in a single delayed queue message (900s SQS cap),
-    // so the lease is clamped rather than requiring delay chaining.
-    process.env[ENV] = '3600';
-    expect(getInlineOwnershipLeaseSeconds()).toBe(
-      MAX_INLINE_OWNERSHIP_LEASE_SECONDS
+  it('admits a message enqueued ahead of this clock', () => {
+    expect(isTurboFirstDeliveryAgeAdmitted(new Date(now + 60_000), now)).toBe(
+      true
     );
-  });
-
-  it('clamps a non-positive override up to 1', () => {
-    process.env[ENV] = '0';
-    expect(getInlineOwnershipLeaseSeconds()).toBe(1);
   });
 });
 
-describe('pre-claimed inline pairs fit one batch chunk', () => {
-  it('keeps two rows per inline step inside MAX_BATCH_FANOUT_EVENTS', () => {
-    // The suspension fold folds each lazy-inline step into an adjacent
-    // [step_created, step_started] pair, and the inline slice sorts to the
-    // front of the batch — so every pair lands in the FIRST chunk exactly
-    // while two rows per inline step fit inside one chunk.
-    //
-    // Past that, pairs spill into a trailing chunk. `handleSuspension` gates
-    // its return on every pair-carrying chunk so that degrades safely, but a
-    // spilled pair costs the caller its claim/body overlap for no reason.
-    // Raising MAX_MAX_INLINE_STEPS therefore has to raise the chunk cap with
-    // it (and re-check the server's per-batch transaction budget).
-    expect(2 * MAX_MAX_INLINE_STEPS).toBeLessThanOrEqual(
-      MAX_BATCH_FANOUT_EVENTS
+describe('getRunAheadWaitWindowEndMs', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('ends the allowance after now, or after the inline deadline once it passed', () => {
+    expect(getRunAheadWaitWindowEndMs(1_000, 60_000)).toBe(
+      1_000 + OPEN_WAIT_CLOCK_SKEW_MS
     );
+    expect(getRunAheadWaitWindowEndMs(60_000, 1_000)).toBe(
+      1_000 + OPEN_WAIT_CLOCK_SKEW_MS
+    );
+  });
+
+  it('keeps the allowance at its floor when the skew setting is below it', () => {
+    vi.stubEnv('WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS', '0');
+    expect(getRunAheadWaitWindowEndMs(1_000, 60_000)).toBe(
+      1_000 + MIN_RUN_AHEAD_WAIT_ALLOWANCE_MS
+    );
+    vi.stubEnv('WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS', '5000');
+    expect(getRunAheadWaitWindowEndMs(1_000, 60_000)).toBe(6_000);
+  });
+});
+
+describe('allowsSpeculativeDecisions', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const recorded = { workflowVm: DEFAULT_WORKFLOW_VM };
+
+  it.each([
+    { stamp: true, env: undefined, allowed: true },
+    { stamp: true, env: '0', allowed: false },
+    { stamp: false, env: '1', allowed: false },
+    { stamp: undefined, env: '1', allowed: true },
+    { stamp: undefined, env: undefined, allowed: false },
+  ])('is $allowed for a run that records its engine, stamped $stamp, with env $env', ({
+    stamp,
+    env,
+    allowed,
+  }) => {
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', env);
+    expect(
+      allowsSpeculativeDecisions({
+        ...recorded,
+        ...(stamp !== undefined
+          ? { [SPECULATIVE_DECISIONS_CONTEXT_KEY]: stamp }
+          : {}),
+      })
+    ).toBe(allowed);
+  });
+
+  // A run with no recorded engine can change engines between deliveries,
+  // and the engines read a marked log's clock differently.
+  it.each([
+    { stamp: true, env: undefined },
+    { stamp: true, env: '1' },
+    { stamp: undefined, env: '1' },
+  ])('is false for a run that records no engine, stamped $stamp, with env $env', ({
+    stamp,
+    env,
+  }) => {
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', env);
+    expect(
+      allowsSpeculativeDecisions(
+        stamp !== undefined
+          ? { [SPECULATIVE_DECISIONS_CONTEXT_KEY]: stamp }
+          : undefined
+      )
+    ).toBe(false);
+  });
+});
+
+describe('neverAllowsSpeculativeDecisions', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const recorded = { workflowVm: DEFAULT_WORKFLOW_VM };
+  /** Whether the run decides ahead under each setting of the variable. */
+  const allowedUnder = (context: Record<string, unknown> | undefined) =>
+    [undefined, '0', '1'].map((env) => {
+      vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', env);
+      return allowsSpeculativeDecisions(context);
+    });
+
+  it.each([
+    {
+      run: 'started with them off',
+      context: { ...recorded, [SPECULATIVE_DECISIONS_CONTEXT_KEY]: false },
+    },
+    {
+      run: 'that records no engine',
+      context: { [SPECULATIVE_DECISIONS_CONTEXT_KEY]: true },
+    },
+    { run: 'with no execution context', context: undefined },
+  ])('is true for a run $run, which decides ahead under no setting of the variable', ({
+    context,
+  }) => {
+    expect(neverAllowsSpeculativeDecisions(context)).toBe(true);
+    expect(allowedUnder(context)).not.toContain(true);
+  });
+
+  it.each([
+    {
+      run: 'started with them on',
+      context: { ...recorded, [SPECULATIVE_DECISIONS_CONTEXT_KEY]: true },
+    },
+    { run: 'that records an engine and no setting', context: recorded },
+  ])('is false for a run $run, which decides ahead under some setting of the variable', ({
+    context,
+  }) => {
+    expect(neverAllowsSpeculativeDecisions(context)).toBe(false);
+    expect(allowedUnder(context)).toContain(true);
   });
 });

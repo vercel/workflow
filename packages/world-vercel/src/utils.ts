@@ -13,15 +13,16 @@ import {
   NODE_HTTP_HEADERS_TIMEOUT_MS,
 } from './http-client.js';
 import {
+  describeTransportFailure,
   errorForResponse,
   formatVercelDiagnostics,
   getRequestTimeoutMs,
-  getTransientTransportCode,
   HTTP_DEBUG_ENABLED,
   httpClientSpanAttributes,
   httpLog,
   logCurlRepro,
   parseRetryAfter,
+  validateHttpUrl,
 } from './http-core.js';
 
 import {
@@ -36,7 +37,7 @@ import {
 import { version } from './version.js';
 
 /**
- * Inline workflow-server URL override. Must remain an empty string on
+ * Inline backend URL override. Must remain an empty string on
  * `main`. It is rewritten by external CI for branch-deployment testing.
  * Prefer `VERCEL_WORKFLOW_SERVER_URL` for deployment-time configuration.
  */
@@ -66,7 +67,7 @@ export const MAX_BODY_PARSE_RETRIES = 2;
 const BODY_PARSE_RETRY_BASE_MS = 100;
 
 /**
- * Effective workflow-server URL override. The inline constant wins when
+ * Effective backend URL override. The inline constant wins when
  * set; otherwise falls back to the `VERCEL_WORKFLOW_SERVER_URL` env var.
  *
  * When set, requests bypass the default production host
@@ -78,32 +79,23 @@ const BODY_PARSE_RETRY_BASE_MS = 100;
 const getWorkflowServerUrlOverride = (): string =>
   WORKFLOW_SERVER_URL_OVERRIDE || process.env.VERCEL_WORKFLOW_SERVER_URL || '';
 
-/**
- * Header the server reads to tighten its own limits (stream max-duration,
- * chunk-batch size, …) per request, only ever to a stricter value than the
- * deployment default. See `world-vercel`'s server counterpart.
- */
-const TEST_LIMIT_OVERRIDES_HEADER = 'x-workflow-test-limit-overrides';
-
-/**
- * Forward server-side limit overrides set via `WORKFLOW_TEST_LIMIT_OVERRIDES`.
- *
- * The value is a JSON object of server-constant name → value (e.g.
- * `{"STREAM_MAX_DURATION_MS":5000}`) sent verbatim as
- * `x-workflow-test-limit-overrides`. The server validates and clamps it
- * (stricter-only), so a malformed value is harmlessly ignored there. We don't
- * parse it here. Intended for a dedicated e2e deployment so the suite exercises
- * edge paths (stream reconnect, batch splitting) without long waits; unset in production.
- */
-const getTestLimitOverridesHeader = (): string =>
-  process.env.WORKFLOW_TEST_LIMIT_OVERRIDES?.trim() || '';
-
 export interface APIConfig {
   token?: string;
+  /**
+   * Base URL of the Vercel REST API. Defaults to `https://api.vercel.com`.
+   *
+   * Point it at an API proxy that authenticates requests itself, such as the
+   * one Vercel CLI starts for its extensions and passes in `VERCEL_API`.
+   * Requests to the Vercel API then go there, and `token` becomes optional:
+   * without one they are sent without an `Authorization` header, and no
+   * ambient credential (`VERCEL_TOKEN`, OIDC) is sent in its place.
+   */
+  vercelApiUrl?: string;
   headers?: RequestInit['headers'];
   /**
    * Custom HTTP dispatcher passed to every `fetch()` call (e.g. an undici
-   * `Agent`/`RetryAgent`). Defaults to a shared undici `RetryAgent`.
+   * `Agent`/`RetryAgent`). Defaults to shared undici dispatchers with
+   * operation-specific retry policies.
    *
    * Typed as `unknown` on purpose: undici's `Dispatcher` type is nominally
    * version-specific (it differs across v6/v7/v8 and the `undici-types`
@@ -112,11 +104,12 @@ export interface APIConfig {
    * version's dispatcher, or any object implementing the dispatcher contract.
    *
    * Note: when provided, this dispatcher replaces *every* default, including
-   * the one used for stream writes (the `PUT` write/close path). Stream appends
-   * are not idempotent, and undici's `RetryAgent` retries `PUT` on 5xx by
-   * default, which can duplicate a chunk the server already persisted. A custom
-   * dispatcher used with stream writes should therefore not retry `PUT` on 5xx
-   * (the built-in stream dispatcher retries only on transient errors and 429).
+   * those for stream writes and closes. Do not retry stream append PUTs in a
+   * dispatcher: fetch supplies a one-shot body, and retries after 5xx or
+   * uncertain network failures can duplicate an already-persisted append.
+   * The built-in append dispatcher disables retries; the SDK retries fresh
+   * requests above fetch for confirmed 429s and selected connection failures.
+   * A custom dispatcher disables that SDK append retry loop.
    */
   dispatcher?: unknown;
   projectConfig?: {
@@ -126,7 +119,26 @@ export interface APIConfig {
     projectName?: string;
     teamId?: string;
     environment?: string;
+    /**
+     * Git branch whose newest READY deployment `resolveLatestDeploymentId()`
+     * resolves to outside a deployment, when `environment` is `preview`.
+     * Preview deployments are per branch, so this is required there; other
+     * environments ignore it. Inside a deployment the deployment's own branch
+     * is used instead.
+     */
+    gitBranch?: string;
   };
+  /**
+   * The spec version this World declared when it was created. Set by
+   * `createWorld`, which reads `mintedSpecVersion()` once; `run_started`
+   * attests at most this value as `executorSpecVersion` (see
+   * `executorSpecVersionFor`), so the attestation never exceeds what the
+   * runtime validated, even if `WORKFLOW_SPEC_VERSION` changes in-process
+   * afterwards.
+   *
+   * @internal
+   */
+  mintedSpecVersion?: number;
 }
 
 export const DEFAULT_RESOLVE_DATA_OPTION = 'all';
@@ -184,6 +196,12 @@ export interface HttpConfig {
   usingProxy: boolean;
 }
 
+/** The Vercel REST API base URL for `config`, without a trailing slash. */
+export const getVercelApiUrl = (
+  config?: Pick<APIConfig, 'vercelApiUrl'>
+): string =>
+  (config?.vercelApiUrl || 'https://api.vercel.com').replace(/\/+$/, '');
+
 export const getHttpUrl = (
   config?: APIConfig
 ): { baseUrl: string; usingProxy: boolean } => {
@@ -191,11 +209,11 @@ export const getHttpUrl = (
   const defaultHost =
     getWorkflowServerUrlOverride() || 'https://vercel-workflow.com';
   const customProxyUrl = process.env.WORKFLOW_VERCEL_BACKEND_URL;
-  const defaultProxyUrl = 'https://api.vercel.com/v1/workflow';
+  const defaultProxyUrl = `${getVercelApiUrl(config)}/v1/workflow`;
   // Use proxy when we have project config (for authentication via Vercel API)
   const usingProxy = Boolean(projectConfig?.projectId && projectConfig?.teamId);
   // When using proxy, requests go through api.vercel.com (with x-vercel-workflow-api-url header if override is set)
-  // When not using proxy, use the default workflow-server URL (with /api path appended)
+  // When not using proxy, use the default backend URL (with /api path appended)
   const baseUrl = usingProxy
     ? customProxyUrl || defaultProxyUrl
     : `${defaultHost}/api`;
@@ -258,10 +276,6 @@ export const getHeaders = (
     'User-Agent',
     joinUserAgentProducts(getUserAgent(), headers.get('User-Agent'))
   );
-  const testLimitOverrides = getTestLimitOverridesHeader();
-  if (testLimitOverrides) {
-    headers.set(TEST_LIMIT_OVERRIDES_HEADER, testLimitOverrides);
-  }
   if (projectConfig) {
     // Derived from the same helper `getEnvironment` uses so the header and the
     // value stamped into `runInput` can never disagree. A drift between them
@@ -280,8 +294,8 @@ export const getHeaders = (
     }
   }
   // Only set workflow-api-url header when using the proxy, since the proxy
-  // forwards it to the workflow-server. When not using proxy, requests go
-  // directly to the workflow-server so this header has no effect.
+  // forwards it to the backend. When not using proxy, requests go
+  // directly to the backend so this header has no effect.
   const workflowServerUrlOverride = getWorkflowServerUrlOverride();
   if (workflowServerUrlOverride && options.usingProxy) {
     headers.set('x-vercel-workflow-api-url', workflowServerUrlOverride);
@@ -296,8 +310,11 @@ export async function getHttpConfig(config?: APIConfig): Promise<HttpConfig> {
   if (usingProxy) {
     // The api-workflow proxy authenticates the caller with a regular Vercel
     // auth token; it does not accept OIDC. Fail loudly instead of letting
-    // an opaque 401 bubble up at request time.
-    if (!config?.token) {
+    // an opaque 401 bubble up at request time. A custom `vercelApiUrl` is an
+    // API proxy that authenticates requests itself, so it needs no token.
+    if (config?.token) {
+      headers.set('Authorization', `Bearer ${config.token}`);
+    } else if (!config?.vercelApiUrl) {
       throw new Error(
         'world-vercel: api-workflow proxy requested ' +
           `(${baseUrl}) but no Vercel auth token was provided. ` +
@@ -305,9 +322,8 @@ export async function getHttpConfig(config?: APIConfig): Promise<HttpConfig> {
           '`WORKFLOW_VERCEL_AUTH_TOKEN`).'
       );
     }
-    headers.set('Authorization', `Bearer ${config.token}`);
   } else {
-    // Direct workflow-server path. The bearer prefers an explicit
+    // Direct backend path. The bearer prefers an explicit
     // config.token (CLI / GitHub Actions runner / local dev) and falls
     // back to the per-request Vercel OIDC token. The trusted-sources
     // bypass header always uses the per-request OIDC token.
@@ -354,6 +370,7 @@ export async function makeRequest<T>({
   const method = (options.method || 'GET').toUpperCase();
   const { baseUrl, headers } = await getHttpConfig(config);
   const url = `${baseUrl}${endpoint}`;
+  validateHttpUrl(url);
 
   // Standard OTEL span name for HTTP client: "{method}"
   // See: https://opentelemetry.io/docs/specs/semconv/http/http-spans/#name
@@ -373,7 +390,7 @@ export async function makeRequest<T>({
       headers.set('Accept', 'application/cbor');
 
       // Explicitly propagate the active trace context (traceparent /
-      // tracestate / baggage) onto the outgoing request so workflow-server
+      // tracestate / baggage) onto the outgoing request so the backend
       // can parent its spans to this client span without relying on the
       // customer app having undici auto-instrumentation. No-ops when no
       // OTEL SDK is registered.
@@ -408,19 +425,40 @@ export async function makeRequest<T>({
         const signal = options.signal
           ? AbortSignal.any([options.signal, timeoutSignal])
           : timeoutSignal;
+        // `WORKFLOW_NODE_HTTP` takes this request off undici entirely, rather
+        // than leaving it on the undici behind `fetch`. `getNodeHttpAgents`
+        // returns the pool only when no caller dispatcher was supplied, so
+        // an explicit `config.dispatcher` still keeps the request on `fetch`.
+        //
+        // Agent selection and `Request` construction (which validates the URL
+        // and the headers) sit outside the try on purpose: the catch below
+        // reads everything it sees as a failure of the request on the wire,
+        // and these run before there is one.
+        const nodeAgents = getNodeHttpAgents(config);
+        const undiciRequest = nodeAgents
+          ? undefined
+          : new Request(url, {
+              ...options,
+              body,
+              headers,
+              signal,
+              // The workflow API answers directly, so a 3xx is a misdirected
+              // request rather than a hop to take. Following it would re-send
+              // `x-vercel-trusted-oidc-idp-token` to whatever host the
+              // `Location` names — fetch only strips `Authorization` across
+              // origins, not other credential headers. Matches the node:http
+              // transport, which never follows redirects.
+              redirect: 'manual',
+            });
+        const undiciDispatcher = nodeAgents ? undefined : getDispatcher(config);
+        // Both transports issue the same span against the same URL, so this
+        // is the only thing that tells them apart in a trace.
+        span?.setAttributes({
+          ...WorkflowHttpTransport(nodeAgents ? 'node-http' : 'undici'),
+        });
         const fetchStart = Date.now();
         let response: Response;
         try {
-          // `WORKFLOW_NODE_HTTP` takes this request off undici entirely, rather
-          // than leaving it on the undici behind `fetch`. `getNodeHttpAgents`
-          // returns the pool only when no caller dispatcher was supplied, so
-          // an explicit `config.dispatcher` still keeps the request on `fetch`.
-          const nodeAgents = getNodeHttpAgents(config);
-          // Both transports issue the same span against the same URL, so this
-          // is the only thing that tells them apart in a trace.
-          span?.setAttributes({
-            ...WorkflowHttpTransport(nodeAgents ? 'node-http' : 'undici'),
-          });
           response = nodeAgents
             ? await nodeHttpFetch(url, {
                 method,
@@ -435,10 +473,10 @@ export async function makeRequest<T>({
                 bodyTimeoutMs: NODE_HTTP_BODY_TIMEOUT_MS,
               })
             : await fetch(
-                new Request(url, { ...options, body, headers, signal }),
+                undiciRequest as Request,
                 {
                   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- undici v7 dispatcher types don't match @types/node's RequestInit
-                  dispatcher: getDispatcher(config),
+                  dispatcher: undiciDispatcher,
                 } as any
               );
         } catch (error) {
@@ -458,11 +496,14 @@ export async function makeRequest<T>({
             span?.recordException?.(timeoutError);
             throw timeoutError;
           }
-          // Transient transport failure (RetryAgent retries exhausted, socket
-          // reset, connect/DNS failure). Surface as a retryable
-          // WorkflowWorldError so the runtime redrives via the queue instead
-          // of failing the run. See TRANSIENT_TRANSPORT_ERROR_CODES.
-          const transportCode = getTransientTransportCode(error);
+          // The request produced no response (RetryAgent retries exhausted,
+          // socket reset, connect/DNS/TLS failure, dead h2 session, …), so
+          // this is a transport failure whether or not the code is one we
+          // have seen before. Surface it as a retryable WorkflowWorldError so
+          // the runtime redrives via the queue instead of failing the run
+          // with a backend outage attributed to user code. See
+          // describeTransportFailure.
+          const transportCode = describeTransportFailure(error);
           if (transportCode) {
             if (
               retryConnectTimeout &&

@@ -1,11 +1,20 @@
+import type { IncomingHttpHeaders } from 'node:http';
 import { globalSingleton } from '@workflow/utils';
-import { isNodeHttpEnabled } from '@workflow/world';
+import { envNumber, isNodeHttpEnabled } from '@workflow/world';
 import {
   createNodeHttpAgents,
   destroyNodeHttpAgents,
   type NodeHttpAgents,
 } from '@workflow/world/node-http.js';
-import { Agent, type Dispatcher, RetryAgent, type RetryHandler } from 'undici';
+import {
+  Agent,
+  DecoratorHandler,
+  type Dispatcher,
+  RetryAgent,
+  type RetryHandler,
+} from 'undici';
+import { QUEUE_REQUEST_DEADLINE_CODE } from './queue-request-deadline.js';
+import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
 import type { APIConfig } from './utils.js';
 import { version } from './version.js';
 
@@ -22,6 +31,7 @@ import { version } from './version.js';
  */
 const pools = globalSingleton('@workflow/world-vercel//httpPools', 1, () => ({
   dispatcher: undefined as RetryAgent | undefined,
+  queueDispatcher: undefined as RetryAgent | undefined,
   streamDispatcher: undefined as RetryAgent | undefined,
   streamCloseDispatcher: undefined as RetryAgent | undefined,
   nodeHttpAgents: undefined as NodeHttpAgents | undefined,
@@ -129,6 +139,244 @@ export const DEFAULT_AGENT_OPTIONS = {
 } as const;
 
 /**
+ * Connections the queue client's agent may open to VQS.
+ *
+ * Deliberately far above `BASE_AGENT_OPTIONS.connections` (8). That cap is
+ * sized for the control-plane paths, where a single invocation issues a handful
+ * of requests and the pool is what stops one process opening a connection per
+ * request. The queue client's shape is the opposite: it issues roughly two
+ * small requests per invocation (one `acknowledgeMessage`, plus a
+ * `changeVisibility` per renewal interval), so its concurrency tracks how many
+ * invocations the compute instance is serving at once, not any per-request
+ * fan-out.
+ *
+ * With the two sharing one 8-connection pool, invocation concurrency became the
+ * binding constraint on acknowledging messages, and that is a worse place for a
+ * queue than a slow ack: waiting for a free connection is not covered by
+ * `headersTimeout`, which undici only arms once a request reaches a socket.
+ * The k-th queued request therefore settled at `ceil(k / 8) x headersTimeout`,
+ * so a transport fault that should have surfaced as one timed-out ack instead
+ * grew without bound as the backlog deepened, and each invocation the platform
+ * killed for exceeding `maxDuration` left its message unacknowledged for the
+ * queue to redeliver, adding another ack to the same queue.
+ *
+ * Override with `WORKFLOW_VERCEL_QUEUE_CONNECTIONS`.
+ */
+export const QUEUE_AGENT_CONNECTIONS = 64;
+
+/**
+ * Total deadline for one queue-client request, measured from `dispatch`.
+ *
+ * The queue client is the only request path in this package with no deadline of
+ * its own: `makeRequest` and `instrumentedFetch` wrap every call in
+ * `AbortSignal.timeout(getRequestTimeoutMs())`, but `QueueClient` calls global
+ * `fetch` itself and cannot be handed one (it accepts a `dispatcher` and no
+ * `fetch` override). Left alone it inherits undici's 300s `headersTimeout`
+ * default, plus however long the request waited for a connection first.
+ *
+ * 30s rather than `REQUEST_TIMEOUT_MS` (60s): this bounds the calls that hold a
+ * message's lease, and it has to leave the visibility-renewal loop room to
+ * notice a failure and retry (`@vercel/queue` renews at 60s intervals and
+ * retries a failed renewal after 3s) before the 300s lease lapses.
+ *
+ * Override with `WORKFLOW_VERCEL_QUEUE_TIMEOUT_MS`; the clamp floor keeps a
+ * misconfigured value from failing healthy acknowledgements.
+ */
+export const QUEUE_REQUEST_TIMEOUT_MS = 30_000;
+
+/** Effective queue-request deadline, read per call so tests can override it. */
+export const getQueueRequestTimeoutMs = (): number =>
+  envNumber('WORKFLOW_VERCEL_QUEUE_TIMEOUT_MS', QUEUE_REQUEST_TIMEOUT_MS, {
+    integer: true,
+    min: 5_000,
+    max: 120_000,
+  });
+
+/**
+ * How long an idle queue connection stays in the pool.
+ *
+ * A Fluid instance publishes in bursts (one or two sends per invocation), so
+ * the gap between sends on one connection is set by traffic, not by the
+ * request. Any gap above `keepAliveTimeout` reopens the connection inside the
+ * send, adding a TCP and TLS handshake to the send's latency. 60s keeps
+ * instances that publish every 10-60s on a warm connection.
+ *
+ * The queue endpoint sends no `Keep-Alive` hint, so this value must stay below
+ * the endpoint's own idle timeout; otherwise the client could reuse a socket
+ * the server has already closed.
+ *
+ * Override with `WORKFLOW_VERCEL_QUEUE_KEEP_ALIVE_MS`; the clamp ceiling keeps
+ * a misconfigured value below the endpoint's idle timeout.
+ */
+export const QUEUE_AGENT_KEEP_ALIVE_TIMEOUT_MS = 60_000;
+
+/**
+ * Options for the queue client's undici Agent: the default H1 configuration,
+ * with its own connection budget (see QUEUE_AGENT_CONNECTIONS), a longer idle
+ * timeout (see QUEUE_AGENT_KEEP_ALIVE_TIMEOUT_MS), and explicit
+ * per-phase deadlines rather than undici's 300s defaults, since nothing else
+ * bounds this path.
+ */
+export function getQueueAgentOptions() {
+  const timeoutMs = getQueueRequestTimeoutMs();
+  return {
+    ...DEFAULT_AGENT_OPTIONS,
+    connections: envNumber(
+      'WORKFLOW_VERCEL_QUEUE_CONNECTIONS',
+      QUEUE_AGENT_CONNECTIONS,
+      { integer: true, min: 1, max: 1024 }
+    ),
+    keepAliveTimeout: envNumber(
+      'WORKFLOW_VERCEL_QUEUE_KEEP_ALIVE_MS',
+      QUEUE_AGENT_KEEP_ALIVE_TIMEOUT_MS,
+      { integer: true, min: 1_000, max: 240_000 }
+    ),
+    headersTimeout: timeoutMs,
+    bodyTimeout: timeoutMs,
+  };
+}
+
+/**
+ * Wraps a dispatcher so every request it carries is abandoned after `timeoutMs`
+ * measured from `dispatch`, including any time spent waiting for a connection.
+ *
+ * Neither of the two obvious ways to do this works:
+ *
+ * - `opts.signal` is ignored at the `dispatch` level. undici's higher-level
+ *   `request` / `fetch` entry points translate a signal before dispatching;
+ *   injecting one from an interceptor has no effect (measured: a request with a
+ *   2s injected signal still settled at the 60s `headersTimeout`).
+ * - A timer armed in `onRequestStart` cannot see the wait, because undici
+ *   raises that callback only once the request reaches a connection.
+ *
+ * So the timer is armed in the interceptor, at dispatch, and the abort is
+ * delivered through the controller `onRequestStart` hands over. A request whose
+ * deadline expires while it is still queued is aborted the instant it reaches a
+ * connection, which is what keeps the bound flat: the whole backlog drains at
+ * the deadline instead of at `deadline x queue depth`.
+ */
+/**
+ * `DecoratorHandler` forwards every dispatch callback to the handler it wraps,
+ * but its published type declares only a constructor, so `super.onRequestStart`
+ * and friends are invisible to TypeScript. This re-types the base with the three
+ * callbacks the subclass below overrides, as present rather than optional, so
+ * the subclass can be written against real types instead of `any`.
+ */
+interface ForwardingHandler {
+  onRequestStart(
+    controller: Dispatcher.DispatchController,
+    context: unknown
+  ): void;
+  onResponseEnd(
+    controller: Dispatcher.DispatchController,
+    trailers: IncomingHttpHeaders
+  ): void;
+  onResponseError(
+    controller: Dispatcher.DispatchController,
+    error: Error
+  ): void;
+}
+type ForwardingHandlerCtor = new (
+  handler: Dispatcher.DispatchHandler
+) => ForwardingHandler;
+const ForwardingHandler = DecoratorHandler as unknown as ForwardingHandlerCtor;
+
+/**
+ * Wraps a dispatcher so every request it carries is abandoned after
+ * `timeoutMs`, measured from `dispatch` and therefore including any time spent
+ * waiting for a free connection.
+ *
+ * That last part is the whole point, and neither of the two obvious ways to get
+ * it works:
+ *
+ * - `opts.signal` is ignored at the `dispatch` level. undici's higher-level
+ *   `request` / `fetch` entry points translate a signal before dispatching, so
+ *   injecting one from an interceptor changes nothing (measured: a request
+ *   given a 2s injected signal still settled at the 60s `headersTimeout`).
+ * - A timer armed in `onRequestStart` cannot see the wait either, because
+ *   undici raises that callback only once the request reaches a connection.
+ *
+ * So the timer is armed in the interceptor, at dispatch, and the abort is
+ * delivered through the controller `onRequestStart` hands over. A request whose
+ * deadline expires while it is still queued is aborted the instant it reaches a
+ * connection, and that is what keeps the bound flat: the backlog drains at the
+ * deadline rather than at `deadline x queue depth`.
+ */
+function deadlineInterceptor(
+  timeoutMs: number
+): (dispatch: Dispatcher['dispatch']) => Dispatcher['dispatch'] {
+  class DeadlineHandler extends ForwardingHandler {
+    #expired = false;
+    #controller: Dispatcher.DispatchController | undefined;
+    #timer: ReturnType<typeof setTimeout>;
+
+    constructor(handler: Dispatcher.DispatchHandler) {
+      super(handler);
+      this.#timer = setTimeout(() => {
+        this.#expired = true;
+        this.#abort();
+      }, timeoutMs);
+      // Never hold the process open for a deadline with nothing left to abort.
+      this.#timer.unref?.();
+    }
+
+    #abort(): void {
+      this.#controller?.abort(
+        Object.assign(
+          new Error(`Queue request exceeded its ${timeoutMs}ms deadline`),
+          // Lets a send's retry policy tell it apart (queue-send-retry.ts).
+          { code: QUEUE_REQUEST_DEADLINE_CODE }
+        )
+      );
+    }
+
+    onRequestStart(
+      controller: Dispatcher.DispatchController,
+      context: unknown
+    ): void {
+      this.#controller = controller;
+      super.onRequestStart(controller, context);
+      if (this.#expired) this.#abort();
+    }
+
+    onResponseEnd(
+      controller: Dispatcher.DispatchController,
+      trailers: IncomingHttpHeaders
+    ): void {
+      clearTimeout(this.#timer);
+      super.onResponseEnd(controller, trailers);
+    }
+
+    onResponseError(
+      controller: Dispatcher.DispatchController,
+      error: Error
+    ): void {
+      clearTimeout(this.#timer);
+      super.onResponseError(controller, error);
+    }
+  }
+
+  return (dispatch) => (opts, handler) =>
+    dispatch(opts, new DeadlineHandler(handler));
+}
+
+/**
+ * Per-phase deadlines for the events agents: time to response headers, and the
+ * longest silence allowed between body chunks. On the HTTP/2 path undici arms
+ * `bodyTimeout` as the stream's idle timeout (`client-h2.js`
+ * `stream.setTimeout`), so this is also how long a black-holed stream is waited
+ * on before it fails with UND_ERR_INFO "stream timeout".
+ *
+ * Left alone these inherit undici's 300s defaults, which outlast the runtime's
+ * 240s replay budget: one silent stream then costs the whole delivery, and the
+ * failure only surfaces after the replay has already been abandoned. 60s
+ * matches `REQUEST_TIMEOUT_MS`, the whole-request deadline every v3 request
+ * already runs under. It bounds silence, not total duration, so a large
+ * event-log page that keeps streaming is unaffected.
+ */
+export const EVENTS_REQUEST_TIMEOUT_MS = 60_000;
+
+/**
  * Options for the events API undici Agent. Exported so tests can assert that
  * HTTP/2 stays enabled *and* that it is actually configured to multiplex.
  *
@@ -161,6 +409,8 @@ export const DEFAULT_AGENT_OPTIONS = {
  */
 export const EVENTS_AGENT_OPTIONS = {
   ...BASE_AGENT_OPTIONS,
+  headersTimeout: EVENTS_REQUEST_TIMEOUT_MS,
+  bodyTimeout: EVENTS_REQUEST_TIMEOUT_MS,
   allowH2: true,
   pipelining: H2_MAX_IN_FLIGHT_STREAMS,
   initialWindowSize: H2_STREAM_WINDOW_BYTES,
@@ -185,6 +435,8 @@ export const EVENTS_AGENT_OPTIONS = {
  */
 export const EVENTS_AGENT_OPTIONS_NO_H2 = {
   ...BASE_AGENT_OPTIONS,
+  headersTimeout: EVENTS_REQUEST_TIMEOUT_MS,
+  bodyTimeout: EVENTS_REQUEST_TIMEOUT_MS,
   allowH2: false,
   pipelining: 1,
 } as const;
@@ -197,11 +449,10 @@ export const EVENTS_AGENT_OPTIONS_NO_H2 = {
  * connection.
  *
  * Stream appends are not idempotent. Multiplexing N appends onto one connection
- * makes a single RST_STREAM / GOAWAY / socket reset fail all N at once, and
- * STREAM_RETRY_OPTIONS retries PUT on exactly those transient `errorCodes`, so
- * a connection-level blip would resend chunks the server may already have
- * applied and duplicate them. Serializing keeps the existing
- * one-request-per-connection failure isolation that policy was written against.
+ * makes a single connection failure leave all N outcomes uncertain. Keep the
+ * existing one-request-per-connection failure isolation. Appends retry only
+ * confirmed 429s and known pre-connect failures; uncertain outcomes are not
+ * resent.
  *
  * Note this is currently belt-and-braces: undici's H2 `busy()` check already
  * serializes non-idempotent requests (`client-h2.js`: `if
@@ -231,27 +482,49 @@ const RETRY_AGENT_OPTIONS: RetryHandler.RetryOptions = {
 };
 
 /**
- * Retry options for stream writes (PUT). Stream appends are NOT idempotent, so
- * we must never retry a write the server may already have applied. We therefore
- * narrow undici's defaults to only the conditions that guarantee the request was
- * rejected *before* the chunk was persisted:
- *  - transient connection errors (undici's default `errorCodes`: ECONNRESET,
- *    ECONNREFUSED, ENOTFOUND, …): the request never reached, or was not
- *    accepted by, the server, and
- *  - HTTP 429: the server rejected the request outright (rate limited), so no
- *    chunk was written; honoring Retry-After backs off cleanly.
+ * Retry options for the events agents: RETRY_AGENT_OPTIONS, plus a retry when
+ * the peer resets a single HTTP/2 stream.
  *
- * Crucially, 5xx is excluded from the default `[500, 502, 503, 504, 429]`: a
- * 5xx can mean the chunk *was* written but the response failed, and a retry
- * would duplicate it. Other 4xx are client errors a retry can't fix. `methods`
- * is pinned to PUT (the only stream-write verb) for clarity; `errorCodes` is
- * left at undici's transient-network-error defaults. Exported so a test can
- * assert that 5xx never sneaks back into the retryable set.
+ * The Vercel edge resets individual streams on a busy multiplexed connection
+ * with RST_STREAM ENHANCE_YOUR_CALM or INTERNAL_ERROR, which Node surfaces as
+ * ERR_HTTP2_STREAM_ERROR. undici's default `errorCodes` do not include it, so
+ * without this a reset event-log read fails the whole delivery instead of being
+ * re-sent. The rest of undici's defaults are kept as-is.
+ *
+ * Only idempotent methods are affected: `methods` keeps undici's default, which
+ * excludes POST, so an event write that may already have committed is never
+ * replayed (the multiplexing interceptor's `idempotent` flag feeds only the
+ * `busy()` gates, not retries; see h2MultiplexInterceptor).
+ */
+export const EVENTS_RETRY_AGENT_OPTIONS: RetryHandler.RetryOptions = {
+  ...RETRY_AGENT_OPTIONS,
+  errorCodes: [
+    'ECONNRESET',
+    'ECONNREFUSED',
+    'ENOTFOUND',
+    'ENETDOWN',
+    'ENETUNREACH',
+    'EHOSTDOWN',
+    'EHOSTUNREACH',
+    'EPIPE',
+    'UND_ERR_SOCKET',
+    'ERR_HTTP2_STREAM_ERROR',
+  ],
+};
+
+/**
+ * Disable dispatcher-level append retries. Fetch supplies a one-shot reader,
+ * so retrying here would reuse a consumed body. instrumentedFetch owns the
+ * append retry loop and constructs each request from preserved bytes. Only
+ * confirmed 429s and known pre-connect failures can safely resend an append.
+ * maxRetries also excludes code-less errors, which errorCodes alone cannot.
+ * Empty statusCodes lets actual HTTP responses reach the fetch-level policy.
  */
 export const STREAM_RETRY_OPTIONS: RetryHandler.RetryOptions = {
-  retryAfter: true,
+  maxRetries: 0,
   methods: ['PUT'],
-  statusCodes: [429],
+  statusCodes: [],
+  errorCodes: [],
 };
 
 /**
@@ -333,52 +606,80 @@ function contentLength(headers: unknown): number {
  *    async iterable on the way down. Draining it back into a Buffer restores the
  *    buffered-body shape undici needs, at the cost of one copy of an
  *    already-in-memory payload. Bodies without a usable `content-length`, or
- *    above H2_REBUFFER_MAX_BYTES, are passed through untouched (and stay
- *    serialized) rather than buffered blind.
+ *    above H2_REBUFFER_MAX_BYTES, are not buffered blind; see below.
  *
  * Without both of these, `pipelining` alone leaves the events agent at one
  * in-flight request per connection.
+ *
+ * A streamed body that is NOT re-buffered must not reach the H2 connection at
+ * all. `busy()` holds it until the connection has zero in-flight streams, and
+ * undici's `_resume` (`client.js`) stops dispatching at the first busy request,
+ * so everything queued behind it waits too. On an instance running many
+ * workflows at once the shared connection never drains, and the request (plus
+ * the queue behind it) hangs with no timer armed, since `headersTimeout` only
+ * starts once a request reaches a socket. In production this was the first POST
+ * of a delivery carrying a multi-MiB run input (`run_started`) or event batch,
+ * which never left the process and pinned the invocation until the replay
+ * budget or `maxDuration` ran out. Before undici 7.30.0 a failed stream also
+ * left a phantom running slot behind (nodejs/undici#5410, #5569), so one peer
+ * reset shut the gate on that connection for good; the upgrade fixes the count,
+ * but a busy connection still starves the request. When `fallback` is given, such requests are
+ * sent over it instead; createEventsDispatcher passes a plain HTTP/1.1 agent,
+ * where a streamed body occupies one connection of its own.
  */
-export function h2MultiplexInterceptor(
-  dispatch: Dispatcher['dispatch']
-): Dispatcher['dispatch'] {
-  return (opts, handler) => {
-    const body = opts.body;
-    const isAsyncIterable =
-      !!body &&
-      typeof body !== 'string' &&
-      !Buffer.isBuffer(body) &&
-      typeof (body as unknown as Record<symbol, unknown>)[
-        Symbol.asyncIterator
-      ] === 'function';
-    const length = contentLength(opts.headers);
+export function createH2MultiplexInterceptor(
+  fallback?: Pick<Dispatcher, 'dispatch'>
+) {
+  return (dispatch: Dispatcher['dispatch']): Dispatcher['dispatch'] =>
+    (opts, handler) => {
+      const body = opts.body;
+      const isAsyncIterable =
+        !!body &&
+        typeof body !== 'string' &&
+        !Buffer.isBuffer(body) &&
+        typeof (body as unknown as Record<symbol, unknown>)[
+          Symbol.asyncIterator
+        ] === 'function';
+      const length = contentLength(opts.headers);
 
-    if (!isAsyncIterable || !(length >= 0) || length > H2_REBUFFER_MAX_BYTES) {
-      return dispatch({ ...opts, idempotent: true }, handler);
-    }
-
-    // Drain asynchronously, then dispatch. Returning `true` reports "no
-    // backpressure", which is accurate: the request is accepted, and the pool
-    // gate we are lifting is exactly the one that would have reported drain.
-    void (async () => {
-      try {
-        const chunks: Buffer[] = [];
-        for await (const chunk of body as AsyncIterable<Uint8Array>) {
-          chunks.push(Buffer.from(chunk));
-        }
-        dispatch(
-          { ...opts, body: Buffer.concat(chunks), idempotent: true },
-          handler
-        );
-      } catch (error) {
-        // Surface a drain failure the way undici would have surfaced a body
-        // error, so the awaiting fetch() rejects instead of hanging.
-        handler.onError?.(error as Error);
+      if (!isAsyncIterable) {
+        return dispatch({ ...opts, idempotent: true }, handler);
       }
-    })();
-    return true;
-  };
+      if (!(length >= 0) || length > H2_REBUFFER_MAX_BYTES) {
+        return fallback
+          ? fallback.dispatch(opts, handler)
+          : dispatch({ ...opts, idempotent: true }, handler);
+      }
+
+      // Drain asynchronously, then dispatch. Returning `true` reports "no
+      // backpressure", which is accurate: the request is accepted, and the pool
+      // gate we are lifting is exactly the one that would have reported drain.
+      void (async () => {
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of body as AsyncIterable<Uint8Array>) {
+            chunks.push(Buffer.from(chunk));
+          }
+          dispatch(
+            { ...opts, body: Buffer.concat(chunks), idempotent: true },
+            handler
+          );
+        } catch (error) {
+          // Surface a drain failure the way undici would have surfaced a body
+          // error, so the awaiting fetch() rejects instead of hanging.
+          handler.onError?.(error as Error);
+        }
+      })();
+      return true;
+    };
 }
+
+/**
+ * The multiplexing interceptor with no fallback: a streamed body it does not
+ * re-buffer is passed through to the H2 connection. Kept for callers composing
+ * their own dispatcher; createEventsDispatcher supplies an H1 fallback.
+ */
+export const h2MultiplexInterceptor = createH2MultiplexInterceptor();
 
 /**
  * Consecutive transport failures on the *same* shared dispatcher before it is
@@ -422,8 +723,8 @@ const RETIRED_CLOSE_DELAY_MS = 5_000;
 const RETIRED_DESTROY_DELAY_MS = 60_000;
 
 /**
- * undici error codes that mean "no response arrived over a connection that was
- * already established". These are the failures a rebuild can fix; DNS, connect
+ * Errors from an established connection or a session that can no longer accept
+ * requests. These are the failures a rebuild can fix; DNS, connect
  * and TLS errors are excluded because a new agent would hit the same wall, and an
  * abort is excluded because it is the caller's own doing.
  */
@@ -432,6 +733,17 @@ const RECYCLABLE_ERROR_CODES = new Set([
   'UND_ERR_INFO',
   'UND_ERR_HEADERS_TIMEOUT',
   'UND_ERR_BODY_TIMEOUT',
+  // Node can surface these directly instead of undici's UND_ERR_INFO. Once
+  // repeated, retire the pool even when classification used its fallback.
+  // Keep this scoped to session/stream failures: ERR_HTTP2_* also contains
+  // request-validation and caller-cancellation errors a new pool cannot fix.
+  'ERR_HTTP2_GOAWAY_SESSION',
+  'ERR_HTTP2_INVALID_SESSION',
+  'ERR_HTTP2_SESSION_ERROR',
+  'ERR_HTTP2_STREAM_ERROR',
+  // A request that got no response within its deadline, wherever it was held:
+  // on a silent stream, or in the pool with no stream and so no stream timeout.
+  RESPONSE_DEADLINE_CODE,
 ]);
 
 /** Guard against a self-referential `cause` chain. */
@@ -631,19 +943,39 @@ export function getDispatcher(config?: APIConfig): unknown {
 /**
  * Resolves the dispatcher for the `@vercel/queue` client's HTTP sends.
  *
- * Unlike `getDispatcher`, this never returns `undefined` under
- * `WORKFLOW_NODE_HTTP`. The `QueueClient` exposes no `fetch` override, so it
- * cannot be moved onto `node:http` the way `instrumentedFetch` / `makeRequest`
- * are: the flag has nothing to hand the request off to on this path. Returning
- * `undefined` there would therefore not switch transports. It would drop
- * the tuned shared agent (`DEFAULT_AGENT_OPTIONS`: 8 connections, ~10s
- * keep-alive) and let undici fall back to its GLOBAL agent (unlimited
- * connections, 4s keep-alive), an unintended regression from a flag this path
- * can't honor. So the queue send stays on the shared default undici agent
- * regardless of the flag, while still honoring an explicit `config.dispatcher`.
+ * This path is the one exception to `WORKFLOW_NODE_HTTP`'s promise of taking
+ * every request off undici, because `QueueClient` accepts a `dispatcher` and no
+ * `fetch` override: there is nothing here to hand the request off to. What
+ * `undefined` does instead is drop the request onto the runtime's OWN undici,
+ * the copy behind global `fetch`, rather than the copy this package bundles.
+ *
+ * That distinction is the whole reason the flag has to reach this path. The
+ * deployments the flag exists for are the ones where *the bundled copy* is
+ * unusable: a bundler that mangles undici's internals, or a build that pairs a
+ * bundled undici with a different one inside the runtime. On such a deployment
+ * every other request survives (the flag moves them to `node:http`) while the
+ * queue client keeps dispatching through the broken copy, and a queue message
+ * whose `acknowledgeMessage` never resolves is redelivered for as long as the
+ * platform keeps killing the invocation that holds it.
+ *
+ * The cost of honoring the flag is real but much smaller than that: the request
+ * loses this path's own agent (see getQueueAgentOptions) and lands on undici's
+ * global agent (unlimited connections, 4s keep-alive, and no deadline of the
+ * kind deadlineInterceptor arms). Under a flag whose entire premise is "the
+ * bundled undici is not usable here", losing that tuning is the correct trade:
+ * the global agent's unlimited connections at least cannot reproduce the pool
+ * queue wait the dedicated agent exists to bound.
+ *
+ * With the flag off the fallback is the queue's OWN dispatcher, not the shared
+ * default one. The two paths have opposite concurrency shapes and only this one
+ * has no deadline of its own; see QUEUE_AGENT_CONNECTIONS and
+ * QUEUE_REQUEST_TIMEOUT_MS.
+ *
+ * An explicit `config.dispatcher` still wins over the flag, exactly as it does
+ * on every other path, because supplying one is an instruction to use undici.
  */
 export function getQueueDispatcher(config?: APIConfig): unknown {
-  return config?.dispatcher ?? getDefaultDispatcher();
+  return resolveDispatcher(config, getDefaultQueueDispatcher);
 }
 
 /**
@@ -667,11 +999,9 @@ export function getEventsDispatcher(config?: APIConfig): unknown {
 }
 
 /**
- * Resolves the dispatcher for stream writes (the PUT write/close path): the
- * caller's override, or the shared HTTP/2 stream agent. See
- * getDefaultStreamDispatcher (and STREAM_RETRY_OPTIONS) for its deliberately
- * narrowed retry policy (transient connection errors + HTTP 429 only, never
- * 5xx), chosen because stream appends are not idempotent.
+ * Resolves the dispatcher for stream appends: the caller's override, or the
+ * shared HTTP/2 stream agent. The default has no dispatcher-level retries;
+ * instrumentedFetch owns fresh-request append retries instead.
  */
 export function getStreamDispatcher(config?: APIConfig): unknown {
   return resolveDispatcher(config, getDefaultStreamDispatcher);
@@ -710,11 +1040,17 @@ export function createEventsDispatcher(
       ...(h2 ? EVENTS_AGENT_OPTIONS : EVENTS_AGENT_OPTIONS_NO_H2),
       ...agentOverrides,
     }),
-    RETRY_AGENT_OPTIONS
+    EVENTS_RETRY_AGENT_OPTIONS
   );
-  if (!h2) {
+  if (!h2 || !supportsCompose(agent)) {
     return agent;
   }
+  // HTTP/1.1 agent for the bodies the interceptor will not re-buffer; see
+  // createH2MultiplexInterceptor for why they cannot share the H2 connection.
+  const streamedBodyAgent = new RetryAgent(
+    new Agent({ ...EVENTS_AGENT_OPTIONS_NO_H2, ...agentOverrides }),
+    EVENTS_RETRY_AGENT_OPTIONS
+  );
   // The interceptor wraps the RetryAgent (rather than the Agent inside it) so
   // that retries re-send the *drained* body. RetryHandler captures its own copy
   // of the request body up front: `wrapRequestBody` (undici core/util.js) hands
@@ -724,8 +1060,33 @@ export function createEventsDispatcher(
   // outside, RetryHandler captures the Buffer and replays it verbatim.
   return withBoundLifecycle(
     agent,
-    agent.compose(h2MultiplexInterceptor) as unknown as RetryAgent
+    agent.compose(
+      createH2MultiplexInterceptor(streamedBodyAgent)
+    ) as unknown as RetryAgent,
+    streamedBodyAgent
   );
+}
+
+/**
+ * Whether `dispatcher` can take interceptors through `Dispatcher.compose()`.
+ *
+ * False under Bun: `import { Agent } from 'undici'` resolves to Bun's built-in
+ * `undici` module even when the package is installed, and its dispatcher
+ * classes are stubs with no `compose` or `dispatch`. Bun's `fetch` also ignores
+ * the `dispatcher` option, so there is nothing for an interceptor to wrap;
+ * callers skip composing and return the plain dispatcher.
+ *
+ * Under Bun every dispatcher setting in this file is therefore inert, not just
+ * the interceptors: `connections`, `pipelining`, `allowH2`, `keepAliveTimeout`,
+ * `headersTimeout`, `bodyTimeout`, the retry options, and the queue path's
+ * deadline (deadlineInterceptor). A hung queue request is bounded only by Bun's
+ * own `fetch` default (300s, the length of the message lease), so the
+ * visibility-renewal loop gets no retry window. The runtime-neutral fix is an
+ * `AbortSignal` on the `fetch` call inside `@vercel/queue`, which Bun honors;
+ * that needs a change there and is out of scope here.
+ */
+export function supportsCompose(dispatcher: Agent | RetryAgent): boolean {
+  return typeof (dispatcher as Partial<Agent>).compose === 'function';
 }
 
 /**
@@ -737,16 +1098,31 @@ export function createEventsDispatcher(
  * `TypeError: Cannot read private member #agent from an object whose class did
  * not declare it`. Binding the lifecycle methods to the real instance keeps the
  * composed dispatcher disposable.
+ *
+ * `companion` is a second dispatcher the composed one routes some requests to
+ * (the events path's HTTP/1.1 agent for streamed bodies). It is closed and
+ * destroyed together with `agent`, so retiring the dispatcher (see
+ * createDispatcherRecycler) releases both pools.
  */
 function withBoundLifecycle(
   agent: RetryAgent,
-  composed: RetryAgent
+  composed: RetryAgent,
+  companion?: RetryAgent
 ): RetryAgent {
   return new Proxy(composed, {
-    get: (target, key) =>
-      key === 'close' || key === 'destroy'
-        ? (agent[key] as (...args: unknown[]) => unknown).bind(agent)
-        : target[key as keyof RetryAgent],
+    get: (target, key) => {
+      if (key !== 'close' && key !== 'destroy') {
+        return target[key as keyof RetryAgent];
+      }
+      const own = (agent[key] as (...args: unknown[]) => unknown).bind(agent);
+      if (!companion) return own;
+      const other = (companion[key] as (...args: unknown[]) => unknown).bind(
+        companion
+      );
+      return async (...args: unknown[]) => {
+        await Promise.all([own(...args), other(...args)]);
+      };
+    },
   });
 }
 
@@ -763,6 +1139,46 @@ export function createStreamDispatcher(
     new Agent({ ...STREAM_AGENT_OPTIONS, ...agentOverrides }),
     retryOptions
   );
+}
+
+/**
+ * Builds the queue client's dispatcher: its own H1 agent (see
+ * getQueueAgentOptions), carrying the deadline interceptor, wrapped in the
+ * shared retry policy.
+ *
+ * The interceptor sits INSIDE the RetryAgent, unlike the events path's
+ * multiplexing interceptor (see createEventsDispatcher). Two reasons, and the
+ * first is not optional: `RetryAgent.prototype.close` reads a private field
+ * through `this`, and `compose()` returns a Proxy, so composing on the outside
+ * leaves a dispatcher that throws on `close()`. The second is that it costs
+ * nothing here: every request this dispatcher carries is a POST
+ * (`acknowledgeMessage`, `changeVisibility`), and RETRY_AGENT_OPTIONS inherits
+ * undici's default `methods`, which never retries POST. Per-attempt and
+ * per-request are therefore the same deadline on this path. They would diverge
+ * if a retryable method were ever added here.
+ *
+ * Exported so a test can exercise this exact wiring rather than the singleton.
+ */
+export function createQueueDispatcher(): RetryAgent {
+  const agent = new Agent(getQueueAgentOptions());
+  return new RetryAgent(
+    supportsCompose(agent)
+      ? agent.compose(deadlineInterceptor(getQueueRequestTimeoutMs()))
+      : agent,
+    RETRY_AGENT_OPTIONS
+  );
+}
+
+/**
+ * Returns the shared dispatcher for the `@vercel/queue` client.
+ *
+ * Separate from the default agent because the two paths have opposite
+ * concurrency shapes and only this one has no deadline of its own; see
+ * QUEUE_AGENT_CONNECTIONS and QUEUE_REQUEST_TIMEOUT_MS.
+ */
+function getDefaultQueueDispatcher(): RetryAgent {
+  pools.queueDispatcher ??= createQueueDispatcher();
+  return pools.queueDispatcher;
 }
 
 /**
@@ -783,18 +1199,16 @@ function getDefaultDispatcher(): RetryAgent {
 }
 
 /**
- * Returns the shared HTTP/2 RetryAgent used for stream writes (PUT write/close).
+ * Returns the shared HTTP/2 dispatcher used for stream appends.
  *
- * Stream writes append chunks and are NOT idempotent, so this dispatcher uses a
- * deliberately narrowed retry policy (see STREAM_RETRY_OPTIONS): it retries only
- * on transient connection errors and HTTP 429 (both of which guarantee the
- * chunk was not persisted) and never on 5xx or other 4xx, where a retry could
- * duplicate an already-applied write. It opts into H2 (the write/close requests
- * send a fully-buffered body, or none, so they don't hit the duplex-streaming H2
- * issues that keep the long-lived live-read on plain `fetch`) via
- * STREAM_AGENT_OPTIONS, which, unlike the events agent, keeps multiplexing off
- * so one connection-level failure cannot fail (and thus retry) several appends
- * at once.
+ * Its RetryAgent wrapper is retained for the shared write/close factory, but
+ * append retries are disabled here (see STREAM_RETRY_OPTIONS). The streamer
+ * opts into fresh-request retries above fetch only for this default dispatcher.
+ * It opts into H2 (the write requests send a fully-buffered body, so they
+ * don't hit the duplex-streaming H2 issues that keep the long-lived live-read
+ * on plain `fetch`) via STREAM_AGENT_OPTIONS, which, unlike the events agent,
+ * keeps multiplexing off so a connection-level failure cannot leave several
+ * append outcomes uncertain at once.
  */
 function getDefaultStreamDispatcher(): RetryAgent {
   pools.streamDispatcher ??= createStreamDispatcher(STREAM_RETRY_OPTIONS);

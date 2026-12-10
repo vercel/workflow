@@ -1,4 +1,5 @@
 import {
+  EncryptionKeyLookupError,
   RuntimeDecryptionError,
   SerializationError,
   StreamError,
@@ -6,12 +7,15 @@ import {
   WorkflowRuntimeError,
 } from '@workflow/errors';
 import { once } from '@workflow/utils';
+import type { StreamInfoResponse, StreamWriteSession } from '@workflow/world';
 import { envNumber } from '@workflow/world/env-config';
 import { parse, stringify, unflatten } from 'devalue';
 import { monotonicFactory } from 'ulid';
+import { isRetryableWorldError } from './classify-error.js';
 import { importKey } from './encryption.js';
 import {
   createFlushableState,
+  type FlushableStreamState,
   flushablePipe,
   getMaxBufferedBytes,
   getMaxBytesPerBatch,
@@ -19,14 +23,16 @@ import {
   getMaxInflightChunks,
   pollReadableLock,
   pollWritableLock,
+  trackFlushableWritable,
 } from './flushable-stream.js';
+import { runtimeLogger } from './logger.js';
 import { getStepFunction } from './private.js';
 // V2: use getWorldLazy in step-side code paths so Turbopack can statically
 // resolve the world bridge from the step bundle without dragging the full
 // world.ts module (and its dynamic-import behaviour) into the flow route.
 // See `packages/core/src/runtime/get-world-lazy.ts` and the
 // "Turbopack NFT Tracing Errors in V2 Combined Flow Route" section of
-// `docs/content/docs/changelog/eager-processing.mdx`.
+// `packages/core/src/runtime/eager-processing.md`.
 import { getWorldLazy } from './runtime/get-world-lazy.js';
 import {
   bytesToBase64,
@@ -34,8 +40,18 @@ import {
   createSealSession,
   decodeRunPublicKey,
 } from './sealed-box.js';
-import * as clientModule from './serialization/client.js';
 import {
+  onLocalAbort,
+  publishLocalAbort,
+} from './serialization/abort-local.js';
+import {
+  frameAbortStreamPayload,
+  readAbortStreamPacket,
+} from './serialization/abort-stream.js';
+import * as clientModule from './serialization/client.js';
+import type { CodecOptions } from './serialization/codec.js';
+import {
+  type CompressionMode,
   type CompressionStats,
   compress,
   decompress,
@@ -71,6 +87,7 @@ import {
   readProperty,
 } from './serialization/hardened.js';
 import {
+  callSiteInstanceIdentity,
   getClassReducers,
   getClassRevivers,
 } from './serialization/reducers/class.js';
@@ -83,7 +100,21 @@ import {
   getStepFunctionReducer,
   getStepFunctionReviver,
 } from './serialization/reducers/step-function.js';
+import { recoverStateContext } from './serialization/state-recovery.js';
+import {
+  bindReplayInputStateContext,
+  bindStateContextData,
+  replayContextCollected,
+  STATE_REFS_FIELD,
+  StateContext,
+  stateContextForData,
+  stateContextForGlobal,
+} from './serialization/state-refs.js';
 import * as stepModule from './serialization/step.js';
+
+export { stateSourceId } from './serialization/state-refs.js';
+export { createStateResolver, type StateResolver } from './state-resolver.js';
+
 import {
   type FormatPrefix,
   isFormatPrefix,
@@ -101,6 +132,7 @@ import {
   STREAM_DRAIN_SYMBOL,
   STREAM_FRAMING_SYMBOL,
   STREAM_NAME_SYMBOL,
+  STREAM_RELEASE_SYMBOL,
   STREAM_SERVER_DEPLOYMENT_ID_SYMBOL,
   STREAM_SERVER_PUBLIC_KEY_SYMBOL,
   STREAM_SERVER_RUN_ID_SYMBOL,
@@ -270,6 +302,24 @@ async function recordGuestCodeExecutions(stats: GuestCodeStats): Promise<void> {
   }
 }
 
+/**
+ * Whether a failed encryption key lookup is worth retrying: a retryable world
+ * error (transport, timeout, `429`, `5xx`), or any error carrying a numeric
+ * HTTP `status` of `429` or `>= 500`. Worlds that fetch keys over HTTP do not
+ * necessarily throw `WorkflowWorldError` for a non-2xx response (world-vercel
+ * throws a plain `Error` with `status`), so the status check covers those.
+ */
+function isTransientKeyLookupError(error: unknown): boolean {
+  if (isRetryableWorldError(error)) {
+    return true;
+  }
+  const status =
+    typeof error === 'object' && error !== null
+      ? (error as { status?: unknown }).status
+      : undefined;
+  return typeof status === 'number' && (status === 429 || status >= 500);
+}
+
 export function getSerializeStream(
   reducers: Partial<Reducers>,
   cryptoKey: EncryptionKeyParam
@@ -340,6 +390,21 @@ export function getSerializeStream(
         // SerializationError (USER_ERROR).
         if (RuntimeDecryptionError.is(error)) {
           controller.error(error);
+          return;
+        }
+        // A key lookup failure is not a SerializationError either: nothing
+        // was serialized yet. A transient failure passes through unwrapped so
+        // the step retries; anything else (e.g. a 404) becomes a fatal
+        // EncryptionKeyLookupError.
+        if (!keyState.resolved) {
+          controller.error(
+            isTransientKeyLookupError(error)
+              ? error
+              : new EncryptionKeyLookupError(
+                  `Failed to resolve the encryption key for stream writes (owner run key lookup failed: ${error instanceof Error ? error.message : String(error)})`,
+                  { cause: error }
+                )
+          );
           return;
         }
         const { message, hint } = formatSerializationError(
@@ -756,6 +821,7 @@ function recordStreamReadComplete(
 
 export class WorkflowServerReadableStream extends ReadableStream<Uint8Array> {
   #reader?: ReadableStreamDefaultReader<Uint8Array>;
+  #cancelled = false;
 
   constructor(runId: string, name: string, startIndex?: number) {
     if (typeof name !== 'string' || name.length === 0) {
@@ -785,9 +851,20 @@ export class WorkflowServerReadableStream extends ReadableStream<Uint8Array> {
         if (!reader) {
           if (readStart === undefined) readStart = Date.now();
           const world = await getWorldLazy();
+          // Cancelled while the World loaded: don't open a read just to close it.
+          if (this.#cancelled) return;
           const connectStart = Date.now();
           const stream = await world.streams.get(runId, name, startIndex);
           connectMs = Date.now() - connectStart;
+          if (this.#cancelled) {
+            // Cancelled while connecting: `cancel` below found no reader to
+            // tear down, so the World stream (on world-vercel, a live GET) is
+            // ours to close. Left open it would be held until the server's
+            // max duration. The stream is already closed to the consumer, so
+            // there is nothing to enqueue.
+            await stream.cancel().catch(() => {});
+            return;
+          }
           reader = this.#reader = stream.getReader();
         }
         if (!reader) {
@@ -834,6 +911,7 @@ export class WorkflowServerReadableStream extends ReadableStream<Uint8Array> {
         }
       },
       cancel: async (reason) => {
+        this.#cancelled = true;
         if (this.#reader) {
           await this.#reader.cancel(reason).catch(() => {});
           this.#reader = undefined;
@@ -886,6 +964,26 @@ const getFramedStreamMaxTotalReconnects = (): number =>
   );
 
 /**
+ * Consecutive live-read sessions that may end without receiving any bytes while
+ * the stream's metadata reports a chunk at the resume index, before the read
+ * fails. Such a session is not waiting for new data: the chunk is known to
+ * exist but was not served, so the index is a hole (the chunk is missing from
+ * storage) and reconnecting from it can never make progress. Each stalled
+ * session typically lasts the server's maximum response duration, so the
+ * general reconnect budget alone would stall a reader for over an hour.
+ */
+export const FRAMED_STREAM_MAX_STALLS_BELOW_TAIL = 3;
+
+/**
+ * Shortest zero-byte session that counts as a stall below the tail. A session
+ * at a hole stays open until the server's maximum response duration (about two
+ * minutes on world-vercel). One that ends sooner is a transport blip: it is
+ * retried against the general reconnect budget as before, and neither counts
+ * toward nor resets {@link FRAMED_STREAM_MAX_STALLS_BELOW_TAIL}.
+ */
+export const FRAMED_STREAM_MIN_STALL_SESSION_MS = 10_000;
+
+/**
  * Wraps the length-prefix-framed byte stream from `world.streams.get` with
  * transparent auto-reconnect.
  *
@@ -908,6 +1006,14 @@ const getFramedStreamMaxTotalReconnects = (): number =>
  * trusted (legacy behavior) rather than failing a read that may well be
  * complete.
  *
+ * A session that stays open for at least `FRAMED_STREAM_MIN_STALL_SESSION_MS`
+ * and ends without receiving any bytes while the metadata reports a chunk at
+ * the resume index is a stall at a hole (a chunk missing from storage). After
+ * `FRAMED_STREAM_MAX_STALLS_BELOW_TAIL` consecutive stalls the read errors
+ * with a `StreamError` naming the missing index, so the consumer can resume
+ * past it with `startIndex` instead of waiting indefinitely. The reader never
+ * skips the hole itself: silently dropping a chunk can corrupt consumer state.
+ *
  * Negative `startIndex` values (last-N semantics) skip the reconnect
  * machinery because we cannot compute an absolute resume position without
  * a tail-index lookup; the returned stream behaves as a single-shot read.
@@ -924,6 +1030,8 @@ export function createReconnectingFramedStream(
   let consumedFrames = 0;
   let reconnectCount = 0;
   let totalReconnectCount = 0;
+  let stallsBelowTail = 0;
+  let sessionStartedAt = 0;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let canceled = false;
   let cancelReason: unknown;
@@ -970,8 +1078,19 @@ export function createReconnectingFramedStream(
       return false;
     }
     if (connectMs === undefined) connectMs = Date.now() - connectStart;
+    sessionStartedAt = Date.now();
     reader = stream.getReader();
     return true;
+  }
+
+  /** The stream's metadata, or `undefined` if the lookup fails. */
+  async function getStreamInfo(): Promise<StreamInfoResponse | undefined> {
+    try {
+      const world = await getWorldLazy();
+      return await world.streams.getInfo(runId, name);
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -982,13 +1101,48 @@ export function createReconnectingFramedStream(
    * into an error (or a reconnect loop) on a transient metadata blip would
    * be worse than the legacy behavior this check guards against.
    */
-  async function isVerifiedComplete(): Promise<boolean> {
-    try {
-      const world = await getWorldLazy();
-      const info = await world.streams.getInfo(runId, name);
-      return info.done && currentStartIndex + consumedFrames > info.tailIndex;
-    } catch {
-      return true;
+  function isVerifiedComplete(info: StreamInfoResponse | undefined): boolean {
+    if (!info) return true;
+    return info.done && currentStartIndex + consumedFrames > info.tailIndex;
+  }
+
+  /**
+   * Called when a session ends. Throws once consecutive sessions have stayed
+   * open without receiving any bytes while the metadata reports a chunk at
+   * the resume index. Metadata is only fetched for long sessions that
+   * received nothing (unless the caller already has it), so sessions that
+   * deliver data pay nothing extra.
+   */
+  async function assertNotStalledAtHole(
+    info?: StreamInfoResponse
+  ): Promise<void> {
+    // Partial-frame bytes count as progress: the server is serving the chunk
+    // at the resume index (a large one cut mid-body), so it is not a hole.
+    if (consumedFrames > 0 || buffer.length > 0) {
+      stallsBelowTail = 0;
+      return;
+    }
+    // A zero-byte session that ended quickly is a blip, not a session held
+    // open at a hole: leave it to the general reconnect budget.
+    if (Date.now() - sessionStartedAt < FRAMED_STREAM_MIN_STALL_SESSION_MS) {
+      return;
+    }
+    const resolved = info ?? (await getStreamInfo());
+    // Unknown metadata neither confirms nor rules out a hole.
+    if (!resolved) return;
+    if (resolved.tailIndex < currentStartIndex) {
+      stallsBelowTail = 0;
+      return;
+    }
+    stallsBelowTail++;
+    if (stallsBelowTail >= FRAMED_STREAM_MAX_STALLS_BELOW_TAIL) {
+      throw new StreamError(
+        `Stream "${name}" of run "${runId}" has no readable chunk at index ` +
+          `${currentStartIndex}, below its tail index ${resolved.tailIndex}: ` +
+          `${stallsBelowTail} consecutive reads from that index delivered ` +
+          `nothing. The chunk is missing from storage; read from startIndex ` +
+          `${currentStartIndex + 1} or later to continue past it.`
+      );
     }
   }
 
@@ -1076,6 +1230,8 @@ export function createReconnectingFramedStream(
             return;
           }
           try {
+            await assertNotStalledAtHole();
+            if (canceled) return;
             if (!(await reconnect())) return;
           } catch (reconnectErr) {
             controller.error(reconnectErr);
@@ -1094,11 +1250,11 @@ export function createReconnectingFramedStream(
           // errored body, but on some paths it reaches the client as a clean
           // EOF), and a completed stream can still be cut mid-body; both
           // would otherwise be silently read as a shorter, complete stream.
-          const verifiedComplete =
-            !reconnectSupported || (await isVerifiedComplete());
+          const info = reconnectSupported ? await getStreamInfo() : undefined;
           if (canceled) return;
-          if (!verifiedComplete) {
+          if (reconnectSupported && !isVerifiedComplete(info)) {
             try {
+              await assertNotStalledAtHole(info);
               if (!(await reconnect())) return;
             } catch (reconnectErr) {
               controller.error(reconnectErr);
@@ -1280,8 +1436,12 @@ export class WorkflowServerWritableStream extends WritableStream<Uint8Array> {
    * optimistically (before `run_started` is durable), the first chunk write to
    * a brand-new stream would otherwise reach the World before the run exists
    * and be rejected as run-not-found. Awaiting this once before the first
-   * flush/close orders the write after the run's creation. `undefined` outside
-   * turbo and on the await path, where the run was already durable.
+   * flush/close orders the write after the run's creation. If it rejects,
+   * every write and the close fail with its error instead of reaching the
+   * World: a refused `run_started` can mean another orchestrator holds the
+   * run, and this body's chunks would land on a stream whose run never
+   * records the step that wrote them. `undefined` outside turbo and on the
+   * await path, where the run was already durable.
    */
   constructor(runId: string, name: string, runReadyBarrier?: Promise<unknown>) {
     if (typeof runId !== 'string') {
@@ -1295,20 +1455,30 @@ export class WorkflowServerWritableStream extends WritableStream<Uint8Array> {
     const worldPromise = getWorldLazy();
 
     // Hold the first server write until the run exists (turbo optimistic
-    // start). Awaited once, then cleared so later flushes pay nothing. The
-    // rejection is swallowed for ordering only: if `run_started` truly failed
-    // the run does not exist, so the write below surfaces the real error.
+    // start). Awaited once, then cleared so later flushes pay nothing. A
+    // rejection is kept, so every later write and the close fail with it.
     let pendingRunReady: Promise<unknown> | undefined = runReadyBarrier;
     const ensureRunReady = async (): Promise<void> => {
       if (pendingRunReady) {
-        try {
-          await pendingRunReady;
-        } catch {
-          // intentional: ordering barrier only, see above.
-        }
+        await pendingRunReady;
         pendingRunReady = undefined;
       }
     };
+
+    // One stable identity and sequence space per in-memory sink. Start session
+    // construction as soon as the run-ready barrier permits, so transports may
+    // negotiate eagerly without allowing a write to overtake run creation.
+    // A rejection of this eager chain (a failed run start) is observed by the
+    // write, close and dispose paths, which all await it; the handler below
+    // only keeps it from surfacing as unhandled when none of them runs.
+    const writerId = `wrtr_${defaultUlid()}` as const;
+    const writeSessionPromise: Promise<StreamWriteSession | undefined> =
+      ensureRunReady().then(async () => {
+        const world = await worldPromise;
+        return world.streams.createWriteSession?.(runId, name, { writerId });
+      });
+    writeSessionPromise.catch(() => {});
+    let nextChunkSeq = 0;
 
     // ------------------------------------------------------------------
     // Group-commit buffering.
@@ -1427,8 +1597,14 @@ export class WorkflowServerWritableStream extends WritableStream<Uint8Array> {
     ): Promise<void> => {
       await ensureRunReady();
       const world = await worldPromise;
+      const session = await writeSessionPromise;
       const dispatchAt = Date.now();
-      if (typeof world.streams.writeMulti === 'function' && group.length > 1) {
+      if (session) {
+        await session.write(nextChunkSeq, group);
+      } else if (
+        typeof world.streams.writeMulti === 'function' &&
+        group.length > 1
+      ) {
         await world.streams.writeMulti(runId, name, group);
       } else {
         // Fall back to sequential writes
@@ -1436,6 +1612,9 @@ export class WorkflowServerWritableStream extends WritableStream<Uint8Array> {
           await world.streams.write(runId, name, chunk);
         }
       }
+      // `inFlight` admits only one dispatch loop, so no second group can read
+      // this sequence space until the current group has advanced it.
+      nextChunkSeq += group.length;
       if (groupT0 !== undefined) {
         recordStreamWriteFlush(
           groupT0,
@@ -1635,8 +1814,13 @@ export class WorkflowServerWritableStream extends WritableStream<Uint8Array> {
         await ensureRunReady();
 
         const world = await worldPromise;
+        const session = await writeSessionPromise;
         const closeStart = Date.now();
-        await world.streams.close(runId, name);
+        if (session) {
+          await session.close();
+        } else {
+          await world.streams.close(runId, name);
+        }
         recordStreamClose(closeStart, runId, name);
       },
       async abort(reason) {
@@ -1671,6 +1855,11 @@ export class WorkflowServerWritableStream extends WritableStream<Uint8Array> {
         // Reject blocked writers and drain waiters so nothing leaks or
         // hangs on a promise whose timer was just cleared.
         rejectWaiters(sinkError);
+        // Abort is transport cleanup, not semantic stream completion. A
+        // stateful World releases its socket without sending close; stateless
+        // Worlds keep the existing no-op behavior.
+        const session = await writeSessionPromise.catch(() => undefined);
+        await session?.dispose?.();
       },
     });
 
@@ -1680,6 +1869,16 @@ export class WorkflowServerWritableStream extends WritableStream<Uint8Array> {
     // are still client-buffered or in flight.
     Object.defineProperty(this, STREAM_DRAIN_SYMBOL, {
       value: drain,
+      enumerable: false,
+      writable: false,
+    });
+    Object.defineProperty(this, STREAM_RELEASE_SYMBOL, {
+      value: async () => {
+        // The owner has already drained. An unused writer whose session failed
+        // to initialize has no transport to release.
+        const session = await writeSessionPromise.catch(() => undefined);
+        await session?.release?.();
+      },
       enumerable: false,
       writable: false,
     });
@@ -1820,7 +2019,8 @@ function reduceAbortWithListener(
   global: Record<string, any>,
   ops: Promise<void>[],
   runId: string,
-  cryptoKey: EncryptionKeyParam
+  cryptoKey: EncryptionKeyParam,
+  framedAbortStreams: boolean
 ): AbortSerializedData {
   let streamName = holder[ABORT_STREAM_NAME];
   let hookToken = holder[ABORT_HOOK_TOKEN];
@@ -1842,7 +2042,8 @@ function reduceAbortWithListener(
     streamName,
     runId,
     cryptoKey,
-    ops
+    ops,
+    framedAbortStreams
   );
 
   return {
@@ -1889,7 +2090,8 @@ function attachAbortListenerOnce(
   streamName: string,
   runId: string,
   cryptoKey: EncryptionKeyParam,
-  ops: Promise<void>[]
+  ops: Promise<void>[],
+  framedAbortStreams: boolean
 ): void {
   if (signal.aborted) return;
   if ((signal as any)[ABORT_LISTENER_ATTACHED]) return;
@@ -1912,12 +2114,17 @@ function attachAbortListenerOnce(
               runId,
               key
             );
+            publishLocalAbort(runId, streamName, payload as Uint8Array);
             const writable = new WorkflowServerWritableStream(
               runId,
               streamName
             );
             const writer = writable.getWriter();
-            await writer.write(payload as Uint8Array);
+            await writer.write(
+              framedAbortStreams
+                ? frameAbortStreamPayload(payload as Uint8Array)
+                : (payload as Uint8Array)
+            );
             await writer.close();
           } catch {
             // Best-effort stream write
@@ -1926,6 +2133,55 @@ function attachAbortListenerOnce(
       );
     },
     { once: true }
+  );
+}
+
+/**
+ * Push a stream pipe onto an ops list, observed from the moment it exists.
+ *
+ * A pipe starts running as soon as a reducer creates it, but whoever owns the
+ * list only attaches a handler later: after the rest of the value has been
+ * serialized, after the step body returns, or never, when the step fails. A
+ * pipe whose source errors in that gap (a returned `fetch()` body whose socket
+ * closes rejects with undici's `TypeError: terminated`) would reject with no
+ * handler attached, and Node treats that as an unhandled rejection, which ends
+ * the process on Vercel (#5055). The handler only marks the rejection as
+ * observed and logs it at debug level: the list holds the original promise, so
+ * `Promise.all(ops)` still rejects with the pipe's error.
+ */
+function pushPipeOp(ops: Promise<unknown>[], pipe: Promise<void>): void {
+  pipe.catch((err) => {
+    // On paths that never await the list (a failed step, a dehydration that
+    // throws, a failed `start()`), this is the only trace of the pipe's error.
+    try {
+      runtimeLogger.debug('Stream pipe failed', {
+        errorName: err instanceof Error ? err.name : undefined,
+        errorMessage: err instanceof Error ? err.message : String(err),
+        cause:
+          err instanceof Error && err.cause instanceof Error
+            ? err.cause.message
+            : undefined,
+      });
+    } catch {
+      // Best-effort logging must not create another unhandled rejection.
+    }
+  });
+  ops.push(pipe);
+}
+
+/**
+ * Run `pipe` now, or, with a gate, only once it resolves `true`. A `false` or
+ * rejected gate never runs it, and the returned promise still resolves, so an
+ * op that never pipes cannot surface as an unhandled rejection.
+ */
+function afterStreamStartGate(
+  gate: Promise<boolean> | undefined,
+  pipe: () => Promise<void>
+): Promise<void> {
+  if (!gate) return pipe();
+  return gate.then(
+    (open) => (open ? pipe() : undefined),
+    () => undefined
   );
 }
 
@@ -1961,7 +2217,15 @@ export function getExternalReducers(
   // only finish after the workflow runs, so awaiting it before dispatch would
   // deadlock. Defaults to `ops` for existing callers that flush everything in
   // the background.
-  readbackOps: Promise<void>[] = ops
+  readbackOps: Promise<void>[] = ops,
+  framedAbortStreams = false,
+  // `start({ hook })`'s arguments: pipe each stream (upload or readback)
+  // only once this resolves `true`, the candidate having been admitted. On
+  // `false` the stream is left untouched (never read, locked, or cancelled),
+  // so a refused duplicate never drains a one-shot source such as a webhook
+  // `request.body` into a run that does not exist. Undefined everywhere else:
+  // pipes start immediately.
+  streamStartGate?: Promise<boolean>
 ): Partial<Reducers> {
   return {
     ...getAllBaseReducers(global),
@@ -1983,37 +2247,39 @@ export function getExternalReducers(
       const name = `strm_${streamId}`;
       const type = getStreamType(value);
 
-      const writable = new WorkflowServerWritableStream(
-        runId,
-        name,
-        runReadyBarrier
-      );
-      if (type === 'bytes') {
-        if (framedByteStreams) {
-          ops.push(value.pipeThrough(getByteFramingStream()).pipeTo(writable));
-        } else {
-          ops.push(value.pipeTo(writable));
-        }
-      } else {
-        ops.push(
-          value
-            .pipeThrough(
-              getSerializeStream(
-                getExternalReducers(
-                  global,
-                  ops,
-                  runId,
-                  cryptoKey,
-                  framedByteStreams,
-                  runReadyBarrier,
-                  readbackOps
-                ),
-                cryptoKey
-              )
-            )
-            .pipeTo(writable)
+      // The server sink is opened with the pipe, so a gated stream that never
+      // pipes never touches its server stream either.
+      const pipe = (): Promise<void> => {
+        const writable = new WorkflowServerWritableStream(
+          runId,
+          name,
+          runReadyBarrier
         );
-      }
+        if (type === 'bytes') {
+          return framedByteStreams
+            ? value.pipeThrough(getByteFramingStream()).pipeTo(writable)
+            : value.pipeTo(writable);
+        }
+        return value
+          .pipeThrough(
+            getSerializeStream(
+              getExternalReducers(
+                global,
+                ops,
+                runId,
+                cryptoKey,
+                framedByteStreams,
+                runReadyBarrier,
+                readbackOps,
+                framedAbortStreams,
+                streamStartGate
+              ),
+              cryptoKey
+            )
+          )
+          .pipeTo(writable);
+      };
+      pushPipeOp(ops, afterStreamStartGate(streamStartGate, pipe));
 
       const s: SerializableSpecial['ReadableStream'] = { name };
       if (type) s.type = type;
@@ -2060,8 +2326,12 @@ export function getExternalReducers(
 
       const streamId = ((global as any)[STABLE_ULID] || defaultUlid)();
       const name = `strm_${streamId}`;
-      const readable = new WorkflowServerReadableStream(runId, name);
-      readbackOps.push(readable.pipeTo(value));
+      pushPipeOp(
+        readbackOps,
+        afterStreamStartGate(streamStartGate, () =>
+          new WorkflowServerReadableStream(runId, name).pipeTo(value)
+        )
+      );
 
       return { name };
     },
@@ -2079,7 +2349,8 @@ export function getExternalReducers(
         global,
         ops,
         runId,
-        cryptoKey
+        cryptoKey,
+        framedAbortStreams
       );
     },
 
@@ -2096,7 +2367,8 @@ export function getExternalReducers(
         global,
         ops,
         runId,
-        cryptoKey
+        cryptoKey,
+        framedAbortStreams
       );
     },
   };
@@ -2293,7 +2565,8 @@ function getStepReducers(
   // `run_started`. Thread the run-ready barrier into the sink so that write
   // orders after the run exists. Undefined outside turbo / on the await path.
   runReadyBarrier?: Promise<unknown>,
-  readbackOps: Promise<void>[] = ops
+  readbackOps: Promise<void>[] = ops,
+  framedAbortStreams = false
 ): Partial<Reducers> {
   return {
     ...getAllBaseReducers(global),
@@ -2336,14 +2609,16 @@ function getStepReducers(
         );
         if (type === 'bytes') {
           if (framing === 'framed-v1') {
-            ops.push(
+            pushPipeOp(
+              ops,
               value.pipeThrough(getByteFramingStream()).pipeTo(writable)
             );
           } else {
-            ops.push(value.pipeTo(writable));
+            pushPipeOp(ops, value.pipeTo(writable));
           }
         } else {
-          ops.push(
+          pushPipeOp(
+            ops,
             value
               .pipeThrough(
                 getSerializeStream(
@@ -2354,7 +2629,8 @@ function getStepReducers(
                     cryptoKey,
                     framedByteStreams,
                     runReadyBarrier,
-                    readbackOps
+                    readbackOps,
+                    framedAbortStreams
                   ),
                   cryptoKey
                 )
@@ -2378,7 +2654,8 @@ function getStepReducers(
       if (!name) {
         const streamId = ((global as any)[STABLE_ULID] || defaultUlid)();
         name = `strm_${streamId}`;
-        readbackOps.push(
+        pushPipeOp(
+          readbackOps,
           new WorkflowServerReadableStream(runId, name)
             .pipeThrough(
               getDeserializeStream(
@@ -2418,7 +2695,8 @@ function getStepReducers(
         global,
         ops,
         runId,
-        cryptoKey
+        cryptoKey,
+        framedAbortStreams
       );
     },
 
@@ -2435,7 +2713,8 @@ function getStepReducers(
         global,
         ops,
         runId,
-        cryptoKey
+        cryptoKey,
+        framedAbortStreams
       );
     },
   };
@@ -2492,78 +2771,148 @@ export function cancelAbortReaders(...values: unknown[]): void {
 }
 
 /**
+ * How long a step's abort reader keeps listening for an abort published in
+ * this process once its stream ended without one, if the step's teardown
+ * never cancels it (see `setupAbortStreamReader`).
+ */
+const LOCAL_ABORT_LISTEN_AFTER_STREAM_END_MS = 60 * 60 * 1000;
+
+/**
  * Sets up a stream reader on the controller that listens for an abort packet.
  * Returns the readerCancel controller so it can be stored on both the
  * controller and signal for cleanup by cancelAbortReaders.
+ *
+ * With `untilCancelled` (a step's arguments), a stream that ends or fails
+ * without a packet leaves the reader listening for an abort published in
+ * this process until `cancelAbortReaders` stops it, which the step executor
+ * does when the step returns, or for at most
+ * {@link LOCAL_ABORT_LISTEN_AFTER_STREAM_END_MS}. The op it pushes settles
+ * with the stream either way. Elsewhere nothing cancels the reader, so it
+ * stops with the stream.
  */
 function setupAbortStreamReader(
   controller: AbortController,
   runId: string,
   streamName: string,
-  ops: Promise<void>[]
+  ops: Promise<void>[],
+  cryptoKey: EncryptionKeyParam,
+  untilCancelled: boolean
 ): AbortController {
   const readerCancel = new AbortController();
+  // An abort published in this process (by the workflow, or by a sibling
+  // step) arrives without the stream, which a finished zero-retention run has
+  // already cleared (see abort-local.ts). Listen from the moment the signal
+  // is revived. Settled from the publisher's call, the promise resumes the
+  // abort below in this reader's own async context, not the publisher's.
+  let resolveLocal: ((packet: Uint8Array) => void) | undefined;
+  const localPacket = new Promise<Uint8Array>((resolve) => {
+    resolveLocal = resolve;
+  });
+  const stopLocal = onLocalAbort(runId, streamName, (packet) =>
+    resolveLocal?.(packet)
+  );
 
   ops.push(
     (async () => {
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      let keepListening = false;
       try {
-        const readable = new WorkflowServerReadableStream(runId, streamName);
-        const reader = readable.getReader();
-        const result = await Promise.race([
-          reader.read(),
-          new Promise<{ value: undefined; done: true }>((resolve) => {
-            if (readerCancel.signal.aborted) {
-              resolve({ value: undefined, done: true });
-              return;
-            }
-            readerCancel.signal.addEventListener(
-              'abort',
-              () => resolve({ value: undefined, done: true }),
-              { once: true }
-            );
-          }),
-        ]);
-        if (result.value && !result.done) {
-          // An abort packet arrived: propagate it as fast as possible. Release
-          // the lock (synchronous) rather than cancelling here: on a
-          // service-backed World `reader.cancel()` can do a network round-trip,
-          // and awaiting it before `controller.abort()` would delay (or, if it
-          // hangs, drop) real-time abort delivery to the in-flight step.
+        let keyPromise: Promise<PayloadKey | undefined> | undefined;
+        let decoded: { reason?: unknown } | undefined;
+        const decodePacket = async (packet: Uint8Array) => {
+          keyPromise ??= resolveEncryptionKey(cryptoKey);
+          decoded = (await hydrateStepArguments(
+            packet,
+            runId,
+            await keyPromise
+          )) as { reason?: unknown } | undefined;
+        };
+        // Hydrate via the same machinery the writer used so the reason
+        // round-trips with full type fidelity. The key comes from the
+        // reviver, not the step context: argument hydration runs before the
+        // step's contextStorage frame exists. Legacy packets were already
+        // hydrated to establish completeness (`already`); framed packets
+        // have a known length and hydrate once here.
+        const abortWith = async (
+          packet: Uint8Array,
+          already: { reason?: unknown } | undefined
+        ) => {
           try {
-            reader.releaseLock();
-          } catch {
-            // Reader may already be released; ignore.
-          }
-          try {
-            // Hydrate via the same machinery the writer used so the reason
-            // round-trips with full type fidelity. Encryption key (if any)
-            // comes from the step context, set up by the step executor before
-            // this reader runs. Fallback to undefined for external-context
-            // revives (the hydrate path is encryption-key-tolerant).
-            const ctxForKey = contextStorage.getStore();
-            const data = (await hydrateStepArguments(
-              result.value,
-              runId,
-              ctxForKey?.encryptionKey
-            )) as { reason?: unknown } | undefined;
-            controller.abort(data?.reason);
+            decoded = already;
+            if (decoded === undefined) await decodePacket(packet);
+            controller.abort(decoded?.reason);
           } catch {
             controller.abort();
           }
-        } else {
-          // The step finished (or the reader was cancelled) without an abort.
-          // Cancel (not just release) so the underlying World stream is torn
-          // down: a polling World (e.g. world-local) otherwise leaks a tail
-          // reader (a 100ms filesystem poll plus emitter listeners) per step
-          // invocation for the life of the process, since a signal-bearing step
-          // opens one of these on every revival and usually never aborts. Fire
-          // and forget: a service-backed World's cancel may hit the network,
-          // and this path must not block the step's ops-settle window.
-          void reader.cancel().catch(() => {});
+        };
+        const cancelled = new Promise<undefined>((resolve) => {
+          if (readerCancel.signal.aborted) {
+            resolve(undefined);
+            return;
+          }
+          readerCancel.signal.addEventListener(
+            'abort',
+            () => resolve(undefined),
+            { once: true }
+          );
+        });
+        // Without the stream, a packet published in this process still
+        // arrives.
+        let streamPacket: Promise<Uint8Array | undefined>;
+        try {
+          const readable = new WorkflowServerReadableStream(runId, streamName);
+          reader = readable.getReader();
+          streamPacket = readAbortStreamPacket(reader, decodePacket);
+        } catch {
+          streamPacket = new Promise<never>(() => {});
+        }
+        const local = localPacket.then((packet) => ({ packet, local: true }));
+        const winner = await Promise.race([
+          local,
+          untilCancelled
+            ? // An empty or failed stream is not the end of the abort.
+              streamPacket.then(
+                (packet) => (packet ? { packet, local: false } : undefined),
+                () => undefined
+              )
+            : streamPacket.then((packet) =>
+                packet ? { packet, local: false } : undefined
+              ),
+          cancelled,
+        ]);
+        if (winner) {
+          // A legacy stream read decodes its candidate as it goes; a local
+          // packet is decoded on its own.
+          await abortWith(winner.packet, winner.local ? undefined : decoded);
+        } else if (untilCancelled && !readerCancel.signal.aborted) {
+          // The stream ended (a finished zero-retention run's is cleared) or
+          // failed without a packet. An abort published in this process can
+          // still come, so keep listening for it until the step's teardown
+          // cancels the reader, but outside `ops`: this op settles with the
+          // stream, so a signal the teardown cannot reach holds nothing open.
+          keepListening = true;
+          const expiry = setTimeout(
+            stopLocal,
+            LOCAL_ABORT_LISTEN_AFTER_STREAM_END_MS
+          );
+          (expiry as { unref?: () => void }).unref?.();
+          void Promise.race([local, cancelled])
+            .then(async (late) => {
+              clearTimeout(expiry);
+              stopLocal();
+              if (late) await abortWith(late.packet, undefined);
+            })
+            .catch(() => {});
         }
       } catch {
         // Stream read failed: signal won't propagate in real-time,
         // but hook-based propagation on next replay provides fallback
+      } finally {
+        if (!keepListening) stopLocal();
+        // Transport teardown may require a network round trip. Do not await
+        // it before abort delivery or hold the finishing step open. Cancelling
+        // also stops a pending partial-packet read when the step finishes.
+        void reader?.cancel().catch(() => {});
       }
     })()
   );
@@ -2619,12 +2968,15 @@ function copyAbortInternals(src: AbortSignal, dest: AbortSignal): void {
  * @param value - The serialized abort controller/signal data
  * @param ops - The ops array for tracking async work
  * @param runId - The workflow run ID (for stream reads)
+ * @param cryptoKey - The run's encryption key (for decoding the abort packet)
  * @returns A real AbortController with patched abort() method
  */
 function reviveAbortController(
   value: SerializableSpecial['AbortController'],
   ops: Promise<void>[],
-  runId: string
+  runId: string,
+  cryptoKey: EncryptionKeyParam,
+  untilCancelled = false
 ): AbortController {
   const controller = new AbortController();
 
@@ -2636,7 +2988,9 @@ function reviveAbortController(
       controller,
       runId,
       value.streamName,
-      ops
+      ops,
+      cryptoKey,
+      untilCancelled
     );
     tagAbortPair(controller, value, readerCancel);
   } else {
@@ -2664,12 +3018,19 @@ function reviveAbortController(
               ctx.workflowMetadata.workflowRunId,
               ctx.encryptionKey
             );
+            // A sibling step running in this process gets it at once (see
+            // abort-local.ts).
+            publishLocalAbort(
+              ctx.workflowMetadata.workflowRunId,
+              value.streamName,
+              payload as Uint8Array
+            );
             const writable = new WorkflowServerWritableStream(
               ctx.workflowMetadata.workflowRunId,
               value.streamName
             );
             const writer = writable.getWriter();
-            await writer.write(payload as Uint8Array);
+            await writer.write(frameAbortStreamPayload(payload as Uint8Array));
             await writer.close();
           } catch {
             // Best-effort stream write
@@ -2717,7 +3078,9 @@ function reviveAbortController(
 function reviveAbortSignal(
   value: SerializableSpecial['AbortSignal'],
   ops: Promise<void>[],
-  runId: string
+  runId: string,
+  cryptoKey: EncryptionKeyParam,
+  untilCancelled = false
 ): AbortSignal {
   const controller = new AbortController();
 
@@ -2729,7 +3092,9 @@ function reviveAbortSignal(
       controller,
       runId,
       value.streamName,
-      ops
+      ops,
+      cryptoKey,
+      untilCancelled
     );
     tagAbortPair(controller, value, readerCancel);
   } else {
@@ -2753,24 +3118,11 @@ export function getCommonRevivers(global: Record<string, any> = globalThis) {
 }
 
 /**
- * Resolve the write-only key a run needs when writing into another run's
- * forwarded stream.
- *
- * Three tiers, cheapest first:
- *
- * 1. The descriptor carries the owner's X25519 public key: seal to it with
- *    no I/O whatsoever. The owner published the key when it created the
- *    stream, so this is the zero-round-trip path.
- * 2. The descriptor carries the owner's deployment ID: resolve the owner's
- *    symmetric key, which cross-deployment means a key-API round trip.
- * 3. Neither (descriptors written by older SDKs): load the owning run first,
- *    then resolve its symmetric key.
- *
- * Tiers 2 and 3 import the key encrypt-only, which is an honor-system
- * restriction: the same bytes could decrypt. Tier 1 makes it a cryptographic
- * guarantee: a public key cannot read anything.
+ * Resolves the owner's encryption key, preferring its public key, then its
+ * deployment, and finally the deployment on its run record.
+ * @internal
  */
-async function getForwardedWritableEncryptionKey(
+export async function getForwardedWritableEncryptionKey(
   runId: string,
   deploymentId: string | undefined,
   encryptionPublicKey: string | undefined
@@ -2781,10 +3133,131 @@ async function getForwardedWritableEncryptionKey(
   const world = await getWorldLazy();
   if (!world.getEncryptionKeyForRun) return undefined;
 
-  const rawKey = deploymentId
-    ? await world.getEncryptionKeyForRun(runId, { deploymentId })
-    : await world.getEncryptionKeyForRun(await world.runs.get(runId));
+  // A descriptor minted before deployment ids were carried on the wire has to
+  // read the owning run for that one field, so it reads metadata only:
+  // `getEncryptionKeyForRun` needs nothing but the run's id and deployment,
+  // and the default `resolveData` would resolve its input and output too.
+  const ownerDeploymentId =
+    deploymentId ??
+    (await world.runs.get(runId, { resolveData: 'none' })).deploymentId;
+  const rawKey = await world.getEncryptionKeyForRun(runId, {
+    deploymentId: ownerDeploymentId,
+  });
   return rawKey ? await importKey(rawKey, ['encrypt']) : undefined;
+}
+
+/**
+ * Defer a forwarded writable's key lookup until the first chunk is written.
+ *
+ * Calling {@link getForwardedWritableEncryptionKey} starts the lookup, and the
+ * only consumer of the promise it returns is the serialize transform, which
+ * awaits it on the first write. Handing the reviver that promise directly
+ * therefore leaves a rejection unobserved on every forwarded writable nobody
+ * writes to — and its slow path (`runs.get` for a descriptor minted before
+ * deployment ids and public keys were carried on the wire) is exactly the kind
+ * of request that times out. Node kills the process for an unhandled rejection,
+ * so a stream the caller never touched could take down an unrelated invocation.
+ *
+ * The thunk closes that gap without giving up memoization: the lookup runs at
+ * most once, starts only when a write needs the key, and a failure rejects the
+ * write that asked for it. `EncryptionKeyParam` already accepts a resolver, and
+ * this mirrors how the readable side (`resolveKey` in the `ReadableStream`
+ * reviver) and `Run#getWritable` (`resolveTarget`) defer the same lookup.
+ *
+ * @internal
+ */
+function lazyForwardedWritableEncryptionKey(
+  runId: string,
+  deploymentId: string | undefined,
+  encryptionPublicKey: string | undefined
+): () => Promise<PayloadKey | undefined> {
+  let keyPromise: Promise<PayloadKey | undefined> | undefined;
+  return () => {
+    keyPromise ??= getForwardedWritableEncryptionKey(
+      runId,
+      deploymentId,
+      encryptionPublicKey
+    );
+    return keyPromise;
+  };
+}
+
+/** Tags a forwarded writable with its owner's metadata. @internal */
+export function tagForwardedWritableTarget(
+  writable: WritableStream,
+  {
+    deploymentId,
+    encryptionPublicKey,
+  }: { deploymentId?: string; encryptionPublicKey?: string }
+): void {
+  if (typeof deploymentId === 'string') {
+    Object.defineProperty(writable, STREAM_SERVER_DEPLOYMENT_ID_SYMBOL, {
+      value: deploymentId,
+      writable: false,
+    });
+  }
+  if (typeof encryptionPublicKey === 'string') {
+    Object.defineProperty(writable, STREAM_SERVER_PUBLIC_KEY_SYMBOL, {
+      value: encryptionPublicKey,
+      writable: false,
+    });
+  }
+}
+
+/** Creates and tags a forwarded writable targeting the owner run. @internal */
+export function createForwardedWritable<W = any>({
+  global,
+  ops,
+  runId,
+  name,
+  key,
+  deploymentId,
+  encryptionPublicKey,
+  runReadyBarrier,
+}: {
+  global: Record<string, any>;
+  ops: Promise<any>[];
+  runId: string;
+  name: string;
+  key: EncryptionKeyParam;
+  deploymentId?: string;
+  encryptionPublicKey?: string;
+  runReadyBarrier?: Promise<unknown>;
+}): WritableStream<W> {
+  const serialize = getSerializeStream(
+    getExternalReducers(global, ops, runId, key),
+    key
+  );
+  const serverWritable = new WorkflowServerWritableStream(
+    runId,
+    name,
+    runReadyBarrier
+  );
+
+  // Lock release must settle the flush promise; contributors do not close.
+  const state = createFlushableState();
+  ops.push(state.promise);
+
+  flushablePipe(serialize.readable, serverWritable, state).catch(() => {
+    // Errors are handled via state.reject
+  });
+
+  pollWritableLock(serialize.writable, state);
+
+  Object.defineProperty(serialize.writable, STREAM_NAME_SYMBOL, {
+    value: name,
+    writable: false,
+  });
+  Object.defineProperty(serialize.writable, STREAM_SERVER_RUN_ID_SYMBOL, {
+    value: runId,
+    writable: false,
+  });
+  tagForwardedWritableTarget(serialize.writable, {
+    deploymentId,
+    encryptionPublicKey,
+  });
+
+  return serialize.writable as WritableStream<W>;
 }
 
 /**
@@ -2803,6 +3276,20 @@ export function getRunReadableStream<T>(
   startIndex: number | undefined,
   cryptoKey: EncryptionKeyParam
 ): ReadableStream<T> {
+  return getLazyReadableStream((onReadableState) =>
+    getExternalRevivers(global, ops, runId, cryptoKey, {
+      onReadableState,
+    }).ReadableStream!({ name, startIndex })
+  );
+}
+
+/** Defer the entire source/transform assembly until the public stream is read. */
+function getLazyReadableStream<T>(
+  reviveReadable: (
+    onReadableState: NonNullable<ExternalReviverOptions['onReadableState']>
+  ) => ReadableStream<T>,
+  onReadableState?: ExternalReviverOptions['onReadableState']
+): ReadableStream<T> {
   let reader: ReadableStreamDefaultReader<T> | undefined;
   let lockState: ReturnType<typeof createFlushableState> | undefined;
   let lockPollingStarted = false;
@@ -2813,17 +3300,16 @@ export function getRunReadableStream<T>(
       async pull(controller) {
         try {
           if (!reader) {
-            const stream = getExternalRevivers(global, ops, runId, cryptoKey, {
-              onReadableState: (state) => {
-                lockState = state;
-              },
-            }).ReadableStream!({ name, startIndex }) as ReadableStream<T>;
+            const stream = reviveReadable((state) => {
+              lockState = state;
+            });
             reader = stream.getReader();
             if (lockState && !lockPollingStarted) {
               lockPollingStarted = true;
               // The caller owns this wrapper's reader, so polling it preserves
               // the documented releaseLock() completion signal.
-              pollReadableLock(userReadable, lockState);
+              if (onReadableState) onReadableState(lockState);
+              else pollReadableLock(userReadable, lockState);
             }
           }
           const result = await reader.read();
@@ -2844,8 +3330,16 @@ export function getRunReadableStream<T>(
   return userReadable;
 }
 
-/** Options for externally revived object streams. @internal */
+/** Options for external hydration. Defaults preserve live, eager hydration. @internal */
 type ExternalReviverOptions = {
+  /**
+   * Defer readable stream I/O until consumption, including nested streams.
+   * Writable streams still construct their forwarding pipe and lock poller
+   * during hydration; callers must drain `ops` even for unused writables.
+   */
+  lazyStreams?: boolean;
+  /** Set false for terminal reporting: revive only the persisted abort snapshot. */
+  liveAbortSignals?: boolean;
   /** Receives completion state when a wrapper owns the public readable. */
   onReadableState?: (state: ReturnType<typeof createFlushableState>) => void;
 };
@@ -2865,6 +3359,78 @@ export function getExternalRevivers(
   cryptoKey: EncryptionKeyParam,
   options?: ExternalReviverOptions
 ): Partial<Revivers> {
+  function reviveReadableStream(
+    value: Exclude<
+      SerializableSpecial['ReadableStream'],
+      { bodyInit: unknown }
+    >,
+    onReadableState = options?.onReadableState
+  ): ReadableStream {
+    if (value.type === 'bytes') {
+      // Absent / 'raw' framing is legacy raw bytes; framed-v1 needs unframing.
+      const readable = new WorkflowServerReadableStream(
+        runId,
+        value.name,
+        value.startIndex
+      );
+      const state = createFlushableState();
+      ops.push(state.promise);
+
+      const { readable: userReadable, writable } =
+        value.framing === 'framed-v1'
+          ? getByteUnframingStream()
+          : new global.TransformStream();
+
+      flushablePipe(readable, writable, state).catch(() => {
+        // Errors are handled via state.reject
+      });
+
+      if (onReadableState) onReadableState(state);
+      else pollReadableLock(userReadable, state);
+
+      return userReadable;
+    }
+
+    // Object streams reconnect at frame boundaries. Share the speculative key
+    // lookup with the deserializer so callbacks run only once per session.
+    let keyPromise: Promise<PayloadKey | undefined> | undefined;
+    const resolveKey = (): Promise<PayloadKey | undefined> => {
+      keyPromise ??= resolveEncryptionKey(cryptoKey);
+      return keyPromise;
+    };
+    const readable = createReconnectingFramedStream(
+      runId,
+      value.name,
+      value.startIndex,
+      resolveKey
+    );
+    const transform = getDeserializeStream(
+      getExternalRevivers(global, ops, runId, resolveKey, {
+        lazyStreams: options?.lazyStreams,
+        liveAbortSignals: options?.liveAbortSignals,
+      }),
+      resolveKey
+    );
+    const state = createFlushableState();
+    ops.push(state.promise);
+
+    flushablePipe(readable, transform.writable, state).catch(() => {
+      // Errors are handled via state.reject
+    });
+
+    // A wrapper polls its public readable; nested streams own their own state.
+    if (onReadableState) onReadableState(state);
+    else pollReadableLock(transform.readable, state);
+
+    return transform.readable;
+  }
+
+  function reviveAbortSnapshot(value: SerializableSpecial['AbortController']) {
+    const controller = new AbortController();
+    if (value.aborted) controller.abort(value.reason);
+    return controller;
+  }
+
   return {
     ...getCommonRevivers(global),
 
@@ -2925,80 +3491,12 @@ export function getExternalRevivers(
         return response.body;
       }
 
-      if (value.type === 'bytes') {
-        // For byte streams, use flushable pipe with lock polling.
-        // If the producer wrote framed bytes (framing === 'framed-v1'),
-        // unwrap the length-prefix envelope before handing chunks to
-        // the user. Absent / 'raw' framing means legacy raw bytes:
-        // pipe through unchanged for backwards compatibility.
-        //
-        // No auto-reconnect here yet: raw byte streams have no wire
-        // framing to count consumed chunks with. Framed-v1 byte streams
-        // make frame counting possible, so extending the reconnecting
-        // reader to them is a separate follow-up.
-        const readable = new WorkflowServerReadableStream(
-          runId,
-          value.name,
-          value.startIndex
-        );
-        const state = createFlushableState();
-        ops.push(state.promise);
-
-        // Create an identity (or unframing) transform to give the user a readable
-        const { readable: userReadable, writable } =
-          value.framing === 'framed-v1'
-            ? getByteUnframingStream()
-            : new global.TransformStream();
-
-        // Start the flushable pipe in the background
-        flushablePipe(readable, writable, state).catch(() => {
-          // Errors are handled via state.reject
-        });
-
-        // Direct reviver callers hold this readable. A future public wrapper
-        // can provide the state and poll the readable it hands to the caller.
-        if (options?.onReadableState) options.onReadableState(state);
-        else pollReadableLock(userReadable, state);
-
-        return userReadable;
-      } else {
-        // Non-byte streams carry length-prefixed frames, so we can count
-        // completed frames and transparently reconnect when the server
-        // stream connection times out mid-run.
-        // Memoize this resolver per readable session. The first raw pull
-        // starts it concurrently with the stream GET; getDeserializeStream
-        // joins the same promise when an encrypted frame arrives. This also
-        // avoids invoking arbitrary EncryptionKeyParam callbacks twice.
-        let keyPromise: Promise<PayloadKey | undefined> | undefined;
-        const resolveKey = (): Promise<PayloadKey | undefined> => {
-          keyPromise ??= resolveEncryptionKey(cryptoKey);
-          return keyPromise;
-        };
-        const readable = createReconnectingFramedStream(
-          runId,
-          value.name,
-          value.startIndex,
-          resolveKey
-        );
-        const transform = getDeserializeStream(
-          getExternalRevivers(global, ops, runId, resolveKey),
-          resolveKey
-        );
-        const state = createFlushableState();
-        ops.push(state.promise);
-
-        // Start the flushable pipe in the background.
-        flushablePipe(readable, transform.writable, state).catch(() => {
-          // Errors are handled via state.reject
-        });
-
-        // Direct reviver callers hold this readable. The public Run factory
-        // wraps it for first-pull laziness and polls that wrapper instead.
-        if (options?.onReadableState) options.onReadableState(state);
-        else pollReadableLock(transform.readable, state);
-
-        return transform.readable;
-      }
+      return options?.lazyStreams
+        ? getLazyReadableStream(
+            (onReadableState) => reviveReadableStream(value, onReadableState),
+            options.onReadableState
+          )
+        : reviveReadableStream(value);
     },
     WritableStream: (value) => {
       // Same handling as `getStepRevivers.WritableStream`: see comments
@@ -3008,69 +3506,31 @@ export function getExternalRevivers(
       const targetKey: EncryptionKeyParam =
         targetRunId === runId
           ? cryptoKey
-          : getForwardedWritableEncryptionKey(
+          : lazyForwardedWritableEncryptionKey(
               targetRunId,
               value.deploymentId,
               value.encryptionPublicKey
             );
 
-      const serialize = getSerializeStream(
-        getExternalReducers(global, ops, targetRunId, targetKey),
-        targetKey
-      );
-      const serverWritable = new WorkflowServerWritableStream(
-        targetRunId,
-        value.name
-      );
-
-      // Create flushable state for this stream
-      const state = createFlushableState();
-      ops.push(state.promise);
-
-      // Start the flushable pipe in the background
-      flushablePipe(serialize.readable, serverWritable, state).catch(() => {
-        // Errors are handled via state.reject
+      return createForwardedWritable({
+        global,
+        ops,
+        runId: targetRunId,
+        name: value.name,
+        key: targetKey,
+        deploymentId: value.deploymentId,
+        encryptionPublicKey: value.encryptionPublicKey,
       });
-
-      // Start polling to detect when user releases lock
-      pollWritableLock(serialize.writable, state);
-
-      Object.defineProperty(serialize.writable, STREAM_NAME_SYMBOL, {
-        value: value.name,
-        writable: false,
-      });
-      Object.defineProperty(serialize.writable, STREAM_SERVER_RUN_ID_SYMBOL, {
-        value: targetRunId,
-        writable: false,
-      });
-      if (typeof value.deploymentId === 'string') {
-        Object.defineProperty(
-          serialize.writable,
-          STREAM_SERVER_DEPLOYMENT_ID_SYMBOL,
-          {
-            value: value.deploymentId,
-            writable: false,
-          }
-        );
-      }
-      // Keep the owner's public key on the handle so a further forward stays on
-      // the zero-lookup sealed path.
-      if (typeof value.encryptionPublicKey === 'string') {
-        Object.defineProperty(
-          serialize.writable,
-          STREAM_SERVER_PUBLIC_KEY_SYMBOL,
-          {
-            value: value.encryptionPublicKey,
-            writable: false,
-          }
-        );
-      }
-
-      return serialize.writable;
     },
 
-    AbortController: (value) => reviveAbortController(value, ops, runId),
-    AbortSignal: (value) => reviveAbortSignal(value, ops, runId),
+    AbortController: (value) =>
+      options?.liveAbortSignals === false
+        ? reviveAbortSnapshot(value)
+        : reviveAbortController(value, ops, runId, cryptoKey),
+    AbortSignal: (value) =>
+      options?.liveAbortSignals === false
+        ? reviveAbortSnapshot(value).signal
+        : reviveAbortSignal(value, ops, runId, cryptoKey),
   };
 }
 
@@ -3232,7 +3692,9 @@ function getStepRevivers(
   ops: Promise<void>[],
   runId: string,
   cryptoKey: EncryptionKeyParam,
-  deploymentId?: string
+  deploymentId?: string,
+  streamStates?: FlushableStreamState[],
+  runReadyBarrier?: Promise<unknown>
 ): Partial<Revivers> {
   return {
     ...getCommonRevivers(global),
@@ -3397,7 +3859,15 @@ function getStepRevivers(
         return userReadable;
       } else {
         const transform = getDeserializeStream(
-          getStepRevivers(global, ops, runId, cryptoKey, deploymentId),
+          getStepRevivers(
+            global,
+            ops,
+            runId,
+            cryptoKey,
+            deploymentId,
+            streamStates,
+            runReadyBarrier
+          ),
           cryptoKey
         );
         const state = createFlushableState();
@@ -3421,12 +3891,13 @@ function getStepRevivers(
       // Cross-run case (parent → child via `start()`): the descriptor
       // carries the original `runId` and `name`. Open a server writable
       // against the original `(runId, name)` and resolve THAT run's key
-      // for encryption. The resolution is async but doesn't need to
-      // block reviver return: `getSerializeStream` accepts the
-      // `Promise<CryptoKey | undefined>` directly and awaits it lazily
-      // on the first chunk written. The key is imported encrypt-only
-      // so the receiving run can never decrypt anything else on the
-      // owning run's stream; it can only contribute new writes.
+      // for encryption. The lookup does not start until the first chunk
+      // is written: `getSerializeStream` accepts an `EncryptionKeyParam`
+      // resolver and calls it on demand, so a failed lookup errors the
+      // stream that needed the key instead of leaving an unobserved
+      // rejection behind. The key is imported encrypt-only so the
+      // receiving run can never decrypt anything else on the owning
+      // run's stream; it can only contribute new writes.
       const targetRunId = typeof value.runId === 'string' ? value.runId : runId;
       const targetDeploymentId =
         typeof value.deploymentId === 'string'
@@ -3437,23 +3908,38 @@ function getStepRevivers(
       const targetKey: EncryptionKeyParam =
         targetRunId === runId
           ? cryptoKey
-          : getForwardedWritableEncryptionKey(
+          : lazyForwardedWritableEncryptionKey(
               targetRunId,
               targetDeploymentId,
               value.encryptionPublicKey
             );
 
+      // Argument hydration precedes the step's contextStorage frame, so it
+      // must receive turbo's creation barrier explicitly. A forwarded writable
+      // belongs to another run: this barrier says nothing about its readiness.
+      const targetRunReady =
+        targetRunId === runId ? runReadyBarrier : undefined;
       const serialize = getSerializeStream(
-        getStepReducers(global, ops, targetRunId, targetKey),
+        getStepReducers(
+          global,
+          ops,
+          targetRunId,
+          targetKey,
+          false,
+          targetRunReady
+        ),
         targetKey
       );
       const serverWritable = new WorkflowServerWritableStream(
         targetRunId,
-        value.name
+        value.name,
+        targetRunReady
       );
 
       // Create flushable state for this stream
       const state = createFlushableState();
+      state.deferReleaseSettlement = streamStates !== undefined;
+      streamStates?.push(state);
       ops.push(state.promise);
 
       // Start the flushable pipe in the background
@@ -3461,8 +3947,13 @@ function getStepRevivers(
         // Errors are handled via state.reject
       });
 
-      // Start polling to detect when user releases lock
-      pollWritableLock(serialize.writable, state);
+      // Track completed user writes independently of lock release.
+      const writable = trackFlushableWritable(
+        serialize.writable,
+        state,
+        global.WritableStream
+      );
+      pollWritableLock(writable, state);
 
       // Record the underlying `(runId, name)` so downstream reducers can
       // recognize that this writable is already backed by a workflow
@@ -3470,23 +3961,19 @@ function getStepRevivers(
       // the child passes this writable on to a grandchild), the
       // external reducer needs both to emit the original `runId` in
       // the descriptor.
-      Object.defineProperty(serialize.writable, STREAM_NAME_SYMBOL, {
+      Object.defineProperty(writable, STREAM_NAME_SYMBOL, {
         value: value.name,
         writable: false,
       });
-      Object.defineProperty(serialize.writable, STREAM_SERVER_RUN_ID_SYMBOL, {
+      Object.defineProperty(writable, STREAM_SERVER_RUN_ID_SYMBOL, {
         value: targetRunId,
         writable: false,
       });
       if (targetDeploymentId) {
-        Object.defineProperty(
-          serialize.writable,
-          STREAM_SERVER_DEPLOYMENT_ID_SYMBOL,
-          {
-            value: targetDeploymentId,
-            writable: false,
-          }
-        );
+        Object.defineProperty(writable, STREAM_SERVER_DEPLOYMENT_ID_SYMBOL, {
+          value: targetDeploymentId,
+          writable: false,
+        });
       }
       // Keep the owner's public key on the handle so a further forward stays on
       // the zero-lookup sealed path.
@@ -3510,31 +3997,27 @@ function getStepRevivers(
         targetRunId === runId &&
         isRunPayloadKeys(cryptoKey)
       ) {
-        Object.defineProperty(
-          serialize.writable,
-          STREAM_SERVER_PUBLIC_KEY_SYMBOL,
-          {
-            value: bytesToBase64(cryptoKey.keyPair.publicKey),
-            writable: false,
-          }
-        );
+        Object.defineProperty(writable, STREAM_SERVER_PUBLIC_KEY_SYMBOL, {
+          value: bytesToBase64(cryptoKey.keyPair.publicKey),
+          writable: false,
+        });
       }
       if (typeof value.encryptionPublicKey === 'string') {
-        Object.defineProperty(
-          serialize.writable,
-          STREAM_SERVER_PUBLIC_KEY_SYMBOL,
-          {
-            value: value.encryptionPublicKey,
-            writable: false,
-          }
-        );
+        Object.defineProperty(writable, STREAM_SERVER_PUBLIC_KEY_SYMBOL, {
+          value: value.encryptionPublicKey,
+          writable: false,
+        });
       }
 
-      return serialize.writable;
+      return writable;
     },
 
-    AbortController: (value) => reviveAbortController(value, ops, runId),
-    AbortSignal: (value) => reviveAbortSignal(value, ops, runId),
+    // A step's readers are cancelled when the step returns
+    // (`cancelAbortReaders`), so they may outlive an empty stream.
+    AbortController: (value) =>
+      reviveAbortController(value, ops, runId, cryptoKey, true),
+    AbortSignal: (value) =>
+      reviveAbortSignal(value, ops, runId, cryptoKey, true),
   };
 }
 
@@ -3682,6 +4165,8 @@ export function deserializePreparedStepError(
  *   byte streams. Should match the target deployment's capability: see
  *   `getRunCapabilities` in `capabilities.ts`. Defaults to `false` for
  *   backwards compatibility with older runs.
+ * @param framedAbortStreams - Whether the target deployment supports length-framed
+ *   abort packets. Unknown/older targets must retain the unframed format.
  * @returns The dehydrated value as binary data (Uint8Array) with format prefix
  */
 export async function dehydrateWorkflowArguments(
@@ -3692,8 +4177,11 @@ export async function dehydrateWorkflowArguments(
   global: Record<string, any> = globalThis,
   v1Compat = false,
   framedByteStreams = false,
-  compression = false,
-  readbackOps: Promise<void>[] = ops
+  compression: CompressionMode = false,
+  readbackOps: Promise<void>[] = ops,
+  framedAbortStreams = false,
+  // See getExternalReducers. Only `start({ hook })` passes one.
+  streamStartGate?: Promise<boolean>
 ): Promise<Uint8Array | unknown> {
   if (v1Compat) {
     const str = stringify(
@@ -3705,7 +4193,9 @@ export async function dehydrateWorkflowArguments(
         key,
         framedByteStreams,
         undefined,
-        readbackOps
+        readbackOps,
+        framedAbortStreams,
+        streamStartGate
       )
     );
     return revive(str);
@@ -3714,6 +4204,10 @@ export async function dehydrateWorkflowArguments(
     const compressionStats: CompressionStats = {};
     const result = await clientModule.serialize(value, key, {
       global,
+      // A run's input is read outside this run's log (by the new run before it
+      // replays, and by the dashboard), so frozen state values are written
+      // whole rather than as references to versions only this run holds.
+      stateContext: StateContext.standalone(),
       extraReducers: getStreamAndRequestReducers(
         getExternalReducers(
           global,
@@ -3722,7 +4216,9 @@ export async function dehydrateWorkflowArguments(
           key,
           framedByteStreams,
           undefined,
-          readbackOps
+          readbackOps,
+          framedAbortStreams,
+          streamStartGate
         )
       ),
       compression,
@@ -3769,7 +4265,7 @@ export async function dehydrateWorkflowReturnValue(
   key: PayloadKey | undefined,
   global: Record<string, any> = globalThis,
   v1Compat = false,
-  compression = false,
+  compression: CompressionMode = false,
   /**
    * Optional sink receiving the first five samples and exact total count of
    * workflow-code executions serialization could not avoid. The diagnostics
@@ -3790,6 +4286,9 @@ export async function dehydrateWorkflowReturnValue(
     };
     const result = await stepModule.serialize(value, key, {
       global,
+      // Read by `run.returnValue` without this run's log, so frozen state
+      // values are written whole rather than as references.
+      stateContext: StateContext.standalone(),
       extraReducers: getStreamAndRequestReducers(getWorkflowReducers(global)),
       compression,
       compressionStats,
@@ -3845,12 +4344,14 @@ export async function dehydrateStepArguments(
   key: PayloadKey | undefined,
   global: Record<string, any> = globalThis,
   v1Compat = false,
-  compression = false,
+  compression: CompressionMode = false,
   /** See `dehydrateWorkflowReturnValue`. */
   guestCodeStatsOut?: GuestCodeStats
 ): Promise<Uint8Array | unknown> {
   if (v1Compat) {
-    const str = stringify(value, getWorkflowReducers(global));
+    const str = stringify(value, getWorkflowReducers(global), {
+      operations: { identify: callSiteInstanceIdentity },
+    });
     return revive(str);
   }
   try {
@@ -3858,13 +4359,24 @@ export async function dehydrateStepArguments(
     const guestCodeStats: GuestCodeStats = guestCodeStatsOut ?? {
       executions: [],
     };
-    const result = await stepModule.serialize(value, key, {
+    // A workflow running in a replay that reads state records (one is bound
+    // to its global) says so on a step's input, so the step knows it may
+    // write them.
+    const envelope =
+      stateContextForGlobal(global) !== undefined
+        ? markedStepInvocation(value)
+        : undefined;
+    const result = await stepModule.serialize(envelope ?? value, key, {
       global,
+      stateInput: true,
       extraReducers: getStreamAndRequestReducers(getWorkflowReducers(global)),
       compression,
       compressionStats,
       guestCodeStats,
     });
+    // An inline step hydrates this input in the same invocation; give it the
+    // replay's state context so its references resolve without recovery.
+    bindReplayInputStateContext(result, stateContextForGlobal(global));
     await recordCompression(compressionStats, 'serialize');
     await recordGuestCodeExecutions(guestCodeStats);
     return result;
@@ -3873,6 +4385,28 @@ export async function dehydrateStepArguments(
     const { message, hint } = formatSerializationError('step arguments', cause);
     throw new SerializationError(message, { hint, cause });
   }
+}
+
+/**
+ * A step invocation's `{ args, closureVars, thisVal }` with
+ * {@link STATE_REFS_FIELD} set, or `undefined` for anything else this
+ * serializes (hook metadata, placeholders). Only own data properties are
+ * read, so no workflow code runs.
+ */
+function markedStepInvocation(value: unknown): object | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    return undefined;
+  const keys = ['args', 'closureVars', 'thisVal'] as const;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (!(keys as readonly string[]).includes(key)) return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (descriptor === undefined || !('value' in descriptor)) return undefined;
+    out[key] = descriptor.value;
+  }
+  if (!('args' in out)) return undefined;
+  out[STATE_REFS_FIELD] = 1;
+  return out;
 }
 
 /**
@@ -3886,19 +4420,54 @@ export async function hydrateStepArguments(
   ops: Promise<any>[] = [],
   global: Record<string, any> = globalThis,
   extraRevivers: Record<string, (value: any) => any> = {},
-  deploymentId?: string
+  deploymentId?: string,
+  streamStates?: FlushableStreamState[],
+  runReadyBarrier?: Promise<unknown>,
+  stateContext?: StateContext
 ): Promise<any> {
   const compressionStats: CompressionStats = {};
-  const result = await stepModule.deserialize(value, key, {
+  const bound = stateContext ?? stateContextForData(value);
+  // A replay's context held weakly may have been collected; a recovery it
+  // causes is counted, so these show up apart from other recoveries.
+  const collected = bound === undefined && replayContextCollected(value);
+  const options: CodecOptions = {
     global,
+    stateContext: bound,
+    stateInput: true,
+    recoverStateContext: async (data: unknown) => {
+      const recovered = await recoverStateContext(runId, key, data);
+      if (recovered && collected) recovered.stats.collectedReplayContexts++;
+      return recovered;
+    },
     extraRevivers: {
       ...getStreamAndRequestRevivers(
-        getStepRevivers(global, ops, runId, key, deploymentId)
+        getStepRevivers(
+          global,
+          ops,
+          runId,
+          key,
+          deploymentId,
+          streamStates,
+          runReadyBarrier
+        )
       ),
       ...extraRevivers,
     },
     compressionStats,
-  });
+  };
+  const result = await stepModule.deserialize(value, key, options);
+  // The step's output is encoded against the same context (possibly just
+  // recovered) so a state change can refer to the version it builds on, but
+  // through its own layer: an inline step shares the replay's context with the
+  // steps beside it, and none may build on another's uncommitted output (see
+  // `StateContext.forStep`). A step whose input needed none still writes its
+  // output into the run's log.
+  const outputContext = (options.stateContext ?? new StateContext()).forStep();
+  // Only a workflow that reads state records gets them back: a QuickJS run's
+  // inputs don't carry the field (see `STATE_REFS_FIELD`).
+  if ((result as Record<string, unknown> | null)?.[STATE_REFS_FIELD] !== 1)
+    outputContext.writesRecords = false;
+  bindStateContextData(result, outputContext);
   await recordCompression(compressionStats, 'deserialize');
   return result;
 }
@@ -3918,6 +4487,8 @@ export async function hydrateStepArguments(
  *   byte streams. Should match the target deployment's capability: see
  *   `getRunCapabilities` in `capabilities.ts`. Defaults to `false` for
  *   backwards compatibility with older runs.
+ * @param framedAbortStreams - Whether the target deployment supports length-framed
+ *   abort packets. Unknown/older targets must retain the unframed format.
  * @returns The dehydrated value as binary data (Uint8Array) with format prefix
  */
 export async function dehydrateStepReturnValue(
@@ -3928,12 +4499,14 @@ export async function dehydrateStepReturnValue(
   global: Record<string, any> = globalThis,
   v1Compat = false,
   framedByteStreams = false,
-  compression = false,
+  compression: CompressionMode = false,
   // Turbo optimistic start: order the first chunk of a returned stream after
   // the backgrounded `run_started`. Threaded into the step reducers' stream
   // sink. Undefined outside turbo / on the await path.
   runReadyBarrier?: Promise<unknown>,
-  readbackOps: Promise<void>[] = ops
+  readbackOps: Promise<void>[] = ops,
+  framedAbortStreams = false,
+  stateContext?: StateContext
 ): Promise<Uint8Array | unknown> {
   if (v1Compat) {
     const str = stringify(
@@ -3945,7 +4518,8 @@ export async function dehydrateStepReturnValue(
         key,
         framedByteStreams,
         runReadyBarrier,
-        readbackOps
+        readbackOps,
+        framedAbortStreams
       )
     );
     return revive(str);
@@ -3954,6 +4528,7 @@ export async function dehydrateStepReturnValue(
     const compressionStats: CompressionStats = {};
     const result = await stepModule.serialize(value, key, {
       global,
+      stateContext,
       extraReducers: getStreamAndRequestReducers(
         getStepReducers(
           global,
@@ -3962,7 +4537,8 @@ export async function dehydrateStepReturnValue(
           key,
           framedByteStreams,
           runReadyBarrier,
-          readbackOps
+          readbackOps,
+          framedAbortStreams
         )
       ),
       compression,
@@ -4002,7 +4578,7 @@ export async function dehydrateStepError(
   key: PayloadKey | undefined,
   ops: Promise<any>[] = [],
   global: Record<string, any> = globalThis,
-  compression = false
+  compression: CompressionMode = false
 ): Promise<Uint8Array> {
   try {
     const str = stringify(value, getStepReducers(global, ops, runId, key));
@@ -4060,6 +4636,134 @@ export async function hydrateStepError(
 }
 
 /**
+ * Serialize a dynamic run's generated workflow VM code for storage.
+ *
+ * Dynamic workflow code is application source, so it gets the same treatment
+ * as any other run payload: compressed (it is plain text, which compresses
+ * very well), then encrypted with the run's key. At rest it is opaque
+ * ciphertext, which is the point — generated orchestration can name internal
+ * step ids, prompts, and business rules, and observability surfaces must not
+ * read it without going through the decrypt flow.
+ *
+ * The code is a plain string, so it needs none of the reducers the other
+ * payloads go through, but it is still written as real devalue under the
+ * `DEVALUE_V1` prefix: the generic hydrators (`hydrateData` behind the CLI
+ * and the observability UI) trust that prefix and hand the bytes to
+ * devalue's `parse`, which rejects a bare JSON string as invalid input.
+ *
+ * @param code - Generated workflow VM code.
+ * @param key - Encryption key (undefined to skip encryption).
+ * @param compression - Whether the target run may carry compressed payloads.
+ */
+export async function dehydrateDynamicWorkflowCode(
+  code: string,
+  key: PayloadKey | undefined,
+  compression: CompressionMode = false
+): Promise<Uint8Array> {
+  try {
+    const payload = new TextEncoder().encode(stringify(code));
+    const serialized = encodeWithFormatPrefix(
+      SerializationFormat.DEVALUE_V1,
+      payload
+    ) as Uint8Array;
+    // Compress before encrypting — encrypted bytes don't compress.
+    const compressionStats: CompressionStats = {};
+    const compressed = await compress(
+      serialized,
+      compression,
+      compressionStats
+    );
+    const encrypted = (await maybeEncrypt(
+      compressed as Uint8Array,
+      key
+    )) as Uint8Array;
+    await recordCompression(compressionStats, 'serialize');
+    return encrypted;
+  } catch (error) {
+    const cause = unwrapSerializationCause(error);
+    const { message, hint } = formatSerializationError(
+      'dynamic workflow code',
+      cause
+    );
+    throw new SerializationError(message, { hint, cause });
+  }
+}
+
+/**
+ * Hydrate a dynamic run's workflow VM code back into source, on the replay
+ * path.
+ *
+ * When the run has key material, or its execution context records that it was
+ * started with encryption, only the symmetric `encr` envelope is accepted.
+ * Plaintext would let anyone who can write the run record supply code, and a
+ * sealed `encp` envelope can be produced by anyone holding the run's public
+ * key, so neither is evidence that the run's own key encrypted it. This gives
+ * confidentiality and narrows who can supply code; it is not an integrity
+ * guarantee against a holder of the run key.
+ *
+ * Without key material (Worlds with no encryption), plaintext is accepted.
+ *
+ * @param value - Stored bytes from the run's `dynamicWorkflowCode`.
+ * @param key - Encryption key (undefined when encryption is disabled).
+ * @param options.encryptionRequired - The run was started with encryption
+ *   (`executionContext.features.encryption`), so plaintext is refused even
+ *   when no key was resolved.
+ * @throws SerializationError when the payload is not `encr` although
+ *   encryption is required, or does not decode to a string: a corrupted or
+ *   foreign payload must not reach the workflow VM as code.
+ */
+export async function hydrateDynamicWorkflowCode(
+  value: Uint8Array | unknown,
+  key: PayloadKey | undefined,
+  options: { encryptionRequired?: boolean } = {}
+): Promise<string> {
+  if (key !== undefined || options.encryptionRequired === true) {
+    const envelope = peekFormatPrefix(value);
+    if (envelope !== SerializationFormat.ENCRYPTED) {
+      throw new SerializationError(
+        `Dynamic workflow code must be encrypted with the run's key ("${SerializationFormat.ENCRYPTED}"), but the stored payload is ${envelope ? `"${envelope}"` : 'not a recognized format'}.`
+      );
+    }
+  }
+
+  const compressionStats: CompressionStats = {};
+  const decrypted = await decompress(
+    await decrypt(value, key),
+    compressionStats
+  );
+  await recordCompression(compressionStats, 'deserialize');
+
+  if (!(decrypted instanceof Uint8Array)) {
+    throw new SerializationError(
+      'Dynamic workflow code did not decode to binary data.'
+    );
+  }
+
+  const { format, payload } = decodeFormatPrefix(decrypted);
+  if (format !== SerializationFormat.DEVALUE_V1) {
+    throw new SerializationError(
+      `Unsupported serialization format for dynamic workflow code: ${format}`
+    );
+  }
+
+  let code: unknown;
+  try {
+    code = parse(new TextDecoder().decode(payload));
+  } catch (cause) {
+    throw new SerializationError(
+      'Dynamic workflow code payload is not valid devalue.',
+      { cause }
+    );
+  }
+  if (typeof code !== 'string') {
+    throw new SerializationError(
+      `Dynamic workflow code decoded to ${typeof code}, expected a string.`
+    );
+  }
+  return code;
+}
+
+/**
  * Called from the workflow handler when the workflow itself throws.
  * Dehydrates the thrown value from within the workflow execution environment
  * into a format that can be saved to the database in a `run_failed` event.
@@ -4075,7 +4779,7 @@ export async function dehydrateRunError(
   _runId: string,
   key: PayloadKey | undefined,
   global: Record<string, any> = globalThis,
-  compression = false
+  compression: CompressionMode = false
 ): Promise<Uint8Array> {
   try {
     const str = stringify(value, getWorkflowReducers(global));
@@ -4114,6 +4818,7 @@ export async function dehydrateRunError(
  * @param ops - Promise array for stream operations
  * @param global - Global object for deserialization context
  * @param extraRevivers - Additional revivers for custom types
+ * @param options - External hydration policy, including lazy readable streams
  * @returns The hydrated thrown value, ready to be consumed by the client
  */
 export async function hydrateRunError(
@@ -4122,7 +4827,8 @@ export async function hydrateRunError(
   key: PayloadKey | undefined,
   ops: Promise<void>[] = [],
   global: Record<string, any> = globalThis,
-  extraRevivers: Record<string, (value: any) => any> = {}
+  extraRevivers: Record<string, (value: any) => any> = {},
+  options?: ExternalReviverOptions
 ): Promise<unknown> {
   const compressionStats: CompressionStats = {};
   const decrypted = await decompress(
@@ -4138,7 +4844,7 @@ export async function hydrateRunError(
     // throws via `unflatten` so the surrounding try/catch in o11y helpers
     // surfaces the issue rather than masking it.
     return unflatten(decrypted as any[], {
-      ...getExternalRevivers(global, ops, runId, key),
+      ...getExternalRevivers(global, ops, runId, key, options),
       ...extraRevivers,
     });
   }
@@ -4148,7 +4854,7 @@ export async function hydrateRunError(
   if (format === SerializationFormat.DEVALUE_V1) {
     const str = new TextDecoder().decode(payload);
     return parse(str, {
-      ...getExternalRevivers(global, ops, runId, key),
+      ...getExternalRevivers(global, ops, runId, key, options),
       ...extraRevivers,
     });
   }

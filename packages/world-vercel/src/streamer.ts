@@ -1,3 +1,4 @@
+import type { Attributes } from '@opentelemetry/api';
 import {
   EntityConflictError,
   PreconditionFailedError,
@@ -8,12 +9,11 @@ import {
   TooEarlyError,
   WorkflowWorldError,
 } from '@workflow/errors';
-import {
-  envNumber,
-  type GetChunksOptions,
-  type StreamChunksResponse,
-  type Streamer,
-  type StreamInfoResponse,
+import type {
+  GetChunksOptions,
+  StreamChunksResponse,
+  Streamer,
+  StreamInfoResponse,
 } from '@workflow/world';
 import { z } from 'zod';
 import {
@@ -26,6 +26,10 @@ import {
   instrumentedFetch,
 } from './http-core.js';
 import {
+  encodeMultiChunks,
+  MAX_CHUNKS_PER_STREAM_WRITE,
+} from './stream-chunks.js';
+import {
   WorkflowRunId,
   WorkflowStreamName,
   WorkflowStreamOperation,
@@ -34,26 +38,18 @@ import {
 import {
   type APIConfig,
   getHttpConfig,
+  getHttpUrl,
   type HttpConfig,
   makeRequest,
 } from './utils.js';
+import { createStreamWriteSession } from './ws-stream-session.js';
+import { isWsStreamsTransportEnabled } from './ws-transport-enabled.js';
 
 /**
  * Maximum number of chunks per request, matching the server-side
  * MAX_CHUNKS_PER_BATCH. Larger batches are split into multiple requests.
  */
-export const MAX_CHUNKS_PER_REQUEST = 1000;
-
-/**
- * Effective max chunks per write request. Override via
- * `WORKFLOW_MAX_CHUNKS_PER_REQUEST`. Lower it (paired with the server's
- * `MAX_CHUNKS_PER_BATCH` override) to exercise the batch-splitting path.
- */
-const getMaxChunksPerRequest = (): number =>
-  envNumber('WORKFLOW_MAX_CHUNKS_PER_REQUEST', MAX_CHUNKS_PER_REQUEST, {
-    integer: true,
-    min: 1,
-  });
+export const MAX_CHUNKS_PER_REQUEST = MAX_CHUNKS_PER_STREAM_WRITE;
 
 // All stream requests share the instrumented envelope (`instrumentedFetch`):
 // an OTEL client span, trace-context injection, `DEBUG` logging, and the
@@ -61,13 +57,13 @@ const getMaxChunksPerRequest = (): number =>
 // have.
 //
 // Writes (the PUT write/close path) go through the H2 stream dispatcher (see
-// getStreamDispatcher): they send a fully-buffered body (or none), so they
-// benefit from H2 multiplexing without hitting the duplex issues that keep the
-// long-lived live-read (GET) on the global dispatcher. Because stream appends
-// aren't idempotent, that stream dispatcher uses a deliberately narrowed retry
-// policy (see STREAM_RETRY_OPTIONS): it retries only on transient connection
-// errors and HTTP 429 (both of which guarantee the chunk was never persisted)
-// and never on 5xx, so a retry can't duplicate an already-applied write.
+// getStreamDispatcher): they send a fully-buffered body (or none), avoiding the
+// duplex issues that keep the long-lived live-read (GET) on the global
+// dispatcher. H2 multiplexing is disabled to isolate connection failures.
+// Because appends aren't idempotent, the SDK retries only confirmed 429s and
+// known pre-connect failures, above fetch with preserved bytes. Uncertain
+// network outcomes and 5xx are never resent here. Close is idempotent and uses
+// its separate dispatcher retry policy.
 // Snapshot reads (chunks/info) go through makeRequest (default H1 dispatcher);
 // the live-read (GET) and list keep the global dispatcher (no custom retry) and
 // no request timeout. The live read is long-lived and a whole-request deadline
@@ -171,42 +167,7 @@ function createStreamRequestError(
   );
 }
 
-/**
- * Encode multiple chunks into a length-prefixed binary format.
- * Format: [4 bytes big-endian length][chunk bytes][4 bytes length][chunk bytes]...
- *
- * This preserves chunk boundaries so the server can store them as separate
- * chunks, maintaining correct startIndex semantics for readers.
- *
- * @internal Exported for testing purposes
- */
-export function encodeMultiChunks(chunks: (string | Uint8Array)[]): Uint8Array {
-  const encoder = new TextEncoder();
-
-  // Convert all chunks to Uint8Array and calculate total size
-  const binaryChunks: Uint8Array[] = [];
-  let totalSize = 0;
-
-  for (const chunk of chunks) {
-    const binary = typeof chunk === 'string' ? encoder.encode(chunk) : chunk;
-    binaryChunks.push(binary);
-    totalSize += 4 + binary.length; // 4 bytes for length prefix
-  }
-
-  // Allocate buffer and write length-prefixed chunks
-  const result = new Uint8Array(totalSize);
-  const view = new DataView(result.buffer);
-  let offset = 0;
-
-  for (const binary of binaryChunks) {
-    view.setUint32(offset, binary.length, false); // big-endian
-    offset += 4;
-    result.set(binary, offset);
-    offset += binary.length;
-  }
-
-  return result;
-}
+export { encodeMultiChunks } from './stream-chunks.js';
 
 const StreamInfoResponseSchema = z.object({
   tailIndex: z.number(),
@@ -230,10 +191,103 @@ const StreamChunksResponseSchema = z.object({
   done: z.boolean(),
 });
 
-/** Creates the HTTP-backed streamer that talks to workflow-server. */
+export async function writeStreamSessionOverHttp(
+  runId: string,
+  name: string,
+  chunks: (string | Uint8Array)[],
+  config?: APIConfig,
+  attributes?: Attributes,
+  onRequestDispatched?: () => void
+): Promise<void> {
+  const httpConfig = await getHttpConfig(config);
+  httpConfig.headers.set('X-Stream-Multi', 'true');
+  const pageSize = MAX_CHUNKS_PER_REQUEST;
+  for (let offset = 0; offset < chunks.length; offset += pageSize) {
+    const url = getStreamUrl(name, runId, httpConfig);
+    const response = await instrumentedFetch({
+      method: 'PUT',
+      url: url.toString(),
+      body: encodeMultiChunks(chunks.slice(offset, offset + pageSize)),
+      headers: httpConfig.headers,
+      dispatcher: getStreamDispatcher(config),
+      retryStreamAppend: !config?.dispatcher,
+      timeoutMs: null,
+      logLabel: url.pathname,
+      spanName: 'workflow.stream.write',
+      durationAttribute: 'workflow.stream.write.chunk_rtt',
+      onRequestDispatched: offset === 0 ? onRequestDispatched : undefined,
+      attributes: {
+        ...streamSpanAttributes({
+          runId,
+          name,
+          operation: 'write_multi',
+        }),
+        ...(offset === 0 ? attributes : undefined),
+      },
+      buildError: async (res) =>
+        createStreamRequestError('write', url, res, await res.text()),
+    });
+    await response.text();
+  }
+}
+
+export async function closeStreamSessionOverHttp(
+  runId: string,
+  name: string,
+  config?: APIConfig
+): Promise<void> {
+  const httpConfig = await getHttpConfig(config);
+  httpConfig.headers.set('X-Stream-Done', 'true');
+  const url = getStreamUrl(name, runId, httpConfig);
+  const response = await instrumentedFetch({
+    method: 'PUT',
+    url: url.toString(),
+    headers: httpConfig.headers,
+    dispatcher: getStreamCloseDispatcher(config),
+    timeoutMs: null,
+    logLabel: url.pathname,
+    spanName: 'workflow.stream.write',
+    durationAttribute: 'workflow.stream.write.chunk_rtt',
+    attributes: streamSpanAttributes({ runId, name, operation: 'close' }),
+    buildError: async (res) =>
+      createStreamRequestError('close', url, res, await res.text()),
+  });
+  await response.text();
+}
+
+/**
+ * Creates the streamer that talks to the backend. Stream writes upgrade to
+ * a WebSocket session unless `WORKFLOW_STREAMS_TRANSPORT=http`, or the World
+ * routes through the `projectConfig` proxy (`api.vercel.com`), an HTTP-only
+ * gateway that does not forward the upgrade. Without `createWriteSession`,
+ * core writes every chunk over HTTP.
+ */
 export function createStreamer(config?: APIConfig): Streamer {
   return {
     streams: {
+      ...(isWsStreamsTransportEnabled() && !getHttpUrl(config).usingProxy
+        ? {
+            createWriteSession(runId, name, { writerId }) {
+              return createStreamWriteSession(
+                runId,
+                name,
+                writerId,
+                config,
+                (chunks, attributes, onRequestDispatched) =>
+                  writeStreamSessionOverHttp(
+                    runId,
+                    name,
+                    chunks,
+                    config,
+                    attributes,
+                    onRequestDispatched
+                  ),
+                () => closeStreamSessionOverHttp(runId, name, config)
+              );
+            },
+          }
+        : {}),
+
       async write(
         runId: string | Promise<string>,
         name: string,
@@ -250,6 +304,7 @@ export function createStreamer(config?: APIConfig): Streamer {
           body: chunk,
           headers: httpConfig.headers,
           dispatcher: getStreamDispatcher(config),
+          retryStreamAppend: !config?.dispatcher,
           timeoutMs: null,
           transportErrorCode: 'STREAM_ERROR',
           logLabel: url.pathname,
@@ -290,9 +345,8 @@ export function createStreamer(config?: APIConfig): Streamer {
         // will be re-sent on retry, producing duplicates. This is acceptable
         // because the alternative (400 on all >1000 chunk flushes) is worse,
         // and the scenario requires a network failure mid-batch.
-        const maxChunksPerRequest = getMaxChunksPerRequest();
-        for (let i = 0; i < chunks.length; i += maxChunksPerRequest) {
-          const batch = chunks.slice(i, i + maxChunksPerRequest);
+        for (let i = 0; i < chunks.length; i += MAX_CHUNKS_PER_REQUEST) {
+          const batch = chunks.slice(i, i + MAX_CHUNKS_PER_REQUEST);
           const body = encodeMultiChunks(batch);
           const url = getStreamUrl(name, resolvedRunId, httpConfig);
           const response = await instrumentedFetch({
@@ -301,6 +355,7 @@ export function createStreamer(config?: APIConfig): Streamer {
             body,
             headers: httpConfig.headers,
             dispatcher: getStreamDispatcher(config),
+            retryStreamAppend: !config?.dispatcher,
             timeoutMs: null,
             transportErrorCode: 'STREAM_ERROR',
             logLabel: url.pathname,

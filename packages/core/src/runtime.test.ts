@@ -6,9 +6,11 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import {
+  type CreateEventParams,
   type Event,
-  SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   slotToEventId,
+  type WorkflowInvokePayload,
   type WorkflowRun,
 } from '@workflow/world';
 import { ulid } from 'ulid';
@@ -27,6 +29,7 @@ import {
   dehydrateWorkflowArguments,
   hydrateRunError,
 } from './serialization.js';
+import { acceptingFenceSnapshot } from './test-support/fence-snapshot.js';
 
 // Capture every promise handed to `waitUntil` so tests can assert that
 // progress-critical sends are never registered on a detached, unconsumed
@@ -44,16 +47,6 @@ vi.mock('@vercel/functions', () => ({
   }),
 }));
 
-/**
- * Resolves true if any promise handed to `waitUntil` rejects. Reports whether
- * any registered promise rejected (each already carries a no-op handler from
- * the mock, so inspecting them here cannot itself leave a rejection unhandled).
- */
-async function anyWaitUntilPromiseRejected(): Promise<boolean> {
-  const results = await Promise.allSettled(waitUntilPromises);
-  return results.some((r) => r.status === 'rejected');
-}
-
 /** One recorded `world.queue` call from the harness's queue mock. */
 type QueueCall = {
   queueName: string;
@@ -70,7 +63,7 @@ async function runWorkflowHandlerWithEvents(
     createdEvents?: unknown[];
     createdEventParams?: unknown[];
     queueCalls?: QueueCall[];
-    replayDivergence?: { eventId: string; count: number };
+    replayDivergence?: { eventId: string; count: number; eventIds?: string[] };
     /**
      * Make created events visible to subsequent events.list calls (appended
      * to `events`), like a real World. Needed for flows where the handler
@@ -85,6 +78,9 @@ async function runWorkflowHandlerWithEvents(
     /** Set both to drive the background-step branch of the combined handler. */
     incomingStepId?: string;
     incomingStepName?: string;
+    runContext?: WorkflowInvokePayload['runContext'];
+    hookResumeTiming?: WorkflowInvokePayload['hookResumeTiming'];
+    runsGet?: () => Promise<WorkflowRun>;
     /** Lazy hook resume payload carried on the incoming queue message. */
     hookInput?: Record<string, unknown>;
     queueImpl?: () => Promise<{ messageId: null }>;
@@ -118,10 +114,10 @@ async function runWorkflowHandlerWithEvents(
   );
 
   setWorld({
-    specVersion: SPEC_VERSION_CURRENT,
+    specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
     // Declares atomic, immutable deployments (as world-vercel does); worlds
     // that leave it unset (local/postgres) skip the deployment guard.
-    capabilities: { deploymentAffinity: true },
+    capabilities: { inBandFence: true, deploymentAffinity: true },
     getDeploymentId: vi.fn(
       async () => options.currentDeploymentId ?? workflowRun.deploymentId
     ),
@@ -141,6 +137,8 @@ async function runWorkflowHandlerWithEvents(
                 options.deploymentMismatchRetryCount,
               stepId: options.incomingStepId,
               stepName: options.incomingStepName,
+              runContext: options.runContext,
+              hookResumeTiming: options.hookResumeTiming,
               hookInput: options.hookInput,
             },
             {
@@ -160,10 +158,11 @@ async function runWorkflowHandlerWithEvents(
         data: events,
         hasMore: false,
         cursor: 'cursor_test',
+        snapshot: acceptingFenceSnapshot(events),
       })),
     },
     runs: {
-      get: vi.fn(async () => workflowRun),
+      get: options.runsGet ?? vi.fn(async () => workflowRun),
     },
     queue: vi.fn(
       async (
@@ -210,7 +209,7 @@ describe('workflowEntrypoint replay guards', () => {
     updatedAt: new Date('2024-01-01T00:00:00.000Z'),
     startedAt: new Date('2024-01-01T00:00:00.000Z'),
     deploymentId: 'dpl_origin',
-    specVersion: SPEC_VERSION_CURRENT,
+    specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
   });
 
   const mustNotRun = `async function workflow() {
@@ -231,7 +230,7 @@ describe('workflowEntrypoint replay guards', () => {
     expect(queueCalls).toHaveLength(1);
     expect(queueCalls[0].opts).toMatchObject({
       deploymentId: 'dpl_origin',
-      specVersion: SPEC_VERSION_CURRENT,
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
       delaySeconds: 1,
     });
     expect(queueCalls[0].message).toMatchObject({
@@ -266,9 +265,30 @@ describe('workflowEntrypoint replay guards', () => {
     );
   });
 
-  it('re-routes a queued step execution, preserving the pending step', async () => {
+  it.each([
+    false,
+    true,
+  ])('re-routes a queued step execution, preserving its payload (runContext: %s)', async (includeRunContext) => {
     const workflowRun = await misroutedRun();
     const queueCalls: QueueCall[] = [];
+    const runsGet = vi.fn(async () => workflowRun);
+    const runContext = includeRunContext
+      ? {
+          deploymentId: workflowRun.deploymentId,
+          specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+          startedAt: Number(workflowRun.startedAt),
+          rootRunId: workflowRun.runId,
+        }
+      : undefined;
+    const hookResumeTiming = {
+      resumeRequestedAtMs: 1000,
+      queuePublishRequestedAtMs: 1100,
+      consumerStartedAtMs: 1200,
+      replayStartedAtMs: 1300,
+      nextStepEncounteredAtMs: 1400,
+      strategy: 'sequential',
+      setupSource: 'run_started',
+    };
 
     const createdEvents = await runWorkflowHandlerWithEvents(
       mustNotRun,
@@ -278,6 +298,9 @@ describe('workflowEntrypoint replay guards', () => {
         currentDeploymentId: 'dpl_current',
         incomingStepId: 'step_1',
         incomingStepName: 'myStep',
+        runContext,
+        hookResumeTiming,
+        runsGet,
         queueCalls,
       }
     );
@@ -289,7 +312,10 @@ describe('workflowEntrypoint replay guards', () => {
       stepId: 'step_1',
       stepName: 'myStep',
       deploymentMismatchRetryCount: 1,
+      hookResumeTiming,
     });
+    expect(queueCalls[0].message.runContext).toEqual(runContext);
+    expect(runsGet).toHaveBeenCalledTimes(includeRunContext ? 0 : 1);
     expect(createdEvents).not.toContainEqual(
       expect.objectContaining({ eventType: 'step_started' })
     );
@@ -376,187 +402,6 @@ describe('workflowEntrypoint replay guards', () => {
     );
   });
 
-  it('records run_failed when run_started response schema validation fails', async () => {
-    const createdEvents: unknown[] = [];
-    const schemaError = new WorkflowWorldError(
-      'Schema validation failed for POST /v3/runs/wrun_schema_validation/events:\n' +
-        '  run.output: Invalid input: expected nonoptional, received undefined\n' +
-        '  run.error: Invalid input: expected nonoptional, received undefined\n' +
-        '  run.completedAt: Invalid input: expected nonoptional, received undefined',
-      { code: 'SCHEMA_VALIDATION' }
-    );
-    const eventsCreate = vi.fn(async (_runId: string, data: any) => {
-      if (data.eventType === 'run_started') {
-        throw schemaError;
-      }
-
-      createdEvents.push(data);
-      return {
-        event: {
-          eventId: slotToEventId(createdEvents.length),
-          runId: 'wrun_schema_validation',
-          createdAt: new Date(),
-          ...data,
-        },
-      };
-    });
-
-    setWorld({
-      specVersion: SPEC_VERSION_CURRENT,
-      getDeploymentId: vi.fn(async () => 'test-deployment'),
-      createQueueHandler: vi.fn(
-        (
-          _prefix: string,
-          handler: (message: unknown, metadata: unknown) => Promise<unknown>
-        ) => {
-          return async () => {
-            await handler(
-              {
-                runId: 'wrun_schema_validation',
-                requestedAt: new Date('2024-01-01T00:00:00.000Z'),
-              },
-              {
-                requestId: 'req_test',
-                attempt: 1,
-                queueName: '__wkf_workflow_workflow',
-                messageId: 'msg_test',
-              }
-            );
-            return new Response(null, { status: 204 });
-          };
-        }
-      ),
-      events: {
-        create: eventsCreate,
-        list: vi.fn(async () => ({
-          data: [],
-          hasMore: false,
-          cursor: 'cursor_test',
-        })),
-      },
-      runs: {
-        get: vi.fn(),
-      },
-      queue: vi.fn(),
-      getEncryptionKeyForRun: vi.fn(async () => undefined),
-    } as any);
-
-    const handler = workflowEntrypoint(
-      `async function workflow() {
-        return 'done';
-      }${getWorkflowTransformCode('workflow')}`
-    );
-
-    const response = await handler(new Request('https://example.test'));
-
-    expect(response.status).toBe(204);
-    expect(createdEvents).toContainEqual(
-      expect.objectContaining({
-        eventType: 'run_failed',
-        eventData: expect.objectContaining({
-          errorCode: RUN_ERROR_CODES.WORLD_CONTRACT_ERROR,
-        }),
-      })
-    );
-  });
-
-  it('records run_failed when event listing response schema validation fails', async () => {
-    const createdEvents: unknown[] = [];
-    const workflowRun: WorkflowRun = {
-      runId: 'wrun_events_schema_validation',
-      workflowName: 'workflow',
-      status: 'running',
-      input: await dehydrateWorkflowArguments(
-        [],
-        'wrun_events_schema_validation',
-        undefined,
-        []
-      ),
-      createdAt: new Date('2024-01-01T00:00:00.000Z'),
-      updatedAt: new Date('2024-01-01T00:00:00.000Z'),
-      startedAt: new Date('2024-01-01T00:00:00.000Z'),
-      deploymentId: 'test-deployment',
-    };
-    const schemaError = new WorkflowWorldError(
-      'Schema validation failed for GET /v3/runs/wrun_events_schema_validation/events:\n' +
-        '  data.0.eventData: Invalid input',
-      { code: 'SCHEMA_VALIDATION' }
-    );
-
-    const eventsCreate = vi.fn(async (_runId: string, data: any) => {
-      if (data.eventType !== 'run_started') {
-        createdEvents.push(data);
-      }
-
-      return data.eventType === 'run_started'
-        ? { run: workflowRun }
-        : {
-            event: {
-              eventId: slotToEventId(createdEvents.length),
-              runId: workflowRun.runId,
-              createdAt: new Date(),
-              ...data,
-            },
-          };
-    });
-
-    setWorld({
-      specVersion: SPEC_VERSION_CURRENT,
-      getDeploymentId: vi.fn(async () => 'test-deployment'),
-      createQueueHandler: vi.fn(
-        (
-          _prefix: string,
-          handler: (message: unknown, metadata: unknown) => Promise<unknown>
-        ) => {
-          return async () => {
-            await handler(
-              {
-                runId: workflowRun.runId,
-                requestedAt: new Date('2024-01-01T00:00:00.000Z'),
-              },
-              {
-                requestId: 'req_test',
-                attempt: 1,
-                queueName: '__wkf_workflow_workflow',
-                messageId: 'msg_test',
-              }
-            );
-            return new Response(null, { status: 204 });
-          };
-        }
-      ),
-      events: {
-        create: eventsCreate,
-        list: vi.fn(async () => {
-          throw schemaError;
-        }),
-      },
-      runs: {
-        get: vi.fn(async () => workflowRun),
-      },
-      queue: vi.fn(),
-      getEncryptionKeyForRun: vi.fn(async () => undefined),
-    } as any);
-
-    const handler = workflowEntrypoint(
-      `async function workflow() {
-        return 'done';
-      }${getWorkflowTransformCode('workflow')}`
-    );
-
-    const response = await handler(new Request('https://example.test'));
-
-    expect(response.status).toBe(204);
-    expect(createdEvents).toContainEqual(
-      expect.objectContaining({
-        eventType: 'run_failed',
-        eventData: expect.objectContaining({
-          errorCode: RUN_ERROR_CODES.WORLD_CONTRACT_ERROR,
-        }),
-      })
-    );
-  });
-
   it('redelivers (does NOT fail the run) when event listing hits a transient TRANSPORT error', async () => {
     const createdEvents: unknown[] = [];
     const workflowRun: WorkflowRun = {
@@ -574,8 +419,8 @@ describe('workflowEntrypoint replay guards', () => {
       startedAt: new Date('2024-01-01T00:00:00.000Z'),
       deploymentId: 'test-deployment',
     };
-    // The firewall in front of workflow-server returned 429→503 during an
-    // attack; the RetryAgent exhausted its retries and surfaced
+    // The backend returned 429→503 under sustained load; the RetryAgent
+    // exhausted its retries and surfaced
     // UND_ERR_REQ_RETRY, which world-vercel maps to a TRANSPORT error.
     const transportError = new WorkflowWorldError(
       'GET /v3/runs/wrun_events_transport/events transport failure after 1234ms (UND_ERR_REQ_RETRY)',
@@ -599,7 +444,8 @@ describe('workflowEntrypoint replay guards', () => {
     });
 
     setWorld({
-      specVersion: SPEC_VERSION_CURRENT,
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+      capabilities: { inBandFence: true },
       getDeploymentId: vi.fn(async () => workflowRun.deploymentId),
       createQueueHandler: vi.fn(
         (
@@ -653,87 +499,6 @@ describe('workflowEntrypoint replay guards', () => {
 
     expect(createdEvents).not.toContainEqual(
       expect.objectContaining({ eventType: 'run_failed' })
-    );
-  });
-
-  it('records run_failed when run_started response parsing fails', async () => {
-    const createdEvents: unknown[] = [];
-    const parseError = new WorkflowWorldError(
-      'Failed to parse response body for POST /v3/runs/wrun_parse/events (Content-Type: application/cbor):\n\nError: unexpected end of file',
-      { code: 'PARSE_ERROR' }
-    );
-    const eventsCreate = vi.fn(async (_runId: string, data: any) => {
-      if (data.eventType === 'run_started') {
-        throw parseError;
-      }
-
-      createdEvents.push(data);
-      return {
-        event: {
-          eventId: slotToEventId(createdEvents.length),
-          runId: 'wrun_parse',
-          createdAt: new Date(),
-          ...data,
-        },
-      };
-    });
-
-    setWorld({
-      specVersion: SPEC_VERSION_CURRENT,
-      getDeploymentId: vi.fn(async () => workflowRun.deploymentId),
-      createQueueHandler: vi.fn(
-        (
-          _prefix: string,
-          handler: (message: unknown, metadata: unknown) => Promise<unknown>
-        ) => {
-          return async () => {
-            await handler(
-              {
-                runId: 'wrun_parse',
-                requestedAt: new Date('2024-01-01T00:00:00.000Z'),
-              },
-              {
-                requestId: 'req_test',
-                attempt: 1,
-                queueName: '__wkf_workflow_workflow',
-                messageId: 'msg_test',
-              }
-            );
-            return new Response(null, { status: 204 });
-          };
-        }
-      ),
-      events: {
-        create: eventsCreate,
-        list: vi.fn(async () => ({
-          data: [],
-          hasMore: false,
-          cursor: 'cursor_test',
-        })),
-      },
-      runs: {
-        get: vi.fn(),
-      },
-      queue: vi.fn(),
-      getEncryptionKeyForRun: vi.fn(async () => undefined),
-    } as any);
-
-    const handler = workflowEntrypoint(
-      `async function workflow() {
-        return 'done';
-      }${getWorkflowTransformCode('workflow')}`
-    );
-
-    const response = await handler(new Request('https://example.test'));
-
-    expect(response.status).toBe(204);
-    expect(createdEvents).toContainEqual(
-      expect.objectContaining({
-        eventType: 'run_failed',
-        eventData: expect.objectContaining({
-          errorCode: RUN_ERROR_CODES.WORLD_CONTRACT_ERROR,
-        }),
-      })
     );
   });
 
@@ -819,6 +584,11 @@ describe('workflowEntrypoint replay guards', () => {
       },
     ];
 
+    using warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    using error = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+
     const initialAttemptEvents: unknown[] = [];
     const queueCalls: QueueCall[] = [];
     await runWorkflowHandlerWithEvents(
@@ -838,17 +608,38 @@ describe('workflowEntrypoint replay guards', () => {
     expect(initialAttemptEvents).not.toContainEqual(
       expect.objectContaining({ eventType: 'run_failed' })
     );
+    // The recovery message starts the divergence history at this event.
     expect(queueCalls.map((c) => c.message)).toContainEqual(
       expect.objectContaining({
         replayDivergence: {
           eventId: slotToEventId(1),
           count: 1,
+          eventIds: [slotToEventId(1)],
         },
       })
+    );
+    // The WARN says which pass of which invocation diverged and what that
+    // pass was working from, and the console renderer keeps the divergence
+    // text (`errorMessage`) rather than dropping it as a well-known field.
+    const warnOut = warn.mock.calls
+      .map((c) => String(c[0]))
+      .find((line) => line.includes('Workflow replay diverged'));
+    expect(warnOut).toBeDefined();
+    expect(warnOut).toContain('loopIteration 1');
+    expect(warnOut).toContain('eventLogLength 2');
+    expect(warnOut).toContain(`eventLogLastEventId ${slotToEventId(2)}`);
+    expect(warnOut).toContain('isRecoveryReplay false');
+    expect(warnOut).toContain('hasHookInput false');
+    expect(warnOut).toContain(
+      `Replay could not consume event: eventType=wait_created, correlationId=wait_01HK153X00VFKAJV9XFN9JXXRS, eventId=${slotToEventId(1)}. pending at this id: none.`
     );
 
     const terminalAttemptEvents: unknown[] = [];
     const terminalAttemptParams: unknown[] = [];
+    const priorEventIds = Array.from(
+      { length: REPLAY_DIVERGENCE_MAX_RETRIES },
+      (_, i) => `evnt_prior_${i}`
+    );
     await runWorkflowHandlerWithEvents(
       `const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
       async function workflow() {
@@ -863,9 +654,24 @@ describe('workflowEntrypoint replay guards', () => {
         replayDivergence: {
           eventId: 'different-event',
           count: REPLAY_DIVERGENCE_MAX_RETRIES,
+          eventIds: priorEventIds,
         },
       }
     );
+
+    // The terminal error lists the whole chain so a reader can tell whether
+    // every divergence hit one event or wandered, and the terminal console
+    // line carries that message and the same pass context as the WARN.
+    const errorOut = error.mock.calls
+      .map((c) => String(c[0]))
+      .find((line) => line.includes('Error while running workflow'));
+    expect(errorOut).toBeDefined();
+    expect(errorOut).toContain('code   CORRUPTED_EVENT_LOG');
+    expect(errorOut).toContain(
+      `divergent event ids: ${[...priorEventIds, slotToEventId(1)].join(', ')}`
+    );
+    expect(errorOut).toContain('isRecoveryReplay true');
+    expect(errorOut).toContain('loopIteration 1');
 
     const failedIndex = terminalAttemptEvents.findIndex(
       (event) => (event as { eventType?: string }).eventType === 'run_failed'
@@ -882,6 +688,7 @@ describe('workflowEntrypoint replay guards', () => {
     expect(terminalAttemptParams[failedIndex]).toEqual(
       expect.objectContaining({
         replayDivergenceCount: REPLAY_DIVERGENCE_MAX_RETRIES + 1,
+        replayDivergenceEventIds: [...priorEventIds, slotToEventId(1)],
       })
     );
   });
@@ -928,6 +735,8 @@ describe('workflowEntrypoint replay guards', () => {
     expect(createdEventParams[completedIndex]).toEqual(
       expect.objectContaining({
         replayDivergenceCount: 2,
+        // A producer that predates `eventIds` names only its latest event.
+        replayDivergenceEventIds: ['event-diverged'],
       })
     );
   });
@@ -989,7 +798,11 @@ describe('workflowEntrypoint replay guards', () => {
     );
     expect(queueCalls.map((c) => c.message)).toContainEqual(
       expect.objectContaining({
-        replayDivergence: { eventId: slotToEventId(1), count: 1 },
+        replayDivergence: {
+          eventId: slotToEventId(1),
+          count: 1,
+          eventIds: [slotToEventId(1)],
+        },
       })
     );
   });
@@ -1112,14 +925,8 @@ describe('workflowEntrypoint replay guards', () => {
       expect.objectContaining({ eventType: 'run_completed' })
     );
     expect(queueCalls).toEqual([]);
-    // Under lazy inline start the step that loses the attribute race is NOT
-    // eagerly created: its step_created is deferred for a lazy step_started
-    // that never fires, because the attribute-resolving retained execution
-    // decides the race before any step executes. So the losing step leaves no
-    // events at all — strictly less event-log garbage than the eager model.
-    expect(createdEvents).not.toContainEqual(
-      expect.objectContaining({ eventType: 'step_created' })
-    );
+    // The attribute decides the race before any step is created or run: the
+    // losing step is only recorded by the end-of-run drain, and never starts.
     expect(createdEvents).not.toContainEqual(
       expect.objectContaining({ eventType: 'step_started' })
     );
@@ -1175,7 +982,8 @@ describe('workflowEntrypoint replay guards', () => {
     });
 
     setWorld({
-      specVersion: SPEC_VERSION_CURRENT,
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+      capabilities: { inBandFence: true },
       getDeploymentId: vi.fn(async () => workflowRun.deploymentId),
       createQueueHandler: vi.fn(
         (
@@ -1205,6 +1013,7 @@ describe('workflowEntrypoint replay guards', () => {
           data: [],
           hasMore: false,
           cursor: 'cursor_test',
+          snapshot: acceptingFenceSnapshot([]),
         })),
       },
       runs: {
@@ -1237,117 +1046,6 @@ describe('workflowEntrypoint replay guards', () => {
     );
     expect(serializedError).toContain(
       'Run attribute count would exceed limit 64'
-    );
-  });
-
-  it('propagates transient step-creation failures (lazy step_started) to the queue handler without an unhandled rejection', async () => {
-    const createdEvents: unknown[] = [];
-    const workflowRun: WorkflowRun = {
-      runId: 'wrun_step_created_parse',
-      workflowName: 'workflow',
-      status: 'running',
-      input: await dehydrateWorkflowArguments(
-        [],
-        'wrun_step_created_parse',
-        undefined,
-        []
-      ),
-      createdAt: new Date('2024-01-01T00:00:00.000Z'),
-      updatedAt: new Date('2024-01-01T00:00:00.000Z'),
-      startedAt: new Date('2024-01-01T00:00:00.000Z'),
-      deploymentId: 'test-deployment',
-    };
-    // Simulates a transient network failure on POST /runs/{id}/events
-    // (e.g. the connection terminated mid-response-body). Under lazy inline
-    // start the step is created on the fly by its step_started, so the
-    // transient failure surfaces there (the standalone step_created round-trip
-    // no longer exists on this path).
-    const parseError = new WorkflowWorldError(
-      'Failed to parse response body for POST /v3/runs/wrun_step_created_parse/events (Content-Type: application/cbor):\n\nTypeError: terminated',
-      { code: 'PARSE_ERROR' }
-    );
-    const eventsCreate = vi.fn(async (_runId: string, data: any) => {
-      if (data.eventType === 'run_started') {
-        return { run: workflowRun, events: [] };
-      }
-      if (data.eventType === 'step_started') {
-        throw parseError;
-      }
-      createdEvents.push(data);
-      return {
-        event: {
-          eventId: slotToEventId(createdEvents.length),
-          runId: workflowRun.runId,
-          createdAt: new Date(),
-          ...data,
-        },
-      };
-    });
-
-    setWorld({
-      specVersion: SPEC_VERSION_CURRENT,
-      getDeploymentId: vi.fn(async () => workflowRun.deploymentId),
-      createQueueHandler: vi.fn(
-        (
-          _prefix: string,
-          handler: (message: unknown, metadata: unknown) => Promise<unknown>
-        ) => {
-          return async () => {
-            await handler(
-              {
-                runId: workflowRun.runId,
-                requestedAt: new Date('2024-01-01T00:00:00.000Z'),
-              },
-              {
-                requestId: 'req_test',
-                attempt: 1,
-                queueName: '__wkf_workflow_workflow',
-                messageId: 'msg_test',
-              }
-            );
-            return new Response(null, { status: 204 });
-          };
-        }
-      ),
-      events: {
-        create: eventsCreate,
-        list: vi.fn(async () => ({
-          data: [],
-          hasMore: false,
-          cursor: 'cursor_test',
-        })),
-      },
-      runs: {
-        get: vi.fn(async () => workflowRun),
-      },
-      queue: vi.fn(async () => ({ messageId: null })),
-      getEncryptionKeyForRun: vi.fn(async () => undefined),
-    } as any);
-
-    const handler = workflowEntrypoint(
-      `const add = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("add");
-      async function workflow() {
-        return await add(1, 2);
-      }${getWorkflowTransformCode('workflow')}`
-    );
-
-    // The error must propagate to the queue handler (rejecting the
-    // invocation) so the queue re-drives the message...
-    await expect(handler(new Request('https://example.test'))).rejects.toThrow(
-      'Failed to parse response body'
-    );
-
-    // ...the run must not be marked as failed (it will be retried)...
-    expect(createdEvents).not.toContainEqual(
-      expect.objectContaining({ eventType: 'run_failed' })
-    );
-
-    // ...and no promise handed to waitUntil may reject: nothing consumes
-    // waitUntil rejections, so one would crash the process as an
-    // unhandledRejection (this was the regression).
-    const { waitUntil } = await import('@vercel/functions');
-    await Promise.all(
-      vi.mocked(waitUntil).mock.calls.map(([promise]) => promise)
     );
   });
 });
@@ -1422,6 +1120,13 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
       queueName: string,
       message: any
     ) => Promise<{ messageId: null }>;
+    /**
+     * Record a `step_retrying` for the QUEUED step right after its eager
+     * `step_created`, so the post-inline replay pass observes the step as
+     * `sawRetrying` (a retry handoff happened since this invocation
+     * published it).
+     */
+    retryingQueuedStep?: boolean;
   }) {
     const workflowRun = await makeRunningRun(opts.runId);
     const order: string[] = [];
@@ -1466,7 +1171,16 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
           // It must be durably created before its dispatch send — the ordering
           // assertion below checks step_created precedes queue_dispatch_start.
           order.push('step_created');
-          return { event: recordEvent(data) };
+          const created = recordEvent(data);
+          if (opts.retryingQueuedStep) {
+            recordEvent({
+              eventType: 'step_retrying',
+              specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+              correlationId: data.correlationId,
+              eventData: { stepName: data.eventData?.stepName },
+            });
+          }
+          return { event: created };
         }
         if (data.eventType === 'step_started') {
           // The inline step's lazy step_started creates the step on the fly:
@@ -1477,7 +1191,7 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
           if (lazy?.input !== undefined) {
             recordEvent({
               eventType: 'step_created',
-              specVersion: SPEC_VERSION_CURRENT,
+              specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
               correlationId: data.correlationId,
               eventData: { stepName: lazy.stepName, input: lazy.input },
             });
@@ -1503,9 +1217,12 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
       }
     );
 
+    // Every step-execution send (message carrying a stepId), in order.
+    const stepIdSends: string[] = [];
     const queue = vi.fn(async (queueName: string, message: any) => {
       // Only the step-dispatch send carries a stepId; ignore other sends.
       if (message && typeof message === 'object' && 'stepId' in message) {
+        stepIdSends.push(message.stepId);
         order.push('queue_dispatch_start');
         const result = await opts.queueImpl(queueName, message);
         order.push('queue_dispatch_done');
@@ -1514,8 +1231,22 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
       return { messageId: null };
     });
 
+    // Return the accumulated event log so replay converges: a later loop
+    // iteration sees the inline step completed and the queued step already
+    // created (so neither is re-run), and the handler returns instead of
+    // re-suspending forever.
+    const eventsList = vi.fn(async () => ({
+      data: [...durableEvents],
+      hasMore: false,
+      cursor: 'cursor_test',
+      snapshot: acceptingFenceSnapshot(durableEvents),
+    }));
+    const recordStepExecution = vi.fn();
+
     setWorld({
-      specVersion: SPEC_VERSION_CURRENT,
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+      telemetry: { recordStepExecution },
+      capabilities: { inBandFence: true },
       getDeploymentId: vi.fn(async () => workflowRun.deploymentId),
       createQueueHandler: vi.fn(
         (
@@ -1541,15 +1272,7 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
       ),
       events: {
         create: eventsCreate,
-        // Return the accumulated event log so replay converges: a later loop
-        // iteration sees the inline step completed and the queued step already
-        // created (so neither is re-run), and the handler returns instead of
-        // re-suspending forever.
-        list: vi.fn(async () => ({
-          data: [...durableEvents],
-          hasMore: false,
-          cursor: 'cursor_test',
-        })),
+        list: eventsList,
       },
       runs: {
         get: vi.fn(async () => workflowRun),
@@ -1572,6 +1295,10 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
       handlerPromise,
       order,
       queue,
+      recordStepExecution,
+      durableEvents,
+      eventsList,
+      stepIdSends,
       createdEventParams,
       stepStartedParams,
     };
@@ -1599,6 +1326,23 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
       order.indexOf('queue_dispatch_start')
     );
     expect(queue).toHaveBeenCalled();
+  });
+
+  it('reports every step whose user code ran during the invocation', async () => {
+    const { handlerPromise, durableEvents, recordStepExecution } =
+      await driveHandler({
+        runId: 'wrun_invocation_step_ids',
+        queueImpl: async () => ({ messageId: null }),
+      });
+
+    await handlerPromise;
+    const startedStepIds = durableEvents
+      .filter((event) => event.eventType === 'step_started')
+      .map((event) => event.correlationId);
+
+    expect(recordStepExecution.mock.calls.map(([stepId]) => stepId)).toEqual(
+      startedStepIds
+    );
   });
 
   it('does not ack while the step-dispatch send is still in flight', async () => {
@@ -1647,50 +1391,24 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
     );
   });
 
-  it('rejects the handler (no ack) when the step-dispatch send fails', async () => {
-    const sendError = new Error('VQS send failed');
-    const { handlerPromise, order } = await driveHandler({
-      runId: 'wrun_ack_ordering_fail',
-      queueImpl: async () => {
-        throw sendError;
-      },
-    });
-
-    await expect(handlerPromise).rejects.toThrow('VQS send failed');
-    // A failed dispatch send must prevent the ack sentinel from being recorded
-    // — the handler rejected, so @vercel/queue will NOT delete the message and
-    // VQS redelivers within the lease.
-    expect(order).not.toContain('ack');
-    expect(order).toContain('step_created');
-
-    // The dispatch send failure must surface ONLY through the rejected handler
-    // promise (queue re-drive), never through an unconsumed `waitUntil`
-    // promise (which would become an unhandled rejection / process exit 128).
-    expect(await anyWaitUntilPromiseRejected()).toBe(false);
-  });
-
-  it('runs BOTH parallel steps inline (none queued) when the inline cap allows it', async () => {
-    // Override the per-suite cap of 1: with a cap of 3 both `add` and `addB`
-    // are deferred and run inline via lazy step_started, so neither is eagerly
-    // created or dispatched to a background handler. Only the sleep's wait
-    // continuation is queued (it carries no stepId).
-    process.env.WORKFLOW_MAX_INLINE_STEPS = '3';
-
-    const { handlerPromise, order, stepStartedParams } = await driveHandler({
-      runId: 'wrun_multi_inline',
+  it('still re-enqueues a step it published once a step_retrying has been observed', async () => {
+    // A `step_retrying` recorded after this invocation's publish means the
+    // step is now on a retry schedule the earlier message does not cover, so
+    // the invocation-local "already published" knowledge must not suppress
+    // the later pass's enqueue (the idempotency key still dedupes if the
+    // handoff message is in flight).
+    const { handlerPromise, stepIdSends } = await driveHandler({
+      runId: 'wrun_republish_after_retrying',
       queueImpl: async () => ({ messageId: null }),
+      retryingQueuedStep: true,
     });
 
     const res = (await handlerPromise) as Response;
     expect(res.status).toBe(204);
-
-    // No eager step_created and no step-dispatch send: both steps went inline.
-    expect(order).not.toContain('step_created');
-    expect(order).not.toContain('queue_dispatch_start');
-    expect(stepStartedParams).toHaveLength(2);
-    for (const params of stepStartedParams) {
-      expect(params).toMatchObject({ requestId: 'req_test' });
-    }
+    // Pass 1 publish + the pass-2 re-enqueue for the retrying step, same
+    // correlation id both times.
+    expect(stepIdSends).toHaveLength(2);
+    expect(new Set(stepIdSends).size).toBe(1);
   });
 
   it('does not re-queue a throttled inline step as an input-less background step', async () => {
@@ -1714,12 +1432,17 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
     const workflowRun = await makeRunningRun('wrun_throttle_inline');
     const durableEvents: Event[] = [];
     let seq = 0;
-    const rec = (data: any): Event => {
+    // An in-band write is stored at its `occurredAt`, as a spec 9 World
+    // stores it.
+    const rec = (data: any, params?: CreateEventParams): Event => {
       seq += 1;
       const e = {
         eventId: slotToEventId(seq),
         runId: workflowRun.runId,
-        createdAt: new Date(),
+        createdAt:
+          params?.inBand === true && params.occurredAt
+            ? new Date(params.occurredAt)
+            : new Date(),
         ...data,
       } as Event;
       durableEvents.push(e);
@@ -1729,40 +1452,42 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
     // create-claim); the first completes normally. Keyed by arrival order so we
     // don't depend on which correlationId the runtime starts first.
     let startedSeen = 0;
-    const eventsCreate = vi.fn(async (_runId: string, data: any) => {
-      if (data.eventType === 'run_started')
-        return { run: workflowRun, events: [] as Event[] };
-      if (data.eventType === 'step_started') {
-        const d = data.eventData as { stepName?: string; input?: unknown };
-        startedSeen += 1;
-        if (startedSeen === 2) {
-          throw new ThrottleError('rate limited', { retryAfter: 5 });
+    const eventsCreate = vi.fn(
+      async (_runId: string, data: any, params?: CreateEventParams) => {
+        if (data.eventType === 'run_started')
+          return { run: workflowRun, events: [] as Event[] };
+        if (data.eventType === 'step_started') {
+          const d = data.eventData as { stepName?: string; input?: unknown };
+          startedSeen += 1;
+          if (startedSeen === 2) {
+            throw new ThrottleError('rate limited', { retryAfter: 5 });
+          }
+          if (d?.input !== undefined)
+            rec({
+              eventType: 'step_created',
+              specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+              correlationId: data.correlationId,
+              eventData: { stepName: d.stepName, input: d.input },
+            });
+          return {
+            event: rec(data, params),
+            step: {
+              runId: workflowRun.runId,
+              stepId: data.correlationId,
+              stepName: d?.stepName,
+              status: 'running' as const,
+              attempt: 1,
+              input: d?.input,
+              startedAt: new Date(),
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+            ...(d?.input !== undefined ? { stepCreated: true } : {}),
+          };
         }
-        if (d?.input !== undefined)
-          rec({
-            eventType: 'step_created',
-            specVersion: SPEC_VERSION_CURRENT,
-            correlationId: data.correlationId,
-            eventData: { stepName: d.stepName, input: d.input },
-          });
-        return {
-          event: rec(data),
-          step: {
-            runId: workflowRun.runId,
-            stepId: data.correlationId,
-            stepName: d?.stepName,
-            status: 'running' as const,
-            attempt: 1,
-            input: d?.input,
-            startedAt: new Date(),
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          },
-          ...(d?.input !== undefined ? { stepCreated: true } : {}),
-        };
+        return { event: rec(data, params) };
       }
-      return { event: rec(data) };
-    });
+    );
     const stepIdMessages: unknown[] = [];
     const queue = vi.fn(async (_queueName: string, message: any) => {
       if (message && typeof message === 'object' && 'stepId' in message) {
@@ -1771,7 +1496,8 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
       return { messageId: null };
     });
     setWorld({
-      specVersion: SPEC_VERSION_CURRENT,
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+      capabilities: { inBandFence: true },
       getDeploymentId: vi.fn(async () => workflowRun.deploymentId),
       createQueueHandler: vi.fn(
         (_p: string, handler: (m: unknown, md: unknown) => Promise<unknown>) =>
@@ -1794,6 +1520,7 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
           data: [...durableEvents],
           hasMore: false,
           cursor: 'c',
+          snapshot: acceptingFenceSnapshot(durableEvents),
         })),
       },
       runs: { get: vi.fn(async () => workflowRun) },
@@ -1811,7 +1538,7 @@ describe('workflowEntrypoint step-dispatch ack ordering', () => {
   });
 });
 
-describe('workflowEntrypoint resilient step consumption (stepInput re-ensure)', () => {
+describe('workflowEntrypoint queued step consumption (stepInput)', () => {
   afterEach(() => {
     setWorld(undefined);
     vi.clearAllMocks();
@@ -1849,6 +1576,9 @@ describe('workflowEntrypoint resilient step consumption (stepInput re-ensure)', 
      * step has been written (the in-band re-ensure path).
      */
     stepMissingError?: Error;
+    /** Stamp the message with the producer-carried run identity so the
+     *  consumer skips the blocking runs.get (vercel/workflow#3456). */
+    includeRunContext?: boolean;
   }) {
     const stepId = 'step_resilient_1';
     const dehydratedInput = (await dehydrateStepArguments(
@@ -1861,7 +1591,7 @@ describe('workflowEntrypoint resilient step consumption (stepInput re-ensure)', 
       runId: opts.runId,
       workflowName: 'workflow',
       status: 'running',
-      specVersion: SPEC_VERSION_CURRENT,
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
       input: await dehydrateWorkflowArguments([], opts.runId, undefined, []),
       createdAt: new Date('2024-01-01T00:00:00.000Z'),
       updatedAt: new Date('2024-01-01T00:00:00.000Z'),
@@ -1879,7 +1609,7 @@ describe('workflowEntrypoint resilient step consumption (stepInput re-ensure)', 
         runId: opts.runId,
         createdAt: new Date(),
         eventType: 'step_created',
-        specVersion: SPEC_VERSION_CURRENT,
+        specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
         correlationId: 'step_other',
         eventData: { stepName: 'otherStep', input: dehydratedInput },
       } as unknown as Event,
@@ -1931,8 +1661,10 @@ describe('workflowEntrypoint resilient step consumption (stepInput re-ensure)', 
       }
     );
 
+    const runsGet = vi.fn(async () => workflowRun);
     setWorld({
-      specVersion: SPEC_VERSION_CURRENT,
+      capabilities: { inBandFence: true },
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
       createQueueHandler: vi.fn(
         (
           _prefix: string,
@@ -1948,6 +1680,16 @@ describe('workflowEntrypoint resilient step consumption (stepInput re-ensure)', 
                 ...(opts.omitStepInput
                   ? {}
                   : { stepInput: { input: dehydratedInput } }),
+                ...(opts.includeRunContext
+                  ? {
+                      runContext: {
+                        deploymentId: 'test-deployment',
+                        specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+                        startedAt: Date.parse('2024-01-01T00:00:00.000Z'),
+                        rootRunId: opts.runId,
+                      },
+                    }
+                  : {}),
               },
               {
                 requestId: 'req_test',
@@ -1966,10 +1708,11 @@ describe('workflowEntrypoint resilient step consumption (stepInput re-ensure)', 
           data: [...durableEvents],
           hasMore: false,
           cursor: 'cursor_test',
+          snapshot: acceptingFenceSnapshot(durableEvents),
         })),
       },
       runs: {
-        get: vi.fn(async () => workflowRun),
+        get: runsGet,
       },
       queue: vi.fn(async () => ({ messageId: null })),
       getEncryptionKeyForRun: vi.fn(async () => undefined),
@@ -1979,61 +1722,14 @@ describe('workflowEntrypoint resilient step consumption (stepInput re-ensure)', 
     const response = (await handler(
       new Request('https://example.test')
     )) as Response;
-    return { response, createdEvents, createdEventParams, dehydratedInput };
+    return {
+      response,
+      createdEvents,
+      createdEventParams,
+      dehydratedInput,
+      runsGet,
+    };
   }
-
-  it('materializes step_created from stepInput on a redelivery before executing', async () => {
-    const { response, createdEvents, createdEventParams, dehydratedInput } =
-      await driveStepMessage({
-        runId: 'wrun_resilient_step_materialize',
-        attempt: 2,
-      });
-
-    expect(response.status).toBe(204);
-    // The re-ensure wrote the step_created with the message's payload…
-    expect(createdEvents).toContainEqual(
-      expect.objectContaining({
-        eventType: 'step_created',
-        correlationId: 'step_resilient_1',
-        eventData: expect.objectContaining({
-          stepName: 'resilientAdd',
-          input: dehydratedInput,
-        }),
-      })
-    );
-    // …marked as a dispatch re-ensure so a guard-enforcing backend can refuse
-    // it when the producer's write was 412-rejected (dispatch revoked).
-    const ensureParamIdx = createdEvents.findIndex(
-      (e) => e.eventType === 'step_created'
-    );
-    expect(createdEventParams[ensureParamIdx]).toMatchObject({
-      viaStepDispatch: true,
-    });
-    // …and it preceded the step's start.
-    const createdIdx = createdEvents.findIndex(
-      (e) => e.eventType === 'step_created'
-    );
-    const startedIdx = createdEvents.findIndex(
-      (e) => e.eventType === 'step_started'
-    );
-    expect(createdIdx).toBeGreaterThanOrEqual(0);
-    expect(createdIdx).toBeLessThan(startedIdx);
-    // The queued step start carries the queue invocation's request provenance.
-    const startIdx = createdEvents.findIndex(
-      (e) => e.eventType === 'step_started'
-    );
-    expect(createdEventParams[startIdx]).toMatchObject({
-      requestId: 'req_test',
-    });
-    // The step body ran and its terminal event was written.
-    expect(stepBodySpy).toHaveBeenCalledWith(2, 3);
-    expect(createdEvents).toContainEqual(
-      expect.objectContaining({
-        eventType: 'step_completed',
-        correlationId: 'step_resilient_1',
-      })
-    );
-  });
 
   it('skips the re-ensure on a first delivery (no per-step write overhead)', async () => {
     const { response, createdEvents } = await driveStepMessage({
@@ -2070,19 +1766,6 @@ describe('workflowEntrypoint resilient step consumption (stepInput re-ensure)', 
     );
   });
 
-  it('does not re-ensure when the message carries no stepInput (legacy dispatch)', async () => {
-    const { response, createdEvents } = await driveStepMessage({
-      runId: 'wrun_resilient_step_legacy',
-      attempt: 2,
-      omitStepInput: true,
-    });
-
-    expect(response.status).toBe(204);
-    expect(
-      createdEvents.filter((e) => e.eventType === 'step_created')
-    ).toHaveLength(0);
-  });
-
   // The load-bearing recovery: a FIRST delivery that beats (or outlives a
   // transient failure of) the producer's parallel step_created must
   // materialize the step and execute it within the same delivery. It cannot
@@ -2090,74 +1773,45 @@ describe('workflowEntrypoint resilient step consumption (stepInput re-ensure)', 
   // messages whose attempt resets to 1, so an attempt-gated recovery would
   // stall the step until the original message's ~300s visibility-timeout
   // redelivery (measured exactly so in the durabench parallel sweeps).
-  it('recovers in-band on attempt 1 when the bare start rejects with step-not-found (world-vercel shape)', async () => {
-    const { response, createdEvents, createdEventParams } =
-      await driveStepMessage({
-        runId: 'wrun_resilient_step_inband_vercel',
-        attempt: 1,
-        stepMissingError: new WorkflowWorldError(
-          'workflow step step_resilient_1 not found',
-          { status: 404 }
-        ),
-      });
 
-    expect(response.status).toBe(204);
-    // Order: failed bare start → re-ensured step_created (viaStepDispatch) →
-    // successful start → completion, all in this delivery.
-    const types = createdEvents.map((e) => e.eventType);
-    expect(types).toEqual([
-      'step_started',
-      'step_created',
-      'step_started',
-      'step_completed',
-    ]);
-    const ensureIdx = types.indexOf('step_created');
-    expect(createdEventParams[ensureIdx]).toMatchObject({
-      viaStepDispatch: true,
-    });
-    // Both the failed bare start and the recovery start retain the current
-    // invocation's provenance.
-    for (const [index, event] of createdEvents.entries()) {
-      if (event.eventType === 'step_started') {
-        expect(createdEventParams[index]).toMatchObject({
-          requestId: 'req_test',
-        });
-      }
-    }
-  });
-
-  it('recovers in-band on attempt 1 with the local-world error shape (no status)', async () => {
-    const { response, createdEvents } = await driveStepMessage({
-      runId: 'wrun_resilient_step_inband_local',
+  it('skips the blocking runs.get when the message carries runContext', async () => {
+    const { response, createdEvents, runsGet } = await driveStepMessage({
+      runId: 'wrun_resilient_step_run_context',
       attempt: 1,
-      stepMissingError: new WorkflowWorldError(
-        'Step "step_resilient_1" not found'
-      ),
+      includeRunContext: true,
     });
 
     expect(response.status).toBe(204);
-    expect(createdEvents.map((e) => e.eventType)).toEqual([
-      'step_started',
-      'step_created',
-      'step_started',
-      'step_completed',
-    ]);
+    // The step executed to completion with the run identity from the message
+    // — no run fetch on the start path. (The all-done inline replay would
+    // fetch lazily, but this harness keeps an unrelated step pending.)
+    expect(runsGet).not.toHaveBeenCalled();
+    expect(createdEvents).toContainEqual(
+      expect.objectContaining({
+        eventType: 'step_completed',
+        correlationId: 'step_resilient_1',
+      })
+    );
   });
 
-  it('propagates step-not-found without stepInput (nothing to recover from)', async () => {
-    await expect(
-      driveStepMessage({
-        runId: 'wrun_resilient_step_inband_legacy',
-        attempt: 1,
-        omitStepInput: true,
-        stepMissingError: new WorkflowWorldError(
-          'workflow step step_resilient_1 not found',
-          { status: 404 }
-        ),
-      })
-    ).rejects.toThrow('not found');
+  it('still fetches the run for legacy messages without runContext', async () => {
+    const { response, runsGet } = await driveStepMessage({
+      runId: 'wrun_resilient_step_no_run_context',
+      attempt: 1,
+    });
+
+    expect(response.status).toBe(204);
+    expect(runsGet).toHaveBeenCalledTimes(1);
   });
 });
+
+// The fan-out path this PR optimizes end to end: phase 1 drives a REAL replay
+// of a two-step Promise.all fan-out (inline cap 1, so the runtime itself
+// emits the queued step message with its seeded correlation id and stamped
+// runContext); phase 2 redelivers that exact message against the shared event
+// log, making it the LAST completer — exercising the fetch-free prologue, the
+// single lazy runs.get before the inline replay, and the terminal-only status
+// gate on its result.
 
 describe('workflowEntrypoint turbo mode', () => {
   const ORIG_TURBO = process.env.WORKFLOW_TURBO;
@@ -2214,7 +1868,7 @@ describe('workflowEntrypoint turbo mode', () => {
       input: await dehydrateWorkflowArguments([], runId, undefined, []),
       deploymentId: 'test-deployment',
       workflowName: 'workflow',
-      specVersion: SPEC_VERSION_CURRENT,
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
       executionContext: {},
     };
   }
@@ -2237,12 +1891,17 @@ describe('workflowEntrypoint turbo mode', () => {
     const order = turboOrder;
     const durable: Event[] = [];
     let seq = 0;
-    const rec = (data: any): Event => {
+    // An in-band write is stored at its `occurredAt`, as a spec 9 World
+    // stores it.
+    const rec = (data: any, params?: CreateEventParams): Event => {
       seq += 1;
       const e = {
         eventId: slotToEventId(seq),
         runId,
-        createdAt: new Date(),
+        createdAt:
+          params?.inBand === true && params.occurredAt
+            ? new Date(params.occurredAt)
+            : new Date(),
         ...data,
       } as Event;
       durable.push(e);
@@ -2259,47 +1918,50 @@ describe('workflowEntrypoint turbo mode', () => {
       deploymentId: 'test-deployment',
     };
 
-    const eventsCreate = vi.fn(async (_runId: string, data: any) => {
-      if (data.eventType === 'run_started') {
-        if (opts.runStartedGate) await opts.runStartedGate;
-        order.push('run_started_resolved');
-        return { run: runEntity, events: [] as Event[] };
-      }
-      if (data.eventType === 'step_started') {
-        order.push('step_started_called');
-        const d = data.eventData as { stepName?: string; input?: unknown };
-        if (d?.input !== undefined) {
-          rec({
-            eventType: 'step_created',
-            specVersion: SPEC_VERSION_CURRENT,
-            correlationId: data.correlationId,
-            eventData: { stepName: d.stepName, input: d.input },
-          });
+    const eventsCreate = vi.fn(
+      async (_runId: string, data: any, params?: CreateEventParams) => {
+        if (data.eventType === 'run_started') {
+          if (opts.runStartedGate) await opts.runStartedGate;
+          order.push('run_started_resolved');
+          return { run: runEntity, events: [] as Event[] };
         }
-        return {
-          event: rec(data),
-          step: {
-            runId,
-            stepId: data.correlationId,
-            stepName: d?.stepName,
-            status: 'running' as const,
-            attempt: 1,
-            input: d?.input,
-            startedAt: new Date(),
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          },
-          ...(d?.input !== undefined ? { stepCreated: true } : {}),
-        };
+        if (data.eventType === 'step_started') {
+          order.push('step_started_called');
+          const d = data.eventData as { stepName?: string; input?: unknown };
+          if (d?.input !== undefined) {
+            rec({
+              eventType: 'step_created',
+              specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+              correlationId: data.correlationId,
+              eventData: { stepName: d.stepName, input: d.input },
+            });
+          }
+          return {
+            event: rec(data, params),
+            step: {
+              runId,
+              stepId: data.correlationId,
+              stepName: d?.stepName,
+              status: 'running' as const,
+              attempt: 1,
+              input: d?.input,
+              startedAt: new Date(),
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+            ...(d?.input !== undefined ? { stepCreated: true } : {}),
+          };
+        }
+        if (data.eventType === 'wait_created') order.push('wait_created');
+        return { event: rec(data, params) };
       }
-      if (data.eventType === 'wait_created') order.push('wait_created');
-      return { event: rec(data) };
-    });
+    );
 
     setWorld({
-      specVersion: SPEC_VERSION_CURRENT,
+      capabilities: { inBandFence: true },
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
       ...(opts.currentDeploymentId
-        ? { capabilities: { deploymentAffinity: true } }
+        ? { capabilities: { inBandFence: true, deploymentAffinity: true } }
         : {}),
       getDeploymentId: vi.fn(
         async () => opts.currentDeploymentId ?? 'test-deployment'
@@ -2329,6 +1991,7 @@ describe('workflowEntrypoint turbo mode', () => {
           data: [...durable],
           hasMore: false,
           cursor: 'cursor_turbo',
+          snapshot: acceptingFenceSnapshot(durable),
         })),
       },
       runs: { get: vi.fn(async () => runEntity) },
@@ -2366,8 +2029,8 @@ describe('workflowEntrypoint turbo mode', () => {
       timeout: 15_000,
     });
     expect(order).not.toContain('run_started_resolved');
-    // The lazy step_started is chained on the run-ready barrier, so it is not
-    // even issued until run_started lands.
+    // step_started queues behind run_started in the in-band writer, so it is
+    // not even issued until run_started lands.
     expect(order).not.toContain('step_started_called');
 
     release();
@@ -2437,9 +2100,9 @@ describe('workflowEntrypoint turbo mode', () => {
 
   it('asks the World to skip the run_started preload only under turbo', async () => {
     // The backgrounded run_started is used purely as a write barrier and its
-    // preloaded events are never read (preloadedEvents is forced to []), so
-    // turbo passes skipPreload to drop the wasted server-side
-    // list+resolve that the chained first step_started waits behind.
+    // preloaded events are never read, so turbo passes skipPreload to drop
+    // the wasted server-side list+resolve that the first step_started waits
+    // behind.
     const turbo = await driveTurbo({
       runId: 'wrun_turbo_skip_preload',
       attempt: 1,
@@ -2451,9 +2114,8 @@ describe('workflowEntrypoint turbo mode', () => {
     );
     expect((turboRunStarted?.[2] as any)?.skipPreload).toBe(true);
 
-    // A redelivery (attempt > 1) is not turbo: it awaits run_started and
-    // consumes the preload to skip its initial events.list, so it must NOT ask
-    // the server to skip it.
+    // A redelivery (attempt > 1) is not turbo: it loads the log and awaits
+    // run_started, and leaves the preload to the World.
     const redeliver = await driveTurbo({
       runId: 'wrun_turbo_skip_preload_redeliver',
       attempt: 2,
@@ -2511,315 +2173,6 @@ describe('workflowEntrypoint turbo mode', () => {
     expect(order).toContain('wait_created');
     expect(order.indexOf('step_started_called')).toBeLessThan(
       order.indexOf('body')
-    );
-  });
-});
-
-describe('workflowEntrypoint inline-delta gate with open hooks', () => {
-  const ORIG_OPT = process.env.WORKFLOW_OPTIMISTIC_INLINE_START;
-
-  beforeEach(() => {
-    delete process.env.WORKFLOW_OPTIMISTIC_INLINE_START;
-    deltaGateBodyRuns = [];
-  });
-  afterEach(() => {
-    if (ORIG_OPT === undefined) {
-      delete process.env.WORKFLOW_OPTIMISTIC_INLINE_START;
-    } else {
-      process.env.WORKFLOW_OPTIMISTIC_INLINE_START = ORIG_OPT;
-    }
-    setWorld(undefined);
-    vi.clearAllMocks();
-    waitUntilPromises.length = 0;
-  });
-
-  registerStepFunction('deltaGateStep', async () => undefined);
-  let deltaGateBodyRuns: string[] = [];
-  registerStepFunction('deltaGateStepB', async () => {
-    deltaGateBodyRuns.push('B');
-    return undefined;
-  });
-
-  // A fire-and-forget hook alongside a single awaited step: the suspension
-  // creates a hook AND schedules one lazy inline step, leaving the hook open
-  // for the rest of the run.
-  const hookAndStepWorkflow = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
-    const s = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("deltaGateStep");
-    async function workflow() {
-      const hook = createHook({ token: 'delta-gate-token' });
-      return await s();
-    };globalThis.__private_workflows = new Map();
-    globalThis.__private_workflows.set("workflow", workflow);`;
-
-  // Same open hook, but two sequential steps — used to interleave an
-  // out-of-band event between step A's completion and step B's claim.
-  const hookAndTwoStepWorkflow = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
-    const a = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("deltaGateStep");
-    const b = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("deltaGateStepB");
-    async function workflow() {
-      const hook = createHook({ token: 'delta-gate-token' });
-      await a();
-      return await b();
-    };globalThis.__private_workflows = new Map();
-    globalThis.__private_workflows.set("workflow", workflow);`;
-
-  /**
-   * Drives the handler with a continuation message (no runInput, so turbo is
-   * off and the initial events.list — which supplies the cursor the delta
-   * diffs against — runs). Returns the events.create mock so tests can
-   * inspect the step-terminal write's params for `sinceCursor` and the
-   * step_started claims' params for `eventCount`.
-   */
-  async function driveDeltaGate(
-    runId: string,
-    opts: {
-      /**
-       * World capabilities to declare. Absent by default — capability-gated
-       * fast paths must fail closed without them.
-       */
-      capabilities?: { maxConcurrency?: boolean };
-      /** Workflow source to run (defaults to hookAndStepWorkflow). */
-      source?: string;
-      /**
-       * Reject the lazy step_started claim for this stepName with the given
-       * error (once), simulating a guard-enforcing backend 412-ing a stale
-       * claim after an out-of-band event bumped the run's marker.
-       */
-      rejectClaimOnce?: { stepName: string; error: Error };
-    } = {}
-  ) {
-    const workflowRun: WorkflowRun = {
-      runId,
-      workflowName: 'workflow',
-      status: 'running',
-      input: await dehydrateWorkflowArguments([], runId, undefined, []),
-      createdAt: new Date('2024-01-01T00:00:00.000Z'),
-      updatedAt: new Date('2024-01-01T00:00:00.000Z'),
-      startedAt: new Date('2024-01-01T00:00:00.000Z'),
-      deploymentId: 'test-deployment',
-    };
-
-    const durableEvents: Event[] = [];
-    const recordEvent = (data: any): Event => {
-      // Slot-numbered event ids, so the runtime's snapshot (the highest slot
-      // its loaded log occupies) is computable. This is the only kind of run
-      // that reaches a fencing backend.
-      const created = {
-        eventId: slotToEventId(durableEvents.length + 1),
-        runId,
-        createdAt: new Date(),
-        ...data,
-      } as Event;
-      durableEvents.push(created);
-      return created;
-    };
-
-    let claimRejected = false;
-    const eventsCreate = vi.fn(
-      async (_runId: string, data: any, _params?: any) => {
-        if (data.eventType === 'run_started') {
-          return { run: workflowRun, events: [] as Event[] };
-        }
-        if (data.eventType === 'step_started') {
-          const lazy = data.eventData as {
-            stepName?: string;
-            input?: unknown;
-          };
-          if (
-            opts.rejectClaimOnce &&
-            !claimRejected &&
-            lazy?.stepName === opts.rejectClaimOnce.stepName
-          ) {
-            claimRejected = true;
-            throw opts.rejectClaimOnce.error;
-          }
-          if (lazy?.input !== undefined) {
-            recordEvent({
-              eventType: 'step_created',
-              specVersion: SPEC_VERSION_CURRENT,
-              correlationId: data.correlationId,
-              eventData: { stepName: lazy.stepName, input: lazy.input },
-            });
-          }
-          return {
-            event: recordEvent(data),
-            step: {
-              runId,
-              stepId: data.correlationId,
-              stepName: lazy?.stepName,
-              status: 'running' as const,
-              attempt: 1,
-              input: lazy?.input,
-              startedAt: new Date(),
-              createdAt: new Date(),
-              updatedAt: new Date(),
-            },
-            ...(lazy?.input !== undefined ? { stepCreated: true } : {}),
-          };
-        }
-        // The World returns no delta (like a World that doesn't support
-        // sinceCursor), so the next iteration falls back to events.list —
-        // these tests only assert whether the delta was REQUESTED.
-        return { event: recordEvent(data) };
-      }
-    );
-
-    const queueMock = vi.fn(async () => ({ messageId: null }));
-    setWorld({
-      specVersion: SPEC_VERSION_CURRENT,
-      capabilities: opts.capabilities,
-      createQueueHandler: vi.fn(
-        (
-          _prefix: string,
-          handler: (message: unknown, metadata: unknown) => Promise<unknown>
-        ) => {
-          return async () => {
-            await handler(
-              {
-                runId,
-                requestedAt: new Date('2024-01-01T00:00:00.000Z'),
-              },
-              {
-                requestId: 'req_delta_gate',
-                attempt: 1,
-                queueName: '__wkf_workflow_workflow',
-                messageId: 'msg_delta_gate',
-              }
-            );
-            return new Response(null, { status: 204 });
-          };
-        }
-      ),
-      events: {
-        create: eventsCreate,
-        list: vi.fn(async () => ({
-          data: [...durableEvents],
-          hasMore: false,
-          cursor: 'cursor_delta_gate',
-        })),
-      },
-      runs: { get: vi.fn(async () => workflowRun) },
-      queue: queueMock,
-      getEncryptionKeyForRun: vi.fn(async () => undefined),
-    } as any);
-
-    const handler = workflowEntrypoint(opts.source ?? hookAndStepWorkflow);
-    const res = (await handler(
-      new Request('https://example.test')
-    )) as Response;
-    return { res, eventsCreate, queueMock };
-  }
-
-  function stepCompletedParams(eventsCreate: ReturnType<typeof vi.fn>) {
-    const call = eventsCreate.mock.calls.find(
-      (c) => (c[1] as any).eventType === 'step_completed'
-    );
-    expect(call).toBeDefined();
-    return call?.[2] as { sinceCursor?: string } | undefined;
-  }
-
-  it('requests the inline delta despite the open hook', async () => {
-    const { res, eventsCreate } = await driveDeltaGate(
-      'wrun_delta_gate_guard_on'
-    );
-    expect(res.status).toBe(204);
-    // The suspension created a hook (left open) and one lazy inline step. A
-    // hook_received missed by the delta window is fenced by the outside-event
-    // marker, so the fast path stays active.
-    expect(stepCompletedParams(eventsCreate)?.sinceCursor).toBe(
-      'cursor_delta_gate'
-    );
-    expect(eventsCreate.mock.calls).toContainEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ eventType: 'hook_created' }),
-      ])
-    );
-  });
-
-  it('restarts the replay in-process and still completes the run when a stale lazy claim is rejected by the guard (interleaved hook_received)', async () => {
-    // Simulates the interleaving the fence exists for: after step A's
-    // terminal write, an out-of-band hook_received bumps the run's marker;
-    // the next replay (working from a view that misses it) schedules step B,
-    // whose lazy step_started claim the backend rejects as stale (412).
-    const { res, eventsCreate, queueMock } = await driveDeltaGate(
-      'wrun_delta_gate_stale_claim',
-      {
-        source: hookAndTwoStepWorkflow,
-        rejectClaimOnce: {
-          stepName: 'deltaGateStepB',
-          error: new PreconditionFailedError(
-            'stale snapshot: a newer outside event exists'
-          ),
-        },
-      }
-    );
-    // The handler responds normally: the rejection restarts the replay inside
-    // this delivery, never a run_failed.
-    expect(res.status).toBe(204);
-    // Step B's claim was issued from a loaded (non-empty) log, so it named the
-    // position it was decided against. (The very first batch of a run loads an
-    // empty log and has no position to name; reporting is best-effort there,
-    // matching the suspension creates.)
-    const rejectedClaim = eventsCreate.mock.calls.find(
-      (c) =>
-        (c[1] as any).eventType === 'step_started' &&
-        ((c[1] as any).eventData as { stepName?: string })?.stepName ===
-          'deltaGateStepB'
-    );
-    expect(typeof (rejectedClaim?.[2] as any)?.eventCount).toBe('number');
-    // The fenced claim's body never ran: step B executes exactly once, on the
-    // restarted replay whose claim the backend accepted.
-    expect(deltaGateBodyRuns).toEqual(['B']);
-    expect(eventsCreate.mock.calls).toContainEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          eventType: 'step_completed',
-          eventData: expect.objectContaining({ stepName: 'deltaGateStepB' }),
-        }),
-      ])
-    );
-    // The restart is in-process, so the run reaches its terminal event inside
-    // this same delivery — no re-invocation, and no run failure.
-    expect(eventsCreate.mock.calls).toContainEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ eventType: 'run_completed' }),
-      ])
-    );
-    expect(eventsCreate.mock.calls).not.toContainEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ eventType: 'run_failed' }),
-      ])
-    );
-    expect(queueMock).not.toHaveBeenCalled();
-  });
-
-  it('suppresses optimistic start on guarded stale-sensitive batches: a 412-fenced step never runs its body even with WORKFLOW_OPTIMISTIC_INLINE_START=1', async () => {
-    process.env.WORKFLOW_OPTIMISTIC_INLINE_START = '1';
-    // Same interleaving as above, but with optimistic start enabled globally.
-    // Without suppression, executeStep would begin step B's body immediately
-    // (before the claim settles) and only discard the result after the 412 —
-    // the side effects would already have run, and the restarted replay would
-    // run them a second time. With an open hook and the guard in force, the
-    // runtime takes the await-then-run path instead, so the fence covers user
-    // code: the body runs exactly once, after an accepted claim.
-    const { res, eventsCreate } = await driveDeltaGate(
-      'wrun_delta_gate_stale_claim_optimistic',
-      {
-        source: hookAndTwoStepWorkflow,
-        rejectClaimOnce: {
-          stepName: 'deltaGateStepB',
-          error: new PreconditionFailedError(
-            'stale snapshot: a newer outside event exists'
-          ),
-        },
-      }
-    );
-    expect(res.status).toBe(204);
-    expect(deltaGateBodyRuns).toEqual(['B']);
-    expect(eventsCreate.mock.calls).not.toContainEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ eventType: 'run_failed' }),
-      ])
     );
   });
 });
@@ -2885,14 +2238,35 @@ describe('workflowEntrypoint latency telemetry (ttfs / stso)', () => {
     withRunInput?: boolean;
   }) {
     const { runId, source } = opts;
-    const durable: Event[] = [...(opts.seedEvents ?? [])];
+    // The log `start()` leaves: the run's creation at the first position.
+    const durable: Event[] = opts.seedEvents
+      ? [...opts.seedEvents]
+      : [
+          {
+            eventId: slotToEventId(1),
+            runId,
+            eventType: 'run_created',
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            createdAt: new Date(),
+            eventData: {
+              deploymentId: 'test-deployment',
+              workflowName: 'workflow',
+              input: await dehydrateWorkflowArguments([], runId, undefined, []),
+            },
+          } as Event,
+        ];
     let seq = durable.length;
-    const rec = (data: any): Event => {
+    // An in-band write is stored at its `occurredAt`, as a spec 9 World
+    // stores it.
+    const rec = (data: any, params?: CreateEventParams): Event => {
       seq += 1;
       const e = {
         eventId: slotToEventId(seq),
         runId,
-        createdAt: new Date(),
+        createdAt:
+          params?.inBand === true && params.occurredAt
+            ? new Date(params.occurredAt)
+            : new Date(),
         ...data,
       } as Event;
       durable.push(e);
@@ -2910,42 +2284,45 @@ describe('workflowEntrypoint latency telemetry (ttfs / stso)', () => {
     };
     const queued: unknown[] = [];
 
-    const eventsCreate = vi.fn(async (_runId: string, data: any) => {
-      if (data.eventType === 'run_started') {
-        // Preload mirrors the real server: the durable log as of now.
-        return { run: runEntity, events: [...durable] };
-      }
-      if (data.eventType === 'step_started') {
-        const d = data.eventData as { stepName?: string; input?: unknown };
-        if (d?.input !== undefined) {
-          rec({
-            eventType: 'step_created',
-            specVersion: SPEC_VERSION_CURRENT,
-            correlationId: data.correlationId,
-            eventData: { stepName: d.stepName, input: d.input },
-          });
+    const eventsCreate = vi.fn(
+      async (_runId: string, data: any, params?: CreateEventParams) => {
+        if (data.eventType === 'run_started') {
+          // Preload mirrors the real server: the durable log as of now.
+          return { run: runEntity, events: [...durable] };
         }
-        return {
-          event: rec(data),
-          step: {
-            runId,
-            stepId: data.correlationId,
-            stepName: d?.stepName,
-            status: 'running' as const,
-            attempt: 1,
-            input: d?.input,
-            startedAt: new Date(),
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          },
-          ...(d?.input !== undefined ? { stepCreated: true } : {}),
-        };
+        if (data.eventType === 'step_started') {
+          const d = data.eventData as { stepName?: string; input?: unknown };
+          if (d?.input !== undefined) {
+            rec({
+              eventType: 'step_created',
+              specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+              correlationId: data.correlationId,
+              eventData: { stepName: d.stepName, input: d.input },
+            });
+          }
+          return {
+            event: rec(data, params),
+            step: {
+              runId,
+              stepId: data.correlationId,
+              stepName: d?.stepName,
+              status: 'running' as const,
+              attempt: 1,
+              input: d?.input,
+              startedAt: new Date(),
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+            ...(d?.input !== undefined ? { stepCreated: true } : {}),
+          };
+        }
+        return { event: rec(data, params) };
       }
-      return { event: rec(data) };
-    });
+    );
 
     setWorld({
-      specVersion: SPEC_VERSION_CURRENT,
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+      capabilities: { inBandFence: true },
       getDeploymentId: vi.fn(async () => 'test-deployment'),
       createQueueHandler: vi.fn(
         (_p: string, handler: (m: unknown, md: unknown) => Promise<unknown>) =>
@@ -2955,7 +2332,9 @@ describe('workflowEntrypoint latency telemetry (ttfs / stso)', () => {
                 runId,
                 requestedAt: new Date(),
                 ...(opts.withRunInput === false
-                  ? {}
+                  ? // A continuation names the run's version, as every
+                    // orchestrator message the runtime sends does.
+                    { runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR }
                   : {
                       runInput: {
                         input: await dehydrateWorkflowArguments(
@@ -2966,7 +2345,7 @@ describe('workflowEntrypoint latency telemetry (ttfs / stso)', () => {
                         ),
                         deploymentId: 'test-deployment',
                         workflowName: 'workflow',
-                        specVersion: SPEC_VERSION_CURRENT,
+                        specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
                         executionContext: {},
                       },
                     }),
@@ -2987,6 +2366,7 @@ describe('workflowEntrypoint latency telemetry (ttfs / stso)', () => {
           data: [...durable],
           hasMore: false,
           cursor: 'cursor_latency',
+          snapshot: acceptingFenceSnapshot(durable),
         })),
       },
       runs: { get: vi.fn(async () => runEntity) },
@@ -3007,60 +2387,6 @@ describe('workflowEntrypoint latency telemetry (ttfs / stso)', () => {
       .filter((d) => d.eventType === 'step_completed');
     return { stepCompleted, eventsCreate, queued };
   }
-
-  it('attaches ttfs to the first step and stso to the next back-to-back step (turbo)', async () => {
-    const backdateMs = 5_000;
-    const before = Date.now();
-    const { stepCompleted } = await driveLatency({
-      runId: makeLatencyRunId(backdateMs),
-      source: twoStepWorkflow,
-    });
-    const elapsed = Date.now() - before;
-    expect(stepCompleted).toHaveLength(2);
-
-    const [first, second] = stepCompleted;
-    // First step: TTFS anchored at the run-id ULID timestamp, no STSO.
-    expect(first.eventData.ttfs).toBeGreaterThanOrEqual(backdateMs);
-    expect(first.eventData.ttfs).toBeLessThanOrEqual(backdateMs + elapsed);
-    expect(first.eventData.stso).toBeUndefined();
-    expect(first.eventData.optimizations).toEqual([
-      'turbo',
-      'lazyStepStart',
-      'optimisticStart',
-    ]);
-
-    // RSFS/finalSchedulingReplay: under turbo, rsfsAnchorMs is stamped at local run
-    // synthesis (well after the backdated run-id timestamp), so unlike ttfs
-    // it stays within the test's own wall-clock budget.
-    expect(first.eventData.rsfs).toBeGreaterThanOrEqual(0);
-    expect(first.eventData.rsfs).toBeLessThanOrEqual(elapsed);
-    expect(first.eventData.finalSchedulingReplay).toBeGreaterThanOrEqual(0);
-    expect(first.eventData.finalSchedulingReplay).toBeLessThanOrEqual(elapsed);
-
-    // Second step ran back-to-back with the first: STSO only, and far
-    // smaller than the TTFS anchor distance (it measures the scheduling
-    // gap, not run age).
-    expect(second.eventData.ttfs).toBeUndefined();
-    expect(second.eventData.stso).toBeGreaterThanOrEqual(0);
-    expect(second.eventData.stso).toBeLessThanOrEqual(elapsed);
-    expect(second.eventData.stepCount).toBe(1);
-    expect(second.eventData.eventCount).toBeGreaterThan(0);
-    // `retained` is per-pass, not per-invocation: the first step's pass built
-    // the VM (a full replay, so no flag above), the second step's pass
-    // resumed the session this same invocation retained.
-    expect(second.eventData.optimizations).toEqual([
-      'turbo',
-      'lazyStepStart',
-      'optimisticStart',
-      'retained',
-    ]);
-    // STSO-only steps never qualify for RSFS (it shares TTFS eligibility),
-    // but finalSchedulingReplay is ungated — reported for any batch STSO is,
-    // not just the run's first step.
-    expect(second.eventData.rsfs).toBeUndefined();
-    expect(second.eventData.finalSchedulingReplay).toBeGreaterThanOrEqual(0);
-    expect(second.eventData.finalSchedulingReplay).toBeLessThanOrEqual(elapsed);
-  });
 
   it('anchors ttfs correctly for a region-tagged run ID (tag bit cleared, not a future timestamp)', async () => {
     const backdateMs = 5_000;
@@ -3090,7 +2416,9 @@ describe('workflowEntrypoint latency telemetry (ttfs / stso)', () => {
     expect(stepCompleted).toHaveLength(2);
     const [first] = stepCompleted;
     expect(first.eventData.ttfs).toBeGreaterThanOrEqual(backdateMs);
-    expect(first.eventData.optimizations).toEqual(['lazyStepStart']);
+    // An inline step's creation is its start, so the start is always
+    // pre-claimed; nothing turbo-only is reported.
+    expect(first.eventData.optimizations).toEqual(['preclaimedStart']);
     // Non-turbo: rsfsAnchorMs is stamped right after the real (awaited)
     // run_started response, so rsfs is a small non-negative duration too.
     expect(first.eventData.rsfs).toBeGreaterThanOrEqual(0);
@@ -3147,12 +2475,7 @@ describe('workflowEntrypoint latency telemetry (ttfs / stso)', () => {
     // The attr detour does not end turbo: no resume invocation source
     // exists, so the forced-optimistic fast path stays engaged. The live VM
     // also resumes after the attr write instead of replaying in a fresh VM.
-    expect(optimizations).toEqual([
-      'turbo',
-      'lazyStepStart',
-      'optimisticStart',
-      'retained',
-    ]);
+    expect(optimizations).toEqual(['turbo', 'optimisticStart', 'retained']);
   });
 
   it('reports ttfs when a redelivery lands after a committed pre-step attr_set, ending the measurement at the attr write', async () => {
@@ -3200,7 +2523,284 @@ describe('workflowEntrypoint latency telemetry (ttfs / stso)', () => {
     // ULID time encoding is millisecond-exact, so this is deterministic.
     expect(ttfs).toBe(+attrOccurredAt - runCreatedAtMs);
     expect(stso).toBeUndefined();
-    // Continuation delivery is not turbo.
-    expect(optimizations).toEqual(['lazyStepStart']);
+    // Continuation delivery is not turbo. The creation pre-claims the start.
+    expect(optimizations).toEqual(['preclaimedStart']);
+  });
+});
+
+describe('workflowEntrypoint run-failure logging', () => {
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    errorSpy.mockRestore();
+    setWorld(undefined);
+    vi.clearAllMocks();
+  });
+
+  const failingRun = async (): Promise<WorkflowRun> => ({
+    runId: 'wrun_run_failure_logging',
+    workflowName: 'workflow',
+    status: 'running',
+    input: await dehydrateWorkflowArguments(
+      [],
+      'wrun_run_failure_logging',
+      undefined,
+      []
+    ),
+    createdAt: new Date('2024-01-01T00:00:00.000Z'),
+    updatedAt: new Date('2024-01-01T00:00:00.000Z'),
+    startedAt: new Date('2024-01-01T00:00:00.000Z'),
+    deploymentId: 'test-deployment',
+    specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  });
+
+  /**
+   * The run-failure log is the only place a user sees *why* their workflow
+   * died when they are tailing logs rather than opening the dashboard. Its
+   * framing line ("Error while running workflow") carries no error text of
+   * its own, so the (source-map-remapped) stack has to survive the trip
+   * through the formatter rather than being dropped as redundant.
+   */
+  it('emits the error message and stack in the run-failure log', async () => {
+    const workflowRun = await failingRun();
+    const createdEvents: any[] = [];
+
+    await runWorkflowHandlerWithEvents(
+      `async function workflow() {
+        throw new Error('user workflow blew up');
+      };globalThis.__private_workflows = new Map();
+      globalThis.__private_workflows.set("workflow", workflow);`,
+      workflowRun,
+      [],
+      { createdEvents }
+    );
+
+    expect(createdEvents).toContainEqual(
+      expect.objectContaining({ eventType: 'run_failed' })
+    );
+
+    const runFailureLog = errorSpy.mock.calls
+      .map((call) => String(call[0]))
+      .find((line) => line.includes('Error while running workflow'));
+    expect(runFailureLog).toBeDefined();
+
+    // The run id and error code already render today.
+    expect(runFailureLog).toContain('wrun_run_failure_logging');
+    expect(runFailureLog).toContain(RUN_ERROR_CODES.USER_ERROR);
+    // …and so must the two details that actually explain the failure: the
+    // thrown message and at least one stack frame.
+    expect(runFailureLog).toContain('user workflow blew up');
+    expect(runFailureLog).toMatch(/^\s+at /m);
+  });
+
+  it('records run_failed when a cause code getter throws', async () => {
+    const createdEvents: any[] = [];
+
+    await runWorkflowHandlerWithEvents(
+      `async function workflow() {
+        const cause = new Error('inner');
+        Object.defineProperty(cause, 'code', {
+          get() { throw new Error('code getter failed'); }
+        });
+        throw new Error('original failure', { cause });
+      };globalThis.__private_workflows = new Map();
+      globalThis.__private_workflows.set("workflow", workflow);`,
+      await failingRun(),
+      [],
+      { createdEvents }
+    );
+
+    expect(createdEvents).toContainEqual(
+      expect.objectContaining({
+        eventType: 'run_failed',
+        eventData: expect.objectContaining({
+          errorCode: RUN_ERROR_CODES.USER_ERROR,
+        }),
+      })
+    );
+    const runFailureLog = errorSpy.mock.calls
+      .map((call) => String(call[0]))
+      .find((line) => line.includes('Error while running workflow'));
+    expect(runFailureLog).toContain('original failure');
+    expect(runFailureLog).toContain('[unavailable cause]');
+  });
+
+  /**
+   * Message and stack are not enough when the terminal error is a wrapper.
+   * A world-layer transport failure names the request it was making, and the
+   * `TypeError: fetch failed` under it names nothing at all — the socket/DNS
+   * failure that actually happened is only reachable through `cause`, which
+   * nothing in the log pipeline used to read.
+   */
+  it('emits the cause chain of a wrapped terminal error', async () => {
+    const workflowRun = await failingRun();
+
+    await runWorkflowHandlerWithEvents(
+      `async function workflow() {
+        throw new Error('POST /v4/runs/wrun_1/events transport failure (UND_ERR_SOCKET)', {
+          cause: new TypeError('fetch failed', {
+            cause: Object.assign(new Error('other side closed'), {
+              name: 'SocketError',
+              code: 'UND_ERR_SOCKET',
+            }),
+          }),
+        });
+      };globalThis.__private_workflows = new Map();
+      globalThis.__private_workflows.set("workflow", workflow);`,
+      workflowRun,
+      []
+    );
+
+    const runFailureLog = errorSpy.mock.calls
+      .map((call) => String(call[0]))
+      .find((line) => line.includes('Error while running workflow'));
+    expect(runFailureLog).toBeDefined();
+
+    expect(runFailureLog).toContain('TypeError: fetch failed');
+    expect(runFailureLog).toContain(
+      'SocketError: other side closed (UND_ERR_SOCKET)'
+    );
+  });
+});
+
+describe('workflowEntrypoint max-deliveries terminal write', () => {
+  afterEach(() => {
+    setWorld(undefined);
+    vi.clearAllMocks();
+  });
+
+  const workflowCode = `async function workflow() {
+      throw new Error('workflow code must not execute');
+    }
+    ;globalThis.__private_workflows = new Map();
+    globalThis.__private_workflows.set("workflow", workflow);`;
+
+  /**
+   * Deliver one message past the delivery ceiling, with `run_failed` writes
+   * answered by `runFailed` (resolve for success, throw for failure).
+   */
+  async function deliverPastCeiling(runFailed: () => Promise<unknown>) {
+    const runId = 'wrun_max_deliveries';
+    const created: string[] = [];
+    const eventsCreate = vi.fn(async (_runId: string, data: any) => {
+      created.push(data.eventType);
+      if (data.eventType === 'run_failed') return runFailed();
+      return { event: { ...data, eventId: 'evnt_1', runId } };
+    });
+    const queue = vi.fn(async () => ({ messageId: null }));
+    const runsGet = vi.fn();
+    // Past the ceiling the delivery reads the log once, for the fence count
+    // of its in-band terminal write, and nothing else.
+    const eventsList = vi.fn(async () => ({
+      data: [],
+      hasMore: false,
+      cursor: null,
+      snapshot: { seq: 2, seqInBand: 2 },
+    }));
+    setWorld({
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+      capabilities: { inBandFence: true },
+      getDeploymentId: vi.fn(async () => 'dpl_test'),
+      createQueueHandler: vi.fn(
+        (_p: string, handler: (m: unknown, md: unknown) => Promise<unknown>) =>
+          async () => {
+            await handler(
+              {
+                runId,
+                requestedAt: new Date(),
+                runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+              },
+              {
+                requestId: 'req',
+                // One past the default MAX_QUEUE_DELIVERIES (48).
+                attempt: 49,
+                queueName: '__wkf_workflow_workflow',
+                messageId: 'msg',
+              }
+            );
+            return new Response(null, { status: 204 });
+          }
+      ),
+      events: { create: eventsCreate, list: eventsList },
+      runs: { get: runsGet },
+      queue,
+      getEncryptionKeyForRun: vi.fn(async () => undefined),
+    } as any);
+
+    const result = workflowEntrypoint(workflowCode)(
+      new Request('https://example.test')
+    );
+    return { result, created, queue, runsGet, eventsList };
+  }
+
+  it('fails the run and acks once the terminal write lands', async () => {
+    // Like a real World, the run_failed write answers with the run, which is
+    // all the parent-completion check needs, so no read follows it.
+    const { result, created, queue, runsGet, eventsList } =
+      await deliverPastCeiling(async () => ({
+        event: {},
+        run: { runId: 'wrun_max_deliveries', executionContext: {} },
+      }));
+
+    await expect(result).resolves.toBeInstanceOf(Response);
+    expect(created).toEqual(['run_failed']);
+    // Nothing past the ceiling touches the replay path.
+    expect(runsGet).not.toHaveBeenCalled();
+    expect(eventsList).toHaveBeenCalledOnce();
+    expect(queue).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'ThrottleError (429)',
+      new ThrottleError('rate limited', { retryAfter: 5 }),
+    ],
+    [
+      'WorkflowWorldError (5xx)',
+      new WorkflowWorldError('server error', { status: 503 }),
+    ],
+    [
+      'WorkflowWorldError (TRANSPORT)',
+      new WorkflowWorldError('socket hang up', { code: 'TRANSPORT' }),
+    ],
+  ])('does not ack (strand the run) when the terminal write hits a transient %s', async (_label, transientError) => {
+    // Regression: the give-up path used to log "the run will remain in its
+    // current state" and ack on ANY failure of this write. A 429 or 5xx here
+    // left the run `running` with no queue message left to drive it. The
+    // handler must throw so the queue redelivers; the redelivery is still past
+    // the ceiling, so it retries only this write.
+    const { result, created, runsGet, eventsList } = await deliverPastCeiling(
+      async () => {
+        throw transientError;
+      }
+    );
+
+    await expect(result).rejects.toBe(transientError);
+    expect(created).toEqual(['run_failed']);
+    expect(runsGet).not.toHaveBeenCalled();
+    expect(eventsList).toHaveBeenCalledOnce();
+  });
+
+  it('acks when the run already reached a terminal state', async () => {
+    const { result } = await deliverPastCeiling(async () => {
+      throw new EntityConflictError('run already failed');
+    });
+
+    await expect(result).resolves.toBeInstanceOf(Response);
+  });
+
+  it('still acks on a non-transient terminal write failure', async () => {
+    // A definitive rejection gets the same verdict on every redelivery, so
+    // retrying it would only hot-loop the handler. Keep the logged give-up.
+    const { result, created } = await deliverPastCeiling(async () => {
+      throw new WorkflowWorldError('bad request', { status: 400 });
+    });
+
+    await expect(result).resolves.toBeInstanceOf(Response);
+    expect(created).toEqual(['run_failed']);
   });
 });

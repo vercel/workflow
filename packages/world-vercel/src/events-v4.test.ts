@@ -14,8 +14,10 @@ import { NODE_HTTP_ENV_VAR } from '@workflow/world';
 import { decode, encode } from 'cbor-x';
 import { MockAgent } from 'undici';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { splitEventDataForV4 } from './events.js';
+import { AfterCommitError } from './event-retry.js';
+import { createWorkflowRunEventBatch, splitEventDataForV4 } from './events.js';
 import {
+  createWorkflowRunEventsBatchV4,
   createWorkflowRunEventV4,
   createWorkflowRunStartedEventV4,
   getEventsByCorrelationIdV4,
@@ -24,11 +26,17 @@ import {
   throwForErrorResponse,
 } from './events-v4.js';
 import { encodeFrame, V4_FRAME_CONTENT_TYPE } from './frames.js';
+import { getDeadline } from './get-deadline.js';
 import {
   EVENTS_RECYCLE_AFTER_CONSECUTIVE_FAILURES,
   getEventsDispatcher,
 } from './http-client.js';
+import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
 import { WORKFLOW_SERVER_URL_OVERRIDE } from './utils.js';
+
+vi.mock('./get-deadline.js', () => ({
+  getDeadline: vi.fn(async () => undefined),
+}));
 
 const CREATED_AT = '2026-06-10T00:00:00.000Z';
 
@@ -319,6 +327,93 @@ describe('getWorkflowRunEventsV4 over HTTP', () => {
       eventData: { input: body },
     });
     expect(result.cursor).toBe('cursor-2');
+    agent.assertNoPendingInterceptors();
+  });
+
+  it('accepts a lazy step_completed frame whose payload metadata is unavailable', async () => {
+    const origin =
+      WORKFLOW_SERVER_URL_OVERRIDE || 'https://vercel-workflow.com';
+    const agent = new MockAgent();
+    agent.disableNetConnect();
+
+    agent
+      .get(origin)
+      .intercept({
+        path: '/api/v4/runs/wrun_1/events?returnAll=true&remoteRefBehavior=lazy',
+        method: 'GET',
+      })
+      .reply(
+        200,
+        Buffer.concat([
+          encodeFrame(
+            {
+              eventId: 'evnt_53',
+              runId: 'wrun_1',
+              eventType: 'step_completed',
+              correlationId: 'step_1',
+              createdAt: CREATED_AT,
+              eventData: { stepName: 'capture' },
+            },
+            new Uint8Array()
+          ),
+          encodeFrame(
+            { _end: 1, next: 'eid:evnt_53', hasMore: false },
+            new Uint8Array()
+          ),
+        ]),
+        { headers: { 'content-type': V4_FRAME_CONTENT_TYPE } }
+      );
+
+    const result = await getWorkflowRunEventsV4(
+      'wrun_1',
+      { remoteRefBehavior: 'lazy' },
+      { token: 'test-token', dispatcher: agent }
+    );
+
+    expect(result.events).toEqual([
+      expect.objectContaining({
+        eventId: 'evnt_53',
+        eventType: 'step_completed',
+        eventData: { stepName: 'capture' },
+      }),
+    ]);
+    agent.assertNoPendingInterceptors();
+  });
+
+  it('still rejects a resolved step_completed frame without event data', async () => {
+    const origin =
+      WORKFLOW_SERVER_URL_OVERRIDE || 'https://vercel-workflow.com';
+    const agent = new MockAgent();
+    agent.disableNetConnect();
+
+    agent
+      .get(origin)
+      .intercept({
+        path: '/api/v4/runs/wrun_1/events?returnAll=true&remoteRefBehavior=resolve',
+        method: 'GET',
+      })
+      .reply(
+        200,
+        encodeFrame(
+          {
+            eventId: 'evnt_53',
+            runId: 'wrun_1',
+            eventType: 'step_completed',
+            correlationId: 'step_1',
+            createdAt: CREATED_AT,
+          },
+          new Uint8Array()
+        ),
+        { headers: { 'content-type': V4_FRAME_CONTENT_TYPE } }
+      );
+
+    await expect(
+      getWorkflowRunEventsV4(
+        'wrun_1',
+        { remoteRefBehavior: 'resolve' },
+        { token: 'test-token', dispatcher: agent }
+      )
+    ).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION' });
     agent.assertNoPendingInterceptors();
   });
 
@@ -1006,10 +1101,16 @@ describe('v4 transport uses global fetch (observability)', () => {
 
 describe('createWorkflowRunEventV4 over HTTP', () => {
   it.each([
-    ['an empty body', () => new Response(), 'PARSE_ERROR'],
+    [
+      'an empty body',
+      () => new Response(),
+      'WorkflowWorldError',
+      'PARSE_ERROR',
+    ],
     [
       'malformed CBOR',
       () => new Response(new Uint8Array([0xff, 0xfe, 0xfd])),
+      'WorkflowWorldError',
       'PARSE_ERROR',
     ],
     [
@@ -1022,9 +1123,10 @@ describe('createWorkflowRunEventV4 over HTTP', () => {
             },
           })
         ),
-      'TRANSPORT',
+      'StreamError',
+      'STREAM_ERROR',
     ],
-  ])('classifies %s', async (_case, response, code) => {
+  ])('classifies %s', async (_case, response, name, code) => {
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(response());
@@ -1041,7 +1143,7 @@ describe('createWorkflowRunEventV4 over HTTP', () => {
           { token: 'test-token' }
         )
       ).rejects.toMatchObject({
-        name: 'WorkflowWorldError',
+        name,
         code,
       });
     } finally {
@@ -2006,6 +2108,56 @@ describe('v4 POST frame meta forwards every field the splitter produces', () => 
     expect(wireMeta.encryptionPublicKey).toBe(key);
   });
 
+  it('carries a rate limit call, burst included, on rate_created', async () => {
+    const { meta, wireMeta } = await postAndCaptureMeta({
+      eventType: 'rate_created',
+      specVersion: 10,
+      correlationId: 'rate_01M7TV42E3D71ZYRJNTZ91XWA1',
+      eventData: {
+        key: 'openai',
+        limit: 60,
+        periodMs: 60_000,
+        burst: 60,
+        expiresAt: new Date('2026-12-01T00:00:00.000Z'),
+      },
+    } as unknown as Parameters<typeof splitEventDataForV4>[0]);
+
+    expect(meta).toMatchObject({
+      rateKey: 'openai',
+      rateLimit: 60,
+      ratePeriodMs: 60_000,
+      rateBurst: 60,
+    });
+    expect(wireMeta).toMatchObject({
+      rateKey: 'openai',
+      rateLimit: 60,
+      ratePeriodMs: 60_000,
+      rateBurst: 60,
+    });
+  });
+
+  it('carries the reserved-key opt-in on rate_created, and nothing without it', async () => {
+    const request = (extra: Record<string, unknown>) =>
+      ({
+        eventType: 'rate_created',
+        specVersion: 10,
+        correlationId: 'rate_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: {
+          key: '$sdk.internal',
+          limit: 1,
+          periodMs: 1_000,
+          expiresAt: new Date('2026-12-01T00:00:00.000Z'),
+          ...extra,
+        },
+      }) as unknown as Parameters<typeof splitEventDataForV4>[0];
+    const allowed = await postAndCaptureMeta(
+      request({ allowReservedKey: true })
+    );
+    expect(allowed.wireMeta).toMatchObject({ rateAllowReservedKey: true });
+    const plain = await postAndCaptureMeta(request({}));
+    expect(plain.wireMeta).not.toHaveProperty('rateAllowReservedKey');
+  });
+
   // Generic guard: whatever the splitter decides belongs in the frame meta must
   // actually reach the wire. This fails for ANY field a future change adds to
   // the splitter but forgets in buildPostFrameMeta, not just this one.
@@ -2060,6 +2212,42 @@ describe('v4 transport reports failures to the events recycler', () => {
         code: 'UND_ERR_INFO',
       }),
     });
+
+  // A read held in undici's pool has no stream and so no stream timeout. The
+  // response deadline is the only thing that ends it.
+  it('fails a read that gets no response within the request timeout', async () => {
+    vi.stubEnv('WORKFLOW_REQUEST_TIMEOUT_MS', '10000');
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(
+        (_url, init) =>
+          new Promise((_resolve, reject) => {
+            const signal = init?.signal as AbortSignal;
+            signal.addEventListener('abort', () => reject(signal.reason));
+          })
+      );
+
+      // A caller-supplied dispatcher keeps this failure out of the shared
+      // recycler's count, which the tests below assert on.
+      const read = getWorkflowRunEventsV4(
+        'wrun_1',
+        {},
+        { token: 'test-token', dispatcher: {} }
+      ).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(9_999);
+      const early = await Promise.race([read, Promise.resolve('pending')]);
+      expect(early).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1);
+
+      const rejection = await read;
+      expect(StreamError.is(rejection)).toBe(true);
+      expect((rejection as Error).cause).toMatchObject({
+        code: RESPONSE_DEADLINE_CODE,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it('rebuilds the shared pool after repeated pre-header stream timeouts', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(wedgedSessionError());
@@ -2154,5 +2342,435 @@ describe('v4 transport reports failures to the events recycler', () => {
     }
 
     expect(getEventsDispatcher({ token: 'test-token' })).not.toBe(before);
+  });
+
+  it.each([
+    'pre-header',
+    'post-header',
+  ])('keeps %s HTTP/2 session failures retryable and rebuilds the shared pool', async (phase) => {
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(
+      now + (phase === 'pre-header' ? 60_000 : 80_000)
+    );
+    const error = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('Session received GOAWAY'), {
+        code: 'ERR_HTTP2_GOAWAY_SESSION',
+      }),
+    });
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('', { status: 404 }))
+      .mockImplementation(async () => {
+        if (phase === 'pre-header') throw error;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              controller.error(error);
+            },
+          }),
+          { headers: { 'content-type': V4_FRAME_CONTENT_TYPE } }
+        );
+      });
+
+    // A completed response resets any failure streak from earlier requests
+    // that used this process-wide pool, even when the HTTP status is an error.
+    await expect(
+      getWorkflowRunEventsV4('wrun_1', {}, { token: 'test-token' })
+    ).rejects.toMatchObject({ status: 404 });
+
+    const before = getEventsDispatcher({ token: 'test-token' });
+    for (let i = 0; i < EVENTS_RECYCLE_AFTER_CONSECUTIVE_FAILURES; i++) {
+      const rejection = await getWorkflowRunEventsV4(
+        'wrun_1',
+        {},
+        { token: 'test-token' }
+      ).catch((cause: unknown) => cause);
+      expect(StreamError.is(rejection)).toBe(true);
+      expect(rejection).toHaveProperty('cause', error);
+      if (i < EVENTS_RECYCLE_AFTER_CONSECUTIVE_FAILURES - 1) {
+        expect(getEventsDispatcher({ token: 'test-token' })).toBe(before);
+      }
+    }
+    expect(getEventsDispatcher({ token: 'test-token' })).not.toBe(before);
+  });
+});
+
+/**
+ * A rejection from `fetch` means no response was produced, which is a
+ * transport failure regardless of what the cause chain says. Left raw, a
+ * `TypeError: fetch failed` reaches the runtime as an ordinary throw:
+ * `classifyRunError` reads it as USER_ERROR and the queue never redelivers
+ * the run, so a backend blip fails the run and blames customer code.
+ */
+describe('v4 transport wraps pre-response failures the allowlist misses', () => {
+  beforeEach(() => {
+    vi.stubEnv(NODE_HTTP_ENV_VAR, '0');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('maps a bare `TypeError: fetch failed` to a StreamError', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(
+      new TypeError('fetch failed')
+    );
+
+    const rejection = await getWorkflowRunEventsV4(
+      'wrun_1',
+      {},
+      { token: 'test-token', dispatcher: {} }
+    ).catch((e) => e);
+
+    expect(StreamError.is(rejection)).toBe(true);
+    expect(rejection.message).toContain('transport failure');
+  });
+
+  it.skipIf(WORKFLOW_SERVER_URL_OVERRIDE !== '')(
+    'rejects a credential-bearing backend URL without dispatch or retry',
+    async () => {
+      vi.stubEnv(
+        'VERCEL_WORKFLOW_SERVER_URL',
+        'http://user:password@127.0.0.1'
+      );
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      const rejection = await getWorkflowRunEventsV4(
+        'wrun_1',
+        {},
+        { token: 'test-token' }
+      ).catch((error: unknown) => error);
+
+      expect(rejection).toMatchObject({
+        name: 'TypeError',
+        message: 'HTTP(S) URLs with embedded credentials are unsupported',
+      });
+      expect(StreamError.is(rejection)).toBe(false);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    }
+  );
+
+  it('preserves unsupported headers from the backend configuration as non-retryable', async () => {
+    vi.stubEnv('VERCEL_WORKFLOW_SERVER_URL', 'http://127.0.0.1:12345');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const rejection = await getWorkflowRunEventsV4(
+      'wrun_1',
+      {},
+      {
+        token: 'test-token',
+        headers: { Expect: '100-continue' },
+      }
+    ).catch((error: unknown) => error);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    await expect(fetchSpy.mock.results[0].value).rejects.toBe(rejection);
+    expect(rejection).toMatchObject({
+      name: 'TypeError',
+      cause: { code: 'UND_ERR_NOT_SUPPORTED' },
+    });
+    expect(StreamError.is(rejection)).toBe(false);
+  });
+
+  it('maps an unrecognized post-header batch failure to a StreamError', async () => {
+    const sessionFailure = Object.assign(
+      new Error('The session has been destroyed'),
+      { code: 'ERR_HTTP2_GOAWAY_SESSION' }
+    );
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.error(sessionFailure);
+          },
+        }),
+        { status: 200 }
+      )
+    );
+
+    const rejection = await createWorkflowRunEventsBatchV4(
+      {
+        runId: 'wrun_1',
+        events: [
+          {
+            runId: 'wrun_1',
+            eventType: 'step_completed',
+            specVersion: 6,
+            correlationId: 'step_1',
+          },
+        ],
+      },
+      { token: 'test-token', dispatcher: {} }
+    ).catch((error: unknown) => error);
+
+    expect(StreamError.is(rejection)).toBe(true);
+    expect(rejection).toMatchObject({
+      code: 'STREAM_ERROR',
+      cause: sessionFailure,
+    });
+  });
+
+  it('rethrows a request-construction fault unchanged', async () => {
+    const constructionFault = Object.assign(
+      new TypeError('Failed to parse URL from nonsense'),
+      {
+        cause: Object.assign(new TypeError('Invalid URL'), {
+          code: 'ERR_INVALID_URL',
+        }),
+      }
+    );
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(constructionFault);
+
+    await expect(
+      getWorkflowRunEventsV4(
+        'wrun_1',
+        {},
+        { token: 'test-token', dispatcher: {} }
+      )
+    ).rejects.toBe(constructionFault);
+  });
+});
+
+describe('V4 event-write retries after interrupted response bodies', () => {
+  beforeEach(() => {
+    vi.stubEnv(NODE_HTTP_ENV_VAR, '0');
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    [
+      'HTTP/2 GOAWAY',
+      Object.assign(new Error('session destroyed'), {
+        code: 'ERR_HTTP2_GOAWAY_SESSION',
+      }),
+      true,
+    ],
+    ['an uncoded body failure', new Error('connection lost'), true],
+    ['caller cancellation', new DOMException('cancelled', 'AbortError'), false],
+  ] as const)('handles %s through the event-write retry policy', async (_label, cause, retryable) => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              controller.error(cause);
+            },
+          }),
+          { status: 200 }
+        )
+      )
+      // The original write landed; a retry observes its terminal state.
+      .mockResolvedValue(new Response('{}', { status: 409 }));
+    const result = createWorkflowRunEventBatch(
+      'wrun_1',
+      [
+        {
+          event: {
+            eventType: 'step_completed',
+            specVersion: 6,
+            correlationId: 'step_1',
+          },
+        },
+      ],
+      undefined,
+      { token: 'test-token', dispatcher: {} }
+    ).catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    const rejection = await result;
+    expect(fetchSpy).toHaveBeenCalledTimes(retryable ? 2 : 1);
+    if (retryable) {
+      expect(EntityConflictError.is(rejection)).toBe(true);
+    } else {
+      expect(StreamError.is(rejection)).toBe(true);
+      expect(rejection).toHaveProperty('cause', cause);
+    }
+  });
+});
+
+describe('throttled (429) event-log reads', () => {
+  const frameResponse = (...frames: Uint8Array[]) =>
+    new Response(Buffer.concat(frames), {
+      headers: { 'content-type': V4_FRAME_CONTENT_TYPE },
+    });
+  const throttled = (retryAfter: number) =>
+    new Response('{"message":"slow down"}', {
+      status: 429,
+      headers: { 'retry-after': String(retryAfter) },
+    });
+  const event = (eventId: string, eventType = 'run_started') =>
+    encodeFrame(
+      {
+        eventId,
+        runId: 'wrun_1',
+        eventType,
+        createdAt: CREATED_AT,
+        ...(eventType === 'run_created'
+          ? {
+              eventData: {
+                deploymentId: 'dpl_1',
+                workflowName: 'workflow',
+                input: null,
+              },
+            }
+          : {}),
+      },
+      new Uint8Array()
+    );
+  const end = (next?: string) =>
+    encodeFrame(
+      { _end: 1, ...(next ? { next } : {}), hasMore: false },
+      new Uint8Array()
+    );
+  const config = { token: 'test-token', dispatcher: {} };
+  /** Advance fake time until `promise` settles (reads mix I/O and timers). */
+  const settle = async <T>(promise: Promise<T>): Promise<T> => {
+    let settled = false;
+    const tracked = promise.finally(() => {
+      settled = true;
+    });
+    for (let i = 0; i < 2_000 && !settled; i++) {
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    return tracked;
+  };
+  const requestedUrls = () =>
+    vi.mocked(globalThis.fetch).mock.calls.map(([url]) => String(url));
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.mocked(getDeadline).mockResolvedValue(undefined);
+    vi.restoreAllMocks();
+  });
+
+  it('resends a throttled continuation from its cursor, keeping the prefix', async () => {
+    let pull = 0;
+    const streamFailure = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('stream reset'), {
+        code: 'UND_ERR_SOCKET',
+      }),
+    });
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (pull++ === 0) controller.enqueue(event('evnt_1'));
+              else controller.error(streamFailure);
+            },
+          }),
+          { headers: { 'content-type': V4_FRAME_CONTENT_TYPE } }
+        )
+      )
+      .mockResolvedValueOnce(throttled(2))
+      .mockResolvedValueOnce(frameResponse(event('evnt_2'), end('eid:evnt_2')));
+
+    const result = getWorkflowRunEventsV4('wrun_1', {}, config);
+
+    expect((await settle(result)).events.map((e) => e.eventId)).toEqual([
+      'evnt_1',
+      'evnt_2',
+    ]);
+    const urls = requestedUrls();
+    expect(urls).toHaveLength(3);
+    expect(urls[1]).toContain('cursor=eid%3Aevnt_1');
+    expect(urls[2]).toContain('cursor=eid%3Aevnt_1');
+  });
+
+  it.each([
+    ['from the start of the log', {}],
+    ['past a held prefix', { cursor: 'eid:evnt_1' }],
+  ])('keeps a read %s on the 30s budget', async (_name, params) => {
+    vi.mocked(getDeadline).mockResolvedValue(new Date(Date.now() + 300_000));
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => throttled(14));
+
+    const result = getWorkflowRunEventsV4('wrun_1', params, config).catch(
+      (e: unknown) => e
+    );
+
+    expect(ThrottleError.is(await settle(result))).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('leaves an explicitly paginated read to its caller', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => throttled(1));
+
+    await expect(
+      getWorkflowRunEventsV4('wrun_1', { limit: 10 }, config)
+    ).rejects.toSatisfy((e) => ThrottleError.is(e));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks a throttled run_started suffix as after-commit', async () => {
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(event('evnt_1', 'run_created'), {
+          headers: {
+            'content-type': V4_FRAME_CONTENT_TYPE,
+            'x-wf-max-events': '10000',
+          },
+        })
+      )
+      .mockImplementation(async () => throttled(20));
+
+    const result = createWorkflowRunStartedEventV4(
+      { runId: 'wrun_1', specVersion: 5 },
+      config
+    ).catch((e: unknown) => e);
+
+    const err = await settle(result);
+    expect(err).toBeInstanceOf(AfterCommitError);
+    expect(ThrottleError.is((err as AfterCommitError).error)).toBe(true);
+    const urls = requestedUrls();
+    expect(urls[0]).toContain('/events/run_started');
+    expect(urls.slice(1).every((url) => url.includes('cursor='))).toBe(true);
+  });
+});
+
+describe('resolved hook delivery endpoint', () => {
+  it.each([
+    8, 9,
+  ])('uses the spec %s deduplicated endpoint without falling back after refusal', async (specVersion) => {
+    const agent = new MockAgent();
+    agent.disableNetConnect();
+    const origin =
+      WORKFLOW_SERVER_URL_OVERRIDE || 'https://vercel-workflow.com';
+    agent
+      .get(origin)
+      .intercept({
+        path: `/api/v${specVersion >= 9 ? 5 : 4}/runs/wrun_1/events/hook_received/resolved`,
+        method: 'POST',
+      })
+      .reply(404, JSON.stringify({ error: { message: 'Not found' } }));
+    try {
+      await expect(
+        createWorkflowRunEventV4(
+          {
+            runId: 'wrun_1',
+            eventType: 'hook_received',
+            specVersion,
+            correlationId: 'hook_1',
+            payload: new Uint8Array([1, 2, 3]),
+            requireHookResumeDedup: true,
+            resumeId: 'resume_1',
+            resumePayloadDigest: 'a'.repeat(64),
+          },
+          { token: 'test-token', dispatcher: agent }
+        )
+      ).rejects.toThrow();
+      agent.assertNoPendingInterceptors();
+    } finally {
+      await agent.close();
+    }
   });
 });

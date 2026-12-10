@@ -1,10 +1,12 @@
 import { createServer, type RequestListener, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { getVercelOidcToken } from '@vercel/oidc';
 import { PreconditionFailedError, StreamExpiredError } from '@workflow/errors';
 import { NODE_HTTP_ENV_VAR } from '@workflow/world';
 import { encode } from 'cbor-x';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { isRetryableEventPostError } from './event-retry.js';
 import {
   getHeaders,
   getHttpConfig,
@@ -32,7 +34,7 @@ describe('getHttpUrl', () => {
     process.env = originalEnv;
   });
 
-  it('uses default workflow-server URL when no config and no env override', () => {
+  it('uses default backend URL when no config and no env override', () => {
     expect(getHttpUrl()).toEqual({
       baseUrl: WORKFLOW_SERVER_URL_OVERRIDE
         ? `${WORKFLOW_SERVER_URL_OVERRIDE}/api`
@@ -82,16 +84,10 @@ describe('getHeaders', () => {
     process.env = { ...originalEnv };
     delete process.env.VERCEL_WORKFLOW_SERVER_URL;
     delete process.env.VERCEL_OIDC_TOKEN;
-    delete process.env.WORKFLOW_TEST_LIMIT_OVERRIDES;
   });
 
   afterEach(() => {
     process.env = originalEnv;
-  });
-
-  it('omits x-workflow-test-limit-overrides when WORKFLOW_TEST_LIMIT_OVERRIDES is unset', () => {
-    const headers = getHeaders(undefined, { usingProxy: false });
-    expect(headers.get('x-workflow-test-limit-overrides')).toBeNull();
   });
 
   it('appends a caller user-agent token to the world-vercel user-agent', () => {
@@ -103,13 +99,6 @@ describe('getHeaders', () => {
     expect(headers.get('User-Agent')).toMatch(
       /^@workflow\/world-vercel\/\S+ node-\S+ \S+ \([^)]*\)(?: \S+)? eve\/0\.18\.1$/
     );
-  });
-
-  it('forwards WORKFLOW_TEST_LIMIT_OVERRIDES verbatim as x-workflow-test-limit-overrides', () => {
-    const overrides = '{"STREAM_MAX_DURATION_MS":5000}';
-    process.env.WORKFLOW_TEST_LIMIT_OVERRIDES = overrides;
-    const headers = getHeaders(undefined, { usingProxy: false });
-    expect(headers.get('x-workflow-test-limit-overrides')).toBe(overrides);
   });
 
   it('does not attach x-vercel-trusted-oidc-idp-token (set by getHttpConfig)', () => {
@@ -134,7 +123,7 @@ describe('getHeaders', () => {
   });
 
   it('omits x-vercel-workflow-api-url when override is set but not using proxy', () => {
-    // Direct-to-workflow-server mode uses baseUrl, so the header is redundant.
+    // Direct-to-backend mode uses baseUrl, so the header is redundant.
     process.env.VERCEL_WORKFLOW_SERVER_URL = 'https://custom.example.com';
     const headers = getHeaders(undefined, { usingProxy: false });
     expect(headers.get('x-vercel-workflow-api-url')).toBeNull();
@@ -289,6 +278,28 @@ describe('getHttpConfig (proxied path)', () => {
     // The trusted-sources bypass header is meaningless on the proxied
     // path (api.vercel.com is public) and must NOT be attached.
     expect(headers.get('x-vercel-trusted-oidc-idp-token')).toBeNull();
+  });
+
+  it('sends requests to a custom vercelApiUrl without a token', async () => {
+    process.env.VERCEL_OIDC_TOKEN = 'ambient-oidc-token';
+    const { baseUrl, headers, usingProxy } = await getHttpConfig({
+      projectConfig: { projectId: 'prj_123', teamId: 'team_456' },
+      vercelApiUrl: 'http://127.0.0.1:4321/',
+    });
+    expect(usingProxy).toBe(true);
+    expect(baseUrl).toBe('http://127.0.0.1:4321/v1/workflow');
+    expect(headers.get('Authorization')).toBeNull();
+    expect(headers.get('x-vercel-trusted-oidc-idp-token')).toBeNull();
+    expect(headers.get('x-vercel-team-id')).toBe('team_456');
+  });
+
+  it('still sends an explicit token to a custom vercelApiUrl', async () => {
+    const { headers } = await getHttpConfig({
+      projectConfig: { projectId: 'prj_123', teamId: 'team_456' },
+      vercelApiUrl: 'http://127.0.0.1:4321',
+      token: 'my-vercel-auth-token',
+    });
+    expect(headers.get('Authorization')).toBe('Bearer my-vercel-auth-token');
   });
 });
 
@@ -527,7 +538,7 @@ describe('makeRequest body-parse retry', () => {
     ).rejects.toThrow('x-vercel-id=sfo1::req-deny; x-vercel-mitigated=deny');
   });
 
-  it('maps workflow-server error fields onto WorkflowWorldError.code', async () => {
+  it('maps backend error fields onto WorkflowWorldError.code', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
         JSON.stringify({
@@ -614,6 +625,62 @@ describe('makeRequest body-parse retry', () => {
   });
 });
 
+describe('makeRequest URL validation', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  // These pin the backend URL through the environment, which the override
+  // takes precedence over.
+  it.skipIf(WORKFLOW_SERVER_URL_OVERRIDE !== '').each(['http', 'https'])(
+    'preserves Fetch port-blocking errors for %s backend URLs',
+    async (scheme) => {
+      vi.stubEnv(NODE_HTTP_ENV_VAR, '0');
+      vi.stubEnv('VERCEL_WORKFLOW_SERVER_URL', `${scheme}://127.0.0.1:21`);
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const rejection = await makeRequest({
+        endpoint: '/v3/runs/wrun_test/events',
+        options: { method: 'GET' },
+        schema: z.unknown(),
+        config: { token: 'test-token' },
+      }).catch((error: unknown) => error);
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      await expect(fetchSpy.mock.results[0].value).rejects.toBe(rejection);
+      expect(rejection).toMatchObject({
+        name: 'TypeError',
+        message: 'fetch failed',
+        cause: { message: 'bad port' },
+      });
+      expect(isRetryableEventPostError(rejection)).toBe(false);
+    }
+  );
+
+  it.skipIf(WORKFLOW_SERVER_URL_OVERRIDE !== '').each(['0', '1'])(
+    'rejects unsupported backend protocols before dispatch (WORKFLOW_NODE_HTTP=%s)',
+    async (mode) => {
+      vi.stubEnv(NODE_HTTP_ENV_VAR, mode);
+      vi.stubEnv('VERCEL_WORKFLOW_SERVER_URL', 'ftp://localhost');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      await expect(
+        makeRequest({
+          endpoint: '/v3/runs/wrun_test/events',
+          options: { method: 'GET' },
+          schema: z.unknown(),
+          config: { token: 'test-token' },
+        })
+      ).rejects.toThrow(TypeError);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    }
+  );
+});
+
 describe('makeRequest transport errors', () => {
   const schema = z.object({ value: z.string() });
   const originalEnv = process.env;
@@ -688,8 +755,70 @@ describe('makeRequest transport errors', () => {
     expect(rejection.cause).toBe(fetchErr);
   });
 
-  it('rethrows a non-transient fetch error unchanged', async () => {
-    const fetchErr = new Error('some unexpected non-network error');
+  it('maps a fetch failure whose code the allowlist has never seen to TRANSPORT', async () => {
+    // A dead h2 session is the shape that motivated inverting the default:
+    // the events pool negotiates HTTP/2, `ERR_HTTP2_GOAWAY_SESSION` is not in
+    // TRANSIENT_TRANSPORT_ERROR_CODES, and no response was produced either
+    // way. The unknown code still names the failure in the message.
+    const cause = Object.assign(new Error('The session has been destroyed'), {
+      code: 'ERR_HTTP2_GOAWAY_SESSION',
+    });
+    const fetchErr = Object.assign(new TypeError('fetch failed'), { cause });
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(fetchErr));
+
+    const rejection = await makeRequest({
+      endpoint: '/v3/runs/wrun_test/events',
+      options: { method: 'GET' },
+      schema,
+    }).catch((e) => e);
+
+    expect(rejection).toMatchObject({
+      name: 'WorkflowWorldError',
+      code: 'TRANSPORT',
+    });
+    expect(rejection.message).toContain('ERR_HTTP2_GOAWAY_SESSION');
+    expect(rejection.cause).toBe(fetchErr);
+  });
+
+  it('maps a bare `TypeError: fetch failed` to a retryable TRANSPORT error', async () => {
+    // undici's wrapper with nothing usable underneath (the AggregateError a
+    // happy-eyeballs connect raises hangs its codes off `errors[]`, where a
+    // `cause` walk cannot see them). Rethrown raw, this reached
+    // `classifyRunError` as an ordinary `TypeError` and failed the run as
+    // USER_ERROR — a backend outage billed to the customer — without the
+    // queue ever redelivering it.
+    const fetchErr = new TypeError('fetch failed');
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(fetchErr));
+
+    const rejection = await makeRequest({
+      endpoint: '/v3/runs/wrun_test/events',
+      options: { method: 'GET' },
+      schema,
+    }).catch((e) => e);
+
+    expect(rejection).toMatchObject({
+      name: 'WorkflowWorldError',
+      code: 'TRANSPORT',
+    });
+    expect(rejection.cause).toBe(fetchErr);
+    // That code is what both retry layers key on: queue redelivery in
+    // `@workflow/core` (isRetryableWorldError, which also classifies the
+    // terminal failure as WORLD_CONTRACT_ERROR rather than USER_ERROR) and
+    // the in-process event POST retry here.
+    expect(isRetryableEventPostError(rejection)).toBe(true);
+  });
+
+  it('rethrows a request-construction fault unchanged', async () => {
+    // A malformed URL or header is permanent: every redelivery re-forms the
+    // same broken request, so it must not be dressed up as retryable.
+    const fetchErr = Object.assign(
+      new TypeError('Failed to parse URL from nonsense'),
+      {
+        cause: Object.assign(new TypeError('Invalid URL'), {
+          code: 'ERR_INVALID_URL',
+        }),
+      }
+    );
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(fetchErr));
 
     await expect(
@@ -826,6 +955,80 @@ describe.skipIf(WORKFLOW_SERVER_URL_OVERRIDE !== '')(
       expect(seen.method).toBe('POST');
       // A declared length, not a chunked body: some origins reject the latter.
       expect(Number(seen.length)).toBeGreaterThan(0);
+    });
+  }
+);
+
+// A redirect is the one response that can hand the request's credentials to a
+// host the client never chose. `fetch` strips `Authorization` across origins
+// but forwards everything else, so a followed hop carries
+// `x-vercel-trusted-oidc-idp-token` — a Trusted Source for every deployment
+// the team's rules cover — to whatever the `Location` names.
+describe.skipIf(WORKFLOW_SERVER_URL_OVERRIDE !== '')(
+  'makeRequest redirects',
+  () => {
+    const schema = z.object({ value: z.string() });
+    const originalEnv = process.env;
+    const servers: Server[] = [];
+
+    beforeEach(() => {
+      process.env = { ...originalEnv };
+      delete process.env.VERCEL_OIDC_TOKEN;
+      // The redirect is followed by `fetch`, not by the node:http client.
+      process.env[NODE_HTTP_ENV_VAR] = '0';
+      vi.mocked(getVercelOidcToken).mockResolvedValue('oidc-token');
+    });
+
+    afterEach(async () => {
+      process.env = originalEnv;
+      vi.mocked(getVercelOidcToken).mockRejectedValue(new Error('no OIDC'));
+      await Promise.all(
+        servers.splice(0).map(async (server) => {
+          server.closeAllConnections();
+          await new Promise((resolve) => server.close(resolve));
+        })
+      );
+    });
+
+    /** Start a loopback origin and return its base URL. */
+    async function listen(handler: RequestListener): Promise<string> {
+      const server = createServer(handler);
+      servers.push(server);
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve)
+      );
+      const { port } = server.address() as AddressInfo;
+      return `http://127.0.0.1:${port}`;
+    }
+
+    it('reports a redirect instead of following it off the API origin', async () => {
+      const collected: (string | undefined)[] = [];
+      const elsewhere = await listen((request, response) => {
+        collected.push(request.headers['x-vercel-trusted-oidc-idp-token']);
+        request.resume();
+        response.setHeader('content-type', 'application/cbor');
+        response.end(encode({ value: 'leaked' }));
+      });
+      const origin = await listen((request, response) => {
+        request.resume();
+        response.statusCode = 307;
+        response.setHeader('location', `${elsewhere}/collect`);
+        response.end();
+      });
+      process.env.VERCEL_WORKFLOW_SERVER_URL = origin;
+
+      await expect(
+        makeRequest({
+          endpoint: '/v3/runs/wrun_test/events',
+          options: { method: 'GET' },
+          schema,
+        })
+      ).rejects.toMatchObject({
+        name: 'WorkflowWorldError',
+        status: 307,
+      });
+
+      expect(collected).toEqual([]);
     });
   }
 );

@@ -6,8 +6,13 @@ import type { ModelMessage } from 'ai';
 import { format } from 'date-fns';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { useCallback, useContext, useMemo, useRef, useState } from 'react';
+import { cn } from '../../lib/cn';
 import { isEncryptedMarker, isExpiredMarker } from '../../lib/hydration';
-import { extractConversation, isDoStreamStep } from '../../lib/utils';
+import {
+  extractConversation,
+  formatDurationPrecise,
+  isDoStreamStep,
+} from '../../lib/utils';
 import {
   Collapsible,
   CollapsibleContent,
@@ -23,6 +28,7 @@ import {
 import { ErrorCard } from '../ui/error-card';
 import { ErrorStackBlock, isStructuredError } from '../ui/error-stack-block';
 import { Skeleton } from '../ui/skeleton';
+import { Spinner } from '../ui/spinner';
 import { TimestampTooltip } from '../ui/timestamp-tooltip';
 import {
   DetailMonoKeyValueRow,
@@ -51,21 +57,12 @@ function TabButton({
       aria-selected={active}
       tabIndex={active ? 0 : -1}
       onClick={onClick}
-      className="px-3 py-1.5 text-[11px] font-medium transition-colors -mb-px"
-      style={{
-        // Explicit styles to prevent app-level button overrides when web-shared
-        // is embedded in a self-hosted app.
-        backgroundColor: 'transparent',
-        borderTop: 'none',
-        borderLeft: 'none',
-        borderRight: 'none',
-        borderBottom: `2px solid ${active ? 'var(--ds-blue-600)' : 'transparent'}`,
-        borderRadius: 0,
-        outline: 'none',
-        boxShadow: 'none',
-        cursor: 'pointer',
-        color: active ? 'var(--ds-gray-1000)' : 'var(--ds-gray-600)',
-      }}
+      className={cn(
+        'px-3 py-1.5 text-[11px] font-medium transition-colors -mb-px cursor-pointer rounded-none border-0 border-b-2 bg-transparent shadow-none outline-none',
+        active
+          ? 'border-blue-600 text-gray-1000'
+          : 'border-transparent text-gray-600'
+      )}
     >
       {children}
     </button>
@@ -104,22 +101,12 @@ function TabbedContainer<T extends string>({
   );
 
   return (
-    <div
-      className="rounded-md border"
-      style={{
-        borderColor: 'var(--ds-gray-300)',
-        backgroundColor: 'transparent',
-      }}
-    >
+    <div className="rounded-md border border-gray-300">
       <div
-        className="flex gap-1 border-b"
+        className="flex gap-1 border-b border-gray-300"
         role="tablist"
         aria-label={ariaLabel}
         onKeyDown={handleKeyDown}
-        style={{
-          borderColor: 'var(--ds-gray-300)',
-          backgroundColor: 'transparent',
-        }}
       >
         {tabs.map((tab) => (
           <TabButton
@@ -191,8 +178,7 @@ function ConversationWithTabs({
 }
 
 /**
- * Render a value with the shared DataInspector (ObjectInspector with
- * custom theming, nodeRenderer for StreamRef/ClassInstanceRef, etc.)
+ * Placeholder for a field whose data is still encrypted.
  */
 function EncryptedFieldBlock() {
   return <EncryptedDataBlock />;
@@ -203,14 +189,7 @@ function EncryptedFieldBlock() {
  */
 function ExpiredFieldBlock() {
   return (
-    <div
-      className="flex items-center gap-1.5 rounded-md border px-3 py-2 text-label-12"
-      style={{
-        borderColor: 'var(--ds-gray-300)',
-        backgroundColor: 'var(--ds-gray-100)',
-        color: 'var(--ds-gray-700)',
-      }}
-    >
+    <div className="flex items-center gap-1.5 rounded-md border border-gray-300 bg-gray-100 px-3 py-2 text-label-12 text-gray-700">
       <span className="font-medium">Data expired</span>
     </div>
   );
@@ -239,11 +218,22 @@ type AttributeKey =
   | 'resumeAt'
   | 'expiredAt'
   | 'workflowCoreVersion'
+  | 'workflowVm'
   | 'receivedCount'
   | 'lastReceivedAt'
   | 'disposedAt'
   | 'isSystem'
   | 'errorCode'
+  // Rate limit span fields
+  | 'rateId'
+  | 'key'
+  | 'limit'
+  | 'periodMs'
+  | 'burst'
+  | 'acquireAt'
+  | 'expiresAt'
+  | 'lateWakes'
+  | 'reason'
   // Analytics-only provenance (AnalyticsEvent / AnalyticsStep), not on Event.
   | 'computeInstanceId'
   // Analytics-only, and event-grained: only AnalyticsEvent carries it. The key
@@ -259,11 +249,20 @@ const attributeOrder: AttributeKey[] = [
   'status',
   'stepId',
   'hookId',
+  'rateId',
+  'key',
+  'limit',
+  'periodMs',
+  'burst',
+  'lateWakes',
+  'reason',
   'eventId',
   'runId',
   'attempt',
   'token',
   'tokenRetentionUntil',
+  'startHook',
+  'claimedFrom',
   'isWebhook',
   'isSystem',
   'receivedCount',
@@ -276,6 +275,7 @@ const attributeOrder: AttributeKey[] = [
   'computeInstanceId',
   'specVersion',
   'workflowCoreVersion',
+  'workflowVm',
   'ownerId',
   'projectId',
   'environment',
@@ -293,8 +293,11 @@ const attributeOrder: AttributeKey[] = [
   'eventData',
   'input',
   'output',
+  'dynamicWorkflowCode',
   'attributes',
   'resumeAt',
+  'acquireAt',
+  'expiresAt',
 ];
 
 /**
@@ -319,11 +322,20 @@ const attributeDisplayNames: Partial<Record<AttributeKey, string>> = {
   stepName: 'Step Name',
   stepId: 'Step ID',
   hookId: 'Hook ID',
+  rateId: 'Rate Limit ID',
+  key: 'Key',
+  limit: 'Limit',
+  periodMs: 'Period',
+  burst: 'Burst',
+  lateWakes: 'Late Wakes',
+  reason: 'Failure Reason',
   attempt: 'Attempts',
   eventId: 'Event ID',
   runId: 'Run ID',
   token: 'Token',
   tokenRetentionUntil: 'Minimum Retention Until',
+  startHook: 'Start Hook Token',
+  claimedFrom: 'Token Taken From Run',
   eventType: 'Event Type',
   errorCode: 'Error Code',
   correlationId: 'Correlation ID',
@@ -332,6 +344,7 @@ const attributeDisplayNames: Partial<Record<AttributeKey, string>> = {
   computeInstanceId: 'Compute Instance ID',
   specVersion: 'Spec Version',
   workflowCoreVersion: '@workflow/core version',
+  workflowVm: 'Workflow VM',
   occurredAt: 'Occurred',
   createdAt: 'Created',
   startedAt: 'Started',
@@ -340,9 +353,12 @@ const attributeDisplayNames: Partial<Record<AttributeKey, string>> = {
   expiredAt: 'Expired',
   retryAfter: 'Retry After',
   resumeAt: 'Resume',
+  acquireAt: 'Acquire At',
+  expiresAt: 'Expires At',
   lastReceivedAt: 'Last Received',
   disposedAt: 'Disposed',
   receivedCount: 'Times Resolved',
+  dynamicWorkflowCode: 'Workflow Code',
 };
 
 /**
@@ -437,13 +453,28 @@ const attributeToDisplayFn: Record<
   runId: (_value: unknown) => null,
   stepId: (value: unknown) => String(value),
   hookId: (value: unknown) => String(value),
+  rateId: (value: unknown) => String(value),
   eventId: (value: unknown) => String(value),
+  // Rate limit details
+  key: (value: unknown) => (hasDisplayContent(value) ? String(value) : null),
+  limit: (value: unknown) => (typeof value === 'number' ? String(value) : null),
+  periodMs: (value: unknown) =>
+    typeof value === 'number' ? formatDurationPrecise(value) : null,
+  burst: (value: unknown) => (typeof value === 'number' ? String(value) : null),
+  lateWakes: (value: unknown) =>
+    typeof value === 'number' && value > 0 ? String(value) : null,
+  reason: (value: unknown) => (hasDisplayContent(value) ? String(value) : null),
   // Run/step details
   status: (_value: unknown) => null,
   attempt: (value: unknown) => String(value),
   // Hook details
   token: (value: unknown) => String(value),
   tokenRetentionUntil: timestampWithTooltipOrNull,
+  // A force-claimed hook (`experimental_force`): the run whose token it took.
+  claimedFrom: (value: unknown) => {
+    const from = value as { runId?: unknown } | undefined;
+    return typeof from?.runId === 'string' ? from.runId : null;
+  },
   isWebhook: (value: unknown) => String(value),
   isSystem: (value: unknown) => String(value),
   receivedCount: (value: unknown) => String(value),
@@ -453,6 +484,8 @@ const attributeToDisplayFn: Record<
   resumeContext: (_value: unknown) => null,
   resumeId: (_value: unknown) => null,
   resumeCapabilities: (_value: unknown) => null,
+  // Replay ordering of a run-ahead write, not surfaced in the UI
+  consumedThrough: (_value: unknown) => null,
   // Event details
   eventType: (value: unknown) => String(value),
   correlationId: (value: unknown) => String(value),
@@ -462,6 +495,9 @@ const attributeToDisplayFn: Record<
   computeInstanceId: opaqueIdOrNull,
   specVersion: (value: unknown) => String(value),
   workflowCoreVersion: (value: unknown) => String(value),
+  // Only present when the run's executionContext recorded an engine.
+  workflowVm: (value: unknown) =>
+    typeof value === 'string' && value.length > 0 ? value : null,
   // Tenancy (we don't show these)
   ownerId: (_value: unknown) => null,
   projectId: (_value: unknown) => null,
@@ -483,6 +519,8 @@ const attributeToDisplayFn: Record<
   expiredAt: (_value: unknown) => null,
   retryAfter: timestampWithTooltipOrNull,
   resumeAt: timestampWithTooltipOrNull,
+  acquireAt: timestampWithTooltipOrNull,
+  expiresAt: timestampWithTooltipOrNull,
   // Resolved attributes, won't actually use this function
   metadata: (value: unknown) => {
     if (!hasDisplayContent(value)) return null;
@@ -680,6 +718,43 @@ const attributeToDisplayFn: Record<
   // cross-run writers to seal payloads to this run. Not actionable for users
   // and not secret, so hidden rather than rendered as 44 opaque base64 chars.
   encryptionPublicKey: (_value: unknown) => null,
+  // The token of the Hook `start({ hook })` created: the run's idempotency key.
+  startHook: (value: unknown) => {
+    const token = (value as { token?: unknown } | undefined)?.token;
+    return typeof token === 'string' && token.length > 0 ? token : null;
+  },
+  // A dynamic run's own workflow code — the code the run actually executed,
+  // which for these runs exists nowhere in the deployment's source. Shown as
+  // its own collapsed section: it is the most useful thing on a dynamic run's
+  // detail view, and irrelevant (absent) on every other run.
+  //
+  // Follows the same locked-by-default treatment as input/output: generated
+  // orchestration names internal step ids, prompts and business rules, so the
+  // decrypt flow is the gate on reading it.
+  dynamicWorkflowCode: (value: unknown, context?: DisplayContext) => {
+    if (isEncryptedMarker(value)) {
+      return (
+        <Collapsible
+          label="Workflow Code"
+          defaultOpen={context?.sectionOpen}
+          onOpenChange={context?.onSectionOpenChange}
+        >
+          <EncryptedFieldBlock />
+        </Collapsible>
+      );
+    }
+    if (isExpiredMarker(value)) return <ExpiredFieldBlock />;
+    if (typeof value !== 'string' || value.trim().length === 0) return null;
+    return (
+      <Collapsible
+        label="Workflow Code"
+        defaultOpen={context?.sectionOpen}
+        onOpenChange={context?.onSectionOpenChange}
+      >
+        <CopyableDataBlock data={value} />
+      </Collapsible>
+    );
+  },
 };
 
 const resolvableAttributes = [
@@ -689,6 +764,7 @@ const resolvableAttributes = [
   'metadata',
   'attributes',
   'eventData',
+  'dynamicWorkflowCode',
 ];
 
 // Attributes whose displayFn renders its own section header via Collapsible,
@@ -700,17 +776,11 @@ const selfHeaderedAttributes = new Set([
   'metadata',
   'attributes',
   'eventData',
+  'dynamicWorkflowCode',
 ]);
 
 const ExpiredDataMessage = () => (
-  <div
-    className="text-label-12 rounded-md border p-4 my-2"
-    style={{
-      borderColor: 'var(--ds-gray-300)',
-      backgroundColor: 'var(--ds-gray-100)',
-      color: 'var(--ds-gray-700)',
-    }}
-  >
+  <div className="text-label-12 rounded-md border border-gray-300 bg-gray-100 p-4 my-2 text-gray-700">
     <span>The data for this run has expired and is no longer available.</span>
   </div>
 );
@@ -718,6 +788,8 @@ const ExpiredDataMessage = () => (
 const copyableBasicAttributes = new Set<AttributeKey>([
   'stepId',
   'hookId',
+  'rateId',
+  'key',
   'eventId',
   'deploymentId',
   'vercelId',
@@ -730,9 +802,10 @@ const loadingSectionLabels: Partial<Record<AttributeKey, string>> = {
   input: 'Input',
   output: 'Output',
   eventData: 'Event Data',
+  dynamicWorkflowCode: 'Workflow Code',
 };
 
-export const AttributeBlock = ({
+const AttributeBlock = ({
   attribute,
   value,
   isLoading,
@@ -783,15 +856,10 @@ export const AttributeBlock = ({
   if (inline) {
     return (
       <div className="flex items-center gap-1.5">
-        <span
-          className="text-[11px] font-medium"
-          style={{ color: 'var(--ds-gray-700)' }}
-        >
+        <span className="text-[11px] font-medium text-gray-700">
           {attribute}
         </span>
-        <span className="text-[11px]" style={{ color: 'var(--ds-gray-1000)' }}>
-          {displayValue}
-        </span>
+        <span className="text-[11px] text-gray-1000">{displayValue}</span>
       </div>
     );
   }
@@ -804,22 +872,14 @@ export const AttributeBlock = ({
     <div className="relative">
       {typeof isLoading === 'boolean' && isLoading && (
         <div className="absolute top-9 right-4">
-          <div
-            className="animate-spin rounded-full h-4 w-4 border-b-2"
-            style={{ borderColor: 'var(--ds-gray-900)' }}
-          />
+          <Spinner size="md" />
         </div>
       )}
       <div key={attribute} className="my-2 flex flex-col gap-0">
         <span className="text-label-14 text-gray-1000 font-medium first-letter:uppercase">
           {attribute}
         </span>
-        <span
-          className="text-label-12"
-          style={{ color: 'var(--ds-gray-1000)' }}
-        >
-          {displayValue}
-        </span>
+        <span className="text-label-12 text-gray-1000">{displayValue}</span>
       </div>
     </div>
   );
@@ -861,7 +921,7 @@ export const AttributePanel = ({
   /** Resource type of the selected span, used to show targeted loading skeletons. */
   resource?: string;
 }) => {
-  // Extract workflowCoreVersion from executionContext for display
+  // Extract workflowCoreVersion / workflowVm from executionContext for display
   const displayData = useMemo(() => {
     const result = { ...data };
     const execCtx = data.executionContext as
@@ -869,6 +929,9 @@ export const AttributePanel = ({
       | undefined;
     if (execCtx?.workflowCoreVersion) {
       result.workflowCoreVersion = execCtx.workflowCoreVersion;
+    }
+    if (typeof execCtx?.workflowVm === 'string') {
+      result.workflowVm = execCtx.workflowVm;
     }
     if (moduleSpecifier) {
       result.moduleSpecifier = moduleSpecifier;
@@ -937,6 +1000,23 @@ export const AttributePanel = ({
     return attributes;
   }, [visibleBasicAttributes]);
 
+  const basicAttributeRows = orderedBasicAttributes.map((attribute) => {
+    const displayValue = attributeToDisplayFn[
+      attribute as keyof typeof attributeToDisplayFn
+    ]?.(displayData[attribute as keyof typeof displayData]);
+    const copyText =
+      copyableBasicAttributes.has(attribute as AttributeKey) &&
+      typeof displayValue === 'string'
+        ? displayValue
+        : undefined;
+    return { attribute, displayValue, copyText };
+  });
+  // When any row has a copy button, the others keep its space so every value
+  // ends at the same right edge.
+  const hasCopyableBasicAttribute = basicAttributeRows.some(
+    (row) => row.copyText !== undefined
+  );
+
   // Memoize context object to avoid object reconstruction on render
   const displayContext = useMemo(
     () => ({
@@ -965,32 +1045,22 @@ export const AttributePanel = ({
                 <CollapsibleTrigger>Metadata</CollapsibleTrigger>
                 <CollapsibleContent className="mt-0 mb-2">
                   <div className="flex flex-col">
-                    {orderedBasicAttributes.map((attribute) => {
-                      const displayValue = attributeToDisplayFn[
-                        attribute as keyof typeof attributeToDisplayFn
-                      ]?.(displayData[attribute as keyof typeof displayData]);
-                      const isCopyableBasicAttribute =
-                        copyableBasicAttributes.has(
-                          attribute as AttributeKey
-                        ) && typeof displayValue === 'string';
-                      const label = getAttributeDisplayName(attribute);
-
-                      return (
+                    {basicAttributeRows.map(
+                      ({ attribute, displayValue, copyText }) => (
                         <DetailMonoKeyValueRow
                           key={attribute}
-                          label={label}
+                          label={getAttributeDisplayName(attribute)}
                           value={displayValue}
-                          copyText={
-                            isCopyableBasicAttribute ? displayValue : undefined
-                          }
+                          copyText={copyText}
+                          reserveCopySpace={hasCopyableBasicAttribute}
                           href={
                             attribute === 'moduleSpecifier'
                               ? moduleSourceUrl
                               : undefined
                           }
                         />
-                      );
-                    })}
+                      )
+                    )}
                     {isLoading &&
                       resource === 'sleep' &&
                       !displayData.resumeAt && (
@@ -998,7 +1068,12 @@ export const AttributePanel = ({
                           <span className="text-label-13 text-gray-900">
                             Resume
                           </span>
-                          <Skeleton className="h-4 w-[55%]" />
+                          <Skeleton
+                            className={cn(
+                              'h-4 w-[55%]',
+                              hasCopyableBasicAttribute && 'mr-6'
+                            )}
+                          />
                         </div>
                       )}
                   </div>

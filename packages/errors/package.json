@@ -1,11 +1,13 @@
 {
   "name": "@workflow/errors",
   "description": "A package for standardizing errors in Workflow SDK",
-  "version": "5.0.0-beta.20",
+  "version": "5.2.4",
   "type": "module",
   "main": "dist/index.js",
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*",
+    "!dist/**/*.d.ts.map"
   ],
   "publishConfig": {
     "access": "public"
@@ -24,25 +26,29 @@
     "./ansi": {
       "types": "./dist/ansi.d.ts",
       "default": "./dist/ansi.js"
+    },
+    "./invocation": {
+      "types": "./dist/invocation.d.ts",
+      "default": "./dist/invocation.js"
     }
   },
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
     "clean": "tsc --build --clean && rm -rf dist",
-    "test": "vitest run src",
+    "test": "vitest run --config=../../vitest.config.ts src",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "@types/ms": "2.1.0",
     "@types/node": "catalog:",
     "@workflow/tsconfig": "workspace:*",
-    "@workflow/world": "workspace:*",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },
   "dependencies": {
     "@workflow/utils": "workspace:*",
+    "@workflow/world": "workspace:*",
     "ms": "2.1.3"
   }
 }

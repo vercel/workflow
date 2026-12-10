@@ -5,6 +5,8 @@ import {
 } from '@vercel/geistdocs/source-config';
 import { defineDocs } from 'fumadocs-mdx/config';
 import { z } from 'zod';
+import { remarkSpec8Note } from './lib/remark-spec8-note';
+import { remarkStripSetupLines } from './lib/remark-strip-setup-lines';
 
 // You can customise Zod schemas for frontmatter and `meta.json` here
 // see https://fumadocs.dev/docs/mdx/collections
@@ -42,7 +44,7 @@ export const v5docs = defineDocs({
   },
 });
 
-// Canonical World docs rendered at /worlds/* (v4/current) and /v5/worlds/*
+// Canonical World docs rendered at /worlds/* (v5/current) and /v4/worlds/*
 // (the docs trees only keep the Deploying overview; world pages live outside
 // the docs, versioned with the same v4/v5 strategy).
 export const worldsV4Docs = defineDocs({
@@ -71,4 +73,12 @@ export const worldsV5Docs = defineDocs({
   },
 });
 
-export default defineGeistdocsSourceConfig();
+export default defineGeistdocsSourceConfig({
+  mdxOptions: {
+    // Drop `// @setup` type-check-only lines from code samples before they
+    // are rendered or exported as markdown. See lib/remark-strip-setup-lines.ts.
+    // Expand `<Spec8Note>` into a callout with its fixed lead, in the rendered
+    // page and the markdown export alike. See lib/remark-spec8-note.ts.
+    remarkPlugins: [remarkStripSetupLines, remarkSpec8Note],
+  },
+});
