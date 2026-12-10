@@ -18,13 +18,13 @@
   },
   "dependencies": {
     "@ai-sdk/workflow": "catalog:ai-sdk-v7",
-    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/api": "^1.9.1",
     "@vercel/functions": "catalog:",
     "@vercel/otel": "^1.14.2",
     "workflow": "workspace:*",
     "ai": "catalog:ai-sdk-v7",
     "lodash.chunk": "^4.2.0",
-    "mixpart": "^0.0.4",
+    "mixpart": "^0.0.6",
     "openai": "^6",
     "zod": "catalog:"
   }

@@ -81,4 +81,34 @@ describe('extractWorkflowGraphs', () => {
       },
     });
   });
+
+  it.each([
+    ['a function declaration', 'async function runHelper(input) {', '}'],
+    ['a function expression', 'var runHelper = async function (input) {', '};'],
+    ['an arrow function', 'var runHelper = async (input) => {', '};'],
+  ])('follows step calls into a helper that is %s', async (_, open, close) => {
+    tempDir = await mkdtemp(join(tmpdir(), 'workflow-builders-'));
+    const bundlePath = join(tempDir, 'workflow-bundle.js');
+
+    await writeFile(
+      bundlePath,
+      [
+        'var stepOne = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//./input.ts//stepOne");',
+        open,
+        '  return await stepOne(input);',
+        close,
+        'async function testWorkflow(input) {',
+        '  return await runHelper(input);',
+        '}',
+        'testWorkflow.workflowId = "workflow//./input.ts//testWorkflow";',
+      ].join('\n')
+    );
+
+    const graphs = await extractWorkflowGraphs(bundlePath);
+    expect(
+      graphs['./input.ts'].testWorkflow.graph.nodes
+        .filter((node) => node.type === 'step')
+        .map((node) => node.data.stepId)
+    ).toEqual(['step//./input.ts//stepOne']);
+  });
 });

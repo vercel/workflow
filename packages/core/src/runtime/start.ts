@@ -72,13 +72,13 @@ import {
 import { contextStorage } from '../step/context-storage.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { serializeTraceCarrier, trace } from '../telemetry.js';
-import { version as workflowCoreVersion } from '../version.js';
 import {
   CHILD_RUN_COMPLETION_CONTEXT_KEY,
   CHILD_RUN_COMPLETION_VERSION,
 } from './child-run-completion.js';
 import { isChildRunCompletionHookEnabled } from './child-run-completion-notify.js';
 import { isDynamicWorkflowsEnabled } from './constants.js';
+import { workflowCoreVersion } from './core-copy.js';
 import {
   compileDynamicWorkflow,
   DYNAMIC_WORKFLOW_CODE_INLINE_MAX_BYTES,
@@ -1826,7 +1826,10 @@ export async function start<TArgs extends unknown[], TResult>(
           'accepted',
           Attribute.WorkflowRunStatus(createdRunStatus)
         );
-        return new Run<TResult>(runId, { resilientStart: false });
+        return new Run<TResult>(runId, {
+          resilientStart: false,
+          parentRunId: completionParentRunId,
+        });
       }
 
       const runCreated = createRun();

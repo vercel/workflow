@@ -157,7 +157,7 @@ Settings that exist only for spec 9 runs:
 #### `WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS`
 
 - Default: `60000`
-- The orchestrator stops starting inline steps this long before its inline window ([`WORKFLOW_V2_TIMEOUT_MS`](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_v2_timeout_ms)) ends, on both engines, and enqueues steps created inside the margin.
+- The orchestrator stops starting inline steps this long before its inline window ([`WORKFLOW_V2_TIMEOUT_MS`](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_v2_timeout_ms)) ends, on both engines, and enqueues steps created inside the margin. An inline step an earlier delivery left open is not new: it runs again inside the margin too.
 
 #### `WORKFLOW_OPTIMISTIC_BACKGROUND_START`
 
@@ -453,7 +453,7 @@ Each lands at the next slot when it commits. The orchestrator sees it in the ski
 
 Run-ahead hands an inline step's outcome to the workflow before its `step_completed` commits, and can start the next inline steps' bodies before their creation commits. [Turbo](#turbo) does something similar on a run's first delivery. Every write still goes through the one in-band writer, in decision order.
 
-`WORKFLOW_RUN_AHEAD_DEPTH` is 10 by default, clamped to 0..16; 0 turns it off. It caps how many step outcomes are unconfirmed at once. Both engines run ahead; see [QuickJS run-ahead](#quickjs-run-ahead) for where QuickJS differs. Per-step cost stays flat however many inline steps a delivery runs, because each hazard check reads only the boundaries whose speculative writes are still in flight. The `workflow.execute` span records the most such boundaries held at once as `workflow.run_ahead.contexts_max`.
+`WORKFLOW_RUN_AHEAD_DEPTH` is 10 by default, clamped to 0..16; 0 turns it off. It caps how many step outcomes are unconfirmed at once. Both engines run ahead; see [QuickJS run-ahead](#quickjs-run-ahead) for where QuickJS differs. Per-step cost stays flat however many inline steps a delivery runs, because each hazard check and boundary reads only the boundaries whose speculative writes are still in flight: a boundary leaves once its last write settled, not once every write in flight has. Each boundary holds every step the delivery ran so far, so keeping them all would make a step's cost grow with the square of the log. The `workflow.execute` span records the most such boundaries held at once as `workflow.run_ahead.contexts_max`. `log-growth.bench.runtime.test.ts` (opt-in, `WORKFLOW_LOG_GROWTH_BENCH=1`) measures ms per inline step at 250 and 2000 steps on both engines, with each event write answered after 10 ms so writes stay in flight.
 
 #### When a boundary may run ahead
 
@@ -1324,7 +1324,7 @@ Neither has `createBatch` or `queueBatch`, so the 100 creations are single in-ba
 
 A spec 9 step has one owner at a time, and its execution mode is fixed when it is created. The first `inlineSlots` new steps of a suspension are inline, the rest are background. `inlineSlots` is `WORKFLOW_MAX_INLINE_STEPS` less the inline steps already open or running, and 0 inside the inline-start margin or while a new hook waits on its conflict.
 
-- **Inline step.** Owned by the orchestrator delivery that created it, which runs the body in its own process and writes all of its events in-band. A retryable failure writes `step_retrying` in-band and moves the retry to the step's own queue message, which owns the step from then on; the orchestrator never runs it inline again. If the orchestrator dies mid-body, its redelivery runs the open step again.
+- **Inline step.** Owned by the orchestrator delivery that created it, which runs the body in its own process and writes all of its events in-band. A retryable failure writes `step_retrying` in-band and moves the retry to the step's own queue message, which owns the step from then on; the orchestrator never runs it inline again. If the orchestrator dies mid-body, its redelivery runs the open step again, inside the inline-start margin too, since no other message can run it.
 - **Background step.** Owned by its queue message, one message for the step's whole life. The step's invocation writes only `step_started` and the outcome, out-of-band, then sends the orchestrator one plain wake without reading the log. A retry redelivers the same message after `retryAfter`; an invocation that dies is redelivered and reads the log. The message carries when the step was created, and the `step_started` reports it.
 
 #### What each event carries

@@ -1,5 +1,32 @@
 # @workflow/world-vercel
 
+## 5.9.2
+
+### Patch Changes
+
+- [#5902](https://github.com/vercel/workflow/pull/5902) [`30135a2`](https://github.com/vercel/workflow/commit/30135a2d6246487b0c7a703d058d5c2e82689bd9) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Cache run keys fetched for runs from other deployments, so repeated stream reads no longer re-fetch them.
+
+- [#5875](https://github.com/vercel/workflow/pull/5875) [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f) Thanks [@simonechiarlo](https://github.com/simonechiarlo)! - Fix deliveries waking every millisecond while their run holds a `sleep()` more than about 24.8 days away
+
+- [#4891](https://github.com/vercel/workflow/pull/4891) [`877a569`](https://github.com/vercel/workflow/commit/877a569d7b48408ddd5867b0b772e4be1d394d1c) Thanks [@pranaygp](https://github.com/pranaygp)! - Retry a rate-limited (429) run-key fetch after its `Retry-After`, with jitter and a bounded budget, instead of failing the cross-deployment `resumeHook()` or key lookup that needed it.
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/utils@5.2.1
+  - @workflow/errors@5.2.4
+  - @workflow/world@5.4.4
+
+## 5.9.1
+
+### Patch Changes
+
+- [#5844](https://github.com/vercel/workflow/pull/5844) [`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix a failed step running a second time on Vercel when its `step_failed` was written in a batch with other events.
+
+- [#5895](https://github.com/vercel/workflow/pull/5895) [`5190415`](https://github.com/vercel/workflow/commit/5190415ff7de30e1fe0b0aec65b7b790be044d8a) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Bump `ws` to 8.23.1.
+
+- [#5900](https://github.com/vercel/workflow/pull/5900) [`25e2b12`](https://github.com/vercel/workflow/commit/25e2b125f76f3f0e3d3c471a333f028f20f67569) Thanks [@Schniz](https://github.com/Schniz)! - Update `@vercel/oidc` to version 5.
+- Updated dependencies [[`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7)]:
+  - @workflow/world@5.4.3
+  - @workflow/errors@5.2.3
+
 ## 5.9.0
 
 ### Patch Changes

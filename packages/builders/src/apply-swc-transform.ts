@@ -2,9 +2,10 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { transform, type WasmPlugin } from '@swc/core';
+import { version as swcVersion, transform, type WasmPlugin } from '@swc/core';
 import { getDecoratorOptionsForDirectory } from './config-helpers.js';
 import { resolveModuleSpecifier } from './module-specifier.js';
+import { swcPluginSpecifierFor } from './swc-plugin-build.js';
 
 const require = createRequire(import.meta.url);
 
@@ -109,7 +110,7 @@ export async function applySwcTransform(
     moduleSpecifierRoot ?? resolvedProjectRoot;
   const decoratorOptions = await getCachedDecoratorOptions(resolvedProjectRoot);
 
-  const swcPluginPath = require.resolve('@workflow/swc-plugin', {
+  const swcPluginPath = require.resolve(swcPluginSpecifierFor(swcVersion), {
     paths: [dirname(fileURLToPath(import.meta.url))],
   });
 
