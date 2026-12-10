@@ -351,15 +351,17 @@ export async function getRunUsage(
     }
     throw error;
   }
+  // A wrong run first: an answer for another run is wrong whether or not it
+  // carries usage.
+  if (run.runId !== runId) {
+    throw new WorkflowWorldError(
+      `experimental_usage.getRun: the backend answered for run ${JSON.stringify(run.runId)}, not ${JSON.stringify(runId)}.`
+    );
+  }
   if (!run.usage) {
     throw new WorkflowWorldError(
       "Run usage isn't available from this backend yet.",
       { code: USAGE_UNAVAILABLE }
-    );
-  }
-  if (run.runId !== runId) {
-    throw new WorkflowWorldError(
-      `experimental_usage.getRun: the backend answered for run ${JSON.stringify(run.runId)}, not ${JSON.stringify(runId)}.`
     );
   }
   const {

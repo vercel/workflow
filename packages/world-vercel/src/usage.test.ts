@@ -321,6 +321,9 @@ describe('getRunUsage', () => {
   it('rejects an answer for a different run', async () => {
     respond({ ...run, runId: 'wrun_01K4BZQ5T2J8HXFM6WD3PNAVCF', usage });
     await expect(getRunUsage(RUN_ID)).rejects.toThrow(/answered for run/);
+    // Also when that answer has no usage: wrong run, not "unavailable".
+    respond({ ...run, runId: 'wrun_01K4BZQ5T2J8HXFM6WD3PNAVCF', usage: null });
+    await expect(getRunUsage(RUN_ID)).rejects.toThrow(/answered for run/);
   });
 
   it('rejects a bad run id before sending anything', async () => {
