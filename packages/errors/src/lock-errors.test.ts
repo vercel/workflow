@@ -5,6 +5,7 @@ import {
   LockFailedError,
   LockLostError,
   LockWaitlistFullError,
+  TooEarlyError,
   WorkflowError,
 } from './index.js';
 
@@ -110,5 +111,17 @@ describe('a lock key in an error message', () => {
       // The key itself is kept as it was.
       expect(err.key).toBe(key);
     }
+  });
+});
+
+describe('TooEarlyError lockTick', () => {
+  test('carries the lock tick of a waiting call, and none without one', () => {
+    const tick = { id: 'lt:1', at: 1_900_000_000_000 };
+    expect(
+      new TooEarlyError('waiting', { retryAfter: 900, lockTick: tick }).lockTick
+    ).toEqual(tick);
+    expect(
+      new TooEarlyError('waiting', { retryAfter: 1 }).lockTick
+    ).toBeUndefined();
   });
 });

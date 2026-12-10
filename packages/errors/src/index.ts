@@ -1360,6 +1360,12 @@ export class TooEarlyError extends WorkflowWorldError {
     deploymentId?: string;
     workflowName?: string;
   }>;
+  /**
+   * A lock call still waiting, on a World that runs lock ticks: the tick
+   * that serves its queue (`id`, and `at` in epoch ms), which the runtime
+   * arms. `retryAt` is then a long fallback.
+   */
+  lockTick?: { id: string; at: number };
 
   constructor(
     message: string,
@@ -1367,11 +1373,13 @@ export class TooEarlyError extends WorkflowWorldError {
       retryAfter?: number;
       retryAt?: Date;
       lockHandoffs?: TooEarlyError['lockHandoffs'];
+      lockTick?: TooEarlyError['lockTick'];
     }
   ) {
     super(message, { retryAfter: options?.retryAfter });
     this.name = 'TooEarlyError';
     if (options?.retryAt !== undefined) this.retryAt = options.retryAt;
+    if (options?.lockTick !== undefined) this.lockTick = options.lockTick;
     if (
       options?.lockHandoffs !== undefined &&
       options.lockHandoffs.length > 0
