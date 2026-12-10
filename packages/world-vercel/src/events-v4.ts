@@ -33,6 +33,7 @@ import {
   errorForResponse,
   instrumentedFetch,
   parseRetryAfter,
+  REQUEST_TIMEOUT_MS,
 } from './http-core.js';
 import { type APIConfig, getHttpConfig } from './utils.js';
 
@@ -55,9 +56,19 @@ import { type APIConfig, getHttpConfig } from './utils.js';
  * stays on HTTP/1.1 because H2 deadlocks the queue's webhook respondWith
  * mechanism — see http-client.ts.
  *
- * No per-request timeout: a LIST response streams the full event-log page, which
- * for a large run can legitimately take a while to drain — a whole-request
- * deadline would abort it mid-stream.
+ * No whole-request timeout: a LIST response streams the full event-log page,
+ * which for a large run can legitimately take a while to drain, so a deadline
+ * on the whole request would abort it mid-stream. The wait for the response
+ * itself is bounded instead (`responseTimeoutMs`), from the `fetch()` call to
+ * the response headers.
+ *
+ * That bound is what covers a request the dispatcher never sends. The events
+ * agent's `headersTimeout` starts once a request is on an HTTP/2 stream, so a
+ * request held in undici's pool or client queue has no timer: in production an
+ * event-log read at the start of a delivery sat there until the function's
+ * `maxDuration`, and the run resumed only when the queue redelivered the
+ * message about 18 minutes later. With the bound the read fails as a transport
+ * error and the delivery fails, so the queue retries it.
  */
 async function fetchV4(
   url: string,
@@ -80,6 +91,7 @@ async function fetchV4(
       noteEventsTransportOutcome(dispatcher, error),
     deferTransportSuccessUntilBody: true,
     timeoutMs: null,
+    responseTimeoutMs: REQUEST_TIMEOUT_MS,
     logLabel: opName,
     buildError: async (response) =>
       errorFromV4Response(
