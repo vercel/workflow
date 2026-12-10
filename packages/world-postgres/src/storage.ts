@@ -54,6 +54,8 @@ import {
   eventIdToSlot,
   FIRST_EVENT_SLOT,
   getMaxEventsPerRun,
+  HOOK_RESUME_IN_BAND_ONLY_CODE,
+  HOOK_RESUME_IN_BAND_ONLY_MESSAGE,
   HookSchema,
   isChildEntityCreationEvent,
   isChildEntityCreationEventType,
@@ -69,6 +71,7 @@ import {
   rateLimitIntervalUs,
   rateLimitToleranceUs,
   readRunRetention,
+  refusesOutOfBandHookReceived,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_LEGACY,
@@ -2570,7 +2573,7 @@ function createUnfencedEventsStorage(
       // branches below.
       if (isHookEventRequiringExistence(data.eventType) && data.correlationId) {
         const [existingHook] = await drizzle
-          .select({ hookId: Schema.hooks.hookId })
+          .select({ hookId: Schema.hooks.hookId, token: Schema.hooks.token })
           .from(Schema.hooks)
           .where(eq(Schema.hooks.hookId, data.correlationId))
           .limit(1);
@@ -2590,6 +2593,26 @@ function createUnfencedEventsStorage(
             if (refusal) throw refusal;
           }
           throw new HookNotFoundError(data.correlationId);
+        }
+
+        // Only the orchestrator resumes an in-band-only abort hook
+        // (`refusesOutOfBandHookReceived`). A hook's token never changes, so
+        // this unlocked read is enough, and it runs before the append, so
+        // the refusal allocates nothing.
+        if (
+          data.eventType === 'hook_received' &&
+          refusesOutOfBandHookReceived({
+            hookToken: existingHook.token,
+            inBand: params?.inBand,
+            singleOrchestratorRun:
+              (currentRun?.specVersion ?? 0) >=
+              SPEC_VERSION_SINGLE_ORCHESTRATOR,
+          })
+        ) {
+          throw new WorkflowWorldError(HOOK_RESUME_IN_BAND_ONLY_MESSAGE, {
+            status: 409,
+            code: HOOK_RESUME_IN_BAND_ONLY_CODE,
+          });
         }
       }
 

@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, test } from 'vitest';
+import {
+  ABORT_HOOK_TOKEN_PREFIX,
+  HOOK_RESUME_IN_BAND_ONLY_CODE,
+  IN_BAND_ONLY_ABORT_ID_PREFIX,
+} from '../abort-tokens.js';
 import type {
   AnyEventRequest,
   CreateEventParams,
@@ -7,7 +12,10 @@ import type {
 } from '../events.js';
 import type { Storage, WorldCapabilities } from '../interfaces.js';
 import { eventIdToSlot } from '../slot-identity.js';
-import { SPEC_VERSION_SINGLE_ORCHESTRATOR } from '../spec-version.js';
+import {
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
+} from '../spec-version.js';
 
 /**
  * Conformance for the in-band writer fence a World that creates spec 9 runs
@@ -35,6 +43,11 @@ import { SPEC_VERSION_SINGLE_ORCHESTRATOR } from '../spec-version.js';
  * - An out-of-band `wait_completed` is refused with a 409
  *   (`wait-completion-in-band-only`) and allocates nothing: only the
  *   orchestrator completes a spec 9 run's waits.
+ * - An out-of-band `hook_received` for the hook of an in-band-only
+ *   `AbortController` (token `abrt_inband_{ulid}`) is refused with a 409
+ *   (`hook-resume-in-band-only`) and allocates nothing: only the orchestrator
+ *   resumes it on a spec 9 run. Other hooks, and the same hook on an earlier
+ *   run, still take one.
  *
  * Import it from a World's own test file (by relative path, like the other
  * test-support modules) and call it at module level.
@@ -140,6 +153,34 @@ export function inBandFenceConformance(
 
   const uniqueId = (prefix: string) =>
     `${prefix}_${randomUUID().replaceAll('-', '')}`;
+
+  /** 26 characters of the ULID alphabet, which hexadecimal digits belong to. */
+  const ulidBody = () =>
+    randomUUID().replaceAll('-', '').slice(0, 26).toUpperCase();
+
+  const hookCreated = (
+    correlationId: string,
+    token: string,
+    specVersion = SPEC
+  ) =>
+    ({
+      eventType: 'hook_created',
+      correlationId,
+      specVersion,
+      eventData: { token, isSystem: token.startsWith(ABORT_HOOK_TOKEN_PREFIX) },
+    }) as AnyEventRequest;
+
+  const hookReceived = (
+    correlationId: string,
+    token: string,
+    specVersion = SPEC
+  ) =>
+    ({
+      eventType: 'hook_received',
+      correlationId,
+      specVersion,
+      eventData: { token, payload: new Uint8Array([1]) },
+    }) as AnyEventRequest;
 
   describe(`in-band fence conformance (${options.name})`, () => {
     test('declares the in-band fence capability', () => {
@@ -268,6 +309,116 @@ export function inBandFenceConformance(
       expect(eventIdToSlot(completed.event?.eventId ?? '')).toBe(
         (before.snapshot?.seq ?? 0) + 1
       );
+    });
+
+    test('refuses an out-of-band hook_received on an in-band-only abort hook and allocates nothing', async () => {
+      const events = options.events();
+      const runId = await createRun(events);
+      const hookId = uniqueId('hook');
+      const token = `${ABORT_HOOK_TOKEN_PREFIX}${IN_BAND_ONLY_ABORT_ID_PREFIX}${ulidBody()}`;
+      await (events.create as CreateAny)(runId, runStarted, {
+        inBand: true,
+        expectedSeqInBand: atRunCreation,
+      });
+      await (events.create as CreateAny)(runId, hookCreated(hookId, token), {
+        inBand: true,
+        expectedSeqInBand: atRunCreation + 1,
+      });
+      const before = await load(events, runId);
+
+      // Without `inBand`, as `resumeHook()` and any other writer send it.
+      for (const params of [undefined, { inBand: false }]) {
+        const error = await (events.create as CreateAny)(
+          runId,
+          hookReceived(hookId, token),
+          params
+        ).catch((err: unknown) => err);
+        expect(error).toMatchObject({
+          status: 409,
+          code: HOOK_RESUME_IN_BAND_ONLY_CODE,
+        });
+      }
+      // The token the request carries is not what decides it.
+      const disguised = await (events.create as CreateAny)(
+        runId,
+        hookReceived(hookId, uniqueId('token'))
+      ).catch((err: unknown) => err);
+      expect(disguised).toBeInstanceOf(Error);
+      expect(await load(events, runId)).toEqual(before);
+
+      // The orchestrator still resumes it, at the very next slot.
+      const resumed = await (events.create as CreateAny)(
+        runId,
+        hookReceived(hookId, token),
+        { inBand: true, expectedSeqInBand: before.snapshot?.seqInBand }
+      );
+      expect(eventIdToSlot(resumed.event?.eventId ?? '')).toBe(
+        (before.snapshot?.seq ?? 0) + 1
+      );
+    });
+
+    test('accepts an out-of-band hook_received on hooks that are not in-band-only', async () => {
+      const events = options.events();
+      const runId = await createRun(events);
+      await (events.create as CreateAny)(runId, runStarted, {
+        inBand: true,
+        expectedSeqInBand: atRunCreation,
+      });
+      const tokens = [
+        // A user hook.
+        uniqueId('token'),
+        // An `AbortController` that is not in-band-only.
+        `${ABORT_HOOK_TOKEN_PREFIX}${ulidBody()}`,
+        // A user hook whose token only starts like an in-band-only one.
+        `${ABORT_HOOK_TOKEN_PREFIX}${IN_BAND_ONLY_ABORT_ID_PREFIX}${uniqueId('custom')}`,
+      ];
+      for (const [index, token] of tokens.entries()) {
+        const hookId = uniqueId('hook');
+        await (events.create as CreateAny)(runId, hookCreated(hookId, token), {
+          inBand: true,
+          expectedSeqInBand: atRunCreation + 1 + index,
+        });
+        const received = await (events.create as CreateAny)(
+          runId,
+          hookReceived(hookId, token)
+        );
+        expect(received.event?.eventType).toBe('hook_received');
+      }
+    });
+
+    test('accepts an out-of-band hook_received on an in-band-only abort hook of a run below the single-orchestrator version', async () => {
+      // Such a run has no orchestrator-only writes: its own `abort()` resumes
+      // the hook without `inBand`.
+      const events = options.events();
+      const earlier = SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM;
+      const created = await (events.create as CreateAny)(
+        options.newRunId() ?? '',
+        {
+          eventType: 'run_created',
+          specVersion: earlier,
+          eventData: {
+            deploymentId: 'dpl_fence_conformance',
+            workflowName: 'fenceConformance',
+            input: new Uint8Array([1]),
+          },
+        } as AnyEventRequest
+      );
+      const runId = (created.event?.runId ?? created.run?.runId) as string;
+      await (events.create as CreateAny)(runId, {
+        eventType: 'run_started',
+        specVersion: earlier,
+      } as AnyEventRequest);
+      const hookId = uniqueId('hook');
+      const token = `${ABORT_HOOK_TOKEN_PREFIX}${IN_BAND_ONLY_ABORT_ID_PREFIX}${ulidBody()}`;
+      await (events.create as CreateAny)(
+        runId,
+        hookCreated(hookId, token, earlier)
+      );
+      const received = await (events.create as CreateAny)(
+        runId,
+        hookReceived(hookId, token, earlier)
+      );
+      expect(received.event?.eventType).toBe('hook_received');
     });
 
     test('of concurrent in-band writers holding the same count, exactly one wins', async () => {

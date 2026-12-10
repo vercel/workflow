@@ -32,6 +32,8 @@ import {
   type Event,
   type EventResult,
   entityResolveData,
+  HOOK_RESUME_IN_BAND_ONLY_CODE,
+  HOOK_RESUME_IN_BAND_ONLY_MESSAGE,
   type Hook,
   type HookResumeContext,
   IN_BAND_SEQ_AT_RUN_CREATION,
@@ -45,6 +47,7 @@ import {
   type PaginatedResponse,
   type PaginationOptions,
   type ResolveData,
+  refusesOutOfBandHookReceived,
   requireEventSlot,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   type Step,
@@ -692,6 +695,27 @@ export function createSimStore(options: SimStoreOptions): SimStore {
         "On a single-orchestrator run, wait_completed is written only by the run's orchestrator. Wake the run instead; its orchestrator completes the wait.",
         { status: 409, code: 'wait-completion-in-band-only' }
       );
+    }
+    // Only the orchestrator resumes an in-band-only abort hook
+    // (`refusesOutOfBandHookReceived`), refused before a position is taken.
+    const resumedHook =
+      data.eventType === 'hook_received' && data.correlationId
+        ? hooks.get(data.correlationId)
+        : undefined;
+    if (
+      resumedHook &&
+      refusesOutOfBandHookReceived({
+        hookToken: resumedHook.token,
+        inBand: params?.inBand,
+        singleOrchestratorRun:
+          (runs.get(runId)?.specVersion ?? 0) >=
+          SPEC_VERSION_SINGLE_ORCHESTRATOR,
+      })
+    ) {
+      throw new WorkflowWorldError(HOOK_RESUME_IN_BAND_ONLY_MESSAGE, {
+        status: 409,
+        code: HOOK_RESUME_IN_BAND_ONLY_CODE,
+      });
     }
     const inBandAt =
       params?.inBand === true && params.occurredAt

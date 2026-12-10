@@ -53,6 +53,8 @@ import {
   getEventDataRefFields,
   getMaxEventsForRun,
   getMaxEventsPerRun,
+  HOOK_RESUME_IN_BAND_ONLY_CODE,
+  HOOK_RESUME_IN_BAND_ONLY_MESSAGE,
   IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
   isHookEventRequiringExistence,
@@ -66,6 +68,7 @@ import {
   RATE_MAX_LATE_WAKES,
   rateLimitIntervalUs,
   rateLimitToleranceUs,
+  refusesOutOfBandHookReceived,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_LEGACY,
@@ -776,6 +779,22 @@ export function createEventsStorage(
           throw new RunExpiredError(
             `Workflow run "${runId}" is already in a terminal state`
           );
+        }
+        // Only the orchestrator resumes an in-band-only abort hook
+        // (`refusesOutOfBandHookReceived`). Checked on the stored hook's
+        // token, before a position is taken.
+        if (
+          refusesOutOfBandHookReceived({
+            hookToken: existingHook.token,
+            inBand: params?.inBand,
+            singleOrchestratorRun:
+              (run.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR,
+          })
+        ) {
+          throw new WorkflowWorldError(HOOK_RESUME_IN_BAND_ONLY_MESSAGE, {
+            status: 409,
+            code: HOOK_RESUME_IN_BAND_ONLY_CODE,
+          });
         }
       }
     }
