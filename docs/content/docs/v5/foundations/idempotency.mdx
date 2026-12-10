@@ -53,6 +53,10 @@ Why this works:
 - **Stable across retries**: `stepId` does not change between attempts.
 - **Globally unique per step**: Fulfills the uniqueness requirement for an idempotency key.
 
+<Callout type="warn">
+A run that allows [speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) can run a step that it never records, and the step it records in its place has the same `stepId`. If such a workflow can reach different steps at the same point, add what the step does to the key, such as `` `${stepId}:charge` ``.
+</Callout>
+
 ## Run idempotency
 
 Step idempotency protects side effects **inside** a workflow run. Run idempotency answers a different question: if the same API request is sent twice, should it create one workflow run or two?
