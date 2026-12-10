@@ -22,7 +22,7 @@ import {
   createUnavailableBuiltinModule,
   escapeRegExp,
   formatUnavailableBuiltinWarning,
-  getImportedIdentifier,
+  getImportedIdentifiers,
   getPackageName,
   getViolationLocation,
 } from './node-module-esbuild-plugin.js';
