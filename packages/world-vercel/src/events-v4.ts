@@ -486,7 +486,8 @@ interface CreateEventV4InputBase {
   lockKey?: string;
   lockConcurrency?: number;
   lockLeaseTtlMs?: number;
-  /** lock_created: the runtime arms the lock ticks the World names. */
+  /** lock_created, and a lock_acquired claim: the runtime arms the lock
+   *  ticks the World names. */
   lockTicks?: boolean;
   /** lock_acquired after a wait: the log slot of the call's lock_created. */
   lockCreatedSlot?: number;
