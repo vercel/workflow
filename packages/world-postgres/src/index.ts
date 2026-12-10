@@ -242,12 +242,13 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
       // the run, so a boot replaces the job an earlier boot left queued
       // rather than adding another. A parked run with a locked orchestrator
       // job, a delivery that may have been cut off, is recovered anyway.
-      // TODO(#5442): a run that recorded no queue namespace is re-enqueued
-      // under this World's `namespace` option. When the registered flow
-      // handler's prefix differs from it (the route was built with another
-      // WORKFLOW_QUEUE_NAMESPACE; `registerHandler` warns), no handler here
-      // takes those runs. Recover them under the registered handler's prefix
-      // instead: pass its namespace as the fallback when one is registered.
+      // A run that recorded no queue namespace goes to the prefix the flow
+      // handler registered under, when one registered before `start()`: the
+      // route was built with WORKFLOW_QUEUE_NAMESPACE at build time, which can
+      // name another prefix than this World's `namespace` option
+      // (`registerHandler` warns), and this World's own prefix would then
+      // reach no handler here. Without a handler, this World's own prefix.
+      const flowPrefix = queue.flowHandlerPrefix();
       await reenqueueActiveRuns(
         {
           ...storage.runs,
@@ -263,7 +264,8 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
             jobKey: `startup-recovery:${orchestratorRunIdOf(message)}`,
           }),
         'world-postgres',
-        config.namespace
+        config.namespace,
+        flowPrefix ? { defaultPrefix: flowPrefix } : {}
       );
     },
     async close() {

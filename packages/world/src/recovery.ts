@@ -4,6 +4,7 @@ import {
   getQueueTopicPrefix,
   getRunQueueNamespace,
   type Queue,
+  type QueuePrefix,
   resolveQueueNamespace,
 } from './queue.js';
 
@@ -19,7 +20,7 @@ import {
  * (`executionContext.queueNamespace`, see `getRunQueueNamespace`), so a run
  * started under another namespace, or by a queue consumer other than the
  * Workflow SDK, reaches its own consumer rather than this process's. Runs that
- * recorded none use `namespace`.
+ * recorded none use `options.defaultPrefix` when it is set, else `namespace`.
  *
  * @param runs - Storage runs interface for listing active runs
  * @param enqueue - Queue's enqueue method
@@ -36,18 +37,22 @@ import {
  * @param label - Log prefix for identifying the world implementation (e.g. "world-local")
  * @param namespace - Optional queue namespace. Defaults to WORKFLOW_QUEUE_NAMESPACE.
  * @param options.queueLost - Whether the World's queue lost its messages.
+ * @param options.defaultPrefix - The queue prefix for runs that recorded no
+ * namespace, in place of `namespace`'s: a World that delivers to a handler
+ * registered under another prefix than its own passes that handler's.
  */
 export async function reenqueueActiveRuns(
   runs: Storage['runs'],
   enqueue: Queue['queue'],
   label: string,
   namespace?: string,
-  options: { queueLost?: boolean } = {}
+  options: { queueLost?: boolean; defaultPrefix?: QueuePrefix } = {}
 ): Promise<void> {
-  const defaultNamespace = resolveQueueNamespace(namespace);
-  // Validates the default up front, as before: a bad WORKFLOW_QUEUE_NAMESPACE
-  // fails recovery once instead of once per run.
-  getQueueTopicPrefix('workflow', defaultNamespace);
+  // Resolved and validated up front: a bad WORKFLOW_QUEUE_NAMESPACE fails
+  // recovery once instead of once per run.
+  const defaultPrefix =
+    options.defaultPrefix ??
+    getQueueTopicPrefix('workflow', resolveQueueNamespace(namespace));
   let reenqueued = 0;
   let cursor: string | undefined;
   let hasMore = true;
@@ -62,10 +67,11 @@ export async function reenqueueActiveRuns(
     });
     for (const run of page.data) {
       try {
-        const prefix = getQueueTopicPrefix(
-          'workflow',
-          getRunQueueNamespace(run.executionContext) ?? defaultNamespace
-        );
+        const recorded = getRunQueueNamespace(run.executionContext);
+        const prefix =
+          recorded === undefined
+            ? defaultPrefix
+            : getQueueTopicPrefix('workflow', recorded);
         const queueName: ValidQueueName = `${prefix}${run.workflowName}`;
         // The run's spec version rides on the message as on every other
         // orchestrator message, so a World serializes a single-orchestrator

@@ -1,6 +1,10 @@
 import { execSync } from 'node:child_process';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
-import { SPEC_VERSION_CURRENT } from '@workflow/world';
+import {
+  IN_PROCESS_QUEUE_HANDLER,
+  type InProcessDelivery,
+  SPEC_VERSION_CURRENT,
+} from '@workflow/world';
 import type { Pool } from 'pg';
 import { ulid } from 'ulid';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
@@ -213,5 +217,41 @@ describe('startup recovery scope', () => {
       [resilient]: 'app_c_',
       [defaulted]: 'workflow_',
     });
+  });
+
+  test("a run that recorded no namespace reaches a flow handler registered under another prefix than the World's", async () => {
+    // The route was built without WORKFLOW_QUEUE_NAMESPACE; the World is
+    // configured with a namespace, so its own prefix is another one (#5442).
+    const world = createWorld({ pool, jobPrefix: 'app_ns_', namespace: 'app' });
+    const runId = `wrun_${ulid()}`;
+    await world.events.create(runId, runEvent('run_created'));
+
+    const delivered: string[] = [];
+    let deliveredRun!: () => void;
+    const reached = new Promise<void>((resolve) => {
+      deliveredRun = resolve;
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      world.registerHandler(
+        '__wkf_workflow_',
+        Object.assign(async () => Response.json({ ok: true }), {
+          [IN_PROCESS_QUEUE_HANDLER]: async ({
+            message,
+          }: InProcessDelivery) => {
+            const id = (message as { runId?: string }).runId;
+            if (id) delivered.push(id);
+            if (id === runId) deliveredRun();
+            return undefined;
+          },
+        })
+      );
+      await world.start();
+      await reached;
+      expect(delivered).toContain(runId);
+    } finally {
+      warn.mockRestore();
+      await world.close();
+    }
   });
 });

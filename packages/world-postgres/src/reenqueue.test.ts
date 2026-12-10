@@ -82,7 +82,7 @@ describe('re-enqueue active runs on start', () => {
   type RunsByStatus = Partial<
     Record<
       'pending' | 'running',
-      Array<{ runId: string; workflowName: string }>
+      Array<{ runId: string; workflowName: string; executionContext?: unknown }>
     >
   >;
 
@@ -254,6 +254,74 @@ describe('re-enqueue active runs on start', () => {
       expect(options.jobKey).toBe('startup-recovery:wrun_AAA');
       expect(options.jobKeyMode).toBe('preserve_run_at');
     }
+  });
+
+  describe('the prefix of a run that recorded no queue namespace', () => {
+    const runs = {
+      running: [
+        { runId: 'wrun_UNRECORDED', workflowName: 'wfA' },
+        {
+          runId: 'wrun_RECORDED',
+          workflowName: 'wfA',
+          executionContext: { queueNamespace: 'other' },
+        },
+      ],
+    };
+    const flowRoute = () =>
+      Object.assign(async () => Response.json({ ok: true }), {
+        [IN_PROCESS_QUEUE_HANDLER]: async () => undefined,
+      });
+    const recoveredPrefixes = () =>
+      Object.fromEntries(
+        (
+          vi.mocked(workerUtilsMock.addJob).mock.calls as unknown as [
+            string,
+            MessageData,
+          ][]
+        ).map(([, data]) => [
+          JSON.parse(MessageData.parse(data).data.toString()).runId,
+          MessageData.parse(data).prefix,
+        ])
+      );
+
+    it("is the registered flow handler's when it differs from the World's own", async () => {
+      mockRunsList(runs);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const world = createWorld({
+        connectionString: 'postgres://test',
+        pool,
+        namespace: 'app',
+      });
+      try {
+        // The route was built without WORKFLOW_QUEUE_NAMESPACE.
+        world.registerHandler('__wkf_workflow_', flowRoute());
+        await world.start();
+
+        expect(recoveredPrefixes()).toEqual({
+          wrun_UNRECORDED: '__wkf_workflow_',
+          wrun_RECORDED: '__other_wkf_workflow_',
+        });
+      } finally {
+        warn.mockRestore();
+        await world.close();
+      }
+    });
+
+    it("is the World's own without a registered flow handler", async () => {
+      mockRunsList(runs);
+      const world = createWorld({
+        connectionString: 'postgres://test',
+        pool,
+        namespace: 'app',
+      });
+      await world.start();
+
+      expect(recoveredPrefixes()).toEqual({
+        wrun_UNRECORDED: '__app_wkf_workflow_',
+        wrun_RECORDED: '__other_wkf_workflow_',
+      });
+      await world.close();
+    });
   });
 
   it('passes the runs with a locked orchestrator job to the recovery listing', async () => {
