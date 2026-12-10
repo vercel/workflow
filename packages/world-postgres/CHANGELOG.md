@@ -1,5 +1,18 @@
 # @workflow/world-postgres
 
+## 5.6.1
+
+### Patch Changes
+
+- [#5875](https://github.com/vercel/workflow/pull/5875) [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f) Thanks [@simonechiarlo](https://github.com/simonechiarlo)! - Fix deliveries waking every millisecond while their run holds a `sleep()` more than about 24.8 days away
+
+- [#5818](https://github.com/vercel/workflow/pull/5818) [`20e4f92`](https://github.com/vercel/workflow/commit/20e4f927a608a54d1d8e1439cafd324885ef9c6d) Thanks [@rodrigoehlers](https://github.com/rodrigoehlers)! - Keep a database outage from holding a run's messages until the stale-lock sweep
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/utils@5.2.1
+  - @workflow/world-local@5.6.4
+  - @workflow/errors@5.2.4
+  - @workflow/world@5.4.4
+
 ## 5.6.0
 
 ### Minor Changes

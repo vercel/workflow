@@ -31,6 +31,7 @@ import {
   EVENTS_RECYCLE_AFTER_CONSECUTIVE_FAILURES,
   getEventsDispatcher,
 } from './http-client.js';
+import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
 import { WORKFLOW_SERVER_URL_OVERRIDE } from './utils.js';
 
 vi.mock('./get-deadline.js', () => ({
@@ -2211,6 +2212,42 @@ describe('v4 transport reports failures to the events recycler', () => {
         code: 'UND_ERR_INFO',
       }),
     });
+
+  // A read held in undici's pool has no stream and so no stream timeout. The
+  // response deadline is the only thing that ends it.
+  it('fails a read that gets no response within the request timeout', async () => {
+    vi.stubEnv('WORKFLOW_REQUEST_TIMEOUT_MS', '10000');
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(
+        (_url, init) =>
+          new Promise((_resolve, reject) => {
+            const signal = init?.signal as AbortSignal;
+            signal.addEventListener('abort', () => reject(signal.reason));
+          })
+      );
+
+      // A caller-supplied dispatcher keeps this failure out of the shared
+      // recycler's count, which the tests below assert on.
+      const read = getWorkflowRunEventsV4(
+        'wrun_1',
+        {},
+        { token: 'test-token', dispatcher: {} }
+      ).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(9_999);
+      const early = await Promise.race([read, Promise.resolve('pending')]);
+      expect(early).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1);
+
+      const rejection = await read;
+      expect(StreamError.is(rejection)).toBe(true);
+      expect((rejection as Error).cause).toMatchObject({
+        code: RESPONSE_DEADLINE_CODE,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it('rebuilds the shared pool after repeated pre-header stream timeouts', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(wedgedSessionError());

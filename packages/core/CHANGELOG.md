@@ -1,5 +1,25 @@
 # @workflow/core
 
+## 5.9.2
+
+### Patch Changes
+
+- [#5877](https://github.com/vercel/workflow/pull/5877) [`c37705c`](https://github.com/vercel/workflow/commit/c37705c1bbf9e6362cb80c4ef7eda135d1677871) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Fix runs stuck in `running` when a redelivery finds an unfinished inline step close to the inline deadline
+
+- [#5875](https://github.com/vercel/workflow/pull/5875) [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f) Thanks [@simonechiarlo](https://github.com/simonechiarlo)! - Fix deliveries waking every millisecond while their run holds a `sleep()` more than about 24.8 days away
+
+- [#5911](https://github.com/vercel/workflow/pull/5911) [`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9) Thanks [@pranaygp](https://github.com/pranaygp)! - Embed a version marker that build tools can scan for (`@workflow/core/copy-marker`), and log an error when one process loads two versions of `@workflow/core`.
+
+- [#5819](https://github.com/vercel/workflow/pull/5819) [`8f96aba`](https://github.com/vercel/workflow/commit/8f96abac023112d1ecb1ba9298527874ca7847c2) Thanks [@Ultranmus](https://github.com/Ultranmus)! - Fix native `Temporal` step arguments discarding the retained workflow VM
+
+- [#5897](https://github.com/vercel/workflow/pull/5897) [`1a9fbef`](https://github.com/vercel/workflow/commit/1a9fbefacd6b1f916daba0aac4cc74745ab47bcd) Thanks [@Ultranmus](https://github.com/Ultranmus)! - Fix awaiting `returnValue` of a child run started with a start Hook, which polled instead of waiting on the child-run completion hook
+- Updated dependencies [[`30135a2`](https://github.com/vercel/workflow/commit/30135a2d6246487b0c7a703d058d5c2e82689bd9), [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f), [`877a569`](https://github.com/vercel/workflow/commit/877a569d7b48408ddd5867b0b772e4be1d394d1c)]:
+  - @workflow/world-vercel@5.9.2
+  - @workflow/utils@5.2.1
+  - @workflow/world-local@5.6.4
+  - @workflow/errors@5.2.4
+  - @workflow/world@5.4.4
+
 ## 5.9.1
 
 ### Patch Changes

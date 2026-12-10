@@ -75,13 +75,15 @@ Read by the deployment calling `start()` from a workflow. A child already marked
 | [`WORKFLOW_REPLAY_TIMEOUT_MAX_RETRIES`](#workflow_replay_timeout_max_retries) | `3` | Replay timeouts before the run fails with `REPLAY_TIMEOUT` |
 | [`WORKFLOW_MAX_QUEUE_DELIVERIES`](#workflow_max_queue_deliveries) | `48` | Orchestrator delivery attempts before a run fails |
 | [`WORKFLOW_QUEUE_AUTH`](#workflow_queue_auth) | `on` | Local and loopback Worlds only: flow route accepts only the app's own deliveries |
-| [`WORKFLOW_MAX_EVENTS`](#workflow_max_events) | `25000` | Local World event limit and default `events.list()` page size |
+| [`WORKFLOW_MAX_EVENTS`](#workflow_max_events) | `25000`\* | Local World event limit and default `events.list()` page size |
 | [`WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES`](#workflow_replay_divergence_max_retries) | `3` | Recovery replays before replay divergence is recorded as corruption |
 | [`WORKFLOW_DEPLOYMENT_MISMATCH_MAX_RETRIES`](#workflow_deployment_mismatch_max_retries) | `3` | Re-routes to a run's pinned deployment before the run fails |
 | [`WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS`](#workflow_open_wait_clock_skew_ms) | `30000` ms | Clock-skew allowance when a pending wait decides whether the orchestrator runs ahead |
 | [`WORKFLOW_PRECONDITION_MAX_INPROCESS_RESTARTS`](#workflow_precondition_max_inprocess_restarts) | `3` | In-process replay restarts after a rejected event creation |
 | [`WORKFLOW_PRECONDITION_MAX_REINVOCATIONS`](#workflow_precondition_max_reinvocations) | `5` | Re-invocations per run after rejected event creations |
 | [`WORKFLOW_PRECONDITION_REINVOKE_DELAY_SECONDS`](#workflow_precondition_reinvoke_delay_seconds) | `2` s | Delay before such a re-invocation |
+
+\* This limit is removed when using the [QuickJS runtime](/docs/advanced/quickjs-runtime) with snapshotting.
 
 ### `WORKFLOW_REPLAY_TIMEOUT_MS`
 
@@ -139,7 +141,7 @@ Each refusal increments the OpenTelemetry counter `workflow.queue.delivery.refus
 
 ### `WORKFLOW_MAX_EVENTS`
 
-- Default: `25000`
+- Default: `25000`\*
 
 Positive-integer event limit reported by the Local World and enforced by the runtime as `MAX_EVENTS_EXCEEDED`. Invalid or non-positive values fall back to the default.
 
@@ -147,7 +149,7 @@ The Local and Postgres Worlds also use it as the maximum number of events return
 
 The Vercel World receives its event limit from the service; this environment variable does not override that service-owned value. See [Vercel World limits](/worlds/vercel#per-run-limits).
 
-Runs started on the QuickJS engine with snapshotting enabled (see [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold)) are exempt from this limit on the Local and Vercel Worlds. See [max-events-exceeded](/docs/errors/max-events-exceeded).
+\* This limit is removed when using the [QuickJS runtime](/docs/advanced/quickjs-runtime) with snapshotting (see [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold)) on the Local and Vercel Worlds.
 
 ### `WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES`
 
@@ -640,9 +642,9 @@ Lowers the per-run event ceiling supplied by the World. A run whose event log re
 
 Clamp-down only: it never raises the World's limit, and it applies even when the World supplies none. With no World limit and no override, nothing is enforced.
 
-The Local and Vercel Worlds both supply a limit; the Local World defaults to 25,000 and is configurable with [`WORKFLOW_MAX_EVENTS`](/docs/configuration/worlds#workflow_max_events). The Vercel World's ceiling is documented under [Workflow run limits](https://vercel.com/docs/workflows/pricing#workflow-run-limits).
+The Local and Vercel Worlds both supply a limit; the Local World defaults to 25,000\* and is configurable with [`WORKFLOW_MAX_EVENTS`](/docs/configuration/worlds#workflow_max_events). The Vercel World's ceiling is documented under [Workflow run limits](https://vercel.com/docs/workflows/pricing#workflow-run-limits).
 
-QuickJS runs with snapshotting are exempt from the World's default limit, but this override still applies to them.
+\* This limit is removed when using the [QuickJS runtime](/docs/advanced/quickjs-runtime) with snapshotting, but this override still applies to those runs.
 
 ### `WORKFLOW_REPEATED_STEP_WARNING_THRESHOLD`
 

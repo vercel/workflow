@@ -63,7 +63,7 @@ The in-band fence refuses each overlap (logged as "keep being refused by the
 in-band fence"), so the run stays correct but slower: on a 4-core box,
 `hook-storm` took about 300s a run at spec 9 against 150s at spec 8, and the
 same two-run `step-storm` logged 60 refusals on world-local and none on
-world-postgres, whose named queue gates across processes.
+world-postgres, whose run delivery lease gates across processes.
 
 Scale is controlled entirely by `EVENT_LOG_RACE_REPRO_*` environment variables.
 Their defaults live only in [[packages/core/e2e/event-log-race-repro.test.ts|`event-log-race-repro.test.ts`]]; neither the CI

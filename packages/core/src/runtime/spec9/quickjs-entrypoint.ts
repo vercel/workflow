@@ -2112,8 +2112,15 @@ async function runQuickJSDelivery(
   let runAheadFailure: unknown;
   /** Set once a speculative write was displaced; the pass restarts. */
   let runAheadDisplaced: string | undefined;
-  /** The classifications under which speculative writes are in flight. */
-  const runAheadContexts = new Set<RunAheadContext>();
+  /**
+   * The classifications under which speculative writes are in flight, each
+   * with the count of its writes still in flight. A context leaves once its
+   * last write settled, so the hazard check and the next boundary read at
+   * most the depth's worth of them, not one per boundary the delivery ever
+   * ran ahead of (each holds every step run so far, so keeping them all
+   * makes a step's cost grow with the log).
+   */
+  const runAheadContexts = new Map<RunAheadContext, number>();
   /** Steps whose `step_started` is durable (see `mayStillWriteAfterHazard`). */
   const committedStarts = new Set<string>();
   /** What became of the start of each body a failed batch started. */
@@ -2189,6 +2196,7 @@ async function runQuickJSDelivery(
     failureStops: 0,
     hazardStops: 0,
     displaced: 0,
+    contextsMax: 0,
   };
   const recordRunAheadSpan = (): void => {
     if (runAheadDepth <= 0) return;
@@ -2200,6 +2208,7 @@ async function runQuickJSDelivery(
       'workflow.run_ahead.depth_cap_steps': runAheadStats.depthCap,
       'workflow.run_ahead.failure_stops': runAheadStats.failureStops,
       'workflow.run_ahead.hazard_stops': runAheadStats.hazardStops,
+      'workflow.run_ahead.contexts_max': runAheadStats.contextsMax,
       // Displaced speculative writes: repaired in place on the node engine,
       // a restart in place here.
       'workflow.run_ahead.repairs': runAheadStats.displaced,
@@ -2212,13 +2221,30 @@ async function runQuickJSDelivery(
       previousOnAccepted?.(event);
     };
   }
+  /**
+   * Whether only this delivery writes the events of step `id`: one it ran
+   * inline, or one a boundary with writes in flight counted as its own,
+   * until a retry moves the step to its own message. A context whose writes
+   * settled is no longer read: every step its boundary ran here is in
+   * `executedStepIds`, and one it counted as its own but never ran inline
+   * (it became a background step, say) has its events written out-of-band,
+   * which is what the hazard check reports.
+   */
+  const isSelfWrittenStep = (id: string): boolean => {
+    if (retriedInBackground.has(id)) return false;
+    if (executedStepIds.has(id)) return true;
+    for (const context of runAheadContexts.keys()) {
+      if (context.selfStepIds.has(id)) return true;
+    }
+    return false;
+  };
   /** Steps only this delivery writes the events of. */
   const selfWrittenStepIds = (): Set<string> => {
     const ids = new Set<string>();
     for (const id of executedStepIds) {
       if (!retriedInBackground.has(id)) ids.add(id);
     }
-    for (const context of runAheadContexts) {
+    for (const context of runAheadContexts.keys()) {
       for (const id of context.selfStepIds) {
         if (!retriedInBackground.has(id)) ids.add(id);
       }
@@ -2287,11 +2313,12 @@ async function runQuickJSDelivery(
     if (hazardEventIds.has(event.eventId)) return;
     const slot = eventIdToSlot(event.eventId);
     if (slot === null || slot > Math.max(...placedBySlot.keys())) return;
-    const sensitiveHookIds = new Set<string>();
-    for (const context of runAheadContexts) {
-      for (const id of context.sensitiveHookIds) sensitiveHookIds.add(id);
-    }
-    const selfStepIds = selfWrittenStepIds();
+    const contexts = [...runAheadContexts.keys()];
+    const sensitiveHookIds = {
+      has: (id: string) =>
+        contexts.some((context) => context.sensitiveHookIds.has(id)),
+    };
+    const selfStepIds = { has: isSelfWrittenStep };
     const reason = runAheadHazard(
       event,
       { sensitiveHookIds, selfStepIds },
@@ -2299,7 +2326,7 @@ async function runQuickJSDelivery(
         isOwnOrKnownEvent(below) ||
         (below.eventType.startsWith('step_') &&
           below.correlationId !== undefined &&
-          selfStepIds.has(below.correlationId))
+          isSelfWrittenStep(below.correlationId))
     );
     if (!reason) return;
     hazardEventIds.add(event.eventId);
@@ -2395,13 +2422,31 @@ async function runQuickJSDelivery(
       displaced ?? 'a speculative write was displaced'
     );
   };
-  const noteRunAheadContext = (context: RunAheadContext): void => {
-    runAheadContexts.add(context);
+  /**
+   * Records that a speculative write is in flight under `context`. Returns
+   * its release, called once the write settled (after its own commit checks
+   * ran).
+   */
+  const noteRunAheadContext = (context: RunAheadContext): (() => void) => {
+    runAheadContexts.set(context, (runAheadContexts.get(context) ?? 0) + 1);
+    runAheadStats.contextsMax = Math.max(
+      runAheadStats.contextsMax,
+      runAheadContexts.size
+    );
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (runAheadContexts.get(context) ?? 0) - 1;
+      if (left > 0) runAheadContexts.set(context, left);
+      else runAheadContexts.delete(context);
+    };
   };
   /** Tracks a speculative write until it settles. */
   const trackSpeculation = (
     events: readonly Event[],
-    commit: Promise<unknown>
+    commit: Promise<unknown>,
+    release: () => void
   ): void => {
     const placed = events.flatMap((event) => {
       const slot = eventIdToSlot(event.eventId);
@@ -2411,11 +2456,12 @@ async function runQuickJSDelivery(
     const settled = commit.then(
       () => {
         for (const slot of slots) speculationsBySlot.delete(slot);
-        if (speculationsBySlot.size === 0) runAheadContexts.clear();
+        release();
         notifyProgress();
       },
       (error: unknown) => {
         for (const slot of slots) speculationsBySlot.delete(slot);
+        release();
         if (runAheadFailure === undefined) {
           runAheadStats.failureStops++;
           recordRunAheadSpan();
@@ -2469,7 +2515,7 @@ async function runQuickJSDelivery(
     const mark = consumedThroughNow();
     placedBySlot.set(slot, placed);
     aheadSlots.add(slot);
-    noteRunAheadContext(context);
+    const release = noteRunAheadContext(context);
     const commit = writer.createAhead(
       data,
       {
@@ -2502,7 +2548,7 @@ async function runQuickJSDelivery(
         confirmPlaced(committed, placed);
       }
     );
-    trackSpeculation([placed], commit);
+    trackSpeculation([placed], commit, release);
     return { event: placed };
   };
   /**
@@ -2541,7 +2587,7 @@ async function runQuickJSDelivery(
       placedBySlot.set(first + index, event);
       aheadSlots.add(first + index);
     });
-    noteRunAheadContext(context);
+    const release = noteRunAheadContext(context);
     const postSentAtMs = Date.now();
     // The steps whose start the World answered this batch with, once it
     // answered at all.
@@ -2604,7 +2650,7 @@ async function runQuickJSDelivery(
         if (refusal) throw refusal;
       }
     );
-    trackSpeculation(placed, commit);
+    trackSpeculation(placed, commit, release);
     // Each body of the batch is handed a start that has not committed, so
     // the executor settles no write of its own. Say per body that enters
     // user code what became of its start.
