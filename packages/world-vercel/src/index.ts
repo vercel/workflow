@@ -46,9 +46,13 @@ export function createWorld(config?: APIConfig): World {
     config?.projectConfig?.projectId || process.env.VERCEL_PROJECT_ID;
   // Read once: the runtime validates this declaration, and `run_started`
   // attests the same value (see `APIConfig.mintedSpecVersion`). The backend
-  // fences in-band writes (`capabilities.inBandFence` below), so
-  // `WORKFLOW_SPEC_VERSION=9` creates spec 9 runs; spec 8 otherwise.
-  const specVersion = mintedSpecVersion(process.env, { inBandFence: true });
+  // fences in-band writes (`capabilities.inBandFence` below) and reserves
+  // rate limit slots (`capabilities.rateLimits`), so new runs are spec 10 by
+  // default; `WORKFLOW_SPEC_VERSION=8` keeps them on spec 8.
+  const specVersion = mintedSpecVersion(process.env, {
+    inBandFence: true,
+    rateLimits: true,
+  });
   config = { ...config, mintedSpecVersion: specVersion };
 
   return {
@@ -64,7 +68,7 @@ export function createWorld(config?: APIConfig): World {
     specVersion,
     capabilities: {
       hookRetention: { active: true },
-      // `start({ experimental_hook })` admission. Only used when a caller passes `experimental_hook` to
+      // `start({ hook })` admission. Only used when a caller passes `hook` to
       // `start()`. See `start-hook.ts` in @workflow/world for the contract the
       // server implements.
       atomicStartHook: { active: true },
@@ -101,6 +105,27 @@ export function createWorld(config?: APIConfig): World {
       // carry the counters. Single-orchestrator runs (spec >= 9) always list
       // one, which the runtime requires.
       inBandFence: true,
+      // The backend stores an in-band write's `consumedThrough` with its
+      // event and returns it on every read, so a replay consumes the log in
+      // the order the live run did. The runtime checks each answer: against
+      // a backend that drops the field it stops the delivery once and stays
+      // off for the process (`isRunAheadLiveOrderDisabledFor`).
+      consumedThrough: true,
+      // The backend refuses every item of an in-band batch behind an
+      // outcome it refused, so a step's start never commits above the
+      // missing outcome it was decided from.
+      batchOutcomeBarrier: true,
+      // `experimental_rateLimit()`: the backend reserves each call's slot
+      // when the call's in-band `rate_created` is written, and commits the
+      // decision in its place. It refuses rate events on runs below spec 10,
+      // and any it cannot decide, so no call is recorded without a
+      // reservation.
+      rateLimits: true,
+      // world-vercel's batch decides a rate event on a spec 10 run as the
+      // single write does, so the in-band writer sends rate limit calls made
+      // at once in one batch, and a call's write beside the step outcome
+      // before it.
+      rateEventsInBatch: true,
       // The server implements the takeover protocol behind
       // `createHook({ experimental_force: true })`. Static rather than
       // attested per lookup,
@@ -125,14 +150,7 @@ export function createWorld(config?: APIConfig): World {
     getRuntimeDeadline: getDeadline,
     ...createQueue(config),
     ...createStorage(config),
-    // Analytics list reads are served from an eventually-ingested store.
-    // Tooling that needs read-your-writes listings immediately after a
-    // write (e.g. deterministic e2e assertions) can force the CLI/world
-    // list paths back onto primary storage by disabling the namespace.
-    analytics:
-      process.env.WORKFLOW_DISABLE_ANALYTICS_READS === '1'
-        ? undefined
-        : createAnalytics(config),
+    analytics: createAnalytics(config),
     ...instrumentObject('world.streams', createStreamer(config)),
     createRunId,
     regionForRunId,
@@ -149,7 +167,8 @@ export function createWorld(config?: APIConfig): World {
       projectId,
       config?.projectConfig?.teamId,
       config?.token,
-      config?.dispatcher
+      config?.dispatcher,
+      config?.vercelApiUrl
     ),
     resolveLatestDeploymentId: createResolveLatestDeploymentId(config),
     telemetry: { recordStepExecution },

@@ -11,7 +11,10 @@ import { getWorldLazy } from './get-world-lazy.js';
 import { Run } from './run.js';
 import { cancelRun, cancelRuns } from './runs.js';
 
-vi.mock('../version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('../version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 vi.mock('./get-world-lazy.js', () => ({ getWorldLazy: vi.fn() }));
 vi.mock('./child-run-completion-notify.js', () => ({
   notifyParentOfRunCompletion: vi.fn().mockResolvedValue(undefined),

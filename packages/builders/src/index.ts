@@ -1,5 +1,8 @@
 export type { WorkflowManifest } from './apply-swc-transform.js';
-export { applySwcTransform } from './apply-swc-transform.js';
+export {
+  applySwcTransform,
+  getCachedDecoratorOptions,
+} from './apply-swc-transform.js';
 export { BaseBuilder } from './base-builder.js';
 export { createBuildQueue } from './build-queue.js';
 export {
@@ -57,6 +60,12 @@ export {
   type WorkflowAfterTransformHook,
   type WorkflowTransformResult,
 } from './swc-esbuild-plugin.js';
+export {
+  SWC_PLUGIN_BUILDS,
+  type SwcPluginBuild,
+  swcPluginBuildFor,
+  swcPluginSpecifierFor,
+} from './swc-plugin-build.js';
 export {
   detectWorkflowPatterns,
   generatedWorkflowPathPattern,

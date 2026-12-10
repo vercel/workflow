@@ -1,6 +1,7 @@
 import { globalSingleton } from '@workflow/utils';
 import { envNumber } from '@workflow/world';
 import { runtimeLogger } from '../logger.js';
+import { recordsWorkflowVm } from './vm-mode.js';
 
 // Maximum number of queue delivery attempts before the handler gives up and
 // gracefully fails the run/step. This must be bounded under the VQS message
@@ -178,6 +179,24 @@ export function getReplayTimeoutMaxRetries(): number {
 export const MAX_RUN_AHEAD_RESTARTS = 1;
 
 /**
+ * How long after its first failed attempt a spec 9 in-band write that failed
+ * with a retryable World error of unknown outcome (a 5xx, a transport error
+ * or timeout) is sent again in-process, with the same fence count. The writer's queue
+ * holds every later write behind it meanwhile, and the delivery drains that
+ * queue before it decides anything more (see `InBandWriter`). Never past the
+ * invocation's deadline, less the inline step margin.
+ */
+export const IN_BAND_WRITE_RESEND_WINDOW_MS = 60_000;
+
+/**
+ * Backoff between the attempts of an in-band write that is being sent again
+ * ({@link IN_BAND_WRITE_RESEND_WINDOW_MS}): doubling from the first value up
+ * to the second, or the World's `retryAfter` when that is longer.
+ */
+export const IN_BAND_WRITE_RESEND_BASE_DELAY_MS = 250;
+export const IN_BAND_WRITE_RESEND_MAX_DELAY_MS = 4_000;
+
+/**
  * Default maximum number of steps the owned-inline path runs inline (in
  * parallel) per suspension. The rest are queued to background handlers. Each
  * inline step is created lazily (its `step_created` is folded into the
@@ -189,6 +208,15 @@ export const MAX_RUN_AHEAD_RESTARTS = 1;
  * `MIN_MAX_INLINE_STEPS`..`MAX_MAX_INLINE_STEPS`).
  */
 export const MAX_INLINE_STEPS = 3;
+
+/**
+ * How many wait timers a delivery sends at once (see `sendWaitTimers` in
+ * `spec9/delivery.ts`). Sent one after another, a run with many open waits
+ * (rate limit calls made at once each have one) waited a queue round trip per
+ * timer; unbounded, a thousand open waits would be a thousand publishes in
+ * flight from one invocation.
+ */
+export const WAIT_TIMER_SEND_CONCURRENCY = 16;
 
 /** Lower bound for the inline-steps env override (0 = every step is enqueued). */
 export const MIN_MAX_INLINE_STEPS = 0;
@@ -374,6 +402,37 @@ export function isTurboEnabled(): boolean {
   return !(raw === '0' || raw.toLowerCase() === 'false');
 }
 
+/**
+ * The oldest a spec 9 run's first orchestrator message may be, measured from
+ * when the queue first enqueued it, for its delivery to take the turbo path.
+ *
+ * Turbo assumes nothing of the run has executed yet. The queue's delivery
+ * count cannot prove that: a platform that re-runs an invocation which
+ * crashed (an out-of-memory kill, for one) re-sends the same request, so the
+ * replay carries the same message with delivery count 1, while the crashed
+ * invocation may have run the run for minutes. A first delivery normally
+ * arrives within a few seconds of `start()` (99.99% under 6s on Vercel), so a
+ * message older than this is treated as a possible replay and loads the log.
+ * A replay younger than this still reaches turbo; its `run_started` conflict
+ * then restarts the delivery on the normal path.
+ */
+export const TURBO_FIRST_DELIVERY_MAX_AGE_MS = 15_000;
+
+/**
+ * Whether a first delivery's message is young enough for turbo (see
+ * {@link TURBO_FIRST_DELIVERY_MAX_AGE_MS}). A queue that does not report when
+ * it enqueued the message admits it, as before.
+ */
+export function isTurboFirstDeliveryAgeAdmitted(
+  createdAt: Date | undefined,
+  now: number = Date.now()
+): boolean {
+  if (createdAt === undefined) return true;
+  const enqueuedAt = createdAt.getTime();
+  if (Number.isNaN(enqueuedAt)) return true;
+  return now - enqueuedAt <= TURBO_FIRST_DELIVERY_MAX_AGE_MS;
+}
+
 /** Environment variable that opts a deployment into dynamic workflows. */
 export const DYNAMIC_WORKFLOWS_ENV = 'WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS';
 
@@ -431,6 +490,80 @@ export function getDeploymentMismatchMaxRetries(): number {
   );
 }
 
+/**
+ * The key of a run's `executionContext` that records whether the run allows
+ * speculative decisions: stamped by `start()` from its
+ * `allowSpeculativeDecisions` option, or from
+ * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS` on the process that starts the run.
+ */
+export const SPECULATIVE_DECISIONS_CONTEXT_KEY = 'allowSpeculativeDecisions';
+
+/**
+ * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`: `1` or `true` allows speculative
+ * decisions, `0` or `false` forbids them, anything else says nothing.
+ */
+export function getSpeculativeDecisionsEnv(): boolean | undefined {
+  const raw = process.env.WORKFLOW_ALLOW_SPECULATIVE_DECISIONS;
+  if (raw === '1' || raw === 'true') return true;
+  if (raw === '0' || raw === 'false') return false;
+  return undefined;
+}
+
+/**
+ * Whether a run allows speculative decisions: the orchestrator keeps
+ * deciding and starting steps ahead of its event writes while another
+ * writer could append an event that changes the workflow's path (a payload
+ * for an awaited hook, an `AbortController` receipt, a background step's
+ * outcome) and while a sleep is about to come due.
+ *
+ * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS=0` on the process that runs the
+ * workflow turns it off for every run. Otherwise the run's own stamp
+ * decides ({@link SPECULATIVE_DECISIONS_CONTEXT_KEY}), and a run without one
+ * follows the variable on the process that runs it.
+ *
+ * Only a run that records its engine makes them
+ * ({@link recordsWorkflowVm}; `start()` records it on every run it stamps
+ * as allowing them). The two engines read the workflow clock by different
+ * rules, and a log written with marks orders events in a way that makes
+ * the readings differ, so a workflow whose path depends on `Date.now()`
+ * replays such a log correctly only on the engine that wrote it. A run
+ * with no recorded engine could change engines between deliveries.
+ *
+ * It takes effect on a World that stores `consumedThrough`
+ * (`WorldCapabilities.consumedThrough`): each run-ahead write then records
+ * how far the orchestrator's log reached, and a replay consumes another
+ * writer's event where the live run did (`spec9/consumption-order.ts`).
+ * Logs already written with marks replay by them whatever this says.
+ */
+export function allowsSpeculativeDecisions(
+  executionContext: Record<string, unknown> | undefined
+): boolean {
+  const env = getSpeculativeDecisionsEnv();
+  if (env === false) return false;
+  if (!recordsWorkflowVm(executionContext)) return false;
+  const stamp = executionContext?.[SPECULATIVE_DECISIONS_CONTEXT_KEY];
+  if (typeof stamp === 'boolean') return stamp;
+  return env === true;
+}
+
+/**
+ * Whether no delivery of the run can make speculative decisions, whatever
+ * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS` says where one runs
+ * ({@link allowsSpeculativeDecisions}): the run was started with them off,
+ * or it records no engine. The log of such a run never holds a
+ * `consumedThrough` mark.
+ *
+ * A run that records an engine and no setting of its own is not one of
+ * them: it follows the variable on the process that runs it, and that can
+ * differ from one delivery to the next.
+ */
+export function neverAllowsSpeculativeDecisions(
+  executionContext: Record<string, unknown> | undefined
+): boolean {
+  if (!recordsWorkflowVm(executionContext)) return true;
+  return executionContext?.[SPECULATIVE_DECISIONS_CONTEXT_KEY] === false;
+}
+
 /** Default {@link getRunAheadDepth}. */
 export const RUN_AHEAD_DEPTH = 10;
 /** Upper bound of {@link getRunAheadDepth}. */
@@ -455,10 +588,11 @@ export function getRunAheadDepth(): number {
 }
 
 /**
- * Allowance added to the invocation's inline window when deciding whether
- * an open wait can come due while the orchestrator is still deciding. A wait
- * due within the window plus this allowance makes a run-ahead boundary drain
- * instead.
+ * Allowance added when deciding whether an open wait can come due while the
+ * orchestrator is still deciding. Spec 9 run-ahead adds it to now, capped at
+ * the invocation's inline deadline (`getRunAheadWaitWindowEndMs`); spec 8's
+ * inline scheduling adds it to the end of the inline window. A wait due by
+ * then makes the boundary drain instead.
  *
  * It covers clocks that are not this process's (the host that delivers a
  * timer, and an early timer delivery) and the last boundary of a window
@@ -469,6 +603,14 @@ export function getRunAheadDepth(): number {
  * single-orchestrator run it does so by naming them on an orchestrator
  * message, and the orchestrator writes `wait_completed` in-band. An open wait
  * is therefore only path-changing through its own timer.
+ *
+ * For spec 9 run-ahead the window decides cost, not correctness. Only an
+ * orchestrator writes `wait_completed`, in-band: a wait that comes due while
+ * this delivery runs ahead is completed by it at the top of a later pass,
+ * after the writes in flight, or by its timer's delivery, which the in-band
+ * fence orders against this one (one of them is refused and redelivered).
+ * Draining near a due wait avoids that redelivery and completes the wait on
+ * time.
  */
 export const OPEN_WAIT_CLOCK_SKEW_MS = 30_000;
 
@@ -484,6 +626,32 @@ export function getOpenWaitClockSkewMs(): number {
     {
       integer: true,
     }
+  );
+}
+
+/**
+ * The smallest allowance run-ahead's wait check uses, whatever
+ * `WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS` says: a few round trips, so a wait about
+ * to come due drains the boundary instead of costing a fenced redelivery or
+ * completing a pass late. Correctness does not depend on
+ * it (see {@link OPEN_WAIT_CLOCK_SKEW_MS}).
+ */
+export const MIN_RUN_AHEAD_WAIT_ALLOWANCE_MS = 1_000;
+
+/**
+ * Where run-ahead's wait check ends: an open wait whose `resumeAt` is at or
+ * before this makes a boundary path-changing. It is now plus the allowance
+ * (`WORKFLOW_OPEN_WAIT_CLOCK_SKEW_MS`, at least
+ * {@link MIN_RUN_AHEAD_WAIT_ALLOWANCE_MS}), capped at the inline deadline plus
+ * that allowance.
+ */
+export function getRunAheadWaitWindowEndMs(
+  nowMs: number,
+  inlineDeadlineMs: number
+): number {
+  return (
+    Math.min(nowMs, inlineDeadlineMs) +
+    Math.max(getOpenWaitClockSkewMs(), MIN_RUN_AHEAD_WAIT_ALLOWANCE_MS)
   );
 }
 
