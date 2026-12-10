@@ -16,7 +16,12 @@ import type { Hook, HookOptions, SystemHookOptions } from '../create-hook.js';
 import { EventConsumerResult } from '../events-consumer.js';
 import { webhookLogger } from '../logger.js';
 import {
+  minRetentionOptionName,
+  resolveMinRetention,
+} from '../min-retention-option.js';
+import {
   awaitEarlierDeliveries,
+  type DeliveryBarrier,
   registerDeliveryBarrier,
   scheduleWorkflowSuspension,
   type WorkflowOrchestratorContext,
@@ -74,7 +79,7 @@ function createConflictingRun(
  * options only a write could apply. Shared with the QuickJS guest's message.
  */
 export function startHookOptionsError(rejected: readonly string[]): string {
-  return `\`createHook()\` was called with this run's start token and ${rejected.map((name) => `\`${name}\``).join(', ')}, but the start Hook was already created by \`start()\`, so they cannot apply. Set \`metadata\` and \`experimental_minRetention\` on \`start(workflow, args, { experimental_hook })\` instead; \`isWebhook\` and \`experimental_force\` are not available for a start Hook.`;
+  return `\`createHook()\` was called with this run's start token and ${rejected.map((name) => `\`${name}\``).join(', ')}, but the start Hook was already created by \`start()\`, so they cannot apply. Set \`metadata\` and \`minRetention\` on \`start(workflow, args, { hook })\` instead; \`isWebhook\` and \`experimental_force\` are not available for a start Hook.`;
 }
 
 /**
@@ -98,7 +103,7 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       );
     }
 
-    // The run's start Hook (`start(workflow, args, { experimental_hook })`) was created by
+    // The run's start Hook (`start(workflow, args, { hook })`) was created by
     // the run's admission, so the first `createHook` with its token opens that
     // Hook instead of creating one: no `hook_created`, no suspension. Whether
     // this call binds depends only on the token and on earlier calls in the
@@ -115,6 +120,7 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       // take effect. They belong on the `start()` that created it.
       const rejected = [
         options.metadata !== undefined && 'metadata',
+        options.minRetention !== undefined && 'minRetention',
         options.experimental_minRetention !== undefined &&
           'experimental_minRetention',
         options.isWebhook === true && 'isWebhook',
@@ -125,21 +131,21 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       }
     }
 
-    if (
-      options.isWebhook === true &&
-      options.experimental_minRetention !== undefined
-    ) {
+    const minRetention = resolveMinRetention(options, 'createHook()');
+    const minRetentionName = minRetentionOptionName(options);
+
+    if (options.isWebhook === true && minRetention !== undefined) {
       throw new Error(
-        'Webhook hooks do not support `experimental_minRetention`. Use a non-webhook `createHook()` with `resumeHook()`.'
+        `Webhook hooks do not support \`${minRetentionName}\`. Use a non-webhook \`createHook()\` with \`resumeHook()\`.`
       );
     }
 
     if (
-      options.experimental_minRetention !== undefined &&
+      minRetention !== undefined &&
       ctx.worldCapabilities?.hookRetention?.active !== true
     ) {
       throw new FatalError(
-        'The configured World does not support `experimental_minRetention` for Hooks.'
+        `The configured World does not support \`${minRetentionName}\` for Hooks.`
       );
     }
 
@@ -179,9 +185,9 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
     const token = options.token ?? ctx.generateNanoid();
     const tokenRetentionUntil = bindsStartHook
       ? startHook.tokenRetentionUntil
-      : options.experimental_minRetention === undefined
+      : minRetention === undefined
         ? undefined
-        : parseDurationToDate(options.experimental_minRetention);
+        : parseDurationToDate(minRetention);
 
     // Add hook creation to invocations queue (using Map for O(1) operations)
     const isWebhook = options.isWebhook ?? false;
@@ -268,6 +274,14 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
     // the log's `hook_disposed` names it. Payloads received before the
     // takeover are still delivered; every await after them rejects with this.
     let forceClaimedErrorRef: HookForceClaimedError | null = null;
+    // Settles once the takeover's rejection has been delivered in log order.
+    // An await made after the takeover was consumed rejects behind it, so it
+    // cannot overtake an earlier step result either.
+    let forceClaimDelivered: Promise<void> = Promise.resolve();
+    // The takeover's delivery barrier. Registered unarmed when nothing awaits
+    // the hook yet, and armed by the first await after it, like a buffered
+    // payload's: an unawaited takeover must not hold back later step results.
+    let forceClaimBarrier: DeliveryBarrier | undefined;
     // The conflicting run handle, shared by every `getConflict` await so
     // repeated awaits observe the same instance deterministically.
     let conflictRunRef: Run<unknown> | null = null;
@@ -669,12 +683,39 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
           pending = undefined;
           const pendingGetConflictPromises = getConflictPromises.slice();
           getConflictPromises.length = 0;
-          ctx.promiseQueue = ctx.promiseQueue.then(() => {
-            pendingPayload?.reject(error);
-            for (const resolver of pendingGetConflictPromises) {
-              resolver.resolve(null);
-            }
+          // The rejection decides branches (a race against a step, a
+          // try/catch around the await), so order it by log position like a
+          // payload delivery: behind every earlier step/wait/hook delivery.
+          // Without this, an earlier step_completed whose resolve is deferred
+          // off the queue can be overtaken on a cold replay, and the replay
+          // takes a different branch than the run that wrote the log.
+          //
+          // `deliveredAt: null`: a takeover has never moved the workflow
+          // clock, and recorded histories may branch on `Date.now()`.
+          const eventIndex = ctx.eventsConsumer.eventIndex;
+          const barrier = registerDeliveryBarrier(ctx, eventIndex, 'hook', {
+            armed:
+              pendingPayload !== undefined ||
+              pendingGetConflictPromises.length > 0,
+            deliveredAt: null,
           });
+          forceClaimBarrier = barrier;
+          const earlierDelivered = awaitEarlierDeliveries(
+            ctx,
+            eventIndex,
+            'hook'
+          );
+          // Never await the gate inside promiseQueue: earlier deliveries need
+          // that queue to drain in order to finish (see deliverRegistration).
+          forceClaimDelivered = ctx.promiseQueue
+            .then(() => earlierDelivered)
+            .then(() => {
+              barrier.markDelivered();
+              pendingPayload?.reject(error);
+              for (const resolver of pendingGetConflictPromises) {
+                resolver.resolve(null);
+              }
+            });
           webhookLogger.debug('Hook force-claimed by another run', {
             correlationId,
             token,
@@ -738,9 +779,11 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
       // takeover. With none left, nothing can ever arrive for this hook again.
       if (forceClaimedErrorRef) {
         const error = forceClaimedErrorRef;
+        forceClaimBarrier?.arm();
+        const delivered = forceClaimDelivered;
         const resolvers = withResolvers<T>();
         ctx.promiseQueue = ctx.promiseQueue.then(() => {
-          resolvers.reject(error);
+          void delivered.then(() => resolvers.reject(error));
         });
         return resolvers.promise;
       }

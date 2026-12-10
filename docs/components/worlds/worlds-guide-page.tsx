@@ -20,6 +20,22 @@ const VERSION_PREFIXES = {
   v4: '/v4',
 } as const;
 
+/**
+ * Slugs of the top-level guide pages in a version's worlds content, such as
+ * `building-a-world`. Every page there that isn't a World's own page in
+ * `worlds-manifest.json` is a guide.
+ */
+export function getWorldsGuideSlugs(
+  version: DocsVersionId,
+  worldIds: readonly string[]
+): string[] {
+  return VERSION_SOURCES[version]
+    .getPages()
+    .filter((page) => page.slugs.length === 1)
+    .map((page) => page.slugs[0])
+    .filter((slug) => !worldIds.includes(slug));
+}
+
 export async function generateWorldsGuideMetadata(
   slug: string,
   version: DocsVersionId

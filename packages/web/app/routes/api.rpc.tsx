@@ -8,6 +8,12 @@
 
 import { decode, encode } from 'cbor-x';
 import {
+  isRpcMethod,
+  redactForAccess,
+  rpcAccessError,
+  rpcAuditLine,
+} from '~/lib/rpc-access';
+import {
   bulkCancelRuns,
   cancelRun,
   fetchEvent,
@@ -77,7 +83,7 @@ function cborResponse(data: unknown, status = 200): Response {
   });
 }
 
-export async function action({ request }: Route.ActionArgs) {
+export async function action({ request, context }: Route.ActionArgs) {
   // Decode request body — accept both CBOR and JSON
   let body: { method: string; params: any };
   const contentType = request.headers.get('content-type') || '';
@@ -98,21 +104,38 @@ export async function action({ request }: Route.ActionArgs) {
     );
   }
 
-  const { method, params } = body;
+  const { method, params } = body ?? {};
 
-  if (!method || !(method in handlers)) {
+  // An own key of `handlers`, as a string: anything else (an array that
+  // coerces to a method name, an inherited key such as `constructor`) would
+  // reach a handler without the access check below seeing the same name.
+  if (!isRpcMethod(method, handlers)) {
     return cborResponse(
       {
         success: false,
-        error: { message: `Unknown method: ${method}`, layer: 'server' },
+        error: {
+          message: `Unknown method: ${String(method).slice(0, 100)}`,
+          layer: 'server',
+        },
       },
       400
     );
   }
 
+  // `auth` is set by the authentication layer in front of the UI (auth.js).
+  const accessError = rpcAccessError(method, context?.auth);
+  if (accessError) {
+    return cborResponse(
+      { success: false, error: { message: accessError, layer: 'server' } },
+      403
+    );
+  }
+  const audit = rpcAuditLine(method, params, context?.auth);
+  if (audit) console.info(audit);
+
   try {
     const result = await handlers[method as RpcMethod](params ?? {});
-    return cborResponse(result);
+    return cborResponse(redactForAccess(result, context?.auth));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return cborResponse(

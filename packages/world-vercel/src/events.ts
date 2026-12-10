@@ -735,9 +735,25 @@ export async function createWorkflowRunEventBatch(
       { status: 400 }
     );
   }
-  const inputs = events.map(
-    ({ event, occurredAt, computeInstanceId, stepCreatedAt }) => {
-      const { payload, meta } = splitEventDataForV4(event);
+  const frames = events.map((request) => ({
+    request,
+    ...splitEventDataForV4(request.event),
+  }));
+  // The backend stores a frame's payload under the run's workflow name, and
+  // for a batch it takes that name from the frames alone, read in order: it
+  // refuses a payload frame (400 `v4-missing-workflow-name`) unless that
+  // frame or one before it names the workflow. A batch is one run's, so a
+  // payload frame that does not name the workflow takes the name of any frame
+  // that does, and the batch is accepted whatever order its events are in.
+  const batchWorkflowName = frames.find(
+    ({ meta }) => meta.workflowName !== undefined
+  )?.meta.workflowName;
+  const inputs = frames.map(
+    ({
+      request: { event, occurredAt, computeInstanceId, stepCreatedAt },
+      payload,
+      meta,
+    }) => {
       return {
         runId,
         eventType: event.eventType,
@@ -770,6 +786,11 @@ export async function createWorkflowRunEventBatch(
           : {}),
         payload,
         ...meta,
+        ...(payload !== undefined &&
+        meta.workflowName === undefined &&
+        batchWorkflowName !== undefined
+          ? { workflowName: batchWorkflowName }
+          : {}),
         // The batch is one fenced allocation: the backend requires every frame
         // to carry the same fence. Spread after `meta` so nothing derived from
         // the event data can override it.
@@ -997,7 +1018,7 @@ async function createWorkflowRunEventInner(
   if (data.eventType === 'run_created') {
     const validationError = validateWorkflowRunIdTimestamp(id);
     if (validationError) {
-      // A `start({ experimental_hook })` candidate gets the answer the backend gives it
+      // A `start({ hook })` candidate gets the answer the backend gives it
       // (a permanent admission rejection), so its queued copy stops retrying.
       if ((data.eventData as { startHook?: unknown }).startHook) {
         throw new WorkflowWorldError(validationError, {
@@ -1230,7 +1251,7 @@ function reconstructRunFromReplayEvents(events: Event[]) {
       input: runCreated.eventData.input,
       attributes,
       encryptionPublicKey: runCreated.eventData.encryptionPublicKey,
-      // The start Hook echo (`start({ experimental_hook })`): the backend keeps it on
+      // The start Hook echo (`start({ hook })`): the backend keeps it on
       // `run_created`, without its metadata.
       ...(runCreated.eventData.startHook
         ? { startHook: runCreated.eventData.startHook }
