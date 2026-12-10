@@ -99,7 +99,7 @@ describe('runQuickJSWorkflow', () => {
         async function workflow() {
           var hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
             token: "retained",
-            experimental_minRetention: 60000,
+            minRetention: 60000,
           });
           await hook.getConflict();
         }
@@ -122,13 +122,66 @@ describe('runQuickJSWorkflow', () => {
     );
   });
 
+  it('accepts the deprecated experimental_minRetention alias', async () => {
+    const result = await runQuickJSWorkflow({
+      workflowCode: `
+        async function workflow() {
+          var hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
+            token: "retained-alias",
+            experimental_minRetention: 60000,
+          });
+          await hook.getConflict();
+        }
+        workflow.workflowId = "workflow//test//workflow";
+        globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+      `,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: makeRun(),
+      worldCapabilities: { hookRetention: { active: true } },
+      events: [],
+    });
+
+    expect(result.suspended?.pendingOperations).toContainEqual(
+      expect.objectContaining({
+        type: 'hook',
+        token: 'retained-alias',
+        tokenRetentionUntil:
+          new Date('2025-01-01T00:00:00Z').getTime() + 60_000,
+      })
+    );
+  });
+
+  it('rejects both retention names when they disagree', async () => {
+    const result = await runQuickJSWorkflow({
+      workflowCode: `
+        async function workflow() {
+          globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
+            token: "retained-both",
+            minRetention: 60000,
+            experimental_minRetention: 1000,
+          });
+        }
+        workflow.workflowId = "workflow//test//workflow";
+        globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+      `,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: makeRun(),
+      worldCapabilities: { hookRetention: { active: true } },
+      events: [],
+    });
+
+    expect(result.failed?.message).toBe(
+      '`createHook()` was called with both `minRetention` and `experimental_minRetention` set to different values. `experimental_minRetention` is a deprecated alias for `minRetention`; pass only `minRetention`.'
+    );
+  });
+
   it('rejects unsupported Hook retention inside the workflow', async () => {
     const result = await runQuickJSWorkflow({
       workflowCode: `
         async function workflow() {
           try {
             globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
-              experimental_minRetention: 60000,
+              minRetention: 60000,
             });
             return "registered";
           } catch (error) {
@@ -160,7 +213,7 @@ describe('runQuickJSWorkflow', () => {
         async function workflow() {
           var hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
             token: "retained-datelike",
-            experimental_minRetention: { getTime: function() { return 1234567890; } },
+            minRetention: { getTime: function() { return 1234567890; } },
           });
           await hook.getConflict();
         }
@@ -188,7 +241,7 @@ describe('runQuickJSWorkflow', () => {
         async function workflow() {
           globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
             isWebhook: true,
-            experimental_minRetention: 60000,
+            minRetention: 60000,
           });
         }
         workflow.workflowId = "workflow//test//workflow";
@@ -200,7 +253,7 @@ describe('runQuickJSWorkflow', () => {
     });
 
     expect(result.failed?.message).toBe(
-      'Webhook hooks do not support `experimental_minRetention`. Use a non-webhook `createHook()` with `resumeHook()`.'
+      'Webhook hooks do not support `minRetention`. Use a non-webhook `createHook()` with `resumeHook()`.'
     );
   });
 
@@ -1333,14 +1386,16 @@ describe('hook_conflict on a forced hook', () => {
     expect(out.conflict).toEqual({ name: 'FatalError', fatal: true });
   });
 
-  it('stays an ordinary HookConflictError when the World declined on purpose (forceRefusedReason)', async () => {
+  it.each([
+    'victim-spec-version',
+  ] as const)('stays an ordinary HookConflictError when the World declined on purpose (%s)', async (forceRefusedReason) => {
     // The run holding the token predates involuntary disposal, so the World
     // would not take it: the caller gets
     // the everyday conflict and the owning run's handle, exactly as without
     // `experimental_force`.
     const out = await runWithConflict({
       conflictingRunId: 'wrun_legacy_victim',
-      forceRefusedReason: 'victim-spec-version',
+      forceRefusedReason,
     });
     expect(out.awaited).toEqual({
       name: 'HookConflictError',
@@ -1487,6 +1542,24 @@ describe('global surface parity', () => {
     const value = unwrapResult(result.completed!.result) as any;
     expect(value.threw).toBe(true);
     expect(value.message).toContain('step function');
+  });
+
+  it.each([
+    ['getReader()', 'res.body.getReader();'],
+    ['for await', 'for await (const _ of res.body) {}'],
+  ])('reading response.body with %s throws', async (_label, read) => {
+    const result = await runToCompletion(`
+      const res = new Response("Hello, world!");
+      try {
+        ${read}
+        return { threw: false };
+      } catch (e) {
+        return { threw: true, message: e.message };
+      }
+    `);
+    const value = unwrapResult(result.completed!.result) as any;
+    expect(value.threw).toBe(true);
+    expect(value.message).toContain('not available inside a workflow function');
   });
 
   it('process.env is present (frozen copy, matching the node engine)', async () => {

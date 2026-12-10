@@ -237,6 +237,11 @@ export const HttpResponseStatusCode = SemanticConvention<number>(
   'http.response.status_code'
 );
 
+/** Resends of one HTTP request (standard OTEL: http.request.resend_count) */
+export const HttpRequestResendCount = SemanticConvention<number>(
+  'http.request.resend_count'
+);
+
 /** Error type when request fails (standard OTEL: error.type) */
 export const ErrorType = SemanticConvention<string>('error.type');
 
@@ -305,6 +310,20 @@ export const WorkflowStreamStartIndex = SemanticConvention<number>(
 export const WorkflowEventsTransport = SemanticConvention<'http' | 'ws'>(
   'workflow.events.transport'
 );
+
+/**
+ * Why an event write that tried the run's events socket went over HTTP
+ * instead (workflow.events.transport_fallback), on its `http` span:
+ * `no_channel` when no socket was resolvable for the run, `connecting` when
+ * the write would not wait for the socket's handshake (`run_started`). Absent
+ * on writes that never tried the socket, such as with the WS transport off, and
+ * on writes through a `projectConfig` World, which is HTTP-only.
+ */
+export type EventsTransportFallback = 'no_channel' | 'connecting';
+export const WorkflowEventsTransportFallback =
+  SemanticConvention<EventsTransportFallback>(
+    'workflow.events.transport_fallback'
+  );
 
 /**
  * HTTP client library the request was issued through

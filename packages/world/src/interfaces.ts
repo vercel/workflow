@@ -12,6 +12,7 @@ import type {
   EventBatchResult,
   EventListResponse,
   EventResult,
+  EventsSubscribeOptions,
   GetEventParams,
   ListEventsByCorrelationIdParams,
   ListEventsParams,
@@ -22,6 +23,8 @@ import type { Queue } from './queue.js';
 import type {
   BulkCancelWorkflowRunsRequest,
   BulkCancelWorkflowRunsResult,
+  DeleteRunsDataRequest,
+  DeleteRunsDataResult,
   GetWorkflowRunParams,
   ListWorkflowRunsParams,
   WaitForTerminalRunStatusParams,
@@ -41,6 +44,7 @@ import type {
   Step,
   StepWithoutData,
 } from './steps.js';
+import type { RunUsage } from './usage.js';
 
 export interface StreamWriteSession {
   /**
@@ -333,6 +337,28 @@ export interface Storage {
     cancelMany?(
       request: BulkCancelWorkflowRunsRequest
     ): Promise<BulkCancelWorkflowRunsResult>;
+
+    /**
+     * Delete the stored data of many finished runs in a single operation,
+     * including their inputs, outputs and errors, their steps' and events'
+     * payloads, their hook payloads, and their stream contents. Metadata is
+     * not deleted: the run, step, event and hook records stay listed with
+     * their IDs, names, statuses, timestamps and the run's attributes, and
+     * streams keep their names; only the payloads read back as expired.
+     *
+     * Only finished runs have their data deleted. A run that has not
+     * finished is answered `skipped` and left untouched; the World must
+     * never cancel it. Returns a per-run outcome for each requested ID
+     * (order preserved) plus an aggregate summary. See
+     * `DeleteRunDataResult` for the outcomes.
+     *
+     * OPTIONAL. There is no fallback: the SDK helper `deleteRuns` in
+     * `@workflow/core` throws when the configured World does not implement
+     * it.
+     */
+    deleteDataMany?(
+      request: DeleteRunsDataRequest
+    ): Promise<DeleteRunsDataResult>;
   };
 
   steps: {
@@ -391,11 +417,65 @@ export interface Storage {
    * run's log rather than a prefix with a hole in it. A World that hands a
    * position out earlier, and can therefore let an event land behind one a
    * reader has already passed, breaks the property every replay depends on.
+   *
+   * **Single-orchestrator runs (spec >= 9).** One orchestrator invocation
+   * makes every decision for a run, and the runtime keeps every invariant of
+   * the step and wait lifecycles itself:
+   *
+   * - Step and wait events (`step_created`, `step_started`, `step_retrying`,
+   *   `step_completed`, `step_failed`, `wait_created`, `wait_completed`) are
+   *   appends. A World MAY keep step and wait entities and MAY refuse writes
+   *   that do not fit them (409, 404, 425), but the runtime never relies on a
+   *   refusal for them: it decides from the log alone, so a World that
+   *   accepts every such append is fully correct. Refusing a step or wait
+   *   write on a terminal run (`step_created`, `step_started`,
+   *   `step_retrying`, `wait_created`) is still expected; `step_completed`,
+   *   `step_failed` and `wait_completed` must stay accepted after the run
+   *   ended.
+   * - Each write says whether the orchestrator made it
+   *   ({@link CreateEventParams.inBand}). The **in-band fence** is required
+   *   for these runs: `list` returns a `snapshot`, and a stale in-band write
+   *   is refused with `InBandSupersededError` before anything is written,
+   *   which keeps the run to one writer even when two orchestrator
+   *   invocations overlap. The queue delivering a run's orchestrator
+   *   messages one at a time (`WorldCapabilities.maxConcurrency`) makes such
+   *   an overlap rare; the fence is what makes it safe. A World declares the
+   *   fence with `WorldCapabilities.inBandFence`; the runtime refuses to
+   *   create or drive a spec 9 run on a World that does not, and such a
+   *   World creates spec 8 runs (see `mintedSpecVersion`).
+   * - An in-band write's `createdAt` is the `occurredAt` it was sent with
+   *   ({@link CreateEventParams.occurredAt}), on creates and on batch items
+   *   alike. The runtime's run-ahead hands an inline step's outcome to the
+   *   workflow before the write commits, and the workflow clock
+   *   (`Date.now()`) moves to that event's `createdAt`; replay reads the
+   *   stored one, so the two must be the same. The runtime checks every
+   *   speculative write's stored time, and on a mismatch stops the delivery
+   *   before anything else is written and turns run-ahead off for the World
+   *   for the rest of the process.
+   * - A `createBatch` on such a run is not atomic: an event of the batch may
+   *   commit while another fails, and the runtime treats per-item results
+   *   independently. It is ordered per entity: once the World refuses an
+   *   item, it refuses every later item of the batch with the same
+   *   `correlationId` too, so a step's outcome never commits behind its
+   *   refused creation. The runtime relies on this to let one batch carry
+   *   several writes for one step. A World without `createBatch` meets it
+   *   trivially. A World that also orders an in-band batch at outcomes
+   *   declares `WorldCapabilities.batchOutcomeBarrier`; the runtime sends
+   *   writes of different steps that depend on each other in one batch only
+   *   to a World that does.
    */
   events: {
     /**
      * Create a run_created event to start a new workflow run.
      * The runId may be provided by the client or left as null for the server to generate.
+     *
+     * A World declaring `capabilities.atomicStartHook` admits a
+     * `run_created` (or resilient `run_started`) carrying
+     * `eventData.startHook` under the contract in `start-hook.ts`: one
+     * immutable decision per candidate `runId`, `HookConflictError` with
+     * `conflictingRunId` for a refused candidate, `run.startHook` echoed for
+     * an accepted one, and `WorkflowWorldError` with code
+     * `START_HOOK_ADMISSION_REJECTED` for a request it will never admit.
      *
      * @param runId - Client-generated runId, or null for server-generated
      * @param data - The run_created event data
@@ -459,6 +539,10 @@ export interface Storage {
      * owns those barriers itself: the core runtime never batches a
      * suspension that carries attribute writes, and writes a suspension's
      * hook events through the single path concurrently with its batch.
+     *
+     * The design is described in
+     * `packages/core/src/runtime/spec8/batched-event-writes.md` in the Workflow
+     * SDK repository.
      */
     createBatch?(
       runId: string,
@@ -476,6 +560,42 @@ export interface Storage {
     listByCorrelationId(
       params: ListEventsByCorrelationIdParams
     ): Promise<PaginatedResponse<Event>>;
+
+    /**
+     * OPTIONAL live feed of a run's log. The runtime calls it while an
+     * orchestrator invocation is alive and blocked (for example while it runs
+     * a long inline step, or waits on a background step or a hook), so events
+     * other writers commit reach the running workflow without a queue hop.
+     *
+     * Contract:
+     *
+     * - Calls `onEvent` for each event of `runId` whose slot is above
+     *   `afterSlot`, in slot order, each slot at most once per subscription,
+     *   with no gaps while the subscription is healthy. Events carry the same
+     *   shape and data resolution as `list` with `resolveData: 'all'`.
+     * - Best effort. A World may stop delivering at any time (a dropped
+     *   connection, a shutdown), and should call `options.onError` when it
+     *   does. It need not replay what it missed: the runtime also polls the
+     *   log tail, and accepts a pushed event only when it is the next slot
+     *   it expects, so a late, duplicated or out-of-order event is dropped
+     *   rather than misapplied. Correctness never depends on this method.
+     * - Returns an unsubscribe function. Calling it stops delivery promptly
+     *   and is idempotent. `onEvent` must not be called after it returns.
+     * - Must not throw synchronously for a transport failure; report it
+     *   through `options.onError` instead.
+     *
+     * A World that omits it is fully supported: the runtime then polls the
+     * log tail at `WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS`. While a
+     * subscription is live, the poll runs at the slower
+     * `WORKFLOW_ORCHESTRATOR_FEED_POLL_INTERVAL_MS`, so a World that offers
+     * it must report a closed or ended subscription through `onError`.
+     */
+    subscribe?(
+      runId: string,
+      afterSlot: number,
+      onEvent: (event: Event) => void,
+      options?: EventsSubscribeOptions
+    ): () => void;
   };
 
   hooks: {
@@ -560,15 +680,42 @@ export interface Storage {
      */
     delete(runId: string): Promise<void>;
   };
+
+  /**
+   * Per-run usage (events, retries, data written) for observability
+   * surfaces such as `workflow inspect run --usage`.
+   *
+   * @experimental OPTIONAL, and its shape (`RunUsage`) may change without a
+   * major version bump. Only world-local implements it today; consumers
+   * feature-detect (`world.experimental_usage?.…`) and show nothing when it
+   * is absent.
+   *
+   * Implementations must count the run's whole log, not a page of it, and
+   * must not read every event to do so.
+   */
+  experimental_usage?: {
+    /**
+     * Usage of one run, read from one consistent view of its log.
+     * Rejects with `WorkflowRunNotFoundError` for a run this World does not
+     * see.
+     */
+    getRun(runId: string): Promise<RunUsage>;
+  };
 }
 
 /**
- * Optional feature capabilities a World implementation declares so the core
- * runtime can enable optimizations that depend on backend behavior, instead
- * of inferring support from environment variables alone. Every capability
- * defaults to "unsupported" when absent: runtime fast paths that rely on
- * one must fail closed (keep their conservative behavior) unless the World
- * explicitly declares it.
+ * Feature capabilities a World implementation declares so the core runtime
+ * can enable behavior that depends on the backend, instead of inferring
+ * support from environment variables alone. Every capability defaults to
+ * "unsupported" when absent: runtime fast paths that rely on one must fail
+ * closed (keep their conservative behavior) unless the World explicitly
+ * declares it.
+ *
+ * {@link inBandFence} is required for spec 9 runs: the runtime refuses to
+ * create or drive one on a World that does not declare it. A World that
+ * declares it creates spec 9 runs by default, or spec 10 runs if it also
+ * declares {@link rateLimits} (`WORKFLOW_SPEC_VERSION=8` opts out); a World
+ * without it creates spec 8 runs.
  */
 export interface WorldCapabilities {
   /**
@@ -583,7 +730,7 @@ export interface WorldCapabilities {
   invoke?: boolean;
 
   /**
-   * Supports `experimental_minRetention` for Hooks. Missing or inactive means
+   * Supports `minRetention` for Hooks. Missing or inactive means
    * the runtime rejects retained Hooks before registration.
    */
   hookRetention?: {
@@ -591,57 +738,191 @@ export interface WorldCapabilities {
   };
 
   /**
-   * The World's queue supports `maxConcurrency`-limited consumption, in
-   * particular the per-run flow topics consumed with `maxConcurrency: 1`
-   * that `WORKFLOW_SEQUENTIAL_REPLAYS=1` uses to serialize a run's
-   * orchestrator invocations. Worlds whose queue has no concurrency-limit
-   * concept must leave this unset.
+   * Admits `start({ hook })`: `events.create` creates the start Hook
+   * `startHookId(runId)` for `eventData.startHook.token` atomically with
+   * creating the run on `run_created` and on a resilient `run_started`
+   * (resumable at once, even while the run is pending), makes one immutable
+   * accept-or-reject decision per candidate `runId`, and refuses a duplicate
+   * with `HookConflictError` naming the owner. The full contract is in
+   * `start-hook.ts`; `test-support/atomic-start-hook-conformance.ts` checks
+   * it. Missing or inactive means `start({ hook })` fails before it publishes
+   * anything. A start that also sets a retention requires `hookRetention`.
    *
-   * Note this declares queue *support*, not deployed configuration: the
-   * serialization also requires the build-time half (a flow trigger emitted
-   * with `maxConcurrency: 1`), which a runtime process cannot verify today.
-   * The core runtime therefore does not yet take any fast path from this
-   * capability alone: it exists so a future build-verified signal can be
-   * combined with it (and so Worlds document the contract explicitly).
+   * Like every capability, this describes the complete World: a World whose
+   * backend may not implement admission (for example an adapter that talks to
+   * a remote service) must not declare it until the backend does, because a
+   * backend that drops `startHook` would admit duplicates silently.
+   */
+  atomicStartHook?: {
+    active: boolean;
+  };
+
+  /**
+   * The World's queue delivers a single-orchestrator run's orchestrator
+   * messages one at a time (see `singleOrchestratorRunIdOf`): on Vercel
+   * Queues, a concurrency key per run; an in-process per-run gate or a
+   * per-run job queue elsewhere. Worlds whose queue cannot serialize a run's orchestrator
+   * deliveries must leave this unset.
+   *
+   * Declares queue *support*, not deployed configuration. The runtime takes
+   * no fast path from it: one orchestrator at a time is a frequency
+   * mechanism, and the in-band fence ({@link inBandFence}) is what makes an
+   * overlap safe.
    */
   maxConcurrency?: boolean;
 
   /**
-   * The World implements the in-band writer fence
-   * ({@link CreateEventParams.inBand}). Optional: the runtime does not send
-   * the fence yet, and a World without it stays fully supported.
+   * **Experimental.** The World's queue can hold a message for its sender
+   * (`QueueOptions.experimental_hold`): `queue()` may come back with
+   * `experimental_hold.status: 'held'`, a claim the sender runs itself in
+   * the request that sent it, with the queue as the crash backstop.
+   * Declares *support*: a given send can still come back `not_held` (the
+   * queue service has send-and-hold off, local development), and is then
+   * delivered as usual.
+   * A caller that runs work in process behind a delayed backstop message
+   * where this is unset can send undelayed with a hold where it is set.
+   *
+   * @experimental
+   */
+  experimental_queueHold?: boolean;
+
+  /**
+   * The World implements the in-band writer fence on single-orchestrator runs
+   * (spec >= 9). **Required for spec 9 runs**: `@workflow/core` refuses to
+   * create one in `start()`, or to begin a spec 9 orchestrator delivery, on
+   * a World that does not declare it, before it writes anything. A World
+   * that declares this passes `{ inBandFence: true }` to `mintedSpecVersion`,
+   * which then creates spec 9 runs by default, or spec 10 runs with
+   * {@link rateLimits} too (`WORKFLOW_SPEC_VERSION=8` keeps them on spec 8).
+   * A World without it creates spec 8 runs, which need no fence.
    *
    * Declaring it commits the World to all of:
    *
    * - **A per-run in-band count.** Next to the position counter its sequencer
    *   allocates from (`seq`), the World counts the positions allocated to
-   *   in-band writes (`seqInBand`). A new run's `run_created` counts as
-   *   in-band and is never fenced itself, so a fresh run holds
-   *   `seq = 1, seqInBand = IN_BAND_SEQ_AT_RUN_CREATION`.
-   * - **The counters, from a list or a refusal.** `events.list` on a
-   *   slot-numbered run returns `snapshot: { seq, seqInBand }`
-   *   ({@link EventListResponse.snapshot}), read before the listing, on
-   *   every page where the World reads one. A World may list none
-   *   (world-vercel lists one only where its backend reports it); its
-   *   refusals then carry both counters, read together
-   *   (`InBandSupersededError.seq` and `.seqInBand`), and a writer takes its
-   *   count from a refusal instead. Building a World's in-band fence section
-   *   says how.
-   * - **Fenced in-band creates.** A create with `inBand: true` carries
-   *   {@link CreateEventParams.expectedSeqInBand}. The World checks it
+   *   in-band writes (`seqInBand`, see {@link CreateEventParams.inBand}). A
+   *   new run's `run_created` counts as in-band and is never fenced itself,
+   *   so a fresh run holds `seq = 1, seqInBand = IN_BAND_SEQ_AT_RUN_CREATION`.
+   * - **A list snapshot.** `events.list` on a slot-numbered run returns
+   *   `snapshot: { seq, seqInBand }` ({@link EventListResponse.snapshot}),
+   *   read before the listing. A full load from the first page covers every
+   *   position up to that `seq`, each one committed or sealed. Required on
+   *   every page of a single-orchestrator run (spec >= 9). On earlier runs a
+   *   World may list none (world-vercel lists one only where its backend
+   *   reports it); its refusals then carry both counters, read together
+   *   (`InBandSupersededError.seq` and `.seqInBand`).
+   * - **Fenced in-band creates.** A create or batch with `inBand: true`
+   *   carries {@link CreateEventParams.expectedSeqInBand}. The World checks it
    *   against `seqInBand` and advances both counters by the positions it
    *   allocates in one atomic step. On a mismatch it throws
    *   `InBandSupersededError` (HTTP 412, `in-band-superseded`) and writes and
    *   allocates nothing. An in-band write without an expected count is a 400.
-   *   A batch is one fenced allocation for the whole block.
    * - **Unfenced out-of-band creates.** Writes with `inBand: false` (or
    *   absent) move `seq` and never `seqInBand`, and are never refused by the
    *   fence.
    *
    * `@workflow/world`'s `test-support/in-band-fence-conformance.ts` checks
-   * each of these against a World's `events` storage.
+   * each of these against a World's `events` storage. "Implementing spec 9 in
+   * a World" in `packages/core/src/runtime/spec9/README.md` (in the Workflow SDK
+   * repository) is the full guide.
    */
   inBandFence?: boolean;
+
+  /**
+   * The World stores `consumedThrough` of an in-band write
+   * (`CreateEventParams.consumedThrough`, and per item of a batch) on the
+   * event and returns it unchanged on every path that returns the event: the
+   * write's answer, its skipped-slot report, a list page, and
+   * `events.subscribe`. It requires {@link inBandFence}.
+   *
+   * With it a run that allows speculative decisions
+   * (`start({ allowSpeculativeDecisions })`, or
+   * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`) runs ahead while another writer
+   * could still change its path (a payload for an awaited hook, a step in
+   * another invocation), because a replay can then consume that writer's
+   * event where the live run did. Without it such a run waits for its
+   * writes there, like any other.
+   */
+  consumedThrough?: boolean;
+
+  /**
+   * The World's in-band `events.createBatch` is ordered at outcomes: once it
+   * refuses an item that is an outcome
+   * (`IN_BAND_BATCH_OUTCOME_EVENT_TYPES`: `step_completed`, `step_failed`,
+   * `step_retrying`, `wait_completed`, `rate_acquired`), it refuses every
+   * later item of the batch, whatever its `correlationId`, and writes none
+   * of them. A batch that fails as a whole after committing some items must
+   * have committed nothing above an outcome it did not commit. It requires
+   * {@link inBandFence}.
+   *
+   * While it runs ahead of its writes, the runtime decides a step from the
+   * outcome of the one before, with that outcome's write still in flight.
+   * With this capability both go out in one batch. A later step's start
+   * above an outcome the log lacks is a log no replay can consume, so
+   * without the capability the runtime sends each run-ahead write in a
+   * request of its own, behind the answer of the one before. Per-entity
+   * ordering (see `Storage.events`) does not cover it: the two events belong
+   * to different steps.
+   */
+  batchOutcomeBarrier?: boolean;
+
+  /**
+   * The World reserves rate limit slots for `experimental_rateLimit()`, and
+   * so may mint runs at `SPEC_VERSION_RATE_LIMITS` (pass it to
+   * `mintedSpecVersion`, which then creates spec 10 runs by default). It
+   * requires {@link inBandFence}.
+   *
+   * What a World that declares this does with the rate events (see
+   * `events.ts`):
+   *
+   * - **`rate_created`** (in-band only, on a run at spec 10 or later): reserve
+   *   the call's slot on its key, scoped to the project, then commit what the
+   *   reservation decided IN PLACE of the request: `rate_acquired` with
+   *   `acquireAt` when the slot is now, `rate_created` with `acquireAt` when
+   *   it is later, `rate_failed` (`reason: 'max_wait'`) when it is past
+   *   `expiresAt`. Reserve nothing for a write the fence or the run's state
+   *   would refuse. Refuse with `EntityConflictError` a `rate_created` whose
+   *   correlation id already has an event, and with a 400 a key that starts
+   *   with `$` unless the request sets `allowReservedKey: true`
+   *   (`assertRateLimitKeyAllowed`); the opt-in is not kept on the committed
+   *   event. `rateLimitIntervalUs` and `decideRateLimit` in
+   *   `@workflow/world` are the algorithm.
+   * - **`rate_acquired`** (in-band only): `eventData.createdSlot` names the
+   *   call's `rate_created`. Refuse it with `EntityConflictError` on a run in
+   *   a terminal state, when that slot holds no `rate_created` of the same
+   *   correlation id, or when the call was already settled, and with
+   *   `TooEarlyError` (`retryAfter` in seconds) before that event's
+   *   `acquireAt` by the World's clock. Within the call's grace
+   *   (`decideRateWake`), commit the recorded `acquireAt`, never one the
+   *   request carries; past it, reserve the call again and commit what that
+   *   decided in place of the request (`rate_acquired`, `rate_created` with
+   *   `acquireAt` and `lateWakes`, or `rate_failed`).
+   * - **`rate_failed`** is never accepted from a client.
+   *
+   * A World without it refuses every rate event, so a spec 10 run never
+   * records one it did not decide.
+   */
+  rateLimits?: boolean;
+
+  /**
+   * The World's `events.createBatch` takes in-band `rate_created` and
+   * `rate_acquired` items, at the end of a batch and several at once, and
+   * decides each one exactly as the single-event write does (see
+   * {@link rateLimits}), in request order: it reserves only once the fence
+   * was accepted, and the item's result carries the event committed in its
+   * place (`rate_acquired`, `rate_created` with `acquireAt`, or
+   * `rate_failed`). A refused item is answered with the status the single
+   * write would have had (400, 409, 425) and its position is sealed like any
+   * refused item's, or the batch reports `allocated`. An item refused with
+   * `rate-batch-deferred` or `rate-decision-failed` (503) had nothing
+   * committed, and the runtime sends it again; a slot the World reserved for
+   * it before failing is wasted, never admitted twice. The runtime sends
+   * the writes of calls made at once in one batch. To a World that also
+   * declares {@link batchOutcomeBarrier}, it sends a call's write in the
+   * same batch as the speculative step outcomes queued before it, which
+   * saves the call a round trip. Requires {@link rateLimits}.
+   */
+  rateEventsInBatch?: boolean;
 
   /**
    * The World's `events.create` deduplicates concurrent `hook_received` writes
@@ -654,7 +935,8 @@ export interface WorldCapabilities {
    *
    * The core runtime fails closed on this: a `resumeId` is attached ONLY when
    * the World declares `hookResumeDedup === true` (or the live backend attests
-   * it per-lookup, below). A World that accepts a `resumeId` but does not
+   * it per-lookup, below, or `resolvedHookResume` requires it for a cached
+   * hook). A World that accepts a `resumeId` but does not
    * enforce the `(runId, resumeId)` constraint must leave this unset so the
    * runtime keeps the plain single-shot write.
    *
@@ -680,6 +962,17 @@ export interface WorldCapabilities {
   hookResumeDedup?: boolean;
 
   /**
+   * Supports cached hook delivery with `requireHookResumeDedup`. The adapter
+   * must enforce atomic resume deduplication or reject before writing, even
+   * against an older backend or when dedup support is disabled. This is an
+   * adapter contract, not a cached attestation of live backend support.
+   * A definite refusal (HTTP 400/404) MUST guarantee nothing was written:
+   * core may then resolve the token and deliver through the ordinary route.
+   * Uncertain failures MUST NOT be retried or reported as definite refusals.
+   */
+  resolvedHookResume?: boolean;
+
+  /**
    * Supports `createHook({ experimental_force: true })`: a `hook_created`
    * carrying `eventData.force` whose token is held by another live run takes
    * the token over instead of returning `hook_conflict`. The World must:
@@ -698,7 +991,7 @@ export interface WorldCapabilities {
    *      the re-pointing if the claimer had not, so `resumeHook()` can follow
    *      the token to its new owner and retry with the same `resumeId`.
    *
-   * Formalised in `workflow-server/specs/HookForceClaim.tla`. A World that
+   * A World that
    * cannot give these guarantees must leave this unset; the runtime then
    * rejects `experimental_force` at `createHook()` time.
    */
@@ -804,6 +1097,11 @@ export interface World extends Queue, Streamer, Storage {
    * determines the latest deployment that shares the same environment (e.g., same
    * "production" target or same git branch for "preview" deployments) as the
    * current deployment.
+   *
+   * The CLI's `workflow start` uses it too, so a process that is not itself a
+   * deployment resolves "latest" the same way `start()` does. Such a process
+   * has no current deployment, so an implementation that supports it resolves
+   * relative to the environment it was configured for.
    *
    * Not all World implementations support this: it is only implemented by
    * world-vercel where deployment routing is meaningful.

@@ -1,19 +1,19 @@
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { transform, type WasmPlugin } from '@swc/core';
+import { version as swcVersion, transform, type WasmPlugin } from '@swc/core';
 import { getDecoratorOptionsForDirectory } from './config-helpers.js';
 import { resolveModuleSpecifier } from './module-specifier.js';
+import { swcPluginSpecifierFor } from './swc-plugin-build.js';
 
 const require = createRequire(import.meta.url);
 
-// Cache decorator options per directory - tsconfig doesn't change during a build
 const decoratorOptionsCache = new Map<
   string,
   ReturnType<typeof getDecoratorOptionsForDirectory>
 >();
 
-function getDecoratorOptions(projectRoot?: string) {
+export function getCachedDecoratorOptions(projectRoot?: string) {
   const cwd = projectRoot ?? process.cwd();
   let cached = decoratorOptionsCache.get(cwd);
   if (!cached) {
@@ -74,9 +74,9 @@ export async function applySwcTransform(
   const resolvedProjectRoot = projectRoot ?? process.cwd();
   const resolvedModuleSpecifierRoot =
     moduleSpecifierRoot ?? resolvedProjectRoot;
-  const decoratorOptions = await getDecoratorOptions(resolvedProjectRoot);
+  const decoratorOptions = await getCachedDecoratorOptions(resolvedProjectRoot);
 
-  const swcPluginPath = require.resolve('@workflow/swc-plugin', {
+  const swcPluginPath = require.resolve(swcPluginSpecifierFor(swcVersion), {
     paths: [dirname(fileURLToPath(import.meta.url))],
   });
 

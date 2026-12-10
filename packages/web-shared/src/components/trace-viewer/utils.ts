@@ -1,3 +1,4 @@
+import { isRunCreationEvent } from '@workflow/world';
 import type { Span, SpanEvent } from './types';
 import {
   formatDuration,
@@ -53,6 +54,12 @@ export function isSpanCancelled(span: Span): boolean {
   return workflowStatus === 'cancelled';
 }
 
+export function getSpanState(span: Span): 'failed' | 'cancelled' | undefined {
+  if (isSpanErrored(span)) return 'failed';
+  if (isSpanCancelled(span)) return 'cancelled';
+  return undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Viewport
 // ---------------------------------------------------------------------------
@@ -81,6 +88,44 @@ export function clampViewportToRoot(
   const maxStart = rootEnd - duration;
   const start = Math.min(Math.max(next.start, rootStart), maxStart);
   return { start, end: start + duration };
+}
+
+/**
+ * Compute the target viewport when focusing on a selected span.
+ *
+ * A span covering most of the trace resets to the full root extent. A zero- or
+ * sub-millisecond span (such as an immediate rate-limit acquisition or hook
+ * event) is given a surrounding context window rather than slamming straight
+ * into `minViewportMs`, so both zoom-in and zoom-out controls remain responsive.
+ */
+export function computeSpanFocusViewport(
+  spanStart: number,
+  spanEnd: number,
+  root: RootBounds,
+  minViewportMs: number
+): ViewportRange {
+  const spanDuration = Math.max(0, spanEnd - spanStart);
+
+  if (spanDuration > root.duration * 0.8) {
+    return { start: root.startTime, end: root.endTime };
+  }
+
+  const minFocusDuration = Math.min(
+    root.duration,
+    Math.max(minViewportMs * 10, Math.min(root.duration * 0.05, 10_000))
+  );
+  const paddedDuration = Math.max(spanDuration * 1.4, minFocusDuration);
+  const center = (spanStart + spanEnd) / 2;
+
+  return clampViewportToRoot(
+    {
+      start: center - paddedDuration / 2,
+      end: center + paddedDuration / 2,
+    },
+    root.startTime,
+    root.endTime,
+    minViewportMs
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -282,47 +327,6 @@ export function computeSpanDelta(
 }
 
 // ---------------------------------------------------------------------------
-// Resource colors
-// ---------------------------------------------------------------------------
-
-export const RESOURCE_CLASS_NAMES: Record<
-  string,
-  {
-    className: string;
-    errorClassName?: string;
-  }
-> = {
-  run: {
-    className: 'border-blue-500 bg-blue-200',
-    errorClassName: 'border-red-500 bg-red-200',
-  },
-  step: {
-    className: 'border-green-500 bg-green-200',
-    errorClassName: 'border-red-500 bg-red-200',
-  },
-  // Passive spans (hooks) stay gray; matches event-list icons and the minimap.
-  hook: {
-    className: 'border-gray-500 bg-gray-200',
-    errorClassName: 'border-red-500 bg-red-200',
-  },
-  sleep: {
-    className: 'border-purple-500 bg-purple-200',
-    errorClassName: 'border-red-500 bg-red-200',
-  },
-  default: {
-    className: 'border-gray-500 bg-gray-200',
-    errorClassName: 'border-red-500 bg-red-200',
-  },
-};
-
-export function getResourceClassNames(resource: string): {
-  className: string;
-  errorClassName?: string;
-} {
-  return RESOURCE_CLASS_NAMES[resource] ?? RESOURCE_CLASS_NAMES.default;
-}
-
-// ---------------------------------------------------------------------------
 // Span segments: split a timeline bar into colored sections by event state
 // ---------------------------------------------------------------------------
 
@@ -336,8 +340,7 @@ export type SegmentStatus =
   | 'retrying'
   | 'succeeded'
   | 'waiting'
-  | 'sleeping'
-  | 'received';
+  | 'sleeping';
 
 export interface Segment {
   startFraction: number;
@@ -493,6 +496,26 @@ function computeSleepSegmentsFromSpan(
   return [{ startFraction: 0, endFraction: 1, status: 'sleeping' }];
 }
 
+function computeRateSegmentsFromSpan(
+  _startMs: number,
+  duration: number,
+  events: SpanEvent[],
+  attributes: Record<string, unknown>
+): Segment[] {
+  if (duration <= 0) return [];
+  const rateData = attributes?.data as { status?: string } | undefined;
+  const isFailed =
+    rateData?.status === 'failed' ||
+    events.some((event) => event.name === 'rate_failed');
+  return [
+    {
+      startFraction: 0,
+      endFraction: 1,
+      status: isFailed ? 'failed' : 'waiting',
+    },
+  ];
+}
+
 function runSegmentStatus(runStatus: string | undefined): SegmentStatus {
   if (runStatus === 'failed') return 'failed';
   if (runStatus === 'cancelled') return 'cancelled';
@@ -512,13 +535,24 @@ function computeRunSegmentsFromSpan(
   if (duration <= 0) return segments;
 
   const sorted = [...events]
-    .map((e) => ({ name: e.name, time: getHighResInMs(e.timestamp) }))
+    .map((e) => ({
+      name: e.name,
+      eventId: e.attributes?.eventId,
+      time: getHighResInMs(e.timestamp),
+    }))
     .sort((a, b) => a.time - b.time);
 
   const runData = attributes?.data as Record<string, unknown> | undefined;
   const runStatus = runData?.status as string | undefined;
 
-  const hasRunCreated = sorted.some((e) => e.name === 'run_created');
+  // The run's creation: its `run_created`, or on spec >= 9 the `run_started`
+  // that created the run at the first slot (no `run_created` in the log).
+  const hasRunCreated = sorted.some(
+    (e) =>
+      e.name === 'run_created' ||
+      (typeof e.eventId === 'string' &&
+        isRunCreationEvent({ eventType: e.name, eventId: e.eventId }))
+  );
 
   if (!hasRunCreated) {
     return computeV1RunSegments(startMs, duration, activeStartMs, runStatus);
@@ -597,6 +631,13 @@ export function computeSpanSegments(span: Span): Segment[] {
       return computeHookSegmentsFromSpan(startMs, duration, span.events);
     case 'sleep':
       return computeSleepSegmentsFromSpan(startMs, duration, span.events);
+    case 'rate':
+      return computeRateSegmentsFromSpan(
+        startMs,
+        duration,
+        span.events,
+        span.attributes
+      );
     case 'run':
       return computeRunSegmentsFromSpan(
         startMs,

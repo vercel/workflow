@@ -1444,7 +1444,7 @@ describe('createCreateHook', () => {
     const createHook = createCreateHook(ctx);
     const dateNow = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
     try {
-      createHook({ experimental_minRetention: 1_000 });
+      createHook({ minRetention: 1_000 });
 
       const queueItem = ctx.invocationsQueue.values().next().value;
       expect(queueItem?.type).toBe('hook');
@@ -1464,8 +1464,8 @@ describe('createCreateHook', () => {
     ctx.worldCapabilities = capabilities;
     const createHook = createCreateHook(ctx);
 
-    expect(() => createHook({ experimental_minRetention: '30d' })).toThrow(
-      'The configured World does not support `experimental_minRetention` for Hooks.'
+    expect(() => createHook({ minRetention: '30d' })).toThrow(
+      'The configured World does not support `minRetention` for Hooks.'
     );
     expect(ctx.invocationsQueue.size).toBe(0);
   });
@@ -1498,7 +1498,7 @@ describe('createCreateHook', () => {
     const createHook = createCreateHook(ctx);
     const hook = createHook({
       token: 'test-token',
-      experimental_minRetention: '30d',
+      minRetention: '30d',
     });
 
     await expect(hook.getConflict()).resolves.toBeNull();
@@ -1510,13 +1510,59 @@ describe('createCreateHook', () => {
     }
   });
 
-  it('rejects minimum retention for a webhook hook', () => {
+  it('accepts the deprecated experimental_minRetention alias', () => {
+    const ctx = setupWorkflowContext([]);
+    const createHook = createCreateHook(ctx);
+    const dateNow = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    try {
+      createHook({ experimental_minRetention: 1_000 });
+
+      const queueItem = ctx.invocationsQueue.values().next().value;
+      expect(queueItem?.type).toBe('hook');
+      if (queueItem?.type === 'hook') {
+        expect(queueItem.tokenRetentionUntil).toEqual(new Date(1_001_000));
+      }
+    } finally {
+      dateNow.mockRestore();
+    }
+  });
+
+  it('accepts both retention names when they agree', () => {
+    const ctx = setupWorkflowContext([]);
+    const createHook = createCreateHook(ctx);
+    createHook({ minRetention: '30d', experimental_minRetention: '30d' });
+    expect(ctx.invocationsQueue.size).toBe(1);
+  });
+
+  it('rejects both retention names when they disagree', () => {
     const ctx = setupWorkflowContext([]);
     const createHook = createCreateHook(ctx);
 
     expect(() =>
-      createHook({ isWebhook: true, experimental_minRetention: '30d' })
-    ).toThrow('Webhook hooks do not support `experimental_minRetention`.');
+      createHook({ minRetention: '30d', experimental_minRetention: '1d' })
+    ).toThrow(
+      '`createHook()` was called with both `minRetention` and `experimental_minRetention` set to different values. `experimental_minRetention` is a deprecated alias for `minRetention`; pass only `minRetention`.'
+    );
+    expect(ctx.invocationsQueue.size).toBe(0);
+  });
+
+  it('names the alias the caller passed when the capability is missing', () => {
+    const ctx = setupWorkflowContext([]);
+    ctx.worldCapabilities = undefined;
+    const createHook = createCreateHook(ctx);
+
+    expect(() => createHook({ experimental_minRetention: '30d' })).toThrow(
+      'The configured World does not support `experimental_minRetention` for Hooks.'
+    );
+  });
+
+  it('rejects minimum retention for a webhook hook', () => {
+    const ctx = setupWorkflowContext([]);
+    const createHook = createCreateHook(ctx);
+
+    expect(() => createHook({ isWebhook: true, minRetention: '30d' })).toThrow(
+      'Webhook hooks do not support `minRetention`.'
+    );
     expect(ctx.invocationsQueue.size).toBe(0);
   });
 
@@ -1766,7 +1812,9 @@ describe('createWebhook', () => {
       await expect(hook.getConflict()).rejects.toBeInstanceOf(FatalError);
     });
 
-    it('keeps a hook_conflict the World marked as declined on purpose an ordinary HookConflictError', async () => {
+    it.each([
+      'victim-spec-version',
+    ] as const)('keeps a hook_conflict the World marked as declined on purpose (%s) an ordinary HookConflictError', async (forceRefusedReason) => {
       // `forceRefusedReason` says the World implements forcing but would not
       // take this token: the run holding it predates involuntary disposal.
       // That is the everyday conflict the caller can catch and route, not a
@@ -1780,7 +1828,7 @@ describe('createWebhook', () => {
           eventData: {
             token: 'shared',
             conflictingRunId: 'wrun_legacy_victim',
-            forceRefusedReason: 'victim-spec-version',
+            forceRefusedReason,
           },
           createdAt: new Date(),
         },
