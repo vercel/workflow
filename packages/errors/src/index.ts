@@ -1005,6 +1005,37 @@ export class HookForceClaimedError extends WorkflowError {
 }
 
 /**
+ * Thrown by `resumeHook(token, payload, { idempotencyKey })` when the hook's
+ * run already recorded a resume under the same `idempotencyKey` with a
+ * different payload. Nothing was delivered by this call.
+ *
+ * A key names one logical resume, so reusing it for a different payload is a
+ * bug in the caller: use a new key for a new payload.
+ *
+ * Use the static `HookResumeConflictError.is()` method for type-safe checking
+ * in catch blocks.
+ */
+export class HookResumeConflictError extends WorkflowError {
+  token: string;
+  /** The key the earlier resume was recorded under. */
+  idempotencyKey: string;
+
+  constructor(token: string, idempotencyKey: string) {
+    super(
+      `Hook token "${token}" already received a different payload under idempotency key "${idempotencyKey}"`,
+      {}
+    );
+    this.name = 'HookResumeConflictError';
+    this.token = token;
+    this.idempotencyKey = idempotencyKey;
+  }
+
+  static is(value: unknown): value is HookResumeConflictError {
+    return isError(value) && value.name === 'HookResumeConflictError';
+  }
+}
+
+/**
  * Thrown by `experimental_rateLimit()` in a workflow when the call's earliest
  * slot on its key is past its `maxWait`. Nothing was reserved, so the call
  * used up none of the key's capacity.

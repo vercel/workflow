@@ -90,5 +90,5 @@ The run's start Hook can be resumed as soon as `start()` returns, so a duplicate
 - [`getStepMetadata()`](/docs/api-reference/workflow/get-step-metadata): Provides the deterministic `stepId` for idempotency keys.
 - [`createHook()`](/docs/api-reference/workflow/create-hook): Creates a hook with an optional deterministic token.
 - [`getHookByToken()`](/docs/api-reference/workflow-api/get-hook-by-token): Finds the hook that owns a token.
-- [`resumeHook()`](/docs/api-reference/workflow-api/resume-hook): Resumes the active hook when the duplicate request carries data.
+- [`resumeHook()`](/docs/api-reference/workflow-api/resume-hook): Resumes the active hook when the duplicate request carries data. Pass an `idempotencyKey` so a retried resume is delivered once; see [Resume idempotency](/docs/foundations/idempotency#resume-idempotency).
 - [`start()`](/docs/api-reference/workflow-api/start): Starts a new workflow run, at most once per `hook.token`.
