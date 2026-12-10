@@ -201,3 +201,16 @@ Unit tests of [[packages/core/src/runtime/quickjs-delivery-shared.ts#listRunLogF
 The marked outcome commits after a delivery restored the snapshot, ahead of that delivery's first write. The delivery reads it into a live VM, and the test compares its result against a full replay.
 
 A marked event of another delivery that is ordered before an event the VM already consumed restarts the delivery from a fresh load.
+
+## E2E matrix coverage
+
+The E2E lanes test each axis where it varies instead of every combination of app, VM engine, World and transport. Every app runs the whole suite on node:vm in each lane; the other axes run once per build pipeline.
+
+A pipeline is the SDK integration and bundler that build an app: the plain builder, Next.js on Turbopack, Next.js on webpack, standalone Nitro, the Vite plugin, Nuxt, SvelteKit, Astro and Nest. Apps sharing one (nitro, hono, express and fastify; vite and tanstack-start) differ only in the server mounted on the same build. Both matrix scripts tag each app with its `pipeline` and pick the first app listed for each, so an app that brings a new pipeline gets the legs below without being listed by hand. [[scripts/create-test-matrix.test.mjs]] and [[.github/scripts/vercel-e2e-matrix.test.js]] fail when a pipeline loses one.
+
+- **QuickJS** embeds its WASM in the bundle, so the engine does not vary by app; how a pipeline bundles the lazily imported engine module does. E2E Vercel Prod, where the deployed bundle is the real one, runs it on one app per pipeline. The local lanes run it on nextjs-turbopack only. See [[.github/scripts/vercel-e2e-matrix.js]].
+- **world-postgres** is the only World in CI that the runtime loads by package name and that each pipeline bundles with its own externals, so the Postgres lane runs one app per pipeline. See [[scripts/create-test-matrix.mjs]].
+- **Events transport** is an outbound client inside world-vercel. The WebSocket and HTTP lanes each deploy the same four apps (example, nextjs-turbopack, express, vite), so a failure on one transport can be compared against the other.
+- **Next.js canary** runs on node:vm in the dev and production-build lanes.
+
+What this leaves untested is a bug that needs a specific server framework, rather than a pipeline, together with QuickJS, world-postgres or the HTTP transport; and QuickJS under a dev server or world-local on any app but nextjs-turbopack.

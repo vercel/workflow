@@ -23,7 +23,7 @@ test('project names, IDs, and slugs are unique', () => {
   }
 });
 
-test('the prod lane runs every app on node, and its QuickJS apps on QuickJS', () => {
+test('the prod lane runs every app on node, and one app per pipeline on QuickJS', () => {
   const prod = names(matrices['vercel-prod-matrix']);
   assert.deepEqual(
     prod.filter((name) => name.endsWith('/node')),
@@ -35,6 +35,17 @@ test('the prod lane runs every app on node, and its QuickJS apps on QuickJS', ()
       (app) => `${app.name}/quickjs`
     )
   );
+  // A pipeline added with a new app gets a QuickJS leg without anyone
+  // having to remember to list it.
+  const quickjsCapable = PROJECTS.filter(
+    (app) => !app.vms || app.vms.includes('quickjs')
+  );
+  assert.deepEqual(
+    PROJECTS.filter((app) => prod.includes(`${app.name}/quickjs`))
+      .map((app) => app.pipeline)
+      .sort(),
+    [...new Set(quickjsCapable.map((app) => app.pipeline))].sort()
+  );
   assert.ok(!prod.includes('python/quickjs'));
   const advisory = matrices['vercel-prod-matrix'].include
     .filter(({ app }) => app.advisory)
@@ -42,16 +53,10 @@ test('the prod lane runs every app on node, and its QuickJS apps on QuickJS', ()
   assert.deepEqual(advisory, ['python']);
 });
 
-test('the transport lanes run their fixed app subsets', () => {
-  assert.deepEqual(names(matrices['vercel-ws-transport-matrix']), [
-    'nextjs-turbopack',
-    'vite',
-  ]);
-  assert.deepEqual(names(matrices['vercel-http-transport-matrix']), [
-    'example',
-    'nextjs-turbopack',
-    'vite',
-  ]);
+test('the transport lanes run the same fixed app subset', () => {
+  const ws = names(matrices['vercel-ws-transport-matrix']);
+  assert.deepEqual(ws, ['example', 'nextjs-turbopack', 'express', 'vite']);
+  assert.deepEqual(names(matrices['vercel-http-transport-matrix']), ws);
 });
 
 test('the spec 8 lane runs its app on both VMs', () => {

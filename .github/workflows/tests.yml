@@ -877,22 +877,23 @@ jobs:
     # shape of the durabench bug this lane came out of, so it is
     # unconditional and required.
     #
-    # One app per build pipeline: the events transport is an outbound client
-    # inside the World, so what varies by app is how its bundler treats that
-    # client (the Vite-bundled undici HTTP/2 break was a bundling bug), not
-    # the shape of the app's inbound server. Each row is a real `vercel
-    # deploy` charged to every PR.
+    # The same four apps as e2e-vercel-ws-transport, so a failure on one
+    # transport can be compared against the other. The events transport is an
+    # outbound client inside the World, so what varies by app is how its
+    # build pipeline bundles that client (the undici HTTP/2 break under Nitro
+    # and SvelteKit builds was a bundling bug), not the shape of the app's
+    # inbound server. Each row is a real `vercel deploy` charged to every PR.
     #   example          - the plain builder, no framework
     #   nextjs-turbopack - Next; also the only fixture emitting OTEL spans,
     #                      so the only one that can show which transport ran
-    #   vite             - the Nitro/Rollup pipeline, shared by nitro, nuxt,
-    #                      hono, express, fastify and tanstack-start
+    #   vite             - the Vite plugin, which also builds tanstack-start
+    #   express          - standalone Nitro, which also builds nitro, hono
+    #                      and fastify
     #
-    # Omitted: nextjs-webpack (same runtime as turbopack), the other
-    # Nitro-based apps, sveltekit, astro and nest (adapter variants that the
-    # node legs of e2e-vercel-prod already deploy). `python` is omitted
-    # because it has no conformance gate and needs routes this suite does not
-    # serve - see the e2e-python job.
+    # Not here: nextjs-webpack, nuxt, sveltekit, astro and nest, whose
+    # pipelines only e2e-vercel-prod deploys, on the default WebSocket
+    # transport. `python` is omitted because it has no conformance gate and
+    # needs routes this suite does not serve - see the e2e-python job.
     name: E2E Vercel HTTP Transport Test (${{ matrix.app.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30

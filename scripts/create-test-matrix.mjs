@@ -1,3 +1,6 @@
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
 // Framework-specific dev test configurations
 const DEV_TEST_CONFIGS = {
   'nextjs-turbopack': {
@@ -81,18 +84,33 @@ const DEV_TEST_CONFIGS = {
   },
 };
 
+// `pipeline` names the SDK integration and bundler that build the app: the
+// unit a bundling bug is specific to. Apps sharing one differ only in the
+// server framework mounted on top of the same build.
 const STABLE_APPS = [
-  { name: 'nextjs-turbopack', project: 'example-nextjs-workflow-turbopack' },
-  { name: 'nextjs-webpack', project: 'example-nextjs-workflow-webpack' },
-  { name: 'nitro', project: 'workbench-nitro-workflow' },
-  { name: 'sveltekit', project: 'workbench-sveltekit-workflow' },
-  { name: 'nuxt', project: 'workbench-nuxt-workflow' },
-  { name: 'hono', project: 'workbench-hono-workflow' },
-  { name: 'vite', project: 'workbench-vite-workflow' },
-  { name: 'express', project: 'workbench-express-workflow' },
-  { name: 'fastify', project: 'workbench-fastify-workflow' },
-  { name: 'nest', project: 'workbench-nest-workflow' },
-  { name: 'astro', project: 'workbench-astro-workflow' },
+  {
+    name: 'nextjs-turbopack',
+    project: 'example-nextjs-workflow-turbopack',
+    pipeline: 'next-turbopack',
+  },
+  {
+    name: 'nextjs-webpack',
+    project: 'example-nextjs-workflow-webpack',
+    pipeline: 'next-webpack',
+  },
+  { name: 'nitro', project: 'workbench-nitro-workflow', pipeline: 'nitro' },
+  {
+    name: 'sveltekit',
+    project: 'workbench-sveltekit-workflow',
+    pipeline: 'sveltekit',
+  },
+  { name: 'nuxt', project: 'workbench-nuxt-workflow', pipeline: 'nuxt' },
+  { name: 'hono', project: 'workbench-hono-workflow', pipeline: 'nitro' },
+  { name: 'vite', project: 'workbench-vite-workflow', pipeline: 'vite' },
+  { name: 'express', project: 'workbench-express-workflow', pipeline: 'nitro' },
+  { name: 'fastify', project: 'workbench-fastify-workflow', pipeline: 'nitro' },
+  { name: 'nest', project: 'workbench-nest-workflow', pipeline: 'nest' },
+  { name: 'astro', project: 'workbench-astro-workflow', pipeline: 'astro' },
 ];
 
 // Apps with a Next.js canary leg alongside the stable one.
@@ -107,11 +125,12 @@ const CANARY_APPS = ['nextjs-turbopack', 'nextjs-webpack'];
 // - VM engine: QuickJS runs the workflow body from a bundle that embeds its
 //   WASM (see packages/core/scripts/build-quickjs-assets.js), so it does not
 //   vary by framework. It runs on one app, nextjs-turbopack, plus the
-//   snapshot leg. E2E Vercel Prod keeps QuickJS on a wider set of apps, where
+//   snapshot leg. E2E Vercel Prod runs QuickJS on one app per pipeline, where
 //   the deployed bundle is the real one.
-// - World: world-postgres is the same package whichever framework loads it,
-//   so the Postgres lane runs the engines on nextjs-turbopack and one app per
-//   other build pipeline (nitro, express).
+// - World: world-postgres is the only World here that the runtime loads by
+//   package name and that each pipeline bundles with its own externals, so
+//   the Postgres lane runs one app per pipeline, plus the QuickJS legs on
+//   nextjs-turbopack.
 // - Next.js canary: dev and prod, node only.
 function entry(app, { vm = 'node', canary = false, ...overrides } = {}) {
   const variant = canary ? 'canary' : 'stable';
@@ -120,6 +139,7 @@ function entry(app, { vm = 'node', canary = false, ...overrides } = {}) {
   return {
     name: app.name,
     project: app.project,
+    pipeline: app.pipeline,
     ...DEV_TEST_CONFIGS[app.name],
     ...(canary ? { canary: true } : {}),
     vm,
@@ -131,9 +151,20 @@ function entry(app, { vm = 'node', canary = false, ...overrides } = {}) {
 
 const ALL_APPS = [
   ...STABLE_APPS,
-  { name: 'tanstack-start', project: 'workbench-tanstack-start-workflow' },
+  {
+    name: 'tanstack-start',
+    project: 'workbench-tanstack-start-workflow',
+    pipeline: 'vite',
+  },
 ];
 const app = (name) => ALL_APPS.find((candidate) => candidate.name === name);
+
+// The first app listed for each pipeline stands in for it.
+const onePerPipeline = ALL_APPS.filter(
+  (candidate, index) =>
+    ALL_APPS.findIndex((other) => other.pipeline === candidate.pipeline) ===
+    index
+);
 
 const nodeLegs = ALL_APPS.flatMap((a) => [
   entry(a),
@@ -150,18 +181,20 @@ const snapshotLeg = entry(app('nextjs-turbopack'), {
   artifactSuffix: 'quickjs-snapshot',
 });
 
-const matrices = {
-  dev: { app: [...nodeLegs, quickjsLeg] },
-  prod: { app: [...nodeLegs, quickjsLeg, snapshotLeg] },
-  postgres: {
-    app: [
-      entry(app('nextjs-turbopack')),
-      quickjsLeg,
-      snapshotLeg,
-      entry(app('nitro')),
-      entry(app('express')),
-    ],
-  },
-};
+export function buildMatrices() {
+  return {
+    dev: { app: [...nodeLegs, quickjsLeg] },
+    prod: { app: [...nodeLegs, quickjsLeg, snapshotLeg] },
+    postgres: {
+      app: [...onePerPipeline.map((a) => entry(a)), quickjsLeg, snapshotLeg],
+    },
+  };
+}
 
-console.log(JSON.stringify(matrices));
+// Print only when run as a script, so the test can import the builder.
+if (
+  process.argv[1] &&
+  realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  console.log(JSON.stringify(buildMatrices()));
+}

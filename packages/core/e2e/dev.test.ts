@@ -1050,10 +1050,7 @@ async function hmrStep() {
       }
     );
 
-    // On the Next flow route, 'should bundle a workflow again after it is
-    // deleted and restored' opens with this same sequence (new file, import
-    // it from the API route, wait for the manifest).
-    test.runIf(!shouldRunNextFlowRouteHmrTests)(
+    test(
       'should rebuild on adding workflow file',
       { timeout: hmrTestTimeoutMs },
       async () => {
