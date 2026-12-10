@@ -7,7 +7,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getWorldLazy } from './get-world-lazy.js';
 import { Run } from './run.js';
 
-vi.mock('../version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('../version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 vi.mock('./get-world-lazy.js', () => ({ getWorldLazy: vi.fn() }));
 
 const RUN_ID = 'wrun_01JB0000000000000000000000';

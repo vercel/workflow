@@ -1,5 +1,6 @@
 import { runInNewContext } from 'node:vm';
 import { FatalError } from '@workflow/errors';
+import { MAX_TIMER_MS } from '@workflow/utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   formatErrorCauseChain,
@@ -7,7 +8,6 @@ import {
   getThrownThenableTimeoutMs,
   isAbortError,
   MAX_CAUSE_LINKS,
-  MAX_TIMER_MS,
   normalizeUnknownError,
   promoteAbortErrorToFatal,
   THROWN_THENABLE_TIMEOUT_MS,

@@ -133,12 +133,14 @@ import {
   type OutOfBandObservation,
   observeOutOfBandWriters,
 } from '../out-of-band-observation.js';
+import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
 import {
   ReplayRecoveryReporter,
   reportedDivergenceEventIds,
 } from '../replay-recovery-reporter.js';
 import { resumeTimingForMessage } from '../resume-latency.js';
+import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
 import {
@@ -2933,6 +2935,24 @@ async function runDelivery(
           isQuickJS: false,
         });
       }
+      // Runs with no event ceiling (QuickJS snapshot runs) are the ones
+      // most in need of this, so it runs whatever the limit.
+      const replayedEvents = eventLog.events;
+      maybeWarnRepeatedSteps({
+        runId,
+        workflowName,
+        events: replayedEvents,
+        eventCount: () =>
+          replayedEvents.reduce(
+            (n, e) => (isSealedNoopEvent(e) ? n : n + 1),
+            0
+          ),
+      });
+      maybeWarnRepeatedRetryExhaustion({
+        runId,
+        workflowName,
+        events: eventLog.events,
+      });
 
       // Latency telemetry: judge TTFS eligibility against the
       // invocation's first snapshot. Waits completed above
