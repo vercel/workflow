@@ -63,6 +63,8 @@ export async function readWithDeadline<T>(
     /** What is being read, for the log line and the error. */
     label: string;
     runId: string;
+    /** Called with the error of every attempt that ran out of time. */
+    onTimeout?: (error: WorkflowWorldError) => void;
   }
 ): Promise<T> {
   const { timeoutMs, label, runId } = options;
@@ -88,6 +90,7 @@ export async function readWithDeadline<T>(
       { code: 'TIMEOUT' }
     );
     controller.abort(error);
+    options.onTimeout?.(error);
     // Settles on the World's schedule, if ever; nothing reads it.
     pending.catch(() => undefined);
     runtimeLogger.warn('Event log read timed out', {

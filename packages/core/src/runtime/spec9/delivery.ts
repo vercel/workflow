@@ -23,7 +23,7 @@ import {
   WorkflowRuntimeError,
   WorkflowWorldError,
 } from '@workflow/errors';
-import { once } from '@workflow/utils';
+import { once, timerDelayMs } from '@workflow/utils';
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type CreateEventParams,
@@ -65,9 +65,12 @@ import { remapErrorStack } from '../../source-map.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { bindActiveTraceContext } from '../../telemetry.js';
 import {
+  dehydrateOrPlainCopy,
   formatErrorCauseChain,
+  getErrorMessage,
   getErrorName,
   getErrorStack,
+  normalizeSyncError,
   normalizeUnknownError,
 } from '../../types.js';
 import { buildWorkflowSuspensionMessage } from '../../util.js';
@@ -88,6 +91,7 @@ import {
   getReplayDivergenceMaxRetries,
   getRunAheadDepth,
   getRunAheadWaitWindowEndMs,
+  IN_BAND_WRITE_RESEND_WINDOW_MS,
   isOptimisticInlineStartExplicitlyDisabled,
   isTurboEnabled,
   isTurboFirstDeliveryAgeAdmitted,
@@ -134,12 +138,14 @@ import {
   slotSnapshotParams,
 } from '../helpers.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
+import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
 import {
   ReplayRecoveryReporter,
   reportedDivergenceEventIds,
 } from '../replay-recovery-reporter.js';
 import { resumeTimingForMessage } from '../resume-latency.js';
+import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
 import { runBounded } from '../settle-all.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
@@ -186,9 +192,11 @@ import {
 } from './fence-refusals.js';
 import {
   InBandWriter,
+  newWorldErrorStats,
   OrchestratorSupersededError,
   RESILIENT_START_SNAPSHOT,
   requireLoadSnapshot,
+  worldErrorSpanAttributes,
 } from './in-band-writer.js';
 import {
   getOrchestratorFeedPollIntervalMs,
@@ -498,6 +506,13 @@ async function runDelivery(
     world,
     invocationStartTime
   );
+  // An in-band write is sent again after a retryable World error only while
+  // the invocation has time left to end the delivery once it gives up.
+  const runtimeDeadlineMs = (await world.getRuntimeDeadline?.())?.getTime();
+  const writeResendDeadlineMs =
+    runtimeDeadlineMs === undefined || Number.isNaN(runtimeDeadlineMs)
+      ? undefined
+      : runtimeDeadlineMs - getInlineStepDeadlineMarginMs();
   let loopIteration = 0;
   // Hooks whose force-claim victim wake this invocation has
   // already sent (its own forced creations, and the replay's
@@ -682,9 +697,21 @@ async function runDelivery(
   // writer, which marks it in-band, carries the fence count
   // taken from the delivery's full log load, and stops the
   // delivery for good once the World refuses it as
-  // superseded. A run-ahead restart takes a fresh one.
+  // superseded. It sends a write again after a retryable
+  // World error, holding every later write behind it, and
+  // any World error makes a drain due (see `InBandWriter`).
+  // A run-ahead restart takes a fresh one.
+  const worldErrorStats = newWorldErrorStats();
   const newWriter = (): InBandWriter => {
-    const created = new InBandWriter(world, runId);
+    const created = new InBandWriter(world, runId, {
+      resend: {
+        windowMs: IN_BAND_WRITE_RESEND_WINDOW_MS,
+        ...(writeResendDeadlineMs !== undefined
+          ? { deadlineMs: writeResendDeadlineMs }
+          : {}),
+      },
+      stats: worldErrorStats,
+    });
     created.onAccepted = noteCommitted;
     return created;
   };
@@ -714,7 +741,7 @@ async function runDelivery(
   // does a re-run of a delivery whose queue coalesced other
   // messages into it, which the World reports as one too.
   // A restart in place (see `MAX_RUN_AHEAD_RESTARTS`) is not turbo.
-  // Never for a `start({ experimental_hook })` candidate: its `run_started`
+  // Never for a `start({ hook })` candidate: its `run_started`
   // may refuse it, and turbo runs inline step bodies before that
   // write returns (see `admitsTurboStart`).
   // The delivery count alone does not prove a first delivery: a platform
@@ -760,7 +787,7 @@ async function runDelivery(
   }
   span?.setAttributes(Attribute.WorkflowTurbo(turbo));
   /**
-   * The first delivery of a `start({ experimental_hook })` candidate's first
+   * The first delivery of a `start({ hook })` candidate's first
    * message, which turbo never takes (see `admitsTurboStart`): it writes
    * `run_started` without loading the log first.
    * A restart in place has written it already, so takes the normal path.
@@ -1117,6 +1144,7 @@ async function runDelivery(
         timeoutMs: getOrchestratorReadTimeoutMs(),
         label: 'Incremental event log read',
         runId,
+        onTimeout: (error) => writer.noteWorldError(error),
       }
     );
     // The writer predicts speculative slots from the
@@ -1735,7 +1763,7 @@ async function runDelivery(
               // Without the key, a run this event creates could never
               // receive sealed writes.
               encryptionPublicKey: runInput.encryptionPublicKey,
-              // The queued copy of `start({ experimental_hook })`: this write may
+              // The queued copy of `start({ hook })`: this write may
               // be the one that admits or refuses the candidate.
               startHook: runInput.startHook,
             },
@@ -2026,7 +2054,7 @@ async function runDelivery(
             resumeTracking.setupSource = 'run_started';
           }
         } catch (err) {
-          // A refused `start({ experimental_hook })` candidate: nothing ran and
+          // A refused `start({ hook })` candidate: nothing ran and
           // it never becomes a run. Narrowed to the two admission
           // answers; every other error keeps its handling below.
           if (ackRefusedStartHookCandidate(err, runInput, runId, span)) {
@@ -2491,11 +2519,21 @@ async function runDelivery(
       | { type: 'continue'; retainSession: boolean };
     let progressDirty = false;
     let progressWaiter: (() => void) | undefined;
+    // The timer of the pending progress wait. A caller that stops waiting (a
+    // linger that ends, a rate slot that comes) clears it: left running, it
+    // would hold this delivery in memory until the run's next wait fell due.
+    let progressTimer: ReturnType<typeof setTimeout> | undefined;
     const notifyProgress = (): void => {
       progressDirty = true;
       const waiter = progressWaiter;
       progressWaiter = undefined;
       waiter?.();
+    };
+    /** Stops waiting for progress: drops the waiter and clears its timer. */
+    const stopWaitingForProgress = (): void => {
+      progressWaiter = undefined;
+      clearTimeout(progressTimer);
+      progressTimer = undefined;
     };
     /** Folds the buffered live feed events into the log. */
     const flushFeedEvents = (): void => {
@@ -2539,15 +2577,16 @@ async function runDelivery(
       const delayMs =
         timer.nextTimerAtMs === undefined
           ? undefined
-          : Math.max(0, timer.nextTimerAtMs - Date.now());
+          : timerDelayMs(timer.nextTimerAtMs - Date.now());
       let handle: ReturnType<typeof setTimeout> | undefined;
       await new Promise<void>((resolve) => {
         progressWaiter = resolve;
         if (delayMs !== undefined) {
-          handle = setTimeout(resolve, delayMs);
+          handle = progressTimer = setTimeout(resolve, delayMs);
         }
       });
       if (handle) clearTimeout(handle);
+      if (progressTimer === handle) progressTimer = undefined;
       progressWaiter = undefined;
       progressDirty = false;
     };
@@ -2569,6 +2608,7 @@ async function runDelivery(
         },
         // Ends a linger waiting on a push that will not come.
         onFeedDown: notifyProgress,
+        onWorldError: (error) => writer.noteWorldError(error),
       });
       liveFeed.start();
       // Without a push, the poll's backoff starts over on each write of
@@ -2980,6 +3020,42 @@ async function runDelivery(
       }
     }
     /**
+     * Called when a call to the World failed since the last
+     * drain (`writer.drainDue`), before the next pass replays
+     * and before a suspension is handled: every write queued
+     * in the writer settles, speculative ones included, also
+     * those inline bodies still running queue meanwhile (a
+     * write the World failed is sent again, see
+     * `InBandWriter`). Nothing is decided ahead of the writes
+     * of a World that is failing, so when it recovers as few
+     * decisions as possible were made from writes it never
+     * took, and as few bodies run again. Not charged to the
+     * replay budget. Resolves whether anything was in flight
+     * when it began.
+     */
+    async function drainAfterWorldError(): Promise<boolean> {
+      const hadWork = writer.hasQueuedWork || speculationsBySlot.size > 0;
+      // Debug: a definite refusal (a rate call's 425, say) is routine; an
+      // outage shows as the writer's warn on each write it sends again.
+      runtimeLogger.debug(
+        'World error; draining queued in-band writes before deciding more',
+        {
+          workflowRunId: runId,
+          queuedWrites: writer.hasQueuedWork,
+          speculativeWrites: speculationsBySlot.size,
+          inlineStepsRunning: inFlight.size,
+        }
+      );
+      replayBudget.pause();
+      try {
+        await writer.drain(settleRunAhead);
+      } finally {
+        replayBudget.resume();
+      }
+      span?.setAttributes(worldErrorSpanAttributes(worldErrorStats));
+      return hadWork;
+    }
+    /**
      * Drains run-ahead before a decision that must not be
      * taken from a speculative view: every speculative write
      * settles, and a failure stops the delivery. Returns
@@ -3369,11 +3445,11 @@ async function runDelivery(
           await Promise.race([
             waitForProgress(),
             new Promise<void>((resolve) => {
-              handle = setTimeout(resolve, remainingMs);
+              handle = setTimeout(resolve, timerDelayMs(remainingMs));
             }),
           ]);
           clearTimeout(handle);
-          progressWaiter = undefined;
+          stopWaitingForProgress();
           if (
             pendingFeedEvents.some((event) => !isOwnEvent(event)) ||
             dueWaits(log.events, Date.now(), wakeUpWaits).length > 0
@@ -3460,11 +3536,11 @@ async function runDelivery(
           await Promise.race([
             waitForProgress(),
             new Promise<void>((resolve) => {
-              handle = setTimeout(resolve, remainingMs);
+              handle = setTimeout(resolve, timerDelayMs(remainingMs));
             }),
           ]);
           clearTimeout(handle);
-          progressWaiter = undefined;
+          stopWaitingForProgress();
           const nowMs = Date.now();
           if (
             pendingFeedEvents.some((event) => !isOwnEvent(event)) ||
@@ -3544,6 +3620,7 @@ async function runDelivery(
 
         let replayStart = 0;
         try {
+          if (writer.drainDue) await drainAfterWorldError();
           await repairRunAheadIfDue();
           flushPending();
           // A write folded in just now can have committed where
@@ -3682,6 +3759,18 @@ async function runDelivery(
           }
 
           enforceEventLimit(log.events);
+          const replayedEvents = log.events;
+          maybeWarnRepeatedSteps({
+            runId,
+            workflowName,
+            events: replayedEvents,
+            eventCount: () => countWorkflowEvents(replayedEvents),
+          });
+          maybeWarnRepeatedRetryExhaustion({
+            runId,
+            workflowName,
+            events: log.events,
+          });
 
           runtimeLogger.debug('Starting workflow execution', {
             workflowRunId: runId,
@@ -3737,7 +3826,7 @@ async function runDelivery(
               drainPendingQueue: pendingQueueDrain(world, (data, params) =>
                 writeInBand(data, params)
               ),
-              // `start({ experimental_hook })` runs: the body's createHook with the start
+              // `start({ hook })` runs: the body's createHook with the start
               // token binds to the Hook the admission created. Undefined for
               // every other run.
               startHook: resolveRunStartHook({
@@ -3814,6 +3903,15 @@ async function runDelivery(
             runtimeLogger.debug(suspensionMessage);
           }
 
+          // A World error during the pass: what it decided
+          // may rest on writes that had not committed, and
+          // their answers may bring events it has not seen.
+          // Once they settle, a cold pass decides again.
+          if (writer.drainDue && (await drainAfterWorldError())) {
+            session = null;
+            pendingRebase = undefined;
+            continue;
+          }
           const outcome = await handleOrchestratorSuspension(
             suspension,
             workflowRun,
@@ -3977,8 +4075,8 @@ async function runDelivery(
         ...gateNewSteps.slice(0, gateSlots),
       ]);
       const schedulesInline =
-        gateMayInline &&
-        (gateRunnable.length > 0 || (gateSlots > 0 && gateNewSteps.length > 0));
+        (!hookAwaitingConflict && gateRunnable.length > 0) ||
+        (gateMayInline && gateSlots > 0 && gateNewSteps.length > 0);
       const waitWindowEndMs = getRunAheadWaitWindowEndMs(
         Date.now(),
         inlineDeadlineMs
@@ -4482,7 +4580,8 @@ async function runDelivery(
       // the first dispatched step carries the boundaries to
       // the invocation that runs it.
       const willRunInline =
-        mayInline && (newInline.length > 0 || runnableInline.length > 0);
+        (mayInline && newInline.length > 0) ||
+        (!hookAwaitingConflict && runnableInline.length > 0);
       let dispatchedTiming: HookResumeTiming | undefined;
       if (!willRunInline && toEnqueue.length > 0) {
         dispatchedTiming = resumeTimingForMessage(resumeTracking);
@@ -4521,6 +4620,12 @@ async function runDelivery(
               : {}),
           });
         }
+      }
+      // The inline-start margin gates new steps only. An open
+      // inline step has no message of its own, so nothing but a
+      // delivery of this run's orchestrator message runs it: it
+      // runs here even inside the margin.
+      if (!hookAwaitingConflict) {
         for (const step of runnableInline) {
           if (step.starts > 0) {
             runtimeLogger.debug('Re-running an open inline step', {
@@ -4806,8 +4911,12 @@ async function runDelivery(
                   ? { startRefusal: step.startRefusal }
                   : {}),
                 // Turbo: optimistic for a step's first
-                // attempt while turbo still allows it.
-                forceOptimisticStart: optimistic && step.attempt === 1,
+                // attempt while turbo still allows it. Not
+                // while a drain is due: a World that just
+                // failed may not take the start, and a body
+                // that waits for it never runs without one.
+                forceOptimisticStart:
+                  optimistic && step.attempt === 1 && !writer.drainDue,
                 ...(runReadyBarrier ? { runReadyBarrier } : {}),
                 ...(step.startAfter ? { startAfter: step.startAfter } : {}),
                 beforeBody: () => writer.assertActive(),
@@ -5547,19 +5656,24 @@ async function runDelivery(
     replayDivergence?: { count: number; eventIds: readonly string[] },
     extraLogFields: Record<string, unknown> = {}
   ): Promise<undefined> {
-    if (terminalError instanceof Error) {
-      span?.recordException?.(terminalError);
-    }
     const normalizedError = await normalizeUnknownError(terminalError);
-    const errorName = normalizedError.name || getErrorName(terminalError);
+    // A thrown thenable is recorded by its settled reason, as a step's is.
+    const thrown =
+      'unwrapped' in normalizedError
+        ? normalizedError.unwrapped
+        : terminalError;
+    if (thrown instanceof Error) {
+      span?.recordException?.(thrown);
+    }
+    const errorName = normalizedError.name || getErrorName(thrown);
     const errorMessage = normalizedError.message;
-    let errorStack = normalizedError.stack || getErrorStack(terminalError);
+    let errorStack = normalizedError.stack || getErrorStack(thrown);
     if (errorStack) {
       const parsedName = parseWorkflowName(workflowName);
       const filename = parsedName?.moduleSpecifier || workflowName;
       errorStack = remapErrorStack(errorStack, filename, effectiveWorkflowCode);
     }
-    const errorCode = classifyRunError(terminalError);
+    const errorCode = classifyRunError(thrown);
     runtimeLogger.error('Error while running workflow', {
       ...extraLogFields,
       workflowRunId: runId,
@@ -5567,22 +5681,33 @@ async function runDelivery(
       errorName,
       errorMessage,
       errorStack,
-      errorCause: formatErrorCauseChain(terminalError) || undefined,
+      errorCause: formatErrorCauseChain(thrown) || undefined,
     });
-    if (types.isNativeError(terminalError) && errorStack) {
-      setErrorStack(terminalError, errorStack);
+    if (types.isNativeError(thrown) && errorStack) {
+      setErrorStack(thrown, errorStack);
     }
     let failureKey: PayloadKey | undefined;
     let dehydratedError: Uint8Array;
     let failedResult: EventResult | undefined;
     try {
       failureKey = await encryptionKey.value;
-      dehydratedError = await dehydrateRunError(
-        terminalError,
-        runId,
-        failureKey,
-        globalThis,
-        (workflowRun?.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+      const key = failureKey;
+      dehydratedError = await dehydrateOrPlainCopy(
+        thrown,
+        { ...normalizeSyncError(thrown), stack: errorStack },
+        (error) =>
+          dehydrateRunError(
+            error,
+            runId,
+            key,
+            globalThis,
+            (workflowRun?.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+          ),
+        (error) =>
+          runtimeLogger.warn(
+            'Run error could not be serialized, recording it as plain errors',
+            { workflowRunId: runId, message: getErrorMessage(error) }
+          )
       );
       failedResult = await createEvent(
         {

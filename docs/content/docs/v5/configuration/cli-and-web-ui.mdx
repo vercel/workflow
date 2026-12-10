@@ -8,6 +8,8 @@ related:
   - /docs/configuration/worlds
 ---
 
+The Workflow CLI is installed with the `workflow` package as `workflow` (alias `wf`). It is also installed as `vercel-workflow`, so in a project that depends on `workflow`, Vercel CLI runs it as `vercel workflow` (or `vc workflow`) — for example, `vc workflow inspect runs`. Vercel CLI runs the copy in your project's `node_modules`, so the commands always match the version of the SDK you deploy. Run this way, the CLI targets the Vercel backend unless `--backend` or `WORKFLOW_TARGET_WORLD` says otherwise, and it reaches the Vercel API through Vercel CLI, which authenticates the requests with whatever Vercel CLI is logged in with (`vc login`, `--token`, or `VERCEL_TOKEN`). An explicit `--authToken` is used as given instead.
+
 The Workflow CLI uses flags first, then environment variables, then defaults or local inference.
 
 Vercel project and auth settings can often be inferred from `.vercel/project.json` and your Vercel CLI login. In a monorepo, the CLI uses the nearest `.vercel/project.json` before the repository's `.vercel/repo.json`.
@@ -19,13 +21,13 @@ Whichever way they are resolved, the CLI ends up building a Vercel World from an
 ### `--backend` / `-b`
 
 - Environment variable: `WORKFLOW_TARGET_WORLD`
-- Default: `local`
+- Default: `local`, or `vercel` when run as `vercel workflow`
 - Backend to inspect: `local`, `vercel`, or a World package.
 
 ### `--authToken` / `-a`
 
 - Environment variable: `WORKFLOW_VERCEL_AUTH_TOKEN`
-- Default: Vercel CLI login
+- Default: Vercel CLI login (under `vercel workflow`, Vercel CLI authenticates the requests itself)
 - Vercel token for `--backend vercel`.
 
 ### `--project`
@@ -73,7 +75,19 @@ Whichever way they are resolved, the CLI ends up building a Vercel World from an
 
 - Environment variable: `WORKFLOW_WEB_ALLOWED_HOSTS`
 - Default: none
-- Comma-separated host names the local web UI accepts in the `Host` header, in addition to `localhost`, `*.localhost`, and IP addresses, which are always accepted. An entry starting with a dot (`.example.com`) matches the domain and all of its subdomains; `*` accepts any host name. Requests under any other host name are rejected with `403`, which protects the UI from DNS rebinding by web pages you visit. Set this when you reach the UI under a domain name, for example behind a reverse proxy or through a hostname on your network.
+- Comma-separated host names the local web UI accepts in the `Host` header, in addition to `localhost`, `*.localhost`, and IP addresses, which are always accepted. An entry starting with a dot (`.example.com`) matches the domain and all of its subdomains; `*` accepts any host name. Requests under any other host name are rejected with `403`, which protects the UI from DNS rebinding by web pages you visit. Set this alongside `WORKFLOW_WEB_AUTH` when you reach the UI under a domain name, for example behind a reverse proxy or through a hostname on your network.
+
+### `WORKFLOW_WEB_BASENAME`
+
+- CLI flag: none
+- Default: `/`
+- Mount path for the standalone web UI server (`@workflow/web/server`), such as `/workflows`, when a reverse proxy forwards a path prefix without rewriting it.
+
+### Web UI authentication
+
+- Environment variables: `WORKFLOW_WEB_AUTH`, `WORKFLOW_WEB_AUTH_*`, `WORKFLOW_WEB_READ_ONLY`
+- Default: loopback clients only
+- The local web UI server serves clients on the same machine only, unless `WORKFLOW_WEB_AUTH` is `jwt`, `oidc` or `none`. See [Self-hosting the web UI](/worlds/self-hosted-web-ui) for every setting.
 
 ### `--noBrowser`
 
@@ -164,11 +178,12 @@ per flag.
 
 ### `--attribute`
 
-- Command: `workflow inspect runs`
+- Command: `workflow inspect runs`, `workflow cancel`
 - Default: unset
 - Filters runs to those whose [attributes](/docs/observability/attributes) match every `key=value` pair given. Repeatable up to 8 times, and splits on the first `=` so a value may contain one.
-- Requires a backend with the analytics read path; ignored with a warning otherwise.
-- Cannot be combined with `--url` or `--web`, which hand off to the dashboard, or with `--withData`, which reads payloads from storage. Storage carries no attribute index.
+- Requires a backend with the analytics read path. `workflow inspect runs` ignores it with a warning otherwise; `workflow cancel` fails without cancelling anything, since dropping the filter would cancel runs you didn't select.
+- With `workflow cancel`, it narrows a [bulk cancel](#bulk-cancel) and combines with `--status` and `--workflowName`, such as `workflow cancel --attribute campaignRunId=cmp_123`. It matches the analytics index, which can trail execution, so a run started moments ago may not be listed yet and a batch you just cancelled can briefly reappear as already cancelled; wait a few seconds before running the command again for the next batch. It cannot be combined with a run ID.
+- With `workflow inspect runs`, cannot be combined with `--url` or `--web`, which hand off to the dashboard, or with `--withData`, which reads payloads from storage. Storage carries no attribute index.
 - Use `workflow inspect attributes` to discover which keys exist.
 
 ### `--since` / `--until`
@@ -201,7 +216,7 @@ per flag.
 
 ## Bulk cancel
 
-`workflow cancel <run-id>` cancels one run. Given a filter instead, it bulk-cancels a batch; bulk mode requires `--status` or `--workflowName`.
+`workflow cancel <run-id>` cancels one run. Given a filter instead, it bulk-cancels a batch; bulk mode requires `--status`, `--workflowName`, or [`--attribute`](#--attribute).
 
 ### `--status`
 
