@@ -973,9 +973,13 @@ export interface WorldCapabilities {
    * The World runs lock ticks for {@link locks} (see `lock-ticks.ts`), and
    * implements {@link World.locks}. The runtime then marks each
    * `lock_created` it writes with `lockTicks: true`, and the World may
-   * answer a waiting call with `lockTick` (`EventResult.lockTick`, or
+   * answer any lock write with `lockTick` (`EventResult.lockTick`, or
    * `TooEarlyError.lockTick` on a claim that still waits): the tick that
-   * serves the call's queue. Its `retryAt` is then a long fallback. The
+   * serves the key's queue, named while the deployment has calls waiting on
+   * it. A waiting call it answers without a `retryAt` has no timer of its
+   * own: the tick and handoff wakes are what wake it. The runtime arms every
+   * tick it is named before its delivery acknowledges, and fails the
+   * delivery when the arm fails, so it is retried. The
    * runtime arms the tick on its deployment by sending a
    * `LockTickPayload` to `getLockTickQueueName()` with `Queue.queue`, keyed
    * by `lockTickMessageKeys` (the idempotency key in the options; a queue

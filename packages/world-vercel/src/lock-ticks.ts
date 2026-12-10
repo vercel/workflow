@@ -5,9 +5,8 @@ import { type APIConfig, makeRequest } from './utils.js';
 
 /**
  * The World's answer to a tick, read leniently: a malformed handoff is
- * dropped (its waiter keeps its fallback timer), and a malformed `next`
- * reads as none, which ends the chain on this deployment; the waiters'
- * fallback timers cover it.
+ * dropped, and a malformed `next` reads as none, which ends the chain on
+ * this deployment until a waiter's next lock answer names the tick again.
  */
 const LockTickResponseSchema = z
   .object({

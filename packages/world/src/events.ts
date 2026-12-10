@@ -686,7 +686,9 @@ const RateFailedEventSchema = BaseEventSchema.extend({
 //   lock_released                       the runtime gives the slot back
 //
 // A waiting call is woken by the write that hands it a slot (its response's
-// `lockHandoffs`), or by its own backstop at `retryAt`, and then writes
+// `lockHandoffs`), by its own backstop at `retryAt`, or, on a World that runs
+// lock ticks, by the tick that serves its queue (a call answered without a
+// `retryAt` has no backstop), and then writes
 // `lock_acquired` naming its `lock_created` by log slot. Lock events exist only
 // on runs stamped at `SPEC_VERSION_LOCKS` or later.
 
@@ -718,7 +720,10 @@ const LockCreatedEventSchema = BaseEventSchema.extend({
     /**
      * Set by the World on the committed event, never by the runtime's
      * request: when the waiting call should try again if nothing woke it
-     * first (its backstop).
+     * first (its backstop). A World that runs lock ticks may leave it off a
+     * call that sent `lockTicks: true`: the call then has no timer, and the
+     * tick named in the answer (`EventResult.lockTick`) and handoff wakes
+     * wake it.
      */
     retryAt: z.coerce.date().optional(),
     /**
@@ -1483,10 +1488,12 @@ export type EventResult<T extends EventType = EventType> = {
    */
   lockHandoffs?: LockHandoff[];
   /**
-   * On a `lock_created` committed for a call that waits, from a World that
-   * declares `WorldCapabilities.lockTicks`: the tick that serves the call's
-   * queue, which the runtime arms. The event's `retryAt` is then a long
-   * fallback. Absent from a World that runs no ticks. Never persisted.
+   * On a lock write's answer, from a World that declares
+   * `WorldCapabilities.lockTicks`: the tick that serves the key's queue,
+   * which the runtime arms before its delivery acknowledges. Named on a
+   * waiting call's `lock_created` (which then may carry no `retryAt`), and on
+   * any other lock answer while the deployment has calls waiting on the
+   * queue. Absent from a World that runs no ticks. Never persisted.
    */
   lockTick?: LockTickRef;
   /** The workflow run entity (for run_* events) */
