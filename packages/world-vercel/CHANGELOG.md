@@ -1,5 +1,15 @@
 # @workflow/world-vercel
 
+## 5.9.3
+
+### Patch Changes
+
+- [#5940](https://github.com/vercel/workflow/pull/5940) [`bd78795`](https://github.com/vercel/workflow/commit/bd78795a9b93ef262c32111d2cca4b84794b2b2c) Thanks [@pranaygp](https://github.com/pranaygp)! - Fix runs resuming minutes late when an event log request was never sent
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+
+- [#5887](https://github.com/vercel/workflow/pull/5887) [`c4ee415`](https://github.com/vercel/workflow/commit/c4ee4154a1bdf72a6e908c03abea0f529b6ff22d) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Probe silent WebSocket event connections with an on-demand ping/pong check and terminate unresponsive sockets immediately instead of waiting for the 60s request timeout.
+
 ## 5.9.2
 
 ### Patch Changes

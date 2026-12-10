@@ -750,7 +750,13 @@ export async function createWorkflowRunEventBatch(
   )?.meta.workflowName;
   const inputs = frames.map(
     ({
-      request: { event, occurredAt, computeInstanceId, stepCreatedAt },
+      request: {
+        event,
+        occurredAt,
+        consumedThrough,
+        computeInstanceId,
+        stepCreatedAt,
+      },
       payload,
       meta,
     }) => {
@@ -762,6 +768,9 @@ export async function createWorkflowRunEventBatch(
         // Under slot identity this is the source of the durable createdAt, so
         // the caller's logical time is what every replay observes.
         occurredAt: occurredAt ?? new Date(),
+        // How far the workflow had consumed the log when it consumed this
+        // event ahead of its commit; stored on the event for replay.
+        ...(consumedThrough !== undefined ? { consumedThrough } : {}),
         // Per-event compute attribution (pre-claimed inline starts); rides the
         // frame meta exactly like the single POST's CreateEventParams field.
         ...(computeInstanceId !== undefined ? { computeInstanceId } : {}),
@@ -1080,6 +1089,9 @@ async function createWorkflowRunEventInner(
       ? { expectedSeqInBand: params.expectedSeqInBand }
       : {}),
     occurredAt: params?.occurredAt ?? new Date(),
+    ...(params?.consumedThrough !== undefined
+      ? { consumedThrough: params.consumedThrough }
+      : {}),
     // Opt-in inline-delta: forward the cursor the runtime held before
     // this write so the server can return the authoritative event-log
     // delta on the response (events/cursor/hasMore), letting the caller

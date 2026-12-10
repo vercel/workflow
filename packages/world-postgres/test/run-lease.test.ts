@@ -544,6 +544,24 @@ describe.skipIf(process.platform === 'win32')(
       });
       expect(await jobsByKey('left:wake')).toEqual([]);
 
+      // Stale worker-a must not hand worker-b's lease to a continuation of
+      // its own, though the continuation is still added.
+      const continuation = {
+        task: 'lease_test',
+        payload: { marker: 'continuation' },
+        jobKey: 'continuation:run_fence',
+        jobKeyMode: 'preserve_run_at' as const,
+        maxAttempts: 9,
+      };
+      await expect(
+        leases.handoff('run_fence', owner, continuation, 'worker-a')
+      ).resolves.toBe(false);
+      expect(await jobsByKey('continuation:run_fence')).toHaveLength(1);
+      expect(await row('run_fence')).toMatchObject({
+        owner,
+        wake: left('wake'),
+      });
+
       // Current holder worker-b can still take the wake and release the lease.
       await expect(
         leases.takeWake('run_fence', owner, 'worker-b')

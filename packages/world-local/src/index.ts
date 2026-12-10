@@ -143,6 +143,9 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
     // The per-run in-band count is a column of the run's row, checked and
     // advanced in the write's transaction.
     inBandFence: true,
+    // An in-band write's `consumedThrough` is stored on its event, so a
+    // replay consumes the log in the order the live run did.
+    consumedThrough: true,
     // `experimental_rateLimit()`: each key's next free slot is a row of the
     // database, reserved in the `rate_created` write's transaction.
     rateLimits: true,

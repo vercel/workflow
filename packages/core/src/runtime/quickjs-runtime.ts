@@ -2783,9 +2783,38 @@ async function processEvents(
   inert: TerminalInertBatch,
   encryptionKey?: DecryptionKey
 ): Promise<boolean> {
+  // Whether the event before this one resolved something in the VM, and
+  // whether any event of this pass did.
   let resolved = false;
+  let anyResolved = false;
+  // Once the workflow function has returned or thrown, the run consumes
+  // nothing more: the rule the node:vm engine follows, whose replay ends
+  // there. Work the function left running (an unawaited loop over a hook)
+  // must not take a later event, or it could change the returned value,
+  // which the host reads by reference after the pass. Only a delivery can
+  // settle the function, so it is checked after each one, and on entry for
+  // a pass that scans the batch again.
+  let settled = workflowSettled(vm);
   for (let index = 0; index < events.length; index++) {
     const event = events[index];
+    if (resolved) {
+      anyResolved = true;
+      resolved = false;
+      settled = workflowSettled(vm);
+    }
+    if (settled) {
+      // Inert for the workflow. The pending-op bookkeeping still applies,
+      // as for an entity's events after its terminal one below.
+      const settledCid = event.correlationId;
+      if (settledCid && !isSealedNoopEvent(event)) {
+        const settledCidJs = JSON.stringify(settledCid);
+        markCreated(vm, settledCidJs);
+        if (event.eventType === 'hook_disposed') {
+          markCreated(vm, settledCidJs, 'hook_dispose');
+        }
+      }
+      continue;
+    }
     // A sealed-log noop occupies a slot whose writer died; the run never
     // observed it. Step over it BEFORE the clock line below, not at the
     // switch: its `createdAt` is the sealer's wall clock and can postdate
@@ -3627,7 +3656,15 @@ async function processEvents(
       }
     }
   }
-  return resolved;
+  return anyResolved || resolved;
+}
+
+/** Whether the workflow function has returned or thrown. */
+function workflowSettled(vm: QuickJS): boolean {
+  using settled = vm.evalCode(
+    'globalThis.__workflowDone === true || globalThis.__workflowError !== undefined'
+  );
+  return settled.toBoolean();
 }
 
 /**

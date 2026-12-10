@@ -283,6 +283,12 @@ jobs:
         env:
           APP_NAME: "nextjs-turbopack"
 
+      # Builds minimal Next.js (Turbopack, webpack) and SvelteKit apps whose
+      # package.json declares `"sideEffects": false`, and checks that the
+      # flow route still registers their steps.
+      - name: Run sideEffects false Build Tests
+        run: pnpm vitest run packages/core/e2e/side-effects-false-build.test.ts
+
   vitest-plugin:
     name: Vitest Plugin Tests (v${{ matrix.vitest }}, ${{ matrix.vm }})
     runs-on: ubuntu-latest
