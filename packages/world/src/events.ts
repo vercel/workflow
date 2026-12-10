@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { AttributeChangesSchema } from './attributes.js';
 import { getEventDataRefFields } from './event-metadata.js';
 import type { Hook } from './hooks.js';
+import type { LockTickRef } from './lock-ticks.js';
 import type { LockHandoff } from './locks.js';
 import type { StartedWorkflowRun, WorkflowRun } from './runs.js';
 import { SerializedDataSchema } from './serialization.js';
@@ -727,6 +728,12 @@ const LockCreatedEventSchema = BaseEventSchema.extend({
      * committed event.
      */
     creatorMessageId: z.string().optional(),
+    /**
+     * Set by the runtime on its request when the World declares
+     * `WorldCapabilities.lockTicks`: the runtime arms the tick the World
+     * names in a waiting call's answer (`EventResult.lockTick`).
+     */
+    lockTicks: z.boolean().optional(),
   }),
 });
 
@@ -1475,6 +1482,13 @@ export type EventResult<T extends EventType = EventType> = {
    * the slot at once rather than at its backstop. Never persisted.
    */
   lockHandoffs?: LockHandoff[];
+  /**
+   * On a `lock_created` committed for a call that waits, from a World that
+   * declares `WorldCapabilities.lockTicks`: the tick that serves the call's
+   * queue, which the runtime arms. The event's `retryAt` is then a long
+   * fallback. Absent from a World that runs no ticks. Never persisted.
+   */
+  lockTick?: LockTickRef;
   /** The workflow run entity (for run_* events) */
   run?: WorkflowRun;
   /** The step entity (for step_* events) */
