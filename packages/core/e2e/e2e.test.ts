@@ -868,6 +868,23 @@ describe.concurrent('e2e', () => {
     expect(returnValue).toBe('B');
   });
 
+  // A `using` block whose disposer throws while the block is already
+  // throwing reaches the `catch` as a SuppressedError carrying both errors.
+  // swc 1.15.46 to 1.16.29 lowered `using` with a helper that threw a
+  // ReferenceError there instead (swc-project/swc#12531).
+  test('usingDisposalErrorWorkflow', { timeout: 60_000 }, async () => {
+    const run = await start(await e2e('usingDisposalErrorWorkflow'), []);
+    const suppressedError = {
+      name: 'SuppressedError',
+      error: 'dispose failed',
+      suppressed: 'body failed',
+    };
+    expect(await run.returnValue).toEqual({
+      inWorkflow: suppressedError,
+      inStep: suppressedError,
+    });
+  });
+
   test('promiseAnyWorkflow', { timeout: 60_000 }, async () => {
     const run = await start(await e2e('promiseAnyWorkflow'), []);
     const returnValue = await run.returnValue;
@@ -4170,6 +4187,51 @@ describe.concurrent('e2e', () => {
           conflict: null,
           received: 'to-claimer',
         });
+      }
+    );
+
+    test(
+      'awaitStartHookedChildWorkflow - a parent awaits a start-Hooked child on the child-run completion hook',
+      { timeout: 120_000 },
+      async (ctx) => {
+        await skipUnlessStartHookSupported(ctx);
+        const token = randomToken('start-hooked-child');
+        const value = 21;
+        const run = await start(await e2e('awaitStartHookedChildWorkflow'), [
+          token,
+          value,
+        ]);
+        trackRun(run);
+
+        // The parent writes its safety-net sleep only once its completion
+        // hook is registered and its first status read found the child still
+        // running (the child waits on its start Hook). The child can then only
+        // be answered by its resume of that hook.
+        await waitForRunEvents(
+          run.runId,
+          (e) => e.eventType === 'wait_created',
+          {
+            timeoutMs: 60_000,
+            description: "the parent's safety-net sleep",
+          }
+        );
+        await resumeHook(token, {});
+
+        const returnValue = await run.returnValue;
+        expect(returnValue.childResult).toBe(value * 2);
+        trackRun(getRun(returnValue.childRunId));
+
+        const events = await allEvents(run.runId);
+        const hooks = completionHooks(events, run.runId);
+        expect(hooks, 'one completion hook was registered').toHaveLength(1);
+        expect(
+          events.some(
+            (e) =>
+              e.eventType === 'hook_received' &&
+              e.correlationId === hooks[0].correlationId
+          ),
+          'the child resumed the completion hook'
+        ).toBe(true);
       }
     );
   });

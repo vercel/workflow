@@ -264,7 +264,7 @@ jobs:
           cache: true
 
       - name: Run Initial Build
-        run: pnpm turbo run build --filter='!./workbench/*'
+        run: pnpm turbo run build --filter='./packages/*' --filter='!@workflow/docs-typecheck'
 
       - name: Generate Workflows Registry
         run: node workbench/scripts/generate-workflows-registry.js workbench/nextjs-turbopack/workflows workbench/nextjs-turbopack/_workflows.ts
@@ -283,6 +283,12 @@ jobs:
         env:
           APP_NAME: "nextjs-turbopack"
 
+      # Builds minimal Next.js (Turbopack, webpack) and SvelteKit apps whose
+      # package.json declares `"sideEffects": false`, and checks that the
+      # flow route still registers their steps.
+      - name: Run sideEffects false Build Tests
+        run: pnpm vitest run packages/core/e2e/side-effects-false-build.test.ts
+
   vitest-plugin:
     name: Vitest Plugin Tests (v${{ matrix.vitest }}, ${{ matrix.vm }})
     runs-on: ubuntu-latest
@@ -293,8 +299,15 @@ jobs:
       matrix:
         vitest: [3, 4, 5]
         # Workflow VM engines: node:vm (default) and the opt-in QuickJS
-        # WASM engine (WORKFLOW_VM=quickjs).
+        # WASM engine (WORKFLOW_VM=quickjs). The engine runs the workflow
+        # body and does not interact with the Vitest major, so QuickJS runs
+        # once, on the newest one.
         vm: [node, quickjs]
+        exclude:
+          - vitest: 3
+            vm: quickjs
+          - vitest: 4
+            vm: quickjs
     env:
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
@@ -313,7 +326,7 @@ jobs:
         run: pnpm --filter @workflow/vitest --filter @workflow/vitest-workbench add --save-dev vitest@${{ matrix.vitest }}
 
       - name: Build packages
-        run: pnpm turbo run build --filter='!./workbench/*'
+        run: pnpm turbo run build --filter='./packages/*' --filter='!@workflow/docs-typecheck'
 
       - name: Test Vitest plugin
         run: pnpm --filter @workflow/vitest test
@@ -339,10 +352,16 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      - name: Setup environment and build packages
+      - name: Setup environment
         uses: ./.github/actions/setup-workflow-dev
         with:
-          build-packages: 'true'
+          build-packages: 'false'
+
+      # Only packages/ is uploaded below, so the docs site, the tarballs
+      # project and docs-typecheck are left out: they are the slowest tasks in
+      # the graph and gate nothing here (docs-checks.yml runs docs-typecheck).
+      - name: Build packages
+        run: pnpm turbo run build --filter='./packages/*' --filter='!@workflow/docs-typecheck'
 
       - name: Upload package build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1011,15 +1030,18 @@ jobs:
           pnpm install --no-frozen-lockfile
 
       - name: Download shared package builds
-        if: ${{ !matrix.app.canary }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: e2e-package-build-artifacts
           path: packages
 
-      - name: Run Initial Build for Next.js canary
+      # Canary legs reuse the shared build: @workflow/next compiles with plain
+      # tsc and uses `next` only for its types, so its output does not depend
+      # on the Next.js version. Typechecking it against the canary keeps the
+      # signal a canary rebuild used to give.
+      - name: Typecheck @workflow/next against Next.js canary
         if: ${{ matrix.app.canary }}
-        run: pnpm turbo run build --filter='!./workbench/*'
+        run: pnpm --filter @workflow/next exec tsc --noEmit
 
       - name: Prepare workbench path
         id: prepare-workbench
@@ -1041,7 +1063,12 @@ jobs:
           echo "starting tests in 10 seconds" && sleep 10
           # dev.test.ts hands the server on only once the rebuilds its fixture
           # restores set off have finished (see waitForDevServerToSettle).
-          pnpm vitest run packages/core/e2e/dev.test.ts
+          # Most QuickJS legs skip it; see runsDevTests in create-test-matrix.mjs.
+          if [ "$RUN_DEV_TESTS" = "true" ]; then
+            pnpm vitest run packages/core/e2e/dev.test.ts
+          else
+            echo "Skipping dev.test.ts on this leg"
+          fi
           pnpm run test:e2e --reporter=verbose --reporter=json --reporter=./packages/core/e2e/github-reporter.ts --outputFile=e2e-local-dev-${{ matrix.app.name }}-${{ matrix.app.artifactSuffix }}.json
         env:
           NODE_OPTIONS: "--enable-source-maps"
@@ -1049,6 +1076,7 @@ jobs:
           WORKBENCH_APP_PATH: ${{ steps.prepare-workbench.outputs.workbench_app_path }}
           DEPLOYMENT_URL: "http://localhost:${{ matrix.app.name == 'sveltekit' && '5173' || (matrix.app.name == 'astro' && '4321' || '3000') }}"
           DEV_TEST_CONFIG: ${{ toJSON(matrix.app) }}
+          RUN_DEV_TESTS: ${{ matrix.app.devTests }}
           WORKFLOW_DEV_HMR_LOGS: "1"
           NEXT_CANARY: ${{ matrix.app.canary && '1' || '' }}
           WORKFLOW_VM: ${{ matrix.app.vm || '' }}
@@ -1120,15 +1148,18 @@ jobs:
           pnpm install --no-frozen-lockfile
 
       - name: Download shared package builds
-        if: ${{ !matrix.app.canary }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: e2e-package-build-artifacts
           path: packages
 
-      - name: Run Initial Build for Next.js canary
+      # Canary legs reuse the shared build: @workflow/next compiles with plain
+      # tsc and uses `next` only for its types, so its output does not depend
+      # on the Next.js version. Typechecking it against the canary keeps the
+      # signal a canary rebuild used to give.
+      - name: Typecheck @workflow/next against Next.js canary
         if: ${{ matrix.app.canary }}
-        run: pnpm turbo run build --filter='!./workbench/*'
+        run: pnpm --filter @workflow/next exec tsc --noEmit
 
       - name: Prepare workbench path
         id: prepare-workbench
@@ -1417,15 +1448,18 @@ jobs:
           pnpm install --no-frozen-lockfile
 
       - name: Download shared package builds
-        if: ${{ !matrix.app.canary }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: e2e-package-build-artifacts
           path: packages
 
-      - name: Run Initial Build for Next.js canary
+      # Canary legs reuse the shared build: @workflow/next compiles with plain
+      # tsc and uses `next` only for its types, so its output does not depend
+      # on the Next.js version. Typechecking it against the canary keeps the
+      # signal a canary rebuild used to give.
+      - name: Typecheck @workflow/next against Next.js canary
         if: ${{ matrix.app.canary }}
-        run: pnpm turbo run build --filter='!./workbench/*'
+        run: pnpm --filter @workflow/next exec tsc --noEmit
 
       - name: Setup PostgreSQL Database
         run: ./packages/world-postgres/bin/setup.js
@@ -1716,7 +1750,7 @@ jobs:
           cache: true
 
       - name: Run Initial Build
-        run: pnpm turbo run build --filter='!./workbench/*' --filter='!./docs'
+        run: pnpm turbo run build --filter='./packages/*' --filter='!@workflow/docs-typecheck'
 
       - name: Run E2E Tests (Next.js)
         run: |

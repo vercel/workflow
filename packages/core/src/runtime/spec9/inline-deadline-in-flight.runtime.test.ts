@@ -1,6 +1,14 @@
 import { withResolvers } from '@workflow/utils';
 import type { Event } from '@workflow/world';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { registerStepFunction } from '../../private.js';
 import { dehydrateStepReturnValue } from '../../serialization.js';
 import {
@@ -71,6 +79,28 @@ const slowStepWorkflow = `const slow = globalThis[Symbol.for("WORKFLOW_USE_STEP"
     return (await slow()) + "+" + (await after());
   }${registerWorkflow()}`;
 
+// A workflow with no steps, delivered once per engine before the timed tests.
+const warmUpWorkflow = `async function workflow() {
+    return "warm";
+  }${registerWorkflow()}`;
+
+/**
+ * Waits until the step under test is running inline. The delivery hands a
+ * step it could not start inside the inline budget to the queue and returns,
+ * so a delivery that ends first fails here instead of leaving the test
+ * waiting for a body that never runs in this invocation.
+ */
+async function stepEnteredInline(delivery: Promise<unknown>): Promise<void> {
+  await Promise.race([
+    bodyEntered.promise,
+    delivery.then(() => {
+      throw new Error(
+        `The delivery ended without starting the step inline within its ${INLINE_BUDGET_MS}ms budget`
+      );
+    }),
+  ]);
+}
+
 beforeEach(() => {
   bodyEntered = withResolvers<void>();
   observed = undefined;
@@ -88,6 +118,23 @@ describe.each([
   'node',
   'quickjs',
 ] as const)('an invocation past its inline budget (%s engine)', (engine) => {
+  // The first delivery on an engine in a process pays the engine's cold start,
+  // which for QuickJS is an order of magnitude more than a warm delivery and
+  // on a loaded runner can outlast the inline budget before the step body
+  // starts. Pay it before the timed deliveries.
+  beforeAll(async () => {
+    const { world, start } = await setupOrchestratorRun(
+      warmUpWorkflow,
+      [],
+      {},
+      engine
+    );
+    await world.deliver(start);
+    await world.runUntilIdle();
+    expect(await runResult(world)).toBe('warm');
+    setWorld(undefined);
+  });
+
   it('keeps replaying while an inline step is in flight, so an event after the budget reaches the workflow', async () => {
     const { world, runId, start } = await setupOrchestratorRun(
       hungStepWorkflow,
@@ -98,7 +145,7 @@ describe.each([
 
     const startedAt = Date.now();
     const delivery = world.deliver(start);
-    await bodyEntered.promise;
+    await stepEnteredInline(delivery);
     await new Promise((resolve) => setTimeout(resolve, INLINE_BUDGET_MS * 1.5));
     const hook = eventsOf(world, 'hook_created').find(
       (event) => dataOf(event)?.token === 'idl-hook'
@@ -132,7 +179,7 @@ describe.each([
     );
 
     const delivery = world.deliver(start);
-    await bodyEntered.promise;
+    await stepEnteredInline(delivery);
     await delivery;
     // The first delivery ended when the slow step finished past the budget,
     // before the workflow's next step ran; a wake continues the run.

@@ -39,9 +39,9 @@ import {
 } from '../serialization/encryption.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { getSpanKind, trace } from '../telemetry.js';
-import { version as workflowCoreVersion } from '../version.js';
 import { CHILD_RUN_COMPLETION_VERSION } from './child-run-completion.js';
 import { isDynamicWorkflowsEnabled } from './constants.js';
+import { workflowCoreVersion } from './core-copy.js';
 import { getWorldLazy } from './get-world-lazy.js';
 import { withRunSpecVersion } from './run-spec-routing.js';
 

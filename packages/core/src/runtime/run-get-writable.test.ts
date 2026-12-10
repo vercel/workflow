@@ -25,7 +25,10 @@ import {
 import { getWorldLazy } from './get-world-lazy.js';
 import { getRun, Run } from './run.js';
 
-vi.mock('../version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('../version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 vi.mock('./get-world-lazy.js', () => ({ getWorldLazy: vi.fn() }));
 
 const OWNER_RUN_ID = 'wrun_ownerrun';

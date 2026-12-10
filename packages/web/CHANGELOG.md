@@ -1,5 +1,29 @@
 # @workflow/web
 
+## 5.6.3
+
+### Patch Changes
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+
+- [#5933](https://github.com/vercel/workflow/pull/5933) [`360bb0e`](https://github.com/vercel/workflow/commit/360bb0e32b30657bd1025a0ccaf6873e742a8fbb) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Withhold `hook_received` payloads from read-only users of the self-hosted web UI, since the request URL stored for a webhook delivery carries the webhook token.
+- Updated dependencies [[`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade)]:
+  - @workflow/world-local@5.6.5
+
+## 5.6.2
+
+### Patch Changes
+
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/world-local@5.6.4
+
+## 5.6.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/world-local@5.6.3
+
 ## 5.6.0
 
 ### Patch Changes

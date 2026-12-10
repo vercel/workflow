@@ -1,5 +1,27 @@
 # @workflow/nuxt
 
+## 5.0.21
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/nitro@5.0.21
+
+## 5.0.20
+
+### Patch Changes
+
+- [#5904](https://github.com/vercel/workflow/pull/5904) [`e0c9e83`](https://github.com/vercel/workflow/commit/e0c9e834df018e9a9ae98897c045afe885a55346) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Stop installing `@nuxt/kit` in non-Nuxt apps, which split `workflow` into several pnpm variants
+- Updated dependencies []:
+  - @workflow/nitro@5.0.20
+
+## 5.0.19
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/nitro@5.0.19
+
 ## 5.0.18
 
 ### Patch Changes
