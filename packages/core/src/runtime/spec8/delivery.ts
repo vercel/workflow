@@ -44,14 +44,12 @@ import {
   type WorkflowInvokePayload,
   type WorkflowRun,
 } from '@workflow/world';
-
 import { decodeTime } from 'ulid';
 import {
   classifyRunError,
   isRetryableWorldError,
   isWorldContractError,
 } from '../../classify-error.js';
-
 import {
   type StepInvocationQueueItem,
   WorkflowSuspension,
@@ -82,6 +80,7 @@ import {
   type WorkflowResumeResult,
   type WorkflowSession,
 } from '../../workflow.js';
+import { AbortPublicationReplay } from '../abort-publication-replay.js';
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
 import {
   DEFAULT_STEP_MAX_RETRIES,
@@ -477,6 +476,10 @@ async function runDelivery(
     return result;
   };
 
+  const abortPublications = new AbortPublicationReplay(
+    createEvent,
+    SPEC8_EVENT_SPEC_VERSION
+  );
   const traceReplayLoad = <T extends { events?: Event[] }>(
     source: Attribute.WorkflowReplayLoadSource,
     load: (replayEventObserver: (event: Event) => void) => Promise<T>
@@ -2938,6 +2941,13 @@ async function runDelivery(
       // Runs with no event ceiling (QuickJS snapshot runs) are the ones
       // most in need of this, so it runs whatever the limit.
       const replayedEvents = eventLog.events;
+      await abortPublications.checkLog(
+        world,
+        runId,
+        replayedEvents,
+        () => encryptionKey.value
+      );
+
       maybeWarnRepeatedSteps({
         runId,
         workflowName,

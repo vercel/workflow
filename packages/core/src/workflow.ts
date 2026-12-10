@@ -28,6 +28,7 @@ import type { WorkflowOrchestratorContext } from './private.js';
 import { isDeliveryIdle } from './private.js';
 import { describeDivergenceContext } from './replay-divergence.js';
 import { ReplayPayloadCache } from './replay-payload-cache.js';
+import { AbortPublicationError } from './runtime/abort-publication-error.js';
 import { getPortLazy } from './runtime/get-port-lazy.js';
 import { runIdCreatedAt } from './runtime/run-id-time.js';
 import type { RunStartHook } from './runtime/start-hook-binding.js';
@@ -68,6 +69,10 @@ import {
   createAbortSignalStatics,
   createCreateAbortController,
 } from './workflow/abort-controller.js';
+import {
+  createAbortSubscriptions,
+  REVIVE_ABORT_SIGNAL,
+} from './workflow/abort-subscription.js';
 import { createSetAttributes } from './workflow/attribute-dispatcher.js';
 import type { WorkflowMetadata } from './workflow/get-workflow-metadata.js';
 import { WORKFLOW_CONTEXT_SYMBOL } from './workflow/get-workflow-metadata.js';
@@ -87,7 +92,8 @@ import { createSleep } from './workflow/sleep.js';
  * bodies: `step_started` is rejected after the run becomes terminal. A
  * fire-and-forget step therefore needs a later suspension to be scheduled.
  *
- * Drain failures do not change the workflow's terminal outcome.
+ * A committed abort must reach its subscribers before the run is terminal.
+ * A publication failure retries this delivery. Other drain failures are logged.
  */
 async function drainPendingQueueItems(
   runId: string,
@@ -102,6 +108,7 @@ async function drainPendingQueueItems(
     const synthesized = new WorkflowSuspension(pendingQueue, vmGlobalThis);
     await drainPendingQueue(synthesized, workflowRun);
   } catch (err) {
+    if (AbortPublicationError.is(err)) throw err;
     runtimeLogger.warn(
       `Failed to drain pending queue items for ${outcome} workflow run`,
       {
@@ -1260,6 +1267,22 @@ async function createWorkflowSessionInner(
   // unconsumed event check (which waits for the queue to drain) doesn't
   // fire during the async gap between run_started consumption and the
   // workflow function subscribing its first step callbacks.
+  const inheritedAborts = createAbortSubscriptions(
+    workflowRun.runId,
+    createHook,
+    (sourceRunId, token, sourceHookId) => {
+      const register = useStep<
+        [string, string, string?],
+        { aborted: true; reason?: unknown } | null
+      >('__builtin_register_abort_subscription');
+      return sourceHookId
+        ? register(sourceRunId, token, sourceHookId)
+        : register(sourceRunId, token);
+    },
+    onWorkflowError
+  );
+  (vmGlobalThis as Record<symbol, unknown>)[REVIVE_ABORT_SIGNAL] =
+    inheritedAborts.revive;
   let args: unknown[] = [];
   workflowContext.promiseQueue = workflowContext.promiseQueue.then(async () => {
     // Include any residual payload preparation plus VM-local deserialization
@@ -1289,7 +1312,11 @@ async function createWorkflowSessionInner(
     // promise's direct rejection (bypassing `onWorkflowError`); demote so
     // every control-flow path converges on `replay` and a later resume falls
     // back instead of throwing.
-    if (WorkflowSuspension.is(error) || ReplayDivergenceError.is(error)) {
+    if (
+      WorkflowSuspension.is(error) ||
+      ReplayDivergenceError.is(error) ||
+      AbortPublicationError.is(error)
+    ) {
       if (state.type === 'running') state = { type: 'replay' };
       throw error;
     }
@@ -1373,9 +1400,11 @@ async function createWorkflowSessionInner(
 
   const workflowTraceContext = await createRefreshableTraceContext();
   const replayTrace = await startTraceSpan('workflow.replay.execute');
-  const workflowBody = workflowTraceContext.run(async () =>
-    workflowFn(...args)
-  );
+  const abortRegistrations = inheritedAborts.finishInput();
+  const workflowBody = workflowTraceContext.run(async () => {
+    if (abortRegistrations) await abortRegistrations;
+    return workflowFn(...args);
+  });
 
   /**
    * For each event this session consumed ahead of its write, at an id other

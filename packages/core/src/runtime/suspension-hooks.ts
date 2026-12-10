@@ -22,15 +22,14 @@ import {
 import { importKey } from '../encryption.js';
 import type { HookInvocationQueueItem, WorkflowSuspension } from '../global.js';
 import { runtimeLogger } from '../logger.js';
-import { publishLocalAbort } from '../serialization/abort-local.js';
-import { frameAbortStreamPayload } from '../serialization/abort-stream.js';
 import {
   GUEST_CODE_EXECUTION_SAMPLE_LIMIT,
   type GuestCodeStats,
 } from '../serialization/hardened.js';
 import { dehydrateStepArguments } from '../serialization.js';
-import { getAbortStreamIdFromToken } from '../util.js';
+import { finishAbortPublication } from './abort-subscriptions.js';
 import type { SuspensionSerializationBlocker } from './delivery.js';
+import { selectDirectAbortReceipt } from './direct-abort-receipt.js';
 import { createHookEvent } from './hook-creation.js';
 
 /**
@@ -271,6 +270,7 @@ export async function startSuspensionHookWrites({
       ? eventLog.cursor
       : undefined;
 
+  const newAbortHooks = new Map<string, string>();
   const processHookGroup = async (
     items: HookInvocationQueueItem[]
   ): Promise<void> => {
@@ -314,6 +314,8 @@ export async function startSuspensionHookWrites({
           world,
           forceClaimVictimWakes,
         });
+        if (queueItem.abortRequested && result.createdEventId)
+          newAbortHooks.set(queueItem.correlationId, result.createdEventId);
         if (result.hasHookConflict) {
           hookConflictCorrelationIds.push(queueItem.correlationId);
         }
@@ -344,21 +346,22 @@ export async function startSuspensionHookWrites({
   // Abort requests: resume the hook with the abort payload and write the
   // stream packet.
   const abortHook = async (queueItem: HookInvocationQueueItem) => {
-    try {
-      // Dehydrate the abort payload for storage
-      const abortPayload = await dehydrateInput(
-        {
-          aborted: true,
-          reason: queueItem.abortReason,
-        },
-        {
-          source: 'hook_abort',
-          correlationId: queueItem.correlationId,
-        }
-      );
+    // Dehydrate the abort payload for storage
+    const abortPayload = await dehydrateInput(
+      {
+        aborted: true,
+        reason: queueItem.abortReason,
+      },
+      {
+        source: 'hook_abort',
+        correlationId: queueItem.correlationId,
+      }
+    );
 
+    let result: EventResult;
+    try {
       // Create hook_received event with abort payload
-      await createGuarded({
+      result = await createGuarded({
         eventType: 'hook_received' as const,
         specVersion: eventSpecVersion,
         correlationId: queueItem.correlationId,
@@ -367,48 +370,45 @@ export async function startSuspensionHookWrites({
           payload: abortPayload,
         },
       });
-
-      // Write stream cancellation packet for real-time step propagation.
-      // Reuse the same dehydrated payload as the hook event so the reason
-      // round-trips through `dehydrateStepArguments` / `hydrateStepArguments`
-      // (handles DOMException, custom errors, encryption, etc.) instead of
-      // bare JSON.stringify which loses type information and drops undefined.
-      // streamName is set on the queue item at controller construction time
-      // (see workflow/abort-controller.ts).
-      try {
-        const streamName = getAbortStreamIdFromToken(queueItem.token);
-        // An inline step running in this process gets the abort without the
-        // stream, which a zero-retention run clears when it finishes,
-        // possibly before the step reads it (see
-        // serialization/abort-local.ts).
-        publishLocalAbort(runId, streamName, abortPayload as Uint8Array);
-        await world.streams.write(
-          runId,
-          streamName,
-          frameAbortStreamPayload(abortPayload as Uint8Array)
-        );
-        await world.streams.close(runId, streamName);
-      } catch {
-        // Best-effort stream write: hook event provides the durable fallback
-        runtimeLogger.debug(
-          'Failed to write abort stream packet, hook event will provide fallback',
+    } catch (err) {
+      if (
+        EntityConflictError.is(err) ||
+        RunExpiredError.is(err) ||
+        HookNotFoundError.is(err)
+      ) {
+        runtimeLogger.info(
+          'Abort hook already settled, skipping duplicate abort',
           {
             workflowRunId: runId,
             correlationId: queueItem.correlationId,
+            message: err.message,
           }
         );
+        return;
       }
-    } catch (err) {
-      if (EntityConflictError.is(err) || RunExpiredError.is(err)) {
-        runtimeLogger.info('Workflow run already completed, skipping abort', {
-          workflowRunId: runId,
-          correlationId: queueItem.correlationId,
-          message: err.message,
-        });
-      } else {
-        throw err;
-      }
+      throw err;
     }
+    // The source receipt must pass the World's fence before another run can
+    // act on it. A fresh delivery completes publication if this one stops.
+    const selected = await selectDirectAbortReceipt(
+      world,
+      runId,
+      queueItem.correlationId,
+      newAbortHooks.get(queueItem.correlationId),
+      result.event,
+      abortPayload as Uint8Array
+    );
+    await finishAbortPublication(
+      world,
+      runId,
+      queueItem.correlationId,
+      queueItem.token,
+      selected.packet,
+      encryptionKey,
+      createGuarded,
+      eventSpecVersion,
+      selected.fresh
+    );
   };
 
   // Hook writes go out alongside this suspension's step, wait, and attribute

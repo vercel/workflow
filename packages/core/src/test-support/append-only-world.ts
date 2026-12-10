@@ -134,6 +134,9 @@ export interface RecordedCreate {
  * wrote and with which params.
  */
 export class AppendOnlyWorld {
+  /** Packet storage for abort publication. A live reader is supplied by tests that need one. */
+  private readonly streamChunks = new Map<string, Uint8Array[]>();
+  private readonly closedStreams = new Set<string>();
   readonly events: Event[] = [];
   readonly creates: RecordedCreate[] = [];
   readonly queueCalls: RecordedQueueCall[] = [];
@@ -1554,6 +1557,44 @@ export class AppendOnlyWorld {
         self.handler = handler;
         return async () => new Response(null, { status: 204 });
       },
+      streams: {
+        async write(runId, name, data) {
+          const key = `${runId}/${name}`;
+          const chunks = self.streamChunks.get(key) ?? [];
+          chunks.push(
+            typeof data === 'string' ? new TextEncoder().encode(data) : data
+          );
+          self.streamChunks.set(key, chunks);
+        },
+        async close(runId, name) {
+          self.closedStreams.add(`${runId}/${name}`);
+        },
+        async getInfo(runId, name) {
+          const key = `${runId}/${name}`;
+          return {
+            tailIndex: (self.streamChunks.get(key)?.length ?? 0) - 1,
+            done: self.closedStreams.has(key),
+          };
+        },
+        async getChunks(runId, name, options) {
+          const key = `${runId}/${name}`;
+          const chunks = self.streamChunks.get(key) ?? [];
+          const start = Number(options?.cursor ?? 0);
+          const end = start + (options?.limit ?? 100);
+          const hasMore = end < chunks.length;
+          return {
+            data: chunks
+              .slice(start, end)
+              .map((data, i) => ({ data, index: start + i })),
+            cursor: hasMore ? String(end) : null,
+            hasMore,
+            done: !hasMore && self.closedStreams.has(key),
+          };
+        },
+      } satisfies Pick<
+        World['streams'],
+        'write' | 'close' | 'getInfo' | 'getChunks'
+      >,
       async getEncryptionKeyForRun() {
         return self.options.encryptionKey;
       },

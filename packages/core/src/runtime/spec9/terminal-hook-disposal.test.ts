@@ -1,13 +1,17 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { HookNotFoundError } from '@workflow/errors';
 import type {
   CreateEventRequest,
   Event,
   WorkflowRun,
   World,
 } from '@workflow/world';
-import { SPEC_VERSION_SINGLE_ORCHESTRATOR } from '@workflow/world';
+import {
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  slotToEventId,
+} from '@workflow/world';
 import { createWorld } from '@workflow/world-local';
 import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import { ReplayPayloadCache } from '../../replay-payload-cache.js';
@@ -50,9 +54,15 @@ describe.each([
       async function workflow() { ${body} }
       globalThis.__private_workflows = new Map([['workflow', workflow]]);
     `;
+    let slot = 0;
     const create = vi.fn(
       async (_runId: string, request: CreateEventRequest) => ({
-        event: { ...request, runId, eventId: 'evnt_written', createdAt: now },
+        event: {
+          ...request,
+          runId,
+          eventId: slotToEventId(++slot),
+          createdAt: now,
+        },
       })
     );
     const writeStream = vi.fn();
@@ -63,7 +73,17 @@ describe.each([
         create,
         list: async () => ({ data: [], cursor: null, hasMore: false }),
       },
-      streams: { write: writeStream },
+      streams: {
+        write: writeStream,
+        close: async () => {},
+        getChunks: async () => ({
+          data: [],
+          cursor: null,
+          hasMore: false,
+          done: false,
+        }),
+        getInfo: async () => ({ tailIndex: -1, done: false }),
+      },
       getEncryptionKeyForRun: async () => undefined,
     } as unknown as World;
     setWorld(world);
@@ -454,6 +474,44 @@ describe.each([
     }
   });
 
+  it('lets a stale abort finish after a competing publisher disposed the hook', async () => {
+    const { create, writeStream, execute } = await setup(`
+      const controller = new AbortController();
+      controller.abort('stale');
+      return 'done';
+    `);
+    const commit = create.getMockImplementation()!;
+    create.mockImplementation(async (runId, event) => {
+      if (event.eventType === 'hook_received')
+        throw new HookNotFoundError(event.correlationId);
+      return await commit(runId, event);
+    });
+    await execute([]);
+    expect(writeStream).not.toHaveBeenCalled();
+    expect(
+      create.mock.calls.some(([, event]) => event.eventType === 'hook_disposed')
+    ).toBe(false);
+  });
+
+  it.each([
+    'completed',
+    'failed',
+  ] as const)('retries a final abort before recording the run as %s', async (outcome) => {
+    const { create, writeStream, execute } = await setup(`
+        const controller = new AbortController();
+        controller.abort('stop');
+        ${outcome === 'completed' ? 'return "done";' : 'throw new Error("workflow failed");'}
+      `);
+    writeStream.mockRejectedValueOnce(new Error('stream unavailable'));
+    await expect(execute([])).rejects.toMatchObject({
+      name: 'AbortPublicationError',
+    });
+    expect(create.mock.calls.map(([, event]) => event.eventType)).toEqual([
+      'hook_created',
+      'hook_received',
+    ]);
+  });
+
   it.each([
     'completed',
     'failed',
@@ -471,6 +529,7 @@ describe.each([
     expect(create.mock.calls.map(([, event]) => event.eventType)).toEqual([
       'hook_created',
       'hook_received',
+      'hook_disposed',
       ...(engine === 'quickjs' ? [`run_${outcome}`] : []),
     ]);
     expect(writeStream).toHaveBeenCalledOnce();

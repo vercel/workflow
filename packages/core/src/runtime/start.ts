@@ -1165,6 +1165,7 @@ export async function start<TArgs extends unknown[], TResult>(
 
       let framedByteStreams: boolean;
       let framedAbortStreams: boolean;
+      let mirrorForwardedAbort = false;
       let targetCompression: CompressionMode;
       // Node.js version of the runtime that will execute this run, stamped
       // onto it so later cross-deployment writers (hook resumes) know whether
@@ -1213,6 +1214,7 @@ export async function start<TArgs extends unknown[], TResult>(
         }
         framedByteStreams = false;
         framedAbortStreams = false;
+        mirrorForwardedAbort = true;
         targetCompression = false;
         targetNodeVersion = undefined;
         // No probe channel to the target, so we cannot attest the consumer
@@ -1246,6 +1248,7 @@ export async function start<TArgs extends unknown[], TResult>(
         );
         framedByteStreams = capabilities.framedByteStreams;
         framedAbortStreams = capabilities.framedAbortStreams;
+        mirrorForwardedAbort = probe?.childAbortSignals !== true;
         targetCompression = getCompressionMode(capabilities);
         targetNodeVersion = probe?.nodeVersion;
         // The responder runs inside the target deployment, so its
@@ -1576,7 +1579,8 @@ export async function start<TArgs extends unknown[], TResult>(
         argumentCompression,
         ops,
         framedAbortStreams,
-        streamStartGate?.promise
+        streamStartGate?.promise,
+        mirrorForwardedAbort
       );
       // The start Hook's metadata, serialized and encrypted exactly as
       // `createHook({ metadata })`'s is, so the start Hook's lookups hydrate

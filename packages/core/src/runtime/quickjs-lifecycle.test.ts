@@ -242,8 +242,23 @@ it('frames QuickJS abort streams while keeping the encrypted hook event unchange
     events: {
       list: async () => ({ data: [], cursor: null, hasMore: false }),
       create: createEvent,
+      listByCorrelationId: async () => ({
+        data: [{ eventType: 'hook_received', eventId: 'evnt_failed' }],
+        cursor: null,
+        hasMore: false,
+      }),
     },
-    streams: { write, close },
+    streams: {
+      write,
+      close,
+      getChunks: async () => ({
+        data: [],
+        cursor: null,
+        hasMore: false,
+        done: false,
+      }),
+      getInfo: async () => ({ tailIndex: -1, done: false }),
+    },
     getEncryptionKeyForRun: async () => new Uint8Array(32).fill(7),
   } as unknown as World);
   vi.mocked(startQuickJSWorkflow).mockResolvedValueOnce({

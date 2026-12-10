@@ -40,6 +40,13 @@ persist when the workflow suspends, a later pending registration needs the
 same token, or explicit disposal releases a retained token early. Final
 `AbortController.abort()` calls still propagate to steps.
 
+A workflow-owned `AbortSignal` keeps its source run when passed through
+`start()`, including starts inside a step. Each child subscribes once per
+source signal before its workflow body begins. Its system hook wakes the child
+on abort and records the reason for replay. An in-flight step reads the source
+run's stream for live delivery. Forwarding the signal through another child
+subscribes that descendant directly to the original controller.
+
 Real-time abort streams use a 4-byte big-endian length envelope around the
 existing serialized payload. Encryption and durable hook events are unchanged.
 Readers accept both framed packets and older unframed packets, reassembling

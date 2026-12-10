@@ -618,6 +618,15 @@ export function withWorkflow(
       }
     }
 
+    // Pages Router externalizes dependencies by default. Its copy of a step
+    // can call start() through the uncompiled SDK, returning a Run without
+    // the serialization metadata needed to hand it back to the workflow.
+    if (!effectiveServerExternalPackages.includes('workflow')) {
+      nextConfig.transpilePackages = [
+        ...new Set([...(nextConfig.transpilePackages ?? []), 'workflow']),
+      ];
+    }
+
     // configure the loader if turbopack is being used
     if (!nextConfig.turbopack) {
       nextConfig.turbopack = {};

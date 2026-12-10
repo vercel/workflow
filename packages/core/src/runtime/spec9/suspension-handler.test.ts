@@ -41,10 +41,31 @@ const run: WorkflowRun = {
   attributes: {},
 };
 
+function abortStreams() {
+  return {
+    getChunks: vi.fn().mockResolvedValue({ data: [], done: false }),
+    getInfo: vi.fn().mockResolvedValue({ tailIndex: -1, done: false }),
+    write: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+  };
+}
+
 function createWorld(eventsCreate: ReturnType<typeof vi.fn>): World {
   return {
+    streams: abortStreams(),
     events: {
       create: eventsCreate,
+      listByCorrelationId: async ({
+        correlationId,
+      }: {
+        correlationId: string;
+      }) => ({
+        data: eventsCreate.mock.calls
+          .map(([, event]) => event)
+          .filter((event) => event.correlationId === correlationId),
+        hasMore: false,
+        cursor: null,
+      }),
     },
     getEncryptionKeyForRun: vi.fn().mockResolvedValue(undefined),
   } as unknown as World;
@@ -762,15 +783,12 @@ describe('handleSuspension', () => {
       const order: string[] = [];
       const eventsCreate = vi.fn(async (_runId, event) => {
         order.push(`${event.eventType}:${event.correlationId}`);
-        return { event };
+        return { event: { ...event, eventId: slotToEventId(order.length) } };
       });
       const world = {
         events: { create: eventsCreate },
         getEncryptionKeyForRun: vi.fn().mockResolvedValue(rawKey),
-        streams: {
-          write: vi.fn().mockResolvedValue(undefined),
-          close: vi.fn().mockResolvedValue(undefined),
-        },
+        streams: abortStreams(),
       } as unknown as World;
 
       await handleSuspension({
@@ -792,6 +810,7 @@ describe('handleSuspension', () => {
       expect(order).toEqual([
         'hook_created:hook_abort',
         'hook_received:hook_abort',
+        'hook_disposed:hook_abort',
       ]);
       const payload = eventsCreate.mock.calls.find(
         ([, event]) => event.eventType === 'hook_received'
@@ -1584,7 +1603,7 @@ describe('serializationBlockers', () => {
       {
         type: 'hook',
         correlationId: 'hook_unsafe_abort',
-        token: 'unsafe-abort',
+        token: 'abrt_unsafe',
         hasCreatedEvent: true,
         abortRequested: true,
         abortReason: vmGetterObject(),

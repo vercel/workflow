@@ -605,6 +605,9 @@ describe.skipIf(skip)('rate limits on the Postgres World', () => {
   });
 
   it('gives concurrent calls on one key from different runs distinct slots, at least one interval apart', async () => {
+    // All callers arrive at the same logical time, even if their database
+    // transactions spend longer than an interval waiting for the key lock.
+    vi.useFakeTimers({ toFake: ['Date'] });
     const runs = await Promise.all(
       Array.from({ length: 12 }, () => createRun())
     );
@@ -623,9 +626,7 @@ describe.skipIf(skip)('rate limits on the Postgres World', () => {
       })
       .sort((a, b) => a - b);
     expect(new Set(slots).size).toBe(runs.length);
-    // Never closer than one interval: the key never over-admits, however
-    // the writers interleave. (A writer slow enough to find the key caught
-    // up gets a later slot, never an earlier one.)
+    // The key never over-admits, however the writers interleave.
     for (let i = 1; i < slots.length; i++) {
       expect(slots[i]! - slots[i - 1]!).toBeGreaterThanOrEqual(100);
     }

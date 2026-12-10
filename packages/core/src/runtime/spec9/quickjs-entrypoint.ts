@@ -63,6 +63,8 @@ import {
 import { remapErrorStack, stripInlineSourceMap } from '../../source-map.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { serializeTraceCarrier, trace } from '../../telemetry.js';
+import { AbortPublicationError } from '../abort-publication-error.js';
+import { AbortPublicationReplay } from '../abort-publication-replay.js';
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import {
@@ -1243,6 +1245,13 @@ async function runQuickJSDelivery(
     }
     return result;
   };
+
+  const abortPublications = new AbortPublicationReplay(
+    createEvent,
+    SPEC_VERSION_SINGLE_ORCHESTRATOR
+  );
+  const checkAbortPublications = (batch: Event[]) =>
+    abortPublications.checkBatch(world, runId, batch, encryptionKey);
   /**
    * The create for writes that end the run (`run_completed`, `run_failed`,
    * and the terminal drain of leftover ops): no position named and no page
@@ -1544,6 +1553,7 @@ async function runQuickJSDelivery(
   // wait_completed, plus anything another writer appended that they skipped
   // over) joins the initial log instead of waiting for a feed.
   events.push(...logView.takeContiguous());
+  await checkAbortPublications(events);
   if (completedWaits.size > 0) await armCompletedChains(events);
 
   // Resolve the workflow server port so `getWorkflowMetadata().url` inside
@@ -1611,6 +1621,7 @@ async function runQuickJSDelivery(
     );
     eventsFetchedPages += read.pages;
     events = read.events;
+    await checkAbortPublications(events);
     logView.markFed(events);
     if (read.covered) logView.setPosition(read.cursor, events.length);
     else logView.advanceCursor(read.cursor);
@@ -3820,6 +3831,7 @@ async function runQuickJSDelivery(
           checkFedOrder(newEvents);
           eventsProcessedSinceSnapshot += newEvents.length;
           const clockReadsBefore = runAheadDepth > 0 ? session.clockReads() : 0;
+          await checkAbortPublications(newEvents);
           result = await session.continueWithEvents(newEvents);
           if (
             runAheadDepth > 0 &&
@@ -4260,7 +4272,8 @@ async function runQuickJSDelivery(
     // Flush leftover pending side effects (abort recordings and fire-and-forget
     // attribute/hook events) BEFORE writing run_completed. Mirrors the node:vm
     // engine's drainPendingQueueItems.
-    // Drain failures are swallowed: the workflow's own outcome is the
+    // Abort publication failures retry the delivery before it records a
+    // terminal outcome. For other drain failures the workflow's outcome is the
     // source of truth.
     if (result.completed.drainOperations?.length) {
       try {
@@ -4286,6 +4299,7 @@ async function runQuickJSDelivery(
           wfdiag,
         });
       } catch (err) {
+        if (AbortPublicationError.is(err)) throw err;
         runtimeLogger.warn('QuickJS runtime: terminal drain failed', {
           workflowRunId: runId,
           message: (err as Error)?.message,
@@ -4600,6 +4614,7 @@ async function runQuickJSDelivery(
           wfdiag,
         });
       } catch (err) {
+        if (AbortPublicationError.is(err)) throw err;
         runtimeLogger.warn('QuickJS runtime: terminal drain failed', {
           workflowRunId: runId,
           message: (err as Error)?.message,

@@ -1,5 +1,8 @@
+import type { Event } from '@workflow/world';
 import { assert, describe, expect, it } from 'vitest';
 import { deserialize, serialize } from '../serialization/workflow-vm.js';
+import { hydrateWorkflowArguments } from '../serialization.js';
+import { runWorkflow } from '../workflow.js';
 import {
   __clearBaselineSnapshotCacheForTests,
   __peekBaselineEntryForTests,
@@ -1019,9 +1022,110 @@ describe('AbortController (hook-backed)', () => {
     expect(hookOp.token).toMatch(/^abrt_/);
     expect(hookOp.abortRequested).toBe(true);
     expect(hookOp.abortPayload).toBeInstanceOf(Uint8Array);
-    // The aborted signal was serialized into the step input by symbol.
     const stepOp = ops.find((o) => o.type === 'step');
     expect(stepOp).toBeDefined();
+    // Check the raw input descriptor against the hook actually registered by
+    // the parent, before constructing another signal.
+    const { args } = await hydrateWorkflowArguments(
+      stepOp!.input,
+      run.runId,
+      undefined,
+      globalThis,
+      {
+        AbortSignal: (value) => value,
+      }
+    );
+    expect(args[0]).toMatchObject({
+      sourceRunId: run.runId,
+      sourceHookId: hookOp.correlationId,
+      hookToken: hookOp.token,
+    });
+  });
+
+  it.each([
+    'hook_parent',
+    undefined,
+  ])('checks the input signal once before child code starts (source hook id: %s)', async (sourceHookId) => {
+    const run = makeRun({ workflowName: 'child' });
+    const signal = () => ({
+      aborted: false,
+      [Symbol.for('WORKFLOW_ABORT_STREAM_NAME')]: 'strm_test_system_abort',
+      [Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN')]: 'abrt_test',
+      [Symbol.for('WORKFLOW_ABORT_SOURCE_RUN_ID')]: 'wrun_parent',
+      ...(sourceHookId && {
+        [Symbol.for('WORKFLOW_ABORT_HOOK_CID')]: sourceHookId,
+      }),
+    });
+    const input = runCreatedEvent(run, [signal(), { signal: signal() }]);
+    const events: Event[] = [input as Event];
+    const workflowCode = `
+      async function child(a, b) {
+        return [a.aborted, b.signal.aborted, a.reason];
+      }
+      globalThis.__private_workflows = new Map([["child", child]]);
+    `;
+    const replay = () =>
+      runQuickJSWorkflow({
+        workflowCode,
+        workflowId: 'child',
+        workflowRun: run,
+        events,
+      });
+    const first = await replay();
+    const ops = first.suspended?.pendingOperations;
+    expect(ops).toHaveLength(1);
+    expect(ops?.[0]).toMatchObject({ type: 'hook', isSystem: true });
+    const hook = ops![0];
+    const token = '__workflow_abort:wrun_test123:abrt_test';
+    events.push({
+      eventType: 'hook_created',
+      correlationId: hook.correlationId,
+      eventId: 'evnt_1',
+      runId: run.runId,
+      createdAt: run.createdAt,
+      eventData: { token, isSystem: true, isWebhook: false },
+    } as Event);
+    const second = await replay();
+    const step = second.suspended?.pendingOperations.find(
+      (op) => op.type === 'step'
+    );
+    expect(step?.stepId).toBe('__builtin_register_abort_subscription');
+    expect(unwrapResult(step!.input!)).toMatchObject({
+      args: sourceHookId
+        ? ['wrun_parent', 'abrt_test', sourceHookId]
+        : ['wrun_parent', 'abrt_test'],
+    });
+    events.push(
+      {
+        eventType: 'step_created',
+        correlationId: step!.correlationId,
+        eventId: 'evnt_2',
+        runId: run.runId,
+        createdAt: run.createdAt,
+        eventData: { stepName: step!.stepId, input: step!.input },
+      } as Event,
+      {
+        eventType: 'step_completed',
+        correlationId: step!.correlationId,
+        eventId: 'evnt_3',
+        runId: run.runId,
+        createdAt: run.createdAt,
+        eventData: {
+          result: serialize({ aborted: true, reason: 'before registration' }),
+        },
+      } as Event
+    );
+    const third = await replay();
+    const expected = [true, true, 'before registration'];
+    expect(unwrapResult(third.completed!.result)).toEqual(expected);
+    // Both engines register the same inputs at the same positions in the log.
+    const nodeResult = await runWorkflow(
+      workflowCode,
+      { ...run, input: input.eventData.input },
+      events,
+      undefined
+    );
+    expect(deserialize(nodeResult)).toEqual(expected);
   });
 
   it('delivers a recorded abort to the signal on replay', async () => {

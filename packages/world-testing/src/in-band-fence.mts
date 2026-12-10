@@ -17,7 +17,9 @@ import { createFetcher, startServer } from './util.mjs';
 export function inBandFence(world: string) {
   test(
     "declares the in-band fence and reports a run's counters",
-    { timeout: 30_000 },
+    // The first test also starts a cold server process. Give it startup time
+    // on Windows CI in addition to the 25s workflow completion budget below.
+    { timeout: 60_000 },
     async (ctx) => {
       const server = await startServer({ world }).then(createFetcher);
       if ((await server.getCapabilities()).inBandFence !== true) {

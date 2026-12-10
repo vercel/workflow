@@ -30,6 +30,7 @@ import {
 import {
   type CreateEventRequest,
   type EventBatchResult,
+  type EventResult,
   SPEC_VERSION_LEGACY,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SUPPORTS_COMPRESSION,
@@ -37,9 +38,6 @@ import {
 } from '@workflow/world';
 
 import { runtimeLogger } from './../logger.js';
-import { publishLocalAbort } from '../serialization/abort-local.js';
-import { frameAbortStreamPayload } from '../serialization/abort-stream.js';
-
 import {
   encrypt as encryptSerializedData,
   type RunPayloadKeys,
@@ -48,8 +46,9 @@ import {
   dehydrateStepArguments,
   dehydrateStepError,
 } from './../serialization.js';
-
 import { rateLimitSpecVersionMessage } from '../workflow/rate-limit-call.js';
+import { finishAbortPublication } from './abort-subscriptions.js';
+import { selectDirectAbortReceipt } from './direct-abort-receipt.js';
 import { getWorkflowQueueName, queueMessage } from './helpers.js';
 import { isWorldValidationFailure } from './hook-creation.js';
 import { publishForceClaimVictimWake } from './hook-wake.js';
@@ -254,6 +253,7 @@ export async function dispatchPendingOps(params: {
       abortRequested: hook.abortRequested,
     });
 
+    let createdEventId: string | undefined;
     if (!hook.hasCreatedEvent) {
       // `hook.metadata` is the format-prefixed devalue bytes
       // produced by `globalThis[Symbol.for('workflow-serialize')]
@@ -298,6 +298,8 @@ export async function dispatchPendingOps(params: {
             : undefined
         );
 
+        if (result.event?.eventType === 'hook_created')
+          createdEventId = result.event.eventId;
         // A forced creation that took the token over: wake the run it was
         // taken from so its replay reads the hook_disposed the World
         // journaled there. Same contract as the node:vm suspension handler;
@@ -353,9 +355,8 @@ export async function dispatchPendingOps(params: {
     if (hook.abortRequested) {
       // Record the abort durably: a hook_received event carrying
       // the VM-serialized `{ aborted: true, reason }` payload,
-      // plus a best-effort stream packet for real-time step
-      // propagation. Mirrors the node:vm engine's suspension
-      // handler (hooksNeedingAbort).
+      // then publish it to steps and child workflows after the World accepts
+      // the receipt. Mirrors the node:vm suspension handler.
       const abortPayload =
         hook.abortPayload instanceof Uint8Array
           ? ((await encryptSerializedData(
@@ -363,8 +364,9 @@ export async function dispatchPendingOps(params: {
               encryptionKey
             )) as Uint8Array)
           : undefined;
+      let result: EventResult;
       try {
-        await createEvent({
+        result = await createEvent({
           eventType: 'hook_received',
           specVersion: params.eventSpecVersion,
           correlationId: hook.correlationId,
@@ -374,35 +376,34 @@ export async function dispatchPendingOps(params: {
           } as any,
         });
       } catch (err) {
-        if (!EntityConflictError.is(err)) throw err;
+        if (
+          EntityConflictError.is(err) ||
+          RunExpiredError.is(err) ||
+          HookNotFoundError.is(err)
+        )
+          return;
+        throw err;
       }
-      // streamName is derived from the abort hook token
-      // (`abrt_{id}` → `strm_{id}_system_abort`).
       if (hook.token.startsWith('abrt_') && abortPayload) {
-        const streamName = `strm_${hook.token.slice('abrt_'.length)}_system_abort`;
-        // An inline step running in this process gets the abort without
-        // the stream, which a zero-retention run clears when it finishes,
-        // possibly before the step reads it (see
-        // serialization/abort-local.ts).
-        publishLocalAbort(runId, streamName, abortPayload);
-        try {
-          await world.streams.write(
-            runId,
-            streamName,
-            frameAbortStreamPayload(abortPayload)
-          );
-          await world.streams.close(runId, streamName);
-        } catch {
-          // Best-effort: the hook event provides the durable
-          // fallback.
-          runtimeLogger.debug(
-            'QuickJS runtime: failed to write abort stream packet',
-            {
-              workflowRunId: runId,
-              correlationId: hook.correlationId,
-            }
-          );
-        }
+        const selected = await selectDirectAbortReceipt(
+          world,
+          runId,
+          hook.correlationId,
+          createdEventId,
+          result.event,
+          abortPayload
+        );
+        await finishAbortPublication(
+          world,
+          runId,
+          hook.correlationId,
+          hook.token,
+          selected.packet,
+          encryptionKey,
+          createEvent,
+          params.eventSpecVersion,
+          selected.fresh
+        );
       }
       wfdiag('abort_recorded', {
         correlationId: hook.correlationId,

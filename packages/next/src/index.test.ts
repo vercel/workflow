@@ -342,6 +342,7 @@ describe('withWorkflow builder config', () => {
   it('externalizes the non-bundlable Vercel packages while preserving user externals', async () => {
     const config = withWorkflow({
       serverExternalPackages: ['@node-rs/xxhash'],
+      transpilePackages: ['other-package'],
     });
 
     const nextConfig = await config('phase-production-build', {
@@ -358,6 +359,7 @@ describe('withWorkflow builder config', () => {
       '@napi-rs/keyring',
     ]);
     expect(nextConfig.outputFileTracingIncludes).toBeUndefined();
+    expect(nextConfig.transpilePackages).toEqual(['other-package', 'workflow']);
   });
 
   function writeProjectWithQueueVersion(version: string): string {

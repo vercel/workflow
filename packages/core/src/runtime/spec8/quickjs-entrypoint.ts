@@ -45,6 +45,8 @@ import {
 import { remapErrorStack, stripInlineSourceMap } from '../../source-map.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { serializeTraceCarrier, trace } from '../../telemetry.js';
+import { AbortPublicationError } from '../abort-publication-error.js';
+import { AbortPublicationReplay } from '../abort-publication-replay.js';
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
 import { maybeWarnApproachingEventLimit } from '../event-limit-warning.js';
 import { getPortLazy } from '../get-port-lazy.js';
@@ -630,6 +632,13 @@ export async function runWorkflowWithQuickJS(params: {
     }
     return result;
   };
+
+  const abortPublications = new AbortPublicationReplay(
+    createEvent,
+    SPEC8_EVENT_SPEC_VERSION
+  );
+  const checkAbortPublications = (batch: Event[]) =>
+    abortPublications.checkBatch(world, runId, batch, encryptionKey);
   /**
    * The create for writes that end the run (`run_completed`, `run_failed`,
    * and the terminal drain of leftover ops): no position named and no page
@@ -735,6 +744,7 @@ export async function runWorkflowWithQuickJS(params: {
   // wait_completed, plus anything another writer appended that they skipped
   // over) joins the initial log instead of waiting for a feed.
   events.push(...logView.takeContiguous());
+  await checkAbortPublications(events);
 
   // Resolve the workflow server port so `getWorkflowMetadata().url` inside
   // the VM matches what the step-side handler reports. Skipped on Vercel:
@@ -789,6 +799,7 @@ export async function runWorkflowWithQuickJS(params: {
     const read = await listRunLogFrom(world, runId, null);
     eventsFetchedPages += read.pages;
     events = read.events;
+    await checkAbortPublications(events);
     logView.markFed(events);
     if (read.covered) logView.setPosition(read.cursor, events.length);
     else logView.advanceCursor(read.cursor);
@@ -1239,6 +1250,7 @@ export async function runWorkflowWithQuickJS(params: {
           // consumed by the live VM, so no external requeue is needed.
           pendingRequeueSignal = false;
           eventsProcessedSinceSnapshot += newEvents.length;
+          await checkAbortPublications(newEvents);
           result = await session.continueWithEvents(newEvents);
           wfdiag('inline_iteration', {
             iteration,
@@ -1595,6 +1607,7 @@ export async function runWorkflowWithQuickJS(params: {
         break;
       }
       eventsProcessedSinceSnapshot += newEvents.length;
+      await checkAbortPublications(newEvents);
       result = await session.continueWithEvents(newEvents);
 
       wfdiag('inline_iteration', {
@@ -1797,7 +1810,8 @@ export async function runWorkflowWithQuickJS(params: {
     // Flush leftover pending side effects (abort recordings and fire-and-forget
     // attribute/hook events) BEFORE writing run_completed. Mirrors the node:vm
     // engine's drainPendingQueueItems.
-    // Drain failures are swallowed: the workflow's own outcome is the
+    // Abort publication failures retry the delivery before it records a
+    // terminal outcome. For other drain failures the workflow's outcome is the
     // source of truth.
     if (result.completed.drainOperations?.length) {
       try {
@@ -1818,6 +1832,7 @@ export async function runWorkflowWithQuickJS(params: {
           wfdiag,
         });
       } catch (err) {
+        if (AbortPublicationError.is(err)) throw err;
         runtimeLogger.warn('QuickJS runtime: terminal drain failed', {
           workflowRunId: runId,
           message: (err as Error)?.message,
@@ -2102,6 +2117,7 @@ export async function runWorkflowWithQuickJS(params: {
           wfdiag,
         });
       } catch (err) {
+        if (AbortPublicationError.is(err)) throw err;
         runtimeLogger.warn('QuickJS runtime: terminal drain failed', {
           workflowRunId: runId,
           message: (err as Error)?.message,

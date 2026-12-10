@@ -25,6 +25,8 @@ import {
 import { isRetryableWorldError } from './classify-error.js';
 import { describeError } from './describe-error.js';
 import { type Logger, runtimeLogger } from './logger.js';
+import { registerStepFunction } from './private.js';
+import { registerAbortSubscription } from './runtime/abort-subscriptions.js';
 import { afterRunFailed } from './runtime/after-terminal-write.js';
 import { getComputeInstanceId } from './runtime/compute-instance.js';
 import { getMaxQueueDeliveries } from './runtime/constants.js';
@@ -46,10 +48,9 @@ import { ReplayBudget } from './runtime/replay-budget.js';
 import { resumeTrackingFromMessage } from './runtime/resume-latency.js';
 import { resolveRunSpec } from './runtime/run-spec-routing.js';
 import { spec8Orchestrator } from './runtime/spec8/delivery.js';
-
 import { getWorld } from './runtime/world.js';
-
 import { dehydrateRunError, type PayloadKey } from './serialization.js';
+import { contextStorage } from './step/context-storage.js';
 
 import * as Attribute from './telemetry/semantic-conventions.js';
 import {
@@ -65,6 +66,27 @@ import {
 } from './telemetry.js';
 
 export type { DeleteRunDataResult, DeleteRunsDataResult, Event, WorkflowRun };
+
+// This step is part of the runtime protocol used by both VM engines. It
+// runs only once per live source signal received by a child workflow.
+registerStepFunction(
+  '__builtin_register_abort_subscription',
+  async (
+    sourceRunId: string,
+    sourceHookToken: string,
+    sourceHookId?: string
+  ) => {
+    const context = contextStorage.getStore();
+    if (!context) throw new Error('Abort registration requires a running step');
+    return registerAbortSubscription(
+      await getWorld(),
+      sourceRunId,
+      sourceHookToken,
+      context.workflowMetadata.workflowRunId,
+      sourceHookId
+    );
+  }
+);
 
 // per-copy-ok: caches this copy's own dynamic import of its spec 9 module,
 // which is per-copy as well.

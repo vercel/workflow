@@ -144,6 +144,8 @@ export interface HealthCheckResult {
    * responding deployment predates the hook, so its parents poll instead.
    */
   childRunCompletionVersion?: number;
+  /** The workflow VM subscribes to abort signals owned by another run. */
+  childAbortSignals?: boolean;
   /**
    * The format the responding deployment answered in, set whenever it
    * answered: `'text'` for the plain-text reply of deployments that predate
@@ -248,6 +250,7 @@ export async function handleHealthCheckMessage(
     // cross-deployment caller needs to gate its parallel resume path on.
     hookResumeInputVersion: HOOK_RESUME_INPUT_VERSION,
     childRunCompletionVersion: CHILD_RUN_COMPLETION_VERSION,
+    childAbortSignals: true,
     // Advertised only when this deployment has opted in to executing
     // dynamic workflow code; an absent field reads as "unsupported".
     ...(isDynamicWorkflowsEnabled()
@@ -417,6 +420,7 @@ function parseHealthCheckResponse(
   if (typeof r.hookResumeInputVersion === 'number') {
     parsed.hookResumeInputVersion = r.hookResumeInputVersion;
   }
+  if (r.childAbortSignals === true) parsed.childAbortSignals = true;
   if (typeof r.childRunCompletionVersion === 'number') {
     parsed.childRunCompletionVersion = r.childRunCompletionVersion;
   }

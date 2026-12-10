@@ -15,6 +15,7 @@ import {
   WorkflowRuntimeError,
   WorkflowWorldError,
 } from '@workflow/errors';
+import { AbortPublicationError } from './runtime/abort-publication-error.js';
 
 const WORLD_CONTRACT_ERROR_CODES = new Set([
   'PARSE_ERROR',
@@ -104,7 +105,7 @@ export function isWorldContractError(err: unknown): err is WorkflowWorldError {
  * cross-`vm`-realm reason described on `classifyRunError`.
  */
 export function isRetryableWorldError(err: unknown): boolean {
-  if (ThrottleError.is(err)) {
+  if (AbortPublicationError.is(err) || ThrottleError.is(err)) {
     return true;
   }
   if (StreamError.is(err)) {

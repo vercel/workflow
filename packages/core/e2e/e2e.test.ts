@@ -5910,6 +5910,21 @@ describe.concurrent('e2e', () => {
     process.env.APP_NAME === 'nextjs-webpack';
 
   describe.skipIf(!isNextJsApp)('pages router', () => {
+    test('a step can return a child Run via pages router', async () => {
+      const run = await startWorkflowViaHttp(
+        'runClassSerializationWorkflow',
+        [21],
+        '/api/trigger-pages'
+      );
+      const result = await run.returnValue;
+      expect(result.isRunInWorkflow).toBe(true);
+      expect(result.runIdFromStep).toBe(result.childRunId);
+      expect(result.childResult).toEqual({
+        childResult: 42,
+        originalValue: 21,
+      });
+    });
+
     test('addTenWorkflow via pages router', { timeout: 60_000 }, async () => {
       const run = await startWorkflowViaHttp(
         {
@@ -6477,6 +6492,44 @@ describe.concurrent('e2e', () => {
         // The hook fires before the long step completes, triggering abort.
         expect(returnValue.status).toBe('cancelled');
         expect(returnValue.reason).toBe('user cancelled');
+      }
+    );
+
+    testJsOnly(
+      'aborting a parent wakes suspended child and grandchild workflows',
+      { timeout: 120_000 },
+      async () => {
+        const token = `abort-child-runs-${Math.random().toString(36).slice(2)}`;
+        const parent = await start(await e2e('abortChildRunsWorkflow'), [
+          token,
+        ]);
+
+        await Promise.all(
+          ['batch', 'participant'].map(async (name) => {
+            const { runId } = await waitForHook(`${token}:${name}`);
+            trackRun(getRun(runId));
+            await waitForRunEvents(
+              runId,
+              (event) => event.eventType === 'wait_created'
+            );
+          })
+        );
+        await resumeHook(
+          await waitForHook(token, { runId: parent.runId }),
+          'probe'
+        );
+
+        const expected = {
+          woke: 'abort',
+          workflowAborted: true,
+          workflowReason: 'probe',
+          step: { aborted: true, reason: 'probe' },
+        };
+        expect(await parent.returnValue).toEqual({
+          batch: expected,
+          participant: expected,
+          inFlight: { saw: true, via: 'listener', reason: 'probe' },
+        });
       }
     );
 

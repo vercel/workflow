@@ -74,6 +74,29 @@ On a deployment of this release or newer with `WORKFLOW_SPEC_VERSION=8`, runs al
 - An inline step costs two writes (its first `step_started` and its outcome); the starts go out in one creation batch when the World has `createBatch`.
 - A hook, abort or cancellation that arrives during a long inline step is seen through the live feed or the tail poll; without either it waits for the next delivery, which queues behind the busy one.
 
+When a workflow receives another run's live abort signal through `start()`, it
+opens a system hook and registers that hook's address in a step before entering
+its workflow body. A suspended child consumes no worker while waiting for the
+parent to abort. The source writes its abort receipt before notifying subscribers
+in bounded batches. A child registering concurrently checks the source after
+registering, so it also observes an abort that has already been published.
+Subsequent starts carry the original source run and controller hook IDs. If
+the stream is unavailable, a late child can look up the controller's own
+events. Signals serialized without the hook ID require a search of the
+source run's log.
+
+If a step and the owner both abort, the first stored receipt supplies the
+published reason. When the owner's receipt immediately follows creation of
+the controller hook in numbered slots, the owner already knows it was
+first. Otherwise it reads the hook's first two events by correlation ID.
+
+Once publication finishes, the source disposes the controller's one-shot
+hook. A cold delivery can recognize a settled abort from that event and
+skip its streams. A receipt without a matching disposal is recovered before
+the workflow acts on it. A permanently rejected child wake is logged with
+the child's run ID, and fanout continues. A transient failure retries from
+the last completed page.
+
 ### What spec 9 runs no longer use
 
 Lazy inline step start, batched step claims, optimistic inline start outside turbo's first delivery, inline step ownership and its backstop wakes, and the precondition guard. They remain on spec 8 runs (see [Runtime tuning](https://workflow-sdk.dev/docs/configuration/runtime-tuning#replay-and-queue-delivery)).

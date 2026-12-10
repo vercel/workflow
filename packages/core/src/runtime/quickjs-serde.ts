@@ -249,6 +249,8 @@ const CAPTURE_INTRINSICS = `(() => {
 const SYMBOL_NAMES = [
   'WORKFLOW_ABORT_STREAM_NAME',
   'WORKFLOW_ABORT_HOOK_TOKEN',
+  'WORKFLOW_ABORT_SOURCE_RUN_ID',
+  'WORKFLOW_ABORT_HOOK_CID',
   'BODY_INIT',
   'WORKFLOW_STREAM_NAME',
   'WORKFLOW_STREAM_TYPE',
@@ -1016,10 +1018,18 @@ export function createQuickJSSerde(
     const aborted =
       own(holder, 'aborted')?.consume((h) => h.toBoolean()) ?? false;
     const reason = aborted ? own(holder, 'reason') : undefined;
+    const sourceRunId =
+      ownSymbolString(value, 'WORKFLOW_ABORT_SOURCE_RUN_ID') ??
+      (holder !== value
+        ? ownSymbolString(holder, 'WORKFLOW_ABORT_SOURCE_RUN_ID')
+        : undefined);
+    const sourceHookId = ownSymbolString(holder, 'WORKFLOW_ABORT_HOOK_CID');
     if (signal && holder !== value) signal.dispose();
     return {
       streamName,
       hookToken,
+      ...(sourceRunId && { sourceRunId }),
+      ...(sourceHookId && { sourceHookId }),
       aborted,
       reason: aborted ? reason : undefined,
     };
@@ -1686,6 +1696,14 @@ export function createQuickJSSerde(
     };
 
   const reviveAbortSignal = (value: JSValueHandle): JSValueHandle => {
+    const factory = own(vm.global, '__reviveInputAbortSignal');
+    if (factory) {
+      try {
+        return call(factory, vm.undefined, value);
+      } finally {
+        factory.dispose();
+      }
+    }
     const cls = own(vm.global, '__WorkflowAbortSignal');
     if (!cls || cls.typeof !== 'function') {
       cls?.dispose();
@@ -1694,11 +1712,18 @@ export function createQuickJSSerde(
       );
     }
     try {
-      const streamName = own(value, 'streamName') ?? vm.undefined;
-      const hookToken = own(value, 'hookToken') ?? vm.undefined;
-      const signal = vm.construct(cls, streamName, hookToken);
-      if (streamName !== vm.undefined) streamName.dispose();
-      if (hookToken !== vm.undefined) hookToken.dispose();
+      const args = [
+        'streamName',
+        'hookToken',
+        'sourceRunId',
+        'sourceHookId',
+      ].map((key) => own(value, key) ?? vm.undefined);
+      let signal: JSValueHandle;
+      try {
+        signal = vm.construct(cls, ...args);
+      } finally {
+        for (const arg of args) if (arg !== vm.undefined) arg.dispose();
+      }
       const aborted = own(value, 'aborted');
       if (aborted?.toBoolean()) {
         const setAborted = chained(signal, '_setAborted');
@@ -1725,6 +1750,11 @@ export function createQuickJSSerde(
       const hookToken = own(value, 'hookToken') ?? vm.undefined;
       define(controller, sym('WORKFLOW_ABORT_HOOK_TOKEN'), hookToken);
       if (hookToken !== vm.undefined) hookToken.dispose();
+      const source = own(value, 'sourceRunId');
+      if (source) {
+        define(controller, sym('WORKFLOW_ABORT_SOURCE_RUN_ID'), source);
+        source.dispose();
+      }
       const signal = reviveAbortSignal(value);
       define(controller, 'signal', signal);
       signal.dispose();

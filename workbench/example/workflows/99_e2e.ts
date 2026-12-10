@@ -2903,6 +2903,65 @@ export async function abortViaHookWorkflow(hookToken: string) {
   return result;
 }
 
+export async function abortChildRunsWorkflow(token: string) {
+  'use workflow';
+  const controller = new AbortController();
+  using ready = createHook<{ ready: true }>();
+  await ready.getConflict();
+  const [batch, listener] = await Promise.all([
+    start(abortBatchWorkflow, [controller.signal, token]),
+    start(abortChildStepWorkflow, [controller.signal, ready.token]),
+  ]);
+  using cancel = createHook<string>({ token });
+  await ready;
+  controller.abort(await cancel);
+  return { ...(await batch.returnValue), inFlight: await listener.returnValue };
+}
+
+export async function abortChildStepWorkflow(
+  signal: AbortSignal,
+  ready: string
+) {
+  'use workflow';
+  return await stepWaitingOnAbortListener(signal, ready);
+}
+
+export async function abortBatchWorkflow(signal: AbortSignal, token: string) {
+  'use workflow';
+  const participant = await startAbortParticipant(
+    signal,
+    `${token}:participant`
+  );
+  const batch = await observeParentAbortWorkflow(signal, `${token}:batch`);
+  return { batch, participant: await participant.returnValue };
+}
+
+async function startAbortParticipant(signal: AbortSignal, token: string) {
+  'use step';
+  return await start(observeParentAbortWorkflow, [signal, token]);
+}
+
+export async function observeParentAbortWorkflow(
+  signal: AbortSignal,
+  token: string
+) {
+  'use workflow';
+  // The test looks up this token to find the suspended run.
+  using _marker = createHook({ token });
+  const woke = await Promise.race([
+    new Promise<string>((resolve) =>
+      signal.addEventListener('abort', () => resolve('abort'), { once: true })
+    ),
+    sleep('1m').then(() => 'sleep'),
+  ]);
+  return {
+    woke,
+    workflowAborted: signal.aborted,
+    workflowReason: signal.reason,
+    step: await checkSignalState(signal),
+  };
+}
+
 /**
  * E2E: AbortSignal passed as workflow input from external code.
  */
@@ -3088,14 +3147,14 @@ async function stepThatThrowsIfAborted(signal: AbortSignal) {
 async function stepWaitingOnAbortListener(
   signal: AbortSignal,
   readyHookToken?: string
-): Promise<{ saw: boolean; via: 'listener' | 'timeout' }> {
+): Promise<{ saw: boolean; via: 'listener' | 'timeout'; reason?: unknown }> {
   'use step';
   return new Promise((resolve, reject) => {
     let settled = false;
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      resolve({ saw: true, via: 'listener' });
+      resolve({ saw: true, via: 'listener', reason: signal.reason });
     };
     signal.addEventListener('abort', onAbort);
     if (readyHookToken) {

@@ -59,6 +59,7 @@ function setup(count = 2) {
     ])
   );
   let slot = 3;
+  const stored: Event[] = [];
   const answer = (data: CreateEventRequest): EventResult => {
     const event = {
       ...data,
@@ -66,6 +67,7 @@ function setup(count = 2) {
       runId: run.runId,
       createdAt: new Date(),
     } as Event;
+    stored.push(event);
     return { event, eventCursor: `eid:${event.eventId}` };
   };
   const create = vi.fn(
@@ -76,7 +78,19 @@ function setup(count = 2) {
     ) => answer(data)
   );
   const world = {
-    events: { create, list: vi.fn() },
+    events: {
+      create,
+      list: vi.fn(),
+      listByCorrelationId: async ({
+        correlationId,
+      }: {
+        correlationId: string;
+      }) => ({
+        data: stored.filter((event) => event.correlationId === correlationId),
+        cursor: null,
+        hasMore: false,
+      }),
+    },
     getEncryptionKeyForRun: vi.fn(async () => undefined),
   } as unknown as World;
   const span = { setAttributes: vi.fn() };
@@ -420,12 +434,27 @@ describe('concurrent hook history reconciliation', () => {
           ? { hasCreatedEvent: true, disposed: true }
           : {}),
         ...(mode === 'abort'
-          ? { hasCreatedEvent: true, abortRequested: true }
+          ? {
+              token: 'abrt_extra',
+              isSystem: true,
+              hasCreatedEvent: true,
+              abortRequested: true,
+            }
           : {}),
       });
     }
     if (mode === 'abort') {
-      t.world.streams = { write: vi.fn(), close: vi.fn() } as any;
+      t.world.streams = {
+        write: vi.fn(),
+        close: vi.fn(),
+        getChunks: async () => ({
+          data: [],
+          cursor: null,
+          hasMore: false,
+          done: false,
+        }),
+        getInfo: async () => ({ tailIndex: -1, done: false }),
+      } as any;
     }
     expect((await t.invoke()).eventLogCarriedForward).toBe(false);
     for (const call of t.create.mock.calls.filter(
@@ -466,8 +495,22 @@ describe('concurrent hook history reconciliation', () => {
     if (mode === 'disposed')
       Object.assign(t.pending.get('hook_1')!, { disposed: true });
     if (mode === 'aborted') {
-      Object.assign(t.pending.get('hook_1')!, { abortRequested: true });
-      t.world.streams = { write: vi.fn(), close: vi.fn() } as any;
+      Object.assign(t.pending.get('hook_1')!, {
+        token: 'abrt_test',
+        isSystem: true,
+        abortRequested: true,
+      });
+      t.world.streams = {
+        write: vi.fn(),
+        close: vi.fn(),
+        getChunks: async () => ({
+          data: [],
+          cursor: null,
+          hasMore: false,
+          done: false,
+        }),
+        getInfo: async () => ({ tailIndex: -1, done: false }),
+      } as any;
     }
     expect((await t.invoke(options)).eventLogCarriedForward).toBe(false);
     for (const call of t.create.mock.calls.filter(

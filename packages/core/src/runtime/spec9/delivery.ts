@@ -47,7 +47,6 @@ import {
   type WorkflowInvokePayload,
   type WorkflowRun,
 } from '@workflow/world';
-
 import { decodeTime } from 'ulid';
 import {
   classifyRunError,
@@ -83,6 +82,7 @@ import {
   type WorkflowSession,
   type WorkflowSessionRebase,
 } from '../../workflow.js';
+import { AbortPublicationReplay } from '../abort-publication-replay.js';
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import {
@@ -1107,6 +1107,11 @@ async function runDelivery(
       },
       (p) => writeInBand(data, p)
     );
+
+  const abortPublications = new AbortPublicationReplay(
+    createEvent,
+    SPEC_VERSION_SINGLE_ORCHESTRATOR
+  );
   /**
    * Full load: replaces the log and adopts its fence snapshot. The read and
    * the adoption run in the writer's queue (`exclusive`): an inline body's
@@ -4052,6 +4057,13 @@ async function runDelivery(
           }
           enforceEventLimit(log.events);
           const replayedEvents = log.events;
+          await abortPublications.checkLog(
+            world,
+            runId,
+            replayedEvents,
+            () => encryptionKey.value
+          );
+
           maybeWarnRepeatedSteps({
             runId,
             workflowName,

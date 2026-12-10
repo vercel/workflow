@@ -15,7 +15,15 @@ import { DEFERRED_CHECK_DELAY_MS, EventsConsumer } from './events-consumer.js';
 import type { WorkflowOrchestratorContext } from './private.js';
 import { ReplayPayloadCache } from './replay-payload-cache.js';
 import { createSeededNanoid } from './seeded-nanoid.js';
-import { dehydrateStepReturnValue } from './serialization.js';
+import {
+  cancelAbortReaders,
+  dehydrateStepArguments,
+  dehydrateStepReturnValue,
+  dehydrateWorkflowArguments,
+  hydrateStepArguments,
+  hydrateWorkflowArguments,
+} from './serialization.js';
+import { ABORT_HOOK_ID, ABORT_SOURCE_RUN_ID } from './symbols.js';
 import { createContext } from './vm/index.js';
 import {
   createAbortSignalStatics,
@@ -65,6 +73,46 @@ describe('AbortController in workflow VM', () => {
       expect(controller).toHaveProperty('abort');
       expect(typeof controller.abort).toBe('function');
       expect(controller.signal).toBeDefined();
+    });
+
+    it('retains the owning hook through a spawn step and a child workflow input', async () => {
+      ctx = setupWorkflowContext([]);
+      const Controller = createCreateAbortController(ctx);
+      const controller = new Controller();
+      const [sourceHook] = ctx.invocationsQueue.values();
+      const toStep = await dehydrateStepArguments(
+        [controller, controller.signal],
+        ctx.runId,
+        undefined,
+        ctx.globalThis
+      );
+      const ops: Promise<void>[] = [];
+      const args = await hydrateStepArguments(
+        toStep,
+        ctx.runId,
+        undefined,
+        ops
+      );
+      try {
+        const toChild = await dehydrateWorkflowArguments(
+          args,
+          'wrun_child',
+          undefined
+        );
+        const [childController, childSignal] = await hydrateWorkflowArguments(
+          toChild,
+          'wrun_child',
+          undefined,
+          ctx.globalThis
+        );
+        for (const signal of [childController.signal, childSignal]) {
+          expect(signal[ABORT_SOURCE_RUN_ID]).toBe(ctx.runId);
+          expect(signal[ABORT_HOOK_ID]).toBe(sourceHook.correlationId);
+        }
+      } finally {
+        cancelAbortReaders(args);
+        await Promise.all(ops);
+      }
     });
 
     it('controller.abort() sets signal.aborted to true', async () => {
