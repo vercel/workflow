@@ -23,7 +23,11 @@
  */
 
 import { getVercelOidcToken } from '@vercel/oidc';
-import { debugLog, globalSingleton } from '@workflow/utils';
+import {
+  debugLog,
+  globalSingleton,
+  isWorkflowDebugEnabled,
+} from '@workflow/utils';
 import { WebSocket } from 'ws';
 import { type DecodedFrame, decodeFrame } from './frames.js';
 import {
@@ -1335,7 +1339,17 @@ export function resolveWsTransport(
   const wsUrl = resolveChannelUrl(runId, config);
   if (!wsUrl) return { kind: 'proxy' };
   const transport = wsState.transports.get(wsUrl);
-  return transport
-    ? { kind: 'open', transport, wsUrl }
-    : { kind: 'no_channel' };
+  if (transport) return { kind: 'open', transport, wsUrl };
+  // Debug-gated: a miss is routine (`run_started` often lands before the
+  // channel registers, and writes after the invocation released its claim fall
+  // back by design). But when every write misses, the registry size is what
+  // tells a channel that closed early apart from a registry this copy of the
+  // module cannot see.
+  if (isWorkflowDebugEnabled()) {
+    debugLog(
+      `world-vercel: no ws events channel open for ${wsUrl} ` +
+        `(${wsState.transports.size} open in this process) — writing over HTTP.`
+    );
+  }
+  return { kind: 'no_channel' };
 }
