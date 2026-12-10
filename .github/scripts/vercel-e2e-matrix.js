@@ -126,9 +126,14 @@ const QUICKJS_APPS = PROJECTS.filter((app) =>
 // WORKFLOW_OPTIONAL_WS_NATIVE_MODULES). Every CBOR event frame clears that.
 const WS_TRANSPORT_APPS = ['example', 'nextjs-turbopack', 'express', 'vite'];
 
-// The same apps as the WS lane, so a failure on one transport can be compared
-// against the other; see the e2e-vercel-http-transport job for why these.
-const HTTP_TRANSPORT_APPS = [...WS_TRANSPORT_APPS];
+// The WS lane's apps, so a failure on one transport can be compared against
+// the other, and two more build pipelines; see the e2e-vercel-http-transport
+// job for why these.
+const HTTP_TRANSPORT_APPS = [
+  ...WS_TRANSPORT_APPS,
+  'nextjs-webpack',
+  'sveltekit',
+];
 
 // Apps whose dedicated deployment pins spec 8 runs (WORKFLOW_SPEC_VERSION=8),
 // for backwards compatibility. Every other Vercel lane runs the default,

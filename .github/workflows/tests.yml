@@ -877,23 +877,29 @@ jobs:
     # shape of the durabench bug this lane came out of, so it is
     # unconditional and required.
     #
-    # The same four apps as e2e-vercel-ws-transport, so a failure on one
-    # transport can be compared against the other. The events transport is an
-    # outbound client inside the World, so what varies by app is how its
-    # build pipeline bundles that client (the undici HTTP/2 break under Nitro
-    # and SvelteKit builds was a bundling bug), not the shape of the app's
+    # Six apps, one per build pipeline. The events transport is an outbound
+    # client inside the World, so what varies by app is how its build
+    # pipeline bundles that client (the undici HTTP/2 break under Nitro and
+    # SvelteKit builds was a bundling bug), not the shape of the app's
     # inbound server. Each row is a real `vercel deploy` charged to every PR.
+    # The first four match e2e-vercel-ws-transport, so a failure on one
+    # transport can be compared against the other.
     #   example          - the plain builder, no framework
     #   nextjs-turbopack - Next; also the only fixture emitting OTEL spans,
     #                      so the only one that can show which transport ran
     #   vite             - the Vite plugin, which also builds tanstack-start
     #   express          - standalone Nitro, which also builds nitro, hono
     #                      and fastify
+    #   nextjs-webpack   - Next on webpack, which bundles the World's
+    #                      dependencies differently from Turbopack
+    #   sveltekit        - the SvelteKit adapter build
     #
-    # Not here: nextjs-webpack, nuxt, sveltekit, astro and nest, whose
-    # pipelines only e2e-vercel-prod deploys, on the default WebSocket
-    # transport. `python` is omitted because it has no conformance gate and
-    # needs routes this suite does not serve - see the e2e-python job.
+    # Not here: nuxt, astro and nest, whose pipelines only e2e-vercel-prod
+    # deploys. That lane writes events over the WebSocket, but reads them
+    # with the HTTP/2 client this transport also writes with (fetchV4 in
+    # events-v4.ts), so those builds do bundle and run that client.
+    # `python` is omitted because it has no conformance gate and needs
+    # routes this suite does not serve - see the e2e-python job.
     name: E2E Vercel HTTP Transport Test (${{ matrix.app.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1446,13 +1452,31 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-workflow-dev
         with:
+          install-dependencies: ${{ !matrix.app.canary }}
           build-packages: 'false'
+
+      - name: Setup canary
+        if: ${{ matrix.app.canary }}
+        env:
+          APP_NAME: ${{ matrix.app.name }}
+        run: |
+          cat packages/next/package.json | jq '.dependencies.next|="16.3.1-canary.17"' > packages/next/package.json.new && mv packages/next/package.json.new packages/next/package.json
+          cat "workbench/$APP_NAME/package.json" | jq '.dependencies.next|="16.3.1-canary.17"' > "workbench/$APP_NAME/package.json.new" && mv "workbench/$APP_NAME/package.json.new" "workbench/$APP_NAME/package.json"
+          pnpm install --no-frozen-lockfile
 
       - name: Download shared package builds
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: e2e-package-build-artifacts
           path: packages
+
+      # Canary legs reuse the shared build: @workflow/next compiles with plain
+      # tsc and uses `next` only for its types, so its output does not depend
+      # on the Next.js version. Typechecking it against the canary keeps the
+      # signal a canary rebuild used to give.
+      - name: Typecheck @workflow/next against Next.js canary
+        if: ${{ matrix.app.canary }}
+        run: pnpm --filter @workflow/next exec tsc --noEmit
 
       - name: Setup PostgreSQL Database
         run: ./packages/world-postgres/bin/setup.js
@@ -1480,6 +1504,7 @@ jobs:
           APP_NAME: ${{ matrix.app.name }}
           WORKBENCH_APP_PATH: ${{ steps.prepare-workbench.outputs.workbench_app_path }}
           DEPLOYMENT_URL: "http://localhost:${{ matrix.app.name == 'sveltekit' && '4173' || (matrix.app.name == 'astro' && '4321' || '3000') }}"
+          NEXT_CANARY: ${{ matrix.app.canary && '1' || '' }}
           WORKFLOW_VM: ${{ matrix.app.vm || '' }}
           # The server above opts in, so a dynamic E2E opt-in refusal fails.
           WORKFLOW_E2E_EXPECT_DYNAMIC_WORKFLOWS: "1"
@@ -1505,7 +1530,7 @@ jobs:
       # rather than rebuilt; the spec 10 server is stopped first so its
       # in-process queue workers don't pick the spec 8 runs up.
       - name: Run start({ hook }) E2E at spec 8
-        if: ${{ matrix.app.name == 'nextjs-turbopack' && !matrix.app.snapshotThreshold }}
+        if: ${{ matrix.app.name == 'nextjs-turbopack' && !matrix.app.canary && !matrix.app.snapshotThreshold }}
         run: |
           # Stop the spec 10 server by its port: Next.js renames its server
           # process, so its command line no longer says `next start`.

@@ -124,14 +124,18 @@ const CANARY_APPS = ['nextjs-turbopack', 'nextjs-webpack'];
 //   behaviour differs.
 // - VM engine: QuickJS runs the workflow body from a bundle that embeds its
 //   WASM (see packages/core/scripts/build-quickjs-assets.js), so it does not
-//   vary by framework. It runs on one app, nextjs-turbopack, plus the
-//   snapshot leg. E2E Vercel Prod runs QuickJS on one app per pipeline, where
-//   the deployed bundle is the real one.
+//   vary by framework. The whole suite runs on it on one app,
+//   nextjs-turbopack, plus the snapshot leg. Every node leg also runs a few
+//   of the suite's tests on QuickJS, chosen per run with start({ runtime })
+//   (alsoOnQuickJS in packages/core/e2e/e2e.test.ts). E2E Vercel Prod runs
+//   the whole suite on QuickJS on one app per pipeline, where the deployed
+//   bundle is the real one.
 // - World: world-postgres is the only World here that the runtime loads by
 //   package name and that each pipeline bundles with its own externals, so
 //   the Postgres lane runs one app per pipeline, plus the QuickJS legs on
 //   nextjs-turbopack.
-// - Next.js canary: dev and prod, node only.
+// - Next.js canary: both Next apps in dev and prod, and nextjs-turbopack on
+//   Postgres. Node legs only.
 function entry(app, { vm = 'node', canary = false, ...overrides } = {}) {
   const variant = canary ? 'canary' : 'stable';
   // tanstack-start has always been labelled without a stable/canary part.
@@ -186,7 +190,12 @@ export function buildMatrices() {
     dev: { app: [...nodeLegs, quickjsLeg] },
     prod: { app: [...nodeLegs, quickjsLeg, snapshotLeg] },
     postgres: {
-      app: [...onePerPipeline.map((a) => entry(a)), quickjsLeg, snapshotLeg],
+      app: [
+        ...onePerPipeline.map((a) => entry(a)),
+        entry(app('nextjs-turbopack'), { canary: true }),
+        quickjsLeg,
+        snapshotLeg,
+      ],
     },
   };
 }

@@ -32,6 +32,17 @@ test('the Postgres lane runs one node leg per pipeline', () => {
   );
 });
 
+test('every lane runs a Next.js canary leg on node', () => {
+  for (const [name, lane] of Object.entries(lanes)) {
+    const canary = lane.app.filter((leg) => leg.canary);
+    assert.ok(canary.length > 0, `${name} has no canary leg`);
+    for (const leg of canary) {
+      assert.equal(leg.vm, 'node');
+      assert.match(leg.name, /^nextjs-/);
+    }
+  }
+});
+
 test('every lane runs QuickJS, and prod and Postgres its snapshot leg', () => {
   for (const [name, lane] of Object.entries(lanes)) {
     const quickjs = lane.app.filter((leg) => leg.vm === 'quickjs');

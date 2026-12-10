@@ -53,10 +53,16 @@ test('the prod lane runs every app on node, and one app per pipeline on QuickJS'
   assert.deepEqual(advisory, ['python']);
 });
 
-test('the transport lanes run the same fixed app subset', () => {
+test('the HTTP transport lane runs the WS lane apps and two more pipelines', () => {
   const ws = names(matrices['vercel-ws-transport-matrix']);
   assert.deepEqual(ws, ['example', 'nextjs-turbopack', 'express', 'vite']);
-  assert.deepEqual(names(matrices['vercel-http-transport-matrix']), ws);
+  const http = names(matrices['vercel-http-transport-matrix']);
+  assert.deepEqual(http, [...ws, 'nextjs-webpack', 'sveltekit']);
+  // Each deploy covers a build pipeline no other one in the lane does.
+  const pipelines = http.map(
+    (name) => PROJECTS.find((app) => app.name === name).pipeline
+  );
+  assert.equal(new Set(pipelines).size, pipelines.length);
 });
 
 test('the spec 8 lane runs its app on both VMs', () => {
