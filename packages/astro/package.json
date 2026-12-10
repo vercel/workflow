@@ -1,11 +1,13 @@
 {
   "name": "@workflow/astro",
-  "version": "5.0.9",
+  "version": "5.0.21",
   "description": "Astro integration for Workflow SDK",
   "type": "module",
   "main": "dist/index.js",
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*",
+    "!dist/**/*.d.ts.map"
   ],
   "publishConfig": {
     "access": "public"
@@ -22,23 +24,17 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
-    "clean": "tsc --build --clean && rm -rf dist",
-    "test": "vitest run --config=../../vitest.config.ts src"
+    "clean": "tsc --build --clean && rm -rf dist"
   },
   "dependencies": {
-    "@swc/core": "1.15.3",
     "@workflow/builders": "workspace:*",
     "@workflow/rollup": "workspace:*",
-    "@workflow/swc-plugin": "workspace:*",
-    "@workflow/vite": "workspace:*",
-    "exsolve": "^1.2.0",
-    "pathe": "^2.0.3"
+    "@workflow/vite": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "catalog:",
     "@workflow/tsconfig": "workspace:*",
-    "astro": "7.4.7",
-    "typescript": "catalog:",
-    "vitest": "catalog:"
+    "astro": "7.4.14",
+    "typescript": "catalog:"
   }
 }

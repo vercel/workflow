@@ -1,9 +1,12 @@
 import { getWorkflowPort } from '@workflow/utils/get-port';
-import { IN_PROCESS_QUEUE_HANDLER } from '@workflow/world';
+import { MessageId, QueuePrefix } from '@workflow/world';
+import { createWorld as createLocalTestWorld } from '@workflow/world-local';
 import { makeWorkerUtils, run, type WorkerUtils } from 'graphile-worker';
 import { Pool } from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolveJobPrefix } from './config.js';
 import { createWorld } from './index.js';
+import { MessageData } from './message.js';
 import {
   createEventsStorage,
   createHooksStorage,
@@ -34,6 +37,14 @@ vi.mock('pg', () => ({
 vi.mock('@workflow/utils/get-port', () => ({
   getWorkflowPort: vi.fn(),
 }));
+
+vi.mock('@workflow/world-local', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@workflow/world-local')>();
+  return {
+    ...actual,
+    createWorld: vi.fn(actual.createWorld),
+  };
+});
 
 vi.mock('./storage.js', () => ({
   createRunsStorage: vi.fn(),
@@ -68,6 +79,9 @@ describe('re-enqueue active runs on start', () => {
     stop: vi.fn(),
     promise: Promise.resolve(),
   };
+  const localWorldClose = vi.fn();
+  const wrappedHandler = vi.fn(async () => Response.json({ ok: true }));
+  const createQueueHandler = vi.fn(() => wrappedHandler);
   const pool = {
     query: vi.fn(async () => ({ rows: [{ exists: false }] })),
     end: vi.fn(),
@@ -114,10 +128,15 @@ describe('re-enqueue active runs on start', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    pool.query.mockImplementation(async () => ({ rows: [{ exists: false }] }));
     runnerMock.promise = Promise.resolve();
     vi.mocked(makeWorkerUtils).mockResolvedValue(workerUtilsMock);
     vi.mocked(getWorkflowPort).mockResolvedValue(undefined);
     vi.mocked(run).mockResolvedValue(runnerMock as any);
+    vi.mocked(createLocalTestWorld).mockReturnValue({
+      createQueueHandler,
+      close: localWorldClose,
+    } as any);
     vi.mocked(createEventsStorage).mockReturnValue({} as any);
     vi.mocked(createHooksStorage).mockReturnValue({} as any);
     vi.mocked(createStepsStorage).mockReturnValue({} as any);
@@ -133,6 +152,8 @@ describe('re-enqueue active runs on start', () => {
     delete process.env.DATABASE_URL;
     delete process.env.PORT;
     delete process.env.WORKFLOW_POSTGRES_JOB_PREFIX;
+    delete process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID;
+    delete process.env.WORKFLOW_POSTGRES_SKIP_WORKERS;
   });
 
   it('falls back to DATABASE_URL when WORKFLOW_POSTGRES_URL is unset', async () => {
@@ -164,19 +185,8 @@ describe('re-enqueue active runs on start', () => {
     await world.close();
   });
 
-  /** The app's flow route, registered as the framework integrations do. */
-  function asWorker<T extends { registerHandler: Function }>(world: T): T {
-    world.registerHandler(
-      '__wkf_workflow_',
-      Object.assign(async () => Response.json({ ok: true }), {
-        [IN_PROCESS_QUEUE_HANDLER]: async () => undefined,
-      })
-    );
-    return world;
-  }
-
   it('keeps automatic shutdown in createWorld() by default', async () => {
-    const world = asWorker(createWorld());
+    const world = createWorld();
     await world.start();
 
     expect(run).toHaveBeenCalledWith(
@@ -189,7 +199,7 @@ describe('re-enqueue active runs on start', () => {
   it('lets createWorld() environment configuration use application-managed shutdown', async () => {
     process.env.WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN = '1';
 
-    const world = asWorker(createWorld());
+    const world = createWorld();
     await world.start();
 
     expect(run).toHaveBeenCalledWith(
@@ -223,6 +233,89 @@ describe('re-enqueue active runs on start', () => {
     await world.close();
   });
 
+  it('keys each recovery job by run, outside the message idempotency key', async () => {
+    mockRunsList({
+      running: [{ runId: 'wrun_AAA', workflowName: 'wfA' }],
+    });
+
+    for (let boot = 0; boot < 2; boot++) {
+      const world = createWorld({ connectionString: 'postgres://test', pool });
+      await world.start();
+      await world.close();
+    }
+
+    const calls = vi.mocked(workerUtilsMock.addJob).mock.calls as unknown as [
+      string,
+      MessageData,
+      { jobKey?: string; jobKeyMode?: string },
+    ][];
+    expect(calls).toHaveLength(2);
+    for (const [, data, options] of calls) {
+      expect(data.idempotencyKey).toBeUndefined();
+      expect(options.jobKey).toBe('startup-recovery:wrun_AAA');
+      expect(options.jobKeyMode).toBe('preserve_run_at');
+    }
+  });
+
+  it('passes the runs with a locked orchestrator job to the recovery listing', async () => {
+    const job = (prefix: string, body: Record<string, unknown>) => ({
+      payload: MessageData.encode({
+        id: 'wfA',
+        prefix: QueuePrefix.parse(prefix),
+        data: Buffer.from(JSON.stringify(body)),
+        attempt: 1,
+        messageId: MessageId.parse('msg_01ABC'),
+      }),
+    });
+    pool.query.mockImplementation(async (sql: string) =>
+      sql.includes('locked_at IS NOT NULL')
+        ? {
+            rows: [
+              job('__wkf_workflow_', { runId: 'wrun_LOCKED' }),
+              // A step delivery is not an orchestrator delivery.
+              job('__wkf_workflow_', { runId: 'wrun_STEP', stepId: 'step_1' }),
+              // Nor is another queue consumer's job.
+              job('__agent_wkf_workflow_', { runId: 'wrun_OTHER' }),
+            ],
+          }
+        : { rows: [{ exists: false }] }
+    );
+
+    const world = createWorld({ connectionString: 'postgres://test', pool });
+    await world.start();
+
+    expect(createRecoverableRunsList).toHaveBeenCalledWith(
+      expect.anything(),
+      'workflow_',
+      ['wrun_LOCKED']
+    );
+    await world.close();
+  });
+
+  it('skips no parked run when the locked jobs cannot be read', async () => {
+    pool.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('locked_at IS NOT NULL')) {
+        throw new Error('connection reset');
+      }
+      return { rows: [{ exists: false }] };
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const world = createWorld({ connectionString: 'postgres://test', pool });
+    await world.start();
+
+    expect(createRecoverableRunsList).toHaveBeenCalledWith(
+      expect.anything(),
+      'workflow_',
+      undefined
+    );
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('Could not read locked jobs')
+    );
+    warn.mockRestore();
+    await world.close();
+  });
+
   it('recovers through the jobPrefix-scoped listing, not the public runs.list', async () => {
     mockRunsList(
       { pending: [{ runId: 'wrun_OURS', workflowName: 'wfOurs' }] },
@@ -239,9 +332,12 @@ describe('re-enqueue active runs on start', () => {
 
     expect(createRecoverableRunsList).toHaveBeenCalledWith(
       expect.anything(),
-      'workflow_'
+      'workflow_',
+      []
     );
-    expect(world.runs.list).not.toHaveBeenCalled();
+    // The public listing, as storage created it (the World wraps it).
+    const publicList = vi.mocked(createRunsStorage).mock.results[0]?.value.list;
+    expect(publicList).not.toHaveBeenCalled();
     expect(workerUtilsMock.addJob).toHaveBeenCalledTimes(1);
     expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
       'workflow_flows',
@@ -268,7 +364,8 @@ describe('re-enqueue active runs on start', () => {
     );
     expect(createRecoverableRunsList).toHaveBeenCalledWith(
       expect.anything(),
-      'myapp_'
+      'myapp_',
+      []
     );
     expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
       'myapp_flows',
@@ -291,8 +388,62 @@ describe('re-enqueue active runs on start', () => {
     );
     expect(createRecoverableRunsList).toHaveBeenCalledWith(
       expect.anything(),
-      'envapp_'
+      'envapp_',
+      []
     );
+
+    await world.close();
+  });
+
+  it('keeps the WORKFLOW_POSTGRES_* settings a passed config leaves out', async () => {
+    process.env.WORKFLOW_POSTGRES_JOB_PREFIX = 'envapp_';
+    process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID = 'v1';
+    process.env.WORKFLOW_POSTGRES_SKIP_WORKERS = '1';
+    process.env.WORKFLOW_POSTGRES_URL = 'postgres://env-url';
+
+    // Only an option of its own, the way an encryption callback is passed
+    const world = createWorld({
+      getEncryptionKeyForRun: async () => undefined,
+    });
+    await world.start();
+
+    expect(Pool).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectionString: 'postgres://env-url',
+      })
+    );
+    expect(createEventsStorage).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        jobPrefix: resolveJobPrefix({
+          jobPrefix: 'envapp_',
+          deploymentId: 'v1',
+        }),
+      })
+    );
+    expect(await world.getDeploymentId()).toBe('v1');
+    expect(run).not.toHaveBeenCalled();
+
+    await world.close();
+  });
+
+  it('lets a passed option win over its environment variable', async () => {
+    process.env.WORKFLOW_POSTGRES_JOB_PREFIX = 'envapp_';
+    process.env.WORKFLOW_POSTGRES_SKIP_WORKERS = '1';
+
+    const world = createWorld({
+      connectionString: 'postgres://test',
+      pool,
+      jobPrefix: 'passed_',
+      skipWorkers: false,
+    });
+    await world.start();
+
+    expect(createEventsStorage).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ jobPrefix: 'passed_' })
+    );
+    expect(run).toHaveBeenCalled();
 
     await world.close();
   });
@@ -370,9 +521,7 @@ describe('re-enqueue active runs on start', () => {
     runnerMock.promise = new Promise<void>((resolve) => {
       resolveRunnerFinished = resolve;
     });
-    const world = asWorker(
-      createWorld({ connectionString: 'postgres://test' })
-    );
+    const world = createWorld({ connectionString: 'postgres://test' });
     await world.start();
     const streamer = vi.mocked(createStreamer).mock.results.at(-1)?.value;
     const internalPool = vi.mocked(Pool).mock.results.at(-1)?.value;
@@ -409,9 +558,7 @@ describe('re-enqueue active runs on start', () => {
     runnerMock.promise = new Promise<void>((resolve) => {
       resolveRunnerFinished = resolve;
     });
-    const world = asWorker(
-      createWorld({ connectionString: 'postgres://test' })
-    );
+    const world = createWorld({ connectionString: 'postgres://test' });
     await world.start();
 
     const closePromise = world.close();
@@ -432,9 +579,7 @@ describe('re-enqueue active runs on start', () => {
     runnerMock.promise = new Promise<void>((_resolve, reject) => {
       rejectRunnerFinished = reject;
     });
-    const world = asWorker(
-      createWorld({ connectionString: 'postgres://test' })
-    );
+    const world = createWorld({ connectionString: 'postgres://test' });
     await world.start();
     const streamer = vi.mocked(createStreamer).mock.results.at(-1)?.value;
     const internalPool = vi.mocked(Pool).mock.results.at(-1)?.value;
@@ -447,17 +592,16 @@ describe('re-enqueue active runs on start', () => {
 
     await expect(closePromise).resolves.toBeUndefined();
     expect(workerUtilsMock.release).toHaveBeenCalledOnce();
+    expect(localWorldClose).toHaveBeenCalledOnce();
     expect(streamer?.close).toHaveBeenCalledOnce();
     expect(internalPool?.end).toHaveBeenCalledOnce();
   });
 
   it('allows close to be retried after queue cleanup fails', async () => {
-    vi.mocked(workerUtilsMock.release)
+    localWorldClose
       .mockRejectedValueOnce(new Error('transient local shutdown error'))
       .mockResolvedValueOnce(undefined);
-    const world = asWorker(
-      createWorld({ connectionString: 'postgres://test' })
-    );
+    const world = createWorld({ connectionString: 'postgres://test' });
     await world.start();
     const streamer = vi.mocked(createStreamer).mock.results.at(-1)?.value;
     const internalPool = vi.mocked(Pool).mock.results.at(-1)?.value;
@@ -470,7 +614,8 @@ describe('re-enqueue active runs on start', () => {
 
     await expect(world.close()).resolves.toBeUndefined();
     expect(runnerMock.stop).toHaveBeenCalledOnce();
-    expect(workerUtilsMock.release).toHaveBeenCalledTimes(2);
+    expect(workerUtilsMock.release).toHaveBeenCalledOnce();
+    expect(localWorldClose).toHaveBeenCalledTimes(2);
     expect(streamer?.close).toHaveBeenCalledOnce();
     expect(internalPool?.end).toHaveBeenCalledOnce();
   });

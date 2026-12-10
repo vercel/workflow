@@ -1,20 +1,18 @@
-import { getEventListeners } from 'node:events';
-import { createServer, type Server } from 'node:http';
+import { channel } from 'node:diagnostics_channel';
+import { type ClientRequest, createServer, type Server } from 'node:http';
 import { JsonTransport } from '@vercel/queue';
 import { setWorkflowBasePath } from '@workflow/utils';
 import { getWorkflowPort } from '@workflow/utils/get-port';
 import {
-  IN_PROCESS_QUEUE_HANDLER,
-  type InProcessDelivery,
   MessageId,
   parseQueueName,
+  type Queue,
   type QueuePayload,
-  type QueuePrefix,
-  type QueueRouteHandler,
-  queueDeliveryHeaders,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
-  type ValidQueueName,
+  ValidQueueName,
 } from '@workflow/world';
+import * as nodeHttp from '@workflow/world/node-http';
+import { createWorld } from '@workflow/world-local';
 import {
   makeWorkerUtils,
   type Runner,
@@ -45,7 +43,9 @@ vi.mock('./invocations.js', () => ({
 }));
 
 vi.mock('graphile-worker', () => ({
-  Logger: class Logger {},
+  Logger: class Logger {
+    constructor(_: unknown) {}
+  },
   makeWorkerUtils: vi.fn(),
   run: vi.fn(),
 }));
@@ -53,6 +53,15 @@ vi.mock('graphile-worker', () => ({
 vi.mock('@workflow/utils/get-port', () => ({
   getWorkflowPort: vi.fn(),
 }));
+
+vi.mock('@workflow/world-local', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@workflow/world-local')>();
+
+  return {
+    ...actual,
+    createWorld: vi.fn(actual.createWorld),
+  };
+});
 
 describe('postgres queue http execution', () => {
   const workerUtilsMock = {
@@ -64,6 +73,11 @@ describe('postgres queue http execution', () => {
     stop: vi.fn(),
     promise: Promise.resolve(),
   };
+  const wrappedHandler = vi.fn(async () => Response.json({ ok: true }));
+  const localWorldClose = vi.fn();
+  const createQueueHandler = vi.fn<Queue['createQueueHandler']>(
+    () => wrappedHandler
+  );
   const pool = {
     query: vi.fn(async () => ({ rows: [{ exists: false }] })),
   } as any;
@@ -73,11 +87,16 @@ describe('postgres queue http execution', () => {
     invocationTransport.pending.mockResolvedValue([]);
     invocationTransport.close.mockResolvedValue(undefined);
     invocationTransport.respondOutcome.mockResolvedValue(undefined);
+    createQueueHandler.mockImplementation(() => wrappedHandler);
     pool.query.mockResolvedValue({ rows: [{ exists: false }] });
 
     vi.mocked(makeWorkerUtils).mockResolvedValue(workerUtilsMock);
     vi.mocked(getWorkflowPort).mockResolvedValue(undefined);
     vi.mocked(run).mockResolvedValue(runnerMock as unknown as Runner);
+    vi.mocked(createWorld).mockReturnValue({
+      createQueueHandler,
+      close: localWorldClose,
+    } as any);
   });
 
   afterEach(async () => {
@@ -116,173 +135,84 @@ describe('postgres queue http execution', () => {
     });
   });
 
-  it('starts no runner until the flow handler is registered, and starts it then', async () => {
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    await queue.start();
-    // Ready to enqueue, claiming nothing: the CLI, the web UI, a script.
-    expect(makeWorkerUtils).toHaveBeenCalledTimes(1);
-    expect(run).not.toHaveBeenCalled();
-    await queue.queue('__wkf_workflow_test', { runId: 'run_01ABC' });
-    expect(workerUtilsMock.addJob).toHaveBeenCalledTimes(1);
-    expect(run).not.toHaveBeenCalled();
-
-    // The app registers its flow route (late, after start()): a worker now.
-    registerFlowHandler(queue);
-    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
-    await queue.start();
-    expect(run).toHaveBeenCalledTimes(1);
-  });
-
-  it('starts the runner once when the handler is registered while start() is in flight', async () => {
-    const utilsReady = Promise.withResolvers<WorkerUtils>();
-    vi.mocked(makeWorkerUtils).mockReturnValueOnce(utilsReady.promise);
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    const starting = queue.start();
-    // Registered while start() waits for the worker utils: neither side may
-    // start a second runner, and start() must not resolve without one.
-    registerFlowHandler(queue);
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(run).not.toHaveBeenCalled();
-    utilsReady.resolve(workerUtilsMock);
-    await starting;
-    expect(run).toHaveBeenCalledTimes(1);
-  });
-
-  it('starts no runner before the migrations finish, even for a handler registered meanwhile', async () => {
-    const migrated = Promise.withResolvers<void>();
-    vi.mocked(workerUtilsMock.migrate).mockReturnValueOnce(migrated.promise);
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    const starting = queue.start();
-    await vi.waitFor(() => expect(workerUtilsMock.migrate).toHaveBeenCalled());
-    // Registered while the schema is still being migrated: the runner must
-    // not claim jobs against it yet.
-    registerFlowHandler(queue);
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(run).not.toHaveBeenCalled();
-    migrated.resolve();
-    await starting;
-    expect(run).toHaveBeenCalledTimes(1);
-  });
-
-  it('starts one runner for concurrent start() calls', async () => {
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    registerFlowHandler(queue);
-    await Promise.all([queue.start(), queue.start(), queue.start()]);
-    expect(makeWorkerUtils).toHaveBeenCalledTimes(1);
-    expect(run).toHaveBeenCalledTimes(1);
-  });
-
-  it('starts no runner for a handler registered after close()', async () => {
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    await queue.start();
-    await queue.close();
-    registerFlowHandler(queue);
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(run).not.toHaveBeenCalled();
-  });
-
-  it('retries a runner start that failed after the handler was registered, with a backoff', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      vi.mocked(run).mockRejectedValueOnce(new Error('pool exhausted'));
-      const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-      await queue.start();
-      registerFlowHandler(queue);
-      // Settle the failed start without touching the (fake) clock.
-      const flush = async () => {
-        for (let i = 0; i < 10; i++) {
-          await new Promise((resolve) => setImmediate(resolve));
-        }
-      };
-      await flush();
-      expect(run).toHaveBeenCalledTimes(1);
-      expect(error).toHaveBeenCalled();
-      // Nothing until the backoff elapses; then one more attempt, which
-      // succeeds and leaves a runner behind.
-      await vi.advanceTimersByTimeAsync(999);
-      await flush();
-      expect(run).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(1);
-      await flush();
-      expect(run).toHaveBeenCalledTimes(2);
-      await vi.advanceTimersByTimeAsync(60_000);
-      await flush();
-      expect(run).toHaveBeenCalledTimes(2);
-      await queue.close();
-      expect(runnerMock.stop).toHaveBeenCalled();
-    } finally {
-      error.mockRestore();
-      vi.useRealTimers();
-    }
-  });
-
-  it('cancels the runner start retry on close()', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      vi.mocked(run).mockRejectedValue(new Error('pool exhausted'));
-      const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-      await queue.start();
-      registerFlowHandler(queue);
-      for (let i = 0; i < 10; i++) {
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-      expect(run).toHaveBeenCalledTimes(1);
-      await queue.close();
-      await vi.advanceTimersByTimeAsync(120_000);
-      for (let i = 0; i < 10; i++) {
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-      expect(run).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("delivers the Workflow SDK's messages in process only, never over HTTP", async () => {
-    const requests: RecordedDelivery[] = [];
-    const server = await startWorkflowHttpServer(requests);
+  it('fails a delivery whose handler exceeds an operator-set headers deadline', async () => {
+    const server = await startHangingWorkflowHttpServer('headers');
     process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
-    const deliveries: RecordedDelivery[] = [];
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    registerFlowHandler(queue, deliveries);
-    await queue.start();
+    process.env.WORKFLOW_POSTGRES_HEADERS_TIMEOUT_MS = '50';
 
-    await getTaskHandler('workflow_flows')(
+    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+    await startQueue(queue);
+
+    const execution = getTaskHandler('workflow_flows')(
       buildMessageData('__wkf_workflow_test-step', {
         runId: 'run_01ABC',
         stepId: 'step_01ABC',
         stepName: 'test-step',
       }),
-      { job: { attempts: 1 } }
+      { abortSignal: new AbortController().signal, job: { attempts: 1 } }
     );
 
-    expect(requests).toEqual([]);
-    expect(deliveries).toEqual([
-      expect.objectContaining({
-        method: 'in-process',
-        url: '/.well-known/workflow/v1/flow',
-        headers: expect.objectContaining({
-          'x-workflow-queue-name': '__wkf_workflow_test-step',
-        }),
-      }),
-    ]);
-    expect(getWorkflowPort).not.toHaveBeenCalled();
+    // Rejecting hands the job back to Graphile for redelivery; the queue
+    // must not schedule a replacement of its own.
+    await expect(execution).rejects.toMatchObject({ code: 'ETIMEDOUT' });
+    expect(workerUtilsMock.addJob).not.toHaveBeenCalled();
   });
 
-  it("keeps the base-url error for a consumer's route when env vars and local port detection cannot resolve a target", async () => {
+  it('uses a late-detected local port when the queue starts before PORT is available', async () => {
+    const requests: Array<{
+      method: string | undefined;
+      url: string | undefined;
+      headers: Record<string, string | string[] | undefined>;
+      body: string;
+    }> = [];
+    const port = await getUnusedLoopbackPort();
+    vi.mocked(getWorkflowPort).mockResolvedValue(port);
+
     const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    registerFlowHandler(queue);
-    queue.registerRoute('__agent_wkf_workflow_', '/api/agent/queue');
     await queue.start();
 
+    expect(run).not.toHaveBeenCalled();
+
+    await startWorkflowHttpServer(requests, port);
+    await vi.waitFor(() => {
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+
     const task = getTaskHandler('workflow_flows');
-    const payload = buildMessageData(
-      '__agent_wkf_workflow_session',
-      { runId: 'run_01ABC' } as QueuePayload,
-      { idempotencyKey: 'session_01ABC' }
-    );
+    const message = {
+      runId: 'run_01ABC',
+      stepId: 'step_01ABC',
+      stepName: 'test-step',
+    } satisfies QueuePayload;
+    const payload = buildMessageData('__wkf_workflow_test-step', message, {
+      headers: { traceparent: 'trace-parent' },
+      idempotencyKey: 'step_01ABC',
+    });
+
+    await expect(task(payload, {} as any)).resolves.toBeUndefined();
+
+    expect(getWorkflowPort).toHaveBeenCalled();
+    expect(requests).toEqual([
+      expect.objectContaining({
+        method: 'POST',
+        url: '/.well-known/workflow/v1/flow',
+      }),
+    ]);
+  });
+
+  it('keeps the base-url error when env vars and local port detection cannot resolve a target', async () => {
+    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+    await startQueue(queue);
+
+    const task = getTaskHandler('workflow_flows');
+    const message = {
+      runId: 'run_01ABC',
+      stepId: 'step_01ABC',
+      stepName: 'test-step',
+    } satisfies QueuePayload;
+    const payload = buildMessageData('__wkf_workflow_test-step', message, {
+      idempotencyKey: 'step_01ABC',
+    });
 
     await expect(task(payload, {} as any)).rejects.toThrow(
       'Unable to resolve base URL for workflow queue.'
@@ -293,7 +223,6 @@ describe('postgres queue http execution', () => {
 
   it('keeps Graphile Worker automatic shutdown by default', async () => {
     const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    registerFlowHandler(queue);
 
     await queue.start();
 
@@ -310,13 +239,103 @@ describe('postgres queue http execution', () => {
       },
       pool
     );
-    registerFlowHandler(queue);
 
     await queue.start();
 
     expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ noHandleSignals: true })
     );
+  });
+
+  it('aborts while waiting for an HTTP response without scheduling a replacement', async () => {
+    const server = await startHangingWorkflowHttpServer('headers');
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
+
+    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+    await startQueue(queue);
+
+    const controller = new AbortController();
+    const execution = getTaskHandler('workflow_flows')(
+      buildMessageData('__wkf_workflow_test-step', {
+        runId: 'run_01ABC',
+        stepId: 'step_01ABC',
+        stepName: 'test-step',
+      }),
+      {
+        abortSignal: controller.signal,
+        job: { attempts: 1 },
+      }
+    );
+    const outcome = execution.then(
+      () => ({ status: 'fulfilled' as const }),
+      (error: unknown) => ({ status: 'rejected' as const, error })
+    );
+
+    await server.requestReceived;
+    controller.abort();
+
+    await expect(settleWithin(outcome)).resolves.toMatchObject({
+      status: 'rejected',
+      error: expect.objectContaining({ name: 'AbortError' }),
+    });
+    expect(workerUtilsMock.addJob).not.toHaveBeenCalled();
+  });
+
+  it('aborts while reading an HTTP response body without scheduling a replacement', async () => {
+    const server = await startHangingWorkflowHttpServer('body');
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
+    const target = new URL(server.baseUrl);
+    let resolveResponseReceived!: () => void;
+    const responseReceived = new Promise<void>((resolve) => {
+      resolveResponseReceived = resolve;
+    });
+    const responseChannel = channel('http.client.response.finish');
+    const onResponse = (message: unknown) => {
+      const { request } = message as { request: ClientRequest };
+      if (
+        request.getHeader('host') === target.host &&
+        request.path === '/.well-known/workflow/v1/flow'
+      ) {
+        resolveResponseReceived();
+      }
+    };
+    responseChannel.subscribe(onResponse);
+
+    try {
+      const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+      await startQueue(queue);
+
+      const controller = new AbortController();
+      const execution = getTaskHandler('workflow_flows')(
+        buildMessageData('__wkf_workflow_test-step', {
+          runId: 'run_01ABC',
+          stepId: 'step_01ABC',
+          stepName: 'test-step',
+        }),
+        {
+          abortSignal: controller.signal,
+          job: { attempts: 1 },
+        }
+      );
+      const outcome = execution.then(
+        () => ({ status: 'fulfilled' as const }),
+        (error: unknown) => ({ status: 'rejected' as const, error })
+      );
+
+      await responseReceived;
+      // The diagnostic fires before the response event; let its promise
+      // continuation enter response.text() before aborting the body read.
+      await Promise.resolve();
+      controller.abort();
+
+      await expect(settleWithin(outcome)).resolves.toMatchObject({
+        status: 'rejected',
+        error: expect.objectContaining({ name: 'AbortError' }),
+      });
+      expect(workerUtilsMock.addJob).not.toHaveBeenCalled();
+    } finally {
+      responseChannel.unsubscribe(onResponse);
+    }
   });
 
   it.each([
@@ -326,21 +345,20 @@ describe('postgres queue http execution', () => {
     const firstRequestStarted = Promise.withResolvers<void>();
     const releaseFirstRequest = Promise.withResolvers<void>();
     let requestCount = 0;
+    const server = await startWorkflowHttpServer([], 0, undefined, async () => {
+      requestCount += 1;
+      if (requestCount === 1) {
+        firstRequestStarted.resolve();
+        await releaseFirstRequest.promise;
+      }
+    });
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
+
     const queue = buildQueue(
       { connectionString: 'postgres://test', namespace },
       pool
     );
-    registerFlowHandler(queue, [], {
-      prefix: namespace ? `__${namespace}_wkf_workflow_` : undefined,
-      beforeResponse: async () => {
-        requestCount += 1;
-        if (requestCount === 1) {
-          firstRequestStarted.resolve();
-          await releaseFirstRequest.promise;
-        }
-      },
-    });
-    await queue.start();
+    await startQueue(queue);
     const task = getTaskHandler('workflow_flows');
     const queueName = namespace
       ? `__${namespace}_wkf_workflow_test-workflow`
@@ -371,18 +389,39 @@ describe('postgres queue http execution', () => {
     }
   });
 
+  it('with skipWorkers, enqueues jobs but never runs a worker', async () => {
+    const queue = buildQueue(
+      { connectionString: 'postgres://test', skipWorkers: true },
+      pool
+    );
+    await queue.start();
+    // Started twice, as an application restarting the World would.
+    await queue.start();
+
+    // No executor port is detected, so without the option the worker would
+    // already have started (see startQueue).
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(run).not.toHaveBeenCalled();
+    expect(workerUtilsMock.migrate).toHaveBeenCalled();
+
+    await queue.queue('__wkf_workflow_test-workflow' as ValidQueueName, {
+      runId: 'run_a',
+      runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+    });
+    expect(
+      vi.mocked(workerUtilsMock.addJob).mock.calls.map((call) => call[0])
+    ).toEqual(['workflow_flows']);
+  });
+
   it.each([
     undefined,
     'custom',
-  ])('routes a run’s orchestrator deliveries to its own named queue (namespace: %s)', async (namespace) => {
+  ])('adds a run’s orchestrator deliveries as plain jobs, without a per-run named queue (namespace: %s)', async (namespace) => {
     const queue = buildQueue(
       { connectionString: 'postgres://test', namespace },
       pool
     );
-    registerFlowHandler(queue, [], {
-      prefix: namespace ? `__${namespace}_wkf_workflow_` : undefined,
-    });
-    await queue.start();
+    await startQueue(queue);
     const queueName = (
       namespace
         ? `__${namespace}_wkf_workflow_test-workflow`
@@ -413,29 +452,25 @@ describe('postgres queue http execution', () => {
     const options = vi
       .mocked(workerUtilsMock.addJob)
       .mock.calls.map((call) => call[2]);
-    // Without invoke, orchestrator deliveries stay on the ordinary task; the
-    // named queue alone is what serializes them.
+    // Without invoke, orchestrator deliveries stay on the ordinary task. The
+    // run's delivery lease, taken when a job runs, is what serializes them
+    // (`run-lease.ts`); no job is put in a Graphile named queue, whose rows
+    // are never deleted and are all locked on every poll.
     expect(
       vi.mocked(workerUtilsMock.addJob).mock.calls.map((call) => call[0])
     ).toEqual(Array(6).fill('workflow_flows'));
-    expect(options[0]).toMatchObject({
-      queueName: 'workflow_flows:run_a:executor',
-    });
-    expect(options[1]).toMatchObject({
-      queueName: 'workflow_flows:run_a:executor',
-    });
-    expect(options[2]).toMatchObject({
-      queueName: 'workflow_flows:run_b:executor',
-    });
-    expect(options[3]).not.toHaveProperty('queueName');
-    expect(options[4]).not.toHaveProperty('queueName');
-    expect(options[5]).not.toHaveProperty('queueName');
+    for (const option of options) {
+      expect(option).not.toHaveProperty('queueName');
+    }
   });
 
-  it('keeps a rescheduled orchestrator delivery in its run’s named queue', async () => {
+  it('reschedules an orchestrator delivery as a plain job', async () => {
+    const server = await startWorkflowHttpServer([], 0, undefined, undefined, {
+      timeoutSeconds: 5,
+    });
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
     const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    registerFlowHandler(queue, [], { responseBody: { timeoutSeconds: 5 } });
-    await queue.start();
+    await startQueue(queue);
     await getTaskHandler('workflow_flows')(
       buildMessageData('__wkf_workflow_test-workflow', {
         runId: 'run_a',
@@ -446,16 +481,18 @@ describe('postgres queue http execution', () => {
     expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
       'workflow_flows',
       expect.objectContaining({ attempt: 2 }),
-      expect.objectContaining({ queueName: 'workflow_flows:run_a:executor' })
+      expect.not.objectContaining({ queueName: expect.anything() })
     );
   });
 
   it('does not require a runId for workflow health-check payloads', async () => {
-    const requests: RecordedDelivery[] = [];
+    const requests: Parameters<typeof startWorkflowHttpServer>[0] = [];
+    const server = await startWorkflowHttpServer(requests);
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
+
     const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    registerFlowHandler(queue, requests);
     try {
-      await queue.start();
+      await startQueue(queue);
 
       const task = getTaskHandler('workflow_flows');
       const payload = buildMessageData('__wkf_workflow_health_check', {
@@ -468,9 +505,9 @@ describe('postgres queue http execution', () => {
       expect(requests).toEqual([
         expect.objectContaining({
           url: '/.well-known/workflow/v1/flow',
-          method: 'in-process',
+          method: 'POST',
           headers: expect.objectContaining({
-            'x-workflow-queue-name': '__wkf_workflow_health_check',
+            'x-vqs-queue-name': '__wkf_workflow_health_check',
           }),
         }),
       ]);
@@ -479,29 +516,23 @@ describe('postgres queue http execution', () => {
     }
   });
 
-  it('uses basePath for the request a consumer handler without an in-process entry gets', async () => {
-    const requests: RecordedDelivery[] = [];
+  it('uses basePath for local postgres queue HTTP delivery', async () => {
+    const requests: Parameters<typeof startWorkflowHttpServer>[0] = [];
+    const port = await getUnusedLoopbackPort();
+    await startWorkflowHttpServer(
+      requests,
+      port,
+      '/v2/.well-known/workflow/v1/flow'
+    );
+    process.env.PORT = String(port);
     setWorkflowBasePath('/v2');
 
     const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    // The app's flow handler, so this process runs a worker, and a
-    // consumer's handler for its own prefix, taking the request shape (no
-    // in-process entry); only the SDK's prefix requires the entry.
-    registerFlowHandler(queue);
-    queue.registerHandler('__agent_wkf_workflow_', async (req) => {
-      requests.push({
-        method: req.method,
-        url: new URL(req.url).pathname,
-        headers: Object.fromEntries(req.headers),
-        body: await req.text(),
-      });
-      return Response.json({ ok: true });
-    });
     try {
-      await queue.start();
+      await startQueue(queue);
 
       const task = getTaskHandler('workflow_flows');
-      const payload = buildMessageData('__agent_wkf_workflow_test-step', {
+      const payload = buildMessageData('__wkf_workflow_test-step', {
         runId: 'run_01ABC',
         stepId: 'step_01ABC',
         stepName: 'test-step',
@@ -681,9 +712,12 @@ describe('postgres queue http execution', () => {
   });
 
   it('keeps replace semantics for a rescheduled spec 9 delivery, which is sent while its job is locked', async () => {
+    const server = await startWorkflowHttpServer([], 0, undefined, undefined, {
+      timeoutSeconds: 7,
+    });
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
     const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    registerFlowHandler(queue, [], { responseBody: { timeoutSeconds: 7 } });
-    await queue.start();
+    await startQueue(queue);
     await getTaskHandler('workflow_flows')(
       buildMessageData(
         '__wkf_workflow_test-step',
@@ -707,6 +741,119 @@ describe('postgres queue http execution', () => {
     );
   });
 
+  it('clears wake_pending when an orchestrator delivery completes', async () => {
+    const server = await startWorkflowHttpServer([]);
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
+    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+    await queue.start();
+    await getTaskHandler('workflow_flows')(
+      buildMessageData('__wkf_workflow_test', { runId: 'run_01ABC' }),
+      { job: { attempts: 1 } }
+    );
+    expect(pool.query).toHaveBeenCalledWith(
+      expect.stringContaining('wake_pending = false'),
+      ['run_01ABC']
+    );
+  });
+
+  it('completes the delivery when wake_pending cannot be cleared', async () => {
+    const server = await startWorkflowHttpServer([]);
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
+    pool.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('wake_pending')) {
+        throw Object.assign(new Error('no such table'), { code: '42P01' });
+      }
+      return { rows: [{ exists: false }] };
+    });
+    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+    await queue.start();
+    await expect(
+      getTaskHandler('workflow_flows')(
+        buildMessageData('__wkf_workflow_test', { runId: 'run_01ABC' }),
+        { job: { attempts: 1 } }
+      )
+    ).resolves.toBeUndefined();
+  });
+
+  it('does not clear wake_pending for a step delivery', async () => {
+    const server = await startWorkflowHttpServer([]);
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
+    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+    await queue.start();
+    await getTaskHandler('workflow_flows')(
+      buildMessageData('__wkf_workflow_test-step', {
+        runId: 'run_01ABC',
+        stepId: 'step_01ABC',
+        stepName: 'test-step',
+      }),
+      { job: { attempts: 1 } }
+    );
+    expect(pool.query).not.toHaveBeenCalledWith(
+      expect.stringContaining('wake_pending = false'),
+      expect.anything()
+    );
+  });
+
+  it('does not clear wake_pending for a delivery on another queue prefix', async () => {
+    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+    queue.registerHandler('__agent_wkf_workflow_', async () =>
+      Response.json({})
+    );
+    await queue.start();
+    await getTaskHandler('workflow_flows')(
+      buildMessageData('__agent_wkf_workflow_session', { runId: 'run_01ABC' }),
+      { job: { attempts: 1 } }
+    );
+    expect(pool.query).not.toHaveBeenCalledWith(
+      expect.stringContaining('wake_pending = false'),
+      expect.anything()
+    );
+  });
+
+  it('uses an explicit jobKey as the graphile key without making it an idempotency key', async () => {
+    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+    await queue.start();
+    await queue.queue(
+      '__wkf_workflow_test',
+      { runId: 'run_01ABC' },
+      { jobKey: 'startup-recovery:run_01ABC' }
+    );
+    const [, data, options] = vi.mocked(workerUtilsMock.addJob).mock
+      .calls[0] as [
+      string,
+      MessageData,
+      { jobKey?: string; jobKeyMode?: string },
+    ];
+    expect(data.idempotencyKey).toBeUndefined();
+    expect(data.jobKey).toBe('startup-recovery:run_01ABC');
+    expect(options.jobKey).toBe('startup-recovery:run_01ABC');
+    expect(options.jobKeyMode).toBe('preserve_run_at');
+  });
+
+  it("keeps a startup-recovery job's key on its reschedule", async () => {
+    const server = await startWorkflowHttpServer([], 0, undefined, undefined, {
+      timeoutSeconds: 7,
+    });
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
+    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+    await queue.start();
+    await getTaskHandler('workflow_flows')(
+      buildMessageData(
+        '__wkf_workflow_test',
+        { runId: 'run_01ABC' },
+        { jobKey: 'startup-recovery:run_01ABC' }
+      ),
+      { job: { attempts: 1 } }
+    );
+    const [, data, options] = vi.mocked(workerUtilsMock.addJob).mock
+      .calls[0] as [string, MessageData, { jobKey?: string }];
+    // A later boot's recovery job for the run replaces this one rather than
+    // adding a second, and so does this job's own next reschedule.
+    expect(options.jobKey).toBe('startup-recovery:run_01ABC');
+    expect(data.jobKey).toBe('startup-recovery:run_01ABC');
+    expect(data.idempotencyKey).toBeUndefined();
+  });
+
   it('stamps createdAt on a new message and keeps an idempotency key off a wake', async () => {
     const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
     await queue.start();
@@ -720,12 +867,17 @@ describe('postgres queue http execution', () => {
   });
 
   it('redelivers the same message on timeoutSeconds: same id and createdAt, next attempt', async () => {
-    const requests: RecordedDelivery[] = [];
+    const requests: Parameters<typeof startWorkflowHttpServer>[0] = [];
+    const server = await startWorkflowHttpServer(
+      requests,
+      0,
+      undefined,
+      undefined,
+      { timeoutSeconds: 7 }
+    );
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
     const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    registerFlowHandler(queue, requests, {
-      responseBody: { timeoutSeconds: 7 },
-    });
-    await queue.start();
+    await startQueue(queue);
 
     const createdAt = '2026-10-05T00:00:00.000Z';
     const messageId = MessageId.parse('msg_01STEP');
@@ -739,9 +891,9 @@ describe('postgres queue http execution', () => {
     );
 
     expect(requests[0]?.headers).toMatchObject({
-      'x-workflow-message-id': messageId,
-      'x-workflow-message-attempt': '2',
-      'x-workflow-message-created-at': createdAt,
+      'x-vqs-message-id': messageId,
+      'x-vqs-message-attempt': '2',
+      'x-vqs-message-created-at': createdAt,
     });
     expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
       'workflow_flows',
@@ -760,7 +912,6 @@ describe('postgres queue http execution', () => {
       { connectionString: 'postgres://test' },
       pool
     );
-    registerFlowHandler(defaultQueue);
     await defaultQueue.start();
     expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ pollInterval: 500 })
@@ -770,14 +921,13 @@ describe('postgres queue http execution', () => {
       { connectionString: 'postgres://test', pollInterval: 2000 },
       pool
     );
-    registerFlowHandler(overriddenQueue);
     await overriddenQueue.start();
     expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ pollInterval: 2000 })
     );
   });
 
-  it('uses per-run executor queues without serializing step jobs when invoke is enabled', async () => {
+  it('adds orchestration to the executor task and step jobs to the ordinary one when invoke is enabled', async () => {
     const queue = buildQueue(
       {
         connectionString: 'postgres://test',
@@ -786,7 +936,6 @@ describe('postgres queue http execution', () => {
       },
       pool
     );
-    registerFlowHandler(queue);
     await queue.start();
     expect(queue.invoke).toBeTypeOf('function');
     expect(run).toHaveBeenCalledWith(
@@ -795,6 +944,8 @@ describe('postgres queue http execution', () => {
         taskList: {
           workflow_flows: expect.any(Function),
           workflow_flows_executor: expect.any(Function),
+          // The zero-retention purge backstop (see retention.ts).
+          workflow_purge: expect.any(Function),
         },
       })
     );
@@ -806,27 +957,24 @@ describe('postgres queue http execution', () => {
       stepName: 'step',
     });
     const calls = vi.mocked(workerUtilsMock.addJob).mock.calls;
-    expect(calls[0]).toEqual([
+    expect(calls.map((call) => call[0])).toEqual([
       'workflow_flows_executor',
-      expect.any(Object),
-      expect.objectContaining({ queueName: 'workflow_flows:run_a:executor' }),
+      'workflow_flows_executor',
+      'workflow_flows',
     ]);
-    expect(calls[1][2]).toMatchObject({
-      queueName: 'workflow_flows:run_b:executor',
-    });
-    expect(calls[2][0]).toBe('workflow_flows');
-    expect(calls[2][2]).not.toHaveProperty('queueName');
+    for (const call of calls) expect(call[2]).not.toHaveProperty('queueName');
   });
 
-  it('transfers legacy orchestration before execution and preserves its retry budget', async () => {
+  it('transfers legacy orchestration before HTTP execution and preserves its retry budget', async () => {
     const queue = buildQueue(
       { connectionString: 'postgres://test', enableInvoke: true },
       pool
     );
-    const deliveries: RecordedDelivery[] = [];
-    registerFlowHandler(queue, deliveries);
-    await queue.start();
-    {
+    await startQueue(queue);
+    const fetchMock = vi
+      .spyOn(nodeHttp, 'nodeHttpFetch')
+      .mockResolvedValue(Response.json({ ok: true }));
+    try {
       const payload = buildMessageData(
         '__wkf_workflow_example',
         {
@@ -843,16 +991,17 @@ describe('postgres queue http execution', () => {
       await getTaskHandler('workflow_flows')(payload, {
         job: { attempts: 4, max_attempts: 9 },
       });
-      expect(deliveries).toEqual([]);
+      expect(fetchMock).not.toHaveBeenCalled();
       expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
         'workflow_flows_executor',
         expect.objectContaining({ ...payload, attempt: 4, attemptOffset: 3 }),
         expect.objectContaining({
-          queueName: 'workflow_flows:run_a:executor',
           jobKey: `workflow_flows_executor:transfer:${payload.messageId}`,
           maxAttempts: 6,
         })
       );
+    } finally {
+      fetchMock.mockRestore();
     }
   });
 
@@ -861,10 +1010,11 @@ describe('postgres queue http execution', () => {
       { connectionString: 'postgres://test', enableInvoke: true },
       pool
     );
-    const deliveries: RecordedDelivery[] = [];
-    registerFlowHandler(queue, deliveries);
-    await queue.start();
-    {
+    await startQueue(queue);
+    const fetchMock = vi
+      .spyOn(nodeHttp, 'nodeHttpFetch')
+      .mockResolvedValue(Response.json({ ok: true }));
+    try {
       const payload = buildMessageData('__wkf_workflow_example', {
         runId: 'run_a',
       });
@@ -874,12 +1024,14 @@ describe('postgres queue http execution', () => {
       await getTaskHandler('workflow_flows')(payload, {
         job: { attempts: 49 },
       });
-      expect(deliveries).toEqual([]);
+      expect(fetchMock).not.toHaveBeenCalled();
       expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
         'workflow_flows_executor',
         expect.objectContaining({ attempt: 49, attemptOffset: 48 }),
         expect.objectContaining({ maxAttempts: 25 })
       );
+    } finally {
+      fetchMock.mockRestore();
     }
   });
 
@@ -888,8 +1040,7 @@ describe('postgres queue http execution', () => {
       { connectionString: 'postgres://test', enableInvoke: true },
       pool
     );
-    registerFlowHandler(queue);
-    await queue.start();
+    await startQueue(queue);
     vi.mocked(workerUtilsMock.addJob).mockRejectedValueOnce(
       new Error('transfer failed')
     );
@@ -901,25 +1052,19 @@ describe('postgres queue http execution', () => {
     ).rejects.toThrow('transfer failed');
   });
 
-  it('admits an executor delivery against the jobs view only for a job on the expected named queue', async () => {
+  it('forwards executor provenance only for a job on the executor task that owns the run lease', async () => {
     const queue = buildQueue(
       { connectionString: 'postgres://test', enableInvoke: true },
       pool
     );
-    const deliveries: RecordedDelivery[] = [];
-    registerFlowHandler(queue, deliveries);
-    // An admitted orchestrator delivery drives the run with its mailbox's
-    // pending inputs: none here.
-    invocationTransport.feed.mockReturnValue({
-      return: vi.fn().mockResolvedValue({ done: true }),
-      async next() {
-        return { done: true, value: undefined };
-      },
-      [Symbol.asyncIterator]() {
-        return this;
-      },
-    });
-    await queue.start();
+    await startQueue(queue);
+    process.env.WORKFLOW_LOCAL_BASE_URL = 'http://executor.test';
+    const fetchMock = vi
+      .spyOn(nodeHttp, 'nodeHttpFetch')
+      .mockResolvedValue(Response.json({ ok: true }));
+    // Every lease statement finds its row: the claim takes the lease, and
+    // the release finds nothing left on it.
+    pool.query.mockResolvedValue({ rows: [{}], rowCount: 1 });
     const payload = buildMessageData(
       '__wkf_workflow_example',
       { runId: 'run_a' },
@@ -939,69 +1084,83 @@ describe('postgres queue http execution', () => {
         locked_by: 'worker-real',
         task_identifier: 'workflow_flows_executor',
       },
-      getQueueName: vi.fn().mockResolvedValue(null),
     };
-    {
-      const execute = getTaskHandler('workflow_flows_executor');
-      await execute(payload, helpers);
-      expect(deliveries).toEqual([]);
+    try {
+      // A job on the ordinary task is transferred, never delivered there.
+      await getTaskHandler('workflow_flows')(payload, {
+        job: { ...helpers.job, task_identifier: 'workflow_flows' },
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
       expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
         'workflow_flows_executor',
         expect.anything(),
-        expect.objectContaining({ queueName: 'workflow_flows:run_a:executor' })
+        expect.anything()
       );
-      helpers.getQueueName.mockResolvedValue('workflow_flows:run_a:executor');
-      await execute(payload, helpers);
-      // Delivered in process once admitted: the job's own provenance, never
-      // the forged headers on the message, is what is checked.
-      expect(deliveries).toHaveLength(1);
+      await getTaskHandler('workflow_flows_executor')(payload, helpers);
       expect(pool.query).toHaveBeenCalledWith(
-        expect.stringContaining('graphile_worker.jobs'),
-        [
-          '42',
-          'workflow_flows_executor',
-          'workflow_flows:run_a:executor',
-          'worker-real',
-          2,
-        ]
+        expect.stringContaining(
+          'INSERT INTO "workflow"."workflow_run_delivery_leases"'
+        ),
+        ['run_a', '42']
       );
+      const headers = new Headers(fetchMock.mock.calls[0][1]?.headers);
+      expect(headers.get('x-workflow-postgres-executor-job')).toBe('42');
+      expect(headers.get('x-workflow-postgres-executor-worker')).toBe(
+        'worker-real'
+      );
+      expect(headers.get('x-workflow-postgres-executor-attempt')).toBe('2');
+    } finally {
+      fetchMock.mockRestore();
     }
   });
 
-  it('delivers a step message in process without an executor admission, whatever headers it carries', async () => {
+  it('strips executor provenance from step deliveries', async () => {
     const queue = buildQueue(
       { connectionString: 'postgres://test', enableInvoke: true },
       pool
     );
-    const deliveries: RecordedDelivery[] = [];
-    registerFlowHandler(queue, deliveries);
-    await queue.start();
-    await getTaskHandler('workflow_flows')(
-      buildMessageData(
-        '__wkf_workflow_example',
-        { runId: 'run_a', stepId: 'step_a', stepName: 'step' },
-        {
-          headers: {
-            'X-Workflow-Postgres-Executor-Job': '42',
-            'x-workflow-postgres-executor-worker': 'forged',
-            'X-Workflow-Postgres-Executor-Attempt': '2',
-          },
-        }
-      ),
-      { job: { attempts: 1 } }
-    );
-    expect(deliveries).toHaveLength(1);
-    expect(deliveries[0]?.headers).not.toHaveProperty(
-      'x-workflow-postgres-executor-job'
-    );
-    expect(pool.query).not.toHaveBeenCalledWith(
-      expect.stringContaining('graphile_worker.jobs'),
-      expect.anything()
-    );
+    await startQueue(queue);
+    process.env.WORKFLOW_LOCAL_BASE_URL = 'http://executor.test';
+    const fetchMock = vi
+      .spyOn(nodeHttp, 'nodeHttpFetch')
+      .mockResolvedValue(Response.json({ ok: true }));
+    try {
+      await getTaskHandler('workflow_flows')(
+        buildMessageData(
+          '__wkf_workflow_example',
+          { runId: 'run_a', stepId: 'step_a', stepName: 'step' },
+          {
+            headers: {
+              'X-Workflow-Postgres-Executor-Job': '42',
+              'x-workflow-postgres-executor-worker': 'forged',
+              'X-Workflow-Postgres-Executor-Attempt': '2',
+            },
+          }
+        ),
+        { job: { attempts: 1 } }
+      );
+      const headers = new Headers(fetchMock.mock.calls[0][1]?.headers);
+      expect(headers.has('x-workflow-postgres-executor-job')).toBe(false);
+      expect(headers.has('x-workflow-postgres-executor-worker')).toBe(false);
+      expect(headers.has('x-workflow-postgres-executor-attempt')).toBe(false);
+    } finally {
+      fetchMock.mockRestore();
+    }
   });
 
   function receiver() {
-    // The Postgres delivery handler, as a flow route serves it.
+    // Exercise the Postgres wrapper with a minimal local HTTP adapter. The
+    // real database suite uses the actual world-local HTTP handler as well.
+    createQueueHandler.mockImplementation(
+      (_prefix, callback) => async (req) => {
+        await callback(await req.json(), {
+          attempt: Number(req.headers.get('x-vqs-message-attempt')),
+          messageId: MessageId.parse(req.headers.get('x-vqs-message-id')),
+          queueName: ValidQueueName.parse(req.headers.get('x-vqs-queue-name')),
+        });
+        return Response.json({ ok: true });
+      }
+    );
     const queue = buildQueue(
       { connectionString: 'postgres://test', enableInvoke: true },
       pool
@@ -1049,27 +1208,19 @@ describe('postgres queue http execution', () => {
         attempt: 3,
         attemptOffset: 2,
       }),
-      expect.objectContaining({ queueName: 'workflow_flows:run_a:executor' })
+      expect.not.objectContaining({ queueName: expect.anything() })
     );
   });
 
-  it('refuses inactive/wrong-queue executor evidence before supplying a feed', async () => {
+  it('refuses executor evidence of a job that is inactive or does not own the run lease, before supplying a feed', async () => {
     const { handler, receive } = receiver();
     pool.query.mockResolvedValue({ rows: [] });
-    // The handler answers a thrown refusal as a 500, which fails the
-    // Graphile job so the queue retries it.
-    const refused = await receive(request(proof));
-    expect(refused.status).toBe(500);
-    expect(await refused.json()).toContain('not active on the run queue');
+    await expect(receive(request(proof))).rejects.toThrow(
+      'does not hold the run lease'
+    );
     expect(pool.query).toHaveBeenCalledWith(
-      expect.stringContaining('graphile_worker.jobs'),
-      [
-        '42',
-        'workflow_flows_executor',
-        'workflow_flows:run_a:executor',
-        'worker-real',
-        3,
-      ]
+      expect.stringContaining('workflow.workflow_run_delivery_leases'),
+      ['42', 'workflow_flows_executor', 'run_a', 'worker-real', 3]
     );
     expect(handler).not.toHaveBeenCalled();
     expect(invocationTransport.pending).not.toHaveBeenCalled();
@@ -1132,8 +1283,6 @@ describe('postgres queue http execution', () => {
       pool
     );
     await queue.start();
-    // A producer only: nothing registered, no runner.
-    expect(run).not.toHaveBeenCalled();
 
     await queue.queue(
       '__custom_wkf_workflow_test-step',
@@ -1162,8 +1311,12 @@ describe('postgres queue http execution', () => {
   });
 
   it("renews a running delivery's job lock and releases stale locks while the runner runs", async () => {
+    const server = await startHangingWorkflowHttpServer('headers');
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
+    // Answer the renewal (job ids and their holders); the holders'
+    // registration also unnests, but only its worker ids.
     pool.query.mockImplementation(async (sql: string, params?: unknown[]) =>
-      sql.includes('unnest(')
+      sql.includes('unnest(') && Array.isArray(params?.[1])
         ? {
             rows: (params?.[1] as string[]).map((worker, i) => ({
               id: (params?.[0] as string[])[i],
@@ -1176,9 +1329,8 @@ describe('postgres queue http execution', () => {
       { connectionString: 'postgres://test', jobLockStaleSeconds: 1 },
       pool
     );
-    const server = registerFlowHandler(queue, [], { hang: true });
     try {
-      await queue.start();
+      await startQueue(queue);
       const controller = new AbortController();
       const execution = getTaskHandler('workflow_flows')(
         buildMessageData('__wkf_workflow_test', { runId: 'run_01ABC' }),
@@ -1222,7 +1374,6 @@ describe('postgres queue http execution', () => {
       { connectionString: 'postgres://test', jobPrefix: 'myapp_' },
       pool
     );
-    registerFlowHandler(queue);
     await queue.start();
     await vi.waitFor(
       () => {
@@ -1235,24 +1386,18 @@ describe('postgres queue http execution', () => {
     );
   });
 
-  it('by default releases only stale per-run named-queue jobs of renewing holders', async () => {
+  it('by default releases only stale run-lease jobs of renewing holders', async () => {
     const queue = buildQueue(
       { connectionString: 'postgres://test', jobPrefix: 'myapp_' },
       pool,
       { defaultJobLockStaleSeconds: 1 }
     );
-    registerFlowHandler(queue);
     await queue.start();
     await vi.waitFor(
       () => {
         expect(pool.query).toHaveBeenCalledWith(
-          expect.stringContaining('"workflow"."workflow_job_lock_holders"'),
-          [
-            1,
-            ['myapp_flows', 'myapp_flows_executor'],
-            'myapp_flows:',
-            ':executor',
-          ]
+          expect.stringContaining('"workflow"."workflow_run_delivery_leases"'),
+          [1, ['myapp_flows', 'myapp_flows_executor']]
         );
       },
       { timeout: 2_000 }
@@ -1265,7 +1410,6 @@ describe('postgres queue http execution', () => {
       pool,
       { defaultJobLockStaleSeconds: 1 }
     );
-    registerFlowHandler(queue);
     await queue.start();
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     expect(pool.query).not.toHaveBeenCalledWith(
@@ -1278,8 +1422,6 @@ describe('postgres queue http execution', () => {
     const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
     queue.registerRoute('__agent_wkf_workflow_', '/api/agent/queue');
     await queue.start();
-    // A route alone makes no worker: only the flow handler does.
-    expect(run).not.toHaveBeenCalled();
 
     await queue.queue('__agent_wkf_workflow_session', {
       runId: 'run_01ABC',
@@ -1317,8 +1459,7 @@ describe('postgres queue http execution', () => {
     // A worker whose own prefix is the Workflow SDK's default.
     const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
     queue.registerRoute('__agent_wkf_workflow_', '/api/agent/queue');
-    registerFlowHandler(queue);
-    await queue.start();
+    await startQueue(queue);
 
     await getTaskHandler('workflow_flows')(
       buildMessageData('__agent_wkf_workflow_session', { runId: 'run_01ABC' }),
@@ -1328,10 +1469,6 @@ describe('postgres queue http execution', () => {
     expect(requests).toEqual([
       expect.objectContaining({ method: 'POST', url: '/api/agent/queue' }),
     ]);
-    expect(requests[0]?.headers['x-workflow-queue-name']).toBe(
-      '__agent_wkf_workflow_session'
-    );
-    // And the earlier release's names, for a route on that release.
     expect(requests[0]?.headers['x-vqs-queue-name']).toBe(
       '__agent_wkf_workflow_session'
     );
@@ -1352,8 +1489,7 @@ describe('postgres queue http execution', () => {
     process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
 
     const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    registerFlowHandler(queue);
-    await queue.start();
+    await startQueue(queue);
 
     await getTaskHandler('workflow_flows')(
       buildMessageData(
@@ -1378,8 +1514,7 @@ describe('postgres queue http execution', () => {
     process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
 
     const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    registerFlowHandler(queue);
-    await queue.start();
+    await startQueue(queue);
 
     await getTaskHandler('workflow_flows')(
       buildMessageData('__agent_wkf_workflow_session', { runId: 'run_01ABC' }),
@@ -1390,19 +1525,26 @@ describe('postgres queue http execution', () => {
       '/.well-known/workflow/v1/flow',
     ]);
     // The queue name it was sent to, not rebuilt with the worker's prefix.
-    expect(requests[0]?.headers['x-workflow-queue-name']).toBe(
+    expect(requests[0]?.headers['x-vqs-queue-name']).toBe(
       '__agent_wkf_workflow_session'
     );
   });
 
   it("rebuilds a job without a stored prefix with the worker's own, as before", async () => {
-    const requests: RecordedDelivery[] = [];
+    const requests: Array<{
+      method: string | undefined;
+      url: string | undefined;
+      headers: Record<string, string | string[] | undefined>;
+      body: string;
+    }> = [];
+    const server = await startWorkflowHttpServer(requests);
+    process.env.WORKFLOW_LOCAL_BASE_URL = server.baseUrl;
+
     const queue = buildQueue(
       { connectionString: 'postgres://test', namespace: 'custom' },
       pool
     );
-    registerFlowHandler(queue, requests, { prefix: '__custom_wkf_workflow_' });
-    await queue.start();
+    await startQueue(queue);
 
     await getTaskHandler('workflow_flows')(
       buildMessageData(
@@ -1413,7 +1555,7 @@ describe('postgres queue http execution', () => {
       { job: { attempts: 1 } }
     );
 
-    expect(requests[0]?.headers['x-workflow-queue-name']).toBe(
+    expect(requests[0]?.headers['x-vqs-queue-name']).toBe(
       '__custom_wkf_workflow_myWorkflow'
     );
   });
@@ -1434,13 +1576,12 @@ describe('postgres queue http execution', () => {
     queue.registerHandler('__agent_wkf_workflow_', async (req) => {
       seen.push({
         url: new URL(req.url).pathname,
-        queueName: req.headers.get('x-workflow-queue-name'),
+        queueName: req.headers.get('x-vqs-queue-name'),
         body: await req.json(),
       });
       return Response.json({ timeoutSeconds: 30 });
     });
-    registerFlowHandler(queue);
-    await queue.start();
+    await startQueue(queue);
 
     await getTaskHandler('workflow_flows')(
       buildMessageData('__agent_wkf_workflow_session', { runId: 'run_01ABC' }),
@@ -1478,442 +1619,6 @@ describe('postgres queue http execution', () => {
     ).toThrow();
   });
 
-  it("delivers to a registered handler's in-process entry when it has one", async () => {
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    const viaRoute = vi.fn(async () => Response.json({ ok: true }));
-    const viaEntry = vi.fn(async ({ message, meta }: InProcessDelivery) => {
-      // The message and its metadata, no request.
-      expect(meta).toMatchObject({
-        queueName: '__wkf_workflow_test',
-        messageId: 'msg_01ABC',
-        attempt: 1,
-        deliveryCount: 1,
-      });
-      expect(message).toEqual({ runId: 'run_01ABC' });
-      return undefined;
-    });
-    const handler: QueueRouteHandler = Object.assign(viaRoute, {
-      [IN_PROCESS_QUEUE_HANDLER]: viaEntry,
-    });
-    queue.registerHandler('__wkf_workflow_', handler);
-    await queue.start();
-
-    await getTaskHandler('workflow_flows')(
-      buildMessageData('__wkf_workflow_test', { runId: 'run_01ABC' }),
-      { job: { attempts: 1 } }
-    );
-
-    expect(viaEntry).toHaveBeenCalledOnce();
-    expect(viaRoute).not.toHaveBeenCalled();
-  });
-
-  it("refuses a flow handler without the in-process entry for the SDK's own prefix", async () => {
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    expect(() =>
-      queue.registerHandler('__wkf_workflow_', async () =>
-        Response.json({ ok: true })
-      )
-    ).toThrow(/registerWorkflowHandler/);
-    // A consumer's handler for another prefix keeps the request shape.
-    expect(() =>
-      queue.registerHandler('__agent_wkf_workflow_', async () =>
-        Response.json({ ok: true })
-      )
-    ).not.toThrow();
-  });
-
-  it('starts the runner for a flow handler registered under another prefix, and warns naming both', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      // The World was given a namespace; the route was built without one.
-      const queue = buildQueue(
-        { connectionString: 'postgres://test', namespace: 'tenant' },
-        pool
-      );
-      queue.registerHandler(
-        '__wkf_workflow_',
-        withEntry(async () => undefined)
-      );
-      await queue.start();
-      expect(run).toHaveBeenCalledTimes(1);
-      const warnings = warn.mock.calls.map((call) => String(call[0]));
-      expect(warnings).toHaveLength(1);
-      expect(warnings[0]).toContain('"__wkf_workflow_"');
-      expect(warnings[0]).toContain('"__tenant_wkf_workflow_"');
-      expect(warnings[0]).toContain('WORKFLOW_QUEUE_NAMESPACE');
-      // A worker: not told that it only enqueues.
-      await queue.start();
-      expect(warn.mock.calls).toHaveLength(1);
-    } finally {
-      warn.mockRestore();
-    }
-  });
-
-  it("starts no runner for a queue consumer's handler, and does not warn about its prefix", async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-      queue.registerHandler('__agent_wkf_workflow_', async () =>
-        Response.json({ ok: true })
-      );
-      await queue.start();
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(run).not.toHaveBeenCalled();
-      const warnings = warn.mock.calls.map((call) => String(call[0]));
-      expect(
-        warnings.filter((w) => w.includes('WORKFLOW_QUEUE_NAMESPACE'))
-      ).toEqual([]);
-      expect(warnings.filter((w) => w.includes('only enqueues'))).toHaveLength(
-        1
-      );
-    } finally {
-      warn.mockRestore();
-    }
-  });
-
-  it('fails an in-process delivery when the job is aborted, and leaves the job to Graphile', async () => {
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    const entered = Promise.withResolvers<void>();
-    queue.registerHandler(
-      '__wkf_workflow_',
-      withEntry(async () => {
-        entered.resolve();
-        // Hangs, as a handler running a long inline step does; the abort
-        // releases the job, not the handler.
-        await new Promise(() => {});
-      })
-    );
-    await queue.start();
-
-    const controller = new AbortController();
-    const execution = getTaskHandler('workflow_flows')(
-      buildMessageData('__wkf_workflow_test', { runId: 'run_01ABC' }),
-      { abortSignal: controller.signal, job: { attempts: 1 } }
-    );
-    await entered.promise;
-    controller.abort();
-    await expect(execution).rejects.toMatchObject({ name: 'AbortError' });
-    // Rejecting hands the job back to Graphile for redelivery; the queue
-    // must not schedule a replacement of its own.
-    expect(workerUtilsMock.addJob).not.toHaveBeenCalled();
-  });
-
-  it('hands the in-process handler the signal, aborted when the job is aborted', async () => {
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    const entered = Promise.withResolvers<void>();
-    let seen: AbortSignal | undefined;
-    queue.registerHandler(
-      '__wkf_workflow_',
-      withEntry(async ({ signal }) => {
-        seen = signal;
-        entered.resolve();
-        await new Promise(() => {});
-      })
-    );
-    await queue.start();
-
-    const controller = new AbortController();
-    const execution = getTaskHandler('workflow_flows')(
-      buildMessageData('__wkf_workflow_test', { runId: 'run_01ABC' }),
-      { abortSignal: controller.signal, job: { attempts: 1 } }
-    );
-    await entered.promise;
-    expect(seen?.aborted).toBe(false);
-    controller.abort();
-    await expect(execution).rejects.toMatchObject({ name: 'AbortError' });
-    // The handler sees the abort through the delivery's signal.
-    expect(seen?.aborted).toBe(true);
-  });
-
-  it('hands the in-process handler a signal that fires at the headers deadline', async () => {
-    process.env.WORKFLOW_POSTGRES_HEADERS_TIMEOUT_MS = '50';
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    const timedOut = Promise.withResolvers<void>();
-    queue.registerHandler(
-      '__wkf_workflow_',
-      withEntry(async ({ signal }) => {
-        signal?.addEventListener('abort', () => timedOut.resolve(), {
-          once: true,
-        });
-        await new Promise(() => {});
-      })
-    );
-    await queue.start();
-
-    await expect(
-      getTaskHandler('workflow_flows')(
-        buildMessageData('__wkf_workflow_test', { runId: 'run_01ABC' }),
-        { job: { attempts: 1 } }
-      )
-    ).rejects.toMatchObject({ name: 'AbortError' });
-    await timedOut.promise;
-  });
-
-  it('does not run a delivery whose job was released while it waited for the run gate', async () => {
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    const holdA = Promise.withResolvers<void>();
-    const ran: string[] = [];
-    queue.registerHandler(
-      '__wkf_workflow_',
-      withEntry(async ({ meta }) => {
-        ran.push(String(meta.messageId));
-        if (ran.length === 1) await holdA.promise;
-      })
-    );
-    await queue.start();
-    const message = (id: string) =>
-      buildMessageData(
-        '__wkf_workflow_test',
-        {
-          runId: 'run_01ABC',
-          runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
-        },
-        { messageId: MessageId.parse(id) }
-      );
-    const task = getTaskHandler('workflow_flows');
-    // A holds the run gate while its handler runs.
-    const a = task(message('msg_01A'), { job: { attempts: 1 } });
-    await vi.waitFor(() => expect(ran).toEqual(['msg_01A']));
-    // B waits at the gate; its job is abandoned (shutdown, or a deadline)
-    // before A lets go, so Graphile redelivers it elsewhere.
-    const abortB = new AbortController();
-    const b = task(message('msg_01B'), {
-      abortSignal: abortB.signal,
-      job: { attempts: 1 },
-    });
-    abortB.abort();
-    await expect(b).rejects.toMatchObject({ name: 'AbortError' });
-    holdA.resolve();
-    await expect(a).resolves.toBeUndefined();
-    // B must not run now, with its job gone; the gate is free for C.
-    await expect(
-      task(message('msg_01C'), { job: { attempts: 1 } })
-    ).resolves.toBeUndefined();
-    expect(ran).toEqual(['msg_01A', 'msg_01C']);
-  });
-
-  it('fails an in-process delivery that does not respond within the headers deadline', async () => {
-    process.env.WORKFLOW_POSTGRES_HEADERS_TIMEOUT_MS = '50';
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    queue.registerHandler(
-      '__wkf_workflow_',
-      withEntry(async () => {
-        await new Promise(() => {});
-      })
-    );
-    await queue.start();
-
-    await expect(
-      getTaskHandler('workflow_flows')(
-        buildMessageData('__wkf_workflow_test', { runId: 'run_01ABC' }),
-        { job: { attempts: 1 } }
-      )
-    ).rejects.toMatchObject({ name: 'AbortError' });
-  });
-
-  it('places no deadline on an in-process delivery unless the operator sets one', async () => {
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    // No deadline, no shutdown: nothing can abort the delivery, and the
-    // handler gets no signal to watch.
-    queue.registerHandler(
-      '__wkf_workflow_',
-      withEntry(async ({ signal }) => {
-        expect(signal).toBeUndefined();
-        return undefined;
-      })
-    );
-    await queue.start();
-    await expect(
-      getTaskHandler('workflow_flows')(
-        buildMessageData('__wkf_workflow_test', { runId: 'run_01ABC' }),
-        { job: { attempts: 1 } }
-      )
-    ).resolves.toBeUndefined();
-  });
-
-  it('leaves no abort listener on the shared signal once a delivery settles', async () => {
-    // With no deadline the delivery races Graphile's own signal, shared by
-    // every job of the runner: a listener left behind per delivery would
-    // accumulate for the life of the process.
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    queue.registerHandler(
-      '__wkf_workflow_',
-      Object.assign(async () => Response.json({ ok: true }), {
-        [IN_PROCESS_QUEUE_HANDLER]: async () => undefined,
-      })
-    );
-    await queue.start();
-    const controller = new AbortController();
-    for (let i = 0; i < 15; i++) {
-      await getTaskHandler('workflow_flows')(
-        buildMessageData('__wkf_workflow_test', { runId: `run_${i}` }),
-        { abortSignal: controller.signal, job: { attempts: 1 } }
-      );
-    }
-    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
-  });
-
-  it('keeps the run gate held after a delivery is abandoned at its deadline, until its handler settles', async () => {
-    // Deterministic: the deadline is modeled by aborting the delivery's
-    // signal (the headers deadline is composed into the same signal, see
-    // `deliverySignal`; that composition has its own test above), and the
-    // first handler settles only when the test says so.
-    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
-    const first = Promise.withResolvers<void>();
-    const entered: string[] = [];
-    queue.registerHandler(
-      '__wkf_workflow_',
-      withEntry(async ({ meta }) => {
-        entered.push(String(meta.messageId));
-        // The first delivery outlives its deadline; the handler keeps running.
-        if (entered.length === 1) await first.promise;
-      })
-    );
-    await queue.start();
-    const message = (id: string) =>
-      buildMessageData(
-        '__wkf_workflow_test',
-        {
-          runId: 'run_01ABC',
-          runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
-        },
-        { messageId: MessageId.parse(id) }
-      );
-    const task = getTaskHandler('workflow_flows');
-
-    // A enters the handler and holds the run gate.
-    const deadlineA = new AbortController();
-    const a = task(message('msg_01A'), {
-      abortSignal: deadlineA.signal,
-      job: { attempts: 1 },
-    });
-    await vi.waitFor(() => expect(entered).toEqual(['msg_01A']));
-    // Its deadline passes: the delivery is abandoned (the job goes back to
-    // Graphile), while its handler is still running.
-    deadlineA.abort();
-    await expect(a).rejects.toMatchObject({ name: 'AbortError' });
-
-    // The redelivery of the same run waits at the gate: after every pending
-    // microtask and I/O callback has had its turn, the handler has still
-    // been entered once.
-    const b = task(message('msg_01B'), { job: { attempts: 2 } });
-    for (let i = 0; i < 5; i++) {
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    expect(entered).toEqual(['msg_01A']);
-
-    // The first handler settles: the gate is released and B runs.
-    first.resolve();
-    await expect(b).resolves.toBeUndefined();
-    expect(entered).toEqual(['msg_01A', 'msg_01B']);
-  });
-
-  it('warns once when the app process publishes without a registered flow handler, and not for the CLI or a script', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const notes = () =>
-      warn.mock.calls.filter((call) =>
-        String(call[0]).includes('only enqueues')
-      );
-    try {
-      // The CLI or a plain script, nothing listening: enqueue-only is
-      // expected, and a publish says nothing.
-      expect(process.getActiveResourcesInfo()).not.toContain('TCPServerWrap');
-      const script = buildQueue({ connectionString: 'postgres://test' }, pool);
-      await script.queue('__wkf_workflow_test', { runId: 'run_01A' });
-      expect(notes()).toHaveLength(0);
-
-      // The app's server process (a Next.js build made for another World
-      // dropped the worker module, so nothing registered the route or called
-      // start()): the first publish says why runs will stay pending, once.
-      vi.stubEnv('NEXT_RUNTIME', 'nodejs');
-      const app = buildQueue({ connectionString: 'postgres://test' }, pool);
-      await app.queue('__wkf_workflow_test', { runId: 'run_01B' });
-      await app.queue('__wkf_workflow_test', { runId: 'run_01C' });
-      expect(notes()).toHaveLength(1);
-      expect(String(notes()[0][0])).toMatch(/built for this World/);
-
-      // A worker process publishes quietly.
-      const worker = buildQueue({ connectionString: 'postgres://test' }, pool);
-      worker.registerHandler(
-        '__wkf_workflow_',
-        withEntry(async () => undefined)
-      );
-      await worker.queue('__wkf_workflow_test', { runId: 'run_01D' });
-      expect(notes()).toHaveLength(1);
-    } finally {
-      vi.unstubAllEnvs();
-      warn.mockRestore();
-    }
-  });
-
-  it('warns once when any listening server publishes without a registered flow handler', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const notes = () =>
-      warn.mock.calls.filter((call) =>
-        String(call[0]).includes('only enqueues')
-      );
-    try {
-      // A Nitro, Nest, SvelteKit or Astro server whose startup hook never
-      // registered the route: no framework marker, but a listening socket.
-      expect(process.env.NEXT_RUNTIME).toBeUndefined();
-      const server = createServer();
-      createdServers.push(server);
-      await new Promise<void>((resolve) =>
-        server.listen(0, '127.0.0.1', resolve)
-      );
-      const app = buildQueue({ connectionString: 'postgres://test' }, pool);
-      await app.queue('__wkf_workflow_test', { runId: 'run_01E' });
-      await app.queue('__wkf_workflow_test', { runId: 'run_01F' });
-      expect(notes()).toHaveLength(1);
-
-      // The same server, once the route is registered: a worker, quiet.
-      const worker = buildQueue({ connectionString: 'postgres://test' }, pool);
-      worker.registerHandler(
-        '__wkf_workflow_',
-        withEntry(async () => undefined)
-      );
-      await worker.queue('__wkf_workflow_test', { runId: 'run_01G' });
-      expect(notes()).toHaveLength(1);
-    } finally {
-      warn.mockRestore();
-    }
-  });
-
-  it('notes once that a process without the flow handler only enqueues', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const notes = () =>
-      warn.mock.calls.filter((call) =>
-        String(call[0]).includes('only enqueues')
-      );
-    try {
-      const enqueuer = buildQueue(
-        { connectionString: 'postgres://test' },
-        pool
-      );
-      await enqueuer.start();
-      await enqueuer.start();
-      expect(notes()).toHaveLength(1);
-      // Says what to check: the SDK release, and the startup hook docs.
-      expect(String(notes()[0][0])).toMatch(
-        /same release as @workflow\/world-postgres/
-      );
-      expect(String(notes()[0][0])).toMatch(
-        /Run the worker when your server starts/
-      );
-      expect(String(notes()[0][0])).toMatch(/built for this World/);
-
-      const worker = buildQueue({ connectionString: 'postgres://test' }, pool);
-      worker.registerHandler(
-        '__wkf_workflow_',
-        withEntry(async () => undefined)
-      );
-      await worker.start();
-      expect(notes()).toHaveLength(1);
-    } finally {
-      warn.mockRestore();
-    }
-  });
-
   it('leaves job attempts for redeliveries past core max deliveries', async () => {
     // Core records MAX_DELIVERIES_EXCEEDED on delivery 49 and throws when that
     // terminal write fails transiently. The job must still have attempts left
@@ -1925,6 +1630,257 @@ describe('postgres queue http execution', () => {
 
     const [, , options] = vi.mocked(workerUtilsMock.addJob).mock.calls[0];
     expect(options?.maxAttempts).toBeGreaterThan(49);
+  });
+
+  it('unlocks a lost worker on transient worker:fatalError and retries through connection loss', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+      await startQueue(queue);
+      const events = vi.mocked(run).mock.calls[0]?.[0]?.events;
+      expect(events).toBeDefined();
+
+      let unlockCalls = 0;
+      pool.query.mockImplementation(async (sql: string) => {
+        if (typeof sql === 'string' && sql.includes('force_unlock_workers')) {
+          unlockCalls++;
+          if (unlockCalls <= 2) {
+            throw Object.assign(new Error('connect ECONNREFUSED'), {
+              code: 'ECONNREFUSED',
+            });
+          }
+          return { rows: [] };
+        }
+        return { rows: [{ exists: false }] };
+      });
+
+      events?.emit('worker:fatalError', {
+        worker: {
+          workerId: 'worker-lost-1',
+          getActiveJob: () => ({ id: '42' }),
+        } as any,
+        error: Object.assign(new Error('terminating connection'), {
+          code: '57P01',
+        }),
+        jobError: null,
+      });
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(unlockCalls).toBe(3);
+      const unlockCall = pool.query.mock.calls.find(
+        ([sql]: [unknown]) =>
+          typeof sql === 'string' && sql.includes('force_unlock_workers')
+      );
+      expect(unlockCall?.[1]).toEqual([['worker-lost-1']]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('aborts an in-flight lost-worker unlock on close() without launching another query', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+      await startQueue(queue);
+      const events = vi.mocked(run).mock.calls[0]?.[0]?.events;
+
+      let unlockCalls = 0;
+      pool.query.mockImplementation(async (sql: string) => {
+        if (typeof sql === 'string' && sql.includes('force_unlock_workers')) {
+          unlockCalls++;
+          throw Object.assign(new Error('connect ECONNREFUSED'), {
+            code: 'ECONNREFUSED',
+          });
+        }
+        return { rows: [{ exists: false }] };
+      });
+
+      events?.emit('worker:fatalError', {
+        worker: {
+          workerId: 'worker-lost-2',
+          getActiveJob: () => ({ id: '43' }),
+        } as any,
+        error: Object.assign(new Error('terminating connection'), {
+          code: '57P01',
+        }),
+        jobError: new Error('task failed'),
+      });
+
+      await vi.advanceTimersByTimeAsync(20);
+      expect(unlockCalls).toBe(1);
+
+      await queue.close();
+      expect(unlockCalls).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('does not immediately unlock a lost worker after a permanent statement error', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+      await startQueue(queue);
+      const events = vi.mocked(run).mock.calls[0]?.[0]?.events;
+
+      events?.emit('worker:fatalError', {
+        worker: {
+          workerId: 'worker-poison',
+          getActiveJob: () => ({ id: '44' }),
+        } as any,
+        error: Object.assign(
+          new Error('invalid byte sequence for encoding "UTF8": 0x00'),
+          { code: '22021' }
+        ),
+        jobError: new Error('bad\0msg'),
+      });
+
+      const unlockCalls = pool.query.mock.calls.filter(
+        ([sql]: [unknown]) =>
+          typeof sql === 'string' && sql.includes('force_unlock_workers')
+      );
+      expect(unlockCalls).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('retries takeWake only on pre-send connection loss, and always retries lease release fenced on workerId', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // takeWake checks a client out first: a failure there sent nothing.
+    let connectCalls = 0;
+    let failConnectTimes = 0;
+    const unreachable = () =>
+      Object.assign(new Error('connect EHOSTUNREACH'), {
+        code: 'EHOSTUNREACH',
+      });
+    pool.connect = vi.fn(async () => {
+      connectCalls++;
+      if (connectCalls <= failConnectTimes) throw unreachable();
+      return { query: pool.query, release: () => {} };
+    });
+    try {
+      const queue = buildQueue(
+        { connectionString: 'postgres://test', jobLockStaleSeconds: 0 },
+        pool
+      );
+      queue.registerHandler('__wkf_workflow_', async () =>
+        Response.json({ ok: true })
+      );
+      await startQueue(queue);
+
+      let takeWakeCalls = 0;
+      let releaseCalls = 0;
+      let releaseParams: unknown[] | undefined;
+      let takeWakeError: Error = unreachable();
+      let failTakeWakeTimes = 0;
+      failConnectTimes = 2;
+      let failReleaseTimes = 1;
+
+      const handleLeaseQuery = async (sql: string, params?: unknown[]) => {
+        if (
+          sql.includes('INSERT INTO "workflow"."workflow_run_delivery_leases"')
+        ) {
+          return { rows: [{ '?column?': 1 }], rowCount: 1 };
+        }
+        if (sql.includes('SET wake = NULL')) {
+          takeWakeCalls++;
+          if (takeWakeCalls <= failTakeWakeTimes) throw takeWakeError;
+          return { rows: [], rowCount: 0 };
+        }
+        if (
+          sql.includes('DELETE FROM "workflow"."workflow_run_delivery_leases"')
+        ) {
+          releaseCalls++;
+          releaseParams = params;
+          if (releaseCalls <= failReleaseTimes) {
+            throw Object.assign(new Error('terminating connection'), {
+              code: '57P01',
+            });
+          }
+          return { rows: [{ '?column?': 1 }], rowCount: 1 };
+        }
+        return { rows: [{ exists: false }], rowCount: 0 };
+      };
+      pool.query.mockImplementation(async (sql: string, params?: unknown[]) =>
+        typeof sql === 'string'
+          ? handleLeaseQuery(sql, params)
+          : { rows: [], rowCount: 0 }
+      );
+
+      // EHOSTUNREACH while connecting for takeWake sent nothing: retried, and
+      // the delivery completes cleanly.
+      const run1 = getTaskHandler('workflow_flows')(
+        buildMessageData('__wkf_workflow_test', {
+          runId: 'wrun_retry_wake',
+          runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        }),
+        {
+          abortSignal: new AbortController().signal,
+          job: {
+            id: '101',
+            attempts: 1,
+            locked_by: 'worker-fence-1',
+            task_identifier: 'workflow_flows',
+          },
+        }
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(run1).resolves.toBeUndefined();
+      expect(connectCalls).toBe(3);
+      expect(takeWakeCalls).toBe(1);
+      expect(releaseCalls).toBe(2);
+      expect(releaseParams).toEqual([
+        'wrun_retry_wake',
+        '101',
+        'worker-fence-1',
+      ]);
+
+      // The same error on an open connection may follow a commit that cleared
+      // the wake: takeWake is not retried, but the release still is before
+      // the delivery fails.
+      takeWakeCalls = 0;
+      releaseCalls = 0;
+      connectCalls = 0;
+      failConnectTimes = 0;
+      takeWakeError = Object.assign(new Error('read EHOSTUNREACH'), {
+        code: 'EHOSTUNREACH',
+      });
+      failTakeWakeTimes = 1;
+      failReleaseTimes = 1;
+
+      const run2 = getTaskHandler('workflow_flows')(
+        buildMessageData('__wkf_workflow_test', {
+          runId: 'wrun_ambiguous_wake',
+          runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        }),
+        {
+          abortSignal: new AbortController().signal,
+          job: {
+            id: '102',
+            attempts: 1,
+            locked_by: 'worker-fence-2',
+            task_identifier: 'workflow_flows',
+          },
+        }
+      );
+      const settled = expect(run2).rejects.toThrow('read EHOSTUNREACH');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await settled;
+      expect(takeWakeCalls).toBe(1);
+      expect(releaseCalls).toBe(2);
+      expect(releaseParams).toEqual([
+        'wrun_ambiguous_wake',
+        '102',
+        'worker-fence-2',
+      ]);
+    } finally {
+      delete pool.connect;
+      warn.mockRestore();
+    }
   });
 });
 
@@ -1945,6 +1901,7 @@ function buildMessageData(
     attempt?: number;
     headers?: Record<string, string>;
     idempotencyKey?: string;
+    jobKey?: string;
     messageId?: MessageId;
     createdAt?: string;
     route?: string;
@@ -1962,93 +1919,24 @@ function buildMessageData(
     attempt: opts?.attempt ?? 1,
     headers: opts?.headers,
     idempotencyKey: opts?.idempotencyKey,
+    ...(opts?.jobKey ? { jobKey: opts.jobKey } : {}),
     messageId: opts?.messageId ?? MessageId.parse('msg_01ABC'),
     ...(opts?.createdAt ? { createdAt: opts.createdAt } : {}),
   });
 }
 
-type RecordedDelivery = {
-  method: string | undefined;
-  url: string | undefined;
-  headers: Record<string, string | string[] | undefined>;
-  body: string;
-};
-
 /**
- * Registers the Workflow SDK's flow handler on `queue`, as the app does when
- * it starts, so the queue runs a worker in this process. Each in-process
- * delivery is recorded in `deliveries` in the shape the HTTP server helper
- * records (method, path, headers, body). `hang` holds every delivery until
- * its request is aborted, like a handler running a long inline step.
+ * Start the queue and wait for its Graphile runner. `start()` can resolve
+ * before the runner starts: when its probe of a loopback executor times out
+ * (an event loop stalled past the probe's timeout on a loaded machine), it
+ * defers the runner's start until the executor answers.
  */
-/** A flow handler that only has the in-process entry a worker delivers to. */
-function withEntry(
-  entry: (delivery: InProcessDelivery) => Promise<unknown>
-): QueueRouteHandler {
-  return Object.assign(async () => Response.json({ ok: true }), {
-    [IN_PROCESS_QUEUE_HANDLER]: entry,
-  });
-}
-
-function registerFlowHandler(
-  queue: ReturnType<typeof createQueue>,
-  deliveries: RecordedDelivery[] = [],
-  options: {
-    prefix?: string;
-    beforeResponse?: () => Promise<void>;
-    responseBody?: unknown;
-    hang?: boolean;
-  } = {}
-) {
-  const requestReceived = Promise.withResolvers<void>();
-  const settle = async () => {
-    requestReceived.resolve();
-    if (options.hang) await new Promise<never>(() => {});
-    if (options.beforeResponse) await options.beforeResponse();
-  };
-  // The flow route: the Postgres World delivers to its in-process entry,
-  // with the message and its metadata; the request shape is kept for a
-  // handler without one.
-  const handler: QueueRouteHandler = Object.assign(
-    async (req: Request) => {
-      const body = await req.text();
-      deliveries.push({
-        method: req.method,
-        url: new URL(req.url).pathname,
-        headers: Object.fromEntries(req.headers),
-        body,
-      });
-      await settle();
-      return Response.json(options.responseBody ?? { ok: true });
-    },
-    {
-      [IN_PROCESS_QUEUE_HANDLER]: async ({
-        message,
-        meta,
-      }: InProcessDelivery) => {
-        // Recorded as the wire form would read, so assertions share a shape.
-        deliveries.push({
-          method: 'in-process',
-          url: '/.well-known/workflow/v1/flow',
-          headers: queueDeliveryHeaders({
-            queueName: meta.queueName,
-            messageId: meta.messageId,
-            attempt: meta.attempt,
-            deliveryCount: meta.deliveryCount,
-            createdAt: meta.createdAt?.toISOString(),
-          }),
-          body: JSON.stringify(message),
-        });
-        await settle();
-        return options.responseBody;
-      },
-    }
-  );
-  queue.registerHandler(
-    (options.prefix ?? '__wkf_workflow_') as QueuePrefix,
-    handler
-  );
-  return { requestReceived: requestReceived.promise };
+async function startQueue(queue: ReturnType<typeof createQueue>) {
+  await queue.start();
+  // The deferred start re-probes every 50ms with a 200ms socket timeout, on
+  // the same loaded machine that made `start()` return early: give it far
+  // more than `vi.waitFor`'s 1s default.
+  await vi.waitFor(() => expect(run).toHaveBeenCalled(), { timeout: 10_000 });
 }
 
 function getTaskHandler(name: 'workflow_flows') {
@@ -2114,6 +2002,74 @@ async function startWorkflowHttpServer(
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
   };
+}
+
+async function startHangingWorkflowHttpServer(stage: 'headers' | 'body') {
+  let resolveRequestReceived!: () => void;
+  const requestReceived = new Promise<void>((resolve) => {
+    resolveRequestReceived = resolve;
+  });
+  const server = createServer((req, res) => {
+    req.resume();
+    resolveRequestReceived();
+
+    if (stage === 'body') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('{"ok":');
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+    server.on('error', reject);
+  });
+
+  createdServers.push(server);
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    throw new Error('Failed to determine test server address');
+  }
+
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    requestReceived,
+  };
+}
+
+async function settleWithin<T>(
+  promise: Promise<T>,
+  timeoutMs = 250
+): Promise<T | { status: 'pending' }> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<{ status: 'pending' }>((resolve) => {
+        timeout = setTimeout(() => resolve({ status: 'pending' }), timeoutMs);
+        timeout.unref();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function getUnusedLoopbackPort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+    server.on('error', reject);
+  });
+  const address = server.address();
+  await new Promise<void>((resolve, reject) => {
+    server.close((err) => (err ? reject(err) : resolve()));
+  });
+
+  if (!address || typeof address === 'string') {
+    throw new Error('Failed to reserve a loopback port');
+  }
+
+  return address.port;
 }
 
 // Known gap, see `createTaskHandler`: a reschedule starts `attempt` over.
