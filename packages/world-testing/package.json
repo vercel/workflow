@@ -24,7 +24,7 @@
     "test": "vitest run --config=../../vitest.config.ts"
   },
   "dependencies": {
-    "@hono/node-server": "1.19.19",
+    "@hono/node-server": "2.1.11",
     "@workflow/cli": "workspace:*",
     "@workflow/core": "workspace:*",
     "@workflow/world": "workspace:*",
