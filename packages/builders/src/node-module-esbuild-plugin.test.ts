@@ -19,7 +19,7 @@ import { describe, expect, it } from 'vitest';
 import {
   createNodeModuleErrorPlugin,
   escapeRegExp,
-  getImportedIdentifiers,
+  getImportedIdentifier,
   getPackageName,
   getViolationLocation,
 } from './node-module-esbuild-plugin.js';
