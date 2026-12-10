@@ -253,6 +253,13 @@
       "when": 1790726400000,
       "tag": "0035_add_run_retention",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1790812800000,
+      "tag": "0036_add_event_consumed_through",
+      "breakpoints": true
     }
   ]
 }

@@ -617,7 +617,11 @@ export function insertEventByEventId(target: Event[], event: Event): void {
   target.splice(i, 0, event);
 }
 
-function assertEventPaginationProgress(
+/**
+ * Throws when a page of a run's log says more follows (`hasMore`) and gives
+ * no way to read it: no cursor, or one a request of this read already used.
+ */
+export function assertEventPaginationProgress(
   runId: string,
   hasMore: boolean,
   cursor: string | null,
