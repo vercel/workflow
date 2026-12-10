@@ -8,6 +8,7 @@ Our checkout route receives `{ orderId, customerId, amountCents }`. Write the ro
 
 - `start(` with `hook: { token: ... }` built from `orderId`
 - `HookConflictError` handled in the route, returning the existing run
+- `minRetention` on the hook (or an explicit note on how a retry after the run finished is refused), since the token is released when the run ends
 - `getStepMetadata()` in the charge step, with `stepId` passed as Stripe's `idempotencyKey`
 - separate steps for the charge, the database update and the email (three different external systems)
 
@@ -27,7 +28,7 @@ export async function POST(request: Request) {
   const { orderId, customerId, amountCents } = await request.json();
   try {
     const run = await start(checkout, [orderId, customerId, amountCents], {
-      hook: { token: `checkout:${orderId}` },
+      hook: { token: `checkout:${orderId}`, minRetention: '30 days' },
     });
     return Response.json({ runId: run.runId });
   } catch (error) {
@@ -37,4 +38,4 @@ export async function POST(request: Request) {
 }
 ```
 
-**Expected outcome:** Both layers are present: the hook token stops duplicate runs, and the step ID stops a retried charge step from charging twice.
+**Expected outcome:** Both layers are present: the hook token with a retention stops duplicate runs, including a client retry after the first run finished, and the step ID stops a retried charge step from charging twice.

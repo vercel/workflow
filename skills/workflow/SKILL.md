@@ -139,7 +139,7 @@ async function chargeCustomer(customerId: string, amount: number) {
 
 If the external system has no idempotency key, check for the effect before performing it (look the record up by a key you derive from `stepId` or the domain), or record what was done in the same transaction as the effect.
 
-**For duplicate requests**, start the run with a deterministic hook token. Exactly one run owns the token; a duplicate `start()` throws `HookConflictError` with the owner's run ID and never runs:
+**For duplicate requests**, start the run with a deterministic hook token. Exactly one run owns the token; a duplicate `start()` throws `HookConflictError` with the owner's run ID and never runs. The token is released when the run ends, so set `minRetention` to keep refusing duplicates that arrive after a run finished (a client retrying a completed checkout):
 
 ```typescript
 import { start } from "workflow/api";
@@ -148,7 +148,9 @@ import { HookConflictError } from "workflow/errors";
 export async function POST(request: Request) {
   const { orderId } = await request.json();
   try {
-    const run = await start(processOrder, [orderId], { hook: { token: `order:${orderId}` } });
+    const run = await start(processOrder, [orderId], {
+      hook: { token: `order:${orderId}`, minRetention: "30 days" },
+    });
     return Response.json({ runId: run.runId });
   } catch (error) {
     if (!HookConflictError.is(error)) throw error;
@@ -323,6 +325,7 @@ async function callApi(url: string) {
   const res = await fetch(url);
   if (res.status === 429) throw new RetryableError("Rate limited", { retryAfter: "5m" });
   if (res.status >= 400 && res.status < 500) throw new FatalError(`Client error: ${res.status}`);
+  if (!res.ok) throw new Error(`Server error: ${res.status}`); // 5xx: retried
   return res.json();
 }
 callApi.maxRetries = 5; // per-step retry policy
