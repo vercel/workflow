@@ -169,11 +169,20 @@ export interface OutOfBandObservation {
   waitDue: boolean;
   /**
    * No writer this classification can see is able to append an event that
-   * changes the decisions this suspension leads to. A second orchestrator is
+   * changes the decisions this suspension leads to, or the run allows
+   * speculative decisions and replay follows the order the live run
+   * consumed its log in (`speculativeDecisions`). A second orchestrator is
    * excluded by the in-band fence, and `run.wakeUp()` by writing in-band on
    * single-orchestrator runs; see the module documentation.
    */
   inert: boolean;
+  /**
+   * The boundary is {@link inert} only because the run allows speculative
+   * decisions: a writer counted above could still change its path, and the
+   * orchestrator runs ahead of it anyway. Telemetry counts these boundaries
+   * by what was open, apart from the ones nothing could change.
+   */
+  speculative: boolean;
 }
 
 /**
@@ -202,6 +211,14 @@ export function observeOutOfBandWriters(input: {
   selfExecutedStepIds: ReadonlySet<string>;
   /** Whether an open wait is due within run-ahead's wait window (`getRunAheadWaitWindowEndMs`). */
   waitDue: boolean;
+  /**
+   * The run allows speculative decisions and its run-ahead writes carry
+   * `consumedThrough`: a replay consumes another writer's event where the
+   * live run did (`spec9/consumption-order.ts`), so no hook, no step running
+   * elsewhere and no wait about to come due makes the boundary
+   * path-changing. The counts still say what was open.
+   */
+  speculativeDecisions?: boolean;
 }): OutOfBandObservation {
   let observedHookCount = 0;
   let unobservedHookCount = 0;
@@ -231,6 +248,12 @@ export function observeOutOfBandWriters(input: {
       unobservedHookCount++;
     }
   }
+  const quiet =
+    observedHookCount === 0 &&
+    unknownHookCount === 0 &&
+    abortSignalHookCount === 0 &&
+    externalStepCount === 0 &&
+    !input.waitDue;
   return {
     observedHookCount,
     unobservedHookCount,
@@ -239,11 +262,7 @@ export function observeOutOfBandWriters(input: {
     systemHookCount,
     externalStepCount,
     waitDue: input.waitDue,
-    inert:
-      observedHookCount === 0 &&
-      unknownHookCount === 0 &&
-      abortSignalHookCount === 0 &&
-      externalStepCount === 0 &&
-      !input.waitDue,
+    inert: quiet || input.speculativeDecisions === true,
+    speculative: !quiet && input.speculativeDecisions === true,
   };
 }

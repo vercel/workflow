@@ -43,10 +43,13 @@ import {
 } from '../unserializable-step.js';
 import { setWorld } from '../world.js';
 import {
+  BatchStartReports,
   exceededMaxRetriesMessage,
   executeStep,
   failStepForExhaustedDeliveries,
   failStepForExhaustedRetries,
+  START_REFUSED_WARNING,
+  START_UNANSWERED_WARNING,
   type StepEventWriter,
 } from './step-executor.js';
 
@@ -989,6 +992,55 @@ describe('executeStep — unserializable-argument placeholder guard', () => {
     expect(hydrated.message).toContain('Failed to serialize step arguments');
   });
 
+  it.each([
+    { input: 'the placeholder', entersBody: false },
+    { input: 'arguments', entersBody: true },
+  ] as const)('reports a refused optimistic start as a body that ran ahead only once user code was entered ($input)', async ({
+    entersBody,
+  }) => {
+    const world = makeLocalWorld();
+    const stepName = uniqueStepName();
+    let bodyRuns = 0;
+    registerStepFunction(stepName, async () => {
+      bodyRuns++;
+      return 'ok';
+    });
+    const { stepId, params } = await setupStep(
+      world,
+      stepName,
+      entersBody ? {} : { input: unserializableStepInputPlaceholder() }
+    );
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const beforeBody = vi.fn();
+    const onBodyEntered = vi.fn();
+    await executeStep({
+      ...params,
+      forceOptimisticStart: true,
+      startAfter: Promise.reject(
+        new EntityConflictError('step is not startable')
+      ),
+      beforeBody,
+      onBodyEntered,
+    }).catch(() => {});
+    const expected = entersBody ? 1 : 0;
+    expect(bodyRuns).toBe(expected);
+    // The fence check comes before the input is read either way.
+    expect(beforeBody).toHaveBeenCalledTimes(1);
+    expect(onBodyEntered).toHaveBeenCalledTimes(expected);
+    expect(
+      warn.mock.calls
+        .filter(
+          ([message]) =>
+            message === START_REFUSED_WARNING ||
+            message === START_UNANSWERED_WARNING
+        )
+        .map(([message, fields]) => [
+          message,
+          (fields as { stepId: string }).stepId,
+        ])
+    ).toEqual(entersBody ? [[START_REFUSED_WARNING, stepId]] : []);
+  });
+
   it('does not trip on a genuine input that merely contains the marker string', async () => {
     const world = makeLocalWorld();
     const stepName = uniqueStepName();
@@ -1694,5 +1746,63 @@ describe('executeStep — turbo run-ready barrier', () => {
       chunks.push(value);
     }
     expect(chunks).toHaveLength(operation === 'chunk' ? 1 : 0);
+  });
+});
+
+describe('BatchStartReports', () => {
+  const stepId = 'step_reported';
+  const refusal = new EntityConflictError('step is not startable');
+  const fields = { stepId, stepName: 'reported', attempt: 1 };
+  /** The start warnings logged, by message and step. */
+  function logged(warn: { mock: { calls: unknown[][] } }) {
+    return warn.mock.calls
+      .filter(
+        ([message]) =>
+          message === START_REFUSED_WARNING ||
+          message === START_UNANSWERED_WARNING
+      )
+      .map(([message, logFields]) => [
+        message,
+        (logFields as { stepId: string }).stepId,
+      ]);
+  }
+
+  it('reports a failed start once the body enters user code, when the batch failed first', () => {
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const reports = new BatchStartReports('wrun_test');
+    reports.batchFailed({
+      starts: [fields],
+      answered: undefined,
+      error: refusal,
+    });
+    expect(logged(warn)).toEqual([]);
+    reports.bodyEntered(stepId);
+    reports.bodyEntered(stepId);
+    expect(logged(warn)).toEqual([[START_REFUSED_WARNING, stepId]]);
+  });
+
+  it('reports a failed start at once for a body that already entered user code', () => {
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const reports = new BatchStartReports('wrun_test');
+    reports.bodyEntered(stepId);
+    reports.batchFailed({
+      starts: [fields],
+      answered: undefined,
+      error: new Error('connection reset'),
+    });
+    expect(logged(warn)).toEqual([[START_UNANSWERED_WARNING, stepId]]);
+  });
+
+  it('reports nothing for a start the answer holds, or for a body that never enters user code', () => {
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const reports = new BatchStartReports('wrun_test');
+    const other = 'step_never_entered';
+    reports.batchFailed({
+      starts: [fields, { ...fields, stepId: other }],
+      answered: new Set([stepId]),
+      error: refusal,
+    });
+    reports.bodyEntered(stepId);
+    expect(logged(warn)).toEqual([]);
   });
 });
