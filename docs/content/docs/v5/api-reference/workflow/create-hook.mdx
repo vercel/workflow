@@ -314,6 +314,35 @@ If the token has moved on by the time the claim lands, for example because the p
 The Local and Postgres Worlds support `fromRunId`. A World that does not, including the Vercel World for now, fails the workflow when it registers the Hook, rather than taking the token from whichever run holds it.
 </Callout>
 
+#### Take over several tokens together
+
+When a run replaces another that holds several tokens, create all of its Hooks with the same `fromRunId` before awaiting anything. Hooks created together that name the same run are taken over in one write, all or none: either every token moves to this run, or none does and the run they were taken from keeps every one of them. A throttled or failed write is retried whole, so the tokens are never split between the two runs, and the run they were taken from is woken once.
+
+```typescript lineNumbers
+import { createHook } from "workflow";
+
+declare function handleSession(hooks: unknown[]): Promise<void>; // @setup
+
+export async function sessionWorkflow(sessionId: string, previousRunId: string) {
+  "use workflow";
+
+  const force = { fromRunId: previousRunId };
+  const inbox = createHook({ token: `inbox:${sessionId}`, experimental_force: force });
+  const slack = createHook({ token: `slack:${sessionId}`, experimental_force: force });
+  const email = createHook({ token: `email:${sessionId}`, experimental_force: force });
+
+  await handleSession([inbox, slack, email]);
+}
+```
+
+If any of the tokens can't be taken (one has moved to an unrelated run, say), every Hook of the set rejects with `HookConflictError`. The one that was refused carries its own reason, such as `owner-mismatch`; the others carry `forceRefusedReason: 'transfer-refused'` and name the run that still holds them in `conflictingRunId`.
+
+A set is up to 25 Hooks. A Hook that is disposed, or whose token is registered again, before the workflow awaits anything is taken over on its own, and so is every Hook of a larger set, each still guarded by its `fromRunId`. `experimental_force: true` Hooks are always taken over one by one.
+
+<Callout type="warn">
+The Local and Postgres Worlds take a set over in one write. A World that supports `fromRunId` but not this takes each Hook of the set over on its own.
+</Callout>
+
 ### Waiting for multiple payloads
 
 You can also wait for multiple payloads by using the `for await...of` syntax.

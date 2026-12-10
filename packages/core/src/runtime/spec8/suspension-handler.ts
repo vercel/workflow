@@ -52,6 +52,10 @@ import {
   stepDispatchIdempotencyKey,
 } from '../helpers.js';
 import { isWorldValidationFailure } from '../hook-creation.js';
+import {
+  type HookTransferWrite,
+  worldTransfersHooks,
+} from '../hook-transfer.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
 import { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
 import { settlePhase, startSuspensionHookWrites } from '../suspension-hooks.js';
@@ -613,6 +617,33 @@ export async function handleSuspension({
     return result;
   };
 
+  // A hook transfer (see `hookTransferSets`) is one write, positioned and
+  // reported like `createGuarded`'s: the skipped-slot report comes back for
+  // the whole transfer and is folded into the log the same way.
+  const transferHooks: HookTransferWrite | undefined = worldTransfersHooks(
+    world
+  )
+    ? async (events) => {
+        eventWrites++;
+        const result = await world.events.transferHooks!(runId, events, {
+          ...(requestId ? { requestId } : {}),
+          ...(eventLog ? slotSnapshotParams(eventLog.events) : {}),
+        });
+        if (eventLog) {
+          const report = absorbSkippedSlotReport(eventLog.events, result);
+          reportedEvents += report.added;
+          if (report.truncated) {
+            runtimeLogger.debug('Dropped a truncated skipped-slot report', {
+              workflowRunId: runId,
+              eventType: 'hook_transfer',
+              offered: report.offered,
+            });
+          }
+        }
+        return result;
+      }
+    : undefined;
+
   const hookWrites = await startSuspensionHookWrites({
     suspension,
     world,
@@ -624,6 +655,7 @@ export async function handleSuspension({
     eventLog,
     forceClaimVictimWakes,
     createGuarded,
+    transferHooks,
     hookCreateEvent: (queueItem) =>
       concurrentHookIds.has(queueItem.correlationId)
         ? createConcurrentHook

@@ -82,6 +82,10 @@ import {
   queueMessage,
   REPLAY_RESOLVE_DATA,
 } from '../helpers.js';
+import {
+  type HookTransferWrite,
+  worldTransfersHooks,
+} from '../hook-transfer.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
@@ -1239,6 +1243,36 @@ async function runQuickJSDelivery(
             }
           );
         }
+        for (const item of written.results) {
+          if (item.error !== undefined) continue;
+          logView.absorb(
+            { event: item.event },
+            { deliverEvent: deliversOwnEvent(item.event.eventType) }
+          );
+        }
+        return written;
+      }
+    : undefined;
+
+  /**
+   * Writes a hook transfer (see `hookTransferSets`) and folds it into the
+   * log view as {@link writeCreationBatch} folds a batch: the skipped-slot
+   * report, then each hook's event. Through the in-band writer when there is
+   * one. Absent without a World that takes a transfer.
+   */
+  const writeHookTransfer: HookTransferWrite | undefined = worldTransfersHooks(
+    world
+  )
+    ? async (events) => {
+        const transferParams = {
+          ...(requestId ? { requestId } : {}),
+          ...logView.snapshotParams(),
+        };
+        const written = params.writer
+          ? await params.writer.transferHooks(events, transferParams)
+          : await world.events.transferHooks!(runId, events, transferParams);
+        screenWrittenEvents(written.events, 'skipped-slot report');
+        logView.absorb({ events: written.events, hasMore: written.hasMore });
         for (const item of written.results) {
           if (item.error !== undefined) continue;
           logView.absorb(
@@ -3480,6 +3514,7 @@ async function runQuickJSDelivery(
         creatorMessageId: ownerMessageId,
         finalizeUnserializableSteps: true,
         ...(creationBatches ? { creationBatches } : {}),
+        ...(writeHookTransfer ? { transferHooks: writeHookTransfer } : {}),
         wfdiag,
       });
       if (

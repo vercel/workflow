@@ -45,9 +45,10 @@ interface HookConflictError {
    * Set when \`createHook({ experimental_force })\` was declined:
    * \`'owner-mismatch'\` when \`experimental_force: { fromRunId }\` named a run
    * that did not hold the token, \`'victim-spec-version'\` when the run holding
-   * it is too old to be taken from.
+   * it is too old to be taken from, \`'transfer-refused'\` when this Hook was
+   * one of a set taken over together and another Hook of the set was refused.
    */
-  forceRefusedReason?: 'owner-mismatch' | 'victim-spec-version';
+  forceRefusedReason?: 'owner-mismatch' | 'victim-spec-version' | 'transfer-refused';
   /** The error message. */
   message: string;
 }

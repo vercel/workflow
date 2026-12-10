@@ -943,16 +943,24 @@ export class HookConflictError extends WorkflowError {
    * `'owner-mismatch'` when the hook named the run to take the token from
    * (`experimental_force: { fromRunId }`) and that run did not hold it, so
    * nothing was taken; `'victim-spec-version'` when the run holding the token
-   * is too old to be taken from.
+   * is too old to be taken from; `'transfer-refused'` when the hook was taken
+   * over together with other hooks of the same suspension, from the same
+   * run, and one of those was refused, so none was taken.
    */
-  forceRefusedReason?: 'victim-spec-version' | 'owner-mismatch';
+  forceRefusedReason?:
+    | 'victim-spec-version'
+    | 'owner-mismatch'
+    | 'transfer-refused';
 
   constructor(
     token: string,
     conflictingRunId?: string,
     options?: {
       kind?: 'start';
-      forceRefusedReason?: 'victim-spec-version' | 'owner-mismatch';
+      forceRefusedReason?:
+        | 'victim-spec-version'
+        | 'owner-mismatch'
+        | 'transfer-refused';
       /** The run `experimental_force: { fromRunId }` expected to hold the token. */
       expectedRunId?: string;
     }
@@ -963,7 +971,9 @@ export class HookConflictError extends WorkflowError {
           `No run was created: workflow run "${conflictingRunId}" already owns this hook token`
         : options?.forceRefusedReason === 'owner-mismatch'
           ? `Hook token "${token}" was not taken over: it is not held by ${options.expectedRunId ? `run "${options.expectedRunId}"` : 'the expected run'}${conflictingRunId ? ` (run "${conflictingRunId}" holds it)` : ' (no run holds it)'}`
-          : `Hook token "${token}" is already in use by another workflow${conflictingRunId ? ` (run "${conflictingRunId}")` : ''}`,
+          : options?.forceRefusedReason === 'transfer-refused'
+            ? `Hook token "${token}" was not taken over: another hook taken over in the same transfer${options.expectedRunId ? ` from run "${options.expectedRunId}"` : ''} was refused, so none was taken`
+            : `Hook token "${token}" is already in use by another workflow${conflictingRunId ? ` (run "${conflictingRunId}")` : ''}`,
       {
         slug: ERROR_SLUGS.HOOK_CONFLICT,
       }

@@ -126,7 +126,9 @@ export function createWorld(config?: APIConfig): World {
       hookForceClaim: true,
       // Not `hookForceClaimFromRun`: the takeover is not conditioned on the
       // token's holder here, so `createHook()` refuses `fromRunId` up front
-      // and the event encoder refuses a `force` object.
+      // and the event encoder refuses a `force` object. Nor
+      // `hookForceClaimTransfer`: there is no `events.transferHooks` here, so
+      // the runtime never sends a set of forced creations as one write.
       // Stored with the run (inline, or behind `uploadDynamicWorkflowCode`
       // for large definitions). The server refuses a dynamic `run_created`
       // for a project outside its rollout, so `start()` fails at the write.

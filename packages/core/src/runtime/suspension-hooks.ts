@@ -32,6 +32,11 @@ import { dehydrateStepArguments } from '../serialization.js';
 import { getAbortStreamIdFromToken } from '../util.js';
 import type { SuspensionSerializationBlocker } from './delivery.js';
 import { createHookEvent } from './hook-creation.js';
+import {
+  type HookTransferWrite,
+  hookTransferSets,
+  transferHookSet,
+} from './hook-transfer.js';
 
 /**
  * Await every operation in a suspension phase before letting a failure
@@ -103,6 +108,7 @@ export async function startSuspensionHookWrites({
   eventSpecVersion,
   beforeWrites,
   terminalDrain,
+  transferHooks,
 }: {
   suspension: WorkflowSuspension;
   world: World;
@@ -142,6 +148,11 @@ export async function startSuspensionHookWrites({
    * registration.
    */
   terminalDrain?: boolean;
+  /**
+   * Writes a hook transfer (see `hookTransferSets`), when the World takes
+   * one; `undefined` writes every forced creation on its own.
+   */
+  transferHooks?: HookTransferWrite;
 }): Promise<SuspensionHookWrites> {
   // Group hook items that need work by token, preserving queue-insertion
   // (workflow code) order within each token. Operations on one token must
@@ -162,6 +173,25 @@ export async function startSuspensionHookWrites({
     } else {
       hookItemsByToken.set(item.token, [item]);
     }
+  }
+
+  // Forced creations naming the same other run move their tokens together,
+  // in one hook transfer: a set of tokens must not end up split between the
+  // two runs because one creation's write was throttled or refused. Each
+  // transferred hook is alone on its token, so leaving its token group for
+  // the transfer reorders nothing.
+  const transferSets = transferHooks
+    ? hookTransferSets(runId, hookItemsByToken.values(), (item) =>
+        !item.hasCreatedEvent &&
+        !item.disposed &&
+        !item.abortRequested &&
+        item.force
+          ? { token: item.token, fromRunId: item.forceFromRunId }
+          : undefined
+      )
+    : [];
+  for (const set of transferSets) {
+    for (const item of set) hookItemsByToken.delete(item.token);
   }
 
   // Resolve encryption key for this run
@@ -271,6 +301,70 @@ export async function startSuspensionHookWrites({
       ? eventLog.cursor
       : undefined;
 
+  // Synchronous when the hook has no metadata, so its write is issued in the
+  // same turn as the rest of the suspension's.
+  const hookCreatedEvent = (
+    queueItem: HookInvocationQueueItem,
+    hookMetadata: SerializedData | undefined
+  ): CreateEventRequest => {
+    return {
+      eventType: 'hook_created' as const,
+      specVersion: eventSpecVersion,
+      correlationId: queueItem.correlationId,
+      eventData: {
+        token: queueItem.token,
+        tokenRetentionUntil: queueItem.tokenRetentionUntil,
+        metadata: hookMetadata,
+        isWebhook: queueItem.isWebhook ?? false,
+        ...(queueItem.isSystem && { isSystem: true }),
+        ...(queueItem.force && {
+          force:
+            queueItem.forceFromRunId === undefined
+              ? true
+              : { fromRunId: queueItem.forceFromRunId },
+        }),
+      },
+    };
+  };
+
+  const hookMetadataOf = async (
+    queueItem: HookInvocationQueueItem
+  ): Promise<SerializedData | undefined> =>
+    typeof queueItem.metadata === 'undefined'
+      ? undefined
+      : dehydrateInput(queueItem.metadata, {
+          source: 'hook_metadata',
+          correlationId: queueItem.correlationId,
+        });
+
+  const processTransfer = async (
+    items: HookInvocationQueueItem[]
+  ): Promise<void> => {
+    const outcomes = await transferHookSet({
+      runId,
+      events: await Promise.all(
+        items.map(async (queueItem) =>
+          hookCreatedEvent(queueItem, await hookMetadataOf(queueItem))
+        )
+      ),
+      // biome-ignore lint/style/noNonNullAssertion: a set exists only with a writer
+      write: transferHooks!,
+      world,
+      forceClaimVictimWakes,
+    });
+    for (const [index, queueItem] of items.entries()) {
+      const outcome = outcomes[index];
+      if (outcome === 'conflict') {
+        hookConflictCorrelationIds.push(queueItem.correlationId);
+      } else if (
+        (outcome === 'created' || outcome === 'exists') &&
+        queueItem.hasConflictAwaiter === true
+      ) {
+        awaitedHookCorrelationIds.push(queueItem.correlationId);
+      }
+    }
+  };
+
   const processHookGroup = async (
     items: HookInvocationQueueItem[]
   ): Promise<void> => {
@@ -284,31 +378,12 @@ export async function startSuspensionHookWrites({
       let creationConflicted = false;
 
       if (!queueItem.hasCreatedEvent) {
-        const hookMetadata =
+        const hookEvent = hookCreatedEvent(
+          queueItem,
           typeof queueItem.metadata === 'undefined'
             ? undefined
-            : await dehydrateInput(queueItem.metadata, {
-                source: 'hook_metadata',
-                correlationId: queueItem.correlationId,
-              });
-        const hookEvent: CreateEventRequest = {
-          eventType: 'hook_created' as const,
-          specVersion: eventSpecVersion,
-          correlationId: queueItem.correlationId,
-          eventData: {
-            token: queueItem.token,
-            tokenRetentionUntil: queueItem.tokenRetentionUntil,
-            metadata: hookMetadata,
-            isWebhook: queueItem.isWebhook ?? false,
-            ...(queueItem.isSystem && { isSystem: true }),
-            ...(queueItem.force && {
-              force:
-                queueItem.forceFromRunId === undefined
-                  ? true
-                  : { fromRunId: queueItem.forceFromRunId },
-            }),
-          },
-        };
+            : await hookMetadataOf(queueItem)
+        );
         const result = await createHookEvent({
           runId,
           hookEvent,
@@ -435,15 +510,20 @@ export async function startSuspensionHookWrites({
   // When the hook groups started and settled, for `hookCreationMs`.
   let hookGroupsWindow: { startMs: number; endMs?: number } | undefined;
   const hookOp =
-    hookGroups.length > 0 || hooksNeedingAbort.length > 0
+    hookGroups.length > 0 ||
+    transferSets.length > 0 ||
+    hooksNeedingAbort.length > 0
       ? (async () => {
           await beforeWrites?.();
-          if (hookGroups.length > 0) {
+          if (hookGroups.length > 0 || transferSets.length > 0) {
             const window: { startMs: number; endMs?: number } = {
               startMs: Date.now(),
             };
             hookGroupsWindow = window;
-            await settlePhase(hookGroups.map(processHookGroup));
+            await settlePhase([
+              ...hookGroups.map(processHookGroup),
+              ...transferSets.map(processTransfer),
+            ]);
             window.endMs = Date.now();
           }
           if (hooksNeedingAbort.length > 0) {

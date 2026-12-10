@@ -538,6 +538,14 @@ export class InBandWriter {
     return typeof this.world.events.createBatch === 'function';
   }
 
+  /** Whether the World can take a hook transfer (`events.transferHooks`). */
+  get supportsHookTransfer(): boolean {
+    return (
+      this.world.capabilities?.hookForceClaimTransfer === true &&
+      typeof this.world.events.transferHooks === 'function'
+    );
+  }
+
   /** The current expected count, for diagnostics and tests. */
   get expectedSeqInBand(): number | undefined {
     return this.expected;
@@ -879,6 +887,20 @@ export class InBandWriter {
     verify: (result: EventBatchResult) => void
   ): Promise<EventBatchResult> {
     return this.writeBatch(events, params, true, verify);
+  }
+
+  /**
+   * A hook transfer (`events.transferHooks`): the forced `hook_created` of
+   * every hook in `events`, taken from one run all or none, as one in-band
+   * write of `events.length` positions. Every item answers with an event (a
+   * `hook_created`, or a `hook_conflict` when the transfer was refused), so
+   * the block is allocated whole either way.
+   */
+  transferHooks(
+    events: BatchEventRequest[],
+    params?: Omit<CreateEventBatchParams, 'inBand' | 'expectedSeqInBand'>
+  ): Promise<EventBatchResult> {
+    return this.writeBatch(events, params, false, undefined, 'transferHooks');
   }
 
   /**
@@ -1232,12 +1254,13 @@ export class InBandWriter {
       | Omit<CreateEventBatchParams, 'inBand' | 'expectedSeqInBand'>
       | undefined,
     required: boolean,
-    verify?: (result: EventBatchResult) => void
+    verify?: (result: EventBatchResult) => void,
+    method: 'createBatch' | 'transferHooks' = 'createBatch'
   ): Promise<EventBatchResult> {
-    const createBatch = this.world.events.createBatch;
+    const createBatch = this.world.events[method];
     if (!createBatch) {
       return Promise.reject(
-        new Error('InBandWriter.createBatch: the World has no createBatch')
+        new Error(`InBandWriter.${method}: the World has no ${method}`)
       );
     }
     return this.serialize(events.length, async () => {

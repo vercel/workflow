@@ -3453,8 +3453,9 @@ async function processEvents(
           | string
           | undefined;
         // A World that declined a forced creation ON PURPOSE (the run holding
-        // the token predates involuntary disposal, or is not the run
-        // `fromRunId` named) marks the conflict; that
+        // the token predates involuntary disposal, is not the run `fromRunId`
+        // named, or another hook of its transfer was refused) marks the
+        // conflict; that
         // is the ordinary, catchable conflict. Unmarked, a conflict on a
         // forced hook means the World does not implement forcing at all.
         // Mirrors hook.ts.
@@ -3502,7 +3503,9 @@ async function processEvents(
                 err = new Error(
                   forceRefusedReason === 'owner-mismatch' && expectedRunId
                     ? 'Hook token "' + token + '" was not taken over: it is not held by run "' + expectedRunId + '" (' + (conflictingRunId ? 'run "' + conflictingRunId + '" holds it' : 'no run holds it') + ')'
-                    : 'Hook token "' + token + '" is already in use by another workflow'
+                    : forceRefusedReason === 'transfer-refused'
+                      ? 'Hook token "' + token + '" was not taken over: another hook taken over in the same transfer' + (expectedRunId ? ' from run "' + expectedRunId + '"' : '') + ' was refused, so none was taken'
+                      : 'Hook token "' + token + '" is already in use by another workflow'
                 );
                 err.name = 'HookConflictError';
                 err.token = token;
