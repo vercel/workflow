@@ -1,5 +1,38 @@
 # @workflow/world-local
 
+## 5.6.5
+
+### Patch Changes
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+
+## 5.6.4
+
+### Patch Changes
+
+- [#5875](https://github.com/vercel/workflow/pull/5875) [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f) Thanks [@simonechiarlo](https://github.com/simonechiarlo)! - Fix deliveries waking every millisecond while their run holds a `sleep()` more than about 24.8 days away
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/utils@5.2.1
+  - @workflow/errors@5.2.4
+  - @workflow/world@5.4.4
+
+## 5.6.3
+
+### Patch Changes
+
+- Updated dependencies [[`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7)]:
+  - @workflow/world@5.4.3
+  - @workflow/errors@5.2.3
+
+## 5.6.2
+
+### Patch Changes
+
+- Updated dependencies [[`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0)]:
+  - @workflow/utils@5.2.0
+  - @workflow/errors@5.2.2
+  - @workflow/world@5.4.2
+
 ## 5.6.1
 
 ### Patch Changes

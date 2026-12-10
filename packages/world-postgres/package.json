@@ -1,6 +1,6 @@
 {
   "name": "@workflow/world-postgres",
-  "version": "5.5.1",
+  "version": "5.6.2",
   "description": "A reference World implementation based on PostgreSQL",
   "type": "module",
   "main": "dist/index.js",
@@ -72,6 +72,7 @@
     "@types/node": "catalog:",
     "@types/pg": "8.23.1",
     "@vercel/queue": "catalog:",
+    "@workflow/core": "workspace:*",
     "@workflow/errors": "workspace:*",
     "@workflow/tsconfig": "workspace:*",
     "@workflow/world-testing": "workspace:*",

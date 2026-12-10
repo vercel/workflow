@@ -61,6 +61,12 @@ export {
   type WorkflowTransformResult,
 } from './swc-esbuild-plugin.js';
 export {
+  SWC_PLUGIN_BUILDS,
+  type SwcPluginBuild,
+  swcPluginBuildFor,
+  swcPluginSpecifierFor,
+} from './swc-plugin-build.js';
+export {
   detectWorkflowPatterns,
   generatedWorkflowPathPattern,
   isGeneratedWorkflowFile,

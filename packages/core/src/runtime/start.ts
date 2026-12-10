@@ -51,6 +51,10 @@ import {
 import { isRetryableWorldError } from '../classify-error.js';
 import { importKey } from '../encryption.js';
 import { runtimeLogger } from '../logger.js';
+import {
+  minRetentionOptionName,
+  resolveMinRetention,
+} from '../min-retention-option.js';
 import type { Serializable } from '../schemas.js';
 import {
   bytesToBase64,
@@ -68,13 +72,13 @@ import {
 import { contextStorage } from '../step/context-storage.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { serializeTraceCarrier, trace } from '../telemetry.js';
-import { version as workflowCoreVersion } from '../version.js';
 import {
   CHILD_RUN_COMPLETION_CONTEXT_KEY,
   CHILD_RUN_COMPLETION_VERSION,
 } from './child-run-completion.js';
 import { isChildRunCompletionHookEnabled } from './child-run-completion-notify.js';
 import { isDynamicWorkflowsEnabled } from './constants.js';
+import { workflowCoreVersion } from './core-copy.js';
 import {
   compileDynamicWorkflow,
   DYNAMIC_WORKFLOW_CODE_INLINE_MAX_BYTES,
@@ -93,7 +97,8 @@ import { Run } from './run.js';
 import { wakePendingStartHookHolder } from './start-hook-holder.js';
 import {
   getSnapshotThresholdForStart,
-  getWorkflowVmFromEnv,
+  resolveWorkflowVmForStart,
+  type WorkflowVmMode,
 } from './vm-mode.js';
 import { safeWaitUntil, waitedUntil } from './wait-until.js';
 import {
@@ -385,7 +390,7 @@ async function probeCrossDeployment(
 }
 
 /**
- * `start(workflow, args, { experimental_hook })`: the run's start Hook. The World creates
+ * `start(workflow, args, { hook })`: the run's start Hook. The World creates
  * this Hook in the same step that admits the run, so at most one run holds
  * the token, and the Hook can be looked up (`getHookByToken()`) and resumed
  * (`resumeHook()`) as soon as `start()` returns, before the run has started.
@@ -395,25 +400,30 @@ async function probeCrossDeployment(
  * Inside the run, `createHook({ token })` with the same token opens this
  * Hook; it writes nothing. The Hook then follows the ordinary Hook lifecycle,
  * exactly like one the run created with
- * `createHook({ token, experimental_minRetention })`: disposing it releases
+ * `createHook({ token, minRetention })`: disposing it releases
  * the token at once (so open it with `const` to keep the token for the whole
  * run), and without a retention the run's end releases it too.
  */
 export interface StartHookOptions {
   /**
    * The Hook token for the run. Non-empty. Another run that holds the token,
-   * whether through its own `start({ experimental_hook })` or a `createHook()`, makes this
+   * whether through its own `start({ hook })` or a `createHook()`, makes this
    * start throw `HookConflictError` naming it.
    */
   token: string;
 
   /**
-   * **Experimental.** Keep the token unavailable for at least this long, even
-   * after the run ends. Accepts the same duration string, millisecond number,
-   * or absolute `Date` as `sleep()` and `createHook({ experimental_minRetention })`.
-   * A duration starts when `start()` is called. Without it, the token is
-   * released when the run ends. Disposing the Hook releases the token at
-   * once either way.
+   * Keep the token unavailable for at least this long, even after the run
+   * ends. Accepts the same duration string, millisecond number, or absolute
+   * `Date` as `sleep()` and `createHook({ minRetention })`. A duration starts
+   * when `start()` is called. Without it, the token is released when the run
+   * ends. Disposing the Hook releases the token at once either way.
+   */
+  minRetention?: StringValue | Date | number;
+
+  /**
+   * @deprecated Use `minRetention`. Kept as an alias; passing both with
+   * different values throws.
    */
   experimental_minRetention?: StringValue | Date | number;
 
@@ -425,31 +435,53 @@ export interface StartHookOptions {
 }
 
 /**
- * Validates and resolves `start({ experimental_hook })` before anything is written. The
+ * Resolves `start({ hook })` and its deprecated alias `experimental_hook`.
+ * Both may be passed only when they are the same object. Exported for tests.
+ */
+export function resolveStartHookOption(opts: {
+  hook?: StartHookOptions;
+  experimental_hook?: StartHookOptions;
+}): StartHookOptions | undefined {
+  const { hook, experimental_hook } = opts;
+  if (
+    hook !== undefined &&
+    experimental_hook !== undefined &&
+    hook !== experimental_hook
+  ) {
+    throw new WorkflowRuntimeError(
+      '`start()` was called with both `hook` and `experimental_hook`. `experimental_hook` is a deprecated alias for `hook`; pass only `hook`.'
+    );
+  }
+  return hook ?? experimental_hook;
+}
+
+/**
+ * Validates and resolves `start({ hook })` before anything is written. The
  * metadata is applied later, once the run's key is known. Exported for
  * tests.
  */
 export function normalizeStartHook(options: StartHookOptions): StartHook {
   if (typeof options?.token !== 'string' || options.token.length === 0) {
     throw new WorkflowRuntimeError(
-      'start({ experimental_hook }) requires experimental_hook.token to be a non-empty string.'
+      'start({ hook }) requires hook.token to be a non-empty string.'
     );
   }
-  if (
-    options.experimental_minRetention === undefined ||
-    options.experimental_minRetention === 0
-  ) {
+  let minRetention: StringValue | Date | number | undefined;
+  try {
+    minRetention = resolveMinRetention(options, 'start({ hook })');
+  } catch (error) {
+    throw new WorkflowRuntimeError((error as Error).message);
+  }
+  if (minRetention === undefined || minRetention === 0) {
     return { token: options.token };
   }
-  const tokenRetentionUntil = parseDurationToDate(
-    options.experimental_minRetention
-  );
+  const tokenRetentionUntil = parseDurationToDate(minRetention);
   if (
     !Number.isFinite(tokenRetentionUntil.getTime()) ||
     tokenRetentionUntil.getTime() <= Date.now()
   ) {
     throw new WorkflowRuntimeError(
-      'start({ experimental_hook }) requires experimental_hook.experimental_minRetention to resolve to a future time.'
+      `start({ hook }) requires hook.${minRetentionOptionName(options)} to resolve to a future time.`
     );
   }
   return { token: options.token, tokenRetentionUntil };
@@ -477,7 +509,7 @@ function startHookRejectionReason(error: unknown): string | undefined {
 }
 
 /**
- * A deterministic refusal to use `start({ experimental_hook })` against a World (or target
+ * A deterministic refusal to use `start({ hook })` against a World (or target
  * deployment) that cannot admit it, or a World answer that broke the
  * admission contract. Nothing was published.
  */
@@ -488,7 +520,7 @@ function startHookContractError(message: string): WorkflowWorldError {
 }
 
 /**
- * A cross-deployment `start({ experimental_hook })` relies on the TARGET's runtime and
+ * A cross-deployment `start({ hook })` relies on the TARGET's runtime and
  * World too: its queue consumer admits the queued copy. Its capability probe
  * is the only evidence, so:
  *
@@ -505,7 +537,7 @@ function assertTargetAdmitsStartHook(
 ): void {
   if (probe?.format === undefined) {
     throw new WorkflowWorldError(
-      `start({ experimental_hook }) could not verify that the target deployment (${deploymentId}) supports atomic start Hooks: it did not answer the capability probe${
+      `start({ hook }) could not verify that the target deployment (${deploymentId}) supports atomic start Hooks: it did not answer the capability probe${
         probe?.error ? ` (${probe.error})` : ''
       }. No run was created; retry the start.`,
       { code: 'TIMEOUT' }
@@ -513,7 +545,7 @@ function assertTargetAdmitsStartHook(
   }
   if (probe.capabilities?.atomicStartHook?.active !== true) {
     throw startHookContractError(
-      `start({ experimental_hook }) requires the target deployment (${deploymentId}) to support atomic start Hooks, and it does not.`
+      `start({ hook }) requires the target deployment (${deploymentId}) to support atomic start Hooks, and it does not.`
     );
   }
   if (
@@ -521,13 +553,13 @@ function assertTargetAdmitsStartHook(
     probe.capabilities.hookRetention?.active !== true
   ) {
     throw startHookContractError(
-      `start({ experimental_hook: { experimental_minRetention } }) requires the target deployment (${deploymentId}) to support Hook retention, and it does not.`
+      `start({ hook: { minRetention } }) requires the target deployment (${deploymentId}) to support Hook retention, and it does not.`
     );
   }
 }
 
 /**
- * Backoff between the re-posts with which `start({ experimental_hook })` confirms an
+ * Backoff between the re-posts with which `start({ hook })` confirms an
  * uncertain admission before throwing `WorkflowStartError`. The decision
  * replays, so re-posting the same candidate is free and learns it. Giving up
  * at the first uncertain answer would leave a streamed owner that was in fact
@@ -584,6 +616,12 @@ export interface StartOptionsBase {
    *
    * Requires a World that supports atomic start Hooks (and, with a
    * retention, Hook retention). Not supported for dynamic workflows.
+   */
+  hook?: StartHookOptions;
+
+  /**
+   * @deprecated Use `hook`. Kept as an alias; passing both with different
+   * objects throws.
    */
   experimental_hook?: StartHookOptions;
 
@@ -712,6 +750,25 @@ export interface StartOptionsBase {
    * consumer for is never picked up.
    */
   namespace?: string;
+
+  /**
+   * The engine that runs this run's workflow function: `'node'` (the
+   * `node:vm` default) or `'quickjs'`. Step functions always run on
+   * Node.js.
+   *
+   * Recorded on the run's `executionContext` as `workflowVm`, so the run
+   * keeps this engine for its whole life, whatever `WORKFLOW_VM` the
+   * deployment that executes it sets. Takes precedence over `WORKFLOW_VM`
+   * in the calling process. When neither is set, the run uses the workflow
+   * handler's `WORKFLOW_VM`, or `'node'`.
+   *
+   * Runs on `'quickjs'` also record a snapshot threshold
+   * (`WORKFLOW_SNAPSHOT_THRESHOLD` in the calling process, or the default),
+   * so they snapshot their VM memory and are exempt from the default
+   * per-run event limit on Worlds that support it. Child runs don't
+   * inherit the option: each `start()` call chooses its own engine.
+   */
+  runtime?: WorkflowVmMode;
 }
 
 export interface StartOptionsWithDeploymentId extends StartOptionsBase {
@@ -845,17 +902,18 @@ export async function start<TArgs extends unknown[], TResult>(
       opts = argsOrOptions;
     }
 
-    // `start({ experimental_hook })`: validated before anything else, so a malformed token
+    // `start({ hook })`: validated before anything else, so a malformed token
     // or retention fails without I/O.
+    const startHookOptions = resolveStartHookOption(opts);
     const startHook =
-      opts.experimental_hook !== undefined
-        ? normalizeStartHook(opts.experimental_hook)
+      startHookOptions !== undefined
+        ? normalizeStartHook(startHookOptions)
         : undefined;
     if (startHook && typeof workflow === 'string') {
       // A dynamic run is created before it is published, the opposite of the
       // queue-first ordering atomic admission relies on.
       throw dynamicStartRefusal(
-        'start({ experimental_hook }) is not supported for dynamic workflows, so no run was created.'
+        'start({ hook }) is not supported for dynamic workflows, so no run was created.'
       );
     }
 
@@ -898,9 +956,12 @@ export async function start<TArgs extends unknown[], TResult>(
     // run creation. The queue write runs beside run creation, so validating it
     // there could leave a created but unscheduled run behind.
     const queueName = getWorkflowQueueName(workflowName, opts.namespace);
+    // Resolve the engine before any I/O so an invalid `runtime` option or
+    // `WORKFLOW_VM` value fails without side effects.
+    const workflowVm = resolveWorkflowVmForStart(opts.runtime);
 
     const spanName = `workflow.start ${workflowDisplayName(workflowName)}`;
-    // How this `start({ experimental_hook })` ended, recorded on its span exactly once:
+    // How this `start({ hook })` ended, recorded on its span exactly once:
     // the first outcome set wins, and the catch-all below records `failed`
     // for any exit that set none.
     let startHookOutcome: StartHookOutcome | undefined;
@@ -947,7 +1008,7 @@ export async function start<TArgs extends unknown[], TResult>(
         // cross-deployment target is checked again below, from its probe.
         if (world.capabilities?.atomicStartHook?.active !== true) {
           throw startHookContractError(
-            'start({ experimental_hook }) requires a World that supports atomic start Hooks, and the configured World does not.'
+            'start({ hook }) requires a World that supports atomic start Hooks, and the configured World does not.'
           );
         }
         if (
@@ -955,7 +1016,7 @@ export async function start<TArgs extends unknown[], TResult>(
           world.capabilities?.hookRetention?.active !== true
         ) {
           throw startHookContractError(
-            'start({ experimental_hook: { experimental_minRetention } }) requires a World that supports Hook retention, and the configured World does not.'
+            'start({ hook: { minRetention } }) requires a World that supports Hook retention, and the configured World does not.'
           );
         }
       }
@@ -1105,7 +1166,7 @@ export async function start<TArgs extends unknown[], TResult>(
           // The capability probe is the only way to learn whether the target
           // admits start Hooks, and this World cannot carry one.
           throw startHookContractError(
-            `start({ experimental_hook }) cannot verify that the target deployment (${deploymentId}) supports atomic start Hooks: the configured World has no stream channel for the capability probe.`
+            `start({ hook }) cannot verify that the target deployment (${deploymentId}) supports atomic start Hooks: the configured World has no stream channel for the capability probe.`
           );
         }
         framedByteStreams = false;
@@ -1226,7 +1287,7 @@ export async function start<TArgs extends unknown[], TResult>(
         specVersion < SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT
       ) {
         throw startHookContractError(
-          `start({ experimental_hook }) requires spec version ${SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT} or later, but this run would be stamped ${specVersion}.`
+          `start({ hook }) requires spec version ${SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT} or later, but this run would be stamped ${specVersion}.`
         );
       }
       if (startHook) {
@@ -1382,14 +1443,14 @@ export async function start<TArgs extends unknown[], TResult>(
       // Build the complete execution context before serializing or uploading
       // dynamic source and before either run-creation side effect.
       //
-      // If WORKFLOW_VM / WORKFLOW_SNAPSHOT_THRESHOLD are set on the client
-      // starting the run, stamp them into the run's executionContext so the
+      // Stamp the engine (the `runtime` option, else the client's
+      // WORKFLOW_VM, resolved above) and the client's
+      // WORKFLOW_SNAPSHOT_THRESHOLD into the run's executionContext so the
       // run keeps the engine and snapshot policy it started with (the same
       // deployment can serve both VM engines). QuickJS runs always get an
       // explicit threshold (the default when unset) because the World keys
       // the per-run event limit exemption on it. Unknown values throw; see
       // vm-mode.ts.
-      const workflowVm = getWorkflowVmFromEnv();
       const snapshotThreshold = getSnapshotThresholdForStart(workflowVm);
       // The queue namespace the run's messages travel on, recorded so a World
       // that re-enqueues active runs on restart (world-local, world-postgres)
@@ -1464,9 +1525,9 @@ export async function start<TArgs extends unknown[], TResult>(
       // The start Hook's metadata, serialized and encrypted exactly as
       // `createHook({ metadata })`'s is, so the start Hook's lookups hydrate
       // it the same way.
-      if (startHook && opts.experimental_hook?.metadata !== undefined) {
+      if (startHook && startHookOptions?.metadata !== undefined) {
         startHook.metadata = (await dehydrateStepArguments(
-          opts.experimental_hook.metadata,
+          startHookOptions.metadata,
           runId,
           encryptionKey,
           globalThis,
@@ -1765,7 +1826,10 @@ export async function start<TArgs extends unknown[], TResult>(
           'accepted',
           Attribute.WorkflowRunStatus(createdRunStatus)
         );
-        return new Run<TResult>(runId, { resilientStart: false });
+        return new Run<TResult>(runId, {
+          resilientStart: false,
+          parentRunId: completionParentRunId,
+        });
       }
 
       const runCreated = createRun();
@@ -1879,7 +1943,7 @@ export async function start<TArgs extends unknown[], TResult>(
         }
         if (WorkflowStartError.is(error)) {
           runtimeLogger.warn(
-            'start({ experimental_hook }) could not confirm its candidate; retrying with the same hook token is safe',
+            'start({ hook }) could not confirm its candidate; retrying with the same hook token is safe',
             {
               workflowRunId: error.runId,
               stage: error.stage,

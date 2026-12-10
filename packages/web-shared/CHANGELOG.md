@@ -1,5 +1,55 @@
 # @workflow/web-shared
 
+## 5.6.3
+
+### Patch Changes
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+
+- [#5930](https://github.com/vercel/workflow/pull/5930) [`0e4ab31`](https://github.com/vercel/workflow/commit/0e4ab31e31e7b746c22489dcd30fa68242b4d6a3) Thanks [@gustavo-fior](https://github.com/gustavo-fior)! - Fix the clipped top border on the Resolve Hook and Wake Up Sleep buttons in the trace viewer's detail panel
+- Updated dependencies [[`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`558faa4`](https://github.com/vercel/workflow/commit/558faa47c82677d11910242173b777f13ced4b1b), [`61f0fcf`](https://github.com/vercel/workflow/commit/61f0fcf8db874ae968831c78397f93eb990978ae)]:
+  - @workflow/core@5.9.3
+
+## 5.6.2
+
+### Patch Changes
+
+- Updated dependencies [[`c37705c`](https://github.com/vercel/workflow/commit/c37705c1bbf9e6362cb80c4ef7eda135d1677871), [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f), [`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9), [`8f96aba`](https://github.com/vercel/workflow/commit/8f96abac023112d1ecb1ba9298527874ca7847c2), [`1a9fbef`](https://github.com/vercel/workflow/commit/1a9fbefacd6b1f916daba0aac4cc74745ab47bcd)]:
+  - @workflow/core@5.9.2
+  - @workflow/utils@5.2.1
+  - @workflow/world@5.4.4
+
+## 5.6.1
+
+### Patch Changes
+
+- Updated dependencies [[`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7), [`5382eb3`](https://github.com/vercel/workflow/commit/5382eb33794c83aafd5fb1131aa88558b7167cf1), [`fc05517`](https://github.com/vercel/workflow/commit/fc055173b39b86a77cab82fbf417baa63af3f09c), [`25afc6f`](https://github.com/vercel/workflow/commit/25afc6fd316f3a21fae45ad30137072ce2240e84)]:
+  - @workflow/core@5.9.1
+  - @workflow/world@5.4.3
+
+## 5.6.0
+
+### Minor Changes
+
+- [#5813](https://github.com/vercel/workflow/pull/5813) [`40d25d5`](https://github.com/vercel/workflow/commit/40d25d5d89c952c1192b5941cd0828adb41b6fd3) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Render rate limit events (`rate_created`, `rate_acquired`, `rate_failed`) as spans in the trace viewer with metadata and error details, clickable docs links in error cards, Events tab formatting, `rate_` exact-ID search, and a fix for trace zoom controls on zero-duration spans.
+
+- [#5715](https://github.com/vercel/workflow/pull/5715) [`9c9bf2a`](https://github.com/vercel/workflow/commit/9c9bf2a683d4e66be352c4abdd1f22b001f9e530) Thanks [@mitul-s](https://github.com/mitul-s)! - Add a `Modal` component that traps focus, portals to the body, and keeps keys typed inside it from reaching page shortcuts.
+
+### Patch Changes
+
+- [#5840](https://github.com/vercel/workflow/pull/5840) [`242d817`](https://github.com/vercel/workflow/commit/242d8178114741b690592f7ea59871e16b07b154) Thanks [@pranaygp](https://github.com/pranaygp)! - Right-align every value in the sidebar's Metadata and Identifiers lists: linked module paths now hug the right edge, rows without a copy button keep its space, and long values no longer push their copy button out of line.
+- Updated dependencies [[`e39b8a1`](https://github.com/vercel/workflow/commit/e39b8a1b59b060881a514a7d245f9cbc8c5e2604), [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0), [`9a57d83`](https://github.com/vercel/workflow/commit/9a57d8397fdcd8af0225882efa13d44a6cfbc1a1), [`2f9d021`](https://github.com/vercel/workflow/commit/2f9d021a29bc5af3937a219d4871170cc98b91b4), [`ea6b3f5`](https://github.com/vercel/workflow/commit/ea6b3f541e04e8bf0c7fad98202f89ddeb293caf), [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0), [`2c74120`](https://github.com/vercel/workflow/commit/2c74120ecaf1f02b4f81d18c0e96627090728d22), [`eb003f0`](https://github.com/vercel/workflow/commit/eb003f05bd3b9c7ef3904655802e5370e99e18e9), [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0)]:
+  - @workflow/core@5.9.0
+  - @workflow/utils@5.2.0
+  - @workflow/world@5.4.2
+
+## 5.5.0
+
+### Patch Changes
+
+- Updated dependencies [[`a80ddd1`](https://github.com/vercel/workflow/commit/a80ddd17a9f96b7c5628b69a9b795b2f197073d2)]:
+  - @workflow/core@5.8.2
+
 ## 5.4.0
 
 ### Minor Changes

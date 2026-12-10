@@ -9,6 +9,7 @@
 import {
   type Event,
   isHookLifecycleEventType,
+  isRateEventType,
   isStepEventType,
   isWaitEventType,
   type WorkflowRun,
@@ -17,6 +18,7 @@ import {
   type GetStepAttributes,
   getEventTimestamp,
   hookToSpan,
+  rateToSpan,
   runToSpan,
   stepToSpan,
   WORKFLOW_LIBRARY,
@@ -38,6 +40,7 @@ import type { Span } from './trace-types';
 const isRunLevelEvent = (event: Event): boolean =>
   !event.correlationId ||
   (!isWaitEventType(event.eventType) &&
+    !isRateEventType(event.eventType) &&
     !isHookLifecycleEventType(event.eventType) &&
     !isStepEventType(event.eventType));
 
@@ -73,6 +76,7 @@ export type GroupedEvents = {
   runLevelEvents: Event[];
   timerEvents: Map<string, Event[]>;
   hookEvents: Map<string, Event[]>;
+  rateEvents: Map<string, Event[]>;
 };
 
 function pushEvent(
@@ -93,6 +97,7 @@ export function groupEventsByCorrelation(events: Event[]): GroupedEvents {
   const runLevelEvents: Event[] = [];
   const timerEvents = new Map<string, Event[]>();
   const hookEvents = new Map<string, Event[]>();
+  const rateEvents = new Map<string, Event[]>();
 
   for (const event of events) {
     const correlationId = event.correlationId;
@@ -103,6 +108,11 @@ export function groupEventsByCorrelation(events: Event[]): GroupedEvents {
 
     if (isWaitEventType(event.eventType)) {
       pushEvent(timerEvents, correlationId, event);
+      continue;
+    }
+
+    if (isRateEventType(event.eventType)) {
+      pushEvent(rateEvents, correlationId, event);
       continue;
     }
 
@@ -119,7 +129,13 @@ export function groupEventsByCorrelation(events: Event[]): GroupedEvents {
     runLevelEvents.push(event);
   }
 
-  return { eventsByStepId, runLevelEvents, timerEvents, hookEvents };
+  return {
+    eventsByStepId,
+    runLevelEvents,
+    timerEvents,
+    hookEvents,
+    rateEvents,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -178,9 +194,13 @@ function buildSpans(
     .map((events) => waitToSpan(events, childMaxEnd, runMaxEnd))
     .filter((span): span is Span => span !== null);
 
+  const rateSpans = Array.from(groupedEvents.rateEvents.values())
+    .map((events) => rateToSpan(events, childMaxEnd, runMaxEnd))
+    .filter((span): span is Span => span !== null);
+
   return {
     runSpan: runToSpan(run, groupedEvents.runLevelEvents, now),
-    spans: [...stepSpans, ...hookSpans, ...waitSpans],
+    spans: [...stepSpans, ...hookSpans, ...waitSpans, ...rateSpans],
   };
 }
 

@@ -1,5 +1,51 @@
 # @workflow/nest
 
+## 5.2.3
+
+### Patch Changes
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+
+- [#5839](https://github.com/vercel/workflow/pull/5839) [`5098b84`](https://github.com/vercel/workflow/commit/5098b84153044199ce5e74feb584db550003d35a) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Recommend `@swc/core` 1.16 in `workflow-nest init`
+- Updated dependencies [[`6cc9d55`](https://github.com/vercel/workflow/commit/6cc9d55137cae1e2459e396e0c7e588bff0c64dd), [`4331190`](https://github.com/vercel/workflow/commit/4331190e50b521a1a7338f9cb55037bcebb41096), [`8237806`](https://github.com/vercel/workflow/commit/8237806a25e2639482bd23143201916e9c66a46a), [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`5098b84`](https://github.com/vercel/workflow/commit/5098b84153044199ce5e74feb584db550003d35a)]:
+  - @workflow/builders@5.2.0
+  - @workflow/swc-plugin@5.1.1
+
+## 5.2.2
+
+### Patch Changes
+
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f), [`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9), [`e41a04a`](https://github.com/vercel/workflow/commit/e41a04ac8d0cf59416baf1b46fcbb94f158fba13)]:
+  - @workflow/utils@5.2.1
+  - @workflow/builders@5.1.11
+
+## 5.2.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.10
+
+## 5.2.0
+
+### Minor Changes
+
+- [#5707](https://github.com/vercel/workflow/pull/5707) [`42b5f2e`](https://github.com/vercel/workflow/commit/42b5f2e7a93afa893a55e9663192785bd53f25ff) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - `workflow-nest init` points `.swcrc` at the SWC plugin build that matches the installed `@swc/core` (1.15 or 1.16).
+
+### Patch Changes
+
+- Updated dependencies [[`42b5f2e`](https://github.com/vercel/workflow/commit/42b5f2e7a93afa893a55e9663192785bd53f25ff), [`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0)]:
+  - @workflow/swc-plugin@5.1.0
+  - @workflow/utils@5.2.0
+  - @workflow/builders@5.1.9
+
+## 5.1.15
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.8
+
 ## 5.1.14
 
 ### Patch Changes

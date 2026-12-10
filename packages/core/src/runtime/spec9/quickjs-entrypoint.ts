@@ -26,6 +26,7 @@ import {
   WorkflowRuntimeError,
 } from '@workflow/errors';
 
+import { timerDelayMs } from '@workflow/utils';
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type CreateEventParams,
@@ -117,7 +118,9 @@ import {
   SnapshotRejectedError,
   sealSnapshot,
 } from '../quickjs-snapshot-codec.js';
+import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
+import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runBounded } from '../settle-all.js';
 import {
   getSnapshotThresholdForHandler,
@@ -143,6 +146,7 @@ import {
 import {
   type InBandWriter,
   OrchestratorSupersededError,
+  worldErrorSpanAttributes,
 } from './in-band-writer.js';
 import {
   getOrchestratorFeedPollIntervalMs,
@@ -1288,6 +1292,14 @@ async function runQuickJSDelivery(
     limit: maxEventsLimit,
     isQuickJS: true,
   });
+  maybeWarnRepeatedSteps({
+    runId,
+    workflowName,
+    events,
+    partial: existingSnapshot !== null,
+    eventCount: () => restoredEventCount + workflowEventCount,
+  });
+  maybeWarnRepeatedRetryExhaustion({ runId, workflowName, events });
 
   parentSpan?.setAttributes({
     ...Attribute.QuickJSEventsPreloaded(usePreloaded),
@@ -1646,14 +1658,21 @@ async function runQuickJSDelivery(
   // gone.
   const seenEventIds = new Set<string>();
   const seenNoopIds = new Set<string>();
+  // Events first seen after the initial log, for the repeated-step warning.
+  const fedEvents: Event[] = [];
+  let collectFedEvents = false;
   const noteSeenEvent = (event: Event): void => {
     if (!event.eventId) return;
+    if (collectFedEvents && !seenEventIds.has(event.eventId)) {
+      fedEvents.push(event);
+    }
     seenEventIds.add(event.eventId);
     if (isSealedNoopEvent(event)) seenNoopIds.add(event.eventId);
   };
   for (const e of events) {
     noteSeenEvent(e);
   }
+  collectFedEvents = true;
   // Events processed since the restored snapshot (or since run start when
   // booting fresh) — compared against snapshotThreshold at suspension
   // exit to decide whether to persist a new snapshot.
@@ -1779,6 +1798,7 @@ async function runQuickJSDelivery(
           timeoutMs: getOrchestratorReadTimeoutMs(),
           label: 'Event log read',
           runId,
+          onTimeout: (error) => params.writer?.noteWorldError(error),
         }
       );
       for (const e of response.data) {
@@ -1874,6 +1894,7 @@ async function runQuickJSDelivery(
       },
       // Ends a linger waiting on a push that will not come.
       onFeedDown: () => notifyProgress(),
+      onWorldError: (error) => writer?.noteWorldError(error),
     });
     inlineFeed.start();
     // Without a push, the poll's backoff starts over on each write of this
@@ -1885,11 +1906,21 @@ async function runQuickJSDelivery(
   };
   let progressDirty = false;
   let progressWaiter: (() => void) | undefined;
+  // The timer of the pending progress wait. A caller that stops waiting (a
+  // linger that ends, a rate slot that comes) clears it: left running, it
+  // would hold this delivery in memory until the run's next wait fell due.
+  let progressTimer: ReturnType<typeof setTimeout> | undefined;
   const notifyProgress = (): void => {
     progressDirty = true;
     const waiter = progressWaiter;
     progressWaiter = undefined;
     waiter?.();
+  };
+  /** Stops waiting for progress: drops the waiter and clears its timer. */
+  const stopWaitingForProgress = (): void => {
+    progressWaiter = undefined;
+    clearTimeout(progressTimer);
+    progressTimer = undefined;
   };
 
   // ---- Run-ahead (runtime/out-of-band-observation.ts) ----
@@ -1924,8 +1955,15 @@ async function runQuickJSDelivery(
   let runAheadFailure: unknown;
   /** Set once a speculative write was displaced; the pass restarts. */
   let runAheadDisplaced: string | undefined;
-  /** The classifications under which speculative writes are in flight. */
-  const runAheadContexts = new Set<RunAheadContext>();
+  /**
+   * The classifications under which speculative writes are in flight, each
+   * with the count of its writes still in flight. A context leaves once its
+   * last write settled, so the hazard check and the next boundary read at
+   * most the depth's worth of them, not one per boundary the delivery ever
+   * ran ahead of (each holds every step run so far, so keeping them all
+   * makes a step's cost grow with the log).
+   */
+  const runAheadContexts = new Map<RunAheadContext, number>();
   /** Steps whose `step_started` is durable (see `mayStillWriteAfterHazard`). */
   const committedStarts = new Set<string>();
   /** Inline steps whose retry moved to their own message. */
@@ -1999,6 +2037,7 @@ async function runQuickJSDelivery(
     failureStops: 0,
     hazardStops: 0,
     displaced: 0,
+    contextsMax: 0,
   };
   const recordRunAheadSpan = (): void => {
     if (runAheadDepth <= 0) return;
@@ -2010,6 +2049,7 @@ async function runQuickJSDelivery(
       'workflow.run_ahead.depth_cap_steps': runAheadStats.depthCap,
       'workflow.run_ahead.failure_stops': runAheadStats.failureStops,
       'workflow.run_ahead.hazard_stops': runAheadStats.hazardStops,
+      'workflow.run_ahead.contexts_max': runAheadStats.contextsMax,
       // Displaced speculative writes: repaired in place on the node engine,
       // a restart in place here.
       'workflow.run_ahead.repairs': runAheadStats.displaced,
@@ -2022,13 +2062,30 @@ async function runQuickJSDelivery(
       previousOnAccepted?.(event);
     };
   }
+  /**
+   * Whether only this delivery writes the events of step `id`: one it ran
+   * inline, or one a boundary with writes in flight counted as its own,
+   * until a retry moves the step to its own message. A context whose writes
+   * settled is no longer read: every step its boundary ran here is in
+   * `executedStepIds`, and one it counted as its own but never ran inline
+   * (it became a background step, say) has its events written out-of-band,
+   * which is what the hazard check reports.
+   */
+  const isSelfWrittenStep = (id: string): boolean => {
+    if (retriedInBackground.has(id)) return false;
+    if (executedStepIds.has(id)) return true;
+    for (const context of runAheadContexts.keys()) {
+      if (context.selfStepIds.has(id)) return true;
+    }
+    return false;
+  };
   /** Steps only this delivery writes the events of. */
   const selfWrittenStepIds = (): Set<string> => {
     const ids = new Set<string>();
     for (const id of executedStepIds) {
       if (!retriedInBackground.has(id)) ids.add(id);
     }
-    for (const context of runAheadContexts) {
+    for (const context of runAheadContexts.keys()) {
       for (const id of context.selfStepIds) {
         if (!retriedInBackground.has(id)) ids.add(id);
       }
@@ -2094,11 +2151,12 @@ async function runQuickJSDelivery(
     if (hazardEventIds.has(event.eventId)) return;
     const slot = eventIdToSlot(event.eventId);
     if (slot === null || slot > Math.max(...placedBySlot.keys())) return;
-    const sensitiveHookIds = new Set<string>();
-    for (const context of runAheadContexts) {
-      for (const id of context.sensitiveHookIds) sensitiveHookIds.add(id);
-    }
-    const selfStepIds = selfWrittenStepIds();
+    const contexts = [...runAheadContexts.keys()];
+    const sensitiveHookIds = {
+      has: (id: string) =>
+        contexts.some((context) => context.sensitiveHookIds.has(id)),
+    };
+    const selfStepIds = { has: isSelfWrittenStep };
     const reason = runAheadHazard(
       event,
       { sensitiveHookIds, selfStepIds },
@@ -2106,7 +2164,7 @@ async function runQuickJSDelivery(
         isOwnOrKnownEvent(below) ||
         (below.eventType.startsWith('step_') &&
           below.correlationId !== undefined &&
-          selfStepIds.has(below.correlationId))
+          isSelfWrittenStep(below.correlationId))
     );
     if (!reason) return;
     hazardEventIds.add(event.eventId);
@@ -2202,13 +2260,31 @@ async function runQuickJSDelivery(
       displaced ?? 'a speculative write was displaced'
     );
   };
-  const noteRunAheadContext = (context: RunAheadContext): void => {
-    runAheadContexts.add(context);
+  /**
+   * Records that a speculative write is in flight under `context`. Returns
+   * its release, called once the write settled (after its own commit checks
+   * ran).
+   */
+  const noteRunAheadContext = (context: RunAheadContext): (() => void) => {
+    runAheadContexts.set(context, (runAheadContexts.get(context) ?? 0) + 1);
+    runAheadStats.contextsMax = Math.max(
+      runAheadStats.contextsMax,
+      runAheadContexts.size
+    );
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (runAheadContexts.get(context) ?? 0) - 1;
+      if (left > 0) runAheadContexts.set(context, left);
+      else runAheadContexts.delete(context);
+    };
   };
   /** Tracks a speculative write until it settles. */
   const trackSpeculation = (
     events: readonly Event[],
-    commit: Promise<unknown>
+    commit: Promise<unknown>,
+    release: () => void
   ): void => {
     const placed = events.flatMap((event) => {
       const slot = eventIdToSlot(event.eventId);
@@ -2218,11 +2294,12 @@ async function runQuickJSDelivery(
     const settled = commit.then(
       () => {
         for (const slot of slots) speculationsBySlot.delete(slot);
-        if (speculationsBySlot.size === 0) runAheadContexts.clear();
+        release();
         notifyProgress();
       },
       (error: unknown) => {
         for (const slot of slots) speculationsBySlot.delete(slot);
+        release();
         if (runAheadFailure === undefined) {
           runAheadStats.failureStops++;
           recordRunAheadSpan();
@@ -2274,7 +2351,7 @@ async function runQuickJSDelivery(
     } as Event;
     if (!logView.queueSpeculative([placed])) return undefined;
     placedBySlot.set(slot, placed);
-    noteRunAheadContext(context);
+    const release = noteRunAheadContext(context);
     const commit = writer.createAhead(
       data,
       {
@@ -2305,7 +2382,7 @@ async function runQuickJSDelivery(
         confirmPlaced(committed, placed);
       }
     );
-    trackSpeculation([placed], commit);
+    trackSpeculation([placed], commit, release);
     return { event: placed };
   };
   /**
@@ -2340,7 +2417,7 @@ async function runQuickJSDelivery(
     placed.forEach((event, index) => {
       placedBySlot.set(first + index, event);
     });
-    noteRunAheadContext(context);
+    const release = noteRunAheadContext(context);
     const postSentAtMs = Date.now();
     const commit = writer.createBatchAhead(
       events.map((event) => ({
@@ -2387,7 +2464,7 @@ async function runQuickJSDelivery(
         if (refusal) throw refusal;
       }
     );
-    trackSpeculation(placed, commit);
+    trackSpeculation(placed, commit, release);
     const starts = new Map<string, CallerStart>();
     for (const { step } of creations) {
       starts.set(step.correlationId, {
@@ -2681,7 +2758,9 @@ async function runQuickJSDelivery(
             : {}),
           input,
           ...(ahead ? { started: ahead.started } : {}),
-          forceOptimisticStart: optimistic && !resume,
+          // Not while a drain is due (see the node engine's).
+          forceOptimisticStart:
+            optimistic && !resume && params.writer?.drainDue !== true,
           ...(turbo ? { runReadyBarrier: turbo.runReadyBarrier } : {}),
           ...(startAfter
             ? { startAfter: startAfter as Promise<CallerStart | undefined> }
@@ -2824,10 +2903,14 @@ async function runQuickJSDelivery(
     await new Promise<void>((resolve) => {
       progressWaiter = resolve;
       if (dueMs !== undefined) {
-        handle = setTimeout(resolve, Math.max(0, dueMs - Date.now()));
+        handle = progressTimer = setTimeout(
+          resolve,
+          timerDelayMs(dueMs - Date.now())
+        );
       }
     });
     if (handle) clearTimeout(handle);
+    if (progressTimer === handle) progressTimer = undefined;
     progressWaiter = undefined;
     progressDirty = false;
   };
@@ -3053,11 +3136,11 @@ async function runQuickJSDelivery(
         await Promise.race([
           waitForInlineProgress(pendingOperations),
           new Promise<void>((resolve) => {
-            handle = setTimeout(resolve, untilMs - Date.now());
+            handle = setTimeout(resolve, timerDelayMs(untilMs - Date.now()));
           }),
         ]);
         clearTimeout(handle);
-        progressWaiter = undefined;
+        stopWaitingForProgress();
         const waitDue = pendingOperations.some(
           (op) =>
             op.type === 'wait' &&
@@ -3111,6 +3194,19 @@ async function runQuickJSDelivery(
           maxEventsLimit
         );
       }
+      // The VM runs on in this invocation, so count the steps it was fed
+      // since the last turn (the call before the VM started saw only the
+      // initial log).
+      if (fedEvents.length > 0) {
+        maybeWarnRepeatedSteps({
+          runId,
+          workflowName,
+          events: fedEvents.splice(0),
+          partial: true,
+          eventCount: () =>
+            restoredEventCount + seenEventIds.size - seenNoopIds.size,
+        });
+      }
       // Hand off before the function's deadline, as the node engine does: a
       // turn that begins past it starts nothing more, and the next delivery
       // continues from the log. Not while an inline body is in flight: this
@@ -3128,6 +3224,30 @@ async function runQuickJSDelivery(
           inFlight: inFlightInline.size,
         });
         break;
+      }
+      // A call to the World failed since the last drain: every write queued
+      // in the writer settles, speculative ones included, before this turn
+      // decides anything, as on the node engine (`drainAfterWorldError` in
+      // delivery.ts). The turn then starts over on what they brought back.
+      if (writer?.drainDue) {
+        wfdiag('world_error_drain', {
+          iteration,
+          inFlight: inFlightInline.size,
+          speculative: speculationsBySlot.size,
+        });
+        // Not charged to the replay budget, which already stays paused while
+        // any inline body runs (see `launchInline`).
+        budget.pause();
+        try {
+          await writer.drain(settleRunAhead);
+        } finally {
+          if (inFlightInline.size === 0) budget.resume();
+        }
+        parentSpan?.setAttributes(
+          worldErrorSpanAttributes(writer.worldErrorStats)
+        );
+        await throwIfRunAheadStopped();
+        continue;
       }
       await processSettledInline();
       // A speculative write that failed or was displaced ends the pass

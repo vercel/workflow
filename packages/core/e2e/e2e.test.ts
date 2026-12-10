@@ -868,6 +868,23 @@ describe.concurrent('e2e', () => {
     expect(returnValue).toBe('B');
   });
 
+  // A `using` block whose disposer throws while the block is already
+  // throwing reaches the `catch` as a SuppressedError carrying both errors.
+  // swc 1.15.46 to 1.16.29 lowered `using` with a helper that threw a
+  // ReferenceError there instead (swc-project/swc#12531).
+  test('usingDisposalErrorWorkflow', { timeout: 60_000 }, async () => {
+    const run = await start(await e2e('usingDisposalErrorWorkflow'), []);
+    const suppressedError = {
+      name: 'SuppressedError',
+      error: 'dispose failed',
+      suppressed: 'body failed',
+    };
+    expect(await run.returnValue).toEqual({
+      inWorkflow: suppressedError,
+      inStep: suppressedError,
+    });
+  });
+
   test('promiseAnyWorkflow', { timeout: 60_000 }, async () => {
     const run = await start(await e2e('promiseAnyWorkflow'), []);
     const returnValue = await run.returnValue;
@@ -1517,6 +1534,25 @@ describe.concurrent('e2e', () => {
       // so the times share a host clock; the margin under lockstep is the
       // other way round by seconds.
       expect(chain[1].startedAt).toBeLessThan(long.endedAt - 2_000);
+    }
+  );
+
+  // `start({ runtime })` picks the engine for one run and takes precedence
+  // over the runner's WORKFLOW_VM, which each lane of the engine matrix sets.
+  // So every lane runs one case on its own engine and one on the other. The
+  // workflow reports the engine it ran on (QuickJS has no `Intl`).
+  testJsOnly.each(['node', 'quickjs'] as const)(
+    'start() runtime option: %s',
+    { timeout: 60_000 },
+    async (runtime) => {
+      const run = await start(await e2e('workflowRuntimeWorkflow'), [], {
+        runtime,
+      });
+      expect(await run.returnValue).toBe(runtime);
+
+      const world = await getWorld();
+      const row = await world.runs.get(run.runId);
+      expect(row.executionContext).toMatchObject({ workflowVm: runtime });
     }
   );
 
@@ -3117,7 +3153,7 @@ describe.concurrent('e2e', () => {
   };
 
   /**
-   * `start(workflow, args, { experimental_hook: { token } })`. The World creates the run's
+   * `start(workflow, args, { hook: { token } })`. The World creates the run's
    * start Hook (id `startHookId(runId)`) atomically with admitting it, so the
    * Hook exists, and is resumable, as soon as `start()` returns: payloads
    * resumed before the workflow calls `createHook({ token })` wait in its log
@@ -3125,7 +3161,7 @@ describe.concurrent('e2e', () => {
    * ordinary Hook lifecycle: disposing it, or the run ending without a
    * retention, frees the token.
    */
-  describe('start({ experimental_hook })', () => {
+  describe('start({ hook })', () => {
     /**
      * The World behind this lane admits start Hooks. The local, Postgres and
      * Vercel Worlds all declare the capability; a custom World without it
@@ -3144,7 +3180,7 @@ describe.concurrent('e2e', () => {
       ctx.skip();
     };
 
-    /** A start that sets `experimental_minRetention` needs Hook retention. */
+    /** A start that sets `minRetention` needs Hook retention. */
     const skipUnlessHookRetentionSupported = async (ctx: TestContext) => {
       const world = await getWorld();
       if (world.capabilities?.hookRetention?.active !== true) ctx.skip();
@@ -3268,14 +3304,14 @@ describe.concurrent('e2e', () => {
     }
 
     /**
-     * The token is free: a new `start({ experimental_hook })` is admitted as a new run,
+     * The token is free: a new `start({ hook })` is admitted as a new run,
      * which owns it and receives a resume.
      */
     async function expectAdmittedAgain(token: string, previousRunId: string) {
       const next = await startHooked(
         await e2e('startHookOwnerWorkflow'),
         [token, 1],
-        { experimental_hook: { token } }
+        { hook: { token } }
       );
       expect(next.runId).not.toBe(previousRunId);
       const hook = await resumeHook(token, { message: 'next' });
@@ -3299,7 +3335,7 @@ describe.concurrent('e2e', () => {
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
           const run = await startHooked(workflow, [token, expected], {
-            experimental_hook: { token },
+            hook: { token },
           });
           return { attempt, message, run };
         } catch (error) {
@@ -3356,7 +3392,7 @@ describe.concurrent('e2e', () => {
             [token, `${token}-gate`, 1],
             {
               world: queue.world,
-              experimental_hook: {
+              hook: {
                 token,
                 metadata: { sessionId: 'session-1' },
               },
@@ -3411,7 +3447,7 @@ describe.concurrent('e2e', () => {
         const owner = await startHooked(
           await e2e('startHookGateThenClaimWorkflow'),
           [token, gate, messages.length],
-          { experimental_hook: { token } }
+          { hook: { token } }
         );
         const hookId = startHookId(owner.runId);
         for (const message of messages) {
@@ -3453,7 +3489,7 @@ describe.concurrent('e2e', () => {
         const workflow = await e2e('startHookUnclaimedWorkflow');
 
         const owner = await startHooked(workflow, [gate, 'only-once'], {
-          experimental_hook: { token, metadata: { from: 'start' } },
+          hook: { token, metadata: { from: 'start' } },
         });
         const hookId = startHookId(owner.runId);
         // Resumed right after start(), then again while it runs.
@@ -3463,7 +3499,7 @@ describe.concurrent('e2e', () => {
         expect(await gateHook.metadata).toBeUndefined();
         await expectRefusedNaming(
           startHooked(workflow, [`${gate}-dup`, 'dup'], {
-            experimental_hook: { token },
+            hook: { token },
           }),
           owner.runId
         );
@@ -3495,7 +3531,7 @@ describe.concurrent('e2e', () => {
 
         const results = await Promise.allSettled(
           Array.from({ length: 6 }, () =>
-            startHooked(workflow, [token, 1], { experimental_hook: { token } })
+            startHooked(workflow, [token, 1], { hook: { token } })
           )
         );
 
@@ -3580,14 +3616,14 @@ describe.concurrent('e2e', () => {
         const owner = await startHooked(
           await e2e('startHookOwnerWorkflow'),
           [token, 1],
-          { experimental_hook: { token } }
+          { hook: { token } }
         );
         // A different workflow, with steps, under the same token.
         const queue = interceptQueue(world, { hold: false });
         await expectRefusedNaming(
           startHooked(await e2e('addTenWorkflow'), [1], {
             world: queue.world,
-            experimental_hook: { token },
+            hook: { token },
           }),
           owner.runId
         );
@@ -3675,7 +3711,7 @@ describe.concurrent('e2e', () => {
 
         const pending = startHooked(workflow, [token, 1], {
           world: late,
-          experimental_hook: { token },
+          hook: { token },
         });
         let refusal: unknown;
         try {
@@ -3708,7 +3744,7 @@ describe.concurrent('e2e', () => {
           // A duplicate is refused naming the candidate the queued copy
           // admitted, while the direct write is still held.
           refusal = await startHooked(workflow, [token, 1], {
-            experimental_hook: { token },
+            hook: { token },
           }).then(
             () => undefined,
             (e: unknown) => e
@@ -3746,7 +3782,7 @@ describe.concurrent('e2e', () => {
         const owner = await startHooked(
           await e2e('startHookRetainedOwnerWorkflow'),
           [token],
-          { experimental_hook: { token } }
+          { hook: { token } }
         );
         await resumeHook(token, { message: 'done' });
         expect(await owner.returnValue).toEqual({ message: 'done' });
@@ -3759,7 +3795,7 @@ describe.concurrent('e2e', () => {
     );
 
     testJsOnly(
-      'an explicit experimental_minRetention keeps the token after the run ends',
+      'an explicit minRetention keeps the token after the run ends',
       { timeout: 120_000 },
       async (ctx) => {
         await skipUnlessStartHookSupported(ctx);
@@ -3768,7 +3804,7 @@ describe.concurrent('e2e', () => {
         const workflow = await e2e('startHookRetainedOwnerWorkflow');
 
         const owner = await startHooked(workflow, [token], {
-          experimental_hook: { token, experimental_minRetention: '1h' },
+          hook: { token, minRetention: '1h' },
         });
         await resumeHook(token, { message: 'done' });
         expect(await owner.returnValue).toEqual({ message: 'done' });
@@ -3787,7 +3823,7 @@ describe.concurrent('e2e', () => {
           String(late)
         ).toBe(true);
         await expectRefusedNaming(
-          startHooked(workflow, [token], { experimental_hook: { token } }),
+          startHooked(workflow, [token], { hook: { token } }),
           owner.runId
         );
       }
@@ -3806,6 +3842,7 @@ describe.concurrent('e2e', () => {
         const owner = await startHooked(
           await e2e('startHookOwnerWorkflow'),
           [token, 1],
+          // The deprecated names, so e2e keeps covering the aliases end to end.
           { experimental_hook: { token, experimental_minRetention: '1h' } }
         );
         await resumeHook(token, { message: 'done' });
@@ -3831,7 +3868,7 @@ describe.concurrent('e2e', () => {
         const owner = await startHooked(
           await e2e('startHookReclaimWorkflow'),
           [token, gate],
-          { experimental_hook: { token } }
+          { hook: { token } }
         );
         const hookId = startHookId(owner.runId);
         await resumeHook(token, { message: 'first' });
@@ -3843,7 +3880,7 @@ describe.concurrent('e2e', () => {
         const duplicate = await startHooked(
           await e2e('startHookOwnerWorkflow'),
           [token, 1],
-          { experimental_hook: { token } }
+          { hook: { token } }
         );
         expect(duplicate.runId).not.toBe(owner.runId);
 
@@ -3884,7 +3921,7 @@ describe.concurrent('e2e', () => {
         const owner = await startHooked(
           await e2e('startHookReclaimWorkflow'),
           [token, gate],
-          { experimental_hook: { token } }
+          { hook: { token } }
         );
         const hookId = startHookId(owner.runId);
         await resumeHook(token, { message: 'first' });
@@ -3930,7 +3967,7 @@ describe.concurrent('e2e', () => {
         const owner = await startHooked(
           await e2e('startHookClaimUnreadWorkflow'),
           [token, gate],
-          { experimental_hook: { token } }
+          { hook: { token } }
         );
         const first = await resumeHook(token, { message: 'unread-1' });
         expect(first).toMatchObject({
@@ -3951,7 +3988,7 @@ describe.concurrent('e2e', () => {
     );
 
     testJsOnly(
-      'createHook() on the start token refuses options that belong on start({ experimental_hook })',
+      'createHook() on the start token refuses options that belong on start({ hook })',
       { timeout: 120_000 },
       async (ctx) => {
         await skipUnlessStartHookSupported(ctx);
@@ -3961,7 +3998,7 @@ describe.concurrent('e2e', () => {
           (['metadata', 'retention'] as const).map(async (option) => {
             const token = randomToken(`start-hook-option-${option}`);
             const run = await startHooked(workflow, [token, option], {
-              experimental_hook: { token },
+              hook: { token },
             });
             return run.returnValue.catch((e: unknown) => e);
           })
@@ -3970,7 +4007,7 @@ describe.concurrent('e2e', () => {
           expect(WorkflowRunFailedError.is(failure)).toBe(true);
           assert(WorkflowRunFailedError.is(failure));
           assert(failure.cause instanceof Error);
-          expect(failure.cause.message).toContain('{ experimental_hook }');
+          expect(failure.cause.message).toContain('{ hook }');
         }
       }
     );
@@ -3985,7 +4022,7 @@ describe.concurrent('e2e', () => {
         const owner = await startHooked(
           await e2e('startHookSecondCreateWorkflow'),
           [token],
-          { experimental_hook: { token } }
+          { hook: { token } }
         );
         const hookId = startHookId(owner.runId);
         const hook = await resumeHook(token, { message: 'to-start-hook' });
@@ -4024,7 +4061,7 @@ describe.concurrent('e2e', () => {
         const owner = await startHooked(
           await e2e('startHookClaimUnreadWorkflow'),
           [token, gate],
-          { experimental_hook: { token } }
+          { hook: { token } }
         );
         await waitForHook(gate, { runId: owner.runId });
         await resumeHook(token, { message: 'leftover' });
@@ -4044,7 +4081,7 @@ describe.concurrent('e2e', () => {
         const owner = await startHooked(
           await e2e('startHookUnclaimedWorkflow'),
           [gate, 'never'],
-          { experimental_hook: { token } }
+          { hook: { token } }
         );
         await resumeHook(token, { message: 'leftover' });
         await waitForHook(gate, { runId: owner.runId });
@@ -4094,7 +4131,7 @@ describe.concurrent('e2e', () => {
         const owner = await startHooked(
           await e2e('startHookLateClaimWorkflow'),
           [token, gate],
-          { experimental_hook: { token } }
+          { hook: { token } }
         );
         const { claimer, claimerHook } = await forceClaimUnopenedStartHook(
           owner,
@@ -4132,7 +4169,7 @@ describe.concurrent('e2e', () => {
         const owner = await startHooked(
           await e2e('startHookUnclaimedWorkflow'),
           [gate, 'unbothered'],
-          { experimental_hook: { token } }
+          { hook: { token } }
         );
         const { claimer, claimerHook } = await forceClaimUnopenedStartHook(
           owner,
@@ -4150,6 +4187,51 @@ describe.concurrent('e2e', () => {
           conflict: null,
           received: 'to-claimer',
         });
+      }
+    );
+
+    test(
+      'awaitStartHookedChildWorkflow - a parent awaits a start-Hooked child on the child-run completion hook',
+      { timeout: 120_000 },
+      async (ctx) => {
+        await skipUnlessStartHookSupported(ctx);
+        const token = randomToken('start-hooked-child');
+        const value = 21;
+        const run = await start(await e2e('awaitStartHookedChildWorkflow'), [
+          token,
+          value,
+        ]);
+        trackRun(run);
+
+        // The parent writes its safety-net sleep only once its completion
+        // hook is registered and its first status read found the child still
+        // running (the child waits on its start Hook). The child can then only
+        // be answered by its resume of that hook.
+        await waitForRunEvents(
+          run.runId,
+          (e) => e.eventType === 'wait_created',
+          {
+            timeoutMs: 60_000,
+            description: "the parent's safety-net sleep",
+          }
+        );
+        await resumeHook(token, {});
+
+        const returnValue = await run.returnValue;
+        expect(returnValue.childResult).toBe(value * 2);
+        trackRun(getRun(returnValue.childRunId));
+
+        const events = await allEvents(run.runId);
+        const hooks = completionHooks(events, run.runId);
+        expect(hooks, 'one completion hook was registered').toHaveLength(1);
+        expect(
+          events.some(
+            (e) =>
+              e.eventType === 'hook_received' &&
+              e.correlationId === hooks[0].correlationId
+          ),
+          'the child resumed the completion hook'
+        ).toBe(true);
       }
     );
   });

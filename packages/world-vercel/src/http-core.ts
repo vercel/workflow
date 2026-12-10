@@ -45,6 +45,7 @@ import {
   NODE_HTTP_HEADERS_TIMEOUT_MS,
 } from './http-client.js';
 import { QUEUE_REQUEST_DEADLINE_CODE } from './queue-request-deadline.js';
+import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
 import {
   ErrorType,
   getSpanKind,
@@ -226,7 +227,8 @@ export function describeTransportFailure(error: unknown): string | undefined {
  *   outlive the callers this deadline exists to protect, which is the failure
  *   mode described on {@link REQUEST_TIMEOUT_MS}. Paths that legitimately
  *   outlast it opt out entirely with `timeoutMs: null` rather than raising
- *   this (see the streamer and the v4 events transport).
+ *   this (see the streamer and the v4 events transport, which applies this
+ *   value to the wait for a response only, as `responseTimeoutMs`).
  *
  * Note the floor interacts with the run-status long poll: its budget is this
  * value minus the long poll's 10s of headroom, so at exactly the floor
@@ -395,7 +397,7 @@ export function inBandCounter(value: unknown): number | undefined {
  * truth for the status → error-type contract the runtime branches on:
  *
  *   - 409 with code `start-hook-conflict` → HookConflictError naming the
- *     token's owner (a refused `start({ experimental_hook })` candidate)
+ *     token's owner (a refused `start({ hook })` candidate)
  *   - 409 → EntityConflictError (start() dedupe, terminal-state transitions)
  *   - 400 with code `start-hook-admission-rejected` → WorkflowWorldError with
  *     code START_HOOK_ADMISSION_REJECTED (permanent)
@@ -757,7 +759,18 @@ export interface InstrumentedFetchOptions extends HttpClientSpanOptions {
    * disable (e.g. stream writes, which buffer arbitrarily large bodies).
    */
   timeoutMs?: number | null;
-  /** Optional caller abort signal, composed with the timeout. */
+  /**
+   * How long the request may go without a response, in ms, measured from the
+   * `fetch()` call until its response headers arrive. Unlike `timeoutMs` it
+   * stops there, so a body that keeps streaming is not bounded by it.
+   *
+   * This is the only deadline that covers a request the dispatcher has not put
+   * on a connection yet. undici's `headersTimeout` starts when the request
+   * reaches a socket (an HTTP/2 stream), so one held in a pool or client queue
+   * has no timer at all and waits until the process is stopped.
+   */
+  responseTimeoutMs?: number | null;
+  /** Optional caller abort signal, composed with the timeouts. */
   signal?: AbortSignal;
   /**
    * Retry confirmed 429 append rejections and pre-connect failures with fresh
@@ -897,6 +910,7 @@ export async function instrumentedFetch(
     dispatcher,
     peerService,
     timeoutMs = getRequestTimeoutMs(),
+    responseTimeoutMs,
     signal: callerSignal,
     retryStreamAppend = false,
     injectTraceContext = true,
@@ -931,10 +945,16 @@ export async function instrumentedFetch(
 
       const timeoutSignal =
         timeoutMs != null ? AbortSignal.timeout(timeoutMs) : undefined;
-      const signal =
-        callerSignal && timeoutSignal
-          ? AbortSignal.any([callerSignal, timeoutSignal])
-          : (callerSignal ?? timeoutSignal);
+      // Aborted by a timer rather than `AbortSignal.timeout()`, so it can be
+      // disarmed once the response arrives and leave the body unbounded.
+      const responseDeadline =
+        responseTimeoutMs != null ? new AbortController() : undefined;
+      const signals = [
+        callerSignal,
+        timeoutSignal,
+        responseDeadline?.signal,
+      ].filter((signal): signal is AbortSignal => signal !== undefined);
+      const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 
       // With no dispatcher to honor, `WORKFLOW_NODE_HTTP` takes the request
       // off undici altogether rather than leaving it on the undici behind
@@ -991,11 +1011,31 @@ export async function instrumentedFetch(
         if (retry === 0) onRequestDispatched?.();
         return pending;
       };
+      const responseTimer =
+        responseDeadline && responseTimeoutMs != null
+          ? setTimeout(() => {
+              responseDeadline.abort(
+                Object.assign(
+                  new Error(
+                    `No response within the ${responseTimeoutMs}ms response deadline`
+                  ),
+                  // `TimeoutError` takes the timeout mapping below; the code
+                  // lets the dispatcher recycler count it as a transport that
+                  // stopped delivering (see RECYCLABLE_ERROR_CODES).
+                  { name: 'TimeoutError', code: RESPONSE_DEADLINE_CODE }
+                )
+              );
+            }, responseTimeoutMs)
+          : undefined;
+      // Never hold the process open for a deadline with nothing left to abort.
+      responseTimer?.unref?.();
       try {
         response = await (retryAppend
           ? fetchStreamAppend(request, signal)
           : request());
+        clearTimeout(responseTimer);
       } catch (error) {
+        clearTimeout(responseTimer);
         const elapsed = Date.now() - start;
         // Report the raw error, before the timeout mapping below rewraps it: the
         // undici error code the caller matches on lives in this chain.
