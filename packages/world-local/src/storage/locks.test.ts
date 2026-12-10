@@ -27,6 +27,7 @@ import {
 } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { databaseFor } from '../db/index.js';
+import { createWorld } from '../index.js';
 import { createStorage } from '../storage.js';
 import { Store } from './store.js';
 
@@ -209,6 +210,22 @@ describe('locks on the Local World', () => {
     expect(waiting.eventData.retryAt!.getTime()).toBeGreaterThan(before);
     // Kept, so the creating message arms the call's backstop.
     expect(waiting.eventData.creatorMessageId).toBe('msg_1');
+  });
+
+  it('runs no lock ticks: no capability, no World.locks, no lockTick on a wait', async () => {
+    // A data directory of its own: the World writes its queue key there in
+    // the background, which would race this test's cleanup of `testDir`.
+    const worldDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wl-lock-caps-'));
+    const world = createWorld({ dataDir: worldDir });
+    expect(world.capabilities?.locks).toBe(true);
+    expect(world.capabilities?.lockTicks).toBeUndefined();
+    expect(world.locks).toBeUndefined();
+    await world.close?.();
+    const runId = await createRun();
+    committed(await inBand(runId, lockCreated()));
+    const waiting = await inBand(runId, lockCreated());
+    expect(committed(waiting).eventType).toBe('lock_created');
+    expect(waiting.lockTick).toBeUndefined();
   });
 
   it('hands a released slot to the waiters in order, and returns the handoffs', async () => {
