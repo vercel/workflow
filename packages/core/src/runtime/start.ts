@@ -77,7 +77,11 @@ import {
   CHILD_RUN_COMPLETION_VERSION,
 } from './child-run-completion.js';
 import { isChildRunCompletionHookEnabled } from './child-run-completion-notify.js';
-import { isDynamicWorkflowsEnabled } from './constants.js';
+import {
+  getSpeculativeDecisionsEnv,
+  isDynamicWorkflowsEnabled,
+  SPECULATIVE_DECISIONS_CONTEXT_KEY,
+} from './constants.js';
 import { workflowCoreVersion } from './core-copy.js';
 import {
   compileDynamicWorkflow,
@@ -96,6 +100,7 @@ import {
 import { Run } from './run.js';
 import { wakePendingStartHookHolder } from './start-hook-holder.js';
 import {
+  DEFAULT_WORKFLOW_VM,
   getSnapshotThresholdForStart,
   resolveWorkflowVmForStart,
   type WorkflowVmMode,
@@ -626,6 +631,42 @@ export interface StartOptionsBase {
   experimental_hook?: StartHookOptions;
 
   /**
+   * Lets the run keep deciding and starting steps ahead of its event writes
+   * while something else could still change what it does next: a payload for
+   * a hook it awaits, an `AbortController` it holds, a step running in
+   * another invocation, or a sleep about to end.
+   *
+   * Without it, a run in one of those situations waits for each step's
+   * events to be written before it starts the next step. With it, steps
+   * start as soon as the previous one returns. An event that arrives
+   * meanwhile is handed to the workflow after the step results it had
+   * already seen, and every replay of the run hands it over at the same
+   * point.
+   *
+   * The trade-off: a step can run for a branch the run never records, so
+   * its side effects happened without a trace in the run. That takes a step
+   * whose body started and whose events were then lost (the process was
+   * killed, the response to an event write was lost, or the event store
+   * stayed unreachable), and such an event recorded before the retry, which
+   * can then take the branch that event selects. It also happens with no
+   * failure when two invocations of the run overlap, as when a queue
+   * delivers a message again while the first invocation still runs: each
+   * can start the step of a different branch, and the run records one.
+   * Steps with `maxRetries: 0` never start before their events are written.
+   *
+   * Defaults to `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS` on the process that
+   * calls `start()`, and otherwise to that variable on the process that runs
+   * the workflow, for a run started with an engine (`runtime` or
+   * `WORKFLOW_VM`). It has an effect on the Local, Postgres and Vercel
+   * Worlds.
+   *
+   * A run started with this on keeps one engine for its whole life: the
+   * `runtime` option, else `WORKFLOW_VM` on the process that calls
+   * `start()`, else `'node'`.
+   */
+  allowSpeculativeDecisions?: boolean;
+
+  /**
    * The world to use for the workflow run creation,
    * by default the world is inferred from the environment variables.
    */
@@ -760,7 +801,8 @@ export interface StartOptionsBase {
    * keeps this engine for its whole life, whatever `WORKFLOW_VM` the
    * deployment that executes it sets. Takes precedence over `WORKFLOW_VM`
    * in the calling process. When neither is set, the run uses the workflow
-   * handler's `WORKFLOW_VM`, or `'node'`.
+   * handler's `WORKFLOW_VM`, or `'node'`; a run that allows speculative
+   * decisions records `'node'` instead, so it keeps one engine too.
    *
    * Runs on `'quickjs'` also record a snapshot threshold
    * (`WORKFLOW_SNAPSHOT_THRESHOLD` in the calling process, or the default),
@@ -1451,7 +1493,18 @@ export async function start<TArgs extends unknown[], TResult>(
       // explicit threshold (the default when unset) because the World keys
       // the per-run event limit exemption on it. Unknown values throw; see
       // vm-mode.ts.
-      const snapshotThreshold = getSnapshotThresholdForStart(workflowVm);
+      //
+      // The run's own setting for speculative decisions, or this process'
+      // environment, is stamped so the run keeps it wherever its deliveries
+      // run. A run that allows them is stamped with an engine even when
+      // nothing names one: its log replays correctly only on the engine
+      // that wrote it (see `allowsSpeculativeDecisions`).
+      const speculativeDecisions =
+        opts.allowSpeculativeDecisions ?? getSpeculativeDecisionsEnv();
+      const stampedVm =
+        workflowVm ??
+        (speculativeDecisions === true ? DEFAULT_WORKFLOW_VM : undefined);
+      const snapshotThreshold = getSnapshotThresholdForStart(stampedVm);
       // The queue namespace the run's messages travel on, recorded so a World
       // that re-enqueues active runs on restart (world-local, world-postgres)
       // sends this run back to its own namespace's consumer.
@@ -1468,7 +1521,10 @@ export async function start<TArgs extends unknown[], TResult>(
         ...(targetHookResumeInputVersion !== undefined
           ? { hookResumeInputVersion: targetHookResumeInputVersion }
           : {}),
-        ...(workflowVm ? { workflowVm } : {}),
+        ...(stampedVm ? { workflowVm: stampedVm } : {}),
+        ...(speculativeDecisions !== undefined
+          ? { [SPECULATIVE_DECISIONS_CONTEXT_KEY]: speculativeDecisions }
+          : {}),
         ...(snapshotThreshold !== undefined ? { snapshotThreshold } : {}),
         ...(opts.replayedFromRunId
           ? { replayedFromRunId: opts.replayedFromRunId }
