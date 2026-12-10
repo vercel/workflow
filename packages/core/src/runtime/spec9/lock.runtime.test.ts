@@ -390,6 +390,52 @@ describe.each(
     expect(world.lockTickSends).toEqual([]);
   }, 60_000);
 
+  // The namespace the flow route was built with is the one its trigger
+  // consumes: ticks and handoff wakes go there, whatever the env says at
+  // runtime; the env only applies to a route built without one.
+  it.each([
+    { built: 'app', env: undefined, prefix: '__app_wkf_workflow_' },
+    { built: 'app', env: 'other', prefix: '__app_wkf_workflow_' },
+    { built: undefined, env: 'fromenv', prefix: '__fromenv_wkf_workflow_' },
+    { built: undefined, env: undefined, prefix: '__wkf_workflow_' },
+  ])('sends lock ticks and handoff wakes on the route’s queue namespace (built with $built, env $env)', async ({
+    built,
+    env,
+    prefix,
+  }) => {
+    vi.stubEnv('WORKFLOW_QUEUE_NAMESPACE', env);
+    const store = new Map<string, LockKeyState>();
+    const holder = otherRun(store, 'spaced');
+    const owed: LockHandoff[] = [];
+    const { world } = await setupOrchestratorRun(
+      holdAndRelease,
+      ['spaced'],
+      {
+        runSpecVersion: SPEC_VERSION_LOCKS,
+        lockStore: store,
+        lockTicks: { untimed: true, onTick: () => owed.splice(0) },
+      },
+      engine,
+      built !== undefined ? { namespace: built } : undefined
+    );
+    await deliverNext(world);
+    expect(world.lockTickSends).toHaveLength(1);
+    // Another run waits behind this one, for the handoff of its release.
+    otherRun(store, 'spaced', 'wrun_waiter', 'waiter');
+    // A slot freed with no wake behind it: the tick hands it on.
+    owed.push(...holder.release());
+    await world.runOnClock();
+    expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+    expect(world.lockTickRuns).not.toHaveLength(0);
+    const sentTo = world.queueCalls.map((call) => call.queueName);
+    // The tick (armed and re-armed), the tick's wake of this run, and the
+    // wake its release's handoff owes the waiter.
+    expect(sentTo).toContain(`${prefix}$lock-ticks`);
+    expect(sentTo).toContain(`${prefix}workflow`);
+    expect(sentTo).toContain(`${prefix}waiter`);
+    expect(sentTo.filter((name) => !name.startsWith(prefix))).toEqual([]);
+  }, 60_000);
+
   /** The timers the runtime sent for lock calls. */
   const lockTimers = (world: { queueCalls: readonly { message: unknown }[] }) =>
     world.queueCalls.filter((call) =>
@@ -1044,6 +1090,27 @@ describe('a terminal write outside the delivery (node)', () => {
     expect(written).not.toBe('superseded');
     expect(eventsOf(world, 'run_failed')).toHaveLength(1);
     expect(wakes()).toHaveLength(1);
+  }, 60_000);
+
+  it('wakes the waiter of a max-deliveries failure on the route’s namespace', async () => {
+    vi.stubEnv('WORKFLOW_QUEUE_NAMESPACE', undefined);
+    const { world, runId } = await holdingRun('capped-spaced');
+    const { spec9Orchestrator } = await import('./delivery.js');
+    await spec9Orchestrator.writeMaxDeliveriesFailure(
+      world.asWorld(),
+      runId,
+      {
+        error: new Uint8Array(),
+        errorCode: RUN_ERROR_CODES.MAX_DELIVERIES_EXCEEDED,
+      },
+      undefined,
+      'app'
+    );
+    expect(
+      world.queueCalls.filter(
+        (c) => c.queueName === '__app_wkf_workflow_waiter'
+      )
+    ).toHaveLength(1);
   }, 60_000);
 
   it('wakes the waiter a fatal setup failure handed the slot to', async () => {

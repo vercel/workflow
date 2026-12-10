@@ -18,7 +18,23 @@ import { publishLockHandoffWakes } from './lock-wake.js';
  * deployment, instead of a backstop timer per waiting call. A tick is
  * a message on the workflow queue (`getLockTickQueueName`), so the flow route
  * runs it with no route or queue trigger of its own.
+ *
+ * Every send names the queue namespace of the flow route that sends it: the
+ * one its `workflowEntrypoint()` options name, resolved at build time, as the
+ * route's queue trigger is. So a tick goes to a topic the trigger consumes
+ * even when `WORKFLOW_QUEUE_NAMESPACE` is missing at runtime; only a caller
+ * that names none falls back to it.
  */
+
+/** Where and when a lock tick is sent. */
+export interface LockTickSendOptions {
+  /**
+   * The queue namespace of the sending flow route (`workflowEntrypoint()`'s
+   * `namespace` option). `undefined` falls back to `WORKFLOW_QUEUE_NAMESPACE`.
+   */
+  namespace?: string;
+  now?: () => number;
+}
 
 type LockTickWorld = Pick<
   World,
@@ -49,7 +65,7 @@ export function worldRunsLockTicks(
 export async function sendLockTick(
   world: LockTickWorld,
   tick: LockTickRef,
-  now: () => number = Date.now
+  { namespace, now = Date.now }: LockTickSendOptions = {}
 ): Promise<void> {
   const deploymentId = await world.getDeploymentId();
   const gridTime = lockTickGridTime(tick.at);
@@ -59,7 +75,7 @@ export async function sendLockTick(
     deploymentId,
   };
   const delayMs = gridTime - now();
-  await world.queue(getLockTickQueueName(), payload, {
+  await world.queue(getLockTickQueueName(namespace), payload, {
     deploymentId,
     idempotencyKey: lockTickMessageKeys(tick.id, gridTime).idempotencyKey,
     ...(delayMs > 0 && { delaySeconds: Math.ceil(delayMs / 1000) }),
@@ -80,11 +96,12 @@ export async function sendLockTick(
 export async function armLockTick(
   world: LockTickWorld,
   tick: LockTickRef,
-  context: { workflowRunId?: string; correlationId?: string } = {}
+  context: { workflowRunId?: string; correlationId?: string } = {},
+  namespace?: string
 ): Promise<void> {
   if (!worldRunsLockTicks(world)) return;
   try {
-    await sendLockTick(world, tick);
+    await sendLockTick(world, tick, { namespace });
   } catch (error) {
     runtimeLogger.warn(
       'Could not arm a lock tick; the delivery will be retried to arm it again',
@@ -118,12 +135,15 @@ export async function armLockTick(
  * delivers the message again. A 400, an id the World does not accept, is
  * logged and the message acknowledged: every retry would be refused the
  * same way. On a World that runs no ticks the message is acknowledged.
+ *
+ * `namespace` is the flow route's own, the one its trigger delivered this
+ * message on: the re-arm and the wakes go back to the same topics.
  */
 export async function handleLockTick(
   world: LockTickWorld & Partial<Pick<World, 'isDeploymentUnavailableError'>>,
   message: LockTickPayload,
   meta: { messageId: string },
-  now: () => number = Date.now
+  { namespace, now = Date.now }: LockTickSendOptions = {}
 ): Promise<void> {
   if (!worldRunsLockTicks(world)) {
     runtimeLogger.warn('Dropping a lock tick: this World runs no lock ticks', {
@@ -149,12 +169,17 @@ export async function handleLockTick(
     }
     throw error;
   }
-  await publishLockHandoffWakes(world as World, undefined, result.lockHandoffs);
+  await publishLockHandoffWakes(
+    world as World,
+    undefined,
+    result.lockHandoffs,
+    namespace
+  );
   if (result.next !== undefined) {
     await sendLockTick(
       world,
       { id: message.id, at: lockTickRearmAt(result.next.at, now()) },
-      now
+      { namespace, now }
     );
   }
 }

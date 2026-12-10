@@ -336,7 +336,11 @@ export function workflowEntrypoint(
             });
             return;
           }
-          await handleLockTick(worldHandlers, tick.data, metadata);
+          // The re-arm and the wakes go to this route's own namespace,
+          // resolved at build time, not to what this process's env says.
+          await handleLockTick(worldHandlers, tick.data, metadata, {
+            namespace,
+          });
           return;
         }
 
@@ -484,7 +488,8 @@ export function workflowEntrypoint(
                 error: dehydratedError,
                 errorCode: RUN_ERROR_CODES.MAX_DELIVERIES_EXCEEDED,
               },
-              requestId
+              requestId,
+              namespace
             );
             if (written === 'superseded') {
               // A refusal does not prove that another orchestrator is

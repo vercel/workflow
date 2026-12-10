@@ -174,7 +174,9 @@ export interface Orchestrator {
     world: World,
     runId: string,
     eventData: RunFailedEventRequest['eventData'],
-    requestId: string | undefined
+    requestId: string | undefined,
+    /** The flow route's queue namespace, for the lock handoff wakes. */
+    namespace?: string
   ): Promise<{ run: WorkflowRun | undefined } | 'superseded'>;
   /** Runs one delivery of the run's queue message. */
   runDelivery(delivery: WorkflowDelivery): Promise<DeliveryResult>;
@@ -431,6 +433,7 @@ export async function recordFatalRunError({
   err,
   errorCode,
   logMessage,
+  namespace,
 }: {
   world: World;
   workflowRun: WorkflowRun | undefined;
@@ -440,6 +443,8 @@ export async function recordFatalRunError({
   err: unknown;
   errorCode: RunErrorCode;
   logMessage: string;
+  /** The flow route's queue namespace, for the lock handoff wakes. */
+  namespace?: string;
 }) {
   runtimeLogger.error(logMessage, {
     workflowRunId: runId,
@@ -477,7 +482,12 @@ export async function recordFatalRunError({
     failedRun = written?.run;
     // The World reclaimed the run's lock slots on this write: wake the runs
     // it handed them to.
-    await publishLockHandoffWakes(world, runId, written?.lockHandoffs);
+    await publishLockHandoffWakes(
+      world,
+      runId,
+      written?.lockHandoffs,
+      namespace
+    );
   } catch (failErr) {
     if (EntityConflictError.is(failErr) || RunExpiredError.is(failErr)) {
       return;

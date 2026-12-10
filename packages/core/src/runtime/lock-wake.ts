@@ -71,11 +71,20 @@ export const RELEASE_AFTER_RUN_ENDED_MESSAGE =
  * A handoff to the writing run itself is not published: the caller gets
  * those correlation ids back and claims them in this delivery. A lock tick
  * (`lock-tick.ts`) writes for no run, and passes `undefined`.
+ *
+ * `namespace` is the queue namespace of the flow route that wrote: the one
+ * its `workflowEntrypoint()` options name, resolved at build time, so a
+ * process missing `WORKFLOW_QUEUE_NAMESPACE` at runtime still wakes on the
+ * topics the route's trigger consumes. The waiters' runs belong to the same
+ * app, whose namespace is the same on every deployment. Without one (a
+ * caller outside the flow route, such as `cancelRun()`),
+ * `WORKFLOW_QUEUE_NAMESPACE` applies.
  */
 export async function publishLockHandoffWakes(
   world: World,
   writerRunId: string | undefined,
-  handoffs: readonly LockHandoff[] | undefined
+  handoffs: readonly LockHandoff[] | undefined,
+  namespace?: string
 ): Promise<string[]> {
   if (!handoffs || handoffs.length === 0) return [];
   const own: string[] = [];
@@ -98,7 +107,7 @@ export async function publishLockHandoffWakes(
         await publishHookWakeWithRetry(
           () =>
             world.queue(
-              getWorkflowQueueName(handoff.workflowName as string),
+              getWorkflowQueueName(handoff.workflowName as string, namespace),
               {
                 runId: handoff.runId,
                 // Only a run at spec 11 or later can wait on a lock.

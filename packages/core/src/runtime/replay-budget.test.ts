@@ -262,12 +262,15 @@ describe('handleReplayBudgetExhausted', () => {
       requestId: 'req_test',
       attempt: 4,
       limitMs: 240_000,
+      namespace: 'app',
     });
 
+    // On the flow route's own queue namespace.
     expect(publishLockHandoffWakes).toHaveBeenCalledWith(
       world,
       'wrun_test',
-      lockHandoffs
+      lockHandoffs,
+      'app'
     );
   });
 
