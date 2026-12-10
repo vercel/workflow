@@ -1077,6 +1077,47 @@ export const client = { provider: providerName };`
     expect(output).not.toContain('jose-6');
   });
 
+  it('keeps a bare import external when only the project root can resolve it', async () => {
+    // A workspace package outside the project imports a package that only
+    // the app installs, so resolving from the importer finds nothing.
+    const appRoot = join(testRoot, 'apps', 'app');
+    const outdir = join(appRoot, 'out');
+    const stepFile = join(testRoot, 'packages', 'agent', 'src', 'step.ts');
+    writeFile(
+      join(appRoot, 'node_modules', 'app-only', 'package.json'),
+      JSON.stringify({ name: 'app-only', main: 'index.js' })
+    );
+    writeFile(
+      join(appRoot, 'node_modules', 'app-only', 'index.js'),
+      `exports.value = 'app-only-value';`
+    );
+    writeFile(
+      stepFile,
+      `import { value } from 'app-only';\nexport async function myStep() {\n  'use step';\n  return value;\n}`
+    );
+
+    const result = await esbuild.build({
+      entryPoints: [stepFile],
+      absWorkingDir: appRoot,
+      outdir,
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      write: false,
+      plugins: [
+        createSwcPlugin({
+          mode: 'step',
+          entriesToBundle: [stepFile],
+          outdir,
+        }),
+      ],
+    });
+
+    expect(result.errors).toHaveLength(0);
+    const output = result.outputFiles[0].text;
+    expect(output).toMatch(/from\s+["']app-only["']/);
+    expect(output).not.toContain('app-only-value');
+  });
 });
 
 describe('createSwcPlugin sideEffectEntries', () => {
