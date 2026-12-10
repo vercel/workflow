@@ -55,6 +55,7 @@ import { rateLimitSpecVersionMessage } from '../workflow/rate-limit-call.js';
 import { getWorkflowQueueName, queueMessage } from './helpers.js';
 import { isWorldValidationFailure } from './hook-creation.js';
 import { publishForceClaimVictimWake } from './hook-wake.js';
+import { worldRunsLockTicks } from './lock-tick.js';
 import {
   isLockRefusal,
   isReleaseAfterRunEnded,
@@ -861,6 +862,8 @@ export async function dispatchPendingOps(params: {
                 concurrency: lock.concurrency,
                 leaseTtlMs: lock.leaseTtlMs,
                 ...(creatorMessageId ? { creatorMessageId } : {}),
+                // The runtime arms the lock ticks this World names.
+                ...(worldRunsLockTicks(params.world) && { lockTicks: true }),
               },
             });
             const committed = result.event;

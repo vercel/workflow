@@ -69,11 +69,12 @@ export const RELEASE_AFTER_RUN_ENDED_MESSAGE =
  * it until then.
  *
  * A handoff to the writing run itself is not published: the caller gets
- * those correlation ids back and claims them in this delivery.
+ * those correlation ids back and claims them in this delivery. A lock tick
+ * (`lock-tick.ts`) writes for no run, and passes `undefined`.
  */
 export async function publishLockHandoffWakes(
   world: World,
-  writerRunId: string,
+  writerRunId: string | undefined,
   handoffs: readonly LockHandoff[] | undefined
 ): Promise<string[]> {
   if (!handoffs || handoffs.length === 0) return [];

@@ -22,11 +22,13 @@ import {
   eventIdToSlot,
   IN_BAND_BATCH_OUTCOME_EVENT_TYPES,
   IN_BAND_SEQ_AT_RUN_CREATION,
+  isLockTickQueueName,
   type ListEventsParams,
   type LockClosedCall,
   type LockDecision,
   type LockHandoff,
   type LockKeyState,
+  type LockTickRef,
   lockEntryId,
   lockStateEventData,
   MAX_RATE_WAIT_MS,
@@ -150,6 +152,17 @@ export interface RecordedCreate {
 export class AppendOnlyWorld {
   readonly events: Event[] = [];
   readonly creates: RecordedCreate[] = [];
+  /** The lock tick messages the runtime sent (`getLockTickQueueName()`). */
+  readonly lockTickSends: {
+    id: string;
+    deploymentId: string;
+    idempotencyKey?: string;
+    delaySeconds?: number;
+  }[] = [];
+  /** The ticks the runtime ran (`World.locks.tick`). */
+  readonly lockTickRuns: { id: string; deploymentId: string }[] = [];
+  /** The `eventData` of every `lock_created` the runtime sent. */
+  readonly lockCreatedRequests: Record<string, unknown>[] = [];
   readonly queueCalls: RecordedQueueCall[] = [];
   /** `queue` calls in flight, with {@link options.queueDelayMs}. */
   queueInFlight = 0;
@@ -349,6 +362,16 @@ export class AppendOnlyWorld {
         event: CreateEventRequest,
         index: number
       ) => { status: 409 | 503; error: string; message: string } | undefined;
+      /**
+       * Run lock ticks (`WorldCapabilities.lockTicks`): declare the
+       * capability and `World.locks`, and answer every waiting lock call
+       * (a queued `lock_created`, or a claim refused with `TooEarlyError`)
+       * with the tick `lt-<key>`, due `tickInMs` (default 5 s) after now.
+       * A send to the lock tick queue is recorded in `lockTickSends` (and
+       * then queued as usual), or refused when `failArm` is set; each tick
+       * the runtime runs is recorded in `lockTickRuns`.
+       */
+      lockTicks?: { tickInMs?: number; failArm?: boolean };
       /**
        * Refuses a rate event in a batch before deciding it, reserving
        * nothing, when this returns a refusal: as the backend answers one it
@@ -714,6 +737,16 @@ export class AppendOnlyWorld {
    * and returns its handoffs; the caller runs it only once the fence accepted
    * the write.
    */
+  /** The tick a World with `options.lockTicks` names for a waiter. */
+  lockTickFor(key: string): LockTickRef | undefined {
+    const ticks = this.options.lockTicks;
+    if (!ticks) return undefined;
+    return {
+      id: `lt-${key.replace(/[^A-Za-z0-9:_-]/g, '_')}`,
+      at: Date.now() + (ticks.tickInMs ?? 5_000),
+    };
+  }
+
   private committedLock(data: Partial<Event>): {
     event: Partial<Event>;
     decide?: () => LockHandoff[];
@@ -765,6 +798,7 @@ export class AppendOnlyWorld {
       });
     }
     if (eventType === 'lock_created') {
+      this.lockCreatedRequests.push(eventData);
       if (created) {
         throw new EntityConflictError(
           `Lock call "${correlationId}" already exists`
@@ -860,6 +894,9 @@ export class AppendOnlyWorld {
             retryAfter: Math.max(1, Math.ceil((retryAtMs - Date.now()) / 1000)),
             retryAt: new Date(retryAtMs),
             lockHandoffs: decision.handoffs,
+            ...(this.lockTickFor(call.key) && {
+              lockTick: this.lockTickFor(call.key),
+            }),
           }
         );
       }
@@ -1650,6 +1687,14 @@ export class AppendOnlyWorld {
           event: self.responseEvent(event),
           run: self.run,
           ...(lockHandoffs.length > 0 && { lockHandoffs }),
+          ...(event.eventType === 'lock_created' &&
+            self.lockTickFor(
+              (event as { eventData: { key: string } }).eventData.key
+            ) && {
+              lockTick: self.lockTickFor(
+                (event as { eventData: { key: string } }).eventData.key
+              ),
+            }),
           ...(data.eventType === 'run_started' && self.maxEvents !== undefined
             ? { maxEvents: self.maxEvents }
             : {}),
@@ -1829,6 +1874,22 @@ export class AppendOnlyWorld {
           }
         }
         const options = opts as Record<string, unknown> | undefined;
+        if (isLockTickQueueName(queueName)) {
+          if (self.options.lockTicks?.failArm) {
+            throw new Error('queue unavailable');
+          }
+          const tick = message as { id: string; deploymentId: string };
+          self.lockTickSends.push({
+            id: tick.id,
+            deploymentId: tick.deploymentId,
+            ...(options?.idempotencyKey !== undefined && {
+              idempotencyKey: options.idempotencyKey as string,
+            }),
+            ...(options?.delaySeconds !== undefined && {
+              delaySeconds: options.delaySeconds as number,
+            }),
+          });
+        }
         self.queueCalls.push({ queueName, message, opts: options });
         const messageId = `msg_${self.queueCalls.length}`;
         if (
@@ -1897,7 +1958,16 @@ export class AppendOnlyWorld {
           ? { batchOutcomeBarrier: true }
           : {}),
         ...(self.options.rateEventsInBatch ? { rateEventsInBatch: true } : {}),
+        ...(self.options.lockTicks ? { lockTicks: true } : {}),
       },
+      ...(self.options.lockTicks && {
+        locks: {
+          async tick(params: { id: string; deploymentId: string }) {
+            self.lockTickRuns.push(params);
+            return { lockHandoffs: [] };
+          },
+        },
+      }),
       async getDeploymentId() {
         return self.run?.deploymentId ?? 'dpl_test';
       },
