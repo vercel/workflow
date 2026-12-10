@@ -107,6 +107,11 @@ const HTTP_TRANSPORT_APPS = [
   'hono',
 ];
 
+// Apps whose dedicated deployment pins spec 8 runs (WORKFLOW_SPEC_VERSION=8),
+// for backwards compatibility. Every other Vercel lane runs the default,
+// spec 10. Both VMs, since each engine has its own spec 8 orchestrator.
+const SPEC8_APPS = ['nextjs-turbopack'];
+
 function project(name) {
   const found = PROJECTS.find((candidate) => candidate.name === name);
   if (!found) {
@@ -139,6 +144,12 @@ function buildMatrices() {
       include: HTTP_TRANSPORT_APPS.map((name) => ({
         app: appEntry(project(name)),
       })),
+    },
+    'vercel-spec8-matrix': {
+      include: SPEC8_APPS.flatMap((name) => {
+        const app = project(name);
+        return (app.vms ?? VMS).map((vm) => ({ app: appEntry(app), vm }));
+      }),
     },
   };
 }

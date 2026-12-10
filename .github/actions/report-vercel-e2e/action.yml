@@ -65,13 +65,14 @@ runs:
 
     - name: Upload E2E results
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: e2e-results-${{ inputs.results-name }}
         path: |
           e2e-${{ inputs.results-name }}.json
           e2e-${{ inputs.results-name }}.flaky.json
           e2e-metadata-${{ inputs.app }}-vercel.json
+          e2e-dynamic-runs-${{ inputs.app }}-vercel.json
           e2e-failures-${{ inputs.app }}-vercel.json
           e2e-infra-${{ inputs.app }}-vercel.json
           e2e-diagnostics-${{ inputs.app }}-vercel.json

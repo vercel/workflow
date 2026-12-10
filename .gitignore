@@ -23,13 +23,17 @@ target
 *.wasm
 # swc-plugin build hash
 packages/swc-plugin-workflow/build-hash.json
+# oclif command manifest, generated on pack
+packages/cli/oclif.manifest.json
 
 # SWC plugin cache
 .swc
 
-# claude local settings
+# Local agent settings and integration output
 .claude/settings.local.json
 .claude/worktrees
+.codex
+.lat-build
 
 # jj
 .jj/

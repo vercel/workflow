@@ -1,12 +1,14 @@
 {
   "name": "@workflow/next",
-  "version": "5.0.0-beta.55",
+  "version": "5.1.12",
   "description": "Next.js integration for Workflow SDK",
   "type": "commonjs",
   "main": "dist/index.js",
   "files": [
     "dist",
-    "docs/**/*"
+    "docs/**/*",
+    "!dist/**/*.test.*",
+    "!dist/**/*.d.ts.map"
   ],
   "directories": {
     "doc": "./docs"
@@ -28,7 +30,7 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
-    "test": "vitest run src",
+    "test": "vitest run --config=../../vitest.config.ts src",
     "clean": "tsc --build --clean && rm -rf dist docs",
     "prepack": "mkdir -p docs && cp ../../docs/content/docs/v5/getting-started/next.mdx ./docs/ && cp -r ../../docs/content/docs/v5/api-reference/workflow-next ./docs/api-reference",
     "postpack": "rm -rf docs"
@@ -38,15 +40,15 @@
     "@workflow/builders": "workspace:*",
     "@workflow/core": "workspace:*",
     "@workflow/swc-plugin": "workspace:*",
-    "chokidar": "4.0.3",
-    "ignore": "7.0.5",
-    "semver": "catalog:"
+    "ignore": "7.0.17",
+    "semver": "catalog:",
+    "watchpack": "2.6.4"
   },
   "devDependencies": {
     "@types/node": "catalog:",
-    "@types/semver": "7.7.1",
+    "@types/semver": "7.8.0",
     "@workflow/tsconfig": "workspace:*",
-    "next": "16.3.4",
+    "next": "16.4.6",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },

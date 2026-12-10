@@ -1,7 +1,6 @@
 import * as AlertDialogPrimitive from '@radix-ui/react-alert-dialog';
+import { buttonVariants, cn } from '@workflow/web-shared';
 import type * as React from 'react';
-import { buttonVariants } from '~/components/ui/button';
-import { cn } from '~/lib/utils';
 
 function AlertDialog({
   ...props
@@ -146,7 +145,7 @@ function AlertDialogCancel({
 }: React.ComponentProps<typeof AlertDialogPrimitive.Cancel>) {
   return (
     <AlertDialogPrimitive.Cancel
-      className={cn(buttonVariants({ variant: 'outline' }), className)}
+      className={cn(buttonVariants({ variant: 'secondary' }), className)}
       {...props}
     />
   );

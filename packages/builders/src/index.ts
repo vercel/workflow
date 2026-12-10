@@ -1,5 +1,8 @@
 export type { WorkflowManifest } from './apply-swc-transform.js';
-export { applySwcTransform } from './apply-swc-transform.js';
+export {
+  applySwcTransform,
+  getCachedDecoratorOptions,
+} from './apply-swc-transform.js';
 export { BaseBuilder } from './base-builder.js';
 export { createBuildQueue } from './build-queue.js';
 export {
@@ -22,6 +25,13 @@ export {
   createDiscoverEntriesPlugin,
   parentHasChild,
 } from './discover-entries-esbuild-plugin.js';
+export {
+  ALLOW_UNSAFE_FLOW_BUNDLE_ENV,
+  assertFlowBundleIsSandboxSafe,
+  type DynamicRequireViolation,
+  type ExternalImportViolation,
+  type FlowBundleSafetyReport,
+} from './flow-bundle-safety.js';
 export {
   clearModuleSpecifierCache,
   getImportPath,
@@ -51,6 +61,12 @@ export {
   type WorkflowTransformResult,
 } from './swc-esbuild-plugin.js';
 export {
+  SWC_PLUGIN_BUILDS,
+  type SwcPluginBuild,
+  swcPluginBuildFor,
+  swcPluginSpecifierFor,
+} from './swc-plugin-build.js';
+export {
   detectWorkflowPatterns,
   generatedWorkflowPathPattern,
   isGeneratedWorkflowFile,
@@ -59,6 +75,7 @@ export {
   useStepPattern,
   useWorkflowPattern,
   type WorkflowPatternMatch,
+  workflowSerdeComputedPropertyPattern,
   workflowSerdeImportPattern,
   workflowSerdeSymbolPattern,
 } from './transform-utils.js';

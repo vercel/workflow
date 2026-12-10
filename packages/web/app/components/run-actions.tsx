@@ -1,5 +1,6 @@
 import {
   analyzeEvents,
+  Button,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -12,7 +13,7 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
   DropdownMenu,
@@ -27,7 +28,6 @@ import {
   reenqueueRun,
   wakeUpRun,
 } from '~/lib/workflow-api-client';
-import { Button } from './ui/button';
 
 // ============================================================================
 // Shared Props and Types
@@ -44,6 +44,7 @@ export interface RunActionsBaseProps {
   runStatus: WorkflowRunStatus | undefined;
   events?: Event[];
   eventsLoading?: boolean;
+  replayDisabledReason?: string;
   callbacks?: RunActionCallbacks;
 }
 
@@ -56,6 +57,7 @@ interface UseRunActionsOptions {
   runId: string;
   runStatus: WorkflowRunStatus | undefined;
   events?: Event[];
+  replayDisabledReason?: string;
   callbacks?: RunActionCallbacks;
 }
 
@@ -64,6 +66,7 @@ function useRunActions({
   runId,
   runStatus,
   events,
+  replayDisabledReason,
   callbacks,
 }: UseRunActionsOptions) {
   const [rerunning, setRerunning] = useState(false);
@@ -75,7 +78,7 @@ function useRunActions({
   const hasPendingSleeps = eventAnalysis.hasPendingSleeps;
 
   const handleReplay = useCallback(async () => {
-    if (rerunning) return null;
+    if (rerunning || replayDisabledReason) return null;
 
     try {
       setRerunning(true);
@@ -94,7 +97,7 @@ function useRunActions({
     } finally {
       setRerunning(false);
     }
-  }, [env, runId, rerunning, callbacks]);
+  }, [env, runId, rerunning, replayDisabledReason, callbacks]);
 
   const handleReenqueue = useCallback(async () => {
     if (reenqueuing) return;
@@ -224,6 +227,7 @@ export function RunActionsDropdownItems({
   events,
   eventsLoading,
   callbacks,
+  replayDisabledReason,
   stopPropagation = false,
 }: RunActionsDropdownItemsProps) {
   const {
@@ -236,7 +240,14 @@ export function RunActionsDropdownItems({
     handleReenqueue,
     handleWakeUp,
     handleCancel,
-  } = useRunActions({ env, runId, runStatus, events, callbacks });
+  } = useRunActions({
+    env,
+    runId,
+    runStatus,
+    events,
+    replayDisabledReason,
+    callbacks,
+  });
 
   const onReplay = (e: React.MouseEvent) => {
     if (stopPropagation) e.stopPropagation();
@@ -262,10 +273,22 @@ export function RunActionsDropdownItems({
 
   return (
     <>
-      <DropdownMenuItem onClick={onReplay} disabled={rerunning}>
-        <RotateCw className="h-4 w-4 mr-2" />
-        {rerunning ? 'Replaying...' : 'Replay Run'}
-      </DropdownMenuItem>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuItem
+            onClick={onReplay}
+            disabled={rerunning || Boolean(replayDisabledReason)}
+          >
+            <RotateCw className="h-4 w-4 mr-2" />
+            {rerunning ? 'Replaying...' : 'Replay Run'}
+          </DropdownMenuItem>
+        </TooltipTrigger>
+        {replayDisabledReason ? (
+          <TooltipContent side="left" className="max-w-xs">
+            {replayDisabledReason}
+          </TooltipContent>
+        ) : null}
+      </Tooltip>
 
       {/* Re-enqueue - always shown */}
       <Tooltip>
@@ -330,6 +353,7 @@ export function RunActionsButtons({
   eventsLoading,
   loading,
   callbacks,
+  replayDisabledReason,
   onCancelClick,
   onRerunClick,
 }: RunActionsButtonsProps) {
@@ -345,12 +369,14 @@ export function RunActionsButtons({
   const canCancel = isRunActive;
 
   // Rerun button logic
-  const canRerun = !loading && !isRunActive;
-  const rerunDisabledReason = loading
-    ? 'Loading run data...'
-    : isRunActive
-      ? 'Cannot re-run while workflow is still running'
-      : '';
+  const canRerun = !loading && !isRunActive && !replayDisabledReason;
+  const rerunDisabledReason = replayDisabledReason
+    ? replayDisabledReason
+    : loading
+      ? 'Loading run data...'
+      : isRunActive
+        ? 'Cannot re-run while workflow is still running'
+        : '';
 
   // Cancel button logic
   const cancelDisabledReason =
@@ -369,12 +395,12 @@ export function RunActionsButtons({
         <TooltipTrigger asChild>
           <span>
             <Button
-              variant="outline"
-              size="sm"
+              variant="secondary"
+              size="small"
               onClick={onRerunClick}
               disabled={!canRerun}
+              prefix={<RotateCw />}
             >
-              <RotateCw className="h-4 w-4" />
               Replay
             </Button>
           </span>
@@ -397,12 +423,12 @@ export function RunActionsButtons({
         <TooltipTrigger asChild>
           <span>
             <Button
-              variant="outline"
-              size="sm"
+              variant="secondary"
+              size="small"
               onClick={onCancelClick}
               disabled={!canCancel}
+              prefix={<XCircle />}
             >
-              <XCircle className="h-4 w-4" />
               Cancel
             </Button>
           </span>
@@ -421,7 +447,12 @@ export function RunActionsButtons({
         <Tooltip>
           <TooltipTrigger asChild>
             <DropdownMenuTrigger asChild>
-              <Button variant="outline" size="sm">
+              <Button
+                variant="secondary"
+                size="small"
+                shape="square"
+                aria-label="More actions"
+              >
                 <MoreHorizontal className="h-4 w-4" />
               </Button>
             </DropdownMenuTrigger>
@@ -466,46 +497,4 @@ export function RunActionsButtons({
       </DropdownMenu>
     </>
   );
-}
-
-// ============================================================================
-// Hook for lazy loading events (alternative approach)
-// ============================================================================
-
-export function useLazyEvents(
-  fetchEvents: () => Promise<Event[]>,
-  enabled: boolean
-) {
-  const [events, setEvents] = useState<Event[] | undefined>(undefined);
-  const [loading, setLoading] = useState(false);
-  const [hasFetched, setHasFetched] = useState(false);
-
-  useEffect(() => {
-    if (!enabled || hasFetched) return;
-
-    let cancelled = false;
-    setLoading(true);
-
-    fetchEvents()
-      .then((result) => {
-        if (!cancelled) {
-          setEvents(result);
-          setHasFetched(true);
-        }
-      })
-      .catch((err) => {
-        console.error('Failed to fetch events:', err);
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [enabled, hasFetched, fetchEvents]);
-
-  return { events, loading };
 }

@@ -1,8 +1,12 @@
 export {
+  DynamicWorkflowsNotEnabledError,
   EntityConflictError,
   HookConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
+  InBandSupersededError,
   PreconditionFailedError,
+  RateLimitMaxWaitError,
   RunExpiredError,
   RunNotSupportedError,
   StepNotRegisteredError,
@@ -16,5 +20,6 @@ export {
   WorkflowRunNotCompletedError,
   WorkflowRunNotFoundError,
   WorkflowRuntimeError,
+  WorkflowStartError,
   WorkflowWorldError,
 } from '@workflow/errors';

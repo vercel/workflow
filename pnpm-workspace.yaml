@@ -7,30 +7,31 @@ packages:
 
 catalog:
   "@biomejs/biome": ^2.4.4
-  "@swc/core": 1.15.3
+  "@swc/core": 1.16.30
   "@types/json-schema": ^7.0.15
-  "@types/node": 22.19.0
-  "@vercel/functions": ^3.8.0
-  "@vercel/oidc": 3.2.0
-  "@vercel/queue": 0.5.1
-  "@vitest/coverage-v8": ^4.1.10
-  "@vitest/runner": ^4.1.10
-  ai: 6.0.116
-  enhanced-resolve: 5.19.0
-  esbuild: ^0.28.1
+  "@types/node": 22.19.21
+  "@vercel/functions": ^3.11.4
+  "@vercel/oidc": 5.0.2
+  "@vercel/queue": 0.11.1
+  "@vitest/coverage-v8": ^5.1.2
+  ai: 6.0.343
+  enhanced-resolve: 5.26.2
+  esbuild: ^0.28.2
   nitro: ^3.0.260610-beta
-  semver: 7.7.4
+  quickjs-wasi: 3.7.1
+  semver: 7.8.6
   typescript: ^6.0.3
-  ulid: ~3.0.1
-  undici: 7.29.0
-  vitest: ^4.1.10
-  zod: ~4.5.4
+  ulid: ~3.0.2
+  undici: 7.30.5
+  vitest: ^5.1.2
+  zod: ~4.6.7
 
 catalogs:
   ai-sdk-v7:
-    "@ai-sdk/react": 4.0.88
-    "@ai-sdk/workflow": 2.0.15
-    ai: 7.0.85
+    "@ai-sdk/openai": 4.0.110
+    "@ai-sdk/react": 4.0.167
+    "@ai-sdk/workflow": 2.0.95
+    ai: 7.0.163
 
 overrides:
   # `@vercel/queue` accepts any `@vercel/oidc` in the 3.x line, and 3.3+ pulls in
@@ -46,13 +47,46 @@ overrides:
   # spans were silently dropped this way while core's flowed (#2900).
   '@opentelemetry/api': 1.9.1
   rfc6902: 5.1.2
-  devalue: 5.9.2
+  # Scoped to the 5.x line on purpose: SvelteKit, Svelte and Astro depend on
+  # `devalue: ^5` and call `uneval` with string-returning replacers, which
+  # devalue 6 rejects (replacers must return a `js`-tagged fragment).
+  # `@workflow/core` pins 6.x itself and is left out of this override.
+  'devalue@^5': 5.9.4
   '@sveltejs/acorn-typescript': 1.0.10
   # postcss < 8.5.18 is vulnerable to CVE-2026-45623 and GHSA-r28c-9q8g-f849
   # (arbitrary file read / .map disclosure via attacker-controlled
   # sourceMappingURL). Forces transitive pins (e.g. next.js's postcss@8.4.31)
   # onto a patched version.
-  'postcss@<8.5.18': 8.5.22
+  'postcss@<8.5.18': 8.5.32
+  # Known vulnerabilities in these releases. Force transitive copies onto
+  # patched releases within their existing major/minor lines.
+  'undici@>=7.0.0 <7.30.5': 7.30.5
+  'zod@>=4.0.0 <4.6.6': 4.6.7
+  'vite@>=7.0.0 <7.3.8': 7.3.8
+  'vite@>=8.0.0 <8.1.7': 8.1.7
+  'vite@>=8.3.0 <8.3.7': 8.3.8
+  # Lift copies that monaco-editor and mermaid pin onto a patched release
+  # (GHSA-hrxw-jjj6-2g2j, GHSA-qm7q-q8h9-jg8q).
+  'dompurify@>=3 <3.5.1': 3.5.1
+  'ws@>=8.0.0 <8.23.0': 8.23.1
+  'cross-spawn@>=7.0.0 <7.1.0': 7.1.2
+  # `@vercel/static-config` pins `ajv` 8.6.3, which is affected by
+  # GHSA-2g4f-4pwh-qvx6 (ReDoS with `$data`).
+  'ajv@>=8.0.0 <8.18.0': 8.20.0
+  # sharp before 0.35.5 has GHSA-wq5f-xc86-pv6w (miniflare pins 0.35.4).
+  'sharp@>=0.35.0 <0.35.5': 0.35.5
+  # These packages list `@sveltejs/kit` as an optional peer for their SvelteKit
+  # entry points, which the docs site and the SWC playground never load. Two of
+  # the peer ranges stop at Kit 2, so pnpm would otherwise keep a second, older
+  # Kit in the lockfile next to the one the SvelteKit workbench uses.
+  '@vercel/analytics>@sveltejs/kit': '-'
+  '@vercel/speed-insights>@sveltejs/kit': '-'
+  '@vercel/agent-readability>@sveltejs/kit': '-'
+  # srvx 0.11.22 only honors `X-Forwarded-Proto` behind a configured
+  # `trustProxy`, which Nitro's Vercel node preset (this beta) does not pass, so
+  # `request.url` turns `http://` behind Vercel's TLS termination and webhook
+  # URLs built from it break. Keep Nitro's copy on 0.11.21 until Nitro sets it.
+  'nitro>srvx': 0.11.21
 
 savePrefix: ""
 
@@ -82,6 +116,22 @@ minimumReleaseAgeExclude:
   # packages (published in lockstep) are Vercel-published.
   - 'next'
   - '@next/*'
+  # CVE-2026-102989 (GHSA-qx66-fv34-fjm8): Vercel refuses to deploy
+  # @tanstack/react-start < 1.168.60. The fixed release train shipped on
+  # 2026-09-30; these exact versions can be dropped once they're older
+  # than the 48h gate.
+  - '@tanstack/react-router@1.170.41'
+  - '@tanstack/react-start@1.168.60'
+  - '@tanstack/react-start-client@1.168.39'
+  - '@tanstack/react-start-rsc@0.1.59'
+  - '@tanstack/react-start-server@1.167.46'
+  - '@tanstack/router-core@1.171.34'
+  - '@tanstack/router-generator@1.167.40'
+  - '@tanstack/router-plugin@1.168.42'
+  - '@tanstack/start-client-core@1.170.34'
+  - '@tanstack/start-plugin-core@1.171.49'
+  - '@tanstack/start-server-core@1.169.39'
+  - '@tanstack/start-storage-context@1.167.36'
 allowBuilds:
   '@parcel/watcher': false
   '@swc/core': false
@@ -94,3 +144,6 @@ allowBuilds:
   protobufjs: false
   sharp: false
   ssh2: false
+  # wrangler's local runtime (@workflow/world-cloudflare e2e); its install
+  # script links the platform-specific workerd binary.
+  workerd: true

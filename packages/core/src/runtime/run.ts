@@ -1,14 +1,23 @@
 import {
   RunExpiredError,
+  START_HOOK_CANDIDATE_CANCELLED,
   WorkflowRunCancelledError,
   WorkflowRunFailedError,
   WorkflowRunNotCompletedError,
   WorkflowRunNotFoundError,
+  WorkflowWorldError,
 } from '@workflow/errors';
 import { WORKFLOW_DESERIALIZE, WORKFLOW_SERIALIZE } from '@workflow/serde';
-import type { WorkflowRun, WorkflowRunStatus, World } from '@workflow/world';
+import {
+  type DeleteRunDataResult,
+  isTerminalWorkflowRunStatus,
+  SPEC_VERSION_CURRENT,
+  type WorkflowRun,
+  type WorkflowRunStatus,
+  type World,
+} from '@workflow/world';
 import { envNumber } from '@workflow/world/env-config';
-import { SPEC_VERSION_CURRENT } from '@workflow/world/spec-version';
+import { runtimeLogger } from '../logger.js';
 import {
   deriveRunPayloadKeys,
   type PayloadKey,
@@ -22,15 +31,25 @@ import {
   tagForwardedWritableTarget,
 } from '../serialization.js';
 import { getWorkflowRunStreamId } from '../util.js';
+import { afterRunCancelled } from './after-terminal-write.js';
+import { awaitChildRunCompletion } from './child-run-completion.js';
 import { getWorldLazy } from './get-world-lazy.js';
+import { specVersionForRunWrite } from './run-spec-version.js';
 import {
   type CancelRunOptions,
+  deleteRuns,
+  isSingleOrchestratorRun,
   type StopSleepOptions,
   type StopSleepResult,
+  wakeRunAfterOutOfBandWrite,
   wakeUpRun,
 } from './runs.js';
+import { transientReadRetryDelayMs } from './transient-read-retry.js';
 
 const RETURN_VALUE_POLL_INTERVAL_MS = 1_000;
+
+/** Concurrent run reads in one `Run.readFinishedRunIds` step. */
+const READ_FINISHED_CONCURRENCY = 20;
 const PAYLOAD_TERMINAL_RUN_STATUSES = new Set<WorkflowRunStatus>([
   'completed',
   'failed',
@@ -102,20 +121,14 @@ export function getReturnValueMaxLongPolls(): number {
 
 /**
  * Whether `await run.returnValue` may use the World's long poll
- * (`runs.waitForTerminalStatus`) instead of interval-polling `runs.get`.
+ * (`runs.waitForTerminalStatus`). Always `true`: the
+ * `WORKFLOW_RETURN_VALUE_LONG_POLL` kill switch is no longer read.
  *
- * Default **ON** wherever the World implements the method; a World that does
- * not is already on the interval path with nothing to switch off. Reads
- * `process.env.WORKFLOW_RETURN_VALUE_LONG_POLL` lazily; an explicit `'0'` /
- * `'false'` is the kill switch, restoring the fixed-interval poll exactly as
- * it behaved before the fast path existed.
- *
+ * @deprecated No longer read by the runtime; always returns `true`.
  * @internal
  */
 export function isReturnValueLongPollEnabled(): boolean {
-  const raw = process.env.WORKFLOW_RETURN_VALUE_LONG_POLL;
-  if (raw === undefined || raw === '') return true;
-  return !(raw === '0' || raw.toLowerCase() === 'false');
+  return true;
 }
 
 /**
@@ -193,14 +206,22 @@ export interface WorkflowRunWritableStreamOptions {
  */
 export class Run<TResult> {
   static [WORKFLOW_SERIALIZE](instance: Run<unknown>) {
-    return { runId: instance.runId, resilientStart: instance.#resilientStart };
+    return {
+      runId: instance.runId,
+      resilientStart: instance.#resilientStart,
+      ...(instance.#parentRunId ? { parentRunId: instance.#parentRunId } : {}),
+    };
   }
 
   static [WORKFLOW_DESERIALIZE](data: {
     runId: string;
     resilientStart?: boolean;
+    parentRunId?: string;
   }) {
-    return new Run(data.runId, { resilientStart: data.resilientStart });
+    return new Run(data.runId, {
+      resilientStart: data.resilientStart,
+      parentRunId: data.parentRunId,
+    });
   }
 
   /**
@@ -234,9 +255,22 @@ export class Run<TResult> {
    */
   #resilientStart = false;
 
-  constructor(runId: string, opts?: { resilientStart?: boolean }) {
+  /**
+   * The workflow run that started this run with `start()` and that this run
+   * resumes, through the child-run completion hook, when it finishes. Set only
+   * on handles returned by such a `start()`. Inside that parent workflow,
+   * `returnValue` suspends on the hook instead of polling.
+   * @internal
+   */
+  #parentRunId: string | undefined;
+
+  constructor(
+    runId: string,
+    opts?: { resilientStart?: boolean; parentRunId?: string }
+  ) {
     this.runId = runId;
     this.#resilientStart = opts?.resilientStart ?? false;
+    this.#parentRunId = opts?.parentRunId;
   }
 
   /**
@@ -249,8 +283,27 @@ export class Run<TResult> {
     if (!this.#encryptionKeyPromise) {
       this.#encryptionKeyPromise = (async () => {
         const world = await this.#lazyWorldPromise;
-        const runData = run ?? (await world.runs.get(this.runId));
-        const rawKey = await world.getEncryptionKeyForRun?.(runData);
+        // Checked before the read, not with `?.` around the call: a World
+        // without encryption has nothing to resolve, so it should not pay for
+        // a run it would discard.
+        if (!world.getEncryptionKeyForRun) return undefined;
+
+        let rawKey: Uint8Array | undefined;
+        if (run) {
+          rawKey = await world.getEncryptionKeyForRun(run);
+        } else {
+          // `getEncryptionKeyForRun` reads only the run's id and deployment,
+          // both of which survive `resolveData: 'none'`. The default ('all')
+          // maps to `remoteRefBehavior=resolve` on world-vercel, which makes
+          // the server resolve and return the run's whole input and output
+          // before a `getReadable()` caller can read its first chunk.
+          const { deploymentId } = await world.runs.get(this.runId, {
+            resolveData: 'none',
+          });
+          rawKey = await world.getEncryptionKeyForRun(this.runId, {
+            deploymentId,
+          });
+        }
         return rawKey ? await deriveRunPayloadKeys(rawKey) : undefined;
       })();
     }
@@ -273,6 +326,9 @@ export class Run<TResult> {
    * @param options - Optional settings to target specific sleep calls by correlation ID.
    *   If not provided, all pending sleep calls will be interrupted.
    * @returns A {@link StopSleepResult} object containing the number of sleep calls that were interrupted.
+   *   On a single-orchestrator run it is the number of sleep calls the run's
+   *   orchestrator was asked to complete, which is best-effort while an
+   *   orchestrator invocation of the run is live (see `wakeUpRun`).
    */
   async wakeUp(options?: StopSleepOptions): Promise<StopSleepResult> {
     'use step';
@@ -289,13 +345,89 @@ export class Run<TResult> {
   async cancel(options?: CancelRunOptions): Promise<void> {
     'use step';
     const world = await this.#lazyWorldPromise;
-    await world.events.create(this.runId, {
-      eventType: 'run_cancelled',
-      specVersion: SPEC_VERSION_CURRENT,
+    // The caller is often not the run's executor, so stamp the run's version.
+    // A run that does not exist is cancelled through the World all the same:
+    // a `start({ hook })` candidate that was admitted but never created its
+    // run (the one a `WorkflowStartError` names) is fenced by it, so it can
+    // never start. Otherwise the World answers `WorkflowRunNotFoundError`.
+    const run = await world.runs
+      .get(this.runId, { resolveData: 'none' })
+      .catch((err: unknown) => {
+        // Only a World with start Hooks can have a candidate with no run
+        // to fence; anywhere else a missing run stays a plain not-found.
+        if (
+          !WorkflowRunNotFoundError.is(err) ||
+          world.capabilities?.atomicStartHook?.active !== true
+        ) {
+          throw err;
+        }
+        return undefined;
+      });
+    const cancelled = {
+      eventType: 'run_cancelled' as const,
+      specVersion: run
+        ? specVersionForRunWrite(run.specVersion)
+        : SPEC_VERSION_CURRENT,
       ...(options?.cancelReason !== undefined
         ? { eventData: { cancelReason: options.cancelReason } }
         : {}),
-    });
+    };
+    if (!run) {
+      try {
+        await world.events.create(this.runId, cancelled);
+      } catch (err) {
+        if (
+          WorkflowWorldError.is(err) &&
+          err.code === START_HOOK_CANDIDATE_CANCELLED
+        ) {
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+    if (isSingleOrchestratorRun(run)) {
+      await world.events.create(this.runId, cancelled, { inBand: false });
+    } else {
+      await world.events.create(this.runId, cancelled);
+    }
+    await wakeRunAfterOutOfBandWrite(world, run);
+    await afterRunCancelled(world, run);
+  }
+
+  /**
+   * Deletes the stored data of the finished run: its input, output and
+   * error, its steps' and events' payloads, its hook payloads, and its
+   * stream contents, as if it had been started with
+   * `experimental_retention: 0`. This cannot be undone.
+   *
+   * Metadata is not deleted: the run stays listed, and so do its steps,
+   * events and hooks, with their IDs, names, statuses, timestamps and the
+   * run's attributes. Only their payloads go, reading back as expired.
+   *
+   * Only a finished run has its data deleted. A run that has not finished
+   * is answered `skipped` and left running: cancel it first (see
+   * {@link Run.cancel}) to delete its data now.
+   *
+   * Runs as a step. Inside a workflow, a retryable failure (or the World
+   * rate-limiting the request) throws a `RetryableError`, so the step
+   * retries; deletion is idempotent, so a retry finishes what the failed
+   * attempt left. Called outside a workflow, a `failed` result is returned
+   * as is.
+   *
+   * @returns the run's outcome: `deleted`, `already_deleted` (its data was
+   *   already gone), `skipped` (with the run's `status`), `not_created`,
+   *   `not_found`, or `failed` (with `code`, and `retryable` when retrying
+   *   can succeed).
+   * @throws if the configured World does not support deleting run data.
+   */
+  async delete(): Promise<DeleteRunDataResult> {
+    'use step';
+    const { results } = await deleteRuns(await this.#lazyWorldPromise, [
+      this.runId,
+    ]);
+    // `deleteRuns` guarantees exactly one result, for this run.
+    return results[0] as DeleteRunDataResult;
   }
 
   /**
@@ -329,12 +461,75 @@ export class Run<TResult> {
   }
 
   /**
-   * The return value of the workflow run.
-   * Polls the workflow return value until the workflow run completes.
+   * The return value of the workflow run, once it completes. Rejects with
+   * `WorkflowRunFailedError` or `WorkflowRunCancelledError` if the run fails
+   * or is cancelled.
+   *
+   * While polling, a transient World error (a timeout, a 5xx, or a 429) is
+   * retried with backoff. After 10 such errors in a row, the promise rejects
+   * with the last one.
+   *
+   * Inside the workflow that started this run, the parent suspends on a system
+   * hook the run resumes when it finishes, so waiting costs no compute and
+   * resumes as soon as the run is done. Everywhere else (host code, steps,
+   * a workflow handed another run's handle) it polls until the run finishes.
    */
   get returnValue(): Promise<TResult> {
+    return (
+      awaitChildRunCompletion(
+        this.runId,
+        this.#parentRunId,
+        () => this.readReturnValue(),
+        (runIds) => Run.readFinishedRunIds(runIds)
+      ) ?? this.readReturnValue()
+    );
+  }
+
+  /**
+   * The step behind {@link returnValue}: polls until the run is terminal.
+   * Use `returnValue` instead.
+   * @internal
+   */
+  async readReturnValue(): Promise<TResult> {
     'use step';
     return this.#pollReturnValue();
+  }
+
+  /**
+   * Which of `runIds` have finished (completed, failed, or cancelled), in one
+   * step: the batched status read behind the child-run completion hook. A run
+   * that cannot be found is reported as finished, so the caller's
+   * `returnValue` read surfaces the not-found (or retries a resilient start).
+   * @internal
+   */
+  static async readFinishedRunIds(runIds: string[]): Promise<string[]> {
+    'use step';
+    const world = await getWorldLazy();
+    const finished = new Set<string>();
+    let next = 0;
+    const worker = async () => {
+      for (
+        let runId = runIds[next++];
+        runId !== undefined;
+        runId = runIds[next++]
+      ) {
+        try {
+          const run = await world.runs.get(runId, { resolveData: 'none' });
+          if (isTerminalWorkflowRunStatus(run.status)) finished.add(runId);
+        } catch (error) {
+          if (!WorkflowRunNotFoundError.is(error)) throw error;
+          finished.add(runId);
+        }
+      }
+    };
+    await Promise.all(
+      Array.from(
+        { length: Math.min(READ_FINISHED_CONCURRENCY, runIds.length) },
+        worker
+      )
+    );
+    // Input order, so the result does not depend on read timing.
+    return runIds.filter((runId) => finished.has(runId));
   }
 
   /**
@@ -610,21 +805,28 @@ export class Run<TResult> {
     // paying up to a full interval of quantization on a run that already
     // ended. Worlds that cannot wait do not implement it (see
     // `Storage['runs'].waitForTerminalStatus`) and this stays the exact
-    // fixed-interval poll it has always been, as does an operator who
-    // throws the `WORKFLOW_RETURN_VALUE_LONG_POLL=0` kill switch.
-    const waitForTerminalStatus = isReturnValueLongPollEnabled()
-      ? world.runs.waitForTerminalStatus?.bind(world.runs)
-      : undefined;
+    // fixed-interval poll it has always been.
+    const waitForTerminalStatus = world.runs.waitForTerminalStatus?.bind(
+      world.runs
+    );
 
     // Long polls spent so far. Once the cap is reached the loop keeps waiting
     // but on the interval path, which is the strategy we know is correct; see
     // `RETURN_VALUE_MAX_LONG_POLLS`. Never a reason to stop awaiting.
     let longPolls = 0;
     const maxLongPolls = getReturnValueMaxLongPolls();
+    // Transient World errors in a row (see `transientReadRetryDelayMs`). A
+    // non-terminal read resets it, so only an unbroken run of failures ends
+    // the await.
+    let transientRetries = 0;
 
     // NOTE: when this poll runs inside a step (e.g. the step that a parent
     // workflow uses to await a child workflow's `returnValue`), it blocks
     // a queue worker slot for as long as the child run takes to finish.
+    // That includes the transient-error retries below: a World that stays
+    // down holds the slot for up to the whole backoff schedule (about three
+    // minutes at the default interval) in each attempt of the step, before
+    // the step's own retry policy sees the error.
     // Worker-based worlds like `world-postgres` must be sized to cover the
     // peak number of such polls in flight; see the `queueConcurrency`
     // default on the Postgres world and the notes in the eager-processing
@@ -636,7 +838,6 @@ export class Run<TResult> {
         // and payload refs are resolved once below, after a terminal status is
         // observed.
         const useLongPoll = waitForTerminalStatus && longPolls < maxLongPolls;
-        if (useLongPoll) longPolls++;
         const runMetadata = useLongPoll
           ? await waitForTerminalStatus(this.runId, {
               timeoutMs: getReturnValueWaitTimeoutMs(),
@@ -645,6 +846,9 @@ export class Run<TResult> {
           : await world.runs.get(this.runId, {
               resolveData: 'none',
             });
+        // Only a wait that returned counts toward the cap: one that failed
+        // with a transient error is retried as a wait.
+        if (useLongPoll) longPolls++;
 
         if (runMetadata.status === 'cancelled') {
           throw new WorkflowRunCancelledError(this.runId);
@@ -663,6 +867,7 @@ export class Run<TResult> {
         throw new WorkflowRunNotCompletedError(this.runId, runMetadata.status);
       } catch (error) {
         if (WorkflowRunNotCompletedError.is(error)) {
+          transientRetries = 0;
           // Space consecutive non-terminal observations at least one poll
           // interval apart. On the plain-poll path that is the familiar fixed
           // sleep; on the long-poll path the wait has usually already
@@ -685,6 +890,27 @@ export class Run<TResult> {
           const delay = NOT_FOUND_RETRY_DELAYS[notFoundRetries]!;
           notFoundRetries++;
           await new Promise((resolve) => setTimeout(resolve, delay));
+          continue;
+        }
+        const retryDelayMs = transientReadRetryDelayMs(
+          error,
+          transientRetries,
+          getReturnValuePollIntervalMs()
+        );
+        if (retryDelayMs !== undefined) {
+          transientRetries++;
+          runtimeLogger.warn(
+            'Transient World error while awaiting returnValue; retrying',
+            {
+              workflowRunId: this.runId,
+              attempt: transientRetries,
+              retryDelayMs,
+              errorName: error instanceof Error ? error.name : undefined,
+              errorMessage:
+                error instanceof Error ? error.message : String(error),
+            }
+          );
+          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
           continue;
         }
         throw error;

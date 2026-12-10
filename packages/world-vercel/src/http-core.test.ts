@@ -1,13 +1,28 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import {
   EntityConflictError,
+  isRunAlreadyStartedError,
+  RUN_ALREADY_STARTED_CODE,
   RunExpiredError,
+  StreamError,
   StreamExpiredError,
   ThrottleError,
   TooEarlyError,
   WorkflowWorldError,
 } from '@workflow/errors';
 import { NODE_HTTP_ENV_VAR } from '@workflow/world';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Agent } from 'undici';
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import { getDeadline } from './get-deadline.js';
 import {
   describeTransportFailure,
   errorForResponse,
@@ -15,14 +30,22 @@ import {
   getRequestTimeoutMs,
   getTransientTransportCode,
   getVercelDiagnostics,
+  type InstrumentedFetchOptions,
   instrumentedFetch,
+  logCurlRepro,
   parseRetryAfter,
   REQUEST_TIMEOUT_MS,
   resolveVercelApiToken,
 } from './http-core.js';
+import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
+import { trace } from './telemetry.js';
 
 vi.mock('@vercel/oidc', () => ({
   getVercelOidcToken: vi.fn().mockRejectedValue(new Error('no OIDC')),
+}));
+
+vi.mock('./get-deadline.js', () => ({
+  getDeadline: vi.fn(async () => undefined),
 }));
 
 describe('getRequestTimeoutMs', () => {
@@ -80,6 +103,23 @@ describe('errorForResponse', () => {
   // single source they both delegate to.
   it('maps 409 to EntityConflictError', () => {
     expect(errorForResponse(409, 'boom')).toBeInstanceOf(EntityConflictError);
+  });
+
+  it("keeps a 409's code, so a started run is told apart from a finished one", () => {
+    const started = errorForResponse(409, 'already started', {
+      code: RUN_ALREADY_STARTED_CODE,
+      url: 'https://example.test/v5/runs/wrun_1/events/run_started',
+    });
+    expect(started).toBeInstanceOf(EntityConflictError);
+    expect(isRunAlreadyStartedError(started)).toBe(true);
+    expect((started as EntityConflictError).url).toBe(
+      'https://example.test/v5/runs/wrun_1/events/run_started'
+    );
+
+    const bare = errorForResponse(409, 'conflict');
+    expect(bare).toBeInstanceOf(EntityConflictError);
+    expect((bare as EntityConflictError).code).toBeUndefined();
+    expect(isRunAlreadyStartedError(bare)).toBe(false);
   });
 
   it('maps an unstructured 410 to RunExpiredError', () => {
@@ -170,8 +210,11 @@ describe('instrumentedFetch URL validation', () => {
   it.each([
     ['TRANSPORT', { Expect: '100-continue' }, 'UND_ERR_NOT_SUPPORTED'],
     ['STREAM_ERROR', { Expect: '100-continue' }, 'UND_ERR_NOT_SUPPORTED'],
-    ['TRANSPORT', { Connection: 'invalid' }, 'UND_ERR_INVALID_ARG'],
-    ['STREAM_ERROR', { Connection: 'invalid' }, 'UND_ERR_INVALID_ARG'],
+    // Undici rejects Transfer-Encoding during dispatch on every supported
+    // Node line. (It stopped rejecting `Connection: invalid` in 7.29 / Node
+    // 24.21, which then fails at connect time instead.)
+    ['TRANSPORT', { 'Transfer-Encoding': 'chunked' }, 'UND_ERR_INVALID_ARG'],
+    ['STREAM_ERROR', { 'Transfer-Encoding': 'chunked' }, 'UND_ERR_INVALID_ARG'],
   ] as const)('preserves %s request-validation errors for %j', async (transportErrorCode, headers, code) => {
     vi.stubEnv(NODE_HTTP_ENV_VAR, '0');
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
@@ -233,6 +276,389 @@ describe('instrumentedFetch URL validation', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(onTransportOutcome).not.toHaveBeenCalled();
     expect(onRequestDispatched).not.toHaveBeenCalled();
+  });
+});
+
+describe('instrumentedFetch response deadline', () => {
+  beforeEach(() => {
+    vi.stubEnv(NODE_HTTP_ENV_VAR, '0');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  // The production case: undici's `headersTimeout` starts when a request
+  // reaches a connection, so one still queued in the pool has no timer. A pool
+  // with a single busy connection holds the second request the same way.
+  it('fails a request the dispatcher never sends', async () => {
+    const seen: string[] = [];
+    const server = createServer((req, res) => {
+      seen.push(req.url ?? '');
+      // `/held` is never answered, so it occupies the only connection.
+      if (req.url !== '/held') res.end('ok');
+    });
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const { port } = server.address() as AddressInfo;
+    const dispatcher = new Agent({ connections: 1, pipelining: 1 });
+    try {
+      const held = fetch(`http://127.0.0.1:${port}/held`, {
+        dispatcher,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- undici dispatcher type doesn't match @types/node's RequestInit
+      } as any).catch(() => undefined);
+      await vi.waitFor(() => expect(seen).toEqual(['/held']));
+
+      const outcomes: unknown[] = [];
+      const start = Date.now();
+      const rejection = await instrumentedFetch({
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/queued`,
+        headers: new Headers(),
+        peerService: 'workflow-server',
+        dispatcher,
+        timeoutMs: null,
+        responseTimeoutMs: 200,
+        transportErrorCode: 'STREAM_ERROR',
+        onTransportOutcome: (error) => outcomes.push(error),
+      }).catch((error: unknown) => error);
+
+      expect(StreamError.is(rejection)).toBe(true);
+      expect((rejection as Error).cause).toMatchObject({
+        name: 'TimeoutError',
+        code: RESPONSE_DEADLINE_CODE,
+      });
+      expect(Date.now() - start).toBeLessThan(5_000);
+      // The request never left the process, and the caller that owns the
+      // dispatcher was told the transport stopped delivering.
+      expect(seen).toEqual(['/held']);
+      expect(outcomes).toEqual([
+        expect.objectContaining({ code: RESPONSE_DEADLINE_CODE }),
+      ]);
+      await dispatcher.destroy();
+      await held;
+    } finally {
+      await dispatcher.destroy().catch(() => undefined);
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('stops at the response headers, leaving the body unbounded', async () => {
+    await trace('response deadline test setup', async () => {});
+    vi.useFakeTimers();
+    let sentSignal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      sentSignal = init?.signal ?? undefined;
+      return new Response('page');
+    });
+
+    const response = await instrumentedFetch({
+      method: 'GET',
+      url: 'https://workflow.example/events',
+      headers: new Headers(),
+      peerService: 'workflow-server',
+      dispatcher: {},
+      timeoutMs: null,
+      responseTimeoutMs: 1_000,
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(sentSignal?.aborted).toBe(false);
+    expect(await response.text()).toBe('page');
+  });
+
+  it('maps an expired deadline to the timeout world error by default', async () => {
+    await trace('response deadline test setup', async () => {});
+    vi.useFakeTimers();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          const signal = init?.signal as AbortSignal;
+          signal.addEventListener('abort', () => reject(signal.reason));
+        })
+    );
+
+    const pending = instrumentedFetch({
+      method: 'POST',
+      url: 'https://workflow.example/events',
+      headers: new Headers(),
+      peerService: 'workflow-server',
+      dispatcher: {},
+      timeoutMs: null,
+      responseTimeoutMs: 1_000,
+    }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const rejection = await pending;
+    expect(WorkflowWorldError.is(rejection)).toBe(true);
+    expect(rejection).toMatchObject({
+      code: 'TIMEOUT',
+      cause: { code: RESPONSE_DEADLINE_CODE },
+    });
+  });
+});
+
+describe('instrumentedFetch stream append retries', () => {
+  const NOW = Date.UTC(2026, 9, 7, 12);
+
+  function append(overrides: Partial<InstrumentedFetchOptions> = {}) {
+    return instrumentedFetch({
+      method: 'PUT',
+      url: 'https://workflow.example/stream/test',
+      headers: new Headers(),
+      body: new Uint8Array([0, 128, 255]),
+      dispatcher: {},
+      retryStreamAppend: true,
+      timeoutMs: null,
+      transportErrorCode: 'STREAM_ERROR',
+      ...overrides,
+    });
+  }
+
+  function rejected(retryAfter?: string, body = 'rate limited') {
+    return new Response(body, {
+      status: 429,
+      headers: retryAfter ? { 'Retry-After': retryAfter } : undefined,
+    });
+  }
+
+  beforeAll(async () => {
+    // Complete the optional telemetry import before advancing a fake clock.
+    await trace('append policy test setup', async () => {});
+  });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    vi.stubEnv('WORKFLOW_NODE_HTTP', '0');
+    vi.mocked(getDeadline).mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it.each([
+    ['seconds', '2', 2000],
+    ['date', new Date(NOW + 4000).toUTCString(), 4000],
+    ['missing', undefined, 1000],
+  ])('uses the throttle policy for %s Retry-After', async (_label, value, delay) => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(rejected(value))
+      .mockResolvedValueOnce(new Response(null, { status: 200 }));
+    vi.stubGlobal('fetch', fetch);
+    const result = append();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(delay - 1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await result).status).toBe(200);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('surfaces Retry-After beyond the wait budget without retrying early', async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(rejected('3600'))
+      .mockResolvedValueOnce(new Response(null));
+    vi.stubGlobal('fetch', fetch);
+    const outcome = append().catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(Date.now()).toBe(NOW);
+    expect(await outcome).toBeInstanceOf(ThrottleError);
+    expect(await outcome).toMatchObject({
+      message: expect.stringContaining('rate limited'),
+    });
+  });
+
+  it('stops after five retries even when throttle wait budget remains', async () => {
+    let attempts = 0;
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementation(async () => rejected('1', `rejection ${++attempts}`));
+    vi.stubGlobal('fetch', fetch);
+    const outcome = append().catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(fetch).toHaveBeenCalledTimes(6);
+    expect(Date.now() - NOW).toBe(5000);
+    expect(await outcome).toBeInstanceOf(ThrottleError);
+    expect(await outcome).toMatchObject({
+      message: expect.stringContaining('rejection 6'),
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    'ECONNREFUSED',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'UND_ERR_CONNECT_TIMEOUT',
+  ])('bounds retries for pre-connect failure %s and preserves the final cause', async (code) => {
+    const cause = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('connection failed'), { code }),
+    });
+    const fetch = vi.fn<typeof globalThis.fetch>().mockRejectedValue(cause);
+    vi.stubGlobal('fetch', fetch);
+    const outcome = append().catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(fetch).toHaveBeenCalledTimes(6);
+    expect(Date.now() - NOW).toBe(15_500);
+    expect(await outcome).toMatchObject({ code: 'STREAM_ERROR', cause });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('bounds cumulative throttle waits and preserves the final rejection body', async () => {
+    let attempts = 0;
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementation(async () =>
+        rejected('10', `rejection ${++attempts}`)
+      );
+    vi.stubGlobal('fetch', fetch);
+    const outcome = append().catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(Date.now() - NOW).toBe(30_000);
+    expect(await outcome).toBeInstanceOf(ThrottleError);
+    expect(await outcome).toMatchObject({
+      message: expect.stringContaining('rejection 4'),
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('surfaces a 429 when its wait would use the invocation deadline reserve', async () => {
+    vi.mocked(getDeadline).mockResolvedValue(new Date(NOW + 17_000));
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementation(async () => rejected('3'));
+    vi.stubGlobal('fetch', fetch);
+    const outcome = append().catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(Date.now()).toBe(NOW);
+    expect(await outcome).toBeInstanceOf(ThrottleError);
+    expect(await outcome).toMatchObject({
+      message: expect.stringContaining('rate limited'),
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    [
+      'retry error without a response',
+      Object.assign(new Error('misleading 429'), {
+        code: 'UND_ERR_REQ_RETRY',
+        statusCode: 429,
+      }),
+    ],
+    ...['ECONNRESET', 'EPIPE', 'ETIMEDOUT'].map((code) => [
+      code,
+      new TypeError('fetch failed', {
+        cause: Object.assign(new Error(code), { code }),
+      }),
+    ]),
+  ])('does not retry transport failures: %s', async (_label, cause) => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockRejectedValue(cause);
+    vi.stubGlobal('fetch', fetch);
+    const outcome = append().catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(await outcome).toBeInstanceOf(StreamError);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('stops on a transport failure after a confirmed rejection', async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(rejected('1'))
+      .mockRejectedValueOnce(new Error('response lost after retry'));
+    vi.stubGlobal('fetch', fetch);
+    const outcome = append().catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(await outcome).toBeInstanceOf(StreamError);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('can retry a confirmed rejection whose diagnostic body already failed', async () => {
+    const response = new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.error(new Error('truncated diagnostic body'));
+        },
+      }),
+      { status: 429, headers: { 'Retry-After': '1' } }
+    );
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(response)
+      .mockResolvedValueOnce(new Response(null));
+    vi.stubGlobal('fetch', fetch);
+    const result = append();
+    await vi.runAllTimersAsync();
+    expect((await result).ok).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels a retry wait when the caller aborts', async () => {
+    const controller = new AbortController();
+    const response = rejected('30');
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(response);
+    vi.stubGlobal('fetch', fetch);
+    const outcome = append({ signal: controller.signal }).catch(
+      (error: unknown) => error
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(response.bodyUsed).toBe(true);
+    const reason = new DOMException('Request cancelled', 'AbortError');
+    controller.abort(reason);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await outcome).toMatchObject({
+      code: 'STREAM_ERROR',
+      cause: reason,
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes the cache-busting header on retries but reports dispatch only once', async () => {
+    const requestTimes: (string | null)[] = [];
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementation(async (_url, options) => {
+        requestTimes.push(new Headers(options?.headers).get('X-Request-Time'));
+        return requestTimes.length === 1 ? rejected('1') : new Response(null);
+      });
+    vi.stubGlobal('fetch', fetch);
+    const onRequestDispatched = vi.fn();
+    const result = append({ onRequestDispatched });
+    await vi.runAllTimersAsync();
+    expect((await result).ok).toBe(true);
+    expect(requestTimes).toEqual([String(NOW), String(NOW + 1000)]);
+    expect(onRequestDispatched).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['no dispatcher is configured', { dispatcher: undefined }],
+    ['the method is POST', { method: 'POST' }],
+  ] as const)('does not retry when %s', async (_label, overrides) => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValue(rejected('1'));
+    vi.stubGlobal('fetch', fetch);
+    const outcome = append(overrides).catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(await outcome).toBeInstanceOf(ThrottleError);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
@@ -301,7 +727,18 @@ describe('parseRetryAfter', () => {
     expect(parseRetryAfter('30')).toBe(30);
   });
 
-  it('returns undefined for missing or non-numeric values', () => {
+  it('parses HTTP dates relative to the current time', () => {
+    const now = Date.UTC(2026, 9, 11, 12);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      expect(parseRetryAfter(new Date(now + 30_000).toUTCString())).toBe(30);
+      expect(parseRetryAfter(new Date(now - 30_000).toUTCString())).toBe(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('returns undefined for missing or invalid values', () => {
     expect(parseRetryAfter(null)).toBeUndefined();
     expect(parseRetryAfter(undefined)).toBeUndefined();
     expect(parseRetryAfter('')).toBeUndefined();
@@ -357,5 +794,39 @@ describe('resolveVercelApiToken', () => {
     process.env = { ...originalEnv };
     delete process.env.VERCEL_TOKEN;
     expect(await resolveVercelApiToken()).toBeNull();
+  });
+});
+
+describe('logCurlRepro', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('omits authorization and the private backend URL but keeps safe headers', () => {
+    vi.stubEnv('DEBUG', '1');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    logCurlRepro(
+      'GET',
+      'https://api.vercel.com/workflow/events',
+      new Headers({
+        Authorization: 'Bearer test-token',
+        'X-Vercel-Workflow-Api-Url': 'https://private-backend.invalid',
+        'content-type': 'application/json',
+      })
+    );
+    const output = JSON.stringify(log.mock.calls);
+    expect(output).toContain('curl -X GET');
+    expect(output).toContain('content-type: application/json');
+    expect(output).not.toContain('test-token');
+    expect(output).not.toContain('private-backend.invalid');
+    expect(output).not.toContain('x-vercel-workflow-api-url');
+  });
+
+  it('does not log without DEBUG', () => {
+    vi.stubEnv('DEBUG', '');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    logCurlRepro('GET', 'https://example.invalid', new Headers());
+    expect(log).not.toHaveBeenCalled();
   });
 });

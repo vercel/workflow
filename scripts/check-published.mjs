@@ -19,14 +19,14 @@
  * so a gap keeps failing the job until it is closed.
  *
  * Manifests are read from the commit (`git show HEAD:...`), never from the
- * working tree. When changesets are pending, the Release job's changesets step
- * takes its *version* branch: `pnpm ci:version` rewrites every package.json in
- * the runner's working tree to the next version and opens the "Version
- * Packages" PR without publishing anything. A working-tree read then asks npm
- * for a version that is not supposed to exist yet, burns the whole retry budget
- * and reports a healthy release as broken -- on every push between a version
- * bump being proposed and its release PR merging. Reading the commit keeps the
- * check honest in that window: it still verifies the versions this commit
+ * working tree. When changesets are pending, the Release job's version step
+ * runs `pnpm ci:version`, which rewrites every package.json in the runner's
+ * working tree to the next version and opens the "Version Packages" PR. A
+ * working-tree read after it asks npm for a version that is not supposed to
+ * exist yet, burns the whole retry budget and reports a healthy release as
+ * broken -- on every push between a version bump being proposed and its release
+ * PR merging. The job runs that step last, but reading the commit keeps the
+ * check honest whatever the order: it still verifies the versions this commit
  * actually claims, so a genuine half-shipped release stays red.
  *
  * npm does not commit a publish synchronously: `pnpm publish` exits 0 once the
@@ -43,7 +43,20 @@
  * A gap that outlives the budget is real and needs a person. 5.0.0-beta.48 left
  * `@workflow/web` staged for about a day, which no retry budget can wait out.
  *
+ * `--packages-exist` checks something narrower, for pull requests: that every
+ * publishable package already exists on npm, in any version. The Release job
+ * publishes with npm trusted publishing (OIDC, no token), and npm only accepts
+ * a trusted publish for a package that already exists and has this repository
+ * configured as its trusted publisher. A new public package therefore fails
+ * with E404 on its first publish, and `changeset publish` then skips every
+ * package that depends on one in its batch or a later one: the 5.6.0 release
+ * shipped `@workflow/core` without `workflow` because a new package was public
+ * before it existed on npm. A maintainer has to publish the first version by
+ * hand and configure the trusted publisher; until then the package must stay
+ * `"private": true`.
+ *
  * Usage: node scripts/check-published.mjs [--tag <dist-tag>] [--ref <git-ref>]
+ *        node scripts/check-published.mjs --packages-exist [--ref <git-ref>]
  */
 
 import { execFileSync } from 'node:child_process';
@@ -90,7 +103,16 @@ function distTagForBranch() {
   const explicit = argValue('--tag');
   if (explicit) return explicit;
   const pre = readJsonAtRef('.changeset/pre.json');
-  if (pre?.mode === 'pre' && pre.tag) return pre.tag;
+  // `pre.json` existing at all means the versions on this commit are still
+  // pre-release versions carrying its tag -- in `exit` mode just as much as in
+  // `pre` mode. Exiting pre mode does not bump anything: the manifests stay at
+  // 5.0.0-beta.N, published under `beta`, until the "Version Packages" PR runs
+  // `changeset version`, which writes the GA versions and deletes `pre.json` in
+  // the same commit. Reading `latest` in exit mode therefore asserts that
+  // `latest` points at a beta, which it does not, and fails every push to the
+  // branch for the whole window between the `pre exit` merge and the GA
+  // publish -- burning the full retry budget each time.
+  if (pre?.tag) return pre.tag;
   return 'latest';
 }
 
@@ -154,6 +176,33 @@ async function check(pkg, tag) {
   const visible = Object.hasOwn(versions, pkg.version);
   const tagged = distTags[tag] === pkg.version;
   return { ...pkg, visible, tagged, actualTag: distTags[tag] };
+}
+
+if (process.argv.includes('--packages-exist')) {
+  const packages = publishablePackages();
+  const results = await Promise.all(
+    packages.map(async (pkg) => {
+      const { versions } = await registryState(pkg.name);
+      return { ...pkg, exists: Object.keys(versions).length > 0 };
+    })
+  );
+  const absent = results.filter((r) => !r.exists);
+  if (absent.length === 0) {
+    console.log(
+      `✓ all ${results.length} publishable packages already exist on npm.`
+    );
+    process.exit(0);
+  }
+  console.error('✗ These public packages have never been published to npm:');
+  for (const r of absent) console.error(`    ${r.name}`);
+  console.error(
+    '\n  The Release job publishes with npm trusted publishing, which cannot\n' +
+      '  create a package: its first publish fails with E404 and holds back the\n' +
+      '  packages published after it. Keep the package `"private": true` until a\n' +
+      '  maintainer has published its first version by hand and added\n' +
+      '  vercel/workflow (release.yml) as its trusted publisher on npmjs.com.'
+  );
+  process.exit(1);
 }
 
 const tag = distTagForBranch();

@@ -1,4 +1,5 @@
 import {
+  Button,
   HookResolveModalWrapper,
   ResolveHookDropdownItem,
   Tooltip,
@@ -16,7 +17,6 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Alert, AlertDescription, AlertTitle } from '~/components/ui/alert';
-import { Button } from '~/components/ui/button';
 import { Card, CardContent } from '~/components/ui/card';
 import { DocsLink } from '~/components/ui/docs-link';
 import {
@@ -260,12 +260,12 @@ export function HooksTable({
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
-                variant="outline"
-                size="sm"
+                variant="secondary"
+                size="small"
                 onClick={onRefresh}
-                disabled={loading}
+                loading={loading}
+                prefix={<RefreshCw />}
               >
-                <RefreshCw className={loading ? 'animate-spin' : ''} />
                 Refresh
               </Button>
             </TooltipTrigger>
@@ -352,9 +352,10 @@ export function HooksTable({
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
                             <Button
-                              variant="ghost"
-                              size="icon"
-                              className="h-8 w-8"
+                              variant="tertiary"
+                              size="small"
+                              shape="square"
+                              aria-label="Hook actions"
                               onClick={(e) => e.stopPropagation()}
                             >
                               <MoreHorizontal className="h-4 w-4" />
@@ -385,22 +386,22 @@ export function HooksTable({
             <div className="text-sm text-muted-foreground">{pageInfo}</div>
             <div className="flex gap-2 items-center">
               <Button
-                variant="outline"
-                size="sm"
+                variant="secondary"
+                size="small"
                 onClick={previousPage}
                 disabled={!hasPreviousPage}
+                prefix={<ChevronLeft />}
               >
-                <ChevronLeft />
                 Previous
               </Button>
               <Button
-                variant="outline"
-                size="sm"
+                variant="secondary"
+                size="small"
                 onClick={nextPage}
                 disabled={!hasNextPage}
+                suffix={<ChevronRight />}
               >
                 Next
-                <ChevronRight />
               </Button>
             </div>
           </div>

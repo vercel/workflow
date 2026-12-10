@@ -1,15 +1,20 @@
 import { runInContext } from 'node:vm';
 import type { WorkflowRuntimeError } from '@workflow/errors';
 import {
+  EncryptionKeyLookupError,
   FatalError,
   HookConflictError,
+  RateLimitMaxWaitError,
   RetryableError,
   RUN_ERROR_CODES,
   RuntimeDecryptionError,
+  SerializationError,
   StreamError,
+  WorkflowStartError,
   WorkflowWorldError,
 } from '@workflow/errors';
 import { WORKFLOW_DESERIALIZE, WORKFLOW_SERIALIZE } from '@workflow/serde';
+import { stringify } from 'devalue';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { registerSerializationClass } from './class-serialization.js';
 import { decrypt, encrypt, importKey } from './encryption.js';
@@ -17,6 +22,7 @@ import {
   drainFlushableSnapshot,
   type FlushableStreamState,
 } from './flushable-stream.js';
+import { runtimeLogger } from './logger.js';
 import { getStepFunction, registerStepFunction } from './private.js';
 import { bytesToBase64, deriveRunKeyPair } from './sealed-box.js';
 import {
@@ -27,17 +33,20 @@ import {
 import {
   cancelAbortReaders,
   decodeFormatPrefix,
+  dehydrateDynamicWorkflowCode,
   dehydrateRunError,
   dehydrateStepArguments,
   dehydrateStepError,
   dehydrateStepReturnValue,
   dehydrateWorkflowArguments,
   dehydrateWorkflowReturnValue,
+  encodeWithFormatPrefix,
   getCommonRevivers,
   getDeserializeStream,
   getSerializeStream,
   getStreamType,
   getWorkflowReducers,
+  hydrateDynamicWorkflowCode,
   hydrateRunError,
   hydrateStepArguments,
   hydrateStepError,
@@ -183,6 +192,23 @@ describe('workflow arguments', () => {
 
     expect(runInContext('val instanceof Date', context)).toBe(true);
     expect(hydrated.getTime()).toEqual(date.getTime());
+  });
+
+  it('should round-trip strings with unpaired surrogates', async () => {
+    const value = ['a\ud800b', 'c\udfffd', '😀'];
+    const serialized = await dehydrateWorkflowArguments(
+      value,
+      mockRunId,
+      noEncryptionKey,
+      []
+    );
+    const hydrated = await hydrateWorkflowArguments(
+      serialized,
+      mockRunId,
+      noEncryptionKey,
+      vmGlobalThis
+    );
+    expect(hydrated).toEqual(value);
   });
 
   it('should work with invalid Date', async () => {
@@ -1006,8 +1032,14 @@ describe('workflow arguments', () => {
       await writer.close();
       await Promise.all(ops);
 
-      expect(runsGet).toHaveBeenCalledWith('wrun_parent');
-      expect(getEncryptionKeyForRun).toHaveBeenCalledWith(parentRun);
+      // Metadata only: the lookup needs the owner's deploymentId, not its
+      // payloads (#4645).
+      expect(runsGet).toHaveBeenCalledWith('wrun_parent', {
+        resolveData: 'none',
+      });
+      expect(getEncryptionKeyForRun).toHaveBeenCalledWith('wrun_parent', {
+        deploymentId: parentRun.deploymentId,
+      });
     } finally {
       vi.mocked(getWorldLazy).mockImplementation(() => makeMockWorld() as any);
     }
@@ -1150,10 +1182,11 @@ describe('workflow arguments', () => {
 
         const writer = hydrated.getWriter();
         // `write()` early-acks, so the failure lands on `closed` — catchable,
-        // with the world error preserved as the cause.
+        // as the world error itself so its retry semantics survive.
         await writer.write('payload').catch(() => {});
         await expect(writer.closed).rejects.toMatchObject({
-          cause: { code: 'TIMEOUT' },
+          name: 'WorkflowWorldError',
+          code: 'TIMEOUT',
         });
         expect(runsGet).toHaveBeenCalledTimes(1);
 
@@ -2743,6 +2776,256 @@ describe('step return value', () => {
   });
 });
 
+describe('DataView serialization', () => {
+  /**
+   * A step that returns a `DataView` must persist the bytes that view spans
+   * and nothing else.
+   *
+   * Left to devalue's built-in `DataView` encoding, the payload is the whole
+   * backing `ArrayBuffer` plus the view's offset and length. Node hands out
+   * small `Buffer`s as windows onto a shared 8 KiB pool, so "the whole
+   * backing buffer" for a `DataView` over a `Buffer.allocUnsafe(n)` is a
+   * slab of unrelated prior allocations — and a step return is written to
+   * the run's event log, where it outlives the process that leaked it.
+   */
+  it('writes only the viewed bytes of a pooled DataView to a step return', async () => {
+    // A neighbour in the pool, allocated first so the pool offset the view
+    // lands on sits after it. `Buffer.allocUnsafe` does not zero what it
+    // hands back, so these bytes are exactly the kind of residue that must
+    // not reach the event log.
+    const neighbour = Buffer.allocUnsafe(256);
+    neighbour.fill('SECRET-POOL-RESIDUE-');
+
+    const viewed = Buffer.allocUnsafe(4);
+    viewed.set([1, 2, 3, 4]);
+    const dataView = new DataView(
+      viewed.buffer,
+      viewed.byteOffset,
+      viewed.byteLength
+    );
+
+    // Precondition: this really is a pooled view, not a standalone buffer.
+    // Without it a passing assertion below would prove nothing.
+    expect(dataView.buffer.byteLength).toBeGreaterThan(dataView.byteLength);
+
+    const serialized = (await dehydrateStepReturnValue(
+      dataView,
+      mockRunId,
+      noEncryptionKey,
+      []
+    )) as Uint8Array;
+
+    const wire = new TextDecoder().decode(serialized);
+    expect(wire).not.toContain('ArrayBuffer');
+    // Every byte of the payload is accounted for by the four viewed bytes:
+    // base64 of the pool would be several KiB of it.
+    expect(wire).toBe('devl[["DataViewBytes",1],"AQIDBA=="]');
+
+    const hydrated = (await hydrateStepReturnValue(
+      serialized,
+      mockRunId,
+      noEncryptionKey
+    )) as DataView;
+
+    expect(hydrated).toBeInstanceOf(DataView);
+    expect(hydrated.byteOffset).toBe(0);
+    expect(hydrated.byteLength).toBe(4);
+    expect(hydrated.buffer.byteLength).toBe(4);
+    expect([...new Uint8Array(hydrated.buffer)]).toEqual([1, 2, 3, 4]);
+  });
+
+  it('writes only the viewed window of a subview onto a larger buffer', async () => {
+    const backing = new Uint8Array(64);
+    for (let i = 0; i < backing.length; i++) backing[i] = i;
+    const dataView = new DataView(backing.buffer, 8, 4);
+
+    const serialized = (await dehydrateStepReturnValue(
+      dataView,
+      mockRunId,
+      noEncryptionKey,
+      []
+    )) as Uint8Array;
+
+    const hydrated = (await hydrateStepReturnValue(
+      serialized,
+      mockRunId,
+      noEncryptionKey
+    )) as DataView;
+
+    expect([...new Uint8Array(hydrated.buffer)]).toEqual([8, 9, 10, 11]);
+    expect(hydrated.getUint8(0)).toBe(8);
+    expect(hydrated.getUint8(3)).toBe(11);
+  });
+
+  it('round-trips a zero-length DataView', async () => {
+    const serialized = await dehydrateStepReturnValue(
+      new DataView(new ArrayBuffer(8), 4, 0),
+      mockRunId,
+      noEncryptionKey,
+      []
+    );
+
+    const hydrated = (await hydrateStepReturnValue(
+      serialized,
+      mockRunId,
+      noEncryptionKey
+    )) as DataView;
+
+    expect(hydrated).toBeInstanceOf(DataView);
+    expect(hydrated.byteLength).toBe(0);
+    expect(hydrated.buffer.byteLength).toBe(0);
+  });
+
+  it('revives into the workflow VM realm', async () => {
+    const { globalThis: vmGlobalThis, context } = createContext({
+      seed: 'test',
+      fixedTimestamp: 1714857600000,
+    });
+
+    const serialized = await dehydrateStepReturnValue(
+      new DataView(new Uint8Array([9, 8, 7]).buffer),
+      mockRunId,
+      noEncryptionKey,
+      []
+    );
+
+    vmGlobalThis.val = await hydrateStepReturnValue(
+      serialized,
+      mockRunId,
+      noEncryptionKey,
+      vmGlobalThis
+    );
+
+    expect(runInContext('val instanceof DataView', context)).toBe(true);
+    expect(runInContext('val.byteLength', context)).toBe(3);
+    expect(runInContext('val.getUint8(0)', context)).toBe(9);
+  });
+
+  it('revives a pre-existing DataView payload with its bounds', async () => {
+    // devalue's built-in encoding: a reference to the whole backing
+    // ArrayBuffer, with the subview bounds alongside it. This is what is
+    // already in event logs, and the tuple below records the two bytes
+    // [2, 3] of a four-byte buffer.
+    //
+    // devalue skips its built-in branch for any tag that has a custom
+    // reviver, and hands a custom reviver the hydrated referent rather than
+    // the tuple — so a reviver registered under `DataView` could not see
+    // `1, 2` and would widen this back to the whole buffer. That is why the
+    // new encoding uses its own tag; this pins that the old one is
+    // untouched.
+    const legacy = [
+      ['DataView', 1, 1, 2],
+      ['ArrayBuffer', 2],
+      Buffer.from([1, 2, 3, 4]).toString('base64'),
+    ];
+
+    const hydrated = hydrateData(legacy, getCommonRevivers()) as DataView;
+
+    expect(hydrated).toBeInstanceOf(DataView);
+    expect(hydrated.byteOffset).toBe(1);
+    expect(hydrated.byteLength).toBe(2);
+    expect(hydrated.getUint8(0)).toBe(2);
+    expect(hydrated.getUint8(1)).toBe(3);
+  });
+
+  it('keeps the old and new encodings distinguishable on the wire', async () => {
+    const serialized = (await dehydrateStepReturnValue(
+      new DataView(new Uint8Array([1, 2, 3, 4]).buffer, 1, 2),
+      mockRunId,
+      noEncryptionKey,
+      []
+    )) as Uint8Array;
+
+    // The reducer claims the value before devalue's built-in DataView
+    // branch can run, so the built-in tag never appears in a new payload
+    // and cannot collide with the tuples already in event logs.
+    const wire = new TextDecoder().decode(serialized);
+    expect(wire).toBe('devl[["DataViewBytes",1],"AgM="]');
+  });
+});
+
+describe.skipIf(typeof Float16Array !== 'function')(
+  'unclaimed typed array serialization',
+  () => {
+    /**
+     * No reducer claims `Float16Array`, so it reaches devalue's built-in
+     * typed-array encoding, which emits the view's whole backing buffer plus
+     * offset/length. The hardened `viewInfo` operation must hand devalue only
+     * the viewed bytes, or a view onto Node's shared `Buffer` pool leaks
+     * unrelated allocations into the event log. See the `DataView` tests
+     * above for the same hazard on a claimed type.
+     */
+    it('writes only the viewed bytes of a pooled Float16Array to a step return', async () => {
+      const neighbour = Buffer.allocUnsafe(256);
+      neighbour.fill('SECRET-POOL-RESIDUE-');
+
+      const viewed = Buffer.allocUnsafe(4);
+      viewed.set([0x00, 0x3c, 0x00, 0x40]); // 1.0, 2.0 as little-endian f16
+      const f16 = new Float16Array(viewed.buffer, viewed.byteOffset, 2);
+
+      // Precondition: really a pooled view.
+      expect(f16.buffer.byteLength).toBeGreaterThan(f16.byteLength);
+
+      const serialized = (await dehydrateStepReturnValue(
+        f16,
+        mockRunId,
+        noEncryptionKey,
+        []
+      )) as Uint8Array;
+
+      const wire = new TextDecoder().decode(serialized);
+      expect(wire).not.toContain(Buffer.from('SECRET').toString('base64'));
+      expect(wire).toBe(
+        `devl[["Float16Array",1],["ArrayBuffer",2],"${Buffer.from([0x00, 0x3c, 0x00, 0x40]).toString('base64')}"]`
+      );
+
+      const hydrated = (await hydrateStepReturnValue(
+        serialized,
+        mockRunId,
+        noEncryptionKey
+      )) as Float16Array;
+
+      expect(hydrated).toBeInstanceOf(Float16Array);
+      expect(hydrated.byteOffset).toBe(0);
+      expect(hydrated.buffer.byteLength).toBe(4);
+      expect([...hydrated]).toEqual([1, 2]);
+    });
+
+    it('round-trips a Float16Array that spans its whole buffer', async () => {
+      const f16 = new Float16Array([0.5, -1, 65504]);
+      const serialized = await dehydrateStepReturnValue(
+        f16,
+        mockRunId,
+        noEncryptionKey,
+        []
+      );
+      const hydrated = (await hydrateStepReturnValue(
+        serialized,
+        mockRunId,
+        noEncryptionKey
+      )) as Float16Array;
+      expect([...hydrated]).toEqual([0.5, -1, 65504]);
+    });
+
+    it('round-trips a zero-length Float16Array subview', async () => {
+      const serialized = await dehydrateStepReturnValue(
+        new Float16Array(new ArrayBuffer(8), 4, 0),
+        mockRunId,
+        noEncryptionKey,
+        []
+      );
+      const hydrated = (await hydrateStepReturnValue(
+        serialized,
+        mockRunId,
+        noEncryptionKey
+      )) as Float16Array;
+      expect(hydrated).toBeInstanceOf(Float16Array);
+      expect(hydrated.length).toBe(0);
+      expect(hydrated.buffer.byteLength).toBe(0);
+    });
+  }
+);
+
 describe('step function serialization', () => {
   const { globalThis: vmGlobalThis } = createContext({
     seed: 'test',
@@ -4214,6 +4497,16 @@ describe('built-in Error subclass serialization', () => {
     expect(hydrated.errors[2]).toEqual({ code: 'ERR' });
   });
 
+  it('should round-trip an Error renamed to AggregateError without errors', async () => {
+    const error = Object.assign(new Error('all upstreams failed'), {
+      name: 'AggregateError',
+    });
+    const hydrated = (await roundTrip(error)) as AggregateError;
+    expect(hydrated).toBeInstanceOf(AggregateError);
+    expect(hydrated.message).toBe('all upstreams failed');
+    expect(hydrated.errors).toEqual([]);
+  });
+
   it('should round-trip plain Error with custom name', async () => {
     const error = new Error('something failed');
     error.name = 'CustomError';
@@ -4542,6 +4835,58 @@ describe('Workflow error serialization', () => {
     expect(hydrated.message).toContain('wrun_conflicting');
   });
 
+  it("should round-trip a refused start's HookConflictError with its start wording", async () => {
+    const error = new HookConflictError('approval-token', 'wrun_owner', {
+      kind: 'start',
+    });
+    const hydrated = (await roundTrip(error)) as HookConflictError;
+    expect(hydrated).toBeInstanceOf(HookConflictError);
+    expect(hydrated.kind).toBe('start');
+    expect(hydrated.message).toMatch(
+      /^No run was created: workflow run "wrun_owner" already owns this hook token/
+    );
+    expect(hydrated.message).not.toContain('approval-token');
+  });
+
+  it('should round-trip WorkflowStartError preserving the candidate and stage', async () => {
+    const error = new WorkflowStartError(
+      'wrun_candidate',
+      'admission',
+      new Error('gateway timed out')
+    );
+    const hydrated = (await roundTrip(error)) as WorkflowStartError;
+    expect(hydrated).toBeInstanceOf(WorkflowStartError);
+    expect(WorkflowStartError.is(hydrated)).toBe(true);
+    expect(hydrated.runId).toBe('wrun_candidate');
+    expect(hydrated.stage).toBe('admission');
+    expect(hydrated.message).toBe(error.message);
+    expect((hydrated.cause as Error).message).toBe('gateway timed out');
+  });
+
+  it('should round-trip RateLimitMaxWaitError preserving the key and slot', async () => {
+    const wouldAcquireAt = new Date('2026-01-01T00:05:00.000Z');
+    const error = new RateLimitMaxWaitError('openai', wouldAcquireAt);
+    const hydrated = (await roundTrip(error)) as RateLimitMaxWaitError;
+    expect(hydrated).toBeInstanceOf(RateLimitMaxWaitError);
+    expect(RateLimitMaxWaitError.is(hydrated)).toBe(true);
+    expect(hydrated.key).toBe('openai');
+    expect(hydrated.wouldAcquireAt).toEqual(wouldAcquireAt);
+    expect(hydrated.message).toBe(error.message);
+  });
+
+  it('should serialize WorkflowStartError using its dedicated reducer key', async () => {
+    const serialized = await dehydrateStepReturnValue(
+      new WorkflowStartError('wrun_candidate', 'queue'),
+      mockRunId,
+      noEncryptionKey
+    );
+    const str = new TextDecoder().decode(
+      (serialized as Uint8Array).subarray(4)
+    );
+    expect(str).toContain('["WorkflowStartError",');
+    expect(str).not.toContain('["Error",');
+  });
+
   it('should serialize HookConflictError using its dedicated reducer key', async () => {
     const error = new HookConflictError('approval-token', 'wrun_conflicting');
     const serialized = await dehydrateStepReturnValue(
@@ -4786,6 +5131,132 @@ describe('dehydrate/hydrateStepError', () => {
     await expect(
       hydrateStepError(bogus, mockRunId, noEncryptionKey)
     ).rejects.toThrow(/(Unknown|Invalid) (serialization )?format/i);
+  });
+});
+
+describe('dehydrate/hydrateDynamicWorkflowCode', () => {
+  const code =
+    'globalThis.__private_workflows ??= new Map();\nasync function workflow() { "use workflow"; return 1; }\n';
+
+  it('round-trips through compression and encryption', async () => {
+    const previousCodec = process.env.WORKFLOW_COMPRESSION_CODEC;
+    process.env.WORKFLOW_COMPRESSION_CODEC = 'gzip';
+    try {
+      const compressibleCode = `${code}${'// repetitive generated code\n'.repeat(100)}`;
+      const material = new Uint8Array(32).fill(0x7d);
+      const keys = runPayloadKeys(
+        await importKey(material),
+        await deriveRunKeyPair(material)
+      );
+      const stored = await dehydrateDynamicWorkflowCode(
+        compressibleCode,
+        keys,
+        true
+      );
+      expect(isEncrypted(stored)).toBe(true);
+      const decrypted = await decryptEnvelope(stored, keys);
+      expect(decodeFormatPrefix(decrypted as Uint8Array).format).toBe(
+        SerializationFormat.GZIP
+      );
+      expect(await hydrateDynamicWorkflowCode(stored, keys)).toBe(
+        compressibleCode
+      );
+    } finally {
+      if (previousCodec === undefined) {
+        delete process.env.WORKFLOW_COMPRESSION_CODEC;
+      } else {
+        process.env.WORKFLOW_COMPRESSION_CODEC = previousCodec;
+      }
+    }
+  });
+
+  it('round-trips unencrypted and uncompressed', async () => {
+    const stored = await dehydrateDynamicWorkflowCode(code, undefined);
+    expect(await hydrateDynamicWorkflowCode(stored, undefined)).toBe(code);
+  });
+
+  it('is readable by the generic hydrator the CLI and UI use', async () => {
+    const stored = await dehydrateDynamicWorkflowCode(code, undefined);
+    expect(hydrateData(stored, {})).toBe(code);
+  });
+
+  describe('when encryption is required', () => {
+    const material = new Uint8Array(32).fill(0x3c);
+    async function runKeys() {
+      return runPayloadKeys(
+        await importKey(material),
+        await deriveRunKeyPair(material)
+      );
+    }
+
+    it('rejects plaintext code when the run has a key', async () => {
+      const stored = await dehydrateDynamicWorkflowCode(code, undefined);
+      await expect(
+        hydrateDynamicWorkflowCode(stored, await runKeys())
+      ).rejects.toThrow(/must be encrypted.*"devl"/);
+    });
+
+    it('rejects plaintext code when the run was started with encryption', async () => {
+      const stored = await dehydrateDynamicWorkflowCode(code, undefined);
+      await expect(
+        hydrateDynamicWorkflowCode(stored, undefined, {
+          encryptionRequired: true,
+        })
+      ).rejects.toBeInstanceOf(SerializationError);
+    });
+
+    it('rejects code sealed to the run public key', async () => {
+      const { publicKey } = await deriveRunKeyPair(material);
+      const stored = await dehydrateDynamicWorkflowCode(
+        code,
+        sealTo(publicKey)
+      );
+      expect(decodeFormatPrefix(stored).format).toBe(
+        SerializationFormat.SEALED
+      );
+      await expect(
+        hydrateDynamicWorkflowCode(stored, await runKeys())
+      ).rejects.toThrow(/must be encrypted.*"encp"/);
+    });
+
+    it('rejects compressed plaintext code when the run has a key', async () => {
+      const stored = await dehydrateDynamicWorkflowCode(
+        `${code}${'// padding\n'.repeat(200)}`,
+        undefined,
+        true
+      );
+      await expect(
+        hydrateDynamicWorkflowCode(stored, await runKeys())
+      ).rejects.toBeInstanceOf(SerializationError);
+    });
+
+    it('accepts code encrypted with the run key', async () => {
+      const keys = await runKeys();
+      const stored = await dehydrateDynamicWorkflowCode(code, keys);
+      await expect(
+        hydrateDynamicWorkflowCode(stored, keys, { encryptionRequired: true })
+      ).resolves.toBe(code);
+    });
+  });
+
+  it('rejects a payload that is not a string with SerializationError', async () => {
+    const prefixed = encodeWithFormatPrefix(
+      SerializationFormat.DEVALUE_V1,
+      new TextEncoder().encode(stringify({ a: 1 }))
+    );
+    await expect(
+      hydrateDynamicWorkflowCode(prefixed, undefined)
+    ).rejects.toBeInstanceOf(SerializationError);
+  });
+
+  it('rejects a corrupt payload with SerializationError, not a raw SyntaxError', async () => {
+    const prefixed = encodeWithFormatPrefix(
+      SerializationFormat.DEVALUE_V1,
+      new TextEncoder().encode('{not json')
+    );
+    await expect(
+      hydrateDynamicWorkflowCode(prefixed, undefined)
+    ).rejects.toBeInstanceOf(SerializationError);
   });
 });
 
@@ -5628,6 +6099,93 @@ describe('stream encryption round-trip', () => {
 
     expect(results).toHaveLength(1);
     expect(results[0]).toEqual(largeArray);
+  });
+
+  /** Write one chunk through a serialize stream and return the stream's error */
+  async function serializeError(
+    key: Parameters<typeof getSerializeStream>[1],
+    value: unknown
+  ): Promise<unknown> {
+    const serialize = getSerializeStream(reducers, key);
+    const readPromise = serialize.readable.getReader().read();
+    const writer = serialize.writable.getWriter();
+    await writer.write(value).catch(() => {});
+    return readPromise.then(
+      () => expect.fail('expected the serialize stream to error'),
+      (error: unknown) => error
+    );
+  }
+
+  it.each([
+    { label: 'transport failure', options: { code: 'TRANSPORT' } },
+    { label: 'timeout', options: { code: 'TIMEOUT' } },
+    { label: '503', options: { status: 503 } },
+  ])('should pass a key lookup $label through unwrapped so the step retries', async ({
+    options,
+  }) => {
+    const lookupError = new WorkflowWorldError(
+      'GET /v1/workflow/run-key failed',
+      options
+    );
+
+    const error = await serializeError(() => Promise.reject(lookupError), {
+      hello: 'world',
+    });
+
+    expect(error).toBe(lookupError);
+  });
+
+  /** The shape world-vercel throws for a non-2xx run-key response */
+  function runKeyFetchError(status: number): Error {
+    return Object.assign(new Error(`Failed to fetch run key: HTTP ${status}`), {
+      name: 'RunKeyFetchError',
+      status,
+    });
+  }
+
+  it.each([
+    429, 500, 503,
+  ])('should pass a key lookup HTTP %i without a world error type through unwrapped so the step retries', async (status) => {
+    const lookupError = runKeyFetchError(status);
+
+    const error = await serializeError(() => Promise.reject(lookupError), {
+      hello: 'world',
+    });
+
+    expect(error).toBe(lookupError);
+  });
+
+  it.each([
+    {
+      label: '404',
+      lookupError: new WorkflowWorldError('GET /v1/workflow/run-key failed', {
+        status: 404,
+      }),
+    },
+    {
+      label: 'HTTP 404 without a world error type',
+      lookupError: runKeyFetchError(404),
+    },
+    { label: 'non-world error', lookupError: new Error('bad key material') },
+  ])('should raise a fatal EncryptionKeyLookupError for a key lookup $label', async ({
+    lookupError,
+  }) => {
+    const error = await serializeError(() => Promise.reject(lookupError), {
+      hello: 'world',
+    });
+
+    expect(error).toBeInstanceOf(EncryptionKeyLookupError);
+    expect(FatalError.is(error)).toBe(true);
+    expect((error as EncryptionKeyLookupError).cause).toBe(lookupError);
+    expect((error as Error).message).toContain(lookupError.message);
+  });
+
+  it('should still raise a SerializationError for a chunk that cannot be serialized', async () => {
+    const error = await serializeError(async () => cryptoKey, {
+      fn: () => {},
+    });
+
+    expect(error).toBeInstanceOf(SerializationError);
   });
 });
 
@@ -7560,5 +8118,231 @@ describe('WorkflowFunction serialization', () => {
     await expect(
       dehydrateStepReturnValue(plainFn, 'wrun_test', undefined)
     ).rejects.toThrow('Failed to serialize');
+  });
+});
+
+// Regression tests for #5055. A reducer starts piping a stream as soon as it
+// serializes it, but the ops list it pushes the pipe onto is only awaited
+// later (after the rest of the value is serialized, after the step body
+// returns) or never (when the step fails). A source that errors in that gap,
+// like a returned `fetch()` body whose socket closes, used to reject with no
+// handler attached: an unhandled rejection, which ends the process on Vercel.
+describe('stream pipe ops are observed as soon as they are created (#5055)', () => {
+  /** The error undici's `fetch` errors a body stream with when its socket closes. */
+  const terminated = () =>
+    new TypeError('terminated', {
+      cause: Object.assign(new Error('other side closed'), {
+        code: 'UND_ERR_SOCKET',
+      }),
+    });
+
+  /**
+   * A stream whose transport has already failed. A `fetch()` response body is
+   * a byte stream, which takes the step reducers' byte-stream pipe.
+   */
+  const terminatedBody = (type?: 'bytes') =>
+    new ReadableStream<Uint8Array>({
+      type,
+      start(controller) {
+        controller.error(terminated());
+      },
+    } as UnderlyingDefaultSource<Uint8Array>);
+
+  const captureUnhandledRejections = () => {
+    const seen: unknown[] = [];
+    const onUnhandled = (reason: unknown) => seen.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    return {
+      messages: () => seen.map((r) => (r as Error)?.message),
+      stop: () => process.off('unhandledRejection', onUnhandled),
+    };
+  };
+
+  /** Give Node a macrotask boundary to run its unhandled-rejection check. */
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+  // The step executor dehydrates a return value with the run's encryption key
+  // (world-vercel always supplies one) and unframed byte streams, then calls
+  // `Promise.all(ops)`. Encrypting the payload awaits WebCrypto, which crosses
+  // a macrotask boundary after the reducer has started the pipe, so a source
+  // that has already failed rejects before that handler exists.
+  it.each([
+    ['unframed byte stream', 'bytes', false],
+    ['framed byte stream', 'bytes', true],
+    ['object stream', undefined, false],
+  ] as const)('an encrypted step return value carrying a failed %s', async (_label, type, framed) => {
+    const key = await importKey(crypto.getRandomValues(new Uint8Array(32)));
+    const capture = captureUnhandledRejections();
+    try {
+      const ops: Promise<unknown>[] = [];
+      const body = terminatedBody(type);
+      expect(getStreamType(body)).toBe(type);
+      await dehydrateStepReturnValue(
+        { body },
+        mockRunId,
+        key,
+        ops,
+        globalThis,
+        false,
+        framed
+      );
+      // The step executor attaches its handler right after dehydration.
+      const all = Promise.all(ops);
+      await expect(all).rejects.toThrow('terminated');
+      await settle();
+      expect(capture.messages()).toEqual([]);
+    } finally {
+      capture.stop();
+    }
+  });
+
+  it('a stream nobody awaits, as when the step that wrote it fails', async () => {
+    const capture = captureUnhandledRejections();
+    const debug = vi.spyOn(runtimeLogger, 'debug');
+    try {
+      const ops: Promise<unknown>[] = [];
+      await dehydrateStepReturnValue(
+        { body: terminatedBody() },
+        mockRunId,
+        noEncryptionKey,
+        ops
+      );
+      await settle();
+      expect(ops).toHaveLength(1);
+      expect(capture.messages()).toEqual([]);
+      // Nothing awaits this list, so the debug log is the error's only trace.
+      expect(debug).toHaveBeenCalledWith('Stream pipe failed', {
+        errorName: 'TypeError',
+        errorMessage: 'terminated',
+        cause: 'other side closed',
+      });
+    } finally {
+      debug.mockRestore();
+      capture.stop();
+    }
+  });
+
+  it('workflow arguments carrying a failed stream', async () => {
+    const capture = captureUnhandledRejections();
+    try {
+      const ops: Promise<void>[] = [];
+      await dehydrateWorkflowArguments(
+        [terminatedBody()],
+        mockRunId,
+        noEncryptionKey,
+        ops
+      );
+      await settle();
+      expect(ops).toHaveLength(1);
+      await expect(Promise.all(ops)).rejects.toThrow('terminated');
+      expect(capture.messages()).toEqual([]);
+    } finally {
+      capture.stop();
+    }
+  });
+
+  /**
+   * A World live read that connects, then is cut `afterMs` later, the way
+   * world-vercel's live read ends when the server cuts the connection: the
+   * body errors with undici's `TypeError: terminated`. Cancelling it first
+   * stops the cut, as cancelling a `fetch()` body closes its connection.
+   */
+  const liveReadCutAfter = (afterMs: number) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cancel = vi.fn(() => clearTimeout(timer));
+    const stream = new ReadableStream<Uint8Array>({
+      type: 'bytes',
+      start(controller) {
+        timer = setTimeout(() => controller.error(terminated()), afterMs);
+      },
+      cancel,
+    } as UnderlyingByteSource);
+    return { stream, cancel };
+  };
+
+  const withLiveRead = async <T>(
+    read: ReadableStream<Uint8Array>,
+    body: (get: ReturnType<typeof vi.fn>) => Promise<T>
+  ): Promise<T> => {
+    const { getWorldLazy } = await import('./runtime/get-world-lazy.js');
+    const world = makeMockWorld();
+    world.streams.get.mockResolvedValue(read);
+    vi.mocked(getWorldLazy).mockReturnValue(world as any);
+    try {
+      return await body(world.streams.get);
+    } finally {
+      vi.mocked(getWorldLazy).mockImplementation(() => makeMockWorld() as any);
+    }
+  };
+
+  // A step that returns a `WritableStream` it created gets a readback pipe:
+  // a live read of the stream's server copy, piped into the writable. The
+  // read stays open after the step returns, and when it is cut the pipe
+  // rejects with undici's error, whose stack is entirely undici's socket
+  // close. On the failed-step path nothing ever awaits the list.
+  it("a returned WritableStream's readback, whose live read is cut after the step returns", async () => {
+    const key = await importKey(crypto.getRandomValues(new Uint8Array(32)));
+    const liveRead = liveReadCutAfter(20);
+    const capture = captureUnhandledRejections();
+    try {
+      await withLiveRead(liveRead.stream, async (get) => {
+        const ops: Promise<unknown>[] = [];
+        await dehydrateStepReturnValue(
+          { sink: new WritableStream() },
+          mockRunId,
+          key,
+          ops
+        );
+        await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+        // The step has returned. The read is cut later.
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        await settle();
+        expect(capture.messages()).toEqual([]);
+        // Whoever does await the list still sees the cut.
+        await expect(Promise.all(ops)).rejects.toThrow('terminated');
+      });
+    } finally {
+      capture.stop();
+    }
+  });
+
+  // A step that receives a workflow `AbortSignal` opens a live read of the
+  // signal's abort stream for the length of the step. That read handles its
+  // own errors: a cut after the step returns closes the read and leaves the
+  // signal as it was, whether or not the step's teardown reached the signal.
+  it.each([
+    ['cancelled when the step returns', true],
+    ['never cancelled', false],
+  ] as const)("a step's AbortSignal live read cut after the step returns (%s)", async (_label, cancel) => {
+    const liveRead = liveReadCutAfter(20);
+    const capture = captureUnhandledRejections();
+    try {
+      await withLiveRead(liveRead.stream, async (get) => {
+        const input = await dehydrateWorkflowArguments(
+          new AbortController().signal,
+          mockRunId,
+          noEncryptionKey
+        );
+        const ops: Promise<void>[] = [];
+        const signal = (await hydrateStepArguments(
+          input,
+          mockRunId,
+          noEncryptionKey,
+          ops
+        )) as AbortSignal;
+        await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(liveRead.stream.locked).toBe(true));
+        // The step returns; its teardown cancels the readers it can reach.
+        if (cancel) cancelAbortReaders(signal);
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        await settle();
+        expect(capture.messages()).toEqual([]);
+        await expect(Promise.all(ops)).resolves.toBeDefined();
+        expect(signal.aborted).toBe(false);
+        expect(liveRead.cancel).toHaveBeenCalledTimes(cancel ? 1 : 0);
+      });
+    } finally {
+      capture.stop();
+    }
   });
 });

@@ -237,6 +237,11 @@ export const HttpResponseStatusCode = SemanticConvention<number>(
   'http.response.status_code'
 );
 
+/** Resends of one HTTP request (standard OTEL: http.request.resend_count) */
+export const HttpRequestResendCount = SemanticConvention<number>(
+  'http.request.resend_count'
+);
+
 /** Error type when request fails (standard OTEL: error.type) */
 export const ErrorType = SemanticConvention<string>('error.type');
 
@@ -307,6 +312,20 @@ export const WorkflowEventsTransport = SemanticConvention<'http' | 'ws'>(
 );
 
 /**
+ * Why an event write that tried the run's events socket went over HTTP
+ * instead (workflow.events.transport_fallback), on its `http` span:
+ * `no_channel` when no socket was resolvable for the run, `connecting` when
+ * the write would not wait for the socket's handshake (`run_started`). Absent
+ * on writes that never tried the socket, such as with the WS transport off, and
+ * on writes through a `projectConfig` World, which is HTTP-only.
+ */
+export type EventsTransportFallback = 'no_channel' | 'connecting';
+export const WorkflowEventsTransportFallback =
+  SemanticConvention<EventsTransportFallback>(
+    'workflow.events.transport_fallback'
+  );
+
+/**
  * HTTP client library the request was issued through
  * (workflow.http.transport): `undici` | `node-http`. Set on BOTH paths, for
  * the same reason as {@link WorkflowEventsTransport}: the two emit the same
@@ -321,6 +340,32 @@ export const WorkflowHttpTransport = SemanticConvention<'undici' | 'node-http'>(
 /** Event type of a single event write (workflow.event.type), e.g. `step_started`. */
 export const WorkflowEventType = SemanticConvention<string>(
   'workflow.event.type'
+);
+
+/**
+ * Whether an event write carried the in-band writer fence
+ * (workflow.event.in_band), i.e. the run's orchestrator made it. Set only when
+ * the caller set `CreateEventParams.inBand`.
+ */
+export const WorkflowEventInBand = SemanticConvention<boolean>(
+  'workflow.event.in_band'
+);
+
+/**
+ * The in-band count an in-band write expected
+ * (workflow.event.expected_seq_in_band).
+ */
+export const WorkflowEventExpectedSeqInBand = SemanticConvention<number>(
+  'workflow.event.expected_seq_in_band'
+);
+
+/**
+ * The World's in-band count when it refused an in-band write as
+ * `InBandSupersededError` (workflow.event.seq_in_band). Diagnostic only; set
+ * only on a refusal that reported it.
+ */
+export const WorkflowEventSeqInBand = SemanticConvention<number>(
+  'workflow.event.seq_in_band'
 );
 
 /** Server-side classification of a step_started write. */
@@ -368,6 +413,23 @@ export const WorkflowWsUrl = SemanticConvention<string>(
  */
 export const WorkflowWsRequestId = SemanticConvention<number>(
   'workflow.events.ws.req_id'
+);
+
+/**
+ * Number of WebSocket messages a WS event write went out as
+ * (workflow.events.ws.request_parts). Set only when the frame was over the
+ * message limit and was split.
+ */
+export const WorkflowWsRequestParts = SemanticConvention<number>(
+  'workflow.events.ws.request_parts'
+);
+
+/**
+ * Number of WebSocket messages the reply to a WS event write arrived as
+ * (workflow.events.ws.reply_parts). Set only when the reply was split.
+ */
+export const WorkflowWsReplyParts = SemanticConvention<number>(
+  'workflow.events.ws.reply_parts'
 );
 
 /**

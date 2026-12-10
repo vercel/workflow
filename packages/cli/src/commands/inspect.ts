@@ -10,6 +10,7 @@ import {
 } from '../lib/inspect/errors.js';
 import { validateInspectFlags } from '../lib/inspect/flag-bounds.js';
 import { cliFlags, urlFlag } from '../lib/inspect/flags.js';
+import { resolveStateFrom } from '../lib/inspect/hydration.js';
 import {
   listAttributes,
   listEvents,
@@ -18,8 +19,10 @@ import {
   listSleeps,
   listSteps,
   listStreamsByRunId,
+  showEvent,
   showHook,
   showRun,
+  showRunUsage,
   showStep,
   showStream,
 } from '../lib/inspect/output.js';
@@ -36,9 +39,12 @@ export default class Inspect extends BaseCommand {
     '$ workflow inspect attributes',
     '$ workflow inspect runs --attribute tenant=acme --status failed',
     '$ workflow inspect events --step=step_01K5WAJZ8W367CV2RFKDSDNWB8',
+    '$ workflow inspect events --runId=wrun_01K5WAJZ8W367CV2RFKDSDNWB8 --json --all',
+    '$ workflow inspect event evnt_00000000000000000000000003 --runId=wrun_01K5WAJZ8W367CV2RFKDSDNWB8',
     '$ workflow inspect hooks',
     '$ workflow inspect hook hook_01K5WAJZ8W367CV2RFKDSDNWB8',
     '$ workflow inspect sleeps --runId=run_01K5WAJZ8W367CV2RFKDSDNWB8',
+    '$ workflow inspect run wrun_01K5WAJZ8W367CV2RFKDSDNWB8 --usage',
   ];
 
   async catch(error: any) {
@@ -132,7 +138,8 @@ export default class Inspect extends BaseCommand {
       helpValue: 'KEY=VALUE',
     }),
     workflowName: Flags.string({
-      description: 'workflow name to filter by (runs and attributes)',
+      description:
+        'workflow name to filter by, in full or the short name the runs table shows (runs and attributes)',
       required: false,
       char: 'n',
       aliases: ['workflow'],
@@ -179,6 +186,22 @@ export default class Inspect extends BaseCommand {
       helpGroup: 'Display',
       helpLabel: '--decrypt',
     }),
+    usage: Flags.boolean({
+      description:
+        "show a run's usage: its events by type, and its storage (only for `inspect run <id>`; local backend)",
+      required: false,
+      default: false,
+      helpGroup: 'Display',
+      helpLabel: '--usage',
+    }),
+    all: Flags.boolean({
+      description:
+        'follow cursors to the last page and print every row (steps, events, and sleeps); --limit sets the page size',
+      required: false,
+      default: false,
+      helpGroup: 'Filtering',
+      helpLabel: '--all',
+    }),
     ...cliFlags,
     ...urlFlag,
   } as const;
@@ -211,6 +234,10 @@ export default class Inspect extends BaseCommand {
         opensWebUi:
           Boolean(flags.url) || Boolean(flags.web) || resource === 'web',
         withData: flags.withData,
+        all: flags.all,
+        interactive: flags.interactive,
+        usage: flags.usage,
+        decrypt: flags.decrypt,
       });
       if ('error' in bounded) {
         this.logError(bounded.error);
@@ -244,11 +271,16 @@ export default class Inspect extends BaseCommand {
         );
       }
 
+      // Values a run stored by reference rebuild from its history.
+      resolveStateFrom(world);
+
       // Convert flags to InspectCLIOptions with proper typing
       const options = toInspectOptions(flags, attributes);
 
       if (resource === 'run') {
-        if (id) {
+        if (id && options.usage) {
+          await showRunUsage(world, id, options);
+        } else if (id) {
           await showRun(world, id, options);
         } else {
           await listRuns(world, options);
@@ -276,13 +308,10 @@ export default class Inspect extends BaseCommand {
 
       if (resource === 'event') {
         if (id) {
-          this.logError(
-            'Event-ID is not supported for events. Filter by run-id or step-id instead. Usage: `workflow inspect events --runId=<id>`'
-          );
-          process.exitCode = 1;
-          return;
+          await showEvent(world, id, options);
+        } else {
+          await listEvents(world, options);
         }
-        await listEvents(world, options);
         return;
       }
 
@@ -375,6 +404,10 @@ export function toInspectOptions(
     decrypt: flags.decrypt,
     backend: flags.backend,
     interactive: flags.interactive,
+    all: flags.all,
+    // Only set when passed, so the options every other command builds are
+    // unchanged.
+    ...(flags.usage ? { usage: true } : {}),
   };
 }
 
@@ -395,7 +428,9 @@ function normalizeResource(
   if (v.startsWith('a')) return 'attribute';
   if (v.startsWith('r')) return 'run';
   if (v.startsWith('e')) return 'event';
-  if (v.startsWith('str')) return 'stream';
+  // `st` is the stream alias `args.resource.options` lists; it fell through
+  // to the `s` (step) arm below.
+  if (v === 'st' || v.startsWith('str')) return 'stream';
   if (v.startsWith('sl')) return 'sleep';
   if (v.startsWith('s')) return 'step';
   if (v.startsWith('h')) return 'hook';

@@ -1,4 +1,4 @@
-import { access, readFile } from 'node:fs/promises';
+import { access, readFile, stat } from 'node:fs/promises';
 import { builtinModules, createRequire } from 'node:module';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -6,7 +6,11 @@ import enhancedResolveOriginal from 'enhanced-resolve';
 import { findUp } from 'find-up';
 import JSON5 from 'json5';
 import { importParents } from './discover-entries-esbuild-plugin.js';
-import { detectWorkflowPatterns } from './transform-utils.js';
+import {
+  detectWorkflowPatterns,
+  stripCommentsFromSource,
+} from './transform-utils.js';
+import { resolveTsconfigExtendsPath } from './tsconfig-extends.js';
 
 const FAST_DISCOVERY_SOURCE_EXTENSIONS = [
   '.ts',
@@ -29,6 +33,8 @@ const fastDiscoveryResolve = promisify(
   })
 );
 const require = createRequire(import.meta.url);
+// What resolving an import returns for a package discovery does not follow.
+const UNFOLLOWED_PACKAGE = Symbol('unfollowed package');
 
 const FAST_DISCOVERY_READ_CONCURRENCY = 32;
 const FAST_DISCOVERY_RESOLVE_CONCURRENCY = 32;
@@ -55,6 +61,14 @@ export interface DiscoveredEntries {
    * unrelated application file edits.
    */
   discoveredFiles?: Set<string>;
+  /**
+   * Paths an import in the graph would resolve to if the file existed, for
+   * relative and tsconfig-alias imports that did not resolve. An import can be
+   * written before its target is created, or outlive a target that was deleted:
+   * either way the graph stops at the importer, and only the appearance of one
+   * of these paths can extend it again. Watch-mode integrations track them.
+   */
+  unresolvedImportCandidates?: Set<string>;
 }
 
 interface FastDiscoverEntriesOptions {
@@ -241,135 +255,7 @@ function isNodeModulesPath(filePath: string): boolean {
 }
 
 function addImportParent(parent: string, child: string): void {
-  const normalizedParent = normalizePath(parent);
-  const normalizedChild = normalizePath(child);
-  let children = importParents.get(normalizedParent);
-  if (!children) {
-    children = new Set<string>();
-    importParents.set(normalizedParent, children);
-  }
-  children.add(normalizedChild);
-}
-
-const REGEX_PREFIX_CHARS = new Set([
-  '(',
-  '{',
-  '[',
-  '=',
-  ':',
-  ',',
-  ';',
-  '!',
-  '?',
-  '&',
-  '|',
-  '+',
-  '-',
-  '*',
-  '~',
-  '^',
-  '<',
-  '>',
-  '%',
-]);
-const REGEX_PREFIX_KEYWORDS =
-  /\b(?:return|throw|case|delete|void|typeof|instanceof|in|yield|await)$/;
-
-const canStartRegexLiteral = (output: string) => {
-  const previous = output.trimEnd();
-  if (previous.length === 0) {
-    return true;
-  }
-  const previousChar = previous[previous.length - 1];
-  return (
-    REGEX_PREFIX_CHARS.has(previousChar) || REGEX_PREFIX_KEYWORDS.test(previous)
-  );
-};
-
-// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: Keep the string/comment/regex scanner local and allocation-light.
-function stripCommentsFromSource(source: string): string {
-  let output = '';
-  let index = 0;
-  let quote: '"' | "'" | '`' | undefined;
-  let regex = false;
-  let regexCharClass = false;
-  let escaped = false;
-
-  while (index < source.length) {
-    const char = source[index];
-    const next = source[index + 1];
-
-    if (quote || regex) {
-      output += char;
-      index++;
-
-      if (escaped) {
-        escaped = false;
-      } else if (char === '\\') {
-        escaped = true;
-      } else if (quote && char === quote) {
-        quote = undefined;
-      } else if (regex && char === '[') {
-        regexCharClass = true;
-      } else if (regex && char === ']') {
-        regexCharClass = false;
-      } else if (regex && char === '/' && !regexCharClass) {
-        regex = false;
-      }
-      continue;
-    }
-
-    if (char === '"' || char === "'" || char === '`') {
-      quote = char;
-      output += char;
-      index++;
-      continue;
-    }
-
-    if (
-      char === '/' &&
-      next !== '/' &&
-      next !== '*' &&
-      canStartRegexLiteral(output)
-    ) {
-      regex = true;
-      output += char;
-      index++;
-      continue;
-    }
-
-    if (char === '/' && next === '/') {
-      output += '  ';
-      index += 2;
-      while (index < source.length && source[index] !== '\n') {
-        output += ' ';
-        index++;
-      }
-      continue;
-    }
-
-    if (char === '/' && next === '*') {
-      output += '  ';
-      index += 2;
-      while (index < source.length) {
-        const blockChar = source[index];
-        const blockNext = source[index + 1];
-        if (blockChar === '*' && blockNext === '/') {
-          output += '  ';
-          index += 2;
-          break;
-        }
-        output += blockChar === '\n' ? '\n' : ' ';
-        index++;
-      }
-      continue;
-    }
-
-    output += char;
-    index++;
-  }
-
-  return output;
+  importParents.addEdge(normalizePath(parent), normalizePath(child));
 }
 
 function extractImportSpecifiers(source: string): string[] {
@@ -411,35 +297,44 @@ function hasWorkflowDependency(dependencies: unknown): boolean {
   );
 }
 
-function stripComments(source: string): string {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/(^|[^:])\/\/.*$/gm, '$1');
-}
+// Matched against source with quoted strings masked, so the symbol name is
+// blank here and is checked against the original source at the same offsets.
+const MASKED_SYMBOL_FOR_SERDE_METHOD =
+  /static\s+\[\s*Symbol\.for\s*\(\s*(['"])\s*\1\s*\)\s*\]\s*\(/g;
+const SYMBOL_FOR_SERDE_METHOD =
+  /^static\s+\[\s*Symbol\.for\s*\(\s*['"]workflow-(?:serialize|deserialize)['"]\s*\)\s*\]\s*\($/;
 
 function hasLikelySerdeClass(source: string): boolean {
   if (!source.includes('static') || !source.includes('[')) {
     return false;
   }
 
-  const uncommentedSource = stripComments(source);
+  // Class shapes are matched against code only, never string contents. The
+  // scanner output has the same length as the source, so offsets line up.
+  const codeOnlySource = stripCommentsFromSource(source, true, true);
   if (
-    /static\s+\[\s*(?:WORKFLOW_(?:SERIALIZE|DESERIALIZE)|Symbol\.for\s*\(\s*['"]workflow-(?:serialize|deserialize)['"]\s*\))\s*\]\s*\(/.test(
-      uncommentedSource
+    /static\s+\[\s*WORKFLOW_(?:SERIALIZE|DESERIALIZE)\s*\]\s*\(/.test(
+      codeOnlySource
     )
   ) {
     return true;
   }
+  for (const match of codeOnlySource.matchAll(MASKED_SYMBOL_FOR_SERDE_METHOD)) {
+    const original = source.slice(match.index, match.index + match[0].length);
+    if (SYMBOL_FOR_SERDE_METHOD.test(original)) {
+      return true;
+    }
+  }
 
   if (
     !/from\s+['"]@workflow\/serde['"]|require\s*\(\s*['"]@workflow\/serde['"]\s*\)/.test(
-      uncommentedSource
+      stripCommentsFromSource(source)
     )
   ) {
     return false;
   }
 
-  return /static\s+\[\s*[$A-Z_a-z][$\w]*\s*\]\s*\(/.test(uncommentedSource);
+  return /static\s+\[\s*[$A-Z_a-z][$\w]*\s*\]\s*\(/.test(codeOnlySource);
 }
 
 async function loadTsconfigPathAliases(
@@ -542,53 +437,6 @@ async function loadTsconfigPathAliasConfig(
   }
 }
 
-async function resolveTsconfigExtendsPath(
-  extendsValue: string,
-  tsconfigPath: string
-): Promise<string | undefined> {
-  const configDir = dirname(tsconfigPath);
-  if (extendsValue.startsWith('.') || isAbsolute(extendsValue)) {
-    const resolved = isAbsolute(extendsValue)
-      ? extendsValue
-      : resolve(configDir, extendsValue);
-    return findExistingTsconfigPath(resolved);
-  }
-
-  try {
-    return require.resolve(extendsValue, { paths: [configDir] });
-  } catch {}
-
-  try {
-    return require.resolve(`${extendsValue}/tsconfig.json`, {
-      paths: [configDir],
-    });
-  } catch {
-    return undefined;
-  }
-}
-
-async function findExistingTsconfigPath(
-  candidatePath: string
-): Promise<string | undefined> {
-  const candidates =
-    extname(candidatePath) === ''
-      ? [
-          `${candidatePath}.json`,
-          join(candidatePath, 'tsconfig.json'),
-          candidatePath,
-        ]
-      : [candidatePath];
-
-  for (const candidate of candidates) {
-    try {
-      await access(candidate);
-      return candidate;
-    } catch {}
-  }
-
-  return undefined;
-}
-
 async function findPackageInfo(
   filePath: string,
   packageInfoCache: Map<string, Promise<PackageInfo | null>>
@@ -651,7 +499,12 @@ export async function fastDiscoverEntries({
 }: FastDiscoverEntriesOptions): Promise<void> {
   const readLimit = createLimiter(FAST_DISCOVERY_READ_CONCURRENCY);
   const resolveLimit = createLimiter(FAST_DISCOVERY_RESOLVE_CONCURRENCY);
-  const resolveCache = new Map<string, Promise<string | null>>();
+  const resolveCache = new Map<
+    string,
+    Promise<string | typeof UNFOLLOWED_PACKAGE | null>
+  >();
+  const unfollowedPackageSerdeChecks = new Map<string, Promise<void>>();
+  const checkedUnfollowedPackageFiles = new Set<string>();
   const fileExistsCache = new Map<string, Promise<boolean>>();
   const tsconfigPathByDirCache = new Map<string, Promise<string | undefined>>();
   const tsconfigAliasesCache = new Map<string, Promise<TsconfigPathAlias[]>>();
@@ -677,6 +530,8 @@ export async function fastDiscoverEntries({
     queuedFiles.add(normalizedPath);
     queue.push(normalizedPath);
   };
+
+  const unresolvedImportCandidates = new Set<string>();
 
   const readSource = async (filePath: string): Promise<string | null> => {
     return await readLimit(async () => {
@@ -704,6 +559,51 @@ export async function fastDiscoverEntries({
     });
     fileExistsCache.set(filePath, promise);
     return promise;
+  };
+
+  const isExistingFile = (filePath: string): Promise<boolean> =>
+    readLimit(async () => {
+      try {
+        return (await stat(filePath)).isFile();
+      } catch {
+        return false;
+      }
+    });
+
+  const resolveBasePath = (importer: string, specifier: string) => {
+    const strippedSpecifier = stripImportSpecifierQuery(specifier);
+    return isAbsolute(strippedSpecifier)
+      ? strippedSpecifier
+      : resolve(dirname(importer), strippedSpecifier);
+  };
+
+  /** Every source path `resolvePathLikeSpecifier` would accept for `basePath`. */
+  const pathLikeCandidates = (basePath: string): string[] =>
+    FAST_DISCOVERY_SOURCE_EXTENSION_SET.has(extname(basePath))
+      ? [basePath]
+      : [
+          ...FAST_DISCOVERY_SOURCE_EXTENSIONS.map(
+            (candidateExtension) => `${basePath}${candidateExtension}`
+          ),
+          ...FAST_DISCOVERY_SOURCE_EXTENSIONS.map((candidateExtension) =>
+            join(basePath, `index${candidateExtension}`)
+          ),
+        ];
+
+  const recordUnresolved = async (basePaths: string[]): Promise<void> => {
+    for (const basePath of basePaths) {
+      // An existing non-source file (a stylesheet, an image) is an import that
+      // resolved to something discovery does not follow, not a missing module.
+      if (
+        !FAST_DISCOVERY_SOURCE_EXTENSION_SET.has(extname(basePath)) &&
+        (await isExistingFile(basePath))
+      ) {
+        continue;
+      }
+      for (const candidate of pathLikeCandidates(basePath)) {
+        unresolvedImportCandidates.add(normalizePath(candidate));
+      }
+    }
   };
 
   const findTsconfigPathForImporter = (
@@ -747,23 +647,9 @@ export async function fastDiscoverEntries({
     importer: string,
     specifier: string
   ): Promise<string | null> => {
-    const strippedSpecifier = stripImportSpecifierQuery(specifier);
-    const basePath = isAbsolute(strippedSpecifier)
-      ? strippedSpecifier
-      : resolve(dirname(importer), strippedSpecifier);
-    const extension = extname(basePath);
-    if (FAST_DISCOVERY_SOURCE_EXTENSION_SET.has(extension)) {
-      return (await fileExists(basePath)) ? normalizePath(basePath) : null;
-    }
-
-    for (const candidate of [
-      ...FAST_DISCOVERY_SOURCE_EXTENSIONS.map(
-        (candidateExtension) => `${basePath}${candidateExtension}`
-      ),
-      ...FAST_DISCOVERY_SOURCE_EXTENSIONS.map((candidateExtension) =>
-        join(basePath, `index${candidateExtension}`)
-      ),
-    ]) {
+    for (const candidate of pathLikeCandidates(
+      resolveBasePath(importer, specifier)
+    )) {
       if (await fileExists(candidate)) {
         return normalizePath(candidate);
       }
@@ -772,18 +658,24 @@ export async function fastDiscoverEntries({
     return null;
   };
 
+  /**
+   * Resolve through the importer's tsconfig `paths`. `basePaths` lists every
+   * alias target that matched, so a caller that ends up with no resolution
+   * knows where the module was expected to be.
+   */
   const resolveWithTsconfigPaths = async (
     importer: string,
     specifier: string
-  ): Promise<string | null> => {
+  ): Promise<{ resolved: string | null; basePaths: string[] }> => {
+    const basePaths: string[] = [];
     if (specifier.startsWith('.') || isAbsolute(specifier)) {
-      return null;
+      return { resolved: null, basePaths };
     }
 
     const tsconfigPath = await findTsconfigPathForImporter(importer);
     const tsconfigPathAliases = await loadAliasesForTsconfig(tsconfigPath);
     if (tsconfigPathAliases.length === 0) {
-      return null;
+      return { resolved: null, basePaths };
     }
 
     for (const alias of tsconfigPathAliases) {
@@ -794,16 +686,17 @@ export async function fastDiscoverEntries({
 
       for (const target of alias.targets) {
         const targetPath = applyTsconfigPathTarget(target, captures);
+        basePaths.push(resolveBasePath(importer, targetPath));
         try {
           const resolved = await resolvePathLikeSpecifier(importer, targetPath);
           if (resolved) {
-            return resolved;
+            return { resolved, basePaths };
           }
         } catch {}
       }
     }
 
-    return null;
+    return { resolved: null, basePaths };
   };
 
   const findPackageInfoBySpecifier = (
@@ -875,10 +768,33 @@ export async function fastDiscoverEntries({
     return false;
   };
 
-  const resolveImport = (
+  const resolveRelativeImport = async (
     importer: string,
     specifier: string
   ): Promise<string | null> => {
+    const resolved = await resolvePathLikeSpecifier(importer, specifier);
+    if (!resolved) {
+      await recordUnresolved([resolveBasePath(importer, specifier)]);
+    }
+    return resolved;
+  };
+
+  const resolveBareSpecifier = async (
+    importer: string,
+    specifier: string
+  ): Promise<string | null> => {
+    try {
+      const resolved = await fastDiscoveryResolve(dirname(importer), specifier);
+      return typeof resolved === 'string' ? normalizePath(resolved) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const resolveImport = (
+    importer: string,
+    specifier: string
+  ): Promise<string | typeof UNFOLLOWED_PACKAGE | null> => {
     const cacheKey = `${dirname(importer)}\0${specifier}`;
     const cached = resolveCache.get(cacheKey);
     if (cached) {
@@ -887,27 +803,25 @@ export async function fastDiscoverEntries({
 
     const resolvedPromise = resolveLimit(async () => {
       if (isRelativeOrAbsoluteSpecifier(specifier)) {
-        return resolvePathLikeSpecifier(importer, specifier);
+        return resolveRelativeImport(importer, specifier);
       }
 
-      const resolvedAlias = await resolveWithTsconfigPaths(importer, specifier);
-      if (resolvedAlias) {
-        return resolvedAlias;
+      const alias = await resolveWithTsconfigPaths(importer, specifier);
+      if (alias.resolved) {
+        return alias.resolved;
       }
 
+      // An installed package discovery chooses not to follow is resolved as
+      // far as the graph is concerned, even under a catch-all alias like `*`.
       if (!(await shouldResolveBareSpecifier(specifier))) {
-        return null;
+        return UNFOLLOWED_PACKAGE;
       }
 
-      try {
-        const resolved = await fastDiscoveryResolve(
-          dirname(importer),
-          specifier
-        );
-        return typeof resolved === 'string' ? normalizePath(resolved) : null;
-      } catch {
-        return null;
+      const resolved = await resolveBareSpecifier(importer, specifier);
+      if (!resolved) {
+        await recordUnresolved(alias.basePaths);
       }
+      return resolved;
     });
     resolveCache.set(cacheKey, resolvedPromise);
     return resolvedPromise;
@@ -928,6 +842,67 @@ export async function fastDiscoverEntries({
     return packageInfo?.hasWorkflowDependency === true;
   };
 
+  /**
+   * Discovery does not walk packages with no `workflow` dependency, but such a
+   * package can still define serde classes. AI SDK providers mark their models
+   * with `static [WORKFLOW_SERIALIZE]` using symbols from
+   * `@ai-sdk/provider-utils`, and depend on nothing from workflow.
+   *
+   * Those classes must be registered in the step bundle too. A model created
+   * inside a `"use workflow"` body reaches a step as a serialized argument,
+   * but the step-mode transform drops imports only the workflow body used, so
+   * nothing in the step bundle imports the provider unless it is a serde file.
+   *
+   * So the one file the import resolves to is read, and recorded as a serde
+   * file when it defines a serde class. Its own imports are not followed.
+   */
+  const discoverSerdeInUnfollowedPackage = (
+    importer: string,
+    specifier: string
+  ): Promise<void> => {
+    // Same opt-out as processImportSpecifier: application code reads nothing
+    // from installed packages when descent into node_modules is disabled.
+    if (!discoverWorkflowsInNodeModules && !isNodeModulesPath(importer)) {
+      return Promise.resolve();
+    }
+
+    // The same specifier can resolve to different installed package versions
+    // depending on the importer. Deduplicate reads by resolved path below.
+    const cacheKey = `${dirname(importer)}\0${specifier}`;
+    const cached = unfollowedPackageSerdeChecks.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    const checkPromise = (async () => {
+      const resolved = await resolveLimit(() =>
+        resolveBareSpecifier(importer, specifier)
+      );
+      if (
+        !resolved ||
+        !isJsTsFile(resolved) ||
+        isGeneratedBuildArtifactPath(resolved) ||
+        checkedUnfollowedPackageFiles.has(resolved)
+      ) {
+        return;
+      }
+      checkedUnfollowedPackageFiles.add(resolved);
+
+      const source = await readSource(resolved);
+      if (source === null) {
+        return;
+      }
+      if (
+        detectWorkflowPatterns(source).hasSerde &&
+        hasLikelySerdeClass(source)
+      ) {
+        state.discoveredSerdeFiles.add(resolved);
+      }
+    })();
+    unfollowedPackageSerdeChecks.set(cacheKey, checkPromise);
+    return checkPromise;
+  };
+
   const processImportSpecifier = async (
     filePath: string,
     specifier: string,
@@ -941,6 +916,10 @@ export async function fastDiscoverEntries({
     }
 
     const resolved = await resolveImport(filePath, specifier);
+    if (resolved === UNFOLLOWED_PACKAGE) {
+      await discoverSerdeInUnfollowedPackage(filePath, specifier);
+      return;
+    }
     if (!resolved) {
       return;
     }
@@ -961,11 +940,6 @@ export async function fastDiscoverEntries({
 
     addImportParent(filePath, resolved);
     if (!isJsTsFile(resolved) || isGeneratedBuildArtifactPath(resolved)) {
-      return;
-    }
-
-    if (specifier.startsWith('.')) {
-      enqueueFile(resolved);
       return;
     }
 
@@ -1044,4 +1018,5 @@ export async function fastDiscoverEntries({
   }
 
   state.discoveredFiles = processedFiles;
+  state.unresolvedImportCandidates = unresolvedImportCandidates;
 }

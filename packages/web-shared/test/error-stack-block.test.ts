@@ -30,7 +30,7 @@ describe('ErrorStackBlock', () => {
     expect(markup).toContain(
       'Workflow replay exceeded maximum duration after 4 attempts'
     );
-    expect(markup).toContain('bg-red-100');
+    expect(markup).toContain('background:var(--ds-red-100)');
   });
 
   it('ignores non-string stack values on message-only errors', () => {
@@ -47,5 +47,20 @@ describe('ErrorStackBlock', () => {
       'Workflow replay exceeded maximum duration after 4 attempts'
     );
     expect(markup).not.toContain('123');
+  });
+
+  it('renders docs URLs in the error body as clickable external links', () => {
+    const url = 'https://workflow-sdk.dev/docs/errors/rate-limit-max-wait';
+    const markup = renderToStaticMarkup(
+      createElement(ErrorStackBlock, {
+        value: {
+          message: `Rate limit "openai" has no slot within the call's maxWait\n╰▶ docs: ${url}`,
+        },
+      })
+    );
+
+    expect(markup).toContain(`href="${url}"`);
+    expect(markup).toContain('target="_blank"');
+    expect(markup).toContain('rel="noopener noreferrer"');
   });
 });

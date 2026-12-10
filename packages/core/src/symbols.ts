@@ -2,6 +2,7 @@ export const WORKFLOW_USE_STEP = Symbol.for('WORKFLOW_USE_STEP');
 export const WORKFLOW_SET_ATTRIBUTES = Symbol.for('WORKFLOW_SET_ATTRIBUTES');
 export const WORKFLOW_CREATE_HOOK = Symbol.for('WORKFLOW_CREATE_HOOK');
 export const WORKFLOW_SLEEP = Symbol.for('WORKFLOW_SLEEP');
+export const WORKFLOW_RATE_LIMIT = Symbol.for('WORKFLOW_RATE_LIMIT');
 export const WORKFLOW_CONTEXT = Symbol.for('WORKFLOW_CONTEXT');
 export const WORKFLOW_GET_STREAM_ID = Symbol.for('WORKFLOW_GET_STREAM_ID');
 export const STABLE_ULID = Symbol.for('WORKFLOW_STABLE_ULID');
@@ -62,6 +63,9 @@ export const STREAM_SERVER_PUBLIC_KEY_SYMBOL = Symbol.for(
  * client-side. Sinks without it are fully durable per `write()` already.
  */
 export const STREAM_DRAIN_SYMBOL = Symbol.for('WORKFLOW_STREAM_DRAIN');
+
+/** Release idle sink transport resources without closing or invalidating it. */
+export const STREAM_RELEASE_SYMBOL = Symbol.for('WORKFLOW_STREAM_RELEASE');
 
 export const BODY_INIT_SYMBOL = Symbol.for('BODY_INIT');
 export const WEBHOOK_RESPONSE_WRITABLE = Symbol.for(
