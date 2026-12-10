@@ -3,6 +3,7 @@ import {
   mintedSpecVersion,
   orchestratorRunIdOf,
   reenqueueActiveRuns,
+  resolveQueueNamespace,
 } from '@workflow/world';
 import { Pool } from 'pg';
 import {
@@ -19,6 +20,7 @@ import {
   toWorldKeyFunction,
 } from './encryption.js';
 import { createQueue } from './queue.js';
+import { recoveryLockScope, withRecoveryLock } from './recovery-lock.js';
 import { worldPurgeTask } from './retention.js';
 import { createRunEventsFeed, type RunEventsFeed } from './run-events.js';
 import {
@@ -242,23 +244,42 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
       // the run, so a boot replaces the job an earlier boot left queued
       // rather than adding another. A parked run with a locked orchestrator
       // job, a delivery that may have been cut off, is recovered anyway.
-      await reenqueueActiveRuns(
-        {
-          ...storage.runs,
-          list: createRecoverableRunsList(
-            drizzle,
-            jobPrefix,
-            await queue.lockedOrchestratorRunIds()
-          ),
-        },
-        (queueName, message, opts) =>
-          queue.queue(queueName, message, {
-            ...opts,
-            jobKey: `startup-recovery:${orchestratorRunIdOf(message)}`,
-          }),
-        'world-postgres',
-        config.namespace
+      //
+      // One process at a time recovers a given job prefix and namespace: a
+      // process starting while another recovers them skips recovery (see
+      // `withRecoveryLock`). Each page's enqueues run several at a time, so
+      // the time `start()` takes grows with pages of runs, not runs.
+      const recovered = await withRecoveryLock(
+        pool,
+        recoveryLockScope(jobPrefix, resolveQueueNamespace(config.namespace)),
+        async () =>
+          reenqueueActiveRuns(
+            {
+              ...storage.runs,
+              list: createRecoverableRunsList(
+                drizzle,
+                jobPrefix,
+                await queue.lockedOrchestratorRunIds()
+              ),
+            },
+            (queueName, message, opts) =>
+              queue.queue(queueName, message, {
+                ...opts,
+                jobKey: `startup-recovery:${orchestratorRunIdOf(message)}`,
+              }),
+            'world-postgres',
+            config.namespace,
+            {
+              concurrency: RECOVERY_ENQUEUE_CONCURRENCY,
+              pageSize: RECOVERY_PAGE_SIZE,
+            }
+          )
       );
+      if (!recovered) {
+        console.info(
+          `[world-postgres] Startup recovery skipped: another process is recovering the active runs of jobPrefix ${JSON.stringify(jobPrefix)}.`
+        );
+      }
     },
     async close() {
       closing = true;
@@ -272,6 +293,17 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     },
   };
 }
+
+/**
+ * How many recovered runs a starting process enqueues at once. Each enqueue
+ * holds one pooled connection for its round trips, and the pool's default
+ * size is 10, shared with Graphile Worker and the streamer, so this leaves
+ * connections for them.
+ */
+const RECOVERY_ENQUEUE_CONCURRENCY = 4;
+
+/** How many active runs each page of startup recovery reads. */
+const RECOVERY_PAGE_SIZE = 100;
 
 /**
  * The World's `getEncryptionKeyForRun()`, or `undefined` when encryption is

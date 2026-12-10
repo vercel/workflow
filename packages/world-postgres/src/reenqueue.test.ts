@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveJobPrefix } from './config.js';
 import { createWorld } from './index.js';
 import { MessageData } from './message.js';
+import { recoveryLockScope, withRecoveryLock } from './recovery-lock.js';
 import {
   createEventsStorage,
   createHooksStorage,
@@ -32,6 +33,11 @@ vi.mock('pg', () => ({
       on: vi.fn(),
     };
   }),
+}));
+
+vi.mock('./recovery-lock.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./recovery-lock.js')>()),
+  withRecoveryLock: vi.fn(),
 }));
 
 vi.mock('@workflow/utils/get-port', () => ({
@@ -132,6 +138,12 @@ describe('re-enqueue active runs on start', () => {
     runnerMock.promise = Promise.resolve();
     vi.mocked(makeWorkerUtils).mockResolvedValue(workerUtilsMock);
     vi.mocked(getWorkflowPort).mockResolvedValue(undefined);
+    vi.mocked(withRecoveryLock).mockImplementation(
+      async (_pool, _scope, recover) => {
+        await recover();
+        return true;
+      }
+    );
     vi.mocked(run).mockResolvedValue(runnerMock as any);
     vi.mocked(createLocalTestWorld).mockReturnValue({
       createQueueHandler,
@@ -231,6 +243,49 @@ describe('re-enqueue active runs on start', () => {
     );
 
     await world.close();
+  });
+
+  it('recovers under the lock for its job prefix and namespace', async () => {
+    mockRunsList({ running: [{ runId: 'wrun_AAA', workflowName: 'wfA' }] });
+
+    const world = createWorld({
+      connectionString: 'postgres://test',
+      pool,
+      jobPrefix: 'billing_',
+      namespace: 'jobs',
+    });
+    await world.start();
+
+    expect(withRecoveryLock).toHaveBeenCalledTimes(1);
+    const [lockPool, scope] = vi.mocked(withRecoveryLock).mock.calls[0];
+    expect(lockPool).toBe(pool);
+    expect(JSON.parse(scope)).toEqual([
+      resolveJobPrefix({ jobPrefix: 'billing_' }),
+      'jobs',
+    ]);
+    expect(workerUtilsMock.addJob).toHaveBeenCalledTimes(1);
+
+    await world.close();
+  });
+
+  it('skips recovery while another process holds the recovery lock', async () => {
+    mockRunsList({ running: [{ runId: 'wrun_AAA', workflowName: 'wfA' }] });
+    vi.mocked(withRecoveryLock).mockResolvedValue(false);
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+
+    const world = createWorld({ connectionString: 'postgres://test', pool });
+    try {
+      await world.start();
+
+      expect(run).toHaveBeenCalled();
+      expect(workerUtilsMock.addJob).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledWith(
+        expect.stringContaining('Startup recovery skipped')
+      );
+    } finally {
+      info.mockRestore();
+      await world.close();
+    }
   });
 
   it('keys each recovery job by run, outside the message idempotency key', async () => {

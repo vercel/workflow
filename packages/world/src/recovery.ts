@@ -34,16 +34,25 @@ import {
  * @param runs - Storage runs interface for listing active runs
  * @param enqueue - Queue's enqueue method
  * @param label - Log prefix for identifying the world implementation (e.g. "world-local")
+ * Each page of runs is enqueued `concurrency` runs at a time (default 1, one
+ * after another), so with a networked queue the time recovery takes grows
+ * with the number of pages rather than the number of runs. A run's enqueue
+ * failing is logged and does not stop the others.
+ *
  * @param namespace - Optional queue namespace. Defaults to WORKFLOW_QUEUE_NAMESPACE.
  * @param options.queueLost - Whether the World's queue lost its messages.
+ * @param options.concurrency - How many runs of a page are enqueued at once.
+ * @param options.pageSize - How many runs each `runs.list` call reads. Defaults
+ * to the storage's own page size.
  */
 export async function reenqueueActiveRuns(
   runs: Storage['runs'],
   enqueue: Queue['queue'],
   label: string,
   namespace?: string,
-  options: { queueLost?: boolean } = {}
+  options: { queueLost?: boolean; concurrency?: number; pageSize?: number } = {}
 ): Promise<void> {
+  const concurrency = Math.max(1, Math.floor(options.concurrency ?? 1));
   const defaultNamespace = resolveQueueNamespace(namespace);
   // Validates the default up front, as before: a bad WORKFLOW_QUEUE_NAMESPACE
   // fails recovery once instead of once per run.
@@ -58,9 +67,12 @@ export async function reenqueueActiveRuns(
     const page = await runs.list({
       status: ['pending', 'running'],
       resolveData: 'none',
-      pagination: { cursor },
+      pagination: {
+        cursor,
+        ...(options.pageSize !== undefined && { limit: options.pageSize }),
+      },
     });
-    for (const run of page.data) {
+    const enqueueRun = async (run: (typeof page.data)[number]) => {
       try {
         const prefix = getQueueTopicPrefix(
           'workflow',
@@ -86,7 +98,20 @@ export async function reenqueueActiveRuns(
           `[${label}] Failed to re-enqueue run ${run.runId}: ${err}`
         );
       }
-    }
+    };
+    // A fixed set of lanes, each taking the page's next run when its last
+    // enqueue settles: at most `concurrency` enqueues are in flight.
+    let next = 0;
+    await Promise.all(
+      Array.from(
+        { length: Math.min(concurrency, page.data.length) },
+        async () => {
+          while (next < page.data.length) {
+            await enqueueRun(page.data[next++]);
+          }
+        }
+      )
+    );
     hasMore = page.hasMore;
     cursor = page.cursor ?? undefined;
   }
