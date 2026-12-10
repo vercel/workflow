@@ -372,7 +372,11 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       .select({
         id: streams.chunkId,
         eof: streams.eof,
-        // landmine: blank only the rows enqueue's offset skips (data rows, id order)
+        // With `skip`, the first `skip` data rows in id order come back with an
+        // empty payload: exactly the rows `get()`'s `enqueue` drops for its
+        // start index, which counts data rows but not EOF markers. A change to
+        // how `enqueue` counts must change this filter too. `float8` so an
+        // `Infinity` start index compares as a number.
         data:
           skip > 0
             ? sql<Buffer>`CASE WHEN ${streams.eof} OR count(*) FILTER (WHERE NOT ${streams.eof}) OVER (ORDER BY ${streams.chunkId} ROWS UNBOUNDED PRECEDING) > ${skip}::float8 THEN ${chunkDataUnlessRunDeleted} ELSE ''::bytea END`.mapWith(
