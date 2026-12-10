@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import {
+  cpSync,
   existsSync,
   mkdtempSync,
   realpathSync,
@@ -48,24 +49,48 @@ function createBuilder(workingDir: string): VercelBuildOutputAPIBuilder {
   return new VercelBuildOutputAPIBuilder(config);
 }
 
+/**
+ * The process env minus NODE_PATH, which package managers set when running
+ * scripts and which would resolve packages the function doesn't contain.
+ */
+function withoutNodePath(): NodeJS.ProcessEnv {
+  const { NODE_PATH: _, ...env } = process.env;
+  return env;
+}
+
+/**
+ * Runs a registered step from the built function the way Vercel does: from a
+ * copy of `flow.func` outside the app, with the function root as the working
+ * directory. Running it in place would let module resolution and relative
+ * reads fall back to the app's own files.
+ */
 function executeStep(workingDir: string, stepName: string): string {
-  const bundleUrl = pathToFileURL(
-    join(getFlowFuncDir(workingDir), 'index.mjs')
-  ).href;
-  const output = execFileSync(
-    process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      `await import(${JSON.stringify(bundleUrl)});
+  const functionDir = mkdtempSync(
+    join(realpathSync(tmpdir()), 'workflow-vercel-func-')
+  );
+  try {
+    cpSync(getFlowFuncDir(workingDir), functionDir, {
+      recursive: true,
+      dereference: true,
+    });
+    const bundleUrl = pathToFileURL(join(functionDir, 'index.mjs')).href;
+    const output = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `await import(${JSON.stringify(bundleUrl)});
 const steps = globalThis[Symbol.for('@workflow/core//registeredSteps')];
 const step = [...steps].find(([id]) => id.endsWith(${JSON.stringify(`//${stepName}`)}))?.[1];
 if (!step) throw new Error(${JSON.stringify(`${stepName} step was not registered`)});
 process.stdout.write(JSON.stringify(await step()));`,
-    ],
-    { encoding: 'utf8' }
-  );
-  return JSON.parse(output);
+      ],
+      { cwd: functionDir, encoding: 'utf8', env: withoutNodePath() }
+    );
+    return JSON.parse(output);
+  } finally {
+    rmSync(functionDir, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -424,11 +449,15 @@ export async function reportWorkflow(): Promise<string> {
       expect(
         await readFile(join(flowFuncDir, 'data/template.txt'), 'utf8')
       ).toBe('template asset\n');
+      expect(executeStep(workingDir, 'readEngine')).toBe(
+        engineContents + schemaContents
+      );
+      expect(executeStep(workingDir, 'readTemplate')).toBe('template asset\n');
     }
   );
 
   it(
-    'executes sharp with its traced native packages (#1003)',
+    'executes sharp with its traced native packages',
     { timeout: BUILD_TIMEOUT },
     async () => {
       await writeWorkflowRuntimeStub(workingDir);

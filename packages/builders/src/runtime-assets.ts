@@ -228,6 +228,8 @@ async function copyRuntimeFiles(
 
   for (const runtimeFile of runtimeFiles) {
     const sourcePath = await realpath(runtimeFile.sourcePath);
+    // Build output, including the function being written.
+    if (isInside(join(workingDir, '.vercel'), sourcePath)) continue;
     const outputPaths = getOutputPaths({
       functionDir,
       sourcePath,
