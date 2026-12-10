@@ -751,7 +751,7 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
     ).toBe(9);
   }, 60_000);
 
-  it('declares locks, and mints spec 11 by default', async () => {
+  it('declares locks but no lock ticks, and mints spec 11 by default', async () => {
     const previous = process.env.WORKFLOW_SPEC_VERSION;
     delete process.env.WORKFLOW_SPEC_VERSION;
     // Closed after: creating it opens the streamer's LISTEN connection,
@@ -761,6 +761,10 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
       expect(world.capabilities?.locks).toBe(true);
       expect(world.capabilities?.rateEventsInBatch).toBeUndefined();
       expect(world.specVersion).toBe(SPEC_VERSION_LOCKS);
+      // No lock ticks: the runtime marks no lock_created with `lockTicks`,
+      // and every waiter keeps its own backstop timer.
+      expect(world.capabilities?.lockTicks).toBeUndefined();
+      expect(world.locks).toBeUndefined();
     } finally {
       await world.close?.();
       if (previous === undefined) delete process.env.WORKFLOW_SPEC_VERSION;
