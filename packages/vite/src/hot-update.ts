@@ -112,8 +112,12 @@ export function workflowHotUpdatePlugin(
         return;
       }
 
-      console.log('Workflow file changed, rebuilding...');
-      await runBuild(() => resolvedBuilder.build());
+      // Logged inside the task: the build queue runs one task for all the
+      // requests it merged, so there is one log line per build.
+      await runBuild(() => {
+        console.log('Workflow file changed, rebuilding...');
+        return resolvedBuilder.build();
+      });
     },
   };
 }
