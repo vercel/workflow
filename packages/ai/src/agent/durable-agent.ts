@@ -1732,14 +1732,20 @@ async function executeTool(
 
   let parsedInput: unknown;
   try {
-    const input = await schema.validate?.(JSON.parse(toolCall.input || '{}'));
-    if (!input?.success) {
+    const rawInput = JSON.parse(toolCall.input || '{}');
+    // A schema without a validator (e.g. `jsonSchema()` from MCP tools)
+    // accepts any input, matching the AI SDK's `safeValidateTypes`.
+    const input =
+      schema.validate == null
+        ? { success: true as const, value: rawInput }
+        : await schema.validate(rawInput);
+    if (!input.success) {
       // Try to repair the tool call if a repair function is provided
       if (repairToolCall) {
         const repairedToolCall = await repairToolCall({
           toolCall,
           tools,
-          error: input?.error,
+          error: input.error,
           messages,
         });
         if (repairedToolCall) {
@@ -1757,7 +1763,7 @@ async function executeTool(
         }
       }
       throw new Error(
-        `Invalid input for tool "${toolCall.toolName}": ${input?.error?.message}`
+        `Invalid input for tool "${toolCall.toolName}": ${input.error?.message}`
       );
     }
     parsedInput = input.value;
