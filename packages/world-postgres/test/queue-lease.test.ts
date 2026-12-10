@@ -246,9 +246,7 @@ describe.skipIf(process.platform === 'win32')(
     test("a delivery released right after its last renewal leaves the successor's job alone", async () => {
       const release = Promise.withResolvers<void>();
       releaseHeldResponses = release.resolve;
-      respond = (response) => {
-        release.promise.then(() => response.end('{}'));
-      };
+      respond = () => release.promise.then(() => undefined);
       const queue = startQueue({ jobLockStaleSeconds: 300 });
       await queue.start();
       await queue.queue(`${getQueueTopicPrefix('workflow')}test`, {

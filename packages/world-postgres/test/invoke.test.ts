@@ -302,14 +302,11 @@ describe.skipIf(process.platform === 'win32')(
         (count) => count === 0
       );
       await until(
-        async () =>
-          (
-            await pool.query<{ n: number }>(
-              'SELECT count(*)::int AS n FROM graphile_worker.jobs WHERE queue_name = $1',
-              [`workflow_flows:${runId}:executor`]
-            )
-          ).rows[0].n,
-        (n) => n === 0
+        async () => ({
+          jobs: (await executorJobs(runId)).length,
+          lease: await leaseOwner(runId),
+        }),
+        (state) => state.jobs === 0 && state.lease === undefined
       );
     }
 
@@ -1044,28 +1041,42 @@ describe.skipIf(process.platform === 'win32')(
       const releaseFirst = Promise.withResolvers<void>();
       const deliveredBy = new Map<string, number>();
       let deliveries = 0;
-      const handler = world.createQueueHandler(
-        '__wkf_workflow_',
-        async (message) => {
-          const invocation = message as { invoke?: boolean; requestId: string };
-          if (!invocation.invoke) return;
-          // Longer than the idle window (100 ms).
-          await new Promise((resolve) => setTimeout(resolve, 300));
-          deliveredBy.set(invocation.requestId, deliveries);
-          return { status: 'accepted' };
+      const handler = async ({ message }: InProcessDelivery) => {
+        const invocation = message as { invoke?: boolean; requestId: string };
+        if (!invocation.invoke) return;
+        // Longer than the idle window (100 ms).
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        deliveredBy.set(invocation.requestId, deliveries);
+        return { status: 'accepted' };
+      };
+      // One delivery hands the handler the run's execution, again if inputs
+      // completed meanwhile, and each input it reads, all with its metadata.
+      const seen = new WeakSet<object>();
+      overrides.set(runId, async (delivery) => {
+        if (!seen.has(delivery.meta)) {
+          seen.add(delivery.meta);
+          deliveries++;
         }
-      );
-      overrides.set(runId, async (req) => {
-        const delivery = ++deliveries;
-        const response = await handler(req);
-        if (delivery === 1) {
-          // The first delivery has finished, mailbox intake included. Its
-          // answer is held, so its job keeps the run's lease.
-          firstDone.resolve();
-          await releaseFirst.promise;
-        }
-        return response;
+        return handler(delivery);
       });
+      // The first delivery has finished, mailbox intake included, once it
+      // releases the run's lease. That release is held, so its job keeps the
+      // lease.
+      const query = pool.query.bind(pool) as (...args: unknown[]) => unknown;
+      pool.query = ((...args: unknown[]) => {
+        const [sql, params] = args as [unknown, unknown[] | undefined];
+        if (
+          typeof sql === 'string' &&
+          sql.includes('leases.wake IS NULL') &&
+          sql.startsWith('DELETE') &&
+          params?.[0] === runId &&
+          deliveries === 1
+        ) {
+          firstDone.resolve();
+          return releaseFirst.promise.then(() => query(...args));
+        }
+        return query(...args);
+      }) as typeof pool.query;
       try {
         if (!world.invoke) throw new Error('Invocation unavailable');
         await world.queue('__wkf_workflow_transport_test', { runId });
@@ -1111,6 +1122,8 @@ describe.skipIf(process.platform === 'win32')(
         expect(await leaseOwner(runId)).toBeUndefined();
       } finally {
         releaseFirst.resolve();
+        // Back to the pool's own method.
+        Reflect.deleteProperty(pool, 'query');
         overrides.delete(runId);
       }
     }, 30_000);
@@ -1142,6 +1155,8 @@ describe.skipIf(process.platform === 'win32')(
         readAt: number | undefined;
         finish: () => void;
         submit: () => Promise<void>;
+        /** The delivery has released the run's lease: it has finished. */
+        released: () => void;
       };
       let attempt: Attempt | undefined;
       const query = pool.query.bind(pool) as (
@@ -1182,6 +1197,15 @@ describe.skipIf(process.platform === 'win32')(
       ) => {
         const [text, values] = args as [unknown, unknown[] | undefined];
         const current = attempt;
+        if (
+          current &&
+          typeof text === 'string' &&
+          text.startsWith('DELETE') &&
+          text.includes('leases.wake IS NULL') &&
+          values?.[0] === current.runId
+        ) {
+          return query(...args).finally(current.released);
+        }
         return current &&
           typeof text === 'string' &&
           text.startsWith(
@@ -1210,6 +1234,9 @@ describe.skipIf(process.platform === 'win32')(
             entered: false,
             readAt: undefined,
             finish: executing.resolve,
+            released: () => {
+              if (deliveries === 1) firstFinished.resolve();
+            },
             async submit() {
               // No wake job: the delivery's own wake is the only one.
               result = transport.invoke(
@@ -1231,36 +1258,39 @@ describe.skipIf(process.platform === 'win32')(
               );
             },
           };
-          const handler = world.createQueueHandler(
-            '__wkf_workflow_',
-            async (message, metadata) => {
-              const invocation = message as {
-                invoke?: boolean;
-                requestId?: string;
-              };
-              if (invocation.invoke) {
-                if (invocation.requestId === requestId) {
-                  answered.push({
-                    delivery: deliveries,
-                    queueName: metadata.queueName,
-                  });
-                }
-                return { status: 'accepted' };
+          const handler = async ({
+            message,
+            meta: metadata,
+          }: InProcessDelivery) => {
+            const invocation = message as {
+              invoke?: boolean;
+              requestId?: string;
+            };
+            if (invocation.invoke) {
+              if (invocation.requestId === requestId) {
+                answered.push({
+                  delivery: deliveries,
+                  queueName: metadata.queueName,
+                });
               }
-              executed.push(metadata.queueName);
-              if (!current.entered) {
-                current.entered = true;
-                await executing.promise;
-              }
+              return { status: 'accepted' };
             }
-          );
-          overrides.set(runId, async (req) => {
-            const delivery = ++deliveries;
-            try {
-              return await handler(req);
-            } finally {
-              if (delivery === 1) firstFinished.resolve();
+            executed.push(metadata.queueName);
+            if (!current.entered) {
+              current.entered = true;
+              await executing.promise;
             }
+          };
+          // One delivery hands the handler the run's execution, again if
+          // inputs completed meanwhile, and each input it reads, all with its
+          // metadata.
+          const seen = new WeakSet<object>();
+          overrides.set(runId, async (delivery) => {
+            if (!seen.has(delivery.meta)) {
+              seen.add(delivery.meta);
+              deliveries++;
+            }
+            return handler(delivery);
           });
           attempt = current;
           try {

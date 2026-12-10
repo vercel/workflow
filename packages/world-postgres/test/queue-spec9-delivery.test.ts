@@ -95,22 +95,28 @@ describe.skipIf(process.platform === 'win32')(
       await container?.stop();
     });
 
-    beforeEach(async () => {
-      deliveries = [];
-      respond = () => undefined;
-      queue = createQueue(
+    /**
+     * A worker queue: one with the app's flow handler registered, as when
+     * the app starts, so it claims jobs and delivers them in process.
+     */
+    function createWorkerQueue(
+      workerPool: TestPool = pool,
+      internal?: Parameters<typeof createQueue>[2]
+    ): PostgresQueue {
+      const created = createQueue(
         {
           connectionString: container.getConnectionUri(),
           queueConcurrency: 4,
           pollInterval: 50,
           applicationManagedShutdown: true,
         },
-        pool
+        workerPool,
+        internal
       );
       // The app's flow handler, as registered when the app starts: this
       // queue is a worker, delivering in process. Records each delivery as
       // the handler sees it and answers as `respond` says.
-      queue.registerHandler(
+      created.registerHandler(
         '__wkf_workflow_',
         Object.assign(async () => Response.json({}), {
           [IN_PROCESS_QUEUE_HANDLER]: async ({
@@ -131,6 +137,13 @@ describe.skipIf(process.platform === 'win32')(
           },
         })
       );
+      return created;
+    }
+
+    beforeEach(async () => {
+      deliveries = [];
+      respond = () => undefined;
+      queue = createWorkerQueue();
       await queue.start();
     });
 
@@ -552,15 +565,7 @@ describe.skipIf(process.platform === 'win32')(
           })();
         }) as typeof client.query;
       });
-      queue = createQueue(
-        {
-          connectionString: container.getConnectionUri(),
-          queueConcurrency: 4,
-          pollInterval: 50,
-          applicationManagedShutdown: true,
-        },
-        slowPool
-      );
+      queue = createWorkerQueue(slowPool);
       await queue.start();
       try {
         await body();
@@ -582,12 +587,8 @@ describe.skipIf(process.platform === 'win32')(
       // and the lease would pass to a job that no longer exists.
       await withSlowPool(/SET owner_job_id = \$3/, 'before', async () => {
         const runId = `wrun_${ulid()}`;
-        respond = (_delivery, response) =>
-          response.end(
-            runDeliveries(runId).length === 1
-              ? JSON.stringify({ timeoutSeconds: 0 })
-              : '{}'
-          );
+        respond = () =>
+          runDeliveries(runId).length === 1 ? { timeoutSeconds: 0 } : undefined;
         const { messageId } = await wake(runId);
         await until(
           () => runDeliveries(runId).length,
@@ -612,12 +613,10 @@ describe.skipIf(process.platform === 'win32')(
         'afterCommit',
         async () => {
           const runId = `wrun_${ulid()}`;
-          respond = (_delivery, response) =>
-            response.end(
-              runDeliveries(runId).length === 1
-                ? JSON.stringify({ timeoutSeconds: 0 })
-                : '{}'
-            );
+          respond = () =>
+            runDeliveries(runId).length === 1
+              ? { timeoutSeconds: 0 }
+              : undefined;
           const { messageId } = await queue.queue(
             QUEUE,
             { runId, runSpecVersion: SPEC },
@@ -687,16 +686,7 @@ describe.skipIf(process.platform === 'win32')(
       );
 
       await queue.close();
-      queue = createQueue(
-        {
-          connectionString: container.getConnectionUri(),
-          queueConcurrency: 4,
-          pollInterval: 50,
-          applicationManagedShutdown: true,
-        },
-        pool,
-        { orphanedLeaseIntervalMs: 200 }
-      );
+      queue = createWorkerQueue(pool, { orphanedLeaseIntervalMs: 200 });
       await queue.start();
 
       await until(
@@ -709,22 +699,12 @@ describe.skipIf(process.platform === 'win32')(
 
     it('keeps a bounded number of messages on a held lease, and delivers the rest later as their own jobs', async () => {
       await queue.close();
-      queue = createQueue(
-        {
-          connectionString: container.getConnectionUri(),
-          queueConcurrency: 4,
-          pollInterval: 50,
-          applicationManagedShutdown: true,
-        },
-        pool,
-        { maxDeferredPerLease: 2 }
-      );
+      queue = createWorkerQueue(pool, { maxDeferredPerLease: 2 });
       await queue.start();
       const runId = `wrun_${ulid()}`;
       const gate = held();
-      respond = async (_delivery, response) => {
+      respond = async () => {
         if (runDeliveries(runId).length === 1) await gate.released;
-        response.end('{}');
       };
       await wake(runId);
       await until(

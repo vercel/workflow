@@ -63,11 +63,11 @@ const DeliveryHeaders = z.object({
  * The request handler behind `Queue.createQueueHandler` for the Postgres
  * World: parses a delivery's metadata and body, serializes one run's
  * orchestrator deliveries in this process through `runGate` (the queue half
- * of the single-writer guarantee, which Graphile's named queue provides
- * across processes), calls `handler`, and answers as the runtime expects: an
- * invoke message's result as `{ result }`, a `{ timeoutSeconds }` request as
- * is, anything else as `{ ok: true }`, and a thrown error as a 500 whose
- * body is the error's string form.
+ * of the single-writer guarantee, which the run's delivery lease provides
+ * across processes; see `run-lease.ts`), calls `handler`, and answers as the
+ * runtime expects: an invoke message's result as `{ result }`, a
+ * `{ timeoutSeconds }` request as is, anything else as `{ ok: true }`, and a
+ * thrown error as a 500 whose body is the error's string form.
  */
 export function createDeliveryHandler(
   prefix: QueuePrefix,
