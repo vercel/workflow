@@ -4,10 +4,10 @@ import {
   clampViewportToRoot,
   computeOffscreenMarkers,
   computeSpanDelta,
+  computeSpanFocusViewport,
   computeSpanMarkers,
   computeSpanSegments,
   computeTimeMarkers,
-  getResourceClassNames,
   isSpanCancelled,
 } from './utils';
 
@@ -167,6 +167,108 @@ describe('computeSpanSegments (hook)', () => {
   });
 });
 
+describe('computeSpanSegments (rate)', () => {
+  function rateSpan(opts: {
+    startMs: number;
+    endMs: number;
+    status: 'waiting' | 'acquired' | 'failed';
+    events?: SpanEvent[];
+  }): Span {
+    return {
+      name: 'openai',
+      kind: 1,
+      resource: 'rate',
+      library: { name: 'workflow' },
+      spanId: 'rate_1',
+      status: { code: opts.status === 'failed' ? 2 : 0 },
+      traceFlags: 1,
+      attributes: { resource: 'rate', data: { status: opts.status } },
+      links: [],
+      events: opts.events ?? [],
+      startTime: ts(opts.startMs),
+      endTime: ts(opts.endMs),
+      duration: ts(opts.endMs - opts.startMs),
+    };
+  }
+
+  it('renders a waiting segment for a waiting or acquired rate limit span', () => {
+    expect(
+      computeSpanSegments(
+        rateSpan({ startMs: 0, endMs: 2_000, status: 'acquired' })
+      )
+    ).toEqual([{ startFraction: 0, endFraction: 1, status: 'waiting' }]);
+  });
+
+  it('renders a failed segment when the rate limit failed', () => {
+    expect(
+      computeSpanSegments(
+        rateSpan({ startMs: 0, endMs: 2_000, status: 'failed' })
+      )
+    ).toEqual([{ startFraction: 0, endFraction: 1, status: 'failed' }]);
+  });
+
+  it('returns no segments for an instant 0ms acquisition', () => {
+    expect(
+      computeSpanSegments(
+        rateSpan({ startMs: 1_000, endMs: 1_000, status: 'acquired' })
+      )
+    ).toEqual([]);
+  });
+});
+
+describe('computeSpanFocusViewport', () => {
+  it('gives a 0ms span in a long trace a context window instead of slamming to max zoom', () => {
+    const start = 1_796_187_600_000;
+    const duration = 27 * 60 * 1000;
+    const root = { startTime: start, endTime: start + duration, duration };
+
+    const viewport = computeSpanFocusViewport(
+      start + 366,
+      start + 366,
+      root,
+      1
+    );
+    const viewDuration = viewport.end - viewport.start;
+
+    expect(viewDuration).toBe(10_000);
+    expect(viewDuration).toBeGreaterThan(1);
+    expect(viewDuration).toBeLessThan(duration);
+    expect(viewport.start).toBe(start);
+  });
+
+  it('gives a 0ms span in a medium trace 5% of root duration', () => {
+    const start = 1_000_000;
+    const duration = 2_280;
+    const root = { startTime: start, endTime: start + duration, duration };
+
+    const viewport = computeSpanFocusViewport(
+      start + 1_000,
+      start + 1_000,
+      root,
+      1
+    );
+
+    expect(viewport.end - viewport.start).toBeCloseTo(114, 5);
+  });
+
+  it('keeps the full root extent for spans covering over 80% of the trace', () => {
+    const root = { startTime: 0, endTime: 10_000, duration: 10_000 };
+
+    expect(computeSpanFocusViewport(0, 9_000, root, 1)).toEqual({
+      start: 0,
+      end: 10_000,
+    });
+  });
+
+  it('pads ordinary spans to 1.4x their duration', () => {
+    const root = { startTime: 0, endTime: 10_000, duration: 10_000 };
+    const viewport = computeSpanFocusViewport(4_000, 5_000, root, 1);
+
+    expect(viewport.start).toBe(3_800);
+    expect(viewport.end).toBe(5_200);
+  });
+});
+
 describe('computeSpanMarkers', () => {
   it('emits one marker per resumption, including those at the temporal edges', () => {
     const span = hookSpan({
@@ -281,15 +383,6 @@ describe('computeTimeMarkers', () => {
       '100ms',
       '120ms',
     ]);
-  });
-});
-
-describe('getResourceClassNames', () => {
-  it('uses gray for hooks (passive spans), not amber', () => {
-    expect(getResourceClassNames('hook')).toEqual({
-      className: 'border-gray-500 bg-gray-200',
-      errorClassName: 'border-red-500 bg-red-200',
-    });
   });
 });
 

@@ -1,4 +1,5 @@
 import {
+  DynamicWorkflowsNotEnabledError,
   EntityConflictError,
   FatalError,
   ThrottleError,
@@ -11,6 +12,7 @@ import {
   SPEC_VERSION_DEFAULT_MINTED,
   SPEC_VERSION_LEGACY,
   SPEC_VERSION_MAX_SUPPORTED,
+  SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_ATTRIBUTES,
   SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT,
@@ -45,10 +47,14 @@ import {
 } from '../serialization.js';
 import { serializeTraceCarrier } from '../telemetry.js';
 import { version as workflowCoreVersion } from '../version.js';
-import { DYNAMIC_WORKFLOWS_ENV } from './constants.js';
+import {
+  DYNAMIC_WORKFLOWS_ENV,
+  SPECULATIVE_DECISIONS_CONTEXT_KEY,
+} from './constants.js';
 import type { Run } from './run.js';
 import type { WorkflowFunction } from './start.js';
 import { _resetLatestNoOpWarnForTests, start } from './start.js';
+import { DEFAULT_WORKFLOW_VM } from './vm-mode.js';
 import { setWorld } from './world.js';
 
 // Mock @vercel/functions
@@ -119,9 +125,18 @@ describe('start', () => {
           },
         }).catch((err: unknown) => err);
 
-        expect(WorkflowRuntimeError.is(error)).toBe(true);
-        expect((error as Error).message).toMatch(
-          /Dynamic workflows are disabled on this deployment.*WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS=1/
+        // The project's configuration, not an SDK failure: its own class,
+        // deliberately not a WorkflowRuntimeError, so a run it fails is
+        // classified USER_ERROR.
+        expect(DynamicWorkflowsNotEnabledError.is(error)).toBe(true);
+        expect(WorkflowRuntimeError.is(error)).toBe(false);
+        expect(FatalError.is(error)).toBe(true);
+        expect((error as Error).message).toBe(
+          [
+            'Dynamic workflows are not enabled for this project, so start() did not create a run for the given workflow source.',
+            '├▶ hint: Set the WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS=1 environment variable on your project, then redeploy (or restart your dev server) so the new value takes effect.',
+            '╰▶ docs: https://workflow-sdk.dev/docs/advanced/dynamic-workflows#enabling-dynamic-workflows',
+          ].join('\n')
         );
         expect(world.getDeploymentId).not.toHaveBeenCalled();
         expect(world.getEncryptionKeyForRun).not.toHaveBeenCalled();
@@ -215,6 +230,37 @@ describe('start', () => {
         })
       ).rejects.toThrow(/cannot appear in workflow queue names/);
       expect(upload).not.toHaveBeenCalled();
+      expect(eventsCreate).not.toHaveBeenCalled();
+      expect(queue).not.toHaveBeenCalled();
+    });
+
+    it('refuses a spec 10 run on a World that does not reserve rate limit slots', async () => {
+      const getDeploymentId = vi.fn().mockResolvedValue('deploy_123');
+      const workflow = Object.assign(async () => undefined, {
+        workflowId: 'workflow//./test//rateLimited',
+      });
+      // A World that declares spec 10 some other way than mintedSpecVersion.
+      setWorld({
+        capabilities: { inBandFence: true },
+        specVersion: SPEC_VERSION_RATE_LIMITS,
+        getDeploymentId,
+        events: { create: eventsCreate },
+        queue,
+      } as any);
+      await expect(start(workflow as never, [])).rejects.toThrow(
+        /capabilities\.rateLimits/
+      );
+      // An explicit spec 10 on a World with the fence but no rate limits.
+      setWorld({
+        capabilities: { inBandFence: true },
+        specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        getDeploymentId,
+        events: { create: eventsCreate },
+        queue,
+      } as any);
+      await expect(
+        start(workflow as never, [], { specVersion: SPEC_VERSION_RATE_LIMITS })
+      ).rejects.toThrow(/capabilities\.rateLimits/);
       expect(eventsCreate).not.toHaveBeenCalled();
       expect(queue).not.toHaveBeenCalled();
     });
@@ -660,14 +706,6 @@ async function workflow() {
 
       it.each<[string, () => Promise<unknown>, RegExp]>([
         [
-          'the opt-in is off',
-          () => {
-            vi.stubEnv(DYNAMIC_WORKFLOWS_ENV, undefined);
-            return start(source, { experimental_dynamic: { steps } });
-          },
-          /Dynamic workflows are disabled on this deployment/,
-        ],
-        [
           'experimental_dynamic is missing',
           () => start(source as never, []),
           /no `experimental_dynamic` options/,
@@ -722,7 +760,8 @@ async function workflow() {
         const error = await startIt().catch((err: unknown) => err);
 
         // Same type and message as before; `fatal` is what makes a step that
-        // calls `start()` fail instead of retrying a refusal.
+        // calls `start()` fail instead of retrying a refusal. (The opt-in
+        // refusal has its own class; see 'deployment opt-in' above.)
         expect(WorkflowRuntimeError.is(error)).toBe(true);
         expect((error as Error).message).toMatch(message);
         expect(FatalError.is(error)).toBe(true);
@@ -1018,7 +1057,8 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_MAX_SUPPORTED,
-        capabilities: { inBandFence: true },
+        // The ceiling is spec 10, which needs both.
+        capabilities: { inBandFence: true, rateLimits: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,
@@ -2075,6 +2115,140 @@ async function workflow() {
     });
   });
 
+  describe('runtime option (executionContext.workflowVm)', () => {
+    let mockEventsCreate: ReturnType<typeof vi.fn>;
+    let mockQueue: ReturnType<typeof vi.fn>;
+    let previousVm: string | undefined;
+    let previousThreshold: string | undefined;
+
+    const validWorkflow = Object.assign(() => Promise.resolve('result'), {
+      workflowId: 'test-workflow',
+    });
+
+    const executionContext = () =>
+      mockEventsCreate.mock.calls[0]?.[1]?.eventData?.executionContext;
+
+    beforeEach(() => {
+      previousVm = process.env.WORKFLOW_VM;
+      previousThreshold = process.env.WORKFLOW_SNAPSHOT_THRESHOLD;
+      delete process.env.WORKFLOW_VM;
+      delete process.env.WORKFLOW_SNAPSHOT_THRESHOLD;
+      mockEventsCreate = vi.fn().mockImplementation((runId) => {
+        return Promise.resolve({
+          run: { runId: runId ?? 'wrun_test123', status: 'pending' },
+        });
+      });
+      mockQueue = vi.fn().mockResolvedValue(undefined);
+
+      setWorld({
+        specVersion: SPEC_VERSION_CURRENT,
+        capabilities: { inBandFence: true },
+        getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
+        events: { create: mockEventsCreate },
+        queue: mockQueue,
+      });
+    });
+
+    afterEach(() => {
+      if (previousVm === undefined) delete process.env.WORKFLOW_VM;
+      else process.env.WORKFLOW_VM = previousVm;
+      if (previousThreshold === undefined)
+        delete process.env.WORKFLOW_SNAPSHOT_THRESHOLD;
+      else process.env.WORKFLOW_SNAPSHOT_THRESHOLD = previousThreshold;
+      setWorld(undefined);
+      vi.clearAllMocks();
+    });
+
+    it('stamps nothing when neither the option nor WORKFLOW_VM is set', async () => {
+      await start(validWorkflow, []);
+
+      expect(executionContext()).not.toHaveProperty('workflowVm');
+      expect(executionContext()).not.toHaveProperty('snapshotThreshold');
+    });
+
+    // A run that allows speculative decisions keeps one engine for its
+    // whole life (see `allowsSpeculativeDecisions`).
+    it.each([
+      { from: 'the option', options: { allowSpeculativeDecisions: true } },
+      { from: 'the environment', options: {} },
+    ])('stamps the default engine on a run that allows speculative decisions by $from', async ({
+      from,
+      options,
+    }) => {
+      if (from === 'the environment') {
+        vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+      }
+      try {
+        await start(validWorkflow, [], options);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+
+      expect(executionContext().workflowVm).toBe(DEFAULT_WORKFLOW_VM);
+      expect(executionContext()).not.toHaveProperty('snapshotThreshold');
+    });
+
+    it('stamps the named engine on a run that allows speculative decisions', async () => {
+      await start(validWorkflow, [], {
+        allowSpeculativeDecisions: true,
+        runtime: 'quickjs',
+      });
+
+      expect(executionContext().workflowVm).toBe('quickjs');
+    });
+
+    it('stamps no engine on a run that forbids speculative decisions', async () => {
+      await start(validWorkflow, [], { allowSpeculativeDecisions: false });
+
+      expect(executionContext()).not.toHaveProperty('workflowVm');
+    });
+
+    it("stamps workflowVm 'quickjs' and the default snapshot threshold", async () => {
+      await start(validWorkflow, [], { runtime: 'quickjs' });
+
+      expect(executionContext()).toMatchObject({
+        workflowVm: 'quickjs',
+        snapshotThreshold: 1000,
+      });
+    });
+
+    it('uses the client WORKFLOW_SNAPSHOT_THRESHOLD with the option', async () => {
+      process.env.WORKFLOW_SNAPSHOT_THRESHOLD = '250';
+      await start(validWorkflow, [], { runtime: 'quickjs' });
+
+      expect(executionContext()).toMatchObject({
+        workflowVm: 'quickjs',
+        snapshotThreshold: 250,
+      });
+    });
+
+    it('the option wins over the client WORKFLOW_VM', async () => {
+      process.env.WORKFLOW_VM = 'quickjs';
+      await start(validWorkflow, [], { runtime: 'node' });
+
+      expect(executionContext().workflowVm).toBe('node');
+      expect(executionContext()).not.toHaveProperty('snapshotThreshold');
+    });
+
+    it('falls back to the client WORKFLOW_VM when the option is omitted', async () => {
+      process.env.WORKFLOW_VM = 'quickjs';
+      await start(validWorkflow, []);
+
+      expect(executionContext().workflowVm).toBe('quickjs');
+    });
+
+    it('rejects an unknown option value before creating the run', async () => {
+      await expect(
+        start(validWorkflow, [], {
+          // Types forbid this, but JS callers can still pass it.
+          runtime: 'bogus' as unknown as 'node',
+        })
+      ).rejects.toThrow(/Invalid start\(\) runtime option: 'bogus'/);
+      expect(mockEventsCreate).not.toHaveBeenCalled();
+      expect(mockQueue).not.toHaveBeenCalled();
+    });
+  });
+
   describe('overload type inference', () => {
     // Type-only assertions that don't execute start() at runtime.
     // We use expectTypeOf on the function signature's return type directly.
@@ -2334,6 +2508,51 @@ async function workflow() {
       );
       expect(created?.[1].eventData.executionContext).not.toHaveProperty(
         'queueNamespace'
+      );
+    });
+
+    // The run keeps its choice wherever its deliveries run (see
+    // `allowsSpeculativeDecisions`).
+    it.each([
+      { option: true, env: undefined, stamp: true },
+      { option: false, env: '1', stamp: false },
+      { option: undefined, env: '1', stamp: true },
+      { option: undefined, env: '0', stamp: false },
+    ])('stamps allowSpeculativeDecisions $stamp from option $option and env $env', async ({
+      option,
+      env,
+      stamp,
+    }) => {
+      vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', env);
+      try {
+        await start(validWorkflow, [], {
+          ...(option !== undefined
+            ? { allowSpeculativeDecisions: option }
+            : {}),
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      const created = mockEventsCreate.mock.calls.find(
+        ([, event]) => event.eventType === 'run_created'
+      );
+      expect(created?.[1].eventData.executionContext).toMatchObject({
+        [SPECULATIVE_DECISIONS_CONTEXT_KEY]: stamp,
+      });
+    });
+
+    it('stamps no allowSpeculativeDecisions when neither the option nor the environment says', async () => {
+      vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', undefined);
+      try {
+        await start(validWorkflow, []);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      const created = mockEventsCreate.mock.calls.find(
+        ([, event]) => event.eventType === 'run_created'
+      );
+      expect(created?.[1].eventData.executionContext).not.toHaveProperty(
+        SPECULATIVE_DECISIONS_CONTEXT_KEY
       );
     });
 

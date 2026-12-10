@@ -102,6 +102,20 @@ describe('observeOutOfBandWriters', () => {
   it('is not inert when an open wait is due', () => {
     expect(observe([], { waitDue: true }).inert).toBe(false);
   });
+
+  it('still counts what a run that allows speculative decisions decided past', () => {
+    const items = [step('inline'), step('elsewhere')];
+    expect(observe(items, { speculativeDecisions: true })).toMatchObject({
+      externalStepCount: 1,
+      inert: true,
+      speculative: true,
+    });
+    // A boundary that is inert on any run is not a speculative one.
+    expect(
+      observe([step('inline')], { speculativeDecisions: true })
+    ).toMatchObject({ inert: true, speculative: false });
+    expect(observe(items)).toMatchObject({ inert: false, speculative: false });
+  });
 });
 
 const RUN_ID = 'wrun_out_of_band_observation';

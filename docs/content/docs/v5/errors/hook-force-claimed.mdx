@@ -86,7 +86,7 @@ A run that was started at a Workflow spec version below 8 (an older SDK release,
 
 - To `await hook` and to `for await...of` once buffered payloads are drained.
 - On every later `await` of the same hook. `hook.getConflict()` resolves with `null`: the hook was registered, it just no longer holds the token.
-- Never to a run that has already finished. A token retained after the run ended with `experimental_minRetention` is taken over silently.
+- Never to a run that has already finished. A token retained after the run ended with `minRetention` is taken over silently.
 
 ## Related
 

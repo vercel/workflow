@@ -582,6 +582,8 @@ export function createSimWorld(options: SimWorldOptions = {}): SimWorld {
       // (see queue.ts), and the store fences in-band writes.
       maxConcurrency: true,
       inBandFence: true,
+      // The store keeps an in-band write's `consumedThrough` on its event.
+      consumedThrough: true,
     },
     getDeploymentId: intercept('getDeploymentId', () =>
       simQueue.getDeploymentId()

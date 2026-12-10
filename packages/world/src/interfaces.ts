@@ -23,6 +23,8 @@ import type { Queue } from './queue.js';
 import type {
   BulkCancelWorkflowRunsRequest,
   BulkCancelWorkflowRunsResult,
+  DeleteRunsDataRequest,
+  DeleteRunsDataResult,
   GetWorkflowRunParams,
   ListWorkflowRunsParams,
   WaitForTerminalRunStatusParams,
@@ -42,6 +44,7 @@ import type {
   Step,
   StepWithoutData,
 } from './steps.js';
+import type { RunUsage } from './usage.js';
 
 export interface StreamWriteSession {
   /**
@@ -334,6 +337,28 @@ export interface Storage {
     cancelMany?(
       request: BulkCancelWorkflowRunsRequest
     ): Promise<BulkCancelWorkflowRunsResult>;
+
+    /**
+     * Delete the stored data of many finished runs in a single operation,
+     * including their inputs, outputs and errors, their steps' and events'
+     * payloads, their hook payloads, and their stream contents. Metadata is
+     * not deleted: the run, step, event and hook records stay listed with
+     * their IDs, names, statuses, timestamps and the run's attributes, and
+     * streams keep their names; only the payloads read back as expired.
+     *
+     * Only finished runs have their data deleted. A run that has not
+     * finished is answered `skipped` and left untouched; the World must
+     * never cancel it. Returns a per-run outcome for each requested ID
+     * (order preserved) plus an aggregate summary. See
+     * `DeleteRunDataResult` for the outcomes.
+     *
+     * OPTIONAL. There is no fallback: the SDK helper `deleteRuns` in
+     * `@workflow/core` throws when the configured World does not implement
+     * it.
+     */
+    deleteDataMany?(
+      request: DeleteRunsDataRequest
+    ): Promise<DeleteRunsDataResult>;
   };
 
   steps: {
@@ -434,7 +459,10 @@ export interface Storage {
    *   `correlationId` too, so a step's outcome never commits behind its
    *   refused creation. The runtime relies on this to let one batch carry
    *   several writes for one step. A World without `createBatch` meets it
-   *   trivially.
+   *   trivially. A World that also orders an in-band batch at outcomes
+   *   declares `WorldCapabilities.batchOutcomeBarrier`; the runtime sends
+   *   writes of different steps that depend on each other in one batch only
+   *   to a World that does.
    */
   events: {
     /**
@@ -652,6 +680,27 @@ export interface Storage {
      */
     delete(runId: string): Promise<void>;
   };
+
+  /**
+   * Per-run usage (events, retries, data written) for observability
+   * surfaces such as `workflow inspect run --usage`.
+   *
+   * @experimental OPTIONAL, and its shape (`RunUsage`) may change without a
+   * major version bump. Only world-local implements it today; consumers
+   * feature-detect (`world.experimental_usage?.…`) and show nothing when it
+   * is absent.
+   *
+   * Implementations must count the run's whole log, not a page of it, and
+   * must not read every event to do so.
+   */
+  experimental_usage?: {
+    /**
+     * Usage of one run, read from one consistent view of its log.
+     * Rejects with `WorkflowRunNotFoundError` for a run this World does not
+     * see.
+     */
+    getRun(runId: string): Promise<RunUsage>;
+  };
 }
 
 /**
@@ -662,9 +711,11 @@ export interface Storage {
  * closed (keep their conservative behavior) unless the World explicitly
  * declares it.
  *
- * {@link inBandFence} is required for spec 9 runs, which are opt-in
- * (`WORKFLOW_SPEC_VERSION=9`): the runtime refuses to create or drive one on
- * a World that does not declare it. A World without it creates spec 8 runs.
+ * {@link inBandFence} is required for spec 9 runs: the runtime refuses to
+ * create or drive one on a World that does not declare it. A World that
+ * declares it creates spec 9 runs by default, or spec 10 runs if it also
+ * declares {@link rateLimits} (`WORKFLOW_SPEC_VERSION=8` opts out); a World
+ * without it creates spec 8 runs.
  */
 export interface WorldCapabilities {
   /**
@@ -679,7 +730,7 @@ export interface WorldCapabilities {
   invoke?: boolean;
 
   /**
-   * Supports `experimental_minRetention` for Hooks. Missing or inactive means
+   * Supports `minRetention` for Hooks. Missing or inactive means
    * the runtime rejects retained Hooks before registration.
    */
   hookRetention?: {
@@ -687,14 +738,14 @@ export interface WorldCapabilities {
   };
 
   /**
-   * Admits `start({ experimental_hook })`: `events.create` creates the start Hook
+   * Admits `start({ hook })`: `events.create` creates the start Hook
    * `startHookId(runId)` for `eventData.startHook.token` atomically with
    * creating the run on `run_created` and on a resilient `run_started`
    * (resumable at once, even while the run is pending), makes one immutable
    * accept-or-reject decision per candidate `runId`, and refuses a duplicate
    * with `HookConflictError` naming the owner. The full contract is in
    * `start-hook.ts`; `test-support/atomic-start-hook-conformance.ts` checks
-   * it. Missing or inactive means `start({ experimental_hook })` fails before it publishes
+   * it. Missing or inactive means `start({ hook })` fails before it publishes
    * anything. A start that also sets a retention requires `hookRetention`.
    *
    * Like every capability, this describes the complete World: a World whose
@@ -739,11 +790,11 @@ export interface WorldCapabilities {
    * The World implements the in-band writer fence on single-orchestrator runs
    * (spec >= 9). **Required for spec 9 runs**: `@workflow/core` refuses to
    * create one in `start()`, or to begin a spec 9 orchestrator delivery, on
-   * a World that does not declare it, before it writes anything. Spec 9 runs
-   * are opt-in (`WORKFLOW_SPEC_VERSION=9`), and a World that declares this
-   * passes `{ inBandFence: true }` to `mintedSpecVersion` so the setting can
-   * take effect. A World without it creates spec 8 runs, which need no
-   * fence.
+   * a World that does not declare it, before it writes anything. A World
+   * that declares this passes `{ inBandFence: true }` to `mintedSpecVersion`,
+   * which then creates spec 9 runs by default, or spec 10 runs with
+   * {@link rateLimits} too (`WORKFLOW_SPEC_VERSION=8` keeps them on spec 8).
+   * A World without it creates spec 8 runs, which need no fence.
    *
    * Declaring it commits the World to all of:
    *
@@ -776,6 +827,102 @@ export interface WorldCapabilities {
    * repository) is the full guide.
    */
   inBandFence?: boolean;
+
+  /**
+   * The World stores `consumedThrough` of an in-band write
+   * (`CreateEventParams.consumedThrough`, and per item of a batch) on the
+   * event and returns it unchanged on every path that returns the event: the
+   * write's answer, its skipped-slot report, a list page, and
+   * `events.subscribe`. It requires {@link inBandFence}.
+   *
+   * With it a run that allows speculative decisions
+   * (`start({ allowSpeculativeDecisions })`, or
+   * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`) runs ahead while another writer
+   * could still change its path (a payload for an awaited hook, a step in
+   * another invocation), because a replay can then consume that writer's
+   * event where the live run did. Without it such a run waits for its
+   * writes there, like any other.
+   */
+  consumedThrough?: boolean;
+
+  /**
+   * The World's in-band `events.createBatch` is ordered at outcomes: once it
+   * refuses an item that is an outcome
+   * (`IN_BAND_BATCH_OUTCOME_EVENT_TYPES`: `step_completed`, `step_failed`,
+   * `step_retrying`, `wait_completed`, `rate_acquired`), it refuses every
+   * later item of the batch, whatever its `correlationId`, and writes none
+   * of them. A batch that fails as a whole after committing some items must
+   * have committed nothing above an outcome it did not commit. It requires
+   * {@link inBandFence}.
+   *
+   * While it runs ahead of its writes, the runtime decides a step from the
+   * outcome of the one before, with that outcome's write still in flight.
+   * With this capability both go out in one batch. A later step's start
+   * above an outcome the log lacks is a log no replay can consume, so
+   * without the capability the runtime sends each run-ahead write in a
+   * request of its own, behind the answer of the one before. Per-entity
+   * ordering (see `Storage.events`) does not cover it: the two events belong
+   * to different steps.
+   */
+  batchOutcomeBarrier?: boolean;
+
+  /**
+   * The World reserves rate limit slots for `experimental_rateLimit()`, and
+   * so may mint runs at `SPEC_VERSION_RATE_LIMITS` (pass it to
+   * `mintedSpecVersion`, which then creates spec 10 runs by default). It
+   * requires {@link inBandFence}.
+   *
+   * What a World that declares this does with the rate events (see
+   * `events.ts`):
+   *
+   * - **`rate_created`** (in-band only, on a run at spec 10 or later): reserve
+   *   the call's slot on its key, scoped to the project, then commit what the
+   *   reservation decided IN PLACE of the request: `rate_acquired` with
+   *   `acquireAt` when the slot is now, `rate_created` with `acquireAt` when
+   *   it is later, `rate_failed` (`reason: 'max_wait'`) when it is past
+   *   `expiresAt`. Reserve nothing for a write the fence or the run's state
+   *   would refuse. Refuse with `EntityConflictError` a `rate_created` whose
+   *   correlation id already has an event, and with a 400 a key that starts
+   *   with `$` unless the request sets `allowReservedKey: true`
+   *   (`assertRateLimitKeyAllowed`); the opt-in is not kept on the committed
+   *   event. `rateLimitIntervalUs` and `decideRateLimit` in
+   *   `@workflow/world` are the algorithm.
+   * - **`rate_acquired`** (in-band only): `eventData.createdSlot` names the
+   *   call's `rate_created`. Refuse it with `EntityConflictError` on a run in
+   *   a terminal state, when that slot holds no `rate_created` of the same
+   *   correlation id, or when the call was already settled, and with
+   *   `TooEarlyError` (`retryAfter` in seconds) before that event's
+   *   `acquireAt` by the World's clock. Within the call's grace
+   *   (`decideRateWake`), commit the recorded `acquireAt`, never one the
+   *   request carries; past it, reserve the call again and commit what that
+   *   decided in place of the request (`rate_acquired`, `rate_created` with
+   *   `acquireAt` and `lateWakes`, or `rate_failed`).
+   * - **`rate_failed`** is never accepted from a client.
+   *
+   * A World without it refuses every rate event, so a spec 10 run never
+   * records one it did not decide.
+   */
+  rateLimits?: boolean;
+
+  /**
+   * The World's `events.createBatch` takes in-band `rate_created` and
+   * `rate_acquired` items, at the end of a batch and several at once, and
+   * decides each one exactly as the single-event write does (see
+   * {@link rateLimits}), in request order: it reserves only once the fence
+   * was accepted, and the item's result carries the event committed in its
+   * place (`rate_acquired`, `rate_created` with `acquireAt`, or
+   * `rate_failed`). A refused item is answered with the status the single
+   * write would have had (400, 409, 425) and its position is sealed like any
+   * refused item's, or the batch reports `allocated`. An item refused with
+   * `rate-batch-deferred` or `rate-decision-failed` (503) had nothing
+   * committed, and the runtime sends it again; a slot the World reserved for
+   * it before failing is wasted, never admitted twice. The runtime sends
+   * the writes of calls made at once in one batch. To a World that also
+   * declares {@link batchOutcomeBarrier}, it sends a call's write in the
+   * same batch as the speculative step outcomes queued before it, which
+   * saves the call a round trip. Requires {@link rateLimits}.
+   */
+  rateEventsInBatch?: boolean;
 
   /**
    * The World's `events.create` deduplicates concurrent `hook_received` writes

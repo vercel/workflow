@@ -85,7 +85,9 @@ import {
   SnapshotRejectedError,
   sealSnapshot,
 } from '../quickjs-snapshot-codec.js';
+import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
+import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import {
   getSnapshotThresholdForHandler,
   isSnapshotThresholdConfigured,
@@ -667,6 +669,14 @@ export async function runWorkflowWithQuickJS(params: {
     limit: maxEventsLimit,
     isQuickJS: true,
   });
+  maybeWarnRepeatedSteps({
+    runId,
+    workflowName,
+    events,
+    partial: existingSnapshot !== null,
+    eventCount: () => restoredEventCount + events.length,
+  });
+  maybeWarnRepeatedRetryExhaustion({ runId, workflowName, events });
 
   parentSpan?.setAttributes({
     ...Attribute.QuickJSEventsPreloaded(usePreloaded),
@@ -877,6 +887,8 @@ export async function runWorkflowWithQuickJS(params: {
   for (const e of events) {
     if (e.eventId) seenEventIds.add(e.eventId);
   }
+  // Events first seen after the initial log, for the repeated-step warning.
+  const fedEvents: Event[] = [];
   // Events processed since the restored snapshot (or since run start when
   // booting fresh) — compared against snapshotThreshold at suspension
   // exit to decide whether to persist a new snapshot.
@@ -998,6 +1010,7 @@ export async function runWorkflowWithQuickJS(params: {
         if (e.eventId && seenEventIds.has(e.eventId)) continue;
         if (e.eventId) seenEventIds.add(e.eventId);
         unseen.push(e);
+        fedEvents.push(e);
       }
       if (response.cursor) {
         cursor = response.cursor;
@@ -1028,6 +1041,7 @@ export async function runWorkflowWithQuickJS(params: {
   const takeQueuedEvents = (): Event[] => {
     const queued = logView.takeContiguous();
     for (const e of queued) {
+      if (e.eventId && !seenEventIds.has(e.eventId)) fedEvents.push(e);
       if (e.eventId) seenEventIds.add(e.eventId);
     }
     observeEventsForOwnership(queued);
@@ -1052,6 +1066,18 @@ export async function runWorkflowWithQuickJS(params: {
           restoredEventCount + seenEventIds.size,
           maxEventsLimit
         );
+      }
+      // The VM runs on in this invocation, so count the steps it was fed
+      // since the last turn (the call before the VM started saw only the
+      // initial log).
+      if (fedEvents.length > 0) {
+        maybeWarnRepeatedSteps({
+          runId,
+          workflowName,
+          events: fedEvents.splice(0),
+          partial: true,
+          eventCount: () => restoredEventCount + seenEventIds.size,
+        });
       }
       const pendingOperations = result.suspended.pendingOperations;
 
@@ -1467,7 +1493,9 @@ export async function runWorkflowWithQuickJS(params: {
                       ? { inlineDeltaSinceCursor }
                       : {}),
                   }))(),
-              'debug'
+              // Its retry goes out under its own `retry:1` key (below), not
+              // the dispatch key, so no waiting delivery may carry it.
+              { logLevel: 'debug' }
             )
           )
         );
