@@ -17,6 +17,7 @@ import {
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { WorkflowWebAPIError } from '~/lib/client/workflow-errors';
 import {
   dataWrittenLabel,
   RunUsageHeaderStats,
@@ -819,6 +820,28 @@ describe('RunUsagePage states', () => {
       'Showing the last numbers read. Failed to refresh: locked'
     );
     expect(screen.getByTestId('run-usage-types')).toBeTruthy();
+  });
+
+  it('shows the backend’s retry message as is when it couldn’t read usage this time', () => {
+    const readFailed = new WorkflowWebAPIError(
+      "Couldn't load usage for this run right now. Try again.",
+      { layer: 'API', request: { code: 'USAGE_READ_FAILED' } }
+    );
+    render(
+      <RunUsagePage
+        runId="wrun_1"
+        usage={undefined}
+        error={readFailed}
+        onRetry={vi.fn()}
+      />
+    );
+    const shown = screen.getByTestId('run-usage-error').textContent;
+    expect(shown).toContain(
+      "Couldn't load usage for this run right now. Try again."
+    );
+    expect(shown).not.toContain('Failed to read this run’s usage');
+    // Still retryable.
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
   });
 
   it('shows a failed first read with “Try again”, busy while it reads', () => {

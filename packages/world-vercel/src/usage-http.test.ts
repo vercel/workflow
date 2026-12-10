@@ -2,7 +2,11 @@ import { WorkflowRunNotFoundError, WorkflowWorldError } from '@workflow/errors';
 import { encode } from 'cbor-x';
 import { MockAgent } from 'undici';
 import { describe, expect, it } from 'vitest';
-import { getRunUsage, USAGE_UNAVAILABLE } from './analytics.js';
+import {
+  getRunUsage,
+  USAGE_READ_FAILED,
+  USAGE_UNAVAILABLE,
+} from './analytics.js';
 import { WORKFLOW_SERVER_URL_OVERRIDE } from './utils.js';
 
 // The real request path (makeRequest, headers, JSON and CBOR decoding,
@@ -110,5 +114,12 @@ describe('getRunUsage over HTTP', () => {
     const rejection = getRunUsage(RUN_ID, config(agent));
     await expect(rejection).rejects.toBeInstanceOf(WorkflowWorldError);
     await expect(rejection).rejects.toMatchObject({ code: USAGE_UNAVAILABLE });
+  });
+
+  it('says a read failed when the backend sends usage: null', async () => {
+    const agent = agentReplying(200, { ...run, usage: null });
+    await expect(getRunUsage(RUN_ID, config(agent))).rejects.toMatchObject({
+      code: USAGE_READ_FAILED,
+    });
   });
 });

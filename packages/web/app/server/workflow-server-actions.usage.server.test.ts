@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({
   withoutUsage: false,
   unavailable: false,
+  readFailed: false,
 }));
 
 // The real Local World, optionally without `experimental_usage`, to stand in
@@ -16,11 +17,25 @@ const state = vi.hoisted(() => ({
 vi.mock('@workflow/world-local', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@workflow/world-local')>();
   const { WorkflowWorldError } = await import('@workflow/errors');
-  const { USAGE_UNAVAILABLE } = await import('@workflow/world');
+  const { USAGE_READ_FAILED, USAGE_READ_FAILED_MESSAGE, USAGE_UNAVAILABLE } =
+    await import('@workflow/world');
   return {
     ...actual,
     createWorld: (...args: Parameters<typeof actual.createWorld>) => {
       const world = actual.createWorld(...args);
+      // A World whose backend supports usage but couldn't read it this time.
+      if (state.readFailed) {
+        return {
+          ...world,
+          experimental_usage: {
+            getRun: async () => {
+              throw new WorkflowWorldError(USAGE_READ_FAILED_MESSAGE, {
+                code: USAGE_READ_FAILED,
+              });
+            },
+          },
+        };
+      }
       // A World with usage whose backend has none for the run yet.
       if (state.unavailable) {
         return {
@@ -200,6 +215,40 @@ describe('the web UI reads run usage from the World', () => {
         expect(result).toEqual({ success: true, data: null });
       } finally {
         state.withoutUsage = false;
+      }
+    }
+  );
+
+  it(
+    'returns a failed read as an error the page shows as is, with its code',
+    { timeout: 20_000 },
+    async () => {
+      state.readFailed = true;
+      vi.stubEnv('WORKFLOW_USAGE_TEST_CACHE_BUST', '3');
+      try {
+        const result = await actions.fetchRunUsage({}, runId);
+        expect(result).toMatchObject({
+          success: false,
+          error: {
+            message: "Couldn't load usage for this run right now. Try again.",
+            layer: 'API',
+            request: {
+              operation: 'world.experimental_usage.getRun',
+              code: 'USAGE_READ_FAILED',
+              params: { runId },
+            },
+          },
+        });
+        // What useRunUsage does with it: an error the page recognises.
+        const { isUsageReadFailed, unwrapOrThrow } = await import(
+          '../lib/client/workflow-errors'
+        );
+        const thrown = await unwrapOrThrow(Promise.resolve(result)).catch(
+          (error: unknown) => error
+        );
+        expect(isUsageReadFailed(thrown)).toBe(true);
+      } finally {
+        state.readFailed = false;
       }
     }
   );

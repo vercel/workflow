@@ -33,9 +33,21 @@ export const WORKFLOW_PRICING_DOCS_URL =
 /**
  * Error code a World's `experimental_usage.getRun` rejects with when its
  * backend has the run but returns no usage for it (a backend without usage
- * support yet). Not retryable: surfaces treat it as "no usage".
+ * support yet, which leaves `usage` out). Not retryable: surfaces treat it
+ * as "no usage".
  */
 export const USAGE_UNAVAILABLE = 'USAGE_UNAVAILABLE';
+
+/**
+ * Error code a World's `experimental_usage.getRun` rejects with when its
+ * backend supports usage but couldn't read it for the run this time
+ * (`usage: null`: a timeout or a failed query). Retryable.
+ */
+export const USAGE_READ_FAILED = 'USAGE_READ_FAILED';
+
+/** What surfaces show for {@link USAGE_READ_FAILED}. */
+export const USAGE_READ_FAILED_MESSAGE =
+  "Couldn't load usage for this run right now. Try again.";
 
 /** The docs page on a run's usage: what it counts, and how. */
 export const USAGE_DOCS_URL =

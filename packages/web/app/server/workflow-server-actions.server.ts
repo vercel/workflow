@@ -31,7 +31,11 @@ import type {
   WorkflowRunStatus,
   World,
 } from '@workflow/world';
-import { USAGE_UNAVAILABLE } from '@workflow/world';
+import {
+  USAGE_READ_FAILED,
+  USAGE_READ_FAILED_MESSAGE,
+  USAGE_UNAVAILABLE,
+} from '@workflow/world';
 import { createWorld as createLocalWorld } from '@workflow/world-local';
 import { createWorld as createVercelBackendWorld } from '@workflow/world-vercel';
 import type { HookListItem, HookTokenResult } from '~/lib/types';
@@ -771,12 +775,12 @@ export async function fetchRun(
   }
 }
 
-/** {@link USAGE_UNAVAILABLE}: a backend that has the run but no usage for it. */
-function isUsageUnavailable(error: unknown): boolean {
+/** Whether `error` carries the World error `code`. */
+function hasErrorCode(error: unknown, code: string): boolean {
   return (
     typeof error === 'object' &&
     error !== null &&
-    (error as { code?: unknown }).code === USAGE_UNAVAILABLE
+    (error as { code?: unknown }).code === code
   );
 }
 
@@ -798,7 +802,25 @@ export async function fetchRunUsage(
   } catch (error) {
     // The World has usage but its backend doesn't yet: the same as no usage,
     // so the page shows none and stops asking.
-    if (isUsageUnavailable(error)) return createResponse(null);
+    if (hasErrorCode(error, USAGE_UNAVAILABLE)) return createResponse(null);
+    // The backend supports usage but couldn't read it this time: an error
+    // the page shows as is, with its code, so it offers to try again.
+    if (hasErrorCode(error, USAGE_READ_FAILED)) {
+      const err = error as Error;
+      return {
+        success: false,
+        error: {
+          message: USAGE_READ_FAILED_MESSAGE,
+          layer: 'API',
+          cause: err.stack || err.message,
+          request: {
+            operation: 'world.experimental_usage.getRun',
+            params: { runId },
+            code: USAGE_READ_FAILED,
+          },
+        },
+      };
+    }
     return createServerActionError<RunUsage | null>(
       error,
       'world.experimental_usage.getRun',

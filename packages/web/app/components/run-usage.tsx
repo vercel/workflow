@@ -45,6 +45,7 @@ import {
   useState,
 } from 'react';
 import { Link } from 'react-router';
+import { isUsageReadFailed } from '~/lib/client/workflow-errors';
 import { Skeleton } from './ui/skeleton';
 
 /** The Usage docs page's section on what a run's storage counts. */
@@ -243,8 +244,14 @@ export function dataWrittenLabel(
   return formatDataWrittenHeading({ billed: !isLocalBackend });
 }
 
+/**
+ * A failed read: the backend's own retry message when it couldn't read the
+ * run's usage this time, else what went wrong.
+ */
 const failedMessage = (error: Error) =>
-  `Failed to read this run’s usage: ${error.message}`;
+  isUsageReadFailed(error)
+    ? error.message
+    : `Failed to read this run’s usage: ${error.message}`;
 
 /**
  * A header figure: a link to the Usage page, or plain text on the Usage page

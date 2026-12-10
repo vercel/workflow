@@ -15,7 +15,9 @@ vi.mock('./utils.js', async (importOriginal) => ({
   makeRequest: state.makeRequest,
 }));
 
-const { getRunUsage, USAGE_UNAVAILABLE } = await import('./analytics.js');
+const { getRunUsage, USAGE_READ_FAILED, USAGE_UNAVAILABLE } = await import(
+  './analytics.js'
+);
 const { createWorld } = await import('./index.js');
 
 const RUN_ID = 'wrun_01K4BZQ5T2J8HXFM6WD3PNAVCE';
@@ -152,6 +154,23 @@ describe('getRunUsage', () => {
     });
   });
 
+  it('tells a failed read (usage: null) apart from a backend without usage (no usage field)', async () => {
+    // usage: null: the backend supports usage but couldn't read it this time.
+    respond({ ...run, usage: null });
+    const failed = getRunUsage(RUN_ID);
+    await expect(failed).rejects.toBeInstanceOf(WorkflowWorldError);
+    await expect(failed).rejects.toMatchObject({
+      code: USAGE_READ_FAILED,
+      message: "Couldn't load usage for this run right now. Try again.",
+    });
+    // No usage field: a backend without usage support.
+    respond(run);
+    await expect(getRunUsage(RUN_ID)).rejects.toMatchObject({
+      code: USAGE_UNAVAILABLE,
+      message: "Run usage isn't available from this backend yet.",
+    });
+  });
+
   it('rejects step events in eventGroups instead of counting them twice', async () => {
     const doubled = {
       ...run,
@@ -170,13 +189,13 @@ describe('getRunUsage', () => {
   });
 
   it.each([
-    ['null', null],
-    ['absent', undefined],
-  ])('treats usage %s as unavailable', async (_label, value) => {
+    // The backend supports usage but couldn't read it: retryable.
+    ['null', null, USAGE_READ_FAILED],
+    // A backend without usage support leaves the field out.
+    ['absent', undefined, USAGE_UNAVAILABLE],
+  ])('treats usage %s as its own error code', async (_label, value, code) => {
     respond({ ...run, usage: value });
-    await expect(getRunUsage(RUN_ID)).rejects.toMatchObject({
-      code: USAGE_UNAVAILABLE,
-    });
+    await expect(getRunUsage(RUN_ID)).rejects.toMatchObject({ code });
   });
 
   it('rejects a hook listed twice, which would count its events twice', () => {

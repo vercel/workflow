@@ -3,11 +3,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Config } from '@oclif/core';
+import { WorkflowWorldError } from '@workflow/errors';
 import {
   buildRunUsage,
   RETENTION_ATTRIBUTE,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  USAGE_READ_FAILED,
+  USAGE_READ_FAILED_MESSAGE,
+  USAGE_UNAVAILABLE,
   type World,
 } from '@workflow/world';
 import { createWorld } from '@workflow/world-local';
@@ -467,6 +471,50 @@ describe('workflow inspect run <id> --usage', () => {
     expect(text.stdout).toContain('Counted as of 2026-11-20T17:10:00.000Z.');
     expect(text.stdout).toContain('See pricing: ');
     expect(text.stdout).toContain('Not your final bill.');
+  });
+
+  it('tells a failed usage read apart from a backend without usage', async () => {
+    const runId = await seedRun();
+    const reject = (message: string, code: string) => {
+      state.world = {
+        ...world,
+        experimental_usage: {
+          getRun: vi
+            .fn()
+            .mockRejectedValue(new WorkflowWorldError(message, { code })),
+        },
+      } as World;
+    };
+
+    reject(USAGE_READ_FAILED_MESSAGE, USAGE_READ_FAILED);
+    const failed = await runInspect([
+      'run',
+      runId,
+      '--usage',
+      '--backend',
+      'vercel',
+    ]);
+    expect(failed.stderr).toContain(
+      "Couldn't load usage for this run right now. Try again."
+    );
+    expect(failed.stderr).not.toContain("isn't available from this backend");
+    expect(failed.stdout).toBe('');
+
+    reject(
+      "Run usage isn't available from this backend yet.",
+      USAGE_UNAVAILABLE
+    );
+    const unsupported = await runInspect([
+      'run',
+      runId,
+      '--usage',
+      '--backend',
+      'vercel',
+    ]);
+    expect(unsupported.stderr).toContain(
+      "Run usage isn't available from this backend yet."
+    );
+    expect(unsupported.stderr).not.toContain("Couldn't load usage");
   });
 
   it('names the experimental flag on the Vercel backend without usage', async () => {

@@ -21,10 +21,12 @@ import {
   PaginatedResponseSchema,
   type PaginationOptions,
   type RunUsage,
+  USAGE_READ_FAILED,
+  USAGE_READ_FAILED_MESSAGE,
   USAGE_UNAVAILABLE,
 } from '@workflow/world';
 
-export { USAGE_UNAVAILABLE };
+export { USAGE_READ_FAILED, USAGE_UNAVAILABLE };
 
 import type { APIConfig } from './utils.js';
 import { makeRequest } from './utils.js';
@@ -331,7 +333,9 @@ function appendAttributeListParams(
  * aggregates `GET /v2/analytics/runs/:runId?include=usage` returns, with the
  * same `buildRunUsage` world-local uses. One request; the run's log is never
  * paged through. Rejects with `WorkflowRunNotFoundError` on a `404`, and with
- * a `USAGE_UNAVAILABLE` error when the backend sends the run without usage.
+ * a `USAGE_UNAVAILABLE` error when the backend sends the run without usage
+ * (no support), and with a retryable `USAGE_READ_FAILED` error when it sends
+ * `usage: null` (it supports usage but couldn't read it this time).
  */
 export async function getRunUsage(
   runId: string,
@@ -357,6 +361,11 @@ export async function getRunUsage(
     throw new WorkflowWorldError(
       `experimental_usage.getRun: the backend answered for run ${JSON.stringify(run.runId)}, not ${JSON.stringify(runId)}.`
     );
+  }
+  if (run.usage === null) {
+    throw new WorkflowWorldError(USAGE_READ_FAILED_MESSAGE, {
+      code: USAGE_READ_FAILED,
+    });
   }
   if (!run.usage) {
     throw new WorkflowWorldError(
