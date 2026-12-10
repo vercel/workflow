@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { resolveGraphileSchema } from './config.js';
 import { markUnsent } from './transport-errors.js';
 
 /**
@@ -307,9 +308,16 @@ export const DEFAULT_MAX_DEFERRED = 100;
 
 export function createRunLeases(
   pool: Pool,
-  { maxDeferred = DEFAULT_MAX_DEFERRED }: { maxDeferred?: number } = {}
+  {
+    maxDeferred = DEFAULT_MAX_DEFERRED,
+    graphileSchema: schema,
+  }: {
+    maxDeferred?: number;
+    /** The World's effective `graphileSchema` (see `resolveGraphileSchema`). */
+    graphileSchema?: string;
+  } = {}
 ): RunLeases {
-  const graphileSchema = graphileSchemaIdentifier();
+  const graphileSchema = graphileSchemaIdentifier(schema);
   const claimQuery = claimSql(graphileSchema);
   const leaveQuery = leaveSql(graphileSchema);
   const fullQuery = fullSql(graphileSchema);
@@ -478,14 +486,16 @@ export function escapeIdentifier(identifier: string): string {
 }
 
 /**
- * The schema Graphile Worker installs into and works in, quoted for SQL: the
- * one it resolves itself when no `schema` option is passed, which this World
- * never passes. Every query this World makes against Graphile's tables and
- * functions goes through it, so a database provisioned with a custom
- * `GRAPHILE_WORKER_SCHEMA` works throughout.
+ * The schema Graphile Worker installs into and works in, quoted for SQL.
+ * `schema` is the World's effective `graphileSchema` (see
+ * `resolveGraphileSchema`), which the World also passes to Graphile Worker as
+ * its `schema` option; omitted, it is resolved from `GRAPHILE_WORKER_SCHEMA`
+ * the way Graphile Worker resolves it. Every query this World makes against
+ * Graphile's tables and functions goes through it, so a custom schema works
+ * throughout.
  */
-export function graphileSchemaIdentifier(): string {
-  return escapeIdentifier(
-    process.env.GRAPHILE_WORKER_SCHEMA || 'graphile_worker'
-  );
+export function graphileSchemaIdentifier(
+  schema: string = resolveGraphileSchema()
+): string {
+  return escapeIdentifier(schema);
 }

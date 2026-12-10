@@ -492,6 +492,28 @@ describe('createJobLeases', () => {
     }
   });
 
+  it('uses the graphileSchema option over GRAPHILE_WORKER_SCHEMA', async () => {
+    process.env.GRAPHILE_WORKER_SCHEMA = 'from_env';
+    try {
+      const pool = renewingPool();
+      const leases = createJobLeases(routed(pool), {
+        staleSeconds: 20,
+        graphileSchema: 'app_jobs',
+        now,
+        random: () => 0.5,
+      });
+      leases.startSweeper(['workflow_flows']);
+      await advance(10_000);
+      expect(pool.query.mock.calls[0][0]).toContain(
+        'FROM "app_jobs"._private_jobs'
+      );
+      expect(pool.query.mock.calls[0][0]).not.toContain('from_env');
+      await leases.stop();
+    } finally {
+      delete process.env.GRAPHILE_WORKER_SCHEMA;
+    }
+  });
+
   it('registers each worker once an hour, and still runs the delivery when registration fails', async () => {
     let fail = true;
     const pool = renewingPool(undefined, async () => {

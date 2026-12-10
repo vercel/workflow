@@ -20,6 +20,16 @@ type PostgresWorldSettings = {
    */
   jobPrefix?: string;
   /**
+   * Schema Graphile Worker installs its tables and functions into, and that
+   * every query this World makes against them uses. Pass it to keep the
+   * queue in a schema of your choosing without setting a process-wide
+   * environment variable, for example when the World runs inside a database
+   * that already has its own schema layout. Every process sharing the queue
+   * must use the same schema. Defaults to GRAPHILE_WORKER_SCHEMA, then
+   * `graphile_worker`.
+   */
+  graphileSchema?: string;
+  /**
    * Pins every run to the deployment (for example, the container image
    * version) that started it, the way Vercel deployments do.
    *
@@ -164,6 +174,25 @@ type PgConnectionOptions =
 export type PostgresWorldOptions = PgConnectionOptions & PostgresWorldSettings;
 
 const DEFAULT_JOB_PREFIX = 'workflow_';
+
+const DEFAULT_GRAPHILE_SCHEMA = 'graphile_worker';
+
+/**
+ * The effective `graphileSchema`, unquoted: the `schema` option this World
+ * passes to Graphile Worker, and the schema its own queries against
+ * Graphile's tables use (see `graphileSchemaIdentifier`). Both must come from
+ * here, so that the World never reads or writes jobs in another schema than
+ * the one its runner works in.
+ */
+export function resolveGraphileSchema(
+  config: Pick<PostgresWorldConfig, 'graphileSchema'> = {}
+): string {
+  return (
+    config.graphileSchema ||
+    process.env.GRAPHILE_WORKER_SCHEMA ||
+    DEFAULT_GRAPHILE_SCHEMA
+  );
+}
 
 /**
  * The effective `jobPrefix`: the one the queue builds its Graphile task names

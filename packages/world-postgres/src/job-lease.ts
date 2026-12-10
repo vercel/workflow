@@ -284,6 +284,8 @@ export interface JobLeaseOptions {
    * `'all'`. Renewal and holder registration are the same in both scopes.
    */
   scope?: 'all' | 'run-leases';
+  /** The World's effective `graphileSchema` (see `resolveGraphileSchema`). */
+  graphileSchema?: string;
   /** Monotonic clock in milliseconds; injectable for tests. */
   now?: () => number;
   random?: () => number;
@@ -313,6 +315,7 @@ export function createJobLeases(
   {
     staleSeconds,
     scope = 'all',
+    graphileSchema,
     now = () => performance.now(),
     random = Math.random,
   }: JobLeaseOptions
@@ -325,7 +328,7 @@ export function createJobLeases(
   // have been swept yet, and has at least this long before it could be.
   const confirmWindowMs = staleMs / 2;
 
-  const schema = graphileSchemaIdentifier();
+  const schema = graphileSchemaIdentifier(graphileSchema);
   const renewQuery = renewSql(schema);
   const sweepQuery =
     scope === 'all' ? sweepSql(schema) : runLeaseSweepSql(schema);

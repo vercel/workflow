@@ -56,6 +56,7 @@ import { monotonicFactory } from 'ulid';
 import { z } from 'zod/v4';
 import {
   type PostgresWorldConfig,
+  resolveGraphileSchema,
   resolveJobPrefix,
   UNPINNED_DEPLOYMENT_ID,
 } from './config.js';
@@ -430,14 +431,19 @@ export function createQueue(
     config.jobLockStaleSeconds,
     internal?.defaultJobLockStaleSeconds
   );
-  const runLeases = createRunLeases(
-    pool,
-    internal?.maxDeferredPerLease !== undefined
+  // Passed to Graphile Worker as its `schema`, and used by every query this
+  // World makes against Graphile's tables, so both work in the same schema.
+  const graphileSchema = resolveGraphileSchema(config);
+  const graphileSchemaSql = graphileSchemaIdentifier(graphileSchema);
+  const runLeases = createRunLeases(pool, {
+    graphileSchema,
+    ...(internal?.maxDeferredPerLease !== undefined
       ? { maxDeferred: internal.maxDeferredPerLease }
-      : {}
-  );
+      : {}),
+  });
   const jobLeases = createJobLeases(pool, {
     staleSeconds: leasePolicy.staleSeconds,
+    graphileSchema,
     ...(leasePolicy.scope === 'off' ? {} : { scope: leasePolicy.scope }),
   });
   /**
@@ -476,7 +482,7 @@ export function createQueue(
     queueId: string,
     runId: string
   ): [text: string, values: unknown[]] => [
-    `SELECT ${graphileSchemaIdentifier()}.add_job(identifier => $1, payload => $2::json,
+    `SELECT ${graphileSchemaSql}.add_job(identifier => $1, payload => $2::json,
           max_attempts => $3)`,
     [
       executorTask(),
@@ -558,7 +564,7 @@ export function createQueue(
           // rather than trusting a boolean header. It is an admission check,
           // NOT a fence on later journal writes.
           const { rows } = await pool.query(
-            `SELECT jobs.id FROM ${graphileSchemaIdentifier()}.jobs AS jobs
+            `SELECT jobs.id FROM ${graphileSchemaSql}.jobs AS jobs
          JOIN workflow.workflow_run_delivery_leases AS leases
            ON leases.owner_job_id = jobs.id AND leases.run_id = $3
          WHERE jobs.id = $1 AND jobs.task_identifier = $2
@@ -1298,6 +1304,7 @@ export function createQueue(
         try {
           workerUtils = await makeWorkerUtils({
             pgPool: pool,
+            schema: graphileSchema,
             logger: graphileLogger,
           });
           await workerUtils.migrate();
@@ -1962,6 +1969,7 @@ export function createQueue(
     );
     runner = await run({
       pgPool: pool,
+      schema: graphileSchema,
       events,
       // Default of 50 is high enough to avoid worker-pool exhaustion in
       // workflows that use parent→child polling patterns (e.g. awaiting a
@@ -2062,12 +2070,11 @@ export function createQueue(
   }
 
   async function lockedOrchestratorRunIds(): Promise<string[] | undefined> {
-    const graphileSchema = graphileSchemaIdentifier();
     try {
       // Only the jobs being delivered: a few per worker, whatever the
       // backlog.
       const { rows } = await pool.query<{ payload: unknown }>(
-        `SELECT payload FROM ${graphileSchema}._private_jobs
+        `SELECT payload FROM ${graphileSchemaSql}._private_jobs
          WHERE locked_at IS NOT NULL`
       );
       const runIds = new Set<string>();

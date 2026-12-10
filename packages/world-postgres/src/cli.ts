@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { config } from 'dotenv';
 import { makeWorkerUtils } from 'graphile-worker';
 import { Pool } from 'pg';
+import { resolveGraphileSchema } from './config.js';
 import { migrate } from './migrator.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -53,7 +54,12 @@ async function setupDatabase() {
     // before any consumer starts means later `installSchema` calls find
     // the schema present and skip the racing DDL path entirely.
     console.log('📂 Bootstrapping graphile-worker schema...');
-    const workerUtils = await makeWorkerUtils({ pgPool: pool });
+    // The same schema `createWorld()` resolves without a `graphileSchema`
+    // option (GRAPHILE_WORKER_SCHEMA, then `graphile_worker`).
+    const workerUtils = await makeWorkerUtils({
+      pgPool: pool,
+      schema: resolveGraphileSchema(),
+    });
     try {
       await workerUtils.migrate();
     } finally {

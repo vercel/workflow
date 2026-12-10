@@ -116,6 +116,7 @@ describe('postgres queue http execution', () => {
     delete process.env.WORKFLOW_POSTGRES_HEADERS_TIMEOUT_MS;
     delete process.env.WORKFLOW_POSTGRES_BODY_TIMEOUT_MS;
     delete process.env.WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS;
+    delete process.env.GRAPHILE_WORKER_SCHEMA;
     setWorkflowBasePath(undefined);
   });
 
@@ -245,6 +246,63 @@ describe('postgres queue http execution', () => {
     expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ noHandleSignals: true })
     );
+  });
+
+  it('defaults the Graphile schema to GRAPHILE_WORKER_SCHEMA, then graphile_worker', async () => {
+    await buildQueue({ connectionString: 'postgres://test' }, pool).start();
+    expect(makeWorkerUtils).toHaveBeenLastCalledWith(
+      expect.objectContaining({ schema: 'graphile_worker' })
+    );
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({ schema: 'graphile_worker' })
+    );
+
+    process.env.GRAPHILE_WORKER_SCHEMA = 'from_env';
+    await buildQueue({ connectionString: 'postgres://test' }, pool).start();
+    expect(makeWorkerUtils).toHaveBeenLastCalledWith(
+      expect.objectContaining({ schema: 'from_env' })
+    );
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({ schema: 'from_env' })
+    );
+  });
+
+  it('passes the graphileSchema option to Graphile Worker and uses it in its own queries', async () => {
+    process.env.GRAPHILE_WORKER_SCHEMA = 'from_env';
+    const queue = buildQueue(
+      {
+        connectionString: 'postgres://test',
+        graphileSchema: 'app_jobs',
+        jobLockStaleSeconds: 1,
+      },
+      pool
+    );
+    await queue.start();
+
+    expect(makeWorkerUtils).toHaveBeenCalledWith(
+      expect.objectContaining({ schema: 'app_jobs' })
+    );
+    expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ schema: 'app_jobs' })
+    );
+    await queue.lockedOrchestratorRunIds();
+    expect(pool.query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM "app_jobs"._private_jobs')
+    );
+    // The stale lock sweep (see job-lease.ts).
+    await vi.waitFor(
+      () => {
+        expect(pool.query).toHaveBeenCalledWith(
+          expect.stringContaining('"app_jobs"._private_tasks'),
+          [1, ['workflow_flows', 'workflow_flows_executor']]
+        );
+      },
+      { timeout: 2_000 }
+    );
+    for (const [sql] of pool.query.mock.calls) {
+      expect(sql).not.toContain('graphile_worker');
+      expect(sql).not.toContain('from_env');
+    }
   });
 
   it('aborts while waiting for an HTTP response without scheduling a replacement', async () => {

@@ -1701,15 +1701,29 @@ export function createEventsStorage(
      * every run on the database shares them.
      */
     rateLimitScope?: string;
+    /**
+     * The schema the purge backstop's Graphile job is added in.
+     * `createWorld` passes its effective `graphileSchema` (see
+     * `resolveGraphileSchema`). Omitted, it is resolved from
+     * `GRAPHILE_WORKER_SCHEMA`.
+     */
+    graphileSchema?: string;
   } = {}
 ): Storage['events'] {
-  const { jobPrefix, appPrefix, purgeTask, runEventsFeed, rateLimitScope } =
-    options;
+  const {
+    jobPrefix,
+    appPrefix,
+    purgeTask,
+    runEventsFeed,
+    rateLimitScope,
+    graphileSchema,
+  } = options;
   const events = createUnfencedEventsStorage(drizzle, {
     jobPrefix,
     appPrefix,
     purgeTask,
     rateLimitScope,
+    graphileSchema,
   });
   const unfencedCreate = events.create as (
     runId: string | null,
@@ -1796,6 +1810,7 @@ export function createEventsStorage(
         appPrefix,
         purgeTask,
         rateLimitScope,
+        graphileSchema,
         deferTerminal: (terminal) => terminalRuns.push(terminal),
       }).create as (
         runId: string | null,
@@ -1946,9 +1961,11 @@ function createUnfencedEventsStorage(
     deferTerminal?: (terminal: DeferredTerminal) => void;
     /** See `createEventsStorage`. */
     rateLimitScope?: string;
+    /** See `createEventsStorage`. */
+    graphileSchema?: string;
   } = {}
 ): Storage['events'] {
-  const { jobPrefix, appPrefix, purgeTask } = options;
+  const { jobPrefix, appPrefix, purgeTask, graphileSchema } = options;
   const rateLimitScope = options.rateLimitScope ?? '';
   const hookRetentionLimitMs = getHookRetentionLimitMs();
   const ulid = monotonicFactory();
@@ -2950,7 +2967,12 @@ function createUnfencedEventsStorage(
               purgeTask !== undefined &&
               readRunRetention(runValue.attributes ?? undefined).mode === 'none'
             ) {
-              await addPurgeBackstop(tx, purgeTask, effectiveRunId);
+              await addPurgeBackstop(
+                tx,
+                purgeTask,
+                effectiveRunId,
+                graphileSchema
+              );
             }
           } else {
             const [existing] = await tx

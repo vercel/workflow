@@ -8,6 +8,7 @@ import { Pool } from 'pg';
 import {
   type PostgresWorldConfig,
   type PostgresWorldOptions,
+  resolveGraphileSchema,
   resolveJobPrefix,
   UNPINNED_DEPLOYMENT_ID,
 } from './config.js';
@@ -48,7 +49,8 @@ function createStorage(
   appPrefix: string,
   purgeTask: string,
   runEventsFeed: RunEventsFeed,
-  rateLimitScope: string
+  rateLimitScope: string,
+  graphileSchema: string
 ): Storage {
   return {
     runs: withTransportErrors(createRunsStorage(drizzle, runStatusListener)),
@@ -59,6 +61,7 @@ function createStorage(
         purgeTask,
         runEventsFeed,
         rateLimitScope,
+        graphileSchema,
       })
     ),
     hooks: withTransportErrors(createHooksStorage(drizzle)),
@@ -160,7 +163,8 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     // Rate limit keys are shared by every deployment of this app (its base
     // `jobPrefix`, without the deployment), as on the Vercel World, where a
     // key is shared by the project's deployments in one environment.
-    resolveJobPrefix({ jobPrefix: config.jobPrefix })
+    resolveJobPrefix({ jobPrefix: config.jobPrefix }),
+    resolveGraphileSchema(config)
   );
   const streamer = createStreamer(pool, drizzle);
 
