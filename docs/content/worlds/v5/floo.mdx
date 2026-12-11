@@ -1,0 +1,130 @@
+---
+title: Floo World
+description: Community world using Floo managed Postgres for storage and job processing, with the workflow app hosted on Floo.
+type: integration
+summary: Run workflows on Floo using the Postgres World backed by Floo managed Postgres.
+prerequisites:
+  - /docs/deploying
+related:
+  - /worlds/postgres
+  - /worlds/local
+---
+
+The Floo World is a community configuration of the [Postgres World](/worlds/postgres): it uses the `@workflow/world-postgres` package for durable storage and job processing, backed by a managed Postgres database on [Floo](https://getfloo.com), and hosts the workflow app itself on Floo.
+
+Floo is a platform agents build on to ship and run applications in production: hosting, Postgres, auth, scheduled jobs, and storage, managed through an API and an [MCP server](https://getfloo.com/docs/guides/mcp). A workflow app on Floo gets its queue and storage from its Floo Postgres database, so there is no separate database or queue service to provision.
+
+<Callout type="warn">
+  The Postgres World ships with **no authentication** on the workflow HTTP
+  routes. Restrict those routes before you expose the app, as described in
+  the Postgres World [Security](/worlds/postgres#security) section.
+</Callout>
+
+## Quickstart
+
+These steps take an existing workflow app (see [Getting Started](/docs/getting-started)) from the Local World to Floo.
+
+<Steps>
+
+<Step>
+
+### Create a Floo app and database
+
+Create an app on Floo (through the Floo MCP server or API, using your Floo API key) with a Postgres database, and copy its Postgres connection string. The connection string is the only credential this World needs.
+
+</Step>
+
+<Step>
+
+### Install the package
+
+```package-install
+@workflow/world-postgres
+```
+
+Keep `workflow` and `@workflow/world-postgres` on the same major version and release cycle, including prereleases.
+
+</Step>
+
+<Step>
+
+### Point your app at the World
+
+Set these variables in the Floo app's environment, with the Floo Postgres connection string from the first step:
+
+```bash title=".env"
+WORKFLOW_TARGET_WORLD="@workflow/world-postgres"
+WORKFLOW_POSTGRES_URL="postgres://user:password@host:5432/database"
+```
+
+`WORKFLOW_POSTGRES_URL` falls back to `DATABASE_URL`. See the Postgres World [Configuration](/worlds/postgres#configuration) for every other variable.
+
+</Step>
+
+<Step>
+
+### Create the tables
+
+Run the Postgres World migrations against the Floo database. The command reads `WORKFLOW_POSTGRES_URL` or `DATABASE_URL`:
+
+```bash
+npx --package=@workflow/world-postgres bootstrap
+```
+
+The command is idempotent, so run it on every deploy.
+
+</Step>
+
+<Step>
+
+### Start the World when your server starts
+
+The Postgres World runs a background worker, so the app has to start it once when the server boots. For a Next.js app, create an `instrumentation.ts` file in your project root:
+
+```ts title="instrumentation.ts" lineNumbers
+export async function register() {
+  if (process.env.NEXT_RUNTIME !== "edge") {
+    const { getWorld } = await import("workflow/runtime");
+    const world = await getWorld();
+    await world.start?.();
+  }
+}
+```
+
+Floo runs long-lived app processes, which the worker requires. For other frameworks, use the startup hooks in the Postgres World [Quickstart](/worlds/postgres#quickstart).
+
+</Step>
+
+<Step>
+
+### Deploy the app to Floo and run a workflow
+
+Deploy the app to Floo and trigger a workflow as usual. Then check that the run landed in the Floo database:
+
+```bash
+# List workflow runs
+npx workflow inspect runs --backend @workflow/world-postgres
+
+# Launch the web UI
+npx workflow web --backend @workflow/world-postgres
+```
+
+</Step>
+
+</Steps>
+
+## How it works
+
+This World is the Postgres World with two Floo-provided pieces:
+
+- **Storage and queue**: Workflow runs, events, steps, and hooks are stored in Floo managed Postgres, and graphile-worker processes jobs from it. See [How it works](/worlds/postgres#how-it-works) on the Postgres World page.
+- **Hosting**: The app and its worker run as a long-running process on Floo, with its environment variables and secrets managed by Floo.
+
+## Limitations
+
+- **Reference implementation**: The Postgres World is tested and implements the complete World spec, but it is not optimized for scale, speed, or security. See the Postgres World [Limitations](/worlds/postgres#limitations).
+- **No built-in authentication**: The workflow HTTP routes accept any request that reaches them; restrict them yourself (see [Security](/worlds/postgres#security)).
+- **Requires a long-running process**: The app must call `start()` on server initialization; it does not work on serverless platforms.
+- **Requires a Floo account**: The database connection string comes from a Floo app. Verifying an end-to-end run requires a live Floo API key.
+
+For local development, use the [Local World](/worlds/local), which requires no external services.

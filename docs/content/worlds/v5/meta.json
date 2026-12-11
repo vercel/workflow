@@ -4,6 +4,7 @@
     "local",
     "vercel",
     "postgres",
+    "floo",
     "self-hosted-web-ui",
     "postgres-encryption",
     "building-a-world",
