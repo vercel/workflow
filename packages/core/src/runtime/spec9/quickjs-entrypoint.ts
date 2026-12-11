@@ -2960,6 +2960,12 @@ async function runQuickJSDelivery(
     }
     await hydratePreSnapshotCorrelations(missing);
   };
+  // The delivery's log as of its initial load: `events` (already in eventId
+  // order, without duplicates), plus a complete preload's earlier events and
+  // the hydrated pre-snapshot ones. `events` and the preload are not appended
+  // to once the VM runs (later events reach it through the feed), so only a
+  // hydration changes the result, and it drops the cached copy. Anything that
+  // appends to `events` after this point must do the same.
   let cachedFullLog: readonly Event[] | undefined;
   const fullLog = (): readonly Event[] => {
     const preloaded = params.preloadedEventsComplete
