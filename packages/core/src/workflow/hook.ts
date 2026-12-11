@@ -34,6 +34,7 @@ import {
   stateSourceId,
 } from '../serialization/state-refs.js';
 import { hydrateStepReturnValue } from '../serialization.js';
+import { lockLeaseLost } from './lock-lease.js';
 
 /**
  * Constructs a `Run` handle for the run that owns a conflicting hook
@@ -168,6 +169,16 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
           'The configured World does not support `experimental_force` for Hooks.'
         );
       }
+    }
+
+    // Creating a hook or webhook is protected work: refused once the lease
+    // of a lock slot the run still holds has passed, before it draws an id
+    // (see `lock-lease.ts`). The SDK's own hooks (an AbortController's, a
+    // child run's completion) are not the workflow's protected work.
+    const systemHook = (options as SystemHookOptions).isSystem === true;
+    if (!systemHook) {
+      const lost = lockLeaseLost(ctx);
+      if (lost) throw lost;
     }
 
     // Generate hook ID and token. Binding the start Hook still draws one
@@ -894,6 +905,11 @@ export function createCreateHook(ctx: WorkflowOrchestratorContext) {
         onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
         onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null
       ): Promise<TResult1 | TResult2> {
+        // Awaiting the next payload is protected work too (see above).
+        if (!systemHook) {
+          const lost = lockLeaseLost(ctx);
+          if (lost) return Promise.reject(lost).then(onfulfilled, onrejected);
+        }
         return createHookPromise().then(onfulfilled, onrejected);
       },
 

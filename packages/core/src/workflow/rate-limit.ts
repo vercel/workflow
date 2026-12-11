@@ -10,6 +10,7 @@ import {
   type WorkflowOrchestratorContext,
 } from '../private.js';
 import type { RateLimitOptions } from '../rate-limit.js';
+import { lockLeaseLost } from './lock-lease.js';
 import {
   rateLimitSpecVersionMessage,
   resolveRateLimitCall,
@@ -47,6 +48,10 @@ export function createRateLimit(
     // The workflow's deterministic clock, so every replay asks for the same
     // deadline.
     const call = resolveRateLimitCall(options, ctx.globalThis.Date.now());
+    // A rate limit call is protected work too: refused once the lease of a
+    // lock slot the run still holds has passed (see `lock-lease.ts`).
+    const lost = lockLeaseLost(ctx);
+    if (lost) throw lost;
 
     const { promise, resolve, reject } = withResolvers<void>();
     const correlationId = `rate_${ctx.generateUlid()}`;

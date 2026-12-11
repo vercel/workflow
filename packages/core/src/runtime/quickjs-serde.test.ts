@@ -36,6 +36,9 @@ import {
 } from '../serialization/workflow-vm.js';
 import { createQuickJSSerde, type QuickJSSerde } from './quickjs-serde.js';
 
+/** When the LockLostError in these cases lost its lease. */
+const LOST_AT = Date.UTC(2026, 11, 11, 10);
+
 const require = createRequire(import.meta.url);
 
 let vm: QuickJS;
@@ -268,9 +271,9 @@ describe('wire parity: guest serialize matches the reference codec', () => {
     ],
     [
       'LockLostError',
-      `(() => { const e = new Error(${JSON.stringify(new LockLostError('db', 'expired').message)}, { cause: undefined }); e.name = "LockLostError"; e.stack = "lost-stack"; e.key = "db"; e.reason = "expired"; return e; })()`,
+      `(() => { const e = new Error(${JSON.stringify(new LockLostError('db', 7, new Date(LOST_AT)).message)}, { cause: undefined }); e.name = "LockLostError"; e.stack = "lost-stack"; e.key = "db"; e.fencingToken = 7; e.leaseExpiresAt = new Date(${LOST_AT}); e.reason = "lease_expired"; return e; })()`,
       () => {
-        const error = new LockLostError('db', 'expired');
+        const error = new LockLostError('db', 7, new Date(LOST_AT));
         error.stack = 'lost-stack';
         return error;
       },
@@ -412,7 +415,7 @@ describe('wire parity: reference-codec bytes revive correctly in the VM', () => 
   it('revives the experimental_lock() errors with their fields', () => {
     const full = new LockWaitlistFullError('db');
     full.stack = 'full-stack';
-    const lost = new LockLostError('db', 'reclaimed');
+    const lost = new LockLostError('db', 7, new Date(LOST_AT));
     lost.stack = 'lost-stack';
     expect(
       checkInGuest(
@@ -425,6 +428,11 @@ describe('wire parity: reference-codec bytes revive correctly in the VM', () => 
               message: e.message,
               stack: e.stack,
               key: e.key,
+              fencingToken: e.fencingToken,
+              leaseExpiresAt:
+                e.leaseExpiresAt instanceof Date
+                  ? e.leaseExpiresAt.getTime()
+                  : e.leaseExpiresAt,
               reason: e.reason,
             };
           });
@@ -444,7 +452,9 @@ describe('wire parity: reference-codec bytes revive correctly in the VM', () => 
         message: lost.message,
         stack: 'lost-stack',
         key: 'db',
-        reason: 'reclaimed',
+        fencingToken: 7,
+        leaseExpiresAt: LOST_AT,
+        reason: 'lease_expired',
       },
     ]);
   });

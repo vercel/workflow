@@ -128,7 +128,8 @@ export interface SerializableSpecial {
     stack?: string;
     cause?: unknown;
     key: string;
-    reason: string;
+    fencingToken: number;
+    leaseExpiresAt: Date;
   };
   LockConcurrencyTooHighError: {
     message: string;

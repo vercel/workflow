@@ -1,7 +1,6 @@
 import {
   LockConcurrencyTooHighError,
   LockFailedError,
-  LockLostError,
   LockWaitlistFullError,
   ReplayDivergenceError,
 } from '@workflow/errors';
@@ -24,13 +23,18 @@ import {
 } from '../private.js';
 import { LOCK_SLOT_BRAND } from '../serialization/errors.js';
 import { lockSpecVersionMessage, resolveLockCall } from './lock-call.js';
+import { heldLockLeases, lockLeaseLost } from './lock-lease.js';
 
 type ReleaseResult = { released: boolean; leaseExpired: boolean };
 
 /**
- * The error a `lock_failed` rejects the call with, by its reason. A reason
- * this SDK does not know is the World's own: the call rejects with a
- * `LockFailedError` carrying it, rather than claiming the slot was lost.
+ * The error a `lock_failed` rejects the call with, by its reason. A full
+ * waitlist and too high a concurrency have errors of their own; every other
+ * reason (`expired`, `reclaimed`, `released`, `withdrawn`, or one this SDK
+ * does not know) means the call ended before it ever held a slot, and
+ * rejects with a `LockFailedError` carrying the World's reason. A slot that
+ * was held and then lost its lease is a `LockLostError`, which the runtime
+ * throws itself (see `lock-lease.ts`), never from a World event.
  */
 export function lockFailedError(
   call: { key: string; concurrency: number },
@@ -45,11 +49,6 @@ export function lockFailedError(
         call.concurrency,
         eventData.maxConcurrency
       );
-    case 'expired':
-    case 'reclaimed':
-    case 'released':
-    case 'withdrawn':
-      return new LockLostError(call.key, eventData.reason);
     default:
       return new LockFailedError(call.key, eventData.reason);
   }
@@ -161,6 +160,9 @@ export function createLock(
   ): LockSlot => {
     let released: Promise<ReleaseResult> | undefined;
     const releaseOnce = () => {
+      // Released from here on: the lease rule no longer reads this slot,
+      // whether or not its lease has passed. Releasing is always allowed.
+      ctx.heldLockLeases?.delete(correlationId);
       released ??= release(
         correlationId,
         call.key,
@@ -210,6 +212,10 @@ export function createLock(
       throw new Error(lockSpecVersionMessage(runSpecVersion));
     }
     const call = resolveLockCall(key, options);
+    // Acquiring another lock is protected work: refused once the lease of a
+    // slot the run still holds has passed (see `lock-lease.ts`).
+    const lost = lockLeaseLost(ctx);
+    if (lost) throw lost;
 
     const { promise, resolve, reject } = withResolvers<LockSlot>();
     const correlationId = `lock_${ctx.generateUlid()}`;
@@ -266,7 +272,15 @@ export function createLock(
           leaseExpiresAt: new ctx.globalThis.Date(+new Date(leaseExpiresAt)),
           acquiredSlot: eventIdToSlot(event.eventId),
         });
-        settleInOrder(event, () => resolve(slot));
+        settleInOrder(event, () => {
+          // Held from the moment the workflow gets the slot.
+          heldLockLeases(ctx).set(correlationId, {
+            key: call.key,
+            fencingToken,
+            leaseExpiresAtMs: +new Date(leaseExpiresAt),
+          });
+          resolve(slot);
+        });
         return EventConsumerResult.Finished;
       }
 

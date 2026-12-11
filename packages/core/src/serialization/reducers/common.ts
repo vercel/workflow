@@ -348,7 +348,8 @@ export function getCommonReducers(
       if (wouldAcquireAt !== undefined) reduced.wouldAcquireAt = wouldAcquireAt;
       return reduced;
     },
-    // The lock errors carry their key (and why the call ended); a workflow
+    // The lock errors carry their key (and why the call ended, or the slot
+    // whose lease ran out); a workflow
     // may pass a caught one to a step.
     LockWaitlistFullError: (value) => {
       const base = reduceNamedErrorSubclassBase('LockWaitlistFullError', value);
@@ -364,7 +365,14 @@ export function getCommonReducers(
       return {
         ...base,
         key: readProperty(value, 'key') as LockLostError['key'],
-        reason: readProperty(value, 'reason') as LockLostError['reason'],
+        fencingToken: readProperty(
+          value,
+          'fencingToken'
+        ) as LockLostError['fencingToken'],
+        leaseExpiresAt: readProperty(
+          value,
+          'leaseExpiresAt'
+        ) as LockLostError['leaseExpiresAt'],
       } satisfies SerializableSpecial['LockLostError'];
     },
     LockConcurrencyTooHighError: (value) => {
@@ -668,7 +676,11 @@ export function getCommonRevivers(
         ((global as Record<symbol, unknown>)[
           Symbol.for('@workflow/errors//LockLostError')
         ] as typeof LockLostError | undefined) ?? LockLostError;
-      const error = new Ctor(value.key, value.reason);
+      const error = new Ctor(
+        value.key,
+        value.fencingToken,
+        value.leaseExpiresAt
+      );
       error.message = value.message;
       if (value.stack !== undefined) error.stack = value.stack;
       if ('cause' in value) {

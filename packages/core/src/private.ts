@@ -10,6 +10,7 @@ import { type QueueItem, WorkflowSuspension } from './global.js';
 import type { ReplayPayloadCache } from './replay-payload-cache.js';
 import type { Serializable } from './schemas.js';
 import type { PayloadKey } from './serialization/encryption.js';
+import type { HeldLockLease } from './workflow/lock-lease.js';
 
 export type StepFunction<
   Args extends Serializable[] = any[],
@@ -276,6 +277,19 @@ export interface WorkflowOrchestratorContext {
    * Optional so older/out-of-tree contexts degrade gracefully.
    */
   advanceClock?: (at: number) => void;
+  /**
+   * The workflow's deterministic clock as {@link advanceClock} last moved it:
+   * what `Date.now()` returns inside the VM, read on the host so workflow
+   * code that replaces `Date` cannot change it. Read by the lock lease rule
+   * (`workflow/lock-lease.ts`). Optional, like `advanceClock`; without it the
+   * rule reads the VM's `Date.now()`.
+   */
+  now?: () => number;
+  /**
+   * The `experimental_lock()` slots the workflow holds, by lock call id, for
+   * the lease rule (see `workflow/lock-lease.ts`). Created on first use.
+   */
+  heldLockLeases?: Map<string, HeldLockLease>;
   /**
    * Invocation-scoped cache of prepared serialized payloads and immutable final
    * values. Prepared bytes survive fresh replay VMs; object graphs do not.

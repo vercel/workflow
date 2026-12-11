@@ -1,5 +1,6 @@
 import type { Event, SerializedData } from '@workflow/world';
 import { CHILD_RUN_COMPLETION_TOKEN_PREFIX } from '../child-run-completion.js';
+import type { LostLockSlot } from './step-delivery.js';
 
 /**
  * Upper bound on a step input carried on its queue message. Larger inputs are
@@ -41,6 +42,12 @@ export interface InlineStepSpec {
    * left no outcome. Reported if that attempt exhausted the retry budget.
    */
   lastStartedAt?: Date;
+  /**
+   * For a re-run (attempt above 1): the lock slot whose lease passed while
+   * the run held it since the step's creation. The attempt then fails with a
+   * `LockLostError` without running the body (`lockLostAtRetry`).
+   */
+  lostLock?: LostLockSlot;
   /**
    * The step's creation-bearing `step_started`, when the orchestrator wrote
    * it (its creation batch). The executor then writes no start.

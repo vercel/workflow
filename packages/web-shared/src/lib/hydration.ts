@@ -238,11 +238,13 @@ export function getWebRevivers(): Revivers {
       const opts = 'cause' in value ? { cause: value.cause } : undefined;
       const error = new Error(value.message, opts) as Error & {
         key?: string;
-        reason?: string;
+        fencingToken?: number;
+        leaseExpiresAt?: Date;
       };
       error.name = 'LockLostError';
       error.key = value.key;
-      error.reason = value.reason;
+      error.fencingToken = value.fencingToken;
+      error.leaseExpiresAt = value.leaseExpiresAt;
       if (value.stack !== undefined) error.stack = value.stack;
       return error;
     },

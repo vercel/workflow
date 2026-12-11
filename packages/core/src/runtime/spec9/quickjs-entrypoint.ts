@@ -212,6 +212,7 @@ import type {
   PreloadedQuickJSSnapshot,
   ProbedQuickJSSnapshot,
 } from './snapshot-tail.js';
+import { type LostLockSlot, lockLostAtRetry } from './step-delivery.js';
 
 export { quickjsWasiVersion };
 
@@ -3236,6 +3237,14 @@ async function runQuickJSDelivery(
     );
     return cachedFullLog;
   };
+  const lostLockOf = (stepId: string): { lostLock?: LostLockSlot } => {
+    const lostLock = lockLostAtRetry({
+      events: fullLog(),
+      stepId,
+      nowMs: Date.now(),
+    });
+    return lostLock ? { lostLock } : {};
+  };
   const logStepStates = (): Map<string, LogStepState> =>
     new Map(analyzeLogSteps(fullLog()).map((s) => [s.correlationId, s]));
   let loggedSteps: Map<string, LogStepState> | undefined;
@@ -3446,6 +3455,11 @@ async function runQuickJSDelivery(
           encryptionKey,
           runSpecVersion: workflowRun.specVersion,
           attempt: resume ? resume.starts + 1 : 1,
+          // A re-run under a lock slot whose lease passed is not run
+          // (`lockLostAtRetry`).
+          ...(resume && resume.starts > 0
+            ? lostLockOf(resume.correlationId)
+            : {}),
           ...(resume?.firstStartedAt
             ? { firstStartedAt: resume.firstStartedAt }
             : {}),

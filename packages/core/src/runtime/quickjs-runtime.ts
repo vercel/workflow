@@ -693,8 +693,43 @@ globalThis.module = { exports: globalThis.exports };
   })();
 })();
 
+// ---- experimental_lock() lease rule (see workflow/lock-lease.ts) ----
+// The slots the workflow holds, by lock call id, from the call's resolution
+// with its slot until the workflow calls the slot's release(). Once the lease
+// of one has passed on the workflow's clock, nothing more runs under it: a
+// new step, a sleep, a hook (created or awaited), a rate limit call or
+// another lock call rejects (or, for createHook, throws) LockLostError at its
+// call site, before it draws an id, so it writes no event. The clock is the
+// VM's own Date.now(), captured here before workflow code can replace it;
+// the host moves it to the times of logged events, so every replay decides
+// the same at the same point.
+globalThis.__lockLeases = new Map();
+var __lockLeaseNow = Date.now;
+globalThis.__lockLeaseLost = function() {
+  var leases = globalThis.__lockLeases;
+  if (!leases || leases.size === 0) return undefined;
+  var now = __lockLeaseNow();
+  var found;
+  leases.forEach(function(lease) {
+    if (found === undefined && now >= lease.leaseExpiresAtMs) found = lease;
+  });
+  if (found === undefined) return undefined;
+  var at = new Date(found.leaseExpiresAtMs);
+  var LostCls = globalThis[Symbol.for('@workflow/errors//LockLostError')];
+  if (typeof LostCls === 'function') return new LostCls(found.key, found.fencingToken, at);
+  var err = new Error('Lock ' + JSON.stringify(found.key) + ': its lease expired at ' + at.toISOString() + ' while held. A step that was already running could finish, but nothing more can run under it');
+  err.name = 'LockLostError';
+  err.key = found.key;
+  err.fencingToken = found.fencingToken;
+  err.leaseExpiresAt = at;
+  err.reason = 'lease_expired';
+  return err;
+};
+
 globalThis[Symbol.for("WORKFLOW_USE_STEP")] = function(stepId, closureVarsFn) {
   var fn = function() {
+    var lost = globalThis.__lockLeaseLost();
+    if (lost) return Promise.reject(lost);
     var args = Array.prototype.slice.call(arguments);
     var correlationId = "step_" + globalThis.__generateUlid();
     // Capture 'this' for method invocations (e.g., MyClass.method())
@@ -767,6 +802,8 @@ globalThis.__parseDurationMs = function(str) {
 };
 
 globalThis[Symbol.for("WORKFLOW_SLEEP")] = function(param) {
+  var lost = globalThis.__lockLeaseLost();
+  if (lost) return Promise.reject(lost);
   var correlationId = "wait_" + globalThis.__generateUlid();
   var resumeAt;
   if (typeof param === "number") {
@@ -823,6 +860,8 @@ globalThis[Symbol.for("WORKFLOW_RATE_LIMIT")] = function(options) {
     var Ctor = call.error.name === "TypeError" ? TypeError : call.error.name === "RangeError" ? RangeError : Error;
     return Promise.reject(new Ctor(call.error.message));
   }
+  var lostLease = globalThis.__lockLeaseLost();
+  if (lostLease) return Promise.reject(lostLease);
   var correlationId = "rate_" + globalThis.__generateUlid();
   var op = {
     type: "rate",
@@ -882,6 +921,8 @@ globalThis.__lockRelease = function(correlationId, key, fencingToken, acquiredSl
 globalThis.__lockSlot = function(correlationId, call, held) {
   var released;
   var releaseOnce = function() {
+    // Released from here on: the lease rule no longer reads this slot.
+    globalThis.__lockLeases.delete(correlationId);
     if (!released) released = globalThis.__lockRelease(correlationId, call.key, held.fencingToken, held.acquiredSlot);
     return released;
   };
@@ -913,6 +954,8 @@ globalThis[Symbol.for("WORKFLOW_LOCK")] = function(key, options) {
     var Ctor = call.error.name === "TypeError" ? TypeError : call.error.name === "RangeError" ? RangeError : Error;
     return Promise.reject(new Ctor(call.error.message));
   }
+  var lostLease = globalThis.__lockLeaseLost();
+  if (lostLease) return Promise.reject(lostLease);
   var correlationId = "lock_" + globalThis.__generateUlid();
   globalThis.__pushPending({
     type: "lock",
@@ -925,7 +968,15 @@ globalThis[Symbol.for("WORKFLOW_LOCK")] = function(key, options) {
   return new Promise(function(resolve, reject) {
     globalThis.__registerResolver(
       correlationId,
-      function(held) { resolve(globalThis.__lockSlot(correlationId, call, held)); },
+      function(held) {
+        // Held from the moment the workflow gets the slot.
+        globalThis.__lockLeases.set(correlationId, {
+          key: call.key,
+          fencingToken: held.fencingToken,
+          leaseExpiresAtMs: new Date(held.leaseExpiresAt).getTime(),
+        });
+        resolve(globalThis.__lockSlot(correlationId, call, held));
+      },
       reject
     );
   });
@@ -1095,6 +1146,13 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
       throw unsupportedForceError;
     }
   }
+  // The SDK's own hooks (an AbortController's, a child run's completion)
+  // are not the workflow's protected work (see workflow/hook.ts).
+  var systemHook = options.isSystem === true;
+  if (!systemHook) {
+    var lostLease = globalThis.__lockLeaseLost();
+    if (lostLease) throw lostLease;
+  }
   var token = options.token || globalThis.__generateNanoid();
   var correlationId;
   if (bindsStartHook) {
@@ -1256,6 +1314,10 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
   var hook = {
     token: token,
     then: function(onFulfilled, onRejected) {
+      if (!systemHook) {
+        var lost = globalThis.__lockLeaseLost();
+        if (lost) return Promise.reject(lost).then(onFulfilled, onRejected);
+      }
       return createHookPromise().then(onFulfilled, onRejected);
     },
     getConflict: getConflict,
@@ -1278,6 +1340,10 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
       next: function() {
         if (isDisposed) {
           return Promise.resolve({ done: true, value: undefined });
+        }
+        if (!systemHook) {
+          var lost = globalThis.__lockLeaseLost();
+          if (lost) return Promise.reject(lost);
         }
         return createHookPromise().then(function(value) {
           // If disposed while waiting, signal done
@@ -3977,24 +4043,17 @@ async function processEvents(
                     err.concurrency = asked;
                     if (most !== null) err.maxConcurrency = most;
                   }
-                } else if (reason !== "expired" && reason !== "reclaimed" && reason !== "released" && reason !== "withdrawn") {
-                  // A reason this SDK does not know: the World's own.
+                } else {
+                  // Every other reason the call ended before it held a
+                  // slot (expired, reclaimed, released, withdrawn, or one
+                  // this SDK does not know): the World's own, carried on a
+                  // LockFailedError (see lockFailedError on the host).
                   var FailedCls = globalThis[Symbol.for('@workflow/errors//LockFailedError')];
                   if (typeof FailedCls === 'function') {
                     err = new FailedCls(callKey, reason);
                   } else {
-                    err = new Error('Lock ' + JSON.stringify(callKey) + ' failed: the World refused the call (' + reason + ')');
+                    err = new Error('Lock ' + JSON.stringify(callKey) + ' failed before it was held (' + reason + ')');
                     err.name = 'LockFailedError';
-                    err.key = callKey;
-                    err.reason = reason;
-                  }
-                } else {
-                  var LostCls = globalThis[Symbol.for('@workflow/errors//LockLostError')];
-                  if (typeof LostCls === 'function') {
-                    err = new LostCls(callKey, reason);
-                  } else {
-                    err = new Error('Lock ' + JSON.stringify(callKey) + ' was lost before it was held (' + reason + ')');
-                    err.name = 'LockLostError';
                     err.key = callKey;
                     err.reason = reason;
                   }
