@@ -1,5 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { type Event, slotToEventId } from '@workflow/world';
+import {
+  type CreateEventParams,
+  type CreateEventRequest,
+  type Event,
+  FIRST_EVENT_SLOT,
+  IN_BAND_SEQ_AT_RUN_CREATION,
+  slotToEventId,
+  type World,
+} from '@workflow/world';
 import { describe, expect, it } from 'vitest';
 import { deriveRunKeyPair } from '../sealed-box.js';
 import {
@@ -17,6 +25,7 @@ import {
   replaySeed,
   scopeQueueKeyToRun,
   toSeedRequest,
+  writeRunUpgradeSeed,
 } from './run-upgrade.js';
 
 const RUN = 'wrun_01JZ0000000000000000000000';
@@ -274,5 +283,59 @@ describe('replay identity', () => {
       scopeQueueKeyToRun({ runId: RUN, executionContext: {} }, 'wait:x')
     ).toBe('wait:x');
     expect(scopeQueueKeyToRun(undefined, 'wait:x')).toBe('wait:x');
+  });
+});
+
+describe('writeRunUpgradeSeed', () => {
+  it('writes in-band behind the fence, with the slot snapshot each write needs', async () => {
+    // A fresh run's log holds only `run_created`, at the first slot.
+    let lastSlot = FIRST_EVENT_SLOT;
+    const calls: { request: CreateEventRequest; params?: CreateEventParams }[] =
+      [];
+    const world = {
+      events: {
+        create: async (
+          _runId: string,
+          request: CreateEventRequest,
+          params?: CreateEventParams
+        ) => {
+          calls.push({ request, params });
+          lastSlot += 1;
+          return {
+            allocated: 1,
+            event: {
+              runId: RUN,
+              eventId: slotToEventId(lastSlot),
+              eventType: request.eventType,
+              createdAt: new Date(),
+            } as Event,
+          };
+        },
+      },
+    } as unknown as World;
+    const occurredAt = new Date(5_000);
+    const seed = [
+      { eventType: 'wait_created', correlationId: 'wait_1' },
+      { eventType: 'wait_completed', correlationId: 'wait_1' },
+    ].map((request) => ({
+      request: request as CreateEventRequest,
+      occurredAt,
+    }));
+
+    await writeRunUpgradeSeed(world, RUN, seed);
+
+    expect(calls.map((c) => c.request.eventType)).toEqual([
+      'run_started',
+      'wait_created',
+      'wait_completed',
+    ]);
+    calls.forEach(({ params }, i) => {
+      expect(params?.inBand).toBe(true);
+      expect(params?.expectedSeqInBand).toBe(IN_BAND_SEQ_AT_RUN_CREATION + i);
+      // Every write had seen every slot before its own.
+      expect(params?.eventCount).toBe(FIRST_EVENT_SLOT + i);
+    });
+    expect(calls[0]?.params?.occurredAt).toBeUndefined();
+    expect(calls[1]?.params?.occurredAt).toBe(occurredAt);
   });
 });

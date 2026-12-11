@@ -32,6 +32,8 @@ import { WorkflowRuntimeError } from '@workflow/errors';
 import {
   type CreateEventRequest,
   type Event,
+  eventIdToSlot,
+  FIRST_EVENT_SLOT,
   IN_BAND_SEQ_AT_RUN_CREATION,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   type World,
@@ -398,13 +400,23 @@ export async function writeRunUpgradeSeed(
   seed: ReadonlyArray<{ request: CreateEventRequest; occurredAt: Date }>
 ): Promise<void> {
   let expectedSeqInBand = IN_BAND_SEQ_AT_RUN_CREATION;
+  // The writer's slot snapshot, which an in-band write must carry: the
+  // highest slot it has seen, starting from `run_created`'s. Understating it
+  // is safe (the World reports the skipped slots back), so a World whose ids
+  // are not slots keeps the floor.
+  let eventCount = FIRST_EVENT_SLOT;
   const write = async (request: CreateEventRequest, occurredAt?: Date) => {
     const result = await world.events.create(runId, request, {
       inBand: true,
       expectedSeqInBand,
+      eventCount,
       ...(occurredAt ? { occurredAt } : {}),
     });
     expectedSeqInBand += result.allocated ?? 1;
+    for (const event of [...(result.events ?? []), result.event]) {
+      const slot = event && eventIdToSlot(event.eventId);
+      if (slot && slot > eventCount) eventCount = slot;
+    }
     return result;
   };
 

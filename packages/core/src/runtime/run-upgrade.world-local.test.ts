@@ -381,6 +381,21 @@ describe.each([
     expect(calls.upgrade_charge).toBe(1);
   });
 
+  it('refuses a run with retention 0, leaving it running', async () => {
+    deploy(SLEEP_V1);
+    const { runId } = await start({ workflowId: 'workflow' }, ['o6', '1h'], {
+      world: world as unknown as World,
+      runtime: engine,
+      experimental_retention: 0,
+    });
+    await until(() => firstOf(world, runId, 'wait_created'), 'the sleep');
+
+    await expect(upgradeRun(world as unknown as World, runId)).rejects.toThrow(
+      /cannot be upgraded: it keeps no data after it ends/
+    );
+    expect((await world.runs.get(runId)).status).toBe('running');
+  });
+
   it('refuses a run that already finished, writing nothing', async () => {
     const runId = await startRun(SLEEP_V1, ['o4', '1h']);
     await until(() => firstOf(world, runId, 'wait_created'), 'the sleep');

@@ -6,7 +6,7 @@ The entry point is `upgradeRun()` in `runs.ts`; the plan, the seed writer and th
 
 ## Flow
 
-1. Read the run and refuse it, before writing anything, when it completed or failed, runs below spec 9, is a dynamic workflow run, was started with a start Hook, or its history cannot be replayed the same way (see [The seed](#the-seed)).
+1. Read the run and refuse it, before writing anything, when it completed or failed, runs below spec 9, is a dynamic workflow run, was started with a start Hook, has retention 0 (its payloads are deleted when the cancel ends it), or its history cannot be replayed the same way (see [The seed](#the-seed)).
 2. Cancel the old run with `RUN_UPGRADE_CANCEL_REASON`. A run that is already cancelled skips this, so an upgrade that failed after the cancel can be repeated.
 3. Reload the history, now final, and plan the seed.
 4. `start()` the same workflow on the target deployment (default `latest`) with the internal `RUN_UPGRADE_START` option. `start()` creates the run with the old run's input re-encrypted for the new run, writes the seed in-band, then sends the first queue message with `recovery: true`.
@@ -33,7 +33,7 @@ QuickJS advances its clock from every event's `createdAt`; on an upgraded run it
 
 The plan refuses histories it cannot carry: rate-limit events (leases belong to the old run), a `hook_disposed` that force-claimed a token, and an open hook with token retention still in effect (the cancel would not release its token).
 
-Each copied event keeps its `createdAt` as `occurredAt`. Writer-only fields (message ownership, timing and replay counters) are stripped. Encrypted payloads are decrypted with the old run's key and encrypted with the new run's; plaintext and unencrypted payloads are copied as bytes.
+Each write carries the in-band fence position and the writer's slot snapshot (`eventCount`, the highest slot it has seen), as every in-band write must; world-vercel refuses an in-band write without the snapshot, while world-local does not check it. Each copied event keeps its `createdAt` as `occurredAt`. Writer-only fields (message ownership, timing and replay counters) are stripped. Encrypted payloads are decrypted with the old run's key and encrypted with the new run's; plaintext and unencrypted payloads are copied as bytes.
 
 ## Queue keys
 

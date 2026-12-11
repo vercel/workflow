@@ -19,6 +19,7 @@ import {
   type DeleteRunsDataResult,
   type Event,
   isLegacySpecVersion,
+  readRunRetention,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_LEGACY,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -250,8 +251,8 @@ async function loadRunHistory(world: World, runId: string): Promise<Event[]> {
  * Supported for runs created at spec version 9 or later, on a target that
  * creates spec 9 runs and supports upgrades. Refused, before anything is
  * written, for a run that completed or failed, a dynamic workflow run, a run
- * started with a start Hook, and a history the new run could not replay the
- * same way (see {@link planRunUpgradeSeed}). A cancelled run can be upgraded,
+ * started with a start Hook, a run with retention 0, and a history the new
+ * run could not replay the same way (see {@link planRunUpgradeSeed}). A cancelled run can be upgraded,
  * so an upgrade that fails after cancelling the old run can be retried.
  *
  * @returns the new run's ID.
@@ -284,6 +285,11 @@ export async function upgradeRun(
   if (source.startHook) {
     refuse(
       'it was started with a start Hook, whose token the new run cannot take over.'
+    );
+  }
+  if (readRunRetention(source.attributes).mode === 'none') {
+    refuse(
+      'it keeps no data after it ends (retention 0), so cancelling it would delete the history the new run needs.'
     );
   }
   if (!(source.input instanceof Uint8Array)) {

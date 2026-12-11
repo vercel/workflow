@@ -161,7 +161,7 @@ Fix a bug in a step body, or change what the workflow does after the step it is 
 ### Limitations
 
 - Only runs created by Workflow SDK versions that use the single-orchestrator event log can be upgraded, and the target deployment must also support upgrades. Older runs and targets are refused before anything is written.
-- Completed and failed runs, [dynamic workflow](/docs/advanced/dynamic-workflows) runs, and runs started with a start hook can't be upgraded.
+- Completed and failed runs, [dynamic workflow](/docs/advanced/dynamic-workflows) runs, runs started with a start hook, and runs started with `experimental_retention: 0` can't be upgraded.
 - Runs that use rate limits, hooks that were force-claimed from another run, and hooks with token retention are refused.
 - [Streams](/docs/foundations/streaming) the old run wrote stay on the old run.
 - A parent workflow that awaits the upgraded run sees it as cancelled.
