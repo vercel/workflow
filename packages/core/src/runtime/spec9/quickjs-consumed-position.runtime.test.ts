@@ -32,6 +32,7 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
+import { ReplayBudget } from '../replay-budget.js';
 import { getWorld, setWorld } from '../world.js';
 import {
   __resetConsumedPositionsForTests,
@@ -211,15 +212,29 @@ describe('spec 9 QuickJS consumed position', () => {
   });
 
   it('does not record consumed position on a budget-exhausted requeue exit', async () => {
-    vi.stubEnv('WORKFLOW_REPLAY_BUDGET_MS', '0');
     const { world, runId, start } = await setupOrchestratorRun(
       HOOK_WORKFLOW,
       ['qjs-budget-token'],
       {},
       'quickjs'
     );
-    await world.deliver(start);
-    vi.stubEnv('WORKFLOW_REPLAY_BUDGET_MS', '60000');
+    // The replay budget runs out right after the pass that created the hook,
+    // so the delivery hands its message off instead of suspending cleanly.
+    let exhaustAfterHook = true;
+    const exhausted = vi
+      .spyOn(ReplayBudget.prototype, 'isExhausted')
+      .mockImplementation(
+        () => exhaustAfterHook && eventsOf(world, 'hook_created').length > 0
+      );
+    try {
+      expect(await world.deliver(start)).toEqual({ timeoutSeconds: 0 });
+      expect(hasConsumedPosition(await getWorld(), runId)).toBe(false);
+    } finally {
+      exhaustAfterHook = false;
+      exhausted.mockRestore();
+    }
+
+    // The handed-off delivery suspends cleanly and records it.
     await world.runUntilIdle();
     expect(eventsOf(world, 'hook_created')).toHaveLength(1);
     expect(hasConsumedPosition(await getWorld(), runId)).toBe(true);
