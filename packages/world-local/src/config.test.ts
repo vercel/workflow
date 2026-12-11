@@ -1,6 +1,10 @@
 import { setWorkflowBasePath } from '@workflow/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { resolveBaseUrl, resolveRecoverActiveRuns } from './config';
+import {
+  resolveBaseUrl,
+  resolveLocalAnalytics,
+  resolveRecoverActiveRuns,
+} from './config';
 
 // Mock the getWorkflowPort function from @workflow/utils/get-port
 vi.mock('@workflow/utils/get-port', () => ({
@@ -355,5 +359,51 @@ describe('resolveRecoverActiveRuns', () => {
   ])('falls back to the default for unrecognized env value %j', (value) => {
     process.env.WORKFLOW_LOCAL_RECOVER_ACTIVE_RUNS = value;
     expect(resolveRecoverActiveRuns({})).toBe(true);
+  });
+});
+
+describe('resolveLocalAnalytics', () => {
+  let originalEnv: NodeJS.ProcessEnv;
+
+  beforeEach(() => {
+    originalEnv = { ...process.env };
+    delete process.env.WORKFLOW_LOCAL_ANALYTICS;
+  });
+
+  afterEach(() => {
+    process.env = originalEnv;
+  });
+
+  it('defaults to on when neither config nor env is set', () => {
+    expect(resolveLocalAnalytics({})).toBe(true);
+  });
+
+  it('prioritizes explicit config over the env var', () => {
+    process.env.WORKFLOW_LOCAL_ANALYTICS = '1';
+    expect(resolveLocalAnalytics({ analytics: false })).toBe(false);
+
+    process.env.WORKFLOW_LOCAL_ANALYTICS = '0';
+    expect(resolveLocalAnalytics({ analytics: true })).toBe(true);
+  });
+
+  it.each([
+    '0',
+    'false',
+    'FALSE',
+    ' 0 ',
+  ])('turns analytics off for env value %j', (value) => {
+    process.env.WORKFLOW_LOCAL_ANALYTICS = value;
+    expect(resolveLocalAnalytics({})).toBe(false);
+  });
+
+  it.each([
+    '1',
+    'true',
+    '',
+    'off',
+    'no',
+  ])('keeps analytics on for env value %j', (value) => {
+    process.env.WORKFLOW_LOCAL_ANALYTICS = value;
+    expect(resolveLocalAnalytics({})).toBe(true);
   });
 });

@@ -351,3 +351,71 @@ describe('workflow cancel on the Local World', () => {
     expect((await world.runs.get(done)).status).toBe('completed');
   });
 });
+
+describe('WORKFLOW_LOCAL_ANALYTICS=0 on the Local World', () => {
+  /** A run that failed with an error payload, which the storage path lists. */
+  async function failedRun() {
+    const runId = await newRun(ORDER, { region: 'eu' });
+    await create(runId, { eventType: 'run_started' });
+    await create(runId, {
+      eventType: 'run_failed',
+      eventData: { error: { message: 'card declined', stack: 'at charge' } },
+    });
+    return runId;
+  }
+
+  it('has no analytics, so the CLI prints exactly what the storage path prints', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-01-01') });
+    const failed = await failedRun();
+    const finished = await finishedRun();
+    vi.useRealTimers();
+    const storagePath = storageOnly();
+
+    vi.stubEnv('WORKFLOW_LOCAL_ANALYTICS', '0');
+    const optedOut = createWorld({ dataDir });
+    try {
+      expect(optedOut.analytics).toBeUndefined();
+      for (const argv of [
+        ['runs', '--json'],
+        ['runs'],
+        ['steps', '--runId', finished, '--json'],
+        ['events', '--runId', finished, '--json'],
+        ['sleeps', '--runId', finished, '--json'],
+        ['hooks', '--runId', finished, '--json'],
+      ]) {
+        state.world = storagePath;
+        const viaStorage = await runInspect([...argv, '--backend', 'local']);
+        state.world = optedOut;
+        const viaOptOut = await runInspect([...argv, '--backend', 'local']);
+        expect(viaOptOut.stdout, argv.join(' ')).toBe(viaStorage.stdout);
+      }
+      // As before analytics: a failed run's error message is in the list.
+      state.world = optedOut;
+      const { stdout } = await runInspect([
+        'runs',
+        '--json',
+        '--backend',
+        'local',
+      ]);
+      const failedRow = JSON.parse(stdout).data.find(
+        (row: { runId: string }) => row.runId === failed
+      );
+      expect(failedRow.error).toMatchObject({ message: 'card declined' });
+    } finally {
+      await optedOut.close?.();
+    }
+  });
+
+  it('still lists attributes only with analytics, as before', async () => {
+    await newRun(ORDER, { region: 'eu' });
+    vi.stubEnv('WORKFLOW_LOCAL_ANALYTICS', 'false');
+    const optedOut = createWorld({ dataDir });
+    try {
+      state.world = optedOut;
+      const { stderr } = await runInspect(['attributes', '--backend', 'local']);
+      expect(stderr).toContain('requires a backend with the analytics');
+    } finally {
+      await optedOut.close?.();
+    }
+  });
+});

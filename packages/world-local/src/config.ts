@@ -28,6 +28,14 @@ export type Config = {
    */
   recoverActiveRuns?: boolean;
   /**
+   * Whether the World exposes `analytics` (metadata-only listings and run
+   * usage). Defaults to true; the `WORKFLOW_LOCAL_ANALYTICS` environment
+   * variable is used as a fallback when this option is unset. Off, the CLI and
+   * the web UI list runs, steps, events and hooks from storage, and run usage
+   * is not shown.
+   */
+  analytics?: boolean;
+  /**
    * Optional tag to scope filesystem operations.
    * When set, files are written as `{id}.{tag}.json` and `clear()` only deletes
    * files matching this tag. Used by vitest to isolate test data in the shared
@@ -85,6 +93,21 @@ export function resolveRecoverActiveRuns(config: Partial<Config>): boolean {
   const raw = process.env.WORKFLOW_LOCAL_RECOVER_ACTIVE_RUNS?.toLowerCase();
   if (raw === '0' || raw === 'false') return false;
   if (raw === '1' || raw === 'true') return true;
+  return true;
+}
+
+/**
+ * Whether the Local World exposes `analytics`:
+ * 1. config.analytics (explicit factory option)
+ * 2. WORKFLOW_LOCAL_ANALYTICS (`0`/`false` off, `1`/`true` on)
+ * 3. Default: true
+ */
+export function resolveLocalAnalytics(config: Partial<Config>): boolean {
+  if (config.analytics !== undefined) {
+    return config.analytics;
+  }
+  const raw = process.env.WORKFLOW_LOCAL_ANALYTICS?.trim().toLowerCase();
+  if (raw === '0' || raw === 'false') return false;
   return true;
 }
 

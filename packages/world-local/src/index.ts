@@ -7,7 +7,11 @@ import type {
 import { mintedSpecVersion, reenqueueActiveRuns } from '@workflow/world';
 import { warnIfRunningInVercelDeployment } from './build-target-mismatch.js';
 import type { Config } from './config.js';
-import { config, resolveRecoverActiveRuns } from './config.js';
+import {
+  config,
+  resolveLocalAnalytics,
+  resolveRecoverActiveRuns,
+} from './config.js';
 import { decode } from './db/codec.js';
 import { databaseFor } from './db/index.js';
 import { initDataDir } from './init.js';
@@ -112,10 +116,11 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
       },
     }),
   });
-  const { clearCache: _clearStorageCache, ...storage } = createStorage(
-    mergedConfig.dataDir,
-    tag
-  );
+  const {
+    clearCache: _clearStorageCache,
+    analytics,
+    ...storage
+  } = createStorage(mergedConfig.dataDir, tag);
   const { clearCache: _clearStreamerCache, ...streamer } = createStreamer(
     mergedConfig.dataDir,
     tag
@@ -159,6 +164,9 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
     // the World's own, below.
     ...queue,
     ...storage,
+    // Off (`WORKFLOW_LOCAL_ANALYTICS=0`), the CLI and the web UI read
+    // listings from storage, as they did before the Local World had it.
+    ...(resolveLocalAnalytics(mergedConfig) && { analytics }),
     ...instrumentObject('world.streams', {
       ...streamer,
       ...(mergedConfig.streamFlushIntervalMs !== undefined && {
