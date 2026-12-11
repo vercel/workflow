@@ -18,7 +18,12 @@ import {
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
 import { WorkflowWorldError } from '@workflow/errors';
-import type { ListEventsParams, WorkflowRun, World } from '@workflow/world';
+import type {
+  ListEventsParams,
+  SnapshotMetadata,
+  WorkflowRun,
+  World,
+} from '@workflow/world';
 import {
   afterAll,
   afterEach,
@@ -49,6 +54,7 @@ import * as background from '../wait-until.js';
 import { getWorld, setWorld } from '../world.js';
 import {
   __resetParkedQuickJSCacheForTests,
+  getParkedQuickJSCacheMinEvents,
   getParkedQuickJSCacheStats,
   getParkedQuickJSSnapshot,
   setParkedQuickJSSnapshot,
@@ -274,6 +280,125 @@ describe('spec 9 QuickJS in-process parked snapshot cache', () => {
       ...Attribute.QuickJSSnapshotTailLoad(true),
     });
     await Promise.allSettled(pendingSaves);
+  });
+
+  it('keeps persisting a snapshot every threshold events while resuming from RAM', async () => {
+    vi.stubEnv('WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED', '1');
+    const threshold = 12;
+    const turns = 12;
+    const backing = new AppendOnlyWorld();
+    const runId = `wrun_park_persist_${Math.random().toString(36).slice(2)}`;
+    const pendingSaves: Promise<unknown>[] = [];
+    vi.spyOn(background, 'safeWaitUntil').mockImplementation((promise) => {
+      pendingSaves.push(Promise.resolve(promise).catch(() => {}));
+    });
+    const savedCounts: number[] = [];
+    let stored: { data: Uint8Array; metadata: SnapshotMetadata } | null = null;
+    const baseWorld = backing.asWorld();
+    const world: World = {
+      ...baseWorld,
+      experimental_snapshots: {
+        async save(_runId, data, metadata) {
+          savedCounts.push(metadata.eventCount ?? 0);
+          stored = { data, metadata };
+        },
+        async load() {
+          return stored;
+        },
+        async delete() {
+          stored = null;
+        },
+      },
+    };
+    backing.seedRun({
+      runId,
+      workflowName: 'workflow',
+      deploymentId: 'dpl_test',
+      status: 'pending',
+      executionContext: { workflowVm: 'quickjs', snapshotThreshold: threshold },
+      input: await dehydrateWorkflowArguments(
+        // Enough prefix steps for the first suspension to be parked.
+        [getParkedQuickJSCacheMinEvents(), turns, 'persist-token'],
+        runId,
+        undefined,
+        []
+      ),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    } as unknown as WorkflowRun);
+    setWorld(world);
+    await workflowEntrypoint(CHAT_HOOK_LOOP_WORKFLOW)(
+      new Request('https://example.test')
+    );
+    await backing.deliver(
+      backing.enqueue(ORCHESTRATOR_QUEUE, { runId, requestedAt: new Date() })
+    );
+    await Promise.allSettled(pendingSaves.splice(0));
+
+    spanExporter.reset();
+    for (let t = 0; t < turns - 1; t++) {
+      const hookEvent = await appendHook(
+        backing,
+        runId,
+        'persist-token',
+        `m${t}`
+      );
+      await backing.deliver(
+        backing.enqueue(ORCHESTRATOR_QUEUE, {
+          runId,
+          wakeEventId: hookEvent.eventId,
+          requestedAt: new Date(),
+        })
+      );
+      await Promise.allSettled(pendingSaves.splice(0));
+    }
+
+    // Every warm resume came from RAM...
+    const spans = executeSpans();
+    expect(spans).toHaveLength(turns - 1);
+    for (const span of spans) {
+      expect(span.attributes).toMatchObject(
+        Attribute.QuickJSSnapshotParked(true)
+      );
+    }
+    // ...and the stored snapshot still kept up with the log, so a resume on
+    // another instance reads at most about one threshold of tail.
+    expect(savedCounts.length).toBeGreaterThan(0);
+    const storedCount = (stored as { metadata: SnapshotMetadata } | null)
+      ?.metadata.eventCount;
+    expect(backing.events.length - (storedCount ?? 0)).toBeLessThan(
+      2 * threshold
+    );
+  });
+
+  it('parks nothing for a run whose snapshot threshold is 0', async () => {
+    const backing = new AppendOnlyWorld();
+    const runId = `wrun_park_off_${Math.random().toString(36).slice(2)}`;
+    backing.seedRun({
+      runId,
+      workflowName: 'workflow',
+      deploymentId: 'dpl_test',
+      status: 'pending',
+      executionContext: { workflowVm: 'quickjs', snapshotThreshold: 0 },
+      input: await dehydrateWorkflowArguments(
+        [getParkedQuickJSCacheMinEvents(), 1, 'off-token'],
+        runId,
+        undefined,
+        []
+      ),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    } as unknown as WorkflowRun);
+    const world = backing.asWorld();
+    setWorld(world);
+    await workflowEntrypoint(CHAT_HOOK_LOOP_WORKFLOW)(
+      new Request('https://example.test')
+    );
+    await backing.deliver(
+      backing.enqueue(ORCHESTRATOR_QUEUE, { runId, requestedAt: new Date() })
+    );
+    expect(eventsOf(backing, 'hook_created')).toHaveLength(1);
+    expect(getParkedQuickJSSnapshot(world, runId)).toBeUndefined();
   });
 
   it('evicts a corrupt parked snapshot or rejected cursor and falls back cleanly to full replay', async () => {

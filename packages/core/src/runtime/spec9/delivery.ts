@@ -2118,6 +2118,7 @@ async function runDelivery(
         } catch {
           isQuickJS = false;
         }
+        let parkedMissReason: string | undefined;
         if (
           parkedMetadataValid &&
           isQuickJS &&
@@ -2139,6 +2140,7 @@ async function runDelivery(
                 stoppedAtEventLimit: tail.stoppedAtEventLimit !== undefined,
               })
             : { ok: false as const, reason: 'missing_fence_snapshot' };
+          if (!validation.ok) parkedMissReason = validation.reason;
           if (validation.ok) {
             if (tail.maxEvents !== undefined) {
               maxEventsLimit = clampMaxEvents(tail.maxEvents);
@@ -2165,6 +2167,7 @@ async function runDelivery(
               loadMs: Math.round(tick() - snapshotLoadStart),
               encryptionKey: keyOutcome.value as RunPayloadKeys | undefined,
               source: 'parked',
+              eventsSincePersisted: parkedSnapshot.eventsSincePersisted,
             };
           }
         } else if (
@@ -2175,7 +2178,7 @@ async function runDelivery(
             false
           )
         ) {
-          deleteParkedQuickJSSnapshot(world, runId);
+          deleteParkedQuickJSSnapshot(world, runId, parkedSnapshot.data);
           workflowRun ??= run;
           if (await recordWorkflowSetupFailure(tailOutcome.reason)) {
             return undefined;
@@ -2183,7 +2186,27 @@ async function runDelivery(
           throw tailOutcome.reason;
         }
         if (!preloadedSnapshot) {
-          deleteParkedQuickJSSnapshot(world, runId);
+          parkedMissReason ??= !parkedMetadataValid
+            ? 'invalid_metadata'
+            : !isQuickJS || run.status !== 'running'
+              ? 'not_applicable'
+              : tailOutcome.status === 'rejected'
+                ? 'cursor_rejected'
+                : tailOutcome.value?.snapshot === undefined
+                  ? 'missing_fence_snapshot'
+                  : quickjsModule.status === 'fulfilled' &&
+                      parkedSnapshot.metadata.engineVersion !==
+                        quickjsModule.value.quickjsWasiVersion
+                    ? 'format_mismatch'
+                    : 'load_failed';
+          span?.addEvent('workflow.quickjs.snapshot.parked_miss', {
+            reason: parkedMissReason,
+          });
+          runtimeLogger.debug(
+            'QuickJS runtime: parked snapshot not usable, falling back to a full load',
+            { workflowRunId: runId, reason: parkedMissReason }
+          );
+          deleteParkedQuickJSSnapshot(world, runId, parkedSnapshot.data);
           try {
             await fullLoad();
           } catch (error) {

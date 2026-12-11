@@ -903,16 +903,19 @@ async function runQuickJSDelivery(
   // An invalid policy value disables snapshotting with a warning rather
   // than failing every invocation (see getSnapshotThresholdForHandler).
   const snapshotsStorage = world.experimental_snapshots;
-  let snapshotThreshold = snapshotsStorage
-    ? getSnapshotThresholdForHandler(workflowRun, (message) =>
-        warnOnce(`snapshot-threshold:${message}`, () =>
-          runtimeLogger.warn(
-            'QuickJS runtime: invalid snapshot threshold, snapshotting disabled',
-            { workflowRunId: runId, message }
-          )
+  // The run's snapshot policy whatever the World stores: `0` (or an invalid
+  // value) also turns off the in-process parked snapshot cache.
+  const configuredSnapshotThreshold = getSnapshotThresholdForHandler(
+    workflowRun,
+    (message) =>
+      warnOnce(`snapshot-threshold:${message}`, () =>
+        runtimeLogger.warn(
+          'QuickJS runtime: invalid snapshot threshold, snapshotting disabled',
+          { workflowRunId: runId, message }
         )
       )
-    : 0;
+  );
+  let snapshotThreshold = snapshotsStorage ? configuredSnapshotThreshold : 0;
   // The configured policy, before the encryption gate below: terminal
   // cleanup keys on it, so snapshots saved while the gate was open are
   // still deleted after it closes.
@@ -1702,9 +1705,9 @@ async function runQuickJSDelivery(
     wfdiag('snapshot_restore_failed', { message: (err as Error)?.message });
     snapshotFallbackReason = 'restore_failed';
     // `snapshotStored` stays set: the unusable snapshot is still in
-    // storage, and the terminal paths must delete it. Evict any parked copy
-    // immediately so the next delivery doesn't retry it.
-    deleteParkedQuickJSSnapshot(world, runId);
+    // storage, and the terminal paths must delete it. Evict the parked copy
+    // these bytes came from, if any, so the next delivery doesn't retry it.
+    deleteParkedQuickJSSnapshot(world, runId, existingSnapshot.data);
     existingSnapshot = null;
     // The refetched log below is the WHOLE run — the pre-snapshot count
     // no longer describes anything not already in events/seenEventIds.
@@ -1838,10 +1841,14 @@ async function runQuickJSDelivery(
     noteSeenEvent(e);
   }
   collectFedEvents = true;
-  // Events processed since the restored snapshot (or since run start when
-  // booting fresh) — compared against snapshotThreshold at suspension
-  // exit to decide whether to persist a new snapshot.
-  let eventsProcessedSinceSnapshot = events.length;
+  // Events processed since the last persisted snapshot (or since run start
+  // when booting fresh) — compared against snapshotThreshold at suspension
+  // exit to decide whether to persist a new snapshot. A heap restored from
+  // the parked cache carries the count it had not persisted yet; without it
+  // a run that keeps resuming from RAM would never reach the threshold.
+  let eventsProcessedSinceSnapshot =
+    events.length +
+    (restoredFromParked ? (preloadedSnapshot?.eventsSincePersisted ?? 0) : 0);
   // Step cids already executed inline by this invocation.
   const executedStepIds = new Set<string>();
   // Waits and attribute writes this invocation committed (see
@@ -4292,7 +4299,10 @@ async function runQuickJSDelivery(
     const shouldSaveToStorage =
       snapshotThreshold > 0 &&
       eventsProcessedSinceSnapshot >= snapshotThreshold;
+    // `WORKFLOW_SNAPSHOT_THRESHOLD=0` turns off every VM snapshot restore,
+    // the in-process ones included.
     const shouldParkInProcess =
+      configuredSnapshotThreshold > 0 &&
       isParkedQuickJSCacheEnabled() &&
       (shouldSaveToStorage ||
         totalRunEvents >= getParkedQuickJSCacheMinEvents());
@@ -4391,6 +4401,10 @@ async function runQuickJSDelivery(
   // cursor lags the heap on a speculative-decisions run, prove the cursor off
   // the response path via `positionCoveringHeap` before parking.
   let parkedSynchronously = false;
+  // A heap this delivery also hands to persistent storage starts the count
+  // over; otherwise the next restore from RAM keeps counting from here.
+  const parkedEventsSincePersisted =
+    capturedForStorage && snapshotsStorage ? 0 : eventsProcessedSinceSnapshot;
   if (capturedSnapshot && capturedForParkedCache) {
     const cursorCoversHeapSync =
       !capturedSnapshot.slotTracked ||
@@ -4409,6 +4423,7 @@ async function runQuickJSDelivery(
         data: capturedSnapshot.data,
         metadata,
         cachedAtMs: Date.now(),
+        eventsSincePersisted: parkedEventsSincePersisted,
       });
       parkedSynchronously = true;
     }
@@ -4455,6 +4470,7 @@ async function runQuickJSDelivery(
             data: snapshot.data,
             metadata,
             cachedAtMs: Date.now(),
+            eventsSincePersisted: parkedEventsSincePersisted,
           });
         }
         const toStore = await sealSnapshot({
@@ -4531,6 +4547,7 @@ async function runQuickJSDelivery(
           data: snapshot.data,
           metadata,
           cachedAtMs: Date.now(),
+          eventsSincePersisted: parkedEventsSincePersisted,
         });
       })(),
       (err) => {

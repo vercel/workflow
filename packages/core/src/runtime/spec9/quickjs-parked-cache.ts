@@ -22,6 +22,7 @@
 
 import { globalSingleton } from '@workflow/utils';
 import type { SnapshotMetadata, World } from '@workflow/world';
+import { version } from '../../version.js';
 
 export const DEFAULT_PARKED_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_PARKED_CACHE_MAX_ENTRY_BYTES = 16 * 1024 * 1024;
@@ -35,6 +36,13 @@ export interface ParkedQuickJSSnapshot {
   metadata: SnapshotMetadata;
   /** Wall-clock ms when this entry was parked. */
   cachedAtMs: number;
+  /**
+   * Events the heap consumed since the last snapshot handed to persistent
+   * storage. A restore from this entry adds it to its own count, so runs
+   * that keep resuming from RAM still persist a snapshot every
+   * `WORKFLOW_SNAPSHOT_THRESHOLD` events.
+   */
+  eventsSincePersisted: number;
 }
 
 interface WorldParkedCache {
@@ -42,8 +50,12 @@ interface WorldParkedCache {
   totalBytes: number;
 }
 
+// Keyed by release: the World object is shared by every copy of
+// `@workflow/core` in the process, and a heap only restores under the guest
+// runtime that produced it (`engineVersion` pins the WASM build, not the
+// bootstrap code inside the heap).
 const parkedCachesByWorld = globalSingleton(
-  '@workflow/core//quickjsParkedSnapshotCaches',
+  `@workflow/core//quickjsParkedSnapshotCaches@${version}`,
   1,
   () => new WeakMap<object, WorldParkedCache>()
 );
@@ -112,6 +124,15 @@ export function setParkedQuickJSSnapshot(
   }
   const cache = cacheFor(world);
   const existing = cache.entries.get(runId);
+  // The log only grows, so a heap at a lower count is an older one: a park
+  // that finished after a later delivery parked its own heap (the async
+  // `positionCoveringHeap` path) must not replace the newer entry.
+  if (
+    existing &&
+    (existing.metadata.eventCount ?? 0) > (entry.metadata.eventCount ?? 0)
+  ) {
+    return false;
+  }
   if (existing) {
     cache.entries.delete(runId);
     cache.totalBytes -= existing.data.byteLength;
@@ -146,11 +167,21 @@ export function getParkedQuickJSSnapshot(
   return entry;
 }
 
-export function deleteParkedQuickJSSnapshot(world: World, runId: string): void {
+/**
+ * Evict `runId`'s parked snapshot. With `onlyData`, evict it only while it is
+ * still the entry holding those heap bytes, so a delivery that rejects the
+ * entry it read leaves a newer one parked by a concurrent delivery in place.
+ */
+export function deleteParkedQuickJSSnapshot(
+  world: World,
+  runId: string,
+  onlyData?: Uint8Array
+): void {
   const cache = parkedCachesByWorld.get(world);
   if (!cache) return;
   const existing = cache.entries.get(runId);
   if (!existing) return;
+  if (onlyData !== undefined && existing.data !== onlyData) return;
   cache.entries.delete(runId);
   cache.totalBytes -= existing.data.byteLength;
 }

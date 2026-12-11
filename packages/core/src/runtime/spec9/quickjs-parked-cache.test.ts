@@ -14,13 +14,13 @@ function fakeWorld(): World {
   return {} as World;
 }
 
-function makeEntry(bytes: number, cursor = 'evnt_000010') {
+function makeEntry(bytes: number, cursor = 'evnt_000010', eventCount = 10) {
   return {
     data: new Uint8Array(bytes),
     metadata: {
       eventsCursor: cursor,
       createdAt: new Date(),
-      eventCount: 10,
+      eventCount,
       rngDraws: 0,
       serdeRootPtr: 1,
       clockMs: 1000,
@@ -28,6 +28,7 @@ function makeEntry(bytes: number, cursor = 'evnt_000010') {
       formatVersion: 1,
     } as SnapshotMetadata,
     cachedAtMs: Date.now(),
+    eventsSincePersisted: 0,
   };
 }
 
@@ -123,5 +124,31 @@ describe('quickjs-parked-cache', () => {
       false
     );
     expect(getParkedQuickJSSnapshot(world, 'run_ok')).toBeDefined();
+  });
+
+  it('keeps a newer parked heap when an older one is parked after it', () => {
+    const world = fakeWorld();
+    const newer = makeEntry(1024, 'evnt_000020', 20);
+    const older = makeEntry(1024, 'evnt_000010', 10);
+    expect(setParkedQuickJSSnapshot(world, 'run_1', newer)).toBe(true);
+    expect(setParkedQuickJSSnapshot(world, 'run_1', older)).toBe(false);
+    expect(getParkedQuickJSSnapshot(world, 'run_1')).toBe(newer);
+    expect(getParkedQuickJSCacheStats(world).totalBytes).toBe(1024);
+  });
+
+  it('evicts by heap identity only while that heap is still parked', () => {
+    const world = fakeWorld();
+    const first = makeEntry(1024, 'evnt_000010', 10);
+    const second = makeEntry(1024, 'evnt_000020', 20);
+    setParkedQuickJSSnapshot(world, 'run_1', first);
+    setParkedQuickJSSnapshot(world, 'run_1', second);
+    deleteParkedQuickJSSnapshot(world, 'run_1', first.data);
+    expect(getParkedQuickJSSnapshot(world, 'run_1')).toBe(second);
+    deleteParkedQuickJSSnapshot(world, 'run_1', second.data);
+    expect(getParkedQuickJSSnapshot(world, 'run_1')).toBeUndefined();
+    expect(getParkedQuickJSCacheStats(world)).toEqual({
+      entries: 0,
+      totalBytes: 0,
+    });
   });
 });

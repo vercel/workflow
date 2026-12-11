@@ -73,6 +73,11 @@ export interface PreloadedQuickJSSnapshot {
   encryptionKey: RunPayloadKeys | undefined;
   /** Where the snapshot bytes came from (`'storage'` or in-process `'parked'` cache). */
   source?: 'storage' | 'parked';
+  /**
+   * With `source: 'parked'`: events the heap consumed since the last
+   * snapshot handed to persistent storage (see `ParkedQuickJSSnapshot`).
+   */
+  eventsSincePersisted?: number;
 }
 
 /**
