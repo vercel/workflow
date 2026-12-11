@@ -16,6 +16,7 @@ import {
   lockStateEventData,
   MAX_LOCK_KEY_BYTES,
   MAX_LOCK_LEASE_MS,
+  MAX_LOCK_WAITERS,
   MIN_LOCK_LEASE_MS,
   validateLockCall,
 } from './locks.js';
@@ -254,6 +255,52 @@ describe('decideLockAcquire', () => {
       status: 'closed',
       reason: 'expired',
     });
+  });
+
+  it(`refuses a new call with waitlist_full once ${MAX_LOCK_WAITERS} calls wait`, () => {
+    const key = new Key();
+    key.acquire('holder', T0);
+    // The waitlist filled to its cap, written straight into the state.
+    for (let i = 0; i < MAX_LOCK_WAITERS; i++) {
+      const runId = `w${i}`;
+      key.state.entries[lockEntryId(runId, 'lock_1')] = {
+        runId,
+        correlationId: 'lock_1',
+        status: 'queued',
+        concurrency: 1,
+        leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
+        wake: {},
+        seq: ++key.state.lastSeq,
+      };
+    }
+    const refused = key.acquire('late', T0 + 1);
+    expect(refused.result).toEqual({ status: 'waitlist_full' });
+    expect(refused.state.entries[lockEntryId('late', 'lock_1')]).toBe(
+      undefined
+    );
+  });
+
+  it('takes a smaller waitlist cap when one is given', () => {
+    const key = new Key();
+    key.acquire('holder', T0);
+    key.acquire('w0', T0);
+    key.acquire('w1', T0);
+    const ask = (runId: string, maxWaiters?: number) =>
+      decideLockAcquire(
+        key.state,
+        {
+          runId,
+          correlationId: 'lock_1',
+          concurrency: 1,
+          leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
+          wake: {},
+        },
+        T0 + 1,
+        maxWaiters
+      ).result;
+    expect(ask('late', 2)).toEqual({ status: 'waitlist_full' });
+    expect(ask('late', 3).status).toBe('queued');
+    expect(ask('late').status).toBe('queued');
   });
 
   it('frees an expired lease for the next write', () => {

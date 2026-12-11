@@ -437,7 +437,12 @@ export function decideLockAcquire(
     /** How the call ended, if the World kept that for it. */
     closed?: LockClosedCall;
   },
-  nowMs: number
+  nowMs: number,
+  /**
+   * The most calls that may wait on the key, {@link MAX_LOCK_WAITERS} unless
+   * a test sets a smaller one to fill the waitlist quickly.
+   */
+  maxWaiters: number = MAX_LOCK_WAITERS
 ): LockDecision<LockCallState> {
   const draft = new Draft(state, nowMs);
   const id = lockEntryId(request.runId, request.correlationId);
@@ -474,7 +479,7 @@ export function decideLockAcquire(
     draft.hold(entry);
     return draft.decision(stateOf(draft, entry));
   }
-  if (draft.queue.length >= MAX_LOCK_WAITERS) {
+  if (draft.queue.length >= maxWaiters) {
     return draft.decision({ status: 'waitlist_full' });
   }
   draft.state.entries[id] = entry;
