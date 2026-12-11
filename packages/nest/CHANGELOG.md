@@ -1,5 +1,12 @@
 # @workflow/nest
 
+## 5.2.5
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.2.2
+
 ## 5.2.4
 
 ### Patch Changes
