@@ -12,6 +12,7 @@ import {
   BaseBuilder,
   createBaseBuilderConfig,
   NORMALIZE_REQUEST_CODE,
+  removeGeneratedDir,
   replaceGeneratedRouteExport,
   resolveProjectRoot,
   type SvelteKitConfig,
@@ -100,11 +101,11 @@ export class SvelteKitBuilder extends BaseBuilder {
 
     // Expose manifest as a static file when WORKFLOW_PUBLIC_MANIFEST=1.
     // SvelteKit serves files from static/ at the root URL.
+    const staticManifestDir = join(
+      this.config.workingDir,
+      'static/.well-known/workflow/v1'
+    );
     if (this.shouldExposePublicManifest && manifestJson) {
-      const staticManifestDir = join(
-        this.config.workingDir,
-        'static/.well-known/workflow/v1'
-      );
       await mkdir(staticManifestDir, { recursive: true });
       if (process.env.VERCEL_DEPLOYMENT_ID === undefined) {
         await writeFile(join(staticManifestDir, '.gitignore'), '*');
@@ -113,6 +114,8 @@ export class SvelteKitBuilder extends BaseBuilder {
         join(workflowGeneratedDir, 'manifest.json'),
         join(staticManifestDir, 'manifest.json')
       );
+    } else if (!this.shouldExposePublicManifest) {
+      await removeGeneratedDir(staticManifestDir);
     }
   }
 
