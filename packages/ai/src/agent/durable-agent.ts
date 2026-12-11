@@ -1322,9 +1322,12 @@ export class DurableAgent<TBaseTools extends ToolSet = ToolSet> {
 
           result = await iterator.next(toolResults);
         } else {
-          // Final step with no tool calls - reset tracking
-          lastStepToolCalls = [];
-          lastStepToolResults = [];
+          // Final step with no tool calls - reset tracking. A yield without
+          // a step only carries the last step's tool outputs, so keep them.
+          if (step) {
+            lastStepToolCalls = [];
+            lastStepToolResults = [];
+          }
           result = await iterator.next([]);
         }
       }
@@ -1732,14 +1735,20 @@ async function executeTool(
 
   let parsedInput: unknown;
   try {
-    const input = await schema.validate?.(JSON.parse(toolCall.input || '{}'));
-    if (!input?.success) {
+    const rawInput = JSON.parse(toolCall.input || '{}');
+    // A schema without a validator (e.g. `jsonSchema()` from MCP tools)
+    // accepts any input, matching the AI SDK's `safeValidateTypes`.
+    const input =
+      schema.validate == null
+        ? { success: true as const, value: rawInput }
+        : await schema.validate(rawInput);
+    if (!input.success) {
       // Try to repair the tool call if a repair function is provided
       if (repairToolCall) {
         const repairedToolCall = await repairToolCall({
           toolCall,
           tools,
-          error: input?.error,
+          error: input.error,
           messages,
         });
         if (repairedToolCall) {
@@ -1757,7 +1766,7 @@ async function executeTool(
         }
       }
       throw new Error(
-        `Invalid input for tool "${toolCall.toolName}": ${input?.error?.message}`
+        `Invalid input for tool "${toolCall.toolName}": ${input.error?.message}`
       );
     }
     parsedInput = input.value;

@@ -316,7 +316,7 @@ the runtime ignores this setting.
 
 - Default: `10`
 
-Maximum number of inline step outcomes that may be unconfirmed at once while the orchestrator runs ahead of its writes. Clamped to `0`-`16`; `0` disables run-ahead. Node.js VM engine only.
+Maximum number of inline step outcomes that may be unconfirmed at once while the orchestrator runs ahead of its writes. Clamped to `0`-`16`; `0` disables run-ahead. Applies to both the `node` and `quickjs` engines.
 
 When no other writer could change what the workflow does next (no awaited hook, no `AbortController`, no step running elsewhere, no wait due), an inline step's outcome reaches the workflow when its body returns, before its write commits. Writes still land in order. A run that [allows speculative decisions](#workflow_allow_speculative_decisions) does this in those situations too.
 
@@ -337,10 +337,12 @@ Whether runs start steps ahead of their event writes while something else could 
 A run started with it on keeps one engine for its whole life: the `runtime` option of `start()`, else [`WORKFLOW_VM`](#workflow_vm) in the process that starts the run, else `node`. `WORKFLOW_VM` in the process that runs the workflow does not change it.
 
 <Callout type="info">
-A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.9.1. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.
+A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.10.0. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.
 </Callout>
 
 Takes effect on the Local, Postgres and Vercel Worlds.
+
+If another writer takes the position a speculative write was placed at, the `node` engine repairs the delivery in place. The `quickjs` engine restarts the delivery from a fresh load of the event log, with run-ahead off for the rest of that delivery. On `quickjs`, a workflow that reads the clock (`Date.now()`, `new Date()`) while a step outcome is still unconfirmed waits for that outcome's write to commit before its next steps start.
 
 <Spec8Note>
 the orchestrator never runs ahead of its writes, and the runtime ignores this setting.
@@ -434,6 +436,14 @@ Whether this deployment may start [dynamic workflows](/docs/advanced/dynamic-wor
 Dynamic source runs with the full privileges of the deployment's functions. Enable it only on deployments whose dynamic source you trust as much as your own code.
 
 When disabled, `start()` with source throws before writing anything, and a delivered dynamic run fails instead of executing.
+
+## Run usage
+
+### `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE`
+
+- Default: disabled
+- Set `1` or `true` (case-insensitive) to read a run's [usage](/docs/observability/usage) from the Vercel backend, for `workflow inspect run <id> --usage --backend vercel`. Any other value leaves it disabled. Experimental: it needs backend support, and its output may change.
+- With `workflow web --backend vercel --localUi`, it also turns on the local web UI's Usage page for Vercel runs, which shows the same counts and the pricing link, without the time they were taken. Without `--localUi`, `workflow web` opens the Vercel dashboard.
 
 ## Compression and tracing
 

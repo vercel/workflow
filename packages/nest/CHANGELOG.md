@@ -1,5 +1,22 @@
 # @workflow/nest
 
+## 5.2.5
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.2.2
+
+## 5.2.4
+
+### Patch Changes
+
+- [#5116](https://github.com/vercel/workflow/pull/5116) [`08c541c`](https://github.com/vercel/workflow/commit/08c541c05a81c6d35c7c4e1258f71cbd22fcfaf1) Thanks [@pranaygp](https://github.com/pranaygp)! - Stop workflow discovery from losing imports silently, which caused builds to miss some workflows that then failed to start. Better following of js-to-ts import rewrites. Stop reading template-literal text as imports.
+  
+  Fail a production build when the workflow manifest cannot be created, instead of warning and reporting success.
+- Updated dependencies [[`8f0d2ae`](https://github.com/vercel/workflow/commit/8f0d2ae230d906f7b08cd04525d90bb1287eb990), [`08c541c`](https://github.com/vercel/workflow/commit/08c541c05a81c6d35c7c4e1258f71cbd22fcfaf1)]:
+  - @workflow/builders@5.2.1
+
 ## 5.2.3
 
 ### Patch Changes

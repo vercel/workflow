@@ -17,7 +17,7 @@ catalog:
   ai: 6.0.343
   enhanced-resolve: 5.26.2
   esbuild: ^0.28.2
-  nitro: ^3.0.260610-beta
+  nitro: 3.0.261211-rc
   quickjs-wasi: 3.7.1
   semver: 7.8.6
   typescript: ^6.0.3
@@ -82,11 +82,6 @@ overrides:
   '@vercel/analytics>@sveltejs/kit': '-'
   '@vercel/speed-insights>@sveltejs/kit': '-'
   '@vercel/agent-readability>@sveltejs/kit': '-'
-  # srvx 0.11.22 only honors `X-Forwarded-Proto` behind a configured
-  # `trustProxy`, which Nitro's Vercel node preset (this beta) does not pass, so
-  # `request.url` turns `http://` behind Vercel's TLS termination and webhook
-  # URLs built from it break. Keep Nitro's copy on 0.11.21 until Nitro sets it.
-  'nitro>srvx': 0.11.21
   # `@workflow/builders` and `@workflow/next` declare `workflow` as a peer with
   # a semver range rather than `workspace:^`, because `workflow` depends on
   # both and Turborepo counts workspace peers as graph edges, which makes a
@@ -135,6 +130,14 @@ minimumReleaseAgeExclude:
   - '@tanstack/router-core@1.171.34'
   - '@tanstack/router-generator@1.167.40'
   - '@tanstack/router-plugin@1.168.42'
+  # nitro 3.0.261211-rc carries nitrojs/nitro#5178 (the Vercel node entry keeps
+  # `remoteAddress` redefinable on keep-alive sockets, which crashed
+  # express/fastify apps with 500s). It and the srvx/h3 releases it requires
+  # shipped on 2026-12-11; drop these exact versions once they're older than
+  # the 48h gate.
+  - 'nitro@3.0.261211-rc'
+  - 'srvx@1.0.10'
+  - 'h3@2.1.1'
   - '@tanstack/start-client-core@1.170.34'
   - '@tanstack/start-plugin-core@1.171.49'
   - '@tanstack/start-server-core@1.169.39'
