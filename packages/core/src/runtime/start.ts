@@ -1945,6 +1945,7 @@ export async function start<TArgs extends unknown[], TResult>(
         // assumes a log holding only the run's creation) and loads the log.
         // It is a recovery delivery: the timers of the sleeps the seed copied
         // were sent for the old run, so it arms every open wait's timer.
+        await upgrade.cancelSource();
         const { run } = await createRun();
         if (!v1Compat && run.runId !== runId) {
           throw new WorkflowRuntimeError(

@@ -97,6 +97,10 @@ export function createWorld(config?: APIConfig): World {
       // Vercel deployments are atomic and immutable, so a deployment id names
       // one fixed build for its whole lifetime.
       deploymentAffinity: true,
+      // Spec 9 runs store no step or wait rows, and a terminal run's open
+      // hooks are released, so an upgraded run can take over the old run's
+      // correlation ids.
+      runScopedCorrelationIds: true,
       // `queue()` passes `experimental_hold` to Vercel Queues' send-and-hold.
       // Support, not configuration: a queue service with it switched off
       // answers `not_held` / `unsupported` and delivers the message as usual.

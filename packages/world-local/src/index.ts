@@ -129,6 +129,9 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
     // Stored whole on the run record; no upload path, so `start()` always
     // sends the code inline.
     dynamicWorkflowCode: true,
+    // Steps and waits are keyed by run, and a terminal run's open hooks are
+    // released. A disposal stays keyed by hook id (upgrades refuse those).
+    runScopedCorrelationIds: true,
     // `hook_received` writes sharing a `(runId, resumeId)` converge on one
     // event (the `hook_resumes` table).
     hookResumeDedup: true,

@@ -162,7 +162,8 @@ Fix a bug in a step body, or change what the workflow does after the step it is 
 
 - Only runs created by Workflow SDK versions that use the single-orchestrator event log can be upgraded, and the target deployment must also support upgrades. Older runs and targets are refused before anything is written.
 - Completed and failed runs, [dynamic workflow](/docs/advanced/dynamic-workflows) runs, runs started with a start hook, and runs started with `experimental_retention: 0` can't be upgraded.
-- Runs that use rate limits, hooks that were force-claimed from another run, and hooks with token retention are refused.
+- Runs that use rate limits, runs that disposed a hook, and runs with an open hook that has token retention are refused.
+- The World must support upgrades. The Vercel and Local Worlds do. On other Worlds, including Postgres, upgrades are refused and the run is left as it was.
 - [Streams](/docs/foundations/streaming) the old run wrote stay on the old run.
 - A parent workflow that awaits the upgraded run sees it as cancelled.
 - Each upgrade of the same run starts another new run from the same history. Upgrade a run once, and upgrade a cancelled run again only when its previous upgrade threw.

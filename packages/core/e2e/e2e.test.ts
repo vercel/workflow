@@ -2684,14 +2684,18 @@ describe.concurrent('e2e', () => {
     'upgradeRunWorkflow - an upgraded run keeps its finished steps and hooks',
     { timeout: 120_000 },
     async (ctx) => {
+      const world = await getWorld();
+      if (!world.capabilities?.runScopedCorrelationIds) {
+        ctx.skip('this World does not support run upgrades');
+      }
       const token = `upgrade-${Math.random().toString(36).slice(2)}`;
       const oldRun = await start(await e2e('upgradeRunWorkflow'), [token]);
       const oldHook = await waitForHook(token, { runId: oldRun.runId });
       const { nonce } = (await oldHook.metadata) as { nonce: string };
 
-      const world = await getWorld();
       const stored = await world.runs.get(oldRun.runId);
       if ((stored.specVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+        await oldRun.cancel();
         ctx.skip(
           `run upgrades need spec ${SPEC_VERSION_SINGLE_ORCHESTRATOR} runs; this World created spec ${stored.specVersion}`
         );

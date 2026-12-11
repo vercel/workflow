@@ -396,6 +396,48 @@ describe.each([
     expect((await world.runs.get(runId)).status).toBe('running');
   });
 
+  it('leaves the run as it was when the target does not support upgrades', async () => {
+    const runId = await startRun(SLEEP_V1, ['o7', '1h']);
+    await until(() => firstOf(world, runId, 'wait_created'), 'the sleep');
+    const before = (await eventsOf(world, runId)).length;
+
+    // Another deployment whose capability probe gets no answer.
+    const current = await world.getDeploymentId();
+    vi.spyOn(world, 'getDeploymentId').mockResolvedValue(current);
+    const queue = world.queue.bind(world);
+    vi.spyOn(world, 'queue').mockImplementation(async (name, payload, opts) => {
+      if ((payload as { __healthCheck?: boolean }).__healthCheck) {
+        throw new Error('no route to the target');
+      }
+      return queue(name, payload, opts);
+    });
+
+    await expect(
+      upgradeRun(world as unknown as World, runId, {
+        deploymentId: `${current}-next`,
+      })
+    ).rejects.toThrow(/it was left as it was: .*does not support run upgrades/);
+    vi.restoreAllMocks();
+
+    expect((await world.runs.get(runId)).status).toBe('running');
+    expect((await eventsOf(world, runId)).length).toBe(before);
+  });
+
+  it('refuses a run on a World that does not scope correlation ids by run', async () => {
+    const runId = await startRun(SLEEP_V1, ['o8', '1h']);
+    await until(() => firstOf(world, runId, 'wait_created'), 'the sleep');
+    const unscoped = Object.create(world, {
+      capabilities: {
+        value: { ...world.capabilities, runScopedCorrelationIds: undefined },
+      },
+    }) as World;
+
+    await expect(upgradeRun(unscoped, runId)).rejects.toThrow(
+      /cannot be upgraded: this World does not keep/
+    );
+    expect((await world.runs.get(runId)).status).toBe('running');
+  });
+
   it('refuses a run that already finished, writing nothing', async () => {
     const runId = await startRun(SLEEP_V1, ['o4', '1h']);
     await until(() => firstOf(world, runId, 'wait_created'), 'the sleep');

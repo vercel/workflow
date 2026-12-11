@@ -79,16 +79,23 @@ export const RUN_UPGRADE_START = Symbol.for('@workflow/core//runUpgradeStart');
 
 /**
  * What `upgradeRun()` hands `start()`. With it, `start()` records the replay
- * identity and lineage on the new run, stores `input` as its arguments,
+ * identity and lineage on the new run, stores `input` as its arguments, and
+ * once every check on the target has passed calls `cancelSource`. It then
  * creates the run, runs `seed`, and only then queues the run's first message:
  * without `runInput`, so the delivery loads the seeded log instead of taking
  * turbo, and as a `recovery` delivery, so it arms the timers of the sleeps
- * the seed left open. A `seed` that throws leaves the run cancelled and never
- * queued.
+ * the seed left open. A `seed` or queue send that throws leaves the new run
+ * cancelled and never queued.
  */
 export interface RunUpgradeStart {
   replayIdentity: ReplayIdentity;
   upgradedFromRunId: string;
+  /**
+   * Cancels the old run and reads its final history. Called after the
+   * target is known to accept the upgrade, right before the new run is
+   * created, so a refused upgrade leaves the old run as it was.
+   */
+  cancelSource: () => Promise<void>;
   /** The old run's serialized arguments, encrypted for the new run. */
   input: (targetKey: PayloadKey | undefined) => Promise<Uint8Array>;
   /** Writes the old run's history into the new run. */
@@ -254,8 +261,10 @@ function refuse(sourceRunId: string, reason: string): never {
  *
  * - rate limit events, whose slots the World decided for the old run and
  *   would decide again, differently, for the new one;
- * - a hook another run took over (`hook_disposed` with `forceClaimedBy`),
- *   whose disposal only the World can write;
+ * - a disposed hook (`hook_disposed`): a World may keep the disposed id
+ *   from being created again, which a copy of the hook would need, and one
+ *   another run took over (`forceClaimedBy`) has a disposal only the World
+ *   can write;
  * - an open hook holding its token past the run's end
  *   (`tokenRetentionUntil`), since the cancelled run keeps that token and
  *   the new run could not create the hook.
@@ -266,7 +275,6 @@ export function planRunUpgradeSeed(
 ): RunUpgradeSeedPlan {
   const finishedSteps = new Set<string>();
   const stepIds = new Set<string>();
-  const disposedHooks = new Set<string>();
   const retainedHooks = new Map<string, Date>();
 
   for (const event of events) {
@@ -281,7 +289,6 @@ export function planRunUpgradeSeed(
         );
         break;
       case 'hook_disposed':
-        if (id) disposedHooks.add(id);
         if (
           (event.eventData as { forceClaimedBy?: unknown } | undefined)
             ?.forceClaimedBy
@@ -291,6 +298,10 @@ export function planRunUpgradeSeed(
             `another run took over its hook ${id}, and only the World can record that.`
           );
         }
+        refuse(
+          sourceRunId,
+          `it disposed its hook ${id}, and a World may keep a disposed hook's id from being created again.`
+        );
         break;
       case 'hook_created': {
         const until = (
@@ -309,7 +320,7 @@ export function planRunUpgradeSeed(
 
   const now = Date.now();
   for (const [hookId, until] of retainedHooks) {
-    if (!disposedHooks.has(hookId) && until.getTime() > now) {
+    if (until.getTime() > now) {
       refuse(
         sourceRunId,
         `its open hook ${hookId} keeps its token after the run ends (minRetention), so the new run could not create it.`

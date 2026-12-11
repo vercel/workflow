@@ -271,6 +271,11 @@ export async function upgradeRun(
   if (source.status === 'completed' || source.status === 'failed') {
     refuse(`it already ${source.status}.`);
   }
+  if (!world.capabilities?.runScopedCorrelationIds) {
+    refuse(
+      "this World does not keep a run's steps, sleeps and hooks apart from another run's with the same ids, so the new run could not take them over."
+    );
+  }
   if (
     (source.specVersion ?? SPEC_VERSION_LEGACY) <
     SPEC_VERSION_SINGLE_ORCHESTRATOR
@@ -296,14 +301,9 @@ export async function upgradeRun(
     refuse('its arguments are not stored in a format the new run can copy.');
   }
   // Check the history before touching the run, so a refusal leaves it as it
-  // was.
-  if (source.status !== 'cancelled') {
-    planRunUpgradeSeed(runId, await loadRunHistory(world, runId));
-    await cancelRun(world, runId, { cancelReason: RUN_UPGRADE_CANCEL_REASON });
-  }
-  // Read after the cancellation, so the history holds everything the old run
-  // recorded up to its end.
-  const plan = planRunUpgradeSeed(runId, await loadRunHistory(world, runId));
+  // was. `start()` cancels the run only once the target accepts the upgrade.
+  let sourceCancelled = source.status === 'cancelled';
+  let plan = planRunUpgradeSeed(runId, await loadRunHistory(world, runId));
 
   const rawKey = await world.getEncryptionKeyForRun?.(source);
   const sourceKey = rawKey ? await deriveRunPayloadKeys(rawKey) : undefined;
@@ -325,6 +325,17 @@ export async function upgradeRun(
     replayIdentity: readReplayIdentity(source),
     upgradedFromRunId: runId,
     input: (targetKey) => reencrypt(sourceInput, sourceKey, targetKey),
+    cancelSource: async () => {
+      if (!sourceCancelled) {
+        await cancelRun(world, runId, {
+          cancelReason: RUN_UPGRADE_CANCEL_REASON,
+        });
+        sourceCancelled = true;
+      }
+      // Read after the cancellation, so the history holds everything the old
+      // run recorded up to its end.
+      plan = planRunUpgradeSeed(runId, await loadRunHistory(world, runId));
+    },
     seed: async ({ runId: newRunId, encryptionKey }) => {
       const seed = [];
       for (const event of plan.events) {
@@ -364,8 +375,11 @@ export async function upgradeRun(
     );
     return newRun.runId;
   } catch (err) {
+    const state = sourceCancelled
+      ? 'it is cancelled, and upgrading it again is safe'
+      : 'it was left as it was';
     throw new WorkflowRuntimeError(
-      `Failed to upgrade run ${runId}; it is cancelled, and upgrading it again is safe: ${
+      `Failed to upgrade run ${runId}; ${state}: ${
         err instanceof Error ? err.message : String(err)
       }`,
       { cause: err }

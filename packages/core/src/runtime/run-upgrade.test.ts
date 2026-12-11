@@ -128,6 +128,14 @@ describe('planRunUpgradeSeed', () => {
       /took over/,
     ],
     [
+      'a disposed hook',
+      [
+        ev('hook_created', 'hook_d', { token: 'd' }),
+        ev('hook_disposed', 'hook_d'),
+      ],
+      /disposed its hook hook_d/,
+    ],
+    [
       'an open hook that keeps its token past the run',
       [
         ev('hook_created', 'hook_h', {
@@ -141,15 +149,10 @@ describe('planRunUpgradeSeed', () => {
     expect(() => planRunUpgradeSeed(OLD, events as Event[])).toThrow(message);
   });
 
-  it('accepts a retained hook that was disposed or whose retention ended', () => {
+  it('accepts a retained hook whose retention ended', () => {
     slot = 0;
     expect(() =>
       planRunUpgradeSeed(OLD, [
-        ev('hook_created', 'hook_a', {
-          token: 'a',
-          tokenRetentionUntil: new Date(Date.now() + 60_000),
-        }),
-        ev('hook_disposed', 'hook_a'),
         ev('hook_created', 'hook_b', {
           token: 'b',
           tokenRetentionUntil: new Date(Date.now() - 1),
