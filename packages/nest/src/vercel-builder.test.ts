@@ -152,7 +152,7 @@ describe('createHttpFlowFunction', () => {
       JSON.stringify({
         runtime: 'nodejs22.x',
         handler: 'index.mjs',
-        experimentalTriggers: [{ type: 'queue/v2beta' }],
+        triggers: [{ type: 'queue/v2beta' }],
       })
     );
 
@@ -168,7 +168,8 @@ describe('createHttpFlowFunction', () => {
     const httpConfig = JSON.parse(
       readFileSync(join(httpDirectory, '.vc-config.json'), 'utf-8')
     );
-    expect(originalConfig.experimentalTriggers).toHaveLength(1);
+    expect(originalConfig.triggers).toHaveLength(1);
+    expect(httpConfig.triggers).toBeUndefined();
     expect(httpConfig.experimentalTriggers).toBeUndefined();
     const httpHandlerPath = join(httpDirectory, 'index.mjs');
     const httpHandlerSource = readFileSync(httpHandlerPath, 'utf-8');

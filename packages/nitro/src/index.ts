@@ -354,9 +354,11 @@ export default {
       // Nitro v3+ Vercel deploy: configure function rules for the combined
       // flow handler so it gets the queue triggers + max duration that the
       // workflow runtime needs. Workflow-required fields (`maxDuration`,
-      // `experimentalTriggers`, `runtime` when set) take precedence over
-      // user-provided values for these routes; unrelated fields the user
-      // sets (e.g. `memory`) pass through untouched.
+      // `triggers`, `runtime` when set) take precedence over user-provided
+      // values for these routes; unrelated fields the user sets (e.g.
+      // `memory`) pass through untouched. A user rule's deprecated
+      // `experimentalTriggers` is dropped, since Vercel rejects a function
+      // that sets both.
       //
       // Pattern keys must match the route patterns the handlers are
       // registered with so nitro reuses the same function directory.
@@ -371,13 +373,14 @@ export default {
         const rules = nitro.options.vercel.functionRules;
 
         const flowPath = '/.well-known/workflow/v1/flow';
+        const { experimentalTriggers: _, ...flowRule } = rules[flowPath] ?? {};
         rules[flowPath] = {
-          ...rules[flowPath],
+          ...flowRule,
           ...(runtime && { runtime }),
           maxDuration: 'max',
           // A single workflow trigger handles orchestration and queued step
           // execution; step messages include stepId on `__wkf_workflow_*`.
-          experimentalTriggers: [WORKFLOW_QUEUE_TRIGGER],
+          triggers: [WORKFLOW_QUEUE_TRIGGER],
         };
 
         if (runtime) {
