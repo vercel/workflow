@@ -277,7 +277,7 @@ Watch out: the worker finds its own server at [`WORKFLOW_LOCAL_BASE_URL`](/docs/
 
 ### Run migrations on every deploy
 
-Run `bootstrap` before the new version starts handling workflows, for example as a release command or an init container. It is idempotent, and safe to run from several instances at once.
+Run `bootstrap` before the new version starts handling workflows, for example as a release command or an init container. It is idempotent. On a fresh database, run it once before starting other instances: concurrent first-time setup can race while creating Graphile Worker's schema. After that initial setup, it is safe to run from several instances at once.
 
 Watch out: when you upgrade from an earlier release, read [Upgrading](#upgrading) first. A few migrations need the previous version's workers stopped, or rule out rolling back.
 
