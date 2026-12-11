@@ -34,7 +34,10 @@ import {
   updateRun,
   updateStep,
 } from '../test-helpers.js';
-import { ANALYTICS_DEFAULT_PAGE_LIMIT } from './analytics-storage.js';
+import {
+  ANALYTICS_DEFAULT_PAGE_LIMIT,
+  HOOK_CREATIONS_INDEX,
+} from './analytics-storage.js';
 
 /**
  * `world.analytics` on the Local World, against a real SQLite database in a
@@ -1033,6 +1036,90 @@ describe('Local World analytics', () => {
           await storage.analytics.hooks.get(hook.hookId as string, { runId })
         ).toEqual(expect.objectContaining(hook));
       }
+    });
+  });
+
+  describe('hooks through events_hook_creations', () => {
+    /** Three hooks created out of write order, so createdAt and seq disagree. */
+    async function hooksOutOfWriteOrder() {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      at('2026-01-01T00:00:00.000Z');
+      const runId = await newRun(storage);
+      await updateRun(storage, runId, 'run_started');
+      // Written in the order c, a, b; created at 3s, 1s, 2s.
+      at('2026-01-01T00:00:03.000Z');
+      await createHook(storage, runId, { hookId: 'hook_c', token: 'tok-c' });
+      at('2026-01-01T00:00:01.000Z');
+      await createHook(storage, runId, { hookId: 'hook_a', token: 'tok-a' });
+      at('2026-01-01T00:00:02.000Z');
+      await createHook(storage, runId, { hookId: 'hook_b', token: 'tok-b' });
+      at('2026-01-01T00:00:04.000Z');
+      await storage.events.create(runId, {
+        eventType: 'hook_received',
+        specVersion: SPEC_VERSION_CURRENT,
+        correlationId: 'hook_a',
+        eventData: { payload: SECRET },
+      } as never);
+      return runId;
+    }
+
+    const ids = (pages: { hookId: string }[][]) =>
+      pages.flat().map((hook) => hook.hookId);
+
+    it('creates the index and pages through it in createdAt order, not write order', async () => {
+      const runId = await hooksOutOfWriteOrder();
+      const asc = await walk((cursor) =>
+        storage.analytics.hooks.list({
+          runId,
+          pagination: { limit: 1, cursor },
+        })
+      );
+      expect(ids(asc)).toEqual(['hook_a', 'hook_b', 'hook_c']);
+      expect(asc.flat()[0]).toMatchObject({
+        status: 'received',
+        receivedAt: new Date('2026-01-01T00:00:04.000Z'),
+      });
+      const desc = await walk((cursor) =>
+        storage.analytics.hooks.list({
+          runId,
+          pagination: { limit: 2, cursor, sortOrder: 'desc' },
+        })
+      );
+      expect(ids(desc)).toEqual(['hook_c', 'hook_b', 'hook_a']);
+      expect(
+        databaseFor(dataDir).all(
+          "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+          HOOK_CREATIONS_INDEX
+        )
+      ).toHaveLength(1);
+      // Created on first use, outside the migrations: the schema version an
+      // older world-local checks is unchanged.
+      expect(
+        databaseFor(dataDir).get<{ user_version: number }>(
+          'PRAGMA user_version'
+        )?.user_version
+      ).toBe(2);
+    });
+
+    it('falls back to a scan, with the same pages, when the index cannot be created', async () => {
+      const runId = await hooksOutOfWriteOrder();
+      // Something else holds the index's name, so CREATE INDEX fails.
+      databaseFor(dataDir).run(
+        `CREATE TABLE ${HOOK_CREATIONS_INDEX} (x INTEGER)`
+      );
+      const asc = await walk((cursor) =>
+        storage.analytics.hooks.list({
+          runId,
+          pagination: { limit: 1, cursor },
+        })
+      );
+      expect(ids(asc)).toEqual(['hook_a', 'hook_b', 'hook_c']);
+      expect(
+        databaseFor(dataDir).all(
+          "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+          HOOK_CREATIONS_INDEX
+        )
+      ).toHaveLength(0);
     });
   });
 

@@ -177,6 +177,24 @@ function dateSql(doc: string, path: string): string {
   return `COALESCE(json_extract(${doc}, '${path}.value'), json_extract(${doc}, '${path}'))`;
 }
 
+/** A hook creation event's time, as `events_hook_creations` indexes it. */
+const HOOK_CREATED_AT = dateSql('doc', '$.createdAt');
+
+/**
+ * Hook creation events (`hook_created`, `hook_conflict`) by run and creation
+ * time, so a page of a run's hooks reads only its own rows. Partial: only
+ * those two event types are in it, so other event writes don't maintain it.
+ * Created on first use rather than by a migration, so `user_version` does not
+ * change and an older world-local still opens the database (as with
+ * `run_usage_purged`).
+ */
+export const HOOK_CREATIONS_INDEX = 'events_hook_creations';
+const CREATE_HOOK_CREATIONS_INDEX_SQL = `
+  CREATE INDEX IF NOT EXISTS ${HOOK_CREATIONS_INDEX}
+  ON events (run_id, ${HOOK_CREATED_AT}, correlation_id)
+  WHERE event_type IN ('hook_created', 'hook_conflict')
+`;
+
 function toDate(value: unknown): Date | undefined {
   if (value === null || value === undefined) return undefined;
   const date = new Date(value as string | number);
@@ -631,6 +649,126 @@ export function createAnalyticsStorage(
     return { ...hook, status: 'received', receivedAt: at, updatedAt: at };
   };
 
+  // Per World, not module state: set once this World has created (or found)
+  // `events_hook_creations`.
+  let hookCreationsIndexReady = false;
+
+  /**
+   * Creates `events_hook_creations` once. False when it can't be created (a
+   * read-only data directory, say), so the caller falls back to a scan.
+   */
+  const ensureHookCreationsIndex = (): boolean => {
+    if (hookCreationsIndexReady) return true;
+    try {
+      db.run(CREATE_HOOK_CREATIONS_INDEX_SQL);
+      hookCreationsIndexReady = true;
+    } catch {
+      return false;
+    }
+    return true;
+  };
+
+  /** One hook row from its creation event, or null. */
+  const foldOne = (runId: string, row: EventRow | undefined) => {
+    if (!row) return null;
+    const hooks = new Map<string, AnalyticsHook>();
+    foldHookEvent(hooks, runId, row);
+    return hooks.values().next().value ?? null;
+  };
+
+  /**
+   * The run's start Hook, created by its `run_created` (the run's first
+   * event), or null when the run has none.
+   */
+  const startHookCreation = (runId: string): AnalyticsHook | null =>
+    foldOne(
+      runId,
+      db.get<EventRow>(
+        `SELECT ${EVENT_COLUMNS('events')} FROM events
+         WHERE run_id = ? ORDER BY seq LIMIT 1`,
+        runId
+      ) ?? undefined
+    );
+
+  /** A hook as created, looked up by id through `events_by_correlation`. */
+  const hookCreation = (
+    runId: string,
+    hookId: string
+  ): AnalyticsHook | null => {
+    const start = startHookCreation(runId);
+    if (start?.hookId === hookId) return start;
+    return foldOne(
+      runId,
+      db.get<EventRow>(
+        `SELECT ${EVENT_COLUMNS('events')} FROM ${EVENTS_BY_CORRELATION}
+         WHERE run_id = ? AND correlation_id = ?
+           AND event_type IN ('hook_created', 'hook_conflict')
+         ORDER BY seq LIMIT 1`,
+        runId,
+        hookId
+      ) ?? undefined
+    );
+  };
+
+  /**
+   * Up to `count` of the run's hooks as created, after `cursor`, in
+   * `(createdAt, hookId)` order: the index's rows, plus the start Hook (which
+   * has no `hook_created`) where it falls.
+   */
+  const hookCreationsPage = (
+    runId: string,
+    sortOrder: 'asc' | 'desc',
+    cursor: string | undefined,
+    count: number
+  ): AnalyticsHook[] => {
+    const dir = sortOrder === 'asc' ? 'ASC' : 'DESC';
+    const op = sortOrder === 'asc' ? '>' : '<';
+    const parsed = parseEntityCursor(cursor);
+    let clause = '';
+    const params: unknown[] = [];
+    if (parsed) {
+      if (parsed.id === null) {
+        clause = `AND ${HOOK_CREATED_AT} ${op} ?`;
+        params.push(iso(parsed.timeMs));
+      } else {
+        clause = `AND (${HOOK_CREATED_AT} ${op} ? OR (${HOOK_CREATED_AT} = ? AND correlation_id ${op} ?))`;
+        params.push(iso(parsed.timeMs), iso(parsed.timeMs), parsed.id);
+      }
+    }
+    const rows = db.all<EventRow>(
+      `SELECT ${EVENT_COLUMNS('events')} FROM events INDEXED BY ${HOOK_CREATIONS_INDEX}
+       WHERE run_id = ? AND event_type IN ('hook_created', 'hook_conflict') ${clause}
+       ORDER BY ${HOOK_CREATED_AT} ${dir}, correlation_id ${dir} LIMIT ?`,
+      runId,
+      ...params,
+      count
+    );
+    const hooks = new Map<string, AnalyticsHook>();
+    for (const row of rows) foldHookEvent(hooks, runId, row);
+    const list = [...hooks.values()];
+    const sign = sortOrder === 'asc' ? 1 : -1;
+    const compare = (a: AnalyticsHook, b: AnalyticsHook) =>
+      sign *
+      (a.createdAt.getTime() - b.createdAt.getTime() ||
+        (a.hookId < b.hookId ? -1 : a.hookId > b.hookId ? 1 : 0));
+    const start = startHookCreation(runId);
+    if (start && !hooks.has(start.hookId)) {
+      const afterCursor =
+        !parsed ||
+        sign * (start.createdAt.getTime() - parsed.timeMs) > 0 ||
+        (parsed.id !== null &&
+          start.createdAt.getTime() === parsed.timeMs &&
+          sign *
+            (start.hookId < parsed.id ? -1 : start.hookId > parsed.id ? 1 : 0) >
+            0);
+      if (afterCursor) {
+        list.push(start);
+        list.sort(compare);
+      }
+    }
+    return list.slice(0, count);
+  };
+
   /** The run a hook belongs to, found without its run id. */
   const runOfHook = (hookId: string): string | null => {
     const live = db.get<{ run_id: string }>(
@@ -1006,9 +1144,7 @@ export function createAnalyticsStorage(
         const hook = db.snapshot(() => {
           const runId = params?.runId ?? runOfHook(hookId);
           if (runId === null) return null;
-          const created = runHookCreations(runId).find(
-            (h) => h.hookId === hookId
-          );
+          const created = hookCreation(runId, hookId);
           return created ? withLatestHookEvent(created) : null;
         });
         if (!hook) throw new HookNotFoundError(hookId);
@@ -1023,17 +1159,34 @@ export function createAnalyticsStorage(
           params.pagination,
           ANALYTICS_PAGE_LIMIT
         );
-        // Page the hooks by creation first, then bring only the page's hooks
-        // up to date, so a page costs the same however many deliveries the
-        // run's hooks have had.
+        const sortOrder = params.pagination?.sortOrder ?? 'asc';
+        if (!ensureHookCreationsIndex()) {
+          // No index (a read-only data directory, say): page the run's
+          // hook creations in memory, as before the index.
+          return db.snapshot(() => {
+            const page = pageInMemory(
+              runHookCreations(params.runId),
+              (hook) => hook.hookId,
+              params.pagination,
+              limit
+            );
+            return { ...page, data: page.data.map(withLatestHookEvent) };
+          });
+        }
+        // Read only this page's hooks through the index, then bring each up
+        // to date from its newest delivery or disposal, so a page costs the
+        // same however long the run's history is.
         return db.snapshot(() => {
-          const page = pageInMemory(
-            runHookCreations(params.runId),
-            (hook) => hook.hookId,
-            params.pagination,
-            limit
+          const hooks = hookCreationsPage(
+            params.runId,
+            sortOrder,
+            params.pagination?.cursor,
+            limit + 1
           );
-          return { ...page, data: page.data.map(withLatestHookEvent) };
+          const result = page(hooks, limit, (last) =>
+            entityCursor(last.createdAt, last.hookId)
+          );
+          return { ...result, data: result.data.map(withLatestHookEvent) };
         });
       },
     },
