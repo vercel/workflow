@@ -84,12 +84,16 @@ const SLEEP_AFTER_PREFIX = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_
     return { after, prefixSteps };
   }${registerWorkflow()}`;
 
+/** The earlier of {@link CONCURRENT_SLEEPS_AFTER_PREFIX}'s two sleeps. */
+const SHORT_SLEEP_MS = 150;
+/** The later one, still open when the earlier one's timer is delivered. */
+const LONG_SLEEP_MS = 600;
 const CONCURRENT_SLEEPS_AFTER_PREFIX = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
   const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
   const step = useStep("qjs_tail_step");
   async function workflow(prefixSteps) {
     for (let i = 0; i < prefixSteps; i++) await step("prefix-" + i);
-    await Promise.all([sleep("150ms"), sleep("600ms")]);
+    await Promise.all([sleep("${SHORT_SLEEP_MS}ms"), sleep("${LONG_SLEEP_MS}ms")]);
     const after = await step("after-sleeps");
     return { after, prefixSteps };
   }${registerWorkflow()}`;
@@ -272,6 +276,7 @@ beforeEach(() => {
 
 afterEach(() => {
   __resetSnapshotLatchesForTests();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   setWorld(undefined);
@@ -408,6 +413,12 @@ describe('spec 9 QuickJS snapshot tail load', () => {
   });
 
   it('arms the next wait timer in a pre-snapshot chain before committing wait_completed', async () => {
+    // Only `Date` is faked, so the sleeps come due when the test moves the
+    // clock. On real time, a slow first delivery or snapshot save lets the
+    // long sleep come due too before the short sleep's timer is delivered:
+    // that delivery then completes both waits and has no next timer to arm.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const startedAt = Date.now();
     let timersHeldAtFirstWaitComplete: number | undefined;
     let backingRef: AppendOnlyWorld | undefined;
     const h = await setupSnapshottingRun({
@@ -432,8 +443,8 @@ describe('spec 9 QuickJS snapshot tail load', () => {
     await h.flushWaitUntil();
     expect(h.getStored()).not.toBeNull();
 
-    // Wait for the 150ms sleep to elapse (600ms sleep is still pending).
-    await new Promise((r) => setTimeout(r, 180));
+    // The short sleep is due; the long one is still open.
+    vi.setSystemTime(startedAt + (SHORT_SLEEP_MS + LONG_SLEEP_MS) / 2);
     h.resetCounters();
 
     const firstTimer = h.backing.held.find(
@@ -452,8 +463,8 @@ describe('spec 9 QuickJS snapshot tail load', () => {
       h.listCalls.filter((call) => call.pagination?.cursor === undefined)
     ).toEqual([]);
 
-    // Deliver the second timer after the 600ms sleep elapses to finish the run.
-    await new Promise((r) => setTimeout(r, 480));
+    // Deliver the second timer once the long sleep is due to finish the run.
+    vi.setSystemTime(startedAt + 2 * LONG_SLEEP_MS);
     const secondTimer = h.backing.held.find(
       (m) => (m.message as { waitContinuation?: unknown }).waitContinuation
     );
