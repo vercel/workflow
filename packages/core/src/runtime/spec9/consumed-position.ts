@@ -89,6 +89,11 @@ export function isTerminalRun(world: World, runId: string): boolean {
   return positionsFor(world).get(runId)?.terminal === true;
 }
 
+/** Whether this process recorded a consumed position for the run. */
+export function hasConsumedPosition(world: World, runId: string): boolean {
+  return positionsFor(world).has(runId);
+}
+
 /**
  * Whether a read of the log tail could find a delivery of the run a no-op
  * ({@link isNoopDelivery}): this process recorded a position for it, and the

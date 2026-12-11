@@ -5438,6 +5438,9 @@ async function runQuickJSDelivery(
       seconds: number;
     }[] = [];
     let hasElapsedWait = false;
+    // Whether the run waits on a lock call: no delivery of such a run is a
+    // no-op (see `waitsOnLock` in consumed-position.ts).
+    let waitsOnLock = false;
     for (const op of pendingOperations) {
       if (op.type === 'rate') {
         // A rate limit call waiting for its slot: an elapsed one is
@@ -5461,6 +5464,7 @@ async function runQuickJSDelivery(
         // asked for by the next invocation's pass over the log.
         const timer = timerOf(op);
         if (timer === undefined) continue;
+        waitsOnLock = true;
         if (lockDue(timer.correlationId)) {
           hasElapsedWait = true;
         } else {
@@ -5539,6 +5543,8 @@ async function runQuickJSDelivery(
       }
       let nextTimerAtMs: number | undefined;
       for (const wait of exitSweep) {
+        // A waiting lock call with no retry time has no timer (`Infinity`).
+        if (!Number.isFinite(wait.resumeAtMs)) continue;
         if (nextTimerAtMs === undefined || wait.resumeAtMs < nextTimerAtMs) {
           nextTimerAtMs = wait.resumeAtMs;
         }
@@ -5546,6 +5552,7 @@ async function runQuickJSDelivery(
       recordConsumedPosition(world, runId, {
         slot,
         ...(nextTimerAtMs !== undefined ? { nextTimerAtMs } : {}),
+        ...(waitsOnLock && { waitsOnLock: true as const }),
       });
     };
 
