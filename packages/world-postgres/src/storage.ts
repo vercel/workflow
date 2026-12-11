@@ -1991,6 +1991,14 @@ type DeferredTerminal = {
 export type RunActivityEnd = {
   runId: string;
   waitForRunningSteps: boolean;
+  /**
+   * Set for a step's final event on a run its transaction still saw
+   * running. The run's terminal write may have committed beside it, each
+   * transaction missing the other's write, so neither would see the run as
+   * settled: this one re-reads the run after its commit, and whichever of
+   * the two commits second sees both.
+   */
+  ifRunFinished?: boolean;
 };
 
 /**
@@ -3405,6 +3413,12 @@ function createUnfencedEventsStorage(
           // A step still running when its run ended has settled: it may
           // have been the last one.
           activityEnd = { runId: effectiveRunId, waitForRunningSteps: true };
+        } else {
+          activityEnd = {
+            runId: effectiveRunId,
+            waitForRunningSteps: true,
+            ifRunFinished: true,
+          };
         }
       }
 
@@ -3479,6 +3493,12 @@ function createUnfencedEventsStorage(
           // A step still running when its run ended has settled: it may
           // have been the last one.
           activityEnd = { runId: effectiveRunId, waitForRunningSteps: true };
+        } else {
+          activityEnd = {
+            runId: effectiveRunId,
+            waitForRunningSteps: true,
+            ifRunFinished: true,
+          };
         }
       }
 

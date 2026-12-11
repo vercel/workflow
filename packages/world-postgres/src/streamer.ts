@@ -1,10 +1,11 @@
 import { EventEmitter } from 'node:events';
 import { debugLog } from '@workflow/utils';
-import type {
-  GetChunksOptions,
-  StreamChunksResponse,
-  Streamer,
-  StreamInfoResponse,
+import {
+  type GetChunksOptions,
+  isTerminalWorkflowRunStatus,
+  type StreamChunksResponse,
+  type Streamer,
+  type StreamInfoResponse,
 } from '@workflow/world';
 import { isRunWritableStream } from '@workflow/world/run-streams';
 import { and, asc, eq, gt, lt, sql } from 'drizzle-orm';
@@ -267,6 +268,7 @@ export type PostgresStreamer = Streamer & {
   endSettledRunStreams(end: {
     runId: string;
     waitForRunningSteps: boolean;
+    ifRunFinished?: boolean;
   }): Promise<void>;
 };
 
@@ -1012,7 +1014,15 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       },
     },
 
-    async endSettledRunStreams({ runId, waitForRunningSteps }) {
+    async endSettledRunStreams({ runId, waitForRunningSteps, ifRunFinished }) {
+      if (ifRunFinished) {
+        const [run] = await drizzle
+          .select({ status: Schema.runs.status })
+          .from(Schema.runs)
+          .where(eq(Schema.runs.runId, runId))
+          .limit(1);
+        if (!run || !isTerminalWorkflowRunStatus(run.status)) return;
+      }
       if (waitForRunningSteps) {
         const [running] = await drizzle
           .select({ stepId: Schema.steps.stepId })

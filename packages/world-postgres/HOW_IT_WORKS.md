@@ -30,7 +30,7 @@ Real-time data streaming via **PostgreSQL LISTEN/NOTIFY**:
 - ULID-based ordering ensures correct sequence
 - One long-lived dedicated `LISTEN` client, with an in-process EventEmitter for distributing events to multiple subscribers
 
-A finished run's `getWritable()` streams that are still open are ended by the World (`endSettledRunStreams` in `src/streamer.ts`), after the write that may have been the run's last activity commits: its `run_completed` or `run_failed` once no step of it is still running, or the final event of the last step still running when it ended, which a terminal run still accepts. `run_cancelled` ends them at once. Streams a step returned and abort-signal streams are left to their writers. A process that stops between the commit and the close leaves the streams open, as they were before the run ended.
+A finished run's `getWritable()` streams that are still open are ended by the World (`endSettledRunStreams` in `src/streamer.ts`), after the write that may have been the run's last activity commits: its `run_completed` or `run_failed` once no step of it is still running, or the final event of the last step still running when it ended, which a terminal run still accepts. `run_cancelled` ends them at once. A step's final event and the run's terminal write can commit side by side, each transaction missing the other's write, so every step's final event re-reads the run after its commit: whichever of the two commits second sees both. Streams a step returned and abort-signal streams are left to their writers. A process that stops between the commit and the close leaves the streams open, as they were before the run ended.
 
 ## Spec 9 runs
 

@@ -97,9 +97,27 @@ async function drainHeldStepStreams(
 ): Promise<void> {
   if (held.length === 0) return;
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  const warn = (error: unknown) =>
+    runtimeLogger.warn(
+      "Failed to drain a held stream's writes before the step completed",
+      { error: error instanceof Error ? error.message : String(error) }
+    );
   try {
     await Promise.race([
-      Promise.all(held.map((state) => drainFlushableSnapshot(state))),
+      // Every held stream settles before the step does: one that fails must
+      // not let the step's outcome overtake the others' pending writes.
+      Promise.allSettled(
+        held.map((state) => drainFlushableSnapshot(state))
+      ).then((results) => {
+        for (const result of results) {
+          if (
+            result.status === 'rejected' &&
+            !isClientDisconnectError(result.reason)
+          ) {
+            warn(result.reason);
+          }
+        }
+      }),
       new Promise<never>((_, reject) => {
         timeout = setTimeout(
           () =>
@@ -114,10 +132,7 @@ async function drainHeldStepStreams(
     ]);
   } catch (error) {
     if (isClientDisconnectError(error)) return;
-    runtimeLogger.warn(
-      "Failed to drain a held stream's writes before the step completed",
-      { error: error instanceof Error ? error.message : String(error) }
-    );
+    warn(error);
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
   }
