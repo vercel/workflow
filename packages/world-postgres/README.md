@@ -173,8 +173,8 @@ export WORKFLOW_POSTGRES_JOB_PREFIX="myapp"
 # Optional: Pin each run to the deployment that started it (an image tag or commit SHA)
 export WORKFLOW_POSTGRES_DEPLOYMENT_ID="v1.2.3"
 
-# Optional: Worker concurrency (default: 10)
-export WORKFLOW_POSTGRES_WORKER_CONCURRENCY="10"
+# Optional: Worker concurrency (default: 50)
+export WORKFLOW_POSTGRES_WORKER_CONCURRENCY="50"
 
 # Optional: Internal pg.Pool max size (default: 10)
 export WORKFLOW_POSTGRES_MAX_POOL_SIZE="10"
@@ -321,13 +321,13 @@ The CLI and runtime World automatically load the connection string from:
 
 ### Database schema
 
-The setup creates the following tables:
+The setup creates two schemas:
 
-- `workflow_runs`: Stores workflow execution runs
-- `workflow_events`: Stores workflow events
-- `workflow_steps`: Stores individual workflow steps
-- `workflow_hooks`: Stores webhook hooks
-- `workflow_stream_chunks`: Stores streaming data chunks
+- `workflow`: the World's tables. Runs, events, steps, hooks, waits and stream
+  chunks hold run state; the rest are bookkeeping for delivery leases, job
+  locks, rate limits, start hooks, invocations, VM snapshots and retention
+  tombstones.
+- `graphile_worker`: Graphile Worker's job queue.
 
 You can also access the schema programmatically:
 
@@ -412,9 +412,7 @@ as absent and its token can be reused. Without metadata retention, the expired
 
 ## Kubernetes
 
-The package includes a Helm chart for Kubernetes in its `chart` directory, as an optional way for production deployments into Kubernetes clusters. It works by pinning each run to its image tag, and by keeping around older releases' worker pods until their runs finish. It's scale-to-zero and supports pruning.
-
-World postgres comes with optional Kubernetes support. See [`chart/README.md`](./chart/README.md) for more information, including the optional web UI Deployment.
+The package includes an optional Helm chart for Kubernetes in its `chart` directory. It pins each run to its image tag and keeps older releases' worker pods until their runs finish, scales each version's workers to zero, and prunes them. See [`chart/README.md`](./chart/README.md), including the optional web UI Deployment.
 
 ## Features
 

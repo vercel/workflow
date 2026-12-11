@@ -79,14 +79,14 @@ For self-hosting or deploying to other cloud providers, you can use community-ma
   </Card>
 </Cards>
 
-### Using a third-party World
+### Using another World
 
-To use a different World implementation, set the `WORKFLOW_TARGET_WORLD` environment variable:
+To use a different World implementation, set the `WORKFLOW_TARGET_WORLD` environment variable. For example, the [Postgres World](/worlds/postgres):
 
 ```bash
 export WORKFLOW_TARGET_WORLD=@workflow/world-postgres
 # Plus any world-specific configuration
-export DATABASE_URL=postgres://...
+export WORKFLOW_POSTGRES_URL=postgres://...
 ```
 
 Each World may have its own configuration requirements. Refer to that World's documentation for details.
