@@ -198,10 +198,10 @@ PORT=3456 \
 node node_modules/@workflow/web/server.js
 ```
 
-- [`WORKFLOW_POSTGRES_SKIP_WORKERS=1`](/worlds/postgres#workflow_postgres_skip_workers) keeps the UI's process from claiming work; your application's processes run it.
-- Use the same [`WORKFLOW_POSTGRES_JOB_PREFIX`](/worlds/postgres#workflow_postgres_job_prefix) as your application, so the runs the UI wakes up or re-enqueues reach its workers.
-- With [encryption](/worlds/postgres-encryption), give the UI's process the same [`WORKFLOW_POSTGRES_ENCRYPTION_KEYS`](/worlds/postgres#workflow_postgres_encryption_keys) as your application to decrypt runs, or leave it unset to show run structure only.
-- The UI's process needs no [`WORKFLOW_POSTGRES_DEPLOYMENT_ID`](/worlds/postgres#workflow_postgres_deployment_id): a run it recreates keeps the deployment ID of the run it copies.
+- [`WORKFLOW_POSTGRES_SKIP_WORKERS=1`](/worlds/postgres-configuration#workflow_postgres_skip_workers) keeps the UI's process from claiming work; your application's processes run it.
+- Use the same [`WORKFLOW_POSTGRES_JOB_PREFIX`](/worlds/postgres-configuration#workflow_postgres_job_prefix) as your application, so the runs the UI wakes up or re-enqueues reach its workers.
+- With [encryption](/worlds/postgres-encryption), give the UI's process the same [`WORKFLOW_POSTGRES_ENCRYPTION_KEYS`](/worlds/postgres-configuration#workflow_postgres_encryption_keys) as your application to decrypt runs, or leave it unset to show run structure only.
+- The UI's process needs no [`WORKFLOW_POSTGRES_DEPLOYMENT_ID`](/worlds/postgres-configuration#workflow_postgres_deployment_id): a run it recreates keeps the deployment ID of the run it copies.
 - To mount the UI in your application instead, pass your World to `createWorkflowWebHandler({ world })`, for example when its pool authenticates with rotating credentials that `WORKFLOW_POSTGRES_URL` can't express.
 
 ### Helm chart

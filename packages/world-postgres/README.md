@@ -17,7 +17,7 @@ An embedded worker and workflow system backed by PostgreSQL for multi-host self-
 > security requirements.
 
 To deploy it, follow the quickstart and the production walkthrough in the
-[Postgres World docs](https://workflow-sdk.dev/worlds/postgres#deploying-to-production).
+[Postgres World docs](https://workflow-sdk.dev/worlds/postgres-production).
 They cover topology, database requirements, migrations, run pinning, route
 restrictions, crash recovery, retention, encryption and observability, in that
 order. This README is the package reference.
@@ -343,7 +343,9 @@ import { runs, events, steps, hooks, streams } from '@workflow/world-postgres';
 import * as schema from '@workflow/world-postgres/schema';
 ```
 
-Make sure your PostgreSQL database is accessible and the user has sufficient permissions to create tables and manage jobs.
+Make sure your PostgreSQL database (12 or later) is accessible and the user has sufficient permissions to create tables and manage jobs. `start()` also applies Graphile Worker's migrations, so the app's role needs the same access to `graphile_worker` as `bootstrap`.
+
+Connect the World directly or through a session-mode pooler. A transaction-mode pooler drops `LISTEN`/`NOTIFY` without an error, so live stream readers hang and job pickup falls back to polling; without prepared statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) runs don't complete. `bootstrap` works through either mode.
 
 ### Timestamps and time zones
 
