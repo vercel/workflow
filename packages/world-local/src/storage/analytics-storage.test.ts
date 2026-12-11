@@ -955,6 +955,84 @@ describe('Local World analytics', () => {
         (await storage.analytics.hooks.list({ runId: 'wrun_missing' })).data
       ).toEqual([]);
     });
+    it('matches folding every hook event, for hooks with long delivery histories', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      let second = 0;
+      const tick = () =>
+        at(new Date(Date.UTC(2026, 0, 1, 0, 0, second++)).toISOString());
+      tick();
+      const runId = await newRun(storage);
+      await updateRun(storage, runId, 'run_started');
+      const deliver = async (hookId: string, times: number) => {
+        for (let i = 0; i < times; i++) {
+          tick();
+          await storage.events.create(runId, {
+            eventType: 'hook_received',
+            specVersion: SPEC_VERSION_CURRENT,
+            correlationId: hookId,
+            eventData: { payload: SECRET },
+          } as never);
+        }
+      };
+      // Hooks created in this order, with deliveries interleaved.
+      for (const hookId of ['hook_a', 'hook_b', 'hook_c', 'hook_d']) {
+        tick();
+        await createHook(storage, runId, { hookId, token: `tok-${hookId}` });
+      }
+      await deliver('hook_a', 40);
+      await deliver('hook_b', 3);
+      tick();
+      await disposeHook(storage, runId, 'hook_b');
+      await deliver('hook_a', 5);
+      tick();
+      await disposeHook(storage, runId, 'hook_d');
+
+      // The reference: fold every hook event of the run in order.
+      const events = await storage.events.list({
+        runId,
+        pagination: { limit: 1000 },
+      });
+      const expected = new Map<string, Record<string, unknown>>();
+      for (const event of events.data) {
+        const id = event.correlationId;
+        if (!id) continue;
+        if (event.eventType === 'hook_created') {
+          expected.set(id, {
+            hookId: id,
+            status: 'created',
+            createdAt: event.createdAt,
+            updatedAt: event.createdAt,
+          });
+        } else if (event.eventType === 'hook_received') {
+          const hook = expected.get(id)!;
+          if (hook.status !== 'disposed') hook.status = 'received';
+          hook.receivedAt = event.createdAt;
+          hook.updatedAt = event.createdAt;
+        } else if (event.eventType === 'hook_disposed') {
+          const hook = expected.get(id)!;
+          hook.status = 'disposed';
+          hook.disposedAt = event.createdAt;
+          hook.updatedAt = event.createdAt;
+        }
+      }
+
+      const pages = await walk((cursor) =>
+        storage.analytics.hooks.list({
+          runId,
+          pagination: { limit: 1, cursor },
+        })
+      );
+      expect(pages.flat()).toEqual(
+        [...expected.values()].map((hook) =>
+          expect.objectContaining({ runId, ...hook })
+        )
+      );
+      for (const hook of expected.values()) {
+        expect(
+          await storage.analytics.hooks.get(hook.hookId as string, { runId })
+        ).toEqual(expect.objectContaining(hook));
+      }
+    });
   });
 
   describe('waits', () => {

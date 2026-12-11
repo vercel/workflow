@@ -565,11 +565,16 @@ export function createAnalyticsStorage(
 
   // ----------------------------------------------------------------- hooks
 
-  /** Every hook of one run, rebuilt from its `hook_*` events. */
-  const runHooks = (runId: string): AnalyticsHook[] => {
+  /**
+   * The hooks of one run as they were created (a `hook_created`, a
+   * `hook_conflict`, or a start Hook's `run_created`). Only these rows are
+   * decoded: a hook's deliveries are not, so a webhook with a long delivery
+   * history costs no more to list than one with none.
+   */
+  const runHookCreations = (runId: string): AnalyticsHook[] => {
     const rows = db.all<EventRow>(
       `SELECT ${EVENT_COLUMNS('events')} FROM events
-       WHERE run_id = ? AND (event_type IN ('hook_created', 'hook_received', 'hook_disposed', 'hook_conflict')
+       WHERE run_id = ? AND (event_type IN ('hook_created', 'hook_conflict')
          OR (event_type = 'run_created' AND json_extract(doc, '$.eventData.startHook.token') IS NOT NULL))
        ORDER BY seq`,
       runId
@@ -577,6 +582,53 @@ export function createAnalyticsStorage(
     const hooks = new Map<string, AnalyticsHook>();
     for (const row of rows) foldHookEvent(hooks, runId, row);
     return [...hooks.values()];
+  };
+
+  /** A hook's newest event of `types`, read back from its last event. */
+  const latestHookEvent = (
+    runId: string,
+    hookId: string,
+    types: readonly string[]
+  ) =>
+    db.get<{ event_type: string; created_at: unknown }>(
+      `SELECT event_type, ${dateSql('doc', '$.createdAt')} AS created_at
+       FROM ${EVENTS_BY_CORRELATION}
+       WHERE run_id = ? AND correlation_id = ?
+         AND event_type IN (${types.map(() => '?').join(', ')})
+       ORDER BY seq DESC LIMIT 1`,
+      runId,
+      hookId,
+      ...types
+    );
+
+  /**
+   * A created hook brought up to date from its newest delivery or disposal,
+   * as folding every one of its events would. A disposed hook takes no more
+   * deliveries (`refuseDisposedHookDelivery` in events-storage), so the newest
+   * of the two decides its status, and each lookup reads back from the
+   * hook's last event instead of replaying its history.
+   */
+  const withLatestHookEvent = (hook: AnalyticsHook): AnalyticsHook => {
+    const last = latestHookEvent(hook.runId, hook.hookId, [
+      'hook_received',
+      'hook_disposed',
+    ]);
+    const at = last ? toDate(last.created_at) : null;
+    if (!last || !at) return hook;
+    if (last.event_type === 'hook_disposed') {
+      const received = latestHookEvent(hook.runId, hook.hookId, [
+        'hook_received',
+      ]);
+      const receivedAt = received ? toDate(received.created_at) : null;
+      return {
+        ...hook,
+        status: 'disposed',
+        disposedAt: at,
+        updatedAt: at,
+        ...(receivedAt ? { receivedAt } : {}),
+      };
+    }
+    return { ...hook, status: 'received', receivedAt: at, updatedAt: at };
   };
 
   /** The run a hook belongs to, found without its run id. */
@@ -954,7 +1006,10 @@ export function createAnalyticsStorage(
         const hook = db.snapshot(() => {
           const runId = params?.runId ?? runOfHook(hookId);
           if (runId === null) return null;
-          return runHooks(runId).find((h) => h.hookId === hookId) ?? null;
+          const created = runHookCreations(runId).find(
+            (h) => h.hookId === hookId
+          );
+          return created ? withLatestHookEvent(created) : null;
         });
         if (!hook) throw new HookNotFoundError(hookId);
         return hook;
@@ -968,13 +1023,18 @@ export function createAnalyticsStorage(
           params.pagination,
           ANALYTICS_PAGE_LIMIT
         );
-        const hooks = db.snapshot(() => runHooks(params.runId));
-        return pageInMemory(
-          hooks,
-          (hook) => hook.hookId,
-          params.pagination,
-          limit
-        );
+        // Page the hooks by creation first, then bring only the page's hooks
+        // up to date, so a page costs the same however many deliveries the
+        // run's hooks have had.
+        return db.snapshot(() => {
+          const page = pageInMemory(
+            runHookCreations(params.runId),
+            (hook) => hook.hookId,
+            params.pagination,
+            limit
+          );
+          return { ...page, data: page.data.map(withLatestHookEvent) };
+        });
       },
     },
 
