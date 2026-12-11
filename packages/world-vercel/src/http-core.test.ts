@@ -24,6 +24,7 @@ import {
 } from 'vitest';
 import { getDeadline } from './get-deadline.js';
 import {
+  ABANDONED_REQUEST_CHECK_MS,
   describeTransportFailure,
   errorForResponse,
   formatVercelDiagnostics,
@@ -409,6 +410,14 @@ describe('instrumentedFetch response deadline', () => {
       expect.objectContaining({ code: RESPONSE_DEADLINE_CODE }),
     ]);
 
+    // The request outlived its abort, which is worth a line in the logs.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await vi.advanceTimersByTimeAsync(ABANDONED_REQUEST_CHECK_MS);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toContain(
+      'the abort did not end the request'
+    );
+
     // A response that arrives after the wait ended is released, not leaked.
     const cancel = vi.fn(async () => undefined);
     const late = new Response(new ReadableStream({ cancel }));
@@ -445,6 +454,10 @@ describe('instrumentedFetch response deadline', () => {
       code: 'TIMEOUT',
       cause: { code: RESPONSE_DEADLINE_CODE },
     });
+    // The abort ended the request, so there is nothing to report.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await vi.advanceTimersByTimeAsync(ABANDONED_REQUEST_CHECK_MS);
+    expect(warn).not.toHaveBeenCalled();
   });
 });
 

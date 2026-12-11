@@ -340,6 +340,20 @@ export function logCurlRepro(
   );
 }
 
+/**
+ * How long after a response deadline ended a wait the request is checked
+ * again: one that has still not settled by then was not ended by its abort,
+ * which is logged (see `instrumentedFetch`).
+ */
+export const ABANDONED_REQUEST_CHECK_MS = 5_000;
+
+function isResponseDeadlineError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error as { code?: unknown }).code === RESPONSE_DEADLINE_CODE
+  );
+}
+
 /** Parse `Retry-After` seconds or an HTTP date into seconds. Used by 425 and 429. */
 export function parseRetryAfter(
   value: string | null | undefined
@@ -1056,10 +1070,29 @@ export async function instrumentedFetch(
           } catch (error) {
             // The request may have been left behind by the deadline. If it
             // is answered after all, release the response nobody will read.
+            let abandoned = true;
             pending.then(
-              (late) => late.body?.cancel().catch(() => undefined),
-              () => undefined
+              (late) => {
+                abandoned = false;
+                return late.body?.cancel().catch(() => undefined);
+              },
+              () => {
+                abandoned = false;
+              }
             );
+            if (isResponseDeadlineError(error)) {
+              // Breadcrumb on stderr: both "the abort ended the request" and
+              // "the wait was ended over a request that is still held" fail
+              // with the same error, and only the second says the abort was
+              // not delivered.
+              const check = setTimeout(() => {
+                if (!abandoned) return;
+                console.warn(
+                  `[workflow] ${method} ${label}: still pending ${Date.now() - start}ms after it was sent, past its ${responseTimeoutMs}ms response deadline; the abort did not end the request`
+                );
+              }, ABANDONED_REQUEST_CHECK_MS);
+              check.unref?.();
+            }
             throw error;
           }
         } else {
