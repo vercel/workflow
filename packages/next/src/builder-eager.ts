@@ -1,7 +1,10 @@
 import { constants } from 'node:fs';
 import { access, copyFile, mkdir, stat, writeFile } from 'node:fs/promises';
 import { extname, join, relative, resolve } from 'node:path';
-import type { NextConfig as BuilderNextConfig } from '@workflow/builders';
+import {
+  type NextConfig as BuilderNextConfig,
+  removeGeneratedDir,
+} from '@workflow/builders';
 import type { NextConfig as ProjectNextConfig } from 'next';
 import Watchpack from 'watchpack';
 
@@ -119,11 +122,11 @@ export async function getNextBuilderEager() {
 
       // Expose manifest as a static file when WORKFLOW_PUBLIC_MANIFEST=1.
       // Next.js serves files from public/ at the root URL.
+      const publicManifestDir = join(
+        this.config.workingDir,
+        'public/.well-known/workflow/v1'
+      );
       if (this.shouldExposePublicManifest && manifestJson) {
-        const publicManifestDir = join(
-          this.config.workingDir,
-          'public/.well-known/workflow/v1'
-        );
         await mkdir(publicManifestDir, { recursive: true });
         if (process.env.VERCEL_DEPLOYMENT_ID === undefined) {
           await writeFile(join(publicManifestDir, '.gitignore'), '*');
@@ -132,6 +135,8 @@ export async function getNextBuilderEager() {
           join(workflowGeneratedDir, 'manifest.json'),
           join(publicManifestDir, 'manifest.json')
         );
+      } else if (!this.shouldExposePublicManifest) {
+        await removeGeneratedDir(publicManifestDir);
       }
 
       await this.writeFunctionsConfig(outputDir);
