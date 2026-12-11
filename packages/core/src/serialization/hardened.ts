@@ -472,6 +472,43 @@ export function isInstanceOfPrototype(
   return false;
 }
 
+/**
+ * The prototype of the base class `ctor` was derived from: the end of its
+ * constructor chain (`class B extends A` gives `A.prototype`, and a
+ * `Object.setPrototypeOf(B, A)` subclass resolves the same way), or
+ * `ctor.prototype` when it derives from nothing.
+ *
+ * Hosts replace globals with subclasses of the native class: Nitro's
+ * `fast-response` polyfill sets `globalThis.Response` to srvx's
+ * `FastResponse`, whose prototype extends the native `Response.prototype`.
+ * The response `fetch()` returns is still a native `Response`, which does
+ * not carry `FastResponse.prototype`, so a chain walk against the patched
+ * global's prototype answers "not a Response" for it. Walking to the base
+ * class matches both: native instances and the subclass's own instances
+ * carry the base prototype.
+ *
+ * Proxies in the constructor chain are walked and recorded, like
+ * {@link isInstanceOfPrototype} does for instances.
+ */
+export function getBaseClassPrototype(ctor: unknown): object | undefined {
+  if (typeof ctor !== 'function') return undefined;
+  let base: object = ctor;
+  for (;;) {
+    if (isProxy(base)) recordProxy(base);
+    const parent = Reflect.getPrototypeOf(base);
+    // `Function.prototype` ends every constructor chain; anything that
+    // is not itself a constructor with a prototype object ends it too.
+    if (typeof parent !== 'function' || parent === Function.prototype) break;
+    const parentPrototype = readProperty(parent, 'prototype');
+    if (parentPrototype === null || typeof parentPrototype !== 'object') break;
+    base = parent;
+  }
+  const prototype = readProperty(base, 'prototype');
+  return prototype !== null && typeof prototype === 'object'
+    ? prototype
+    : undefined;
+}
+
 // ---- Intrinsic-backed extraction helpers (used by the reducers) -------------
 //
 // Intrinsics read internal slots, which a Proxy does not have: invoking one

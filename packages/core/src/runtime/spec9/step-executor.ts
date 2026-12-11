@@ -80,6 +80,7 @@ import {
 } from '../step-streams.js';
 import { isUnserializableStepInputPlaceholder } from '../unserializable-step.js';
 import { safeWaitUntil } from '../wait-until.js';
+import { isAnsweredRefusal } from './in-band-writer.js';
 
 /**
  * Whether a step's body may start before its `step_started` is durable: on
@@ -93,6 +94,101 @@ export function mayRunBeforeItsStart(stepName: string): boolean {
   return (
     (getStepFunction(stepName)?.maxRetries ?? DEFAULT_STEP_MAX_RETRIES) > 0
   );
+}
+
+/** Logged when the World refused the `step_started` of a body that ran. */
+export const START_REFUSED_WARNING =
+  'Step body ran ahead of its step_started, which then did not commit; the attempt is not in the event log';
+
+/**
+ * Logged when the `step_started` of a body that ran failed without the World
+ * refusing it: its answer was lost, or it waited behind such a write.
+ */
+export const START_UNANSWERED_WARNING =
+  'Step body ran ahead of its step_started, whose write failed without an answer from the World; the attempt may or may not be in the event log';
+
+/**
+ * Logs that a step's body was started before its `step_started` and the
+ * start's write then failed. `refused` says the World answered that it
+ * committed nothing (`isAnsweredRefusal`), so the log holds no start for the
+ * attempt. Otherwise the write got no answer, and the start can be in the
+ * log although this delivery never saw it commit. A start queued behind an
+ * unanswered write fails with that write's error and is reported the same
+ * way, although it was never sent.
+ */
+export function warnStartNotConfirmed(
+  refused: boolean,
+  fields: {
+    workflowRunId: string;
+    stepId: string;
+    stepName: string | undefined;
+    attempt: number | undefined;
+    message: string | undefined;
+  }
+): void {
+  runtimeLogger.warn(
+    refused ? START_REFUSED_WARNING : START_UNANSWERED_WARNING,
+    fields
+  );
+}
+
+/**
+ * Reports the starts of the speculative creation batches of a delivery that
+ * failed, for the steps whose body entered user code. Such a body is handed
+ * its start before the batch commits (`StepExecutorParams.started`), so the
+ * executor has no write of its own to settle and reports nothing.
+ *
+ * A batch can fail while a body it started is still reading its input. The
+ * report for that step is kept and made when the body enters user code. A
+ * body that never does (its input does not hydrate) is not reported: none
+ * of its effects can exist.
+ */
+export class BatchStartReports {
+  /** The steps this delivery entered the user code of. */
+  private readonly entered = new Set<string>();
+  /** Reports kept for the steps of a failed batch that have not entered. */
+  private readonly owed = new Map<string, () => void>();
+
+  constructor(private readonly workflowRunId: string) {}
+
+  /** A step's body is entering user code. */
+  bodyEntered(stepId: string): void {
+    this.entered.add(stepId);
+    const report = this.owed.get(stepId);
+    if (!report) return;
+    this.owed.delete(stepId);
+    report();
+  }
+
+  /** A creation batch failed. */
+  batchFailed(options: {
+    starts: Iterable<{ stepId: string; stepName?: string; attempt?: number }>;
+    /**
+     * The steps whose start the World's answer to the batch holds, or
+     * `undefined` when the batch got no answer.
+     */
+    answered: ReadonlySet<string> | undefined;
+    /** What the batch failed with. */
+    error: unknown;
+  }): void {
+    const { answered, error } = options;
+    // An answer that lacks the start refused it, and so does an answer that
+    // refuses the batch whole.
+    const refused = answered !== undefined || isAnsweredRefusal(error);
+    for (const start of options.starts) {
+      if (answered?.has(start.stepId)) continue;
+      const report = () =>
+        warnStartNotConfirmed(refused, {
+          workflowRunId: this.workflowRunId,
+          stepId: start.stepId,
+          stepName: start.stepName,
+          attempt: start.attempt,
+          message: (error as Error | undefined)?.message,
+        });
+      if (this.entered.has(start.stepId)) report();
+      else this.owed.set(start.stepId, report);
+    }
+  }
 }
 
 /**
@@ -125,6 +221,13 @@ export interface StepExecutorParams {
   stateContext?: StateContext;
   /** Writes this step's events. See {@link StepEventWriter}. */
   createEvent: StepEventWriter;
+  /**
+   * Called before the step's outcome is written, when its body wrote an
+   * event to this run's log itself (a step-initiated abort, or `resumeHook()`
+   * on a hook of this run). That event committed before the body returned,
+   * so the workflow must consume it before the outcome.
+   */
+  onOwnRunWrite?: () => void;
   workflowRunId: string;
   /** Deployment that owns the workflow run, for forwarded writable streams. */
   workflowDeploymentId?: string;
@@ -136,6 +239,12 @@ export interface StepExecutorParams {
   rootRunId?: string;
   stepId: string;
   stepName: string;
+  /**
+   * The run's already-resolved encryption key. The property's presence is
+   * what counts: `encryptionKey: undefined` means the run is unencrypted and
+   * payloads are written in plaintext. Leave the property out to have the
+   * executor resolve the key from the World.
+   */
   encryptionKey?: PayloadKey;
   /**
    * The workflow run's specVersion, used to gate payload compression.
@@ -190,11 +299,17 @@ export interface StepExecutorParams {
    */
   retryOutlivesMessage?: (retryAtMs: number) => boolean;
   /**
-   * Called right before user code runs. The orchestrator throws from it when
-   * its in-band writer has stopped, so a superseded orchestrator never starts
-   * a body.
+   * Called before the attempt reads its input, ahead of user code. The
+   * orchestrator throws from it when its in-band writer has stopped, so a
+   * superseded orchestrator never starts a body.
    */
   beforeBody?: () => void;
+  /**
+   * Called as the attempt enters user code. An attempt that fails before
+   * that (an input that does not hydrate, the placeholder of an
+   * unserializable input) never calls it: none of its effects can exist.
+   */
+  onBodyEntered?: () => void;
   /**
    * Start the body before this attempt's `step_started` commits (optimistic
    * start), for a step that allows retries (see {@link mayRunBeforeItsStart}).
@@ -482,8 +597,13 @@ export async function executeStep(
       ...Attribute.StepAttempt(attempt),
     });
 
-    // Memoized accessor for the per-run encryption key.
-    const getEncryptionKey = memoizeEncryptionKey(world, workflowRunId);
+    // The per-run encryption key. A caller that already resolved it (an
+    // inline step) passes it as `encryptionKey`, `undefined` included for an
+    // unencrypted run; otherwise it is resolved once, on first use.
+    const getEncryptionKey: () => Promise<PayloadKey | undefined> =
+      'encryptionKey' in params
+        ? async () => params.encryptionKey
+        : memoizeEncryptionKey(world, workflowRunId);
 
     const stepFn = getStepFunction(stepName);
     if (!stepFn || typeof stepFn !== 'function') {
@@ -555,7 +675,7 @@ export async function executeStep(
         ...(params.lastStartedAt
           ? { lastStartedAt: params.lastStartedAt }
           : {}),
-        encryptionKey: params.encryptionKey ?? (await getEncryptionKey()),
+        encryptionKey: await getEncryptionKey(),
         runSpecVersion: params.runSpecVersion,
       });
     }
@@ -687,6 +807,8 @@ export async function executeStep(
         throw err;
       }
     }
+    /** Whether the attempt entered user code. */
+    let bodyEntered = false;
     /**
      * Waits for the optimistic `step_started`. Returns the result that
      * replaces the attempt's outcome when the start did not commit (the
@@ -714,6 +836,24 @@ export async function executeStep(
         }
         return undefined;
       }
+      const refused = isAnsweredRefusal(settled.err);
+      span?.setAttributes(
+        refused
+          ? { 'workflow.step.start_committed': false }
+          : { 'workflow.step.start_outcome_unknown': true }
+      );
+      // The body ran and its start's write failed: this log line and the
+      // span are the only record that it did. An attempt that failed before
+      // it entered user code has no effect to report.
+      if (bodyEntered) {
+        warnStartNotConfirmed(refused, {
+          workflowRunId,
+          stepId,
+          stepName,
+          attempt,
+          message: (settled.err as Error | undefined)?.message,
+        });
+      }
       const mapped = startErrorToResult(settled.err);
       if (!mapped) throw settled.err;
       return mapped;
@@ -729,6 +869,8 @@ export async function executeStep(
     // step-initiated abort's hook_received event). See StepContext. Declared
     // outside the try so the failure path below can also drain them.
     const preCompletionOps: Promise<void>[] = [];
+    // Events the body itself wrote to this run's log (`StepContext`).
+    const ownRunWrites = { count: 0 };
     const ops: Promise<void>[] = [];
     const streamStates: FlushableStreamState[] = [];
     let opsSettled = true;
@@ -741,7 +883,7 @@ export async function executeStep(
     params.beforeBody?.();
 
     try {
-      const encryptionKey = params.encryptionKey ?? (await getEncryptionKey());
+      const encryptionKey = await getEncryptionKey();
       let stateContext =
         params.stateContext ?? stateContextForData(params.input);
       const hydratedInput = await trace(
@@ -875,6 +1017,7 @@ export async function executeStep(
               rootRunId: params.rootRunId,
               ops,
               preCompletionOps,
+              ownRunWrites,
               streamStates,
               closureVars: hydratedInput.closureVars,
               encryptionKey,
@@ -891,6 +1034,8 @@ export async function executeStep(
               // The last instant before user code: T7 of the resume window.
               reportResumeTtr();
               world.telemetry?.recordStepExecution?.(stepId);
+              bodyEntered = true;
+              params.onBodyEntered?.();
               return stepFn.apply(thisVal, args);
             }
           );
@@ -999,6 +1144,9 @@ export async function executeStep(
       if (preCompletionOps.length > 0) {
         await Promise.all(preCompletionOps).catch(() => {});
       }
+      if (preCompletionOps.length > 0 || ownRunWrites.count > 0) {
+        params.onOwnRunWrite?.();
+      }
     } catch (err: unknown) {
       markThrownPromiseHandled(err);
       // The run's log could not be read to rebuild this step's frozen state
@@ -1006,6 +1154,9 @@ export async function executeStep(
       if (WorkflowStateRecoveryError.is(err)) throw err;
       if (preCompletionOps.length > 0) {
         await Promise.all(preCompletionOps).catch(() => {});
+      }
+      if (preCompletionOps.length > 0 || ownRunWrites.count > 0) {
+        params.onOwnRunWrite?.();
       }
 
       const effectiveErr = promoteAbortErrorToFatal(err);

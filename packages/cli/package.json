@@ -1,6 +1,6 @@
 {
   "name": "@workflow/cli",
-  "version": "5.4.1",
+  "version": "5.4.4",
   "description": "Command-line interface for Workflow SDK",
   "type": "module",
   "bin": {
@@ -60,7 +60,8 @@
   "dependencies": {
     "@oclif/core": "4.11.4",
     "@oclif/plugin-help": "6.2.37",
-    "@vercel/cli-auth": "0.0.1",
+    "@vercel/cli-auth": "0.4.4",
+    "@vercel/cli-config": "0.5.0",
     "@workflow/builders": "workspace:*",
     "@workflow/core": "workspace:*",
     "@workflow/errors": "workspace:*",

@@ -1,26 +1,27 @@
 /**
- * Creates a build queue that serializes async tasks to prevent race conditions.
- *
- * When rapid file changes trigger multiple builds, this ensures they run
- * sequentially rather than concurrently, avoiding issues like:
- * - Partial file reads during writes
- * - Corrupted merge operations
- * - Duplicate/conflicting builds
- *
- * @example
- * const enqueue = createBuildQueue();
- *
- * // These will run sequentially, not concurrently
- * enqueue(() => builder.build());
- * enqueue(() => builder.build());
+ * Serializes builds and keeps at most one build waiting behind the running
+ * one. A build that has not started yet sees every change made before it
+ * starts, so requests made while one is waiting join it: it runs the most
+ * recent task, and every joined caller resolves when it finishes.
  */
 export function createBuildQueue() {
   let queue = Promise.resolve();
+  let waiting: Promise<void> | undefined;
+  let latestTask: () => Promise<void>;
 
   return (task: () => Promise<void>): Promise<void> => {
-    queue = queue.then(task).catch((err) => {
-      console.error(err);
-    });
-    return queue;
+    latestTask = task;
+    if (!waiting) {
+      waiting = queue
+        .then(() => {
+          waiting = undefined;
+          return latestTask();
+        })
+        .catch((err) => {
+          console.error(err);
+        });
+      queue = waiting;
+    }
+    return waiting;
   };
 }

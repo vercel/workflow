@@ -1,5 +1,41 @@
 # @workflow/core
 
+## 5.10.1
+
+### Patch Changes
+
+- [#6040](https://github.com/vercel/workflow/pull/6040) [`6d320ca`](https://github.com/vercel/workflow/commit/6d320ca9bc90affc4ec0770c528e60ab230bae83) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Speed up QuickJS VM snapshot resumes on long-running workflows
+- Updated dependencies []:
+  - @workflow/world-vercel@5.10.1
+
+## 5.10.0
+
+### Minor Changes
+
+- [#5785](https://github.com/vercel/workflow/pull/5785) [`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add new performance opt-in feature: `allowSpeculativeDecisions` option on `start()`. Can also be enabled for the whole deployment using `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`. This option lets a run start steps ahead of its event writes beside awaited hooks, background steps and sleeps.
+
+### Patch Changes
+
+- [#4329](https://github.com/vercel/workflow/pull/4329) [`e5afd16`](https://github.com/vercel/workflow/commit/e5afd166b2278e3168c54bed60e01a92b390739d) Thanks [@pranaygp](https://github.com/pranaygp)! - Fix an unrunnable run crashing the process with an unhandled `ReplayDivergenceError`
+- Updated dependencies [[`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d)]:
+  - @workflow/world@5.4.5
+  - @workflow/world-local@5.6.6
+  - @workflow/world-vercel@5.10.0
+  - @workflow/errors@5.2.5
+
+## 5.9.3
+
+### Patch Changes
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+
+- [#5927](https://github.com/vercel/workflow/pull/5927) [`558faa4`](https://github.com/vercel/workflow/commit/558faa47c82677d11910242173b777f13ced4b1b) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix QuickJS workflows slowing down per step as long runs grow
+
+- [#5925](https://github.com/vercel/workflow/pull/5925) [`61f0fcf`](https://github.com/vercel/workflow/commit/61f0fcf8db874ae968831c78397f93eb990978ae) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Make `Temporal.Now` inside workflow functions read the workflow's logical clock, like `Date`
+- Updated dependencies [[`bd78795`](https://github.com/vercel/workflow/commit/bd78795a9b93ef262c32111d2cca4b84794b2b2c), [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`c4ee415`](https://github.com/vercel/workflow/commit/c4ee4154a1bdf72a6e908c03abea0f529b6ff22d)]:
+  - @workflow/world-vercel@5.9.3
+  - @workflow/world-local@5.6.5
+
 ## 5.9.2
 
 ### Patch Changes

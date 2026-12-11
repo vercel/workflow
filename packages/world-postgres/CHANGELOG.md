@@ -1,5 +1,23 @@
 # @workflow/world-postgres
 
+## 5.6.3
+
+### Patch Changes
+
+- [#5785](https://github.com/vercel/workflow/pull/5785) [`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add new performance opt-in feature: `allowSpeculativeDecisions` option on `start()`. Can also be enabled for the whole deployment using `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`. This option lets a run start steps ahead of its event writes beside awaited hooks, background steps and sleeps.
+- Updated dependencies [[`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d)]:
+  - @workflow/world@5.4.5
+  - @workflow/world-local@5.6.6
+  - @workflow/errors@5.2.5
+
+## 5.6.2
+
+### Patch Changes
+
+- [#5602](https://github.com/vercel/workflow/pull/5602) [`aac33b4`](https://github.com/vercel/workflow/commit/aac33b4d2b8fc2b485f033db7cba9fb64bd9ca92) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Acknowledge a delivery with a delete fenced on its Graphile job lock, so a delivery whose job another process released and redelivered never deletes the redelivery's job, whatever stale window that process uses (fixes [#5272](https://github.com/vercel/workflow/issues/5272)). Remove the empty per-run Graphile job queues that earlier versions left behind, one per spec 9 run, which slowed every job fetch as they accumulated (fixes [#5378](https://github.com/vercel/workflow/issues/5378)).
+- Updated dependencies [[`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade)]:
+  - @workflow/world-local@5.6.5
+
 ## 5.6.1
 
 ### Patch Changes

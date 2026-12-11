@@ -1,3 +1,4 @@
+import { FatalError, StreamError } from '@workflow/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeFrame, encodeFrame } from './frames.js';
 import type { APIConfig } from './utils.js';
@@ -687,6 +688,36 @@ describe('v1 stream WebSocket writer lifecycle', () => {
     await expect(session.close()).rejects.toThrow('token expiring');
     expect(writeHttp).not.toHaveBeenCalled();
     expect(closeHttp).not.toHaveBeenCalled();
+  });
+
+  it('reports a correlated 409 write as a fatal StreamError', async () => {
+    process.env.WORKFLOW_STREAMS_TRANSPORT = 'ws';
+    const { session } = makeSession();
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = sockets[0];
+    socket.open();
+
+    const writing = session.write(0, ['one']).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
+    socket.reply(
+      encodeFrame(
+        {
+          type: 'error',
+          reqId: 1,
+          status: 409,
+          message: 'Stream is already completed',
+        },
+        new Uint8Array()
+      )
+    );
+
+    const error = await writing;
+    expect(StreamError.is(error)).toBe(true);
+    expect(error).toMatchObject({ status: 409 });
+    expect(FatalError.is(error)).toBe(true);
+    expect((error as Error).message).toContain(
+      '(409): Stream is already completed'
+    );
   });
 
   it.each([
