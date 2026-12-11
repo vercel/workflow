@@ -55,6 +55,7 @@ import { getStepFunction } from '../../private.js';
 import {
   deriveRunPayloadKeys,
   encrypt as encryptSerializedData,
+  type RunPayloadKeys,
 } from '../../serialization/encryption.js';
 import {
   dehydrateRunError,
@@ -145,6 +146,10 @@ import {
 import { getNearDueWaitWindowSeconds } from '../wait-continuation.js';
 import { safeWaitUntil } from '../wait-until.js';
 import { getWorld } from '../world.js';
+import {
+  recordConsumedPosition,
+  recordTerminalRun,
+} from './consumed-position.js';
 import {
   consumptionOrder,
   markReachesBelowFirst,
@@ -597,6 +602,12 @@ async function runQuickJSDelivery(
      * and fell back to a full load, so this entrypoint does not probe again.
      */
     snapshotAlreadyProbed?: ProbedQuickJSSnapshot;
+    /**
+     * Memoized per-run encryption key accessor from `delivery.ts` so QuickJS
+     * reuses the delivery's key instead of calling `getEncryptionKeyForRun`
+     * again on non-snapshot paths.
+     */
+    getEncryptionKey?: () => Promise<RunPayloadKeys | undefined>;
     /** Whether the delivery's initial log contained nothing past run setup. */
     invocationStartedClean?: boolean;
     /** Epoch ms when `run_started` was received (or synthesized under turbo). */
@@ -895,10 +906,12 @@ async function runQuickJSDelivery(
   // capability via memoizeEncryptionKey.
   const encryptionKey = preloadedSnapshot
     ? preloadedSnapshot.encryptionKey
-    : await (async () => {
-        const rawKey = await world.getEncryptionKeyForRun?.(workflowRun);
-        return rawKey ? await deriveRunPayloadKeys(rawKey) : undefined;
-      })();
+    : params.getEncryptionKey
+      ? await params.getEncryptionKey()
+      : await (async () => {
+          const rawKey = await world.getEncryptionKeyForRun?.(workflowRun);
+          return rawKey ? await deriveRunPayloadKeys(rawKey) : undefined;
+        })();
 
   // VM-memory snapshotting policy for this run. 0 = disabled (pure
   // replay). Enabled by default (DEFAULT_QUICKJS_SNAPSHOT_THRESHOLD);
@@ -2965,7 +2978,10 @@ async function runQuickJSDelivery(
             resolveData: 'all',
           });
           for (const e of page.data) {
-            if (e.eventId) preSnapshotEvents.set(e.eventId, e);
+            if (e.eventId) {
+              preSnapshotEvents.set(e.eventId, e);
+              cachedFullLog = undefined;
+            }
           }
           hasMore =
             page.hasMore && page.cursor != null && page.cursor !== cursor;
@@ -3021,18 +3037,31 @@ async function runQuickJSDelivery(
     }
     await hydratePreSnapshotCorrelations(missing);
   };
-  const fullLog = (): Event[] => {
+  // The delivery's log as of its initial load: `events` (already in eventId
+  // order, without duplicates), plus a complete preload's earlier events and
+  // the hydrated pre-snapshot ones. `events` and the preload are not appended
+  // to once the VM runs (later events reach it through the feed), so only a
+  // hydration changes the result, and it drops the cached copy. Anything that
+  // appends to `events` after this point must do the same.
+  let cachedFullLog: readonly Event[] | undefined;
+  const fullLog = (): readonly Event[] => {
+    const preloaded = params.preloadedEventsComplete
+      ? params.preloadedEvents
+      : undefined;
+    const hasExtraPreloaded =
+      preloaded !== undefined && preloaded.length > 0 && preloaded !== events;
+    if (!hasExtraPreloaded && preSnapshotEvents.size === 0) return events;
+    if (cachedFullLog !== undefined) return cachedFullLog;
     const byId = new Map<string, Event>();
-    for (const e of params.preloadedEventsComplete
-      ? (params.preloadedEvents ?? [])
-      : []) {
-      byId.set(e.eventId, e);
+    if (preloaded) {
+      for (const e of preloaded) byId.set(e.eventId, e);
     }
     for (const e of preSnapshotEvents.values()) byId.set(e.eventId, e);
     for (const e of events) byId.set(e.eventId, e);
-    return [...byId.values()].sort((a, b) =>
+    cachedFullLog = [...byId.values()].sort((a, b) =>
       a.eventId < b.eventId ? -1 : a.eventId > b.eventId ? 1 : 0
     );
+    return cachedFullLog;
   };
   const logStepStates = (): Map<string, LogStepState> =>
     new Map(analyzeLogSteps(fullLog()).map((s) => [s.correlationId, s]));
@@ -4056,11 +4085,13 @@ async function runQuickJSDelivery(
           (new Date((op as PendingWait).resumeAt).getTime() - Date.now() <= 0 ||
             params.wakeUpWaits?.has(op.correlationId) === true)
       );
-      await hydratePreSnapshotWaits(pendingOperations, elapsedWaits);
-      await armChainsBeforeCompletion(
-        fullLog(),
-        elapsedWaits.map((wait) => wait.correlationId)
-      );
+      if (elapsedWaits.length > 0) {
+        await hydratePreSnapshotWaits(pendingOperations, elapsedWaits);
+        await armChainsBeforeCompletion(
+          fullLog(),
+          elapsedWaits.map((wait) => wait.correlationId)
+        );
+      }
       for (const wait of elapsedWaits) {
         completedWaitIds2.add(wait.correlationId);
         waitCompletePromises.push(
@@ -4882,6 +4913,47 @@ async function runQuickJSDelivery(
       return;
     }
 
+    // Record the consumed slot after all writes and timer sends for this
+    // clean suspension have committed, so a duplicate wake or leftover
+    // completed-wait timer with nothing new can exit after one tail read
+    // (same contract as node:vm in `delivery.ts`).
+    //
+    // The slot is the highest one fed to the VM, never the highest known or
+    // the log's maximum: feeding is gap-free, so every event at or below it
+    // reached the VM, and any event above it (one that landed after the VM's
+    // last feed, its wake possibly coalesced into this delivery) leaves the
+    // tail above the recorded slot, so its wake replays. That is why this
+    // engine needs no re-read for late events before recording, unlike the
+    // node:vm suspend. An unconfirmed speculative event is fed but may still
+    // be displaced, so a delivery holding one records nothing.
+    const recordCleanSuspensionPosition = (): void => {
+      const slot = logView.fedThroughSlot;
+      if (
+        !logView.tracking ||
+        slot === undefined ||
+        logView.behind ||
+        logView.bufferedCount > 0 ||
+        logView.speculativeCount > 0 ||
+        params.writer?.isSuperseded
+      ) {
+        return;
+      }
+      if (runEndSeen) {
+        recordTerminalRun(world, runId);
+        return;
+      }
+      let nextTimerAtMs: number | undefined;
+      for (const wait of exitSweep) {
+        if (nextTimerAtMs === undefined || wait.resumeAtMs < nextTimerAtMs) {
+          nextTimerAtMs = wait.resumeAtMs;
+        }
+      }
+      recordConsumedPosition(world, runId, {
+        slot,
+        ...(nextTimerAtMs !== undefined ? { nextTimerAtMs } : {}),
+      });
+    };
+
     // On a delivery that may hold a timer the queue coalesced into it a
     // little before its wait was due (`armsNearDueWaits`), every wait due
     // within the near-due window gets a timer whatever chain it is in (see
@@ -4906,9 +4978,11 @@ async function runQuickJSDelivery(
         waits: exitSweep.length,
       });
       await armWaitTimers(exitSweep);
+      recordCleanSuspensionPosition();
       return;
     }
 
+    recordCleanSuspensionPosition();
     wfdiag('exit_suspended', {
       action: 'awaiting_external',
       pendingOpsCount: pendingOperations.length,
