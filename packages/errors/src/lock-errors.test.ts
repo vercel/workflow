@@ -63,6 +63,52 @@ describe('LockConcurrencyTooHighError', () => {
   });
 });
 
+describe('LockLostError', () => {
+  test('carries the key, the fencing token and when the lease ran out', () => {
+    const at = new Date('2026-12-11T10:00:00.000Z');
+    const err = new LockLostError('stripe', 7, at);
+    expect(err).toBeInstanceOf(WorkflowError);
+    expect(err.name).toBe('LockLostError');
+    expect(err.key).toBe('stripe');
+    expect(err.fencingToken).toBe(7);
+    expect(err.leaseExpiresAt).toBeInstanceOf(Date);
+    expect(+err.leaseExpiresAt).toBe(+at);
+    expect(err.reason).toBe('lease_expired');
+    expect(ERROR_SLUGS.LOCK_LOST).toBe('lock-lost');
+  });
+
+  test('says when the lease ran out, and that nothing more runs under it', () => {
+    const err = new LockLostError(
+      'stripe',
+      7,
+      new Date('2026-12-11T10:00:00.000Z')
+    );
+    expect(err.message).toBe(
+      [
+        'Lock "stripe": its lease expired at 2026-12-11T10:00:00.000Z while held. A step that was already running could finish, but nothing more can run under it',
+        '╰▶ docs: https://workflow-sdk.dev/err/lock-lost',
+      ].join('\n')
+    );
+  });
+
+  test('names no time it cannot read', () => {
+    const err = new LockLostError('stripe', 7, new Date(Number.NaN));
+    expect(err.message).toMatch(
+      /^Lock "stripe": its lease expired at an unknown time while held/
+    );
+  });
+
+  test('is() recognizes it by name, and not the other lock errors', () => {
+    expect(LockLostError.is(new LockLostError('k', 1, new Date(0)))).toBe(true);
+    expect(LockLostError.is(new LockFailedError('k', 'expired'))).toBe(false);
+    expect(
+      (globalThis as Record<symbol, unknown>)[
+        Symbol.for('@workflow/errors//LockLostError')
+      ]
+    ).toBe(LockLostError);
+  });
+});
+
 describe('LockFailedError', () => {
   test("carries the key and the World's reason", () => {
     const err = new LockFailedError('stripe', 'some_future_reason');
@@ -72,7 +118,7 @@ describe('LockFailedError', () => {
     expect(err.key).toBe('stripe');
     expect(err.reason).toBe('some_future_reason');
     expect(err.message).toMatch(
-      /^Lock "stripe" failed: the World refused the call \(some_future_reason\)/
+      /^Lock "stripe" failed before it was held \(some_future_reason\)/
     );
     expect(err.message).toContain(
       `docs: https://workflow-sdk.dev/err/${ERROR_SLUGS.LOCK_FAILED}`
@@ -82,7 +128,9 @@ describe('LockFailedError', () => {
 
   test('is() recognizes it by name, and not the other lock errors', () => {
     expect(LockFailedError.is(new LockFailedError('k', 'r'))).toBe(true);
-    expect(LockFailedError.is(new LockLostError('k', 'expired'))).toBe(false);
+    expect(LockFailedError.is(new LockLostError('k', 1, new Date(0)))).toBe(
+      false
+    );
     expect(
       (globalThis as Record<symbol, unknown>)[
         Symbol.for('@workflow/errors//LockFailedError')
@@ -97,7 +145,7 @@ describe('a lock key in an error message', () => {
     const key = `k\n[workflow-sdk] forged\r${esc}[2K`;
     for (const err of [
       new LockWaitlistFullError(key),
-      new LockLostError(key, 'expired'),
+      new LockLostError(key, 3, new Date(0)),
       new LockConcurrencyTooHighError(key, 300),
       new LockConcurrencyTooHighError(key, 300, 256),
       new LockFailedError(key, 'some_reason'),
