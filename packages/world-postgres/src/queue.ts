@@ -2078,9 +2078,9 @@ export function createQueue(
     // A graceful shutdown waits for every worker, including those held at the
     // claim gate. With Graphile Worker's own signal handling (no
     // `applicationManagedShutdown`), SIGTERM starts one without `close()`, so
-    // releasing the hold only there would leave the shutdown waiting for the
-    // database. A forceful shutdown does not wait for its workers, but stops
-    // the retries all the same.
+    // releasing the hold only in `close()` would leave that shutdown waiting
+    // for the database. A forceful shutdown does not wait for its workers,
+    // but stops the retries all the same.
     const stopClaimUnlock = () => claimUnlockController.abort();
     events.on('pool:gracefulShutdown', stopClaimUnlock);
     events.on('pool:forcefulShutdown', stopClaimUnlock);
