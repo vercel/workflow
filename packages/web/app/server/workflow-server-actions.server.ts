@@ -119,6 +119,12 @@ function getObservabilityCwd(): string {
 }
 
 /**
+ * The data directory ensureLocalWorldDataDirEnv() fell back to because none was
+ * found, so that later calls keep looking for one.
+ */
+let fallbackLocalDataDir: string | undefined;
+
+/**
  * Ensure local-world env is derived consistently when running `packages/web` directly.
  *
  * Without this, the UI may *display* a dataDir detected from WORKFLOW_OBSERVABILITY_CWD,
@@ -126,7 +132,8 @@ function getObservabilityCwd(): string {
  * under the web package cwd), resulting in "no runs" even though data exists.
  */
 async function ensureLocalWorldDataDirEnv(): Promise<void> {
-  if (process.env.WORKFLOW_LOCAL_DATA_DIR) return;
+  const current = process.env.WORKFLOW_LOCAL_DATA_DIR;
+  if (current && current !== fallbackLocalDataDir) return;
 
   const cwd = getObservabilityCwd();
   const info = await findWorkflowDataDir(cwd);
@@ -134,11 +141,16 @@ async function ensureLocalWorldDataDirEnv(): Promise<void> {
   // Prefer a discovered workflow-data directory (e.g. `.next/workflow-data`).
   if (info.dataDir) {
     process.env.WORKFLOW_LOCAL_DATA_DIR = info.dataDir;
+    fallbackLocalDataDir = undefined;
     return;
   }
 
   // Fall back to a canonical location under the target project directory.
-  process.env.WORKFLOW_LOCAL_DATA_DIR = path.resolve(cwd, '.workflow-data');
+  // The app may not have run a workflow yet, so look again on the next call:
+  // once it creates its data directory (e.g. `.next/workflow-data`), the env
+  // var changes, and with it the world cache key.
+  fallbackLocalDataDir = path.resolve(cwd, '.workflow-data');
+  process.env.WORKFLOW_LOCAL_DATA_DIR = fallbackLocalDataDir;
 }
 
 /**
@@ -551,7 +563,12 @@ async function createWorldForBackend(backendId: string): Promise<World> {
     // Read the key the running app wrote to its data directory, never
     // replace it: the web UI acts on that app (cancel, recreate, re-enqueue,
     // wake-up), and a new key would be one the app's routes do not hold.
-    return createLocalWorld({ queueAuthKey: 'read' });
+    // Pass the data directory too: world-local reads its env config once, so
+    // a later World would otherwise keep the first (fallback) directory.
+    return createLocalWorld({
+      queueAuthKey: 'read',
+      dataDir: process.env.WORKFLOW_LOCAL_DATA_DIR,
+    });
   }
 
   const cwd = getObservabilityCwd();
