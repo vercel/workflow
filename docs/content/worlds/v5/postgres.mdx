@@ -550,6 +550,8 @@ Stop workers running a previous version before your app passes `hook` to `start(
 
 Migration `0037_add_locks` adds the `workflow_lock_keys` and `workflow_lock_calls` tables that [`experimental_lock()`](/docs/api-reference/workflow/lock) keeps its keys in. It is required for every Postgres World on this version, because the end of every run releases the lock calls it made. It only creates tables, so it takes no locks on existing ones. Apply it with the rest of the migrations before deploying this version.
 
+`workflow_lock_keys` keeps one row for every key ever locked, even once no call holds or waits on it. The row holds the key's last fencing token, which is how a key's tokens keep increasing for as long as the database lives, so neither the retention sweep nor a purge deletes it. An idle key's row is small, but an app that locks one key per entity (such as `stripe:${accountId}`) adds a row per entity.
+
 ## Advanced
 
 Most apps don't need anything in this section. It covers building your own World module, sharing the queue with other consumers, coordinating shutdown yourself, and an experimental delivery mode.
