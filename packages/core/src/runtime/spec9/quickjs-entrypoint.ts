@@ -4719,6 +4719,15 @@ async function runQuickJSDelivery(
     // clean suspension have committed, so a duplicate wake or leftover
     // completed-wait timer with nothing new can exit after one tail read
     // (same contract as node:vm in `delivery.ts`).
+    //
+    // The slot is the highest one fed to the VM, never the highest known or
+    // the log's maximum: feeding is gap-free, so every event at or below it
+    // reached the VM, and any event above it (one that landed after the VM's
+    // last feed, its wake possibly coalesced into this delivery) leaves the
+    // tail above the recorded slot, so its wake replays. That is why this
+    // engine needs no re-read for late events before recording, unlike the
+    // node:vm suspend. An unconfirmed speculative event is fed but may still
+    // be displaced, so a delivery holding one records nothing.
     const recordCleanSuspensionPosition = (): void => {
       const slot = logView.fedThroughSlot;
       if (
