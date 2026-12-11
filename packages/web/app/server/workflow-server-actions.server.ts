@@ -812,7 +812,8 @@ export async function fetchRunUsage(
         error: {
           message: USAGE_READ_FAILED_MESSAGE,
           layer: 'API',
-          cause: err.stack || err.message,
+          // The message only: a stack would show server paths in the page.
+          cause: err.message,
           request: {
             operation: 'world.experimental_usage.getRun',
             params: { runId },
