@@ -35,6 +35,7 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
+import { getMaxInlineSteps } from '../constants.js';
 import { setWorld } from '../world.js';
 
 const spanExporter = new InMemorySpanExporter();
@@ -183,6 +184,37 @@ describe('spec 9 QuickJS & node:vm telemetry parity', () => {
     expect(typeof firstData?.ttfs).toBe('number');
     expect(typeof firstData?.rsfs).toBe('number');
     expect(typeof secondData?.stso).toBe('number');
+  });
+
+  it('records TTFS on a QuickJS first fan-out wider than the inline cap', async () => {
+    // The steps past the cap go to the background, and their step_created
+    // events are fed back before the inline ones start: they must not
+    // disqualify the batch's TTFS, as they don't on the node engine.
+    const width = getMaxInlineSteps() + 2;
+    const code = `
+      const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
+      const step = useStep("qjs_telemetry_step");
+      async function workflow() {
+        return await Promise.all(
+          Array.from({ length: ${width} }, (_, i) => step("s" + i))
+        );
+      }${registerWorkflow()}
+    `;
+    for (const engine of ['node', 'quickjs'] as const) {
+      const { world, start } = await setupOrchestratorRun(code, [], {}, engine);
+      await world.deliver(start);
+      await world.runUntilIdle();
+      expect(await runResult(world)).toHaveLength(width);
+      const samples = eventsOf(world, 'step_completed').filter(
+        (event) =>
+          (event.eventData as Record<string, unknown> | undefined)?.ttfs !==
+          undefined
+      );
+      expect({ engine, samples: samples.length }).toEqual({
+        engine,
+        samples: 1,
+      });
+    }
   });
 
   it('threads resumeTracking into QuickJS inline steps on hook resumes', async () => {

@@ -1692,6 +1692,13 @@ async function runQuickJSDelivery(
   let lastTurnReplayMs = 0;
   let retainedTurn = false;
   let preStepBlockingMs = 0;
+  // Background steps created alongside the inline steps about to launch.
+  // Their `step_created` events are fed back before those inline steps
+  // start, but belong to the same suspension: the node engine decides the
+  // batch's latency eligibility from the log before them, so they are left
+  // out here too (otherwise a fan-out wider than the inline cap would never
+  // measure TTFS or STSO).
+  const batchOverflowCreations = new Set<string>();
 
   try {
     session = await startQuickJSWorkflow({
@@ -1859,15 +1866,28 @@ async function runQuickJSDelivery(
   const seenNoopIds = new Set<string>();
   // Events first seen after the initial log, for the repeated-step warning.
   const fedEvents: Event[] = [];
-  // Complete in-order event log seen by this invocation, for step latency
-  // eligibility (TTFS / STSO / RSFS). Unlike `fedEvents`, never drained.
-  const latencyLogEvents: Event[] = [...events];
+  // In-order view of every event this invocation saw, for step latency
+  // eligibility (TTFS / STSO / RSFS). Unlike `fedEvents`, never drained, so
+  // it holds only what `computeStepLatencyTracking` reads: a fed event's
+  // `eventData` (a step's result, a hook's payload) is not kept alive for
+  // the rest of the delivery by it.
+  const latencyView = (event: Event): Event =>
+    ({
+      eventId: event.eventId,
+      eventType: event.eventType,
+      correlationId: event.correlationId,
+      createdAt: event.createdAt,
+      ...(event.occurredAt !== undefined
+        ? { occurredAt: event.occurredAt }
+        : {}),
+    }) as Event;
+  const latencyLogEvents: Event[] = events.map(latencyView);
   let collectFedEvents = false;
   const noteSeenEvent = (event: Event): void => {
     if (!event.eventId) return;
     if (collectFedEvents && !seenEventIds.has(event.eventId)) {
       fedEvents.push(event);
-      latencyLogEvents.push(event);
+      latencyLogEvents.push(latencyView(event));
     }
     seenEventIds.add(event.eventId);
     if (isSealedNoopEvent(event)) seenNoopIds.add(event.eventId);
@@ -3880,6 +3900,8 @@ async function runQuickJSDelivery(
         input: Uint8Array | undefined
       ): Promise<void> => {
         queuedStepIds.add(step.correlationId);
+        if (willRunInlineThisTurn)
+          batchOverflowCreations.add(step.correlationId);
         const timing = dispatchedTiming;
         dispatchedTiming = undefined;
         return queueStepMessage({
@@ -4257,36 +4279,53 @@ async function runQuickJSDelivery(
       }
       await armWaitTimers(sweep);
 
-      const batchResumeTracking = resumeTracking;
-      resumeTracking = undefined;
-      const batchLatencyTracking =
-        resumedInline.length > 0 || inlineCandidates.length > 0
-          ? computeStepLatencyTracking({
-              events: latencyLogEvents,
-              invocationStartedClean: params.invocationStartedClean === true,
-              runCreatedAtMs:
-                runIdCreatedAt(runId) ??
-                (turbo ? undefined : +workflowRun.createdAt),
-              runStartedReceivedAtMs: params.runStartedReceivedAtMs,
-              replayMs: lastTurnReplayMs,
-              preStepBlockingMs,
-              preStepBlockingBeforeAttrMs: undefined,
-              suspensionHasWaits: pendingOperations.some(
-                (op) => op.type === 'wait'
-              ),
-              suspensionCreatedHooks: suspensionCreatedHooksThisTurn,
-              turbo: turbo !== undefined,
-              retained: retainedTurn,
-            })
-          : undefined;
-      let isFirstInBatch = true;
+      // A turn that only waits on bodies already in flight launches
+      // nothing, so the hook-resume TTR stays for the next step to run.
+      const launchesSteps =
+        resumedInline.length > 0 || inlineCandidates.length > 0;
+      const batchResumeTracking = launchesSteps ? resumeTracking : undefined;
+      if (launchesSteps) resumeTracking = undefined;
+      const latencyEvents =
+        launchesSteps && batchOverflowCreations.size > 0
+          ? latencyLogEvents.filter(
+              (event) =>
+                event.eventType !== 'step_created' ||
+                event.correlationId === undefined ||
+                !batchOverflowCreations.has(event.correlationId)
+            )
+          : latencyLogEvents;
+      if (launchesSteps) batchOverflowCreations.clear();
+      const batchLatencyTracking = launchesSteps
+        ? computeStepLatencyTracking({
+            events: latencyEvents,
+            invocationStartedClean: params.invocationStartedClean === true,
+            runCreatedAtMs:
+              runIdCreatedAt(runId) ??
+              (turbo ? undefined : +workflowRun.createdAt),
+            runStartedReceivedAtMs: params.runStartedReceivedAtMs,
+            replayMs: lastTurnReplayMs,
+            preStepBlockingMs,
+            preStepBlockingBeforeAttrMs: undefined,
+            suspensionHasWaits: pendingOperations.some(
+              (op) => op.type === 'wait'
+            ),
+            suspensionCreatedHooks: suspensionCreatedHooksThisTurn,
+            turbo: turbo !== undefined,
+            retained: retainedTurn,
+          })
+        : undefined;
+      // One sample per batch, on its first new step as on the node engine
+      // (which lists new inline steps ahead of re-run ones): a re-run step
+      // is mostly a retry attempt, which reports no latency, so the sample
+      // would be dropped.
+      const latencyStepId =
+        inlineCandidates[0]?.correlationId ??
+        resumedInline[0]?.step.correlationId;
       for (const { step, state } of resumedInline) {
-        const first = isFirstInBatch;
-        isFirstInBatch = false;
         launchInline(step, {
           resume: state,
           runAhead: boundaryRunAhead,
-          ...(first && batchLatencyTracking
+          ...(step.correlationId === latencyStepId && batchLatencyTracking
             ? { latencyTracking: batchLatencyTracking }
             : {}),
           ...(batchResumeTracking
@@ -4338,8 +4377,6 @@ async function runQuickJSDelivery(
         }
       }
       for (const step of inlineCandidates) {
-        const first = isFirstInBatch;
-        isFirstInBatch = false;
         const started = aheadStarts?.get(step.correlationId);
         const input = aheadInputs?.get(step.correlationId);
         // A step whose creation run-ahead did not send starts as without
@@ -4351,7 +4388,7 @@ async function runQuickJSDelivery(
           ...(started && input !== undefined
             ? { ahead: { started, input } }
             : {}),
-          ...(first && batchLatencyTracking
+          ...(step.correlationId === latencyStepId && batchLatencyTracking
             ? { latencyTracking: batchLatencyTracking }
             : {}),
           ...(batchResumeTracking
