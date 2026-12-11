@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { version as swcVersion, transform, type WasmPlugin } from '@swc/core';
+import { buildLogger } from '@workflow/core/logger';
 import { getDecoratorOptionsForDirectory } from './config-helpers.js';
 import { resolveModuleSpecifier } from './module-specifier.js';
 import { swcPluginSpecifierFor } from './swc-plugin-build.js';
@@ -37,7 +38,10 @@ async function readInputSourceMap(
       JSON.parse(await readFile(mapUrl, 'utf8')),
       mapUrl
     );
-  } catch {
+  } catch (error) {
+    buildLogger.debug(
+      `Ignoring source map "${url}" for ${absoluteFilename}: ${error instanceof Error ? error.message : String(error)}`
+    );
     return false;
   }
 }
