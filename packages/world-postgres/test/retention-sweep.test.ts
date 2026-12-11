@@ -2,7 +2,10 @@ import { execSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { EntityConflictError, RunExpiredError } from '@workflow/errors';
-import type { AnyEventRequest } from '@workflow/world';
+import {
+  type AnyEventRequest,
+  IN_PROCESS_QUEUE_HANDLER,
+} from '@workflow/world';
 import { ulid } from 'ulid';
 import {
   afterAll,
@@ -881,6 +884,15 @@ describe('retention sweep', () => {
       const graphile = graphileSchemaIdentifier();
       const old = await seedRun({ finishedAgoMs: 2 * DAY_MS, jobPrefix });
       const world = createWorld({ pool, jobPrefix, metadataRetentionDays: 1 });
+      // The app's flow handler, as registered when the app starts: the sweep
+      // runs on the workers, and a process runs one only where it is
+      // registered.
+      world.registerHandler(
+        '__wkf_workflow_',
+        Object.assign(async () => Response.json({}), {
+          [IN_PROCESS_QUEUE_HANDLER]: async () => undefined,
+        })
+      );
       try {
         await world.start();
         // The runner registers its crontab after `start()` returns.
