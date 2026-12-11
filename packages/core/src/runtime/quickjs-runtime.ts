@@ -52,6 +52,7 @@ import {
 import {
   type ExtensionDescriptor,
   JSException,
+  type JSValueHandle,
   QuickJS,
   type Snapshot,
   type WasiOptions,
@@ -65,6 +66,7 @@ import { decompress } from '../serialization/compression.js';
 import type { DecryptionKey } from '../serialization/encryption.js';
 import { decrypt } from '../serialization/encryption.js';
 import { formatSerializationError } from '../serialization/errors.js';
+import { unavailableGlobalMessage } from '../unavailable-global-error.js';
 import {
   rateLimitSpecVersionMessage,
   resolveRateLimitCall,
@@ -4080,6 +4082,9 @@ function checkWorkflowState(
       let valueBytes: Uint8Array | undefined;
       if (!h.isString) {
         using rawValue = h.getProp('value');
+        if (typeof errorObj !== 'string') {
+          annotateUnavailableGlobal(vm, rawValue, errorObj);
+        }
         try {
           valueBytes = serde.serialize(rawValue);
         } catch (serializeErr) {
@@ -4154,6 +4159,31 @@ function checkWorkflowState(
 
 // ---- Helpers ----
 
+/**
+ * Rewrites the message of a thrown `ReferenceError` that names a Node.js
+ * global the sandbox lacks, as the node:vm engine does. Applied to the thrown
+ * value itself, so the serialized error carries it, and to its display copy.
+ */
+function annotateUnavailableGlobal(
+  vm: QuickJS,
+  thrown: JSValueHandle,
+  display: { message: string; name?: string }
+): void {
+  const rewritten = unavailableGlobalMessage(display.name, display.message);
+  if (rewritten === undefined) return;
+  try {
+    using message = vm.newString(rewritten);
+    vm.setProp(thrown, 'message', message);
+    using written = thrown.getProp('message');
+    // A frozen error keeps the engine's message.
+    if (written.isString && written.toString() === rewritten) {
+      display.message = rewritten;
+    }
+  } catch {
+    // The thrown value keeps the engine's message.
+  }
+}
+
 function extractError(
   vm: QuickJS,
   err: unknown,
@@ -4177,7 +4207,11 @@ function extractError(
 
   vm.dispose();
   return {
-    failed: { message, stack, name },
+    failed: {
+      message: unavailableGlobalMessage(name, message) ?? message,
+      stack,
+      name,
+    },
   };
 }
 
