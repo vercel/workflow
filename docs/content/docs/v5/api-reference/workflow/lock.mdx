@@ -17,7 +17,7 @@ related:
 Holds one of at most `concurrency` slots on a key that every run of the project shares. A call with a free slot resolves at once with it; otherwise it waits in the key's queue, first come first served and with no deadline, and the run suspends like [`sleep()`](/docs/api-reference/workflow/sleep) until a slot is handed to it. The slot is held until it is released, its lease runs out, or its run ends. For when and how to use locks, see [Concurrency Locks](/docs/foundations/concurrency-locks).
 
 <Callout type="warn">
-Experimental, and available in `workflow` 5.10.0 and later on the Vercel, Local and Postgres Worlds. On a third-party World that does not declare locks (`capabilities.locks`), or with [`WORKFLOW_SPEC_VERSION`](/docs/configuration/runtime-tuning#workflow_spec_version) set below `11`, a run that calls it fails.
+Experimental, and available in `workflow` 5.11.0 and later on the Vercel, Local and Postgres Worlds. On a third-party World that does not declare locks (`capabilities.locks`), or with [`WORKFLOW_SPEC_VERSION`](/docs/configuration/runtime-tuning#workflow_spec_version) set below `11`, a run that calls it fails.
 </Callout>
 
 ```typescript lineNumbers
