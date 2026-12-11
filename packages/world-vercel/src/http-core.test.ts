@@ -369,6 +369,54 @@ describe('instrumentedFetch response deadline', () => {
     expect(await response.text()).toBe('page');
   });
 
+  // Nothing guarantees the abort reaches the request: it travels through the
+  // composed signal, the Request's own controller and whatever wraps `fetch`
+  // in the host. The deadline has to end the wait on its own.
+  it('fails a request whose fetch ignores the abort', async () => {
+    await trace('response deadline test setup', async () => {});
+    vi.useFakeTimers();
+    let sentSignal: AbortSignal | undefined;
+    let answer: ((response: Response) => void) | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      sentSignal = init?.signal ?? undefined;
+      return new Promise<Response>((resolve) => {
+        answer = resolve;
+      });
+    });
+
+    const outcomes: unknown[] = [];
+    const pending = instrumentedFetch({
+      method: 'GET',
+      url: 'https://workflow.example/events',
+      headers: new Headers(),
+      peerService: 'workflow-server',
+      dispatcher: {},
+      timeoutMs: null,
+      responseTimeoutMs: 1_000,
+      transportErrorCode: 'STREAM_ERROR',
+      onTransportOutcome: (error) => outcomes.push(error),
+    }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const rejection = await pending;
+    expect(StreamError.is(rejection)).toBe(true);
+    expect((rejection as Error).cause).toMatchObject({
+      name: 'TimeoutError',
+      code: RESPONSE_DEADLINE_CODE,
+    });
+    expect(sentSignal?.aborted).toBe(true);
+    expect(outcomes).toEqual([
+      expect.objectContaining({ code: RESPONSE_DEADLINE_CODE }),
+    ]);
+
+    // A response that arrives after the wait ended is released, not leaked.
+    const cancel = vi.fn(async () => undefined);
+    const late = new Response(new ReadableStream({ cancel }));
+    answer?.(late);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
   it('maps an expired deadline to the timeout world error by default', async () => {
     await trace('response deadline test setup', async () => {});
     vi.useFakeTimers();
