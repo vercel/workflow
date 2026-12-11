@@ -3,30 +3,33 @@ import { describe, expect, it } from 'vitest';
 
 import { stripWorkflowQueueTriggersFromConfig } from './vc-config.js';
 
-describe('stripWorkflowQueueTriggersFromConfig', () => {
-  it('removes workflow queue triggers while preserving unrelated triggers', () => {
-    const unrelatedTrigger = {
-      type: 'queue/v2beta',
-      topic: 'user-topic',
-      consumer: 'default',
-    };
+const unrelatedTrigger = {
+  type: 'queue/v2beta',
+  topic: 'user-topic',
+  consumer: 'default',
+};
 
+describe.each([
+  'triggers',
+  'experimentalTriggers',
+])('stripWorkflowQueueTriggersFromConfig with %s', (field) => {
+  it('removes workflow queue triggers while preserving unrelated triggers', () => {
     expect(
       stripWorkflowQueueTriggersFromConfig({
         runtime: 'nodejs',
-        experimentalTriggers: [WORKFLOW_QUEUE_TRIGGER, unrelatedTrigger],
+        [field]: [WORKFLOW_QUEUE_TRIGGER, unrelatedTrigger],
       })
     ).toEqual({
       runtime: 'nodejs',
-      experimentalTriggers: [unrelatedTrigger],
+      [field]: [unrelatedTrigger],
     });
   });
 
-  it('deletes experimentalTriggers when only workflow triggers remain', () => {
+  it('deletes the field when only workflow triggers remain', () => {
     expect(
       stripWorkflowQueueTriggersFromConfig({
         runtime: 'nodejs',
-        experimentalTriggers: [WORKFLOW_QUEUE_TRIGGER],
+        [field]: [WORKFLOW_QUEUE_TRIGGER],
       })
     ).toEqual({
       runtime: 'nodejs',
@@ -34,16 +37,7 @@ describe('stripWorkflowQueueTriggersFromConfig', () => {
   });
 
   it('leaves configs without workflow triggers unchanged', () => {
-    const config = {
-      runtime: 'nodejs',
-      experimentalTriggers: [
-        {
-          type: 'queue/v2beta',
-          topic: 'user-topic',
-          consumer: 'default',
-        },
-      ],
-    };
+    const config = { runtime: 'nodejs', [field]: [unrelatedTrigger] };
 
     expect(stripWorkflowQueueTriggersFromConfig(config)).toBe(config);
   });

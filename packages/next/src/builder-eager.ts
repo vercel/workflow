@@ -944,6 +944,8 @@ export async function getNextBuilderEager(
         version: '0',
         workflows: {
           maxDuration: 'max',
+          // `@vercel/next` passes these straight to its Lambda options, which
+          // only read `experimentalTriggers`, not the stable `triggers`.
           experimentalTriggers: [getWorkflowQueueTrigger()],
         },
       };

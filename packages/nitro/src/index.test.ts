@@ -378,7 +378,7 @@ describe('@workflow/nitro Vercel functionRules', () => {
     const flowRule =
       nitro.options.vercel.functionRules['/.well-known/workflow/v1/flow'];
     expect(flowRule.maxDuration).toBe('max');
-    expect(flowRule.experimentalTriggers).toEqual([WORKFLOW_QUEUE_TRIGGER]);
+    expect(flowRule.triggers).toEqual([WORKFLOW_QUEUE_TRIGGER]);
   });
 
   it('uses the handler route pattern (`:token`, not `**`) for the webhook functionRule', async () => {
@@ -474,7 +474,9 @@ describe('@workflow/nitro Vercel functionRules', () => {
     expect(flowRule.memory).toBe(3008);
     // Workflow-required fields win
     expect(flowRule.maxDuration).toBe('max');
-    expect(flowRule.experimentalTriggers).toEqual([WORKFLOW_QUEUE_TRIGGER]);
+    expect(flowRule.triggers).toEqual([WORKFLOW_QUEUE_TRIGGER]);
+    // Vercel rejects a function that sets both trigger fields
+    expect(flowRule).not.toHaveProperty('experimentalTriggers');
   });
 
   it('routes Nitro v2 Vercel deploys through the legacy build-output builder, not functionRules', async () => {

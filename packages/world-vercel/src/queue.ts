@@ -818,7 +818,8 @@ const CONSUMER_GROUP_PATTERN = /^[A-Za-z0-9_-]+$/;
 /**
  * The consumer group Vercel subscribes a `queue/v2beta` trigger with when the
  * Function is configured in `vercel.json` / `vercel.ts` (`functions[pattern]
- * .experimentalTriggers`). There the trigger takes no `consumer`: the build
+ * .triggers`, or the deprecated `experimentalTriggers`). There the trigger
+ * takes no `consumer`: the build
  * names the group after the function's pattern, prefixed by the service name
  * in a multi-service project, escaping every character outside
  * `[A-Za-z0-9-]` (`_` → `__`, `/` → `_S`, `.` → `_D`, anything else → `_`

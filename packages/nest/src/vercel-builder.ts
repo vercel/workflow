@@ -129,7 +129,7 @@ export function createNestVercelRoutes(
 /**
  * Create an HTTP-addressable health function for the workflow endpoint.
  *
- * Vercel does not expose a function carrying `experimentalTriggers` over HTTP.
+ * Vercel does not expose a function carrying `triggers` over HTTP.
  * Keep the queue consumer isolated in the trigger-protected function and expose
  * only a minimal handler that rejects queue delivery requests.
  *
@@ -147,6 +147,7 @@ export async function createHttpFlowFunction(
   const config = JSON.parse(
     await readFile(join(source, '.vc-config.json'), 'utf-8')
   );
+  delete config.triggers;
   delete config.experimentalTriggers;
   await writeFile(
     join(destination, '.vc-config.json'),
@@ -294,7 +295,7 @@ export interface NestVercelBuilderOptions {
  * NestJS app that uses the Workflow SDK.
  *
  * The workflow side (the combined `flow.func` consumer registered with
- * `experimentalTriggers`, the `webhook/[token].func`, the public manifest and
+ * `triggers`, the `webhook/[token].func`, the public manifest and
  * routing) is produced by the shared {@link VercelBuildOutputAPIBuilder},
  * exactly the same code path the Nitro/Next/etc. integrations use, so the
  * queue consumer is discovered by VQS the same way. This class only adds the
