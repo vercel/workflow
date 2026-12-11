@@ -14,7 +14,7 @@ export interface LockOptions {
   concurrency?: number;
   /**
    * How long the slot is held at most: a duration string like `"10m"` or
-   * `"1h"`, or milliseconds. From 1 minute to 7 days; defaults to 1 hour.
+   * `"1h"`, or milliseconds. From 1 minute to 1 day; defaults to 1 hour.
    * A slot whose lease runs out frees itself for the next waiter, so a run
    * that dies holding it can't block the key for longer than this. A step
    * already running then may finish, but anything else the run starts while

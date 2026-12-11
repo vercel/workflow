@@ -109,6 +109,8 @@ describe('validateLockCall', () => {
   it('accepts the bounds and refuses past them', () => {
     const ok = { key: 'k', concurrency: 1, leaseTtlMs: MIN_LOCK_LEASE_MS };
     expect(() => validateLockCall(ok)).not.toThrow();
+    // The longest lease is 1 day.
+    expect(MAX_LOCK_LEASE_MS).toBe(24 * 60 * 60_000);
     expect(() =>
       validateLockCall({ ...ok, leaseTtlMs: MAX_LOCK_LEASE_MS })
     ).not.toThrow();

@@ -46,7 +46,7 @@ export const MAX_LOCK_KEY_BYTES = 512;
 
 /** Lease bounds and default. */
 export const MIN_LOCK_LEASE_MS = 60_000;
-export const MAX_LOCK_LEASE_MS = 7 * 24 * 60 * 60_000;
+export const MAX_LOCK_LEASE_MS = 24 * 60 * 60_000;
 export const DEFAULT_LOCK_LEASE_MS = 60 * 60_000;
 
 /** The most calls that may wait on one key at once. */
@@ -107,7 +107,7 @@ export function validateLockCall(call: {
     call.leaseTtlMs > MAX_LOCK_LEASE_MS
   ) {
     throw new RangeError(
-      `lock lease must be from 1 minute to 7 days, got ${typeof call.leaseTtlMs === 'number' ? `${call.leaseTtlMs} ms` : describeRefusedValue(call.leaseTtlMs)}`
+      `lock lease must be from 1 minute to 1 day, got ${typeof call.leaseTtlMs === 'number' ? `${call.leaseTtlMs} ms` : describeRefusedValue(call.leaseTtlMs)}`
     );
   }
 }

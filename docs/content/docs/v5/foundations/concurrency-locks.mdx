@@ -141,7 +141,7 @@ Take and release the lock in the workflow function, around the steps it protects
 
 The lease is the longest a slot can be held. When it runs out, the slot frees itself for the next waiting call even if the run that holds it is still working, so a run that stalls can't block the key for longer than that. The run then can't start anything more under the slot (see [When a lease runs out](#when-a-lease-runs-out)), and its `release()` reports `leaseExpired: true`.
 
-The default lease is 1 hour, and it can be from 1 minute to 7 days. Set it longer than the work it covers can take, including step retries and any sleeps in between:
+The default lease is 1 hour, and it can be from 1 minute to 1 day. Set it longer than the work it covers can take, including step retries and any sleeps in between:
 
 ```typescript lineNumbers
 import { experimental_lock } from "workflow";
