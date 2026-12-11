@@ -90,7 +90,8 @@ const refused = `${header}
       ["", undefined],
       ["k", { concurrency: 0 }],
       ["k", { lease: "10s" }],
-      ["k", { lease: "8d" }],
+      ["k", { lease: "25h" }],
+      ["k", { lease: "7d" }],
       ["x\\ud800y", undefined],
       ["k", { concurrency: null }],
       ["k", { concurrency: NaN }],
@@ -738,8 +739,9 @@ describe.each(
     expect(await runResult(world)).toEqual([
       expect.stringMatching(/^RangeError: .*non-empty/),
       expect.stringMatching(/^RangeError: .*at least 1, got 0$/),
-      expect.stringMatching(/^RangeError: .*1 minute to 7 days/),
-      expect.stringMatching(/^RangeError: .*1 minute to 7 days/),
+      expect.stringMatching(/^RangeError: .*1 minute to 1 day/),
+      expect.stringMatching(/^RangeError: .*1 minute to 1 day/),
+      expect.stringMatching(/^RangeError: .*1 minute to 1 day/),
       // A lone surrogate, as `slice()` through an emoji leaves.
       expect.stringMatching(/^RangeError: .*well-formed UTF-16/),
       // Only an absent concurrency takes the default.
