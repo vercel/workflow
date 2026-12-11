@@ -10,7 +10,7 @@
  *
  * The clock jumps past the lease inside a step body (the fake clock keeps
  * advancing in real time otherwise), as for a step that ran longer than the
- * lease; the retry case runs past it in real time. The World decides leases on the runtime's clock, and an in-band
+ * lease; the retry case waits past it on that clock. The World decides leases on the runtime's clock, and an in-band
  * write's time is the one its orchestrator chose.
  */
 import { createServer, type Server } from 'node:http';
@@ -171,13 +171,19 @@ describe.skipIf(process.platform === 'win32')(
         count(`pgl_work:${label}`);
         return `worked ${label}`;
       });
-      // Its first attempt runs past the lease in real time, then fails: a
-      // jump of the clock would also push the retry's Graphile job, which
-      // the World schedules on the runtime's clock, past the test's time.
+      // Its first attempt runs past the lease, then fails: a jump of the
+      // clock would also push the retry's Graphile job, which the World
+      // schedules on the runtime's clock, past the test's time. It waits on
+      // the clock the World and the retry decision read (the fake one): a
+      // busy machine's event loop makes that clock fall behind real time, so
+      // a fixed real-time wait could end before the lease passed on it.
       registerStepFunction('pgl_flaky', async () => {
         count('pgl_flaky');
         if (ran.get('pgl_flaky') === 1) {
-          await new Promise((resolve) => setTimeout(resolve, LEASE_MS + 2_000));
+          const pastLease = Date.now() + LEASE_MS + 2_000;
+          while (Date.now() < pastLease) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
           throw new Error('flaky');
         }
         return 'flaky done';
