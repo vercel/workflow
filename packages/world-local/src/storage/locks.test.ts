@@ -21,7 +21,6 @@ import {
   eventIdToSlot,
   type LockEntry,
   lockEntryId,
-  MAX_LOCK_WAITERS,
   SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
 } from '@workflow/world';
@@ -30,6 +29,31 @@ import { databaseFor } from '../db/index.js';
 import { createWorld } from '../index.js';
 import { createStorage } from '../storage.js';
 import { Store } from './store.js';
+
+/**
+ * A waitlist cap a test sets for the World's lock decisions, in place of
+ * `MAX_LOCK_WAITERS`: filling the real cap (100,000 waiters) makes every
+ * write on the key parse and decide over all of them, which takes a minute
+ * on a loaded CI runner.
+ */
+const lockLimits = vi.hoisted(() => ({
+  maxWaiters: undefined as number | undefined,
+}));
+vi.mock('@workflow/world', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@workflow/world')>();
+  return {
+    ...actual,
+    decideLockAcquire: (
+      ...[state, request, nowMs]: Parameters<typeof actual.decideLockAcquire>
+    ) =>
+      actual.decideLockAcquire(
+        state,
+        request,
+        nowMs,
+        lockLimits.maxWaiters ?? actual.MAX_LOCK_WAITERS
+      ),
+  };
+});
 
 let testDir: string;
 let storage: ReturnType<typeof createStorage>;
@@ -41,6 +65,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  lockLimits.maxWaiters = undefined;
   databaseFor(testDir).close();
   await fs.rm(testDir, { recursive: true, force: true });
 });
@@ -491,10 +516,12 @@ describe('locks on the Local World', () => {
   it('commits lock_failed in place of a call when the waitlist is full', async () => {
     const runId = await createRun();
     const held = committed(await inBand(runId, lockCreated({ key: 'full' })));
-    // The waitlist filled to its cap by other runs.
+    // The waitlist filled to its cap by other runs (a small cap, so the
+    // test needs no 100,000 waiters: the decision only compares the two).
+    lockLimits.maxWaiters = 50;
     const store = new Store(databaseFor(testDir), undefined);
     const state = store.getLockState('full');
-    for (let i = 0; i < MAX_LOCK_WAITERS; i++) {
+    for (let i = 0; i < lockLimits.maxWaiters; i++) {
       const entry: LockEntry = {
         runId: `wrun_waiter${i}`,
         correlationId: 'lock_w',
@@ -531,7 +558,7 @@ describe('locks on the Local World', () => {
     expect(after.entries[lockEntryId(runId, held.correlationId)]).toBe(
       undefined
     );
-  }, 60_000);
+  });
 
   it('commits lock_failed for a waiting call whose entry ended', async () => {
     const runId = await createRun();
