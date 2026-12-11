@@ -107,6 +107,12 @@ The Local World is the default outside Vercel and is intended for development.
 - Default: `true`
 - Re-enqueues pending and running local runs when the World starts. Set the environment variable to `0` or `false` to skip recovery; the factory option wins when both are set.
 
+### `analytics`
+
+- Environment variable: `WORKFLOW_LOCAL_ANALYTICS`
+- Default: `true`
+- Exposes `world.analytics`: the metadata-only listings the CLI and the web UI read, and run usage. Set the environment variable to `0` or `false` to turn it off; the CLI and the web UI then list runs, steps, events and hooks from storage, as before, and still show run usage. The factory option wins when both are set.
+
 ### `WORKFLOW_LOCAL_SQLITE_KEEP_CONNECTIONS`
 
 - Factory option: none

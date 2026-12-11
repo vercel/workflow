@@ -682,26 +682,16 @@ export interface Storage {
   };
 
   /**
-   * Per-run usage (events, retries, data written) for observability
-   * surfaces such as `workflow inspect run --usage`.
+   * Per-run usage, under its old name.
    *
-   * @experimental OPTIONAL, and its shape (`RunUsage`) may change without a
-   * major version bump. world-local implements it, and world-vercel does
-   * behind `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`; consumers
-   * feature-detect (`world.experimental_usage?.…`) and show nothing when it
-   * is absent.
-   *
-   * Implementations must count the run's whole log, not a page of it, and
-   * must not read every event to do so. One that reads analytics, which can
-   * lag behind the log, sets `RunUsage.asOf` to when its counts were taken.
+   * @deprecated Use `world.analytics.usage.getRun()`. The Vercel and Local
+   * Worlds keep this as an alias that calls it, and the CLI and the web UI
+   * still read it from a World that has no `analytics.usage`, such as a
+   * custom World written against the earlier interface. It will be removed
+   * in a future release.
    */
   experimental_usage?: {
-    /**
-     * Usage of one run, read from one consistent view of its log (or, from
-     * analytics, as of `RunUsage.asOf`). Rejects with
-     * `WorkflowRunNotFoundError` for a run this World does not see, and with
-     * a `USAGE_UNAVAILABLE` error when its backend has no usage for the run.
-     */
+    /** @deprecated Use `world.analytics.usage.getRun()`. */
     getRun(runId: string): Promise<RunUsage>;
   };
 }

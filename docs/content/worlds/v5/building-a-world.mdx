@@ -622,7 +622,7 @@ implement `createWriteSession` is unaffected: the runtime uses
 
 The optional `analytics` namespace provides **metadata-only** access to runs and their related records. It is intended for observability and discovery surfaces such as dashboards, `workflow inspect`, and the local web UI. Implementations can optimize these queries independently of payload storage.
 
-Tooling detects whether this namespace is available. When `world.analytics` is available, tooling prefers it for listings and attribute search. Otherwise, it uses the Storage APIs. Among the first-party Worlds, only the [Vercel World](/worlds/vercel) currently implements it. The Local and Postgres Worlds leave it `undefined`.
+Tooling detects whether this namespace is available. When `world.analytics` is available, tooling prefers it for listings and attribute search. Otherwise, it uses the Storage APIs. Among the first-party Worlds, the [Vercel World](/worlds/vercel) and the [Local World](/worlds/local) implement it. The Postgres World leaves it `undefined`.
 
 {/* @skip-typecheck - interface definition, not runnable code */}
 ```typescript
@@ -657,6 +657,10 @@ interface Analytics {
     get(runId: string, waitId: string): Promise<AnalyticsWait>;
     list(params: AnalyticsListWaitsParams): Promise<PaginatedResponse<AnalyticsWait>>;
   };
+  // Experimental: a run's usage for `workflow inspect run <id> --usage`.
+  usage?: {
+    getRun(runId: string): Promise<RunUsage>;
+  };
 }
 ```
 
@@ -666,6 +670,7 @@ If you implement this namespace, observe the following requirements:
 - **Attribute filters use the latest value.** `runs.list({ attributes })` evaluates each filter against the run's most recently written value for that key. A request may contain up to eight key-value pairs. Reserved `$`-prefixed attributes are valid filters, although users cannot write them directly.
 - **Time boundaries must be paired.** `startTime` and `endTime` may either both be omitted or both be supplied. Responses may include `pageInfo` describing retention and the available query window. Implementations with retention limits should return this information so tooling can present valid date ranges.
 - **Page limits are part of the contract.** `pagination.limit` defaults to 40 and caps at 1000 for the run-scoped listings (`steps.list`, `events.list`, `waits.list`) and at 100 for the cross-run ones (`runs.list`, `attributes.list`, `hooks.list`); `events.getMany` accepts 1 to 100 ids. Callers hit these bounds before a request leaves their process, as a `RangeError`, so a request that reaches your implementation is already within them.
+- **Usage is optional and experimental.** Implement `usage.getRun()` only when your World can count a run's whole log without reading every event. `RunUsage` may change without a major version, and may name a hook by its token. The top-level `experimental_usage.getRun()` from earlier versions is deprecated: the CLI and the web UI still read it from a World without `analytics.usage`, but new Worlds should implement `analytics.usage`.
 - **Results may be eventually consistent.** Analytics records may lag live workflow state. Consumers use this namespace for discovery and listing; Storage remains the authoritative interface for current workflow state and payload access.
 
 See the [Analytics API reference](/docs/api-reference/workflow-runtime/world/analytics) for per-method parameters, row shapes, and `pageInfo` semantics.

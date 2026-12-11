@@ -1,6 +1,6 @@
 import type { World } from '@workflow/world';
 import { mintedSpecVersion } from '@workflow/world';
-import { createAnalytics, getRunUsage } from './analytics.js';
+import { createAnalytics } from './analytics.js';
 import { createRunId, describeRun, regionForRunId } from './create-run-id.js';
 import { uploadDynamicWorkflowCode } from './dynamic-code.js';
 import { createGetEncryptionKeyForRun } from './encryption.js';
@@ -65,6 +65,9 @@ export function createWorld(config?: APIConfig): World {
     rateLimits: true,
   });
   config = { ...config, mintedSpecVersion: specVersion };
+  // `analytics.usage` only with WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1.
+  const analytics = createAnalytics(config, { usage: isVercelUsageEnabled() });
+  const usage = analytics.usage;
 
   return {
     // The version is what tells the backend which id scheme a run uses: it is
@@ -161,17 +164,13 @@ export function createWorld(config?: APIConfig): World {
     getRuntimeDeadline: getDeadline,
     ...createQueue(config),
     ...createStorage(config),
-    analytics: createAnalytics(config),
-    // Experimental and off by default: the web UI and the CLI show usage
-    // whenever this exists, and the backend half (`include=usage`) is not
-    // available everywhere yet.
-    ...(isVercelUsageEnabled()
-      ? {
-          experimental_usage: instrumentObject('world.experimental_usage', {
-            getRun: (runId: string) => getRunUsage(runId, config),
-          }),
-        }
-      : {}),
+    analytics,
+    // Deprecated: run usage under its old name, while the flag is on.
+    ...(usage && {
+      experimental_usage: {
+        getRun: (runId: string) => usage.getRun(runId),
+      },
+    }),
     ...instrumentObject('world.streams', createStreamer(config)),
     createRunId,
     regionForRunId,

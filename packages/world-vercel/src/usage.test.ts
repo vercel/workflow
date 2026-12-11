@@ -360,9 +360,14 @@ describe(`createWorld with ${FLAG}`, () => {
     else process.env[FLAG] = original;
   });
 
-  it('has no experimental_usage when the flag is unset', () => {
+  it('has no analytics.usage when the flag is unset', () => {
     delete process.env[FLAG];
-    expect(createWorld().experimental_usage).toBeUndefined();
+    const world = createWorld();
+    // The rest of analytics stays.
+    expect(typeof world.analytics?.runs.list).toBe('function');
+    expect(world.analytics?.usage).toBeUndefined();
+    // Nor the deprecated alias, which only exists alongside it.
+    expect('experimental_usage' in world).toBe(false);
   });
 
   it.each([
@@ -371,29 +376,61 @@ describe(`createWorld with ${FLAG}`, () => {
     'yes',
     ' 1',
     '',
-  ])('has no experimental_usage when it is %j', (value) => {
+  ])('has no analytics.usage when it is %j', (value) => {
     process.env[FLAG] = value;
-    expect(createWorld().experimental_usage).toBeUndefined();
+    expect(createWorld().analytics?.usage).toBeUndefined();
   });
 
   it.each([
     'true',
     'TRUE',
     'True',
-  ])('has experimental_usage when it is %j', (value) => {
+  ])('has analytics.usage when it is %j', (value) => {
     process.env[FLAG] = value;
-    expect(typeof createWorld().experimental_usage?.getRun).toBe('function');
+    expect(typeof createWorld().analytics?.usage?.getRun).toBe('function');
   });
 
-  it('reads usage through experimental_usage when it is 1', async () => {
+  it('reads usage through analytics.usage when it is 1', async () => {
     process.env[FLAG] = '1';
     respond({ ...run, usage });
     const world = createWorld();
-    expect(typeof world.experimental_usage?.getRun).toBe('function');
+    expect(typeof world.analytics?.usage?.getRun).toBe('function');
+    const result = await world.analytics?.usage?.getRun(RUN_ID);
+    expect(result?.asOf).toBe(usage.asOf);
+    expect(state.makeRequest.mock.calls[0][0].endpoint).toContain(
+      'include=usage'
+    );
+  });
+
+  it('keeps the deprecated experimental_usage, which reads the same usage', async () => {
+    process.env[FLAG] = '1';
+    respond({ ...run, usage });
+    const world = createWorld();
     const result = await world.experimental_usage?.getRun(RUN_ID);
     expect(result?.asOf).toBe(usage.asOf);
     expect(state.makeRequest.mock.calls[0][0].endpoint).toContain(
       'include=usage'
     );
+  });
+
+  it('keeps its errors through analytics.usage', async () => {
+    process.env[FLAG] = '1';
+    const getRun = createWorld().analytics!.usage!.getRun;
+    respond({ ...run, usage: null });
+    await expect(getRun(RUN_ID)).rejects.toMatchObject({
+      code: 'USAGE_READ_FAILED',
+    });
+    respond(run);
+    await expect(getRun(RUN_ID)).rejects.toMatchObject({
+      code: 'USAGE_UNAVAILABLE',
+    });
+    respond({ ...run, runId: 'wrun_01K4BZQ5T2J8HXFM6WD3PNAVCF', usage });
+    await expect(getRun(RUN_ID)).rejects.toThrow(
+      /analytics\.usage\.getRun: the backend answered for run/
+    );
+    await expect(getRun('nope')).rejects.toMatchObject({
+      code: 'INVALID_ARGUMENT',
+      message: expect.stringContaining('analytics.usage.getRun'),
+    });
   });
 });
