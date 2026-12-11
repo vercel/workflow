@@ -641,7 +641,7 @@ sequenceDiagram
     Note over O: a suspension with a hook or a wait ends optimistic starts for the delivery
 ```
 
-The optimistic start applies while the boundary has no wait and each of its inline steps allows retries. In a fan-out, inline bodies start while the creation batches commit, but each background step's message goes out only once its creation committed, so nothing runs elsewhere before it is durable (on QuickJS a fan-out commits its creations first).
+The optimistic start applies while the boundary has no wait and each of its inline steps allows retries. In a fan-out, inline bodies start while the creation batches commit (on both node and QuickJS), and each background step's message goes out only once its creation committed, so nothing runs elsewhere before it is durable.
 
 #### Why turbo is safe on spec 9 runs
 
@@ -2146,7 +2146,7 @@ Spec 9 runs on both engines, and every spec 9 runtime test file runs on both. Di
 - **No replay-divergence recovery.** QuickJS fails the run on a VM failure; recovery is tested on node only.
 - **Deadline handoff and inline-start margin, as on node.** Past the inline deadline a turn starts nothing more and the run hands off on the same message once running bodies settle. Within `WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS` of the deadline, new steps are background steps. An inline step an earlier delivery left open still runs once per delivery inside the margin on QuickJS, where node leaves it unstarted. The handoff verified on Vercel ran on node.
 - **Other continuations untested.** Its other exit continuations (replay budget, an elapsed wait, an unread write of its own) hand off the same way; no test triggers them.
-- **Fan-out order.** QuickJS starts its inline bodies after the background dispatch and writes their starts after the creation batches; node overlaps both.
+- **Fan-out order.** Both engines batch inline starts first and overlap background `step_created` batches and step message sends with running inline bodies.
 
 ### A long sequential run reaches the inline-start margin before the deadline
 
