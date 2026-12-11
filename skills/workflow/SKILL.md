@@ -3,7 +3,7 @@ name: workflow
 description: Creates durable, resumable workflows using Vercel's Workflow SDK. Use when building workflows that need to survive restarts, pause for external events, retry on failure, or coordinate multi-step operations over time. Triggers on mentions of "workflow", "durable functions", "resumable", "workflow sdk", "queue", "event", "push", "subscribe", or step-based orchestration.
 metadata:
   author: Vercel Inc.
-  version: '2.0'
+  version: '2.1'
 ---
 
 ## *Critical*: Always use correct `workflow` documentation
@@ -164,6 +164,8 @@ export async function POST(request: Request) {
 
 See `foundations/idempotency.mdx` for routing a duplicate's payload to the owning run and for token retention.
 
+**What it costs.** `start()` with `hook` is slightly slower than `start()` without it. Claiming the token as part of creating the run takes more operations and stricter consistency guarantees, which is what makes the start idempotent; a plain `start()` needs fewer guarantees and is very fast. Keep using `hook` wherever a duplicate run would do harm (payments, orders, anything a client or webhook may retry). Leave it off the starts where time to `start()` is being optimized and looser idempotency guarantees are acceptable, for example when a duplicate run is harmless or the steps already deduplicate their own side effects.
+
 Compensation and rollback steps (sagas) also retry, so they need the same treatment. The runtime may start an inline step's body before its start is recorded (on a run's first delivery and while running ahead), and `WORKFLOW_OPTIMISTIC_BACKGROUND_START=1` does the same for queued steps: one more reason step bodies must be idempotent.
 
 ## Making workflows fast
@@ -174,9 +176,10 @@ In order of impact:
 2. **Keep the hot path inline.** An invocation runs a few new steps inline in parallel (`WORKFLOW_MAX_INLINE_STEPS`) and queues the rest; a queued step pays a queue round trip before it starts. Sequential steps, or narrow parallel groups, stay inline. Wide fan-outs are for throughput, not latency.
 3. **Turn on speculative decisions** (next section). Without it, the runtime runs ahead of its event writes only while nothing else can change what the workflow does next; an awaited hook, an `AbortController`, a step running in another invocation or a `sleep()` about to end makes every step wait for its writes. Agent sessions and anything that listens on a hook for its whole life hit that on every step.
 4. **Avoid `maxRetries = 0` on hot-path steps.** Such a step waits for its start to be recorded before its body runs, which adds a round trip each time (some agent libraries set it on model calls). Use it only where a retry would be harmful.
-5. **Replace polling loops with hooks** (see [below](#replace-polling-loops-with-hooks)).
-6. **Use QuickJS for long runs**, and keep the log small (see [Run size & concurrency](#run-size--concurrency-know-when-to-split)).
-7. **Measure.** `npx workflow inspect run <run_id> --json` and the observability dashboard show where the time went: in step bodies (your code) or between steps (the runtime).
+5. **Pass `hook` to `start()` only where the start must be idempotent.** It is the right tool for duplicate requests, but it makes `start()` slightly slower (see [Idempotency](#idempotency)). Where time to `start()` matters and a duplicate run is tolerable, start without it.
+6. **Replace polling loops with hooks** (see [below](#replace-polling-loops-with-hooks)).
+7. **Use QuickJS for long runs**, and keep the log small (see [Run size & concurrency](#run-size--concurrency-know-when-to-split)).
+8. **Measure.** `npx workflow inspect run <run_id> --json` and the observability dashboard show where the time went: in step bodies (your code) or between steps (the runtime).
 
 ## Turn on speculative decisions
 
