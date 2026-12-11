@@ -843,7 +843,40 @@ describe('createSwcPlugin projectRoot', () => {
       'workflow',
       fixture.workflowFile,
       fixture.appRoot,
-      fixture.appRoot
+      fixture.appRoot,
+      { sourceMaps: false }
+    );
+  });
+
+  it('asks applySwcTransform for a source map when the build emits one', async () => {
+    const fixture = setupFixture();
+
+    const result = await esbuild.build({
+      entryPoints: [fixture.workflowFile],
+      absWorkingDir: fixture.packageRoot,
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      write: false,
+      sourcemap: 'inline',
+      plugins: [
+        createSwcPlugin({
+          mode: 'workflow',
+          projectRoot: fixture.appRoot,
+          workflowManifest: {},
+        }),
+      ],
+    });
+
+    expect(result.errors).toHaveLength(0);
+    expect(applySwcTransformMock).toHaveBeenCalledWith(
+      'src/internal/message/workflow/handle-message.ts',
+      expect.stringContaining('"use workflow"'),
+      'workflow',
+      fixture.workflowFile,
+      fixture.appRoot,
+      fixture.appRoot,
+      { sourceMaps: true }
     );
   });
 
@@ -875,7 +908,8 @@ describe('createSwcPlugin projectRoot', () => {
       'workflow',
       fixture.workflowFile,
       tracingRoot,
-      fixture.appRoot
+      fixture.appRoot,
+      { sourceMaps: false }
     );
   });
 
@@ -904,7 +938,8 @@ describe('createSwcPlugin projectRoot', () => {
       'workflow',
       fixture.workflowFile,
       fixture.packageRoot,
-      fixture.packageRoot
+      fixture.packageRoot,
+      { sourceMaps: false }
     );
   });
 });
