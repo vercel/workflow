@@ -20,6 +20,7 @@ import { getHookByToken, getRun, Run, resumeHook, start } from 'workflow/api';
 import {
   HookConflictError,
   HookForceClaimedError,
+  LockLostError,
   LockWaitlistFullError,
   RateLimitMaxWaitError,
 } from 'workflow/errors';
@@ -5086,4 +5087,47 @@ export async function lockCaughtWorkflow(key: string) {
       message: (error as Error).message,
     };
   }
+}
+
+/**
+ * Holds a slot with the shortest lease and sleeps past it. The sleep began
+ * while the lease held, so it finishes; the step after it is refused with
+ * `LockLostError` and never runs. The workflow then releases (which reports
+ * the lease ran out) and reconciles with a step that no longer needs the
+ * lock.
+ */
+export async function lockLeaseLostWorkflow(key: string) {
+  'use workflow';
+  const slot = await experimental_lock(key, { lease: '1m' });
+  await sleep('70s');
+  let lost:
+    | {
+        name: string;
+        isLockLost: boolean;
+        key: string;
+        fencingToken: number;
+        leaseExpiresAt: number;
+      }
+    | undefined;
+  try {
+    await lockNow();
+  } catch (error) {
+    if (!LockLostError.is(error)) throw error;
+    lost = {
+      name: error.name,
+      isLockLost: true,
+      key: error.key,
+      fencingToken: error.fencingToken,
+      leaseExpiresAt: error.leaseExpiresAt.getTime(),
+    };
+  }
+  const released = await slot.release();
+  const reconciledAt = await lockNow();
+  return {
+    lost,
+    released,
+    reconciledAt,
+    fencingToken: slot.fencingToken,
+    leaseExpiresAt: slot.leaseExpiresAt.getTime(),
+  };
 }
