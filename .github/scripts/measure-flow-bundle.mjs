@@ -366,33 +366,36 @@ function nitroOutputTier2(appDir) {
     fail(`Built server output ${serverRel} is missing under ${appDir}.`);
   }
 
-  const measured = walkFiles(serverAbs).map((abs) => ({
-    excluded: TRACED_NODE_RUNTIME_RE.test(path.relative(serverAbs, abs)),
-    ...measureFile(abs, path.relative(REPO_ROOT, abs)),
-  }));
-  const files = measured.filter((f) => !f.excluded);
-  const runtimeFiles = measured.filter((f) => f.excluded);
+  // The runtime is only stat'ed: gzip at level 9 over a ~127 MB binary costs
+  // seconds and the number is never reported.
+  const files = [];
+  let runtimeFiles = 0;
+  let runtimeBytes = 0;
+  for (const abs of walkFiles(serverAbs)) {
+    if (TRACED_NODE_RUNTIME_RE.test(path.relative(serverAbs, abs))) {
+      runtimeFiles += 1;
+      runtimeBytes += fs.statSync(abs).size;
+    } else {
+      files.push(measureFile(abs, path.relative(REPO_ROOT, abs)));
+    }
+  }
   if (files.length === 0) fail(`${serverRel} contains no files.`);
 
-  const runtimeBytes = runtimeFiles.reduce((sum, f) => sum + f.raw, 0);
   const runtimeNote =
-    runtimeFiles.length > 0
-      ? `; excludes the traced Node.js runtime (${runtimeFiles.length} files, ` +
+    runtimeFiles > 0
+      ? `; excludes the traced Node.js runtime (${runtimeFiles} files, ` +
         `${(runtimeBytes / 1024 / 1024).toFixed(1)} MiB raw)`
       : '';
 
-  return total(
-    files.map(({ excluded, ...file }) => file),
-    {
-      // The per-file list for a whole server tree is long and not useful in a
-      // PR comment; keep the total only.
-      fileCount: files.length,
-      files: [],
-      note:
-        `${files.length} files, flow handler inlined into the server entry` +
-        runtimeNote,
-    }
-  );
+  return total(files, {
+    // The per-file list for a whole server tree is long and not useful in a PR
+    // comment; keep the total only.
+    fileCount: files.length,
+    files: [],
+    note:
+      `${files.length} files, flow handler inlined into the server entry` +
+      runtimeNote,
+  });
 }
 
 const TIER2_COLLECTORS = {
