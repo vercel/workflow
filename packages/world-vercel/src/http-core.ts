@@ -402,10 +402,6 @@ export function recordInBandRefusal(
 }
 
 /**
- * A diagnostic counter from a 412 `in-band-superseded` body: kept only when it
- * is a nonnegative safe integer, dropped otherwise.
- */
-/**
  * The code of the `425` answering a `lock_acquired` whose call
  * still waits for a slot.
  */
@@ -479,6 +475,10 @@ function decodeLockNotGrantedDetails(details: unknown): {
   };
 }
 
+/**
+ * A diagnostic counter from a 412 `in-band-superseded` body: kept only when it
+ * is a nonnegative safe integer, dropped otherwise.
+ */
 export function inBandCounter(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
     ? value
