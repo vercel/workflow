@@ -19,11 +19,13 @@
 
 import { globalSingleton } from '@workflow/utils';
 
-import type {
-  CreateEventParams,
-  CreateEventRequest,
-  Event,
-  EventResult,
+import {
+  type CreateEventParams,
+  type CreateEventRequest,
+  type Event,
+  type EventResult,
+  eventIdToSlot,
+  FIRST_EVENT_SLOT,
 } from '@workflow/world';
 
 import {
@@ -80,6 +82,27 @@ export const runsBelowSnapshotThreshold = globalSingleton(
 
 export const RUNS_BELOW_SNAPSHOT_THRESHOLD_MAX = 4096;
 
+/**
+ * Runs whose next QuickJS invocation in this process may have a usable VM
+ * snapshot: this process observed the run suspend with snapshotting on and
+ * its log at or past the threshold, or restored a snapshot for it. Used by
+ * spec 9 setup to probe `experimental_snapshots.load` beside `runs.get` and
+ * read only the tail after the snapshot cursor instead of loading the whole
+ * log up front.
+ *
+ * Staleness is safe in both directions: if another instance finished the run,
+ * `runs.get` sees the terminal status and exits without reading the log; if a
+ * snapshot save has not landed yet or was deleted, setup falls back to a full
+ * load. Bounded like the other snapshot latches.
+ */
+export const runsAtSnapshotThreshold = globalSingleton(
+  '@workflow/core//quickjsRunsAtSnapshotThreshold',
+  1,
+  () => new Set<string>()
+);
+
+export const RUNS_AT_SNAPSHOT_THRESHOLD_MAX = 4096;
+
 export const snapshotWarnings = globalSingleton(
   '@workflow/core//quickjsSnapshotWarnings',
   1,
@@ -132,14 +155,29 @@ export function latchOversizedSnapshotRun(runId: string): void {
   oversizedSnapshotRuns.add(runId);
 }
 
+export function noteRunAtSnapshotThreshold(runId: string): void {
+  runsBelowSnapshotThreshold.delete(runId);
+  if (runsAtSnapshotThreshold.has(runId)) return;
+  if (runsAtSnapshotThreshold.size >= RUNS_AT_SNAPSHOT_THRESHOLD_MAX) {
+    runsAtSnapshotThreshold.clear();
+  }
+  runsAtSnapshotThreshold.add(runId);
+}
+
+export function forgetRunAtSnapshotThreshold(runId: string): void {
+  runsAtSnapshotThreshold.delete(runId);
+}
+
 export function noteSnapshotThresholdProgress(
   runId: string,
   belowThreshold: boolean
 ): void {
   if (!belowThreshold) {
     runsBelowSnapshotThreshold.delete(runId);
+    noteRunAtSnapshotThreshold(runId);
     return;
   }
+  runsAtSnapshotThreshold.delete(runId);
   if (runsBelowSnapshotThreshold.size >= RUNS_BELOW_SNAPSHOT_THRESHOLD_MAX) {
     runsBelowSnapshotThreshold.clear();
   }
@@ -150,6 +188,43 @@ export function noteSnapshotThresholdProgress(
 export function __resetSnapshotLatchesForTests(): void {
   oversizedSnapshotRuns.clear();
   runsBelowSnapshotThreshold.clear();
+  runsAtSnapshotThreshold.clear();
+}
+
+/**
+ * The events of a complete, top-of-log preload that a snapshot covering the
+ * first `eventCount` events of the log has not consumed: what `events.list`
+ * from the snapshot's cursor would return. `undefined` when the preload cannot
+ * prove where the snapshot ends, and the caller lists instead.
+ *
+ * Only trusted after checking the preload's own slot-numbered ids: every event
+ * up to and including the boundary must sit at the slot its index implies, so
+ * the preload's first `eventCount` events are slots `1..eventCount` with no
+ * gap a missing event could hide in.
+ */
+export function sliceSnapshotDelta(
+  preloaded: readonly Event[],
+  eventCount: number | undefined
+): Event[] | undefined {
+  if (
+    eventCount === undefined ||
+    !Number.isSafeInteger(eventCount) ||
+    eventCount < 0
+  ) {
+    return undefined;
+  }
+  if (preloaded.length < eventCount) return undefined;
+  const checkThrough = Math.min(preloaded.length, eventCount + 1);
+  for (let index = 0; index < checkThrough; index++) {
+    const eventId = preloaded[index]?.eventId;
+    if (
+      typeof eventId !== 'string' ||
+      eventIdToSlot(eventId) !== FIRST_EVENT_SLOT + index
+    ) {
+      return undefined;
+    }
+  }
+  return preloaded.slice(eventCount);
 }
 
 /**

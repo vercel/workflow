@@ -88,6 +88,7 @@ import { observeOutOfBandWriters } from '../out-of-band-observation.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
   type EventCreator,
+  forgetRunAtSnapshotThreshold,
   isFirstInvocation,
   latchOversizedSnapshotRun,
   listRunLogFrom,
@@ -95,6 +96,7 @@ import {
   noteSnapshotThresholdProgress,
   oversizedSnapshotRuns,
   runsBelowSnapshotThreshold,
+  sliceSnapshotDelta,
   tick,
   warnOnce,
 } from '../quickjs-delivery-shared.js';
@@ -192,6 +194,13 @@ import {
   type CapturedLogPosition,
   positionCoveringHeap,
 } from './snapshot-position.js';
+import type {
+  PreloadedQuickJSSnapshot,
+  ProbedQuickJSSnapshot,
+} from './snapshot-tail.js';
+
+export { quickjsWasiVersion };
+
 import {
   BatchStartReports,
   type CallerStart,
@@ -563,6 +572,16 @@ async function runQuickJSDelivery(
       /** Whether inline bodies may start ahead of their start. */
       optimistic: boolean;
     };
+    /**
+     * A VM snapshot and its validated tail delta already loaded by `delivery.ts`
+     * setup without reading the prefix of the event log.
+     */
+    preloadedSnapshot?: PreloadedQuickJSSnapshot;
+    /**
+     * Set when `delivery.ts` setup already probed `experimental_snapshots.load`
+     * and fell back to a full load, so this entrypoint does not probe again.
+     */
+    snapshotAlreadyProbed?: ProbedQuickJSSnapshot;
   },
   afterTerminal: InlineBodiesAfterTerminal
 ): Promise<{ timeoutSeconds?: number } | void> {
@@ -573,6 +592,8 @@ async function runQuickJSDelivery(
     preloadedEvents,
     preloadedEventsComplete,
     preloadedCursor,
+    preloadedSnapshot,
+    snapshotAlreadyProbed,
     runInput,
     parentSpan,
     maxEventsLimit,
@@ -851,8 +872,12 @@ async function runQuickJSDelivery(
   // engine). A bare symmetric key cannot open those and would wedge the run
   // right after hook_received. The node:vm engine resolves the same full
   // capability via memoizeEncryptionKey.
-  const rawKey = await world.getEncryptionKeyForRun?.(workflowRun);
-  const encryptionKey = rawKey ? await deriveRunPayloadKeys(rawKey) : undefined;
+  const encryptionKey = preloadedSnapshot
+    ? preloadedSnapshot.encryptionKey
+    : await (async () => {
+        const rawKey = await world.getEncryptionKeyForRun?.(workflowRun);
+        return rawKey ? await deriveRunPayloadKeys(rawKey) : undefined;
+      })();
 
   // VM-memory snapshotting policy for this run. 0 = disabled (pure
   // replay). Enabled by default (DEFAULT_QUICKJS_SNAPSHOT_THRESHOLD);
@@ -910,14 +935,18 @@ async function runQuickJSDelivery(
   let existingSnapshot: {
     data: Uint8Array;
     metadata: SnapshotMetadata;
-  } | null = null;
+  } | null = preloadedSnapshot
+    ? { data: preloadedSnapshot.data, metadata: preloadedSnapshot.metadata }
+    : null;
   // Why a stored snapshot was not restored, for the invocation span.
-  let snapshotFallbackReason: string | undefined;
+  let snapshotFallbackReason: string | undefined =
+    snapshotAlreadyProbed?.fallbackReason;
   // Whether a snapshot for this run may exist in storage: one was found
   // (usable or not) or this invocation saves one. The terminal paths delete
   // whenever this is set, or the log has reached the threshold (see
   // scheduleSnapshotDelete).
-  let snapshotStored = false;
+  let snapshotStored =
+    preloadedSnapshot !== undefined || snapshotAlreadyProbed?.stored === true;
   const snapshotLoadStart = tick();
   // A complete preloaded log shorter than the threshold, or this process
   // having just seen the run below it, means no snapshot can exist yet
@@ -927,6 +956,8 @@ async function runQuickJSDelivery(
     Array.isArray(preloadedEvents) &&
     preloadedEvents.length < snapshotThreshold;
   if (
+    !preloadedSnapshot &&
+    !snapshotAlreadyProbed &&
     snapshotsStorage &&
     snapshotThreshold > 0 &&
     !turbo &&
@@ -1001,24 +1032,19 @@ async function runQuickJSDelivery(
       );
     }
   }
-  const snapshotRestoreMs = Math.round(tick() - snapshotLoadStart);
   wfdiag('snapshot_load', {
     threshold: snapshotThreshold,
     restored: !!existingSnapshot,
+    tailLoaded: preloadedSnapshot !== undefined,
     eventsCursor: existingSnapshot?.metadata.eventsCursor ?? null,
   });
 
-  // Load the event log. With a restored snapshot only the delta after
-  // its cursor is needed — preloads (which are full logs without a
-  // cursor) are ignored on that path. Otherwise load the FULL log — on
-  // first invocation the preloaded events from the run_started response
-  // are the complete log and save the events.list round-trips; a
-  // caller-attested complete preload (lazy hook fast path) is trusted
-  // the same way. Preload is used even with snapshotting enabled: without
-  // a preload cursor, a qualifying suspension before the first listing
-  // skips its snapshot save (a save needs an exact log position) and a
-  // later one snapshots normally. Short-lived runs keep the zero-overhead
-  // fast path either way.
+  // Load the event log. When setup already loaded a usable snapshot and its
+  // validated tail delta (`preloadedSnapshot`), use that directly without
+  // re-listing. When a snapshot was loaded here and a complete top-of-log
+  // preload was already handed in, slice the delta out of the preload when its
+  // slot ids prove alignment; otherwise list from the snapshot's cursor.
+  // Without a snapshot, use a complete preload or list the full log.
   let events: Event[];
   let eventsFetchedPages = 0;
   // Where a restored snapshot's log position ends: the read below starts
@@ -1030,50 +1056,98 @@ async function runQuickJSDelivery(
   // one the caller read the preload to. Seeds the incremental reads and the
   // inline-delta requests that follow.
   let loadedCursor: string | null = null;
-  const usePreloaded =
-    !existingSnapshot &&
-    // Turbo: the log holds only the run's creation, and nothing was loaded.
-    (turbo !== undefined ||
-      (preloadedEventsComplete === true &&
-        Array.isArray(preloadedEvents) &&
-        preloadedEvents.length > 0) ||
-      isFirstInvocation(preloadedEvents));
-  if (usePreloaded) {
-    events = preloadedEvents ?? [];
-    loadedCursor = preloadedCursor ?? null;
+  let usePreloaded = false;
+  let preloadedTailPosition: number | undefined;
+  let preloadedEffectiveRestoredCount: number | undefined;
+  if (preloadedSnapshot) {
+    events = preloadedSnapshot.deltaEvents;
+    loadedCursor = preloadedSnapshot.deltaCursor;
+    loadedCovered = preloadedSnapshot.deltaCovered;
+    eventsFetchedPages = preloadedSnapshot.deltaPages;
+    preloadedTailPosition = preloadedSnapshot.tailPosition;
+    preloadedEffectiveRestoredCount =
+      preloadedSnapshot.effectiveRestoredEventCount;
   } else {
-    let read = await listRunLogFrom(
-      world,
-      runId,
-      snapshotCursor,
-      SPEC_VERSION_SINGLE_ORCHESTRATOR
-    );
-    eventsFetchedPages += read.pages;
-    if (existingSnapshot && markReachesBelowFirst(read.events)) {
-      // An event above the snapshot's cursor was consumed before one the
-      // snapshot's heap already holds (see `markReachesBelowFirst`): the
-      // heap is not a prefix of the run's consumption order. Replay the
-      // whole log instead. `snapshotStored` stays set, so the terminal
-      // paths still delete the snapshot.
-      runtimeLogger.info(
-        'QuickJS runtime: a later write is ordered before the snapshot cursor, falling back to full replay',
-        { workflowRunId: runId, eventsCursor: snapshotCursor }
-      );
-      wfdiag('snapshot_mark_below_cursor', { eventsCursor: snapshotCursor });
-      snapshotFallbackReason = 'mark_below_cursor';
-      existingSnapshot = null;
-      read = await listRunLogFrom(
-        world,
-        runId,
-        null,
-        SPEC_VERSION_SINGLE_ORCHESTRATOR
-      );
-      eventsFetchedPages += read.pages;
+    const slicedDelta =
+      existingSnapshot &&
+      preloadedEventsComplete === true &&
+      Array.isArray(preloadedEvents) &&
+      preloadedCursor !== undefined
+        ? sliceSnapshotDelta(
+            preloadedEvents,
+            existingSnapshot.metadata.eventCount
+          )
+        : undefined;
+    if (existingSnapshot && slicedDelta !== undefined) {
+      if (markReachesBelowFirst(slicedDelta)) {
+        runtimeLogger.info(
+          'QuickJS runtime: a later write is ordered before the snapshot cursor, falling back to full replay',
+          { workflowRunId: runId, eventsCursor: snapshotCursor }
+        );
+        wfdiag('snapshot_mark_below_cursor', { eventsCursor: snapshotCursor });
+        snapshotFallbackReason = 'mark_below_cursor';
+        existingSnapshot = null;
+        usePreloaded = true;
+        events = preloadedEvents ?? [];
+        loadedCursor = preloadedCursor ?? null;
+        loadedCovered = preloadedCursor !== null;
+      } else {
+        events = slicedDelta;
+        loadedCursor = preloadedCursor ?? null;
+        loadedCovered = preloadedCursor !== null;
+      }
+    } else {
+      usePreloaded =
+        !existingSnapshot &&
+        // Turbo: the log holds only the run's creation, and nothing was loaded.
+        (turbo !== undefined ||
+          (preloadedEventsComplete === true &&
+            Array.isArray(preloadedEvents) &&
+            preloadedEvents.length > 0) ||
+          isFirstInvocation(preloadedEvents));
+      if (usePreloaded) {
+        events = preloadedEvents ?? [];
+        loadedCursor = preloadedCursor ?? null;
+      } else {
+        let read = await listRunLogFrom(
+          world,
+          runId,
+          snapshotCursor,
+          SPEC_VERSION_SINGLE_ORCHESTRATOR
+        );
+        eventsFetchedPages += read.pages;
+        if (existingSnapshot && markReachesBelowFirst(read.events)) {
+          // An event above the snapshot's cursor was consumed before one the
+          // snapshot's heap already holds (see `markReachesBelowFirst`): the
+          // heap is not a prefix of the run's consumption order. Replay the
+          // whole log instead. `snapshotStored` stays set, so the terminal
+          // paths still delete the snapshot.
+          runtimeLogger.info(
+            'QuickJS runtime: a later write is ordered before the snapshot cursor, falling back to full replay',
+            { workflowRunId: runId, eventsCursor: snapshotCursor }
+          );
+          wfdiag('snapshot_mark_below_cursor', {
+            eventsCursor: snapshotCursor,
+          });
+          snapshotFallbackReason = 'mark_below_cursor';
+          existingSnapshot = null;
+          read = await listRunLogFrom(
+            world,
+            runId,
+            null,
+            SPEC_VERSION_SINGLE_ORCHESTRATOR
+          );
+          eventsFetchedPages += read.pages;
+        }
+        events = read.events;
+        loadedCursor = read.cursor;
+        loadedCovered = read.covered;
+      }
     }
-    events = read.events;
-    loadedCursor = read.cursor;
-    loadedCovered = read.covered;
   }
+  const snapshotLoadMs = preloadedSnapshot
+    ? preloadedSnapshot.loadMs
+    : Math.round(tick() - snapshotLoadStart);
 
   // This invocation's view of the log, and the queue of events a World has
   // handed back on a write that the VM has not been given yet. Every write
@@ -1092,10 +1166,17 @@ async function runQuickJSDelivery(
   // the top of the log).
   const loadedPosition = !loadedCovered
     ? undefined
-    : usePreloaded
-      ? events.length
-      : (existingSnapshot?.metadata.eventCount ?? 0) + events.length;
-  const logView = new QuickJSLogView(events, loadedCursor, loadedPosition);
+    : preloadedTailPosition !== undefined
+      ? preloadedTailPosition
+      : usePreloaded
+        ? events.length
+        : (existingSnapshot?.metadata.eventCount ?? 0) + events.length;
+  const logView = new QuickJSLogView(
+    events,
+    loadedCursor,
+    loadedPosition,
+    events.length === 0 ? preloadedEffectiveRestoredCount : undefined
+  );
   /**
    * Checks the events a World handed back on a write before they are
    * absorbed. Run-ahead sets it once its state exists (see
@@ -1314,7 +1395,10 @@ async function runQuickJSDelivery(
   // World exempts (a persisted positive snapshot threshold) has no finite
   // ceiling unless `WORKFLOW_MAX_EVENTS_OVERRIDE` sets one. A noop-free
   // count would need a new snapshot metadata field.
-  let restoredEventCount = existingSnapshot?.metadata.eventCount ?? 0;
+  let restoredEventCount =
+    preloadedEffectiveRestoredCount ??
+    existingSnapshot?.metadata.eventCount ??
+    0;
   const workflowEventCount = events.filter(
     (event) => !isSealedNoopEvent(event)
   ).length;
@@ -1567,6 +1651,8 @@ async function runQuickJSDelivery(
   // dropped above, and one that arrives later restarts the delivery
   // (`checkFedOrder`).
   let session: Awaited<ReturnType<typeof startQuickJSWorkflow>>;
+  let vmRestoreAndReplayMs = 0;
+  const vmRestoreStart = tick();
   try {
     session = await startQuickJSWorkflow({
       // Pass the STRIPPED bundle to the VM so the inline source map
@@ -1583,6 +1669,7 @@ async function runQuickJSDelivery(
       port,
       runInput,
     });
+    vmRestoreAndReplayMs = tick() - vmRestoreStart;
   } catch (err) {
     if (!existingSnapshot) throw err;
     // Snapshot restore failed (corrupt bytes, incompatible quickjs-wasi
@@ -1611,9 +1698,7 @@ async function runQuickJSDelivery(
     );
     eventsFetchedPages += read.pages;
     events = read.events;
-    logView.markFed(events);
-    if (read.covered) logView.setPosition(read.cursor, events.length);
-    else logView.advanceCursor(read.cursor);
+    logView.resetForFullReplay(events, read.cursor, read.covered);
     session = await startQuickJSWorkflow({
       workflowCode: workflowCodeForVM,
       workflowId,
@@ -1626,12 +1711,15 @@ async function runQuickJSDelivery(
     });
   }
   let result = session.result;
+  const snapshotRestoreMs = Math.round(snapshotLoadMs + vmRestoreAndReplayMs);
 
   if (existingSnapshot) {
     runtimeLogger.info('QuickJS runtime: restored VM snapshot', {
       workflowRunId: runId,
       deltaEvents: events.length,
+      loadMs: snapshotLoadMs,
       restoreMs: snapshotRestoreMs,
+      tailLoaded: preloadedSnapshot !== undefined,
     });
   }
   if (snapshotThreshold > 0) {
@@ -1640,7 +1728,11 @@ async function runQuickJSDelivery(
       ...(existingSnapshot
         ? {
             ...Attribute.QuickJSSnapshotDeltaEvents(events.length),
+            ...Attribute.QuickJSSnapshotLoadMs(snapshotLoadMs),
             ...Attribute.QuickJSSnapshotRestoreMs(snapshotRestoreMs),
+            ...Attribute.QuickJSSnapshotTailLoad(
+              preloadedSnapshot !== undefined
+            ),
           }
         : {}),
       ...(snapshotFallbackReason
@@ -2756,6 +2848,56 @@ async function runQuickJSDelivery(
    * `step_started` count + 1). Read from the delivery's full log, since a
    * restored snapshot's log holds only the suffix after it.
    */
+  // When restoring a VM snapshot from a tail load (no full preload), an open
+  // step created before the snapshot cursor is absent from `events`. Hydrate
+  // only those open steps on demand via `listByCorrelationId` (O(1) per open
+  // step rather than O(history)) so `logStepStates`, `stepInputFromLog` and
+  // `stepResends` still see them.
+  const preSnapshotStepEvents = new Map<string, Event>();
+  const lookedUpPreSnapshotSteps = new Set<string>();
+  const hydratePreSnapshotSteps = async (
+    pendingOperations: readonly PendingOperation[]
+  ): Promise<void> => {
+    if (
+      !existingSnapshot ||
+      params.preloadedEventsComplete === true ||
+      typeof world.events.listByCorrelationId !== 'function'
+    ) {
+      return;
+    }
+    const missing: string[] = [];
+    for (const op of pendingOperations) {
+      if (op.type !== 'step' || !op.hasCreatedEvent) continue;
+      if (executedStepIds.has(op.correlationId)) continue;
+      if (queuedStepIds.has(op.correlationId)) continue;
+      if (loggedSteps?.has(op.correlationId)) continue;
+      if (lookedUpPreSnapshotSteps.has(op.correlationId)) continue;
+      lookedUpPreSnapshotSteps.add(op.correlationId);
+      missing.push(op.correlationId);
+    }
+    if (missing.length === 0) return;
+    await Promise.all(
+      missing.map(async (correlationId) => {
+        let cursor: string | undefined;
+        let hasMore = true;
+        while (hasMore) {
+          const page = await world.events.listByCorrelationId({
+            runId,
+            correlationId,
+            pagination: { sortOrder: 'asc', cursor },
+            resolveData: 'all',
+          });
+          for (const e of page.data) {
+            if (e.eventId) preSnapshotStepEvents.set(e.eventId, e);
+          }
+          hasMore =
+            page.hasMore && page.cursor != null && page.cursor !== cursor;
+          cursor = page.cursor ?? undefined;
+        }
+      })
+    );
+    loggedSteps = logStepStates();
+  };
   const fullLog = (): Event[] => {
     const byId = new Map<string, Event>();
     for (const e of params.preloadedEventsComplete
@@ -2763,6 +2905,7 @@ async function runQuickJSDelivery(
       : []) {
       byId.set(e.eventId, e);
     }
+    for (const e of preSnapshotStepEvents.values()) byId.set(e.eventId, e);
     for (const e of events) byId.set(e.eventId, e);
     return [...byId.values()].sort((a, b) =>
       a.eventId < b.eventId ? -1 : a.eventId > b.eventId ? 1 : 0
@@ -2776,6 +2919,7 @@ async function runQuickJSDelivery(
   ): Promise<SerializedData> => {
     const created =
       events.find((e) => e.eventId === state.createdEventId) ??
+      preSnapshotStepEvents.get(state.createdEventId) ??
       params.preloadedEvents?.find((e) => e.eventId === state.createdEventId);
     // The creation is a `step_created`, or the first `step_started` of a
     // step created inline.
@@ -3503,6 +3647,7 @@ async function runQuickJSDelivery(
       // slots. A placeholder-input step (its arguments refused to serialize)
       // is among them: the executor fails it from the placeholder.
       loggedSteps ??= logStepStates();
+      await hydratePreSnapshotSteps(pendingOperations);
       const resumedInline = pendingOperations.flatMap(
         (op): { step: PendingStep; state: LogStepState }[] => {
           if (op.type !== 'step' || !op.hasCreatedEvent) return [];
@@ -3851,7 +3996,8 @@ async function runQuickJSDelivery(
       // a step's `step_created` and its send) are sent again by a delivery
       // that is not its message's first, once per invocation and in
       // batches, under each step's stable key (see `stepsToReenqueue`).
-      const reenqueue = stepResends(events);
+      const resendSource = preSnapshotStepEvents.size > 0 ? fullLog() : events;
+      const reenqueue = stepResends(resendSource);
       const resend: {
         step: PendingStep;
         stepAttempt?: number;
@@ -3867,7 +4013,7 @@ async function runQuickJSDelivery(
         queuedStepIds.add(step.correlationId);
         params.onStepResent?.(step.correlationId);
         starts ??= new Map(
-          analyzeLogSteps(events).map((logStep) => [
+          analyzeLogSteps(resendSource).map((logStep) => [
             logStep.correlationId,
             logStep.starts,
           ])
@@ -3876,7 +4022,7 @@ async function runQuickJSDelivery(
         // A step that started carries its next attempt, so its handler reads
         // the log before it runs the body.
         // A re-send carries the creation's time, not its own.
-        const created = events.find(
+        const created = resendSource.find(
           (event) =>
             event.correlationId === step.correlationId &&
             event.eventType === 'step_created'
@@ -4095,6 +4241,7 @@ async function runQuickJSDelivery(
           // and make the skip visible. Latch so later suspensions of
           // this run skip the capture itself.
           latchOversizedSnapshotRun(runId);
+          if (!existingSnapshot) forgetRunAtSnapshotThreshold(runId);
           runtimeLogger.warn(
             'QuickJS runtime: snapshot exceeds the size ceiling, skipping persist for the rest of this run',
             {
@@ -4231,6 +4378,8 @@ async function runQuickJSDelivery(
   // Runs that end with no invocation observing it (cancelled externally)
   // are left to the World: storage-side retention is the backstop there.
   const scheduleSnapshotDelete = (): void => {
+    forgetRunAtSnapshotThreshold(runId);
+    runsBelowSnapshotThreshold.delete(runId);
     if (!snapshotsStorage) return;
     const mayExist =
       snapshotStored ||

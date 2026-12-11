@@ -641,7 +641,7 @@ export function assertEventPaginationProgress(
   }
 }
 
-function shouldRetryWithoutEventCursor(
+export function shouldRetryWithoutEventCursor(
   error: unknown,
   cursor: string | null,
   alreadyRetried: boolean
