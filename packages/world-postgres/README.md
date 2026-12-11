@@ -16,6 +16,12 @@ An embedded worker and workflow system backed by PostgreSQL for multi-host self-
 > implementation and adapting it to your persistence, network stack, scale and
 > security requirements.
 
+To deploy it, follow the quickstart and the production walkthrough in the
+[Postgres World docs](https://workflow-sdk.dev/worlds/postgres#deploying-to-production).
+They cover topology, database requirements, migrations, run pinning, route
+restrictions, crash recovery, retention, encryption and observability, in that
+order. This README is the package reference.
+
 ## Security
 
 The Postgres World does **not** automatically authenticate the requests that

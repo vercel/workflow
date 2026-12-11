@@ -101,7 +101,9 @@ The command is idempotent, so you can run it on every deploy.
 
 The Postgres World runs a background worker that pulls jobs from graphile-worker, so your app has to start it once when the server boots:
 
-<TabsWithChildren tabs={["Next.js","SvelteKit","Nitro"]}>
+Express, Hono, Fastify, Vite and TanStack Start apps set up with the [getting-started guides](/docs/getting-started) run on Nitro, so use the Nitro tab. With Vite and TanStack Start, list the plugin under `nitro.plugins` in `vite.config.ts`.
+
+<TabsWithChildren tabs={["Next.js","SvelteKit","Nitro","Nuxt","Astro"]}>
 
 <TabContent order={1}>
 
@@ -174,6 +176,42 @@ Learn more about [Nitro Plugins](https://v3.nitro.build/docs/plugins).
 
 </TabContent>
 
+<TabContent order={4}>
+
+Create a server plugin:
+
+{/*@skip-typecheck: defineNitroPlugin is a Nuxt auto-import*/}
+
+```ts title="server/plugins/start-pg-world.ts" lineNumbers
+export default defineNitroPlugin(async () => {
+  const { getWorld } = await import("workflow/runtime");
+  const world = await getWorld();
+  await world.start?.();
+});
+```
+
+Nuxt registers every file in `server/plugins` automatically.
+
+</TabContent>
+
+<TabContent order={5}>
+
+Astro has no server startup hook, so start the World in a script that then loads the built server:
+
+{/*@skip-typecheck: imports the Astro build output*/}
+
+```js title="scripts/start.mjs" lineNumbers
+const { getWorld } = await import("workflow/runtime");
+const world = await getWorld();
+await world.start?.();
+
+await import("../dist/server/entry.mjs");
+```
+
+Run it in place of the server entry, for example with `"start": "node scripts/start.mjs"` in `package.json`. This needs the [Node.js adapter](https://docs.astro.build/en/guides/integrations-guide/node/) in `standalone` mode.
+
+</TabContent>
+
 </TabsWithChildren>
 
 <Callout type="info">
@@ -205,20 +243,109 @@ npx workflow web --backend @workflow/world-postgres
 
 ## Deploying to production
 
-The Postgres World needs a long-lived process to run its worker, so it does not work on serverless platforms. Deploy your application to any cloud that supports long-running servers:
+The Postgres World needs a long-lived process to run its worker, so it does not work on serverless platforms. Deploy your application to any cloud that supports long-running servers, such as Docker containers, Kubernetes clusters, virtual machines, or platform-as-a-service (PaaS) providers like Railway, Render, and Fly.io.
 
-- Docker containers
-- Kubernetes clusters
-- Virtual machines
-- Platform-as-a-service (PaaS) providers, such as Railway, Render, and Fly.io
+Work through these steps in order before you go live. Each one names what to watch out for and links to the reference for the details.
 
-Before you go live, make sure that:
+<Steps>
 
-- The app can reach your PostgreSQL database, and `WORKFLOW_TARGET_WORLD` and `WORKFLOW_POSTGRES_URL` are set in its runtime environment
-- `bootstrap` runs on every deploy, for example as a post-deployment lifecycle script (see [Upgrading](#upgrading))
-- `start()` is called on server initialization
-- `/.well-known/workflow/v1/flow` is restricted so untrusted clients cannot reach it (see [Security](#security))
-- If more than one process shares the database, you have set [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](#workflow_postgres_job_lock_stale_seconds) to the same value on every process, so another process picks up the jobs of one that dies
+<Step>
+
+### Choose how processes share the work
+
+Every process that calls `start()` runs workers. A worker claims a job from PostgreSQL and delivers it over HTTP to the flow route of **its own process**, so each worker process must also run your app's server. Pick one of these layouts:
+
+- **One kind of process.** Every instance serves your routes and runs workers. This is the simplest layout, and the right one to start with.
+- **Senders and workers.** Instances with [`WORKFLOW_POSTGRES_SKIP_WORKERS=1`](#workflow_postgres_skip_workers) start runs, resume hooks and read runs, but execute nothing. Separate worker instances, with the same database and job prefix, execute everything. Use it to keep step execution near the database, or to scale the two independently.
+- **Kubernetes.** The [Helm chart](#kubernetes) runs one worker Deployment per release, and handles the next steps for you.
+
+Watch out: the worker finds its own server at [`WORKFLOW_LOCAL_BASE_URL`](/docs/configuration/worlds#baseurl), then `http://localhost:$PORT`, then a port it detects. If your server doesn't listen on `PORT`, or sits behind a base path, set `WORKFLOW_LOCAL_BASE_URL` to the URL the worker should call.
+
+</Step>
+
+<Step>
+
+### Prepare the database
+
+- **PostgreSQL 12 or later.** Graphile Worker refuses to migrate an older server.
+- **Privileges.** `bootstrap` creates two schemas, `workflow` for the World's tables and `graphile_worker` for its job queue, so the first run needs `CREATE` on the database. `start()` also applies Graphile Worker's migrations, so the app needs the same access to `graphile_worker`. The simplest setup runs `bootstrap` and the app as one role that owns both schemas.
+- **Connections.** Each process opens up to [`WORKFLOW_POSTGRES_MAX_POOL_SIZE`](#workflow_postgres_max_pool_size) pooled connections, plus up to three dedicated `LISTEN` connections (for streams, run status and live run events), each opened on first use. Keep the number of processes times that total below the server's `max_connections`, with room for `bootstrap`, the CLI and the web UI.
+
+</Step>
+
+<Step>
+
+### Run migrations on every deploy
+
+Run `bootstrap` before the new version starts handling workflows, for example as a release command or an init container. It is idempotent, and safe to run from several instances at once.
+
+Watch out: when you upgrade from an earlier release, read [Upgrading](#upgrading) first. A few migrations need the previous version's workers stopped, or rule out rolling back.
+
+</Step>
+
+<Step>
+
+### Decide which code finishes in-flight runs
+
+By default, every process with the same job prefix claims every run. A deploy therefore continues runs started on the previous version with the new code, which replays each run's history from the start. A change to a workflow function that alters the order of its steps, sleeps or hooks makes those runs fail with a [replay divergence](/docs/errors/replay-divergence).
+
+To avoid that, set [`WORKFLOW_POSTGRES_DEPLOYMENT_ID`](#workflow_postgres_deployment_id) to a value that names one build, such as an image tag or commit SHA. Each build then claims only the runs it started, the way the [Vercel World](/worlds/vercel) pins runs to deployments.
+
+Watch out: a pinned build's runs only progress while a process of that build is running, so keep at least one of its workers until its runs finish. The [Helm chart](#kubernetes) automates this. Runs started before you turn pinning on need a process without a deployment ID to finish them. See [Versioning](/docs/foundations/versioning) for how pinned runs behave.
+
+</Step>
+
+<Step>
+
+### Restrict the workflow routes
+
+`/.well-known/workflow/v1/flow` accepts any well-formed request, and the World does not authenticate it. Block it at your ingress, reverse proxy or firewall, which costs nothing in the single-process layout, because workers deliver over loopback. See [Security](#security) before the app is reachable by untrusted clients.
+
+</Step>
+
+<Step>
+
+### Set up crash recovery and shutdown
+
+When more than one process shares the database, set [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](#workflow_postgres_job_lock_stale_seconds) to `30` on every process, so that another process picks up the jobs of one that dies within about 45 seconds.
+
+Watch out: set it only once every process runs a version that supports it, and use the same value everywhere.
+
+On `SIGTERM`, Graphile Worker stops claiming jobs, gives running deliveries a few seconds to finish, and then aborts them. An aborted delivery is redelivered while its job has attempts left, so write steps to tolerate running more than once (see [Idempotency](/docs/foundations/idempotency)). If your app already coordinates shutdown, see [Application-managed shutdown](#application-managed-shutdown).
+
+</Step>
+
+<Step>
+
+### Turn on retention
+
+The World keeps every run forever by default, so the database grows with every run. Set [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](#workflow_postgres_data_retention_days) to delete finished runs' inputs, outputs and stream contents, and [`WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`](#workflow_postgres_metadata_retention_days) to delete finished runs entirely.
+
+Watch out: the first sweep deletes every finished run already past the limit. On a large existing table, build the retention indexes first, as [Retention](#retention) describes.
+
+</Step>
+
+<Step>
+
+### Encrypt run data
+
+Without encryption keys, workflow inputs, outputs, hook payloads and stream chunks are stored readable in the database and its backups. See [Encrypting Postgres World data](/worlds/postgres-encryption).
+
+Watch out: every process that reads runs needs the same key list, including the CLI and the web UI.
+
+</Step>
+
+<Step>
+
+### Set up observability
+
+The [CLI](#observability) and the [web UI](/worlds/self-hosted-web-ui#postgres-world-and-kubernetes) build their World from the environment. Give them the same `WORKFLOW_POSTGRES_URL`, `WORKFLOW_POSTGRES_JOB_PREFIX` and encryption keys as the app, or they create runs that no worker claims and can't decrypt the ones they read.
+
+Watch out: the web UI can cancel, re-run and resume every run. It serves only loopback clients until you configure its authentication.
+
+</Step>
+
+</Steps>
 
 ### Kubernetes
 
@@ -520,23 +647,15 @@ A positive value holds the first chunk up to that long to collect a group, tradi
 
 Run `bootstrap` again whenever you upgrade `@workflow/world-postgres`: a release can add migrations that the upgraded World needs before it handles workflows. Upgrade `workflow` alongside it so both stay on the same release cycle.
 
-<Callout type="warn">
-Migration 0027 converts every timestamp column to `timestamp with time zone`.
-On a server whose time zone is UTC (the default on most hosted providers) it
-only changes the catalog and rebuilds one small index, and the upgrade order
-does not matter. On a server in another time zone it also rewrites each
-`created_at` value from local time to the instant it recorded, about one
-rewrite of each table, holding the tables' locks until it finishes. There, stop
-the previous version's workers, run `bootstrap`, then start the upgraded app:
-older versions read the converted columns shifted by the server's UTC offset,
-so you cannot roll back past this migration either. If your app's connection
-pool set a session time zone other than the server's, pass it to the migration
-with `?options=-c%20workflow.legacy_timezone%3DEurope%2FBerlin` in the
-connection string, or with `ALTER DATABASE ... SET workflow.legacy_timezone =
-'Europe/Berlin'` where your pooler drops startup `options`. The migration waits
-at most 10 seconds for its locks; if a long transaction holds them,
-`bootstrap` fails and can be run again.
-</Callout>
+A database created on the current release needs nothing else. When you upgrade an existing database, two migrations need care: [migration 0027](#timestamp-time-zones) on a server outside UTC, and [migration 0028](#start-hooks) before you use start Hooks.
+
+### Timestamp time zones
+
+Migration 0027 converts every timestamp column to `timestamp with time zone`. On a server whose time zone is UTC (the default on most hosted providers) it only changes the catalog and rebuilds one small index, and the upgrade order does not matter.
+
+On a server in another time zone it also rewrites each `created_at` value from local time to the instant it recorded, about one rewrite of each table, holding the tables' locks until it finishes. There, stop the previous version's workers, run `bootstrap`, then start the upgraded app: older versions read the converted columns shifted by the server's UTC offset, so you cannot roll back past this migration either.
+
+If your app's connection pool set a session time zone other than the server's, pass it to the migration with `?options=-c%20workflow.legacy_timezone%3DEurope%2FBerlin` in the connection string, or with `ALTER DATABASE ... SET workflow.legacy_timezone = 'Europe/Berlin'` where your pooler drops startup `options`. The migration waits at most 10 seconds for its locks; if a long transaction holds them, `bootstrap` fails and can be run again.
 
 ### Start Hooks
 
