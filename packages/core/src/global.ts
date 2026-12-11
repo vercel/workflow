@@ -52,6 +52,12 @@ export interface HookInvocationQueueItem {
   /** Whether the workflow is awaiting `hook.getConflict()` for this hook */
   hasConflictAwaiter?: boolean;
   disposed?: boolean;
+  /**
+   * `hook.close()` was called and the workflow is waiting for the rest of the
+   * backlog. Only this hook's `hook_disposed` can end that wait, so the
+   * suspension that writes it continues the workflow over it.
+   */
+  hasCloseAwaiter?: boolean;
   isWebhook?: boolean;
   isSystem?: boolean;
   abortRequested?: boolean;

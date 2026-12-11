@@ -236,6 +236,11 @@ export interface PendingHookDispose {
    */
   token?: string;
   hasCreatedEvent: boolean;
+  /**
+   * Set by `hook.close()`'s awaiter: it waits for this disposal and nothing
+   * else, so the entrypoint continues the workflow once it is written.
+   */
+  hasCloseAwaiter?: boolean;
 }
 
 export type PendingOperation =
@@ -898,6 +903,14 @@ globalThis.__resolveMinRetention = function(options) {
     name: a === undefined && b !== undefined ? "experimental_minRetention" : "minRetention",
   };
 };
+// The error \`await hook\` rejects with once a closed hook has delivered
+// every payload received before its disposal. Same text as
+// createHookClosedError in workflow/hook.ts.
+globalThis.__hookClosedError = function(token) {
+  var error = new Error('Hook "' + token + '" was closed and every payload received before the close has been delivered');
+  error.name = "HookClosedError";
+  return error;
+};
 // Hook correlation ids are minted from the run's ULID sequence, skipping the
 // one id a run must never mint: its start Hook's (see __startHook). A redraw is
 // a pure function of the sequence, so every replay makes it. Mirrors
@@ -1043,7 +1056,13 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
     forceClaimed: bindsStartHook ? (globalThis.__startHookForceClaimed || null) : null,
     force: options.experimental_force === true,
     getConflictResolvers: [],
+    // Set by close(); see workflow/hook.ts. The host sets disposedSeen once
+    // this hook's own hook_disposed is processed: every payload received
+    // before it is buffered by then, so a drained closed hook ends there.
+    closed: false,
+    disposedSeen: false,
   };
+  var disposeOp = null;
 
   // Each await creates a new promise for the next payload.
   // The correlationId stays the same — the resolver is replaced each time.
@@ -1061,14 +1080,19 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
     if (hookState.forceClaimed) {
       return Promise.reject(hookState.forceClaimed);
     }
+    if (hookState.closed) {
+      if (hookState.disposedSeen) {
+        return Promise.reject(globalThis.__hookClosedError(token));
+      }
+      if (disposeOp) disposeOp.hasCloseAwaiter = true;
+    }
     return new Promise(function(resolve, reject) {
       globalThis.__resolvers[correlationId] = { resolve: resolve, reject: reject };
     });
   }
 
-  function disposeHook() {
-    if (isDisposed) return;
-    isDisposed = true;
+  // Queues this hook's hook_disposed write. Shared by dispose() and close().
+  function pushDisposeOp() {
     // A conflicted hook was never created (the world rejected its claim
     // — the token belongs to another run), so there is no entity to
     // dispose. Mirrors the node:vm engine, where hook_conflict removes
@@ -1082,13 +1106,35 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
       // token is carried so the entrypoint can order same-token hook
       // operations sequentially (a dispose must release the token before
       // a later same-token hook's creation is validated).
-      globalThis.__pushPending({
+      disposeOp = {
         type: "hook_dispose",
         correlationId: correlationId,
         token: token,
         hasCreatedEvent: false,
-      });
+      };
+      globalThis.__pushPending(disposeOp);
     }
+  }
+
+  // close(): stop accepting like dispose(), but keep delivering the payloads
+  // received before the disposal. Mirrors workflow/hook.ts.
+  function closeHook() {
+    if (isDisposed || hookState.closed) return;
+    hookState.closed = true;
+    pushDisposeOp();
+    // An awaiter from before the close now waits for the disposal too.
+    if (disposeOp && globalThis.__resolvers[correlationId]) disposeOp.hasCloseAwaiter = true;
+    var buf = globalThis.__hookPayloadBuffer[correlationId];
+    if (hookState.disposedSeen && globalThis.__resolvers[correlationId] && !(buf && buf.length > 0)) {
+      globalThis.__resolvers[correlationId].reject(globalThis.__hookClosedError(token));
+      delete globalThis.__resolvers[correlationId];
+    }
+  }
+
+  function disposeHook() {
+    if (isDisposed) return;
+    isDisposed = true;
+    if (!hookState.closed) pushDisposeOp();
     // If there's a pending resolver, resolve it with undefined to break the iterator
     if (globalThis.__resolvers[correlationId]) {
       globalThis.__resolvers[correlationId].resolve(undefined);
@@ -1122,6 +1168,7 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
       return createHookPromise().then(onFulfilled, onRejected);
     },
     getConflict: getConflict,
+    close: closeHook,
     dispose: disposeHook,
   };
 
@@ -1146,6 +1193,12 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
           // If disposed while waiting, signal done
           if (isDisposed) return { done: true, value: undefined };
           return { done: false, value: value };
+        }, function(error) {
+          // A closed hook ends once its backlog is drained.
+          if (hookState.closed && error && error.name === "HookClosedError") {
+            return { done: true, value: undefined };
+          }
+          throw error;
         });
       },
       return: function() {
@@ -3643,6 +3696,30 @@ async function processEvents(
         if (claimedBy && typeof claimedBy.runId === 'string') {
           markCreated(vm, cidJs, 'hook_dispose');
         } else {
+          // A closed hook has delivered its backlog once its own disposal is
+          // processed: end the awaiter still waiting. Mirrors hook.ts.
+          const endedClosed = vm.dump(
+            vm.evalCode(
+              `(function(){
+                var cid = ${JSON.stringify(cid)};
+                var state = globalThis.__hooks && globalThis.__hooks[cid];
+                if (!state) return false;
+                state.disposedSeen = true;
+                var buf = globalThis.__hookPayloadBuffer[cid];
+                if (!state.closed || !globalThis.__resolvers[cid] || (buf && buf.length > 0)) return false;
+                globalThis.__resolvers[cid].reject(globalThis.__hookClosedError(state.token));
+                delete globalThis.__resolvers[cid];
+                return true;
+              })()`
+            )
+          );
+          if (endedClosed) {
+            resolved = true;
+            let b: number;
+            do {
+              b = vm.executePendingJobs();
+            } while (b > 0);
+          }
           // This run's own disposal is durable: once the VM's dispose op
           // is matched, nothing can await, create, or conflict the hook
           // again, so release its ops and lifecycle state (an unmatched

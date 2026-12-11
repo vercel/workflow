@@ -277,6 +277,34 @@ hook.dispose(); // Manually release the token
 After disposal, the hook will no longer receive events and the async iterator will stop yielding values.
 </Callout>
 
+### Closing a hook and draining its backlog
+
+A payload can arrive after the workflow's last `await hook` and before the run ends. `resumeHook()` accepts it, but nothing reads it. Call `close()` before returning to stop accepting new payloads and still handle the ones already received:
+
+```typescript lineNumbers
+import { createHook } from "workflow";
+
+export async function inboxWorkflow(channelId: string) {
+  "use workflow";
+
+  const hook = createHook<{ message: string; done?: boolean }>({
+    token: `inbox:${channelId}`
+  });
+
+  const messages: string[] = [];
+  for await (const payload of hook) {
+    messages.push(payload.message);
+    if (payload.done) {
+      hook.close(); // Stop accepting; the loop still yields what already arrived
+    }
+  }
+
+  return messages;
+}
+```
+
+`close()` releases the token like `dispose()`: once the disposal is recorded, `resumeHook()` with the token throws `HookNotFoundError`. Every payload received before that point is still delivered, in order. After `close()`, `for await...of` ends once those payloads are drained, and `await hook` rejects with an error named `HookClosedError`. Call `close()` inside the loop rather than after a `break`: leaving a `for await...of` loop early can dispose the hook, which drops the backlog.
+
 ### Taking over a token from another run
 
 Disposing early only works when the run holding the token cooperates. When the newest run should own a token regardless, such as a redeployed bot that must replace the run still waiting on a channel, pass `experimental_force` and let the runtime perform the handoff:
