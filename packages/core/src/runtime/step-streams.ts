@@ -65,6 +65,16 @@ export async function settleReleasedStepStreams(
 }
 
 /**
+ * Stops counting stream failures as seen by the step body. Call it as soon as
+ * the body returns or throws, before the return value is serialized: a write
+ * or close the body left pending can reject during serialization or during
+ * the stream drain, and the body never handled that failure.
+ */
+export function markStepBodyReturned(states: FlushableStreamState[]): void {
+  for (const state of states) state.stepBodyReturned = true;
+}
+
+/**
  * The step's ops, with each stream completion that rejects with a failure
  * already delivered to the step body excused. Call it only after the body
  * returned normally: the body saw that failure and carried on, so it handled

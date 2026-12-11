@@ -81,6 +81,7 @@ import {
 import {
   excuseHandledStreamFailures,
   isClientDisconnectError,
+  markStepBodyReturned,
   settleReleasedStepStreams,
 } from '../step-streams.js';
 import { isUnserializableStepInputPlaceholder } from '../unserializable-step.js';
@@ -1178,6 +1179,7 @@ export async function executeStep(
         userCodeError = err;
         userCodeFailed = true;
       } finally {
+        markStepBodyReturned(streamStates);
         void recordStepExecutionDuration(
           performance.now() - stepExecutionStartTime,
           stepExecutionStatus

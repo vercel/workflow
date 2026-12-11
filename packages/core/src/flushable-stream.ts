@@ -144,6 +144,12 @@ export interface FlushableStreamState extends PromiseWithResolvers<void> {
    * the step. Any other failure, one the body never saw, still does.
    */
   failuresDeliveredToStep?: Set<unknown>;
+  /**
+   * Set once the step body has returned or thrown. From then on a rejection
+   * reaches only code the body left running, not the body itself, so it is
+   * no longer recorded in `failuresDeliveredToStep`.
+   */
+  stepBodyReturned?: boolean;
   /** Step-end snapshot waiters blocked until their target reaches the sink. */
   frameWaiters: Array<{
     target: number;
@@ -354,8 +360,10 @@ export function trackFlushableWritable<T>(
   const acquireWriter = tracked.getWriter.bind(tracked);
   const deliverToStep = <R>(promise: Promise<R>): Promise<R> =>
     promise.catch((error: unknown) => {
-      state.failuresDeliveredToStep ??= new Set();
-      state.failuresDeliveredToStep.add(error);
+      if (!state.stepBodyReturned) {
+        state.failuresDeliveredToStep ??= new Set();
+        state.failuresDeliveredToStep.add(error);
+      }
       throw error;
     });
   tracked.getWriter = () => {

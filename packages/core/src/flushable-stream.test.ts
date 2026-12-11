@@ -8,6 +8,7 @@ import {
   pollWritableLock,
   trackFlushableWritable,
 } from './flushable-stream.js';
+import { markStepBodyReturned } from './runtime/step-streams.js';
 import { STREAM_DRAIN_SYMBOL } from './symbols.js';
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
@@ -754,5 +755,42 @@ describe('flushablePipe drain barrier (group-commit sinks)', () => {
     expect(isClosed()).toBe(true);
     await expect(state.promise).resolves.toBeUndefined();
     expect(state.pendingOps).toBe(0);
+  });
+});
+
+describe('failures delivered to the step body', () => {
+  async function rejectedWrite(markReturned: boolean) {
+    const state = createFlushableState();
+    state.promise.catch(() => {});
+    const failure = new Error('sink failed');
+    const writable = trackFlushableWritable(
+      new WritableStream<string>({
+        write() {
+          throw failure;
+        },
+      }),
+      state
+    );
+    const writer = writable.getWriter();
+    if (markReturned) markStepBodyReturned([state]);
+    await writer.write('a').catch(() => {});
+    // The failure errors the writable; later writes reject with it directly.
+    const rejection = await writer.write('b').then(
+      () => undefined,
+      (error: unknown) => error
+    );
+    return { state, rejection };
+  }
+
+  it('records a rejection while the step body runs', async () => {
+    const { state, rejection } = await rejectedWrite(false);
+    expect(rejection).toBeDefined();
+    expect(state.failuresDeliveredToStep?.has(rejection)).toBe(true);
+  });
+
+  it('stops recording once the step body has returned', async () => {
+    const { state, rejection } = await rejectedWrite(true);
+    expect(rejection).toBeDefined();
+    expect(state.failuresDeliveredToStep?.size ?? 0).toBe(0);
   });
 });
