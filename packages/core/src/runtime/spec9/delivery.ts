@@ -59,10 +59,6 @@ import type { WorkflowSuspension } from '../../global.js';
 import { runtimeLogger } from '../../logger.js';
 import { getStepFunction } from '../../private.js';
 import { ReplayPayloadCache } from '../../replay-payload-cache.js';
-import {
-  deriveRunPayloadKeys,
-  type RunPayloadKeys,
-} from '../../serialization/encryption.js';
 import { GUEST_CODE_EXECUTION_SAMPLE_LIMIT } from '../../serialization/hardened.js';
 import { dehydrateRunError, type PayloadKey } from '../../serialization.js';
 import { setErrorStack } from '../../set-error-stack.js';
@@ -2127,10 +2123,7 @@ async function runDelivery(
               const loaded = snapshotOutcome.value;
               let fallbackReason: string | undefined;
               const [resolvedKey, quickjsModule] = await Promise.all([
-                (async (): Promise<RunPayloadKeys | undefined> => {
-                  const rawKey = await world.getEncryptionKeyForRun?.(run);
-                  return rawKey ? deriveRunPayloadKeys(rawKey) : undefined;
-                })(),
+                encryptionKey.value,
                 import('./quickjs-entrypoint.js'),
               ]);
               if (!resolvedKey && !isUnencryptedSnapshottingAllowed()) {
@@ -2737,6 +2730,7 @@ async function runDelivery(
           workflowCode: effectiveWorkflowCode,
           workflowName,
           workflowRun,
+          getEncryptionKey: () => encryptionKey.value,
           ...(preloadedSnapshot
             ? { preloadedSnapshot }
             : {
