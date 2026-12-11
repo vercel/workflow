@@ -5,11 +5,17 @@
  * or multiple inline steps run).
  */
 
+import { FatalError } from '@workflow/errors';
 import type { World } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
-import { dehydrateWorkflowArguments } from '../../serialization.js';
+import { deriveRunPayloadKeys } from '../../serialization/encryption.js';
+import {
+  dehydrateWorkflowArguments,
+  hydrateWorkflowReturnValue,
+} from '../../serialization.js';
+import { isEncryptedData } from '../../serialization-format.js';
 import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import {
   ORCHESTRATOR_QUEUE,
@@ -19,15 +25,29 @@ import {
 import { setWorld } from '../world.js';
 
 registerStepFunction('qjs_key_reuse_step', async (n: number) => n + 1);
+registerStepFunction(
+  'qjs_key_reuse_fatal',
+  Object.assign(
+    async () => {
+      throw new FatalError('fatal');
+    },
+    { maxRetries: 0 }
+  )
+);
 
 const MULTI_STEP_WORKFLOW = `
   const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
   const step = useStep("qjs_key_reuse_step");
+  const fatal = useStep("qjs_key_reuse_fatal");
   async function workflow(count) {
     let acc = 0;
     for (let i = 0; i < count; i++) {
       acc = await step(acc);
     }
+    // A failing step dehydrates its error with the same key.
+    try {
+      await fatal();
+    } catch {}
     return acc;
   }${registerWorkflow()}
 `;
@@ -57,6 +77,7 @@ describe('spec 9 QuickJS encryption key reuse', () => {
     const backing = new AppendOnlyWorld();
     const runId = `wrun_key_${Math.random().toString(36).slice(2)}`;
     const getEncryptionKeyForRun = vi.fn(async () => key);
+    const runKeys = key ? await deriveRunPayloadKeys(key) : undefined;
 
     const baseWorld = backing.asWorld();
     const world: World = {
@@ -69,16 +90,7 @@ describe('spec 9 QuickJS encryption key reuse', () => {
       deploymentId: 'dpl_test',
       status: 'pending',
       executionContext: { workflowVm: 'quickjs' },
-      input: await dehydrateWorkflowArguments(
-        [5],
-        runId,
-        key
-          ? await (
-              await import('../../serialization/encryption.js')
-            ).deriveRunPayloadKeys(key)
-          : undefined,
-        []
-      ),
+      input: await dehydrateWorkflowArguments([5], runId, runKeys, []),
       createdAt: new Date(),
       updatedAt: new Date(),
     } as never);
@@ -96,11 +108,30 @@ describe('spec 9 QuickJS encryption key reuse', () => {
     await backing.deliver(start);
 
     expect(getEncryptionKeyForRun).toHaveBeenCalledTimes(1);
-    if (key) {
+    expect(
+      backing.events.filter((e) => e.eventType === 'step_failed')
+    ).toHaveLength(1);
+    if (runKeys) {
+      // Every payload the delivery wrote is still ciphertext.
+      const payloads = backing.events.flatMap((e) => {
+        const data = (e as { eventData?: Record<string, unknown> }).eventData;
+        return ['input', 'result', 'error', 'output'].flatMap((field) =>
+          data?.[field] === undefined ? [] : [data[field]]
+        );
+      });
+      expect(payloads.length).toBeGreaterThan(0);
+      expect(payloads.filter((p) => !isEncryptedData(p))).toEqual([]);
       const completed = backing.events.find(
         (e) => e.eventType === 'run_completed'
-      );
-      expect(completed).toBeDefined();
+      ) as { eventData: { output: Uint8Array } } | undefined;
+      expect(
+        await hydrateWorkflowReturnValue(
+          completed?.eventData.output,
+          runId,
+          runKeys,
+          []
+        )
+      ).toBe(5);
     } else {
       expect(await runResult(backing)).toBe(5);
     }

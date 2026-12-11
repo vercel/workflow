@@ -239,6 +239,12 @@ export interface StepExecutorParams {
   rootRunId?: string;
   stepId: string;
   stepName: string;
+  /**
+   * The run's already-resolved encryption key. The property's presence is
+   * what counts: `encryptionKey: undefined` means the run is unencrypted and
+   * payloads are written in plaintext. Leave the property out to have the
+   * executor resolve the key from the World.
+   */
   encryptionKey?: PayloadKey;
   /**
    * The workflow run's specVersion, used to gate payload compression.
@@ -591,8 +597,13 @@ export async function executeStep(
       ...Attribute.StepAttempt(attempt),
     });
 
-    // Memoized accessor for the per-run encryption key.
-    const getEncryptionKey = memoizeEncryptionKey(world, workflowRunId);
+    // The per-run encryption key. A caller that already resolved it (an
+    // inline step) passes it as `encryptionKey`, `undefined` included for an
+    // unencrypted run; otherwise it is resolved once, on first use.
+    const getEncryptionKey: () => Promise<PayloadKey | undefined> =
+      'encryptionKey' in params
+        ? async () => params.encryptionKey
+        : memoizeEncryptionKey(world, workflowRunId);
 
     const stepFn = getStepFunction(stepName);
     if (!stepFn || typeof stepFn !== 'function') {
@@ -664,10 +675,7 @@ export async function executeStep(
         ...(params.lastStartedAt
           ? { lastStartedAt: params.lastStartedAt }
           : {}),
-        encryptionKey:
-          'encryptionKey' in params
-            ? params.encryptionKey
-            : await getEncryptionKey(),
+        encryptionKey: await getEncryptionKey(),
         runSpecVersion: params.runSpecVersion,
       });
     }
@@ -875,10 +883,7 @@ export async function executeStep(
     params.beforeBody?.();
 
     try {
-      const encryptionKey =
-        'encryptionKey' in params
-          ? params.encryptionKey
-          : await getEncryptionKey();
+      const encryptionKey = await getEncryptionKey();
       let stateContext =
         params.stateContext ?? stateContextForData(params.input);
       const hydratedInput = await trace(
