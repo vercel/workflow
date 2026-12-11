@@ -1804,6 +1804,114 @@ globalThis.__replayHelpers = (function() {
       }
       return globalThis.__markCreated(cid, "rate") ? 2 : 0;
     },
+    // experimental_lock(): settles a lock call on its lock_created,
+    // lock_acquired or lock_failed. dataJson is the event's fields as JSON.
+    // 1 = settled or diverged (drain), plus 2 when its op was marked created.
+    deliverLock: function(cid, type, dataJson, shouldBuffer) {
+      var d = parse(dataJson);
+      var key = d.key;
+      var op = globalThis.__findPending(cid, "lock");
+      if (op && key !== null && op.key !== key) {
+        globalThis.__rateDivergence(type + " for " + cid + " is for lock key " + JSON.stringify(key) + ", but the current call is for " + JSON.stringify(op.key));
+        return 1 | (globalThis.__markCreated(cid, "lock") ? 2 : 0);
+      }
+      if (type === "lock_created") {
+        if (op) {
+          if (d.retryAt !== null) op.retryAt = d.retryAt;
+          op.createdSlot = d.createdSlot;
+        }
+        return globalThis.__markCreated(cid, "lock") ? 2 : 0;
+      }
+      var callKey = key !== null ? key : (op ? op.key : "");
+      var settle;
+      if (type === "lock_acquired") {
+        if (d.fencingToken === null || d.leaseExpiresAt === null) {
+          globalThis.__rateDivergence("lock_acquired for " + cid + " carries no fencing token or lease");
+          return 1 | (globalThis.__markCreated(cid, "lock") ? 2 : 0);
+        }
+        settle = { kind: "resolve_value", value: { fencingToken: d.fencingToken, leaseExpiresAt: d.leaseExpiresAt, acquiredSlot: d.acquiredSlot }, held: true };
+      } else {
+        var reason = d.reason;
+        var err;
+        if (reason === "waitlist_full") {
+          var FullCls = globalThis[Symbol.for('@workflow/errors//LockWaitlistFullError')];
+          if (typeof FullCls === 'function') {
+            err = new FullCls(callKey);
+          } else {
+            err = new Error('Lock ' + JSON.stringify(callKey) + ' has too many calls waiting for it already');
+            err.name = 'LockWaitlistFullError';
+            err.key = callKey;
+          }
+        } else if (reason === "concurrency_too_high") {
+          // The concurrency the call asked for, and the World's maximum.
+          var asked = op ? op.concurrency : d.concurrency;
+          var most = d.maxConcurrency;
+          var HighCls = globalThis[Symbol.for('@workflow/errors//LockConcurrencyTooHighError')];
+          if (typeof HighCls === 'function') {
+            err = most === null ? new HighCls(callKey, asked) : new HighCls(callKey, asked, most);
+          } else {
+            err = new Error(most === null
+              ? 'Lock ' + JSON.stringify(callKey) + ' asked for concurrency ' + asked + ', which is more than this World accepts'
+              : 'Lock ' + JSON.stringify(callKey) + ' asked for concurrency ' + asked + ', but this World accepts at most ' + most);
+            err.name = 'LockConcurrencyTooHighError';
+            err.key = callKey;
+            err.concurrency = asked;
+            if (most !== null) err.maxConcurrency = most;
+          }
+        } else {
+          // Every other reason the call ended before it held a slot
+          // (expired, reclaimed, released, withdrawn, or one this SDK does
+          // not know): the World's own, carried on a LockFailedError (see
+          // lockFailedError on the host).
+          var FailedCls = globalThis[Symbol.for('@workflow/errors//LockFailedError')];
+          if (typeof FailedCls === 'function') {
+            err = new FailedCls(callKey, reason);
+          } else {
+            err = new Error('Lock ' + JSON.stringify(callKey) + ' failed before it was held (' + reason + ')');
+            err.name = 'LockFailedError';
+            err.key = callKey;
+            err.reason = reason;
+          }
+        }
+        settle = { kind: "reject_value", value: err };
+      }
+      var resolver = globalThis.__resolvers[cid];
+      if (resolver) {
+        delete globalThis.__resolvers[cid];
+        if (settle.held) globalThis.__locksHeld[cid] = true;
+        if (settle.kind === "resolve_value") resolver.resolve(settle.value); else resolver.reject(settle.value);
+        return 1 | (globalThis.__markCreated(cid, "lock") ? 2 : 0);
+      }
+      if (shouldBuffer) {
+        // No resolver yet, so buffer (see step_completed on the host).
+        if (settle.held) globalThis.__locksHeld[cid] = true;
+        globalThis.__terminalBuffer[cid] = settle;
+      }
+      return globalThis.__markCreated(cid, "lock") ? 2 : 0;
+    },
+    // The release of a held slot, on its own resolver ("lock_release:<id>").
+    // 1 = settled or diverged (drain), plus 2 when its op was marked created.
+    deliverLockReleased: function(cid, token, released, leaseExpired) {
+      var rkey = "lock_release:" + cid;
+      var op = globalThis.__findPending(cid, "lock_release");
+      var bits = 0;
+      if (op && op.fencingToken !== token) {
+        globalThis.__rateDivergence("lock_released for " + cid + " gives back token " + token + ", but the call holds " + op.fencingToken);
+        bits = 1;
+      } else if (globalThis.__resolvers[cid]) {
+        globalThis.__rateDivergence("Unexpected event type for lock call " + cid + ' "lock_released"');
+        bits = 1;
+      } else {
+        var resolver = globalThis.__resolvers[rkey];
+        if (resolver) {
+          delete globalThis.__resolvers[rkey];
+          delete globalThis.__locksHeld[cid];
+          resolver.resolve({ released: released, leaseExpired: leaseExpired });
+          bits = 1;
+        }
+      }
+      return bits | (globalThis.__markCreated(cid, "lock_release") ? 2 : 0);
+    },
     deliverHookConflict: function(cid, token, conflictingRunId, forceRefused) {
       var ErrCls = globalThis[Symbol.for('@workflow/errors//HookConflictError')];
       var err;
@@ -3435,6 +3543,8 @@ interface ReplayHelpers extends Disposable {
   deliverAbort: JSValueHandle;
   deliverHook: JSValueHandle;
   deliverRate: JSValueHandle;
+  deliverLock: JSValueHandle;
+  deliverLockReleased: JSValueHandle;
   deliverHookConflict: JSValueHandle;
   deliverHookCreated: JSValueHandle;
   deliverHookForceClaimed: JSValueHandle;
@@ -3457,6 +3567,15 @@ interface ReplayHelpers extends Disposable {
 }
 
 /**
+ * Whether a helper table (one a snapshot from before the lock helpers
+ * installed) has no `deliverLock`, so it is installed again.
+ */
+function lacksLockHelpers(table: JSValueHandle): boolean {
+  using fn = table.getProp('deliverLock');
+  return fn.isUndefined;
+}
+
+/**
  * Borrow handles to the VM's precompiled `globalThis.__replayHelpers` table
  * for one event-drain batch. Disposed deterministically via `using` before
  * `vm.snapshot()` or `vm.dispose()` is ever called. Lazily installs the
@@ -3464,7 +3583,7 @@ interface ReplayHelpers extends Disposable {
  */
 function openReplayHelpers(vm: QuickJS): ReplayHelpers {
   let table = vm.global.getProp('__replayHelpers');
-  if (table.isUndefined) {
+  if (table.isUndefined || lacksLockHelpers(table)) {
     table.dispose();
     vm.evalCode(REPLAY_HELPERS_JS, 'replay-helpers.js').dispose();
     table = vm.global.getProp('__replayHelpers');
@@ -3502,6 +3621,8 @@ function openReplayHelpers(vm: QuickJS): ReplayHelpers {
       deliverAbort: get('deliverAbort'),
       deliverHook: get('deliverHook'),
       deliverRate: get('deliverRate'),
+      deliverLock: get('deliverLock'),
+      deliverLockReleased: get('deliverLockReleased'),
       deliverHookConflict: get('deliverHookConflict'),
       deliverHookCreated: get('deliverHookCreated'),
       deliverHookForceClaimed: get('deliverHookForceClaimed'),
@@ -3969,172 +4090,85 @@ async function processEvents(
         // committed for it, in log order, as a rate limit call does. A
         // waiting lock_created records its backstop and slot on the call's
         // op, so the entrypoint treats it as an open wait; lock_acquired
-        // resolves the call with its slot, lock_failed rejects it.
-        const key = eventData?.key as string | undefined;
+        // resolves the call with its slot, lock_failed rejects it (see
+        // `deliverLock` in REPLAY_HELPERS_JS).
         const retryAt = eventData?.retryAt as Date | string | undefined;
         const leaseExpiresAt = eventData?.leaseExpiresAt as
           | Date
           | string
           | undefined;
-        const createdSlot =
-          event.eventType === 'lock_created' && event.eventId
-            ? eventIdToSlot(event.eventId)
-            : null;
-        const cidJs = JSON.stringify(cid);
-        // The release of a held slot names its lock_acquired by log slot.
-        const acquiredSlot =
-          event.eventType === 'lock_acquired' && event.eventId
-            ? eventIdToSlot(event.eventId)
-            : null;
-        const outcome = vm.dump(
-          vm.evalCode(
-            `(function(){
-              var cid = ${cidJs};
-              var type = ${JSON.stringify(event.eventType)};
-              var key = ${JSON.stringify(key ?? null)};
-              var op = globalThis.__findPending(cid, "lock");
-              if (op && key !== null && op.key !== key) {
-                globalThis.__rateDivergence(type + " for " + cid + " is for lock key " + JSON.stringify(key) + ", but the current call is for " + JSON.stringify(op.key));
-                return "diverged";
-              }
-              if (type === "lock_created") {
-                var at = ${JSON.stringify(retryAt === undefined ? null : new Date(retryAt).toISOString())};
-                if (op) {
-                  if (at !== null) op.retryAt = at;
-                  op.createdSlot = ${JSON.stringify(createdSlot)};
-                }
-                return "pending";
-              }
-              var callKey = key !== null ? key : (op ? op.key : "");
-              var settle;
-              if (type === "lock_acquired") {
-                var token = ${JSON.stringify(eventData?.fencingToken ?? null)};
-                var lease = ${JSON.stringify(leaseExpiresAt === undefined ? null : new Date(leaseExpiresAt).toISOString())};
-                if (token === null || lease === null) {
-                  globalThis.__rateDivergence("lock_acquired for " + cid + " carries no fencing token or lease");
-                  return "diverged";
-                }
-                settle = { kind: "resolve_value", value: { fencingToken: token, leaseExpiresAt: lease, acquiredSlot: ${JSON.stringify(acquiredSlot)} }, held: true };
-              } else {
-                var reason = ${JSON.stringify((eventData?.reason as string | undefined) ?? null)};
-                var err;
-                if (reason === "waitlist_full") {
-                  var FullCls = globalThis[Symbol.for('@workflow/errors//LockWaitlistFullError')];
-                  if (typeof FullCls === 'function') {
-                    err = new FullCls(callKey);
-                  } else {
-                    err = new Error('Lock ' + JSON.stringify(callKey) + ' has too many calls waiting for it already');
-                    err.name = 'LockWaitlistFullError';
-                    err.key = callKey;
-                  }
-                } else if (reason === "concurrency_too_high") {
-                  // The concurrency the call asked for, and the World's maximum.
-                  var asked = op ? op.concurrency : ${JSON.stringify(eventData?.concurrency ?? null)};
-                  var most = ${JSON.stringify((eventData?.maxConcurrency as number | undefined) ?? null)};
-                  var HighCls = globalThis[Symbol.for('@workflow/errors//LockConcurrencyTooHighError')];
-                  if (typeof HighCls === 'function') {
-                    err = most === null ? new HighCls(callKey, asked) : new HighCls(callKey, asked, most);
-                  } else {
-                    err = new Error(most === null
-                      ? 'Lock ' + JSON.stringify(callKey) + ' asked for concurrency ' + asked + ', which is more than this World accepts'
-                      : 'Lock ' + JSON.stringify(callKey) + ' asked for concurrency ' + asked + ', but this World accepts at most ' + most);
-                    err.name = 'LockConcurrencyTooHighError';
-                    err.key = callKey;
-                    err.concurrency = asked;
-                    if (most !== null) err.maxConcurrency = most;
-                  }
-                } else {
-                  // Every other reason the call ended before it held a
-                  // slot (expired, reclaimed, released, withdrawn, or one
-                  // this SDK does not know): the World's own, carried on a
-                  // LockFailedError (see lockFailedError on the host).
-                  var FailedCls = globalThis[Symbol.for('@workflow/errors//LockFailedError')];
-                  if (typeof FailedCls === 'function') {
-                    err = new FailedCls(callKey, reason);
-                  } else {
-                    err = new Error('Lock ' + JSON.stringify(callKey) + ' failed before it was held (' + reason + ')');
-                    err.name = 'LockFailedError';
-                    err.key = callKey;
-                    err.reason = reason;
-                  }
-                }
-                settle = { kind: "reject_value", value: err };
-              }
-              var resolver = globalThis.__resolvers[cid];
-              if (resolver) {
-                delete globalThis.__resolvers[cid];
-                if (settle.held) globalThis.__locksHeld[cid] = true;
-                if (settle.kind === "resolve_value") resolver.resolve(settle.value); else resolver.reject(settle.value);
-                return "settled";
-              }
-              if (!${JSON.stringify(isConsumedTerminal(cid, getLastUlid()))}) {
-                // No resolver yet, so buffer (see step_completed above).
-                if (settle.held) globalThis.__locksHeld[cid] = true;
-                globalThis.__terminalBuffer[cid] = settle;
-              }
-              return "unsettled";
-            })()`
-          )
-        ) as 'diverged' | 'pending' | 'settled' | 'unsettled';
-        if (outcome === 'settled' || outcome === 'diverged') {
+        const consumed = isConsumedTerminal(cid, getLastUlid());
+        using typeHandle = vm.newString(event.eventType);
+        using dataHandle = vm.newString(
+          JSON.stringify({
+            key: (eventData?.key as string | undefined) ?? null,
+            retryAt:
+              retryAt === undefined ? null : new Date(retryAt).toISOString(),
+            createdSlot:
+              event.eventType === 'lock_created' && event.eventId
+                ? eventIdToSlot(event.eventId)
+                : null,
+            fencingToken: eventData?.fencingToken ?? null,
+            leaseExpiresAt:
+              leaseExpiresAt === undefined
+                ? null
+                : new Date(leaseExpiresAt).toISOString(),
+            // The release of a held slot names its lock_acquired by log slot.
+            acquiredSlot:
+              event.eventType === 'lock_acquired' && event.eventId
+                ? eventIdToSlot(event.eventId)
+                : null,
+            reason: (eventData?.reason as string | undefined) ?? null,
+            concurrency: eventData?.concurrency ?? null,
+            maxConcurrency:
+              (eventData?.maxConcurrency as number | undefined) ?? null,
+          })
+        );
+        const bits = callNumber(
+          vm,
+          helpers.deliverLock,
+          cidHandle,
+          typeHandle,
+          dataHandle,
+          consumed ? vm.false : vm.true
+        );
+        if ((bits & 1) !== 0) {
           resolved = true;
-          let b: number;
-          do {
-            b = vm.executePendingJobs();
-          } while (b > 0);
-        }
-        {
-          using opTypeHandle = vm.newString('lock');
-          callBool(vm, helpers.markCreated, cidHandle, opTypeHandle);
+          drainMicrotasks(vm);
+          if ((bits & 2) !== 0) doneEvents[index] = 1;
+        } else if (
+          event.eventType !== 'lock_created' &&
+          ((bits & 2) !== 0 || consumed)
+        ) {
+          doneEvents[index] = 1;
         }
         break;
       }
       case 'lock_released': {
         // The release of a held slot settles on its own resolver
-        // (`lock_release:<id>`), with what the World recorded.
-        const fencingToken = eventData?.fencingToken as number | undefined;
-        const cidJs = JSON.stringify(cid);
-        const outcome = vm.dump(
-          vm.evalCode(
-            `(function(){
-              var cid = ${cidJs};
-              var rkey = "lock_release:" + cid;
-              var token = ${JSON.stringify(fencingToken ?? null)};
-              var op = globalThis.__findPending(cid, "lock_release");
-              if (op && op.fencingToken !== token) {
-                globalThis.__rateDivergence("lock_released for " + cid + " gives back token " + token + ", but the call holds " + op.fencingToken);
-                return "diverged";
-              }
-              if (globalThis.__resolvers[cid]) {
-                globalThis.__rateDivergence("Unexpected event type for lock call " + cid + ' "lock_released"');
-                return "diverged";
-              }
-              var value = {
-                released: ${JSON.stringify((eventData?.released as boolean | undefined) ?? true)},
-                leaseExpired: ${JSON.stringify((eventData?.leaseExpired as boolean | undefined) ?? false)},
-              };
-              var resolver = globalThis.__resolvers[rkey];
-              if (resolver) {
-                delete globalThis.__resolvers[rkey];
-                delete globalThis.__locksHeld[cid];
-                resolver.resolve(value);
-                return "settled";
-              }
-              return "unsettled";
-            })()`
-          )
-        ) as 'diverged' | 'settled' | 'unsettled';
-        if (outcome === 'settled' || outcome === 'diverged') {
+        // (`lock_release:<id>`), with what the World recorded (see
+        // `deliverLockReleased` in REPLAY_HELPERS_JS).
+        using tokenHandle =
+          typeof eventData?.fencingToken === 'number'
+            ? vm.newNumber(eventData.fencingToken)
+            : undefined;
+        const bits = callNumber(
+          vm,
+          helpers.deliverLockReleased,
+          cidHandle,
+          tokenHandle ?? vm.null,
+          (eventData?.released as boolean | undefined) === false
+            ? vm.false
+            : vm.true,
+          (eventData?.leaseExpired as boolean | undefined) === true
+            ? vm.true
+            : vm.false
+        );
+        if ((bits & 1) !== 0) {
           resolved = true;
-          let b: number;
-          do {
-            b = vm.executePendingJobs();
-          } while (b > 0);
+          drainMicrotasks(vm);
         }
-        {
-          using opTypeHandle = vm.newString('lock_release');
-          callBool(vm, helpers.markCreated, cidHandle, opTypeHandle);
-        }
+        if ((bits & 2) !== 0) doneEvents[index] = 1;
         break;
       }
       case 'attr_set': {
