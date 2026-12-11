@@ -2948,6 +2948,36 @@ async function runQuickJSDelivery(
     }
     await hydratePreSnapshotCorrelations(missing);
   };
+  /**
+   * The creation of step `correlationId` (its `step_created`, or an inline
+   * step's creation-bearing `step_started`) as the log holds it now: from
+   * this invocation's view of the log, else from a read of the step's
+   * events. `undefined` when the log has none.
+   */
+  const readStepCreation = async (
+    correlationId: string
+  ): Promise<Event | undefined> => {
+    const isCreation = (event: Event): boolean =>
+      event.correlationId === correlationId &&
+      stepCreationOf(event) !== undefined;
+    const seen = fullLog().find(isCreation);
+    if (seen) return seen;
+    let cursor: string | undefined;
+    let hasMore = true;
+    while (hasMore) {
+      const page = await world.events.listByCorrelationId({
+        runId,
+        correlationId,
+        pagination: { sortOrder: 'asc', cursor },
+        resolveData: 'none',
+      });
+      const found = page.data.find(isCreation);
+      if (found) return found;
+      hasMore = page.hasMore && page.cursor != null && page.cursor !== cursor;
+      cursor = page.cursor ?? undefined;
+    }
+    return undefined;
+  };
   const fullLog = (): Event[] => {
     const byId = new Map<string, Event>();
     for (const e of params.preloadedEventsComplete
@@ -3925,21 +3955,54 @@ async function runQuickJSDelivery(
       }
 
       // The overflow steps no creation batch sent: every one written as a
-      // single write, and any whose creation already existed.
-      await Promise.all(
-        overflowSteps.flatMap((step) =>
-          dispatched.reportedStepCids.has(step.correlationId)
-            ? []
-            : [
-                sendOverflowStep(
-                  step,
-                  dispatched.createdStepEventIds.get(step.correlationId),
-                  dispatched.createdStepCreatedAts.get(step.correlationId),
-                  dispatched.createdStepInputs.get(step.correlationId)
-                ),
-              ]
+      // single write, and any whose creation the World answered 409. A 409
+      // does not say the step exists (the World also answers it for a
+      // creation it did not write), so such a step's message goes out only
+      // once its creation is read from the log. A message with no creation
+      // behind it fails in the step's invocation and is redelivered until a
+      // later pass creates the step.
+      const uncreated = (
+        await Promise.all(
+          overflowSteps.map(async (step): Promise<PendingStep | undefined> => {
+            const cid = step.correlationId;
+            if (dispatched.reportedStepCids.has(cid)) return undefined;
+            if (!dispatched.conflictedStepCids.has(cid)) {
+              await sendOverflowStep(
+                step,
+                dispatched.createdStepEventIds.get(cid),
+                dispatched.createdStepCreatedAts.get(cid),
+                dispatched.createdStepInputs.get(cid)
+              );
+              return undefined;
+            }
+            const creation = await readStepCreation(cid);
+            if (creation === undefined) return step;
+            await sendOverflowStep(
+              step,
+              creation.eventId,
+              new Date(creation.createdAt),
+              undefined
+            );
+            return undefined;
+          })
         )
-      );
+      ).filter((step) => step !== undefined);
+      if (uncreated.length > 0) {
+        // Not created and not queued: the step stays fresh, so this
+        // invocation's next pass creates it again, and when no event brings
+        // one, the requeue below brings a delivery that does.
+        runtimeLogger.warn(
+          'QuickJS runtime: step creation refused and not in the log; its message was not sent',
+          {
+            workflowRunId: runId,
+            correlationIds: uncreated
+              .slice(0, 10)
+              .map((step) => step.correlationId),
+            count: uncreated.length,
+          }
+        );
+        pendingRequeueSignal = true;
+      }
 
       // Complete elapsed waits so their wait_completed events are picked
       // up by the feed below (instead of a queue re-invocation).
