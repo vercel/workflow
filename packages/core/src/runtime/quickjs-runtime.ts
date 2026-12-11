@@ -1367,9 +1367,35 @@ globalThis[Symbol.for("WORKFLOW_GET_STREAM_ID")] = function(namespace) {
  * parse/compile cost per delivery) and lazily installed on restored snapshots
  * that predate this table. Calling these via `vm.callFunction` eliminates
  * per-event `vm.evalCode` string compilation on the replay hot path.
+ *
+ * `reflected(cid, lastUlid)`: whether the VM's own state already shows that
+ * the entity's terminal event was processed, without a record per entity.
+ * `lastUlid` is the last id this VM drew, or null.
+ *
+ * - Step, wait and attribute ids are drawn from the run's monotonic ULID
+ *   sequence by the call that registers their resolver, and only a
+ *   terminal event removes that resolver. A drawn id with no resolver has
+ *   had its terminal; an undrawn id has had it exactly when it sits in
+ *   `__terminalBuffer` (an undrawn id's terminal is always buffered).
+ * - A hook id is drawn the same way, but the hook object can register a
+ *   new resolver after its disposal, so resolver absence says nothing.
+ *   Instead: a drawn user hook keeps its `__hooks` entry until this run's
+ *   own disposal is matched (`__releaseDisposedHook`), and a disposal by
+ *   another run's takeover sets `forceClaimed` on it. The run's start Hook
+ *   id is derived from the run's id, not drawn: it sorts before every id
+ *   the VM draws, so "drawn and no state" says nothing about it until the
+ *   body has opened it.
+ *
+ * Everything else (an AbortController's system hook, a hook disposed in
+ * the log before this VM reached `dispose()` or created it, an id outside
+ * the ULID scheme) is not reflected, and its terminal is recorded in
+ * `__unreflectedTerminals` until it is (see endTerminalInertBatch).
  */
 const REPLAY_HELPERS_JS = `
 globalThis.__replayHelpers = (function() {
+  // Captured at install (before any workflow code on a fresh VM), so a
+  // workflow that patches JSON.parse cannot change how replay reads values.
+  var parse = JSON.parse;
   var reTerminal = /^(step|wait|rate|attr|hook)_([0-9A-HJKMNP-TV-Z]{26})$/;
   function reflected(cid, lastUlid) {
     var m = reTerminal.exec(cid);
@@ -1406,7 +1432,7 @@ globalThis.__replayHelpers = (function() {
       var r = globalThis.__resolvers[cid];
       if (r) {
         delete globalThis.__resolvers[cid];
-        r.resolve(JSON.parse(jsonStr));
+        r.resolve(parse(jsonStr));
       }
       return globalThis.__markCreated(cid);
     },
@@ -1435,7 +1461,7 @@ globalThis.__replayHelpers = (function() {
       return globalThis.__markCreated(cid);
     },
     bufferJsonAndMark: function(cid, jsonStr) {
-      globalThis.__terminalBuffer[cid] = { kind: "resolve_value", value: JSON.parse(jsonStr) };
+      globalThis.__terminalBuffer[cid] = { kind: "resolve_value", value: parse(jsonStr) };
       return globalThis.__markCreated(cid);
     },
     bufferLegacyErrorAndMark: function(cid, msg, stack) {
@@ -1454,11 +1480,14 @@ globalThis.__replayHelpers = (function() {
       }
       return globalThis.__markCreated(cid) ? 2 : 0;
     },
+    // 1 = abort delivery, 2 = has resolver, 3 = no resolver (buffer).
+    // A skipped event returns 4 (already processed) or 5 (duplicate resume
+    // attempt), plus 8 when its op was marked created: until then a re-scan
+    // must still reach it.
     hookCheckState: function(cid, eventId, resumeId) {
       var buf = globalThis.__hookPayloadBuffer;
       if (eventId && buf.__processedEventIds && buf.__processedEventIds[eventId]) {
-        globalThis.__markCreated(cid);
-        return 0;
+        return 4 | (globalThis.__markCreated(cid) ? 8 : 0);
       }
       if (resumeId !== undefined) {
         var seen = (globalThis.__hookSeenResumeIds = globalThis.__hookSeenResumeIds || {});
@@ -1466,8 +1495,7 @@ globalThis.__replayHelpers = (function() {
           if (eventId) {
             (buf.__processedEventIds = buf.__processedEventIds || {})[eventId] = true;
           }
-          globalThis.__markCreated(cid);
-          return 0;
+          return 5 | (globalThis.__markCreated(cid) ? 8 : 0);
         }
         seen[resumeId] = true;
       }
@@ -1494,7 +1522,7 @@ globalThis.__replayHelpers = (function() {
       if (mode === 0) {
         val = payload;
       } else if (mode === 1) {
-        val = JSON.parse(payload);
+        val = parse(payload);
       } else if (mode === 3) {
         err = new Error(errMsg);
         err.name = errName;
@@ -1673,7 +1701,7 @@ globalThis.__replayHelpers = (function() {
       return false;
     },
     beginTerminalInert: function(cidsJson, lastUlid) {
-      var cids = JSON.parse(cidsJson);
+      var cids = parse(cidsJson);
       var record = globalThis.__unreflectedTerminals;
       if (record) for (var k in record) if (reflected(k, lastUlid)) delete record[k];
       var out = [];
@@ -1683,7 +1711,7 @@ globalThis.__replayHelpers = (function() {
       return out;
     },
     endTerminalInert: function(cidsJson, lastUlid) {
-      var cids = JSON.parse(cidsJson);
+      var cids = parse(cidsJson);
       for (var i = 0; i < cids.length; i++) {
         if (reflected(cids[i], lastUlid)) continue;
         (globalThis.__unreflectedTerminals = globalThis.__unreflectedTerminals || {})[cids[i]] = true;
@@ -3165,6 +3193,11 @@ interface ReplayHelpers extends Disposable {
   beginTerminalInert: JSValueHandle;
   endTerminalInert: JSValueHandle;
   // Reusable constant string handles across the entire batch.
+  /**
+   * `hook` and `hook_dispose` pending ops share a correlationId, so a
+   * `hook_disposed` event passes this type to `markCreated` to mark the
+   * dispose op rather than the hook op.
+   */
   hookDisposeStr: JSValueHandle;
   resolveValueStr: JSValueHandle;
   rejectValueStr: JSValueHandle;
@@ -3339,7 +3372,12 @@ async function processEvents(
     // observed it. Step over it BEFORE the clock line below, not at the
     // switch: its `createdAt` is the sealer's wall clock and can postdate
     // every real event around it, so advancing to it would leak the sealer's
-    // schedule into replay.
+    // schedule into replay. Because the clock is monotonic, every later
+    // Date.now() in the run with it. That would make a log whose hole was
+    // sealed replay differently from the same log whose hole its own writer
+    // filled, and differently from this log on the node:vm engine, whose
+    // `EventsConsumer` skips noops without ever delivering them. Same rule,
+    // both engines, one predicate.
     if (isSealedNoopEvent(event)) {
       doneEvents[index] = 1;
       continue;
@@ -3348,7 +3386,17 @@ async function processEvents(
     // Advance the VM's deterministic clock to this event's creation time
     // BEFORE resolving anything, so workflow code unblocked by this event
     // observes Date.now() at (or after, since the clock is monotonic) the time
-    // the event was recorded.
+    // the event was recorded. This engine processes events strictly in log
+    // order and drains the VM to quiescence after each one, so advancing per
+    // event is prefix-stable here. It is not the node:vm rule: that engine's
+    // consumer walks ahead of delivery, so it advances the clock only when a
+    // delivery (step result, hook payload, wait completion, registration
+    // outcome, abort) reaches the workflow, and a non-delivering event such as
+    // a `step_created` or an unread `hook_received` moves this engine's clock
+    // but not that one's. Aligning the two is a follow-up.
+    //
+    // An event skipped through `doneEvents` was already advanced to on an
+    // earlier scan of this batch, so skipping it cannot move the clock.
     advanceClock(+event.createdAt);
 
     const cid = event.correlationId;
@@ -3360,13 +3408,23 @@ async function processEvents(
     using cidHandle = vm.newString(cid);
 
     // Terminal-inert, the rule `EventsConsumer` applies on the node:vm
-    // engine: once an entity's terminal event is in the log, every event
-    // AFTER it under the same correlation id is inert.
+    // engine: once an entity's terminal event (step outcome, wait
+    // completion, hook disposal, workflow attribute write) is in the log,
+    // every event AFTER it under the same correlation id is inert. The test
+    // is a log position, not "this VM has seen the terminal": the fixed-point
+    // loop re-scans the same batch, and the entity's earlier events must
+    // still reach `markCreated` on a re-scan (a terminal buffered before the
+    // VM called the step leaves the step's pending op to be marked then).
+    // That is also why an event joins `doneEvents` only once its op is
+    // marked created.
     const terminalIndex = inert.firstTerminalIndex.get(cid);
     if (
       inert.closedBefore.has(cid) ||
       (terminalIndex !== undefined && index > terminalIndex)
     ) {
+      // Inert for the workflow, but the pending-op bookkeeping still
+      // applies: an op under this id has its creation in the log either
+      // way.
       const marked = callBool(vm, helpers.markCreated, cidHandle);
       if (event.eventType === 'hook_disposed') {
         const markedDispose = callBool(
@@ -3451,6 +3509,12 @@ async function processEvents(
           drainMicrotasks(vm);
           if (marked) doneEvents[index] = 1;
         } else if (!isConsumedTerminal(cid, getLastUlid())) {
+          // No resolver yet, so buffer the prepared outcome so the promise
+          // settles the moment the VM constructs it (see __terminalBuffer
+          // in the bootstrap). Without this, the live-continuation path
+          // (which scans each delta exactly once) drops the terminal and
+          // the await never settles. Bytes are deserialized into a VM value
+          // NOW by the host serde, the same path as the resolver branch.
           let marked: boolean;
           if (rawOutput instanceof Uint8Array) {
             const decryptedOutput = await prepareBytesForVM(
@@ -3495,6 +3559,10 @@ async function processEvents(
           let marked: boolean;
           const errorData = eventData?.error;
           if (errorData instanceof Uint8Array) {
+            // Modern path (post-#1851): the step handler dehydrated the
+            // thrown value through the first-class error pipeline, so the
+            // workflow catch sees a properly typed Error subclass with the
+            // original message, stack and cause chain.
             const decrypted = await prepareBytesForVM(errorData, encryptionKey);
             using errorHandle = serde.deserialize(decrypted);
             marked = callBool(
@@ -3504,6 +3572,10 @@ async function processEvents(
               errorHandle
             );
           } else {
+            // Legacy path: pre-pipeline events stored error as
+            // `{ message, stack, code }`. Reconstruct a FatalError so
+            // workflow catch can detect it via FatalError.is(), matching
+            // the original V1 step handler behavior.
             const isErrorObject =
               typeof errorData === 'object' && errorData !== null;
             const msg = isErrorObject
@@ -3596,6 +3668,12 @@ async function processEvents(
       case 'rate_created':
       case 'rate_acquired':
       case 'rate_failed': {
+        // experimental_rateLimit(): the call settles on the event the World
+        // committed for it, in log order (this engine drains the VM after
+        // each event, which orders it as the node:vm engine's step-kind
+        // delivery barrier does). A waiting rate_created records the slot
+        // on the call's op, so the entrypoint treats it as an open wait;
+        // a call reserved again past its grace gets the newest one.
         const key = eventData?.key as string | undefined;
         const acquireAt = eventData?.acquireAt as Date | string | undefined;
         const acquireAtIso =
@@ -3636,6 +3714,9 @@ async function processEvents(
         break;
       }
       case 'attr_set': {
+        // Only workflow-written attribute events resolve a pending
+        // setAttributes() promise; step/system writers share no
+        // correlationIds with VM resolvers, so the guard is defensive.
         const writer = (eventData?.writer as { type?: string } | undefined)
           ?.type;
         if (writer !== 'workflow') {
@@ -3659,6 +3740,22 @@ async function processEvents(
         break;
       }
       case 'hook_received': {
+        // `hookCheckState` first skips an event already processed (delivered
+        // or buffered) within this invocation, which prevents double
+        // delivery when the outer loop re-scans events.
+        //
+        // Then resilient-resume dedup (parity with the node engine's
+        // EventsConsumer in workflow/hook.ts): two hook_received rows for
+        // ONE resume attempt share a client-minted `resumeId` (a duplicate
+        // can be committed when the materialization fallback races a
+        // delayed direct write, since hook_received has no storage
+        // uniqueness constraint). Only the first-in-log occurrence is
+        // delivered. The seen set lives in the VM heap so it is
+        // deterministic per replay and survives event re-scans within the
+        // invocation. Events without a resumeId (older SDKs) are never
+        // deduped. Top-level event.resumeId is the canonical location (the
+        // backend hoists it to a first-class column); the nested
+        // eventData.resumeId form is a deprecated legacy fallback.
         const resumeId =
           (event as { resumeId?: unknown }).resumeId ??
           (eventData as { resumeId?: unknown } | undefined)?.resumeId;
@@ -3674,18 +3771,32 @@ async function processEvents(
           eventIdHandle ?? vm.undefined,
           resumeIdHandle ?? vm.undefined
         );
-        if (state === 0) {
+        if (state >= 4) {
           if (debugOn) {
-            runtimeLogger.debug(
-              'QuickJS runtime: hook_received already processed or duplicate',
-              { correlationId: cid, eventId: event.eventId }
-            );
+            if ((state & 7) === 5) {
+              runtimeLogger.debug(
+                'QuickJS runtime: duplicate hook_received for the same resume attempt, dropping',
+                { correlationId: cid, eventId: event.eventId, resumeId }
+              );
+            } else {
+              runtimeLogger.debug(
+                'QuickJS runtime: hook_received already processed',
+                { correlationId: cid, eventId: event.eventId }
+              );
+            }
           }
-          if (event.eventId) doneEvents[index] = 1;
+          if (event.eventId && (state & 8) !== 0) doneEvents[index] = 1;
           break;
         }
         if (state === 1) {
-          // Abort delivery
+          // Abort delivery: hook_received for an AbortController's system
+          // hook flips the registered signal instead of resolving a promise.
+          // The payload is the dehydrated `{ aborted: true, reason }` object.
+          // `deliverAbort` also clears the pending op's abortRequested
+          // marker, as the abort is durably recorded (the workflow's own
+          // abort() call can set the flag before this event is processed
+          // when it happens later in replay order, and hook_received events
+          // are not unique per correlationId).
           const rawAbortPayload = eventData?.payload;
           let marked: boolean;
           if (rawAbortPayload instanceof Uint8Array) {
@@ -3732,6 +3843,12 @@ async function processEvents(
                 : undefined,
           });
         }
+        // With a resolver the payload settles the parked await; without one
+        // it is buffered in the VM heap, and createHookPromise() drains the
+        // buffer first (matching the node:vm engine's payloadsQueue). A
+        // payload that cannot be decrypted or deserialized becomes an error
+        // in the VM for the await that takes it, never an exception out of
+        // replay.
         let marked: boolean;
         if (rawPayload instanceof Uint8Array) {
           let payloadHandle: JSValueHandle | undefined;
@@ -3812,10 +3929,21 @@ async function processEvents(
         break;
       }
       case 'hook_conflict': {
+        // Another workflow owns this hook token. Payload awaiters reject
+        // with HookConflictError; getConflict() awaiters resolve with a
+        // Run handle for the conflicting run (revived through the VM's
+        // class registry so its methods are durable step proxies) or
+        // reject with the error when no handle can be constructed,
+        // mirroring the node:vm engine's hook.ts hook_conflict handling.
         const conflictToken = (eventData?.token as string) ?? 'unknown';
         const conflictingRunId = eventData?.conflictingRunId as
           | string
           | undefined;
+        // A World that declined a forced creation ON PURPOSE (the run holding
+        // the token predates involuntary disposal) marks the conflict; that
+        // is the ordinary, catchable conflict. Unmarked, a conflict on a
+        // forced hook means the World does not implement forcing at all.
+        // Mirrors hook.ts.
         const forceRefusedReason = eventData?.forceRefusedReason as
           | string
           | undefined;
@@ -3847,6 +3975,8 @@ async function processEvents(
         break;
       }
       case 'hook_created': {
+        // Confirm creation for getConflict() awaiters: resolve them with
+        // null (no conflict) once the event log proves the hook exists.
         const retentionRaw = eventData?.tokenRetentionUntil?.valueOf();
         const hasRetention = retentionRaw !== undefined;
         using retentionHandle =
@@ -3874,6 +4004,15 @@ async function processEvents(
           | { runId?: string; hookId?: string }
           | undefined;
         if (claimedBy && typeof claimedBy.runId === 'string') {
+          // Not this run's disposal: another run took the token
+          // (experimental_force). Reject the parked awaiter, settle any
+          // getConflict awaiters (the hook was registered; it just no longer
+          // holds the token), and remember the error so every later await
+          // rejects too, after the buffered payloads, which landed before
+          // the takeover. Mirrors hook.ts. The takeover may have beaten a
+          // cross-region creation's journal, so `deliverHookForceClaimed`
+          // marks the `hook` op created too (a re-post would only be refused
+          // by the World), along with the `hook_dispose` op.
           using fallbackTokenHandle = vm.newString(
             (eventData?.token as string) ?? ''
           );
@@ -3894,6 +4033,11 @@ async function processEvents(
             drainMicrotasks(vm);
           }
         } else if (callBool(vm, helpers.deliverHookDisposedOwn, cidHandle)) {
+          // This run's own disposal is durable: once the VM's dispose op
+          // is matched, nothing can await, create, or conflict the hook
+          // again, so its ops and lifecycle state are released (an unmatched
+          // event, where the VM has not reached dispose() yet, leaves them
+          // for the re-scan that matches it).
           doneEvents[index] = 1;
         }
         break;
@@ -3907,6 +4051,20 @@ async function processEvents(
  * The terminal-inert facts for one batch of events, which every scan of that
  * batch shares (the fixed-point loop re-scans a batch while it makes
  * progress, and must reach the same verdicts each time).
+ *
+ * - `firstTerminalIndex`: the position of the first terminal event per
+ *   correlation id in this batch. An event after it is inert; an event
+ *   before it is not, even on a re-scan that runs after the terminal settled
+ *   the entity.
+ * - `closedBefore`: the correlation ids whose terminal is in an EARLIER
+ *   batch, so every event of this batch under them is inert. This is read
+ *   from the VM heap when the batch begins (see `reflected` in
+ *   REPLAY_HELPERS_JS), so it travels with a VM snapshot: a restored VM is
+ *   fed only the events after the snapshot, and a straggler among them is
+ *   recognized against a terminal it saw before.
+ *
+ * Both are host-side and live for one batch only. Nothing here grows with
+ * the run's length.
  */
 interface TerminalInertBatch {
   firstTerminalIndex: Map<string, number>;
@@ -3915,7 +4073,9 @@ interface TerminalInertBatch {
 
 /**
  * Starts a batch: finds each correlation id's first terminal event in it,
- * and asks the VM which ids were already closed by an earlier batch. On a
+ * and asks the VM which ids were already closed by an earlier batch. Also
+ * drops record entries the VM state reflects by now, which keeps the record
+ * at the handful of entities whose terminal outran this VM. On a
  * fresh boot (`isFreshBoot === true`), no earlier batch exists so
  * `closedBefore` is guaranteed empty without crossing into WASM.
  */
