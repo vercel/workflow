@@ -1,11 +1,13 @@
 import { EventEmitter } from 'node:events';
 import { debugLog } from '@workflow/utils';
-import type {
-  GetChunksOptions,
-  StreamChunksResponse,
-  Streamer,
-  StreamInfoResponse,
+import {
+  type GetChunksOptions,
+  isTerminalWorkflowRunStatus,
+  type StreamChunksResponse,
+  type Streamer,
+  type StreamInfoResponse,
 } from '@workflow/world';
+import { isRunWritableStream } from '@workflow/world/run-streams';
 import { and, asc, eq, gt, lt, sql } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { Client, type Pool, type PoolClient } from 'pg';
@@ -245,6 +247,29 @@ export const listenChannel = async (
 export type PostgresStreamer = Streamer & {
   /** Unlisten from the LISTEN subscription and release resources. */
   close(): Promise<void>;
+  /**
+   * Ends a finished run's `getWritable()` streams that are still open, so
+   * their readers reach the end instead of waiting forever. Called after the
+   * write that may have been the run's last activity (see `RunActivityEnd`
+   * in storage.ts).
+   *
+   * With `waitForRunningSteps`, nothing ends while a step of the run still
+   * runs: what a step still running when its run ended (a `Promise.race`
+   * loser, say) writes before it finishes still lands, and the final event
+   * of the last such step ends them. A step waits for its writes to land
+   * before it writes its result, so nothing it wrote is still on its way.
+   *
+   * Only `getWritable()` streams (see `@workflow/world/run-streams`): a
+   * stream a step returned is ended by its producer, which may still be
+   * writing, and an abort signal's stream by its own writers. Each close
+   * takes the stream's lock and skips a stream that has ended, so a race
+   * with the stream's own close records one end.
+   */
+  endSettledRunStreams(end: {
+    runId: string;
+    waitForRunningSteps: boolean;
+    ifRunFinished?: boolean;
+  }): Promise<void>;
 };
 
 export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
@@ -454,12 +479,20 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
    * `tla/StreamPurge.tla` models this interlock and the variants that break
    * it; `test/stream-deletion-race.test.ts` races it against real Postgres,
    * and `test/stream-concurrent-writers.test.ts` covers the ordering.
+   *
+   * With `skipIfEnded`, nothing is inserted once the stream has an end
+   * marker, so closing an ended stream (twice by its writer, or once by the
+   * writer and once by the runtime when the run ends) records one end. The
+   * stream lock makes the check and the insert one step.
    */
   const appendChunks = async (
     runId: string,
     name: string,
     chunks: { data: Buffer; eof: boolean }[],
-    { skipIfRunDeleted }: { skipIfRunDeleted: boolean }
+    {
+      skipIfRunDeleted,
+      skipIfEnded = false,
+    }: { skipIfRunDeleted: boolean; skipIfEnded?: boolean }
   ): Promise<boolean> => {
     const client = await pool.connect();
     try {
@@ -468,12 +501,12 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       await client.query(
         `BEGIN ISOLATION LEVEL READ COMMITTED; SELECT pg_advisory_xact_lock(${STREAM_LOCK_CLASS}, ${streamLockKey(name)})`
       );
-      const { inserted, runExists } = await insertUnderStreamLock(
+      const { inserted, runExists, ended } = await insertUnderStreamLock(
         client,
         runId,
         name,
         chunks,
-        skipIfRunDeleted
+        { skipIfRunDeleted, skipIfEnded }
       );
       // A run with no row is either one whose stream is written without it,
       // or one the retention sweep deleted, which leaves a tombstone. Checked
@@ -484,7 +517,8 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
         inserted && !(!runExists && (await runWasSwept(client, runId)));
       // Nothing written rolls back: a swept run's chunks were inserted above.
       await client.query(written ? 'COMMIT' : 'ROLLBACK');
-      if (!written) {
+      // A close of an ended stream inserts nothing by design.
+      if (!written && !ended) {
         // The caller's write resolves either way, so this is the only trace
         // of the dropped chunks. No stream name: it can carry user data.
         debugLog(
@@ -503,15 +537,19 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
   /**
    * Insert the chunks in `appendChunks`'s transaction, which holds the stream
    * lock: retry with ids above the stream's highest while it is ahead.
-   * Returns whether they were inserted, and whether the run's row was there.
+   * Returns whether they were inserted, whether the run's row was there, and
+   * whether the stream had already ended (only ever true for `skipIfEnded`).
    */
   const insertUnderStreamLock = async (
     client: PoolClient,
     runId: string,
     name: string,
     chunks: { data: Buffer; eof: boolean }[],
-    skipIfRunDeleted: boolean
-  ): Promise<{ inserted: boolean; runExists: boolean }> => {
+    {
+      skipIfRunDeleted,
+      skipIfEnded,
+    }: { skipIfRunDeleted: boolean; skipIfEnded: boolean }
+  ): Promise<{ inserted: boolean; runExists: boolean; ended: boolean }> => {
     let chunkIds = chunks.map(() => genChunkId());
     for (let attempt = 1; ; attempt++) {
       // A writer that does not take the lock (an earlier version of this
@@ -522,19 +560,27 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
         appendStatement(runId, name, chunks, chunkIds, {
           checkHead,
           skipIfRunDeleted,
+          skipIfEnded,
         })
       );
       const { rows } = await client.query<{
         head: `chnk_${string}` | null;
         inserted: number;
         run_exists: boolean;
+        ended: boolean;
       }>(query.sql, query.params);
-      const [{ head, inserted, run_exists: runExists }] = rows;
-      if (inserted === 0 && checkHead && head !== null && head >= chunkIds[0]) {
+      const [{ head, inserted, run_exists: runExists, ended }] = rows;
+      if (
+        inserted === 0 &&
+        !ended &&
+        checkHead &&
+        head !== null &&
+        head >= chunkIds[0]
+      ) {
         chunkIds = chunkIdsAfter(head, chunkIds.length);
         continue;
       }
-      return { inserted: inserted > 0, runExists };
+      return { inserted: inserted > 0, runExists, ended };
     }
   };
 
@@ -550,9 +596,11 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
   /**
    * The statement `appendChunks` runs under the stream lock: insert the
    * chunks (if `checkHead`, only when the first id is above the stream's
-   * highest; if `skipIfRunDeleted`, only while the run's data exists), notify
-   * each inserted chunk in id order, and return the highest id it saw and how
-   * many chunks it inserted.
+   * highest; if `skipIfRunDeleted`, only while the run's data exists; if
+   * `skipIfEnded`, only while the stream has no end marker), notify each
+   * inserted chunk in id order, and return the highest id it saw, how many
+   * chunks it inserted, whether the run's row exists, and whether the stream
+   * had ended.
    */
   const appendStatement = (
     runId: string,
@@ -562,7 +610,8 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
     {
       checkHead,
       skipIfRunDeleted,
-    }: { checkHead: boolean; skipIfRunDeleted: boolean }
+      skipIfEnded,
+    }: { checkHead: boolean; skipIfRunDeleted: boolean; skipIfEnded: boolean }
   ) => {
     const rows = sql.join(
       chunks.map(
@@ -580,6 +629,10 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
     const runDataExists = skipIfRunDeleted
       ? sql`NOT COALESCE((SELECT expired_at IS NOT NULL FROM run_row), false)`
       : sql`true`;
+    // Only a close asks, so a data write never pays for the lookup.
+    const ended = skipIfEnded
+      ? sql`EXISTS (SELECT 1 FROM ${streams} WHERE stream_id = ${name} AND eof)`
+      : sql`false`;
     return sql`
       WITH head AS (
         SELECT max(id) AS id FROM ${streams} WHERE stream_id = ${name}
@@ -589,11 +642,14 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
         WHERE r.id = ${runId}
         FOR SHARE
       ),
+      eof AS (
+        SELECT ${ended} AS ended
+      ),
       ins AS (
         INSERT INTO ${streams} (id, stream_id, run_id, data, eof)
         SELECT v.id, v.stream_id, v.run_id, v.data, v.eof
         FROM (VALUES ${rows}) AS v (id, stream_id, run_id, data, eof)
-        WHERE ${aboveHead} AND ${runDataExists}
+        WHERE ${aboveHead} AND ${runDataExists} AND NOT (SELECT ended FROM eof)
         RETURNING id
       ),
       notified AS (
@@ -606,7 +662,8 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       SELECT
         (SELECT id FROM head) AS head,
         (SELECT count(*) FROM notified)::int AS inserted,
-        EXISTS (SELECT 1 FROM run_row) AS run_exists`;
+        EXISTS (SELECT 1 FROM run_row) AS run_exists,
+        (SELECT ended FROM eof) AS ended`;
   };
 
   /**
@@ -653,7 +710,7 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
     return run;
   };
 
-  return {
+  const streamer: PostgresStreamer = {
     streams: {
       async write(
         _runId: string | Promise<string>,
@@ -702,7 +759,7 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
             runId,
             name,
             [{ data: Buffer.from([]), eof: true }],
-            { skipIfRunDeleted: false }
+            { skipIfRunDeleted: false, skipIfEnded: true }
           );
         });
       },
@@ -957,6 +1014,42 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       },
     },
 
+    async endSettledRunStreams({ runId, waitForRunningSteps, ifRunFinished }) {
+      if (ifRunFinished) {
+        const [run] = await drizzle
+          .select({ status: Schema.runs.status })
+          .from(Schema.runs)
+          .where(eq(Schema.runs.runId, runId))
+          .limit(1);
+        if (!run || !isTerminalWorkflowRunStatus(run.status)) return;
+      }
+      if (waitForRunningSteps) {
+        const [running] = await drizzle
+          .select({ stepId: Schema.steps.stepId })
+          .from(Schema.steps)
+          .where(
+            and(
+              eq(Schema.steps.runId, runId),
+              eq(Schema.steps.status, 'running')
+            )
+          )
+          .limit(1);
+        if (running) return;
+      }
+      const open = await drizzle
+        .select({ streamId: streams.streamId })
+        .from(streams)
+        .where(eq(streams.runId, runId))
+        .groupBy(streams.streamId)
+        .having(sql`not bool_or(${streams.eof})`);
+      await Promise.all(
+        open
+          .map(({ streamId }) => streamId)
+          .filter((name) => isRunWritableStream(runId, name))
+          .map((name) => streamer.streams.close(runId, name))
+      );
+    },
+
     async close() {
       closed = true;
       for (const abort of [...activeReaders]) {
@@ -966,4 +1059,5 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       if (sub) await sub.close();
     },
   };
+  return streamer;
 }

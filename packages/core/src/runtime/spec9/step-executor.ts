@@ -74,10 +74,7 @@ import {
   type StepLatencyEventData,
   type StepLatencyTracking,
 } from '../step-latency.js';
-import {
-  isClientDisconnectError,
-  settleReleasedStepStreams,
-} from '../step-streams.js';
+import { isClientDisconnectError, settleStepStreams } from '../step-streams.js';
 import { isUnserializableStepInputPlaceholder } from '../unserializable-step.js';
 import { safeWaitUntil } from '../wait-until.js';
 import { isAnsweredRefusal } from './in-band-writer.js';
@@ -1046,7 +1043,7 @@ export async function executeStep(
       cancelAbortReaders(...args, thisVal, hydratedInput.closureVars);
 
       if (userCodeFailed) {
-        await settleReleasedStepStreams(streamStates).catch((error) => {
+        await settleStepStreams(streamStates).catch((error) => {
           runtimeLogger.warn(
             'Failed to drain released streams after step error',
             {
@@ -1123,7 +1120,7 @@ export async function executeStep(
         ]);
         opsSettledPromise.catch(() => {});
 
-        await settleReleasedStepStreams(streamStates);
+        await settleStepStreams(streamStates);
         await opsSettledPromise;
       }
 

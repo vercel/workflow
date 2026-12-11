@@ -1,4 +1,5 @@
 import { pluralize } from '@workflow/utils';
+import { getRunWritableStreamName } from '@workflow/world/run-streams';
 
 /**
  * Builds a workflow suspension log message based on the counts of steps,
@@ -45,24 +46,13 @@ export function buildWorkflowSuspensionMessage(
 }
 
 /**
- * Generates a stream ID for a workflow run.
- * User-defined streams include a "user" segment for isolation from future system-defined streams.
- * Namespaces are base64-encoded to handle characters not allowed in Redis key names.
- *
- * @param runId - The workflow run ID
- * @param namespace - Optional namespace for the stream
- * @returns The stream ID in format: `strm_{ULID}_user_{base64(namespace)?}`
+ * The stream ID of a run's `getWritable()` stream:
+ * `strm_{ULID}_user_{base64(namespace)?}`. Worlds share the format (see
+ * `@workflow/world/run-streams`), since they end these streams when the run
+ * is over.
  */
 export function getWorkflowRunStreamId(runId: string, namespace?: string) {
-  const streamId = `${runId.replace('wrun_', 'strm_')}_user`;
-  if (!namespace) {
-    return streamId;
-  }
-  // Base64 encode the namespace to handle special characters that may not be allowed in Redis keys
-  const encodedNamespace = Buffer.from(namespace, 'utf-8').toString(
-    'base64url'
-  );
-  return `${streamId}_${encodedNamespace}`;
+  return getRunWritableStreamName(runId, namespace);
 }
 
 /**

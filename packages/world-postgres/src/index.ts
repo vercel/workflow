@@ -33,7 +33,7 @@ import {
   createRunsStorage,
   createStepsStorage,
 } from './storage.js';
-import { createStreamer } from './streamer.js';
+import { createStreamer, type PostgresStreamer } from './streamer.js';
 import { withTransportErrors } from './transport-errors.js';
 
 /**
@@ -48,7 +48,8 @@ function createStorage(
   appPrefix: string,
   purgeTask: string,
   runEventsFeed: RunEventsFeed,
-  rateLimitScope: string
+  rateLimitScope: string,
+  streamer: PostgresStreamer
 ): Storage {
   return {
     runs: withTransportErrors(createRunsStorage(drizzle, runStatusListener)),
@@ -59,6 +60,9 @@ function createStorage(
         purgeTask,
         runEventsFeed,
         rateLimitScope,
+        // A finished run's `getWritable()` streams end with its last
+        // activity (see `RunActivityEnd`).
+        onRunActivityEnd: (end) => streamer.endSettledRunStreams(end),
       })
     ),
     hooks: withTransportErrors(createHooksStorage(drizzle)),
@@ -148,6 +152,7 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
   const runEventsFeed = createRunEventsFeed(pool, {
     maxLiveSubscriptions: workerSlots < 2 ? 0 : Math.floor(workerSlots / 2),
   });
+  const streamer = createStreamer(pool, drizzle);
   const storage = createStorage(
     drizzle,
     runStatusListener,
@@ -160,9 +165,9 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     // Rate limit keys are shared by every deployment of this app (its base
     // `jobPrefix`, without the deployment), as on the Vercel World, where a
     // key is shared by the project's deployments in one environment.
-    resolveJobPrefix({ jobPrefix: config.jobPrefix })
+    resolveJobPrefix({ jobPrefix: config.jobPrefix }),
+    streamer
   );
-  const streamer = createStreamer(pool, drizzle);
 
   const capabilities = {
     hookRetention: { active: true },

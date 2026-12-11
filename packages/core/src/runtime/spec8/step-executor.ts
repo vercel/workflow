@@ -78,10 +78,7 @@ import {
   type StepLatencyEventData,
   type StepLatencyTracking,
 } from '../step-latency.js';
-import {
-  isClientDisconnectError,
-  settleReleasedStepStreams,
-} from '../step-streams.js';
+import { isClientDisconnectError, settleStepStreams } from '../step-streams.js';
 import { isUnserializableStepInputPlaceholder } from '../unserializable-step.js';
 import { safeWaitUntil } from '../wait-until.js';
 import {
@@ -1200,7 +1197,7 @@ export async function executeStep(
         // Released writers still own transports when the step body throws.
         // Settle released writers without retaining abandoned, lock-held ops
         // through waitUntil. Cleanup failures must not replace the user's error.
-        await settleReleasedStepStreams(streamStates).catch((error) => {
+        await settleStepStreams(streamStates).catch((error) => {
           runtimeLogger.warn(
             'Failed to drain released streams after step error',
             {
@@ -1282,7 +1279,7 @@ export async function executeStep(
         // this branch now; the awaited copy below still surfaces the error.
         opsSettledPromise.catch(() => {});
 
-        await settleReleasedStepStreams(streamStates);
+        await settleStepStreams(streamStates);
 
         // The timeout only bounds the inline wait. Ops may have settled while
         // the durability barrier was still waiting, so keep their live status

@@ -52,6 +52,15 @@ function signalKey(db: Database, name: string): string {
   return `${db.file}\0${name}`;
 }
 
+/**
+ * Wakes this process's readers of a stream written outside the streamer (a
+ * run's streams ended in the transaction of its last event). Readers in
+ * other processes see the write on their next poll.
+ */
+export function signalStreamWritten(db: Database, name: string): void {
+  signals.emitter.emit(signalKey(db, name));
+}
+
 function toBytes(chunk: string | Uint8Array): Uint8Array {
   return typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
 }
