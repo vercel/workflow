@@ -201,3 +201,26 @@ Unit tests of [[packages/core/src/runtime/quickjs-delivery-shared.ts#listRunLogF
 The marked outcome commits after a delivery restored the snapshot, ahead of that delivery's first write. The delivery reads it into a live VM, and the test compares its result against a full replay.
 
 A marked event of another delivery that is ordered before an event the VM already consumed restarts the delivery from a fresh load.
+
+## E2E matrix coverage
+
+The E2E lanes test each axis where it varies instead of every combination of app, VM engine, World and transport. Every app runs the whole suite on node:vm in each lane; the other axes run once per build pipeline.
+
+A pipeline is the SDK integration and bundler that build an app: the plain builder, Next.js on Turbopack, Next.js on webpack, standalone Nitro, the Vite plugin, Nuxt, SvelteKit, Astro and Nest. Apps sharing one (nitro, hono, express and fastify; vite and tanstack-start) differ only in the server mounted on the same build. Both matrix scripts tag each app with its `pipeline` and pick the first app listed for each, so an app that brings a new pipeline gets the legs below without being listed by hand. [[scripts/create-test-matrix.test.mjs]] and [[.github/scripts/vercel-e2e-matrix.test.js]] fail when a pipeline loses one.
+
+- **QuickJS** embeds its WASM in the bundle, so the engine does not vary by app; how a pipeline bundles the lazily imported engine module does. E2E Vercel Prod, where the deployed bundle is the real one, runs the whole suite on it on one app per pipeline. The local lanes do so on nextjs-turbopack only. See [[.github/scripts/vercel-e2e-matrix.js]].
+- **QuickJS copies** put the engine under every other leg. The engine is a per-run choice (`start({ runtime })`), so a node:vm leg runs a few of the suite's tests a second time on QuickJS against the same server or deployment: steps, hooks, sleep, a returned stream, class serialization, closures, metadata and a stack trace. [[packages/core/e2e/e2e.test.ts#alsoOnQuickJS]] registers the copy, which fails unless its runs recorded QuickJS as their engine.
+- **world-postgres** is the only World in CI that the runtime loads by package name and that each pipeline bundles with its own externals, so the Postgres lane runs one app per pipeline. See [[scripts/create-test-matrix.mjs]].
+- **Events transport** is an outbound client inside world-vercel. The WebSocket lane deploys four apps (example, nextjs-turbopack, express, vite). The HTTP lane deploys the same four, so a failure on one transport can be compared against the other, plus nextjs-webpack and sveltekit. The transport is fixed by the deployment's environment, so each of these is its own `vercel deploy`.
+- **Next.js canary** runs on node:vm: both Next.js apps in the dev and production-build lanes, and nextjs-turbopack in the Postgres lane.
+
+What this leaves untested is a bug that needs a specific server framework, rather than a pipeline, together with world-postgres or the HTTP transport; the HTTP transport on Nuxt, Astro and Nest; and the tests without a QuickJS copy on legs that run node:vm.
+
+### Matrix labels
+
+Two pull request labels run an axis on every app instead of a subset, for a change that touches it. [[AGENTS.md]] tells agents when to add them.
+
+- `e2e-quickjs-all-apps`: every leg of the local lanes and of E2E Vercel Prod also runs the whole suite on QuickJS.
+- `e2e-postgres-all-apps`: E2E Local Postgres runs every app and both Next.js canary legs.
+
+With both, each local lane is the full cross-product of app and engine. The `ci-scope` job in [[.github/workflows/tests.yml]] reads the labels from the API rather than from the event payload, so a label added after the push takes effect on "Re-run all jobs" as well as on the next push. It passes them to the matrix scripts as `E2E_ALL_APPS_QUICKJS` and `E2E_ALL_APPS_POSTGRES`; see [[scripts/create-test-matrix.mjs#buildMatrices]] and [[.github/scripts/vercel-e2e-matrix.js#buildMatrices]].
