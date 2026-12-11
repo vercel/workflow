@@ -583,25 +583,6 @@ export function createAnalyticsStorage(
 
   // ----------------------------------------------------------------- hooks
 
-  /**
-   * The hooks of one run as they were created (a `hook_created`, a
-   * `hook_conflict`, or a start Hook's `run_created`). Only these rows are
-   * decoded: a hook's deliveries are not, so a webhook with a long delivery
-   * history costs no more to list than one with none.
-   */
-  const runHookCreations = (runId: string): AnalyticsHook[] => {
-    const rows = db.all<EventRow>(
-      `SELECT ${EVENT_COLUMNS('events')} FROM events
-       WHERE run_id = ? AND (event_type IN ('hook_created', 'hook_conflict')
-         OR (event_type = 'run_created' AND json_extract(doc, '$.eventData.startHook.token') IS NOT NULL))
-       ORDER BY seq`,
-      runId
-    );
-    const hooks = new Map<string, AnalyticsHook>();
-    for (const row of rows) foldHookEvent(hooks, runId, row);
-    return [...hooks.values()];
-  };
-
   /** A hook's newest event of `types`, read back from its last event. */
   const latestHookEvent = (
     runId: string,
@@ -666,6 +647,23 @@ export function createAnalyticsStorage(
       return false;
     }
     return true;
+  };
+
+  /**
+   * The run's live hooks (the `hooks` table by run), as created: what the
+   * listing falls back to without `events_hook_creations`. Costs one lookup
+   * per live hook, however long the run's history.
+   */
+  const liveHookCreations = (runId: string): AnalyticsHook[] => {
+    const hooks: AnalyticsHook[] = [];
+    for (const row of db.all<{ hook_id: string }>(
+      'SELECT hook_id FROM hooks WHERE run_id = ?',
+      runId
+    )) {
+      const hook = hookCreation(runId, row.hook_id);
+      if (hook) hooks.push(hook);
+    }
+    return hooks;
   };
 
   /** One hook row from its creation event, or null. */
@@ -735,9 +733,17 @@ export function createAnalyticsStorage(
         params.push(iso(parsed.timeMs), iso(parsed.timeMs), parsed.id);
       }
     }
+    // One row per hook, its first creation (a conflicting create that was
+    // retried writes a hook_conflict each time), kept before LIMIT so a page
+    // counts distinct hooks.
     const rows = db.all<EventRow>(
-      `SELECT ${EVENT_COLUMNS('events')} FROM events INDEXED BY ${HOOK_CREATIONS_INDEX}
-       WHERE run_id = ? AND event_type IN ('hook_created', 'hook_conflict') ${clause}
+      `SELECT ${EVENT_COLUMNS('e')} FROM events AS e INDEXED BY ${HOOK_CREATIONS_INDEX}
+       WHERE e.run_id = ? AND e.event_type IN ('hook_created', 'hook_conflict')
+         AND e.seq = (
+           SELECT MIN(f.seq) FROM events AS f INDEXED BY events_by_correlation
+           WHERE f.run_id = e.run_id AND f.correlation_id = e.correlation_id
+             AND f.event_type IN ('hook_created', 'hook_conflict')
+         ) ${clause}
        ORDER BY ${HOOK_CREATED_AT} ${dir}, correlation_id ${dir} LIMIT ?`,
       runId,
       ...params,
@@ -1161,11 +1167,12 @@ export function createAnalyticsStorage(
         );
         const sortOrder = params.pagination?.sortOrder ?? 'asc';
         if (!ensureHookCreationsIndex()) {
-          // No index (a read-only data directory, say): page the run's
-          // hook creations in memory, as before the index.
+          // No index (a read-only data directory, say): list the run's live
+          // hooks, as storage does, rather than scan its history. Disposed
+          // hooks, conflicts and a finished run's hooks are left out.
           return db.snapshot(() => {
             const page = pageInMemory(
-              runHookCreations(params.runId),
+              liveHookCreations(params.runId),
               (hook) => hook.hookId,
               params.pagination,
               limit

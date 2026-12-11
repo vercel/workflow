@@ -1101,8 +1101,63 @@ describe('Local World analytics', () => {
       ).toBe(2);
     });
 
-    it('falls back to a scan, with the same pages, when the index cannot be created', async () => {
+    it('lists each hook once when its conflicting create was retried', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      at('2026-01-01T00:00:00.000Z');
+      // Another run holds tok-x, so every create of hook_b with it conflicts.
+      const holder = await newRun(storage);
+      await updateRun(storage, holder, 'run_started');
+      await createHook(storage, holder, { hookId: 'hook_x', token: 'tok-x' });
+      const runId = await newRun(storage);
+      await updateRun(storage, runId, 'run_started');
+      for (const [second, hookId, token] of [
+        ['01', 'hook_b', 'tok-x'],
+        ['02', 'hook_b', 'tok-x'],
+        ['03', 'hook_b', 'tok-x'],
+        ['04', 'hook_c', 'tok-c'],
+        ['05', 'hook_d', 'tok-d'],
+      ] as const) {
+        at(`2026-01-01T00:00:${second}.000Z`);
+        await storage.events.create(runId, {
+          eventType: 'hook_created',
+          specVersion: SPEC_VERSION_CURRENT,
+          correlationId: hookId,
+          eventData: { token },
+        } as never);
+      }
+      const conflicts = databaseFor(dataDir).all(
+        "SELECT 1 FROM events WHERE run_id = ? AND event_type = 'hook_conflict'",
+        runId
+      );
+      expect(conflicts.length).toBeGreaterThan(1);
+
+      for (const sortOrder of ['asc', 'desc'] as const) {
+        const pages = await walk((cursor) =>
+          storage.analytics.hooks.list({
+            runId,
+            pagination: { limit: 1, cursor, sortOrder },
+          })
+        );
+        const hooks = pages.flat();
+        expect(hooks.map((hook) => hook.hookId)).toEqual(
+          sortOrder === 'asc'
+            ? ['hook_b', 'hook_c', 'hook_d']
+            : ['hook_d', 'hook_c', 'hook_b']
+        );
+        // hook_b is its first conflict, as folding every event gives.
+        expect(hooks.find((hook) => hook.hookId === 'hook_b')).toMatchObject({
+          status: 'conflict',
+          createdAt: new Date('2026-01-01T00:00:01.000Z'),
+        });
+      }
+    });
+
+    it('falls back to the live hooks when the index cannot be created', async () => {
       const runId = await hooksOutOfWriteOrder();
+      // A disposed hook: only the index lists it.
+      at('2026-01-01T00:00:05.000Z');
+      await createHook(storage, runId, { hookId: 'hook_z', token: 'tok-z' });
+      await disposeHook(storage, runId, 'hook_z');
       // Something else holds the index's name, so CREATE INDEX fails.
       databaseFor(dataDir).run(
         `CREATE TABLE ${HOOK_CREATIONS_INDEX} (x INTEGER)`
