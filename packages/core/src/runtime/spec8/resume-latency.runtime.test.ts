@@ -62,10 +62,11 @@ vi.mock('@workflow/utils/get-port', () => ({
 }));
 
 const spanExporter = new InMemorySpanExporter();
-const tracerProvider = new BasicTracerProvider();
+const tracerProvider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(spanExporter)],
+});
 
 beforeAll(() => {
-  tracerProvider.addSpanProcessor(new SimpleSpanProcessor(spanExporter));
   otelTrace.setGlobalTracerProvider(tracerProvider);
 });
 

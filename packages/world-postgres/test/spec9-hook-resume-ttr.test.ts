@@ -67,7 +67,9 @@ describe.skipIf(process.platform === 'win32')(
     const oldPort = process.env.PORT;
     const oldBaseUrl = process.env.WORKFLOW_LOCAL_BASE_URL;
     const spanExporter = new InMemorySpanExporter();
-    const tracerProvider = new BasicTracerProvider();
+    const tracerProvider = new BasicTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(spanExporter)],
+    });
 
     const code = `
 const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
@@ -82,7 +84,6 @@ globalThis.__private_workflows = new Map([['resumed', resumed]]);
 `;
 
     beforeAll(async () => {
-      tracerProvider.addSpanProcessor(new SimpleSpanProcessor(spanExporter));
       otelTrace.setGlobalTracerProvider(tracerProvider);
       container = await new PostgreSqlContainer('postgres:15-alpine').start();
       pool = new TestPool({

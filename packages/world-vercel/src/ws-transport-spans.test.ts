@@ -115,11 +115,12 @@ const WS_URL = `${ORIGIN.replace(/^http/, 'ws')}/api/websockets/v1/runs/wrun_1`;
 const CREATED_AT = '2026-06-10T00:00:00.000Z';
 
 const exporter = new InMemorySpanExporter();
-const provider = new BasicTracerProvider();
+const provider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(exporter)],
+});
 const contextManager = new AsyncLocalStorageContextManager();
 
 beforeAll(() => {
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
   contextManager.enable();
   context.setGlobalContextManager(contextManager);
   propagation.setGlobalPropagator(new W3CTraceContextPropagator());
@@ -382,7 +383,7 @@ describe('per-write client span', () => {
     // handshake that happened to precede it — otherwise every write in a run
     // hangs off the first one and the trace stops showing the step it belongs
     // to.
-    expect(writeSpan().parentSpanId).toBe(invocationSpanId);
+    expect(writeSpan().parentSpanContext?.spanId).toBe(invocationSpanId);
   });
 
   it('does not synthesize a span for a write that never reached the socket', async () => {
