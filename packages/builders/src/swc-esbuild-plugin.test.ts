@@ -1200,6 +1200,55 @@ describe('createSwcPlugin sideEffectEntries', () => {
     expect(output).toContain('__registered');
   });
 
+  it.each([
+    ['without', []],
+    ['with', ['side-effect-entry']],
+  ])('resolves extensionless package.json subpath imports in workflow mode %s sideEffectEntries', async (_, sideEffectEntries) => {
+    // Node, and so esbuild, give subpath-import targets no extension or
+    // index lookup. Vite does both, and SvelteKit 3 apps rely on it for
+    // `#lib`.
+    writeFile(
+      join(testRoot, 'package.json'),
+      JSON.stringify({ imports: { '#lib/*': './src/lib/*' } })
+    );
+    writeFile(
+      join(testRoot, 'src', 'lib', 'server', 'emails', 'index.ts'),
+      'export const sender = "from-emails";'
+    );
+    applySwcTransformMock.mockImplementation(
+      async (_filename: string, source: string) => ({
+        code: source,
+        workflowManifest: {},
+      })
+    );
+
+    const result = await esbuild.build({
+      stdin: {
+        contents: `import { sender } from '#lib/server/emails';\nglobalThis.sender = sender;`,
+        resolveDir: testRoot,
+        sourcefile: 'workflow.ts',
+        loader: 'ts',
+      },
+      absWorkingDir: testRoot,
+      bundle: true,
+      format: 'cjs',
+      platform: 'node',
+      write: false,
+      logLevel: 'silent',
+      plugins: [
+        createSwcPlugin({
+          mode: 'workflow',
+          sideEffectEntries: sideEffectEntries.map((entry) =>
+            join(testRoot, entry)
+          ),
+        }),
+      ],
+    });
+
+    expect(result.errors).toHaveLength(0);
+    expect(result.outputFiles[0].text).toContain('from-emails');
+  });
+
   it('drops bare imports when sideEffectEntries is NOT provided for sideEffects:false packages', async () => {
     const sideEffectCode =
       'globalThis.__registered = globalThis.__registered || [];\nglobalThis.__registered.push("my-pkg");';
