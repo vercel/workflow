@@ -390,6 +390,25 @@ describe('maybeWarnRepeatedRetryExhaustion', () => {
     ).not.toThrow();
   });
 
+  it('clears per-step bookkeeping on caught first-attempt FatalErrors and delivery-cap failures', () => {
+    const events = [
+      ...Array.from({ length: 5 }, (_, i) => fatalStep(`fatal_${i}`)).flat(),
+      ...Array.from({ length: 5 }, (_, i) =>
+        deliveryCapStep(`cap_${i}`)
+      ).flat(),
+    ];
+    const scan = maybeWarnRepeatedRetryExhaustion({
+      runId: 'wrun_cleanup',
+      workflowName: 'workflow//./wf//run',
+      events,
+    });
+    expect(scan).toBeDefined();
+    expect(scan?.starts.size).toBe(0);
+    expect(scan?.retried.size).toBe(0);
+    expect(scan?.lastStepEvent.size).toBe(0);
+    expect(warnings()).toHaveLength(0);
+  });
+
   it('bounds remembered keys: clears them when the cap is hit', () => {
     // 10_000 distinct runs fill the set; the next one clears it, so the
     // first run can warn again.

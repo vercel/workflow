@@ -259,18 +259,24 @@ function observeStepEvent(scan: RetryScan, event: Event): void {
 }
 
 function onStepFailed(scan: RetryScan, id: string, event: Event): void {
-  if (!scan.retried.has(id)) return;
-  if (scan.lastStepEvent.get(id) !== 'step_started') return;
-  const data = event.eventData as
-    | { stepName?: string; attempt?: number }
-    | undefined;
-  const name = data?.stepName ?? scan.retried.get(id);
-  const attempt = data?.attempt ?? attemptsOf(scan, id);
-  // Count a step once: a later duplicate under the same correlation ID is
-  // inert in replay and must not count again.
+  const wasRetried = scan.retried.has(id);
+  const lastEvent = scan.lastStepEvent.get(id);
+  const retriedName = scan.retried.get(id);
+  const recordedAttempts =
+    wasRetried && lastEvent === 'step_started' ? attemptsOf(scan, id) : 0;
+  // A failed step is terminal regardless of whether it exhausted retries
+  // (e.g. a caught first-attempt FatalError or delivery-cap failure): always
+  // clear its tracking so carried scans stay bounded to open steps and a
+  // later duplicate under the same correlation ID cannot count again.
   scan.retried.delete(id);
   scan.lastStepEvent.delete(id);
   scan.starts.delete(id);
+  if (!wasRetried || lastEvent !== 'step_started') return;
+  const data = event.eventData as
+    | { stepName?: string; attempt?: number }
+    | undefined;
+  const name = data?.stepName ?? retriedName;
+  const attempt = data?.attempt ?? recordedAttempts;
   if (name === undefined) scan.unnamed.push({ id, attempt });
   else if (usedEveryAttempt(scan, name, attempt)) addCount(scan.counts, name);
 }
