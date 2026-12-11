@@ -176,35 +176,36 @@ const ITERATIONS = 1500;
 const MAX_GROWTH_BYTES = 64 * 1024;
 
 describe('QuickJS heap stability over many events', () => {
-  // The workflow reports its bookkeeping as it returns, while the final
-  // iteration's ops are still being settled, so those (and only those)
-  // are still counted.
+  // The workflow reports its bookkeeping as it returns. A terminal event
+  // marks its op created (releasing a settled step, wait or attribute)
+  // before the VM runs the code it unblocks, so only ops that are still
+  // live at that point are counted.
   it.each([
     [
       'steps with large arguments',
       `for (var i = 0; i < ${ITERATIONS}; i++) await step(PAD + i);`,
-      { pending: 1, hooks: 0 },
+      { pending: 0, hooks: 0 },
     ],
     [
       'sleeps',
       `for (var i = 0; i < ${ITERATIONS}; i++) await sleep(1000);`,
-      { pending: 1, hooks: 0 },
+      { pending: 0, hooks: 0 },
     ],
     [
       'attributes',
       `for (var i = 0; i < ${ITERATIONS}; i++) await setAttributes({ k: "v" + (i % 10) });`,
-      { pending: 1, hooks: 0 },
+      { pending: 0, hooks: 0 },
     ],
     [
       'hooks created and disposed around a step',
       `for (var i = 0; i < ${ITERATIONS}; i++) { var h = createHook({ token: "tok_" + i, metadata: PAD }); await step(i); h.dispose(); }`,
-      // The last step, the last hook, and its not-yet-recorded dispose.
-      { pending: 3, hooks: 1 },
+      // The last hook and its not-yet-recorded dispose.
+      { pending: 2, hooks: 1 },
     ],
     [
       'one hook token reused across create and dispose',
       `for (var i = 0; i < ${ITERATIONS}; i++) { var h = createHook({ token: "tok", metadata: PAD }); await step(i); h.dispose(); }`,
-      { pending: 3, hooks: 1 },
+      { pending: 2, hooks: 1 },
     ],
   ])('%s: settled ops are released', async (_name, body, finalIteration) => {
     const { session, run } = await start(body);
@@ -230,7 +231,7 @@ describe('QuickJS heap stability over many events', () => {
     );
     try {
       const { result } = await drive(session, run.runId, []);
-      expect(result).toEqual({ pending: 1, hooks: 0, terminal: 0 });
+      expect(result).toEqual({ pending: 0, hooks: 0, terminal: 0 });
     } finally {
       session.dispose();
     }
@@ -274,13 +275,13 @@ describe('QuickJS heap stability over many events', () => {
         ...events(first, 'a', 'evnt_1'),
       ] as never);
       // Completing at all proves the early terminal was buffered (dropping
-      // it as consumed would leave the second step waiting forever). Both
-      // ops are still counted: the workflow returned before the batch's
-      // re-scan recorded the second as created. (That re-scans of consumed
-      // terminals are dropped is pinned in quickjs-runtime.test.ts.)
+      // it as consumed would leave the second step waiting forever). The
+      // second op is still counted: the workflow returned before the batch's
+      // re-scan recorded it as created. (That re-scans of consumed terminals
+      // are dropped is pinned in quickjs-runtime.test.ts.)
       assert(result.completed, JSON.stringify(result));
       expect(deserialize(result.completed.result)).toEqual({
-        pending: 2,
+        pending: 1,
         hooks: 0,
         terminal: 0,
       });

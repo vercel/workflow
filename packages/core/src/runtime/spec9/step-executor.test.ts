@@ -5,6 +5,7 @@ import {
   EntityConflictError,
   FatalError,
   RetryableError,
+  StreamError,
 } from '@workflow/errors';
 import { withResolvers } from '@workflow/utils';
 import type {
@@ -457,6 +458,46 @@ async function runWritableStep(options: {
   const { runId, stepId, params } = await setupStep(world, stepName);
   return { execution: executeStep(params), world, runId, stepId };
 }
+
+describe('executeStep — a stream write the World marks fatal', () => {
+  afterEach(() => {
+    setWorld(undefined);
+    vi.restoreAllMocks();
+  });
+
+  it('fails the step without a retry', async () => {
+    const world = makeLocalWorld();
+    setWorld(world);
+    // As world-vercel reports an append to a stream that takes no more
+    // chunks (HTTP 409).
+    world.streams.write = vi.fn(async () => {
+      throw Object.assign(
+        new StreamError('Stream write failed: HTTP 409', { status: 409 }),
+        { fatal: true }
+      );
+    }) as typeof world.streams.write;
+    world.streams.writeMulti = world.streams.write as never;
+    const stepName = uniqueStepName();
+    registerStepFunction(stepName, async () => {
+      const writer = getWritable<string>().getWriter();
+      await writer.write('chunk');
+      writer.releaseLock();
+      return 'done';
+    });
+    const { runId, stepId, params } = await setupStep(world, stepName);
+    vi.spyOn(runtimeLogger, 'error').mockImplementation(() => {});
+
+    await expect(executeStep(params)).resolves.toMatchObject({
+      type: 'failed',
+    });
+    expect(await eventsFor(world, runId, stepId, 'step_failed')).toHaveLength(
+      1
+    );
+    expect(await eventsFor(world, runId, stepId, 'step_retrying')).toHaveLength(
+      0
+    );
+  });
+});
 
 describe('executeStep — stream durability barrier', () => {
   afterEach(() => {

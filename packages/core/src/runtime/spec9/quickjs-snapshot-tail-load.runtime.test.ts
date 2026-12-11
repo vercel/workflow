@@ -40,6 +40,7 @@ import {
 import { __resetSnapshotLatchesForTests } from '../quickjs-delivery-shared.js';
 import * as background from '../wait-until.js';
 import { setWorld } from '../world.js';
+import { __resetConsumedPositionsForTests } from './consumed-position.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
@@ -240,7 +241,7 @@ async function appendHookPayload(
   if (!hookCreated?.correlationId) {
     throw new Error('Expected hook_created event');
   }
-  backing.appendOutOfBand({
+  return backing.appendOutOfBand({
     runId,
     eventType: 'hook_received',
     correlationId: hookCreated.correlationId,
@@ -286,7 +287,12 @@ describe('spec 9 QuickJS snapshot tail load', () => {
     expect(snap).not.toBeNull();
     expect(snap?.metadata.eventsCursor).toBeTruthy();
 
-    await appendHookPayload(h.backing, h.runId, 'tail-hook-token', 'hello');
+    const hookEvent = await appendHookPayload(
+      h.backing,
+      h.runId,
+      'tail-hook-token',
+      'hello'
+    );
 
     // Record World calls during the hook-resume delivery.
     h.resetCounters();
@@ -294,6 +300,7 @@ describe('spec 9 QuickJS snapshot tail load', () => {
 
     const wake = h.backing.enqueue(ORCHESTRATOR_QUEUE, {
       runId: h.runId,
+      wakeEventId: hookEvent.eventId,
       requestedAt: new Date(),
     });
     await h.backing.deliver(wake);
@@ -339,8 +346,9 @@ describe('spec 9 QuickJS snapshot tail load', () => {
     const snap = h.getStored();
     expect(snap).not.toBeNull();
 
-    // Simulate a cold process: clear all in-process snapshot latches.
+    // Simulate a cold process: clear all in-process latches and consumed positions.
     __resetSnapshotLatchesForTests();
+    __resetConsumedPositionsForTests(h.world);
     await appendHookPayload(h.backing, h.runId, 'tail-hook-token', 'cold');
     h.resetCounters();
 
@@ -663,12 +671,18 @@ describe('spec 9 QuickJS snapshot tail load', () => {
     await h.backing.deliver(h.start);
     await h.flushWaitUntil();
 
-    await appendHookPayload(h.backing, h.runId, 'tail-hook-token', 'fence');
+    const hookEvent = await appendHookPayload(
+      h.backing,
+      h.runId,
+      'tail-hook-token',
+      'fence'
+    );
     h.resetCounters();
     refuseFirstStepAfterHook = true;
 
     const wake = h.backing.enqueue(ORCHESTRATOR_QUEUE, {
       runId: h.runId,
+      wakeEventId: hookEvent.eventId,
       requestedAt: new Date(),
     });
     await h.backing.deliver(wake);
@@ -694,11 +708,17 @@ describe('spec 9 QuickJS snapshot tail load', () => {
 
     // Override the ceiling below the run's existing event count (~15 events).
     vi.stubEnv('WORKFLOW_MAX_EVENTS_OVERRIDE', '10');
-    await appendHookPayload(h.backing, h.runId, 'tail-hook-token', 'over');
+    const hookEvent = await appendHookPayload(
+      h.backing,
+      h.runId,
+      'tail-hook-token',
+      'over'
+    );
     h.resetCounters();
 
     const wake = h.backing.enqueue(ORCHESTRATOR_QUEUE, {
       runId: h.runId,
+      wakeEventId: hookEvent.eventId,
       requestedAt: new Date(),
     });
     await h.backing.deliver(wake);

@@ -12,6 +12,7 @@ import {
   withHttpClientSpan,
 } from './http-core.js';
 import { normalizeStreamChunks } from './stream-chunks.js';
+import { streamUnwritableError } from './stream-errors.js';
 import {
   encodeStreamWsCloseRequest,
   encodeStreamWsWriteRequest,
@@ -1212,9 +1213,13 @@ class VercelStreamWriteSession implements StreamWriteSession {
     }
     // Every other status is terminal: v1 defines 429 as the only known
     // non-applied outcome, and an append's status alone cannot prove whether
-    // its chunks were written.
+    // its chunks were written. A 409 append also means the stream takes no
+    // more chunks, so retrying the step cannot help (`markStreamUnwritable`).
+    const message = `stream WebSocket request failed ${detail}`;
     const poisoned = this.poison(
-      new Error(`stream WebSocket request failed ${detail}`)
+      pending.operation === 'write' && reply.status === 409
+        ? streamUnwritableError(message)
+        : new Error(message)
     );
     this.socket?.close(1011, 'stream request failed');
     return poisoned;

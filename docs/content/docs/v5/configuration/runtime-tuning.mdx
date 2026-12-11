@@ -337,7 +337,7 @@ Whether runs start steps ahead of their event writes while something else could 
 A run started with it on keeps one engine for its whole life: the `runtime` option of `start()`, else [`WORKFLOW_VM`](#workflow_vm) in the process that starts the run, else `node`. `WORKFLOW_VM` in the process that runs the workflow does not change it.
 
 <Callout type="info">
-A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.9.1. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.
+A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.10.0. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.
 </Callout>
 
 Takes effect on the Local, Postgres and Vercel Worlds.
@@ -454,6 +454,14 @@ Whether this deployment may start [dynamic workflows](/docs/advanced/dynamic-wor
 Dynamic source runs with the full privileges of the deployment's functions. Enable it only on deployments whose dynamic source you trust as much as your own code.
 
 When disabled, `start()` with source throws before writing anything, and a delivered dynamic run fails instead of executing.
+
+## Run usage
+
+### `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE`
+
+- Default: disabled
+- Set `1` or `true` (case-insensitive) to read a run's [usage](/docs/observability/usage) from the Vercel backend, for `workflow inspect run <id> --usage --backend vercel`. Any other value leaves it disabled. Experimental: it needs backend support, and its output may change.
+- With `workflow web --backend vercel --localUi`, it also turns on the local web UI's Usage page for Vercel runs, which shows the same counts and the pricing link, without the time they were taken. Without `--localUi`, `workflow web` opens the Vercel dashboard.
 
 ## Compression and tracing
 

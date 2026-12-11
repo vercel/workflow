@@ -321,15 +321,10 @@ describe.each([
     expect(world.events.length).toBe(eventsBefore);
     const fullLoads = fullLoadsOf(world) - fullBefore;
     const tailReads = tailReadsOf(world) - tailBefore;
-    if (engine === 'node') {
-      // One tail read each, no replay.
-      expect(fullLoads).toBe(0);
-      expect(tailReads).toBe(ITERATIONS);
-    } else {
-      // QuickJS restores from the parked in-process snapshot on later
-      // leftover timers (tail reads instead of full loads).
-      expect(fullLoads).toBeLessThan(ITERATIONS);
-    }
+    // One tail read each, no replay (both node:vm and QuickJS record
+    // consumed positions on clean suspension).
+    expect(fullLoads).toBe(0);
+    expect(tailReads).toBe(ITERATIONS);
   }, 30_000);
 
   // A loop whose sleep is exactly the linger window, at the default: the
@@ -530,13 +525,8 @@ describe.each([
     // came due while it ran, one more for each that came due during a re-run.
     expect(reruns).toBeGreaterThanOrEqual(coalesced > 0 ? 1 : 0);
     expect(reruns).toBeLessThanOrEqual(coalesced);
-    if (engine === 'node') {
-      // The re-run replays from a full load; a leftover delivered on its
-      // own reads only the log tail.
-      expect(fullLoadsAfter).toBe(reruns);
-    } else {
-      expect(fullLoadsAfter).toBeGreaterThanOrEqual(reruns);
-      expect(fullLoadsAfter).toBeLessThan(reruns + leftovers.length);
-    }
+    // The re-run replays from a full load; a leftover delivered on its
+    // own reads only the log tail (on both node:vm and QuickJS).
+    expect(fullLoadsAfter).toBe(reruns);
   }, 30_000);
 });

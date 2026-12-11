@@ -83,6 +83,7 @@ import {
 } from './serialization/format.js';
 import {
   type GuestCodeStats,
+  getBaseClassPrototype,
   isInstanceOfPrototype,
   readProperty,
 } from './serialization/hardened.js';
@@ -1912,9 +1913,15 @@ import type {
 function getAllBaseReducers(
   global: Record<string, any> = globalThis
 ): Partial<Reducers> {
-  const requestPrototype = once(() => getHostClassPrototype(global, 'Request'));
+  // Base-class prototypes, not the globals' own: a host may replace
+  // `Response` with a subclass (Nitro installs srvx's `FastResponse`), and
+  // the native responses `fetch()` returns don't carry the subclass's
+  // prototype. See getBaseClassPrototype.
+  const requestPrototype = once(() =>
+    getHostClassPrototype(global, 'Request', { base: true })
+  );
   const responsePrototype = once(() =>
-    getHostClassPrototype(global, 'Response')
+    getHostClassPrototype(global, 'Response', { base: true })
   );
   // Class/Instance MUST come before Error so that custom Error subclasses
   // with WORKFLOW_SERIALIZE take precedence (devalue uses first-match-wins).
@@ -2398,7 +2405,8 @@ export function getExternalReducers(
  */
 function getHostClassPrototype(
   global: Record<string, any>,
-  name: string
+  name: string,
+  options?: { base?: boolean }
 ): object | undefined {
   // Descriptor reads (`readProperty`), not bare gets: an accessor or Proxy
   // planted on the sandbox global (or the constructor) must be recorded in
@@ -2408,6 +2416,7 @@ function getHostClassPrototype(
   // the pass's sink scope, never per value.
   const ctor = readProperty(global, name) ?? readProperty(globalThis, name);
   if (typeof ctor !== 'function') return undefined;
+  if (options?.base) return getBaseClassPrototype(ctor);
   return readProperty(ctor, 'prototype') as object | undefined;
 }
 
