@@ -328,7 +328,11 @@ export const rateLimits = schema.table(
  * `experimental_lock()`: each key's `LockKeyState` (its open calls, queue
  * place counter and last fencing token), per app (`scope`, as for {@link rateLimits}). Decided
  * in the lock write's transaction, under this row's lock (see `lockKeyRow`
- * in locks.ts). Never deleted, so a key's fencing tokens only ever go up.
+ * in locks.ts). Never deleted, by retention or purge, even once the key has
+ * no open calls: its `lastToken` is the key's fencing-token high-water mark,
+ * and a new row would start the key's tokens again from 1, below a token a
+ * resource may already have accepted. So the table grows by one small row
+ * per distinct key.
  */
 export const lockKeys = schema.table(
   'workflow_lock_keys',

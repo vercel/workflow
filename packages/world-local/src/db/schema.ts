@@ -139,7 +139,9 @@ const MIGRATIONS: string[] = [
   `
   -- experimental_lock(): each key's state (its open calls and its counters,
   -- a LockKeyState as codec.encode writes it). Keys are scoped
-  -- to the World's tag ('' untagged), as rate_limits keys are.
+  -- to the World's tag ('' untagged), as rate_limits keys are. A row is
+  -- never deleted, even once the key has no open calls: its lastToken keeps
+  -- the key's fencing tokens increasing.
   CREATE TABLE locks (
     tag TEXT NOT NULL,
     key TEXT NOT NULL,
