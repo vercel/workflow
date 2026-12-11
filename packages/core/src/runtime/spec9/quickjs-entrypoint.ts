@@ -64,6 +64,7 @@ import { remapErrorStack, stripInlineSourceMap } from '../../source-map.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { serializeTraceCarrier, trace } from '../../telemetry.js';
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
+import { CHILD_RUN_COMPLETION_TOKEN_PREFIX } from '../child-run-completion.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import {
   DEFAULT_STEP_MAX_RETRIES,
@@ -1201,11 +1202,19 @@ async function runQuickJSDelivery(
    * as on the node engine.
    */
   let turboOptimistic = turbo?.optimistic === true;
+  // Pre-snapshot events hydrated on demand via `listByCorrelationId` for open
+  // steps or sibling waits created before a tail-loaded snapshot cursor.
+  const preSnapshotEvents = new Map<string, Event>();
+  const lookedUpPreSnapshotCorrelations = new Set<string>();
+  const waitLogEvents = (): readonly Event[] =>
+    preSnapshotEvents.size > 0
+      ? [...preSnapshotEvents.values(), ...events]
+      : events;
   // As `openWaits` does: a sleep's first `wait_created`, and a rate limit
   // call's newest `rate_created` (a call reserved again follows it).
   waitChainEvent = (correlationId) => {
     let rate: Event | undefined;
-    for (const event of events) {
+    for (const event of waitLogEvents()) {
       if (event.correlationId !== correlationId) continue;
       if (event.eventType === 'wait_created') return event;
       if (event.eventType === 'rate_created') rate = event;
@@ -1220,7 +1229,7 @@ async function runQuickJSDelivery(
       correlationId,
       timerFor: waitContinuation?.correlationId,
       ownedChains: ownedWaitChains({
-        events,
+        events: waitLogEvents(),
         messageId: ownerMessageId,
         completedWaits,
         timerFor: waitContinuation?.correlationId,
@@ -2849,33 +2858,28 @@ async function runQuickJSDelivery(
    * restored snapshot's log holds only the suffix after it.
    */
   // When restoring a VM snapshot from a tail load (no full preload), an open
-  // step created before the snapshot cursor is absent from `events`. Hydrate
-  // only those open steps on demand via `listByCorrelationId` (O(1) per open
-  // step rather than O(history)) so `logStepStates`, `stepInputFromLog` and
-  // `stepResends` still see them.
-  const preSnapshotStepEvents = new Map<string, Event>();
-  const lookedUpPreSnapshotSteps = new Set<string>();
-  const hydratePreSnapshotSteps = async (
-    pendingOperations: readonly PendingOperation[]
-  ): Promise<void> => {
+  // step or wait created before the snapshot cursor is absent from `events`.
+  // Hydrate only those open correlation ids on demand via
+  // `listByCorrelationId` (O(1) per open item rather than O(history)) so
+  // `logStepStates`, `stepInputFromLog`, `stepResends`,
+  // `armChainsBeforeCompletion`, and `armCompletedChains` still see them.
+  const hydratePreSnapshotCorrelations = async (
+    correlationIds: readonly string[]
+  ): Promise<boolean> => {
     if (
       !existingSnapshot ||
       params.preloadedEventsComplete === true ||
       typeof world.events.listByCorrelationId !== 'function'
     ) {
-      return;
+      return false;
     }
     const missing: string[] = [];
-    for (const op of pendingOperations) {
-      if (op.type !== 'step' || !op.hasCreatedEvent) continue;
-      if (executedStepIds.has(op.correlationId)) continue;
-      if (queuedStepIds.has(op.correlationId)) continue;
-      if (loggedSteps?.has(op.correlationId)) continue;
-      if (lookedUpPreSnapshotSteps.has(op.correlationId)) continue;
-      lookedUpPreSnapshotSteps.add(op.correlationId);
-      missing.push(op.correlationId);
+    for (const correlationId of correlationIds) {
+      if (lookedUpPreSnapshotCorrelations.has(correlationId)) continue;
+      lookedUpPreSnapshotCorrelations.add(correlationId);
+      missing.push(correlationId);
     }
-    if (missing.length === 0) return;
+    if (missing.length === 0) return false;
     await Promise.all(
       missing.map(async (correlationId) => {
         let cursor: string | undefined;
@@ -2888,7 +2892,7 @@ async function runQuickJSDelivery(
             resolveData: 'all',
           });
           for (const e of page.data) {
-            if (e.eventId) preSnapshotStepEvents.set(e.eventId, e);
+            if (e.eventId) preSnapshotEvents.set(e.eventId, e);
           }
           hasMore =
             page.hasMore && page.cursor != null && page.cursor !== cursor;
@@ -2896,7 +2900,53 @@ async function runQuickJSDelivery(
         }
       })
     );
-    loggedSteps = logStepStates();
+    return true;
+  };
+  const hydratePreSnapshotSteps = async (
+    pendingOperations: readonly PendingOperation[]
+  ): Promise<void> => {
+    const missing = pendingOperations.flatMap((op) =>
+      op.type === 'step' &&
+      op.hasCreatedEvent &&
+      !executedStepIds.has(op.correlationId) &&
+      !queuedStepIds.has(op.correlationId) &&
+      !loggedSteps?.has(op.correlationId)
+        ? [op.correlationId]
+        : []
+    );
+    if (await hydratePreSnapshotCorrelations(missing)) {
+      loggedSteps = logStepStates();
+    }
+  };
+  const hydratePreSnapshotWaits = async (
+    pendingOperations: readonly PendingOperation[],
+    elapsedWaits: readonly PendingWait[]
+  ): Promise<void> => {
+    if (elapsedWaits.length === 0) return;
+    const elapsedIds = new Set(elapsedWaits.map((w) => w.correlationId));
+    const otherOpenWaits = pendingOperations.filter(
+      (op): op is PendingWait =>
+        op.type === 'wait' &&
+        op.hasCreatedEvent &&
+        !completedWaitIds2.has(op.correlationId) &&
+        !elapsedIds.has(op.correlationId)
+    );
+    // Only needed when another open wait could share a chain with a wait
+    // about to complete.
+    if (otherOpenWaits.length === 0) return;
+    const knownWaitIds = new Set<string>();
+    for (const e of waitLogEvents()) {
+      if (e.eventType === 'wait_created' && e.correlationId) {
+        knownWaitIds.add(e.correlationId);
+      }
+    }
+    const missing: string[] = [];
+    for (const wait of [...elapsedWaits, ...otherOpenWaits]) {
+      if (wait.hasCreatedEvent && !knownWaitIds.has(wait.correlationId)) {
+        missing.push(wait.correlationId);
+      }
+    }
+    await hydratePreSnapshotCorrelations(missing);
   };
   const fullLog = (): Event[] => {
     const byId = new Map<string, Event>();
@@ -2905,7 +2955,7 @@ async function runQuickJSDelivery(
       : []) {
       byId.set(e.eventId, e);
     }
-    for (const e of preSnapshotStepEvents.values()) byId.set(e.eventId, e);
+    for (const e of preSnapshotEvents.values()) byId.set(e.eventId, e);
     for (const e of events) byId.set(e.eventId, e);
     return [...byId.values()].sort((a, b) =>
       a.eventId < b.eventId ? -1 : a.eventId > b.eventId ? 1 : 0
@@ -2919,7 +2969,7 @@ async function runQuickJSDelivery(
   ): Promise<SerializedData> => {
     const created =
       events.find((e) => e.eventId === state.createdEventId) ??
-      preSnapshotStepEvents.get(state.createdEventId) ??
+      preSnapshotEvents.get(state.createdEventId) ??
       params.preloadedEvents?.find((e) => e.eventId === state.createdEventId);
     // The creation is a `step_created`, or the first `step_started` of a
     // step created inline.
@@ -3288,15 +3338,30 @@ async function runQuickJSDelivery(
     ) {
       return 'step';
     }
+    const openHooks = session.openHooks?.() ?? [];
     const observedHookIds = new Set(
-      session
-        .openHooks?.()
+      openHooks
         .filter((hook) => hook.observed)
-        .map((hook) => hook.correlationId) ?? []
+        .map((hook) => hook.correlationId)
     );
     const logged = externalWorkOf(fullLog(), observedHookIds);
     if (logged !== undefined) return logged;
     if (pendingOperations.some((op) => op.type === 'hook')) return 'hook';
+    // On a tail-loaded snapshot restore, hooks created before the snapshot
+    // cursor are absent from `fullLog()`, so consult the live VM's open hooks
+    // directly using the same idle-completion-hook rule as `externalWorkOf`.
+    if (
+      openHooks.some(
+        (hook) =>
+          !hook.disposed &&
+          !(
+            hook.token.startsWith(CHILD_RUN_COMPLETION_TOKEN_PREFIX) &&
+            !hook.observed
+          )
+      )
+    ) {
+      return 'hook';
+    }
     return undefined;
   };
 
@@ -3886,6 +3951,7 @@ async function runQuickJSDelivery(
           (new Date((op as PendingWait).resumeAt).getTime() - Date.now() <= 0 ||
             params.wakeUpWaits?.has(op.correlationId) === true)
       );
+      await hydratePreSnapshotWaits(pendingOperations, elapsedWaits);
       await armChainsBeforeCompletion(
         fullLog(),
         elapsedWaits.map((wait) => wait.correlationId)
@@ -3996,7 +4062,7 @@ async function runQuickJSDelivery(
       // a step's `step_created` and its send) are sent again by a delivery
       // that is not its message's first, once per invocation and in
       // batches, under each step's stable key (see `stepsToReenqueue`).
-      const resendSource = preSnapshotStepEvents.size > 0 ? fullLog() : events;
+      const resendSource = preSnapshotEvents.size > 0 ? fullLog() : events;
       const reenqueue = stepResends(resendSource);
       const resend: {
         step: PendingStep;

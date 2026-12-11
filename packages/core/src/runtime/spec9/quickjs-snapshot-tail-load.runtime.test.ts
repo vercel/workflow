@@ -83,6 +83,16 @@ const SLEEP_AFTER_PREFIX = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_
     return { after, prefixSteps };
   }${registerWorkflow()}`;
 
+const CONCURRENT_SLEEPS_AFTER_PREFIX = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
+  const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
+  const step = useStep("qjs_tail_step");
+  async function workflow(prefixSteps) {
+    for (let i = 0; i < prefixSteps; i++) await step("prefix-" + i);
+    await Promise.all([sleep("150ms"), sleep("600ms")]);
+    const after = await step("after-sleeps");
+    return { after, prefixSteps };
+  }${registerWorkflow()}`;
+
 type StoredSnapshot = { data: Uint8Array; metadata: SnapshotMetadata };
 
 interface HarnessOptions {
@@ -383,6 +393,67 @@ describe('spec 9 QuickJS snapshot tail load', () => {
     // wait_completed is absorbed contiguously into QuickJSLogView without an
     // extra events.list.
     expect(h.listCalls).toHaveLength(1);
+  });
+
+  it('arms the next wait timer in a pre-snapshot chain before committing wait_completed', async () => {
+    let timersHeldAtFirstWaitComplete: number | undefined;
+    let backingRef: AppendOnlyWorld | undefined;
+    const h = await setupSnapshottingRun({
+      code: CONCURRENT_SLEEPS_AFTER_PREFIX,
+      args: [6],
+      beforeCreate(data) {
+        if (
+          data.eventType === 'wait_completed' &&
+          timersHeldAtFirstWaitComplete === undefined &&
+          backingRef
+        ) {
+          timersHeldAtFirstWaitComplete = backingRef.held.filter(
+            (m) =>
+              (m.message as { waitContinuation?: unknown }).waitContinuation !==
+              undefined
+          ).length;
+        }
+      },
+    });
+    backingRef = h.backing;
+    await h.backing.deliver(h.start);
+    await h.flushWaitUntil();
+    expect(h.getStored()).not.toBeNull();
+
+    // Wait for the 150ms sleep to elapse (600ms sleep is still pending).
+    await new Promise((r) => setTimeout(r, 180));
+    h.resetCounters();
+
+    const firstTimer = h.backing.held.find(
+      (m) => (m.message as { waitContinuation?: unknown }).waitContinuation
+    );
+    expect(firstTimer).toBeDefined();
+    if (!firstTimer) throw new Error('Expected first timer wake');
+    await h.backing.deliver(firstTimer);
+    await h.flushWaitUntil();
+
+    // The second sleep's timer must already have been enqueued BEFORE the
+    // first sleep's `wait_completed` committed (preserving the crash window
+    // `chainTimersBeforeCompletion` closes).
+    expect(timersHeldAtFirstWaitComplete).toBe(1);
+    expect(
+      h.listCalls.filter((call) => call.pagination?.cursor === undefined)
+    ).toEqual([]);
+
+    // Deliver the second timer after the 600ms sleep elapses to finish the run.
+    await new Promise((r) => setTimeout(r, 480));
+    const secondTimer = h.backing.held.find(
+      (m) => (m.message as { waitContinuation?: unknown }).waitContinuation
+    );
+    expect(secondTimer).toBeDefined();
+    if (!secondTimer) throw new Error('Expected second timer wake');
+    await h.backing.deliver(secondTimer);
+    await h.flushWaitUntil();
+
+    expect(await runResult(h.backing)).toEqual({
+      after: 'after-sleeps',
+      prefixSteps: 6,
+    });
   });
 
   it('falls back to full load when snapshot is missing (save has not landed yet)', async () => {
