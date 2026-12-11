@@ -322,11 +322,12 @@ export abstract class BaseBuilder {
    */
   private async rebuildStepsBundle(
     esbuildCtx: esbuild.BuildContext<{ metafile: true }>
-  ): Promise<void> {
+  ): Promise<esbuild.Metafile> {
     try {
       const stepsResult = await esbuildCtx.rebuild();
       this.logEsbuildMessages(stepsResult, 'steps bundle creation');
       await this.checkWorkflowCoreCopies(stepsResult);
+      return stepsResult.metafile;
     } catch (error) {
       if (!this.config.watch) await esbuildCtx.dispose();
       throw error;
@@ -1123,6 +1124,11 @@ export const __steps_registered = ${stepsRegistered};
   }): Promise<{
     context: esbuild.BuildContext | undefined;
     manifest: WorkflowManifest;
+    /**
+     * esbuild metafile of the steps bundle: every module it inlined. Absent
+     * when no steps bundle is built (source step registration imports).
+     */
+    metafile?: esbuild.Metafile;
   }> {
     const stepsBundleStart = Date.now();
     const workflowManifest: WorkflowManifest = {};
@@ -1377,7 +1383,7 @@ export const __steps_registered = ${stepsRegistered};
       metafile: true,
     });
 
-    await this.rebuildStepsBundle(esbuildCtx);
+    const metafile = await this.rebuildStepsBundle(esbuildCtx);
     this.logBaseBuilderInfo(
       'Created steps bundle',
       `${Date.now() - stepsBundleStart}ms`
@@ -1419,10 +1425,10 @@ export const __steps_registered = ${stepsRegistered};
     await this.ensureSwcIgnored();
 
     if (this.config.watch) {
-      return { context: esbuildCtx, manifest: workflowManifest };
+      return { context: esbuildCtx, manifest: workflowManifest, metafile };
     }
     await esbuildCtx.dispose();
-    return { context: undefined, manifest: workflowManifest };
+    return { context: undefined, manifest: workflowManifest, metafile };
   }
 
   /**
@@ -1892,6 +1898,8 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
     discoveredEntries: DiscoveredEntries;
     stepsManifest: WorkflowManifest;
     workflowsManifest: WorkflowManifest;
+    /** esbuild metafile of the steps bundle (see createStepsBundle). */
+    stepsMetafile?: esbuild.Metafile;
   }> {
     this.startWorkflowBuildTimer();
     const effectiveDiscoveredEntries =
@@ -1904,27 +1912,30 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
 
     // 1. Build step registrations bundle (used as separate file for
     // bundleFinalOutput: false, or read back for inline content when true)
-    const { context: stepsContext, manifest: stepsManifest } =
-      await this.createStepsBundle({
-        inputFiles,
-        outfile: stepsOutfile,
-        // When bundleFinalOutput is true, use ESM for the steps bundle
-        // regardless of the final output format. The final esbuild pass
-        // converts everything to the target format. Using CJS here causes
-        // a module.exports collision: the steps bundle's top-level
-        // module.exports overwrites the combined route's module.exports
-        // when esbuild inlines the steps without a __commonJS wrapper.
-        format: bundleFinalOutput ? 'esm' : format,
-        externalizeNonSteps,
-        bundleTransitiveLocalStepDependencies,
-        sourceStepRegistrationImports,
-        tsconfigPath,
-        discoveredEntries: effectiveDiscoveredEntries,
-        // Skip the createRequire banner here: when bundleFinalOutput is true
-        // the outer esbuild pass will inline this bundle and add its own
-        // banner. Emitting it twice declares __createRequire twice.
-        skipEsmRequireBanner: bundleFinalOutput,
-      });
+    const {
+      context: stepsContext,
+      manifest: stepsManifest,
+      metafile: stepsMetafile,
+    } = await this.createStepsBundle({
+      inputFiles,
+      outfile: stepsOutfile,
+      // When bundleFinalOutput is true, use ESM for the steps bundle
+      // regardless of the final output format. The final esbuild pass
+      // converts everything to the target format. Using CJS here causes
+      // a module.exports collision: the steps bundle's top-level
+      // module.exports overwrites the combined route's module.exports
+      // when esbuild inlines the steps without a __commonJS wrapper.
+      format: bundleFinalOutput ? 'esm' : format,
+      externalizeNonSteps,
+      bundleTransitiveLocalStepDependencies,
+      sourceStepRegistrationImports,
+      tsconfigPath,
+      discoveredEntries: effectiveDiscoveredEntries,
+      // Skip the createRequire banner here: when bundleFinalOutput is true
+      // the outer esbuild pass will inline this bundle and add its own
+      // banner. Emitting it twice declares __createRequire twice.
+      skipEsmRequireBanner: bundleFinalOutput,
+    });
 
     // 2. Build workflow VM code
     const tempWorkflowOutfile = `${flowOutfile}.__wf_tmp.js`;
@@ -2069,6 +2080,7 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
         discoveredEntries: effectiveDiscoveredEntries,
         stepsManifest,
         workflowsManifest: workflowsResult.manifest,
+        stepsMetafile,
       };
     }
 
@@ -2077,6 +2089,7 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
       discoveredEntries: effectiveDiscoveredEntries,
       stepsManifest,
       workflowsManifest: workflowsResult.manifest,
+      stepsMetafile,
     };
   }
 
