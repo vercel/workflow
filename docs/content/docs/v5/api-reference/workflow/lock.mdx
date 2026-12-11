@@ -190,7 +190,7 @@ export async function importAndNotify(batchId: string) {
 
 ### Giving up on waiting
 
-A call can't be withdrawn from the queue. Keep its promise, and give the slot back as soon as it is handed over:
+A call can't be withdrawn from the queue. If the workflow stops waiting for it, the call still gets its slot when its turn comes, and the run holds that slot like any other: once its lease runs out, the run's next step, sleep, hook, lock or rate limit call throws [`LockLostError`](/docs/errors/lock-lost). Keep its promise, and give the slot back as soon as it is handed over:
 
 ```typescript lineNumbers
 import { experimental_lock, sleep } from "workflow";

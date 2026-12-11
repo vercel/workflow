@@ -80,7 +80,7 @@ Under very heavy concurrency on one key, the order is best effort: a call can no
 
 ## Don't race a lock
 
-A call keeps its place in the queue even when the workflow stops waiting for it. In `await Promise.race([experimental_lock(key), sleep("30s")])`, the sleep can win while the call is still queued. The call then still gets its slot when its turn comes, and holds it until its lease runs out or its run ends, because nothing in the workflow has the slot to give back. So don't race `experimental_lock()` against a timeout or a hook to give up on waiting.
+A call keeps its place in the queue even when the workflow stops waiting for it. In `await Promise.race([experimental_lock(key), sleep("30s")])`, the sleep can win while the call is still queued. The call then still gets its slot when its turn comes, and holds it until its lease runs out or its run ends, because nothing in the workflow has the slot to give back. The run holds that slot like any other: if the run is still going when the lease runs out, its next step, sleep, hook, lock or rate limit call throws [`LockLostError`](/docs/errors/lock-lost), though the workflow never used the slot. So don't race `experimental_lock()` against a timeout or a hook to give up on waiting.
 
 If the workflow must move on without the slot, keep the call's promise, and give the slot back as soon as it is handed over:
 
