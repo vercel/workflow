@@ -21,9 +21,11 @@ import {
   EntityConflictError,
   MaxEventsExceededError,
   RunExpiredError,
+  ThrottleError,
   TooEarlyError,
   WorkflowNotRegisteredError,
   WorkflowRuntimeError,
+  WorkflowWorldError,
 } from '@workflow/errors';
 
 import { timerDelayMs } from '@workflow/utils';
@@ -74,6 +76,7 @@ import {
   isOptimisticInlineStartExplicitlyDisabled,
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
+  MAX_IN_BAND_CREATION_BATCH_EVENTS,
   neverAllowsSpeculativeDecisions,
   WAIT_TIMER_SEND_CONCURRENCY,
 } from '../constants.js';
@@ -232,6 +235,26 @@ import {
   waitTimerMessage,
 } from './wait-timer.js';
 
+/**
+ * The error a single write of a refused creation batch item's status throws
+ * (see `commitCreationBatches`): a `ThrottleError` for 429, a
+ * `RunExpiredError` for 410, else a `WorkflowWorldError` carrying the status.
+ * A batch item's `error` is only a string, which the step executor cannot map
+ * to a throttled or gone result and which run error classification reads as
+ * a user error.
+ */
+function creationBatchItemError(item: {
+  status: number;
+  message?: string;
+}): Error {
+  const message = `Creation batch item failed with ${item.status}: ${item.message}`;
+  return item.status === 429
+    ? new ThrottleError(message)
+    : item.status === 410
+      ? new RunExpiredError(message)
+      : new WorkflowWorldError(message, { status: item.status });
+}
+
 /** A QuickJS pending step as the shared step message's spec. */
 function stepMessageSpecOf(
   step: PendingStep,
@@ -269,7 +292,9 @@ async function queueStepMessages(params: {
   steps: readonly {
     step: PendingStep;
     stepAttempt?: number;
+    stepCreatedEventId?: string;
     stepCreatedAt?: Date;
+    stepInput?: Uint8Array;
     resent?: boolean;
   }[];
   namespace: string | undefined;
@@ -284,10 +309,23 @@ async function queueStepMessages(params: {
     world,
     getWorkflowQueueName(workflowRun.workflowName, namespace),
     steps,
-    ({ step, stepAttempt, stepCreatedAt, resent }) =>
+    ({
+      step,
+      stepAttempt,
+      stepCreatedEventId,
+      stepCreatedAt,
+      stepInput,
+      resent,
+    }) =>
       stepDispatchMessage({
         run: workflowRun,
-        step: stepMessageSpecOf(step, { stepAttempt, stepCreatedAt, resent }),
+        step: stepMessageSpecOf(step, {
+          stepAttempt,
+          stepCreatedEventId,
+          stepCreatedAt,
+          stepInput,
+          resent,
+        }),
         traceCarrier,
       }),
     (batch) => {
@@ -1363,7 +1401,11 @@ async function runQuickJSDelivery(
   const writeCreationBatch = params.writer?.supportsBatch
     ? async (events: CreateEventRequest[]) => {
         const written = await params.writer!.createBatch(
-          events.map((event) => ({ event })),
+          events.map((event) =>
+            event.eventType === 'step_started'
+              ? { event, computeInstanceId: getComputeInstanceId() }
+              : { event }
+          ),
           {
             ...(requestId ? { requestId } : {}),
             ...logView.snapshotParams(),
@@ -1852,6 +1894,30 @@ async function runQuickJSDelivery(
   const inlineCreatedStepIds = new Set<string>();
   // Steps for which THIS invocation already sent a queue message.
   const queuedStepIds = new Set<string>();
+  // Overflow steps currently being created and queued in the background
+  // alongside running inline step bodies (`creationsInFlight`). Excluded from
+  // subsequent turns' `freshSteps` so they are never double-dispatched.
+  const backgroundDispatchingCids = new Set<string>();
+  const creationsInFlight = new Set<Promise<void>>();
+  const creationBatchesQueuing = new Set<Promise<void>>();
+  let trailingCreationFailure: unknown;
+  const trackCreationInFlight = (work: Promise<void>): void => {
+    const tracked = work.catch((err) => {
+      trailingCreationFailure ??= err;
+    });
+    creationsInFlight.add(tracked);
+    void tracked.finally(() => {
+      creationsInFlight.delete(tracked);
+    });
+  };
+  const drainCreationsInFlight = async (): Promise<void> => {
+    while (creationsInFlight.size > 0) {
+      await Promise.allSettled([...creationsInFlight]);
+    }
+    if (trailingCreationFailure !== undefined) {
+      throw trailingCreationFailure;
+    }
+  };
   // Aborts THIS invocation already recorded (hook_received written).
   // Guards against re-recording when the VM-side flag has not been
   // cleared yet within the same iteration.
@@ -3068,10 +3134,11 @@ async function runQuickJSDelivery(
       resume?: LogStepState;
       optimistic?: boolean;
       ahead?: { started: CallerStart; input: SerializedData };
+      batched?: { input: SerializedData; startAfter: Promise<CallerStart> };
       runAhead?: RunAheadContext;
     } = {}
   ): void => {
-    const { resume, optimistic = false, ahead, runAhead } = options;
+    const { resume, optimistic = false, ahead, batched, runAhead } = options;
     // A step this delivery started inline never runs inline again in it.
     executedStepIds.add(step.correlationId);
     inlineStepsExecuted++;
@@ -3091,9 +3158,17 @@ async function runQuickJSDelivery(
           // the executor's own write (see `createEvent` below).
           input = await stepInputFromLog(resume);
         } else if (ahead) {
-          // Run-ahead sent the creation already; the body starts now.
+          // Run-ahead or a committed inline creation batch already wrote the
+          // start; the body starts now.
           inlineCreatedStepIds.add(step.correlationId);
           input = ahead.input;
+        } else if (batched) {
+          // Inline creation batch is in flight (turbo optimistic) or returned
+          // a per-item refusal; `startAfter` carries the commit or refusal.
+          inlineCreatedStepIds.add(step.correlationId);
+          input = batched.input;
+          startAfter = batched.startAfter;
+          startAfter.catch(() => {});
         } else {
           input = await encryptSerializedData(step.input, encryptionKey);
           // The step's execution mode is fixed here: inline, run by this
@@ -3116,6 +3191,18 @@ async function runQuickJSDelivery(
               // From here on the step's own message runs it: its later
               // events are another writer's.
               retriedInBackground.add(step.correlationId);
+            }
+            if (
+              data.eventType === 'step_completed' ||
+              data.eventType === 'step_failed' ||
+              data.eventType === 'step_retrying'
+            ) {
+              // Let a fan-out's remaining creation batches enter the writer
+              // ahead of an inline step's outcome so outcomes never hold up
+              // background creations, matching node:vm (`delivery.ts`).
+              while (creationBatchesQueuing.size > 0) {
+                await Promise.all([...creationBatchesQueuing]);
+              }
             }
             if (
               runAhead &&
@@ -3234,6 +3321,13 @@ async function runQuickJSDelivery(
   const drainInline = async (): Promise<void> => {
     while (inFlightInline.size > 0) {
       await Promise.allSettled([...inFlightInline.values()]);
+    }
+    // A fan-out's later creation batches and the step messages sent beside
+    // the inline bodies settle before the delivery ends, whichever way it
+    // ends, as on node:vm. Their failure is thrown by the normal exit
+    // (`drainCreationsInFlight`); a throwing exit keeps its own error.
+    while (creationsInFlight.size > 0) {
+      await Promise.allSettled([...creationsInFlight]);
     }
     // Speculative writes settle before the delivery ends, whichever way it
     // ends.
@@ -3725,7 +3819,8 @@ async function runQuickJSDelivery(
           op.type === 'step' &&
           !op.hasCreatedEvent &&
           !executedStepIds.has(op.correlationId) &&
-          !queuedStepIds.has(op.correlationId)
+          !queuedStepIds.has(op.correlationId) &&
+          !backgroundDispatchingCids.has(op.correlationId)
       );
       // Steps whose input refused to serialize (see
       // PendingStep.serializationError) never execute: they must not be
@@ -3863,14 +3958,41 @@ async function runQuickJSDelivery(
         ? {
             write: writeCreationBatch,
             onStepsCreated: async (created) => {
-              await Promise.all(
-                created.flatMap(({ step, eventId, createdAt, input }) =>
-                  overflowCids.has(step.correlationId) &&
-                  !queuedStepIds.has(step.correlationId)
-                    ? [sendOverflowStep(step, eventId, createdAt, input)]
-                    : []
-                )
-              );
+              const toSend: {
+                step: PendingStep;
+                stepCreatedEventId?: string;
+                stepCreatedAt?: Date;
+                stepInput?: Uint8Array;
+              }[] = [];
+              for (const { step, eventId, createdAt, input } of created) {
+                if (
+                  !overflowCids.has(step.correlationId) ||
+                  queuedStepIds.has(step.correlationId)
+                ) {
+                  continue;
+                }
+                queuedStepIds.add(step.correlationId);
+                toSend.push({
+                  step,
+                  ...(eventId ? { stepCreatedEventId: eventId } : {}),
+                  ...(createdAt ? { stepCreatedAt: createdAt } : {}),
+                  ...(input &&
+                  input.byteLength <= MAX_STEP_MESSAGE_INPUT_BYTES &&
+                  (workflowRun.specVersion ?? 0) >=
+                    SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT
+                    ? { stepInput: input }
+                    : {}),
+                });
+              }
+              await queueStepMessages({
+                world,
+                workflowRun,
+                steps: toSend,
+                namespace,
+                nextTraceCarrier,
+                onSent: params.onStepMessageSent,
+                wfdiag,
+              });
             },
           }
         : undefined;
@@ -3903,6 +4025,68 @@ async function runQuickJSDelivery(
           })
         );
       }
+      // On a fan-out with inline work (`inlineCandidates` or `resumedInline`),
+      // commit the inline steps first (as one creation batch) and launch their
+      // bodies before overlapping background `overflowSteps` creation batches
+      // and step message sends beside them, matching node:vm's fan-out order.
+      // When there is no inline work on this turn (e.g. inside the deadline
+      // margin or maxInlineSteps === 0), dispatch `overflowSteps` right here.
+      const deferOverflowSteps =
+        overflowSteps.length > 0 &&
+        (inlineCandidates.length > 0 || resumedInline.length > 0);
+      const immediateOpsToDispatch = deferOverflowSteps
+        ? opsToDispatch.filter(
+            (op) => !(op.type === 'step' && overflowCids.has(op.correlationId))
+          )
+        : opsToDispatch;
+
+      const dispatchOverflowNow = async (): Promise<void> => {
+        const overflowDispatched = await dispatchPendingOps({
+          eventSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+          stampCreations: true,
+          world,
+          runId,
+          workflowRun,
+          encryptionKey,
+          namespace,
+          nextTraceCarrier,
+          createEvent,
+          ...(logView.tracking && typeof logView.logCursor === 'string'
+            ? { deltaCursor: logView.logCursor }
+            : {}),
+          pendingOperations: overflowSteps,
+          skipStepCreation: new Set([
+            ...inlineClaimCids,
+            ...inlineCreatedStepIds,
+            ...queuedStepIds,
+            ...executedStepIds,
+          ]),
+          writtenOpIds,
+          creatorMessageId: ownerMessageId,
+          finalizeUnserializableSteps: true,
+          ...(creationBatches ? { creationBatches } : {}),
+          wfdiag,
+        });
+        await Promise.all(
+          overflowSteps.flatMap((step) =>
+            overflowDispatched.reportedStepCids.has(step.correlationId)
+              ? []
+              : [
+                  sendOverflowStep(
+                    step,
+                    overflowDispatched.createdStepEventIds.get(
+                      step.correlationId
+                    ),
+                    overflowDispatched.createdStepCreatedAts.get(
+                      step.correlationId
+                    ),
+                    overflowDispatched.createdStepInputs.get(step.correlationId)
+                  ),
+                ]
+          )
+        );
+      };
+
       const dispatched = await dispatchPendingOps({
         eventSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
         stampCreations: true,
@@ -3916,7 +4100,7 @@ async function runQuickJSDelivery(
         ...(logView.tracking && typeof logView.logCursor === 'string'
           ? { deltaCursor: logView.logCursor }
           : {}),
-        pendingOperations: opsToDispatch,
+        pendingOperations: immediateOpsToDispatch,
         // Every step whose `step_created` this invocation already wrote,
         // whether or not the VM has been fed it yet: a World that keeps no
         // step rows would append a second one.
@@ -3924,6 +4108,7 @@ async function runQuickJSDelivery(
           ...inlineClaimCids,
           ...inlineCreatedStepIds,
           ...queuedStepIds,
+          ...backgroundDispatchingCids,
           ...executedStepIds,
         ]),
         writtenOpIds,
@@ -3955,20 +4140,22 @@ async function runQuickJSDelivery(
 
       // The overflow steps no creation batch sent: every one written as a
       // single write, and any whose creation already existed.
-      await Promise.all(
-        overflowSteps.flatMap((step) =>
-          dispatched.reportedStepCids.has(step.correlationId)
-            ? []
-            : [
-                sendOverflowStep(
-                  step,
-                  dispatched.createdStepEventIds.get(step.correlationId),
-                  dispatched.createdStepCreatedAts.get(step.correlationId),
-                  dispatched.createdStepInputs.get(step.correlationId)
-                ),
-              ]
-        )
-      );
+      if (!deferOverflowSteps) {
+        await Promise.all(
+          overflowSteps.flatMap((step) =>
+            dispatched.reportedStepCids.has(step.correlationId)
+              ? []
+              : [
+                  sendOverflowStep(
+                    step,
+                    dispatched.createdStepEventIds.get(step.correlationId),
+                    dispatched.createdStepCreatedAts.get(step.correlationId),
+                    dispatched.createdStepInputs.get(step.correlationId)
+                  ),
+                ]
+          )
+        );
+      }
 
       // Complete elapsed waits so their wait_completed events are picked
       // up by the feed below (instead of a queue re-invocation).
@@ -4141,6 +4328,9 @@ async function runQuickJSDelivery(
         wfdiag,
       });
 
+      if (trailingCreationFailure !== undefined) {
+        throw trailingCreationFailure;
+      }
       if (
         inlineCandidates.length === 0 &&
         resumedInline.length === 0 &&
@@ -4153,6 +4343,12 @@ async function runQuickJSDelivery(
         if (speculationsBySlot.size > 0) {
           await settleRunAhead();
           continue;
+        }
+        // Any background fan-out creation batches and step message sends must
+        // settle before suspending, lingering, or snapshotting.
+        if (creationsInFlight.size > 0) {
+          await drainCreationsInFlight();
+          if (logView.behind || logView.bufferedCount > 0) continue;
         }
         // No in-process progress possible: the run awaits an external
         // stimulus (hook payload, queued step, wait timer). While it waits
@@ -4242,19 +4438,343 @@ async function runQuickJSDelivery(
           }
         }
       }
+      // Unified inline + background fan-out creation batching (matching
+      // node:vm's `planStepsAndWaits` / `commitInChunks`):
+      // - Inline `step_started` events go first in chunk 0, followed by
+      //   background `step_created` events filling up to
+      //   `MAX_IN_BAND_CREATION_BATCH_EVENTS` (64) and
+      //   `MAX_IN_BAND_CREATION_BATCH_BYTES`.
+      // - Once all inline starts have committed (typically chunk 0; or
+      //   immediately under turbo optimistic start for a single batch),
+      //   inline bodies launch while later chunks commit behind them.
+      // - Each chunk's background step messages go out as soon as that chunk
+      //   commits, and inline outcomes wait on `creationBatchesQueuing` so
+      //   they queue behind every creation batch of the fan-out.
+      let batchedCommittedStarts: Map<string, CallerStart> | undefined;
+      let batchedInputs: Map<string, SerializedData> | undefined;
+      let batchedStartAfters: Map<string, Promise<CallerStart>> | undefined;
+      let overflowHandledInUnifiedBatch = false;
+      if (
+        !aheadStarts &&
+        writeCreationBatch !== undefined &&
+        inlineCandidates.length > 0 &&
+        (inlineCandidates.length > 1 || deferOverflowSteps)
+      ) {
+        const bgSteps = deferOverflowSteps ? overflowSteps : [];
+        const [inlineCreations, bgCreations] = await Promise.all([
+          Promise.all(
+            inlineCandidates.map(async (step) => ({
+              inline: true as const,
+              step,
+              input: await encryptSerializedData(step.input, encryptionKey),
+            }))
+          ),
+          Promise.all(
+            bgSteps.map(async (step) => ({
+              inline: false as const,
+              step,
+              input: await encryptSerializedData(step.input, encryptionKey),
+            }))
+          ),
+        ]);
+        type ChunkMember = {
+          inline: boolean;
+          step: PendingStep;
+          input: SerializedData;
+        };
+        const chunks: {
+          items: ChunkMember[];
+          events: CreateEventRequest[];
+        }[] = [];
+        let currentItems: ChunkMember[] = [];
+        let currentEvents: CreateEventRequest[] = [];
+        let currentBytes = 0;
+        const pushMember = (
+          member: ChunkMember,
+          event: CreateEventRequest
+        ): void => {
+          const bytes = creationBatchBytes(event);
+          if (
+            currentEvents.length > 0 &&
+            (currentEvents.length >= MAX_IN_BAND_CREATION_BATCH_EVENTS ||
+              currentBytes + bytes > MAX_IN_BAND_CREATION_BATCH_BYTES)
+          ) {
+            chunks.push({ items: currentItems, events: currentEvents });
+            currentItems = [];
+            currentEvents = [];
+            currentBytes = 0;
+          }
+          currentItems.push(member);
+          currentEvents.push(event);
+          currentBytes += bytes;
+        };
+        for (const member of inlineCreations) {
+          pushMember(member, inlineCreationEvent(member.step, member.input));
+        }
+        for (const member of bgCreations) {
+          pushMember(member, {
+            eventType: 'step_created',
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            correlationId: member.step.correlationId,
+            eventData: {
+              stepName: member.step.stepId,
+              input: member.input as Uint8Array,
+              workflowName: workflowRun.workflowName,
+              inline: false,
+              ...(ownerMessageId ? { creatorMessageId: ownerMessageId } : {}),
+            },
+          });
+        }
+        if (currentEvents.length > 0) {
+          chunks.push({ items: currentItems, events: currentEvents });
+        }
+
+        if (deferOverflowSteps) {
+          overflowHandledInUnifiedBatch = true;
+          for (const step of overflowSteps) {
+            backgroundDispatchingCids.add(step.correlationId);
+          }
+        }
+
+        const sendBatchBackgroundSteps = (
+          bgToSend: {
+            step: PendingStep;
+            stepCreatedEventId: string;
+            stepCreatedAt: Date;
+            stepInput?: Uint8Array;
+          }[]
+        ): void => {
+          if (bgToSend.length === 0) return;
+          for (const item of bgToSend) {
+            queuedStepIds.add(item.step.correlationId);
+          }
+          trackCreationInFlight(
+            queueStepMessages({
+              world,
+              workflowRun,
+              steps: bgToSend,
+              namespace,
+              nextTraceCarrier,
+              onSent: params.onStepMessageSent,
+              wfdiag,
+            })
+          );
+        };
+
+        const canStartOptimistically =
+          turboOptimistic &&
+          params.writer?.drainDue !== true &&
+          !isOptimisticInlineStartExplicitlyDisabled() &&
+          inlineCandidates.every((step) => mayRunBeforeItsStart(step.stepId));
+
+        batchedInputs = new Map(
+          inlineCreations.map(({ step, input }) => [step.correlationId, input])
+        );
+
+        if (canStartOptimistically && chunks.length === 1) {
+          const chunk = chunks[0];
+          const postSentAtMs = Date.now();
+          const batchPromise = writeCreationBatch(chunk.events).then(
+            (written) => {
+              const completedAtMs = Date.now();
+              const out = new Map<
+                string,
+                { start?: CallerStart; error?: unknown }
+              >();
+              const bgToSend: {
+                step: PendingStep;
+                stepCreatedEventId: string;
+                stepCreatedAt: Date;
+                stepInput?: Uint8Array;
+              }[] = [];
+              let batchFailure: Error | undefined;
+              chunk.items.forEach((member, index) => {
+                const item = written.results[index];
+                if (member.inline) {
+                  if (item?.error !== undefined) {
+                    out.set(member.step.correlationId, {
+                      error: creationBatchItemError(item),
+                    });
+                  } else {
+                    committedStarts.add(member.step.correlationId);
+                    out.set(member.step.correlationId, {
+                      start: {
+                        startedAt: item?.event
+                          ? new Date(item.event.createdAt)
+                          : new Date(postSentAtMs),
+                        postSentAtMs,
+                        completedAtMs,
+                      },
+                    });
+                  }
+                } else if (item?.error === undefined && item?.event) {
+                  bgToSend.push({
+                    step: member.step,
+                    stepCreatedEventId: item.event.eventId,
+                    stepCreatedAt: new Date(item.event.createdAt),
+                    ...(member.input instanceof Uint8Array &&
+                    member.input.byteLength <= MAX_STEP_MESSAGE_INPUT_BYTES &&
+                    (workflowRun.specVersion ?? 0) >=
+                      SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT
+                      ? { stepInput: member.input }
+                      : {}),
+                  });
+                } else if (item && item.status !== 409 && !batchFailure) {
+                  batchFailure = creationBatchItemError(item);
+                }
+              });
+              sendBatchBackgroundSteps(bgToSend);
+              if (batchFailure) throw batchFailure;
+              return out;
+            }
+          );
+          batchPromise.catch(() => {});
+          trackCreationInFlight(batchPromise.then(() => {}));
+          batchedStartAfters = new Map();
+          for (const { step } of inlineCreations) {
+            const p = batchPromise.then((map) => {
+              const entry = map.get(step.correlationId);
+              if (entry?.error !== undefined) throw entry.error;
+              if (!entry?.start) {
+                throw new Error(
+                  `Missing inline batch start for ${step.correlationId}`
+                );
+              }
+              return entry.start;
+            });
+            p.catch(() => {});
+            batchedStartAfters.set(step.correlationId, p);
+          }
+        } else {
+          batchedCommittedStarts = new Map();
+          batchedStartAfters = new Map();
+          let resolveQueued!: () => void;
+          const queuedPromise = new Promise<void>((resolve) => {
+            resolveQueued = resolve;
+          });
+          creationBatchesQueuing.add(queuedPromise);
+          let resolveFirst!: () => void;
+          let rejectFirst!: (err: unknown) => void;
+          let firstSettled = false;
+          const firstBatchDone = new Promise<void>((resolve, reject) => {
+            resolveFirst = resolve;
+            rejectFirst = reject;
+          });
+          firstBatchDone.catch(() => {});
+
+          const runChunks = (async () => {
+            let inlineRemaining = inlineCreations.length;
+            try {
+              for (let c = 0; c < chunks.length; c++) {
+                const chunk = chunks[c];
+                const postSentAtMs = Date.now();
+                const sending = writeCreationBatch(chunk.events);
+                if (c === chunks.length - 1) {
+                  resolveQueued();
+                  creationBatchesQueuing.delete(queuedPromise);
+                }
+                const written = await sending;
+                const completedAtMs = Date.now();
+                const bgToSend: {
+                  step: PendingStep;
+                  stepCreatedEventId: string;
+                  stepCreatedAt: Date;
+                  stepInput?: Uint8Array;
+                }[] = [];
+                let chunkFailure: Error | undefined;
+                chunk.items.forEach((member, index) => {
+                  const item = written.results[index];
+                  if (member.inline) {
+                    inlineRemaining--;
+                    if (item?.error !== undefined) {
+                      const rejected = Promise.reject(
+                        creationBatchItemError(item)
+                      );
+                      rejected.catch(() => {});
+                      batchedStartAfters?.set(
+                        member.step.correlationId,
+                        rejected
+                      );
+                    } else {
+                      committedStarts.add(member.step.correlationId);
+                      batchedCommittedStarts?.set(member.step.correlationId, {
+                        startedAt: item?.event
+                          ? new Date(item.event.createdAt)
+                          : new Date(postSentAtMs),
+                        postSentAtMs,
+                        completedAtMs,
+                      });
+                    }
+                  } else if (item?.error === undefined && item?.event) {
+                    bgToSend.push({
+                      step: member.step,
+                      stepCreatedEventId: item.event.eventId,
+                      stepCreatedAt: new Date(item.event.createdAt),
+                      ...(member.input instanceof Uint8Array &&
+                      member.input.byteLength <= MAX_STEP_MESSAGE_INPUT_BYTES &&
+                      (workflowRun.specVersion ?? 0) >=
+                        SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT
+                        ? { stepInput: member.input }
+                        : {}),
+                    });
+                  } else if (item && item.status !== 409 && !chunkFailure) {
+                    chunkFailure = creationBatchItemError(item);
+                  }
+                });
+                sendBatchBackgroundSteps(bgToSend);
+                if (chunkFailure) throw chunkFailure;
+                if (inlineRemaining === 0 && !firstSettled) {
+                  firstSettled = true;
+                  resolveFirst();
+                }
+              }
+              if (!firstSettled) {
+                firstSettled = true;
+                resolveFirst();
+              }
+            } catch (err) {
+              if (!firstSettled) {
+                firstSettled = true;
+                rejectFirst(err);
+              }
+              throw err;
+            } finally {
+              resolveQueued();
+              creationBatchesQueuing.delete(queuedPromise);
+            }
+          })();
+          trackCreationInFlight(runChunks);
+          await firstBatchDone;
+        }
+      }
+
       for (const step of inlineCandidates) {
-        const started = aheadStarts?.get(step.correlationId);
-        const input = aheadInputs?.get(step.correlationId);
-        // A step whose creation run-ahead did not send starts as without
-        // it: once its start committed, except under turbo. Only the batch
-        // above counts against the depth.
+        const started =
+          aheadStarts?.get(step.correlationId) ??
+          batchedCommittedStarts?.get(step.correlationId);
+        const input =
+          aheadInputs?.get(step.correlationId) ??
+          batchedInputs?.get(step.correlationId);
+        const startAfter = batchedStartAfters?.get(step.correlationId);
+        // A step whose creation run-ahead or inline batch did not send starts
+        // as without it: once its start committed, except under turbo.
         launchInline(step, {
           optimistic: turboOptimistic,
           runAhead: boundaryRunAhead,
           ...(started && input !== undefined
             ? { ahead: { started, input } }
-            : {}),
+            : startAfter && input !== undefined
+              ? { batched: { input, startAfter } }
+              : {}),
         });
+      }
+      // Fallback for Worlds without `createBatch`: overlap background
+      // fan-out creations and queue dispatches with the inline step bodies.
+      if (deferOverflowSteps && !overflowHandledInUnifiedBatch) {
+        for (const step of overflowSteps) {
+          backgroundDispatchingCids.add(step.correlationId);
+        }
+        trackCreationInFlight(dispatchOverflowNow());
       }
       wfdiag('inline_iteration', {
         iteration,
@@ -4264,6 +4784,7 @@ async function runQuickJSDelivery(
       });
       await waitForInlineProgress(pendingOperations);
     }
+    await drainCreationsInFlight();
     // A workflow that finished while an inline body still runs (a race's
     // loser) writes its terminal event without waiting for that body, as on
     // node:vm; the body settles after it (`afterTerminal`). Its outcome, if
