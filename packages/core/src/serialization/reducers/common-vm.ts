@@ -207,7 +207,8 @@ export function getCommonReducers(): Partial<Reducers> {
         message: value.message,
         stack: value.stack,
         key: (value as any).key,
-        reason: (value as any).reason,
+        fencingToken: (value as any).fencingToken,
+        leaseExpiresAt: (value as any).leaseExpiresAt,
       };
       if ('cause' in value) reduced.cause = (value as any).cause;
       return reduced;
@@ -606,13 +607,15 @@ export function getCommonRevivers(): Partial<Revivers> {
       ];
       let error: Error;
       if (typeof Cls === 'function') {
-        error = new Cls(value.key, value.reason);
+        error = new Cls(value.key, value.fencingToken, value.leaseExpiresAt);
         error.message = value.message;
       } else {
         error = new Error(value.message);
         error.name = 'LockLostError';
         (error as any).key = value.key;
-        (error as any).reason = value.reason;
+        (error as any).fencingToken = value.fencingToken;
+        (error as any).leaseExpiresAt = value.leaseExpiresAt;
+        (error as any).reason = 'lease_expired';
       }
       if (value.stack !== undefined) error.stack = value.stack;
       if ('cause' in value) (error as any).cause = (value as any).cause;

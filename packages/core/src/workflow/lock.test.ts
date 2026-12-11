@@ -239,16 +239,25 @@ describe('createLock', () => {
 
   it.each([
     ['waitlist_full', LockWaitlistFullError],
-    ['expired', LockLostError],
-    ['reclaimed', LockLostError],
-    ['released', LockLostError],
-    ['withdrawn', LockLostError],
+    // Never held: every other reason is a LockFailedError with the reason.
+    ['expired', LockFailedError],
+    ['reclaimed', LockFailedError],
+    ['released', LockFailedError],
+    ['withdrawn', LockFailedError],
+    ['some_future_reason', LockFailedError],
   ])('rejects on lock_failed (%s)', async (reason, ErrorClass) => {
     const { lock } = lockFor([event('lock_failed', { ...CALL, reason })]);
     const error = await lock('stripe').catch((e) => e);
     expect(error).toBeInstanceOf(ErrorClass);
+    // A lock_failed is never a LockLostError: that means held, then lost.
+    expect(error).not.toBeInstanceOf(LockLostError);
     expect(error.key).toBe('stripe');
-    if (ErrorClass === LockLostError) expect(error.reason).toBe(reason);
+    if (ErrorClass === LockFailedError) {
+      expect(error.reason).toBe(reason);
+      expect(error.message).toMatch(
+        new RegExp(`^Lock "stripe" failed before it was held \\(${reason}\\)`)
+      );
+    }
   });
 
   it("rejects with LockConcurrencyTooHighError, carrying the World's maximum", async () => {

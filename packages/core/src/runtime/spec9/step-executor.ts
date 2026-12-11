@@ -1,6 +1,7 @@
 import { types } from 'node:util';
 import {
   FatalError,
+  LockLostError,
   RetryableError,
   RUN_ERROR_CODES,
   RunExpiredError,
@@ -81,6 +82,7 @@ import {
 import { isUnserializableStepInputPlaceholder } from '../unserializable-step.js';
 import { safeWaitUntil } from '../wait-until.js';
 import { isAnsweredRefusal } from './in-band-writer.js';
+import type { LostLockSlot } from './step-delivery.js';
 
 /**
  * Whether a step's body may start before its `step_started` is durable: on
@@ -268,6 +270,12 @@ export interface StepExecutorParams {
    * left no outcome. Reported if this attempt exceeds the retry budget.
    */
   lastStartedAt?: Date;
+  /**
+   * For an attempt above 1: the lock slot whose lease passed while the run
+   * held it since the step's creation (`lockLostAtRetry`). The attempt then
+   * fails with a `LockLostError` without running the body.
+   */
+  lostLock?: LostLockSlot;
   /** The step's serialized input, as written on its creation. */
   input: SerializedData;
   /**
@@ -444,6 +452,65 @@ export async function failStepForExhaustedRetries(params: {
         attempt: params.attempt,
         error: await dehydrateStepError(
           new FatalError(message),
+          params.workflowRunId,
+          params.encryptionKey,
+          [],
+          globalThis,
+          (params.runSpecVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+        ),
+      },
+    });
+    return { type: 'failed', result };
+  } catch (err) {
+    if (RunExpiredError.is(err)) return { type: 'gone' };
+    throw err;
+  }
+}
+
+/**
+ * Writes `step_failed` with a `LockLostError` for a step whose next attempt
+ * would start after the lease of a lock slot the run held when the step was
+ * created, and still holds, passed (see `lockLostAtRetry`), without running
+ * the body. The workflow sees the `LockLostError` where it awaits the step.
+ */
+export async function failStepForLostLock(params: {
+  createEvent: StepEventWriter;
+  workflowRunId: string;
+  workflowName: string;
+  stepId: string;
+  stepName: string;
+  attempt: number;
+  lock: LostLockSlot;
+  encryptionKey: PayloadKey | undefined;
+  runSpecVersion?: number;
+}): Promise<StepExecutionResult> {
+  const error = new LockLostError(
+    params.lock.key,
+    params.lock.fencingToken,
+    params.lock.leaseExpiresAt
+  );
+  stepLogger.warn(
+    'Step retry not run: the lease of a lock slot the run holds has passed',
+    {
+      workflowRunId: params.workflowRunId,
+      stepName: params.stepName,
+      stepId: params.stepId,
+      attempt: params.attempt,
+      fencingToken: params.lock.fencingToken,
+      leaseExpiresAt: params.lock.leaseExpiresAt.toISOString(),
+    }
+  );
+  try {
+    const result = await params.createEvent({
+      eventType: 'step_failed',
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+      correlationId: params.stepId,
+      eventData: {
+        stepName: params.stepName,
+        workflowName: params.workflowName,
+        attempt: params.attempt,
+        error: await dehydrateStepError(
+          error,
           params.workflowRunId,
           params.encryptionKey,
           [],
@@ -657,6 +724,22 @@ export async function executeStep(
     span?.setAttributes({
       ...Attribute.StepMaxRetries(maxRetries),
     });
+
+    // A re-run of an open inline step (attempt above 1) under a lock slot
+    // whose lease passed fails without running the body (`lockLostAtRetry`).
+    if (attempt > 1 && params.lostLock !== undefined) {
+      return await failStepForLostLock({
+        createEvent,
+        workflowRunId,
+        workflowName,
+        stepId,
+        stepName,
+        attempt,
+        lock: params.lostLock,
+        encryptionKey: params.encryptionKey ?? (await getEncryptionKey()),
+        runSpecVersion: params.runSpecVersion,
+      });
+    }
 
     // An attempt past the retry budget fails without running the body. The
     // step's own message checks this before calling here; an orchestrator

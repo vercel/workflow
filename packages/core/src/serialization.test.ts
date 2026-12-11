@@ -4936,7 +4936,7 @@ describe('Workflow error serialization', () => {
     expect((hydrated.cause as Error).message).toBe('gateway timed out');
   });
 
-  it('should round-trip the lock errors preserving the key and reason', async () => {
+  it('should round-trip the lock errors preserving their fields', async () => {
     const full = (await roundTrip(
       new LockWaitlistFullError('stripe:acct')
     )) as LockWaitlistFullError;
@@ -4945,15 +4945,19 @@ describe('Workflow error serialization', () => {
       name: 'LockWaitlistFullError',
       key: 'stripe:acct',
     });
-    const lost = (await roundTrip(
-      new LockLostError('stripe:acct', 'expired')
-    )) as LockLostError;
+    const leaseExpiresAt = new Date('2026-12-11T10:00:00.000Z');
+    const original = new LockLostError('stripe:acct', 42, leaseExpiresAt);
+    const lost = (await roundTrip(original)) as LockLostError;
     expect(lost).toBeInstanceOf(LockLostError);
     expect(lost).toMatchObject({
       name: 'LockLostError',
       key: 'stripe:acct',
-      reason: 'expired',
+      fencingToken: 42,
+      reason: 'lease_expired',
+      message: original.message,
     });
+    expect(lost.leaseExpiresAt).toBeInstanceOf(Date);
+    expect(+lost.leaseExpiresAt).toBe(+leaseExpiresAt);
     expect(LockLostError.is(lost)).toBe(true);
     const high = (await roundTrip(
       new LockConcurrencyTooHighError('stripe:acct', 300, 256)

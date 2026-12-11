@@ -1286,7 +1286,8 @@ export function createQuickJSSerde(
         message: shape.message,
         stack: shape.stack,
         key: own(value, 'key'),
-        reason: own(value, 'reason'),
+        fencingToken: own(value, 'fencingToken'),
+        leaseExpiresAt: own(value, 'leaseExpiresAt'),
       };
       if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
       return reduced;
@@ -1787,6 +1788,12 @@ export function createQuickJSSerde(
         if (handle && !handle.isUndefined) define(error, field, handle);
         handle?.dispose();
       }
+      if (name === 'LockLostError') {
+        // Set by the class's constructor; not on the wire.
+        const reason = vm.newString('lease_expired');
+        define(error, 'reason', reason);
+        reason.dispose();
+      }
       return error;
     }
     const args = fields.map((field) => own(value, field) ?? vm.undefined);
@@ -2136,7 +2143,11 @@ export function createQuickJSSerde(
     LockWaitlistFullError: (value: JSValueHandle) =>
       reviveLockError(value, 'LockWaitlistFullError', ['key']),
     LockLostError: (value: JSValueHandle) =>
-      reviveLockError(value, 'LockLostError', ['key', 'reason']),
+      reviveLockError(value, 'LockLostError', [
+        'key',
+        'fencingToken',
+        'leaseExpiresAt',
+      ]),
     LockConcurrencyTooHighError: (value: JSValueHandle) =>
       reviveLockError(value, 'LockConcurrencyTooHighError', [
         'key',

@@ -129,16 +129,18 @@ const SERIALIZABLE_PAYLOADS: Record<string, unknown[]> = {
   LockFailedError: [
     ['LockFailedError', 1],
     { message: 2, key: 3, reason: 4 },
-    'Lock "stripe" failed: the World refused the call (some_future_reason)',
+    'Lock "stripe" failed before it was held (some_future_reason)',
     'stripe',
     'some_future_reason',
   ],
   LockLostError: [
     ['LockLostError', 1],
-    { message: 2, key: 3, reason: 4 },
-    'Lock "stripe" was lost before it was held (expired)',
+    { message: 2, key: 3, fencingToken: 4, leaseExpiresAt: 5 },
+    'Lock "stripe": its lease expired at 2026-01-01T00:05:00.000Z while held. A step that was already running could finish, but nothing more can run under it',
     'stripe',
-    'expired',
+    7,
+    ['Date', 6],
+    '2026-01-01T00:05:00.000Z',
   ],
   LockWaitlistFullError: [
     ['LockWaitlistFullError', 1],

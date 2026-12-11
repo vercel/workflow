@@ -16,7 +16,10 @@ export interface LockOptions {
    * How long the slot is held at most: a duration string like `"10m"` or
    * `"1h"`, or milliseconds. From 1 minute to 7 days; defaults to 1 hour.
    * A slot whose lease runs out frees itself for the next waiter, so a run
-   * that dies holding it can't block the key for longer than this.
+   * that dies holding it can't block the key for longer than this. A step
+   * already running then may finish, but anything else the run starts while
+   * it holds the slot (a step, a step's retry, a sleep, a hook, a lock or
+   * rate limit call) throws `LockLostError` instead; releasing still works.
    */
   lease?: StringValue | number;
 }
@@ -40,7 +43,10 @@ export interface LockSlot {
    * Postgres `bigint`).
    */
   readonly fencingToken: number;
-  /** When the slot frees itself if it isn't released first. */
+  /**
+   * When the slot frees itself if it isn't released first. From then on,
+   * the run can start nothing more under the slot: it throws `LockLostError`.
+   */
   readonly leaseExpiresAt: Date;
   /**
    * Give the slot back, so the next waiter gets it. Resolves once the release
@@ -63,7 +69,11 @@ export interface LockSlot {
  * the block. A slot a run never releases is freed when the run ends, or when
  * its lease runs out. When the key already has about 100,000 calls waiting,
  * the call rejects with `LockWaitlistFullError`; when it asks for more
- * `concurrency` than the World accepts, with `LockConcurrencyTooHighError`.
+ * `concurrency` than the World accepts, with `LockConcurrencyTooHighError`;
+ * when it ends before it holds a slot for any other reason, with
+ * `LockFailedError`. Once the slot's lease has run out while the run holds
+ * it, the next step, sleep, hook, lock or rate limit call throws
+ * `LockLostError`, while a step already running finishes.
  *
  * A call keeps its place in the queue even when the workflow stops waiting
  * for it, so don't `Promise.race()` it against a timeout: the call still

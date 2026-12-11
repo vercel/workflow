@@ -714,6 +714,7 @@ async function createWorkflowSessionInner(
     pendingDeliveryBarriers: new Map(),
     hookPayloadAwaiters: new Map(),
     advanceClock,
+    now: () => clock,
     replayPayloadCache,
   };
 

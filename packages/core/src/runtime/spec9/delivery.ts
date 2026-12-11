@@ -276,6 +276,7 @@ import {
   settledOutcomeFold,
   speculativeSlotFor,
 } from './speculative-placement.js';
+import { lockLostAtRetry } from './step-delivery.js';
 import {
   BatchStartReports,
   executeStep,
@@ -5659,6 +5660,18 @@ async function runDelivery(
               ? { lastStartedAt: step.lastStartedAt }
               : {}),
           });
+          // A re-run under a lock slot whose lease passed is not run
+          // (`lockLostAtRetry`).
+          if (step.starts > 0) {
+            const lostLock = lockLostAtRetry({
+              events: replayedEvents,
+              stepId: step.correlationId,
+              nowMs: Date.now(),
+            });
+            if (lostLock !== undefined) {
+              inlineToRun[inlineToRun.length - 1]!.lostLock = lostLock;
+            }
+          }
         }
       }
 
@@ -5912,6 +5925,7 @@ async function runDelivery(
                 encryptionKey: stepEncryptionKey,
                 runSpecVersion: run.specVersion,
                 attempt: step.attempt,
+                ...(step.lostLock ? { lostLock: step.lostLock } : {}),
                 ...(step.firstStartedAt
                   ? { firstStartedAt: step.firstStartedAt }
                   : {}),
