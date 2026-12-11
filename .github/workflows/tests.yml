@@ -31,6 +31,8 @@ jobs:
       vercel-ws-transport-matrix: ${{ steps.vercel-matrix.outputs.vercel-ws-transport-matrix }}
       vercel-http-transport-matrix: ${{ steps.vercel-matrix.outputs.vercel-http-transport-matrix }}
       vercel-spec8-matrix: ${{ steps.vercel-matrix.outputs.vercel-spec8-matrix }}
+      e2e-all-apps-quickjs: ${{ steps.matrix-labels.outputs.all-apps-quickjs }}
+      e2e-all-apps-postgres: ${{ steps.matrix-labels.outputs.all-apps-postgres }}
     steps:
       - name: Checkout Repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,9 +76,40 @@ jobs:
           echo "slot=$((RUN_ID % slots))" >> "$GITHUB_OUTPUT"
           echo "Vercel e2e lanes use slot $((RUN_ID % slots)) of $slots"
 
+      # The e2e lanes run QuickJS and world-postgres on a subset of the apps.
+      # These labels run one of them on every app, for a pull request that
+      # touches it:
+      #   e2e-quickjs-all-apps  - every e2e leg also runs on QuickJS
+      #   e2e-postgres-all-apps - E2E Local Postgres runs every app
+      #
+      # Read from the API, falling back to the event payload. The payload is
+      # fixed when the run is created, so it misses a label added after the
+      # push, and one `gh pr create --label` attaches just after it opens the
+      # pull request. Read here, a label takes effect on the next push or on
+      # "Re-run all jobs".
+      - name: Read e2e matrix labels
+        id: matrix-labels
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          if ! labels="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name')"; then
+            echo "::warning::Could not read the pull request's labels; using the ones in the event payload"
+            labels="$(jq -r '.[]' <<< "$EVENT_LABELS")"
+          fi
+          has() { grep -qxF "$1" <<< "$labels" && echo true || echo false; }
+          {
+            echo "all-apps-quickjs=$(has e2e-quickjs-all-apps)"
+            echo "all-apps-postgres=$(has e2e-postgres-all-apps)"
+          } | tee -a "$GITHUB_OUTPUT"
+
       # Vercel projects and per-lane matrices for the e2e-vercel-* jobs.
       - name: Build Vercel e2e matrices
         id: vercel-matrix
+        env:
+          E2E_ALL_APPS_QUICKJS: ${{ steps.matrix-labels.outputs.all-apps-quickjs }}
         run: node .github/scripts/vercel-e2e-matrix.js >> "$GITHUB_OUTPUT"
 
   # Phase 0: Update PR comment to show tests are running
@@ -1008,6 +1041,9 @@ jobs:
           cache-pnpm: 'false'
 
       - id: set-matrix
+        env:
+          E2E_ALL_APPS_QUICKJS: ${{ needs.ci-scope.outputs.e2e-all-apps-quickjs }}
+          E2E_ALL_APPS_POSTGRES: ${{ needs.ci-scope.outputs.e2e-all-apps-postgres }}
         run: |
           MATRICES="$(node ./scripts/create-test-matrix.mjs)"
           for lane in dev prod postgres; do
@@ -1084,7 +1120,12 @@ jobs:
           echo "starting tests in 10 seconds" && sleep 10
           # dev.test.ts hands the server on only once the rebuilds its fixture
           # restores set off have finished (see waitForDevServerToSettle).
-          pnpm vitest run packages/core/e2e/dev.test.ts
+          # Most QuickJS legs skip it; see runsDevTests in create-test-matrix.mjs.
+          if [ "$RUN_DEV_TESTS" = "true" ]; then
+            pnpm vitest run packages/core/e2e/dev.test.ts
+          else
+            echo "Skipping dev.test.ts on this leg"
+          fi
           pnpm run test:e2e --reporter=verbose --reporter=json --reporter=./packages/core/e2e/github-reporter.ts --outputFile=e2e-local-dev-${{ matrix.app.name }}-${{ matrix.app.artifactSuffix }}.json
         env:
           NODE_OPTIONS: "--enable-source-maps"
@@ -1092,6 +1133,7 @@ jobs:
           WORKBENCH_APP_PATH: ${{ steps.prepare-workbench.outputs.workbench_app_path }}
           DEPLOYMENT_URL: "http://localhost:${{ matrix.app.name == 'sveltekit' && '5173' || (matrix.app.name == 'astro' && '4321' || '3000') }}"
           DEV_TEST_CONFIG: ${{ toJSON(matrix.app) }}
+          RUN_DEV_TESTS: ${{ matrix.app.devTests }}
           WORKFLOW_DEV_HMR_LOGS: "1"
           NEXT_CANARY: ${{ matrix.app.canary && '1' || '' }}
           WORKFLOW_VM: ${{ matrix.app.vm || '' }}

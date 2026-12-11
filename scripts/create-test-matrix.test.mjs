@@ -58,12 +58,61 @@ test('every lane runs QuickJS, and prod and Postgres its snapshot leg', () => {
   }
 });
 
+const legName = (leg) => `${leg.name}/${leg.canary ? 'canary' : 'stable'}`;
+const legNames = (lane, vm) =>
+  lane.app
+    .filter((leg) => leg.vm === vm && !leg.snapshotThreshold)
+    .map(legName);
+
+test('the all-apps QuickJS option runs every leg of every lane on both engines', () => {
+  const widened = buildMatrices({ allAppsQuickJS: true });
+  for (const [name, lane] of Object.entries(widened)) {
+    assert.deepEqual(legNames(lane, 'node'), legNames(lanes[name], 'node'));
+    assert.deepEqual(legNames(lane, 'quickjs'), legNames(lane, 'node'), name);
+  }
+});
+
+test('the all-apps Postgres option runs the Postgres lane on the prod lane apps', () => {
+  const widened = buildMatrices({ allAppsPostgres: true });
+  assert.deepEqual(widened.dev, dev);
+  assert.deepEqual(widened.prod, prod);
+  assert.deepEqual(legNames(widened.postgres, 'node'), legNames(prod, 'node'));
+  assert.deepEqual(
+    legNames(widened.postgres, 'quickjs'),
+    legNames(postgres, 'quickjs')
+  );
+});
+
+test('both options together make every lane a full cross-product', () => {
+  const widened = buildMatrices({
+    allAppsQuickJS: true,
+    allAppsPostgres: true,
+  });
+  assert.deepEqual(
+    widened.postgres.app.map((leg) => `${legName(leg)}/${leg.runLabel}`),
+    widened.prod.app.map((leg) => `${legName(leg)}/${leg.runLabel}`)
+  );
+});
+
+// dev.test.ts is engine-independent, so one QuickJS leg runs it.
+test('dev tests run on every node leg and one QuickJS leg', () => {
+  for (const options of [{}, { allAppsQuickJS: true }]) {
+    const legs = buildMatrices(options).dev.app;
+    assert.ok(legs.filter((leg) => leg.vm === 'node').every((l) => l.devTests));
+    assert.deepEqual(
+      legs.filter((leg) => leg.vm === 'quickjs' && leg.devTests).map(legName),
+      ['nextjs-turbopack/stable']
+    );
+  }
+});
+
 // The labels name the jobs and their result artifacts.
 test('leg labels are unique within a lane', () => {
-  for (const [name, lane] of Object.entries(lanes)) {
-    for (const key of ['runLabel', 'artifactSuffix']) {
-      const labels = lane.app.map((leg) => `${leg.name}/${leg[key]}`);
-      assert.equal(new Set(labels).size, labels.length, `${name} ${key}`);
+  for (const options of [{}, { allAppsQuickJS: true, allAppsPostgres: true }])
+    for (const [name, lane] of Object.entries(buildMatrices(options))) {
+      for (const key of ['runLabel', 'artifactSuffix']) {
+        const labels = lane.app.map((leg) => `${leg.name}/${leg[key]}`);
+        assert.equal(new Set(labels).size, labels.length, `${name} ${key}`);
+      }
     }
-  }
 });

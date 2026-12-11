@@ -136,6 +136,10 @@ const CANARY_APPS = ['nextjs-turbopack', 'nextjs-webpack'];
 //   nextjs-turbopack.
 // - Next.js canary: both Next apps in dev and prod, and nextjs-turbopack on
 //   Postgres. Node legs only.
+//
+// Two pull request labels widen an axis back to every app, for a change that
+// touches it (see buildMatrices): `e2e-quickjs-all-apps` and
+// `e2e-postgres-all-apps`.
 function entry(app, { vm = 'node', canary = false, ...overrides } = {}) {
   const variant = canary ? 'canary' : 'stable';
   // tanstack-start has always been labelled without a stable/canary part.
@@ -149,8 +153,19 @@ function entry(app, { vm = 'node', canary = false, ...overrides } = {}) {
     vm,
     runLabel: unlabelled ? vm : `${variant} ${vm}`,
     artifactSuffix: unlabelled ? vm : `${variant}-${vm}`,
+    devTests: runsDevTests({ name: app.name, vm, canary }),
     ...overrides,
   };
+}
+
+// dev.test.ts exercises the framework's dev server: HMR rebuilds, workflow
+// rediscovery and generated step registrations. That is the same on both VM
+// engines, so the dev lane runs it on every node leg and on one QuickJS leg
+// (stable nextjs-turbopack), which covers a QuickJS run picking up a
+// hot-rebuilt workflow bundle. Any other QuickJS leg goes straight to the
+// e2e suite.
+function runsDevTests({ name, vm, canary }) {
+  return vm !== 'quickjs' || (name === 'nextjs-turbopack' && !canary);
 }
 
 const ALL_APPS = [
@@ -170,11 +185,17 @@ const onePerPipeline = ALL_APPS.filter(
     index
 );
 
-const nodeLegs = ALL_APPS.flatMap((a) => [
-  entry(a),
-  ...(CANARY_APPS.includes(a.name) ? [entry(a, { canary: true })] : []),
+// A leg before its engine is chosen: an app, on stable or canary Next.js.
+const stable = (a) => ({ app: a });
+const canary = (a) => ({ app: a, canary: true });
+const onEngine = (vm) => (leg) => entry(leg.app, { vm, canary: leg.canary });
+
+// Every app, and a canary leg after each app that has one.
+const everyApp = ALL_APPS.flatMap((a) => [
+  stable(a),
+  ...(CANARY_APPS.includes(a.name) ? [canary(a)] : []),
 ]);
-const quickjsLeg = entry(app('nextjs-turbopack'), { vm: 'quickjs' });
+
 // QuickJS with VM-memory snapshotting at maximum churn
 // (WORKFLOW_SNAPSHOT_THRESHOLD=1 snapshots at every qualifying suspension):
 // exercises save/restore/delete and restore + partial-replay determinism.
@@ -185,25 +206,49 @@ const snapshotLeg = entry(app('nextjs-turbopack'), {
   artifactSuffix: 'quickjs-snapshot',
 });
 
-export function buildMatrices() {
+/**
+ * The matrix of each local lane.
+ *
+ * - `allAppsQuickJS` (label `e2e-quickjs-all-apps`): every leg of every lane
+ *   also runs on QuickJS, instead of nextjs-turbopack alone.
+ * - `allAppsPostgres` (label `e2e-postgres-all-apps`): the Postgres lane runs
+ *   every app and both canary legs, instead of one app per pipeline.
+ *
+ * With both, each lane is the full cross-product of app and engine.
+ */
+export function buildMatrices({
+  allAppsQuickJS = false,
+  allAppsPostgres = false,
+} = {}) {
+  const lane = (legs) => [
+    ...legs.map(onEngine('node')),
+    ...(allAppsQuickJS ? legs : [stable(app('nextjs-turbopack'))]).map(
+      onEngine('quickjs')
+    ),
+  ];
+  const postgresLegs = allAppsPostgres
+    ? everyApp
+    : [...onePerPipeline.map(stable), canary(app('nextjs-turbopack'))];
   return {
-    dev: { app: [...nodeLegs, quickjsLeg] },
-    prod: { app: [...nodeLegs, quickjsLeg, snapshotLeg] },
-    postgres: {
-      app: [
-        ...onePerPipeline.map((a) => entry(a)),
-        entry(app('nextjs-turbopack'), { canary: true }),
-        quickjsLeg,
-        snapshotLeg,
-      ],
-    },
+    dev: { app: lane(everyApp) },
+    prod: { app: [...lane(everyApp), snapshotLeg] },
+    postgres: { app: [...lane(postgresLegs), snapshotLeg] },
   };
 }
+
+const enabled = (value) => value === '1' || value === 'true';
 
 // Print only when run as a script, so the test can import the builder.
 if (
   process.argv[1] &&
   realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  console.log(JSON.stringify(buildMatrices()));
+  console.log(
+    JSON.stringify(
+      buildMatrices({
+        allAppsQuickJS: enabled(process.env.E2E_ALL_APPS_QUICKJS),
+        allAppsPostgres: enabled(process.env.E2E_ALL_APPS_POSTGRES),
+      })
+    )
+  );
 }

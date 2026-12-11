@@ -53,6 +53,20 @@ test('the prod lane runs every app on node, and one app per pipeline on QuickJS'
   assert.deepEqual(advisory, ['python']);
 });
 
+test('the all-apps QuickJS option runs the prod lane on both VMs on every app', () => {
+  const widened = buildMatrices({ allAppsQuickJS: true });
+  assert.deepEqual(
+    names(widened['vercel-prod-matrix']),
+    PROJECTS.flatMap((app) =>
+      (app.vms ?? ['node', 'quickjs']).map((vm) => `${app.name}/${vm}`)
+    )
+  );
+  // Only the prod lane widens.
+  const { 'vercel-prod-matrix': _prod, ...others } = widened;
+  const { 'vercel-prod-matrix': _defaultProd, ...defaults } = matrices;
+  assert.deepEqual(others, defaults);
+});
+
 test('the HTTP transport lane runs the WS lane apps and two more pipelines', () => {
   const ws = names(matrices['vercel-ws-transport-matrix']);
   assert.deepEqual(ws, ['example', 'nextjs-turbopack', 'express', 'vite']);

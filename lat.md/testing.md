@@ -215,3 +215,12 @@ A pipeline is the SDK integration and bundler that build an app: the plain build
 - **Next.js canary** runs on node:vm: both Next.js apps in the dev and production-build lanes, and nextjs-turbopack in the Postgres lane.
 
 What this leaves untested is a bug that needs a specific server framework, rather than a pipeline, together with world-postgres or the HTTP transport; the HTTP transport on Nuxt, Astro and Nest; and the tests without a QuickJS copy on legs that run node:vm.
+
+### Matrix labels
+
+Two pull request labels run an axis on every app instead of a subset, for a change that touches it. [[AGENTS.md]] tells agents when to add them.
+
+- `e2e-quickjs-all-apps`: every leg of the local lanes and of E2E Vercel Prod also runs the whole suite on QuickJS.
+- `e2e-postgres-all-apps`: E2E Local Postgres runs every app and both Next.js canary legs.
+
+With both, each local lane is the full cross-product of app and engine. The `ci-scope` job in [[.github/workflows/tests.yml]] reads the labels from the API rather than from the event payload, so a label added after the push takes effect on "Re-run all jobs" as well as on the next push. It passes them to the matrix scripts as `E2E_ALL_APPS_QUICKJS` and `E2E_ALL_APPS_POSTGRES`; see [[scripts/create-test-matrix.mjs#buildMatrices]] and [[.github/scripts/vercel-e2e-matrix.js#buildMatrices]].

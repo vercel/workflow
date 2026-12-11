@@ -105,19 +105,22 @@ const PROJECTS = [
 // executionContext so the deployed handler runs each workflow on that engine.
 const VMS = ['node', 'quickjs'];
 
+// Apps that can run on QuickJS at all.
+const QUICKJS_CAPABLE_APPS = PROJECTS.filter((app) =>
+  (app.vms ?? VMS).includes('quickjs')
+);
+
 // Apps the prod lane also runs on QuickJS: the first one listed for each
 // pipeline that can run it. Every app runs on node. QuickJS embeds its WASM
 // in the bundle (packages/core/scripts/build-quickjs-assets.js), so the engine
 // itself does not vary by app; what does is how each pipeline bundles the
-// lazily imported engine module, and one app per pipeline covers that.
-const QUICKJS_APPS = PROJECTS.filter((app) =>
-  (app.vms ?? VMS).includes('quickjs')
-)
-  .filter(
-    (app, index, capable) =>
-      capable.findIndex((other) => other.pipeline === app.pipeline) === index
-  )
-  .map((app) => app.name);
+// lazily imported engine module, and one app per pipeline covers that. The
+// `e2e-quickjs-all-apps` pull request label runs every capable app instead
+// (see buildMatrices).
+const QUICKJS_APPS = QUICKJS_CAPABLE_APPS.filter(
+  (app, index, capable) =>
+    capable.findIndex((other) => other.pipeline === app.pipeline) === index
+).map((app) => app.name);
 
 // Apps whose WebSocket-transport deployments the WS lane asserts on. Vite is
 // here because it resolves `ws`'s absent optional accelerators to a stub
@@ -152,7 +155,15 @@ function appEntry({ vms: _vms, pipeline: _pipeline, ...app }) {
   return { advisory: false, ...app };
 }
 
-function buildMatrices() {
+/**
+ * The matrix of each Vercel lane. `allAppsQuickJS` (pull request label
+ * `e2e-quickjs-all-apps`) runs the prod lane on QuickJS on every app that
+ * can, instead of one per pipeline.
+ */
+function buildMatrices({ allAppsQuickJS = false } = {}) {
+  const quickjsApps = allAppsQuickJS
+    ? QUICKJS_CAPABLE_APPS.map((app) => app.name)
+    : QUICKJS_APPS;
   return {
     'vercel-team-id': TEAM_ID,
     'vercel-projects': Object.fromEntries(
@@ -161,7 +172,7 @@ function buildMatrices() {
     'vercel-prod-matrix': {
       include: PROJECTS.flatMap((app) =>
         (app.vms ?? VMS)
-          .filter((vm) => vm === 'node' || QUICKJS_APPS.includes(app.name))
+          .filter((vm) => vm === 'node' || quickjsApps.includes(app.name))
           .map((vm) => ({ app: appEntry(app), vm }))
       ),
     },
@@ -193,8 +204,16 @@ function toGithubOutput(matrices) {
     .join('\n');
 }
 
+const enabled = (value) => value === '1' || value === 'true';
+
 if (require.main === module) {
-  console.log(toGithubOutput(buildMatrices()));
+  console.log(
+    toGithubOutput(
+      buildMatrices({
+        allAppsQuickJS: enabled(process.env.E2E_ALL_APPS_QUICKJS),
+      })
+    )
+  );
 }
 
 module.exports = {
