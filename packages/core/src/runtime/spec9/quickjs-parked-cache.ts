@@ -23,6 +23,7 @@
 import { globalSingleton } from '@workflow/utils';
 import type { SnapshotMetadata, World } from '@workflow/world';
 import { version } from '../../version.js';
+import type { RetryExhaustionScan } from '../retry-exhaustion-warning.js';
 
 export const DEFAULT_PARKED_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_PARKED_CACHE_MAX_ENTRY_BYTES = 16 * 1024 * 1024;
@@ -43,6 +44,12 @@ export interface ParkedQuickJSSnapshot {
    * `WORKFLOW_SNAPSHOT_THRESHOLD` events.
    */
   eventsSincePersisted: number;
+  /**
+   * The retry-exhaustion scan of the log the heap consumed, which a restore
+   * continues over its tail (`maybeWarnRepeatedRetryExhaustion`).
+   * `undefined` when the warning is off.
+   */
+  retryExhaustionScan?: RetryExhaustionScan;
 }
 
 interface WorldParkedCache {

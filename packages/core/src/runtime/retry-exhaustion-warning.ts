@@ -1,5 +1,5 @@
 import { globalSingleton, stepDisplayName } from '@workflow/utils';
-import type { Event } from '@workflow/world';
+import { type Event, eventIdToSlot } from '@workflow/world';
 import { runtimeLogger } from '../logger.js';
 import { getStepFunction } from '../private.js';
 import { DEFAULT_STEP_MAX_RETRIES } from './constants.js';
@@ -86,17 +86,78 @@ export function countRetryExhaustionsByStep(
   events: readonly Event[],
   maxRetriesOf: (stepName: string) => number | undefined = registeredMaxRetries
 ): Map<string, number> {
+  return new Map(scanRetryExhaustions(events, undefined, maxRetriesOf).counts);
+}
+
+/**
+ * Where a scan of a run's log for retry exhaustions stopped, so a later scan
+ * of the events after it continues it instead of starting over: the counts
+ * so far, and what it knows of the steps that have not finished. A QuickJS
+ * heap kept in process carries it (`ParkedQuickJSSnapshot`), because a
+ * restore from that heap reads only the log after it.
+ */
+export interface RetryExhaustionScan {
+  counts: ReadonlyMap<string, number>;
+  retried: ReadonlyMap<string, string | undefined>;
+  lastStepEvent: ReadonlyMap<string, string>;
+  starts: ReadonlyMap<string, Readonly<StartCounts>>;
+  /**
+   * The highest log position scanned. A continuing scan skips events at or
+   * below it, so a tail that starts below it counts nothing twice.
+   */
+  throughSlot: number | undefined;
+}
+
+/**
+ * Scan `events` for retry exhaustions (see
+ * {@link countRetryExhaustionsByStep}), continuing from `from` when given.
+ * Never changes `from`: concurrent deliveries can continue the same scan.
+ *
+ * A continued scan counts as a scan of the whole log would, with one
+ * exception: a failure whose step name no event after `from` carries is
+ * named from `step_created` or `step_started` in `events` only, so a step
+ * created before `from` that never carried its name is not counted.
+ */
+export function scanRetryExhaustions(
+  events: readonly Event[],
+  from?: RetryExhaustionScan,
+  maxRetriesOf: (stepName: string) => number | undefined = registeredMaxRetries
+): RetryExhaustionScan {
   const scan: RetryScan = {
-    counts: new Map(),
-    retried: new Map(),
-    lastStepEvent: new Map(),
-    starts: new Map(),
+    counts: new Map(from?.counts),
+    retried: new Map(from?.retried),
+    lastStepEvent: new Map(from?.lastStepEvent),
+    starts: new Map(
+      [...(from?.starts ?? [])].map(([id, counts]) => [
+        id,
+        { bare: counts.bare, byOwner: new Map(counts.byOwner) },
+      ])
+    ),
     unnamed: [],
     maxRetriesOf,
   };
-  for (const event of events) observeStepEvent(scan, event);
-  if (scan.unnamed.length > 0) countUnnamed(scan, events);
-  return scan.counts;
+  let throughSlot = from?.throughSlot;
+  const scanned: Event[] = [];
+  for (const event of events) {
+    const slot =
+      typeof event.eventId === 'string' ? eventIdToSlot(event.eventId) : null;
+    if (slot !== null) {
+      if (from?.throughSlot !== undefined && slot <= from.throughSlot) {
+        continue;
+      }
+      if (throughSlot === undefined || slot > throughSlot) throughSlot = slot;
+    }
+    scanned.push(event);
+    observeStepEvent(scan, event);
+  }
+  if (scan.unnamed.length > 0) countUnnamed(scan, scanned);
+  return {
+    counts: scan.counts,
+    retried: scan.retried,
+    lastStepEvent: scan.lastStepEvent,
+    starts: scan.starts,
+    throughSlot,
+  };
 }
 
 /**
@@ -187,6 +248,13 @@ function observeStepEvent(scan: RetryScan, event: Event): void {
     case 'step_failed':
       onStepFailed(scan, id, event);
       return;
+    case 'step_completed':
+      // A completed step can no longer run out of retries; forgetting it
+      // keeps a carried scan to the steps still open.
+      scan.retried.delete(id);
+      scan.lastStepEvent.delete(id);
+      scan.starts.delete(id);
+      return;
   }
 }
 
@@ -202,6 +270,7 @@ function onStepFailed(scan: RetryScan, id: string, event: Event): void {
   // inert in replay and must not count again.
   scan.retried.delete(id);
   scan.lastStepEvent.delete(id);
+  scan.starts.delete(id);
   if (name === undefined) scan.unnamed.push({ id, attempt });
   else if (usedEveryAttempt(scan, name, attempt)) addCount(scan.counts, name);
 }
@@ -249,20 +318,29 @@ function countUnnamed(scan: RetryScan, events: readonly Event[]): void {
  *
  * Counts from the event log the invocation already holds, not from
  * step-executor memory, because a step's attempts can run in different
- * processes. With a restored QuickJS snapshot the log holds only the events
- * after the snapshot, so only exhaustions after it are counted. Never
- * throws: a failure here must not fail the delivery.
+ * processes. A QuickJS heap restored from the in-process parked cache
+ * carries the scan of the log before it (`from`), so its exhaustions still
+ * count (see {@link scanRetryExhaustions} for the one case it misses). With a
+ * QuickJS snapshot restored from storage the log holds only the events after
+ * the snapshot, and nothing carries the scan before it, so only exhaustions
+ * after it are counted.
+ *
+ * Returns the scan, for the caller to continue or carry, or `undefined` when
+ * the warning is off or the scan failed. Never throws: a failure here must
+ * not fail the delivery.
  */
 export function maybeWarnRepeatedRetryExhaustion(args: {
   runId: string;
   workflowName: string;
   events: readonly Event[];
-}): void {
+  from?: RetryExhaustionScan;
+}): RetryExhaustionScan | undefined {
   try {
     const threshold = getRetryExhaustionWarningThreshold();
-    if (threshold === 0) return;
+    if (threshold === 0) return undefined;
     const { runId, workflowName, events } = args;
-    for (const [stepName, count] of countRetryExhaustionsByStep(events)) {
+    const scan = scanRetryExhaustions(events, args.from);
+    for (const [stepName, count] of scan.counts) {
       if (count < threshold) continue;
       const key = `${runId}:${stepName}`;
       if (state.warnedKeys.has(key)) continue;
@@ -283,11 +361,13 @@ export function maybeWarnRepeatedRetryExhaustion(args: {
           }
         );
     }
+    return scan;
   } catch (err) {
     runtimeLogger.debug('Retry exhaustion warning check failed', {
       workflowRunId: args.runId,
       error: err instanceof Error ? err.message : String(err),
     });
+    return undefined;
   }
 }
 

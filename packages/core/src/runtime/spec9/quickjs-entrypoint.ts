@@ -126,7 +126,10 @@ import {
 } from '../quickjs-snapshot-codec.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
-import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
+import {
+  maybeWarnRepeatedRetryExhaustion,
+  scanRetryExhaustions,
+} from '../retry-exhaustion-warning.js';
 import { runBounded } from '../settle-all.js';
 import {
   getSnapshotThresholdForHandler,
@@ -1447,7 +1450,18 @@ async function runQuickJSDelivery(
     partial: existingSnapshot !== null,
     eventCount: () => restoredEventCount + workflowEventCount,
   });
-  maybeWarnRepeatedRetryExhaustion({ runId, workflowName, events });
+  // A heap restored from the parked cache carries the scan of the log
+  // before its tail; continued over every event fed to the VM, it is carried
+  // again by the heap this delivery parks.
+  let retryExhaustionScan = maybeWarnRepeatedRetryExhaustion({
+    runId,
+    workflowName,
+    events,
+    from:
+      preloadedSnapshot?.source === 'parked'
+        ? preloadedSnapshot.retryExhaustionScan
+        : undefined,
+  });
 
   parentSpan?.setAttributes({
     ...Attribute.QuickJSEventsPreloaded(usePreloaded),
@@ -3640,14 +3654,23 @@ async function runQuickJSDelivery(
       // since the last turn (the call before the VM started saw only the
       // initial log).
       if (fedEvents.length > 0) {
+        const fed = fedEvents.splice(0);
         maybeWarnRepeatedSteps({
           runId,
           workflowName,
-          events: fedEvents.splice(0),
+          events: fed,
           partial: true,
           eventCount: () =>
             restoredEventCount + seenEventIds.size - seenNoopIds.size,
         });
+        if (retryExhaustionScan) {
+          retryExhaustionScan = maybeWarnRepeatedRetryExhaustion({
+            runId,
+            workflowName,
+            events: fed,
+            from: retryExhaustionScan,
+          });
+        }
       }
       // Hand off before the function's deadline, as the node engine does: a
       // turn that begins past it starts nothing more, and the next delivery
@@ -4405,6 +4428,11 @@ async function runQuickJSDelivery(
   // over; otherwise the next restore from RAM keeps counting from here.
   const parkedEventsSincePersisted =
     capturedForStorage && snapshotsStorage ? 0 : eventsProcessedSinceSnapshot;
+  // The events fed since the last turn are in the heap too.
+  const parkedRetryExhaustionScan =
+    capturedForParkedCache && retryExhaustionScan
+      ? scanRetryExhaustions(fedEvents, retryExhaustionScan)
+      : undefined;
   if (capturedSnapshot && capturedForParkedCache) {
     const cursorCoversHeapSync =
       !capturedSnapshot.slotTracked ||
@@ -4424,6 +4452,7 @@ async function runQuickJSDelivery(
         metadata,
         cachedAtMs: Date.now(),
         eventsSincePersisted: parkedEventsSincePersisted,
+        retryExhaustionScan: parkedRetryExhaustionScan,
       });
       parkedSynchronously = true;
     }
@@ -4471,6 +4500,7 @@ async function runQuickJSDelivery(
             metadata,
             cachedAtMs: Date.now(),
             eventsSincePersisted: parkedEventsSincePersisted,
+            retryExhaustionScan: parkedRetryExhaustionScan,
           });
         }
         const toStore = await sealSnapshot({
@@ -4548,6 +4578,7 @@ async function runQuickJSDelivery(
           metadata,
           cachedAtMs: Date.now(),
           eventsSincePersisted: parkedEventsSincePersisted,
+          retryExhaustionScan: parkedRetryExhaustionScan,
         });
       })(),
       (err) => {

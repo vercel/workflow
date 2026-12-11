@@ -32,6 +32,7 @@ import {
   runsAtSnapshotThreshold,
   runsBelowSnapshotThreshold,
 } from '../quickjs-delivery-shared.js';
+import type { RetryExhaustionScan } from '../retry-exhaustion-warning.js';
 import {
   getSnapshotThresholdForHandler,
   getSnapshotThresholdFromEnv,
@@ -78,6 +79,8 @@ export interface PreloadedQuickJSSnapshot {
    * snapshot handed to persistent storage (see `ParkedQuickJSSnapshot`).
    */
   eventsSincePersisted?: number;
+  /** With `source: 'parked'`: the retry-exhaustion scan the heap carries. */
+  retryExhaustionScan?: RetryExhaustionScan;
 }
 
 /**

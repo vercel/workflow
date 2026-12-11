@@ -2168,6 +2168,7 @@ async function runDelivery(
               encryptionKey: keyOutcome.value as RunPayloadKeys | undefined,
               source: 'parked',
               eventsSincePersisted: parkedSnapshot.eventsSincePersisted,
+              retryExhaustionScan: parkedSnapshot.retryExhaustionScan,
             };
           }
         } else if (
