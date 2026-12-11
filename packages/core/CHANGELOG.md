@@ -1,5 +1,13 @@
 # @workflow/core
 
+## 5.10.1
+
+### Patch Changes
+
+- [#6040](https://github.com/vercel/workflow/pull/6040) [`6d320ca`](https://github.com/vercel/workflow/commit/6d320ca9bc90affc4ec0770c528e60ab230bae83) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Speed up QuickJS VM snapshot resumes on long-running workflows
+- Updated dependencies []:
+  - @workflow/world-vercel@5.10.1
+
 ## 5.10.0
 
 ### Minor Changes

@@ -1,5 +1,9 @@
 # @workflow/world-vercel
 
+## 5.10.1
+
+No changes in this release.
+
 ## 5.10.0
 
 ### Patch Changes

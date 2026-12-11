@@ -1,5 +1,15 @@
 # @workflow/cli
 
+## 5.4.4
+
+### Patch Changes
+
+- Updated dependencies [[`6d320ca`](https://github.com/vercel/workflow/commit/6d320ca9bc90affc4ec0770c528e60ab230bae83)]:
+  - @workflow/core@5.10.1
+  - @workflow/builders@5.2.2
+  - @workflow/web@5.6.5
+  - @workflow/world-vercel@5.10.1
+
 ## 5.4.3
 
 ### Patch Changes
