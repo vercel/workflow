@@ -335,9 +335,18 @@ async function dispatch(
       if (d.safety === undefined) {
         const safety = sleep(safetyCheckDelayMs(d.safetyIndex));
         d.safety = safety;
-        void safety.then(() => {
-          if (d.safety === safety) d.safety = undefined;
-        });
+        // The sleep is protected work, so it rejects with `LockLostError`
+        // once the lease of a lock slot the run holds has passed. The race
+        // below hands that to the `catch`, where every child falls back to
+        // its own `readValue` (a step, which throws the same error to the
+        // workflow); this branch only clears the slot, so it swallows it
+        // rather than leave an unhandled rejection.
+        void safety.then(
+          () => {
+            if (d.safety === safety) d.safety = undefined;
+          },
+          () => {}
+        );
       }
       const safety = d.safety;
       // Settled by a payload (see `arm`) or by a newly awaited child.
@@ -357,10 +366,11 @@ async function dispatch(
       }
     }
   } catch {
-    // The batched status read failed for good. It is only a shortcut: hand
-    // every waiting child back to its own `readValue`, which polls until the
-    // child is terminal and surfaces any error of its own, so one unreadable
-    // child cannot fail its siblings. A later await starts a fresh loop.
+    // The batched status read failed for good, or the safety-net sleep was
+    // refused (a lock lease passed). Either is only a shortcut: hand every
+    // waiting child back to its own `readValue`, which polls until the child
+    // is terminal and surfaces any error of its own, so one unreadable child
+    // cannot fail its siblings. A later await starts a fresh loop.
     d.toCheck.length = 0;
     for (const runId of [...d.waiting.keys()]) release(d, runId);
   } finally {

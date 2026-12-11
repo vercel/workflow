@@ -602,6 +602,62 @@ describe('awaitChildRunCompletion', () => {
   });
 });
 
+describe('awaitChildRunCompletion when a lock lease has passed', () => {
+  it("hands a refused safety-net sleep to the child's own read, with no unhandled rejection", async () => {
+    // The orchestrator's sleep is protected by the lease rule: once a lock
+    // slot's lease passes it rejects with LockLostError, as the child's own
+    // read (a step) then does. Stand in for the VM's globals directly.
+    const g = globalThis as Record<symbol, unknown>;
+    const keys = [
+      Symbol.for('WORKFLOW_CREATE_HOOK'),
+      Symbol.for('WORKFLOW_SLEEP'),
+      Symbol.for('WORKFLOW_CONTEXT'),
+      Symbol.for('@workflow/core//childRunCompletionDispatcher'),
+    ];
+    const saved = keys.map((key) => g[key]);
+    const lost = () =>
+      Object.assign(new Error('lease expired'), { name: 'LockLostError' });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      g[keys[0]] = () => ({
+        getConflict: async () => null,
+        then: () => {},
+      });
+      g[keys[1]] = async () => {
+        throw lost();
+      };
+      g[keys[2]] = { workflowRunId: PARENT_RUN_ID };
+      delete g[keys[3]];
+      const reads: string[][] = [];
+      const wait = awaitChildRunCompletion(
+        'wrun_a',
+        PARENT_RUN_ID,
+        async () => {
+          throw lost();
+        },
+        async (ids) => {
+          reads.push(ids);
+          return [];
+        }
+      );
+      assert(wait);
+      await expect(wait).rejects.toMatchObject({ name: 'LockLostError' });
+      expect(reads).toEqual([['wrun_a']]);
+      // Let any unhandled rejection surface before checking.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      keys.forEach((key, i) => {
+        if (saved[i] === undefined) delete g[key];
+        else g[key] = saved[i];
+      });
+    }
+  });
+});
+
 describe('awaitChildRunCompletion in the QuickJS VM', () => {
   const quickJSCode = `${helperSource}
 globalThis.__private_workflows = new Map();
