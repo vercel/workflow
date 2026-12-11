@@ -2010,6 +2010,22 @@ async function runQuickJSDelivery(
   const inlineCreatedStepIds = new Set<string>();
   // Steps for which THIS invocation already sent a queue message.
   const queuedStepIds = new Set<string>();
+  // Steps past the inline cap whose creation the World answered 409 while
+  // the log held no creation of them, so their message was not sent (see
+  // the overflow handoff in the loop). Kept until the step is queued or run
+  // by this invocation: the creation may reach the log view later (a write
+  // that landed and whose read lagged), where the step is no longer fresh
+  // and no pass would queue it.
+  const unsentConflictedSteps = new Map<string, PendingStep>();
+  /** The steps of {@link unsentConflictedSteps} still owed a decision. */
+  const openConflictedSteps = (): PendingStep[] => {
+    for (const cid of [...unsentConflictedSteps.keys()]) {
+      if (queuedStepIds.has(cid) || executedStepIds.has(cid)) {
+        unsentConflictedSteps.delete(cid);
+      }
+    }
+    return [...unsentConflictedSteps.values()];
+  };
   // Overflow steps currently being created and queued in the background
   // alongside running inline step bodies (`creationsInFlight`). Excluded from
   // subsequent turns' `freshSteps` so they are never double-dispatched.
@@ -3148,6 +3164,67 @@ async function runQuickJSDelivery(
     }
     await hydratePreSnapshotCorrelations(missing);
   };
+  /**
+   * The creations of `steps` (a `step_created`, or an inline step's
+   * creation-bearing `step_started`) as the log holds them now, by
+   * correlation id: from this invocation's view of the log, and for the steps
+   * it lacks, from ONE forward read of the log from the view's cursor,
+   * whatever the number of steps. A creation this invocation has not seen
+   * sits above that cursor: one below it reached the workflow, which would
+   * not have asked for the step again.
+   *
+   * The read costs what the pass's own listing costs (only the events past
+   * the cursor) and runs under the orchestrator's read deadline. It folds
+   * nothing into the view, so the events it lists still reach the workflow
+   * through the feed. A step absent from the result has no creation in the
+   * log. Rejects when the read fails.
+   */
+  const readStepCreations = async (
+    steps: readonly PendingStep[]
+  ): Promise<Map<string, Event>> => {
+    const wanted = new Set(steps.map((step) => step.correlationId));
+    const found = new Map<string, Event>();
+    const note = (event: Event): void => {
+      const cid = event.correlationId;
+      if (
+        cid &&
+        wanted.has(cid) &&
+        !found.has(cid) &&
+        stepCreationOf(event) !== undefined
+      ) {
+        found.set(cid, event);
+      }
+    };
+    for (const event of fullLog()) note(event);
+    let cursor: string | null = logView.logCursor;
+    const requested = new Set<string>();
+    let hasMore = found.size < wanted.size;
+    while (hasMore) {
+      const pageCursor = cursor ?? undefined;
+      if (pageCursor !== undefined) requested.add(pageCursor);
+      const response = await readWithDeadline(
+        (signal) =>
+          world.events.list({
+            runId,
+            pagination: { sortOrder: 'asc', cursor: pageCursor, limit: 1000 },
+            resolveData: 'none',
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            ...(signal ? { signal } : {}),
+          }),
+        {
+          timeoutMs: getOrchestratorReadTimeoutMs(),
+          label: 'Step creation read',
+          runId,
+          onTimeout: (error) => params.writer?.noteWorldError(error),
+        }
+      );
+      for (const event of response.data) note(event);
+      if (response.cursor != null) cursor = response.cursor;
+      hasMore =
+        found.size < wanted.size && logReadGoesOn(runId, response, requested);
+    }
+    return found;
+  };
   // The delivery's log as of its initial load: `events` (already in eventId
   // order, without duplicates), plus a complete preload's earlier events and
   // the hydrated pre-snapshot ones. `events` and the preload are not appended
@@ -3944,6 +4021,35 @@ async function runQuickJSDelivery(
         turboOptimistic = false;
       }
 
+      // A conflicted step whose creation has reached the workflow since
+      // (see `unsentConflictedSteps`): the feed brought it, so its pending
+      // op now reads as created. Its message goes out now, before the pass
+      // classifies it, so that it is not left with a creation and no
+      // message. The step's invocation reads the creation from the log.
+      const conflictedOpen = openConflictedSteps();
+      if (conflictedOpen.length > 0) {
+        const createdNow = new Set(
+          pendingOperations.flatMap((op) =>
+            op.type === 'step' && op.hasCreatedEvent ? [op.correlationId] : []
+          )
+        );
+        await Promise.all(
+          conflictedOpen.map(async (step) => {
+            if (!createdNow.has(step.correlationId)) return;
+            queuedStepIds.add(step.correlationId);
+            await queueStepMessage({
+              world,
+              workflowRun,
+              step,
+              namespace,
+              nextTraceCarrier,
+              onSent: params.onStepMessageSent,
+              wfdiag,
+            });
+          })
+        );
+      }
+
       // Select this turn's inline candidates BEFORE dispatch: fresh steps
       // (no step_created yet) that this invocation hasn't already handled.
       // Their step_created is deliberately NOT written by dispatch: the
@@ -4199,6 +4305,94 @@ async function runQuickJSDelivery(
             (op) => !(op.type === 'step' && overflowCids.has(op.correlationId))
           )
         : opsToDispatch;
+      // Settles the overflow steps whose creation the World answered 409. A
+      // 409 does not say the step exists (the World also answers it for a
+      // creation it did not write), so such a step's message goes out only
+      // once its creation is read from the log. A message with no creation
+      // behind it fails in the step's invocation and is redelivered until a
+      // later pass creates the step. One read settles all of them. A read
+      // that fails settles none: they are remembered as uncreated, and the
+      // exit reads again before the delivery hands the run on.
+      const settleConflictedSteps = async (
+        conflictedSteps: readonly PendingStep[]
+      ): Promise<void> => {
+        if (conflictedSteps.length === 0) return;
+        const creations = await readStepCreations(conflictedSteps).catch(
+          (error: unknown) => {
+            params.writer?.noteWorldError(error);
+            runtimeLogger.warn(
+              'QuickJS runtime: could not read the creations of steps the World refused',
+              {
+                workflowRunId: runId,
+                count: conflictedSteps.length,
+                error: error instanceof Error ? error.message : String(error),
+              }
+            );
+            return new Map<string, Event>();
+          }
+        );
+        const uncreated: PendingStep[] = [];
+        await Promise.all(
+          conflictedSteps.map(async (step) => {
+            const creation = creations.get(step.correlationId);
+            if (creation === undefined) {
+              uncreated.push(step);
+              return;
+            }
+            await sendOverflowStep(
+              step,
+              creation.eventId,
+              new Date(creation.createdAt),
+              undefined
+            );
+          })
+        );
+        if (uncreated.length === 0) return;
+        // Not created and not queued: the step is fresh again, so this
+        // invocation's next pass creates it, and when no event brings one,
+        // the requeue at the exit brings a delivery that does. Remembered
+        // until then (`unsentConflictedSteps`), in case its creation turns
+        // up in the log after all.
+        for (const step of uncreated) {
+          unsentConflictedSteps.set(step.correlationId, step);
+          backgroundDispatchingCids.delete(step.correlationId);
+        }
+        runtimeLogger.warn(
+          'QuickJS runtime: step creation refused and not in the log; its message was not sent',
+          {
+            workflowRunId: runId,
+            correlationIds: uncreated
+              .slice(0, 10)
+              .map((step) => step.correlationId),
+            count: uncreated.length,
+          }
+        );
+        pendingRequeueSignal = true;
+      };
+      // Sends the messages of the overflow steps a dispatch created outside
+      // a creation batch, and settles the ones it reports as conflicted.
+      const sendDispatchedOverflowSteps = async (
+        outcome: Awaited<ReturnType<typeof dispatchPendingOps>>
+      ): Promise<void> => {
+        const conflictedSteps: PendingStep[] = [];
+        await Promise.all(
+          overflowSteps.map(async (step) => {
+            const cid = step.correlationId;
+            if (outcome.reportedStepCids.has(cid)) return;
+            if (outcome.conflictedStepCids.has(cid)) {
+              conflictedSteps.push(step);
+              return;
+            }
+            await sendOverflowStep(
+              step,
+              outcome.createdStepEventIds.get(cid),
+              outcome.createdStepCreatedAts.get(cid),
+              outcome.createdStepInputs.get(cid)
+            );
+          })
+        );
+        await settleConflictedSteps(conflictedSteps);
+      };
 
       const dispatchOverflowNow = async (): Promise<void> => {
         const overflowDispatched = await dispatchPendingOps({
@@ -4227,24 +4421,7 @@ async function runQuickJSDelivery(
           ...(creationBatches ? { creationBatches } : {}),
           wfdiag,
         });
-        await Promise.all(
-          overflowSteps.flatMap((step) =>
-            overflowDispatched.reportedStepCids.has(step.correlationId)
-              ? []
-              : [
-                  sendOverflowStep(
-                    step,
-                    overflowDispatched.createdStepEventIds.get(
-                      step.correlationId
-                    ),
-                    overflowDispatched.createdStepCreatedAts.get(
-                      step.correlationId
-                    ),
-                    overflowDispatched.createdStepInputs.get(step.correlationId)
-                  ),
-                ]
-          )
-        );
+        await sendDispatchedOverflowSteps(overflowDispatched);
       };
       const dispatched = await dispatchPendingOps({
         eventSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -4301,22 +4478,9 @@ async function runQuickJSDelivery(
       }
 
       // The overflow steps no creation batch sent: every one written as a
-      // single write, and any whose creation already existed.
+      // single write, and any whose creation the World answered 409.
       if (!deferOverflowSteps) {
-        await Promise.all(
-          overflowSteps.flatMap((step) =>
-            dispatched.reportedStepCids.has(step.correlationId)
-              ? []
-              : [
-                  sendOverflowStep(
-                    step,
-                    dispatched.createdStepEventIds.get(step.correlationId),
-                    dispatched.createdStepCreatedAts.get(step.correlationId),
-                    dispatched.createdStepInputs.get(step.correlationId)
-                  ),
-                ]
-          )
-        );
+        await sendDispatchedOverflowSteps(dispatched);
       }
 
       // Complete elapsed waits so their wait_completed events are picked
@@ -4793,6 +4957,15 @@ async function runQuickJSDelivery(
           inlineCreations.map(({ step, input }) => [step.correlationId, input])
         );
 
+        // A background member the World answered 409 gets its message only
+        // once its creation is read from the log (`settleConflictedSteps`).
+        const settleBatchConflictedSteps = (
+          conflicted: readonly PendingStep[]
+        ): void => {
+          if (conflicted.length === 0) return;
+          trackCreationInFlight(settleConflictedSteps(conflicted));
+        };
+
         if (canStartOptimistically && chunks.length === 1) {
           const chunk = chunks[0];
           const postSentAtMs = Date.now();
@@ -4809,6 +4982,7 @@ async function runQuickJSDelivery(
                 stepCreatedAt: Date;
                 stepInput?: Uint8Array;
               }[] = [];
+              const bgConflicted: PendingStep[] = [];
               let batchFailure: Error | undefined;
               chunk.items.forEach((member, index) => {
                 const item = written.results[index];
@@ -4841,11 +5015,14 @@ async function runQuickJSDelivery(
                       ? { stepInput: member.input }
                       : {}),
                   });
-                } else if (item && item.status !== 409 && !batchFailure) {
+                } else if (item?.status === 409) {
+                  bgConflicted.push(member.step);
+                } else if (item && !batchFailure) {
                   batchFailure = creationBatchItemError(item);
                 }
               });
               sendBatchBackgroundSteps(bgToSend);
+              settleBatchConflictedSteps(bgConflicted);
               if (batchFailure) throw batchFailure;
               return out;
             }
@@ -4903,6 +5080,7 @@ async function runQuickJSDelivery(
                   stepCreatedAt: Date;
                   stepInput?: Uint8Array;
                 }[] = [];
+                const bgConflicted: PendingStep[] = [];
                 let chunkFailure: Error | undefined;
                 chunk.items.forEach((member, index) => {
                   const item = written.results[index];
@@ -4939,11 +5117,14 @@ async function runQuickJSDelivery(
                         ? { stepInput: member.input }
                         : {}),
                     });
-                  } else if (item && item.status !== 409 && !chunkFailure) {
+                  } else if (item?.status === 409) {
+                    bgConflicted.push(member.step);
+                  } else if (item && !chunkFailure) {
                     chunkFailure = creationBatchItemError(item);
                   }
                 });
                 sendBatchBackgroundSteps(bgToSend);
+                settleBatchConflictedSteps(bgConflicted);
                 if (chunkFailure) throw chunkFailure;
                 if (inlineRemaining === 0 && !firstSettled) {
                   firstSettled = true;
@@ -5474,6 +5655,57 @@ async function runQuickJSDelivery(
       return;
     }
 
+    // A step whose creation the World answered 409 has no message from this
+    // invocation. Before any of the exits below hands the run on, read the
+    // creations once more: a step that exists gets its message now, since
+    // the first delivery of a fresh message never sends one for a step
+    // already created, and one that still has none is created by the next
+    // delivery, which every exit below (or the requeue after them) brings.
+    let conflictedStillUncreated = false;
+    const conflictedAtExit = openConflictedSteps();
+    if (conflictedAtExit.length > 0) {
+      let creations: Map<string, Event>;
+      try {
+        creations = await readStepCreations(conflictedAtExit);
+      } catch (error) {
+        // Unknown whether the steps exist. A handoff continuation is not its
+        // message's first delivery, so it re-sends every step that has a
+        // creation and no start (`stepsToReenqueue`) and creates the rest.
+        // A fresh message's first delivery would do neither for a step that
+        // exists, so without a handoff the delivery fails here and its
+        // redelivery does.
+        if (
+          !params.continueInNextDelivery ||
+          throttledReplaySeconds !== undefined
+        ) {
+          throw error;
+        }
+        params.writer?.noteWorldError(error);
+        creations = new Map();
+      }
+      await Promise.all(
+        conflictedAtExit.map(async (step) => {
+          const creation = creations.get(step.correlationId);
+          if (creation === undefined) {
+            conflictedStillUncreated = true;
+            return;
+          }
+          queuedStepIds.add(step.correlationId);
+          await queueStepMessage({
+            world,
+            workflowRun,
+            step,
+            namespace,
+            nextTraceCarrier,
+            onSent: params.onStepMessageSent,
+            stepCreatedEventId: creation.eventId,
+            stepCreatedAt: new Date(creation.createdAt),
+            wfdiag,
+          });
+        })
+      );
+    }
+
     if (throttledReplaySeconds !== undefined) {
       // A throttled lazy inline claim: replay after the backoff (a
       // fresh message, for the reasons given below) so the step
@@ -5590,6 +5822,13 @@ async function runQuickJSDelivery(
 
     if (hasElapsedWait) {
       wfdiag('exit_suspended', { action: 'wait_elapsed_requeue' });
+      await requeueImmediately();
+      return;
+    }
+
+    if (conflictedStillUncreated) {
+      // A fresh delivery creates the steps the World never wrote.
+      wfdiag('exit_suspended', { action: 'conflicted_step_requeue' });
       await requeueImmediately();
       return;
     }

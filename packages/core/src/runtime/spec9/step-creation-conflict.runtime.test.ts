@@ -78,7 +78,8 @@ describe('a step creation the World answers 409 (QuickJS)', () => {
     expect(refused).toBeDefined();
     expect(messagesWithoutCreation(world)).toEqual([]);
 
-    // The step is created by a later pass and runs once.
+    // The step is created by a later pass and runs once: from its own
+    // message, or inline when that pass has an inline slot free.
     await world.runUntilIdle(200);
     expect(await runResult(world)).toBe(SUM);
     expect([...bodies].sort((a, b) => a - b)).toEqual(
@@ -86,10 +87,8 @@ describe('a step creation the World answers 409 (QuickJS)', () => {
     );
     expect(messagesWithoutCreation(world)).toEqual([]);
     expect(
-      stepMessagesOf(world).some(
-        (call) => (call.message as StepMessage).stepId === refused
-      )
-    ).toBe(true);
+      creationsOf(world).filter((event) => event.correlationId === refused)
+    ).toHaveLength(1);
   });
 
   it('sends the message of a step that exists, with its creation', async () => {
