@@ -1835,9 +1835,7 @@ describe('postgres queue http execution', () => {
 
       options?.events?.emit('worker:getJob:error', {
         worker: { workerId: 'worker-claim-d' } as any,
-        error: Object.assign(new Error('connect ECONNREFUSED'), {
-          code: 'ECONNREFUSED',
-        }),
+        error: new Error('Connection terminated unexpectedly'),
       });
       let released = false;
       void Promise.resolve(claimGate()).then(() => {
@@ -1851,6 +1849,96 @@ describe('postgres queue http execution', () => {
       await queue.close();
       expect(released).toBe(true);
       expect(unlockCalls).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('does not unlock or hold claims after a claim that never reached the database', async () => {
+    const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+    await startQueue(queue);
+    const options = vi.mocked(run).mock.calls[0]?.[0];
+    const claimGate = options?.forbiddenFlags;
+    if (typeof claimGate !== 'function') {
+      throw new Error('Expected a forbiddenFlags function');
+    }
+
+    for (const error of [
+      Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), {
+        code: 'ECONNREFUSED',
+      }),
+      Object.assign(new Error('the database system is starting up'), {
+        code: '57P03',
+      }),
+      new Error('timeout exceeded when trying to connect'),
+    ]) {
+      options?.events?.emit('worker:getJob:error', {
+        worker: { workerId: 'worker-claim-unsent' } as any,
+        error,
+      });
+      expect(claimGate()).toBeNull();
+    }
+    const unlockCalls = pool.query.mock.calls.filter(
+      ([sql]: [unknown]) =>
+        typeof sql === 'string' && sql.includes('force_unlock_workers')
+    );
+    expect(unlockCalls).toHaveLength(0);
+  });
+
+  it('releases claims held for a failed-claim unlock when Graphile Worker shuts the pool down', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const queue = buildQueue({ connectionString: 'postgres://test' }, pool);
+      await startQueue(queue);
+      const options = vi.mocked(run).mock.calls[0]?.[0];
+      const events = options?.events;
+      const claimGate = options?.forbiddenFlags;
+      if (typeof claimGate !== 'function') {
+        throw new Error('Expected a forbiddenFlags function');
+      }
+
+      let unlockCalls = 0;
+      pool.query.mockImplementation(async (sql: string) => {
+        if (typeof sql === 'string' && sql.includes('force_unlock_workers')) {
+          unlockCalls++;
+          throw Object.assign(new Error('connect ECONNREFUSED'), {
+            code: 'ECONNREFUSED',
+          });
+        }
+        return { rows: [{ exists: false }] };
+      });
+
+      events?.emit('worker:getJob:error', {
+        worker: { workerId: 'worker-claim-e' } as any,
+        error: new Error('Connection terminated unexpectedly'),
+      });
+      let released = false;
+      void Promise.resolve(claimGate()).then(() => {
+        released = true;
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(unlockCalls).toBe(1);
+      expect(released).toBe(false);
+
+      // What Graphile Worker emits when its SIGTERM handler shuts the pool
+      // down, without `close()`.
+      events?.emit('pool:gracefulShutdown', {
+        pool: {} as any,
+        workerPool: {} as any,
+        message: 'Graceful worker shutdown due to SIGTERM',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(released).toBe(true);
+      expect(unlockCalls).toBe(1);
+
+      // The pool is shutting down: later failed claims hold nothing.
+      events?.emit('worker:getJob:error', {
+        worker: { workerId: 'worker-claim-f' } as any,
+        error: new Error('Connection terminated unexpectedly'),
+      });
+      expect(claimGate()).toBeNull();
+      await queue.close();
     } finally {
       warn.mockRestore();
     }

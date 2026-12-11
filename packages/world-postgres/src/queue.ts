@@ -826,7 +826,8 @@ export function createQueue(
   }
 
   /**
-   * Aborted by `close()` before it stops the runner, which waits for the
+   * Aborted when the worker pool starts shutting down (`close()`, or Graphile
+   * Worker's own signal handling), whose graceful shutdown waits for the
    * workers held at {@link claimGate}.
    */
   const claimUnlockController = new AbortController();
@@ -853,11 +854,19 @@ export function createQueue(
    * reads Graphile Worker's `forbiddenFlags` before every claim, which
    * {@link claimGate} holds until the unlock has landed. Failed claims of
    * several workers (every polling worker in an outage) share one unlock.
-   * Retried while the connection is lost, until `close()`.
+   * Retried while the connection is lost, until the pool shuts down.
+   *
+   * A claim that failed to open its connection (a refused connection, a
+   * server starting up, a pool checkout timeout) never reached the server
+   * and locked nothing, so it neither unlocks nor holds the next claims.
    */
   function unlockFailedClaim(worker: Worker, error: unknown) {
-    if (claimUnlockController.signal.aborted || !connectionLossOf(error)) {
-      // Any other error rolled the claim back.
+    if (
+      claimUnlockController.signal.aborted ||
+      !connectionLossOf(error) ||
+      isUncommittedConnectionLoss(error)
+    ) {
+      // Any other error rolled the claim back, or the claim was never sent.
       return;
     }
     const batchPending = failedClaimWorkerIds.size > 0;
@@ -904,6 +913,12 @@ export function createQueue(
    * Graphile Worker's `forbiddenFlags`, read by each worker before every
    * claim: holds the claim until the unlock of failed claims has settled
    * (see {@link unlockFailedClaim}). Skips no flags.
+   *
+   * A worker released by a shutdown while held here still claims once more
+   * when the hold ends, as a worker caught in the middle of a claim does:
+   * Graphile Worker 0.16 does not check whether the worker is still active
+   * between this hook and the claim. Failing the hook instead would make
+   * Graphile Worker report every held worker as exited with an error.
    */
   function claimGate(): null | Promise<null> {
     return failedClaimUnlock?.then(() => null) ?? null;
@@ -2060,6 +2075,15 @@ export function createQueue(
     events.on('worker:getJob:error', ({ worker, error }) =>
       unlockFailedClaim(worker, error)
     );
+    // A graceful shutdown waits for every worker, including those held at the
+    // claim gate. With Graphile Worker's own signal handling (no
+    // `applicationManagedShutdown`), SIGTERM starts one without `close()`, so
+    // releasing the hold only there would leave the shutdown waiting for the
+    // database. A forceful shutdown does not wait for its workers, but stops
+    // the retries all the same.
+    const stopClaimUnlock = () => claimUnlockController.abort();
+    events.on('pool:gracefulShutdown', stopClaimUnlock);
+    events.on('pool:forcefulShutdown', stopClaimUnlock);
     runner = await run({
       pgPool: pool,
       events,
