@@ -338,8 +338,26 @@ function nextTurbopackTier2(appDir) {
 }
 
 /**
+ * Matches files of a traced `node` package in a nitro server output, either
+ * hoisted (`node_modules/node/`) or as one of several versions
+ * (`node_modules/.nf3/node@<version>/`). The npm package named `node` is the
+ * Node.js runtime itself, never a library a server imports.
+ */
+const TRACED_NODE_RUNTIME_RE =
+  /(?:^|[\\/])node_modules[\\/](?:node|\.nf3[\\/]node@[^\\/]+)[\\/]/;
+
+/**
  * Nitro Tier 2. The flow handler is inlined into the single server entry, so
  * there is nothing route-specific to isolate: report the whole server output.
+ *
+ * Excludes the build host's own Node.js executable. Nitro traces cbor-extract
+ * (pulled in by cbor-x), whose loader depends on detect-libc, which reads
+ * `/proc/self/exe` on Linux. The file tracer resolves that path to the binary
+ * running the build and nitro copies it into `.output/server/node_modules/node`
+ * whenever that binary sits inside a `node_modules` tree, as it does when
+ * pnpm manages the Node runtime (`pnpm/setup` with `runtime:` in CI). Counting
+ * it made the metric report ~127 MB of Node.js that depends on how the runner
+ * installs Node, not on the SDK. The excluded bytes stay visible in the note.
  */
 function nitroOutputTier2(appDir) {
   const serverRel = '.output/server';
@@ -348,18 +366,33 @@ function nitroOutputTier2(appDir) {
     fail(`Built server output ${serverRel} is missing under ${appDir}.`);
   }
 
-  const files = walkFiles(serverAbs).map((abs) =>
-    measureFile(abs, path.relative(REPO_ROOT, abs))
-  );
+  const measured = walkFiles(serverAbs).map((abs) => ({
+    excluded: TRACED_NODE_RUNTIME_RE.test(path.relative(serverAbs, abs)),
+    ...measureFile(abs, path.relative(REPO_ROOT, abs)),
+  }));
+  const files = measured.filter((f) => !f.excluded);
+  const runtimeFiles = measured.filter((f) => f.excluded);
   if (files.length === 0) fail(`${serverRel} contains no files.`);
 
-  return total(files, {
-    // The per-file list for a whole server tree is long and not useful in a PR
-    // comment; keep the total only.
-    fileCount: files.length,
-    files: [],
-    note: `${files.length} files, flow handler inlined into the server entry`,
-  });
+  const runtimeBytes = runtimeFiles.reduce((sum, f) => sum + f.raw, 0);
+  const runtimeNote =
+    runtimeFiles.length > 0
+      ? `; excludes the traced Node.js runtime (${runtimeFiles.length} files, ` +
+        `${(runtimeBytes / 1024 / 1024).toFixed(1)} MiB raw)`
+      : '';
+
+  return total(
+    files.map(({ excluded, ...file }) => file),
+    {
+      // The per-file list for a whole server tree is long and not useful in a
+      // PR comment; keep the total only.
+      fileCount: files.length,
+      files: [],
+      note:
+        `${files.length} files, flow handler inlined into the server entry` +
+        runtimeNote,
+    }
+  );
 }
 
 const TIER2_COLLECTORS = {
@@ -460,12 +493,20 @@ function main() {
   console.log(`Wrote ${args.out}`);
 }
 
-try {
-  main();
-} catch (error) {
-  if (error instanceof MeasureError) {
-    console.error(`measure-flow-bundle: ${error.message}`);
-    process.exit(1);
+export { nitroOutputTier2 };
+
+// Only run when executed directly, so the tests can import the collectors.
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  try {
+    main();
+  } catch (error) {
+    if (error instanceof MeasureError) {
+      console.error(`measure-flow-bundle: ${error.message}`);
+      process.exit(1);
+    }
+    throw error;
   }
-  throw error;
 }
