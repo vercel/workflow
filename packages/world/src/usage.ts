@@ -12,23 +12,47 @@ import { isTerminalWorkflowRunStatus } from './runs.js';
  * so that every surface that shows a run's usage reads the same numbers and
  * the same wording.
  *
- * Field names follow the billed resources on the pricing page
- * ({@link WORKFLOW_PRICING_DOCS_URL}): Workflow Events, Workflow Data Written
- * and Workflow Data Retained, so a future backend API can return this shape
- * unchanged.
+ * Field names follow the billed resources (`events`, `dataWritten`,
+ * `dataRetained`), so a future backend API can return this shape unchanged.
+ * The labels people read are the names on Vercel's pricing page, Workflow
+ * Events, Workflow Storage Writes and Workflow Storage Retention
+ * ({@link USAGE_LABELS}), so a run's usage reads like the bill.
  *
- * Only world-local computes it today (`world.experimental_usage`), from
- * aggregate queries over its database.
- *
- * Production data path (world-vercel): tracked in #5445. World-vercel needs
- * this shape from an analytics API or a precomputed per-run rollup, not from
- * reading the run's log.
+ * world-local computes it (`world.experimental_usage`) from aggregate queries
+ * over its database. world-vercel, behind
+ * `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`, builds it from per-run aggregates
+ * its analytics API returns (`AnalyticsRunUsageSchema`), not from reading the
+ * run's log; tracked in #5445.
  *
  * Pure (no Node.js imports), so a browser UI can bundle it.
  */
 
-export const WORKFLOW_PRICING_DOCS_URL =
-  'https://vercel.com/docs/workflows/pricing';
+/**
+ * The pricing page the CLI and web Usage views link. vercel.com/pricing names
+ * the resources as {@link USAGE_LABELS} does; the Workflow pricing docs still
+ * use the older Data Written / Data Retained names. The export keeps its name
+ * because it is public API.
+ */
+export const WORKFLOW_PRICING_DOCS_URL = 'https://vercel.com/pricing';
+
+/**
+ * Error code a World's `experimental_usage.getRun` rejects with when its
+ * backend has the run but returns no usage for it (a backend without usage
+ * support yet, which leaves `usage` out). Not retryable: surfaces treat it
+ * as "no usage".
+ */
+export const USAGE_UNAVAILABLE = 'USAGE_UNAVAILABLE';
+
+/**
+ * Error code a World's `experimental_usage.getRun` rejects with when its
+ * backend supports usage but couldn't read it for the run this time
+ * (`usage: null`: a timeout or a failed query). Retryable.
+ */
+export const USAGE_READ_FAILED = 'USAGE_READ_FAILED';
+
+/** What surfaces show for {@link USAGE_READ_FAILED}. */
+export const USAGE_READ_FAILED_MESSAGE =
+  "Couldn't load usage for this run right now. Try again.";
 
 /** The docs page on a run's usage: what it counts, and how. */
 export const USAGE_DOCS_URL =
@@ -83,6 +107,12 @@ export interface RunUsageSpan {
    * events themselves for attributes and other events.
    */
   calls: number;
+  /**
+   * A step span's Workflow Storage Writes, in bytes, when the backend reports
+   * them per step (`stepGroups[].dataWritten`). Absent otherwise, and always
+   * absent on the Local World.
+   */
+  dataWritten?: number;
 }
 
 export interface RunUsage {
@@ -127,10 +157,12 @@ export interface RunUsage {
   /** Sorted by events, most first. */
   eventsBySpan: RunUsageSpan[];
   /**
-   * Workflow Data Written, in bytes, which the CLI labels `Storage (local)`
-   * for a local run: the run's payloads as the SDK sent them (compressed or
+   * Workflow Storage Writes, in bytes, which the CLI labels `Workflow Storage
+   * Writes (local)` for a local run: the run's payloads as the SDK sent them (compressed or
    * encrypted when those apply), not event metadata, plus its stream bytes.
-   * QuickJS VM snapshots are not counted yet.
+   * QuickJS VM snapshots are not counted yet. `null` when the backend has no
+   * storage record for the run (on Vercel, a run older than its storage
+   * records): the size is unknown, which is not the same as nothing written.
    */
   dataWritten: {
     bytes: number;
@@ -143,7 +175,7 @@ export interface RunUsage {
      * (`left-after-purge`).
      */
     source: RunUsageDataWrittenSource;
-  };
+  } | null;
   /**
    * The run's data was deleted: when it finished (`experimental_retention:
    * 0`), or on demand. Its event counts are unaffected; see
@@ -151,14 +183,30 @@ export interface RunUsage {
    */
   dataPurged: boolean;
   /**
-   * Workflow Data Retained: data written times the retention period.
-   * `null` where there is no plan retention to multiply by (world-local).
+   * Workflow Storage Retention. `null` where there is no plan retention to
+   * multiply by (world-local), or where the backend has no storage record
+   * for the run.
+   *
+   * On the Vercel backend, `byteMonths` is the billed byte-time: the
+   * byte-milliseconds billed for the run divided by a 30-day month. It has
+   * two parts with different durations: the run's payload and stream bytes,
+   * billed for the storage retention period, and a fixed per-event storage
+   * charge, billed for the observability retention period plus the run's
+   * duration. So `byteMonths` is not `dataWritten.bytes × retentionMonths`.
    */
   dataRetained: {
-    /** Byte-months, `dataWritten.bytes × retentionMonths`. */
+    /** Byte-months billed for the run. */
     byteMonths: number;
+    /** The storage retention period, in 30-day months. */
     retentionMonths: number;
   } | null;
+  /**
+   * When the counts were taken (ISO 8601), set only by a backend that reads
+   * them from analytics. Analytics ingestion can lag, so the newest events
+   * may be missing. Absent where the counts come from the run's own log
+   * (world-local).
+   */
+  asOf?: string;
 }
 
 export type RunUsageDataWrittenSource =
@@ -249,6 +297,12 @@ export interface RunUsageStepGroup {
    */
   restarts: number;
   bytes: number;
+  /**
+   * The Workflow Storage Writes of the steps with this name, from a backend
+   * that reports them per step. Shown on the step's row; the run's totals
+   * still come from `RunUsageAggregates.dataWritten`.
+   */
+  dataWritten?: number;
 }
 
 /** The events of one hook, by its id. */
@@ -289,6 +343,17 @@ export interface RunUsageAggregates {
   calls?: { wait: number };
   /** Whether the backend bills this run (default `false`). */
   billed?: boolean;
+  /** See {@link RunUsage.asOf}. */
+  asOf?: string;
+  /**
+   * Data Written by entity, from a backend that knows the totals but not
+   * the bytes of each event type or step (world-vercel). When set, it is
+   * reported instead of the sum of the groups' `bytes`. Ignored for a run
+   * whose data was deleted, which reports `savedDataWritten`. `null` when
+   * the backend has no storage record for the run, which reports
+   * `dataWritten: null`.
+   */
+  dataWritten?: Record<RunUsageEntity, number> | null;
 }
 
 const UNKNOWN_STEP_NAME = '(unknown step)';
@@ -480,7 +545,7 @@ export function buildRunUsage(input: RunUsageAggregates): RunUsage {
       toCount(group.bytes)
     );
     const span = spans.get(`step\u0000${name}`);
-    if (span) span.calls += toCount(group.steps);
+    if (span) addStepGroupToSpan(span, group);
   }
   for (const span of spans.values()) {
     if (span.kind === 'run') span.calls = 1;
@@ -516,14 +581,27 @@ export function buildRunUsage(input: RunUsageAggregates): RunUsage {
     dataWritten: dataWrittenOf(input, byEntity),
     dataPurged: input.dataPurged === true,
     dataRetained: input.dataRetained ?? null,
+    // Only when set, so a local run's usage (and its `--json`) is unchanged.
+    ...(input.asOf ? { asOf: input.asOf } : {}),
   };
+}
+
+/** A step group's calls, and its Storage Writes when the backend sends them. */
+function addStepGroupToSpan(span: RunUsageSpan, group: RunUsageStepGroup) {
+  span.calls += toCount(group.steps);
+  if (group.dataWritten !== undefined) {
+    span.dataWritten = (span.dataWritten ?? 0) + toCount(group.dataWritten);
+  }
 }
 
 function dataWrittenOf(
   input: RunUsageAggregates,
   measured: Record<RunUsageEntity, number>
 ): RunUsage['dataWritten'] {
-  const saved = input.dataPurged ? input.savedDataWritten : undefined;
+  if (!input.dataPurged && input.dataWritten === null) return null;
+  const saved = input.dataPurged
+    ? input.savedDataWritten
+    : (input.dataWritten ?? undefined);
   const byEntity = saved
     ? {
         run: toCount(saved.run),
@@ -606,11 +684,52 @@ export function formatOtherSteps(steps: number): string {
 }
 
 /**
- * The label for {@link RunUsage.dataWritten}: `Storage (local)` on a run
- * that is not billed, `Storage` on one that is.
+ * The names of the billed resources, as Vercel's pricing page writes them.
+ * Used where a figure stands on its own, such as a summary or a header.
  */
-export function formatDataWrittenHeading(usage: RunUsage): string {
-  return usage.billed ? 'Storage' : 'Storage (local)';
+export const USAGE_LABELS = {
+  events: 'Workflow Events',
+  storageWrites: 'Workflow Storage Writes',
+  storageRetention: 'Workflow Storage Retention',
+} as const;
+
+/** The same names without `Workflow`, for table headings and columns. */
+export const USAGE_SHORT_LABELS = {
+  events: 'Events',
+  storageWrites: 'Storage Writes',
+  storageRetention: 'Storage Retention',
+} as const;
+
+/**
+ * The label for {@link RunUsage.dataWritten}: `Workflow Storage Writes` on a
+ * billed run, with `(local)` on one that is not billed. `short` drops
+ * `Workflow`, for a table heading.
+ */
+export function formatDataWrittenHeading(
+  usage: Pick<RunUsage, 'billed'>,
+  { short = false }: { short?: boolean } = {}
+): string {
+  const label = short
+    ? USAGE_SHORT_LABELS.storageWrites
+    : USAGE_LABELS.storageWrites;
+  return usage.billed ? label : `${label} (local)`;
+}
+
+/**
+ * A storage retention in months, rounded for reading: 7 days (`0.2333…`)
+ * reads `0.23 months storage retention`, 30 days `1 month storage retention`.
+ * A retention under 0.005 months keeps one significant digit instead of
+ * reading as 0.
+ */
+export function formatRetentionMonths(months: number): string {
+  const rounded = Number(months.toFixed(2)) || Number(months.toPrecision(1));
+  const unit = rounded === 1 ? 'month' : 'months';
+  return `${rounded.toLocaleString('en-US')} ${unit} storage retention`;
+}
+
+/** A step row's Workflow Storage Writes: `1.2 KB Storage Writes`. */
+export function formatStepStorageWrites(bytes: number): string {
+  return `${formatUsageBytes(bytes)} ${USAGE_SHORT_LABELS.storageWrites}`;
 }
 
 /**
@@ -618,7 +737,13 @@ export function formatDataWrittenHeading(usage: RunUsage): string {
  */
 export function formatLocalDataWrittenNote(usage: RunUsage): string | null {
   if (usage.billed) return null;
-  return "The bytes of the run's payloads as the SDK sent them, plus the bytes it wrote to streams, counted the way Vercel counts Data Written. It doesn't include QuickJS VM snapshots or a dynamic workflow's code.";
+  return "The bytes of the run's payloads as the SDK sent them, plus the bytes it wrote to streams, counted the way Vercel counts Workflow Storage Writes. It doesn't include QuickJS VM snapshots or a dynamic workflow's code.";
+}
+
+/** When the counts were taken, for usage read from analytics; else `null`. */
+export function formatUsageAsOf(usage: RunUsage): string | null {
+  if (!usage.asOf) return null;
+  return `Counted as of ${usage.asOf}. Analytics can lag, so the newest events may be missing.`;
 }
 
 /** The footer under the usage: not a bill, and how to read it. */
@@ -663,10 +788,21 @@ export function formatRunEventsLine(usage: RunUsage): string | null {
  * `null` for a run whose data is kept.
  */
 export function formatDataPurgedNote(usage: RunUsage): string | null {
-  if (!usage.dataPurged) return null;
+  if (!usage.dataPurged || !usage.dataWritten) return null;
   return usage.dataWritten.source === 'saved-at-purge'
     ? "This run's data was deleted; sizes show what it wrote."
     : "This run's data was deleted before its sizes were kept; sizes show what is left.";
+}
+
+/**
+ * For a run whose size the backend does not know (`dataWritten: null`): what
+ * the storage figures show instead of a size. `null` when the size is known.
+ */
+export function formatDataWrittenUnavailableNote(
+  usage: RunUsage
+): string | null {
+  if (usage.dataWritten) return null;
+  return "This run's storage isn't recorded, so its size is unknown.";
 }
 
 /** What a group of rows holds, in the order the table lists them. */
@@ -727,6 +863,8 @@ export interface UsageRow {
   calls: number;
   /** A tooltip: what the row's events are. */
   note?: string;
+  /** A step row's Workflow Storage Writes, when the backend reports them. */
+  dataWritten?: number;
 }
 
 export interface UsageRowGroup extends Omit<UsageRow, 'label'> {
@@ -816,6 +954,9 @@ function childRowsOf(spans: RunUsageSpan[]): UsageRow[] {
     share: span.share,
     retries: span.retries,
     calls: span.calls,
+    ...(span.dataWritten !== undefined
+      ? { dataWritten: span.dataWritten }
+      : {}),
   }));
 }
 

@@ -7,6 +7,7 @@ import {
   type RunUsage,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   USAGE_DOCS_URL,
+  USAGE_LABELS,
   usageEntityOfEventType,
 } from '@workflow/world';
 import { describe, expect, it } from 'vitest';
@@ -170,7 +171,10 @@ function checkPrinted(text: string, events: Event[]) {
   expect(text).not.toMatch(/On Vercel|would count as|See pricing/);
   // The summary's events have no retries; the retries are on step rows.
   expect(text).toMatch(
-    new RegExp(`^Events +${events.length.toLocaleString('en-US')}$`, 'm')
+    new RegExp(
+      `^${USAGE_LABELS.events} +${events.length.toLocaleString('en-US')}$`,
+      'm'
+    )
   );
   return rows;
 }

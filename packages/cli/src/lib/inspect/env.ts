@@ -4,7 +4,6 @@ import { join, resolve } from 'node:path';
 import { findWorkflowDataDir } from '@workflow/utils/check-data-dir';
 import { logger } from '../config/log.js';
 import { getWorkflowConfig } from '../config/workflow-config.js';
-import { getAuthToken } from './auth.js';
 import { fetchTeamInfo } from './vercel-api.js';
 import { getVercelExtensionApiUrl } from './vercel-extension.js';
 import {
@@ -353,7 +352,10 @@ export const inferVercelEnvVars = async (): Promise<VercelEnvVars> => {
     );
     envVars.WORKFLOW_VERCEL_API_URL = extensionApiUrl;
   } else if (!envVars.WORKFLOW_VERCEL_AUTH_TOKEN) {
-    logger.debug('Inferring vercel auth token from CLI auth file');
+    logger.debug('Inferring vercel auth token from the Vercel CLI login');
+    // Loaded here because only this branch reads the login, and the store it
+    // comes from is the slowest import of the inspect commands.
+    const { getAuthToken } = await import('./auth.js');
     const token = await getAuthToken();
     if (!token) {
       throw new Error('Could not find credentials. Run `vc login` to log in.');
