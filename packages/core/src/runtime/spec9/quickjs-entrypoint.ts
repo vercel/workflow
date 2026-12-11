@@ -1839,6 +1839,22 @@ async function runQuickJSDelivery(
   const inlineCreatedStepIds = new Set<string>();
   // Steps for which THIS invocation already sent a queue message.
   const queuedStepIds = new Set<string>();
+  // Steps past the inline cap whose creation the World answered 409 while
+  // the log held no creation of them, so their message was not sent (see
+  // the overflow handoff in the loop). Kept until the step is queued or run
+  // by this invocation: the creation may reach the log view later (a write
+  // that landed and whose read lagged), where the step is no longer fresh
+  // and no pass would queue it.
+  const unsentConflictedSteps = new Map<string, PendingStep>();
+  /** The steps of {@link unsentConflictedSteps} still owed a decision. */
+  const openConflictedSteps = (): PendingStep[] => {
+    for (const cid of [...unsentConflictedSteps.keys()]) {
+      if (queuedStepIds.has(cid) || executedStepIds.has(cid)) {
+        unsentConflictedSteps.delete(cid);
+      }
+    }
+    return [...unsentConflictedSteps.values()];
+  };
   // Aborts THIS invocation already recorded (hook_received written).
   // Guards against re-recording when the VM-side flag has not been
   // cleared yet within the same iteration.
@@ -3712,6 +3728,37 @@ async function runQuickJSDelivery(
         turboOptimistic = false;
       }
 
+      // A conflicted step whose creation has reached the log view since
+      // (see `unsentConflictedSteps`): its message goes out now, before the
+      // pass classifies it, so that it is neither created again nor left
+      // with a creation and no message.
+      const conflictedOpen = openConflictedSteps();
+      if (conflictedOpen.length > 0) {
+        const log = fullLog();
+        await Promise.all(
+          conflictedOpen.map(async (step) => {
+            const creation = log.find(
+              (event) =>
+                event.correlationId === step.correlationId &&
+                stepCreationOf(event) !== undefined
+            );
+            if (!creation) return;
+            queuedStepIds.add(step.correlationId);
+            await queueStepMessage({
+              world,
+              workflowRun,
+              step,
+              namespace,
+              nextTraceCarrier,
+              onSent: params.onStepMessageSent,
+              stepCreatedEventId: creation.eventId,
+              stepCreatedAt: new Date(creation.createdAt),
+              wfdiag,
+            });
+          })
+        );
+      }
+
       // Select this turn's inline candidates BEFORE dispatch: fresh steps
       // (no step_created yet) that this invocation hasn't already handled.
       // Their step_created is deliberately NOT written by dispatch: the
@@ -3990,7 +4037,12 @@ async function runQuickJSDelivery(
       if (uncreated.length > 0) {
         // Not created and not queued: the step stays fresh, so this
         // invocation's next pass creates it again, and when no event brings
-        // one, the requeue below brings a delivery that does.
+        // one, the requeue below brings a delivery that does. Remembered
+        // until then (`unsentConflictedSteps`), in case its creation turns
+        // up in the log after all.
+        for (const step of uncreated) {
+          unsentConflictedSteps.set(step.correlationId, step);
+        }
         runtimeLogger.warn(
           'QuickJS runtime: step creation refused and not in the log; its message was not sent',
           {
@@ -4757,6 +4809,41 @@ async function runQuickJSDelivery(
       wfdiag('exit_suspended', { action: 'wait_elapsed_requeue' });
       await requeueImmediately();
       return;
+    }
+
+    const conflictedAtExit = openConflictedSteps();
+    if (conflictedAtExit.length > 0) {
+      // A step whose creation the World answered 409 has no message from
+      // this invocation, and the feed above may have cleared the requeue
+      // signal raised for it. Read each one's creation once more: a step
+      // that exists gets its message now (no later first delivery would send
+      // it), and one that still has none is created by a fresh delivery.
+      const stillUncreated = (
+        await Promise.all(
+          conflictedAtExit.map(async (step) => {
+            const creation = await readStepCreation(step.correlationId);
+            if (creation === undefined) return true;
+            queuedStepIds.add(step.correlationId);
+            await queueStepMessage({
+              world,
+              workflowRun,
+              step,
+              namespace,
+              nextTraceCarrier,
+              onSent: params.onStepMessageSent,
+              stepCreatedEventId: creation.eventId,
+              stepCreatedAt: new Date(creation.createdAt),
+              wfdiag,
+            });
+            return false;
+          })
+        )
+      ).some(Boolean);
+      if (stillUncreated) {
+        wfdiag('exit_suspended', { action: 'conflicted_step_requeue' });
+        await requeueImmediately();
+        return;
+      }
     }
 
     if (pendingRequeueSignal) {

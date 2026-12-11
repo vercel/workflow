@@ -132,4 +132,50 @@ describe('a step creation the World answers 409 (QuickJS)', () => {
       Array.from({ length: FAN }, (_, i) => i)
     );
   });
+
+  it('sends the message once a creation its read missed reaches the log view', async () => {
+    let creations = 0;
+    let conflicted: string | undefined;
+    const ref: { world?: AppendOnlyWorld } = {};
+    const { world, start, runId } = await setupOrchestratorRun(
+      code,
+      [],
+      {
+        noBatch: true,
+        beforeCreate: async (data) => {
+          if (data.eventType !== 'step_created' || conflicted) return;
+          if (++creations < 3) return;
+          conflicted = data.correlationId;
+          await ref.world?.asWorld().events.create(runId, data as never);
+          throw new EntityConflictError('step already exists');
+        },
+      },
+      'quickjs'
+    );
+    ref.world = world;
+    // The read that confirms the creation lags behind the write.
+    const real = world.asWorld();
+    let lagged = 0;
+    setWorld({
+      ...real,
+      events: {
+        ...real.events,
+        listByCorrelationId: async (params) => {
+          if (params.correlationId === conflicted && lagged++ === 0) {
+            return { data: [], cursor: null, hasMore: false };
+          }
+          return real.events.listByCorrelationId(params);
+        },
+      },
+    } as World);
+
+    await world.deliver(start);
+    expect(lagged).toBeGreaterThan(0);
+    await world.runUntilIdle(200);
+    expect(await runResult(world)).toBe(SUM);
+    expect([...bodies].sort((a, b) => a - b)).toEqual(
+      Array.from({ length: FAN }, (_, i) => i)
+    );
+    expect(messagesWithoutCreation(world)).toEqual([]);
+  });
 });
