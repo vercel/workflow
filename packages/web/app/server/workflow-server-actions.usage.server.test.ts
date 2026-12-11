@@ -12,7 +12,7 @@ const state = vi.hoisted(() => ({
   readFailed: false,
 }));
 
-// The real Local World, optionally without `experimental_usage`, to stand in
+// The real Local World, optionally without `analytics.usage`, to stand in
 // for a backend that does not count usage.
 vi.mock('@workflow/world-local', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@workflow/world-local')>();
@@ -27,11 +27,14 @@ vi.mock('@workflow/world-local', async (importOriginal) => {
       if (state.readFailed) {
         return {
           ...world,
-          experimental_usage: {
-            getRun: async () => {
-              throw new WorkflowWorldError(USAGE_READ_FAILED_MESSAGE, {
-                code: USAGE_READ_FAILED,
-              });
+          analytics: {
+            ...world.analytics!,
+            usage: {
+              getRun: async () => {
+                throw new WorkflowWorldError(USAGE_READ_FAILED_MESSAGE, {
+                  code: USAGE_READ_FAILED,
+                });
+              },
             },
           },
         };
@@ -40,19 +43,22 @@ vi.mock('@workflow/world-local', async (importOriginal) => {
       if (state.unavailable) {
         return {
           ...world,
-          experimental_usage: {
-            getRun: async () => {
-              throw new WorkflowWorldError(
-                "Run usage isn't available from this backend yet.",
-                { code: USAGE_UNAVAILABLE }
-              );
+          analytics: {
+            ...world.analytics!,
+            usage: {
+              getRun: async () => {
+                throw new WorkflowWorldError(
+                  "Run usage isn't available from this backend yet.",
+                  { code: USAGE_UNAVAILABLE }
+                );
+              },
             },
           },
         };
       }
       if (!state.withoutUsage) return world;
-      const { experimental_usage: _omit, ...rest } = world;
-      return rest;
+      const { usage: _omit, ...analytics } = world.analytics!;
+      return { ...world, analytics };
     },
   };
 });
@@ -181,7 +187,7 @@ describe('the web UI reads run usage from the World', () => {
         error: {
           layer: 'API',
           request: {
-            operation: 'world.experimental_usage.getRun',
+            operation: 'world.analytics.usage.getRun',
             status: 404,
             params: { runId: missing },
           },
@@ -233,7 +239,7 @@ describe('the web UI reads run usage from the World', () => {
             message: "Couldn't load usage for this run right now. Try again.",
             layer: 'API',
             request: {
-              operation: 'world.experimental_usage.getRun',
+              operation: 'world.analytics.usage.getRun',
               code: 'USAGE_READ_FAILED',
               params: { runId },
             },

@@ -28,6 +28,7 @@ import {
 
 export { USAGE_READ_FAILED, USAGE_UNAVAILABLE };
 
+import { instrumentObject } from './instrumentObject.js';
 import type { APIConfig } from './utils.js';
 import { makeRequest } from './utils.js';
 
@@ -329,7 +330,7 @@ function appendAttributeListParams(
 }
 
 /**
- * A run's usage (`world.experimental_usage.getRun`), built from the per-run
+ * A run's usage (`world.analytics.usage.getRun`), built from the per-run
  * aggregates `GET /v2/analytics/runs/:runId?include=usage` returns, with the
  * same `buildRunUsage` world-local uses. One request; the run's log is never
  * paged through. Rejects with `WorkflowRunNotFoundError` on a `404`, and with
@@ -341,7 +342,7 @@ export async function getRunUsage(
   runId: string,
   config?: APIConfig
 ): Promise<RunUsage> {
-  assertRunId('experimental_usage.getRun', runId);
+  assertRunId('analytics.usage.getRun', runId);
   let run: Awaited<ReturnType<typeof AnalyticsRunWithUsageSchema.parse>>;
   try {
     run = await makeRequest({
@@ -359,7 +360,7 @@ export async function getRunUsage(
   // carries usage.
   if (run.runId !== runId) {
     throw new WorkflowWorldError(
-      `experimental_usage.getRun: the backend answered for run ${JSON.stringify(run.runId)}, not ${JSON.stringify(runId)}.`
+      `analytics.usage.getRun: the backend answered for run ${JSON.stringify(run.runId)}, not ${JSON.stringify(runId)}.`
     );
   }
   if (run.usage === null) {
@@ -398,8 +399,25 @@ export async function getRunUsage(
   });
 }
 
-export function createAnalytics(config?: APIConfig): Analytics {
+/**
+ * The Vercel World's `analytics`. `usage` is present only with
+ * `options.usage`, which `createWorld` sets from
+ * `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`: the web UI and the CLI show usage
+ * whenever it exists, and the backend half (`include=usage`) is not
+ * available everywhere yet.
+ */
+export function createAnalytics(
+  config?: APIConfig,
+  options: { usage?: boolean } = {}
+): Analytics {
   return {
+    ...(options.usage
+      ? {
+          usage: instrumentObject('world.analytics.usage', {
+            getRun: (runId: string) => getRunUsage(runId, config),
+          }),
+        }
+      : {}),
     runs: {
       get(runId) {
         assertRunId('analytics.runs.get', runId);

@@ -797,8 +797,9 @@ export async function fetchRunUsage(
 ): Promise<ServerActionResult<RunUsage | null>> {
   try {
     const world = await getWorldFromEnv(worldEnv);
-    if (!world.experimental_usage) return createResponse(null);
-    return createResponse(await world.experimental_usage.getRun(runId));
+    const usage = world.analytics?.usage;
+    if (!usage) return createResponse(null);
+    return createResponse(await usage.getRun(runId));
   } catch (error) {
     // The World has usage but its backend doesn't yet: the same as no usage,
     // so the page shows none and stops asking.
@@ -814,7 +815,7 @@ export async function fetchRunUsage(
           layer: 'API',
           cause: err.stack || err.message,
           request: {
-            operation: 'world.experimental_usage.getRun',
+            operation: 'world.analytics.usage.getRun',
             params: { runId },
             code: USAGE_READ_FAILED,
           },
@@ -823,7 +824,7 @@ export async function fetchRunUsage(
     }
     return createServerActionError<RunUsage | null>(
       error,
-      'world.experimental_usage.getRun',
+      'world.analytics.usage.getRun',
       { runId }
     );
   }

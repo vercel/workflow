@@ -85,7 +85,7 @@ async function listAllEvents(runId: string) {
   return all;
 }
 
-const usageOf = (runId: string) => storage.experimental_usage!.getRun(runId);
+const usageOf = (runId: string) => storage.analytics.usage!.getRun(runId);
 
 /**
  * A run's payload bytes as the World gives them back: every `Uint8Array` in
@@ -128,7 +128,7 @@ async function payloadBytesReadBack(runId: string) {
   return byEntity;
 }
 
-describe('experimental_usage.getRun (world-local)', () => {
+describe('analytics.usage.getRun (world-local)', () => {
   it('counts a simple run: 3 run events and 3 per step', async () => {
     const runId = await startRun();
     await runStep(runId, 'step_1', CHARGE);
@@ -886,7 +886,7 @@ describe('experimental_usage.getRun (world-local)', () => {
       mkdtempSync(path.join(tmpdir(), 'usage-empty-'))
     );
     await expect(
-      empty.experimental_usage!.getRun('wrun_missing')
+      empty.analytics.usage!.getRun('wrun_missing')
     ).rejects.toBeInstanceOf(WorkflowRunNotFoundError);
   });
 
@@ -899,7 +899,7 @@ describe('experimental_usage.getRun (world-local)', () => {
     });
 
     await expect(
-      tagged.experimental_usage!.getRun(run.runId)
+      tagged.analytics.usage!.getRun(run.runId)
     ).resolves.toMatchObject({ events: 1 });
     await expect(usageOf(run.runId)).rejects.toBeInstanceOf(
       WorkflowRunNotFoundError
@@ -918,7 +918,7 @@ describe('experimental_usage.getRun (world-local)', () => {
     try {
       const runId = await startRun();
       await expect(
-        world.experimental_usage!.getRun(runId)
+        world.analytics!.usage!.getRun(runId)
       ).resolves.toMatchObject({ runId, events: 2 });
     } finally {
       await world.close?.();

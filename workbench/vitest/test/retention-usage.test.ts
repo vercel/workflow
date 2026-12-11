@@ -22,7 +22,7 @@ async function runTwice(specVersion?: number) {
     // A purged run's return value is gone with its data, so wait for it to
     // finish instead of reading it.
     await expect.poll(() => run.status, { timeout: 30_000 }).toBe('completed');
-    return world.experimental_usage!.getRun(run.runId);
+    return world.analytics!.usage!.getRun(run.runId);
   };
   const kept = await usageOf({});
   const purged = await usageOf({ experimental_retention: 0 });

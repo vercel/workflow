@@ -33,7 +33,7 @@ It differs from [Storage](/docs/api-reference/workflow-runtime/world/storage) in
 - **Metadata only**: Results never include run input/output, step data, or hook tokens. There is no `resolveData` option.
 - **Served from the observability pipeline**: On Vercel, queries are served from the Vercel observability data pipeline, so large listings do not compete with workflow execution. Data is ingested asynchronously and may trail the live state by a few seconds.
 
-The namespace is optional: worlds that don't implement it (such as the local development world) leave it `undefined`, so feature-detect before use:
+The namespace is optional: worlds that don't implement it (such as the Postgres World) leave it `undefined`, so feature-detect before use:
 
 ```typescript lineNumbers
 import { getWorld } from "workflow/runtime";

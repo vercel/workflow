@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * How long `world.experimental_usage.getRun` holds the process.
+ * How long `world.analytics.usage.getRun` holds the process.
  *
  * node:sqlite is synchronous: while a usage read runs a query, the process
  * answers nothing else (a web server polling a run's usage stops serving).
@@ -101,7 +101,7 @@ async function measure(storage, runId) {
   };
   setImmediate(tick);
   const started = performance.now();
-  const usage = await storage.experimental_usage.getRun(runId);
+  const usage = await storage.analytics.usage.getRun(runId);
   const total = performance.now() - started;
   running = false;
   // The gap that ends with the read itself.
@@ -152,7 +152,7 @@ try {
     finishedKept: await measure(createStorage(dataDir), keptRun),
     repeatRead: await (async () => {
       const storage = createStorage(dataDir);
-      await storage.experimental_usage.getRun(largeRun);
+      await storage.analytics.usage.getRun(largeRun);
       return measure(storage, largeRun);
     })(),
   };
