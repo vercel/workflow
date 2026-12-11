@@ -64,6 +64,8 @@ The `executionContext` field on workflow runs is a flexible JSONB/CBOR object th
 
 [[packages/core/src/serialization-format.ts|`packages/core/src/serialization-format.ts`]] contains [[packages/core/src/serialization-format.ts#hydrateResourceIO|`hydrateResourceIO`]] which strips certain fields (like `executionContext`) before UI display. If you need to display data from stripped fields, extract it before the stripping occurs.
 
+In the standalone web app, [[packages/web/app/lib/client/hooks/use-resource-data.ts#fetchSpanDetailResource|span details]] read eligible finished steps by the creation and terminal event IDs already in the trace. Older specs, retries, expired data, incomplete traces, and unavailable event payloads use the normal step lookup. Both paths use the same run hydrator for encrypted and by-reference data.
+
 ### World packages must not hold mutable module state
 
 `@workflow/world-local` and `@workflow/world-vercel` are bundled into the host
