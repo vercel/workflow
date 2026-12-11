@@ -366,7 +366,7 @@ describe(`createWorld with ${FLAG}`, () => {
     // The rest of analytics stays.
     expect(typeof world.analytics?.runs.list).toBe('function');
     expect(world.analytics?.usage).toBeUndefined();
-    // Nothing at the old top-level name either.
+    // Nor the deprecated alias, which only exists alongside it.
     expect('experimental_usage' in world).toBe(false);
   });
 
@@ -395,8 +395,18 @@ describe(`createWorld with ${FLAG}`, () => {
     respond({ ...run, usage });
     const world = createWorld();
     expect(typeof world.analytics?.usage?.getRun).toBe('function');
-    expect('experimental_usage' in world).toBe(false);
     const result = await world.analytics?.usage?.getRun(RUN_ID);
+    expect(result?.asOf).toBe(usage.asOf);
+    expect(state.makeRequest.mock.calls[0][0].endpoint).toContain(
+      'include=usage'
+    );
+  });
+
+  it('keeps the deprecated experimental_usage, which reads the same usage', async () => {
+    process.env[FLAG] = '1';
+    respond({ ...run, usage });
+    const world = createWorld();
+    const result = await world.experimental_usage?.getRun(RUN_ID);
     expect(result?.asOf).toBe(usage.asOf);
     expect(state.makeRequest.mock.calls[0][0].endpoint).toContain(
       'include=usage'

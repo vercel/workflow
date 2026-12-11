@@ -65,6 +65,9 @@ export function createWorld(config?: APIConfig): World {
     rateLimits: true,
   });
   config = { ...config, mintedSpecVersion: specVersion };
+  // `analytics.usage` only with WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1.
+  const analytics = createAnalytics(config, { usage: isVercelUsageEnabled() });
+  const usage = analytics.usage;
 
   return {
     // The version is what tells the backend which id scheme a run uses: it is
@@ -151,8 +154,13 @@ export function createWorld(config?: APIConfig): World {
     getRuntimeDeadline: getDeadline,
     ...createQueue(config),
     ...createStorage(config),
-    // `analytics.usage` only with WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1.
-    analytics: createAnalytics(config, { usage: isVercelUsageEnabled() }),
+    analytics,
+    // Deprecated: run usage under its old name, while the flag is on.
+    ...(usage && {
+      experimental_usage: {
+        getRun: (runId: string) => usage.getRun(runId),
+      },
+    }),
     ...instrumentObject('world.streams', createStreamer(config)),
     createRunId,
     regionForRunId,

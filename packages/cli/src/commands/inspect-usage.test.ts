@@ -422,7 +422,11 @@ describe('workflow inspect run <id> --usage', () => {
   it('fails on a backend without usage instead of printing the run', async () => {
     const runId = await seedRun();
     // A World without analytics at all, like world-postgres.
-    const { analytics: _omit, ...withoutUsage } = world;
+    const {
+      analytics: _omit,
+      experimental_usage: _omitAlias,
+      ...withoutUsage
+    } = world;
     state.world = withoutUsage as World;
     const getRun = vi.spyOn(world.runs, 'get');
     const { stdout, stderr } = await runInspect(['run', runId, '--usage']);
@@ -430,6 +434,21 @@ describe('workflow inspect run <id> --usage', () => {
     expect(stdout).toBe('');
     expect(getRun).not.toHaveBeenCalled();
     expect(process.exitCode).toBe(1);
+  });
+
+  it('reads the deprecated experimental_usage from a World without analytics.usage', async () => {
+    const runId = await seedRun();
+    const expected = await world.analytics!.usage!.getRun(runId);
+    // A custom World written against the earlier interface: no analytics,
+    // usage at the old top-level name only.
+    const { analytics: _omit, ...earlier } = world;
+    state.world = {
+      ...earlier,
+      experimental_usage: { getRun: vi.fn().mockResolvedValue(expected) },
+    } as World;
+    const { stdout } = await runInspect(['run', runId, '--usage', '--json']);
+    expect(JSON.parse(stdout)).toEqual(JSON.parse(JSON.stringify(expected)));
+    expect(process.exitCode).toBe(0);
   });
 
   it('prints usage from a billed backend, with asOf in --json and pricing in text', async () => {
@@ -526,9 +545,10 @@ describe('workflow inspect run <id> --usage', () => {
 
   it('names the experimental flag on the Vercel backend without usage', async () => {
     const runId = await seedRun();
-    // Analytics without usage: world-vercel without the flag.
+    // Analytics without usage, and no alias: world-vercel without the flag.
     const { usage: _omit, ...analytics } = world.analytics!;
-    state.world = { ...world, analytics } as World;
+    const { experimental_usage: _omitAlias, ...rest } = world;
+    state.world = { ...rest, analytics } as World;
     const { stdout, stderr } = await runInspect([
       'run',
       runId,

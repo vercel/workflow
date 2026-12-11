@@ -922,7 +922,8 @@ export const showRun = async (
 
 /**
  * `inspect run <id> --usage`: the run's usage (`RunUsage`). Only Worlds that implement `analytics.usage` (world-local,
- * and world-vercel behind `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`) have it; elsewhere this fails rather than printing the run.
+ * and world-vercel behind `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`), or the deprecated `experimental_usage`, have it;
+ * elsewhere this fails rather than printing the run.
  */
 export const showRunUsage = async (
   world: World,
@@ -932,7 +933,9 @@ export const showRunUsage = async (
   const onVercel = isVercelWorldTarget(
     opts.backend ?? process.env.WORKFLOW_TARGET_WORLD ?? ''
   );
-  const usageApi = world.analytics?.usage;
+  // A World written against the earlier interface has only the deprecated
+  // `experimental_usage`.
+  const usageApi = world.analytics?.usage ?? world.experimental_usage;
   if (!usageApi) {
     logger.error(
       onVercel

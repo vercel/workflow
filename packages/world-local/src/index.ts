@@ -167,6 +167,11 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
     // Off (`WORKFLOW_LOCAL_ANALYTICS=0`), the CLI and the web UI read
     // listings from storage, as they did before the Local World had it.
     ...(resolveLocalAnalytics(mergedConfig) && { analytics }),
+    // Deprecated: run usage under its old name, kept even with analytics
+    // off, as before the Local World had analytics.
+    experimental_usage: {
+      getRun: (runId: string) => analytics.usage!.getRun(runId),
+    },
     ...instrumentObject('world.streams', {
       ...streamer,
       ...(mergedConfig.streamFlushIntervalMs !== undefined && {

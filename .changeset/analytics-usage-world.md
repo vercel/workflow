@@ -2,4 +2,4 @@
 '@workflow/world': minor
 ---
 
-Move experimental run usage to `world.analytics.usage`.
+Add run usage at `world.analytics.usage` and deprecate `experimental_usage`.

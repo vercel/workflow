@@ -797,7 +797,9 @@ export async function fetchRunUsage(
 ): Promise<ServerActionResult<RunUsage | null>> {
   try {
     const world = await getWorldFromEnv(worldEnv);
-    const usage = world.analytics?.usage;
+    // A World written against the earlier interface has only the deprecated
+    // `experimental_usage`.
+    const usage = world.analytics?.usage ?? world.experimental_usage;
     if (!usage) return createResponse(null);
     return createResponse(await usage.getRun(runId));
   } catch (error) {

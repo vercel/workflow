@@ -2,4 +2,4 @@
 '@workflow/world-vercel': patch
 ---
 
-Move experimental run usage to `world.analytics.usage`.
+Read experimental run usage from `world.analytics.usage`; `experimental_usage` is a deprecated alias.

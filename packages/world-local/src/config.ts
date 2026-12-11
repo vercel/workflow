@@ -31,8 +31,8 @@ export type Config = {
    * Whether the World exposes `analytics` (metadata-only listings and run
    * usage). Defaults to true; the `WORKFLOW_LOCAL_ANALYTICS` environment
    * variable is used as a fallback when this option is unset. Off, the CLI and
-   * the web UI list runs, steps, events and hooks from storage, and run usage
-   * is not shown.
+   * the web UI list runs, steps, events and hooks from storage, and read run
+   * usage through the deprecated `experimental_usage`, as before.
    */
   analytics?: boolean;
   /**

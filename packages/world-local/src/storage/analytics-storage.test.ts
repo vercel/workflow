@@ -145,7 +145,8 @@ describe('Local World analytics', () => {
       expect(world.analytics?.[ns]).toBeDefined();
     }
     expect(typeof world.analytics?.usage?.getRun).toBe('function');
-    expect('experimental_usage' in world).toBe(false);
+    // The deprecated alias stays.
+    expect(typeof world.experimental_usage?.getRun).toBe('function');
   });
 
   describe('runs', () => {
@@ -1210,6 +1211,35 @@ describe('Local World analytics', () => {
         await expect(world.analytics!.runs.get(runId)).resolves.toMatchObject({
           runId,
         });
+      } finally {
+        await world.close?.();
+      }
+    });
+
+    it('keeps the deprecated experimental_usage, which gives the same usage', async () => {
+      const world = createWorld({ dataDir });
+      try {
+        const runId = await newRun(storage);
+        const usage = await world.analytics!.usage!.getRun(runId);
+        await expect(world.experimental_usage!.getRun(runId)).resolves.toEqual(
+          usage
+        );
+        await expect(
+          world.experimental_usage!.getRun('wrun_missing')
+        ).rejects.toBeInstanceOf(WorkflowRunNotFoundError);
+      } finally {
+        await world.close?.();
+      }
+    });
+
+    it('keeps experimental_usage with analytics off, as before analytics', async () => {
+      const world = createWorld({ dataDir, analytics: false });
+      try {
+        expect(world.analytics).toBeUndefined();
+        const runId = await newRun(storage);
+        await expect(
+          world.experimental_usage!.getRun(runId)
+        ).resolves.toMatchObject({ runId, events: 1 });
       } finally {
         await world.close?.();
       }

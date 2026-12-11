@@ -44,6 +44,7 @@ import type {
   Step,
   StepWithoutData,
 } from './steps.js';
+import type { RunUsage } from './usage.js';
 
 export interface StreamWriteSession {
   /**
@@ -675,6 +676,20 @@ export interface Storage {
      * @param runId - The workflow run ID
      */
     delete(runId: string): Promise<void>;
+  };
+
+  /**
+   * Per-run usage, under its old name.
+   *
+   * @deprecated Use `world.analytics.usage.getRun()`. The Vercel and Local
+   * Worlds keep this as an alias that calls it, and the CLI and the web UI
+   * still read it from a World that has no `analytics.usage`, such as a
+   * custom World written against the earlier interface. It will be removed
+   * in a future release.
+   */
+  experimental_usage?: {
+    /** @deprecated Use `world.analytics.usage.getRun()`. */
+    getRun(runId: string): Promise<RunUsage>;
   };
 }
 

@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
   withoutUsage: false,
+  onlyAlias: false,
   unavailable: false,
   readFailed: false,
 }));
@@ -56,9 +57,16 @@ vi.mock('@workflow/world-local', async (importOriginal) => {
           },
         };
       }
+      // A World written against the earlier interface: usage only at the
+      // deprecated top-level name.
+      if (state.onlyAlias) {
+        const { analytics: _omitAnalytics, ...earlier } = world;
+        return earlier;
+      }
       if (!state.withoutUsage) return world;
       const { usage: _omit, ...analytics } = world.analytics!;
-      return { ...world, analytics };
+      const { experimental_usage: _omitAlias, ...rest } = world;
+      return { ...rest, analytics };
     },
   };
 });
@@ -205,6 +213,23 @@ describe('the web UI reads run usage from the World', () => {
       );
       expect(thrown).toBeInstanceOf(WorkflowWebAPIError);
       expect((thrown as Error).message).toBe(body.error.message);
+    }
+  );
+
+  it(
+    'reads the deprecated experimental_usage from a World without analytics.usage',
+    { timeout: 20_000 },
+    async () => {
+      const expected = await actions.fetchRunUsage({}, runId);
+      state.onlyAlias = true;
+      vi.stubEnv('WORKFLOW_USAGE_TEST_CACHE_BUST', 'alias');
+      try {
+        const result = await actions.fetchRunUsage({}, runId);
+        expect(result).toEqual(expected);
+        expect(result).toMatchObject({ success: true, data: { runId } });
+      } finally {
+        state.onlyAlias = false;
+      }
     }
   );
 
