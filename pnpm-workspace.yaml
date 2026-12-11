@@ -82,6 +82,13 @@ overrides:
   '@vercel/analytics>@sveltejs/kit': '-'
   '@vercel/speed-insights>@sveltejs/kit': '-'
   '@vercel/agent-readability>@sveltejs/kit': '-'
+  # `@workflow/builders` and `@workflow/next` declare `workflow` as a peer with
+  # a semver range rather than `workspace:^`, because `workflow` depends on
+  # both and Turborepo counts workspace peers as graph edges, which makes a
+  # cycle. Without these, pnpm auto-installs the published `workflow` for them
+  # instead of linking the workspace copy.
+  '@workflow/builders>workflow': 'workspace:*'
+  '@workflow/next>workflow': 'workspace:*'
 
 savePrefix: ""
 

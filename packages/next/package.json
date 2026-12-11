@@ -53,7 +53,8 @@
     "vitest": "catalog:"
   },
   "peerDependencies": {
-    "next": ">13"
+    "next": ">13",
+    "workflow": "^5.0.0"
   },
   "peerDependenciesMeta": {
     "next": {
