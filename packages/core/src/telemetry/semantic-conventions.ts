@@ -310,6 +310,11 @@ export const QuickJSSnapshotTailLoad = SemanticConvention<boolean>(
   'workflow.quickjs.snapshot.tail_load'
 );
 
+/** Whether a QuickJS snapshot was restored from the in-process parked cache */
+export const QuickJSSnapshotParked = SemanticConvention<boolean>(
+  'workflow.quickjs.snapshot.parked'
+);
+
 /** Why a stored snapshot was not restored (the invocation replayed in full) */
 export const QuickJSSnapshotFallbackReason = SemanticConvention<string>(
   'workflow.quickjs.snapshot.fallback_reason'

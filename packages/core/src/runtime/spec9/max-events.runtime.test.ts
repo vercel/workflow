@@ -25,7 +25,8 @@ import {
 } from '../../serialization.js';
 import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import { resumeHook } from '../resume-hook.js';
-import { setWorld } from '../world.js';
+import { getWorld, setWorld } from '../world.js';
+import { __resetParkedQuickJSCacheForTests } from './quickjs-parked-cache.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
@@ -258,7 +259,10 @@ describe.each([
     const resumes = 10;
     const { world, runId } = await longRun(resumes, listPageSize);
 
-    // The ceiling now sits well below the log: two pages hold it.
+    // The ceiling now sits well below the log: two pages hold it. Clear any
+    // in-process parked QuickJS snapshot so this delivery exercises the
+    // cold full-load pagination cutoff from slot 1.
+    __resetParkedQuickJSCacheForTests(await getWorld());
     world.maxEvents = listPageSize * 2;
     const logSize = world.events.length;
     const listsBefore = world.listCalls.length;

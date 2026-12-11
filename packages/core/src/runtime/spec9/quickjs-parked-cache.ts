@@ -1,0 +1,174 @@
+/**
+ * Bounded in-process LRU cache of suspended QuickJS VM snapshots, keyed per
+ * World by `runId`.
+ *
+ * A QuickJS VM's entire execution state fits in a single `Uint8Array` captured
+ * via `session.snapshot()`. Keeping the latest captured heap in process memory
+ * gives warm resumes two wins without storage I/O, compression, or encryption:
+ *
+ * 1. Short runs below `WORKFLOW_SNAPSHOT_THRESHOLD` (1,000 events) get O(delta)
+ *    tail-loaded resumes on warm instances instead of full event-log loads and
+ *    replays — making warm TTR flat in history for hook/sleep loops.
+ * 2. Runs at or above the threshold close the post-response snapshot save
+ *    window: a resume arriving before `safeWaitUntil` finishes uploading to
+ *    `experimental_snapshots` restores directly from RAM.
+ *
+ * Correctness is one-sided safe: every hit is still validated against the
+ * World's live tail via `loadSnapshotTail` + `validateSnapshotTail` (checking
+ * slot contiguity, fence snapshot, and `markReachesBelowFirst`). Any mismatch,
+ * rejected cursor, or restore error evicts the entry and falls back to
+ * persistent storage / full replay.
+ */
+
+import { globalSingleton } from '@workflow/utils';
+import type { SnapshotMetadata, World } from '@workflow/world';
+
+export const DEFAULT_PARKED_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_PARKED_CACHE_MAX_ENTRY_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_PARKED_CACHE_MAX_ENTRIES = 16;
+export const DEFAULT_PARKED_CACHE_MIN_EVENTS = 8;
+
+export interface ParkedQuickJSSnapshot {
+  /** Uncompressed, unencrypted QuickJS VM heap bytes (process-local only). */
+  data: Uint8Array;
+  /** Verified log position and deterministic runtime metadata at capture. */
+  metadata: SnapshotMetadata;
+  /** Wall-clock ms when this entry was parked. */
+  cachedAtMs: number;
+}
+
+interface WorldParkedCache {
+  entries: Map<string, ParkedQuickJSSnapshot>;
+  totalBytes: number;
+}
+
+const parkedCachesByWorld = globalSingleton(
+  '@workflow/core//quickjsParkedSnapshotCaches',
+  1,
+  () => new WeakMap<object, WorldParkedCache>()
+);
+
+function parseNonNegativeInt(
+  raw: string | undefined,
+  fallback: number
+): number {
+  if (raw === undefined || raw === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return Math.floor(parsed);
+}
+
+/** Max total bytes held per World (`0` disables the parked snapshot cache). */
+export function getParkedQuickJSCacheMaxBytes(): number {
+  return parseNonNegativeInt(
+    process.env.WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES,
+    DEFAULT_PARKED_CACHE_MAX_BYTES
+  );
+}
+
+/** Max bytes allowed for any single parked snapshot entry. */
+export function getParkedQuickJSCacheMaxEntryBytes(): number {
+  return Math.min(
+    DEFAULT_PARKED_CACHE_MAX_ENTRY_BYTES,
+    getParkedQuickJSCacheMaxBytes()
+  );
+}
+
+/** Minimum total run events before parking a below-threshold snapshot in RAM. */
+export function getParkedQuickJSCacheMinEvents(): number {
+  return parseNonNegativeInt(
+    process.env.WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS,
+    DEFAULT_PARKED_CACHE_MIN_EVENTS
+  );
+}
+
+export function isParkedQuickJSCacheEnabled(): boolean {
+  return getParkedQuickJSCacheMaxBytes() > 0;
+}
+
+function cacheFor(world: object): WorldParkedCache {
+  let cache = parkedCachesByWorld.get(world);
+  if (!cache) {
+    cache = { entries: new Map(), totalBytes: 0 };
+    parkedCachesByWorld.set(world, cache);
+  }
+  return cache;
+}
+
+export function setParkedQuickJSSnapshot(
+  world: World,
+  runId: string,
+  entry: ParkedQuickJSSnapshot
+): boolean {
+  const maxBytes = getParkedQuickJSCacheMaxBytes();
+  const maxEntryBytes = Math.min(
+    DEFAULT_PARKED_CACHE_MAX_ENTRY_BYTES,
+    maxBytes
+  );
+  const size = entry.data.byteLength;
+  if (maxBytes <= 0 || size <= 0 || size > maxEntryBytes) {
+    deleteParkedQuickJSSnapshot(world, runId);
+    return false;
+  }
+  const cache = cacheFor(world);
+  const existing = cache.entries.get(runId);
+  if (existing) {
+    cache.entries.delete(runId);
+    cache.totalBytes -= existing.data.byteLength;
+  }
+  while (
+    cache.entries.size > 0 &&
+    (cache.totalBytes + size > maxBytes ||
+      cache.entries.size >= DEFAULT_PARKED_CACHE_MAX_ENTRIES)
+  ) {
+    const oldest = cache.entries.entries().next().value;
+    if (!oldest) break;
+    cache.entries.delete(oldest[0]);
+    cache.totalBytes -= oldest[1].data.byteLength;
+  }
+  cache.entries.set(runId, entry);
+  cache.totalBytes += size;
+  return true;
+}
+
+export function getParkedQuickJSSnapshot(
+  world: World,
+  runId: string
+): ParkedQuickJSSnapshot | undefined {
+  if (!isParkedQuickJSCacheEnabled()) return undefined;
+  const cache = parkedCachesByWorld.get(world);
+  if (!cache) return undefined;
+  const entry = cache.entries.get(runId);
+  if (!entry) return undefined;
+  // Promote to MRU.
+  cache.entries.delete(runId);
+  cache.entries.set(runId, entry);
+  return entry;
+}
+
+export function deleteParkedQuickJSSnapshot(world: World, runId: string): void {
+  const cache = parkedCachesByWorld.get(world);
+  if (!cache) return;
+  const existing = cache.entries.get(runId);
+  if (!existing) return;
+  cache.entries.delete(runId);
+  cache.totalBytes -= existing.data.byteLength;
+}
+
+export function getParkedQuickJSCacheStats(world: World): {
+  entries: number;
+  totalBytes: number;
+} {
+  const cache = parkedCachesByWorld.get(world);
+  return cache
+    ? { entries: cache.entries.size, totalBytes: cache.totalBytes }
+    : { entries: 0, totalBytes: 0 };
+}
+
+/** Test hook. */
+export function __resetParkedQuickJSCacheForTests(world: World): void {
+  const cache = parkedCachesByWorld.get(world);
+  if (!cache) return;
+  cache.entries.clear();
+  cache.totalBytes = 0;
+}

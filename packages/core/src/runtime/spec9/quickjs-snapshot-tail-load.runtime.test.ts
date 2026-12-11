@@ -261,6 +261,10 @@ beforeEach(() => {
   stepBodiesRun.length = 0;
   spanExporter.reset();
   __resetSnapshotLatchesForTests();
+  // These tests exercise the persistent `experimental_snapshots` storage
+  // tail-load and fallback paths; disable the in-process parked snapshot
+  // cache so hits/misses go through `experimental_snapshots.load`.
+  vi.stubEnv('WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES', '0');
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   vi.stubEnv('WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED', '1');
 });

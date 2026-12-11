@@ -71,6 +71,8 @@ export interface PreloadedQuickJSSnapshot {
   loadMs: number;
   /** Derived run payload keys already resolved during setup. */
   encryptionKey: RunPayloadKeys | undefined;
+  /** Where the snapshot bytes came from (`'storage'` or in-process `'parked'` cache). */
+  source?: 'storage' | 'parked';
 }
 
 /**
