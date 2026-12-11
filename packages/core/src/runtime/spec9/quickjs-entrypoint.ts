@@ -136,6 +136,10 @@ import { getNearDueWaitWindowSeconds } from '../wait-continuation.js';
 import { safeWaitUntil } from '../wait-until.js';
 import { getWorld } from '../world.js';
 import {
+  recordConsumedPosition,
+  recordTerminalRun,
+} from './consumed-position.js';
+import {
   consumptionOrder,
   markReachesBelowFirst,
   slotBelowFirst,
@@ -4711,6 +4715,47 @@ async function runQuickJSDelivery(
       return;
     }
 
+    // Record the consumed slot after all writes and timer sends for this
+    // clean suspension have committed, so a duplicate wake or leftover
+    // completed-wait timer with nothing new can exit after one tail read
+    // (same contract as node:vm in `delivery.ts`).
+    //
+    // The slot is the highest one fed to the VM, never the highest known or
+    // the log's maximum: feeding is gap-free, so every event at or below it
+    // reached the VM, and any event above it (one that landed after the VM's
+    // last feed, its wake possibly coalesced into this delivery) leaves the
+    // tail above the recorded slot, so its wake replays. That is why this
+    // engine needs no re-read for late events before recording, unlike the
+    // node:vm suspend. An unconfirmed speculative event is fed but may still
+    // be displaced, so a delivery holding one records nothing.
+    const recordCleanSuspensionPosition = (): void => {
+      const slot = logView.fedThroughSlot;
+      if (
+        !logView.tracking ||
+        slot === undefined ||
+        logView.behind ||
+        logView.bufferedCount > 0 ||
+        logView.speculativeCount > 0 ||
+        params.writer?.isSuperseded
+      ) {
+        return;
+      }
+      if (runEndSeen) {
+        recordTerminalRun(world, runId);
+        return;
+      }
+      let nextTimerAtMs: number | undefined;
+      for (const wait of exitSweep) {
+        if (nextTimerAtMs === undefined || wait.resumeAtMs < nextTimerAtMs) {
+          nextTimerAtMs = wait.resumeAtMs;
+        }
+      }
+      recordConsumedPosition(world, runId, {
+        slot,
+        ...(nextTimerAtMs !== undefined ? { nextTimerAtMs } : {}),
+      });
+    };
+
     // On a delivery that may hold a timer the queue coalesced into it a
     // little before its wait was due (`armsNearDueWaits`), every wait due
     // within the near-due window gets a timer whatever chain it is in (see
@@ -4735,9 +4780,11 @@ async function runQuickJSDelivery(
         waits: exitSweep.length,
       });
       await armWaitTimers(exitSweep);
+      recordCleanSuspensionPosition();
       return;
     }
 
+    recordCleanSuspensionPosition();
     wfdiag('exit_suspended', {
       action: 'awaiting_external',
       pendingOpsCount: pendingOperations.length,
