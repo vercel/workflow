@@ -28,8 +28,8 @@
  * 1. close holders whose lease ran out;
  * 2. send a grant nobody claimed back to the end of the queue, once the
  *    grace ({@link LOCK_GRANT_GRACE_MS}) has run out and its waiter has also
- *    missed the retry time it was given, so a waiter whose wake was lost
- *    still finds its slot at its backstop;
+ *    missed the retry time it was given, or has not come within a near-head
+ *    backstop of the grant, whichever is sooner ({@link lockGraceRanOut});
  * 3. hand free slots to the queue's heads, in order, while the head fits
  *    under its own `concurrency`.
  *
@@ -330,7 +330,21 @@ function closedCallOf(
   };
 }
 
-/** Whether an unclaimed grant may go back to the queue. */
+/**
+ * Whether an unclaimed grant may go back to the end of the queue: once the
+ * grace has run out and its waiter has missed both the retry time it was last
+ * given and a near-head backstop from the grant, each plus
+ * {@link LOCK_RETRY_SLACK_MS}, whichever comes first.
+ *
+ * A waiter that last asked within twice its concurrency of the head was given
+ * a retry time no later than a near-head backstop after that ask, so it keeps
+ * its grant until a little past that retry time, and finds it there even when
+ * its wake was lost. A waiter that last asked from further back was given a
+ * later retry time (up to an hour); its grant is kept for only a little over
+ * a near-head backstop, so a lost wake does not leave a slot idle that long.
+ * If that waiter has not come by then, the grant goes to the next waiter and
+ * the late one queues again at the end.
+ */
 export function lockGraceRanOut(entry: LockEntry, nowMs: number): boolean {
   const grantedAt = entry.grantedAtMs ?? nowMs;
   if (grantedAt + LOCK_GRANT_GRACE_MS > nowMs) return false;

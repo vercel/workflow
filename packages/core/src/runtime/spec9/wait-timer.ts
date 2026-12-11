@@ -288,7 +288,8 @@ export const LOCK_TIMER_MARGIN_MS = 2_000;
  * answers fall into different steps converge within a few links.
  *
  * Never after `retryAtMs`: the World keeps a slot it handed to the call
- * until a little past the retry time it last answered
+ * until a little past the retry time it last answered, or a little over a
+ * near-head backstop after the grant if that is sooner
  * (`lockGraceRanOut` in `@workflow/world`). A retry time too close for any
  * point (a lease about to run out) is used as it is.
  */
