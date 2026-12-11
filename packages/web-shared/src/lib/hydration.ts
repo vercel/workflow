@@ -240,11 +240,14 @@ export function getWebRevivers(): Revivers {
         key?: string;
         fencingToken?: number;
         leaseExpiresAt?: Date;
+        reason?: 'lease_expired';
       };
       error.name = 'LockLostError';
       error.key = value.key;
       error.fencingToken = value.fencingToken;
       error.leaseExpiresAt = value.leaseExpiresAt;
+      // Not on the wire: a lost slot's only reason, as the SDK's revivers set it.
+      error.reason = 'lease_expired';
       if (value.stack !== undefined) error.stack = value.stack;
       return error;
     },
