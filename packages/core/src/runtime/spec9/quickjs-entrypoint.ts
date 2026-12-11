@@ -2965,34 +2965,65 @@ async function runQuickJSDelivery(
     await hydratePreSnapshotCorrelations(missing);
   };
   /**
-   * The creation of step `correlationId` (its `step_created`, or an inline
-   * step's creation-bearing `step_started`) as the log holds it now: from
-   * this invocation's view of the log, else from a read of the step's
-   * events. `undefined` when the log has none.
+   * The creations of `steps` (a `step_created`, or an inline step's
+   * creation-bearing `step_started`) as the log holds them now, by
+   * correlation id: from this invocation's view of the log, and for the steps
+   * it lacks, from ONE forward read of the log from the view's cursor,
+   * whatever the number of steps. A creation this invocation has not seen
+   * sits above that cursor: one below it reached the workflow, which would
+   * not have asked for the step again.
+   *
+   * The read costs what the pass's own listing costs (only the events past
+   * the cursor) and runs under the orchestrator's read deadline. It folds
+   * nothing into the view, so the events it lists still reach the workflow
+   * through the feed. A step absent from the result has no creation in the
+   * log. Rejects when the read fails.
    */
-  const readStepCreation = async (
-    correlationId: string
-  ): Promise<Event | undefined> => {
-    const isCreation = (event: Event): boolean =>
-      event.correlationId === correlationId &&
-      stepCreationOf(event) !== undefined;
-    const seen = fullLog().find(isCreation);
-    if (seen) return seen;
-    let cursor: string | undefined;
-    let hasMore = true;
+  const readStepCreations = async (
+    steps: readonly PendingStep[]
+  ): Promise<Map<string, Event>> => {
+    const wanted = new Set(steps.map((step) => step.correlationId));
+    const found = new Map<string, Event>();
+    const note = (event: Event): void => {
+      const cid = event.correlationId;
+      if (
+        cid &&
+        wanted.has(cid) &&
+        !found.has(cid) &&
+        stepCreationOf(event) !== undefined
+      ) {
+        found.set(cid, event);
+      }
+    };
+    for (const event of fullLog()) note(event);
+    let cursor: string | null = logView.logCursor;
+    const requested = new Set<string>();
+    let hasMore = found.size < wanted.size;
     while (hasMore) {
-      const page = await world.events.listByCorrelationId({
-        runId,
-        correlationId,
-        pagination: { sortOrder: 'asc', cursor },
-        resolveData: 'none',
-      });
-      const found = page.data.find(isCreation);
-      if (found) return found;
-      hasMore = page.hasMore && page.cursor != null && page.cursor !== cursor;
-      cursor = page.cursor ?? undefined;
+      const pageCursor = cursor ?? undefined;
+      if (pageCursor !== undefined) requested.add(pageCursor);
+      const response = await readWithDeadline(
+        (signal) =>
+          world.events.list({
+            runId,
+            pagination: { sortOrder: 'asc', cursor: pageCursor, limit: 1000 },
+            resolveData: 'none',
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            ...(signal ? { signal } : {}),
+          }),
+        {
+          timeoutMs: getOrchestratorReadTimeoutMs(),
+          label: 'Step creation read',
+          runId,
+          onTimeout: (error) => params.writer?.noteWorldError(error),
+        }
+      );
+      for (const event of response.data) note(event);
+      if (response.cursor != null) cursor = response.cursor;
+      hasMore =
+        found.size < wanted.size && logReadGoesOn(runId, response, requested);
     }
-    return undefined;
+    return found;
   };
   const fullLog = (): Event[] => {
     const byId = new Map<string, Event>();
@@ -4008,32 +4039,58 @@ async function runQuickJSDelivery(
       // once its creation is read from the log. A message with no creation
       // behind it fails in the step's invocation and is redelivered until a
       // later pass creates the step.
-      const uncreated = (
+      const conflictedSteps: PendingStep[] = [];
+      await Promise.all(
+        overflowSteps.map(async (step) => {
+          const cid = step.correlationId;
+          if (dispatched.reportedStepCids.has(cid)) return;
+          if (dispatched.conflictedStepCids.has(cid)) {
+            conflictedSteps.push(step);
+            return;
+          }
+          await sendOverflowStep(
+            step,
+            dispatched.createdStepEventIds.get(cid),
+            dispatched.createdStepCreatedAts.get(cid),
+            dispatched.createdStepInputs.get(cid)
+          );
+        })
+      );
+      // One read settles every conflicted step of the pass. A read that
+      // fails settles none: they are remembered as uncreated, and the exit
+      // reads again before the delivery hands the run on.
+      const uncreated: PendingStep[] = [];
+      if (conflictedSteps.length > 0) {
+        const creations = await readStepCreations(conflictedSteps).catch(
+          (error: unknown) => {
+            params.writer?.noteWorldError(error);
+            runtimeLogger.warn(
+              'QuickJS runtime: could not read the creations of steps the World refused',
+              {
+                workflowRunId: runId,
+                count: conflictedSteps.length,
+                error: error instanceof Error ? error.message : String(error),
+              }
+            );
+            return new Map<string, Event>();
+          }
+        );
         await Promise.all(
-          overflowSteps.map(async (step): Promise<PendingStep | undefined> => {
-            const cid = step.correlationId;
-            if (dispatched.reportedStepCids.has(cid)) return undefined;
-            if (!dispatched.conflictedStepCids.has(cid)) {
-              await sendOverflowStep(
-                step,
-                dispatched.createdStepEventIds.get(cid),
-                dispatched.createdStepCreatedAts.get(cid),
-                dispatched.createdStepInputs.get(cid)
-              );
-              return undefined;
+          conflictedSteps.map(async (step) => {
+            const creation = creations.get(step.correlationId);
+            if (creation === undefined) {
+              uncreated.push(step);
+              return;
             }
-            const creation = await readStepCreation(cid);
-            if (creation === undefined) return step;
             await sendOverflowStep(
               step,
               creation.eventId,
               new Date(creation.createdAt),
               undefined
             );
-            return undefined;
           })
-        )
-      ).filter((step) => step !== undefined);
+        );
+      }
       if (uncreated.length > 0) {
         // Not created and not queued: the step stays fresh, so this
         // invocation's next pass creates it again, and when no event brings
@@ -4691,6 +4748,57 @@ async function runQuickJSDelivery(
       return;
     }
 
+    // A step whose creation the World answered 409 has no message from this
+    // invocation. Before any of the exits below hands the run on, read the
+    // creations once more: a step that exists gets its message now, since
+    // the first delivery of a fresh message never sends one for a step
+    // already created, and one that still has none is created by the next
+    // delivery, which every exit below (or the requeue after them) brings.
+    let conflictedStillUncreated = false;
+    const conflictedAtExit = openConflictedSteps();
+    if (conflictedAtExit.length > 0) {
+      let creations: Map<string, Event>;
+      try {
+        creations = await readStepCreations(conflictedAtExit);
+      } catch (error) {
+        // Unknown whether the steps exist. A handoff continuation is not its
+        // message's first delivery, so it re-sends every step that has a
+        // creation and no start (`stepsToReenqueue`) and creates the rest.
+        // A fresh message's first delivery would do neither for a step that
+        // exists, so without a handoff the delivery fails here and its
+        // redelivery does.
+        if (
+          !params.continueInNextDelivery ||
+          throttledReplaySeconds !== undefined
+        ) {
+          throw error;
+        }
+        params.writer?.noteWorldError(error);
+        creations = new Map();
+      }
+      await Promise.all(
+        conflictedAtExit.map(async (step) => {
+          const creation = creations.get(step.correlationId);
+          if (creation === undefined) {
+            conflictedStillUncreated = true;
+            return;
+          }
+          queuedStepIds.add(step.correlationId);
+          await queueStepMessage({
+            world,
+            workflowRun,
+            step,
+            namespace,
+            nextTraceCarrier,
+            onSent: params.onStepMessageSent,
+            stepCreatedEventId: creation.eventId,
+            stepCreatedAt: new Date(creation.createdAt),
+            wfdiag,
+          });
+        })
+      );
+    }
+
     if (throttledReplaySeconds !== undefined) {
       // A throttled lazy inline claim: replay after the backoff (a
       // fresh message, for the reasons given below) so the step
@@ -4811,39 +4919,11 @@ async function runQuickJSDelivery(
       return;
     }
 
-    const conflictedAtExit = openConflictedSteps();
-    if (conflictedAtExit.length > 0) {
-      // A step whose creation the World answered 409 has no message from
-      // this invocation, and the feed above may have cleared the requeue
-      // signal raised for it. Read each one's creation once more: a step
-      // that exists gets its message now (no later first delivery would send
-      // it), and one that still has none is created by a fresh delivery.
-      const stillUncreated = (
-        await Promise.all(
-          conflictedAtExit.map(async (step) => {
-            const creation = await readStepCreation(step.correlationId);
-            if (creation === undefined) return true;
-            queuedStepIds.add(step.correlationId);
-            await queueStepMessage({
-              world,
-              workflowRun,
-              step,
-              namespace,
-              nextTraceCarrier,
-              onSent: params.onStepMessageSent,
-              stepCreatedEventId: creation.eventId,
-              stepCreatedAt: new Date(creation.createdAt),
-              wfdiag,
-            });
-            return false;
-          })
-        )
-      ).some(Boolean);
-      if (stillUncreated) {
-        wfdiag('exit_suspended', { action: 'conflicted_step_requeue' });
-        await requeueImmediately();
-        return;
-      }
+    if (conflictedStillUncreated) {
+      // A fresh delivery creates the steps the World never wrote.
+      wfdiag('exit_suspended', { action: 'conflicted_step_requeue' });
+      await requeueImmediately();
+      return;
     }
 
     if (pendingRequeueSignal) {
