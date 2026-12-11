@@ -1729,6 +1729,39 @@ describe.concurrent('e2e', () => {
     }
   );
 
+  // The lease rule is the SDK's, so it holds on every World alike: a sleep
+  // that began under the lease finishes after it, and the step after it is
+  // refused and never runs.
+  test(
+    'experimental_lock: refuses work after the lease of a held slot passed, and lets the workflow release and reconcile',
+    { timeout: 240_000 },
+    async (ctx) => {
+      if (!(await runsSupportLocks())) return ctx.skip(LOCK_SKIP);
+      const key = lockKey('lease-lost');
+      const run = await start(await e2e('lockLeaseLostWorkflow'), [key]);
+      const result = await run.returnValue;
+      expect(result.lost).toEqual({
+        name: 'LockLostError',
+        isLockLost: true,
+        key,
+        fencingToken: result.fencingToken,
+        leaseExpiresAt: result.leaseExpiresAt,
+      });
+      expect(result.released).toEqual({ released: false, leaseExpired: true });
+      expect(result.reconciledAt).toBeGreaterThan(result.leaseExpiresAt);
+      // The refused step was never created: the run's steps are the
+      // reconciling one only.
+      const steps = (await allEvents(run.runId)).filter(
+        (event) =>
+          event.eventType === 'step_created' ||
+          (event.eventType === 'step_started' &&
+            (event.eventData as { inline?: boolean } | undefined)?.inline ===
+              true)
+      );
+      expect(steps).toHaveLength(1);
+    }
+  );
+
   // The other half of the gate above: on a lane whose runs are below spec
   // 11, a call fails the run and says which version it needs.
   test(
