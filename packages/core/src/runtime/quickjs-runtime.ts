@@ -1776,13 +1776,11 @@ async function restoreWorkflowVM(
 }
 
 /**
- * A live QuickJS workflow invocation. When the initial `result` is
- * `suspended`, the VM is kept alive so the caller can feed newly recorded
- * events (e.g. terminal events of inline-executed steps) into the SAME VM
- * via `continueWithEvents`, resuming execution exactly where it left off
- * without a fresh-VM re-replay. Terminal results dispose the VM
- * automatically; `dispose()` must be called when abandoning a suspended
- * session (idempotent).
+ * How a QuickJS VM obtained its bundle-initialized heap: a baseline snapshot
+ * already in this instance's cache (`cached`) or hydrated by this call
+ * (`hydrated`), a fresh boot because no baseline is usable (`ineligible`:
+ * the bundle cannot take one, or hydrating it failed) or baselines are off
+ * (`disabled`), or a restored per-run snapshot (`snapshot`).
  */
 export type QuickJSBaselineMode =
   | 'cached'
@@ -1801,6 +1799,15 @@ export interface QuickJSStartupPhases {
   eventsReplayed: number;
 }
 
+/**
+ * A live QuickJS workflow invocation. When the initial `result` is
+ * `suspended`, the VM is kept alive so the caller can feed newly recorded
+ * events (e.g. terminal events of inline-executed steps) into the SAME VM
+ * via `continueWithEvents`, resuming execution exactly where it left off
+ * without a fresh-VM re-replay. Terminal results dispose the VM
+ * automatically; `dispose()` must be called when abandoning a suspended
+ * session (idempotent).
+ */
 export interface QuickJSWorkflowSession {
   result: QuickJSRuntimeResult;
   /** Startup phase timings for delivery-span telemetry. */
