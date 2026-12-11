@@ -1709,15 +1709,32 @@ export function createEventsStorage(
      * every run on the database shares them.
      */
     rateLimitScope?: string;
+    /**
+     * Called once a write that may have been a finished run's last activity
+     * has committed (see `RunActivityEnd`). Errors are logged, never thrown:
+     * the write has committed.
+     */
+    onRunActivityEnd?: (end: RunActivityEnd) => Promise<void>;
   } = {}
 ): Storage['events'] {
   const { jobPrefix, appPrefix, purgeTask, runEventsFeed, rateLimitScope } =
     options;
+  const onRunActivityEnd = async (end: RunActivityEnd) => {
+    try {
+      await options.onRunActivityEnd?.(end);
+    } catch (error) {
+      console.warn(
+        `[world-postgres] Failed to end the streams of finished run ${end.runId}:`,
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+  };
   const events = createUnfencedEventsStorage(drizzle, {
     jobPrefix,
     appPrefix,
     purgeTask,
     rateLimitScope,
+    onRunActivityEnd,
   });
   const unfencedCreate = events.create as (
     runId: string | null,
@@ -1784,6 +1801,7 @@ export function createEventsStorage(
     // anything: the others find the count moved. Only in-band writers take
     // this lock, so out-of-band writes never wait on it.
     const terminalRuns: DeferredTerminal[] = [];
+    const activityEnds: RunActivityEnd[] = [];
     const result = await drizzle.transaction(async (tx) => {
       const [row] = await tx
         .select({ seqInBand: Schema.eventSlots.seqInBand })
@@ -1805,6 +1823,7 @@ export function createEventsStorage(
         purgeTask,
         rateLimitScope,
         deferTerminal: (terminal) => terminalRuns.push(terminal),
+        deferRunActivityEnd: (end) => activityEnds.push(end),
       }).create as (
         runId: string | null,
         data: AnyEventRequest,
@@ -1855,6 +1874,7 @@ export function createEventsStorage(
       );
       await notifyRunTerminal(drizzle, terminal.runId);
     }
+    for (const end of activityEnds) await onRunActivityEnd(end);
     return result;
   };
   return {
@@ -1957,6 +1977,23 @@ type DeferredTerminal = {
 };
 
 /**
+ * A write that may have been a finished run's last activity: its terminal
+ * event, or the final event of a step still running when the run ended.
+ * `createWorld` ends the run's `getWritable()` streams then (see
+ * `endSettledRunStreams` in streamer.ts), once no step of it is still
+ * running, or at once for a cancellation (`waitForRunningSteps: false`).
+ *
+ * The streams take their own locks, so this runs after the write commits:
+ * a fenced write hands it to its caller (`deferRunActivityEnd`), as it does
+ * a `DeferredTerminal`. A process that stops in between leaves the streams
+ * open, as they were before the run ended.
+ */
+export type RunActivityEnd = {
+  runId: string;
+  waitForRunningSteps: boolean;
+};
+
+/**
  * The events storage without the fence, on the pool or, for a fenced
  * in-band create, on that create's transaction (nested transactions inside
  * become savepoints).
@@ -1974,6 +2011,10 @@ function createUnfencedEventsStorage(
     deferTerminal?: (terminal: DeferredTerminal) => void;
     /** See `createEventsStorage`. */
     rateLimitScope?: string;
+    /** See `RunActivityEnd`. Awaited once the write has committed. */
+    onRunActivityEnd?: (end: RunActivityEnd) => Promise<void>;
+    /** See `RunActivityEnd`: a fenced write's, run by its caller. */
+    deferRunActivityEnd?: (end: RunActivityEnd) => void;
   } = {}
 ): Storage['events'] {
   const { jobPrefix, appPrefix, purgeTask } = options;
@@ -2144,6 +2185,9 @@ function createUnfencedEventsStorage(
       // Track entity created/updated for EventResult
       let run: WorkflowRun | undefined;
       let step: Step | undefined;
+      // Set when this write may have been the run's last activity (see
+      // `RunActivityEnd`).
+      let activityEnd: RunActivityEnd | undefined;
       let hook: Hook | undefined;
       let wait: Wait | undefined;
       // Lazy step start: set true when this step_started atomically created
@@ -3350,7 +3394,7 @@ function createUnfencedEventsStorage(
           eventId = eventValue.eventId;
           return { createdAt: eventValue.createdAt };
         }, SLOT_INSERT_TRANSACTION);
-        if (runFinished)
+        if (runFinished) {
           await scrubStepWriteIfRunPurged(
             drizzle,
             effectiveRunId,
@@ -3358,6 +3402,10 @@ function createUnfencedEventsStorage(
             data.eventType,
             eventId
           );
+          // A step still running when its run ended has settled: it may
+          // have been the last one.
+          activityEnd = { runId: effectiveRunId, waitForRunningSteps: true };
+        }
       }
 
       // Handle step_retrying event: sets status back to 'pending', records error
@@ -3420,7 +3468,7 @@ function createUnfencedEventsStorage(
           }
           return insertOwnEvent(tx);
         }, SLOT_INSERT_TRANSACTION);
-        if (runFinished)
+        if (runFinished) {
           await scrubStepWriteIfRunPurged(
             drizzle,
             effectiveRunId,
@@ -3428,6 +3476,10 @@ function createUnfencedEventsStorage(
             data.eventType,
             eventId
           );
+          // A step still running when its run ended has settled: it may
+          // have been the last one.
+          activityEnd = { runId: effectiveRunId, waitForRunningSteps: true };
+        }
       }
 
       // Handle hook_created event: create hook entity
@@ -4598,6 +4650,26 @@ function createUnfencedEventsStorage(
             now
           );
           await notifyRunTerminal(drizzle, effectiveRunId);
+        }
+      }
+      // Only the writer that won the terminal transition has `run`. A
+      // cancellation ends the run's streams whether or not a step still runs:
+      // a cancelled run is often one whose step will never finish.
+      if (
+        run &&
+        isTerminalWorkflowRunStatus(run.status) &&
+        isTerminalRunEventType(data.eventType)
+      ) {
+        activityEnd = {
+          runId: effectiveRunId,
+          waitForRunningSteps: data.eventType !== 'run_cancelled',
+        };
+      }
+      if (activityEnd) {
+        if (options.deferRunActivityEnd) {
+          options.deferRunActivityEnd(activityEnd);
+        } else {
+          await options.onRunActivityEnd?.(activityEnd);
         }
       }
 

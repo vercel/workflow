@@ -85,6 +85,7 @@ import { monotonicFactory } from 'ulid';
 import { DEFAULT_RESOLVE_DATA_OPTION } from '../config.js';
 import { CommitThenThrow, type Database } from '../db/index.js';
 import { assertSafeEntityId } from '../ids.js';
+import { signalStreamWritten } from '../streamer.js';
 import {
   purgeLateStepWrite,
   purgeRunData,
@@ -92,6 +93,7 @@ import {
   ranPurge,
 } from './run-retention.js';
 import { signalRunTerminal } from './run-status-signal.js';
+import { endSettledRunStreams } from './run-stream-end.js';
 import { startHookRecord, withStartHookId } from './start-hook.js';
 import { eventCursor, type RunRow, Store } from './store.js';
 
@@ -1313,6 +1315,35 @@ export function createEventsStorage(
       reported = store.getEventAt(runId, seq) ?? stored;
     }
 
+    // A finished run's `getWritable()` streams end with its last activity:
+    // its terminal event, or the final event of the last step still running
+    // when it ended (see `endSettledRunStreams`). A cancellation ends them at
+    // once, running steps or not: a cancelled run is often one whose step
+    // will never finish. A purge has ended every stream already.
+    if (!runPurged && !lateOnPurgedRun) {
+      const cancelled = data.eventType === 'run_cancelled';
+      const runEnded =
+        isTerminalRunEventType(data.eventType) &&
+        resultRun !== undefined &&
+        isTerminalWorkflowRunStatus(resultRun.status);
+      const lastStepSettled =
+        step !== undefined &&
+        (data.eventType === 'step_completed' ||
+          data.eventType === 'step_failed' ||
+          data.eventType === 'step_retrying') &&
+        isRunEnded(runForLateStepCheck());
+      if (runEnded || lastStepSettled) {
+        const ended = endSettledRunStreams(db, runId, {
+          waitForRunningSteps: !cancelled,
+        });
+        if (ended.length > 0) {
+          effects.push(() => {
+            for (const name of ended) signalStreamWritten(db, name);
+          });
+        }
+      }
+    }
+
     return finish(reported, resultRun, {
       step,
       hook,
@@ -1330,6 +1361,12 @@ export function createEventsStorage(
       const status = store.getRunStatus(runId);
       if (!status || !isTerminalWorkflowRunStatus(status)) return undefined;
       return store.getRun(runId)?.run;
+    }
+
+    function isRunEnded(current: WorkflowRun | undefined): boolean {
+      return (
+        current !== undefined && isTerminalWorkflowRunStatus(current.status)
+      );
     }
 
     function finish(

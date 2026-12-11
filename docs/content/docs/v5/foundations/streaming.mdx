@@ -578,7 +578,7 @@ async function finalizeStream() {
 }
 ```
 
-Streams are automatically closed when the workflow run completes, but explicitly closing them signals completion to consumers earlier.
+Streams from `getWritable()` that are still open are closed once the workflow run has completed or failed and none of its steps is still running, or as soon as the run is cancelled. A step still running when its run ends, such as the loser of a `Promise.race`, can keep writing until it finishes. Closing streams explicitly signals completion to consumers earlier.
 
 **Use typed streams for type safety:**
 
@@ -591,49 +591,57 @@ await writer.write({ /* typed data */ });
 
 ## Stream failures
 
-When a step returns a stream, the step is considered successful once it returns, even if the stream later encounters an error. The workflow won't automatically retry the step. The consumer of the stream must handle errors gracefully. For more on retry behavior, see [Errors and Retries](/docs/foundations/errors-and-retries).
+A World stream has no error state: readers see the chunks written before a failure, never the error itself. What happens depends on when the stream a step returns fails:
+
+- **Before the step finishes:** the step waits for the streams it returns to be written, so the error fails the step and it is retried like any other step error.
+- **After the step completed:** the step stays completed and is not retried. The stream is left open, so a reader receives the chunks written before the error and then keeps waiting for more.
+
+To tell readers that a stream failed, catch the error in the producer, write a chunk that describes it, and close the stream:
 
 ```typescript title="workflows/stream-error-handling.ts" lineNumbers
 import { FatalError } from "workflow";
 
-async function produceStream(): Promise<ReadableStream<number>> {
+type Item = { value: number } | { error: string };
+
+async function produceStream(): Promise<ReadableStream<Item>> {
   "use step";
 
-  // Step succeeds once it returns the stream
-  return new ReadableStream<number>({
-    start(controller) {
-      controller.enqueue(1);
-      controller.enqueue(2);
-      // Error occurs after step has completed // [!code highlight]
-      controller.error(new Error("Stream failed")); // [!code highlight]
-    }
+  const source = getNumbers(); // Some source that can fail
+  return new ReadableStream<Item>({
+    async start(controller) {
+      try {
+        for await (const value of source) {
+          controller.enqueue({ value });
+        }
+      } catch (error) { // [!code highlight]
+        controller.enqueue({ error: String(error) }); // [!code highlight]
+      } // [!code highlight]
+      controller.close();
+    },
   });
 }
 
-async function consumeStream(stream: ReadableStream<number>) {
+async function consumeStream(stream: ReadableStream<Item>) {
   "use step";
 
-  try { // [!code highlight]
-    for await (const value of stream) {
-      console.log(value);
-    }
-  } catch (error) { // [!code highlight]
-    // Retrying won't help since the stream is already errored // [!code highlight]
-    throw new FatalError("Stream failed"); // [!code highlight]
-  } // [!code highlight]
+  for await (const item of stream) {
+    if ("error" in item) { // [!code highlight]
+      // Retrying won't help since the stream already failed // [!code highlight]
+      throw new FatalError(item.error); // [!code highlight]
+    } // [!code highlight]
+    console.log(item.value);
+  }
 }
 
 export async function streamErrorWorkflow() {
   "use workflow";
 
-  const stream = await produceStream(); // Step succeeds // [!code highlight]
-  await consumeStream(stream); // Consumer handles errors // [!code highlight]
+  const stream = await produceStream();
+  await consumeStream(stream);
 }
-```
 
-<Callout type="info">
-Stream errors don't trigger automatic retries for the producer step. Design your stream consumers to handle errors. Because the stream is already in an errored state, retrying the consumer won't help. Use `FatalError` to fail the workflow immediately.
-</Callout>
+declare function getNumbers(): AsyncIterable<number>; // @setup
+```
 
 ## Performance
 

@@ -90,7 +90,9 @@ const readable = await world.streams.get(runId, "default"); // [!code highlight]
 
 ### close()
 
-Close a stream when done writing.
+Close a stream when done writing. Closing a stream that is already closed does nothing.
+
+A World also closes a run's `getWritable()` streams that are still open once the run has completed or failed and none of its steps is still running, or as soon as the run is cancelled. A stream a step returned is left to the step that writes it.
 
 ```typescript lineNumbers
 await world.streams.close(runId, "default"); // [!code highlight]
