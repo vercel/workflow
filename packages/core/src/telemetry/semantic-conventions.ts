@@ -289,9 +289,25 @@ export const QuickJSSnapshotDeltaEvents = SemanticConvention<number>(
   'workflow.quickjs.snapshot.delta_events'
 );
 
-/** Time spent loading, verifying and decoding a persisted snapshot */
+/**
+ * Time spent loading and decoding a persisted snapshot, fetching its tail
+ * delta, restoring the VM heap, and replaying the delta events.
+ */
 export const QuickJSSnapshotRestoreMs = SemanticConvention<number>(
   'workflow.quickjs.snapshot.restore_ms'
+);
+
+/** Time spent fetching/decoding a persisted snapshot and loading its tail delta */
+export const QuickJSSnapshotLoadMs = SemanticConvention<number>(
+  'workflow.quickjs.snapshot.load_ms'
+);
+
+/**
+ * Whether setup skipped the full event-log load and read only the tail after
+ * the snapshot's cursor.
+ */
+export const QuickJSSnapshotTailLoad = SemanticConvention<boolean>(
+  'workflow.quickjs.snapshot.tail_load'
 );
 
 /** Why a stored snapshot was not restored (the invocation replayed in full) */
