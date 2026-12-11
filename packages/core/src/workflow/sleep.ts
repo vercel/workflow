@@ -9,11 +9,17 @@ import {
   scheduleWorkflowSuspension,
   type WorkflowOrchestratorContext,
 } from '../private.js';
+import { lockLeaseLost } from './lock-lease.js';
 
 export function createSleep(ctx: WorkflowOrchestratorContext) {
   return async function sleepImpl(
     param: StringValue | Date | number
   ): Promise<void> {
+    // A sleep is protected work: refused once the lease of a lock slot the
+    // run still holds has passed (see `lock-lease.ts`).
+    const lost = lockLeaseLost(ctx);
+    if (lost) throw lost;
+
     const { promise, resolve } = withResolvers<void>();
     const correlationId = `wait_${ctx.generateUlid()}`;
 

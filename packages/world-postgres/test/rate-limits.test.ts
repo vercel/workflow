@@ -21,6 +21,7 @@ import {
   MAX_RATE_WAIT_MS,
   rateGraceMs,
   rateLateAdmitMaxMs,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   type Storage,
@@ -661,7 +662,7 @@ describe.skipIf(skip)('rate limits on the Postgres World', () => {
     }
   });
 
-  it('declares rateLimits, and mints spec 10 by default', async () => {
+  it('declares rateLimits, and mints spec 11 (locks) by default', async () => {
     const previous = process.env.WORKFLOW_SPEC_VERSION;
     delete process.env.WORKFLOW_SPEC_VERSION;
     // Closed after: creating it opens the streamer's LISTEN connection,
@@ -670,7 +671,7 @@ describe.skipIf(skip)('rate limits on the Postgres World', () => {
     try {
       expect(world.capabilities?.rateLimits).toBe(true);
       expect(world.capabilities?.rateEventsInBatch).toBeUndefined();
-      expect(world.specVersion).toBe(SPEC_VERSION_RATE_LIMITS);
+      expect(world.specVersion).toBe(SPEC_VERSION_LOCKS);
     } finally {
       await world.close?.();
       if (previous === undefined) delete process.env.WORKFLOW_SPEC_VERSION;

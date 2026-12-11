@@ -56,7 +56,8 @@ export function waitTimerHopAtMs(params: {
  * that dies in the wait still has the run woken.
  */
 export function waitTimerDelaySeconds(params: {
-  kind?: 'wait' | 'rate';
+  /** A lock call's backstop (`'lock'`) rounds up like a sleep. */
+  kind?: 'wait' | 'rate' | 'lock';
   remainingMs: number;
   windowMs: number;
 }): number {
@@ -253,4 +254,68 @@ export async function sendNearDueTimerOnce(
     keys.delete(oldest);
   }
   return true;
+}
+
+/** The finest step of a lock call's timer grid ({@link lockTimerAtMs}). */
+export const LOCK_TIMER_GRID_MS = 60_000;
+/** The coarsest step: the finest doubled this many times (64 minutes). */
+export const LOCK_TIMER_MAX_GRID_LEVEL = 6;
+/**
+ * How far past the sender's clock a lock timer must be: a timer delivered
+ * a little early (the queue's clock ahead of the host's) does not pick its
+ * own point again, whose key it has spent.
+ */
+export const LOCK_TIMER_MARGIN_MS = 2_000;
+
+/**
+ * When to send a waiting lock call's backstop timer, given the retry time
+ * the World just answered (`retryAtMs`), so that the call has one timer
+ * chain however many deliveries ask for it.
+ *
+ * Every delivery of a run asks the World for each of its waiting lock calls
+ * (a handoff's wake names no call), and every refusal carries a fresh retry
+ * time, about one backstop after the ask. A timer sent for each answer would
+ * start a new chain on every unrelated delivery. Instead the timer goes on a
+ * grid of the call's own, anchored at its `lock_created`'s logged retry time
+ * (`anchorMs`), whose step is the largest power-of-two multiple of
+ * {@link LOCK_TIMER_GRID_MS} no longer than the time until `retryAtMs`: the
+ * last point at or before `retryAtMs` and after the sender's clock. Every
+ * delivery that asks within one step picks the same point, and a timer is
+ * keyed by its point alone (`waitTimerIdempotencyKey` with no attempt), so
+ * the queue keeps one message for all of them, and the chain's own timer,
+ * which asks a step later, re-arms at the point the others already armed.
+ * A coarser step's points are points of every finer one, so asks whose
+ * answers fall into different steps converge within a few links.
+ *
+ * Never after `retryAtMs`: the World keeps a slot it handed to the call
+ * until a little past the retry time it last answered
+ * (`lockGraceRanOut` in `@workflow/world`). A retry time too close for any
+ * point (a lease about to run out) is used as it is.
+ */
+export function lockTimerAtMs(params: {
+  anchorMs: number;
+  retryAtMs: number;
+  nowMs: number;
+}): number {
+  const { anchorMs, retryAtMs, nowMs } = params;
+  const earliestMs = nowMs + LOCK_TIMER_MARGIN_MS;
+  const remainingMs = retryAtMs - nowMs;
+  if (
+    !Number.isFinite(anchorMs) ||
+    !Number.isFinite(retryAtMs) ||
+    remainingMs < LOCK_TIMER_GRID_MS
+  ) {
+    return retryAtMs;
+  }
+  let level = Math.min(
+    LOCK_TIMER_MAX_GRID_LEVEL,
+    Math.floor(Math.log2(remainingMs / LOCK_TIMER_GRID_MS))
+  );
+  for (; level >= 0; level--) {
+    const stepMs = LOCK_TIMER_GRID_MS * 2 ** level;
+    const atMs =
+      anchorMs + Math.floor((retryAtMs - anchorMs) / stepMs) * stepMs;
+    if (atMs > earliestMs) return atMs;
+  }
+  return retryAtMs;
 }

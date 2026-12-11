@@ -1,0 +1,65 @@
+---
+title: lock-lost
+description: The lease of an experimental_lock() slot ran out while the run held it, so nothing more can run under the slot.
+type: troubleshooting
+summary: Handle LockLostError when a held lock slot's lease runs out, and reconcile the work done under it.
+prerequisites:
+  - /docs/api-reference/workflow/lock
+related:
+  - /docs/foundations/concurrency-locks
+  - /docs/api-reference/workflow/lock
+  - /docs/errors/lock-failed
+---
+
+This error is thrown when a run held a slot of [`experimental_lock()`](/docs/api-reference/workflow/lock) and the slot's lease ran out while it still held it. The steps that were running when the lease ran out finished, but nothing more can run under the slot. The World freed the slot at the deadline, and it may already belong to another run.
+
+It isn't thrown by `experimental_lock()` itself, but by the next thing the workflow does under the slot:
+
+- starting a step (`await myStep()` rejects with it);
+- `sleep()`;
+- creating a hook or webhook, or awaiting its next payload;
+- another `experimental_lock()` or `experimental_rateLimit()` call;
+- a step's retry that would start after the lease ran out: the step isn't run again, and fails with this error where the workflow awaits it.
+
+None of these is started or recorded. Releasing the slot still works.
+
+## Error message
+
+```text
+Lock "<key>": its lease expired at <time> while held. A step that was already running could finish, but nothing more can run under it
+```
+
+## Why this happens
+
+A lease is a deadline for the slot, not a timeout on the work. The workflow ran longer under the slot than its `lease`, for example because a step took longer than expected, retried, or the workflow slept or waited on a hook while holding it.
+
+Whether the lease has run out is decided on the workflow's clock, which moves with the events in the run's log, so a replay throws at the same point.
+
+## How to fix it
+
+- Catch it with `LockLostError.is(error)` from `workflow/errors` and reconcile. Release the slot first: `release()` resolves with `{ released: false, leaseExpired: true }`, and after it the workflow can run steps again. Then check the resource the lock protected. Work done under the slot may have overlapped with the next holder's.
+- Use `error.fencingToken` to tell this holder's writes from a later holder's, and pass `slot.fencingToken` to the resource up front, so it refuses a stale holder (see [Protect a resource with the fencing token](/docs/foundations/concurrency-locks#protect-a-resource-with-the-fencing-token)). `error.key` is the lock's key, and `error.leaseExpiresAt` is when the lease ran out.
+- Choose a `lease` longer than the work it covers can take, including step retries and any sleeps or hooks in between, or hold the lock around less work.
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+import { LockLostError } from "workflow/errors";
+declare function applyChanges(docId: string, fencingToken: number): Promise<void>; // @setup
+declare function publish(docId: string): Promise<void>; // @setup
+declare function reconcile(docId: string, fencingToken: number): Promise<void>; // @setup
+
+export async function publishDocument(docId: string) {
+  "use workflow";
+  const slot = await experimental_lock(`doc:${docId}`, { lease: "10m" });
+  try {
+    await applyChanges(docId, slot.fencingToken);
+    await publish(docId);
+  } catch (error) {
+    if (!LockLostError.is(error)) throw error;
+    await slot.release(); // { released: false, leaseExpired: true }
+    await reconcile(docId, error.fencingToken); // [!code highlight]
+  } finally {
+    await slot.release();
+  }
+}
+```

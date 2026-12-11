@@ -77,6 +77,24 @@ describe('EVENT_RETRY_ELIGIBILITY', () => {
       expect(EVENT_RETRY_ELIGIBILITY[type].retryable, type).toBe(false);
     }
   });
+
+  it('marks the in-band lock writes as never retried in-process', () => {
+    // Written in-band only, and an in-band write never takes the transient
+    // retry: the entries say so rather than describe a retry.
+    for (const type of [
+      'lock_created',
+      'lock_acquired',
+      'lock_released',
+    ] as const) {
+      expect(EVENT_RETRY_ELIGIBILITY[type], type).toEqual({
+        retryable: false,
+        reason: 'in-band only',
+      });
+    }
+    expect(EVENT_RETRY_ELIGIBILITY.lock_failed.retryable).toBe(
+      EVENT_RETRY_ELIGIBILITY.rate_failed.retryable
+    );
+  });
 });
 
 describe('isRetryableEventPostError', () => {

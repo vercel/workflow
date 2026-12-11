@@ -41,6 +41,7 @@ import {
   type RunInput,
   type SerializedData,
   SNAPSHOT_FORMAT_VERSION,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_COMPRESSION,
@@ -48,7 +49,6 @@ import {
   type WorkflowInvokePayload,
   type WorkflowRun,
 } from '@workflow/world';
-
 import { decodeTime } from 'ulid';
 import {
   classifyRunError,
@@ -140,6 +140,8 @@ import {
   shouldRetryWithoutEventCursor,
   slotSnapshotParams,
 } from '../helpers.js';
+import { armLockTick, worldRunsLockTicks } from '../lock-tick.js';
+import { isLockRefusal, publishLockHandoffWakes } from '../lock-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
 import {
   forgetRunAtSnapshotThreshold,
@@ -175,14 +177,15 @@ import {
   useQuickJSVm,
 } from '../vm-mode.js';
 import { getNearDueWaitWindowSeconds } from '../wait-continuation.js';
+import { waitUntil } from '../wait-until.js';
 import { consumeOwnResolvingWrite } from './consume-after-commit.js';
 import {
   forgetConsumedPosition,
-  hasConsumedPosition,
   isAboveConsumedPosition,
   isCompletedWaitTimer,
   isNoopDelivery,
   isTerminalRun,
+  mayBeNoopDelivery,
   recordCompletedWait,
   recordConsumedPosition,
   recordTerminalRun,
@@ -273,6 +276,7 @@ import {
   settledOutcomeFold,
   speculativeSlotFor,
 } from './speculative-placement.js';
+import { lockLostAtRetry } from './step-delivery.js';
 import {
   BatchStartReports,
   executeStep,
@@ -296,6 +300,7 @@ import {
 } from './step-wait-creation.js';
 import { handleSuspension, pendingQueueDrain } from './suspension-handler.js';
 import {
+  lockTimerAtMs,
   nearDueTimerIdempotencyKey,
   rearmsCoalescableTimer,
   sendNearDueTimerOnce,
@@ -374,8 +379,17 @@ function startedFromBatch(
 export async function runSpec9Delivery(
   delivery: WorkflowDelivery
 ): Promise<DeliveryResult> {
-  const continuation: { handoff: boolean; exit?: string } = { handoff: false };
+  const continuation: DeliveryContinuation = {
+    handoff: false,
+    lockTickArms: [],
+  };
   const result = await runDelivery(delivery, continuation);
+  // The lock ticks this delivery's lock answers named are armed before it
+  // acknowledges, whichever way it ended: a waiting call the World answered
+  // without a retry time has no timer of its own, so the tick is what wakes
+  // it. A failed arm fails the delivery; its redelivery asks the World again
+  // and arms the tick again (one message per tick and grid point).
+  await awaitLockTickArms(continuation.lockTickArms);
   // Why the delivery ended early, if it did. The reason's prefix goes on the
   // span (bounded values); the full reason, which can carry an error message,
   // only reaches the debug log.
@@ -409,9 +423,31 @@ function countWorkflowEvents(events: readonly Event[]): number {
   return events.reduce((n, e) => (isSealedNoopEvent(e) ? n : n + 1), 0);
 }
 
+/** How a delivery ended, beside its result (see {@link runSpec9Delivery}). */
+interface DeliveryContinuation {
+  handoff: boolean;
+  exit?: string;
+  /** The arms of the lock ticks the delivery's lock answers named. */
+  lockTickArms: Promise<void>[];
+}
+
+/**
+ * Waits for every lock tick arm of a delivery, and throws the first failure
+ * (`armLockTick` logged it), so the queue delivers the message again.
+ */
+async function awaitLockTickArms(
+  arms: readonly Promise<void>[]
+): Promise<void> {
+  if (arms.length === 0) return;
+  const settled = await Promise.allSettled(arms);
+  for (const outcome of settled) {
+    if (outcome.status === 'rejected') throw outcome.reason;
+  }
+}
+
 async function runDelivery(
   delivery: WorkflowDelivery,
-  continuation: { handoff: boolean; exit?: string }
+  continuation: DeliveryContinuation
 ): Promise<DeliveryResult> {
   const {
     workflowCode,
@@ -450,6 +486,30 @@ async function runDelivery(
   // Waits a `run.wakeUp()` asked this delivery to complete now, whatever
   // their `resumeAt`. Spent on the first pass that sees them.
   const wakeUpWaits = new Set(completeWaits ?? []);
+  // Waiting lock calls this delivery asked for their slot already, and the
+  // retry time the World answered with: each is asked once per delivery,
+  // whatever its backstop (a handoff from another run arrives as a plain
+  // wake of this run), then not again before that time. A slot one of this
+  // run's own writes handed to it is asked for at once.
+  const lockNotBeforeMs = new Map<string, number>();
+  const ownLockHandoffs = new Set<string>();
+  const lockDue = (wait: OpenWait): boolean => {
+    if (ownLockHandoffs.has(wait.correlationId)) return true;
+    const notBefore = lockNotBeforeMs.get(wait.correlationId);
+    return notBefore === undefined || notBefore <= Date.now();
+  };
+  // When this delivery next acts on an open wait: a waiting lock call at
+  // the retry time the World last answered with (which can be past its
+  // `lock_created`'s logged one), or now for a slot one of this run's own
+  // writes handed it; any other wait at its logged deadline.
+  const waitDueAtMs = (wait: OpenWait): number =>
+    wait.kind !== 'lock'
+      ? wait.resumeAtMs
+      : ownLockHandoffs.has(wait.correlationId)
+        ? Date.now()
+        : (lockNotBeforeMs.get(wait.correlationId) ?? wait.resumeAtMs);
+  // Wakes owed to the runs this delivery's writes handed lock slots to.
+  const pendingLockWakes = new Set<Promise<unknown>>();
   // The creator identity this delivery holds: its message's id, and that
   // message's delivery count in attempts, which leave out handed-off
   // deliveries. A delivery after a handoff continues the run the way a new
@@ -729,14 +789,31 @@ async function runDelivery(
         event.eventData.acquireAt !== undefined)
     ) {
       ownOpenWaits.set(id, event);
+    } else if (event.eventType === 'lock_created') {
+      // A lock call that has to wait: open like a wait until its
+      // `lock_acquired` (see `openWaits`). This delivery just heard where
+      // it stands, so it doesn't ask again before its retry time, nor at
+      // all when the World named none (a handoff's wake, or the World's
+      // lock tick, wakes it).
+      ownOpenWaits.set(id, event);
+      lockNotBeforeMs.set(
+        id,
+        event.eventData.retryAt !== undefined
+          ? new Date(event.eventData.retryAt).getTime()
+          : Number.POSITIVE_INFINITY
+      );
     } else if (
       event.eventType === 'wait_completed' ||
-      event.eventType === 'rate_acquired'
+      event.eventType === 'rate_acquired' ||
+      event.eventType === 'lock_acquired'
     ) {
       ownOpenWaits.delete(id);
       completedWaits.add(id);
       recordCompletedWait(world, runId, id);
-    } else if (event.eventType === 'rate_failed') {
+    } else if (
+      event.eventType === 'rate_failed' ||
+      event.eventType === 'lock_failed'
+    ) {
       ownOpenWaits.delete(id);
     }
   };
@@ -764,6 +841,38 @@ async function runDelivery(
       stats: worldErrorStats,
     });
     created.onAccepted = noteCommitted;
+    created.onLockHandoffs = (handoffs) => {
+      const wake = publishLockHandoffWakes(
+        world,
+        runId,
+        handoffs,
+        namespace
+      ).then((own) => {
+        for (const correlationId of own) ownLockHandoffs.add(correlationId);
+      });
+      pendingLockWakes.add(wake);
+      waitUntil(wake);
+      void wake.finally(() => pendingLockWakes.delete(wake));
+    };
+    // A lock answer named a tick of the World's: arm it on this deployment
+    // before the delivery acknowledges (with the handoff wakes). A waiting
+    // call the World answered without a `retryAt` has no timer of its own,
+    // so the arm is not best effort: a failed one fails the delivery
+    // (`awaitLockTickArms` throws it), and the queue delivers it again, which
+    // asks the World again and arms again.
+    created.onLockTick = (tick, correlationId) => {
+      const armed = armLockTick(
+        world,
+        tick,
+        { workflowRunId: runId, correlationId },
+        namespace
+      );
+      // Thrown where the delivery awaits it (`awaitLockTickArms`), never
+      // unhandled here.
+      armed.catch(() => {});
+      continuation.lockTickArms.push(armed);
+      waitUntil(armed.catch(() => {}));
+    };
     return created;
   };
   let writer = newWriter();
@@ -1296,6 +1405,7 @@ async function runDelivery(
       err,
       errorCode,
       logMessage: 'Fatal runtime error during workflow setup',
+      namespace,
     });
     return true;
   };
@@ -1352,6 +1462,7 @@ async function runDelivery(
       retryCount: deploymentMismatchRetryCount,
       beforeStop,
       writeEvent,
+      namespace,
       isDeploymentUnavailableError: world.isDeploymentUnavailableError,
       reenqueue: async ({
         deploymentId,
@@ -1490,6 +1601,7 @@ async function runDelivery(
         err,
         errorCode,
         logMessage: 'Fatal error while preparing background workflow step',
+        namespace,
       });
       return;
     }
@@ -1542,7 +1654,7 @@ async function runDelivery(
     (!waitContinuation ||
       isCompletedWaitTimer(world, runId, waitContinuation)) &&
     wakeUpWaits.size === 0 &&
-    hasConsumedPosition(world, runId) &&
+    mayBeNoopDelivery(world, runId) &&
     !wakesForNewEvent()
   ) {
     const tail = await world.events.list({
@@ -3217,7 +3329,7 @@ async function runDelivery(
         progressDirty = false;
         return;
       }
-      const timer = log ? nextTimerAt(log.events) : {};
+      const timer = log ? nextTimerAt(log.events, waitDueAtMs) : {};
       const delayMs =
         timer.nextTimerAtMs === undefined
           ? undefined
@@ -4213,7 +4325,7 @@ async function runDelivery(
       const work = externalWorkOf(log.events, observedHookIds);
       const linger = orchestratorLingerUntil({
         work,
-        nextWaitAtMs: nextTimerAt(log.events).nextTimerAtMs,
+        nextWaitAtMs: nextTimerAt(log.events, waitDueAtMs).nextTimerAtMs,
         nowMs: Date.now(),
         capMs: inlineDeadlineMs - inlineMarginMs,
       });
@@ -4254,7 +4366,7 @@ async function runDelivery(
           stopWaitingForProgress();
           if (
             pendingFeedEvents.some((event) => !isOwnEvent(event)) ||
-            dueWaits(log.events, Date.now(), wakeUpWaits).length > 0
+            dueWaits(log.events, Date.now(), wakeUpWaits, lockDue).length > 0
           ) {
             runtimeLogger.debug('Lingering delivery resumed', {
               workflowRunId: runId,
@@ -4346,7 +4458,7 @@ async function runDelivery(
           const nowMs = Date.now();
           if (
             pendingFeedEvents.some((event) => !isOwnEvent(event)) ||
-            dueWaits(log.events, nowMs, wakeUpWaits).some(
+            dueWaits(log.events, nowMs, wakeUpWaits, lockDue).some(
               (wait) => wait.kind !== 'rate'
             )
           ) {
@@ -4395,6 +4507,7 @@ async function runDelivery(
             slotSnapshot: slotSnapshot(),
             runSpecVersion: run.specVersion,
             writeEvent: (data, params) => writeInBand(data, params),
+            namespace,
           });
           return undefined;
         }
@@ -4443,7 +4556,7 @@ async function runDelivery(
           // Complete elapsed waits. `wait_completed` resolves a
           // promise, so it is consumed only after it commits,
           // behind whatever its report says landed below it.
-          let due = dueWaits(log.events, Date.now(), wakeUpWaits);
+          let due = dueWaits(log.events, Date.now(), wakeUpWaits, lockDue);
           // A run that allows speculative decisions runs ahead
           // past a wait about to come due. Once one is due, its
           // completion is decided from a confirmed log: the
@@ -4469,7 +4582,7 @@ async function runDelivery(
               recordTerminalRun(world, runId);
               return undefined;
             }
-            due = dueWaits(log.events, Date.now(), wakeUpWaits);
+            due = dueWaits(log.events, Date.now(), wakeUpWaits, lockDue);
           }
           // Each completed wait's chain gets its next timer before the
           // completion commits (`chainTimersBeforeCompletion`): a
@@ -4485,17 +4598,24 @@ async function runDelivery(
           }
           // Consecutive due rate calls write their `rate_acquired` at once,
           // so the writer sends them in one batch (see
-          // `InBandWriter.create`); each is still consumed in order.
+          // `InBandWriter.create`); consecutive waiting lock calls are asked
+          // at once too, so each claim goes out as soon as the one before it
+          // settles (lock writes are never batched). Each is still consumed
+          // in order.
           const acquiring = new Map<
             OpenWait,
             Promise<EventResult | undefined>
           >();
           for (const [index, wait] of due.entries()) {
-            if (wait.kind === 'rate' && !acquiring.has(wait)) {
+            if (
+              (wait.kind === 'rate' || wait.kind === 'lock') &&
+              !acquiring.has(wait)
+            ) {
               for (const next of due.slice(index)) {
-                if (next.kind !== 'rate') break;
+                if (next.kind !== wait.kind) break;
                 wakeUpWaits.delete(next.correlationId);
-                const acquired = acquireRate(next);
+                const acquired =
+                  next.kind === 'rate' ? acquireRate(next) : acquireLock(next);
                 // Awaited in order below; a later one may settle first.
                 acquired.catch(() => {});
                 acquiring.set(next, acquired);
@@ -4503,7 +4623,7 @@ async function runDelivery(
             }
             wakeUpWaits.delete(wait.correlationId);
             const completed =
-              wait.kind === 'rate'
+              wait.kind === 'rate' || wait.kind === 'lock'
                 ? await acquiring.get(wait)
                 : await createEvent(
                     {
@@ -5076,6 +5196,18 @@ async function runDelivery(
           return { type: 'continue', retainSession: true };
         }
       }
+      // Likewise a lock call the World settled at once (held now, or failed)
+      // and a slot given back: the workflow goes on over the committed
+      // event. A call that has to wait is a timer, armed at suspend.
+      if (hookResult && hookResult.resolvedLockCorrelationIds.length > 0) {
+        const fresh = hookResult.resolvedLockCorrelationIds.filter(
+          (id) => !continuedHookIds.has(id)
+        );
+        if (fresh.length > 0) {
+          for (const id of fresh) continuedHookIds.add(id);
+          return { type: 'continue', retainSession: true };
+        }
+      }
       if (hasAttributes) {
         // The committed `attr_set` decides races against the
         // steps of the same pass, so nothing else is written
@@ -5528,6 +5660,18 @@ async function runDelivery(
               ? { lastStartedAt: step.lastStartedAt }
               : {}),
           });
+          // A re-run under a lock slot whose lease passed is not run
+          // (`lockLostAtRetry`).
+          if (step.starts > 0) {
+            const lostLock = lockLostAtRetry({
+              events: replayedEvents,
+              stepId: step.correlationId,
+              nowMs: Date.now(),
+            });
+            if (lostLock !== undefined) {
+              inlineToRun[inlineToRun.length - 1]!.lostLock = lostLock;
+            }
+          }
         }
       }
 
@@ -5645,6 +5789,9 @@ async function runDelivery(
       recordConsumedPosition(world, runId, {
         slot: indexOf(log.events).maxSlot() ?? 0,
         ...nextTimerAt(log.events),
+        ...(openWaits(log.events).some((wait) => wait.kind === 'lock') && {
+          waitsOnLock: true as const,
+        }),
       });
       return { type: 'return', result: undefined };
     }
@@ -5778,6 +5925,7 @@ async function runDelivery(
                 encryptionKey: stepEncryptionKey,
                 runSpecVersion: run.specVersion,
                 attempt: step.attempt,
+                ...(step.lostLock ? { lostLock: step.lostLock } : {}),
                 ...(step.firstStartedAt
                   ? { firstStartedAt: step.firstStartedAt }
                   : {}),
@@ -5875,7 +6023,10 @@ async function runDelivery(
           if (pendingFeedEvents.some((e) => !isOwnEvent(e))) {
             break;
           }
-          if (log && dueWaits(log.events, Date.now()).length > 0) {
+          if (
+            log &&
+            dueWaits(log.events, Date.now(), undefined, lockDue).length > 0
+          ) {
             break;
           }
           if (inFlight.size === 0) break;
@@ -6316,6 +6467,76 @@ async function runDelivery(
       }
     }
 
+    /**
+     * Ask the World again for a waiting lock call's slot: `lock_acquired`
+     * naming its `lock_created`. The World commits `lock_acquired` once the
+     * call holds a slot (a handoff gave it one), `lock_failed` if it ended,
+     * or refuses with `TooEarlyError` while it still waits, carrying the next
+     * retry time: the call is not asked again in this delivery before it,
+     * and its timer is armed for it.
+     */
+    async function acquireLock(
+      wait: OpenWait
+    ): Promise<EventResult | undefined> {
+      const createdSlot = eventIdToSlot(wait.event.eventId);
+      assert(createdSlot !== null, 'A lock_created has a slot id');
+      ownLockHandoffs.delete(wait.correlationId);
+      try {
+        return await createEvent(
+          {
+            eventType: 'lock_acquired' as const,
+            specVersion: SPEC_VERSION_LOCKS,
+            correlationId: wait.correlationId,
+            eventData: {
+              createdSlot,
+              // The runtime arms the lock ticks this World names.
+              ...(worldRunsLockTicks(world) && { lockTicks: true }),
+            },
+          },
+          { requestId }
+        );
+      } catch (error) {
+        if (TooEarlyError.is(error)) {
+          if (error.retryAt === undefined && error.lockTick !== undefined) {
+            // Still waiting, with no retry time: the World's lock tick (armed
+            // from this answer by the writer) or a handoff's wake asks next.
+            // No timer, and not asked again in this delivery.
+            lockNotBeforeMs.set(wait.correlationId, Number.POSITIVE_INFINITY);
+            return undefined;
+          }
+          const retryAtMs =
+            error.retryAt?.getTime() ??
+            Date.now() + Math.max(1, error.retryAfter ?? 1) * 1000;
+          lockNotBeforeMs.set(wait.correlationId, retryAtMs);
+          // On the call's own timer grid, so every delivery that asks
+          // arms the one timer the call already has (`lockTimerAtMs`).
+          await sendWaitTimer({
+            correlationId: wait.correlationId,
+            resumeAtMs: lockTimerAtMs({
+              anchorMs: wait.resumeAtMs,
+              retryAtMs,
+              nowMs: Date.now(),
+            }),
+            kind: 'lock',
+          });
+          return undefined;
+        }
+        if (EntityConflictError.is(error)) {
+          session = null;
+          await fullLoad();
+          return undefined;
+        }
+        if (isLockRefusal(error)) {
+          const fatal = new FatalError(
+            `experimental_lock() claim was refused by the World: ${error instanceof Error ? error.message : String(error)}`
+          );
+          fatal.cause = error;
+          throw fatal;
+        }
+        throw error;
+      }
+    }
+
     /** What {@link acquireRate} does for a refused `rate_acquired`. */
     async function settleRateRefusal(
       wait: OpenWait,
@@ -6342,17 +6563,22 @@ async function runDelivery(
       wait: {
         correlationId: string;
         resumeAtMs: number;
-        kind?: 'wait' | 'rate';
+        kind?: 'wait' | 'rate' | 'lock';
       },
       options: { nearDue?: boolean } = {}
     ): Promise<void> {
       timedWaits.add(wait.correlationId);
+      // A waiting lock call with no retry time has no timer (`isUntimedWait`).
+      if (!Number.isFinite(wait.resumeAtMs)) return;
       const now = Date.now();
       // The wait this timer delivery is for is still open: its timer came
       // before the wait was due and spent its key, so the re-arm takes the
-      // next attempt's.
+      // next attempt's. Not a lock call's: its timers are keyed by their
+      // point on its grid alone, which a timer delivery never picks again
+      // (`lockTimerAtMs`), so that every sender's timer is one message.
+      const lock = wait.kind === 'lock';
       const attempt =
-        waitContinuation?.correlationId === wait.correlationId
+        !lock && waitContinuation?.correlationId === wait.correlationId
           ? waitContinuation.attempt + 1
           : 0;
       const timer = waitTimerMessage({
@@ -6374,12 +6600,13 @@ async function runDelivery(
             idempotencyKey
           );
         if (
-          options.nearDue ||
-          rearmsCoalescableTimer({
-            mayHoldCoalescedTimer,
-            intermediate: timer.waitContinuation.resumeAtMs !== undefined,
-            attempt,
-          })
+          !lock &&
+          (options.nearDue ||
+            rearmsCoalescableTimer({
+              mayHoldCoalescedTimer,
+              intermediate: timer.waitContinuation.resumeAtMs !== undefined,
+              attempt,
+            }))
         ) {
           const key = nearDueTimerIdempotencyKey({
             correlationId: wait.correlationId,
@@ -6406,6 +6633,9 @@ async function runDelivery(
      * already sent is deduped.
      */
     async function sendOwedMessages(run: WorkflowRun): Promise<void> {
+      // Wakes of the runs this delivery handed lock slots to go out before
+      // it acks, like its other sends.
+      await Promise.all(pendingLockWakes);
       const owed = new Map(unsentStepMessages);
       if (log) {
         const reenqueue = stepResends(log.events);
@@ -6673,7 +6903,13 @@ export const spec9Orchestrator: Orchestrator = {
   // when no delivery got it started for a long while
   // (`handleStepMessage`).
   countsTowardMaxDeliveries: (message) => message.stepId === undefined,
-  async writeMaxDeliveriesFailure(world, runId, eventData, requestId) {
+  async writeMaxDeliveriesFailure(
+    world,
+    runId,
+    eventData,
+    requestId,
+    namespace
+  ) {
     // The orchestrator's own terminal write, so in-band: load the log for the
     // fence count first. A step message never reaches here (it is exempt
     // from the cap).
@@ -6690,6 +6926,14 @@ export const spec9Orchestrator: Orchestrator = {
           eventData,
         },
         { requestId, ...slotSnapshotParams(loaded.events) }
+      );
+      // A writer of its own, with no delivery to wake the runs the World
+      // handed this run's lock slots to on the write: woken here.
+      await publishLockHandoffWakes(
+        world,
+        runId,
+        written?.lockHandoffs,
+        namespace
       );
       return { run: written?.run };
     } catch (err) {

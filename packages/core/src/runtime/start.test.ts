@@ -11,6 +11,7 @@ import {
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_DEFAULT_MINTED,
   SPEC_VERSION_LEGACY,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_MAX_SUPPORTED,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -261,6 +262,36 @@ describe('start', () => {
       await expect(
         start(workflow as never, [], { specVersion: SPEC_VERSION_RATE_LIMITS })
       ).rejects.toThrow(/capabilities\.rateLimits/);
+      expect(eventsCreate).not.toHaveBeenCalled();
+      expect(queue).not.toHaveBeenCalled();
+    });
+
+    it('refuses a spec 11 run on a World that does not keep locks', async () => {
+      const getDeploymentId = vi.fn().mockResolvedValue('deploy_123');
+      const workflow = Object.assign(async () => undefined, {
+        workflowId: 'workflow//./test//locked',
+      });
+      setWorld({
+        capabilities: { inBandFence: true, rateLimits: true },
+        specVersion: SPEC_VERSION_LOCKS,
+        getDeploymentId,
+        events: { create: eventsCreate },
+        queue,
+      } as any);
+      await expect(start(workflow as never, [])).rejects.toThrow(
+        /capabilities\.locks/
+      );
+      // An explicit spec 11 on a World with rate limits but no locks.
+      setWorld({
+        capabilities: { inBandFence: true, rateLimits: true },
+        specVersion: SPEC_VERSION_RATE_LIMITS,
+        getDeploymentId,
+        events: { create: eventsCreate },
+        queue,
+      } as any);
+      await expect(
+        start(workflow as never, [], { specVersion: SPEC_VERSION_LOCKS })
+      ).rejects.toThrow(/capabilities\.locks/);
       expect(eventsCreate).not.toHaveBeenCalled();
       expect(queue).not.toHaveBeenCalled();
     });
@@ -1057,8 +1088,8 @@ async function workflow() {
 
       setWorld({
         specVersion: SPEC_VERSION_MAX_SUPPORTED,
-        // The ceiling is spec 10, which needs both.
-        capabilities: { inBandFence: true, rateLimits: true },
+        // The ceiling is spec 11, which needs all three.
+        capabilities: { inBandFence: true, rateLimits: true, locks: true },
         getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
         events: { create: mockEventsCreate },
         queue: mockQueue,

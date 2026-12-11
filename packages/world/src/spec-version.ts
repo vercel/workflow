@@ -142,6 +142,19 @@ export const SPEC_VERSION_SINGLE_ORCHESTRATOR = 9 as SpecVersion;
 export const SPEC_VERSION_RATE_LIMITS = 10 as SpecVersion;
 
 /**
+ * Runs at this spec version or later may call `experimental_lock()`, and so
+ * may hold `lock_created`, `lock_acquired`, `lock_released` and `lock_failed`
+ * events. A World only accepts lock events on a run stamped at or above this
+ * version, so an older reader, which cannot parse them, never meets one.
+ *
+ * Capability-only, like {@link SPEC_VERSION_RATE_LIMITS}, which it builds on:
+ * a spec 11 run may also call `experimental_rateLimit()`. A lock call is
+ * decided when the orchestrator's fenced `lock_created` is written, and the
+ * end of its wait is the orchestrator's own `lock_acquired`.
+ */
+export const SPEC_VERSION_LOCKS = 11 as SpecVersion;
+
+/**
  * Current spec version: event-sourced architecture with native attributes,
  * compressed payloads, slot-numbered event ids, sealed-log sequencing, and
  * involuntary hook disposal.
@@ -197,6 +210,15 @@ export const SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS =
   SPEC_VERSION_RATE_LIMITS as SpecVersion;
 
 /**
+ * The spec version {@link mintedSpecVersion} returns to a World that declares
+ * the in-band writer fence, rate limits and locks
+ * (`{ inBandFence: true, rateLimits: true, locks: true }`) when no setting
+ * changes it: {@link SPEC_VERSION_LOCKS}.
+ */
+export const SPEC_VERSION_DEFAULT_MINTED_LOCKS =
+  SPEC_VERSION_LOCKS as SpecVersion;
+
+/**
  * Environment variable that selects the spec version new runs are created
  * with; see {@link mintedSpecVersion}.
  */
@@ -225,6 +247,12 @@ export interface MintedSpecVersionOptions {
    * {@link SPEC_VERSION_RATE_LIMITS}.
    */
   rateLimits?: boolean;
+  /**
+   * The World keeps concurrency locks (`WorldCapabilities.locks`). Without it,
+   * or without {@link rateLimits}, {@link mintedSpecVersion} never returns
+   * {@link SPEC_VERSION_LOCKS}.
+   */
+  locks?: boolean;
 }
 
 /**
@@ -232,6 +260,7 @@ export interface MintedSpecVersionOptions {
  *
  * | `WORKFLOW_SPEC_VERSION` | `inBandFence` | returns |
  * |---|---|---|
+ * | unset | `true`, `rateLimits` and `locks` | {@link SPEC_VERSION_DEFAULT_MINTED_LOCKS} (11) |
  * | unset | `true`, and `rateLimits` | {@link SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS} (10) |
  * | unset | `true`, no `rateLimits` | {@link SPEC_VERSION_DEFAULT_MINTED_FENCED} (9) |
  * | unset | not `true` | {@link SPEC_VERSION_DEFAULT_MINTED} (8) |
@@ -240,6 +269,8 @@ export interface MintedSpecVersionOptions {
  * | `10` | `true`, and `rateLimits` | {@link SPEC_VERSION_RATE_LIMITS} |
  * | `10` | `true`, no `rateLimits` | {@link SPEC_VERSION_SINGLE_ORCHESTRATOR}, with a warning once per process |
  * | `10` | not `true` | {@link SPEC_VERSION_DEFAULT_MINTED} (8), with a warning once per process |
+ * | `11` | `true`, `rateLimits` and `locks` | {@link SPEC_VERSION_LOCKS} |
+ * | `11` | `true` and `rateLimits`, no `locks` | {@link SPEC_VERSION_RATE_LIMITS}, with a warning once per process |
  * | `6` to `8` | any | that version |
  * | anything else | any | {@link SPEC_VERSION_DEFAULT_MINTED} (8), with a warning once per process |
  *
@@ -276,11 +307,14 @@ export function mintedSpecVersion(
   options: MintedSpecVersionOptions = {}
 ): SpecVersion {
   const fenced = options.inBandFence === true;
+  const locks = options.rateLimits === true && options.locks === true;
   const fallback = !fenced
     ? SPEC_VERSION_DEFAULT_MINTED
-    : options.rateLimits === true
-      ? SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS
-      : SPEC_VERSION_DEFAULT_MINTED_FENCED;
+    : locks
+      ? SPEC_VERSION_DEFAULT_MINTED_LOCKS
+      : options.rateLimits === true
+        ? SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS
+        : SPEC_VERSION_DEFAULT_MINTED_FENCED;
   const requested = env[SPEC_VERSION_ENV_VAR]?.trim();
   if (requested !== undefined && requested !== '') {
     const version = Number(requested);
@@ -303,6 +337,13 @@ export function mintedSpecVersion(
         );
         return SPEC_VERSION_SINGLE_ORCHESTRATOR;
       }
+      if (version >= SPEC_VERSION_LOCKS && !locks) {
+        warnOnce(
+          `${SPEC_VERSION_ENV_VAR}=${requested}:no-locks`,
+          `Ignoring ${SPEC_VERSION_ENV_VAR}=${version}: the World does not keep concurrency locks (capabilities.locks) that spec ${SPEC_VERSION_LOCKS} runs need, so new runs use spec ${SPEC_VERSION_RATE_LIMITS}.`
+        );
+        return SPEC_VERSION_RATE_LIMITS;
+      }
       return version as SpecVersion;
     }
     warnOnce(
@@ -324,8 +365,7 @@ export function mintedSpecVersion(
  * ceiling first, and stamping follows only once the version is safe to mint
  * everywhere.
  */
-export const SPEC_VERSION_MAX_SUPPORTED =
-  SPEC_VERSION_RATE_LIMITS as SpecVersion;
+export const SPEC_VERSION_MAX_SUPPORTED = SPEC_VERSION_LOCKS as SpecVersion;
 
 /**
  * Spec versions whose only effect is to switch on capabilities of a run's
@@ -347,6 +387,7 @@ export const CAPABILITY_ONLY_SPEC_VERSIONS: ReadonlySet<number> = new Set([
   SPEC_VERSION_SUPPORTS_COMPRESSION,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   SPEC_VERSION_RATE_LIMITS,
+  SPEC_VERSION_LOCKS,
 ]);
 
 /** The structural spec versions; see {@link CAPABILITY_ONLY_SPEC_VERSIONS}. */

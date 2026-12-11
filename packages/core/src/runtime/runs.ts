@@ -32,6 +32,7 @@ import { contextStorage } from '../step/context-storage.js';
 import { afterRunCancelled } from './after-terminal-write.js';
 import { readDynamicWorkflowMetadata } from './dynamic-workflow.js';
 import { getWorkflowQueueName } from './helpers.js';
+import { publishLockHandoffWakes } from './lock-wake.js';
 import { specVersionForRunWrite } from './run-spec-version.js';
 import { start } from './start.js';
 
@@ -278,12 +279,15 @@ export async function cancelRun(
         ? { eventData: { cancelReason: options.cancelReason } }
         : {}),
     };
-    await world.events.create(runId, eventRequest, {
+    const written = await world.events.create(runId, eventRequest, {
       v1Compat: compatMode,
       ...(run && isSingleOrchestratorRun(run) ? { inBand: false } : {}),
     });
     if (run) {
       await wakeRunAfterOutOfBandWrite(world, run);
+      // The World reclaimed the run's lock slots on this write: wake the
+      // runs it handed them to.
+      await publishLockHandoffWakes(world, runId, written?.lockHandoffs);
       await afterRunCancelled(world, run);
     }
   } catch (err) {

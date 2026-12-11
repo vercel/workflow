@@ -8,6 +8,7 @@ import {
   type CreateEventParams,
   type CreateEventRequest,
   type SerializedData,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   type WorkflowRun,
@@ -16,6 +17,8 @@ import {
 import type {
   AttributeInvocationQueueItem,
   HookInvocationQueueItem,
+  LockInvocationQueueItem,
+  LockReleaseInvocationQueueItem,
   RateInvocationQueueItem,
   StepInvocationQueueItem,
   WaitInvocationQueueItem,
@@ -23,6 +26,7 @@ import type {
 } from '../../global.js';
 import { runtimeLogger } from '../../logger.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
+import { lockSpecVersionMessage } from '../../workflow/lock-call.js';
 import { rateLimitSpecVersionMessage } from '../../workflow/rate-limit-call.js';
 
 import type { PendingQueueDrain } from '../../workflow.js';
@@ -36,6 +40,12 @@ import {
 } from '../helpers.js';
 import { isWorldValidationFailure } from '../hook-creation.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import { worldRunsLockTicks } from '../lock-tick.js';
+import {
+  isLockRefusal,
+  isReleaseAfterRunEnded,
+  RELEASE_AFTER_RUN_ENDED_MESSAGE,
+} from '../lock-wake.js';
 import { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
 import { settlePhase, startSuspensionHookWrites } from '../suspension-hooks.js';
 
@@ -137,6 +147,18 @@ export interface SuspensionHandlerResult {
    * By id for the same reason as {@link awaitedHookCorrelationIds}.
    */
   resolvedRateCorrelationIds: string[];
+  /**
+   * Correlation ids of the `experimental_lock()` calls this suspension
+   * settled at once: a `lock_created` the World answered with `lock_acquired`
+   * (held now) or `lock_failed`, and every `lock_released` (as
+   * `<correlationId>#released`). The workflow goes
+   * on over the committed event in this delivery; a call that has to wait got
+   * a `lock_created` instead, and waits like a sleep (with no timer when the
+   * World set no `retryAt`).
+   *
+   * By id for the same reason as {@link awaitedHookCorrelationIds}.
+   */
+  resolvedLockCorrelationIds: string[];
   /**
    * Wall-clock ms this suspension spent blocked on nothing but committing its
    * `hook_created` events (0 when it created none): the stretch the hook
@@ -304,6 +326,22 @@ export async function handleSuspension({
           item.type === 'rate' && !item.hasCreatedEvent
       );
   const resolvedRateCorrelationIds: string[] = [];
+  // As for rate calls, a finished run has nobody to hold a slot: its World
+  // reclaims every lock call when the run ends, so the end-of-run drain asks
+  // for no slot and gives none back.
+  const lockItems = terminalDrain
+    ? []
+    : suspension.items.filter(
+        (item): item is LockInvocationQueueItem =>
+          item.type === 'lock' && !item.hasCreatedEvent
+      );
+  const lockReleaseItems = terminalDrain
+    ? []
+    : suspension.items.filter(
+        (item): item is LockReleaseInvocationQueueItem =>
+          item.type === 'lock_release'
+      );
+  const resolvedLockCorrelationIds: string[] = [];
 
   const hooksNeedingCreation = allHookItems.filter(
     (item) => !item.hasCreatedEvent
@@ -551,6 +589,112 @@ export async function handleSuspension({
     );
   }
 
+  const lockRefusal = (err: unknown, what: string): never => {
+    const message = err instanceof Error ? err.message : String(err);
+    // The call is checked before it is written, so this is a limit only the
+    // World knows, such as a run stamped below spec 11 (see `createLock`),
+    // or a request the World refused for good. Every replay writes the same
+    // request, so the run cannot go on.
+    const fatal = new FatalError(
+      /spec[ -]?(version )?11/i.test(message)
+        ? `${lockSpecVersionMessage(run.specVersion)} (The World refused it: ${message})`
+        : `experimental_lock() ${what} was refused by the World: ${message}`
+    );
+    fatal.cause = err;
+    throw fatal;
+  };
+
+  for (const queueItem of lockItems) {
+    ops.push(
+      (async () => {
+        try {
+          // The World asks the key's lock for a slot and commits what it
+          // decided in place of this request (see the lock events in
+          // `@workflow/world`). `creatorMessageId` makes this delivery's
+          // message the one that arms the call's backstop timer.
+          const result = await createGuarded(
+            {
+              eventType: 'lock_created',
+              specVersion: SPEC_VERSION_LOCKS,
+              correlationId: queueItem.correlationId,
+              eventData: {
+                key: queueItem.key,
+                concurrency: queueItem.concurrency,
+                leaseTtlMs: queueItem.leaseTtlMs,
+                ...(creatorMessageId !== undefined && { creatorMessageId }),
+                // The runtime arms the lock ticks this World names
+                // (`EventResult.lockTick`, through the delivery's writer).
+                ...(worldRunsLockTicks(world) && { lockTicks: true }),
+              },
+            },
+            { requestId }
+          );
+          const committed = result.event?.eventType;
+          if (committed === 'lock_acquired' || committed === 'lock_failed') {
+            resolvedLockCorrelationIds.push(queueItem.correlationId);
+          }
+        } catch (err) {
+          if (EntityConflictError.is(err)) {
+            runtimeLogger.info('Lock call already recorded, continuing', {
+              workflowRunId: runId,
+              correlationId: queueItem.correlationId,
+              message: err.message,
+            });
+          } else if (isWorldValidationFailure(err) || isLockRefusal(err)) {
+            lockRefusal(err, 'call');
+          } else {
+            throw err;
+          }
+        }
+      })()
+    );
+  }
+
+  for (const queueItem of lockReleaseItems) {
+    ops.push(
+      (async () => {
+        try {
+          await createGuarded(
+            {
+              eventType: 'lock_released',
+              specVersion: SPEC_VERSION_LOCKS,
+              correlationId: queueItem.correlationId,
+              eventData: {
+                fencingToken: queueItem.fencingToken,
+                ...(queueItem.acquiredSlot !== undefined && {
+                  acquiredSlot: queueItem.acquiredSlot,
+                }),
+              },
+            },
+            { requestId }
+          );
+          // Its own key: the call's acquire may have continued a pass already.
+          resolvedLockCorrelationIds.push(
+            `${queueItem.correlationId}#released`
+          );
+        } catch (err) {
+          if (EntityConflictError.is(err)) {
+            runtimeLogger.info('Lock release already recorded, continuing', {
+              workflowRunId: runId,
+              correlationId: queueItem.correlationId,
+              message: err.message,
+            });
+          } else if (await isReleaseAfterRunEnded(world, runId, err)) {
+            runtimeLogger.info(RELEASE_AFTER_RUN_ENDED_MESSAGE, {
+              workflowRunId: runId,
+              correlationId: queueItem.correlationId,
+              message: err instanceof Error ? err.message : String(err),
+            });
+          } else if (isWorldValidationFailure(err) || isLockRefusal(err)) {
+            lockRefusal(err, 'release');
+          } else {
+            throw err;
+          }
+        }
+      })()
+    );
+  }
+
   // Await the step_created / wait_created event creates before returning.
   // The caller (workflowEntrypoint) only enqueues the step-dispatch queue
   // messages AFTER handleSuspension resolves, and the queue handler acks
@@ -591,6 +735,7 @@ export async function handleSuspension({
     hookConflictCorrelationIds,
     awaitedHookCorrelationIds,
     resolvedRateCorrelationIds,
+    resolvedLockCorrelationIds,
     hookCreationMs,
     serializationBlockerCount: blockers.count,
     serializationBlockers: blockers.sample,

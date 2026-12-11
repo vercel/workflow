@@ -13,6 +13,7 @@ import {
 import {
   type AnyEventRequest,
   type CreateEventParams,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
 } from '@workflow/world';
 import { decode, encode } from 'cbor-x';
@@ -1095,5 +1096,22 @@ describe('capabilities', () => {
   it('declares that its batch decides rate events', () => {
     expect(createWorld().capabilities?.rateLimits).toBe(true);
     expect(createWorld().capabilities?.rateEventsInBatch).toBe(true);
+  });
+
+  it('declares concurrency locks and mints spec 11 runs by default', () => {
+    const previous = process.env.WORKFLOW_SPEC_VERSION;
+    delete process.env.WORKFLOW_SPEC_VERSION;
+    try {
+      const world = createWorld();
+      expect(world.capabilities?.locks).toBe(true);
+      expect(world.specVersion).toBe(SPEC_VERSION_LOCKS);
+    } finally {
+      if (previous !== undefined) process.env.WORKFLOW_SPEC_VERSION = previous;
+    }
+  });
+  it('declares lock ticks and implements them', () => {
+    const world = createWorld();
+    expect(world.capabilities?.lockTicks).toBe(true);
+    expect(typeof world.locks?.tick).toBe('function');
   });
 });

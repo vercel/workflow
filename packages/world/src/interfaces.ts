@@ -19,6 +19,7 @@ import type {
   RunCreatedEventRequest,
 } from './events.js';
 import type { GetHookParams, Hook, ListHooksParams } from './hooks.js';
+import type { WorldLocks } from './lock-ticks.js';
 import type { Queue } from './queue.js';
 import type {
   BulkCancelWorkflowRunsRequest,
@@ -928,6 +929,72 @@ export interface WorldCapabilities {
   rateEventsInBatch?: boolean;
 
   /**
+   * The World keeps concurrency locks for `experimental_lock()`, and so may
+   * mint runs at `SPEC_VERSION_LOCKS` (pass `{ locks: true }` to
+   * `mintedSpecVersion` with {@link rateLimits}, which then creates spec 11
+   * runs by default). It requires {@link inBandFence} and {@link rateLimits}.
+   *
+   * What a World that declares this does with the lock events (see
+   * `events.ts`; `decideLockAcquire`, `decideLockRelease` and
+   * `decideLockClose` in `@workflow/world` are the decisions, on one key's
+   * whole state):
+   *
+   * - **`lock_created`** (in-band only, on a run at spec 11 or later): ask
+   *   the key's lock for a slot, scoped to the project, then commit what it
+   *   decided IN PLACE of the request: `lock_acquired` with `fencingToken`,
+   *   `heldAt` and `leaseExpiresAt` when held now, `lock_created` with
+   *   `retryAt` when the call waits, `lock_failed` (`reason`) when the
+   *   waitlist is full (`waitlist_full`), the call asks for more concurrency
+   *   than the World accepts (`concurrency_too_high`, with
+   *   `maxConcurrency`; the SDK sets no maximum, so a World may), or the
+   *   call already ended. Touch no lock for a write
+   *   the fence or the run's state would refuse. A retry of the same call
+   *   converges on its own entry and takes no second slot.
+   * - **`lock_acquired`** (in-band only): `eventData.createdSlot` names the
+   *   call's `lock_created`. Ask again for the call: commit `lock_acquired`
+   *   once it holds, `lock_failed` if its entry ended, or refuse with
+   *   `TooEarlyError` (`retryAfter` in seconds) while it still waits. Refuse
+   *   with `EntityConflictError` a call already acquired.
+   * - **`lock_released`** (in-band only): release by `fencingToken`, and
+   *   commit `released` and `leaseExpired`. Refuse a token the call never
+   *   held. `eventData.acquiredSlot`, when sent, names the call's own
+   *   `lock_acquired` in the log, so a World that no longer tracks the call
+   *   can verify the release against that event.
+   * - **`lock_failed`** is never accepted from a client.
+   * - **Reclaim:** when a run ends, close every lock call it made, freeing
+   *   its slots and its places in queues.
+   *
+   * Every write that hands a slot to a waiting call returns the handoffs
+   * (`EventResult.lockHandoffs`), and the runtime wakes those runs.
+   */
+  locks?: boolean;
+
+  /**
+   * The World runs lock ticks for {@link locks} (see `lock-ticks.ts`), and
+   * implements {@link World.locks}. The runtime then marks each
+   * `lock_created` it writes with `lockTicks: true`, and the World may
+   * answer any lock write with `lockTick` (`EventResult.lockTick`, or
+   * `TooEarlyError.lockTick` on a claim that still waits): the tick that
+   * serves the key's queue, named while the deployment has calls waiting on
+   * it. A waiting call it answers without a `retryAt` has no timer of its
+   * own: the tick and handoff wakes are what wake it. The runtime arms every
+   * tick it is named before its delivery acknowledges, and fails the
+   * delivery when the arm fails, so it is retried. The
+   * runtime arms the tick on its deployment by sending a
+   * `LockTickPayload` to `getLockTickQueueName()` with `Queue.queue`, keyed
+   * by `lockTickMessageKeys` (the idempotency key in the options; a queue
+   * with concurrency keys should give every message of a tick
+   * `lockTickConcurrencyKey(id)`, so one delivery per tick runs at a time).
+   * The flow route runs each tick: it asks the World which waiting calls it
+   * owes a slot, wakes their runs, and re-arms the tick while the World
+   * names a next one.
+   *
+   * A World that never names a tick (or does not declare this) behaves as
+   * without it: every waiter keeps its own backstop timer.
+   */
+  lockTicks?: boolean;
+
+  /**
    * The World's `events.create` deduplicates concurrent `hook_received` writes
    * that carry the same `(runId, resumeId)`, collapsing them onto a single
    * committed event and returning the canonical one to every caller. Two
@@ -1266,6 +1333,12 @@ export interface World extends Queue, Streamer, Storage {
     | Record<string, string | null>
     | null
     | Promise<Record<string, string | null> | null>;
+
+  /**
+   * Lock ticks, for a World that declares
+   * {@link WorldCapabilities.lockTicks}. See {@link WorldLocks}.
+   */
+  locks?: WorldLocks;
 
   /**
    * Optional telemetry write namespace for non-critical observability signals.

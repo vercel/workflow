@@ -9,8 +9,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hydrateRunError } from '../serialization.js';
 import { guardDeploymentAffinity } from './deployment-guard.js';
 import { dispatchRunFailedHooks } from './lifecycle-hooks.js';
+import { publishLockHandoffWakes } from './lock-wake.js';
 
 vi.mock('./lifecycle-hooks.js', () => ({ dispatchRunFailedHooks: vi.fn() }));
+vi.mock('./lock-wake.js', () => ({ publishLockHandoffWakes: vi.fn() }));
 
 const run = {
   runId: 'wrun_test',
@@ -219,6 +221,46 @@ describe('guardDeploymentAffinity', () => {
     );
     // Carries the docs link built from the DEPLOYMENT_MISMATCH slug.
     expect((error as Error).message).toContain('/err/deployment-mismatch');
+  });
+
+  // The World reclaims the failed run's lock slots on the write, and has no
+  // queue to wake the waiters it handed them to.
+  it('wakes the runs its run_failed handed lock slots to', async () => {
+    const { world, eventsCreate } = createWorld('dpl_current');
+    const lockHandoffs = [
+      {
+        runId: 'wrun_waiter',
+        correlationId: 'lock_1',
+        fencingToken: 2,
+        workflowName: 'waiter',
+      },
+    ];
+    eventsCreate.mockResolvedValueOnce({ event: {}, lockHandoffs });
+    await expect(
+      guardDeploymentAffinity({
+        world,
+        run,
+        workflowName: 'wf',
+        namespace: 'app',
+      })
+    ).resolves.toMatchObject({ outcome: 'failed' });
+    // On the flow route's own queue namespace.
+    expect(publishLockHandoffWakes).toHaveBeenCalledExactlyOnceWith(
+      world,
+      run.runId,
+      lockHandoffs,
+      'app'
+    );
+  });
+
+  it("leaves the wakes to the delivery's writer when it writes run_failed", async () => {
+    const { world } = createWorld('dpl_current');
+    const writeEvent = vi.fn().mockResolvedValue({ event: {} });
+    await expect(
+      guardDeploymentAffinity({ world, run, workflowName: 'wf', writeEvent })
+    ).resolves.toMatchObject({ outcome: 'failed' });
+    expect(writeEvent).toHaveBeenCalledOnce();
+    expect(publishLockHandoffWakes).not.toHaveBeenCalled();
   });
 
   it('fails immediately when the World confirms the pinned deployment is unavailable', async () => {

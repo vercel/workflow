@@ -19,6 +19,7 @@
 import type { Span } from '@opentelemetry/api';
 import {
   EntityConflictError,
+  FatalError,
   MaxEventsExceededError,
   RunExpiredError,
   ThrottleError,
@@ -45,6 +46,7 @@ import {
   type SerializedData,
   SNAPSHOT_FORMAT_VERSION,
   type SnapshotMetadata,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT,
@@ -91,6 +93,8 @@ import {
   REPLAY_RESOLVE_DATA,
 } from '../helpers.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import { worldRunsLockTicks } from '../lock-tick.js';
+import { isLockRefusal } from '../lock-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
@@ -115,6 +119,7 @@ import {
 import {
   BASELINE_BUNDLE_FILENAME,
   type PendingHook,
+  type PendingLock,
   type PendingOperation,
   type PendingRate,
   type PendingStep,
@@ -228,6 +233,7 @@ import type {
   PreloadedQuickJSSnapshot,
   ProbedQuickJSSnapshot,
 } from './snapshot-tail.js';
+import { type LostLockSlot, lockLostAtRetry } from './step-delivery.js';
 
 export { quickjsWasiVersion };
 
@@ -249,6 +255,7 @@ import {
 import { runStepSingleFlight } from './step-single-flight.js';
 import { creationBatchBytes } from './step-wait-creation.js';
 import {
+  lockTimerAtMs,
   nearDueTimerIdempotencyKey,
   rearmsCoalescableTimer,
   sendNearDueTimerOnce,
@@ -275,6 +282,12 @@ function creationBatchItemError(item: {
       ? new RunExpiredError(message)
       : new WorkflowWorldError(message, { status: item.status });
 }
+
+/**
+ * How long a lock claim the World answered with a conflict (another delivery
+ * settled the call) waits before this delivery asks again, at least.
+ */
+const LOCK_CONFLICT_RETRY_MS = 60_000;
 
 /** A QuickJS pending step as the shared step message's spec. */
 function stepMessageSpecOf(
@@ -458,9 +471,13 @@ export async function runWorkflowWithQuickJS(
   // for that body before its terminal event, as on node:vm: the body settles
   // after it, before the delivery returns.
   const afterTerminal: InlineBodiesAfterTerminal = {};
+  // The delivery notes the lock handoffs of its writes (see
+  // `ownLockHandoffs`) by wrapping the writer's callback for its length.
+  const onLockHandoffs = params.writer?.onLockHandoffs;
   try {
     return await runQuickJSDelivery(params, afterTerminal);
   } finally {
+    if (params.writer) params.writer.onLockHandoffs = onLockHandoffs;
     await afterTerminal.drain;
   }
 }
@@ -743,8 +760,14 @@ async function runQuickJSDelivery(
     resumeAtMs: number,
     options: { nearDue?: boolean } = {}
   ): Promise<void> => {
+    // A waiting lock call with no retry time has no timer (see `timerOf`).
+    if (!Number.isFinite(resumeAtMs)) return;
     const nowMs = Date.now();
-    const attempt = nextWaitContinuationAttempt(correlationId);
+    // A lock call's timers are keyed by their point on its grid alone,
+    // which a timer delivery never picks again (`lockTimerAtMs`), so that
+    // every sender's timer is one message: no attempt, no near-due key.
+    const lock = correlationId.startsWith('lock_');
+    const attempt = lock ? 0 : nextWaitContinuationAttempt(correlationId);
     const timer = waitTimerMessage({
       correlationId,
       resumeAtMs,
@@ -769,12 +792,13 @@ async function runQuickJSDelivery(
         }
       );
     if (
-      options.nearDue ||
-      rearmsCoalescableTimer({
-        mayHoldCoalescedTimer: armsNearDueWaits,
-        intermediate: timer.waitContinuation.resumeAtMs !== undefined,
-        attempt,
-      })
+      !lock &&
+      (options.nearDue ||
+        rearmsCoalescableTimer({
+          mayHoldCoalescedTimer: armsNearDueWaits,
+          intermediate: timer.waitContinuation.resumeAtMs !== undefined,
+          attempt,
+        }))
     ) {
       const key = nearDueTimerIdempotencyKey({
         correlationId,
@@ -1304,13 +1328,15 @@ async function runQuickJSDelivery(
     preSnapshotEvents.size > 0
       ? [...preSnapshotEvents.values(), ...events]
       : events;
-  // As `openWaits` does: a sleep's first `wait_created`, and a rate limit
-  // call's newest `rate_created` (a call reserved again follows it).
+  // As `openWaits` does: a sleep's first `wait_created`, a rate limit
+  // call's newest `rate_created` (a call reserved again follows it), and a
+  // lock call's `lock_created`.
   waitChainEvent = (correlationId) => {
     let rate: Event | undefined;
     for (const event of waitLogEvents()) {
       if (event.correlationId !== correlationId) continue;
       if (event.eventType === 'wait_created') return event;
+      if (event.eventType === 'lock_created') return event;
       if (event.eventType === 'rate_created') rate = event;
     }
     return rate;
@@ -1370,6 +1396,9 @@ async function runQuickJSDelivery(
     // A rate limit call's events carry nothing encrypted: what the World
     // committed for a `rate_created` or `rate_acquired` settles the call.
     eventType.startsWith('rate_') ||
+    // Likewise a lock call's: what the World committed for a `lock_created`
+    // or `lock_acquired` settles the call, and a `lock_released` its release.
+    eventType.startsWith('lock_') ||
     (params.writer !== undefined &&
       (eventType === 'run_started' ||
         eventType.startsWith('step_') ||
@@ -1571,6 +1600,43 @@ async function runQuickJSDelivery(
   const rateSlotKey = (correlationId: string, createdSlot: number) =>
     `${correlationId}@${createdSlot}`;
   /**
+   * Waiting `experimental_lock()` calls this delivery asked for their slot,
+   * and the retry time the World answered with: each is asked once per
+   * delivery, whatever its backstop (a handoff from another run arrives as a
+   * plain wake of this run), then not again before that time. A call whose
+   * `lock_created` this delivery wrote heard its retry time from the write.
+   */
+  const lockNotBeforeMs = new Map<string, number>();
+  /**
+   * Waiting lock calls one of this run's own writes handed a slot to
+   * (`EventResult.lockHandoffs`): asked for at once, in this delivery.
+   */
+  const ownLockHandoffs = new Set<string>();
+  if (params.writer) {
+    const delivered = params.writer.onLockHandoffs;
+    params.writer.onLockHandoffs = (handoffs) => {
+      for (const handoff of handoffs) {
+        if (handoff.runId === runId) ownLockHandoffs.add(handoff.correlationId);
+      }
+      // The delivery's own callback wakes the other runs.
+      delivered?.(handoffs);
+    };
+  }
+  /**
+   * Lock calls whose `lock_acquired` this delivery wrote: settled by what
+   * the log brings back.
+   */
+  const claimedLocks = new Set<string>();
+  /** A lock claim found its call settled elsewhere: list the log again. */
+  let lockReloadDue = false;
+  /** Whether this delivery asks for a waiting lock call's slot now. */
+  const lockDue = (correlationId: string): boolean => {
+    if (claimedLocks.has(correlationId)) return false;
+    if (ownLockHandoffs.has(correlationId)) return true;
+    const notBefore = lockNotBeforeMs.get(correlationId);
+    return notBefore === undefined || notBefore <= Date.now();
+  };
+  /**
    * A pending op's timer, or undefined: an open `sleep()` this invocation
    * has not completed, or a rate limit call waiting for the slot its
    * `rate_created` recorded (see `PendingRate.resumeAt`).
@@ -1579,7 +1645,7 @@ async function runQuickJSDelivery(
     op: PendingOperation
   ):
     | {
-        kind: 'wait' | 'rate';
+        kind: 'wait' | 'rate' | 'lock';
         correlationId: string;
         resumeAtMs: number;
         createdSlot?: number;
@@ -1609,6 +1675,27 @@ async function runQuickJSDelivery(
         createdSlot: rate.createdSlot,
       };
     }
+    if (op.type === 'lock') {
+      // A lock call waiting in its key's queue: its timer is its backstop,
+      // or the retry time the World last answered this delivery with; a
+      // slot this run's own write handed it is due now. A call the World
+      // answered without a retry time has none (`Infinity`): a handoff's
+      // wake, or the World's lock tick, wakes it, and no timer is armed.
+      const lock = op as PendingLock;
+      if (lock.createdSlot === undefined) return undefined;
+      if (claimedLocks.has(lock.correlationId)) return undefined;
+      return {
+        kind: 'lock',
+        correlationId: lock.correlationId,
+        resumeAtMs: ownLockHandoffs.has(lock.correlationId)
+          ? Date.now()
+          : (lockNotBeforeMs.get(lock.correlationId) ??
+            (lock.retryAt !== undefined
+              ? new Date(lock.retryAt).getTime()
+              : Number.POSITIVE_INFINITY)),
+        createdSlot: lock.createdSlot,
+      };
+    }
     return undefined;
   };
   /**
@@ -1617,7 +1704,10 @@ async function runQuickJSDelivery(
    * and waits the rest in this process (`waitTimerDelaySeconds`). Never 0:
    * an elapsed one still gets a continuation.
    */
-  const timerSeconds = (kind: 'wait' | 'rate', resumeAtMs: number): number =>
+  const timerSeconds = (
+    kind: 'wait' | 'rate' | 'lock',
+    resumeAtMs: number
+  ): number =>
     Math.max(
       1,
       waitTimerDelaySeconds({
@@ -1680,6 +1770,82 @@ async function runQuickJSDelivery(
       }
     }
   };
+  /**
+   * Asks the World again for a waiting lock call's slot: `lock_acquired`
+   * naming its `lock_created`. The World commits `lock_acquired` once the
+   * call holds a slot (a handoff gave it one), `lock_failed` if it ended,
+   * or refuses with `TooEarlyError` while it still waits, carrying the next
+   * retry time: the call is not asked again in this delivery before it, and
+   * its timer is armed for it. What the World commits reaches the VM off
+   * the response. No in-process retry: a lock is handed over, not timed.
+   */
+  const acquireLockSlot = async (
+    correlationId: string,
+    createdSlot: number,
+    backstopMs: number,
+    /** The `lock_created`'s logged retry time: its timer grid's anchor. */
+    anchorMs: number
+  ): Promise<void> => {
+    ownLockHandoffs.delete(correlationId);
+    claimedLocks.add(correlationId);
+    try {
+      await createEvent({
+        eventType: 'lock_acquired',
+        specVersion: SPEC_VERSION_LOCKS,
+        correlationId,
+        eventData: {
+          createdSlot,
+          // The runtime arms the lock ticks this World names.
+          ...(worldRunsLockTicks(world) && { lockTicks: true }),
+        },
+      });
+    } catch (err) {
+      if (TooEarlyError.is(err)) {
+        claimedLocks.delete(correlationId);
+        if (err.retryAt === undefined && err.lockTick !== undefined) {
+          // Still waiting, with no retry time: the World's lock tick (armed
+          // from this answer by the writer) or a handoff's wake asks next.
+          // No timer, and not asked again in this delivery.
+          lockNotBeforeMs.set(correlationId, Number.POSITIVE_INFINITY);
+          return;
+        }
+        const retryAtMs =
+          err.retryAt?.getTime() ??
+          Date.now() + Math.max(1, err.retryAfter ?? 1) * 1000;
+        lockNotBeforeMs.set(correlationId, retryAtMs);
+        scheduledWaitContinuations.add(correlationId);
+        // On the call's own timer grid, so every delivery that asks arms
+        // the one timer the call already has (`lockTimerAtMs`).
+        const atMs = lockTimerAtMs({
+          anchorMs,
+          retryAtMs,
+          nowMs: Date.now(),
+        });
+        await queueWaitTimer(correlationId, timerSeconds('lock', atMs), atMs);
+        return;
+      }
+      claimedLocks.delete(correlationId);
+      if (EntityConflictError.is(err)) {
+        // Already claimed by another delivery, or settled: the log has it,
+        // so it is listed again. Not asked again soon, but its timer still
+        // goes out on exit, in case the log brings nothing.
+        lockNotBeforeMs.set(
+          correlationId,
+          Math.max(backstopMs, Date.now() + LOCK_CONFLICT_RETRY_MS)
+        );
+        lockReloadDue = true;
+        return;
+      }
+      if (isLockRefusal(err)) {
+        const fatal = new FatalError(
+          `experimental_lock() claim was refused by the World: ${err instanceof Error ? err.message : String(err)}`
+        );
+        fatal.cause = err;
+        throw fatal;
+      }
+      throw err;
+    }
+  };
 
   // Check for elapsed waits
   const now = Date.now();
@@ -1739,6 +1905,21 @@ async function runQuickJSDelivery(
     if (createdSlot === null) continue;
     dueRateAcquires.push(
       acquireRateSlot(wait.correlationId, createdSlot, wait.resumeAtMs)
+    );
+  }
+  // Waiting lock calls: each is asked for its slot once per delivery (a
+  // handoff from another run wakes this run with a plain message).
+  for (const wait of openWaits(events)) {
+    if (wait.kind !== 'lock' || !lockDue(wait.correlationId)) continue;
+    const createdSlot = eventIdToSlot(wait.event.eventId);
+    if (createdSlot === null) continue;
+    dueRateAcquires.push(
+      acquireLockSlot(
+        wait.correlationId,
+        createdSlot,
+        wait.resumeAtMs,
+        wait.resumeAtMs
+      )
     );
   }
   await Promise.all(dueRateAcquires);
@@ -3174,6 +3355,14 @@ async function runQuickJSDelivery(
     );
     return cachedFullLog;
   };
+  const lostLockOf = (stepId: string): { lostLock?: LostLockSlot } => {
+    const lostLock = lockLostAtRetry({
+      events: fullLog(),
+      stepId,
+      nowMs: Date.now(),
+    });
+    return lostLock ? { lostLock } : {};
+  };
   const logStepStates = (): Map<string, LogStepState> =>
     new Map(analyzeLogSteps(fullLog()).map((s) => [s.correlationId, s]));
   let loggedSteps: Map<string, LogStepState> | undefined;
@@ -3394,6 +3583,11 @@ async function runQuickJSDelivery(
           encryptionKey,
           runSpecVersion: workflowRun.specVersion,
           attempt: resume ? resume.starts + 1 : 1,
+          // A re-run under a lock slot whose lease passed is not run
+          // (`lockLostAtRetry`).
+          ...(resume && resume.starts > 0
+            ? lostLockOf(resume.correlationId)
+            : {}),
           ...(resume?.firstStartedAt
             ? { firstStartedAt: resume.firstStartedAt }
             : {}),
@@ -3546,7 +3740,7 @@ async function runQuickJSDelivery(
     let dueMs: number | undefined;
     for (const op of pendingOperations) {
       const timer = timerOf(op);
-      if (timer === undefined) continue;
+      if (timer === undefined || !Number.isFinite(timer.resumeAtMs)) continue;
       // A rate limit call's slot a moment later, so a World clock a few
       // milliseconds behind this one does not refuse it as too early.
       const at =
@@ -3632,7 +3826,8 @@ async function runQuickJSDelivery(
     }[] = [];
     for (const op of pendingOperations) {
       const timer = timerOf(op);
-      if (timer === undefined) continue;
+      // A waiting lock call with no retry time has no timer.
+      if (timer === undefined || !Number.isFinite(timer.resumeAtMs)) continue;
       timers.push({
         correlationId: timer.correlationId,
         resumeAtMs: timer.resumeAtMs,
@@ -3812,11 +4007,12 @@ async function runQuickJSDelivery(
         ]);
         clearTimeout(handle);
         stopWaitingForProgress();
-        const waitDue = pendingOperations.some(
-          (op) =>
-            op.type === 'wait' &&
-            !completedWaitIds2.has(op.correlationId) &&
-            new Date((op as PendingWait).resumeAt).getTime() <= Date.now()
+        const waitDue = pendingOperations.some((op) =>
+          op.type === 'lock'
+            ? timerOf(op) !== undefined && lockDue(op.correlationId)
+            : op.type === 'wait' &&
+              !completedWaitIds2.has(op.correlationId) &&
+              new Date((op as PendingWait).resumeAt).getTime() <= Date.now()
         );
         if (fedEventCount > fedBefore || waitDue) {
           wfdiag('linger', {
@@ -4286,6 +4482,12 @@ async function runQuickJSDelivery(
       ) {
         pendingRequeueSignal = true;
       }
+      // A lock call that has to wait just heard where it stands from its
+      // own `lock_created`, so it is not asked again before its retry time
+      // (unless a release of this run hands it a slot first).
+      for (const [cid, retryAtMs] of dispatched.waitingLockRetryAtMs) {
+        if (!lockNotBeforeMs.has(cid)) lockNotBeforeMs.set(cid, retryAtMs);
+      }
       // A finalized unserializable step has terminal events durably
       // written but no execution message anywhere: if the feed below
       // doesn't surface them (eventually-consistent listing) and the loop
@@ -4380,6 +4582,30 @@ async function runQuickJSDelivery(
           )
         );
       }
+      // Waiting lock calls this delivery has not asked for their slot yet,
+      // whose retry time came, or that this run's own write handed a slot.
+      for (const op of pendingOperations) {
+        const timer = timerOf(op);
+        if (
+          timer?.kind !== 'lock' ||
+          timer.createdSlot === undefined ||
+          !lockDue(timer.correlationId)
+        ) {
+          continue;
+        }
+        dueRateAcquires.push(
+          acquireLockSlot(
+            timer.correlationId,
+            timer.createdSlot,
+            timer.resumeAtMs,
+            // No anchor without a logged retry time (`lockTimerAtMs` then
+            // uses the answered one as it is).
+            (op as PendingLock).retryAt !== undefined
+              ? new Date((op as PendingLock).retryAt!).getTime()
+              : Number.NaN
+          )
+        );
+      }
       await Promise.all(dueRateAcquires);
 
       // 2. Cheap progress first: feed newly recorded events into the live
@@ -4397,10 +4623,12 @@ async function runQuickJSDelivery(
         // knows of (see `QuickJSLogView.behind`): a turn that wrote nothing,
         // or whose writes came back on their responses, has nothing to read.
         const queued = takeQueuedEvents();
+        const reloadForLock = queued.length === 0 && lockReloadDue;
+        lockReloadDue = false;
         const newEvents =
           queued.length > 0
             ? queued
-            : logView.behind
+            : logView.behind || reloadForLock
               ? await fetchUnseenEvents()
               : [];
         if (newEvents.length > 0) {
@@ -5556,6 +5784,9 @@ async function runQuickJSDelivery(
       seconds: number;
     }[] = [];
     let hasElapsedWait = false;
+    // Whether the run waits on a lock call: no delivery of such a run is a
+    // no-op (see `waitsOnLock` in consumed-position.ts).
+    let waitsOnLock = false;
     for (const op of pendingOperations) {
       if (op.type === 'rate') {
         // A rate limit call waiting for its slot: an elapsed one is
@@ -5569,6 +5800,24 @@ async function runQuickJSDelivery(
             correlationId: timer.correlationId,
             resumeAtMs: timer.resumeAtMs,
             seconds: timerSeconds('rate', timer.resumeAtMs),
+          });
+        }
+        continue;
+      }
+      if (op.type === 'lock') {
+        // A lock call waiting for a slot: one this delivery still owes a
+        // claim (a handoff its own write made, or its retry time came) is
+        // asked for by the next invocation's pass over the log.
+        const timer = timerOf(op);
+        if (timer === undefined) continue;
+        waitsOnLock = true;
+        if (lockDue(timer.correlationId)) {
+          hasElapsedWait = true;
+        } else {
+          exitSweep.push({
+            correlationId: timer.correlationId,
+            resumeAtMs: timer.resumeAtMs,
+            seconds: timerSeconds('lock', timer.resumeAtMs),
           });
         }
         continue;
@@ -5640,6 +5889,8 @@ async function runQuickJSDelivery(
       }
       let nextTimerAtMs: number | undefined;
       for (const wait of exitSweep) {
+        // A waiting lock call with no retry time has no timer (`Infinity`).
+        if (!Number.isFinite(wait.resumeAtMs)) continue;
         if (nextTimerAtMs === undefined || wait.resumeAtMs < nextTimerAtMs) {
           nextTimerAtMs = wait.resumeAtMs;
         }
@@ -5647,6 +5898,7 @@ async function runQuickJSDelivery(
       recordConsumedPosition(world, runId, {
         slot,
         ...(nextTimerAtMs !== undefined ? { nextTimerAtMs } : {}),
+        ...(waitsOnLock && { waitsOnLock: true as const }),
       });
     };
 

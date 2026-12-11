@@ -1,0 +1,290 @@
+---
+title: Concurrency Locks
+description: Use experimental_lock() to limit how many workflow runs work on a shared resource at once, such as one account or an upstream API.
+type: conceptual
+summary: Limit how many calls across all workflow runs work on a shared resource at once.
+prerequisites:
+  - /docs/foundations/workflows-and-steps
+related:
+  - /docs/api-reference/workflow/lock
+  - /docs/foundations/rate-limits
+  - /docs/errors/lock-waitlist-full
+  - /docs/errors/lock-concurrency-too-high
+  - /docs/errors/lock-failed
+  - /docs/errors/lock-lost
+  - /docs/foundations/cancellation
+---
+
+Concurrency locks limit how many of your workflows work on the same thing at once: one sync per account, or at most five jobs against an upstream that can't take more. Every run of your project shares the same lock, so a thousand runs started at once still take turns.
+
+<Callout type="warn">
+`experimental_lock()` is experimental and is available in `workflow` 5.11.0 and later.
+</Callout>
+
+## Run one call per account at a time
+
+Call [`experimental_lock()`](/docs/api-reference/workflow/lock) in a workflow with a key that names what must not run twice at once. The call resolves with a slot once the run holds the lock, and `await using` gives the slot back at the end of the block:
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+
+async function syncInvoices(accountId: string) {
+  "use step";
+  await fetch(`https://api.example.com/accounts/${accountId}/sync`, { method: "POST" });
+}
+
+async function syncPayments(accountId: string) {
+  "use step";
+  await fetch(`https://api.example.com/accounts/${accountId}/payments/sync`, { method: "POST" });
+}
+
+export async function syncAccount(accountId: string) {
+  "use workflow";
+  await using slot = await experimental_lock(`sync:${accountId}`); // [!code highlight]
+  await syncInvoices(accountId);
+  await syncPayments(accountId);
+}
+```
+
+Without options, a lock is a mutex: one call on the key holds it, and the next call waits until it is given back. Two syncs of the same account never overlap, while syncs of different accounts run side by side.
+
+## Limit how many calls an upstream sees at once
+
+Set `concurrency` to let up to that many calls hold the key at once. With `concurrency: 5`, at most five runs render a report against the warehouse at the same time, and the sixth waits for one of them to finish:
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+declare function renderReport(reportId: string): Promise<string>; // @setup
+
+export async function generateReport(reportId: string) {
+  "use workflow";
+  await using slot = await experimental_lock("warehouse", { concurrency: 5 }); // [!code highlight]
+  return await renderReport(reportId);
+}
+```
+
+## How a lock decides who goes next
+
+Each key has a number of slots, its `concurrency`, and a queue:
+
+- **A call with a free slot** holds it at once, and the workflow continues.
+- **A call without one** joins the key's queue and suspends the run, the same way [`sleep()`](/docs/api-reference/workflow/sleep) does, so waiting uses no compute. There is no deadline: it waits until a slot is handed to it.
+- **Calls wait first come, first served** across every run that uses the key, so no run can skip ahead of another.
+- **A slot that is given back** goes to the call at the head of the queue, and wakes its run at once.
+
+A key admits about 100,000 waiting calls. Past that, a call rejects at once with [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) instead of joining the queue.
+
+The SDK sets no maximum `concurrency`, but a World may. A call that asks for more than the World accepts rejects at once with [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high), and takes no place in the queue. The Vercel World accepts up to 256; the Local and Postgres Worlds set no maximum.
+
+Under very heavy concurrency on one key, the order is best effort: a call can now and then be served just before one that arrived a moment earlier.
+
+## Don't race a lock
+
+A call keeps its place in the queue even when the workflow stops waiting for it. In `await Promise.race([experimental_lock(key), sleep("30s")])`, the sleep can win while the call is still queued. The call then still gets its slot when its turn comes, and holds it until its lease runs out or its run ends, because nothing in the workflow has the slot to give back. So don't race `experimental_lock()` against a timeout or a hook to give up on waiting.
+
+If the workflow must move on without the slot, keep the call's promise, and give the slot back as soon as it is handed over:
+
+```typescript lineNumbers
+import { experimental_lock, sleep } from "workflow";
+declare function syncAccount(accountId: string): Promise<void>; // @setup
+declare function scheduleRetry(accountId: string): Promise<void>; // @setup
+
+export async function syncIfFree(accountId: string) {
+  "use workflow";
+  const acquiring = experimental_lock(`sync:${accountId}`);
+  const slot = await Promise.race([acquiring, sleep("30s").then(() => null)]);
+  if (slot === null) {
+    // Still queued: when the slot comes, give it straight back. // [!code highlight]
+    acquiring.then((late) => late.release()); // [!code highlight]
+    await scheduleRetry(accountId);
+    return "skipped";
+  }
+  await using held = slot;
+  await syncAccount(accountId);
+  return "synced";
+}
+```
+
+When the run ends, its waiting calls are removed from their queues, so a workflow that returns soon after giving up holds up nobody for long.
+
+## Give the slot back
+
+A slot is held until the workflow gives it back, its lease runs out, or its run ends. Give it back as soon as the protected work is done, so the next run doesn't wait longer than it needs to:
+
+- **`await using`** releases the slot when the block ends, including when it ends with an error. Use it when the slot covers a block of code.
+- **`slot.release()`** releases it where you call it. Use it when the slot must outlive a block, or to read whether the lease ran out first:
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+declare function importBatch(batchId: string): Promise<void>; // @setup
+declare function notifyOwner(batchId: string): Promise<void>; // @setup
+
+export async function importAndNotify(batchId: string) {
+  "use workflow";
+  const slot = await experimental_lock("importer");
+  try {
+    await importBatch(batchId);
+  } finally {
+    const { leaseExpired } = await slot.release(); // [!code highlight]
+    if (leaseExpired) console.warn("The import outlived its lease");
+  }
+  // Runs after the slot is given back, so the next import can start.
+  await notifyOwner(batchId);
+}
+```
+
+`release()` can be called more than once: every call after the first returns the first one's result.
+
+Take and release the lock in the workflow function, around the steps it protects. `experimental_lock()` can't be called inside a step. A slot stays held while the steps it covers run and retry, and while the workflow sleeps or waits on a hook, until its lease runs out.
+
+## Choose a lease
+
+The lease is the longest a slot can be held. When it runs out, the slot frees itself for the next waiting call even if the run that holds it is still working, so a run that stalls can't block the key for longer than that. The run then can't start anything more under the slot (see [When a lease runs out](#when-a-lease-runs-out)), and its `release()` reports `leaseExpired: true`.
+
+The default lease is 1 hour, and it can be from 1 minute to 1 day. Set it longer than the work it covers can take, including step retries and any sleeps in between:
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+declare function rebuildIndex(tenantId: string): Promise<void>; // @setup
+
+export async function reindex(tenantId: string) {
+  "use workflow";
+  await using slot = await experimental_lock(`index:${tenantId}`, { lease: "6h" }); // [!code highlight]
+  await rebuildIndex(tenantId);
+}
+```
+
+A lease can't be extended. `slot.leaseExpiresAt` is when the slot frees itself.
+
+## When a lease runs out
+
+A run whose lease ran out no longer has the lock: the slot may already be someone else's. The SDK lets the work that was already running finish, and stops anything new:
+
+- **Steps already running finish**, including every step started together with them, such as the steps of one `Promise.all()`.
+- **The next thing the workflow starts throws [`LockLostError`](/docs/errors/lock-lost)** instead of running: a step, a sleep, a hook or webhook (creating it or awaiting its next payload), or another lock or rate limit call. It is never started, and nothing is recorded for it.
+- **A step's retry doesn't run** if it would start after the lease ran out: the step fails with `LockLostError` instead.
+- **Releasing still works**, and reports `{ released: false, leaseExpired: true }`. Once released, the slot no longer counts, so the workflow can go on, for example to clean up. A run can also end while holding the slot: its end releases it.
+
+The decision is made on the workflow's own clock, which moves with the events in the run's log, so a replay of the run throws at the same point.
+
+Catch `LockLostError` to reconcile: the work done under the slot may have overlapped with the next holder's. Release the slot, then check the resource, using `error.fencingToken` to find what this holder wrote:
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+import { LockLostError } from "workflow/errors";
+declare function exportRows(tableId: string, fencingToken: number): Promise<void>; // @setup
+declare function markExported(tableId: string, fencingToken: number): Promise<void>; // @setup
+declare function discardExport(tableId: string, fencingToken: number): Promise<void>; // @setup
+
+export async function exportTable(tableId: string) {
+  "use workflow";
+  const slot = await experimental_lock(`export:${tableId}`, { lease: "30m" });
+  try {
+    await exportRows(tableId, slot.fencingToken);
+    await markExported(tableId, slot.fencingToken);
+    return "exported";
+  } catch (error) {
+    if (!LockLostError.is(error)) throw error;
+    // The export ran past its lease, and another run may hold the table now.
+    await slot.release();
+    await discardExport(tableId, error.fencingToken); // [!code highlight]
+    return "retry later";
+  } finally {
+    await slot.release();
+  }
+}
+```
+
+## Protect a resource with the fencing token
+
+A lock decides which runs hold a slot, but it can't stop work that is already running. Two holders can overlap:
+
+- **A holder whose lease ran out** may still have a step running when the next call takes its slot. The SDK stops it from starting more, but can't stop a step in flight.
+- **A run cancelled while a step runs** gives its slots back when the run ends, but the step can run on until it finishes.
+
+When the resource must never see two holders at once, pass `slot.fencingToken` to it and have it refuse a token lower than the last one it accepted. Tokens are unique per key and increase with each slot the key hands out, so a stale holder has a lower one than the holder after it. Under very heavy concurrency on one key, slots handed out close together can get their tokens in either order.
+
+A token is a large number: it is exact as a JavaScript `number`, but it doesn't fit a 32-bit integer, so the resource that stores it needs a 64-bit integer column, such as Postgres `bigint`:
+
+```sql
+ALTER TABLE accounts ADD COLUMN fencing_token bigint;
+```
+
+```typescript lineNumbers
+import { experimental_lock, FatalError } from "workflow";
+declare const db: { query(sql: string, params: unknown[]): Promise<{ rowCount: number }> }; // @setup
+
+async function writeBalance(accountId: string, balance: number, fencingToken: number) {
+  "use step";
+  const result = await db.query(
+    "UPDATE accounts SET balance = $1, fencing_token = $2 WHERE id = $3 AND COALESCE(fencing_token, 0) <= $2",
+    [balance, fencingToken, accountId]
+  );
+  if (result.rowCount === 0) {
+    throw new FatalError("A newer holder of the lock has written this account");
+  }
+}
+
+export async function updateBalance(accountId: string, balance: number) {
+  "use workflow";
+  await using slot = await experimental_lock(`account:${accountId}`);
+  await writeBalance(accountId, balance, slot.fencingToken); // [!code highlight]
+}
+```
+
+## When a run ends holding a slot
+
+When a run ends, whether it completes, fails or is [cancelled](/docs/foundations/cancellation), every lock call it made is released: its slots go to the next waiting calls, and its places in queues are removed. A run that forgets to give a slot back holds it only until it ends, and a cancelled run that was waiting never takes a slot.
+
+## How to choose a lock key
+
+A key names one thing whose concurrency you limit. Calls with the same key share it across every run and every workflow in the project. On Vercel each environment has its own: preview and production deployments never share a key's slots.
+
+- **One key per resource**: Build the key from an ID, such as `` `sync:${accountId}` ``, to limit each account separately.
+- **One key per upstream**: Use a fixed key, such as `"warehouse"`, for a limit that covers your whole account with the upstream.
+- **Keep keys free of personal data**: Keys are stored as-is in the run's event log.
+
+A key is 1 character to 512 bytes (UTF-8).
+
+## Use one setting per key
+
+Use the same `concurrency` everywhere you use a key. A key doesn't record a concurrency of its own: each call is admitted against the one it asks for, counting every call that holds the key. A call that asks for less waits, and holds up the calls queued behind it, until fewer calls hold the key than it allows. A call that asks for more can go ahead while the key is already fuller than the others allow.
+
+To change a key's concurrency, set it in one place, and expect calls at the old and new settings to share the key until runs on the old deployment finish. See [One key with different settings](/docs/api-reference/workflow/lock#one-key-with-different-settings).
+
+## Locks and rate limits
+
+A lock limits how many calls hold a key at once. A [rate limit](/docs/foundations/rate-limits) limits how often calls start. Pick the one that matches what the upstream enforces, or use both when it enforces both:
+
+| | `experimental_lock()` | `experimental_rateLimit()` |
+| --- | --- | --- |
+| Limits | Calls in progress at once | Calls started per period |
+| A call goes ahead | When a slot is free | At its slot in time |
+| Capacity comes back | When the slot is given back, its lease runs out, or its run ends | As time passes |
+| A waiting call | Waits until a slot is handed to it | Gives up after `maxWait` |
+
+## When to use a lock
+
+- **Use a lock** when work on the same resource must not overlap across runs, such as syncing one account, or when an upstream limits how many requests you have in flight.
+- **Use a [rate limit](/docs/foundations/rate-limits)** when the upstream limits how often you call it, such as requests per minute.
+- **Use a [start token](/docs/foundations/idempotency#run-idempotency)** when a second run for the same work should not start at all, rather than wait its turn.
+- **Bound `Promise.all()`** when only the calls inside one run need a limit. See [Batching](/cookbook/common-patterns/batching).
+
+## Errors
+
+A lock call or the work under it can throw four errors. The first three mean the call never held a slot, so nothing ran under it and it is safe to try again; `LockLostError` means it did, and the work needs reconciling:
+
+- [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full): the key already had about 100,000 calls waiting.
+- [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high): the call asked for more `concurrency` than the World accepts. Lower it: the same call fails the same way.
+- [`LockFailedError`](/docs/errors/lock-failed): the call ended before it held a slot, such as a slot handed to it that its run didn't claim in time, or for a reason the World gave that this version of the SDK doesn't know.
+- [`LockLostError`](/docs/errors/lock-lost): the run held the slot and its lease ran out. Thrown by the next step, sleep, hook or lock call, not by `experimental_lock()` itself.
+
+## Related documentation
+
+- [`experimental_lock()` API reference](/docs/api-reference/workflow/lock)
+- [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full)
+- [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high)
+- [`LockFailedError`](/docs/errors/lock-failed)
+- [`LockLostError`](/docs/errors/lock-lost)
+- [Rate Limits](/docs/foundations/rate-limits)
+- [Cancellation](/docs/foundations/cancellation)

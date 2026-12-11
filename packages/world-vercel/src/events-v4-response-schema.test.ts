@@ -8,6 +8,7 @@ import {
   createWorkflowRunEventV4,
   eventsApiVersion,
   getCreateEventResponseSchema,
+  VercelEventWireSchema,
 } from './events-v4.js';
 import { WORKFLOW_SERVER_URL_OVERRIDE } from './utils.js';
 
@@ -302,6 +303,227 @@ describe('v4 create-event response schemas', () => {
           path.length === 2 && path[0] === 'event' && path[1] === 'eventType'
       )
     );
+  });
+
+  it('reads a lock_failed of any reason, so the log stays readable', () => {
+    for (const reason of [
+      'waitlist_full',
+      'concurrency_too_high',
+      'reclaimed',
+      'some_future_reason',
+    ]) {
+      const event = VercelEventWireSchema.safeParse({
+        ...responseBody('lock_failed', {
+          key: 'k',
+          concurrency: 300,
+          leaseTtlMs: 3_600_000,
+          reason,
+          ...(reason === 'concurrency_too_high' && { maxConcurrency: 256 }),
+        }).event,
+        specVersion: 11,
+      });
+      expect(event.success, reason).toBe(true);
+      expect(event.data).toMatchObject({ eventData: { reason } });
+    }
+  });
+
+  it('accepts what a lock write commits in its place', async () => {
+    const call = { key: 'k', concurrency: 2, leaseTtlMs: 3_600_000 };
+    const held = {
+      fencingToken: 65,
+      heldAt: CREATED_AT,
+      leaseExpiresAt: CREATED_AT,
+    };
+    const acquired = responseBody('lock_acquired', { ...call, ...held });
+    const waiting = responseBody('lock_created', {
+      ...call,
+      retryAt: CREATED_AT,
+      creatorMessageId: 'msg_1',
+    });
+    const failed = responseBody('lock_failed', {
+      ...call,
+      reason: 'waitlist_full',
+    });
+    const tooHigh = responseBody('lock_failed', {
+      ...call,
+      reason: 'concurrency_too_high',
+      maxConcurrency: 256,
+    });
+    // A reason this SDK does not know yet still reads.
+    const unknown = responseBody('lock_failed', {
+      ...call,
+      reason: 'some_future_reason',
+    });
+
+    // A lock_created is answered with what the key's lock decided.
+    for (const body of [acquired, waiting, failed, tooHigh, unknown]) {
+      const result = await postEvent('lock_created', body);
+      expect(result.event.eventType).toBe(body.event.eventType);
+    }
+    expect((await postEvent('lock_created', tooHigh)).event).toMatchObject({
+      eventData: { reason: 'concurrency_too_high', maxConcurrency: 256 },
+    });
+    expect((await postEvent('lock_created', unknown)).event).toMatchObject({
+      eventData: { reason: 'some_future_reason' },
+    });
+    const created = await postEvent('lock_created', waiting);
+    expect(created.event).toMatchObject({
+      eventData: { ...call, retryAt: new Date(CREATED_AT) },
+    });
+
+    // A claim after a wait holds, or fails if the call's entry ended.
+    const claimed = responseBody('lock_acquired', {
+      createdSlot: 4,
+      ...call,
+      ...held,
+    });
+    const ended = responseBody('lock_failed', {
+      createdSlot: 4,
+      ...call,
+      reason: 'reclaimed',
+    });
+    for (const body of [claimed, ended]) {
+      const result = await postEvent('lock_acquired', body);
+      expect(result.event.eventType).toBe(body.event.eventType);
+    }
+    const result = await postEvent('lock_acquired', claimed);
+    expect(result.event).toMatchObject({
+      eventData: {
+        createdSlot: 4,
+        fencingToken: 65,
+        heldAt: new Date(CREATED_AT),
+        leaseExpiresAt: new Date(CREATED_AT),
+      },
+    });
+
+    const released = await postEvent(
+      'lock_released',
+      responseBody('lock_released', {
+        fencingToken: 65,
+        released: false,
+        leaseExpired: true,
+      })
+    );
+    expect(released.event).toMatchObject({
+      eventType: 'lock_released',
+      eventData: { fencingToken: 65, released: false, leaseExpired: true },
+    });
+
+    // Nothing else stands in for one: a lock_acquired never commits a new
+    // lock_created (a call still waiting is a 425), and a release commits
+    // only itself.
+    for (const [requested, body] of [
+      ['lock_acquired', waiting],
+      ['lock_released', failed],
+      ['lock_created', responseBody('rate_acquired', {})],
+    ] as const) {
+      await expect(postEvent(requested, body)).rejects.toSatisfy(
+        (error: unknown) =>
+          issuePaths(error).some(
+            (path) =>
+              path.length === 2 &&
+              path[0] === 'event' &&
+              path[1] === 'eventType'
+          )
+      );
+    }
+  });
+
+  it('surfaces the lock handoffs a write answers with', async () => {
+    const handoffs = [
+      {
+        runId: 'wrun_2',
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        fencingToken: 129,
+        deploymentId: 'dpl_2',
+        workflowName: 'w',
+      },
+      { runId: 'wrun_3', correlationId: 'lock_2', fencingToken: 193 },
+    ];
+    const released = await postEvent('lock_released', {
+      ...responseBody('lock_released', { fencingToken: 65, released: true }),
+      lockHandoffs: handoffs,
+    });
+    expect(released.lockHandoffs).toEqual(handoffs);
+
+    // A run's terminal write reclaims its calls inline, and answers with
+    // the slots that freed.
+    const completed = await postEvent('run_completed', {
+      ...responseBody('run_completed', { output: new Uint8Array([1]) }),
+      lockHandoffs: handoffs.slice(0, 1),
+    });
+    expect(completed.lockHandoffs).toEqual(handoffs.slice(0, 1));
+
+    // A malformed entry is dropped, not a failed (committed) write.
+    const lenient = await postEvent('lock_released', {
+      ...responseBody('lock_released', { fencingToken: 65, released: true }),
+      lockHandoffs: [{ runId: 'wrun_4' }, handoffs[1]],
+    });
+    expect(lenient.lockHandoffs).toEqual([handoffs[1]]);
+
+    // Absent when there are none.
+    const plain = await postEvent(
+      'lock_released',
+      responseBody('lock_released', { fencingToken: 65, released: true })
+    );
+    expect(plain.lockHandoffs).toBeUndefined();
+  });
+
+  it('surfaces the lock tick a waiting call is answered with', async () => {
+    const queued = responseBody('lock_created', {
+      key: 'k',
+      concurrency: 1,
+      leaseTtlMs: 60_000,
+      retryAt: new Date('2026-06-10T00:15:00.000Z'),
+    });
+    const lockTick = { id: 'lt:p1:3f:07', at: 1_781_049_605_000 };
+    const ticked = await postEvent('lock_created', { ...queued, lockTick });
+    expect(ticked.lockTick).toEqual(lockTick);
+
+    // A malformed tick is dropped, not a failed (committed) write: the
+    // waiter keeps its fallback timer.
+    for (const bad of [
+      { id: 'has space', at: 1 },
+      { id: 'lt:1', at: 'soon' },
+      { id: 'lt:1' },
+      'lt:1',
+    ]) {
+      const lenient = await postEvent('lock_created', {
+        ...queued,
+        lockTick: bad,
+      });
+      expect(lenient.lockTick).toBeUndefined();
+      expect(lenient.event.eventType).toBe('lock_created');
+    }
+
+    // An older World sends none.
+    const plain = await postEvent('lock_created', queued);
+    expect(plain.lockTick).toBeUndefined();
+  });
+
+  it('surfaces a lock tick on a waiting call answered without a retryAt, and on any lock answer', async () => {
+    const lockTick = { id: 'lt:p1:3f:07', at: 1_781_049_605_000 };
+    // Queued with no retry time: the tick alone wakes the call.
+    const untimed = await postEvent('lock_created', {
+      ...responseBody('lock_created', {
+        key: 'k',
+        concurrency: 1,
+        leaseTtlMs: 60_000,
+      }),
+      lockTick,
+    });
+    expect(untimed.lockTick).toEqual(lockTick);
+    expect(untimed.event.eventType).toBe('lock_created');
+    expect(
+      (untimed.event as { eventData: Record<string, unknown> }).eventData
+    ).not.toHaveProperty('retryAt');
+    // Held, or released, while this deployment still has calls waiting on
+    // the key: the answer names the tick too.
+    const released = await postEvent('lock_released', {
+      ...responseBody('lock_released', { fencingToken: 65, released: true }),
+      lockTick,
+    });
+    expect(released.lockTick).toEqual(lockTick);
   });
 });
 

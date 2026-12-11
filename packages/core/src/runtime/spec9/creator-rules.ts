@@ -315,7 +315,8 @@ export function ownedWaitChains(params: {
       events.find(
         (event) =>
           (event.eventType === 'wait_created' ||
-            event.eventType === 'rate_created') &&
+            event.eventType === 'rate_created' ||
+            event.eventType === 'lock_created') &&
           event.correlationId === correlationId
       )
     );
@@ -356,7 +357,10 @@ export function schedulesWaitTimer(params: {
   // then leave the call with no timer. Every delivery that sees one open
   // arms it instead: the hop's key depends only on the call and its slot,
   // so the queue keeps one timer however many send it.
-  if (wait.eventType === 'rate_created') return true;
+  // So is a lock call's backstop (`retryAt` on its committed `lock_created`).
+  if (wait.eventType === 'rate_created' || wait.eventType === 'lock_created') {
+    return true;
+  }
   const creator = waitCreatorMessageId(wait);
   return creator !== undefined && ownedChains.has(creator);
 }
@@ -419,11 +423,13 @@ export function waitTimersToArm<
   const out: W[] = [];
   for (const wait of waits) {
     if (wait.correlationId === timerFor) out.push(wait);
-    // A rate limit call is its own chain (see `schedulesWaitTimer`).
+    // A rate limit or lock call is its own chain (see `schedulesWaitTimer`).
     const chain =
       wait.event?.eventType === 'rate_created'
         ? `rate:${wait.correlationId}`
-        : (waitCreatorMessageId(wait.event) ?? messageId);
+        : wait.event?.eventType === 'lock_created'
+          ? `lock:${wait.correlationId}`
+          : (waitCreatorMessageId(wait.event) ?? messageId);
     const current = earliest.get(chain);
     if (!current || wait.resumeAtMs < current.resumeAtMs) {
       earliest.set(chain, wait);
@@ -445,6 +451,8 @@ export function waitCreatorMessageId(
   if (wait?.eventType === 'wait_created')
     return wait.eventData.creatorMessageId;
   if (wait?.eventType === 'rate_created')
+    return wait.eventData.creatorMessageId;
+  if (wait?.eventType === 'lock_created')
     return wait.eventData.creatorMessageId;
   return undefined;
 }

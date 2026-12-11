@@ -34,6 +34,7 @@ import { getWorkflowRunStreamId } from '../util.js';
 import { afterRunCancelled } from './after-terminal-write.js';
 import { awaitChildRunCompletion } from './child-run-completion.js';
 import { getWorldLazy } from './get-world-lazy.js';
+import { publishLockHandoffWakes } from './lock-wake.js';
 import { specVersionForRunWrite } from './run-spec-version.js';
 import {
   type CancelRunOptions,
@@ -386,12 +387,13 @@ export class Run<TResult> {
       }
       return;
     }
-    if (isSingleOrchestratorRun(run)) {
-      await world.events.create(this.runId, cancelled, { inBand: false });
-    } else {
-      await world.events.create(this.runId, cancelled);
-    }
+    const written = isSingleOrchestratorRun(run)
+      ? await world.events.create(this.runId, cancelled, { inBand: false })
+      : await world.events.create(this.runId, cancelled);
     await wakeRunAfterOutOfBandWrite(world, run);
+    // The World reclaimed the run's lock slots on this write: wake the runs
+    // it handed them to.
+    await publishLockHandoffWakes(world, this.runId, written?.lockHandoffs);
     await afterRunCancelled(world, run);
   }
 

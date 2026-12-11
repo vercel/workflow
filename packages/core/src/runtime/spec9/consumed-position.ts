@@ -30,6 +30,13 @@ export interface ConsumedPosition {
   /** Earliest `resumeAt` among the run's open waits, epoch ms. */
   nextTimerAtMs?: number;
   /**
+   * The run has a waiting `experimental_lock()` call. A slot another run
+   * hands it is the World's lock state, not an event in the run's log, and
+   * arrives as a plain wake, so no delivery of such a run is a no-op: each
+   * asks for the call's slot (see `lockDue` in `delivery.ts`).
+   */
+  waitsOnLock?: true;
+  /**
    * The run reached a terminal state in this process (see
    * {@link recordTerminalRun}): no later delivery has anything to do.
    */
@@ -82,8 +89,19 @@ export function isTerminalRun(world: World, runId: string): boolean {
   return positionsFor(world).get(runId)?.terminal === true;
 }
 
+/** Whether this process recorded a consumed position for the run. */
 export function hasConsumedPosition(world: World, runId: string): boolean {
   return positionsFor(world).has(runId);
+}
+
+/**
+ * Whether a read of the log tail could find a delivery of the run a no-op
+ * ({@link isNoopDelivery}): this process recorded a position for it, and the
+ * run waits on no lock, whose deliveries never are one.
+ */
+export function mayBeNoopDelivery(world: World, runId: string): boolean {
+  const recorded = positionsFor(world).get(runId);
+  return recorded !== undefined && recorded.waitsOnLock !== true;
 }
 
 export function forgetConsumedPosition(world: World, runId: string): void {
@@ -104,6 +122,7 @@ export function isNoopDelivery(params: {
   if (recorded?.terminal) return true;
   if (!recorded || params.tailSlot === undefined) return false;
   if (params.tailSlot !== recorded.slot) return false;
+  if (recorded.waitsOnLock) return false;
   return (
     recorded.nextTimerAtMs === undefined ||
     recorded.nextTimerAtMs > params.nowMs

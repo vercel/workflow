@@ -3,6 +3,7 @@ import {
   isTerminalRunEventType,
   QUEUE_MIN_STEP_REDELIVERY_SPAN_MS,
 } from '@workflow/world';
+import { stepCreationOf } from './log-state.js';
 
 /**
  * What a background step's queue handler does with one delivery of the step's
@@ -23,6 +24,17 @@ export type StepDeliveryDecision =
       attempt: number;
       reason: 'max-retries';
       lastStartedAt?: Date;
+    }
+  /**
+   * Write `step_failed` with a `LockLostError` for the lock slot `lock`
+   * names, then acknowledge: the attempt would start after that slot's lease
+   * passed (see {@link lockLostAtRetry}).
+   */
+  | {
+      action: 'fail';
+      attempt: number;
+      reason: 'lock-lost';
+      lock: LostLockSlot;
     }
   /**
    * Write `step_started` with this attempt, then run the body.
@@ -130,6 +142,7 @@ export function mayBePendingRetry(params: {
  * | a terminal event for the step | ack, no body |
  * | a terminal run event | ack, no body |
  * | the latest `step_retrying`'s `retryAfter` not reached | redeliver after the rest |
+ * | a retry, under a lock slot whose lease passed ({@link lockLostAtRetry}) | `step_failed` with `LockLostError`, ack |
  * | attempt above `maxRetries + 1` | `step_failed`, ack |
  * | otherwise | `step_started` with attempt = starts + 1, run the body |
  *
@@ -191,6 +204,10 @@ export function decideStepDelivery(params: {
   }
 
   const attempt = starts + 1;
+  const lostLock = lockLostAtRetry({ events, stepId, nowMs });
+  if (lostLock !== undefined) {
+    return { action: 'fail', attempt, reason: 'lock-lost', lock: lostLock };
+  }
   if (attempt > maxRetries + 1) {
     return lastStartedAt
       ? { action: 'fail', attempt, reason: 'max-retries', lastStartedAt }
@@ -199,6 +216,83 @@ export function decideStepDelivery(params: {
   return firstStartedAt
     ? { action: 'run', attempt, firstStartedAt }
     : { action: 'run', attempt };
+}
+
+/** A lock slot whose lease passed while the run still held it. */
+export interface LostLockSlot {
+  key: string;
+  fencingToken: number;
+  leaseExpiresAt: Date;
+}
+
+/**
+ * The lease rule for a step's retries. A step that was running when the
+ * lease of a lock slot ran out may finish, but an attempt that would start
+ * after it (a retry after a failure, or a re-run after an attempt that left
+ * no outcome) would run the step's protected code without the lock. So an
+ * attempt after the first is not run when the run held a slot at the step's
+ * creation, still holds it (no `lock_released` for it in the log), and the
+ * slot's lease has passed at `nowMs`: the step fails with a `LockLostError`
+ * instead, which the workflow sees where it awaits the step.
+ *
+ * The decision reads the clock of the process that would run the attempt,
+ * not the workflow's: what it decides is recorded as the step's
+ * `step_failed`, so every replay reads the same outcome. The first slot in
+ * acquisition order whose lease passed is named. Returns `undefined` when
+ * the attempt may run.
+ */
+export function lockLostAtRetry(params: {
+  events: readonly Event[];
+  stepId: string;
+  nowMs: number;
+}): LostLockSlot | undefined {
+  const { events, stepId, nowMs } = params;
+  /** Slots held now, by lock call id, in acquisition order. */
+  const held = new Map<string, LostLockSlot>();
+  /** Each lock call's key, from its `lock_created`. */
+  const keys = new Map<string, string>();
+  let heldAtCreation: string[] | undefined;
+  let starts = 0;
+  for (const event of events) {
+    switch (event.eventType) {
+      case 'lock_created':
+        if (typeof event.eventData?.key === 'string') {
+          keys.set(event.correlationId, event.eventData.key);
+        }
+        break;
+      case 'lock_acquired': {
+        const { key, fencingToken, leaseExpiresAt } = event.eventData ?? {};
+        if (typeof fencingToken !== 'number' || leaseExpiresAt === undefined) {
+          break;
+        }
+        held.set(event.correlationId, {
+          key: key ?? keys.get(event.correlationId) ?? '',
+          fencingToken,
+          leaseExpiresAt: new Date(leaseExpiresAt),
+        });
+        break;
+      }
+      case 'lock_released':
+        held.delete(event.correlationId);
+        break;
+      default:
+        break;
+    }
+    if (event.correlationId !== stepId) continue;
+    // The step's creation: its `step_created`, or the first `step_started`
+    // of a step created inline (which is also its first start).
+    if (heldAtCreation === undefined && stepCreationOf(event)) {
+      heldAtCreation = [...held.keys()];
+    }
+    if (event.eventType === 'step_started') starts++;
+  }
+  // The first attempt runs whenever it starts: it was scheduled before.
+  if (starts === 0 || heldAtCreation === undefined) return undefined;
+  for (const correlationId of heldAtCreation) {
+    const slot = held.get(correlationId);
+    if (slot !== undefined && +slot.leaseExpiresAt <= nowMs) return slot;
+  }
+  return undefined;
 }
 
 /**

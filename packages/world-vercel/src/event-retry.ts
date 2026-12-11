@@ -218,6 +218,13 @@ export const EVENT_RETRY_ELIGIBILITY = {
     retryable: true,
     reason: 'in-band fence → 412, or already-acquired guard → 409',
   },
+  // Lock calls are written in-band only, and an in-band write never takes
+  // the transient retry (`isEligibleForTransientRetry` refuses it before it
+  // reads this table): its orchestrator replays and writes again under the
+  // fence instead. Listed so the table stays exhaustive.
+  lock_created: { retryable: false, reason: 'in-band only' },
+  lock_acquired: { retryable: false, reason: 'in-band only' },
+  lock_released: { retryable: false, reason: 'in-band only' },
   // True idempotency via a correlationId constraint that reuses the eventId.
   attr_set: {
     retryable: true,
@@ -247,6 +254,13 @@ export const EVENT_RETRY_ELIGIBILITY = {
   },
   // Server-originated: committed in place of a rate_created past its deadline.
   rate_failed: {
+    retryable: false,
+    reason: 'server-originated; never POSTed by the SDK',
+  },
+  // Server-originated: committed in place of a lock_created (waitlist full,
+  // or concurrency above the World's maximum) or a lock_acquired whose call
+  // ended.
+  lock_failed: {
     retryable: false,
     reason: 'server-originated; never POSTed by the SDK',
   },

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   decideStepDelivery,
   firstDeliveryDecision,
+  lockLostAtRetry,
   mayBePendingRetry,
   pendingRetryDecision,
   STEP_DELIVERY_STALL_WINDOW_MS,
@@ -278,5 +279,127 @@ describe('mayBePendingRetry', () => {
     expect(
       mayBePendingRetry({ deliveryCount: 1, stepAttempt: undefined })
     ).toBe(false);
+  });
+});
+
+describe('lockLostAtRetry', () => {
+  const LEASE = NOW - 1;
+  /** A lock event for call `cid`. */
+  const lockEv = (
+    eventType: 'lock_created' | 'lock_acquired' | 'lock_released',
+    cid: string,
+    eventData: Record<string, unknown>
+  ): Event => {
+    const event = ev(eventType);
+    return {
+      ...event,
+      correlationId: cid,
+      eventData,
+    } as unknown as Event;
+  };
+  const acquired = (cid: string, key: string, token: number, at = LEASE) =>
+    lockEv('lock_acquired', cid, {
+      key,
+      fencingToken: token,
+      heldAt: new Date(0),
+      leaseExpiresAt: new Date(at),
+    });
+  const released = (cid: string, token: number) =>
+    lockEv('lock_released', cid, { fencingToken: token, released: false });
+
+  it('fails a retry under a slot held since the step was created, once its lease passed', () => {
+    const events = [
+      acquired('lock_1', 'k', 3),
+      ev('step_created'),
+      ev('step_started'),
+      ev('step_retrying', { retryAfter: new Date(0) }),
+    ];
+    expect(lockLostAtRetry({ events, stepId: STEP, nowMs: NOW })).toEqual({
+      key: 'k',
+      fencingToken: 3,
+      leaseExpiresAt: new Date(LEASE),
+    });
+    // The step message's decision takes it before anything else.
+    expect(
+      decideStepDelivery({ events, stepId: STEP, maxRetries: 3, nowMs: NOW })
+    ).toEqual({
+      action: 'fail',
+      attempt: 2,
+      reason: 'lock-lost',
+      lock: { key: 'k', fencingToken: 3, leaseExpiresAt: new Date(LEASE) },
+    });
+  });
+
+  it('lets the first attempt run, however late', () => {
+    const events = [acquired('lock_1', 'k', 3), ev('step_created')];
+    expect(
+      lockLostAtRetry({ events, stepId: STEP, nowMs: NOW })
+    ).toBeUndefined();
+  });
+
+  it('lets a retry run while the lease has not passed', () => {
+    const events = [
+      acquired('lock_1', 'k', 3, NOW + 1),
+      ev('step_created'),
+      ev('step_started'),
+    ];
+    expect(
+      lockLostAtRetry({ events, stepId: STEP, nowMs: NOW })
+    ).toBeUndefined();
+  });
+
+  it('never counts a released slot, or one acquired after the step was created', () => {
+    expect(
+      lockLostAtRetry({
+        events: [
+          acquired('lock_1', 'k', 3),
+          ev('step_created'),
+          ev('step_started'),
+          released('lock_1', 3),
+        ],
+        stepId: STEP,
+        nowMs: NOW,
+      })
+    ).toBeUndefined();
+    expect(
+      lockLostAtRetry({
+        events: [
+          ev('step_created'),
+          acquired('lock_1', 'k', 3),
+          ev('step_started'),
+        ],
+        stepId: STEP,
+        nowMs: NOW,
+      })
+    ).toBeUndefined();
+  });
+
+  it("reads an inline step's creation from its first start, and the key from a waiting call's lock_created", () => {
+    const events = [
+      lockEv('lock_created', 'lock_2', { key: 'waited', concurrency: 1 }),
+      lockEv('lock_acquired', 'lock_2', {
+        fencingToken: 9,
+        leaseExpiresAt: new Date(LEASE),
+      }),
+      ev('step_started', { inline: true }),
+    ];
+    expect(lockLostAtRetry({ events, stepId: STEP, nowMs: NOW })).toEqual({
+      key: 'waited',
+      fencingToken: 9,
+      leaseExpiresAt: new Date(LEASE),
+    });
+  });
+
+  it('names the first slot in acquisition order whose lease passed', () => {
+    const events = [
+      acquired('lock_1', 'long', 1, NOW + 60_000),
+      acquired('lock_2', 'short', 2),
+      acquired('lock_3', 'shorter', 3, LEASE - 10),
+      ev('step_created'),
+      ev('step_started'),
+    ];
+    expect(lockLostAtRetry({ events, stepId: STEP, nowMs: NOW })?.key).toBe(
+      'short'
+    );
   });
 });

@@ -324,7 +324,16 @@ describe.each([
 
   async function run(
     kind: 'hook' | 'background' | 'sleep',
-    options: { stamp?: boolean; replayOn?: 'node' | 'quickjs' } = {}
+    options: {
+      stamp?: boolean;
+      replayOn?: 'node' | 'quickjs';
+      /**
+       * Hold one outcome's write until the step after it starts, so a run
+       * that runs ahead is seen to on a host where the engine takes longer
+       * than {@link WRITE_MS} to get from an outcome to the next body.
+       */
+      awaitAhead?: boolean;
+    } = {}
   ) {
     const info = vi.spyOn(runtimeLogger, 'info');
     const error = vi.spyOn(console, 'error');
@@ -332,6 +341,7 @@ describe.each([
     // goes to another invocation.
     if (kind === 'background') vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', '1');
     let injected = false;
+    let heldForAhead = false;
     const { world, runId, start } = await setupOrchestratorRun(
       besideWorkflow,
       [kind, LOOP_LIMIT],
@@ -339,6 +349,17 @@ describe.each([
         async beforeCreate(data: { eventType: string }) {
           if (data.eventType !== 'step_completed') return;
           await new Promise((r) => setTimeout(r, WRITE_MS));
+          // Past the first outcome, which is not counted as run-ahead: a
+          // body after the one this write completes starts while it is in
+          // flight, or the wait gives up and the run is seen not to.
+          const committed = eventsOf(world, 'step_completed').length;
+          if (options.awaitAhead && !heldForAhead && committed >= 1) {
+            heldForAhead = true;
+            const deadline = Date.now() + AHEAD_WAIT_MS;
+            while (bodies.length < committed + 2 && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 5));
+            }
+          }
           if (injected || eventsOf(world, 'step_completed').length < 3) return;
           injected = true;
           if (kind === 'hook') await resumeInbox(world, runId, 'm1');
@@ -418,7 +439,10 @@ describe.each([
     'sleep',
   ] as const)('beside %s', (kind) => {
     it('runs ahead where the run was started with the option, and a replay agrees', async () => {
-      const { live, f, ahead } = await run(kind, { stamp: true });
+      const { live, f, ahead } = await run(kind, {
+        stamp: true,
+        awaitAhead: true,
+      });
       expect(live[1]).toEqual([EXPECTED[kind]]);
       expect(ahead).toBeGreaterThan(0);
       expect(f.marked).toBeGreaterThan(0);
@@ -494,7 +518,7 @@ describe.each([
 
   it('follows the environment of the process that runs a run with no stamp', async () => {
     vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
-    const { ahead, f } = await run('hook');
+    const { ahead, f } = await run('hook', { awaitAhead: true });
     expect(ahead).toBeGreaterThan(0);
     expect(f.marked).toBeGreaterThan(0);
   });
