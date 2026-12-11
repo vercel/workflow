@@ -35,6 +35,7 @@ import {
   type EventBatchResult,
   type EventResult,
   eventIdToSlot,
+  type HookResumeTiming,
   isSealedNoopEvent,
   ROOT_RUN_ID_ATTRIBUTE,
   type RunInput,
@@ -125,8 +126,17 @@ import {
 } from '../quickjs-snapshot-codec.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
+import {
+  type ResumeTtrTracking,
+  resumeTimingForMessage,
+} from '../resume-latency.js';
 import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
+import { runIdCreatedAt } from '../run-id-time.js';
 import { runBounded } from '../settle-all.js';
+import {
+  computeStepLatencyTracking,
+  type StepLatencyTracking,
+} from '../step-latency.js';
 import {
   getSnapshotThresholdForHandler,
   isSnapshotThresholdConfigured,
@@ -328,6 +338,8 @@ async function queueStepMessage(params: {
   /** `createdAt` of the step's `step_created`, carried on a first-attempt
    *  message as `stepCreatedAt` (see `stepCreatedAtField`). */
   stepCreatedAt?: Date;
+  /** Hook-resume TTR boundaries to carry on a dispatched step message. */
+  hookResumeTiming?: HookResumeTiming;
   /** Called once the message went out. */
   onSent?: (correlationId: string) => void;
   wfdiag: (checkpoint: string, fields: Record<string, unknown>) => void;
@@ -340,6 +352,7 @@ async function queueStepMessage(params: {
     namespace,
     nextTraceCarrier,
     stepInput,
+    hookResumeTiming,
     wfdiag,
   } = params;
   const traceCarrier = await nextTraceCarrier();
@@ -358,6 +371,7 @@ async function queueStepMessage(params: {
         }),
         traceCarrier,
         delaySeconds,
+        ...(hookResumeTiming ? { hookResumeTiming } : {}),
       })
   );
   params.onSent?.(step.correlationId);
@@ -583,6 +597,12 @@ async function runQuickJSDelivery(
      * and fell back to a full load, so this entrypoint does not probe again.
      */
     snapshotAlreadyProbed?: ProbedQuickJSSnapshot;
+    /** Whether the delivery's initial log contained nothing past run setup. */
+    invocationStartedClean?: boolean;
+    /** Epoch ms when `run_started` was received (or synthesized under turbo). */
+    runStartedReceivedAtMs?: number;
+    /** Hook-triggered TTR tracking threaded from `delivery.ts`. */
+    resumeTracking?: ResumeTtrTracking;
   },
   afterTerminal: InlineBodiesAfterTerminal
 ): Promise<{ timeoutSeconds?: number } | void> {
@@ -1662,6 +1682,17 @@ async function runQuickJSDelivery(
   let session: Awaited<ReturnType<typeof startQuickJSWorkflow>>;
   let vmRestoreAndReplayMs = 0;
   const vmRestoreStart = tick();
+  // Record the replay start boundary for hook-resume TTR and step-latency
+  // telemetry (TTFS/STSO/RSFS), mirroring `node:vm` in `delivery.ts`.
+  let resumeTracking = params.resumeTracking;
+  const initialReplayStartMs = Date.now();
+  if (resumeTracking) {
+    resumeTracking.replayStartedAtMs ??= initialReplayStartMs;
+  }
+  let lastTurnReplayMs = 0;
+  let retainedTurn = false;
+  let preStepBlockingMs = 0;
+
   try {
     session = await startQuickJSWorkflow({
       // Pass the STRIPPED bundle to the VM so the inline source map
@@ -1720,7 +1751,25 @@ async function runQuickJSDelivery(
     });
   }
   let result = session.result;
+  lastTurnReplayMs = Date.now() - initialReplayStartMs;
+  if (
+    resumeTracking &&
+    result.suspended?.pendingOperations.some((op) => op.type === 'step')
+  ) {
+    resumeTracking.nextStepEncounteredAtMs ??= Date.now();
+  }
   const snapshotRestoreMs = Math.round(snapshotLoadMs + vmRestoreAndReplayMs);
+
+  if (session.phases) {
+    parentSpan?.setAttributes({
+      ...Attribute.QuickJSWasmCompileMs(session.phases.wasmCompileMs),
+      ...Attribute.QuickJSBaseline(session.phases.baseline),
+      ...Attribute.QuickJSBaselineMs(session.phases.baselineMs),
+      ...Attribute.QuickJSVmBootMs(session.phases.vmBootMs),
+      ...Attribute.QuickJSReplayMs(session.phases.replayMs),
+      ...Attribute.QuickJSEventsReplayed(session.phases.eventsReplayed),
+    });
+  }
 
   if (existingSnapshot) {
     runtimeLogger.info('QuickJS runtime: restored VM snapshot', {
@@ -1810,11 +1859,15 @@ async function runQuickJSDelivery(
   const seenNoopIds = new Set<string>();
   // Events first seen after the initial log, for the repeated-step warning.
   const fedEvents: Event[] = [];
+  // Complete in-order event log seen by this invocation, for step latency
+  // eligibility (TTFS / STSO / RSFS). Unlike `fedEvents`, never drained.
+  const latencyLogEvents: Event[] = [...events];
   let collectFedEvents = false;
   const noteSeenEvent = (event: Event): void => {
     if (!event.eventId) return;
     if (collectFedEvents && !seenEventIds.has(event.eventId)) {
       fedEvents.push(event);
+      latencyLogEvents.push(event);
     }
     seenEventIds.add(event.eventId);
     if (isSealedNoopEvent(event)) seenNoopIds.add(event.eventId);
@@ -3040,9 +3093,18 @@ async function runQuickJSDelivery(
       optimistic?: boolean;
       ahead?: { started: CallerStart; input: SerializedData };
       runAhead?: RunAheadContext;
+      latencyTracking?: StepLatencyTracking;
+      resumeTracking?: ResumeTtrTracking;
     } = {}
   ): void => {
-    const { resume, optimistic = false, ahead, runAhead } = options;
+    const {
+      resume,
+      optimistic = false,
+      ahead,
+      runAhead,
+      latencyTracking,
+      resumeTracking: stepResumeTracking,
+    } = options;
     // A step this delivery started inline never runs inline again in it.
     executedStepIds.add(step.correlationId);
     inlineStepsExecuted++;
@@ -3158,6 +3220,8 @@ async function runQuickJSDelivery(
             : {}),
           input,
           ...(ahead ? { started: ahead.started } : {}),
+          ...(latencyTracking ? { latencyTracking } : {}),
+          ...(stepResumeTracking ? { resumeTracking: stepResumeTracking } : {}),
           // Not while a drain is due (see the node engine's).
           forceOptimisticStart:
             optimistic && !resume && params.writer?.drainDue !== true,
@@ -3802,6 +3866,13 @@ async function runQuickJSDelivery(
       const overflowCids = new Set(
         overflowSteps.map((step) => step.correlationId)
       );
+      const willRunInlineThisTurn =
+        inlineCandidates.length > 0 || resumedInline.length > 0;
+      let dispatchedTiming =
+        !willRunInlineThisTurn && overflowSteps.length > 0
+          ? resumeTimingForMessage(resumeTracking)
+          : undefined;
+      if (dispatchedTiming) resumeTracking = undefined;
       const sendOverflowStep = (
         step: PendingStep,
         createdEventId: string | undefined,
@@ -3809,6 +3880,8 @@ async function runQuickJSDelivery(
         input: Uint8Array | undefined
       ): Promise<void> => {
         queuedStepIds.add(step.correlationId);
+        const timing = dispatchedTiming;
+        dispatchedTiming = undefined;
         return queueStepMessage({
           world,
           workflowRun,
@@ -3818,6 +3891,7 @@ async function runQuickJSDelivery(
           onSent: params.onStepMessageSent,
           ...(createdEventId ? { stepCreatedEventId: createdEventId } : {}),
           ...(createdAt ? { stepCreatedAt: createdAt } : {}),
+          ...(timing ? { hookResumeTiming: timing } : {}),
           ...(input &&
           input.byteLength <= MAX_STEP_MESSAGE_INPUT_BYTES &&
           (workflowRun.specVersion ?? 0) >=
@@ -3874,6 +3948,12 @@ async function runQuickJSDelivery(
           })
         );
       }
+      const suspensionCreatedHooksThisTurn = opsToDispatch.some(
+        (op) => op.type === 'hook' && !op.hasCreatedEvent
+      );
+      const dispatchStartMs = suspensionCreatedHooksThisTurn
+        ? Date.now()
+        : undefined;
       const dispatched = await dispatchPendingOps({
         eventSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
         stampCreations: true,
@@ -3903,6 +3983,9 @@ async function runQuickJSDelivery(
         ...(creationBatches ? { creationBatches } : {}),
         wfdiag,
       });
+      if (dispatchStartMs !== undefined) {
+        preStepBlockingMs += Date.now() - dispatchStartMs;
+      }
       if (
         dispatched.createdAttributeEvent ||
         dispatched.createdGetConflictHook ||
@@ -4031,7 +4114,16 @@ async function runQuickJSDelivery(
           checkFedOrder(newEvents);
           eventsProcessedSinceSnapshot += newEvents.length;
           const clockReadsBefore = runAheadDepth > 0 ? session.clockReads() : 0;
+          const turnReplayStartMs = Date.now();
           result = await session.continueWithEvents(newEvents);
+          lastTurnReplayMs = Date.now() - turnReplayStartMs;
+          retainedTurn = true;
+          if (
+            resumeTracking &&
+            result.suspended?.pendingOperations.some((op) => op.type === 'step')
+          ) {
+            resumeTracking.nextStepEncounteredAtMs ??= Date.now();
+          }
           if (
             runAheadDepth > 0 &&
             session.clockReads() > clockReadsBefore &&
@@ -4165,8 +4257,42 @@ async function runQuickJSDelivery(
       }
       await armWaitTimers(sweep);
 
+      const batchResumeTracking = resumeTracking;
+      resumeTracking = undefined;
+      const batchLatencyTracking =
+        resumedInline.length > 0 || inlineCandidates.length > 0
+          ? computeStepLatencyTracking({
+              events: latencyLogEvents,
+              invocationStartedClean: params.invocationStartedClean === true,
+              runCreatedAtMs:
+                runIdCreatedAt(runId) ??
+                (turbo ? undefined : +workflowRun.createdAt),
+              runStartedReceivedAtMs: params.runStartedReceivedAtMs,
+              replayMs: lastTurnReplayMs,
+              preStepBlockingMs,
+              preStepBlockingBeforeAttrMs: undefined,
+              suspensionHasWaits: pendingOperations.some(
+                (op) => op.type === 'wait'
+              ),
+              suspensionCreatedHooks: suspensionCreatedHooksThisTurn,
+              turbo: turbo !== undefined,
+              retained: retainedTurn,
+            })
+          : undefined;
+      let isFirstInBatch = true;
       for (const { step, state } of resumedInline) {
-        launchInline(step, { resume: state, runAhead: boundaryRunAhead });
+        const first = isFirstInBatch;
+        isFirstInBatch = false;
+        launchInline(step, {
+          resume: state,
+          runAhead: boundaryRunAhead,
+          ...(first && batchLatencyTracking
+            ? { latencyTracking: batchLatencyTracking }
+            : {}),
+          ...(batchResumeTracking
+            ? { resumeTracking: batchResumeTracking }
+            : {}),
+        });
       }
       // Run-ahead: a boundary of only new inline steps sends their
       // creations ahead, as one batch, when the World takes them as one and
@@ -4212,6 +4338,8 @@ async function runQuickJSDelivery(
         }
       }
       for (const step of inlineCandidates) {
+        const first = isFirstInBatch;
+        isFirstInBatch = false;
         const started = aheadStarts?.get(step.correlationId);
         const input = aheadInputs?.get(step.correlationId);
         // A step whose creation run-ahead did not send starts as without
@@ -4222,6 +4350,12 @@ async function runQuickJSDelivery(
           runAhead: boundaryRunAhead,
           ...(started && input !== undefined
             ? { ahead: { started, input } }
+            : {}),
+          ...(first && batchLatencyTracking
+            ? { latencyTracking: batchLatencyTracking }
+            : {}),
+          ...(batchResumeTracking
+            ? { resumeTracking: batchResumeTracking }
             : {}),
         });
       }
