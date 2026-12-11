@@ -245,6 +245,12 @@ describe('the web UI reads run usage from the World', () => {
             },
           },
         });
+        // The cause is the message only: no stack, so no server paths.
+        const failure = result as { error: { cause?: string } };
+        expect(failure.error.cause).toBe(
+          "Couldn't load usage for this run right now. Try again."
+        );
+        expect(failure.error.cause).not.toMatch(/\n\s+at /);
         // What useRunUsage does with it: an error the page recognises.
         const { isUsageReadFailed, unwrapOrThrow } = await import(
           '../lib/client/workflow-errors'
