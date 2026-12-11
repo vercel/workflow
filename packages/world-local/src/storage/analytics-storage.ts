@@ -947,7 +947,8 @@ export function createAnalyticsStorage(
         );
         const sortOrder = params.pagination?.sortOrder ?? 'asc';
         const updated = dateSql('r.doc', '$.updatedAt');
-        const clauses: string[] = [];
+        // Text values only, as runs.list's attribute filter matches them.
+        const clauses: string[] = ["attr.type = 'text'"];
         const values: unknown[] = [];
         if (params.workflowName !== undefined) {
           clauses.push('r.workflow_name = ?');

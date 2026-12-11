@@ -401,6 +401,25 @@ describe('Local World analytics', () => {
   });
 
   describe('attributes', () => {
+    it('lists only text values, as the runs.list attribute filter matches them', async () => {
+      const runId = await newRun(storage, ORDER, { region: 'eu' });
+      // A value that isn't a string, written to the run record directly:
+      // nothing in the World writes one, but both listings must agree.
+      databaseFor(dataDir).run(
+        "UPDATE runs SET doc = json_set(doc, '$.attributes.count', 7, '$.attributes.empty', json('null')) WHERE run_id = ?",
+        runId
+      );
+      const keys = await storage.analytics.attributes.list();
+      expect(keys.data.map((row) => row.key)).toEqual(['region']);
+      expect(
+        (
+          await storage.analytics.runs.list({
+            attributes: { count: '7' },
+          })
+        ).data
+      ).toEqual([]);
+    });
+
     it('lists keys alphabetically with run counts and first/last seen', async () => {
       vi.useFakeTimers({ toFake: ['Date'] });
       at('2026-01-01T00:00:00.000Z');
