@@ -1416,6 +1416,75 @@ describe('workflow arguments', () => {
     expect(bodyStreamName).toMatch(/^strm_[0-9A-Z]{26}$/);
   });
 
+  // Nitro's `fast-response` polyfill replaces `globalThis.Response` with
+  // srvx's `FastResponse`, which extends the native class by prototype
+  // linking (`Object.setPrototypeOf`). `fetch()` still returns native
+  // responses, which don't carry the subclass's prototype.
+  describe('when globalThis.Response is replaced with a subclass', () => {
+    const NativeResponse = globalThis.Response;
+    function FastResponse(
+      this: unknown,
+      body?: BodyInit | null,
+      init?: ResponseInit
+    ) {
+      return Reflect.construct(NativeResponse, [body, init], FastResponse);
+    }
+    Object.setPrototypeOf(FastResponse, NativeResponse);
+    FastResponse.prototype = Object.create(NativeResponse.prototype, {
+      constructor: { value: FastResponse, writable: true, configurable: true },
+    });
+
+    afterEach(() => {
+      globalThis.Response = NativeResponse;
+    });
+
+    it('serializes a native Response returned from a step', async () => {
+      const response = new NativeResponse('{"id":1}', {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      });
+      globalThis.Response = FastResponse as unknown as typeof Response;
+      expect(response instanceof FastResponse).toBe(false);
+
+      const serialized = await dehydrateStepReturnValue(
+        response,
+        mockRunId,
+        noEncryptionKey,
+        []
+      );
+      const wire = new TextDecoder().decode(serialized as Uint8Array);
+      expect(wire).toContain('Response');
+
+      const hydrated = (await hydrateStepReturnValue(
+        serialized,
+        mockRunId,
+        noEncryptionKey
+      )) as Response;
+      expect(hydrated.status).toBe(201);
+      expect(hydrated.headers.get('content-type')).toBe('application/json');
+    });
+
+    it("still serializes the subclass's own instances", async () => {
+      globalThis.Response = FastResponse as unknown as typeof Response;
+      const response = new (FastResponse as unknown as typeof Response)('ok', {
+        status: 202,
+      });
+
+      const serialized = await dehydrateStepReturnValue(
+        response,
+        mockRunId,
+        noEncryptionKey,
+        []
+      );
+      const hydrated = (await hydrateStepReturnValue(
+        serialized,
+        mockRunId,
+        noEncryptionKey
+      )) as Response;
+      expect(hydrated.status).toBe(202);
+    });
+  });
+
   it('should work with URLSearchParams', async () => {
     const params = new URLSearchParams('a=1&b=2&a=3');
 
