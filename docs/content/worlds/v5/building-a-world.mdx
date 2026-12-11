@@ -397,7 +397,7 @@ interface Queue {
 
 Keep a message's full queue name from `queue()` to its delivery, including its prefix. A World that delivers by path should also have `createQueueHandler(prefix, ...)` refuse a message outside `prefix` (the Local World answers 400), so a misrouted message is retried rather than run by the wrong consumer.
 
-If your World re-enqueues active runs when it starts, send each run back to the queue namespace it recorded at creation, `executionContext.queueNamespace` (read it with `getRunQueueNamespace()` from `@workflow/world`), rather than to the starting process's own namespace. `reenqueueActiveRuns()` from `@workflow/world` does this. The Workflow SDK's `start()` records the namespace when one is set, and a library that creates its own runs records its own.
+If your World re-enqueues active runs when it starts, send each run back to the queue namespace it recorded at creation, `executionContext.queueNamespace` (read it with `getRunQueueNamespace()` from `@workflow/world`), rather than to the starting process's own namespace. `reenqueueActiveRuns()` from `@workflow/world` does this. Its `concurrency` option enqueues that many runs of each page at once (one at a time by default), and `pageSize` sets how many runs each `runs.list()` call reads; a World whose `queue()` makes a network round trip can use both to keep `start()` short when many runs are active. The Workflow SDK's `start()` records the namespace when one is set, and a library that creates its own runs records its own.
 
 ### Invocation delivery
 

@@ -246,4 +246,118 @@ describe('reenqueueActiveRuns', () => {
       })
     );
   });
+
+  describe('with concurrency', () => {
+    /** Pages of `size` runs each, `pages` in total, read by cursor. */
+    function pagedRuns(pages: number, size: number): Storage['runs'] {
+      return {
+        list: vi.fn(async ({ pagination }) => {
+          const index = pagination?.cursor ? Number(pagination.cursor) : 0;
+          return {
+            data: Array.from({ length: size }, (_, i) => ({
+              runId: `wrun_${index}_${i}`,
+              workflowName: 'wf',
+              status: 'running',
+            })),
+            hasMore: index + 1 < pages,
+            cursor: index + 1 < pages ? String(index + 1) : null,
+          };
+        }),
+      } as unknown as Storage['runs'];
+    }
+
+    it('enqueues every run of every page, at most `concurrency` at once', async () => {
+      const concurrency = 3;
+      let inFlight = 0;
+      let peak = 0;
+      const enqueued: string[] = [];
+      const enqueue = vi.fn<Queue['queue']>(async (_name, message) => {
+        inFlight++;
+        peak = Math.max(peak, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        inFlight--;
+        enqueued.push((message as { runId: string }).runId);
+        return { messageId: null };
+      });
+
+      await reenqueueActiveRuns(pagedRuns(3, 7), enqueue, 'test', undefined, {
+        concurrency,
+      });
+
+      expect(enqueued).toHaveLength(3 * 7);
+      expect(new Set(enqueued).size).toBe(3 * 7);
+      expect(peak).toBe(concurrency);
+    });
+
+    it('reads the next page only after the current page is enqueued', async () => {
+      const runs = pagedRuns(2, 4);
+      let pending = 0;
+      const pendingAtList: number[] = [];
+      vi.mocked(runs.list).mockImplementation((async (
+        params: Parameters<Storage['runs']['list']>[0]
+      ) => {
+        pendingAtList.push(pending);
+        return pagedRuns(2, 4).list(params);
+      }) as Storage['runs']['list']);
+      const enqueue = vi.fn<Queue['queue']>(async () => {
+        pending++;
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        pending--;
+        return { messageId: null };
+      });
+
+      await reenqueueActiveRuns(runs, enqueue, 'test', undefined, {
+        concurrency: 4,
+      });
+
+      expect(pendingAtList).toEqual([0, 0]);
+      expect(enqueue).toHaveBeenCalledTimes(8);
+    });
+
+    it('keeps enqueuing the rest of a page when one run fails', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const enqueued: string[] = [];
+      const enqueue = vi.fn<Queue['queue']>(async (_name, message) => {
+        const { runId } = message as { runId: string };
+        if (runId === 'wrun_0_1') throw new Error('nope');
+        enqueued.push(runId);
+        return { messageId: null };
+      });
+
+      await reenqueueActiveRuns(pagedRuns(1, 5), enqueue, 'test', undefined, {
+        concurrency: 2,
+      });
+
+      expect(enqueued.sort()).toEqual([
+        'wrun_0_0',
+        'wrun_0_2',
+        'wrun_0_3',
+        'wrun_0_4',
+      ]);
+      expect(
+        warnSpy.mock.calls.map((args) => args.join(' ')).join('\n')
+      ).toContain('Failed to re-enqueue run wrun_0_1');
+      warnSpy.mockRestore();
+    });
+
+    it('asks the storage for pages of `pageSize` runs', async () => {
+      const runs = createRuns();
+
+      await reenqueueActiveRuns(
+        runs,
+        vi.fn<Queue['queue']>(),
+        'test',
+        undefined,
+        {
+          pageSize: 100,
+        }
+      );
+
+      expect(runs.list).toHaveBeenCalledWith(
+        expect.objectContaining({
+          pagination: { cursor: undefined, limit: 100 },
+        })
+      );
+    });
+  });
 });
