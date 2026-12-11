@@ -4,31 +4,67 @@ import {
 } from '@vercel/cli-auth/credentials-store.js';
 import { OAuth } from '@vercel/cli-auth/oauth.js';
 import { getUserAgent } from '@vercel/cli-auth/user-agent.js';
+import { getGlobalPathConfig } from '@vercel/cli-config/paths';
 import { logger } from '../config/log.js';
 
 const VERCEL_ISSUER = new URL('https://vercel.com');
 const VERCEL_CLI_CLIENT_ID = 'cl_HYyOPBNtFMfHhaUn9L4QPfTZz6TP47bp';
-const CREDENTIALS_DIR = 'com.vercel.cli';
-
-const store = CredentialsStore(CREDENTIALS_DIR);
 
 /**
- * Reads the auth token, refreshing it via OAuth if expired.
+ * What to log about a failure to read the login: its code or name. The message
+ * of a JSON syntax error quotes the text around it, which here is a token.
+ */
+function describeError(error: unknown): string {
+  if (typeof error !== 'object' || error === null) return String(error);
+  const { code, name } = error as { code?: unknown; name?: unknown };
+  return String(code ?? name ?? 'unknown error');
+}
+
+/**
+ * The store the Vercel CLI keeps its login in: `auth.json` in its global
+ * directory, or the OS keyring when its `credStorage` setting (or
+ * `VERCEL_TOKEN_STORAGE`) says so.
+ *
+ * Opened on each call rather than at module scope: reading that setting
+ * throws on a `config.json` that doesn't parse or a storage it doesn't know,
+ * and this module is loaded by commands that never need a Vercel login. When
+ * it throws, `auth.json` is read, as it was before the setting existed.
+ */
+function openCredentialsStore() {
+  const vercelDir = getGlobalPathConfig();
+  try {
+    return CredentialsStore(vercelDir);
+  } catch (error) {
+    // This message names the setting and its value; it carries no credentials.
+    logger.debug(
+      `Could not read the Vercel CLI credential storage setting, reading auth.json: ${error instanceof Error ? error.message : String(error)}`
+    );
+    return CredentialsStore(vercelDir, { credStorage: 'file' });
+  }
+}
+
+/**
+ * Reads the Vercel CLI's auth token, refreshing it via OAuth if expired.
  *
  * Uses `@vercel/cli-auth` to:
- * 1. Read credentials from disk (`auth.json`)
+ * 1. Read the credentials the Vercel CLI saved (`auth.json` or the OS keyring)
  * 2. Check if the access token is expired
  * 3. If expired, use the refresh token to obtain a new access token
- * 4. Persist the updated credentials back to disk
+ * 4. Save the updated credentials back where they were read from
  *
  * Returns the valid access token, or `null` if credentials are
  * missing or the refresh fails.
  */
 export async function getAuthToken(): Promise<string | null> {
+  let store: ReturnType<typeof CredentialsStore>;
   let credentials: Credentials;
   try {
+    store = openCredentialsStore();
     credentials = store.get();
-  } catch {
+  } catch (error) {
+    logger.debug(
+      `Could not read the Vercel CLI credentials (${describeError(error)})`
+    );
     return null;
   }
   if (!credentials?.token) {
