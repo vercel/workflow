@@ -335,6 +335,52 @@ describe.each([
     expect(calls.upgrade_charge).toBe(1);
   });
 
+  it('cancels the new run when it could not be queued, so the upgrade can be repeated', async () => {
+    const oldRunId = await startRun(HOOK_V1, ['o5']);
+    const oldHook = await until(
+      () => firstOf(world, oldRunId, 'hook_created'),
+      'the hook'
+    );
+    const token = (oldHook.eventData as { token: string }).token;
+
+    deploy(HOOK_V2);
+    // Fail only the upgraded run's first message: cancelling the old run
+    // sends its own.
+    const queue = world.queue.bind(world);
+    let failedRunId: string | undefined;
+    const spy = vi
+      .spyOn(world, 'queue')
+      .mockImplementation(async (name, payload, opts) => {
+        const message = payload as { runId?: string; recovery?: boolean };
+        if (message.recovery && failedRunId === undefined) {
+          failedRunId = message.runId;
+          throw new Error('queue unavailable');
+        }
+        return queue(name, payload, opts);
+      });
+    await expect(
+      upgradeRun(world as unknown as World, oldRunId)
+    ).rejects.toThrow(/upgrading it again is safe: queue unavailable/);
+    spy.mockRestore();
+
+    if (!failedRunId) throw new Error('expected the upgrade to queue a run');
+    expect((await world.runs.get(failedRunId)).status).toBe('cancelled');
+
+    const newRunId = await upgradeRun(world as unknown as World, oldRunId);
+    const hook = await until(
+      () =>
+        world.hooks
+          .getByToken(token)
+          .then((h) => (h.runId === newRunId ? h : undefined))
+          .catch(() => undefined),
+      'the hook on the second new run'
+    );
+    expect(hook.runId).toBe(newRunId);
+    await resumeHook(token, { by: 'bob' });
+    expect(await new Run(newRunId).returnValue).toBe('ship:charge:o5:v2:bob');
+    expect(calls.upgrade_charge).toBe(1);
+  });
+
   it('refuses a run that already finished, writing nothing', async () => {
     const runId = await startRun(SLEEP_V1, ['o4', '1h']);
     await until(() => firstOf(world, runId, 'wait_created'), 'the sleep');

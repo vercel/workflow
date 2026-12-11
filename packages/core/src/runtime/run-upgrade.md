@@ -48,5 +48,6 @@ Timer (`wait:…`) and step dispatch idempotency keys are built from correlation
 - A parent run awaiting the upgraded run observes `run_cancelled` and is not re-pointed at the new run.
 - Webhook requests between the cancel and the seeded `hook_created` find no hook.
 - Streams written by the old run stay on it.
+- Nothing records that a cancelled run was already upgraded: upgrading it again starts a second continuation. Two concurrent upgrades of a run with an open hook end with one failing on `hook_conflict`; without hooks both continue.
 - Seed events are written one request at a time.
 - A World may bound how old an `occurredAt` it stores; a clamped timestamp changes the `Date.now()` values the new run replays.

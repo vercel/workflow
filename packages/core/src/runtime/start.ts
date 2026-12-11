@@ -1953,10 +1953,25 @@ export async function start<TArgs extends unknown[], TResult>(
         }
         try {
           await upgrade.seed({ runId, encryptionKey });
+          await world.queue(
+            queueName,
+            {
+              runId,
+              traceCarrier,
+              runSpecVersion: specVersion,
+              recovery: true,
+            } satisfies WorkflowInvokePayload,
+            {
+              deploymentId,
+              specVersion,
+              ...(opts.region !== undefined ? { region: opts.region } : {}),
+            }
+          );
         } catch (error) {
-          // Never queued, so nothing would ever run it; cancel it so it does
-          // not stay pending. Best effort: the seed's error is the one that
-          // matters.
+          // Not queued, so nothing would ever run it; cancel it so it does not
+          // stay pending holding the old run's hook tokens, which would make
+          // upgrading the old run again fail. Best effort: the original error
+          // is the one that matters.
           await world.events
             .create(
               runId,
@@ -1965,7 +1980,7 @@ export async function start<TArgs extends unknown[], TResult>(
                 specVersion,
                 eventData: {
                   cancelReason:
-                    'The run upgrade that created this run failed before it was queued.',
+                    'The run upgrade that created this run failed before the run was queued.',
                 },
               },
               { inBand: false }
@@ -1973,7 +1988,7 @@ export async function start<TArgs extends unknown[], TResult>(
             .then(() => afterRunCancelled(world, run))
             .catch((cancelError: unknown) => {
               runtimeLogger.warn(
-                'Failed to cancel a run whose upgrade seed failed',
+                'Failed to cancel a run whose upgrade failed before it was queued',
                 {
                   workflowRunId: runId,
                   error:
@@ -1985,20 +2000,6 @@ export async function start<TArgs extends unknown[], TResult>(
             });
           throw error;
         }
-        await world.queue(
-          queueName,
-          {
-            runId,
-            traceCarrier,
-            runSpecVersion: specVersion,
-            recovery: true,
-          } satisfies WorkflowInvokePayload,
-          {
-            deploymentId,
-            specVersion,
-            ...(opts.region !== undefined ? { region: opts.region } : {}),
-          }
-        );
         flushArgumentStreams();
         span?.setAttributes({
           ...Attribute.WorkflowRunId(runId),
