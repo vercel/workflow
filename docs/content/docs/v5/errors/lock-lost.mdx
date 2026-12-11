@@ -33,6 +33,8 @@ Lock "<key>": its lease expired at <time> while held. A step that was already ru
 
 A lease is a deadline for the slot, not a timeout on the work. The workflow ran longer under the slot than its `lease`, for example because a step took longer than expected, retried, or the workflow slept or waited on a hook while holding it.
 
+It also happens when the workflow stopped waiting for a lock call, for example because the call lost a `Promise.race()`, and never gave its slot back. The call still got its slot when its turn came, and the run held it until its lease ran out. See [Don't race a lock](/docs/foundations/concurrency-locks#dont-race-a-lock).
+
 Whether the lease has run out is decided on the workflow's clock, which moves with the events in the run's log, so a replay throws at the same point.
 
 ## How to fix it

@@ -78,8 +78,10 @@ export interface LockSlot {
  * A call keeps its place in the queue even when the workflow stops waiting
  * for it, so don't `Promise.race()` it against a timeout: the call still
  * takes its slot when its turn comes, and holds it until its lease runs out
- * or its run ends. To give up waiting, keep the promise and give the slot
- * back once it resolves:
+ * or its run ends. The run holds that slot like any other: once its lease
+ * runs out, the run's next step, sleep, hook, lock or rate limit call throws
+ * `LockLostError`, though the workflow never used the slot. To give up
+ * waiting, keep the promise and give the slot back once it resolves:
  *
  * ```ts
  * const acquiring = experimental_lock('exporter');
