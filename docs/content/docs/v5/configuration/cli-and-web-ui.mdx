@@ -192,12 +192,14 @@ per flag.
 - Default: the backend's own window
 - Bounds the listing to a window. `--since` opens the window and accepts a relative duration (`30m`, `12h`, `7d`, `2w`) or a timestamp. `--until` is optional and defaults to now, so `--until` on its own is rejected.
 - Requires a backend with the analytics read path, such as the Vercel and Local Worlds; ignored with a warning otherwise.
+- On the Local World, a run is in the window if it was created before the window ends and hadn't finished before it starts. A run that never finished, such as one left running when a dev server stopped, is therefore in every window. Narrow the listing with `--status`, or cancel runs you no longer need.
 
 ### `--withData` / `-d`
 
 - Command: `workflow inspect`
 - Default: disabled
 - Includes full input and output payloads in list views. Deprecated for list views — use `workflow inspect <resource> <id>` to read one item's payloads. Setting it also moves the read off the analytics path, which carries metadata only.
+- List views read the analytics path on the Vercel and Local Worlds, so `--json` lists carry an `errorCode` but not a failed run's or step's error, and events carry no `eventData`. To see them, use `workflow inspect run <id>` or `workflow inspect step <id> --runId <run-id>`, add `--withData`, or, on the Local World, set [`WORKFLOW_LOCAL_ANALYTICS=0`](/docs/configuration/worlds#analytics) to read every listing from storage as before.
 
 ### `--decrypt`
 
