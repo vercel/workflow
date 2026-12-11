@@ -175,4 +175,43 @@ describe('spec 9 QuickJS fan-out ordering', () => {
       'done:s3',
     ]);
   });
+
+  // A batch item's refusal is a string on the wire. The executor reads a
+  // throttle as a deferred replay and anything else as a failed delivery that
+  // the queue redelivers, so a refused inline start never fails the run.
+  it.each([
+    429, 503,
+  ])('redelivers a non-inert boundary whose batched inline start was refused with %i', async (status) => {
+    vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', '4');
+    let refused = false;
+    const { world, start } = await setupOrchestratorRun(
+      NON_INERT_INLINE_WORKFLOW,
+      [],
+      {
+        refuseBatched: (event) => {
+          if (refused || event.eventType !== 'step_started') return undefined;
+          refused = true;
+          return {
+            status: status as 409 | 503,
+            error: 'refused',
+            message: 'refused',
+          };
+        },
+      },
+      'quickjs'
+    );
+
+    await world.deliver(start).catch(() => {});
+    await new Promise((r) => setTimeout(r, 40));
+    await world.runUntilIdle();
+
+    expect(refused).toBe(true);
+    expect(eventsOf(world, 'run_failed')).toHaveLength(0);
+    expect(await runResult(world)).toEqual([
+      'done:s0',
+      'done:s1',
+      'done:s2',
+      'done:s3',
+    ]);
+  });
 });

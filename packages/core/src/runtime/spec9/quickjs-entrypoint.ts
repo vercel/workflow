@@ -230,6 +230,26 @@ import {
   waitTimerMessage,
 } from './wait-timer.js';
 
+/**
+ * The error a single write of a refused creation batch item's status throws
+ * (see `commitCreationBatches`): a `ThrottleError` for 429, a
+ * `RunExpiredError` for 410, else a `WorkflowWorldError` carrying the status.
+ * A batch item's `error` is only a string, which the step executor cannot map
+ * to a throttled or gone result and which run error classification reads as
+ * a user error.
+ */
+function creationBatchItemError(item: {
+  status: number;
+  message?: string;
+}): Error {
+  const message = `Creation batch item failed with ${item.status}: ${item.message}`;
+  return item.status === 429
+    ? new ThrottleError(message)
+    : item.status === 410
+      ? new RunExpiredError(message)
+      : new WorkflowWorldError(message, { status: item.status });
+}
+
 /** A QuickJS pending step as the shared step message's spec. */
 function stepMessageSpecOf(
   step: PendingStep,
@@ -3273,6 +3293,13 @@ async function runQuickJSDelivery(
     while (inFlightInline.size > 0) {
       await Promise.allSettled([...inFlightInline.values()]);
     }
+    // A fan-out's later creation batches and the step messages sent beside
+    // the inline bodies settle before the delivery ends, whichever way it
+    // ends, as on node:vm. Their failure is thrown by the normal exit
+    // (`drainCreationsInFlight`); a throwing exit keeps its own error.
+    while (creationsInFlight.size > 0) {
+      await Promise.allSettled([...creationsInFlight]);
+    }
     // Speculative writes settle before the delivery ends, whichever way it
     // ends.
     await settleRunAhead();
@@ -4529,11 +4556,14 @@ async function runQuickJSDelivery(
                 stepCreatedAt: Date;
                 stepInput?: Uint8Array;
               }[] = [];
+              let batchFailure: Error | undefined;
               chunk.items.forEach((member, index) => {
                 const item = written.results[index];
                 if (member.inline) {
                   if (item?.error !== undefined) {
-                    out.set(member.step.correlationId, { error: item.error });
+                    out.set(member.step.correlationId, {
+                      error: creationBatchItemError(item),
+                    });
                   } else {
                     committedStarts.add(member.step.correlationId);
                     out.set(member.step.correlationId, {
@@ -4558,18 +4588,12 @@ async function runQuickJSDelivery(
                       ? { stepInput: member.input }
                       : {}),
                   });
-                } else if (item && item.status !== 409) {
-                  const message = `Creation batch item failed with ${item.status}: ${item.message}`;
-                  throw item.status === 429
-                    ? new ThrottleError(message)
-                    : item.status === 410
-                      ? new RunExpiredError(message)
-                      : new WorkflowWorldError(message, {
-                          status: item.status,
-                        });
+                } else if (item && item.status !== 409 && !batchFailure) {
+                  batchFailure = creationBatchItemError(item);
                 }
               });
               sendBatchBackgroundSteps(bgToSend);
+              if (batchFailure) throw batchFailure;
               return out;
             }
           );
@@ -4632,7 +4656,9 @@ async function runQuickJSDelivery(
                   if (member.inline) {
                     inlineRemaining--;
                     if (item?.error !== undefined) {
-                      const rejected = Promise.reject(item.error);
+                      const rejected = Promise.reject(
+                        creationBatchItemError(item)
+                      );
                       rejected.catch(() => {});
                       batchedStartAfters?.set(
                         member.step.correlationId,
@@ -4661,15 +4687,7 @@ async function runQuickJSDelivery(
                         : {}),
                     });
                   } else if (item && item.status !== 409 && !chunkFailure) {
-                    const message = `Creation batch item failed with ${item.status}: ${item.message}`;
-                    chunkFailure =
-                      item.status === 429
-                        ? new ThrottleError(message)
-                        : item.status === 410
-                          ? new RunExpiredError(message)
-                          : new WorkflowWorldError(message, {
-                              status: item.status,
-                            });
+                    chunkFailure = creationBatchItemError(item);
                   }
                 });
                 sendBatchBackgroundSteps(bgToSend);
