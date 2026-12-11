@@ -37,6 +37,7 @@ import {
   type EventBatchResult,
   type EventResult,
   eventIdToSlot,
+  FIRST_EVENT_SLOT,
   type HookResumeTiming,
   isSealedNoopEvent,
   ROOT_RUN_ID_ATTRIBUTE,
@@ -134,7 +135,10 @@ import {
   type ResumeTtrTracking,
   resumeTimingForMessage,
 } from '../resume-latency.js';
-import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
+import {
+  maybeWarnRepeatedRetryExhaustion,
+  scanRetryExhaustions,
+} from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
 import { runBounded } from '../settle-all.js';
 import {
@@ -197,6 +201,13 @@ import {
   type StepMessageSpec,
   stepCreationOf,
 } from './log-state.js';
+import {
+  deleteParkedQuickJSSnapshot,
+  getParkedQuickJSCacheMaxEntryBytes,
+  getParkedQuickJSCacheMinEvents,
+  isParkedQuickJSCacheEnabled,
+  setParkedQuickJSSnapshot,
+} from './quickjs-parked-cache.js';
 import {
   getOrchestratorReadTimeoutMs,
   readWithDeadline,
@@ -973,16 +984,19 @@ async function runQuickJSDelivery(
   // An invalid policy value disables snapshotting with a warning rather
   // than failing every invocation (see getSnapshotThresholdForHandler).
   const snapshotsStorage = world.experimental_snapshots;
-  let snapshotThreshold = snapshotsStorage
-    ? getSnapshotThresholdForHandler(workflowRun, (message) =>
-        warnOnce(`snapshot-threshold:${message}`, () =>
-          runtimeLogger.warn(
-            'QuickJS runtime: invalid snapshot threshold, snapshotting disabled',
-            { workflowRunId: runId, message }
-          )
+  // The run's snapshot policy whatever the World stores: `0` (or an invalid
+  // value) also turns off the in-process parked snapshot cache.
+  const configuredSnapshotThreshold = getSnapshotThresholdForHandler(
+    workflowRun,
+    (message) =>
+      warnOnce(`snapshot-threshold:${message}`, () =>
+        runtimeLogger.warn(
+          'QuickJS runtime: invalid snapshot threshold, snapshotting disabled',
+          { workflowRunId: runId, message }
         )
       )
-    : 0;
+  );
+  let snapshotThreshold = snapshotsStorage ? configuredSnapshotThreshold : 0;
   // The configured policy, before the encryption gate below: terminal
   // cleanup keys on it, so snapshots saved while the gate was open are
   // still deleted after it closes.
@@ -1025,7 +1039,9 @@ async function runQuickJSDelivery(
   // whenever this is set, or the log has reached the threshold (see
   // scheduleSnapshotDelete).
   let snapshotStored =
-    preloadedSnapshot !== undefined || snapshotAlreadyProbed?.stored === true;
+    (preloadedSnapshot !== undefined &&
+      preloadedSnapshot.source !== 'parked') ||
+    snapshotAlreadyProbed?.stored === true;
   const snapshotLoadStart = tick();
   // A complete preloaded log shorter than the threshold, or this process
   // having just seen the run below it, means no snapshot can exist yet
@@ -1516,7 +1532,18 @@ async function runQuickJSDelivery(
     partial: existingSnapshot !== null,
     eventCount: () => restoredEventCount + workflowEventCount,
   });
-  maybeWarnRepeatedRetryExhaustion({ runId, workflowName, events });
+  // A heap restored from the parked cache carries the scan of the log
+  // before its tail; continued over every event fed to the VM, it is carried
+  // again by the heap this delivery parks.
+  let retryExhaustionScan = maybeWarnRepeatedRetryExhaustion({
+    runId,
+    workflowName,
+    events,
+    from:
+      preloadedSnapshot?.source === 'parked'
+        ? preloadedSnapshot.retryExhaustionScan
+        : undefined,
+  });
 
   parentSpan?.setAttributes({
     ...Attribute.QuickJSEventsPreloaded(usePreloaded),
@@ -1792,7 +1819,9 @@ async function runQuickJSDelivery(
     wfdiag('snapshot_restore_failed', { message: (err as Error)?.message });
     snapshotFallbackReason = 'restore_failed';
     // `snapshotStored` stays set: the unusable snapshot is still in
-    // storage, and the terminal paths must delete it.
+    // storage, and the terminal paths must delete it. Evict the parked copy
+    // these bytes came from, if any, so the next delivery doesn't retry it.
+    deleteParkedQuickJSSnapshot(world, runId, existingSnapshot.data);
     existingSnapshot = null;
     // The refetched log below is the WHOLE run — the pre-snapshot count
     // no longer describes anything not already in events/seenEventIds.
@@ -1849,7 +1878,9 @@ async function runQuickJSDelivery(
       tailLoaded: preloadedSnapshot !== undefined,
     });
   }
-  if (snapshotThreshold > 0) {
+  const restoredFromParked =
+    existingSnapshot !== null && preloadedSnapshot?.source === 'parked';
+  if (snapshotThreshold > 0 || restoredFromParked) {
     parentSpan?.setAttributes({
       ...Attribute.QuickJSSnapshotRestored(!!existingSnapshot),
       ...(existingSnapshot
@@ -1860,6 +1891,7 @@ async function runQuickJSDelivery(
             ...Attribute.QuickJSSnapshotTailLoad(
               preloadedSnapshot !== undefined
             ),
+            ...Attribute.QuickJSSnapshotParked(restoredFromParked),
           }
         : {}),
       ...(snapshotFallbackReason
@@ -1958,10 +1990,14 @@ async function runQuickJSDelivery(
     noteSeenEvent(e);
   }
   collectFedEvents = true;
-  // Events processed since the restored snapshot (or since run start when
-  // booting fresh) — compared against snapshotThreshold at suspension
-  // exit to decide whether to persist a new snapshot.
-  let eventsProcessedSinceSnapshot = events.length;
+  // Events processed since the last persisted snapshot (or since run start
+  // when booting fresh) — compared against snapshotThreshold at suspension
+  // exit to decide whether to persist a new snapshot. A heap restored from
+  // the parked cache carries the count it had not persisted yet; without it
+  // a run that keeps resuming from RAM would never reach the threshold.
+  let eventsProcessedSinceSnapshot =
+    events.length +
+    (restoredFromParked ? (preloadedSnapshot?.eventsSincePersisted ?? 0) : 0);
   // Step cids already executed inline by this invocation.
   const executedStepIds = new Set<string>();
   // Waits and attribute writes this invocation committed (see
@@ -2046,6 +2082,8 @@ async function runQuickJSDelivery(
         engineVersion: string;
       } & CapturedLogPosition)
     | undefined;
+  let capturedForStorage = false;
+  let capturedForParkedCache = false;
   // Set when an inline step's lazy claim came back `throttled`: the exit
   // defers a fresh orchestrator invocation by this many seconds (the longest
   // backoff in the batch) instead of handing the step to the queue.
@@ -3831,14 +3869,23 @@ async function runQuickJSDelivery(
       // since the last turn (the call before the VM started saw only the
       // initial log).
       if (fedEvents.length > 0) {
+        const fed = fedEvents.splice(0);
         maybeWarnRepeatedSteps({
           runId,
           workflowName,
-          events: fedEvents.splice(0),
+          events: fed,
           partial: true,
           eventCount: () =>
             restoredEventCount + seenEventIds.size - seenNoopIds.size,
         });
+        if (retryExhaustionScan) {
+          retryExhaustionScan = maybeWarnRepeatedRetryExhaustion({
+            runId,
+            workflowName,
+            events: fed,
+            from: retryExhaustionScan,
+          });
+        }
       }
       // Hand off before the function's deadline, as the node engine does: a
       // turn that begins past it starts nothing more, and the next delivery
@@ -4989,30 +5036,36 @@ async function runQuickJSDelivery(
     if (snapshotThreshold > 0 && result.suspended) {
       // Remember whether a snapshot can exist for this run yet, so the
       // next invocation in this process can skip a guaranteed-miss load.
+      // Only a storage-backed snapshot (not an in-process parked copy) proves
+      // a run has reached the storage threshold.
       noteSnapshotThresholdProgress(
         runId,
-        !existingSnapshot &&
+        preloadedSnapshot?.source !== 'storage' &&
+          (!existingSnapshot || restoredFromParked) &&
           restoredEventCount + seenEventIds.size < snapshotThreshold
       );
     }
-    // Capture the VM memory for persistence while the session is still
-    // alive. The (compress → encrypt → save) pipeline runs after the VM
-    // is disposed — only the byte capture needs the live session.
-    // The log position captured with it is the view's read cursor and the
-    // number of events it covers. Every event up to that cursor must
-    // already be in the heap: nothing may still be queued for delivery (an
-    // inline delta can move the cursor past events the VM hasn't been given
-    // yet), and the count must be known. The heap may hold events above the
-    // cursor (the live feed and a write's response deliver events without
-    // moving it), so the save first moves the position up to the heap (see
-    // `positionCoveringHeap`), unless the run's log can never hold a mark.
+    // Capture the VM memory for persistent storage and/or the in-process
+    // parked LRU cache while the session is still alive. Only the byte
+    // capture needs the live session; compression/encryption/upload run
+    // post-response via `safeWaitUntil`.
     const positionCursor = logView.logCursor;
     const positionCount = logView.eventsThroughCursor;
-    if (
+    const totalRunEvents = restoredEventCount + seenEventIds.size;
+    const shouldSaveToStorage =
       snapshotThreshold > 0 &&
+      eventsProcessedSinceSnapshot >= snapshotThreshold;
+    // `WORKFLOW_SNAPSHOT_THRESHOLD=0` turns off every VM snapshot restore,
+    // the in-process ones included.
+    const shouldParkInProcess =
+      configuredSnapshotThreshold > 0 &&
+      isParkedQuickJSCacheEnabled() &&
+      (shouldSaveToStorage ||
+        totalRunEvents >= getParkedQuickJSCacheMinEvents());
+    if (
+      (shouldSaveToStorage || shouldParkInProcess) &&
       result.suspended &&
       !runGone &&
-      eventsProcessedSinceSnapshot >= snapshotThreshold &&
       positionCursor !== null &&
       positionCount !== undefined &&
       logView.bufferedCount === 0 &&
@@ -5034,6 +5087,11 @@ async function runQuickJSDelivery(
           ),
           fedThroughSlot: logView.fedThroughSlot,
         };
+        capturedForStorage = shouldSaveToStorage;
+        capturedForParkedCache =
+          shouldParkInProcess &&
+          capturedSnapshot.data.byteLength <=
+            getParkedQuickJSCacheMaxEntryBytes();
         if (capturedSnapshot.data.byteLength > MAX_SNAPSHOT_PLAINTEXT_BYTES) {
           // A heap this large costs more to store/decompress than the
           // replay it saves — skip the save (full replay remains correct)
@@ -5050,6 +5108,8 @@ async function runQuickJSDelivery(
             }
           );
           capturedSnapshot = undefined;
+          capturedForStorage = false;
+          capturedForParkedCache = false;
         }
       } catch (err) {
         runtimeLogger.warn('QuickJS runtime: snapshot capture failed', {
@@ -5074,7 +5134,64 @@ async function runQuickJSDelivery(
     if (writer && runAheadDepth > 0) writer.onAccepted = previousOnAccepted;
   }
 
-  if (capturedSnapshot && snapshotsStorage) {
+  const buildSnapshotMetadata = (
+    snapshot: NonNullable<typeof capturedSnapshot>,
+    eventsCursor: string,
+    eventCount: number,
+    createdAt: Date
+  ): SnapshotMetadata => ({
+    eventsCursor,
+    createdAt,
+    eventCount,
+    rngDraws: snapshot.rngDraws,
+    lastUlid: snapshot.lastUlid,
+    serdeRootPtr: snapshot.serdeRootPtr,
+    clockMs: snapshot.clockMs,
+    engineVersion: snapshot.engineVersion,
+    formatVersion: SNAPSHOT_FORMAT_VERSION,
+  });
+
+  // Park in process memory synchronously whenever the captured cursor already
+  // covers every event in the heap (closing the post-response save window and
+  // accelerating warm resumes below `WORKFLOW_SNAPSHOT_THRESHOLD`). When the
+  // cursor lags the heap on a speculative-decisions run, prove the cursor off
+  // the response path via `positionCoveringHeap` before parking.
+  let parkedSynchronously = false;
+  // A heap this delivery also hands to persistent storage starts the count
+  // over; otherwise the next restore from RAM keeps counting from here.
+  const parkedEventsSincePersisted =
+    capturedForStorage && snapshotsStorage ? 0 : eventsProcessedSinceSnapshot;
+  // The events fed since the last turn are in the heap too.
+  const parkedRetryExhaustionScan =
+    capturedForParkedCache && retryExhaustionScan
+      ? scanRetryExhaustions(fedEvents, retryExhaustionScan)
+      : undefined;
+  if (capturedSnapshot && capturedForParkedCache) {
+    const cursorCoversHeapSync =
+      !capturedSnapshot.slotTracked ||
+      capturedSnapshot.neverMarked ||
+      capturedSnapshot.fedThroughSlot === undefined ||
+      capturedSnapshot.eventsThroughCursor ===
+        capturedSnapshot.fedThroughSlot - FIRST_EVENT_SLOT + 1;
+    if (cursorCoversHeapSync) {
+      const metadata = buildSnapshotMetadata(
+        capturedSnapshot,
+        capturedSnapshot.eventsCursor,
+        capturedSnapshot.eventsThroughCursor,
+        new Date()
+      );
+      setParkedQuickJSSnapshot(world, runId, {
+        data: capturedSnapshot.data,
+        metadata,
+        cachedAtMs: Date.now(),
+        eventsSincePersisted: parkedEventsSincePersisted,
+        retryExhaustionScan: parkedRetryExhaustionScan,
+      });
+      parkedSynchronously = true;
+    }
+  }
+
+  if (capturedSnapshot && capturedForStorage && snapshotsStorage) {
     // Persist: seal (frame with the restore-relevant metadata) →
     // compress (QuickJS heaps compress ~4x) → encrypt → save. Failures
     // are non-fatal — the run still makes progress via full replay; the
@@ -5084,6 +5201,7 @@ async function runQuickJSDelivery(
     // next step's pickup. (The capture above is skipped when the log
     // position isn't exact yet; the next qualifying suspension retries.)
     const snapshot = capturedSnapshot;
+    const alsoPark = capturedForParkedCache && !parkedSynchronously;
     const createdAt = new Date();
     snapshotStored = true;
     safeWaitUntil(
@@ -5103,17 +5221,21 @@ async function runQuickJSDelivery(
           });
           return;
         }
-        const metadata: SnapshotMetadata = {
-          eventsCursor: position.eventsCursor,
-          createdAt,
-          eventCount: position.eventCount,
-          rngDraws: snapshot.rngDraws,
-          lastUlid: snapshot.lastUlid,
-          serdeRootPtr: snapshot.serdeRootPtr,
-          clockMs: snapshot.clockMs,
-          engineVersion: snapshot.engineVersion,
-          formatVersion: SNAPSHOT_FORMAT_VERSION,
-        };
+        const metadata = buildSnapshotMetadata(
+          snapshot,
+          position.eventsCursor,
+          position.eventCount,
+          createdAt
+        );
+        if (alsoPark) {
+          setParkedQuickJSSnapshot(world, runId, {
+            data: snapshot.data,
+            metadata,
+            cachedAtMs: Date.now(),
+            eventsSincePersisted: parkedEventsSincePersisted,
+            retryExhaustionScan: parkedRetryExhaustionScan,
+          });
+        }
         const toStore = await sealSnapshot({
           runId,
           heap: snapshot.data,
@@ -5135,7 +5257,10 @@ async function runQuickJSDelivery(
           status === 'completed' ||
           status === 'failed' ||
           status === 'cancelled';
-        if (finished) await snapshotsStorage.delete(runId);
+        if (finished) {
+          deleteParkedQuickJSSnapshot(world, runId);
+          await snapshotsStorage.delete(runId);
+        }
         const saveMs = Math.round(tick() - t0);
         span?.setAttributes({
           ...Attribute.WorkflowRunId(runId),
@@ -5160,6 +5285,45 @@ async function runQuickJSDelivery(
         });
       }
     );
+  } else if (
+    capturedSnapshot &&
+    capturedForParkedCache &&
+    !parkedSynchronously
+  ) {
+    // Below the persistent-storage threshold, but the read cursor lagged the
+    // heap on a speculative-decisions run: prove the cursor off the response
+    // path before parking in RAM.
+    const snapshot = capturedSnapshot;
+    const createdAt = new Date();
+    safeWaitUntil(
+      (async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+        const position = await positionCoveringHeap(world, runId, snapshot);
+        if (!position) return;
+        const metadata = buildSnapshotMetadata(
+          snapshot,
+          position.eventsCursor,
+          position.eventCount,
+          createdAt
+        );
+        setParkedQuickJSSnapshot(world, runId, {
+          data: snapshot.data,
+          metadata,
+          cachedAtMs: Date.now(),
+          eventsSincePersisted: parkedEventsSincePersisted,
+          retryExhaustionScan: parkedRetryExhaustionScan,
+        });
+      })(),
+      (err) => {
+        runtimeLogger.debug(
+          'QuickJS runtime: parked snapshot position failed',
+          {
+            workflowRunId: runId,
+            message: (err as Error)?.message,
+          }
+        );
+      }
+    );
   }
 
   parentSpan?.setAttributes({
@@ -5177,6 +5341,7 @@ async function runQuickJSDelivery(
   // Runs that end with no invocation observing it (cancelled externally)
   // are left to the World: storage-side retention is the backstop there.
   const scheduleSnapshotDelete = (): void => {
+    deleteParkedQuickJSSnapshot(world, runId);
     forgetRunAtSnapshotThreshold(runId);
     runsBelowSnapshotThreshold.delete(runId);
     if (!snapshotsStorage) return;
