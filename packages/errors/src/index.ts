@@ -1064,26 +1064,41 @@ export class LockWaitlistFullError extends WorkflowError {
 }
 
 /**
- * Thrown by `experimental_lock()` when the call's place ended before it held a
- * slot: its lease ran out before the slot was claimed, or its run was
- * reclaimed. Rare; the call took no slot. A reason the SDK does not know is a
- * `LockFailedError` instead.
+ * Thrown into workflow code when a run held a slot of `experimental_lock()`
+ * and the slot's lease ran out while it was still held. The World frees an
+ * expired slot and may hand it to the next waiter at once, so the run no
+ * longer has the lock. A step that was already running when the lease ran
+ * out may finish, but nothing more runs under the slot: a new step, a step's
+ * retry, a sleep, a hook or webhook, or another lock call throws this
+ * instead. Releasing the slot still works.
+ *
+ * Catch it to reconcile: release the slot, and check the external resource
+ * the lock guarded, using `fencingToken` to tell this holder's writes from a
+ * later holder's.
  */
 export class LockLostError extends WorkflowError {
   key: string;
-  /** Why the call ended: `expired`, `reclaimed`, `released` or `withdrawn`. */
-  reason: string;
+  /** The fencing token of the slot whose lease ran out. */
+  fencingToken: number;
+  /** When the slot's lease ran out. */
+  leaseExpiresAt: Date;
+  /** Why the slot was lost: always `lease_expired`. */
+  reason: 'lease_expired';
 
-  constructor(key: string, reason: string) {
+  constructor(key: string, fencingToken: number, leaseExpiresAt: Date) {
+    const ms = +leaseExpiresAt;
     super(
-      `Lock ${JSON.stringify(key)} was lost before it was held (${reason})`,
+      `Lock ${JSON.stringify(key)}: its lease expired at ${Number.isNaN(ms) ? 'an unknown time' : new Date(ms).toISOString()} while held. A step that was already running could finish, but nothing more can run under it`,
       {
         slug: ERROR_SLUGS.LOCK_LOST,
       }
     );
     this.name = 'LockLostError';
     this.key = key;
-    this.reason = reason;
+    this.fencingToken = fencingToken;
+    // Kept as given, so a Date of the workflow's own realm stays one.
+    this.leaseExpiresAt = leaseExpiresAt;
+    this.reason = 'lease_expired';
   }
 
   static is(value: unknown): value is LockLostError {
@@ -1122,9 +1137,13 @@ export class LockConcurrencyTooHighError extends WorkflowError {
 }
 
 /**
- * Thrown by `experimental_lock()` when the World refused the call, or ended
- * it, for a reason this version of the SDK does not know. The call took no
- * slot. `reason` is the World's own.
+ * Thrown by `experimental_lock()` when the call ended without ever holding a
+ * slot, for any reason but a full waitlist (`LockWaitlistFullError`) or too
+ * high a concurrency (`LockConcurrencyTooHighError`): the World refused it,
+ * or its place ended before it held (`expired`: the slot handed to it was not
+ * claimed in time; `reclaimed`, `released`, `withdrawn`), or for a reason
+ * this version of the SDK does not know. The call took no slot, so nothing
+ * ran under it and it is safe to call again. `reason` is the World's own.
  */
 export class LockFailedError extends WorkflowError {
   key: string;
@@ -1132,12 +1151,9 @@ export class LockFailedError extends WorkflowError {
   reason: string;
 
   constructor(key: string, reason: string) {
-    super(
-      `Lock ${JSON.stringify(key)} failed: the World refused the call (${reason})`,
-      {
-        slug: ERROR_SLUGS.LOCK_FAILED,
-      }
-    );
+    super(`Lock ${JSON.stringify(key)} failed before it was held (${reason})`, {
+      slug: ERROR_SLUGS.LOCK_FAILED,
+    });
     this.name = 'LockFailedError';
     this.key = key;
     this.reason = reason;
