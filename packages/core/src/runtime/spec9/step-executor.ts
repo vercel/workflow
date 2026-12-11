@@ -664,7 +664,10 @@ export async function executeStep(
         ...(params.lastStartedAt
           ? { lastStartedAt: params.lastStartedAt }
           : {}),
-        encryptionKey: params.encryptionKey ?? (await getEncryptionKey()),
+        encryptionKey:
+          'encryptionKey' in params
+            ? params.encryptionKey
+            : await getEncryptionKey(),
         runSpecVersion: params.runSpecVersion,
       });
     }
@@ -872,7 +875,10 @@ export async function executeStep(
     params.beforeBody?.();
 
     try {
-      const encryptionKey = params.encryptionKey ?? (await getEncryptionKey());
+      const encryptionKey =
+        'encryptionKey' in params
+          ? params.encryptionKey
+          : await getEncryptionKey();
       let stateContext =
         params.stateContext ?? stateContextForData(params.input);
       const hydratedInput = await trace(
