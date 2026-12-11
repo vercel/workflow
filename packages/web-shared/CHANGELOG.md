@@ -1,5 +1,20 @@
 # @workflow/web-shared
 
+## 5.6.5
+
+### Patch Changes
+
+- Updated dependencies [[`6d320ca`](https://github.com/vercel/workflow/commit/6d320ca9bc90affc4ec0770c528e60ab230bae83)]:
+  - @workflow/core@5.10.1
+
+## 5.6.4
+
+### Patch Changes
+
+- Updated dependencies [[`e5afd16`](https://github.com/vercel/workflow/commit/e5afd166b2278e3168c54bed60e01a92b390739d), [`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d)]:
+  - @workflow/core@5.10.0
+  - @workflow/world@5.4.5
+
 ## 5.6.3
 
 ### Patch Changes

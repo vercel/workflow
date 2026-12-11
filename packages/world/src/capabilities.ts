@@ -31,6 +31,8 @@ export const WorldCapabilitiesSchema = z
     maxConcurrency: flag,
     experimental_queueHold: flag,
     inBandFence: flag,
+    consumedThrough: flag,
+    batchOutcomeBarrier: flag,
     rateLimits: flag,
     rateEventsInBatch: flag,
     hookResumeDedup: flag,

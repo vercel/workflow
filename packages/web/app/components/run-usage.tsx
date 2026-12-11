@@ -10,7 +10,10 @@ import {
   formatCount,
   formatDataPurgedNote,
   formatDataWrittenHeading,
+  formatDataWrittenUnavailableNote,
   formatLocalDataWrittenNote,
+  formatRetentionMonths,
+  formatStepStorageWrites,
   formatUsageBytes,
   formatUsageFooter,
   formatUsageShare,
@@ -19,11 +22,13 @@ import {
   type RunUsage,
   type RunUsageEntity,
   USAGE_DOCS_URL,
+  USAGE_LABELS,
   USAGE_ROW_TYPE_LABELS,
   type UsageRow,
   type UsageRowGroup,
   type UsageRowType,
   usageRows,
+  WORKFLOW_PRICING_DOCS_URL,
 } from '@workflow/world';
 import {
   AlertCircle,
@@ -40,10 +45,11 @@ import {
   useState,
 } from 'react';
 import { Link } from 'react-router';
+import { isUsageReadFailed } from '~/lib/client/workflow-errors';
 import { Skeleton } from './ui/skeleton';
 
 /** The Usage docs page's section on what a run's storage counts. */
-export const STORAGE_DOCS_URL = `${USAGE_DOCS_URL}#storage`;
+export const STORAGE_DOCS_URL = `${USAGE_DOCS_URL}#workflow-storage-writes`;
 
 /**
  * A link that opens in a new tab: the icon the header's Docs button uses,
@@ -225,7 +231,8 @@ export function usageVisible(
 const UNAVAILABLE = '—';
 
 /**
- * `Storage (local)` on a run that is not billed, `Storage` on one that is.
+ * `Workflow Storage Writes (local)` on a run that is not billed, `Workflow
+ * Storage Writes` on one that is.
  * Before the first read answers, the backend decides: only the Local World
  * shows the field then.
  */
@@ -234,11 +241,17 @@ export function dataWrittenLabel(
   isLocalBackend: boolean
 ): string {
   if (usage) return formatDataWrittenHeading(usage);
-  return isLocalBackend ? 'Storage (local)' : 'Storage';
+  return formatDataWrittenHeading({ billed: !isLocalBackend });
 }
 
+/**
+ * A failed read: the backend's own retry message when it couldn't read the
+ * run's usage this time, else what went wrong.
+ */
 const failedMessage = (error: Error) =>
-  `Failed to read this run’s usage: ${error.message}`;
+  isUsageReadFailed(error)
+    ? error.message
+    : `Failed to read this run’s usage: ${error.message}`;
 
 /**
  * A header figure: a link to the Usage page, or plain text on the Usage page
@@ -286,6 +299,37 @@ function HeaderFigure({
 }
 
 /**
+ * The header's Storage figure: the size, or a dash when the read has not
+ * answered, failed, or the backend does not know the run's size.
+ */
+function storageFigure(
+  usage: RunUsage | undefined,
+  label: string,
+  failedTooltip: string | undefined
+): { text: string; label: string; tooltip: string | undefined } {
+  if (!usage) {
+    return {
+      text: UNAVAILABLE,
+      label: `${label} unavailable, open usage`,
+      tooltip: failedTooltip,
+    };
+  }
+  if (!usage.dataWritten) {
+    return {
+      text: UNAVAILABLE,
+      label: `${label} unknown, open usage`,
+      tooltip: formatDataWrittenUnavailableNote(usage) ?? undefined,
+    };
+  }
+  const text = formatUsageBytes(usage.dataWritten.bytes);
+  return {
+    text,
+    label: `${text} ${label.toLowerCase()}, open usage`,
+    tooltip: undefined,
+  };
+}
+
+/**
  * The run header's Events and Storage figures, from the World's count
  * of the whole run (not the events this page has loaded). Both open the
  * run's Usage page. Until the first read answers they are placeholders; if
@@ -312,11 +356,13 @@ export function RunUsageHeaderStats({
   const to = runUsagePath(runId);
   const label = dataWrittenLabel(usage, isLocalBackend);
   const events = usage ? usage.events.toLocaleString('en-US') : UNAVAILABLE;
-  const bytes = usage ? formatUsageBytes(usage.dataWritten.bytes) : UNAVAILABLE;
+  const storage = storageFigure(usage, label, failedTooltip);
   return (
     <>
       <div className="flex flex-col gap-1">
-        <div className="text-xs text-muted-foreground">Events</div>
+        <div className="text-xs text-muted-foreground">
+          {USAGE_LABELS.events}
+        </div>
         {usage || failed ? (
           <HeaderFigure
             to={to}
@@ -324,7 +370,7 @@ export function RunUsageHeaderStats({
             label={
               usage
                 ? `${formatCount(usage.events, 'event', 'events')}, open usage`
-                : 'Events unavailable, open usage'
+                : `${USAGE_LABELS.events} unavailable, open usage`
             }
             tooltip={failedTooltip}
             testId="run-usage-events"
@@ -363,15 +409,11 @@ export function RunUsageHeaderStats({
           <HeaderFigure
             to={to}
             onUsagePage={onUsagePage}
-            label={
-              usage
-                ? `${bytes} ${label.toLowerCase()}, open usage`
-                : `${label} unavailable, open usage`
-            }
-            tooltip={failedTooltip}
+            label={storage.label}
+            tooltip={storage.tooltip}
             testId="run-usage-data-written"
           >
-            {bytes}
+            {storage.text}
           </HeaderFigure>
         ) : (
           <Skeleton className="w-[50px] h-[20px]" />
@@ -612,6 +654,11 @@ function UsageGroup({
                       {formatCount(child.calls, 'call', 'calls')}
                     </RowDetail>
                   )}
+                  {child.dataWritten !== undefined && (
+                    <RowDetail testId="run-usage-step-storage-writes">
+                      {formatStepStorageWrites(child.dataWritten)}
+                    </RowDetail>
+                  )}
                 </span>
                 <InlineRetryBadge retries={child.retries} />
               </td>
@@ -681,6 +728,21 @@ function UsageTable({ usage }: { usage: RunUsage }) {
 /** The run's storage, by entity, with the total. */
 function DataWrittenTable({ usage }: { usage: RunUsage }) {
   const purgedNote = formatDataPurgedNote(usage);
+  const dataWritten = usage.dataWritten;
+  if (!dataWritten) {
+    // The backend does not know this run's size: a note, not a table of zeros.
+    return (
+      <div className="space-y-3">
+        <p
+          className="text-copy-13 text-gray-900"
+          data-testid="run-usage-data-unavailable"
+        >
+          {formatDataWrittenUnavailableNote(usage)}
+        </p>
+        <DataRetained usage={usage} />
+      </div>
+    );
+  }
   return (
     <div className="space-y-3">
       <table className="w-full text-copy-13" data-testid="run-usage-data">
@@ -690,7 +752,7 @@ function DataWrittenTable({ usage }: { usage: RunUsage }) {
               className={cn(CELL, 'text-left font-medium')}
               data-testid="run-usage-data-heading"
             >
-              {formatDataWrittenHeading(usage)}
+              {formatDataWrittenHeading(usage, { short: true })}
             </th>
             <th className="py-2 text-right font-medium">Size</th>
           </tr>
@@ -698,7 +760,7 @@ function DataWrittenTable({ usage }: { usage: RunUsage }) {
         <tbody>
           {RUN_USAGE_ENTITIES.filter(
             // Like the CLI: only the entities that wrote something.
-            (entity) => usage.dataWritten.byEntity[entity] > 0
+            (entity) => dataWritten.byEntity[entity] > 0
           ).map((entity) => (
             <tr
               key={entity}
@@ -709,7 +771,7 @@ function DataWrittenTable({ usage }: { usage: RunUsage }) {
                 {ENTITY_LABELS[entity]}
               </td>
               <td className="py-2 text-right tabular-nums">
-                {formatUsageBytes(usage.dataWritten.byEntity[entity])}
+                {formatUsageBytes(dataWritten.byEntity[entity])}
               </td>
             </tr>
           ))}
@@ -719,7 +781,7 @@ function DataWrittenTable({ usage }: { usage: RunUsage }) {
               className="py-2 text-right tabular-nums"
               data-testid="run-usage-total"
             >
-              {formatUsageBytes(usage.dataWritten.bytes)}
+              {formatUsageBytes(dataWritten.bytes)}
             </td>
           </tr>
         </tbody>
@@ -732,17 +794,25 @@ function DataWrittenTable({ usage }: { usage: RunUsage }) {
           {purgedNote}
         </p>
       )}
-      {usage.dataRetained && (
-        <div data-testid="run-usage-retained">
-          <div className="text-label-12 text-gray-900">Data retained</div>
-          <div className="text-copy-14 text-gray-1000">
-            {formatUsageBytes(usage.dataRetained.byteMonths)}-months
-          </div>
-          <div className="text-copy-13 text-gray-900">
-            Storage × {usage.dataRetained.retentionMonths} month retention
-          </div>
-        </div>
-      )}
+      <DataRetained usage={usage} />
+    </div>
+  );
+}
+
+/** Workflow Storage Retention, when the backend reports it. */
+function DataRetained({ usage }: { usage: RunUsage }) {
+  if (!usage.dataRetained) return null;
+  return (
+    <div data-testid="run-usage-retained">
+      <div className="text-label-12 text-gray-900">
+        {USAGE_LABELS.storageRetention}
+      </div>
+      <div className="text-copy-14 text-gray-1000">
+        {formatUsageBytes(usage.dataRetained.byteMonths)}-months
+      </div>
+      <div className="text-copy-13 text-gray-900">
+        {formatRetentionMonths(usage.dataRetained.retentionMonths)}
+      </div>
     </div>
   );
 }
@@ -817,9 +887,10 @@ const FOOTER_LINK =
   'whitespace-nowrap rounded-sm py-1 text-blue-900 hover:underline focus-visible:outline-none focus-visible:shadow-[var(--ds-focus-ring)]';
 
 /**
- * One line under the tables: that the run isn't billed (usage is counted on
- * the Local World only), then the docs link, in the same paragraph so it
- * reads as part of it and wraps with it.
+ * One line under the tables: the shared footer (a local run isn't billed; a
+ * billed run's usage is not the final bill), then the docs link and, on a
+ * billed run, the pricing link, in the same paragraph so they read as part of
+ * it and wrap with it.
  */
 function UsageFooter({ usage }: { usage: RunUsage }) {
   return (
@@ -837,6 +908,18 @@ function UsageFooter({ usage }: { usage: RunUsage }) {
         <NewTabLink href={USAGE_DOCS_URL} className={FOOTER_LINK}>
           How usage is counted
         </NewTabLink>
+        {/* The rates for what a billed run's usage counts (the CLI links them too). */}
+        {usage.billed ? (
+          <>
+            {' '}
+            <NewTabLink
+              href={WORKFLOW_PRICING_DOCS_URL}
+              className={FOOTER_LINK}
+            >
+              Pricing
+            </NewTabLink>
+          </>
+        ) : null}
       </p>
     </footer>
   );
