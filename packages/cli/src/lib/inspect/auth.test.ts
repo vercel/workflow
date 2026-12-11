@@ -47,7 +47,7 @@ const SAVED_BY_VERCEL_CLI = {
   '// Docs':
     'https://vercel.com/docs/project-configuration#global-configuration/auth-json',
   userId: 'user_123',
-  cachedUser: { id: 'user_123', username: 'nish' },
+  cachedUser: { id: 'user_123', username: 'someone' },
 };
 
 describe('getAuthToken', () => {
@@ -65,11 +65,24 @@ describe('getAuthToken', () => {
     return JSON.parse(readFileSync(authFile, 'utf8'));
   }
 
+  /** Everything the last `getAuthToken()` logged, at any level. */
+  let logged = '';
+  /** What the last `getAuthToken()` logged as warnings, which users see. */
+  let warnings: string[] = [];
+
   /** `auth.ts` is loaded after the environment points at the temp directory. */
   async function getAuthToken(): Promise<string | null> {
     vi.resetModules();
+    const { logger } = await import('../config/log.js');
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const debug = vi.spyOn(logger, 'debug').mockImplementation(() => {});
     const auth = await import('./auth.js');
-    return auth.getAuthToken();
+    const token = await auth.getAuthToken();
+    warnings = warn.mock.calls.map((args) => args.join(' '));
+    logged = [...warn.mock.calls, ...debug.mock.calls]
+      .map((args) => args.map(String).join(' '))
+      .join('\n');
+    return token;
   }
 
   beforeEach(() => {
@@ -77,7 +90,14 @@ describe('getAuthToken', () => {
     vercelDir = join(dataHome, 'com.vercel.cli');
     mkdirSync(vercelDir);
     authFile = join(vercelDir, 'auth.json');
-    process.env = { ...originalEnv, XDG_DATA_HOME: dataHome };
+    // The home directory too: with no Vercel CLI directory, the lookup falls
+    // back to legacy ones under it.
+    process.env = {
+      ...originalEnv,
+      XDG_DATA_HOME: dataHome,
+      HOME: dataHome,
+      USERPROFILE: dataHome,
+    };
     delete process.env.VERCEL_TOKEN_STORAGE;
     delete process.env.VERCEL_TEST_KEYRING_UNAVAILABLE;
     keyring.clear();
@@ -239,6 +259,15 @@ describe('getAuthToken', () => {
   describe('without a usable login', () => {
     it('returns null when the Vercel CLI has never logged in', async () => {
       expect(await getAuthToken()).toBeNull();
+      expect(warnings).toEqual([]);
+    });
+
+    it('returns null and creates nothing when the Vercel CLI has never run', async () => {
+      rmSync(vercelDir, { recursive: true });
+
+      expect(await getAuthToken()).toBeNull();
+      expect(warnings).toEqual([]);
+      expect(existsSync(vercelDir)).toBe(false);
     });
 
     it('returns null when auth.json has no token', async () => {
@@ -247,16 +276,38 @@ describe('getAuthToken', () => {
       expect(await getAuthToken()).toBeNull();
     });
 
-    it('returns null when auth.json is not valid JSON', async () => {
-      writeFileSync(authFile, '{ "token": ');
+    it('returns null for a DPoP login, which the Vercel CLI saves apart from auth.json', async () => {
+      writeFileSync(
+        join(vercelDir, 'credentials.json'),
+        JSON.stringify({ token: 'dpop-bound-token' })
+      );
 
       expect(await getAuthToken()).toBeNull();
     });
 
-    it('returns null when auth.json has a field of the wrong type', async () => {
-      saveLogin({ token: 'valid-token', expiresAt: 'tomorrow' });
+    it('says auth.json is not valid JSON without quoting it', async () => {
+      writeFileSync(authFile, '{ "token": "secret-token-text');
 
       expect(await getAuthToken()).toBeNull();
+      expect(warnings).toEqual([
+        'Could not read the Vercel CLI login: it is not valid JSON',
+      ]);
+      expect(logged).not.toContain('secret-token-text');
+    });
+
+    it('names the field of auth.json it cannot read, without its value', async () => {
+      saveLogin({
+        token: 'secret-token-text',
+        expiresAt: 'tomorrow',
+        cachedUser: { id: 'user_123' },
+      });
+
+      expect(await getAuthToken()).toBeNull();
+      expect(warnings).toEqual([
+        'Could not read the Vercel CLI login: unexpected value for `cachedUser.username`, `expiresAt`',
+      ]);
+      expect(logged).not.toContain('secret-token-text');
+      expect(logged).not.toContain('tomorrow');
     });
   });
 
@@ -314,40 +365,126 @@ describe('getAuthToken', () => {
       });
     });
 
-    it('returns null when the keyring is unavailable', async () => {
+    it('says the keyring is unavailable when it is', async () => {
       process.env.VERCEL_TOKEN_STORAGE = 'keyring';
       saveLoginInKeyring({ token: 'keyring-token' });
       process.env.VERCEL_TEST_KEYRING_UNAVAILABLE = '1';
 
       expect(await getAuthToken()).toBeNull();
+      expect(warnings).toEqual([
+        'Could not read the Vercel CLI login: OS keyring support is unavailable. Set `credStorage` to `auto` or `file` to store credentials in auth.json instead.',
+      ]);
+    });
+
+    it('moves a login from auth.json into the keyring when that is the setting, as the Vercel CLI does', async () => {
+      process.env.VERCEL_TOKEN_STORAGE = 'keyring';
+      saveLogin({ token: 'file-token' });
+
+      expect(await getAuthToken()).toBe('file-token');
+      expect(existsSync(authFile)).toBe(false);
+      expect(keyring.size).toBe(1);
+    });
+
+    it('moves a login from the keyring into auth.json when the setting is file, as the Vercel CLI does', async () => {
+      saveLoginInKeyring({ token: 'keyring-token' });
+
+      expect(await getAuthToken()).toBe('keyring-token');
+      expect(savedLogin()).toEqual({ token: 'keyring-token' });
+      expect(keyring.size).toBe(0);
+    });
+
+    it('with the auto setting, reads auth.json and saves a refreshed token to the keyring', async () => {
+      process.env.VERCEL_TOKEN_STORAGE = 'auto';
+      saveLogin({
+        token: 'expired-token',
+        refreshToken: 'old-refresh-token',
+        expiresAt: nowInSeconds() - 60,
+      });
+      refreshToken.mockResolvedValue({
+        access_token: 'new-token',
+        expires_in: 3600,
+      });
+
+      expect(await getAuthToken()).toBe('new-token');
+      expect(existsSync(authFile)).toBe(false);
+      expect(
+        CredentialsStore(vercelDir, { credStorage: 'keyring' }).get()
+      ).toMatchObject({ token: 'new-token' });
     });
   });
 
   describe('with a storage setting it cannot use', () => {
-    // The login is read from auth.json, as it was before the Vercel CLI had
-    // a storage setting.
-    it('reads auth.json for an unknown VERCEL_TOKEN_STORAGE', async () => {
-      process.env.VERCEL_TOKEN_STORAGE = 'vault';
+    // Only auth.json is used, as it was before the Vercel CLI had a storage
+    // setting, and the keyring is left alone.
+    it.each([
+      ['an unknown VERCEL_TOKEN_STORAGE', 'vault', undefined],
+      [
+        'an unknown credStorage in config.json',
+        undefined,
+        '{"credStorage":"vault"}',
+      ],
+      ['a config.json that is not valid JSON', undefined, '{ "credStorage": '],
+      [
+        'a config.json with another setting of the wrong type',
+        undefined,
+        '{"credStorage":"keyring","telemetry":"off"}',
+      ],
+    ])('reads auth.json for %s', async (_, env, config) => {
+      if (env) process.env.VERCEL_TOKEN_STORAGE = env;
+      if (config) writeFileSync(join(vercelDir, 'config.json'), config);
       saveLogin({ token: 'valid-token' });
 
       expect(await getAuthToken()).toBe('valid-token');
-    });
-
-    it('reads auth.json for an unknown credStorage in config.json', async () => {
-      writeFileSync(
-        join(vercelDir, 'config.json'),
-        JSON.stringify({ credStorage: 'vault' })
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toMatch(
+        /^Could not read the Vercel CLI credential storage setting \(.+\)\. Reading auth\.json only\.$/
       );
-      saveLogin({ token: 'valid-token' });
-
-      expect(await getAuthToken()).toBe('valid-token');
     });
 
-    it('reads auth.json when config.json is not valid JSON', async () => {
-      writeFileSync(join(vercelDir, 'config.json'), '{ "credStorage": ');
-      saveLogin({ token: 'valid-token' });
+    it.each([
+      ['VERCEL_TOKEN_STORAGE with the wrong case', 'Keyring', undefined],
+      [
+        'a config.json with another setting of the wrong type',
+        undefined,
+        '{"credStorage":"keyring","telemetry":"off"}',
+      ],
+    ])('leaves a keyring login in the keyring for %s', async (_, env, config) => {
+      CredentialsStore(vercelDir, { credStorage: 'keyring' }).update({
+        token: 'keyring-token',
+      });
+      if (env) process.env.VERCEL_TOKEN_STORAGE = env;
+      if (config) writeFileSync(join(vercelDir, 'config.json'), config);
 
-      expect(await getAuthToken()).toBe('valid-token');
+      expect(await getAuthToken()).toBeNull();
+      expect(existsSync(authFile)).toBe(false);
+      expect(keyring.size).toBe(1);
+    });
+
+    it('saves a refreshed token to auth.json without touching the keyring', async () => {
+      process.env.VERCEL_TOKEN_STORAGE = 'vault';
+      CredentialsStore(vercelDir, { credStorage: 'keyring' }).update({
+        token: 'keyring-token',
+      });
+      saveLogin({
+        ...SAVED_BY_VERCEL_CLI,
+        token: 'expired-token',
+        refreshToken: 'old-refresh-token',
+        expiresAt: nowInSeconds() - 60,
+      });
+      refreshToken.mockResolvedValue({
+        access_token: 'new-token',
+        expires_in: 3600,
+      });
+
+      expect(await getAuthToken()).toBe('new-token');
+      expect(savedLogin()).toMatchObject({
+        ...SAVED_BY_VERCEL_CLI,
+        token: 'new-token',
+      });
+      expect(keyring.size).toBe(1);
+      if (process.platform !== 'win32') {
+        expect(statSync(authFile).mode & 0o777).toBe(0o600);
+      }
     });
 
     it('loads when the setting is unusable and there is no login', async () => {

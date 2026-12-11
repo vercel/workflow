@@ -12,7 +12,7 @@ The Workflow CLI is installed with the `workflow` package as `workflow` (alias `
 
 The Workflow CLI uses flags first, then environment variables, then defaults or local inference.
 
-Vercel project and auth settings can often be inferred from `.vercel/project.json` and your Vercel CLI login, which the CLI reads from where Vercel CLI saves it: its `auth.json` file, or the OS keyring when Vercel CLI is set to store credentials there. In a monorepo, the CLI uses the nearest `.vercel/project.json` before the repository's `.vercel/repo.json`.
+Vercel project and auth settings can often be inferred from `.vercel/project.json` and your Vercel CLI login, which the CLI reads from Vercel CLI's `auth.json` file, or from the OS keyring when Vercel CLI is set to store credentials there. In a monorepo, the CLI uses the nearest `.vercel/project.json` before the repository's `.vercel/repo.json`.
 
 Whichever way they are resolved, the CLI ends up building a Vercel World from an auth token plus a project ID, team ID, and environment — the same four values any external client needs. Set them explicitly when there is no interactive `vercel login` to infer from, or when writing your own script instead of using the CLI; see [Connecting from outside a deployment](/worlds/vercel#connecting-from-outside-a-deployment).
 
