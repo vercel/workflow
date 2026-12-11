@@ -246,7 +246,8 @@ export function getImportedIdentifiers(specifier: string) {
 function findIdentifierUsage(
   lines: string[],
   startIndex: number,
-  identifiers: string[]
+  identifiers: string[],
+  skipLines: ReadonlySet<number> = new Set()
 ) {
   // `\b` treats `$` as a non-word character, so it can't bound identifiers
   // such as Bun's `$`; look around for identifier characters instead.
@@ -256,6 +257,7 @@ function findIdentifierUsage(
   let inBlockComment = false;
 
   for (let i = startIndex; i < lines.length; i += 1) {
+    if (skipLines.has(i)) continue;
     // Strip string literals first so that comment delimiters inside strings
     // (e.g. `const s = "/*";`) don't confuse the comment scanner.
     const stringsStripped = lines[i]
@@ -339,21 +341,34 @@ export async function getViolationLocation(
       'gm'
     );
     // The module can be imported more than once (e.g. `import type` next to
-    // a value import), so collect the bindings of every import and search
-    // for usages after the last one.
+    // a value import), so collect the bindings of every import. A binding can
+    // be used before a later import of the same module, so search from the
+    // end of the first import and skip the lines of every import, whose
+    // bindings would otherwise read as usages.
     const importMatches = [...contents.matchAll(importRegex)];
-    const importMatch = importMatches.at(-1);
+    const importLines = importMatches.map((match) => {
+      const start = contents.slice(0, match.index).split(/\r?\n/).length - 1;
+      return { start, end: start + match[0].split(/\r?\n/).length - 1 };
+    });
 
-    if (importMatch) {
-      const startLine =
-        contents.slice(0, importMatch.index).split(/\r?\n/).length - 1;
-      const endLine = startLine + importMatch[0].split(/\r?\n/).length - 1;
+    if (importLines.length > 0) {
+      const endLine = importLines[0].end;
+      const skipLines = new Set(
+        importLines.flatMap(({ start, end }) =>
+          Array.from({ length: end - start + 1 }, (_, k) => start + k)
+        )
+      );
 
       const identifiers = importMatches.flatMap((match) =>
         getImportedIdentifiers(match[1].trim())
       );
       if (identifiers.length > 0) {
-        const usage = findIdentifierUsage(lines, endLine + 1, identifiers);
+        const usage = findIdentifierUsage(
+          lines,
+          endLine + 1,
+          identifiers,
+          skipLines
+        );
         if (usage) {
           return {
             file: relativePath,

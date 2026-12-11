@@ -1146,6 +1146,64 @@ export const second = readFile;
       }
     });
 
+    it('should find a usage that comes before a later import of the module', async () => {
+      const tempDir = mkdtempSync(join(realTmpdir, 'violation-location-'));
+      writeFileSync(
+        join(tempDir, 'file.ts'),
+        [
+          'import { writeFile } from "node:fs";',
+          'export const value = writeFile;',
+          'import type { Stats } from "node:fs";',
+          'export type S = Stats;',
+          '',
+        ].join('\n')
+      );
+
+      try {
+        const location = await getViolationLocation(
+          tempDir,
+          'file.ts',
+          'node:fs'
+        );
+        expect(location).toMatchObject({
+          line: 2,
+          lineText: 'export const value = writeFile;',
+          column: 'export const value = '.length,
+          length: 'writeFile'.length,
+        });
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it("should not read a later import's bindings as a usage", async () => {
+      const tempDir = mkdtempSync(join(realTmpdir, 'violation-location-'));
+      writeFileSync(
+        join(tempDir, 'file.ts'),
+        [
+          'import type { Stats } from "node:fs";',
+          'import { writeFile } from "node:fs";',
+          '',
+          'export const value = writeFile;',
+          '',
+        ].join('\n')
+      );
+
+      try {
+        const location = await getViolationLocation(
+          tempDir,
+          'file.ts',
+          'node:fs'
+        );
+        expect(location).toMatchObject({
+          line: 4,
+          lineText: 'export const value = writeFile;',
+        });
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
     it('should not match across a preceding import statement', async () => {
       // A lazy cross-line match starting at the first `import` would capture
       // `a from "x";\nimport { b }` and pick the wrong identifier.
