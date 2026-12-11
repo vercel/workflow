@@ -4,9 +4,13 @@ import {
   formatCount,
   formatDataPurgedNote,
   formatDataWrittenHeading,
+  formatDataWrittenUnavailableNote,
   formatLocalDataWrittenNote,
   formatOtherSteps,
+  formatRetentionMonths,
   formatRunEventsLine,
+  formatStepStorageWrites,
+  formatUsageAsOf,
   formatUsageBytes,
   formatUsageFooter,
   formatUsageShare,
@@ -16,6 +20,7 @@ import {
   usageEntityOfEventType,
   usageRows,
   usageSpanLabel,
+  WORKFLOW_PRICING_DOCS_URL,
 } from './usage.js';
 
 const WORKFLOW = 'workflow//./src/w//wf';
@@ -272,7 +277,11 @@ describe('usage formatting', () => {
     );
     expect(usage.billed).toBe(true);
     expect(formatUsageFooter(usage)).toBe('Not your final bill.');
-    expect(formatDataWrittenHeading(usage)).toBe('Storage');
+    // The pricing page's names: full on its own, short in a table heading.
+    expect(formatDataWrittenHeading(usage)).toBe('Workflow Storage Writes');
+    expect(formatDataWrittenHeading(usage, { short: true })).toBe(
+      'Storage Writes'
+    );
     expect(formatLocalDataWrittenNote(usage)).toBeNull();
   });
 
@@ -293,9 +302,131 @@ describe('usage formatting', () => {
     expect(formatUsageFooter(usage)).toBe(
       "Local runs aren't billed. Counted from this run's log in your local data directory."
     );
-    expect(formatDataWrittenHeading(usage)).toBe('Storage (local)');
+    expect(formatDataWrittenHeading(usage)).toBe(
+      'Workflow Storage Writes (local)'
+    );
+    expect(formatDataWrittenHeading(usage, { short: true })).toBe(
+      'Storage Writes (local)'
+    );
     expect(formatLocalDataWrittenNote(usage)).toBe(
-      "The bytes of the run's payloads as the SDK sent them, plus the bytes it wrote to streams, counted the way Vercel counts Data Written. It doesn't include QuickJS VM snapshots or a dynamic workflow's code."
+      "The bytes of the run's payloads as the SDK sent them, plus the bytes it wrote to streams, counted the way Vercel counts Workflow Storage Writes. It doesn't include QuickJS VM snapshots or a dynamic workflow's code."
+    );
+  });
+
+  it('keeps the local storage note for local runs only', () => {
+    expect(formatLocalDataWrittenNote(buildRunUsage(aggregates({})))).toMatch(
+      /^The bytes of the run's payloads/
+    );
+    expect(
+      formatLocalDataWrittenNote(buildRunUsage(aggregates({ billed: true })))
+    ).toBeNull();
+  });
+
+  it('reports per-entity dataWritten from a backend instead of summing group bytes', () => {
+    const usage = buildRunUsage(
+      aggregates({
+        eventGroups: [{ eventType: 'run_created', events: 1, bytes: 999 }],
+        dataWritten: { run: 10, step: 20, hook: 30, stream: 40 },
+      })
+    );
+    expect(usage.dataWritten).toEqual({
+      bytes: 100,
+      byEntity: { run: 10, step: 20, hook: 30, stream: 40 },
+      source: 'log',
+    });
+    // Without it, the groups' bytes are summed as before.
+    expect(
+      buildRunUsage(
+        aggregates({
+          eventGroups: [{ eventType: 'run_created', events: 1, bytes: 999 }],
+        })
+      ).dataWritten.bytes
+    ).toBe(999);
+  });
+
+  it('keeps an unknown size unknown instead of reporting zero', () => {
+    const usage = buildRunUsage(
+      aggregates({
+        eventGroups: [{ eventType: 'run_created', events: 1, bytes: 999 }],
+        dataWritten: null,
+      })
+    );
+    // Not the groups' bytes, and not zero: the backend has no record.
+    expect(usage.dataWritten).toBeNull();
+    expect(usage.events).toBe(1);
+    expect(formatDataWrittenUnavailableNote(usage)).toBe(
+      "This run's storage isn't recorded, so its size is unknown."
+    );
+    expect(formatDataPurgedNote(usage)).toBeNull();
+    // A known size, zero included, has no such note.
+    const empty = buildRunUsage(
+      aggregates({ dataWritten: { run: 0, step: 0, hook: 0, stream: 0 } })
+    );
+    expect(empty.dataWritten?.bytes).toBe(0);
+    expect(formatDataWrittenUnavailableNote(empty)).toBeNull();
+  });
+
+  it('puts a step’s Storage Writes on its row only when the backend sends them', () => {
+    const usage = buildRunUsage(
+      aggregates({
+        stepGroups: [
+          {
+            ...stepGroup('step//./src/w//charge', { steps: 2, created: 2 }),
+            dataWritten: 1200,
+          },
+          stepGroup('step//./src/w//email', { steps: 1, created: 1 }),
+        ],
+        dataWritten: { run: 0, step: 1500, hook: 0, stream: 0 },
+      })
+    );
+    const steps = usageRows(usage).find((group) => group.type === 'steps');
+    const [charge, email] = steps?.children ?? [];
+    expect(charge).toMatchObject({ label: 'charge', dataWritten: 1200 });
+    // No per-step figure for a step the backend did not report.
+    expect(email?.label).toBe('email');
+    expect(email && 'dataWritten' in email).toBe(false);
+    // The run's total is still the backend's total, not the steps' sum.
+    expect(usage.dataWritten?.byEntity.step).toBe(1500);
+    expect(formatStepStorageWrites(1200)).toBe('1.2 KB Storage Writes');
+    // The Local World never sends them, so its rows carry none.
+    const local = buildRunUsage(
+      aggregates({
+        stepGroups: [
+          stepGroup('step//./src/w//charge', { steps: 1, bytes: 900 }),
+        ],
+      })
+    );
+    expect(
+      usageRows(local)
+        .flatMap((group) => group.children)
+        .some((row) => 'dataWritten' in row)
+    ).toBe(false);
+  });
+
+  it('rounds a retention in months for reading', () => {
+    // Bill days / 30, as the Vercel backend sends them.
+    expect(formatRetentionMonths(7 / 30)).toBe('0.23 months storage retention');
+    expect(formatRetentionMonths(30 / 30)).toBe('1 month storage retention');
+    expect(formatRetentionMonths(1 / 30)).toBe('0.03 months storage retention');
+    expect(formatRetentionMonths(2.5)).toBe('2.5 months storage retention');
+    // Plural for anything but exactly 1, whole numbers included.
+    expect(formatRetentionMonths(60 / 30)).toBe('2 months storage retention');
+    // 1.001 rounds to 1, so it reads as one month.
+    expect(formatRetentionMonths(1.001)).toBe('1 month storage retention');
+    // Too small for two decimals: one significant digit, never 0.
+    expect(formatRetentionMonths(0.001)).toBe('0.001 months storage retention');
+  });
+
+  it('carries asOf only when the backend sets it', () => {
+    const local = buildRunUsage(aggregates({}));
+    expect('asOf' in local).toBe(false);
+    expect(formatUsageAsOf(local)).toBeNull();
+    const fromAnalytics = buildRunUsage(
+      aggregates({ billed: true, asOf: '2026-11-20T17:10:00.000Z' })
+    );
+    expect(fromAnalytics.asOf).toBe('2026-11-20T17:10:00.000Z');
+    expect(formatUsageAsOf(fromAnalytics)).toBe(
+      'Counted as of 2026-11-20T17:10:00.000Z. Analytics can lag, so the newest events may be missing.'
     );
   });
 
@@ -970,5 +1101,11 @@ describe('folding steps in the usage rows', () => {
     const [group] = usageRows(steps(6));
     expect(group.children).toHaveLength(6);
     expect(group.otherChildren).toBeNull();
+  });
+});
+
+describe('WORKFLOW_PRICING_DOCS_URL', () => {
+  it('links the pricing page that uses the names the Usage views show', () => {
+    expect(WORKFLOW_PRICING_DOCS_URL).toBe('https://vercel.com/pricing');
   });
 });

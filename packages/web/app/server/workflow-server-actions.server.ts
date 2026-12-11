@@ -31,6 +31,11 @@ import type {
   WorkflowRunStatus,
   World,
 } from '@workflow/world';
+import {
+  USAGE_READ_FAILED,
+  USAGE_READ_FAILED_MESSAGE,
+  USAGE_UNAVAILABLE,
+} from '@workflow/world';
 import { createWorld as createLocalWorld } from '@workflow/world-local';
 import { createWorld as createVercelBackendWorld } from '@workflow/world-vercel';
 import type { HookListItem, HookTokenResult } from '~/lib/types';
@@ -770,14 +775,21 @@ export async function fetchRun(
   }
 }
 
+/** Whether `error` carries the World error `code`. */
+function hasErrorCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === code
+  );
+}
+
 /**
  * Fetch a run's usage (events, retries, data written), counted over its
  * whole log by the World. `null` when the World does not compute usage
- * (only world-local does today), so the UI shows nothing rather than a
- * count of the events it happened to load.
- *
- * Production data path (world-vercel): tracked in #5445, from an analytics
- * API or a precomputed per-run rollup.
+ * (world-local does; world-vercel only with
+ * `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`), so the UI shows nothing rather
+ * than a count of the events it happened to load.
  */
 export async function fetchRunUsage(
   worldEnv: EnvMap,
@@ -788,6 +800,28 @@ export async function fetchRunUsage(
     if (!world.experimental_usage) return createResponse(null);
     return createResponse(await world.experimental_usage.getRun(runId));
   } catch (error) {
+    // The World has usage but its backend doesn't yet: the same as no usage,
+    // so the page shows none and stops asking.
+    if (hasErrorCode(error, USAGE_UNAVAILABLE)) return createResponse(null);
+    // The backend supports usage but couldn't read it this time: an error
+    // the page shows as is, with its code, so it offers to try again.
+    if (hasErrorCode(error, USAGE_READ_FAILED)) {
+      const err = error as Error;
+      return {
+        success: false,
+        error: {
+          message: USAGE_READ_FAILED_MESSAGE,
+          layer: 'API',
+          // The message only: a stack would show server paths in the page.
+          cause: err.message,
+          request: {
+            operation: 'world.experimental_usage.getRun',
+            params: { runId },
+            code: USAGE_READ_FAILED,
+          },
+        },
+      };
+    }
     return createServerActionError<RunUsage | null>(
       error,
       'world.experimental_usage.getRun',
