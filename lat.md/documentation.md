@@ -18,6 +18,25 @@ Package READMEs and public SDK documentation must describe their audience and cu
 - When modifying skill files in [[skills/|`skills/`]], always bump the `version` field in the frontmatter metadata
 - [[skills/|`skills/`]] holds skills published for SDK users. Skills for contributors working in this repository live in [[.agents/skills/|`.agents/skills/`]] and are not published. Read [[.agents/skills/web-guidelines/SKILL.md|`web-guidelines`]] before changing [[packages/web|`packages/web`]] or [[packages/web-shared|`packages/web-shared`]].
 
+## Release-pinned docs
+
+Production docs describe what is published on npm, not what is on `main`, the way nextjs.org builds its docs. There is one copy of the docs per major (`/docs`, `/v4/docs`) plus `/canary/docs`; minors and patches get no copy of their own.
+
+Before `next build`, [[docs/scripts/sync-release-docs.mjs|`docs/scripts/sync-release-docs.mjs`]] picks a channel from `WORKFLOW_DOCS_CHANNEL`:
+
+- `release` (the default when `VERCEL_ENV=production`): it fetches the `latest` `workflow` tarball from npm, whose `docs/` is `docs/content/docs/v<major>` at release time (copied by `prepack`), and replaces `docs/content/docs/v<major>` and `docs/content/worlds/v<major>` with it, so `/docs` and `/worlds` never race ahead of a release. The release's version is written to [[docs/lib/geistdocs/docs-release.json|`docs/lib/geistdocs/docs-release.json`]] for the version switcher. The build fails if npm cannot be reached.
+- `main` (the default everywhere else): `/docs` renders the working tree, so a PR preview shows the change under review. Nothing is fetched. To see the release channel on a preview or locally, set `WORKFLOW_DOCS_CHANNEL=release` (locally also pass `--allow-overwrite`, since it rewrites tracked files).
+
+On every Vercel deployment, previews included, the script also copies the working tree's docs to `docs/content/canary/docs`, served at `/canary/docs`. A pull request's preview therefore always shows the canary docs the way production will serve them after the merge, and the Docs Preview Smoke Checks job requests a canary page on each preview. A local build has no `/canary/docs` unless the script runs with `--canary`.
+
+The production deployment of a release commit starts while the Release workflow is still publishing it. The working tree's `workflow` version is then newer than npm's `latest`, so the release channel polls npm until that version is published, for up to 20 minutes, and otherwise pins `/docs` to the release that is on npm. No other build waits. The Docs Preview Smoke Checks job waits for that deployment on `main`, so its timeout there covers the wait.
+
+A docs fix for released behavior reaches `/docs` with the next release. Until then it is visible at `/canary/docs`; to publish it sooner, redeploy production with `WORKFLOW_DOCS_CHANNEL=main`.
+
+`docs/content/canary/` is generated and gitignored. Its pages render through [[docs/lib/geistdocs/canary-docs.ts|`docs/lib/geistdocs/canary-docs.ts`]] on first request (none are prerendered), are `noindex` with the canonical pointing at the released page, and stay out of search, `llms.txt` and the sitemap. The collection uses fumadocs-mdx `async` mode, so the canary tree is still compiled at build time: every Vercel build compiles one more docs tree than a local one.
+
+The docs of an earlier minor are not on the site. They ship in that release's npm package (`node_modules/workflow/docs`), which is what agents read, and `/changelog` lists what each release changed.
+
 ## SWC plugin
 
 When modifying the SWC compiler plugin ([[packages/swc-plugin-workflow|`packages/swc-plugin-workflow`]]), you must also update the specification document at [[packages/swc-plugin-workflow/spec.md|`packages/swc-plugin-workflow/spec.md`]] to reflect any changes to the transformation behavior.

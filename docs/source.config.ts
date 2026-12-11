@@ -44,6 +44,27 @@ export const v5docs = defineDocs({
   },
 });
 
+// Canary docs: on production, scripts/sync-release-docs.mjs pins /docs to the
+// latest published release and copies the working tree's docs (unreleased) to
+// content/canary/docs/**, served at /canary/docs/*. Preview deployments get the
+// same copy. Empty (only .gitkeep) in a local build unless it asks for canary.
+export const canaryDocs = defineDocs({
+  dir: 'content/canary',
+  docs: {
+    // Page bodies load on first request, so none of these pages are
+    // prerendered. They are still compiled at build time, which adds one docs
+    // tree's worth of MDX to every Vercel build.
+    async: true,
+    schema: docsSchema,
+    postprocess: {
+      includeProcessedMarkdown: true,
+    },
+  },
+  meta: {
+    schema: geistdocsMetaSchema,
+  },
+});
+
 // Canonical World docs rendered at /worlds/* (v5/current) and /v4/worlds/*
 // (the docs trees only keep the Deploying overview; world pages live outside
 // the docs, versioned with the same v4/v5 strategy).

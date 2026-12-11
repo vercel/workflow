@@ -2,6 +2,7 @@ import {
   collectVersionPaths,
   type GeistdocsVersionPaths,
 } from '@vercel/geistdocs/source';
+import { getCanaryVersionSwitchPaths } from './canary-docs';
 import {
   cookbookSource,
   geistdocsSource,
@@ -38,4 +39,5 @@ export const getVersionSwitchPaths = (
       sources: [v4GeistdocsSource, v4CookbookSource, v4WorldsSourceBundle],
     }),
   },
+  ...getCanaryVersionSwitchPaths(lang),
 });
