@@ -238,6 +238,7 @@ Unlike an in-process restart, which re-reads immediately, a re-invocation only h
 | [`WORKFLOW_OPTIMISTIC_BACKGROUND_START`](#workflow_optimistic_background_start) | unset | Starts background step bodies before `step_started` commits |
 | [`WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS`](#workflow_inline_step_deadline_margin_ms) | `60000` ms | When the orchestrator stops starting inline steps |
 | [`WORKFLOW_RUN_AHEAD_DEPTH`](#workflow_run_ahead_depth) | `10` | Unconfirmed inline step outcomes allowed at once |
+| [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`](#workflow_allow_speculative_decisions) | unset | `1` lets steps start ahead of their writes beside hooks, background steps and sleeps (recommended) |
 | [`WORKFLOW_RETAINED_VM`](#workflow_retained_vm) | enabled | Keeps the Node.js workflow VM alive across inline steps |
 | [`WORKFLOW_INLINE_OWNERSHIP_LEASE_SECONDS`](#workflow_inline_ownership_lease_seconds) | `860` s | How long an inline step's owner is assumed to still be running it |
 
@@ -315,9 +316,33 @@ the runtime ignores this setting.
 
 - Default: `10`
 
-Maximum number of inline step outcomes that may be unconfirmed at once while the orchestrator runs ahead of its writes. Clamped to `0`-`16`; `0` disables run-ahead. Node.js VM engine only.
+Maximum number of inline step outcomes that may be unconfirmed at once while the orchestrator runs ahead of its writes. Clamped to `0`-`16`; `0` disables run-ahead. Applies to both the `node` and `quickjs` engines.
 
-When no other writer could change what the workflow does next (no awaited hook, no `AbortController`, no step running elsewhere, no wait due), an inline step's outcome reaches the workflow when its body returns, before its write commits. Writes still land in order.
+When no other writer could change what the workflow does next (no awaited hook, no `AbortController`, no step running elsewhere, no wait due), an inline step's outcome reaches the workflow when its body returns, before its write commits. Writes still land in order. A run that [allows speculative decisions](#workflow_allow_speculative_decisions) does this in those situations too.
+
+<Spec8Note>
+the orchestrator never runs ahead of its writes, and the runtime ignores this setting.
+</Spec8Note>
+
+### `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`
+
+- Default: unset
+
+Whether runs start steps ahead of their event writes while something else could still change what the workflow does next: a payload for a hook it awaits, an `AbortController` it holds, a step running in another invocation, or a sleep about to end.
+
+- `1`: every run this process starts allows it, unless `start()` was given `allowSpeculativeDecisions: false`. A run started elsewhere with no setting of its own follows the process that runs it, when it was started with an engine ([`runtime`](/docs/advanced/quickjs-runtime#choose-the-engine-per-run) or [`WORKFLOW_VM`](#workflow_vm)).
+- `0`: no run this process runs does, whatever it was started with.
+- Unset: only runs started with [`allowSpeculativeDecisions: true`](/docs/advanced/speculative-decisions).
+
+A run started with it on keeps one engine for its whole life: the `runtime` option of `start()`, else [`WORKFLOW_VM`](#workflow_vm) in the process that starts the run, else `node`. `WORKFLOW_VM` in the process that runs the workflow does not change it.
+
+<Callout type="info">
+A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.10.0. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.
+</Callout>
+
+Takes effect on the Local, Postgres and Vercel Worlds.
+
+If another writer takes the position a speculative write was placed at, the `node` engine repairs the delivery in place. The `quickjs` engine restarts the delivery from a fresh load of the event log, with run-ahead off for the rest of that delivery. On `quickjs`, a workflow that reads the clock (`Date.now()`, `new Date()`) while a step outcome is still unconfirmed waits for that outcome's write to commit before its next steps start.
 
 <Spec8Note>
 the orchestrator never runs ahead of its writes, and the runtime ignores this setting.

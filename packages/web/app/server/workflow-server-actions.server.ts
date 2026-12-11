@@ -469,6 +469,18 @@ function getProvidedWorld(): Promise<World> | undefined {
   return providedWorld.world;
 }
 
+function getOwnNonEmptyString(map: unknown, key: string): string | undefined {
+  if (!map || typeof map !== 'object' || !Object.hasOwn(map, key)) {
+    return undefined;
+  }
+  const value = (map as Record<string, unknown>)[key];
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 /**
  * Get or create a World instance based on configuration.
  *
@@ -482,35 +494,53 @@ async function getWorldFromEnv(userEnvMap: EnvMap): Promise<World> {
     backendId
   );
 
-  // For the vercel world specifically, we do not cache the world,
-  // and allow user-provided env, as it can be a multi-tenant environment,
-  // and we instantiate the world per-user directly to avoid having to set
-  // process.env.
+  // For the vercel world specifically, we do not cache the world, and we only
+  // apply caller-supplied project/team/env overrides when the caller also
+  // supplies WORKFLOW_VERCEL_AUTH_TOKEN. Without a caller token, worldEnv is
+  // ignored so the server's configured token (or CLI proxy) is always paired
+  // exclusively with the server's configured project and environment.
   if (isVercelWorld) {
+    const callerToken = getOwnNonEmptyString(
+      userEnvMap,
+      'WORKFLOW_VERCEL_AUTH_TOKEN'
+    );
+    if (callerToken) {
+      return createVercelBackendWorld({
+        token: callerToken,
+        // Never route a caller-supplied token through the server's CLI proxy,
+        // which would replace it with the server's own login.
+        vercelApiUrl: undefined,
+        projectConfig: {
+          environment:
+            getOwnNonEmptyString(userEnvMap, 'WORKFLOW_VERCEL_ENV') ||
+            process.env.WORKFLOW_VERCEL_ENV,
+          projectId:
+            getOwnNonEmptyString(userEnvMap, 'WORKFLOW_VERCEL_PROJECT') ||
+            process.env.WORKFLOW_VERCEL_PROJECT,
+          projectName:
+            getOwnNonEmptyString(userEnvMap, 'WORKFLOW_VERCEL_PROJECT_NAME') ||
+            process.env.WORKFLOW_VERCEL_PROJECT_NAME,
+          teamId:
+            getOwnNonEmptyString(userEnvMap, 'WORKFLOW_VERCEL_TEAM') ||
+            process.env.WORKFLOW_VERCEL_TEAM,
+        },
+      });
+    }
+
     return createVercelBackendWorld({
-      token:
-        userEnvMap.WORKFLOW_VERCEL_AUTH_TOKEN ||
-        process.env.WORKFLOW_VERCEL_AUTH_TOKEN,
+      token: process.env.WORKFLOW_VERCEL_AUTH_TOKEN || undefined,
       // Set by the CLI when run as `vercel workflow`: Vercel CLI's API proxy,
       // which authenticates requests itself. Taken only from the server's own
       // environment, never from the client-provided env map, and only when no
       // token was given, since the proxy would replace it.
-      vercelApiUrl:
-        userEnvMap.WORKFLOW_VERCEL_AUTH_TOKEN ||
-        process.env.WORKFLOW_VERCEL_AUTH_TOKEN
-          ? undefined
-          : process.env.WORKFLOW_VERCEL_API_URL || undefined,
+      vercelApiUrl: process.env.WORKFLOW_VERCEL_AUTH_TOKEN
+        ? undefined
+        : process.env.WORKFLOW_VERCEL_API_URL || undefined,
       projectConfig: {
-        environment:
-          userEnvMap.WORKFLOW_VERCEL_ENV || process.env.WORKFLOW_VERCEL_ENV,
-        projectId:
-          userEnvMap.WORKFLOW_VERCEL_PROJECT ||
-          process.env.WORKFLOW_VERCEL_PROJECT,
-        projectName:
-          userEnvMap.WORKFLOW_VERCEL_PROJECT_NAME ||
-          process.env.WORKFLOW_VERCEL_PROJECT_NAME,
-        teamId:
-          userEnvMap.WORKFLOW_VERCEL_TEAM || process.env.WORKFLOW_VERCEL_TEAM,
+        environment: process.env.WORKFLOW_VERCEL_ENV,
+        projectId: process.env.WORKFLOW_VERCEL_PROJECT,
+        projectName: process.env.WORKFLOW_VERCEL_PROJECT_NAME,
+        teamId: process.env.WORKFLOW_VERCEL_TEAM,
       },
     });
   }

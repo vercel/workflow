@@ -1,5 +1,37 @@
 # @workflow/world-testing
 
+## 5.1.14
+
+### Patch Changes
+
+- Updated dependencies [[`6d320ca`](https://github.com/vercel/workflow/commit/6d320ca9bc90affc4ec0770c528e60ab230bae83)]:
+  - @workflow/core@5.10.1
+  - @workflow/cli@5.4.4
+  - workflow@5.10.1
+
+## 5.1.13
+
+### Patch Changes
+
+- [#5972](https://github.com/vercel/workflow/pull/5972) [`e32ffad`](https://github.com/vercel/workflow/commit/e32ffad30080ba531fc44ae1bfe69808063433b4) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update `@hono/node-server` to 2.x
+- Updated dependencies [[`e5afd16`](https://github.com/vercel/workflow/commit/e5afd166b2278e3168c54bed60e01a92b390739d), [`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d)]:
+  - @workflow/core@5.10.0
+  - @workflow/world@5.4.5
+  - @workflow/world-local@5.6.6
+  - @workflow/cli@5.4.3
+  - workflow@5.10.0
+
+## 5.1.12
+
+### Patch Changes
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+- Updated dependencies [[`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`558faa4`](https://github.com/vercel/workflow/commit/558faa47c82677d11910242173b777f13ced4b1b), [`61f0fcf`](https://github.com/vercel/workflow/commit/61f0fcf8db874ae968831c78397f93eb990978ae)]:
+  - @workflow/core@5.9.3
+  - @workflow/world-local@5.6.5
+  - @workflow/cli@5.4.2
+  - workflow@5.9.3
+
 ## 5.1.11
 
 ### Patch Changes

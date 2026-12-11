@@ -68,6 +68,7 @@ import {
   type JobLeasePolicy,
   resolveJobLeasePolicy,
 } from './job-lease.js';
+import { createLegacyJobQueues } from './legacy-job-queues.js';
 import { MessageData } from './message.js';
 import { createPurgeBackstopTask, worldPurgeTask } from './retention.js';
 import {
@@ -211,8 +212,10 @@ const MAX_GRAPHILE_JOB_ATTEMPTS =
 export const MAX_COALESCED_RERUNS = 32;
 /**
  * How often a process with a runner recovers orphaned run leases (see
- * `RunLeases.recoverOrphans`). An owner can stop being able to run only
- * after the stale-lock sweep released it, so this need not be frequent.
+ * `RunLeases.recoverOrphans`), and removes the per-run Graphile queues that
+ * earlier versions left (see `legacy-job-queues.ts`). An owner can stop
+ * being able to run only after the stale-lock sweep released it, so this
+ * need not be frequent.
  */
 const ORPHANED_LEASE_INTERVAL_MS = 60_000;
 /**
@@ -430,6 +433,9 @@ export function createQueue(
     config.jobLockStaleSeconds,
     internal?.defaultJobLockStaleSeconds
   );
+  const legacyJobQueues = createLegacyJobQueues(pool, {
+    jobPrefix: resolveJobPrefix({ jobPrefix: config.jobPrefix }),
+  });
   const runLeases = createRunLeases(
     pool,
     internal?.maxDeferredPerLease !== undefined
@@ -819,6 +825,105 @@ export function createQueue(
     lostWorkerUnlocks.add(unlock);
   }
 
+  /**
+   * Aborted when the worker pool starts shutting down (`close()`, or Graphile
+   * Worker's own signal handling), whose graceful shutdown waits for the
+   * workers held at {@link claimGate}.
+   */
+  const claimUnlockController = new AbortController();
+  /** Workers whose claim lost its connection, for the next unlock batch. */
+  const failedClaimWorkerIds = new Set<string>();
+  /** The latest unlock batch of failed claims, until it settles. */
+  let failedClaimUnlock: Promise<void> | undefined;
+
+  /**
+   * Unlock the job a worker's claim may have locked when the claim lost its
+   * connection.
+   *
+   * Graphile Worker 0.16 claims a job with one autocommit statement
+   * (`getJob`). When the connection drops after that statement commits but
+   * before its reply arrives, the worker only sees the lost connection: it
+   * goes back to polling, and the job stays locked under its id until
+   * Graphile Worker resets locks older than 4 hours. The job has not been
+   * delivered, so it owns no run lease, and the default stale-lock sweep
+   * does not release it either.
+   *
+   * A worker holds no job while it claims, so every job still locked under
+   * its id after a failed claim is one it will never run, and unlocking them
+   * by its id is safe as long as it does not claim again first. Each worker
+   * reads Graphile Worker's `forbiddenFlags` before every claim, which
+   * {@link claimGate} holds until the unlock has landed. Failed claims of
+   * several workers (every polling worker in an outage) share one unlock.
+   * Retried while the connection is lost, until the pool shuts down.
+   *
+   * A claim that failed to open its connection (a refused connection, a
+   * server starting up, a pool checkout timeout) never reached the server
+   * and locked nothing, so it neither unlocks nor holds the next claims.
+   */
+  function unlockFailedClaim(worker: Worker, error: unknown) {
+    if (
+      claimUnlockController.signal.aborted ||
+      !connectionLossOf(error) ||
+      isUncommittedConnectionLoss(error)
+    ) {
+      // Any other error rolled the claim back, or the claim was never sent.
+      return;
+    }
+    const batchPending = failedClaimWorkerIds.size > 0;
+    failedClaimWorkerIds.add(worker.workerId);
+    if (batchPending) return;
+    const unlock = (failedClaimUnlock ?? Promise.resolve()).then(async () => {
+      const workerIds = [...failedClaimWorkerIds];
+      failedClaimWorkerIds.clear();
+      if (claimUnlockController.signal.aborted) return;
+      if (process.env.WORKFLOW_JSON_MODE !== '1') {
+        console.warn(
+          `[world-postgres] Lost the database connection while Graphile worker(s) ${workerIds.join(', ')} claimed a job; unlocking any job the claim locked`
+        );
+      }
+      const unlockQuery = `SELECT ${graphileSchemaIdentifier()}.force_unlock_workers($1::text[])`;
+      try {
+        await retryOnConnectionLoss(
+          () => pool.query(unlockQuery, [workerIds]),
+          {
+            forMs: Number.POSITIVE_INFINITY,
+            signal: claimUnlockController.signal,
+            unref: true,
+          }
+        );
+      } catch (unlockError) {
+        if (
+          claimUnlockController.signal.aborted ||
+          process.env.WORKFLOW_JSON_MODE === '1'
+        ) {
+          return;
+        }
+        console.warn(
+          `[world-postgres] Could not unlock the jobs claimed by Graphile worker(s) ${workerIds.join(', ')}; the stale-lock sweep or Graphile Worker's 4 hour reset releases them later: ${connectionErrorCode(unlockError)}`
+        );
+      }
+    });
+    failedClaimUnlock = unlock;
+    void unlock.finally(() => {
+      if (failedClaimUnlock === unlock) failedClaimUnlock = undefined;
+    });
+  }
+
+  /**
+   * Graphile Worker's `forbiddenFlags`, read by each worker before every
+   * claim: holds the claim until the unlock of failed claims has settled
+   * (see {@link unlockFailedClaim}). Skips no flags.
+   *
+   * A worker released by a shutdown while held here still claims once more
+   * when the hold ends, as a worker caught in the middle of a claim does:
+   * Graphile Worker 0.16 does not check whether the worker is still active
+   * between this hook and the claim. Failing the hook instead would make
+   * Graphile Worker report every held worker as exited with an error.
+   */
+  function claimGate(): null | Promise<null> {
+    return failedClaimUnlock?.then(() => null) ?? null;
+  }
+
   function markMessageCompleted(idempotencyKey: string) {
     completedMessages.delete(idempotencyKey);
     completedMessages.add(idempotencyKey);
@@ -884,7 +989,7 @@ export function createQueue(
      * The run lease this job continues, as a handoff: the job is added and
      * handed the lease in one transaction (see `RunLeases.handoff`).
      */
-    handoffLease?: { runId: string; jobId: string };
+    handoffLease?: { runId: string; jobId: string; workerId?: string };
     /** Another deployment's task ({@link deploymentTask}); default this World's. */
     task?: string;
   }): Promise<{ handedOff: boolean }> {
@@ -926,7 +1031,8 @@ export function createQueue(
           maxAttempts,
           priority,
           runAt,
-        }
+        },
+        handoffLease.workerId
       );
       return { handedOff };
     }
@@ -1868,7 +1974,13 @@ export function createQueue(
               // wakes left on it, so the run's other deliveries keep waiting
               // for it rather than starting between the two.
               ...(handoff && leased && leaseRunId && ownJobId
-                ? { handoffLease: { runId: leaseRunId, jobId: ownJobId } }
+                ? {
+                    handoffLease: {
+                      runId: leaseRunId,
+                      jobId: ownJobId,
+                      workerId: ownWorkerId,
+                    },
+                  }
                 : {}),
             });
             handedOff = next.handedOff;
@@ -1960,9 +2072,22 @@ export function createQueue(
     events.on('worker:fatalError', ({ worker, error }) =>
       unlockLostWorker(worker, error)
     );
+    events.on('worker:getJob:error', ({ worker, error }) =>
+      unlockFailedClaim(worker, error)
+    );
+    // A graceful shutdown waits for every worker, including those held at the
+    // claim gate. With Graphile Worker's own signal handling (no
+    // `applicationManagedShutdown`), SIGTERM starts one without `close()`, so
+    // releasing the hold only in `close()` would leave that shutdown waiting
+    // for the database. A forceful shutdown does not wait for its workers,
+    // but stops the retries all the same.
+    const stopClaimUnlock = () => claimUnlockController.abort();
+    events.on('pool:gracefulShutdown', stopClaimUnlock);
+    events.on('pool:forcefulShutdown', stopClaimUnlock);
     runner = await run({
       pgPool: pool,
       events,
+      forbiddenFlags: claimGate,
       // Default of 50 is high enough to avoid worker-pool exhaustion in
       // workflows that use parent→child polling patterns (e.g. awaiting a
       // child workflow via `childRun.returnValue` inside the parent).
@@ -2012,10 +2137,12 @@ export function createQueue(
   let orphanTimer: ReturnType<typeof setTimeout> | undefined;
   let recoveringOrphans: Promise<void> | undefined;
   let orphanRecoveryFailing = false;
+  let legacyQueueReclaimFailing = false;
 
   /**
    * Periodically recover the run leases whose owner can no longer run (see
-   * `RunLeases.recoverOrphans`), with jitter so the processes sharing the
+   * `RunLeases.recoverOrphans`), and remove the per-run Graphile queues
+   * earlier versions left, with jitter so the processes sharing the
    * database spread their checks. Every process with a runner recovers
    * every deployment's leases: a pinned deployment whose workers scaled to
    * zero runs no process of its own to recover them.
@@ -2025,10 +2152,12 @@ export function createQueue(
     orphanTimer = setTimeout(
       () => {
         orphanTimer = undefined;
-        recoveringOrphans = recoverOrphanedLeases().finally(() => {
-          recoveringOrphans = undefined;
-          scheduleOrphanRecovery();
-        });
+        recoveringOrphans = recoverOrphanedLeases()
+          .then(reclaimLegacyJobQueues)
+          .finally(() => {
+            recoveringOrphans = undefined;
+            scheduleOrphanRecovery();
+          });
       },
       orphanedLeaseIntervalMs * (0.8 + 0.4 * Math.random())
     );
@@ -2058,6 +2187,41 @@ export function createQueue(
         );
       }
       orphanRecoveryFailing = true;
+    }
+  }
+
+  /**
+   * Remove the per-run Graphile queues earlier versions left behind (see
+   * `legacy-job-queues.ts`). Every process with a runner does, for every
+   * deployment sharing this World's job prefix and for none other, as for
+   * orphaned leases.
+   */
+  async function reclaimLegacyJobQueues() {
+    try {
+      const reclaimed = await legacyJobQueues.reclaim(() => closing);
+      legacyQueueReclaimFailing = false;
+      if (process.env.WORKFLOW_JSON_MODE === '1') return;
+      if (reclaimed.queues > 0) {
+        console.warn(
+          `[world-postgres] Removed ${reclaimed.queues} empty per-run Graphile job queue(s) left by an earlier version`
+        );
+      }
+      if (reclaimed.jobs > 0) {
+        console.warn(
+          `[world-postgres] Moved ${reclaimed.jobs} Graphile job(s) whose named queue no longer exists out of it, so that they run`
+        );
+      }
+    } catch (error) {
+      if (
+        !legacyQueueReclaimFailing &&
+        process.env.WORKFLOW_JSON_MODE !== '1'
+      ) {
+        console.warn(
+          '[world-postgres] Failed to remove per-run Graphile job queues left by an earlier version; retrying:',
+          error
+        );
+      }
+      legacyQueueReclaimFailing = true;
     }
   }
 
@@ -2122,6 +2286,10 @@ export function createQueue(
       }
       await startPromise?.catch(() => {});
       const activeRunner = runner;
+      // Releases the workers held at the claim gate once no unlock query is
+      // in flight, so the runner can stop during an outage.
+      claimUnlockController.abort();
+      await failedClaimUnlock;
       if (activeRunner) {
         try {
           await activeRunner.stop();
