@@ -337,7 +337,7 @@ Whether runs start steps ahead of their event writes while something else could 
 A run started with it on keeps one engine for its whole life: the `runtime` option of `start()`, else [`WORKFLOW_VM`](#workflow_vm) in the process that starts the run, else `node`. `WORKFLOW_VM` in the process that runs the workflow does not change it.
 
 <Callout type="info">
-A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.9.1. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.
+A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.10.0. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.
 </Callout>
 
 Takes effect on the Local, Postgres and Vercel Worlds.
@@ -382,6 +382,8 @@ the runtime reads this setting only for these runs. Runs that use the in-band fe
 | [`WORKFLOW_QUICKJS_BASELINE_SNAPSHOT`](#workflow_quickjs_baseline_snapshot) | enabled | Restores a snapshot of the evaluated bundle instead of re-evaluating it |
 | [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold) | `1000` with QuickJS | Events between QuickJS VM-memory snapshots; `0` disables |
 | [`WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED`](#workflow_snapshot_allow_unencrypted) | disabled | Snapshots runs without an encryption key |
+| [`WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES`](#workflow_quickjs_parked_cache_max_bytes) | `67108864` (64 MB) | Memory for suspended QuickJS heaps kept in process; `0` disables |
+| [`WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS`](#workflow_quickjs_parked_cache_min_events) | `8` | Events a run needs before its heap is kept in process |
 
 ### `WORKFLOW_VM`
 
@@ -420,6 +422,22 @@ See [QuickJS runtime](/docs/advanced/quickjs-runtime#tuning) for how a run keeps
 Whether the QuickJS engine persists VM snapshots for runs without an encryption key. Set `1` or `true` on the workflow handler to allow it. Those snapshots include the handler's environment variables in plaintext.
 
 See [What a snapshot contains](/docs/advanced/quickjs-runtime#what-a-snapshot-contains) for what that stores.
+
+### `WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES`
+
+- Default: `67108864` (64 MB)
+
+Memory each function instance spends keeping suspended QuickJS heaps, so the next invocation for a run on the same instance restores from memory instead of snapshot storage or a full replay. At most 16 runs are kept, and a heap over 16 MB is never kept. The least recently used run is dropped first. A non-negative integer in bytes; `0` disables the cache. An invalid value uses the default. The cache is also off for runs whose [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold) is `0`.
+
+Change it when: function instances run close to their memory limit. Lower it, or set `0`.
+
+See [In-process snapshot cache](/docs/advanced/quickjs-runtime#in-process-snapshot-cache).
+
+### `WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS`
+
+- Default: `8`
+
+Events a run's log needs before a suspension keeps its heap in process. Runs shorter than this replay quickly, so caching them mostly costs a heap copy per suspension. A non-negative integer; an invalid value uses the default.
 
 ## Dynamic workflows
 

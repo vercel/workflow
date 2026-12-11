@@ -193,8 +193,9 @@ function walkFiles(dir) {
  * Reads the per-app generated bundle paths out of scripts/create-test-matrix.mjs
  * rather than restating them here. That script is the repo's single source of
  * truth for where each framework adapter writes its flow bundle (it feeds the
- * E2E dev-test matrix). It exports nothing and prints `{"app":[...]}` to
- * stdout, so we spawn it. Entries are duplicated across the canary and VM axes
+ * E2E dev-test matrix). Run as a script it prints one matrix per local lane
+ * (`{"dev":{"app":[...]},...}`) to stdout; we spawn it and read the dev lane,
+ * which has every app. Entries are duplicated across the canary and VM axes
  * with identical paths, so the first name match is fine.
  */
 function loadMatrixEntry(app) {
@@ -216,11 +217,10 @@ function loadMatrixEntry(app) {
     fail(`scripts/create-test-matrix.mjs did not emit JSON: ${error.message}`);
   }
 
-  const entry = matrix.app?.find((candidate) => candidate.name === app);
+  const apps = matrix.dev?.app ?? [];
+  const entry = apps.find((candidate) => candidate.name === app);
   if (!entry) {
-    const known = [...new Set((matrix.app ?? []).map((a) => a.name))].join(
-      ', '
-    );
+    const known = [...new Set(apps.map((a) => a.name))].join(', ');
     fail(`App "${app}" is not in the test matrix. Known apps: ${known}`);
   }
   if (!entry.generatedWorkflowPath || !entry.generatedStepRegistrationPath) {

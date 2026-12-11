@@ -3,6 +3,7 @@ const test = require('node:test');
 
 const {
   PROJECTS,
+  QUICKJS_APPS,
   buildMatrices,
   toGithubOutput,
 } = require('./vercel-e2e-matrix.js');
@@ -22,10 +23,29 @@ test('project names, IDs, and slugs are unique', () => {
   }
 });
 
-test('the prod lane runs every app on both VMs, except Python on node only', () => {
+test('the prod lane runs every app on node, and one app per pipeline on QuickJS', () => {
   const prod = names(matrices['vercel-prod-matrix']);
-  assert.equal(prod.length, PROJECTS.length * 2 - 1);
-  assert.ok(prod.includes('python/node'));
+  assert.deepEqual(
+    prod.filter((name) => name.endsWith('/node')),
+    PROJECTS.map((app) => `${app.name}/node`)
+  );
+  assert.deepEqual(
+    prod.filter((name) => name.endsWith('/quickjs')),
+    PROJECTS.filter((app) => QUICKJS_APPS.includes(app.name)).map(
+      (app) => `${app.name}/quickjs`
+    )
+  );
+  // A pipeline added with a new app gets a QuickJS leg without anyone
+  // having to remember to list it.
+  const quickjsCapable = PROJECTS.filter(
+    (app) => !app.vms || app.vms.includes('quickjs')
+  );
+  assert.deepEqual(
+    PROJECTS.filter((app) => prod.includes(`${app.name}/quickjs`))
+      .map((app) => app.pipeline)
+      .sort(),
+    [...new Set(quickjsCapable.map((app) => app.pipeline))].sort()
+  );
   assert.ok(!prod.includes('python/quickjs'));
   const advisory = matrices['vercel-prod-matrix'].include
     .filter(({ app }) => app.advisory)
@@ -33,21 +53,30 @@ test('the prod lane runs every app on both VMs, except Python on node only', () 
   assert.deepEqual(advisory, ['python']);
 });
 
-test('the transport lanes run their fixed app subsets', () => {
-  assert.deepEqual(names(matrices['vercel-ws-transport-matrix']), [
-    'example',
-    'nextjs-turbopack',
-    'express',
-    'vite',
-  ]);
-  assert.deepEqual(names(matrices['vercel-http-transport-matrix']), [
-    'example',
-    'nextjs-turbopack',
-    'vite',
-    'express',
-    'nitro',
-    'hono',
-  ]);
+test('the all-apps QuickJS option runs the prod lane on both VMs on every app', () => {
+  const widened = buildMatrices({ allAppsQuickJS: true });
+  assert.deepEqual(
+    names(widened['vercel-prod-matrix']),
+    PROJECTS.flatMap((app) =>
+      (app.vms ?? ['node', 'quickjs']).map((vm) => `${app.name}/${vm}`)
+    )
+  );
+  // Only the prod lane widens.
+  const { 'vercel-prod-matrix': _prod, ...others } = widened;
+  const { 'vercel-prod-matrix': _defaultProd, ...defaults } = matrices;
+  assert.deepEqual(others, defaults);
+});
+
+test('the HTTP transport lane runs the WS lane apps and two more pipelines', () => {
+  const ws = names(matrices['vercel-ws-transport-matrix']);
+  assert.deepEqual(ws, ['example', 'nextjs-turbopack', 'express', 'vite']);
+  const http = names(matrices['vercel-http-transport-matrix']);
+  assert.deepEqual(http, [...ws, 'nextjs-webpack', 'sveltekit']);
+  // Each deploy covers a build pipeline no other one in the lane does.
+  const pipelines = http.map(
+    (name) => PROJECTS.find((app) => app.name === name).pipeline
+  );
+  assert.equal(new Set(pipelines).size, pipelines.length);
 });
 
 test('the spec 8 lane runs its app on both VMs', () => {

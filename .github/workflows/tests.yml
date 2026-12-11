@@ -31,6 +31,8 @@ jobs:
       vercel-ws-transport-matrix: ${{ steps.vercel-matrix.outputs.vercel-ws-transport-matrix }}
       vercel-http-transport-matrix: ${{ steps.vercel-matrix.outputs.vercel-http-transport-matrix }}
       vercel-spec8-matrix: ${{ steps.vercel-matrix.outputs.vercel-spec8-matrix }}
+      e2e-all-apps-quickjs: ${{ steps.matrix-labels.outputs.all-apps-quickjs }}
+      e2e-all-apps-postgres: ${{ steps.matrix-labels.outputs.all-apps-postgres }}
     steps:
       - name: Checkout Repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,9 +76,40 @@ jobs:
           echo "slot=$((RUN_ID % slots))" >> "$GITHUB_OUTPUT"
           echo "Vercel e2e lanes use slot $((RUN_ID % slots)) of $slots"
 
+      # The e2e lanes run QuickJS and world-postgres on a subset of the apps.
+      # These labels run one of them on every app, for a pull request that
+      # touches it:
+      #   e2e-quickjs-all-apps  - every e2e leg also runs on QuickJS
+      #   e2e-postgres-all-apps - E2E Local Postgres runs every app
+      #
+      # Read from the API, falling back to the event payload. The payload is
+      # fixed when the run is created, so it misses a label added after the
+      # push, and one `gh pr create --label` attaches just after it opens the
+      # pull request. Read here, a label takes effect on the next push or on
+      # "Re-run all jobs".
+      - name: Read e2e matrix labels
+        id: matrix-labels
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          if ! labels="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name')"; then
+            echo "::warning::Could not read the pull request's labels; using the ones in the event payload"
+            labels="$(jq -r '.[]' <<< "$EVENT_LABELS")"
+          fi
+          has() { grep -qxF "$1" <<< "$labels" && echo true || echo false; }
+          {
+            echo "all-apps-quickjs=$(has e2e-quickjs-all-apps)"
+            echo "all-apps-postgres=$(has e2e-postgres-all-apps)"
+          } | tee -a "$GITHUB_OUTPUT"
+
       # Vercel projects and per-lane matrices for the e2e-vercel-* jobs.
       - name: Build Vercel e2e matrices
         id: vercel-matrix
+        env:
+          E2E_ALL_APPS_QUICKJS: ${{ steps.matrix-labels.outputs.all-apps-quickjs }}
         run: node .github/scripts/vercel-e2e-matrix.js >> "$GITHUB_OUTPUT"
 
   # Phase 0: Update PR comment to show tests are running
@@ -419,6 +452,9 @@ jobs:
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
       WORKFLOW_PUBLIC_MANIFEST: '1'
+      # The runner only polls remote runs here, so it can keep more tests in
+      # flight than the default of 5 (see vitest.config.ts).
+      WORKFLOW_E2E_MAX_CONCURRENCY: '10'
       WORKFLOW_RETURN_VALUE_POLL_INTERVAL_MS: '5000'
       VERCEL_TEAM_ID: ${{ needs.ci-scope.outputs.vercel-team-id }}
     steps:
@@ -701,6 +737,9 @@ jobs:
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
       WORKFLOW_PUBLIC_MANIFEST: '1'
+      # The runner only polls remote runs here, so it can keep more tests in
+      # flight than the default of 5 (see vitest.config.ts).
+      WORKFLOW_E2E_MAX_CONCURRENCY: '10'
       VERCEL_TEAM_ID: ${{ needs.ci-scope.outputs.vercel-team-id }}
     steps:
       - name: Checkout Repo
@@ -796,6 +835,9 @@ jobs:
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
       WORKFLOW_PUBLIC_MANIFEST: '1'
+      # The runner only polls remote runs here, so it can keep more tests in
+      # flight than the default of 5 (see vitest.config.ts).
+      WORKFLOW_E2E_MAX_CONCURRENCY: '10'
       VERCEL_TEAM_ID: ${{ needs.ci-scope.outputs.vercel-team-id }}
     steps:
       - name: Checkout Repo
@@ -868,24 +910,29 @@ jobs:
     # shape of the durabench bug this lane came out of, so it is
     # unconditional and required.
     #
-    # Six apps, chosen by server shape rather than by count; each row is a
-    # real `vercel deploy` charged to every PR, so the full 14 is too
-    # expensive, but two was too thin for a transport that is still
-    # supported. The shapes, one fixture each:
-    #   example          - baseline, no framework server
+    # Six apps, one per build pipeline. The events transport is an outbound
+    # client inside the World, so what varies by app is how its build
+    # pipeline bundles that client (the undici HTTP/2 break under Nitro and
+    # SvelteKit builds was a bundling bug), not the shape of the app's
+    # inbound server. Each row is a real `vercel deploy` charged to every PR.
+    # The first four match e2e-vercel-ws-transport, so a failure on one
+    # transport can be compared against the other.
+    #   example          - the plain builder, no framework
     #   nextjs-turbopack - Next; also the only fixture emitting OTEL spans,
     #                      so the only one that can show which transport ran
-    #   vite             - Vite SSR
-    #   express          - Node req/res server
-    #   nitro            - Nitro/h3, which also covers nuxt
-    #   hono             - fetch-API Request/Response server, a genuinely
-    #                      different mount shape from express
+    #   vite             - the Vite plugin, which also builds tanstack-start
+    #   express          - standalone Nitro, which also builds nitro, hono
+    #                      and fastify
+    #   nextjs-webpack   - Next on webpack, which bundles the World's
+    #                      dependencies differently from Turbopack
+    #   sveltekit        - the SvelteKit adapter build
     #
-    # Omitted because they duplicate a shape already here: nextjs-webpack
-    # (same runtime as turbopack, different bundler), nuxt (nitro), fastify
-    # and nest (both express-shaped), astro and tanstack-start (adapter
-    # variants). `python` is omitted because it has no conformance gate and
-    # needs routes this suite does not serve - see the e2e-python job.
+    # Not here: nuxt, astro and nest, whose pipelines only e2e-vercel-prod
+    # deploys. That lane writes events over the WebSocket, but reads them
+    # with the HTTP/2 client this transport also writes with (fetchV4 in
+    # events-v4.ts), so those builds do bundle and run that client.
+    # `python` is omitted because it has no conformance gate and needs
+    # routes this suite does not serve - see the e2e-python job.
     name: E2E Vercel HTTP Transport Test (${{ matrix.app.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -905,6 +952,9 @@ jobs:
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
       WORKFLOW_PUBLIC_MANIFEST: '1'
+      # The runner only polls remote runs here, so it can keep more tests in
+      # flight than the default of 5 (see vitest.config.ts).
+      WORKFLOW_E2E_MAX_CONCURRENCY: '10'
       VERCEL_TEAM_ID: ${{ needs.ci-scope.outputs.vercel-team-id }}
     steps:
       - name: Checkout Repo
@@ -973,7 +1023,9 @@ jobs:
     needs: ci-scope
     if: ${{ needs.ci-scope.outputs.fast-path != 'true' && !contains(github.event.pull_request.labels.*.name, 'workflow-server-test') }}
     outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      dev-matrix: ${{ steps.set-matrix.outputs.dev-matrix }}
+      prod-matrix: ${{ steps.set-matrix.outputs.prod-matrix }}
+      postgres-matrix: ${{ steps.set-matrix.outputs.postgres-matrix }}
 
     steps:
       - name: Checkout Repo
@@ -989,9 +1041,14 @@ jobs:
           cache-pnpm: 'false'
 
       - id: set-matrix
+        env:
+          E2E_ALL_APPS_QUICKJS: ${{ needs.ci-scope.outputs.e2e-all-apps-quickjs }}
+          E2E_ALL_APPS_POSTGRES: ${{ needs.ci-scope.outputs.e2e-all-apps-postgres }}
         run: |
-          MATRIX_JSON="$(node ./scripts/create-test-matrix.mjs | jq -c .)"
-          echo "matrix=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
+          MATRICES="$(node ./scripts/create-test-matrix.mjs)"
+          for lane in dev prod postgres; do
+            echo "$lane-matrix=$(jq -c --arg lane "$lane" '.[$lane]' <<< "$MATRICES")" >> "$GITHUB_OUTPUT"
+          done
 
   e2e-local-dev:
     name: E2E Local Dev Tests (${{ matrix.app.name }} - ${{ matrix.app.runLabel }})
@@ -1001,7 +1058,7 @@ jobs:
     needs: [ci-scope, getTestMatrix, e2e-package-build]
     strategy:
       fail-fast: false
-      matrix: ${{fromJson(needs.getTestMatrix.outputs.matrix)}}
+      matrix: ${{ fromJson(needs.getTestMatrix.outputs.dev-matrix) }}
 
     env:
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
@@ -1119,12 +1176,14 @@ jobs:
     needs: [ci-scope, getTestMatrix, e2e-package-build]
     strategy:
       fail-fast: false
-      matrix: ${{fromJson(needs.getTestMatrix.outputs.matrix)}}
+      matrix: ${{ fromJson(needs.getTestMatrix.outputs.prod-matrix) }}
 
     env:
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
       WORKFLOW_PUBLIC_MANIFEST: '1'
+      # The production server is idle between requests; see vitest.config.ts.
+      WORKFLOW_E2E_MAX_CONCURRENCY: '8'
 
     steps:
       - name: Checkout Repo
@@ -1402,7 +1461,7 @@ jobs:
     needs: [ci-scope, getTestMatrix, e2e-package-build]
     strategy:
       fail-fast: false
-      matrix: ${{fromJson(needs.getTestMatrix.outputs.matrix)}}
+      matrix: ${{ fromJson(needs.getTestMatrix.outputs.postgres-matrix) }}
 
     services:
       postgres:

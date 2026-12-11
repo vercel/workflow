@@ -157,3 +157,11 @@ The decision travels to the React Router app as `auth` in the load context ([[pa
 An embedding application can hand the dashboard its own World (`createWorkflowWebHandler({ world })`). [[packages/web/handler.js|`handler.js`]] registers it under `Symbol.for('@workflow/web//world')`, and the server build's data access reads it before building a World from env vars; the server build keeps that access in module scope, so a process has one provided World.
 
 For the Vercel backend, [[packages/web/app/server/workflow-server-actions.server.ts#getWorldFromEnv|`getWorldFromEnv`]] applies caller-supplied `worldEnv` project, team, and environment overrides only when the caller also supplies `WORKFLOW_VERCEL_AUTH_TOKEN`; otherwise `worldEnv` is ignored and the server's environment configuration is used exclusively.
+
+### Run usage UI
+
+The run Usage UI is presentational code in `@workflow/web-shared`, so the local UI and the Vercel dashboard can render the same views; each host keeps its own data, routes and errors.
+
+[[packages/web-shared/src/components/run-usage.tsx#RunUsageHeaderStats|`RunUsageHeaderStats`]], [[packages/web-shared/src/components/run-usage.tsx#RunUsagePage|`RunUsagePage`]] and [[packages/web-shared/src/components/run-usage.tsx#RunUsagePageSkeleton|`RunUsagePageSkeleton`]] take a `RunUsage` as props, the hrefs to link to, the host's check for its own `USAGE_READ_FAILED` error, and optionally the host's router link and skeleton. They fetch nothing.
+
+`packages/web` keeps the read ([[packages/web/app/lib/client/hooks/use-run-usage.ts#useRunUsage|`useRunUsage`]]), the `/run/:runId/usage` route and the server action, and binds the shared components to its router in [[packages/web/app/components/run-usage.tsx|`run-usage.tsx`]]. No existing shared component renders usage, so a host shows it only where it renders these components.

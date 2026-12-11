@@ -310,6 +310,11 @@ export const QuickJSSnapshotTailLoad = SemanticConvention<boolean>(
   'workflow.quickjs.snapshot.tail_load'
 );
 
+/** Whether a QuickJS snapshot was restored from the in-process parked cache */
+export const QuickJSSnapshotParked = SemanticConvention<boolean>(
+  'workflow.quickjs.snapshot.parked'
+);
+
 /** Why a stored snapshot was not restored (the invocation replayed in full) */
 export const QuickJSSnapshotFallbackReason = SemanticConvention<string>(
   'workflow.quickjs.snapshot.fallback_reason'
@@ -328,6 +333,36 @@ export const QuickJSSnapshotPlaintextBytes = SemanticConvention<number>(
 /** Stored (compressed, encrypted) size of a saved VM snapshot */
 export const QuickJSSnapshotStoredBytes = SemanticConvention<number>(
   'workflow.quickjs.snapshot.stored_bytes'
+);
+
+/** Time spent compiling QuickJS WASM modules (0 ms when already cached) */
+export const QuickJSWasmCompileMs = SemanticConvention<number>(
+  'workflow.quickjs.wasm_compile_ms'
+);
+
+/** How the QuickJS VM obtained its bundle-initialized heap */
+export const QuickJSBaseline = SemanticConvention<
+  'cached' | 'hydrated' | 'ineligible' | 'disabled' | 'snapshot'
+>('workflow.quickjs.baseline');
+
+/** Time spent preparing or fetching the QuickJS baseline snapshot */
+export const QuickJSBaselineMs = SemanticConvention<number>(
+  'workflow.quickjs.baseline_ms'
+);
+
+/** Time spent instantiating/restoring the QuickJS VM and per-run bindings */
+export const QuickJSVmBootMs = SemanticConvention<number>(
+  'workflow.quickjs.vm_boot_ms'
+);
+
+/** Time spent replaying events in QuickJS's initial event drain loop */
+export const QuickJSReplayMs = SemanticConvention<number>(
+  'workflow.quickjs.replay_ms'
+);
+
+/** Number of events replayed in QuickJS's initial event drain loop */
+export const QuickJSEventsReplayed = SemanticConvention<number>(
+  'workflow.quickjs.events_replayed'
 );
 
 /** Active trace-correlation mode for this invocation (linked or continuous) */

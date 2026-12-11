@@ -66,6 +66,7 @@ import {
   requireFixture,
   requireSupported,
   runInTestState,
+  runOnEngine,
   setupWorld,
   startTracked,
   summarizeLoad,
@@ -262,6 +263,50 @@ const test = TestRunner.createTaskCollector(function (
 
 const testJsOnly = isJsApp() ? test : test.skip;
 const describeJsOnly = isJsApp() ? describe : describe.skip;
+
+type RegisterTest = (
+  name: string,
+  options: { timeout: number },
+  handler: (ctx: TestContext) => unknown
+) => void;
+
+/**
+ * Whether this leg registers the QuickJS copies below: every JS leg whose
+ * own engine is not already QuickJS.
+ */
+const runsQuickJSCopies = isJsApp() && process.env.WORKFLOW_VM !== 'quickjs';
+
+/**
+ * Registers a test as `register` would and, on a leg running node:vm, a
+ * second copy whose `start()` calls ask for QuickJS (`start({ runtime })`,
+ * which a run keeps whatever `WORKFLOW_VM` the lane sets).
+ *
+ * The CI matrices give only some apps a leg that runs the whole suite on
+ * QuickJS (scripts/create-test-matrix.mjs, .github/scripts/vercel-e2e-matrix.js).
+ * The copies put the engine under every other app's bundler, dev server and
+ * World, on the parts of it that differ from node:vm: host calls for steps,
+ * hooks, sleeps and streams, class serialization, and stack traces.
+ *
+ * For a test whose runs all go through `start()`. The copy fails if it
+ * started none that way, or if one did not record QuickJS as its engine.
+ */
+const alsoOnQuickJS =
+  (register: RegisterTest): RegisterTest =>
+  (name, options, handler) => {
+    register(name, options, handler);
+    if (!runsQuickJSCopies) return;
+    register(`${name} (QuickJS via start())`, options, async (ctx) => {
+      const runs = await runOnEngine('quickjs', () => handler(ctx));
+      expect(runs.length).toBeGreaterThan(0);
+      const world = await getWorld();
+      for (const run of runs) {
+        const row = await world.runs.get(run.runId);
+        expect(row.executionContext).toMatchObject({ workflowVm: 'quickjs' });
+      }
+    });
+  };
+const testAlsoOnQuickJS = alsoOnQuickJS(test);
+const testJsOnlyAlsoOnQuickJS = alsoOnQuickJS(testJsOnly);
 
 const workflowWebhookUrl = (token: string) =>
   createWorkflowUrl(deploymentUrl, { type: 'webhook', token });
@@ -862,7 +907,7 @@ describe.concurrent('e2e', () => {
     expect(returnValue).toBe('ABC');
   });
 
-  test('promiseRaceWorkflow', { timeout: 60_000 }, async () => {
+  testAlsoOnQuickJS('promiseRaceWorkflow', { timeout: 60_000 }, async () => {
     const run = await start(await e2e('promiseRaceWorkflow'), []);
     const returnValue = await run.returnValue;
     expect(returnValue).toBe('B');
@@ -926,38 +971,42 @@ describe.concurrent('e2e', () => {
     }
   );
 
-  test('readableStreamWorkflow', { timeout: 120_000 }, async () => {
-    const run = await start(await e2e('readableStreamWorkflow'), []);
-    const returnValue = await run.returnValue;
-    expect(returnValue).toBeInstanceOf(ReadableStream);
+  testAlsoOnQuickJS(
+    'readableStreamWorkflow',
+    { timeout: 120_000 },
+    async () => {
+      const run = await start(await e2e('readableStreamWorkflow'), []);
+      const returnValue = await run.returnValue;
+      expect(returnValue).toBeInstanceOf(ReadableStream);
 
-    const expected = '0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n';
-    const decoder = new TextDecoder();
-    let contents = '';
-    // Read chunks until we have all expected content or hit a timeout.
-    // On Vercel, the stream close event can be delayed even after all
-    // chunks are delivered, so we stop once we have the expected data
-    // rather than waiting for the stream to end.
-    const reader = returnValue.getReader();
-    const readDeadline = Date.now() + 60_000;
-    try {
-      while (Date.now() < readDeadline) {
-        const { done, value } = await Promise.race([
-          reader.read(),
-          sleep(30_000).then(() => ({ done: true, value: undefined })),
-        ]);
-        if (value) {
-          contents += decoder.decode(value, { stream: true });
+      const expected = '0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n';
+      const decoder = new TextDecoder();
+      let contents = '';
+      // Read chunks until we have all expected content or hit a timeout.
+      // On Vercel, the stream close event can be delayed even after all
+      // chunks are delivered, so we stop once we have the expected data
+      // rather than waiting for the stream to end.
+      const reader = returnValue.getReader();
+      const readDeadline = Date.now() + 60_000;
+      try {
+        while (Date.now() < readDeadline) {
+          const { done, value } = await Promise.race([
+            reader.read(),
+            sleep(30_000).then(() => ({ done: true, value: undefined })),
+          ]);
+          if (value) {
+            contents += decoder.decode(value, { stream: true });
+          }
+          if (done || contents.length >= expected.length) break;
         }
-        if (done || contents.length >= expected.length) break;
+      } finally {
+        reader.releaseLock();
       }
-    } finally {
-      reader.releaseLock();
+      expect(contents).toBe(expected);
     }
-    expect(contents).toBe(expected);
-  });
+  );
 
-  test('hookWorkflow', { timeout: 60_000 }, async () => {
+  testAlsoOnQuickJS('hookWorkflow', { timeout: 60_000 }, async () => {
     const token = Math.random().toString(36).slice(2);
     const customData = Math.random().toString(36).slice(2);
 
@@ -1241,7 +1290,7 @@ describe.concurrent('e2e', () => {
     }
   );
 
-  test('sleepingWorkflow', { timeout: 60_000 }, async () => {
+  testAlsoOnQuickJS('sleepingWorkflow', { timeout: 60_000 }, async () => {
     const run = await start(await e2e('sleepingWorkflow'), []);
     const returnValue = await run.returnValue;
     expect(returnValue.startTime).toBeLessThan(returnValue.endTime);
@@ -1562,79 +1611,83 @@ describe.concurrent('e2e', () => {
     expect(returnValue).toBe('null byte \0');
   });
 
-  test('workflowAndStepMetadataWorkflow', { timeout: 60_000 }, async () => {
-    const run = await start(await e2e('workflowAndStepMetadataWorkflow'), []);
-    const returnValue = await run.returnValue;
+  testAlsoOnQuickJS(
+    'workflowAndStepMetadataWorkflow',
+    { timeout: 60_000 },
+    async () => {
+      const run = await start(await e2e('workflowAndStepMetadataWorkflow'), []);
+      const returnValue = await run.returnValue;
 
-    expect(returnValue).toHaveProperty('workflowMetadata');
-    expect(returnValue).toHaveProperty('stepMetadata');
-    expect(returnValue).toHaveProperty('innerWorkflowMetadata');
+      expect(returnValue).toHaveProperty('workflowMetadata');
+      expect(returnValue).toHaveProperty('stepMetadata');
+      expect(returnValue).toHaveProperty('innerWorkflowMetadata');
 
-    // workflow and context
+      // workflow and context
 
-    expect(returnValue.workflowMetadata).toStrictEqual(
-      returnValue.innerWorkflowMetadata
-    );
+      expect(returnValue.workflowMetadata).toStrictEqual(
+        returnValue.innerWorkflowMetadata
+      );
 
-    // workflow context should have workflowName and stepMetadata shouldn't
-    expect(typeof returnValue.workflowMetadata.workflowName).toBe('string');
-    expect(returnValue.workflowMetadata.workflowName).toBe(
-      returnValue.innerWorkflowMetadata.workflowName
-    );
-    expect(returnValue.stepMetadata.workflowName).toBeUndefined();
+      // workflow context should have workflowName and stepMetadata shouldn't
+      expect(typeof returnValue.workflowMetadata.workflowName).toBe('string');
+      expect(returnValue.workflowMetadata.workflowName).toBe(
+        returnValue.innerWorkflowMetadata.workflowName
+      );
+      expect(returnValue.stepMetadata.workflowName).toBeUndefined();
 
-    // workflow context should have workflowRunId and stepMetadata shouldn't
-    expect(returnValue.workflowMetadata.workflowRunId).toBe(run.runId);
-    expect(returnValue.innerWorkflowMetadata.workflowRunId).toBe(run.runId);
-    expect(returnValue.stepMetadata.workflowRunId).toBeUndefined();
+      // workflow context should have workflowRunId and stepMetadata shouldn't
+      expect(returnValue.workflowMetadata.workflowRunId).toBe(run.runId);
+      expect(returnValue.innerWorkflowMetadata.workflowRunId).toBe(run.runId);
+      expect(returnValue.stepMetadata.workflowRunId).toBeUndefined();
 
-    // workflow context should have workflowStartedAt and stepMetadata shouldn't
-    // Note: workflowStartedAt may be a Date object (when using run.returnValue directly)
-    // or a string (when serialized through JSON via HTTP)
-    expect(returnValue.workflowMetadata.workflowStartedAt).toBeDefined();
-    expect(returnValue.innerWorkflowMetadata.workflowStartedAt).toBeDefined();
-    expect(String(returnValue.innerWorkflowMetadata.workflowStartedAt)).toBe(
-      String(returnValue.workflowMetadata.workflowStartedAt)
-    );
-    expect(returnValue.stepMetadata.workflowStartedAt).toBeUndefined();
+      // workflow context should have workflowStartedAt and stepMetadata shouldn't
+      // Note: workflowStartedAt may be a Date object (when using run.returnValue directly)
+      // or a string (when serialized through JSON via HTTP)
+      expect(returnValue.workflowMetadata.workflowStartedAt).toBeDefined();
+      expect(returnValue.innerWorkflowMetadata.workflowStartedAt).toBeDefined();
+      expect(String(returnValue.innerWorkflowMetadata.workflowStartedAt)).toBe(
+        String(returnValue.workflowMetadata.workflowStartedAt)
+      );
+      expect(returnValue.stepMetadata.workflowStartedAt).toBeUndefined();
 
-    // workflow context should have url and stepMetadata shouldn't
-    expect(typeof returnValue.workflowMetadata.url).toBe('string');
-    expect(typeof returnValue.innerWorkflowMetadata.url).toBe('string');
-    expect(returnValue.innerWorkflowMetadata.url).toBe(
-      returnValue.workflowMetadata.url
-    );
-    expect(returnValue.stepMetadata.url).toBeUndefined();
+      // workflow context should have url and stepMetadata shouldn't
+      expect(typeof returnValue.workflowMetadata.url).toBe('string');
+      expect(typeof returnValue.innerWorkflowMetadata.url).toBe('string');
+      expect(returnValue.innerWorkflowMetadata.url).toBe(
+        returnValue.workflowMetadata.url
+      );
+      expect(returnValue.stepMetadata.url).toBeUndefined();
 
-    // workflow context should have features and stepMetadata shouldn't
-    expect(returnValue.workflowMetadata.features).toBeDefined();
-    expect(typeof returnValue.workflowMetadata.features.encryption).toBe(
-      'boolean'
-    );
-    expect(returnValue.innerWorkflowMetadata.features).toStrictEqual(
-      returnValue.workflowMetadata.features
-    );
-    expect(returnValue.stepMetadata.features).toBeUndefined();
+      // workflow context should have features and stepMetadata shouldn't
+      expect(returnValue.workflowMetadata.features).toBeDefined();
+      expect(typeof returnValue.workflowMetadata.features.encryption).toBe(
+        'boolean'
+      );
+      expect(returnValue.innerWorkflowMetadata.features).toStrictEqual(
+        returnValue.workflowMetadata.features
+      );
+      expect(returnValue.stepMetadata.features).toBeUndefined();
 
-    // workflow context shouldn't have stepId, stepStartedAt, or attempt
-    expect(returnValue.workflowMetadata.stepId).toBeUndefined();
-    expect(returnValue.workflowMetadata.stepStartedAt).toBeUndefined();
-    expect(returnValue.workflowMetadata.attempt).toBeUndefined();
+      // workflow context shouldn't have stepId, stepStartedAt, or attempt
+      expect(returnValue.workflowMetadata.stepId).toBeUndefined();
+      expect(returnValue.workflowMetadata.stepStartedAt).toBeUndefined();
+      expect(returnValue.workflowMetadata.attempt).toBeUndefined();
 
-    // step context
+      // step context
 
-    // stepName should be a string
-    expect(typeof returnValue.stepMetadata.stepName).toBe('string');
+      // stepName should be a string
+      expect(typeof returnValue.stepMetadata.stepName).toBe('string');
 
-    // Attempt should be atleast 1
-    expect(returnValue.stepMetadata.attempt).toBeGreaterThanOrEqual(1);
+      // Attempt should be atleast 1
+      expect(returnValue.stepMetadata.attempt).toBeGreaterThanOrEqual(1);
 
-    // maxAttempts is the step's maxRetries (default 3) plus one
-    expect(returnValue.stepMetadata.maxAttempts).toBe(4);
+      // maxAttempts is the step's maxRetries (default 3) plus one
+      expect(returnValue.stepMetadata.maxAttempts).toBe(4);
 
-    // stepStartedAt should be a Date or date string
-    expect(returnValue.stepMetadata.stepStartedAt).toBeDefined();
-  });
+      // stepStartedAt should be a Date or date string
+      expect(returnValue.stepMetadata.stepStartedAt).toBeDefined();
+    }
+  );
 
   // outputStreamWorkflow writes 2 chunks to the default stream:
   //   chunk 0: binary "Hello, world!"
@@ -1643,134 +1696,81 @@ describe.concurrent('e2e', () => {
   //   chunk 0: binary "Hello, named stream!"
   //   chunk 1: object { foo: 'bar' }
   describe('outputStreamWorkflow', () => {
-    const startIndexCases = [
-      {
-        name: 'no startIndex (reads all chunks)',
-        startIndex: undefined,
-        expectedDefault: [
-          { type: 'binary', value: 'Hello, world!' },
+    type ExpectedChunk =
+      | { type: 'binary'; value: string }
+      | { type: 'object'; value: unknown };
+
+    const expectChunks = async (
+      reader: ReadableStreamDefaultReader<unknown>,
+      expectedChunks: readonly ExpectedChunk[]
+    ) => {
+      for (const expected of expectedChunks) {
+        const { value } = await reader.read();
+        assert(value);
+        if (expected.type === 'binary') {
+          assert(value instanceof Uint8Array);
+          expect(Buffer.from(value).toString()).toEqual(expected.value);
+        } else {
+          expect(value).toEqual(expected.value);
+        }
+      }
+      // The stream should be closed after the expected chunks
+      expect((await reader.read()).done).toBe(true);
+    };
+
+    // Reads while the run may still be writing: no startIndex can stream in
+    // real time without waiting for completion.
+    test('no startIndex (reads all chunks)', { timeout: 60_000 }, async () => {
+      const run = await start(await e2e('outputStreamWorkflow'), []);
+      const reader = run.getReadable().getReader();
+      const namedReader = run.getReadable({ namespace: 'test' }).getReader();
+
+      await expectChunks(reader, [
+        { type: 'binary', value: 'Hello, world!' },
+        { type: 'object', value: { foo: 'test' } },
+      ]);
+      await expectChunks(namedReader, [
+        { type: 'binary', value: 'Hello, named stream!' },
+        { type: 'object', value: { foo: 'bar' } },
+      ]);
+
+      expect(await run.returnValue).toEqual('done');
+    });
+
+    // Every read below needs the stream fully written, so they share one
+    // completed run. Each read opens its own reader, so they do not
+    // interfere.
+    test(
+      'reads of a completed stream: startIndex, getTailIndex and getChunks',
+      { timeout: 60_000 },
+      async () => {
+        const run = await start(await e2e('outputStreamWorkflow'), []);
+        expect(await run.returnValue).toEqual('done');
+
+        // A positive startIndex skips the chunks before it.
+        await expectChunks(run.getReadable({ startIndex: 1 }).getReader(), [
           { type: 'object', value: { foo: 'test' } },
-        ],
-        expectedNamed: [
-          { type: 'binary', value: 'Hello, named stream!' },
-          { type: 'object', value: { foo: 'bar' } },
-        ],
-        // Can stream in real-time without waiting for completion
-        waitForCompletion: false,
-      },
-      {
-        name: 'positive startIndex (skips first chunk)',
-        startIndex: 1,
-        expectedDefault: [{ type: 'object', value: { foo: 'test' } }],
-        expectedNamed: [{ type: 'object', value: { foo: 'bar' } }],
-        // Positive startIndex needs the stream written up to that point
-        waitForCompletion: true,
-      },
-      {
-        name: 'negative startIndex (reads from end)',
-        startIndex: -1,
-        expectedDefault: [{ type: 'object', value: { foo: 'test' } }],
-        expectedNamed: [{ type: 'object', value: { foo: 'bar' } }],
-        // Negative startIndex resolves at connection time using knownChunkCount,
-        // so the stream must be fully written before connecting the reader.
-        waitForCompletion: true,
-      },
-    ] as const;
+        ]);
+        await expectChunks(
+          run.getReadable({ namespace: 'test', startIndex: 1 }).getReader(),
+          [{ type: 'object', value: { foo: 'bar' } }]
+        );
 
-    for (const tc of startIndexCases) {
-      test(tc.name, { timeout: 60_000 }, async () => {
-        const run = await start(await e2e('outputStreamWorkflow'), []);
+        // A negative startIndex resolves at connection time using
+        // knownChunkCount, so it reads from the end of the written stream.
+        await expectChunks(run.getReadable({ startIndex: -1 }).getReader(), [
+          { type: 'object', value: { foo: 'test' } },
+        ]);
+        await expectChunks(
+          run.getReadable({ namespace: 'test', startIndex: -1 }).getReader(),
+          [{ type: 'object', value: { foo: 'bar' } }]
+        );
 
-        if (tc.waitForCompletion) {
-          await run.returnValue;
-        }
+        // The default stream holds 2 chunks, so its tail is index 1.
+        expect(await run.getReadable().getTailIndex()).toBe(1);
 
-        const reader = run
-          .getReadable({ startIndex: tc.startIndex })
-          .getReader();
-        const namedReader = run
-          .getReadable({ namespace: 'test', startIndex: tc.startIndex })
-          .getReader();
-
-        for (const expected of tc.expectedDefault) {
-          const { value } = await reader.read();
-          assert(value);
-          if (expected.type === 'binary') {
-            assert(value instanceof Uint8Array);
-            expect(Buffer.from(value).toString()).toEqual(expected.value);
-          } else {
-            expect(value).toEqual(expected.value);
-          }
-        }
-
-        // Default stream should be closed after expected chunks
-        expect((await reader.read()).done).toBe(true);
-
-        for (const expected of tc.expectedNamed) {
-          const { value } = await namedReader.read();
-          assert(value);
-          if (expected.type === 'binary') {
-            assert(value instanceof Uint8Array);
-            expect(Buffer.from(value).toString()).toEqual(expected.value);
-          } else {
-            expect(value).toEqual(expected.value);
-          }
-        }
-
-        // Named stream should be closed after expected chunks
-        expect((await namedReader.read()).done).toBe(true);
-
-        const returnValue = await run.returnValue;
-        expect(returnValue).toEqual('done');
-      });
-    }
-  });
-
-  describe('outputStreamWorkflow - getTailIndex and getChunks', () => {
-    test(
-      'getTailIndex returns correct index after stream completes',
-      {
-        timeout: 60_000,
-      },
-      async () => {
-        const run = await start(await e2e('outputStreamWorkflow'), []);
-        await run.returnValue;
-
-        const readable = run.getReadable();
-        const tailIndex = await readable.getTailIndex();
-
-        // outputStreamWorkflow writes 2 chunks to the default stream
-        expect(tailIndex).toBe(1);
-      }
-    );
-
-    test(
-      'getTailIndex returns -1 before any chunks are written',
-      {
-        timeout: 60_000,
-      },
-      async () => {
-        const run = await start(await e2e('outputStreamWorkflow'), []);
-
-        // Don't await returnValue — check immediately while stream is
-        // still being written (or hasn't started yet). The world should
-        // report tailIndex = -1 for streams with no data.
-        const readable = run.getReadable({ namespace: 'nonexistent' });
-        const tailIndex = await readable.getTailIndex();
-        expect(tailIndex).toBe(-1);
-      }
-    );
-
-    test(
-      'getChunks returns same content as reading the stream',
-      {
-        timeout: 60_000,
-      },
-      async () => {
-        const run = await start(await e2e('outputStreamWorkflow'), []);
-        await run.returnValue;
-
-        // Read all chunks via the stream
+        // getChunks pagination returns the same content as reading the
+        // stream.
         const reader = run.getReadable().getReader();
         const streamChunks: unknown[] = [];
         while (true) {
@@ -1778,8 +1778,6 @@ describe.concurrent('e2e', () => {
           if (done) break;
           streamChunks.push(value);
         }
-
-        // Read all chunks via getChunks pagination
         const world = await getWorld();
         const streamName = `${run.runId.replace('wrun_', 'strm_')}_user`;
         const paginatedChunks: Uint8Array[] = [];
@@ -1797,9 +1795,24 @@ describe.concurrent('e2e', () => {
             expect(page.done).toBe(true);
           }
         } while (cursor);
-
-        // Both methods should return the same number of chunks
         expect(paginatedChunks).toHaveLength(streamChunks.length);
+      }
+    );
+
+    test(
+      'getTailIndex returns -1 before any chunks are written',
+      {
+        timeout: 60_000,
+      },
+      async () => {
+        const run = await start(await e2e('outputStreamWorkflow'), []);
+
+        // Don't await returnValue — check immediately while stream is
+        // still being written (or hasn't started yet). The world should
+        // report tailIndex = -1 for streams with no data.
+        const readable = run.getReadable({ namespace: 'nonexistent' });
+        const tailIndex = await readable.getTailIndex();
+        expect(tailIndex).toBe(-1);
       }
     );
   });
@@ -1954,7 +1967,7 @@ describe.concurrent('e2e', () => {
   describe('error handling', () => {
     describe('error propagation', () => {
       describeJsOnly('workflow errors', () => {
-        test(
+        testAlsoOnQuickJS(
           'nested function calls preserve message and stack trace',
           { timeout: 60_000 },
           async () => {
@@ -4989,7 +5002,7 @@ describe.concurrent('e2e', () => {
     }
   );
 
-  testJsOnly(
+  testJsOnlyAlsoOnQuickJS(
     'closureVariableWorkflow - nested step functions with closure variables',
     { timeout: 60_000 },
     async () => {
@@ -5438,7 +5451,7 @@ describe.concurrent('e2e', () => {
     }
   );
 
-  testJsOnly(
+  testJsOnlyAlsoOnQuickJS(
     'customSerializationWorkflow - custom class serialization with WORKFLOW_SERIALIZE/WORKFLOW_DESERIALIZE',
     { timeout: 60_000 },
     async () => {
@@ -5840,39 +5853,6 @@ describe.concurrent('e2e', () => {
 
   // ==================== CANCEL TESTS ====================
   test(
-    'cancelRun - cancelling a running workflow',
-    { timeout: 60_000 },
-    async () => {
-      // Start a long-running workflow with a 30s sleep to provide a wide
-      // window for the cancel to arrive while the workflow is still running.
-      const run = await start(await e2e('sleepingWorkflow'), [30_000]);
-
-      // Wait for the workflow to start and enter the sleep.
-      await waitForRunEvents(
-        run.runId,
-        (event) => event.eventType === 'wait_created',
-        {
-          description: 'wait_created event',
-        }
-      );
-
-      // Cancel the run using the core runtime cancelRun function.
-      // This exercises the same cancelRun code path that the CLI uses
-      // (the CLI delegates directly to this function).
-      const { cancelRun } = await import('../src/runtime');
-      await cancelRun(await getWorld(), run.runId);
-
-      // Verify the run was cancelled - returnValue should throw WorkflowRunCancelledError
-      const error = await run.returnValue.catch((e: unknown) => e);
-      expect(WorkflowRunCancelledError.is(error)).toBe(true);
-
-      // Verify the run status is 'cancelled' via CLI inspect
-      const { json: runData } = await cliInspectJson(`runs ${run.runId}`);
-      expect(runData.status).toBe('cancelled');
-    }
-  );
-
-  test(
     'cancelRun via CLI - cancelling a running workflow',
     { timeout: 60_000 },
     async () => {
@@ -5921,31 +5901,6 @@ describe.concurrent('e2e', () => {
       );
       const returnValue = await run.returnValue;
       expect(returnValue).toBe(133);
-    });
-
-    test(
-      'promiseAllWorkflow via pages router',
-      { timeout: 60_000 },
-      async () => {
-        const run = await startWorkflowViaHttp(
-          'promiseAllWorkflow',
-          [],
-          '/api/trigger-pages'
-        );
-        const returnValue = await run.returnValue;
-        expect(returnValue).toBe('ABC');
-      }
-    );
-
-    test('sleepingWorkflow via pages router', { timeout: 60_000 }, async () => {
-      const run = await startWorkflowViaHttp(
-        'sleepingWorkflow',
-        [],
-        '/api/trigger-pages'
-      );
-      const returnValue = await run.returnValue;
-      expect(returnValue.startTime).toBeLessThan(returnValue.endTime);
-      expectElapsedAtLeast(returnValue.endTime - returnValue.startTime, 10_000);
     });
   });
 

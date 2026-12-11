@@ -59,10 +59,6 @@ import type { WorkflowSuspension } from '../../global.js';
 import { runtimeLogger } from '../../logger.js';
 import { getStepFunction } from '../../private.js';
 import { ReplayPayloadCache } from '../../replay-payload-cache.js';
-import {
-  deriveRunPayloadKeys,
-  type RunPayloadKeys,
-} from '../../serialization/encryption.js';
 import { GUEST_CODE_EXECUTION_SAMPLE_LIMIT } from '../../serialization/hardened.js';
 import { dehydrateRunError, type PayloadKey } from '../../serialization.js';
 import { setErrorStack } from '../../set-error-stack.js';
@@ -244,6 +240,10 @@ import {
   type StepMessageSpec,
   stepCreationOf,
 } from './log-state.js';
+import {
+  deleteParkedQuickJSSnapshot,
+  getParkedQuickJSSnapshot,
+} from './quickjs-parked-cache.js';
 import {
   getOrchestratorReadTimeoutMs,
   readWithDeadline,
@@ -2010,6 +2010,13 @@ async function runDelivery(
         return undefined;
       }
     } else {
+      const parkedSnapshot =
+        !runInput &&
+        hookInput === undefined &&
+        !recoveryDelivery &&
+        runAheadRestarts === 0
+          ? getParkedQuickJSSnapshot(world, runId)
+          : undefined;
       if (startHookFirstDelivery && runInput) {
         // --- Run setup: a start-hook candidate's first delivery ---
         // Its `run_started` decides admission (and creates the run if
@@ -2031,6 +2038,193 @@ async function runDelivery(
           cursor: null,
         };
         run = synthesizedRun(runInput);
+      } else if (parkedSnapshot !== undefined) {
+        // --- Run setup: in-process parked QuickJS snapshot + tail load ---
+        // The heap and its cursor are already in RAM, so `runs.get` and the
+        // tail `events.list(cursor)` run in parallel in ONE round trip — no
+        // storage read, decompression, or decryption. Any mismatch, rejected
+        // cursor, gap, or mark below the cursor evicts the entry and falls
+        // back cleanly to `fullLoad()`.
+        const snapshotLoadStart = tick();
+        const parkedCursor = parkedSnapshot.metadata.eventsCursor;
+        const parkedEventCount = parkedSnapshot.metadata.eventCount;
+        const parkedMetadataValid =
+          parkedSnapshot.metadata.formatVersion === SNAPSHOT_FORMAT_VERSION &&
+          parkedSnapshot.metadata.rngDraws !== undefined &&
+          parkedSnapshot.metadata.serdeRootPtr !== undefined &&
+          !checkSnapshotMetadataBounds(parkedSnapshot.metadata) &&
+          typeof parkedCursor === 'string' &&
+          parkedCursor.length > 0 &&
+          parkedEventCount !== undefined &&
+          parkedEventCount >= 2;
+        const [runOutcome, tailOutcome, keyOutcome, quickjsModule] =
+          await Promise.allSettled([
+            prefetchedRun ?? world.runs.get(runId, { resolveData: 'none' }),
+            parkedMetadataValid
+              ? writer.exclusive(async () => {
+                  const read = await loadSnapshotTail({
+                    world,
+                    runId,
+                    afterCursor: parkedCursor,
+                    snapshotEventCount: parkedEventCount,
+                    eventLimit: clampMaxEvents,
+                  });
+                  if (read.snapshot) {
+                    writer.adoptSnapshot(read.snapshot);
+                  }
+                  return read;
+                })
+              : Promise.resolve(undefined),
+            encryptionKey.value,
+            import('./quickjs-entrypoint.js'),
+          ]);
+        run =
+          runOutcome.status === 'fulfilled'
+            ? (runOutcome.value as WorkflowRun)
+            : undefined;
+        if (!run) {
+          deleteParkedQuickJSSnapshot(world, runId);
+          throw runOutcome.status === 'rejected'
+            ? runOutcome.reason
+            : new WorkflowRuntimeError(`Workflow run "${runId}" not found`);
+        }
+        if (isTerminalWorkflowRunStatus(run.status)) {
+          deleteParkedQuickJSSnapshot(world, runId);
+          forgetRunAtSnapshotThreshold(runId);
+          runtimeLogger.info('Workflow already completed or failed, skipping', {
+            workflowRunId: runId,
+            status: run.status,
+          });
+          return undefined;
+        }
+        if (
+          await handOffToRunOrchestrator({
+            world,
+            message: delivery.message,
+            metadata,
+            run,
+            singleOrchestrator: true,
+          })
+        ) {
+          return undefined;
+        }
+        let isQuickJS = false;
+        try {
+          isQuickJS = useQuickJSVm(run);
+        } catch {
+          isQuickJS = false;
+        }
+        let parkedMissReason: string | undefined;
+        if (
+          parkedMetadataValid &&
+          isQuickJS &&
+          run.status === 'running' &&
+          tailOutcome.status === 'fulfilled' &&
+          tailOutcome.value?.snapshot !== undefined &&
+          quickjsModule.status === 'fulfilled' &&
+          keyOutcome.status === 'fulfilled' &&
+          parkedSnapshot.metadata.engineVersion ===
+            quickjsModule.value.quickjsWasiVersion
+        ) {
+          const tail = tailOutcome.value;
+          const fenceSnapshot = tail.snapshot;
+          const validation = fenceSnapshot
+            ? validateSnapshotTail({
+                snapshotEventCount: parkedEventCount,
+                events: tail.events,
+                fenceSnapshot,
+                stoppedAtEventLimit: tail.stoppedAtEventLimit !== undefined,
+              })
+            : { ok: false as const, reason: 'missing_fence_snapshot' };
+          if (!validation.ok) parkedMissReason = validation.reason;
+          if (validation.ok) {
+            if (tail.maxEvents !== undefined) {
+              maxEventsLimit = clampMaxEvents(tail.maxEvents);
+            }
+            logStoppedAtEventLimit = tail.stoppedAtEventLimit !== undefined;
+            logBehind = false;
+            log = { events: tail.events, cursor: tail.cursor };
+            writer.observeSlot(
+              Math.max(
+                indexOf(log.events).maxSlot() ?? 0,
+                validation.tailPosition
+              )
+            );
+            preloadedSnapshot = {
+              data: parkedSnapshot.data,
+              metadata: parkedSnapshot.metadata,
+              deltaEvents: tail.events,
+              deltaCursor: tail.cursor,
+              deltaCovered: tail.covered,
+              deltaPages: tail.pages,
+              tailPosition: validation.tailPosition,
+              effectiveRestoredEventCount:
+                validation.effectiveRestoredEventCount,
+              loadMs: Math.round(tick() - snapshotLoadStart),
+              encryptionKey: keyOutcome.value,
+              source: 'parked',
+              eventsSincePersisted: parkedSnapshot.eventsSincePersisted,
+              retryExhaustionScan: parkedSnapshot.retryExhaustionScan,
+            };
+          }
+        } else if (
+          tailOutcome.status === 'rejected' &&
+          !shouldRetryWithoutEventCursor(
+            tailOutcome.reason,
+            parkedCursor ?? '',
+            false
+          )
+        ) {
+          deleteParkedQuickJSSnapshot(world, runId, parkedSnapshot.data);
+          workflowRun ??= run;
+          if (await recordWorkflowSetupFailure(tailOutcome.reason)) {
+            return undefined;
+          }
+          throw tailOutcome.reason;
+        }
+        if (!preloadedSnapshot) {
+          parkedMissReason ??= !parkedMetadataValid
+            ? 'invalid_metadata'
+            : !isQuickJS || run.status !== 'running'
+              ? 'not_applicable'
+              : tailOutcome.status === 'rejected'
+                ? 'cursor_rejected'
+                : tailOutcome.value?.snapshot === undefined
+                  ? 'missing_fence_snapshot'
+                  : quickjsModule.status === 'fulfilled' &&
+                      parkedSnapshot.metadata.engineVersion !==
+                        quickjsModule.value.quickjsWasiVersion
+                    ? 'format_mismatch'
+                    : 'load_failed';
+          span?.addEvent('workflow.quickjs.snapshot.parked_miss', {
+            reason: parkedMissReason,
+          });
+          runtimeLogger.debug(
+            'QuickJS runtime: parked snapshot not usable, falling back to a full load',
+            { workflowRunId: runId, reason: parkedMissReason }
+          );
+          deleteParkedQuickJSSnapshot(world, runId, parkedSnapshot.data);
+          try {
+            await fullLoad();
+          } catch (error) {
+            try {
+              if (
+                !WorkflowRunNotFoundError.is(error) &&
+                !(WorkflowWorldError.is(error) && error.status === 404)
+              ) {
+                throw error;
+              }
+              span?.addEvent('workflow.replay.load.not_found_retry');
+              await fullLoad();
+            } catch (retryError) {
+              workflowRun ??= run;
+              if (await recordWorkflowSetupFailure(retryError)) {
+                return undefined;
+              }
+              throw retryError;
+            }
+          }
+        }
       } else if (
         shouldProbeSnapshotBeforeFullLoad({
           world,
@@ -2127,10 +2321,7 @@ async function runDelivery(
               const loaded = snapshotOutcome.value;
               let fallbackReason: string | undefined;
               const [resolvedKey, quickjsModule] = await Promise.all([
-                (async (): Promise<RunPayloadKeys | undefined> => {
-                  const rawKey = await world.getEncryptionKeyForRun?.(run);
-                  return rawKey ? deriveRunPayloadKeys(rawKey) : undefined;
-                })(),
+                encryptionKey.value,
                 import('./quickjs-entrypoint.js'),
               ]);
               if (!resolvedKey && !isUnencryptedSnapshottingAllowed()) {
@@ -2296,6 +2487,7 @@ async function runDelivery(
                             validation.effectiveRestoredEventCount,
                           loadMs: Math.round(tick() - snapshotLoadStart),
                           encryptionKey: resolvedKey,
+                          source: 'storage',
                         };
                       }
                     }
@@ -2737,6 +2929,7 @@ async function runDelivery(
           workflowCode: effectiveWorkflowCode,
           workflowName,
           workflowRun,
+          getEncryptionKey: () => encryptionKey.value,
           ...(preloadedSnapshot
             ? { preloadedSnapshot }
             : {
@@ -2782,6 +2975,9 @@ async function runDelivery(
           onStepMessageSent: noteStepMessageSent,
           onWaitTimerSent: (correlationId) => timedWaits.add(correlationId),
           completedWaits,
+          invocationStartedClean: invocationStartedClean === true,
+          runStartedReceivedAtMs,
+          ...(resumeTracking ? { resumeTracking } : {}),
           ...(wakeUpWaits.size > 0 ? { wakeUpWaits } : {}),
           ...(turboRunStarted && runReadyBarrier
             ? {
@@ -2796,6 +2992,7 @@ async function runDelivery(
         if (quickjsResult?.timeoutSeconds !== undefined) {
           await wakeSelf(undefined, quickjsResult.timeoutSeconds);
         }
+        resumeTracking = undefined;
         return undefined;
       } catch (err) {
         if (
@@ -2812,6 +3009,8 @@ async function runDelivery(
         return await failRun(err, effectiveWorkflowCode);
       }
     }
+
+    span?.setAttributes(Attribute.WorkflowVm('node'));
 
     let session: WorkflowSession | null = null;
     const continuedHookIds = new Set<string>();
