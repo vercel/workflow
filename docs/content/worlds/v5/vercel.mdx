@@ -450,7 +450,9 @@ If a workflow sleeps longer than this, the runtime schedules another continuatio
 
 Per-request timeout, in milliseconds, for Vercel World HTTP calls to its backend. Clamped to `10000`-`120000`; a value outside that range is pulled into it and warns once.
 
-Below the floor the deadline starts canceling requests that would have succeeded, since a cold route or a large event page can take seconds, and a canceled request is redriven through the queue rather than making progress. The ceiling matches the longest a backend route holds a response. Requests that legitimately outlast it (stream reads and writes, event batches) opt out of the deadline entirely rather than relying on this value.
+Below the floor the deadline starts canceling requests that would have succeeded, since a cold route or a large event page can take seconds, and a canceled request is redriven through the queue rather than making progress. The ceiling matches the longest a backend route holds a response. Requests that legitimately outlast it (stream reads and writes, event batches) opt out of the deadline entirely rather than relying on this value. Event reads and writes still apply it to the wait for a response, measured from when the request is issued, so a large event log page that keeps streaming is not cut off.
+
+At the `10000` floor the run-status long poll disables itself, because its budget is this value minus 10 seconds of headroom.
 
 The same deadline bounds the [events WebSocket](#event-writes-over-websocket): opening the socket, including resolving the token it is opened with, and each event write over it.
 

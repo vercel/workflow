@@ -478,7 +478,7 @@ Debug log filter with wildcards and negation. Examples: `workflow:*`, `workflow:
 
 ## Transport
 
-The Vercel World's own transport settings (HTTP/2 multiplexing and the queue client's deadline and connection pool) are listed under [Vercel World](/docs/configuration/worlds#vercel-world).
+The Vercel World's own transport settings (HTTP/2 multiplexing and the queue client's deadline and connection pool) are documented under [Vercel World](/worlds/vercel#configuration).
 
 | Variable | Default | What it does |
 | --- | --- | --- |
@@ -494,11 +494,11 @@ Change it when: that library is not an option, such as with a bundler that mangl
 
 Node's own modules do less than the client they replace, so enabling this drops the per-call-site tuning the Worlds configure:
 
-- Event-log requests lose HTTP/2, so concurrent reads and writes no longer share one connection, and the enlarged HTTP/2 receive windows no longer apply. This is the largest difference, and it slows down replays that read a big event log. It does not apply to event writes on the [WebSocket events transport](/docs/configuration/worlds#workflow_events_transport), which is the default and takes neither transport.
+- Event-log requests lose HTTP/2, so concurrent reads and writes no longer share one connection, and the enlarged HTTP/2 receive windows no longer apply. This is the largest difference, and it slows down replays that read a big event log. It does not apply to event writes on the [WebSocket events transport](/worlds/vercel#workflow_events_transport), which is the default and takes neither transport.
 - Requests lose their transport-level retry. Failures still surface to the layers above, which retry event writes and redeliver queue messages, so nothing is silently dropped, but a failure that a same-connection retry would have hidden now costs a full redelivery.
 - Stream close loses its retry of retriable server errors. A transient failure at close can leave a stream marked closing until the run expires, where it would previously have resolved on the retry.
 
-Connection pooling, keep-alive, and the request, header, and body deadlines are preserved. Node's agents configure pooling and keep-alive, and each request receives the deadlines from the Local World's two queue timeouts or the same defaults that the Vercel World's HTTP client currently applies. Queue sends are the partial exception: that client takes no transport override, so it cannot move to Node's modules. It does honor this variable, by dispatching through the runtime's own copy of the library rather than the copy the World bundles, which is the distinction that matters when the bundled copy is the thing that does not work. That copy's global agent has no connection cap and only undici's default 300-second timeouts, so queue sends lose the queue client's own cap and deadline (30 seconds by default): [`WORKFLOW_VERCEL_QUEUE_CONNECTIONS`](/docs/configuration/worlds#workflow_vercel_queue_connections) and [`WORKFLOW_VERCEL_QUEUE_TIMEOUT_MS`](/docs/configuration/worlds#workflow_vercel_queue_timeout_ms) do not apply.
+Connection pooling, keep-alive, and the request, header, and body deadlines are preserved. Node's agents configure pooling and keep-alive, and each request receives the deadlines from the Local World's two queue timeouts or the same defaults that the Vercel World's HTTP client currently applies. Queue sends are the partial exception: that client takes no transport override, so it cannot move to Node's modules. It does honor this variable, by dispatching through the runtime's own copy of the library rather than the copy the World bundles, which is the distinction that matters when the bundled copy is the thing that does not work. That copy's global agent has no connection cap and only undici's default 300-second timeouts, so queue sends lose the queue client's own cap and deadline (30 seconds by default): [`WORKFLOW_VERCEL_QUEUE_CONNECTIONS`](/worlds/vercel#workflow_vercel_queue_connections) and [`WORKFLOW_VERCEL_QUEUE_TIMEOUT_MS`](/worlds/vercel#workflow_vercel_queue_timeout_ms) do not apply.
 
 A `dispatcher` passed to `createWorld()` still wins over this variable. The variable chooses which transport the World builds when you have not supplied one.
 
@@ -644,7 +644,7 @@ Lowers the per-run event ceiling supplied by the World. A run whose event log re
 
 Clamp-down only: it never raises the World's limit, and it applies even when the World supplies none. With no World limit and no override, nothing is enforced.
 
-The Local and Vercel Worlds both supply a limit; the Local World defaults to 25,000\* and is configurable with [`WORKFLOW_MAX_EVENTS`](/docs/configuration/worlds#workflow_max_events). The Vercel World's ceiling is documented under [Workflow run limits](https://vercel.com/docs/workflows/pricing#workflow-run-limits).
+The Local and Vercel Worlds both supply a limit; the Local World defaults to 25,000\* and is configurable with [`WORKFLOW_MAX_EVENTS`](#workflow_max_events). The Vercel World's ceiling is documented under [Workflow run limits](https://vercel.com/docs/workflows/pricing#workflow-run-limits).
 
 \* This limit is removed when using the [QuickJS runtime](/docs/advanced/quickjs-runtime) with snapshotting, but this override still applies to those runs.
 

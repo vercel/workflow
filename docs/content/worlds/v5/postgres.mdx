@@ -319,6 +319,7 @@ The defaults work for a single process on a local database, so most apps set onl
 | [`WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`](#workflow_postgres_metadata_retention_days) | off | Deletes finished runs |
 | [`WORKFLOW_QUEUE_NAMESPACE`](#workflow_queue_namespace) | unset | Queue topic namespace |
 | [`WORKFLOW_STREAM_FLUSH_INTERVAL_MS`](#workflow_stream_flush_interval_ms) | `0` ms | Stream write batching |
+| [`WORKFLOW_MAX_EVENTS`](#workflow_max_events) | see [Runtime tuning](/docs/configuration/runtime-tuning#workflow_max_events) | Default `events.list()` page size |
 
 **Experimental**
 
@@ -344,7 +345,7 @@ Prefix for graphile-worker queue job names.
 
 Change it when: more than one application shares the database. Give each one its own prefix.
 
-A World claims jobs only under its own prefix and stamps that prefix on every run it creates. On `start()`, it re-enqueues only the active runs stamped with its prefix, so restarting one application does not hand another application's runs to its worker. `WORKFLOW_QUEUE_NAMESPACE` does not separate applications that share a database.
+A World claims jobs only under its own prefix and stamps that prefix on every run it creates. On `start()`, it re-enqueues only the active runs stamped with its prefix, plus runs created by earlier versions, which have no prefix, so restarting one application does not hand another application's runs to its worker. `WORKFLOW_QUEUE_NAMESPACE` does not separate applications that share a database.
 
 The prefix also scopes [`experimental_rateLimit()`](/docs/api-reference/workflow/rate-limit) keys: every deployment of an application shares a key's rate, and applications with different prefixes do not.
 
@@ -517,6 +518,16 @@ For example, `custom` changes the queue topic prefix from `__wkf_workflow_` to `
 Group-commit window, in milliseconds, for the leading chunk of an idle stream.
 
 A positive value holds the first chunk up to that long to collect a group, trading first-chunk latency for fewer requests. Chunks arriving while a request is in flight always coalesce into the next group regardless.
+
+The environment variable, when set, overrides the factory option.
+
+### `WORKFLOW_MAX_EVENTS`
+
+- Default: see [`WORKFLOW_MAX_EVENTS`](/docs/configuration/runtime-tuning#workflow_max_events)
+
+The most events `events.list()` returns when called without a limit. If more events exist, the response includes `hasMore: true` and a continuation cursor. Invalid or non-positive values use the default.
+
+The Postgres World reports no per-run event limit to the runtime.
 
 ## Upgrading
 

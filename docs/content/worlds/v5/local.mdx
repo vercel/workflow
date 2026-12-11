@@ -64,6 +64,7 @@ The Local World requires no configuration, but you can customize its behavior th
 | [`WORKFLOW_LOCAL_SQLITE_KEEP_CONNECTIONS`](#workflow_local_sqlite_keep_connections) | `1`; `brief` on Windows | How long the database connection stays open |
 | [`WORKFLOW_LOCAL_HOOK_RETENTION_LIMIT_DAYS`](#workflow_local_hook_retention_limit_days) | `30` days | Maximum hook retention |
 | [`WORKFLOW_STREAM_FLUSH_INTERVAL_MS`](#workflow_stream_flush_interval_ms) | `0` ms | Stream write batching |
+| [`WORKFLOW_MAX_EVENTS`](#workflow_max_events) | see [Runtime tuning](/docs/configuration/runtime-tuning#workflow_max_events) | Per-run event limit |
 
 ### `WORKFLOW_LOCAL_DATA_DIR`
 
@@ -143,7 +144,7 @@ Socket pooling, keep-alive, and both timeouts above apply either way. See [`WORK
 - Default: `true`
 - Factory option: `recoverActiveRuns`
 
-Whether pending and running runs found in the data directory are re-enqueued when the World starts. Set to `0` or `false` to skip recovery and leave stale runs untouched.
+Whether pending and running runs found in the data directory are re-enqueued when the World starts. Set to `0` or `false` to skip recovery and leave stale runs untouched. The factory option wins when both are set.
 
 Change it when: several processes or workers run workflows on one data directory. Turn recovery off, or give each one its own `tag` (see [Programmatic configuration](#programmatic-configuration)).
 
@@ -183,6 +184,18 @@ Change it when: your production World uses a different limit. Set the same limit
 Group-commit window, in milliseconds, for the leading chunk of an idle stream.
 
 A positive value holds the first chunk up to that long to collect a group, trading first-chunk latency for fewer requests. Chunks arriving while a request is in flight always coalesce into the next group regardless.
+
+The environment variable, when set, overrides the factory option.
+
+### `WORKFLOW_MAX_EVENTS`
+
+- Default: see [`WORKFLOW_MAX_EVENTS`](/docs/configuration/runtime-tuning#workflow_max_events)
+
+Per-run event limit the Local World reports to the runtime. A run whose event log reaches it fails with [`MAX_EVENTS_EXCEEDED`](/docs/errors/max-events-exceeded), which bounds a runaway loop. Invalid or non-positive values use the default.
+
+Runs on the [QuickJS runtime](/docs/advanced/quickjs-runtime) with snapshotting are exempt, matching the Vercel World.
+
+It is also the most events `events.list()` returns when called without a limit. See [`WORKFLOW_MAX_EVENTS_OVERRIDE`](/docs/configuration/runtime-tuning#workflow_max_events_override) to lower the limit from the runtime side.
 
 ### Programmatic configuration
 
