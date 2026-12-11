@@ -1,28 +1,58 @@
 ---
 title: lock-failed
-description: The World refused an experimental_lock() call for a reason this version of the SDK doesn't know.
+description: An experimental_lock() call ended before it held a slot.
 type: troubleshooting
-summary: Handle LockFailedError when a World refuses or ends a lock call for a reason the SDK doesn't recognize.
+summary: Handle LockFailedError when a lock call ends without ever holding a slot, for a reason the World gives.
 prerequisites:
   - /docs/api-reference/workflow/lock
 related:
   - /docs/foundations/concurrency-locks
   - /docs/api-reference/workflow/lock
+  - /docs/errors/lock-lost
 ---
 
-This error is thrown by [`experimental_lock()`](/docs/api-reference/workflow/lock) when the World refused the call, or ended it before it held a slot, for a reason this version of the SDK doesn't know. The call holds nothing.
+This error is thrown by [`experimental_lock()`](/docs/api-reference/workflow/lock) when the call ended before it held a slot. The call never held the lock, so nothing ran under it, and it is safe to call `experimental_lock()` again.
 
 ## Error message
 
 ```text
-Lock "<key>" failed: the World refused the call (<reason>)
+Lock "<key>" failed before it was held (<reason>)
 ```
 
 ## Why this happens
 
-A World says why it refuses a lock call. The SDK turns the reasons it knows into their own errors, such as [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full), [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high) and [`LockLostError`](/docs/errors/lock-lost). A World newer than the SDK can give a reason the SDK doesn't know yet. The run's log stays readable, and the call rejects with this error instead.
+The World ended the call, or refused it, and gave a reason. A full waitlist and too high a `concurrency` have errors of their own, [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) and [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high). Every other reason is this error, with the World's reason in `error.reason`:
+
+- **`expired`**: a slot was handed to the call while it waited, but its run didn't claim it in time, for example because the run was delayed. The slot went to the next waiting call. This is rare.
+- **`reclaimed`**: the call's run ended, which closes every lock call it made.
+- **`released`** or **`withdrawn`**: the World closed the call another way before it held.
+- **Any other reason**: the World refused or ended the call for a reason this version of the SDK doesn't know, such as one from a World newer than the SDK. The run's log stays readable, and the call rejects with this error.
+
+A slot that the run did hold, and whose lease then ran out, is a [`LockLostError`](/docs/errors/lock-lost) instead.
 
 ## How to fix it
 
-- Upgrade `workflow` so it knows the World's reason, and throws the error that goes with it.
-- Catch it with `LockFailedError.is(error)` from `workflow/errors` and report the work. `error.key` is the lock's key, and `error.reason` is the reason the World gave.
+- Catch it with `LockFailedError.is(error)` from `workflow/errors`, and call `experimental_lock()` again or report the work. `error.key` is the lock's key, and `error.reason` is the reason the World gave.
+- For `expired`, nothing needs fixing in the workflow: the call lost its turn and can queue again.
+- For a reason the SDK doesn't know, upgrade `workflow` if the World documents it.
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+import { LockFailedError } from "workflow/errors";
+declare function syncAccount(accountId: string): Promise<void>; // @setup
+
+export async function syncWithOneRetry(accountId: string) {
+  "use workflow";
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await using slot = await experimental_lock(`sync:${accountId}`);
+      await syncAccount(accountId);
+      return "synced";
+    } catch (error) {
+      // Never held: nothing ran under it, so calling again is safe.
+      if (LockFailedError.is(error) && attempt < 2) continue; // [!code highlight]
+      throw error;
+    }
+  }
+}
+```

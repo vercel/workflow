@@ -10,6 +10,8 @@ related:
   - /docs/foundations/rate-limits
   - /docs/errors/lock-waitlist-full
   - /docs/errors/lock-concurrency-too-high
+  - /docs/errors/lock-failed
+  - /docs/errors/lock-lost
   - /docs/foundations/cancellation
 ---
 
@@ -133,11 +135,11 @@ export async function importAndNotify(batchId: string) {
 
 `release()` can be called more than once: every call after the first returns the first one's result.
 
-Take and release the lock in the workflow function, around the steps it protects. `experimental_lock()` can't be called inside a step. A slot stays held while the steps it covers run and retry, and while the workflow sleeps or waits on a hook.
+Take and release the lock in the workflow function, around the steps it protects. `experimental_lock()` can't be called inside a step. A slot stays held while the steps it covers run and retry, and while the workflow sleeps or waits on a hook, until its lease runs out.
 
 ## Choose a lease
 
-The lease is the longest a slot can be held. When it runs out, the slot frees itself for the next waiting call even if the run that holds it is still working, so a run that stalls can't block the key for longer than that. Its `release()` then reports `leaseExpired: true`.
+The lease is the longest a slot can be held. When it runs out, the slot frees itself for the next waiting call even if the run that holds it is still working, so a run that stalls can't block the key for longer than that. The run then can't start anything more under the slot (see [When a lease runs out](#when-a-lease-runs-out)), and its `release()` reports `leaseExpired: true`.
 
 The default lease is 1 hour, and it can be from 1 minute to 7 days. Set it longer than the work it covers can take, including step retries and any sleeps in between:
 
@@ -154,11 +156,50 @@ export async function reindex(tenantId: string) {
 
 A lease can't be extended. `slot.leaseExpiresAt` is when the slot frees itself.
 
+## When a lease runs out
+
+A run whose lease ran out no longer has the lock: the slot may already be someone else's. The SDK lets the work that was already running finish, and stops anything new:
+
+- **Steps already running finish**, including every step started together with them, such as the steps of one `Promise.all()`.
+- **The next thing the workflow starts throws [`LockLostError`](/docs/errors/lock-lost)** instead of running: a step, a sleep, a hook or webhook (creating it or awaiting its next payload), or another lock or rate limit call. It is never started, and nothing is recorded for it.
+- **A step's retry doesn't run** if it would start after the lease ran out: the step fails with `LockLostError` instead.
+- **Releasing still works**, and reports `{ released: false, leaseExpired: true }`. Once released, the slot no longer counts, so the workflow can go on, for example to clean up. A run can also end while holding the slot: its end releases it.
+
+The decision is made on the workflow's own clock, which moves with the events in the run's log, so a replay of the run throws at the same point.
+
+Catch `LockLostError` to reconcile: the work done under the slot may have overlapped with the next holder's. Release the slot, then check the resource, using `error.fencingToken` to find what this holder wrote:
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+import { LockLostError } from "workflow/errors";
+declare function exportRows(tableId: string, fencingToken: number): Promise<void>; // @setup
+declare function markExported(tableId: string, fencingToken: number): Promise<void>; // @setup
+declare function discardExport(tableId: string, fencingToken: number): Promise<void>; // @setup
+
+export async function exportTable(tableId: string) {
+  "use workflow";
+  const slot = await experimental_lock(`export:${tableId}`, { lease: "30m" });
+  try {
+    await exportRows(tableId, slot.fencingToken);
+    await markExported(tableId, slot.fencingToken);
+    return "exported";
+  } catch (error) {
+    if (!LockLostError.is(error)) throw error;
+    // The export ran past its lease, and another run may hold the table now.
+    await slot.release();
+    await discardExport(tableId, error.fencingToken); // [!code highlight]
+    return "retry later";
+  } finally {
+    await slot.release();
+  }
+}
+```
+
 ## Protect a resource with the fencing token
 
 A lock decides which runs hold a slot, but it can't stop work that is already running. Two holders can overlap:
 
-- **A holder whose lease ran out** may still be working when the next call takes its slot.
+- **A holder whose lease ran out** may still have a step running when the next call takes its slot. The SDK stops it from starting more, but can't stop a step in flight.
 - **A run cancelled while a step runs** gives its slots back when the run ends, but the step can run on until it finishes.
 
 When the resource must never see two holders at once, pass `slot.fencingToken` to it and have it refuse a token lower than the last one it accepted. Tokens are unique per key and increase with each slot the key hands out, so a stale holder has a lower one than the holder after it. Under very heavy concurrency on one key, slots handed out close together can get their tokens in either order.
@@ -229,10 +270,21 @@ A lock limits how many calls hold a key at once. A [rate limit](/docs/foundation
 - **Use a [start token](/docs/foundations/idempotency#run-idempotency)** when a second run for the same work should not start at all, rather than wait its turn.
 - **Bound `Promise.all()`** when only the calls inside one run need a limit. See [Batching](/cookbook/common-patterns/batching).
 
+## Errors
+
+A lock call or the work under it can throw four errors. The first three mean the call never held a slot, so nothing ran under it and it is safe to try again; `LockLostError` means it did, and the work needs reconciling:
+
+- [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full): the key already had about 100,000 calls waiting.
+- [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high): the call asked for more `concurrency` than the World accepts. Lower it: the same call fails the same way.
+- [`LockFailedError`](/docs/errors/lock-failed): the call ended before it held a slot, such as a slot handed to it that its run didn't claim in time, or for a reason the World gave that this version of the SDK doesn't know.
+- [`LockLostError`](/docs/errors/lock-lost): the run held the slot and its lease ran out. Thrown by the next step, sleep, hook or lock call, not by `experimental_lock()` itself.
+
 ## Related documentation
 
 - [`experimental_lock()` API reference](/docs/api-reference/workflow/lock)
 - [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full)
 - [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high)
+- [`LockFailedError`](/docs/errors/lock-failed)
+- [`LockLostError`](/docs/errors/lock-lost)
 - [Rate Limits](/docs/foundations/rate-limits)
 - [Cancellation](/docs/foundations/cancellation)
