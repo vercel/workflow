@@ -14,6 +14,7 @@ export type {
   Event,
   StopSleepOptions,
   StopSleepResult,
+  UpgradeRunOptions,
   WorkflowRun,
 } from '@workflow/core/runtime';
 export { deleteRuns } from '@workflow/core/runtime/delete-runs';

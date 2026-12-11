@@ -87,6 +87,7 @@ import {
   type QuickJSSerde,
 } from './quickjs-serde.js';
 import { runIdCreatedAt } from './run-id-time.js';
+import { readReplayIdentity, replaySeed } from './run-upgrade.js';
 import {
   type RunStartHook,
   resolveRunStartHook,
@@ -1912,11 +1913,11 @@ export async function startQuickJSWorkflow(
   // landed — the exact double-execution the seeding exists to prevent.
   // Position-based fast-forward keeps ids identical across snapshot
   // generations and identical to a no-snapshot run.
-  const seed = [
-    workflowRun.runId,
-    workflowRun.workflowName,
-    workflowRun.deploymentId,
-  ].join(':');
+  //
+  // An upgraded run seeds from the identity its history was written under
+  // (see `readReplayIdentity`), as the node:vm engine does.
+  const replayIdentity = readReplayIdentity(workflowRun);
+  const seed = replaySeed(replayIdentity, workflowRun.workflowName);
   const baseRng = seedrandom(seed);
   const restoredDraws = options.existingSnapshot?.metadata.rngDraws ?? 0;
   for (let i = 0; i < restoredDraws; i++) baseRng();
@@ -1939,8 +1940,20 @@ export async function startQuickJSWorkflow(
   // replayed. Monotonic (Math.max) so the outer processEvents re-scan
   // loop can't move the clock backwards mid-execution.
   let vmNowMs =
-    runIdCreatedAt(workflowRun.runId) ?? (+workflowRun.createdAt || startedAt);
-  const advanceClock = (ms: number) => {
+    runIdCreatedAt(replayIdentity.runId) ??
+    (+workflowRun.createdAt || startedAt);
+  // An upgraded run's own `run_created` and `run_started` are written when
+  // it is upgraded, after the whole history it replays: advancing to them
+  // would show that history the upgrade's time instead of its own. The
+  // node:vm engine never advances on them (they deliver nothing).
+  const upgradedRun = replayIdentity.runId !== workflowRun.runId;
+  const advanceClock = (ms: number, event?: Event) => {
+    if (
+      upgradedRun &&
+      (event?.eventType === 'run_created' || event?.eventType === 'run_started')
+    ) {
+      return;
+    }
     if (Number.isFinite(ms)) vmNowMs = Math.max(vmNowMs, ms);
   };
   // Every read of the clock by code in the VM (`Date.now()`, `new Date()`,
@@ -1992,7 +2005,8 @@ export async function startQuickJSWorkflow(
   // full-replay invocation of the same run increments — different ids
   // for the same logical operation, and both step_created writes land.
   const ulidTimestamp =
-    runIdCreatedAt(workflowRun.runId) ?? (+workflowRun.createdAt || startedAt);
+    runIdCreatedAt(replayIdentity.runId) ??
+    (+workflowRun.createdAt || startedAt);
   const ulidFactory = monotonicFactory(() => rng());
   let lastUlid: string | undefined =
     options.existingSnapshot?.metadata.lastUlid;
@@ -2776,7 +2790,7 @@ async function processEvents(
   vm: QuickJS,
   serde: QuickJSSerde,
   events: Event[],
-  advanceClock: (ms: number) => void,
+  advanceClock: (ms: number, event?: Event) => void,
   /** The last correlation-id ULID this VM drew (see isConsumedTerminal). */
   getLastUlid: () => string | undefined,
   /** This batch's terminal-inert facts (see beginTerminalInertBatch). */
@@ -2838,7 +2852,7 @@ async function processEvents(
     // outcome, abort) reaches the workflow, and a non-delivering event such as
     // a `step_created` or an unread `hook_received` moves this engine's clock
     // but not that one's. Aligning the two is a follow-up.
-    advanceClock(+event.createdAt);
+    advanceClock(+event.createdAt, event);
 
     const cid = event.correlationId;
     if (!cid) continue;

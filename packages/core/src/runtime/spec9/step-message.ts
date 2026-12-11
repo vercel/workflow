@@ -21,6 +21,7 @@ import {
   runDispatchContext,
   stepDispatchIdempotencyKey,
 } from '../helpers.js';
+import { scopeQueueKeyToRun } from '../run-upgrade.js';
 import { settleAllThrowFirst } from '../settle-all.js';
 import {
   MAX_STEP_MESSAGE_INPUT_BYTES,
@@ -40,8 +41,9 @@ type QueuedMessage = {
  * The input rides on the message when the run's transport is binary and it
  * fits `MAX_STEP_MESSAGE_INPUT_BYTES`; otherwise the step's invocation reads
  * it back from `stepCreatedEventId`. The key is step-identity-scoped
- * (correlation id and hashed step name, see `stepDispatchIdempotencyKey`), so
- * a re-send of the same step is absorbed and a stale message for a reassigned
+ * (correlation id and hashed step name, see `stepDispatchIdempotencyKey`,
+ * plus the run id for an upgraded run, see `scopeQueueKeyToRun`), so a
+ * re-send of the same step is absorbed and a stale message for a reassigned
  * correlation id is not. The retention covers the step's retries.
  */
 export function stepDispatchMessage(params: {
@@ -79,9 +81,9 @@ export function stepDispatchMessage(params: {
       ...(hookResumeTiming ? { hookResumeTiming } : {}),
     },
     opts: {
-      idempotencyKey: stepDispatchIdempotencyKey(
-        step.correlationId,
-        step.stepName
+      idempotencyKey: scopeQueueKeyToRun(
+        run,
+        stepDispatchIdempotencyKey(step.correlationId, step.stepName)
       ),
       retentionSeconds: stepMessageRetentionSeconds(
         getStepFunction(step.stepName)?.maxRetries ?? DEFAULT_STEP_MAX_RETRIES

@@ -699,6 +699,31 @@ export async function hookCleanupTestWorkflow(
 
 //////////////////////////////////////////////////////////
 
+async function upgradeRunNonceStep() {
+  'use step';
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+/**
+ * Takes a nonce from a step, then waits on a hook that carries it. A run
+ * upgraded while it waits must hand back the same nonce: the step was not
+ * run again, and the hook moved to the new run with its token and metadata.
+ */
+export async function upgradeRunWorkflow(token: string) {
+  'use workflow';
+
+  const nonce = await upgradeRunNonceStep();
+  using hook = createHook<{ message: string }>({
+    token,
+    metadata: { nonce },
+  });
+  const { message } = await hook;
+
+  return { nonce, message, workflowRunId: getWorkflowMetadata().workflowRunId };
+}
+
+//////////////////////////////////////////////////////////
+
 export async function hookGetConflictWorkflow(
   token: string,
   customData: string

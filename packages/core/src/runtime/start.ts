@@ -72,6 +72,7 @@ import {
 import { contextStorage } from '../step/context-storage.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { serializeTraceCarrier, trace } from '../telemetry.js';
+import { afterRunCancelled } from './after-terminal-write.js';
 import {
   CHILD_RUN_COMPLETION_CONTEXT_KEY,
   CHILD_RUN_COMPLETION_VERSION,
@@ -98,6 +99,13 @@ import {
   healthCheck,
 } from './helpers.js';
 import { Run } from './run.js';
+import {
+  REPLAY_IDENTITY_CONTEXT_KEY,
+  RUN_UPGRADE_START,
+  RUN_UPGRADE_VERSION,
+  type RunUpgradeStart,
+  UPGRADED_FROM_CONTEXT_KEY,
+} from './run-upgrade.js';
 import { wakePendingStartHookHolder } from './start-hook-holder.js';
 import {
   DEFAULT_WORKFLOW_VM,
@@ -958,6 +966,16 @@ export async function start<TArgs extends unknown[], TResult>(
         'start({ hook }) is not supported for dynamic workflows, so no run was created.'
       );
     }
+    // `upgradeRun()`'s start: the new run is created, seeded with the old
+    // run's history, and only then queued (see `RunUpgradeStart`).
+    const upgrade = (opts as { [RUN_UPGRADE_START]?: RunUpgradeStart })[
+      RUN_UPGRADE_START
+    ];
+    if (upgrade && (startHook || typeof workflow === 'string')) {
+      throw new WorkflowRuntimeError(
+        'A run upgrade cannot start a dynamic workflow or one with a start Hook, so no run was created.'
+      );
+    }
 
     // Dynamic source: compile it up front so the derived workflow id is
     // available for the span name, the queue topic, and the ref key — all of
@@ -1192,7 +1210,11 @@ export async function start<TArgs extends unknown[], TResult>(
       // probe) otherwise. See `resolveCrossDeploymentSpecVersion`.
       let targetSpecVersion: number;
       let specVersionSource: SpecVersionSource;
+      // The target's run-upgrade protocol version: this process for a
+      // same-deployment start, the probe's answer otherwise.
+      let targetRunUpgradeVersion: number | undefined;
       if (!crossDeployment) {
+        targetRunUpgradeVersion = RUN_UPGRADE_VERSION;
         framedByteStreams = true;
         framedAbortStreams = true;
         targetCompression = true;
@@ -1255,6 +1277,7 @@ export async function start<TArgs extends unknown[], TResult>(
         targetNotifiesParent =
           (probe?.childRunCompletionVersion ?? 0) >=
           CHILD_RUN_COMPLETION_VERSION;
+        targetRunUpgradeVersion = probe?.runUpgradeVersion;
         ({ specVersion: targetSpecVersion, source: specVersionSource } =
           resolveCrossDeploymentSpecVersion(probe, world.specVersion));
         span?.setAttributes({
@@ -1313,6 +1336,24 @@ export async function start<TArgs extends unknown[], TResult>(
         ...Attribute.WorkflowRunSpecVersion(specVersion),
         ...Attribute.WorkflowRunSpecVersionSource(specVersionSource),
       });
+      if (upgrade) {
+        // A deployment that does not seed from the replay identity would
+        // match none of the copied events and run every step again.
+        if ((targetRunUpgradeVersion ?? 0) < RUN_UPGRADE_VERSION) {
+          throw new WorkflowRuntimeError(
+            `The target deployment (${deploymentId}) does not support run upgrades${
+              crossDeployment && targetRunUpgradeVersion === undefined
+                ? ' or did not answer the capability probe'
+                : ''
+            }, so no run was created.`
+          );
+        }
+        if (specVersion < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+          throw new WorkflowRuntimeError(
+            `A run upgrade needs a target that creates spec version ${SPEC_VERSION_SINGLE_ORCHESTRATOR} runs or later, and this run would be stamped ${specVersion}, so no run was created.`
+          );
+        }
+      }
       // Once a probe can lower the version, a failed gate below is about the
       // target deployment, not this caller's World: say so.
       const specGateError = (featureRequires: string) =>
@@ -1529,6 +1570,12 @@ export async function start<TArgs extends unknown[], TResult>(
         ...(opts.replayedFromRunId
           ? { replayedFromRunId: opts.replayedFromRunId }
           : {}),
+        ...(upgrade
+          ? {
+              [REPLAY_IDENTITY_CONTEXT_KEY]: upgrade.replayIdentity,
+              [UPGRADED_FROM_CONTEXT_KEY]: upgrade.upgradedFromRunId,
+            }
+          : {}),
         ...(dynamicWorkflow
           ? { dynamicWorkflow: dynamicWorkflow.metadata }
           : {}),
@@ -1565,19 +1612,21 @@ export async function start<TArgs extends unknown[], TResult>(
       // webhook's `request.body` is one-shot). Resolved `true` on admission,
       // `false` on anything else.
       const streamStartGate = startHook ? withResolvers<boolean>() : undefined;
-      const workflowArguments = await dehydrateWorkflowArguments(
-        args,
-        runId,
-        encryptionKey,
-        ops,
-        globalThis,
-        v1Compat,
-        framedByteStreams,
-        argumentCompression,
-        ops,
-        framedAbortStreams,
-        streamStartGate?.promise
-      );
+      const workflowArguments = upgrade
+        ? await upgrade.input(encryptionKey)
+        : await dehydrateWorkflowArguments(
+            args,
+            runId,
+            encryptionKey,
+            ops,
+            globalThis,
+            v1Compat,
+            framedByteStreams,
+            argumentCompression,
+            ops,
+            framedAbortStreams,
+            streamStartGate?.promise
+          );
       // The start Hook's metadata, serialized and encrypted exactly as
       // `createHook({ metadata })`'s is, so the start Hook's lookups hydrate
       // it the same way.
@@ -1882,6 +1931,80 @@ export async function start<TArgs extends unknown[], TResult>(
           'accepted',
           Attribute.WorkflowRunStatus(createdRunStatus)
         );
+        return new Run<TResult>(runId, {
+          resilientStart: false,
+          parentRunId: completionParentRunId,
+        });
+      }
+
+      if (upgrade) {
+        // The new run must hold its whole seed before anything delivers it,
+        // so nothing is published beside an unconfirmed `run_created`: there
+        // is no resilient start for an upgrade. Its message carries no
+        // `runInput` either, so its first delivery never takes turbo (which
+        // assumes a log holding only the run's creation) and loads the log.
+        // It is a recovery delivery: the timers of the sleeps the seed copied
+        // were sent for the old run, so it arms every open wait's timer.
+        const { run } = await createRun();
+        if (!v1Compat && run.runId !== runId) {
+          throw new WorkflowRuntimeError(
+            `Server returned different runId than requested: expected ${runId}, got ${run.runId}`
+          );
+        }
+        try {
+          await upgrade.seed({ runId, encryptionKey });
+        } catch (error) {
+          // Never queued, so nothing would ever run it; cancel it so it does
+          // not stay pending. Best effort: the seed's error is the one that
+          // matters.
+          await world.events
+            .create(
+              runId,
+              {
+                eventType: 'run_cancelled',
+                specVersion,
+                eventData: {
+                  cancelReason:
+                    'The run upgrade that created this run failed before it was queued.',
+                },
+              },
+              { inBand: false }
+            )
+            .then(() => afterRunCancelled(world, run))
+            .catch((cancelError: unknown) => {
+              runtimeLogger.warn(
+                'Failed to cancel a run whose upgrade seed failed',
+                {
+                  workflowRunId: runId,
+                  error:
+                    cancelError instanceof Error
+                      ? cancelError.message
+                      : String(cancelError),
+                }
+              );
+            });
+          throw error;
+        }
+        await world.queue(
+          queueName,
+          {
+            runId,
+            traceCarrier,
+            runSpecVersion: specVersion,
+            recovery: true,
+          } satisfies WorkflowInvokePayload,
+          {
+            deploymentId,
+            specVersion,
+            ...(opts.region !== undefined ? { region: opts.region } : {}),
+          }
+        );
+        flushArgumentStreams();
+        span?.setAttributes({
+          ...Attribute.WorkflowRunId(runId),
+          ...Attribute.DeploymentId(deploymentId),
+          ...Attribute.WorkflowRunStatus(run.status),
+        });
         return new Run<TResult>(runId, {
           resilientStart: false,
           parentRunId: completionParentRunId,

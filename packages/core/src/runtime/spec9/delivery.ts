@@ -164,6 +164,7 @@ import {
 import { resumeTimingForMessage } from '../resume-latency.js';
 import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
+import { scopeQueueKeyToRun } from '../run-upgrade.js';
 import { runBounded } from '../settle-all.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
 import {
@@ -6172,7 +6173,7 @@ async function runDelivery(
           wakeSelf(
             { waitContinuation: timer.waitContinuation },
             timer.delaySeconds,
-            idempotencyKey
+            scopeQueueKeyToRun(run, idempotencyKey)
           );
         if (
           options.nearDue ||

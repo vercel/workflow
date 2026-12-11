@@ -2680,6 +2680,45 @@ describe.concurrent('e2e', () => {
     }
   );
 
+  testJsOnly(
+    'upgradeRunWorkflow - an upgraded run keeps its finished steps and hooks',
+    { timeout: 120_000 },
+    async (ctx) => {
+      const token = `upgrade-${Math.random().toString(36).slice(2)}`;
+      const oldRun = await start(await e2e('upgradeRunWorkflow'), [token]);
+      const oldHook = await waitForHook(token, { runId: oldRun.runId });
+      const { nonce } = (await oldHook.metadata) as { nonce: string };
+
+      const world = await getWorld();
+      const stored = await world.runs.get(oldRun.runId);
+      if ((stored.specVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+        ctx.skip(
+          `run upgrades need spec ${SPEC_VERSION_SINGLE_ORCHESTRATOR} runs; this World created spec ${stored.specVersion}`
+        );
+      }
+
+      // Same deployment: e2e has one deployment under test, and the
+      // mechanism is the same for any target that supports upgrades.
+      const newRun = trackRun(
+        await getRun(oldRun.runId).experimental_upgrade({
+          deploymentId: stored.deploymentId,
+        })
+      );
+      expect(newRun.runId).not.toBe(oldRun.runId);
+      expect(await oldRun.status).toBe('cancelled');
+
+      const newHook = await waitForHook(token, { runId: newRun.runId });
+      expect(await newHook.metadata).toEqual({ nonce });
+      await resumeHook(newHook, { message: 'upgraded' });
+
+      expect(await newRun.returnValue).toEqual({
+        nonce,
+        message: 'upgraded',
+        workflowRunId: newRun.runId,
+      });
+    }
+  );
+
   test(
     'concurrent hook token conflict - two workflows cannot use the same hook token simultaneously',
     { timeout: 60_000 },

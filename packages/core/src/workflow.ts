@@ -30,6 +30,7 @@ import { describeDivergenceContext } from './replay-divergence.js';
 import { ReplayPayloadCache } from './replay-payload-cache.js';
 import { getPortLazy } from './runtime/get-port-lazy.js';
 import { runIdCreatedAt } from './runtime/run-id-time.js';
+import { readReplayIdentity, replaySeed } from './runtime/run-upgrade.js';
 import type { RunStartHook } from './runtime/start-hook-binding.js';
 import { createSeededNanoid } from './seeded-nanoid.js';
 import type { PayloadKey } from './serialization/encryption.js';
@@ -466,9 +467,12 @@ async function createWorkflowSessionInner(
 
   // Seed and initial clock must be available before I/O and remain stable on
   // replay. The clock then advances as deliveries reach the workflow (see
-  // `advanceClock` below).
+  // `advanceClock` below). Both derive from the run's replay identity: its
+  // own id and deployment, or for an upgraded run the ones its history was
+  // written under (see `readReplayIdentity`).
+  const replayIdentity = readReplayIdentity(workflowRun);
   const fixedTimestamp =
-    runIdCreatedAt(workflowRun.runId) ?? +workflowRun.createdAt;
+    runIdCreatedAt(replayIdentity.runId) ?? +workflowRun.createdAt;
 
   // Truthiness, not presence: `vercel env pull` writes `VERCEL_URL=""` into
   // `.env.local`, and a framework that loads that file locally would otherwise
@@ -493,7 +497,7 @@ async function createWorkflowSessionInner(
     globalThis: vmGlobalThis,
     updateTimestamp,
   } = createContext({
-    seed: `${workflowRun.runId}:${workflowRun.workflowName}:${workflowRun.deploymentId}`,
+    seed: replaySeed(replayIdentity, workflowRun.workflowName),
     fixedTimestamp,
   });
 

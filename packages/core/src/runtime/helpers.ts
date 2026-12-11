@@ -44,6 +44,7 @@ import { isDynamicWorkflowsEnabled } from './constants.js';
 import { workflowCoreVersion } from './core-copy.js';
 import { getWorldLazy } from './get-world-lazy.js';
 import { withRunSpecVersion } from './run-spec-routing.js';
+import { RUN_UPGRADE_VERSION } from './run-upgrade.js';
 
 /** Default timeout for health checks in milliseconds */
 const DEFAULT_HEALTH_CHECK_TIMEOUT = 30_000;
@@ -144,6 +145,14 @@ export interface HealthCheckResult {
    * responding deployment predates the hook, so its parents poll instead.
    */
   childRunCompletionVersion?: number;
+  /**
+   * The responding deployment's `RUN_UPGRADE_VERSION`: whether its workflow
+   * engines replay an upgraded run under the identity recorded in its
+   * `executionContext.replayIdentity`. `upgradeRun()` targets another
+   * deployment only when it advertises this. Omitted when the responding
+   * deployment predates run upgrades.
+   */
+  runUpgradeVersion?: number;
   /**
    * The format the responding deployment answered in, set whenever it
    * answered: `'text'` for the plain-text reply of deployments that predate
@@ -248,6 +257,7 @@ export async function handleHealthCheckMessage(
     // cross-deployment caller needs to gate its parallel resume path on.
     hookResumeInputVersion: HOOK_RESUME_INPUT_VERSION,
     childRunCompletionVersion: CHILD_RUN_COMPLETION_VERSION,
+    runUpgradeVersion: RUN_UPGRADE_VERSION,
     // Advertised only when this deployment has opted in to executing
     // dynamic workflow code; an absent field reads as "unsupported".
     ...(isDynamicWorkflowsEnabled()
@@ -419,6 +429,9 @@ function parseHealthCheckResponse(
   }
   if (typeof r.childRunCompletionVersion === 'number') {
     parsed.childRunCompletionVersion = r.childRunCompletionVersion;
+  }
+  if (typeof r.runUpgradeVersion === 'number') {
+    parsed.runUpgradeVersion = r.runUpgradeVersion;
   }
   if (typeof r.dynamicWorkflowVersion === 'number') {
     parsed.dynamicWorkflowVersion = r.dynamicWorkflowVersion;

@@ -199,6 +199,22 @@ export async function POST(req: Request) {
 
 The options object is optional: `await run.cancel()` cancels the run without recording a reason.
 
+### Upgrade a run to the latest deployment
+
+Experimental. Cancel a run and continue it on the latest deployment, keeping its finished steps, completed sleeps, and hooks. It returns the new run. Pass `deploymentId` to target a specific deployment instead. See [Upgrading a run in place](/docs/foundations/versioning#upgrading-a-run-in-place) for what carries over and which code changes are compatible.
+
+```typescript lineNumbers
+import { getRun } from "workflow/api";
+
+export async function POST(req: Request) {
+  const { runId } = await req.json();
+
+  const upgraded = await getRun(runId).experimental_upgrade(); // [!code highlight]
+
+  return Response.json({ runId: upgraded.runId });
+}
+```
+
 ### Delete a finished run's data
 
 Delete the stored data of a run that has finished: its input, output and error, its steps' and events' payloads, its hook payloads, and its stream contents. Metadata is not deleted: the run stays listed, and so do its steps, events and hooks, with their IDs, names, statuses, timestamps and attributes. Only the payloads go, reading back as expired. This cannot be undone. See [Data retention](/docs/observability/retention#deleting-a-finished-runs-data).
