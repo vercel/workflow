@@ -37,4 +37,29 @@ describe('settleStepStreams', () => {
     await settling;
     expect(settled).toBe(true);
   });
+
+  it('drains held streams before surfacing a released stream failure', async () => {
+    let finishHeld!: () => void;
+    const heldDrained = new Promise<void>((resolve) => {
+      finishHeld = resolve;
+    });
+    const released = {
+      settleReleasedWrites: () => Promise.reject(new Error('write refused')),
+    } as unknown as FlushableStreamState;
+    let outcome: unknown;
+    const settling = settleStepStreams([
+      released,
+      heldStream(() => heldDrained),
+    ]).catch((error: unknown) => {
+      outcome = error;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(outcome).toBeUndefined();
+
+    finishHeld();
+    await settling;
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toBe('write refused');
+  });
 });

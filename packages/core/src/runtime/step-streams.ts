@@ -48,15 +48,22 @@ export async function settleStepStreams(
   const held: FlushableStreamState[] = [];
   const timeoutMs = getStepStreamDrainTimeoutMs();
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  // The first failure, rethrown only once the held streams have drained: a
+  // stream that fails must not let the step's outcome overtake the others'
+  // pending writes.
+  let failure: { error: unknown } | undefined;
+  const fail = (error: unknown) => {
+    if (!isClientDisconnectError(error)) failure ??= { error };
+  };
   try {
     await Promise.race([
-      Promise.all(
+      Promise.allSettled(
         states.map(async (state) => {
           if (!state.settleReleasedWrites) return;
+          // A disconnected client may abandon one response stream, but it
+          // must not let that rejection bypass durability waits for other
+          // streams written by the same step.
           const settled = await state.settleReleasedWrites().catch((error) => {
-            // A disconnected client may abandon one response stream, but it
-            // must not let that rejection bypass durability waits for other
-            // streams written by the same step.
             if (!isClientDisconnectError(error)) throw error;
             return true;
           });
@@ -69,7 +76,11 @@ export async function settleStepStreams(
             held.push(state);
           }
         })
-      ),
+      ).then((results) => {
+        for (const result of results) {
+          if (result.status === 'rejected') fail(result.reason);
+        }
+      }),
       new Promise<never>((_, reject) => {
         timeout = setTimeout(
           () =>
@@ -83,12 +94,13 @@ export async function settleStepStreams(
       }),
     ]);
   } catch (error) {
-    if (!isClientDisconnectError(error)) throw error;
+    fail(error);
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
   }
 
   await drainHeldStepStreams(held, timeoutMs);
+  if (failure) throw failure.error;
 }
 
 async function drainHeldStepStreams(
