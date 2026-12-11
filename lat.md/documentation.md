@@ -29,7 +29,7 @@ Before `next build`, [[docs/scripts/sync-release-docs.mjs|`docs/scripts/sync-rel
 
 On every Vercel deployment, previews included, the script also copies the working tree's docs to `docs/content/canary/docs`, served at `/canary/docs`. A pull request's preview therefore always shows the canary docs the way production will serve them after the merge, and the Docs Preview Smoke Checks job requests a canary page on each preview. A local build has no `/canary/docs` unless the script runs with `--canary`.
 
-The production deployment of a release commit starts while the Release workflow is still publishing it. The working tree's `workflow` version is then newer than npm's `latest`, so the release channel polls npm until that version is published, for up to 20 minutes, and otherwise pins `/docs` to the release that is on npm. No other build waits.
+The production deployment of a release commit starts while the Release workflow is still publishing it. The working tree's `workflow` version is then newer than npm's `latest`, so the release channel polls npm until that version is published, for up to 20 minutes, and otherwise pins `/docs` to the release that is on npm. No other build waits. The Docs Preview Smoke Checks job waits for that deployment on `main`, so its timeout there covers the wait.
 
 A docs fix for released behavior reaches `/docs` with the next release. Until then it is visible at `/canary/docs`; to publish it sooner, redeploy production with `WORKFLOW_DOCS_CHANNEL=main`.
 
