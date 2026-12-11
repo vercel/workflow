@@ -2142,6 +2142,30 @@ async function restoreWorkflowVM(
 }
 
 /**
+ * How a QuickJS VM obtained its bundle-initialized heap: a baseline snapshot
+ * already in this instance's cache (`cached`) or hydrated by this call
+ * (`hydrated`), a fresh boot because no baseline is usable (`ineligible`:
+ * the bundle cannot take one, or hydrating it failed) or baselines are off
+ * (`disabled`), or a restored per-run snapshot (`snapshot`).
+ */
+export type QuickJSBaselineMode =
+  | 'cached'
+  | 'hydrated'
+  | 'ineligible'
+  | 'disabled'
+  | 'snapshot';
+
+/** Startup phase timings captured by {@link startQuickJSWorkflow}. */
+export interface QuickJSStartupPhases {
+  wasmCompileMs: number;
+  baseline: QuickJSBaselineMode;
+  baselineMs: number;
+  vmBootMs: number;
+  replayMs: number;
+  eventsReplayed: number;
+}
+
+/**
  * A live QuickJS workflow invocation. When the initial `result` is
  * `suspended`, the VM is kept alive so the caller can feed newly recorded
  * events (e.g. terminal events of inline-executed steps) into the SAME VM
@@ -2152,6 +2176,8 @@ async function restoreWorkflowVM(
  */
 export interface QuickJSWorkflowSession {
   result: QuickJSRuntimeResult;
+  /** Startup phase timings for delivery-span telemetry. */
+  phases?: QuickJSStartupPhases;
   /**
    * Process newly recorded events in the live VM and re-evaluate the
    * workflow state. Only valid while the last result was `suspended`.
@@ -2514,6 +2540,10 @@ export async function startQuickJSWorkflow(
     if (restoredMeta.clockMs !== undefined) {
       advanceClock(restoredMeta.clockMs);
     }
+    const wasmStart = performance.now();
+    await getCompiledAssets();
+    const wasmCompileMs = Math.round(performance.now() - wasmStart);
+    const vmBootStart = performance.now();
     const vm = await restoreWorkflowVM(
       options.existingSnapshot.data,
       readClock,
@@ -2562,8 +2592,10 @@ export async function startQuickJSWorkflow(
       // invocation started the snapshot chain (rotated secrets, changed
       // config).
       serde.installProcessEnv(process.env);
+      const vmBootMs = Math.round(performance.now() - vmBootStart);
 
       // Process the delta events and drain jobs.
+      const replayStart = performance.now();
       {
         using helpers = openReplayHelpers(vm);
         const inert = beginTerminalInertBatch(
@@ -2596,6 +2628,7 @@ export async function startQuickJSWorkflow(
         } while (madeProgress && --maxIterations > 0);
         endTerminalInertBatch(vm, helpers, inert, lastUlid);
       }
+      const replayMs = Math.round(performance.now() - replayStart);
 
       return makeLiveSession(
         vm,
@@ -2612,7 +2645,15 @@ export async function startQuickJSWorkflow(
         historicalAttributeIds,
         () => lastUlid,
         () => clockReads,
-        options.encryptionKey
+        options.encryptionKey,
+        {
+          wasmCompileMs,
+          baseline: 'snapshot',
+          baselineMs: 0,
+          vmBootMs,
+          replayMs,
+          eventsReplayed: events.length,
+        }
       );
     } catch (err) {
       // Any throw before the session takes ownership would leak the
@@ -2635,16 +2676,30 @@ export async function startQuickJSWorkflow(
   // booting fresh and re-evaluating the bundle. `ineligible` bundles
   // (module-scope nondeterminism, eval failure) take the fresh path with
   // identical semantics.
+  const wasmStart = performance.now();
+  await getCompiledAssets();
+  const wasmCompileMs = Math.round(performance.now() - wasmStart);
+
   let baselineSnapshot: Snapshot | undefined;
   let baselineSerdeRootPtr: number | undefined;
+  let baselineMode: QuickJSBaselineMode = 'disabled';
+  let baselineMs = 0;
   if (isQuickJSBaselineSnapshotEnabled()) {
+    const hadBaseline = baselines.byKey.has(workflowCode);
+    const baselineStart = performance.now();
     try {
       const entry = await getBaselineEntry(workflowCode, workflowId);
+      baselineMs = Math.round(performance.now() - baselineStart);
       if (entry.state === 'ready') {
         baselineSnapshot = entry.snapshot;
         baselineSerdeRootPtr = entry.serdeRootPtr;
+        baselineMode = hadBaseline ? 'cached' : 'hydrated';
+      } else {
+        baselineMode = 'ineligible';
       }
     } catch (err) {
+      baselineMs = Math.round(performance.now() - baselineStart);
+      baselineMode = 'ineligible';
       // A rejection here is an infrastructure failure during hydrate
       // (e.g. vm.snapshot() under memory pressure, QuickJS.create or
       // getCompiledAssets() failing), NOT bundle eval, which returns
@@ -2658,6 +2713,7 @@ export async function startQuickJSWorkflow(
       );
     }
   }
+  const vmBootStart = performance.now();
   let vm: QuickJS;
   if (baselineSnapshot) {
     const assets = await getCompiledAssets();
@@ -2893,10 +2949,13 @@ export async function startQuickJSWorkflow(
       );
     }
 
+    const vmBootMs = Math.round(performance.now() - vmBootStart);
+
     // Process events and drain jobs in a loop. Events may resolve promises
     // that unblock workflow code, which then creates NEW resolvers for
     // subsequent events. Re-processing events matches these new resolvers
     // against events that were already delivered.
+    const replayStart = performance.now();
     {
       using helpers = openReplayHelpers(vm);
       const inert = beginTerminalInertBatch(
@@ -2947,6 +3006,7 @@ export async function startQuickJSWorkflow(
         );
       }
     }
+    const replayMs = Math.round(performance.now() - replayStart);
 
     // ---- Check result ----
     return makeLiveSession(
@@ -2964,7 +3024,15 @@ export async function startQuickJSWorkflow(
       historicalAttributeIds,
       () => lastUlid,
       () => clockReads,
-      options.encryptionKey
+      options.encryptionKey,
+      {
+        wasmCompileMs,
+        baseline: baselineMode,
+        baselineMs,
+        vmBootMs,
+        replayMs,
+        eventsReplayed: events.length,
+      }
     );
   }
 }
@@ -3028,13 +3096,15 @@ function makeLiveSession(
   getLastUlid: () => string | undefined,
   /** See {@link QuickJSWorkflowSession.clockReads}. */
   getClockReads: () => number,
-  encryptionKey?: DecryptionKey
+  encryptionKey?: DecryptionKey,
+  phases?: QuickJSStartupPhases
 ): QuickJSWorkflowSession {
   const result = checkWorkflowState(vm, serde, { keepAliveOnSuspend: true });
   let alive = !!result.suspended;
 
   const session: QuickJSWorkflowSession = {
     result,
+    ...(phases ? { phases } : {}),
     async continueWithEvents(
       newEvents: Event[]
     ): Promise<QuickJSRuntimeResult> {

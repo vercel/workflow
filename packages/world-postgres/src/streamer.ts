@@ -374,12 +374,25 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
     }
   };
 
-  const loadPersistedChunks = (name: string): Promise<StreamChunkEvent[]> =>
+  const loadPersistedChunks = (
+    name: string,
+    skip = 0
+  ): Promise<StreamChunkEvent[]> =>
     drizzle
       .select({
         id: streams.chunkId,
         eof: streams.eof,
-        data: chunkDataUnlessRunDeleted,
+        // With `skip`, the first `skip` data rows in id order come back with an
+        // empty payload: exactly the rows `get()`'s `enqueue` drops for its
+        // start index, which counts data rows but not EOF markers. A change to
+        // how `enqueue` counts must change this filter too. `float8` so an
+        // `Infinity` start index compares as a number.
+        data:
+          skip > 0
+            ? sql<Buffer>`CASE WHEN ${streams.eof} OR count(*) FILTER (WHERE NOT ${streams.eof}) OVER (ORDER BY ${streams.chunkId} ROWS UNBOUNDED PRECEDING) > ${skip}::float8 THEN ${chunkDataUnlessRunDeleted} ELSE ''::bytea END`.mapWith(
+                streams.chunkData
+              )
+            : chunkDataUnlessRunDeleted,
       })
       .from(streams)
       .where(and(eq(streams.streamId, name)))
@@ -936,10 +949,12 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
 
             // A rejection here fails the stream; detach the listener that was
             // registered above so a failing stream does not leak on each read.
-            const chunks = await loadPersistedChunks(name).catch((err) => {
-              cleanup();
-              throw err;
-            });
+            const chunks = await loadPersistedChunks(name, offset).catch(
+              (err) => {
+                cleanup();
+                throw err;
+              }
+            );
 
             // Resolve negative offset relative to the data chunk count: the
             // rows before the first EOF marker. Rows after it (a retried
