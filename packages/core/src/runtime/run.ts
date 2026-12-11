@@ -41,6 +41,8 @@ import {
   isSingleOrchestratorRun,
   type StopSleepOptions,
   type StopSleepResult,
+  type UpgradeRunOptions,
+  upgradeRun,
   wakeRunAfterOutOfBandWrite,
   wakeUpRun,
 } from './runs.js';
@@ -393,6 +395,29 @@ export class Run<TResult> {
     }
     await wakeRunAfterOutOfBandWrite(world, run);
     await afterRunCancelled(world, run);
+  }
+
+  /**
+   * Moves the run onto another deployment, by default the latest, keeping
+   * its progress. **Experimental.**
+   *
+   * The run is cancelled, and a new run of the same workflow continues from
+   * where it stopped on the target deployment: the old run's history is
+   * replayed there, so finished steps are not run again, received hook
+   * payloads are delivered again and hooks keep their tokens. Steps that had
+   * not finished run again. The target's code must make the same calls, in
+   * the same order, for the part of the run already recorded.
+   *
+   * Supported for runs created at spec version 9 or later.
+   *
+   * @returns the new run.
+   */
+  async experimental_upgrade(
+    options?: UpgradeRunOptions
+  ): Promise<Run<unknown>> {
+    'use step';
+    const world = await this.#lazyWorldPromise;
+    return new Run(await upgradeRun(world, this.runId, options));
   }
 
   /**

@@ -29,6 +29,7 @@ import {
   settleEventSlotGap,
   slotSnapshotParams,
 } from './helpers.js';
+import { RUN_UPGRADE_VERSION } from './run-upgrade.js';
 
 // Mock the logger to suppress output during tests
 vi.mock('../logger.js', () => ({
@@ -401,6 +402,33 @@ describe('healthCheck response parsing', () => {
 
     expect(result.healthy).toBe(true);
     expect(result.hookResumeInputVersion).toBeUndefined();
+  });
+
+  it('surfaces runUpgradeVersion from the target, dropping a malformed value', async () => {
+    // A cross-deployment upgrade is refused unless the target attests it can
+    // replay an upgraded run.
+    const attested = await healthCheck(
+      makeWorldWithResponse(
+        JSON.stringify({
+          healthy: true,
+          specVersion: 3,
+          runUpgradeVersion: RUN_UPGRADE_VERSION,
+        })
+      ),
+      { timeout: 1000 }
+    );
+    expect(attested.runUpgradeVersion).toBe(RUN_UPGRADE_VERSION);
+
+    for (const runUpgradeVersion of [undefined, 'yes']) {
+      const result = await healthCheck(
+        makeWorldWithResponse(
+          JSON.stringify({ healthy: true, specVersion: 3, runUpgradeVersion })
+        ),
+        { timeout: 1000 }
+      );
+      expect(result.healthy).toBe(true);
+      expect(result.runUpgradeVersion).toBeUndefined();
+    }
   });
 
   it('surfaces the target World capabilities, ignoring ones this build does not know', async () => {

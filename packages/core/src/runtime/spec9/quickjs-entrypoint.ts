@@ -202,6 +202,7 @@ import type {
 
 export { quickjsWasiVersion };
 
+import { scopeQueueKeyToRun } from '../run-upgrade.js';
 import {
   BatchStartReports,
   type CallerStart,
@@ -678,7 +679,7 @@ async function runQuickJSDelivery(
         {
           specVersion: workflowRun.specVersion,
           delaySeconds: timer.delaySeconds,
-          idempotencyKey,
+          idempotencyKey: scopeQueueKeyToRun(workflowRun, idempotencyKey),
         }
       );
     if (

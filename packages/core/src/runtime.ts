@@ -130,6 +130,8 @@ export {
   reenqueueRun,
   type StopSleepOptions,
   type StopSleepResult,
+  type UpgradeRunOptions,
+  upgradeRun,
   wakeUpRun,
 } from './runtime/runs.js';
 export {

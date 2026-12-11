@@ -220,6 +220,10 @@ A durable `wakeUp()` is not planned: it would need a new out-of-band "wake reque
 
 In `@workflow/vitest`, `waitForSleep()` skips a sleep that `wakeUp()` already named in this process. See [`run.wakeUp()`](#runwakeup) and [`run.wakeUp()` stays best-effort](#runwakeup-stays-best-effort).
 
+### `run.experimental_upgrade()`
+
+Upgrades move a spec 9 run onto another deployment by cancelling it and seeding a new run's log with its history before the first queue message. The new run replays under the old run's identity, sends its first message with `recovery: true` to arm open waits, and scopes its timer and step dispatch queue keys to its own run id. See [`../run-upgrade.md`](../run-upgrade.md).
+
 ### First-party Worlds
 
 **world-local.** Its run gate is in-process. When a spec 9 orchestrator delivery acknowledges, it absorbs the run's orchestrator messages that queued behind it in its process and runs the handler again, up to 32 times, as world-postgres does; a handoff keeps the run's gate, and its redelivery covers them. An orchestrator message without a spec stamp is checked against the run's stored spec version, and a spec 9 run's is stamped and gated like the rest (see [world-local and world-postgres](#world-local-and-world-postgres)). It has no live feed, so orchestrators poll and never linger. Messages are sent and redelivered by the enqueuing process, so two processes sharing one data directory (an app plus a script calling `start()` or `resumeHook()`) can overlap deliveries of one run: the fence keeps the log linear, but each overlap costs a refused pass and a redelivery, which on a busy run means long refusal streaks. Keep those calls in the process serving the workflow routes. Restart recovery marks its messages (`recovery: true`), and their delivery re-sends every background step without an outcome and arms every open sleep; pass `{ queueLost: true }` to `reenqueueActiveRuns()` from `@workflow/world` for the same effect.

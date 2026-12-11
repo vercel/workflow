@@ -19,6 +19,7 @@ import {
   type DeleteRunsDataResult,
   type Event,
   isLegacySpecVersion,
+  readRunRetention,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_LEGACY,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -30,10 +31,22 @@ import { deriveRunPayloadKeys } from '../serialization/encryption.js';
 import { hydrateWorkflowArguments } from '../serialization.js';
 import { contextStorage } from '../step/context-storage.js';
 import { afterRunCancelled } from './after-terminal-write.js';
+import { SPECULATIVE_DECISIONS_CONTEXT_KEY } from './constants.js';
 import { readDynamicWorkflowMetadata } from './dynamic-workflow.js';
 import { getWorkflowQueueName } from './helpers.js';
 import { specVersionForRunWrite } from './run-spec-version.js';
-import { start } from './start.js';
+import {
+  planRunUpgradeSeed,
+  RUN_UPGRADE_CANCEL_REASON,
+  RUN_UPGRADE_START,
+  type RunUpgradeStart,
+  readReplayIdentity,
+  reencrypt,
+  toSeedRequest,
+  writeRunUpgradeSeed,
+} from './run-upgrade.js';
+import { type StartOptionsWithDeploymentId, start } from './start.js';
+import { WORKFLOW_VMS, type WorkflowVmMode } from './vm-mode.js';
 
 export interface RecreateRunOptions {
   deploymentId?: string;
@@ -53,6 +66,25 @@ export interface RecreateRunOptions {
    * data lives instead of in whatever region the calling process runs in.
    * When the world can't derive one, `start()`'s own region resolution
    * applies.
+   */
+  region?: string;
+}
+
+export interface UpgradeRunOptions {
+  /**
+   * The deployment the run continues on. Defaults to `'latest'`: the most
+   * recent deployment for the run's environment on Worlds with atomic
+   * deployments (Vercel), and the current deployment elsewhere.
+   */
+  deploymentId?: 'latest' | (string & {});
+  /**
+   * Queue namespace of the target deployment. Defaults to the namespace the
+   * run was created with.
+   */
+  namespace?: string;
+  /**
+   * Region for the new run. Defaults to the old run's region, as reported by
+   * `World.regionForRunId`.
    */
   region?: string;
 }
@@ -177,6 +209,179 @@ export async function recreateRunFromExisting(
   } catch (err) {
     throw new Error(
       `Failed to recreate run from ${runId}: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err }
+    );
+  }
+}
+
+/** Reads a run's whole event log, oldest first, with payloads. */
+async function loadRunHistory(world: World, runId: string): Promise<Event[]> {
+  const events: Event[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await world.events.list({
+      runId,
+      pagination: { sortOrder: 'asc', cursor },
+      resolveData: 'all',
+    });
+    events.push(...page.data);
+    if (!page.hasMore || !page.cursor) return events;
+    cursor = page.cursor;
+  }
+}
+
+/**
+ * Move a run onto another deployment (by default the latest), keeping its
+ * progress.
+ *
+ * The run is cancelled, and a new run of the same workflow with the same
+ * arguments starts on the target deployment with the old run's history
+ * written into it before its first delivery. The new run replays that history
+ * against the target's code: finished steps are not run again and return
+ * their recorded results, completed sleeps stay completed, received hook
+ * payloads are delivered again, and hooks keep their tokens. Steps that had
+ * not finished, and sleeps that had not elapsed, are decided again by the new
+ * run (a sleep keeps its original deadline). See `./run-upgrade.ts` for how.
+ *
+ * The target's workflow code must make the same calls, in the same order, as
+ * the old code did for the history it replays, or the new run fails with a
+ * replay divergence. Code after the point the old run reached may change
+ * freely.
+ *
+ * Supported for runs created at spec version 9 or later, on a target that
+ * creates spec 9 runs and supports upgrades. Refused, before anything is
+ * written, for a run that completed or failed, a dynamic workflow run, a run
+ * started with a start Hook, a run with retention 0, and a history the new
+ * run could not replay the same way (see {@link planRunUpgradeSeed}). A cancelled run can be upgraded,
+ * so an upgrade that fails after cancelling the old run can be retried.
+ *
+ * @returns the new run's ID.
+ */
+export async function upgradeRun(
+  world: World,
+  runId: string,
+  options: UpgradeRunOptions = {}
+): Promise<string> {
+  const source = await world.runs.get(runId, { resolveData: 'all' });
+  const refuse = (reason: string): never => {
+    throw new WorkflowRuntimeError(
+      `Run ${runId} cannot be upgraded: ${reason}`
+    );
+  };
+  if (source.status === 'completed' || source.status === 'failed') {
+    refuse(`it already ${source.status}.`);
+  }
+  if (!world.capabilities?.runScopedCorrelationIds) {
+    refuse(
+      "this World does not keep a run's steps, sleeps and hooks apart from another run's with the same ids, so the new run could not take them over."
+    );
+  }
+  if (
+    (source.specVersion ?? SPEC_VERSION_LEGACY) <
+    SPEC_VERSION_SINGLE_ORCHESTRATOR
+  ) {
+    refuse(
+      `it runs at spec version ${source.specVersion ?? SPEC_VERSION_LEGACY}, and upgrades need ${SPEC_VERSION_SINGLE_ORCHESTRATOR} or later.`
+    );
+  }
+  if (readDynamicWorkflowMetadata(source.executionContext)) {
+    refuse('it is a dynamic workflow run.');
+  }
+  if (source.startHook) {
+    refuse(
+      'it was started with a start Hook, whose token the new run cannot take over.'
+    );
+  }
+  if (readRunRetention(source.attributes).mode === 'none') {
+    refuse(
+      'it keeps no data after it ends (retention 0), so cancelling it would delete the history the new run needs.'
+    );
+  }
+  if (!(source.input instanceof Uint8Array)) {
+    refuse('its arguments are not stored in a format the new run can copy.');
+  }
+  // Check the history before touching the run, so a refusal leaves it as it
+  // was. `start()` cancels the run only once the target accepts the upgrade.
+  let sourceCancelled = source.status === 'cancelled';
+  let plan = planRunUpgradeSeed(runId, await loadRunHistory(world, runId));
+
+  const rawKey = await world.getEncryptionKeyForRun?.(source);
+  const sourceKey = rawKey ? await deriveRunPayloadKeys(rawKey) : undefined;
+  const sourceInput = source.input as Uint8Array;
+  const context = (source.executionContext ?? {}) as Record<string, unknown>;
+  const workflowVm = WORKFLOW_VMS.find((vm) => vm === context.workflowVm) as
+    | WorkflowVmMode
+    | undefined;
+  const speculativeDecisions = context[SPECULATIVE_DECISIONS_CONTEXT_KEY];
+  const namespace =
+    options.namespace ??
+    (typeof context.queueNamespace === 'string'
+      ? context.queueNamespace
+      : undefined);
+  const region = options.region ?? world.regionForRunId?.(runId) ?? undefined;
+  const attributes = source.attributes ?? {};
+
+  const upgrade: RunUpgradeStart = {
+    replayIdentity: readReplayIdentity(source),
+    upgradedFromRunId: runId,
+    input: (targetKey) => reencrypt(sourceInput, sourceKey, targetKey),
+    cancelSource: async () => {
+      if (!sourceCancelled) {
+        await cancelRun(world, runId, {
+          cancelReason: RUN_UPGRADE_CANCEL_REASON,
+        });
+        sourceCancelled = true;
+      }
+      // Read after the cancellation, so the history holds everything the old
+      // run recorded up to its end.
+      plan = planRunUpgradeSeed(runId, await loadRunHistory(world, runId));
+    },
+    seed: async ({ runId: newRunId, encryptionKey }) => {
+      const seed = [];
+      for (const event of plan.events) {
+        seed.push({
+          request: await toSeedRequest(event, sourceKey, encryptionKey),
+          occurredAt: new Date(event.createdAt),
+        });
+      }
+      await writeRunUpgradeSeed(world, newRunId, seed);
+    },
+  };
+  const startOptions: StartOptionsWithDeploymentId & {
+    [RUN_UPGRADE_START]: RunUpgradeStart;
+  } = {
+    deploymentId: options.deploymentId ?? 'latest',
+    world,
+    // The run keeps the engine and the speculative-decisions setting its
+    // history was written with: such a log replays correctly only there.
+    ...(workflowVm ? { runtime: workflowVm } : {}),
+    ...(typeof speculativeDecisions === 'boolean'
+      ? { allowSpeculativeDecisions: speculativeDecisions }
+      : {}),
+    // The old run's attributes as they stood, lineage and retention
+    // included: the new run takes its place.
+    ...(Object.keys(attributes).length > 0
+      ? { attributes, allowReservedAttributes: true }
+      : {}),
+    ...(namespace !== undefined ? { namespace } : {}),
+    ...(region !== undefined ? { region } : {}),
+    [RUN_UPGRADE_START]: upgrade,
+  };
+  try {
+    const newRun = await start(
+      { workflowId: source.workflowName },
+      [],
+      startOptions
+    );
+    return newRun.runId;
+  } catch (err) {
+    const state = sourceCancelled
+      ? 'it is cancelled, and upgrading it again is safe'
+      : 'it was left as it was';
+    throw new WorkflowRuntimeError(
+      `Failed to upgrade run ${runId}; ${state}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
       { cause: err }
     );
   }

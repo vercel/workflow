@@ -120,6 +120,54 @@ export async function POST(request: Request) {
 `deploymentId: "latest"` is currently a Vercel-specific feature. Other Worlds may implement this option differently to match their own deployment runtimes, and the World spec may rename it from `deploymentId` to `version` in a future SDK version. On Vercel, `"latest"` resolves to the most recent deployment matching your current environment. Because the caller and target deployment can be different, keep the [workflow function name and file path](/docs/errors/workflow-not-registered), arguments, and return value backward-compatible across the deployments you plan to bridge.
 </Callout>
 
+## Upgrading a run in place
+
+<Callout type="warn">
+Run upgrades are experimental. The API may change in a minor release.
+</Callout>
+
+Rerunning starts from scratch: every step runs again, and hooks get new tokens. When a run has already done work you want to keep, upgrade it instead. `experimental_upgrade()` cancels the run and starts a new run of the same workflow on the latest deployment, with the old run's history copied in:
+
+```typescript title="app/api/orders/upgrade/route.ts" lineNumbers
+import { getRun } from "workflow/api";
+
+export async function POST(request: Request) {
+  const { runId } = await request.json();
+
+  const upgraded = await getRun(runId).experimental_upgrade(); // [!code highlight]
+
+  return Response.json({ runId: upgraded.runId });
+}
+```
+
+The new run replays the copied history on the new code, then continues from where the old run stopped:
+
+- Finished steps keep their results and do not run again.
+- Steps that had not finished run again on the new deployment.
+- Completed sleeps stay completed. A sleep still in progress keeps its original deadline.
+- Hooks keep their tokens, and received hook payloads are delivered again. Webhook calls that arrive while the upgrade is in progress can fail and should be retried.
+- The new run has the same arguments, attributes, and values from `Date.now()`, `Math.random()`, and `crypto.randomUUID()` as the old run.
+
+The old run ends as cancelled. The new run records which run it was upgraded from.
+
+Pass `deploymentId` to upgrade onto a specific deployment instead of the latest one.
+
+### Compatibility
+
+The new code must make the same calls, in the same order, as the old code did for the part of the run that is already recorded: the same steps, sleeps, and hooks, with the same names. Code after the point the old run reached can change freely. If the new code diverges from the recorded history, the new run fails with a replay error, and the old run stays cancelled. You can upgrade the cancelled run again once the code is compatible.
+
+Fix a bug in a step body, or change what the workflow does after the step it is waiting on. Don't rename, reorder, add, or remove the steps that ran before that point.
+
+### Limitations
+
+- Only runs created by Workflow SDK versions that use the single-orchestrator event log can be upgraded, and the target deployment must also support upgrades. Older runs and targets are refused before anything is written.
+- Completed and failed runs, [dynamic workflow](/docs/advanced/dynamic-workflows) runs, runs started with a start hook, and runs started with `experimental_retention: 0` can't be upgraded.
+- Runs that use rate limits, runs that disposed a hook, and runs with an open hook that has token retention are refused.
+- The World must support upgrades. The Vercel and Local Worlds do. On other Worlds, including Postgres, upgrades are refused and the run is left as it was.
+- [Streams](/docs/foundations/streaming) the old run wrote stay on the old run.
+- A parent workflow that awaits the upgraded run sees it as cancelled.
+- Each upgrade of the same run starts another new run from the same history. Upgrade a run once, and upgrade a cancelled run again only when its previous upgrade threw.
+
 ## Self upgrading workflows
 
 Some workflows are expected to run for long periods. Scheduled loops, recurring jobs, agents, and chat sessions often should not stay on one deployment forever.

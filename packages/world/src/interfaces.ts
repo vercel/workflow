@@ -1028,6 +1028,19 @@ export interface WorldCapabilities {
    * otherwise it is always sent inline.
    */
   dynamicWorkflowCode?: boolean;
+
+  /**
+   * Keys a run's steps, waits and hooks by run, so a run may record events
+   * whose correlation ids another, terminal run of the project already used.
+   * An upgraded run (`run.experimental_upgrade()`) replays the run it
+   * replaces under that run's identity, so its log holds the same step, wait
+   * and hook ids. A hook may still be keyed by its id alone while it exists,
+   * as long as a terminal run's open hooks are released. (Upgrades refuse a
+   * history with a disposed hook, so a disposal may stay keyed by hook id.)
+   * Upgrades are refused, before anything is written, on a World that leaves
+   * this unset.
+   */
+  runScopedCorrelationIds?: boolean;
 }
 
 /**
