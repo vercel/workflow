@@ -104,7 +104,6 @@ import {
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
   MAX_RUN_AHEAD_RESTARTS,
-  WAIT_TIMER_SEND_CONCURRENCY,
 } from '../constants.js';
 import {
   clampMaxEvents,
@@ -164,7 +163,6 @@ import {
 import { resumeTimingForMessage } from '../resume-latency.js';
 import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
-import { runBounded } from '../settle-all.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
 import {
   ackRefusedStartHookCandidate,
@@ -296,9 +294,7 @@ import {
 } from './step-wait-creation.js';
 import { handleSuspension, pendingQueueDrain } from './suspension-handler.js';
 import {
-  nearDueTimerIdempotencyKey,
-  rearmsCoalescableTimer,
-  sendNearDueTimerOnce,
+  createWaitTimerSender,
   waitTimerDelaySeconds,
   waitTimerMessage,
 } from './wait-timer.js';
@@ -1335,6 +1331,34 @@ async function runDelivery(
       }
     );
   };
+
+  /**
+   * The sender of this delivery's wait timers, shared with the QuickJS
+   * engine (`createWaitTimerSender`). Its claims are `timedWaits`, which the
+   * QuickJS engine's sends fill too (`onWaitTimerSent`). A sleep's delay
+   * rounds up, a rate call's may wake early (`waitTimerDelaySeconds`).
+   */
+  const timerSender = createWaitTimerSender<{
+    correlationId: string;
+    resumeAtMs: number;
+    kind?: 'wait' | 'rate';
+  }>({
+    waitContinuation,
+    mayHoldCoalescedTimer,
+    claimed: timedWaits,
+    secondsFor: (wait, nowMs) =>
+      waitTimerDelaySeconds({
+        kind: wait.kind,
+        remainingMs: wait.resumeAtMs - nowMs,
+        windowMs: getOrchestratorRateWaitMs(),
+      }),
+    queue: (timerContinuation, delaySeconds, idempotencyKey) =>
+      wakeSelf(
+        { waitContinuation: timerContinuation },
+        delaySeconds,
+        idempotencyKey
+      ),
+  });
 
   // Deployment-affinity guard, shared by the two paths that
   // execute a run: queued step executions and flow replays.
@@ -6033,31 +6057,16 @@ async function runDelivery(
     }
 
     /**
-     * Sends the timers of `waits` at once rather than one after another, at
-     * most {@link WAIT_TIMER_SEND_CONCURRENCY} in flight: a run with many open
-     * waits (rate limit calls made at once each have one) otherwise held the
-     * delivery a queue round trip per wait before it could wait in process or
-     * hand off. Every wait is marked timed before any send starts, so no
-     * other arming path sends a second timer for one still queued here.
-     * Resolves once every send has settled, so each timer is out before the
-     * caller goes on, and throws the first failure in list order.
+     * Sends the timers of `waits` at once (see `WaitTimerSender.sendAll`): a
+     * run with many open waits (rate limit calls made at once each have one)
+     * otherwise held the delivery a queue round trip per wait before it could
+     * wait in process or hand off.
      */
     async function sendWaitTimers(
       waits: readonly Parameters<typeof sendWaitTimer>[0][],
       options?: Parameters<typeof sendWaitTimer>[1]
     ): Promise<void> {
-      // The first of a repeated wait, as the loops kept it.
-      const unique = new Map<string, (typeof waits)[number]>();
-      for (const wait of waits) {
-        if (!unique.has(wait.correlationId)) {
-          unique.set(wait.correlationId, wait);
-        }
-      }
-      for (const id of unique.keys()) timedWaits.add(id);
-      await runBounded(
-        [...unique.values()].map((wait) => () => sendWaitTimer(wait, options)),
-        WAIT_TIMER_SEND_CONCURRENCY
-      );
+      await timerSender.sendAll(waits, options);
     }
 
     /**
@@ -6138,7 +6147,7 @@ async function runDelivery(
       throw error;
     }
 
-    /** Sends the timer message of one wait (see `waitTimerMessage`). */
+    /** Sends the timer message of one wait (see `WaitTimerSender.send`). */
     async function sendWaitTimer(
       wait: {
         correlationId: string;
@@ -6147,54 +6156,7 @@ async function runDelivery(
       },
       options: { nearDue?: boolean } = {}
     ): Promise<void> {
-      timedWaits.add(wait.correlationId);
-      const now = Date.now();
-      // The wait this timer delivery is for is still open: its timer came
-      // before the wait was due and spent its key, so the re-arm takes the
-      // next attempt's.
-      const attempt =
-        waitContinuation?.correlationId === wait.correlationId
-          ? waitContinuation.attempt + 1
-          : 0;
-      const timer = waitTimerMessage({
-        correlationId: wait.correlationId,
-        resumeAtMs: wait.resumeAtMs,
-        seconds: waitTimerDelaySeconds({
-          kind: wait.kind,
-          remainingMs: wait.resumeAtMs - now,
-          windowMs: getOrchestratorRateWaitMs(),
-        }),
-        nowMs: now,
-        attempt,
-      });
-      try {
-        const send = (idempotencyKey: string) =>
-          wakeSelf(
-            { waitContinuation: timer.waitContinuation },
-            timer.delaySeconds,
-            idempotencyKey
-          );
-        if (
-          options.nearDue ||
-          rearmsCoalescableTimer({
-            mayHoldCoalescedTimer,
-            intermediate: timer.waitContinuation.resumeAtMs !== undefined,
-            attempt,
-          })
-        ) {
-          const key = nearDueTimerIdempotencyKey({
-            correlationId: wait.correlationId,
-            resumeAtMs: wait.resumeAtMs,
-            nowMs: now,
-          });
-          await sendNearDueTimerOnce(key, () => send(key));
-        } else {
-          await send(timer.idempotencyKey);
-        }
-      } catch (error) {
-        timedWaits.delete(wait.correlationId);
-        throw error;
-      }
+      await timerSender.send(wait, options);
     }
 
     /**
