@@ -483,8 +483,16 @@ describe('locks on the Local World', () => {
     console.log(
       `lock cycle: empty key ${empty.toFixed(2)} ms, after 10,000 calls ${busy.toFixed(2)} ms`
     );
-    // The same cost, within noise; it grew ~100x with the history before.
-    expect(busy).toBeLessThan(empty * 3 + 2);
+    // What made a write cost more with history was the key's state carrying
+    // every past call, so a write re-read and re-wrote all of them: the busy
+    // key's state must be the size of an empty key's (a few more digits in
+    // its token). That is deterministic; the timing below is only a loose
+    // backstop, since a shared CI runner can be several times slower for
+    // one batch of writes than the next, and the old cost was ~100x.
+    const sizeOf = (key: string) =>
+      JSON.stringify(store.getLockState(key)).length;
+    expect(sizeOf('busy')).toBeLessThanOrEqual(sizeOf('empty') + 16);
+    expect(busy).toBeLessThan(empty * 20 + 20);
     expect(Object.keys(store.getLockState('busy').entries)).toEqual([]);
     expect(store.getLockState('busy').lastToken).toBe(10_000 + 5 + 21);
   }, 120_000);
