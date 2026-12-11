@@ -96,6 +96,10 @@ Like the engine, the snapshot policy is stamped into the run's `executionContext
 
 Snapshots are an optimization, not a source of truth: the event log remains authoritative, and a missing, corrupt, oversized, or incompatible snapshot automatically falls back to a full replay. Snapshots over 32 MB uncompressed are not saved.
 
+### In-process snapshot cache
+
+A function instance also keeps each suspended run's VM heap in memory (up to 64 MB per process by default). When the next invocation for that run lands on the same instance, it restores the heap from memory and reads only the events recorded since, with no snapshot storage read. This works below the threshold and on Worlds without snapshot storage or encryption keys, because nothing leaves the process. Runs with fewer than 8 events are not cached. Every cached heap is checked against the run's event log before it is used, and anything that doesn't match falls back to the snapshot in storage or a full replay. Set [`WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES`](/docs/configuration/runtime-tuning#workflow_quickjs_parked_cache_max_bytes) to change the memory budget, or `0` to turn it off. Setting `WORKFLOW_SNAPSHOT_THRESHOLD=0` turns it off too.
+
 ### Choosing a threshold
 
 A restore costs roughly the same regardless of log length (tens of milliseconds to decompress and restore the heap, plus fetching the snapshot), while a full replay grows with the log (tens of milliseconds at a few hundred events, seconds at several thousand). Restoring starts to pay off at a few hundred events, so values in the hundreds suit most long-running workflows. Very low values mostly add snapshot saves to runs that replay quickly anyway.

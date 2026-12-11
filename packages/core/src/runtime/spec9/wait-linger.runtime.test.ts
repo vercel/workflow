@@ -207,7 +207,7 @@ describe.each([
       expect(before.laterFullLoads).toBe(ITERATIONS);
     } else {
       expect(before.laterFullLoads).toBeGreaterThanOrEqual(1);
-      expect(before.laterFullLoads).toBeLessThanOrEqual(ITERATIONS);
+      expect(before.laterFullLoads).toBeLessThan(ITERATIONS);
     }
     // With it the start delivery runs every iteration. The timers it armed
     // are delivered after the run ended, and read nothing.
@@ -328,7 +328,7 @@ describe.each([
     } else {
       // QuickJS restores from the parked in-process snapshot on later
       // leftover timers (tail reads instead of full loads).
-      expect(fullLoads).toBeLessThanOrEqual(ITERATIONS);
+      expect(fullLoads).toBeLessThan(ITERATIONS);
     }
   }, 30_000);
 
@@ -535,7 +535,8 @@ describe.each([
       // own reads only the log tail.
       expect(fullLoadsAfter).toBe(reruns);
     } else {
-      expect(fullLoadsAfter).toBeLessThanOrEqual(reruns + leftovers.length);
+      expect(fullLoadsAfter).toBeGreaterThanOrEqual(reruns);
+      expect(fullLoadsAfter).toBeLessThan(reruns + leftovers.length);
     }
   }, 30_000);
 });
