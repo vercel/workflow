@@ -4,6 +4,8 @@
     "local",
     "vercel",
     "postgres",
+    "postgres-production",
+    "postgres-configuration",
     "self-hosted-web-ui",
     "postgres-encryption",
     "building-a-world",
