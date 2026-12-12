@@ -87,8 +87,10 @@ export function sameState(a: unknown, b: unknown): boolean {
 /**
  * @internal
  * The changes from `base` to `next`, found by identity: immer shares every
- * unchanged subtree, so only changed paths are visited. An array that only grew
- * at the end becomes one `append`; any other array change replaces the array.
+ * unchanged subtree, so only changed paths are visited. An array is diffed item
+ * by item where the two versions overlap, and items added at the end become one
+ * `append`. An array that shrank, or grew with most of its items changed, is
+ * replaced whole.
  */
 export function diffState(
   base: unknown,
@@ -103,17 +105,30 @@ export function diffState(
       out.push({ op: 'set', path, value: next });
       return out;
     }
-    if (
-      next.length >= base.length &&
-      base.every((value, i) => sameState(value, next[i]))
-    ) {
-      if (next.length > base.length)
-        out.push({ op: 'append', path, items: next.slice(base.length) });
-    } else if (next.length === base.length) {
-      for (let i = 0; i < next.length; i++)
-        diffState(base[i], next[i], [...path, i], out);
-    } else {
+    if (next.length < base.length) {
       out.push({ op: 'set', path, value: next });
+      return out;
+    }
+    // Items the two share by position are diffed in place, and new items at
+    // the end are one append. An agent loop that fills in its last message
+    // and adds the next one records only those two changes.
+    const start = out.length;
+    let changedItems = 0;
+    for (let i = 0; i < base.length; i++) {
+      if (Object.is(base[i], next[i])) continue;
+      const before = out.length;
+      diffState(base[i], next[i], [...path, i], out);
+      if (out.length > before) changedItems++;
+    }
+    if (next.length > base.length) {
+      // An array that grew with most of its items changed too is smaller
+      // stored whole than as a change per item.
+      if (changedItems * 2 > base.length) {
+        out.length = start;
+        out.push({ op: 'set', path, value: next });
+        return out;
+      }
+      out.push({ op: 'append', path, items: next.slice(base.length) });
     }
     return out;
   }
