@@ -1714,6 +1714,35 @@ describe('transport selection', () => {
       ).toHaveLength(1);
     });
 
+    it('names the run URL and the open channel count on a miss, under DEBUG', () => {
+      // A write that finds no channel falls back to HTTP with nothing else to
+      // show for it. The count is what tells a channel that closed early (others
+      // still open) apart from a registry this module copy cannot see (zero
+      // while the run's socket is up elsewhere in the process).
+      process.env.DEBUG = 'workflow:*';
+      process.env.WORKFLOW_EVENTS_TRANSPORT = 'ws';
+      openWsChannel('wrun_open', directConfig);
+
+      expect(resolveWsTransport('wrun_missing', directConfig).kind).toBe(
+        'no_channel'
+      );
+
+      const misses = debugSpy.mock.calls
+        .map(([m]) => String(m))
+        .filter((m) => m.includes('no ws events channel'));
+      expect(misses).toHaveLength(1);
+      expect(misses[0]).toContain('/websockets/v1/runs/wrun_missing');
+      expect(misses[0]).toContain('(1 open in this process)');
+    });
+
+    it('says nothing about a miss without DEBUG', () => {
+      process.env.WORKFLOW_EVENTS_TRANSPORT = 'ws';
+      expect(resolveWsTransport('wrun_missing', directConfig).kind).toBe(
+        'no_channel'
+      );
+      expect(loggedWithoutDebug()).not.toContain('no ws events channel');
+    });
+
     it('says nothing about the transport it selected without DEBUG', () => {
       // The regression this pins: both lines were written while WS was opt-in,
       // where "using ws" and "you asked for ws but this World can't" reported a
