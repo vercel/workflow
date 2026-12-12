@@ -518,73 +518,11 @@ async function allEvents(
   );
 }
 
-type StepStateFromEvents = {
+type StepState = {
   stepId: string;
   stepName: string;
   status: 'pending' | 'running' | 'completed' | 'failed';
 };
-
-/**
- * Every step of a run with its state, derived from the run's event log rather
- * than read from `world.steps.list()`.
- *
- * The event log is the source of truth for a step's state. A World's step
- * listing is a view over it that is allowed to trail it: on a spec 9 run
- * world-vercel's `steps.list` "can lag the log (a step written moments ago
- * can be missing or behind)" (see "Steps on world-vercel" in
- * packages/core/src/runtime/spec9/README.md), with no bound on how long. CI
- * saw a finished run whose log held every step's terminal event while the
- * listing still showed a step `running`, `pending` or missing 30 s later, so
- * assertions about which steps ran and how they ended read the log.
- *
- * State follows the replay rules: a step's first terminal event
- * (`step_completed` / `step_failed`) settles it and every later event for the
- * same step is inert. The name comes from the first event that carries one
- * (`step_created`, or a spec 9 inline step's creation-bearing `step_started`).
- * Event metadata only (`resolveData: 'none'`), which keeps `stepName`.
- */
-async function stepsFromEvents(runId: string): Promise<StepStateFromEvents[]> {
-  const world = await getWorld();
-  const events = await allPages((cursor) =>
-    world.events.list({
-      runId,
-      resolveData: 'none',
-      pagination: { limit: 100, cursor, sortOrder: 'asc' },
-    })
-  );
-  const steps = new Map<string, StepStateFromEvents>();
-  for (const event of events) {
-    if (!event.eventType.startsWith('step_')) continue;
-    const stepId = (event as { correlationId?: string }).correlationId;
-    if (!stepId) continue;
-    let step = steps.get(stepId);
-    if (!step) {
-      step = { stepId, stepName: '', status: 'pending' };
-      steps.set(stepId, step);
-    }
-    const stepName = (event as { eventData?: { stepName?: unknown } }).eventData
-      ?.stepName;
-    if (!step.stepName && typeof stepName === 'string') {
-      step.stepName = stepName;
-    }
-    if (step.status === 'completed' || step.status === 'failed') continue;
-    switch (event.eventType) {
-      case 'step_started':
-        step.status = 'running';
-        break;
-      case 'step_retrying':
-        step.status = 'pending';
-        break;
-      case 'step_completed':
-        step.status = 'completed';
-        break;
-      case 'step_failed':
-        step.status = 'failed';
-        break;
-    }
-  }
-  return [...steps.values()];
-}
 
 const RATE_LIMIT_SKIP =
   'this lane does not create spec 10 runs, which experimental_rateLimit() needs';
@@ -686,24 +624,13 @@ async function allSteps(runId: string) {
   );
 }
 
-/**
- * The steps a test asserts on: the World's step listing, except on lanes
- * that run at spec 9 or later (what the runner's World mints: spec 10 is the
- * default on a World with the in-band fence and rate limits), where the listing on world-vercel can lag the
- * event log (see `stepsFromEvents`) and the steps are read from the log
- * instead. The spec 8 lanes keep checking that the listing reaches every
- * step's final state.
- */
-async function stepsOf(runId: string): Promise<StepStateFromEvents[]> {
-  return (await getWorld()).specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR
-    ? stepsFromEvents(runId)
-    : allSteps(runId).then((steps) =>
-        steps.map(({ stepId, stepName, status }) => ({
-          stepId,
-          stepName,
-          status: status as StepStateFromEvents['status'],
-        }))
-      );
+/** The steps a test asserts on, from the World's step listing. */
+async function stepsOf(runId: string): Promise<StepState[]> {
+  return (await allSteps(runId)).map(({ stepId, stepName, status }) => ({
+    stepId,
+    stepName,
+    status: status as StepState['status'],
+  }));
 }
 
 /** The `hook_created` events of a parent's child-run completion hook. */
