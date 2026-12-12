@@ -22,7 +22,10 @@ function getFlowFuncDir(workingDir: string): string {
   );
 }
 
-function createBuilder(workingDir: string): VercelBuildOutputAPIBuilder {
+function createBuilder(
+  workingDir: string,
+  overrides: Partial<VercelBuildOutputConfig> = {}
+): VercelBuildOutputAPIBuilder {
   const config: VercelBuildOutputConfig = {
     buildTarget: 'vercel-build-output-api',
     workingDir,
@@ -31,6 +34,7 @@ function createBuilder(workingDir: string): VercelBuildOutputAPIBuilder {
     workflowsBundlePath: join(workingDir, 'unused-workflows.mjs'),
     webhookBundlePath: join(workingDir, 'unused-webhook.mjs'),
     suppressCreateManifestLogs: true,
+    ...overrides,
   };
   return new VercelBuildOutputAPIBuilder(config);
 }
@@ -219,6 +223,148 @@ export async function helloWorkflow(): Promise<string> {
       await createBuilder(workingDir).build();
 
       expect(executeStep(workingDir, 'hello')).toBe('hi');
+    }
+  );
+
+  it(
+    'runs the instrumentation module before the runtime and step modules',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'node_modules/workflow/runtime.js'),
+        `(globalThis.__loadOrder ??= []).push('runtime');
+export function workflowEntrypoint() { return async function POST() { return new Response(null, { status: 204 }); }; }
+`
+      );
+      await write(
+        join(workingDir, 'src/instrumentation.ts'),
+        `(globalThis as any).__loadOrder ??= [];
+(globalThis as any).__loadOrder.push('instrumentation');
+`
+      );
+      await write(
+        join(workingDir, 'src/workflows/order.ts'),
+        `(globalThis as any).__loadOrder ??= [];
+(globalThis as any).__loadOrder.push('step-module');
+
+export async function loadOrder(): Promise<string[]> {
+  'use step';
+  return (globalThis as any).__loadOrder;
+}
+
+export async function orderWorkflow(): Promise<string[]> {
+  'use workflow';
+  return loadOrder();
+}
+`
+      );
+
+      await createBuilder(workingDir, {
+        instrumentation: './src/instrumentation.ts',
+      }).build();
+
+      const order = executeStep(workingDir, 'loadOrder') as unknown as string[];
+      expect(order[0]).toBe('instrumentation');
+      expect(order.filter((m) => m === 'instrumentation')).toHaveLength(1);
+      expect(order).toContain('runtime');
+      expect(order).toContain('step-module');
+    }
+  );
+
+  it(
+    'shares app modules between the instrumentation module and steps',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'src/reporter.ts'),
+        `let configuredBy: string | undefined;
+export function configure(by: string): void {
+  configuredBy = by;
+}
+export function configuredFrom(): string | undefined {
+  return configuredBy;
+}
+`
+      );
+      await write(
+        join(workingDir, 'src/instrumentation.ts'),
+        `import { configure } from './reporter';
+configure('instrumentation');
+`
+      );
+      await write(
+        join(workingDir, 'src/workflows/report.ts'),
+        `import { configuredFrom } from '../reporter';
+
+export async function reporterState(): Promise<string> {
+  'use step';
+  return configuredFrom() ?? 'not configured';
+}
+`
+      );
+
+      await createBuilder(workingDir, {
+        instrumentation: './src/instrumentation.ts',
+      }).build();
+
+      expect(executeStep(workingDir, 'reporterState')).toBe('instrumentation');
+    }
+  );
+
+  it(
+    'runs an instrumentation module from a package marked sideEffects: false',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      // A shared telemetry package in a monorepo, which declares itself free
+      // of side effects so its other exports tree-shake.
+      await write(
+        join(workingDir, 'libs/telemetry/package.json'),
+        JSON.stringify({ name: 'telemetry', sideEffects: false })
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/setup.ts'),
+        `(globalThis as any).__instrumented = true;
+`
+      );
+      await write(
+        join(workingDir, 'src/workflows/check.ts'),
+        `export async function instrumented(): Promise<boolean> {
+  'use step';
+  return (globalThis as any).__instrumented === true;
+}
+`
+      );
+
+      await createBuilder(workingDir, {
+        instrumentation: './libs/telemetry/setup.ts',
+      }).build();
+
+      expect(executeStep(workingDir, 'instrumented')).toBe(true);
+    }
+  );
+
+  it(
+    'fails the build when the instrumentation module does not exist',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'src/workflows/noop.ts'),
+        `export async function noop(): Promise<string> {
+  'use step';
+  return 'ok';
+}
+`
+      );
+
+      await expect(
+        createBuilder(workingDir, {
+          instrumentation: './src/missing-instrumentation.ts',
+        }).build()
+      ).rejects.toThrow(/missing-instrumentation/);
     }
   );
 });

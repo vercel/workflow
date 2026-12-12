@@ -287,6 +287,15 @@ export interface NestVercelBuilderOptions {
    * `'@scope/*'`.
    */
   external?: string[];
+  /**
+   * Module to run first in the workflow function (`flow.func`), before the
+   * workflow runtime and any step module. The workflow function does not load
+   * the Nest app's bootstrap, so use this to set up OpenTelemetry or error
+   * reporting there. Relative to `workingDir`.
+   * It is bundled into the function and runs once per function instance, so
+   * keep it idempotent.
+   */
+  instrumentation?: string;
 }
 
 /**
@@ -328,6 +337,7 @@ export class NestVercelBuilder extends VercelBuildOutputAPIBuilder {
         externalPackages: [...resolveAbsentNestPeers(workingDir), ...external],
       }),
       basePath: options.basePath,
+      instrumentation: options.instrumentation,
       buildTarget: 'vercel-build-output-api',
     });
     this.#workingDir = workingDir;

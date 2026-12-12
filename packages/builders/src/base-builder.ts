@@ -1109,7 +1109,14 @@ export const __steps_registered = ${stepsRegistered};
     tsconfigPath,
     discoveredEntries,
     skipEsmRequireBanner = false,
+    instrumentationFile,
   }: {
+    /**
+     * Absolute path of a module the steps bundle imports before the step
+     * files. It shares this bundle's module graph, so app modules it
+     * configures are the same instances the steps import.
+     */
+    instrumentationFile?: string;
     tsconfigPath?: string;
     inputFiles: string[];
     outfile: string;
@@ -1285,7 +1292,12 @@ export const __steps_registered = ${stepsRegistered};
     // Include serde-only files for class registration side effects
     const serdeImports = buildImports(serdeOnlyFiles);
 
+    const instrumentationImport = instrumentationFile
+      ? `import ${JSON.stringify(instrumentationFile.replace(/\\/g, '/'))};`
+      : '';
     const entryContent = `
+    // Instrumentation, before any step module
+    ${instrumentationImport}
     // Built in steps
     import '${builtInSteps}';
     // User steps
@@ -1308,6 +1320,7 @@ export const __steps_registered = ${stepsRegistered};
       ? await withRealpaths(entriesToBundle)
       : undefined;
     const normalizedSideEffectEntries = await withRealpaths([
+      ...(instrumentationFile ? [instrumentationFile] : []),
       ...stepFiles,
       ...serdeOnlyFiles,
       ...(resolvedBuiltInSteps ? [resolvedBuiltInSteps] : []),
@@ -1886,8 +1899,15 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
     bundleTransitiveLocalStepDependencies,
     sourceStepRegistrationImports,
     discoveredEntries,
+    instrumentationFile,
   }: {
     inputFiles: string[];
+    /**
+     * Absolute path of a module that runs once per function instance, ahead
+     * of the runtime and the step modules. It is imported first in the steps
+     * bundle, which the route file imports first.
+     */
+    instrumentationFile?: string;
     /** Output path for the step registrations bundle (side effects only) */
     stepsOutfile: string;
     /** Output path for the combined route file */
@@ -1939,6 +1959,7 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
         // the outer esbuild pass will inline this bundle and add its own
         // banner. Emitting it twice declares __createRequire twice.
         skipEsmRequireBanner: bundleFinalOutput,
+        instrumentationFile,
       });
 
     // 2. Build workflow VM code
