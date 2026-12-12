@@ -379,6 +379,9 @@ describe('spec 9 QuickJS snapshot tail load', () => {
   });
 
   it('sleep resume with 0 delta events after snapshot makes no cursorless list and no extra list after wait_completed', async () => {
+    // Only `Date` is faked, so the sleep comes due when the test moves the
+    // clock to its resumeAt instead of after a real-time wait.
+    vi.useFakeTimers({ toFake: ['Date'] });
     const h = await setupSnapshottingRun({
       code: SLEEP_AFTER_PREFIX,
       args: [6],
@@ -387,8 +390,13 @@ describe('spec 9 QuickJS snapshot tail load', () => {
     await h.flushWaitUntil();
     expect(h.getStored()).not.toBeNull();
 
-    // Wait for the 120ms sleep to elapse.
-    await new Promise((r) => setTimeout(r, 150));
+    const waitCreated = eventsOf(h.backing, 'wait_created');
+    expect(waitCreated).toHaveLength(1);
+    const resumeAtMs = new Date(
+      (waitCreated[0].eventData as { resumeAt: Date | string }).resumeAt
+    ).getTime();
+    expect(resumeAtMs).toBeGreaterThan(Date.now());
+    vi.setSystemTime(resumeAtMs);
     h.resetCounters();
 
     const timerWake = h.backing.held.find(
