@@ -12,8 +12,16 @@ import {
 export type StepDeliveryDecision =
   /** Acknowledge the message without running the body. */
   | { action: 'ack'; reason: 'step-terminal' | 'run-terminal' }
-  /** Redeliver the same message after `timeoutSeconds`. */
-  | { action: 'redeliver'; timeoutSeconds: number; reason: 'retry-after' }
+  /**
+   * Redeliver the same message after `timeoutSeconds`: the step's retry is
+   * not due yet (`retry-after`), or the World refused the read that would
+   * decide for load (`throttled`).
+   */
+  | {
+      action: 'redeliver';
+      timeoutSeconds: number;
+      reason: 'retry-after' | 'throttled';
+    }
   /**
    * Write `step_failed` for exceeding the retry budget, then acknowledge.
    * `lastStartedAt` is when the attempt that left no outcome started.

@@ -952,6 +952,73 @@ describe.each([
     }
   });
 
+  // A retry's redelivery reads the step's latest event first. When the World
+  // refuses that read for load, the full log (the larger read of the same
+  // run) is not read in its place: the delivery waits out the World's
+  // `retryAfter`.
+  describe('a throttled step-tail read', () => {
+    async function retryingStep(tailError: () => Error) {
+      vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', '0');
+      longRetryFailures = 1;
+      let refuseTail = false;
+      const { world } = await setup(
+        `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("so_long_retry");
+         async function workflow() { return await step(); }${transform('workflow')}`,
+        [],
+        {
+          beforeCorrelationList() {
+            if (refuseTail) throw tailError();
+          },
+        }
+      );
+      await world.deliver(world.held[0]!);
+      const stepMessage = () =>
+        world.held.find(
+          (held) => (held.message as { stepId?: string }).stepId !== undefined
+        );
+      const first = stepMessage();
+      expect(first).toBeDefined();
+      // The body fails with a retry an hour out: the message is redelivered.
+      expect(await world.deliver(first!)).toMatchObject({
+        timeoutSeconds: expect.any(Number),
+      });
+      expect(eventsOf(world, 'step_retrying')).toHaveLength(1);
+      refuseTail = true;
+      const redelivery = { ...first!, deliveryCount: 2 };
+      return { world, redelivery };
+    }
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it("defers by the World's retryAfter without reading the full log", async () => {
+      const { world, redelivery } = await retryingStep(
+        () => new ThrottleError('slow down', { retryAfter: 9 })
+      );
+      const fullReads = world.listCalls.length;
+      const tailReads = world.correlationListCalls.length;
+      expect(await world.deliver(redelivery)).toEqual({ timeoutSeconds: 9 });
+      expect(world.correlationListCalls.length).toBe(tailReads + 1);
+      expect(world.listCalls.length).toBe(fullReads);
+      expect(calls.so_long_retry).toBe(1);
+      expect(eventsOf(world, 'step_started')).toHaveLength(1);
+    });
+
+    it('still reads the full log when the tail read fails otherwise', async () => {
+      const { world, redelivery } = await retryingStep(
+        () => new Error('socket hang up')
+      );
+      const fullReads = world.listCalls.length;
+      // The full log shows the retry not yet due: redelivered, body not run.
+      expect(await world.deliver(redelivery)).toMatchObject({
+        timeoutSeconds: expect.any(Number),
+      });
+      expect(world.listCalls.length).toBeGreaterThan(fullReads);
+      expect(calls.so_long_retry).toBe(1);
+    });
+  });
+
   it('runs a maxRetries: 0 step at most once across a redelivery', async () => {
     vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', '0');
     try {
