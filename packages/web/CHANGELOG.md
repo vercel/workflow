@@ -1,5 +1,31 @@
 # @workflow/web
 
+## 5.6.6
+
+### Patch Changes
+
+- [#6055](https://github.com/vercel/workflow/pull/6055) [`fdc6b9b`](https://github.com/vercel/workflow/commit/fdc6b9b662e3d4aba11d2cac192c33c51c2adc11) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Read run usage from `world.analytics.usage`, falling back to the deprecated `experimental_usage`.
+
+- [#6065](https://github.com/vercel/workflow/pull/6065) [`d2d22e8`](https://github.com/vercel/workflow/commit/d2d22e8439d2dbf85230faf477d13c7fbd7cdac4) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Require a caller-supplied `WORKFLOW_VERCEL_AUTH_TOKEN` before applying `worldEnv` project, team, and environment overrides in `getWorldFromEnv()`.
+
+- [#6044](https://github.com/vercel/workflow/pull/6044) [`703f56a`](https://github.com/vercel/workflow/commit/703f56ab2936ab15acc1dadb9c7cf0477c81a634) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Load finished step details from their event IDs when available in the trace, falling back to the step lookup when necessary.
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Run usage uses the pricing page's names (Workflow Events, Workflow Storage Writes, Workflow Storage Retention) and shows a step's Storage Writes on its row when the backend reports them.
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Run usage tells a usage read the backend couldn't do this time (`usage: null`, `USAGE_READ_FAILED`, "Couldn't load usage for this run right now. Try again.") apart from a backend without usage support.
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Run usage rounds the storage retention to two decimals (`0.23 month storage retention`, not `0.23333333333333334`).
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Run usage reports an unknown storage size as `dataWritten: null` instead of zero, and accepts optional per-step `dataWritten` from analytics.
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - The Usage page links Workflow pricing on a billed run, and shows no usage, without polling, when the backend has none for the run yet.
+
+- [#6061](https://github.com/vercel/workflow/pull/6061) [`07fbea0`](https://github.com/vercel/workflow/commit/07fbea00fb1a0288b643afd3c7a9454a4ebbb7a3) Thanks [@Ultranmus](https://github.com/Ultranmus)! - Fix `workflow web` showing no local runs when started before the app's first run
+
+- [#6054](https://github.com/vercel/workflow/pull/6054) [`b5f52d7`](https://github.com/vercel/workflow/commit/b5f52d77a301628aa2a983b85b68b1afd7095310) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Use the shared run usage components
+- Updated dependencies [[`fdc6b9b`](https://github.com/vercel/workflow/commit/fdc6b9b662e3d4aba11d2cac192c33c51c2adc11)]:
+  - @workflow/world-local@5.7.0
+
 ## 5.6.5
 
 No changes in this release.

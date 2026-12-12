@@ -1,5 +1,17 @@
 # @workflow/sveltekit
 
+## 5.0.24
+
+### Patch Changes
+
+- [#5585](https://github.com/vercel/workflow/pull/5585) [`88c137d`](https://github.com/vercel/workflow/commit/88c137d047506f908f9dfc51c14659c6372d5d52) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Remove the public manifest an earlier build generated once `WORKFLOW_PUBLIC_MANIFEST` is no longer set, so it stops being served
+
+- [#5461](https://github.com/vercel/workflow/pull/5461) [`18bc06f`](https://github.com/vercel/workflow/commit/18bc06f966a7f9b559bed381d24fbfd5f71bbc72) Thanks [@JoaquinGiorgis](https://github.com/JoaquinGiorgis)! - Leave package.json subpath imports such as `#lib/*` to Vite, the same way `$lib` is handled, so SvelteKit 3 apps can import them from step files.
+- Updated dependencies [[`2800528`](https://github.com/vercel/workflow/commit/2800528a9fa0462126491fdcf441533ef01b9812), [`7bbb99b`](https://github.com/vercel/workflow/commit/7bbb99bd4821649eb87d6020738cfaae2f9d5f0a), [`e295de3`](https://github.com/vercel/workflow/commit/e295de3db9cff61d5445ceb2662790dcbeb726e1), [`88c137d`](https://github.com/vercel/workflow/commit/88c137d047506f908f9dfc51c14659c6372d5d52), [`49cf016`](https://github.com/vercel/workflow/commit/49cf0166a587cf4fc44ffa0e7bbd5b0d8b2a807b), [`fc2ce1a`](https://github.com/vercel/workflow/commit/fc2ce1af0a625965cc80491f8349c2004cc65c36)]:
+  - @workflow/builders@5.2.3
+  - @workflow/vite@5.0.24
+  - @workflow/rollup@5.0.24
+
 ## 5.0.23
 
 ### Patch Changes

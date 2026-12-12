@@ -1,6 +1,6 @@
 {
   "name": "@workflow/nest",
-  "version": "5.2.5",
+  "version": "5.2.6",
   "description": "NestJS integration for Workflow SDK",
   "type": "module",
   "main": "dist/index.js",
