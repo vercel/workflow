@@ -102,6 +102,16 @@ bunx --package @workflow/world-postgres bootstrap
 
 The command is idempotent, so you can run it on every deploy.
 
+To migrate from your own code instead, for example on server startup or over a pool with custom authentication, call `migrateDatabase` with a connection string or a `pg.Pool`. It runs the same migrations as `bootstrap`, and processes that call it at the same time take turns, so every replica can call it before `start()`:
+
+```typescript title="instrumentation.ts" lineNumbers
+import { migrateDatabase } from '@workflow/world-postgres';
+
+await migrateDatabase(pool); // or a connection string
+```
+
+It reads the SQL files from the package's `src/drizzle/migrations` folder. If your build bundles `@workflow/world-postgres`, copy that folder into the build output and pass its path as `migrationsFolder`.
+
 </Step>
 
 <Step>
