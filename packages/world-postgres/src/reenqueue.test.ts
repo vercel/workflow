@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveJobPrefix } from './config.js';
 import { createWorld } from './index.js';
 import { MessageData } from './message.js';
+import { DEFAULT_SHUTDOWN_GRACE_MS, MAX_SHUTDOWN_GRACE_MS } from './queue.js';
 import {
   createEventsStorage,
   createHooksStorage,
@@ -154,6 +155,7 @@ describe('re-enqueue active runs on start', () => {
     delete process.env.WORKFLOW_POSTGRES_JOB_PREFIX;
     delete process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID;
     delete process.env.WORKFLOW_POSTGRES_SKIP_WORKERS;
+    delete process.env.WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS;
   });
 
   it('falls back to DATABASE_URL when WORKFLOW_POSTGRES_URL is unset', async () => {
@@ -206,6 +208,58 @@ describe('re-enqueue active runs on start', () => {
       expect.objectContaining({ noHandleSignals: true })
     );
 
+    await world.close();
+  });
+
+  it('takes the shutdown grace from WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS, and an option over it', async () => {
+    process.env.WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS = '90000';
+
+    const fromEnv = createWorld();
+    await fromEnv.start();
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({ gracefulShutdownAbortTimeout: 90_000 })
+    );
+    await fromEnv.close();
+
+    const fromOption = createWorld({ shutdownGraceMs: 0 });
+    await fromOption.start();
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({ gracefulShutdownAbortTimeout: 0 })
+    );
+    await fromOption.close();
+  });
+
+  it.each([
+    String(MAX_SHUTDOWN_GRACE_MS + 1),
+    '99999999999999999999',
+    '-1',
+    '1.5',
+    'soon',
+  ])('ignores WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS=%s and keeps the default grace', async (value) => {
+    process.env.WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS = value;
+
+    const world = createWorld();
+    await world.start();
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        gracefulShutdownAbortTimeout: DEFAULT_SHUTDOWN_GRACE_MS,
+      })
+    );
+    await world.close();
+  });
+
+  it('accepts WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS at the longest grace', async () => {
+    process.env.WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS = String(
+      MAX_SHUTDOWN_GRACE_MS
+    );
+
+    const world = createWorld();
+    await world.start();
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        gracefulShutdownAbortTimeout: MAX_SHUTDOWN_GRACE_MS,
+      })
+    );
     await world.close();
   });
 

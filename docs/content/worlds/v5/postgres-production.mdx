@@ -93,7 +93,7 @@ WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS=30
 
 Another process then picks up the dead one's work in about 45 seconds. Set it only after every process runs a version that supports it, and use the same value everywhere.
 
-When a process gets `SIGTERM`, Graphile Worker stops claiming jobs, gives running deliveries a few seconds to finish, and aborts the rest. An aborted delivery runs again while its job has attempts left, so make your steps safe to run more than once (see [Idempotency](/docs/foundations/idempotency)). If your app coordinates its own shutdown, see [Application-managed shutdown](/worlds/postgres-configuration#application-managed-shutdown).
+When a process gets `SIGTERM`, Graphile Worker stops claiming jobs, gives running deliveries [`WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS`](/worlds/postgres-configuration#workflow_postgres_shutdown_grace_ms) (5 seconds by default) to finish, and aborts the rest. If steps can run longer than that, set it a little below the time your platform gives a stopping process; the Helm chart sets it from `terminationGracePeriodSeconds`. An aborted delivery runs again while its job has attempts left, so make your steps safe to run more than once (see [Idempotency](/docs/foundations/idempotency)). If your app coordinates its own shutdown, see [Application-managed shutdown](/worlds/postgres-configuration#application-managed-shutdown).
 
 ## Turn on retention
 

@@ -156,7 +156,7 @@ Things to plan for:
 - **Runs that never finish** keep their version forever. Give hooks a timeout.
 - **Child runs** inherit their parent's version.
 - **Runs started without a deployment ID** are unpinned, and every pod this chart renders is pinned, so nothing claims them by default. See [Unpinned runs](#unpinned-runs).
-- **A delivery still running when its pod stops** is redelivered from the start once its job lock goes stale. Keep `terminationGracePeriodSeconds` above your longest delivery.
+- **A delivery still running when its pod stops** is redelivered from the start once its job lock goes stale. Keep `terminationGracePeriodSeconds` above your longest delivery. The chart sets `WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS`, how long `world.close()` lets running deliveries finish, to that period less 15 seconds (at least 5 seconds); set it in `env` to choose another value.
 
 ## Unpinned runs
 
