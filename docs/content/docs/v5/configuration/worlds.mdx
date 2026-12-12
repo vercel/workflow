@@ -21,7 +21,7 @@ A [World](/docs/deploying) stores workflow state and delivers queue messages.
 
 Outside Vercel, Workflow defaults to the Local World. On Vercel, leave `WORKFLOW_TARGET_WORLD` unset for the normal case; Workflow detects the Vercel deployment and selects the Vercel World automatically.
 
-The World is selected when your app **runs**, from the environment of the process serving it, so changing `WORKFLOW_TARGET_WORLD` takes effect on the next start without a rebuild. Detection keys off `VERCEL_DEPLOYMENT_ID`, which Vercel sets in every deployed function and nothing else sets: with it, the Vercel World; without it, the Local World.
+The World is selected when your app **runs**, from the environment of the process serving it, so changing `WORKFLOW_TARGET_WORLD` takes effect on the next start without a rebuild. The first [`getWorld()`](/docs/api-reference/workflow-runtime/get-world) call resolves that target from the current environment and caches the constructed instance for the life of the process; changing the variable alone does not replace an already cached instance. Detection keys off `VERCEL_DEPLOYMENT_ID`, which Vercel sets in every deployed function and nothing else sets: with it, the Vercel World; without it, the Local World.
 
 Broader signals are deliberately ignored. `vercel env pull` writes `VERCEL=1` into `.env.local`, so a dev server or a production server started on your own machine sees it while running against a writable filesystem, where the Local World is the right choice. Set `WORKFLOW_TARGET_WORLD=vercel` explicitly if you want such a process to talk to the Vercel World; starting a run then fails with an error naming the missing `VERCEL_DEPLOYMENT_ID`.
 
@@ -107,6 +107,12 @@ The Local World is the default outside Vercel and is intended for development.
 - Default: `true`
 - Re-enqueues pending and running local runs when the World starts. Set the environment variable to `0` or `false` to skip recovery; the factory option wins when both are set.
 
+### `analytics`
+
+- Environment variable: `WORKFLOW_LOCAL_ANALYTICS`
+- Default: `true`
+- Exposes `world.analytics`: the metadata-only listings the CLI and the web UI read, and run usage. Set the environment variable to `0` or `false` to turn it off; the CLI and the web UI then list runs, steps, events and hooks from storage, as before, and still show run usage. The factory option wins when both are set.
+
 ### `WORKFLOW_LOCAL_SQLITE_KEEP_CONNECTIONS`
 
 - Factory option: none
@@ -155,14 +161,14 @@ The Postgres World is a self-hosted durable backend for long-running server proc
 - Environment variable: none
 - Default: new `pg.Pool`
 - Existing `pg.Pool` to use instead of constructing one from `connectionString`.
-- The World attaches no `'error'` listeners to a pool you pass. Listen on the pool and on each client it connects, or a connection the server ends will end the process. See [passing a `pg.Pool`](/worlds/postgres#programmatic-configuration).
+- The World attaches no `'error'` listeners to a pool you pass. Listen on the pool and on each client it connects, or a connection the server ends will end the process. See [passing a `pg.Pool`](/worlds/postgres-configuration#programmatic-configuration).
 
 ### `jobPrefix`
 
 - Environment variable: `WORKFLOW_POSTGRES_JOB_PREFIX`
 - Default: `workflow_`
 - Prefix for Graphile Worker job names.
-- Use a distinct prefix for each application that shares a database. `start()` re-enqueues only the active runs created under this prefix, plus runs created by earlier versions, which have no prefix. See [`WORKFLOW_POSTGRES_JOB_PREFIX`](/worlds/postgres#workflow_postgres_job_prefix).
+- Use a distinct prefix for each application that shares a database. `start()` re-enqueues only the active runs created under this prefix, plus runs created by earlier versions, which have no prefix. See [`WORKFLOW_POSTGRES_JOB_PREFIX`](/worlds/postgres-configuration#workflow_postgres_job_prefix).
 
 ### `queueConcurrency`
 
@@ -199,7 +205,7 @@ The Postgres World is a self-hosted durable backend for long-running server proc
 - Runs no workers in this process. It can still start runs, resume hooks, cancel runs and read them, but it claims none of the jobs those create and doesn't recover interrupted runs at startup.
 - At least one process with workers must share the database, `jobPrefix` and, when one is set, `deploymentId`: it executes those runs. A run on a deployment ID no worker claims stays pending.
 - A run this process created but didn't get to enqueue (it stopped in between) is recovered the next time a process with workers starts.
-- Use it for processes that should send work but not execute it, such as those in a region far from the database. See [Postgres World: `WORKFLOW_POSTGRES_SKIP_WORKERS`](/worlds/postgres#workflow_postgres_skip_workers).
+- Use it for processes that should send work but not execute it, such as those in a region far from the database. See [Postgres World: `WORKFLOW_POSTGRES_SKIP_WORKERS`](/worlds/postgres-configuration#workflow_postgres_skip_workers).
 
 ### `jobLockStaleSeconds`
 
@@ -208,19 +214,19 @@ The Postgres World is a self-hosted durable backend for long-running server proc
 - Seconds a running delivery's job lock may go unrenewed before another process releases any of this World's jobs for redelivery, whoever holds it.
 - `30` is a good value when more than one process shares the database. Use the same value on every process, and keep it well above the longest a process can block its event loop.
 - `0` turns renewal and release off, and leaves recovery to Graphile Worker's fixed 4 hour reset and to restarts.
-- Set it only once every process that shares the database runs a version that includes this option. A process on an earlier version neither renews its locks nor fences its acknowledgement on the lock holder, so while it shares the database with a process that has this set, its deliveries that run longer than the window are redelivered, and finishing one can delete the redelivered job. The default is safe for this: it never releases the job of a holder that did not register as renewing. See [Postgres World: `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](/worlds/postgres#workflow_postgres_job_lock_stale_seconds).
+- Set it only once every process that shares the database runs a version that includes this option. A process on an earlier version neither renews its locks nor fences its acknowledgement on the lock holder, so while it shares the database with a process that has this set, its deliveries that run longer than the window are redelivered, and finishing one can delete the redelivered job. The default is safe for this: it never releases the job of a holder that did not register as renewing. See [Postgres World: `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](/worlds/postgres-configuration#workflow_postgres_job_lock_stale_seconds).
 
 ### `dataRetentionDays`
 
 - Environment variable: `WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`
 - Default: unset. Finished runs keep their data.
-- Days after a run finishes until its data (inputs, outputs, errors, event payloads, stream contents) is deleted. The run stays listed, with its data shown as expired. See [Postgres World: Retention](/worlds/postgres#retention).
+- Days after a run finishes until its data (inputs, outputs, errors, event payloads, stream contents) is deleted. The run stays listed, with its data shown as expired. See [Postgres World: Retention](/worlds/postgres-configuration#retention).
 
 ### `metadataRetentionDays`
 
 - Environment variable: `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`
 - Default: unset. Finished runs are kept.
-- Days after a run finishes until the run and all its steps, events, hooks and streams are deleted. See [Postgres World: Retention](/worlds/postgres#retention).
+- Days after a run finishes until the run and all its steps, events, hooks and streams are deleted. See [Postgres World: Retention](/worlds/postgres-configuration#retention).
 
 ### `maxPoolSize`
 
@@ -232,14 +238,14 @@ The Postgres World is a self-hosted durable backend for long-running server proc
 
 - Environment variable: `WORKFLOW_POSTGRES_INVOKE` (`1` enables)
 - Default: `false`
-- Experimental. Delivers hook resumes to the run's executor instead of writing the hook event and enqueueing a wake-up. Apply the migrations and upgrade producers and workers together before enabling it. See [experimental invocation delivery](/worlds/postgres#experimental-invocation-delivery).
+- Experimental. Delivers hook resumes to the run's executor instead of writing the hook event and enqueueing a wake-up. Apply the migrations and upgrade producers and workers together before enabling it. See [experimental invocation delivery](/worlds/postgres-configuration#experimental-invocation-delivery).
 
 ### `WORKFLOW_POSTGRES_HEADERS_TIMEOUT_MS`
 
 - Factory option: none
 - Default: `0` (no deadline)
 - Maximum time a queue delivery waits for the workflow handler to begin responding before it is failed and redelivered.
-- A delivery runs the workflow inline, so a deadline shorter than your longest inline step redelivers a healthy delivery and runs its steps twice. See [`WORKFLOW_POSTGRES_HEADERS_TIMEOUT_MS`](/worlds/postgres#workflow_postgres_headers_timeout_ms).
+- A delivery runs the workflow inline, so a deadline shorter than your longest inline step redelivers a healthy delivery and runs its steps twice. See [`WORKFLOW_POSTGRES_HEADERS_TIMEOUT_MS`](/worlds/postgres-configuration#workflow_postgres_headers_timeout_ms).
 
 ### `WORKFLOW_POSTGRES_BODY_TIMEOUT_MS`
 

@@ -75,3 +75,152 @@ WORKFLOW_VERCEL_PROJECT_SLUG="example-nextjs-workflow-turbopack" \
 VERCEL_OIDC_TOKEN="$(grep VERCEL_OIDC_TOKEN workbench/nextjs-turbopack/.env.local | cut -d= -f2-)" \
 pnpm run test:e2e
 ```
+
+## Speculative decisions
+
+The runtime tests compare external side effects, durable events, and replayed results while varying write and delivery order.
+
+The [[packages/core/tla/speculative-decision-failures/README.md|failure model]] distinguishes a dropped POST, a lost acknowledgment, a process crash, and a redelivery. [[.github/workflows/tla-models.yml]] checks it and the ordering models at reduced bounds when either changes.
+
+### Overlapping branch effects
+
+Two deliveries of one run race a hook against an inline step outcome. A downstream service records the operation and returns the first result for a step ID, exposing collisions between distinct branches.
+
+### Awaited inline starts
+
+A retryable inline body checks for its own committed start while speculative decisions are enabled and optimistic inline starts are disabled.
+
+### Same-run hook receipt
+
+A step resumes its own hook. The test compares live and replayed workflow output after the receipt commits, for both ways a resume travels.
+
+Written directly, the queue accepts or refuses the wake. Handed to the run's executor (`World.invoke`), the executor answers or its answer is lost. The resume is counted as a write to the step's own run before either is sent ([[packages/core/src/runtime/resume-hook.ts#resumeHookAttempt]]).
+
+### Lost event-write acknowledgment
+
+A step start commits before a hook arrives. The test drops or delivers the response, then compares the branch bodies that ran with the branch the World recorded.
+
+A delivery that ran the body without hearing of the commit reports the start's outcome as unknown, never as refused.
+
+With [[packages/core/src/runtime/constants.ts#isOptimisticInlineStartExplicitlyDisabled|optimistic inline starts disabled]], no body runs for a branch the log lacks.
+
+### Partial event batches
+
+A World refuses one step's outcome, and a hook arrives before redelivery. The run recovers whether or not the World keeps the batch outcome barrier and whether or not it allows speculative decisions.
+
+The writer sends an outcome and the start decided from it in one batch only to a World that declares `capabilities.batchOutcomeBarrier` ([[packages/core/src/runtime/spec9/in-band-writer.ts#InBandWriter#enqueueAhead]]). Without it, the refused outcome is sent alone and nothing decided from it is written.
+
+### Full load beside an unanswered outcome
+
+A first delivery that carries the run's input reads its whole log while an inline step's outcome is written ahead, and another delivery's event takes the slot that outcome was placed at.
+
+The workflow is handed the outcome, and a replay of the committed log returns what the live run did. The loaded log is folded by the rule of every other read ([[packages/core/src/runtime/spec9/speculative-placement.ts#foldReadEvents]]), so the other event stays out until the repair.
+
+### Full load beside another orchestrator
+
+A second orchestrator delivery consumes a hook payload and records a wait while the first delivery's full load is held, and the first then writes a step's outcome ahead with a mark below the payload.
+
+The World refuses that outcome and the run completes: a full load that finds the fence moved while speculative writes are unanswered keeps the fence they were decided under ([[packages/core/src/runtime/spec9/in-band-writer.ts#InBandWriter#adoptSnapshot]]).
+
+### Read beside an outcome not yet taken in
+
+The delivery reads the log before a pass, and an inline step returns while that read is held: its outcome is written ahead, with a mark below a hook payload the read then brings.
+
+The workflow is handed the outcome before the payload, as the mark has every replay do, and a replay of the committed log returns what the live run did. The loop takes in a step whose outcome was written ahead before each pass ([[packages/core/src/runtime/spec9/delivery.ts#runDelivery]]).
+
+### Run with no recorded engine
+
+A run that records no engine is lived on node with speculative decisions allowed by the environment, then replayed on QuickJS. Its workflow picks a step from two clock readings around a racing hook payload.
+
+The run makes no speculative decisions: no event carries a mark, and the replay picks the same step ([[packages/core/src/runtime/constants.ts#allowsSpeculativeDecisions]], [[packages/core/src/runtime/vm-mode.ts#recordsWorkflowVm]]). With marks, the QuickJS replay would read a later clock at the payload and pick the other step.
+
+### Run that records its engine
+
+The same workflow on a run that records the node engine: a step's creation is written ahead with a mark below the racing payload, and a replay stays on node when `WORKFLOW_VM` names QuickJS.
+
+The test also replays the log with the stamp changed to QuickJS, which no run reaches: the workflow picks the other step and consumes the first one's recorded outcome. That is the difference the recorded engine guards against ([[packages/core/src/runtime/vm-mode.ts#useQuickJSVm]]).
+
+### Start of a body that ran ahead
+
+A step body starts while its creation is in flight, and the creation is then refused or loses its answer. The delivery logs which of the two happened, on both engines.
+
+A refusal says the attempt is not in the log. A lost answer says it may be, and the test checks that the start did commit ([[packages/core/src/runtime/spec9/step-executor.ts#BatchStartReports]], [[packages/core/src/runtime/spec9/in-band-writer.ts#isAnsweredRefusal]]). A start that commits, loses its answer and is refused when the writer sends it again is reported as a lost answer.
+
+Either line is logged only for an attempt that entered user code. An executor test refuses the optimistic start of a step whose stored input is the placeholder of an unserializable argument: the body never runs and nothing is reported.
+
+A batch can be refused while a body it started still reads its input. The report is kept and made when that body enters user code. One case refuses the start at once and checks that every run of the body without a start in the log is reported, and unit tests cover both orders.
+
+### Rate limit call behind a refused outcome
+
+A World that batches rate events refuses a step's outcome while the rate limit call made after it is queued. Nothing of the call commits, with or without the batch outcome barrier, and the redelivery finishes the run.
+
+The writer puts a call's write behind a run-ahead write only on a World that declares `capabilities.batchOutcomeBarrier` ([[packages/core/src/runtime/spec9/in-band-writer.ts#InBandWriter#writeRate]]). Calls made at once still share a batch.
+
+### Payload after the workflow returned
+
+A hook payload commits after the workflow function returned and before the run's completion. The test runs it live on each engine, replays the log on each engine, with and without speculative decisions, and compares the whole returned value.
+
+The workflow returns its payload array by reference, so an engine that fed the payload to code the settled function left running would show it in the result. QuickJS stops delivering once the function has settled ([[packages/core/src/runtime/quickjs-runtime.ts#workflowSettled]]), as the node:vm engine's replay ends there. The live-order fuzz compares the returned payload array whole across engines for the same reason.
+
+### QuickJS snapshot cursor
+
+A delivery hands off after observing a hook and before a marked step outcome commits. The test compares a snapshot restore against a full replay of the same log. The [[packages/core/tla/consumption-order/README.md|ordering models]] check this interleaving independently.
+
+The restore reads the log above the snapshot's cursor, and replays in full when a mark there reaches below the cursor ([[packages/core/src/runtime/spec9/consumption-order.ts#markReachesBelowFirst]]).
+
+The fixture checks that a heap was stored at the hook payload, and each test checks what the next delivery did with it: read it and replayed in full here, restored it and then restarted in the after-restore case.
+
+### QuickJS snapshot heap ahead of its cursor
+
+A delivery saves a heap that consumed events above its read cursor, and a marked outcome that reaches between the two commits later. The test compares a snapshot restore against a full replay of the same log.
+
+The save stores the heap with a cursor that covers every event it consumed, or not at all ([[packages/core/src/runtime/spec9/snapshot-position.ts#positionCoveringHeap]]), so the restore's check sees the mark reach below it.
+
+The save reads the log above the captured cursor without payloads, follows every continuation (a page may hold nothing while the log goes on), and stops at the first event the heap has not consumed. Unit tests cover each case with a paging World.
+
+### QuickJS snapshot of a run that never writes a mark
+
+A run started with speculative decisions off saves a heap that consumed events above its read cursor, while the log holds an event the heap has not consumed. The test compares a snapshot restore against a full replay of the same log.
+
+The save reads nothing and stores the heap at the read cursor ([[packages/core/src/runtime/constants.ts#neverAllowsSpeculativeDecisions]]): no delivery of such a run writes a mark, so its log replays in slot order. Unit tests cover which runs those are under every setting of the variable.
+
+### QuickJS snapshot restore across an empty page
+
+The log above a stored heap holds a payload that ends the workflow, then a marked outcome that crosses the heap's cursor. A read returns them on two pages with a page between that holds nothing and says more follows.
+
+The restore's read follows that page ([[packages/core/src/runtime/quickjs-delivery-shared.ts#logReadGoesOn]]), sees the mark and replays in full, so the run returns what a cold replay returns. A read that stopped at the empty page would restore the heap and end the run on the payload.
+
+### QuickJS log read across an empty page
+
+The QuickJS engine's log read follows a page that holds nothing and says more follows, and fails when such a page has no cursor or repeats one.
+
+Unit tests of [[packages/core/src/runtime/quickjs-delivery-shared.ts#listRunLogFrom]] with a paging World cover the three cases, a read that ends on an empty last page, and a World whose cursor is the empty string.
+
+### QuickJS snapshot cursor after restore
+
+The marked outcome commits after a delivery restored the snapshot, ahead of that delivery's first write. The delivery reads it into a live VM, and the test compares its result against a full replay.
+
+A marked event of another delivery that is ordered before an event the VM already consumed restarts the delivery from a fresh load.
+
+## E2E matrix coverage
+
+The E2E lanes test each axis where it varies instead of every combination of app, VM engine, World and transport. Every app runs the whole suite on node:vm in each lane; the other axes run once per build pipeline.
+
+A pipeline is the SDK integration and bundler that build an app: the plain builder, Next.js on Turbopack, Next.js on webpack, standalone Nitro, the Vite plugin, Nuxt, SvelteKit, Astro and Nest. Apps sharing one (nitro, hono, express and fastify; vite and tanstack-start) differ only in the server mounted on the same build. Both matrix scripts tag each app with its `pipeline` and pick the first app listed for each, so an app that brings a new pipeline gets the legs below without being listed by hand. [[scripts/create-test-matrix.test.mjs]] and [[.github/scripts/vercel-e2e-matrix.test.js]] fail when a pipeline loses one.
+
+- **QuickJS** embeds its WASM in the bundle, so the engine does not vary by app; how a pipeline bundles the lazily imported engine module does. E2E Vercel Prod, where the deployed bundle is the real one, runs the whole suite on it on one app per pipeline. The local lanes do so on nextjs-turbopack only. See [[.github/scripts/vercel-e2e-matrix.js]].
+- **QuickJS copies** put the engine under every other leg. The engine is a per-run choice (`start({ runtime })`), so a node:vm leg runs a few of the suite's tests a second time on QuickJS against the same server or deployment: steps, hooks, sleep, a returned stream, class serialization, closures, metadata and a stack trace. [[packages/core/e2e/e2e.test.ts#alsoOnQuickJS]] registers the copy, which fails unless its runs recorded QuickJS as their engine.
+- **world-postgres** is the only World in CI that the runtime loads by package name and that each pipeline bundles with its own externals, so the Postgres lane runs one app per pipeline. See [[scripts/create-test-matrix.mjs]].
+- **Events transport** is an outbound client inside world-vercel. The WebSocket lane deploys four apps (example, nextjs-turbopack, express, vite). The HTTP lane deploys the same four, so a failure on one transport can be compared against the other, plus nextjs-webpack and sveltekit. The transport is fixed by the deployment's environment, so each of these is its own `vercel deploy`.
+- **Next.js canary** runs on node:vm: both Next.js apps in the dev and production-build lanes, and nextjs-turbopack in the Postgres lane.
+
+What this leaves untested is a bug that needs a specific server framework, rather than a pipeline, together with world-postgres or the HTTP transport; the HTTP transport on Nuxt, Astro and Nest; and the tests without a QuickJS copy on legs that run node:vm.
+
+### Matrix labels
+
+Two pull request labels run an axis on every app instead of a subset, for a change that touches it. [[AGENTS.md]] tells agents when to add them.
+
+- `e2e-quickjs-all-apps`: every leg of the local lanes and of E2E Vercel Prod also runs the whole suite on QuickJS.
+- `e2e-postgres-all-apps`: E2E Local Postgres runs every app and both Next.js canary legs.
+
+With both, each local lane is the full cross-product of app and engine. The `ci-scope` job in [[.github/workflows/tests.yml]] reads the labels from the API rather than from the event payload, so a label added after the push takes effect on "Re-run all jobs" as well as on the next push. It passes them to the matrix scripts as `E2E_ALL_APPS_QUICKJS` and `E2E_ALL_APPS_POSTGRES`; see [[scripts/create-test-matrix.mjs#buildMatrices]] and [[.github/scripts/vercel-e2e-matrix.js#buildMatrices]].

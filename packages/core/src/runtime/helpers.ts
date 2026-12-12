@@ -35,7 +35,7 @@ import { runtimeLogger } from '../logger.js';
 import { bytesToBase64, deriveRunKeyPair } from '../sealed-box.js';
 import {
   deriveRunPayloadKeys,
-  type PayloadKey,
+  type RunPayloadKeys,
 } from '../serialization/encryption.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { getSpanKind, trace } from '../telemetry.js';
@@ -617,7 +617,11 @@ export function insertEventByEventId(target: Event[], event: Event): void {
   target.splice(i, 0, event);
 }
 
-function assertEventPaginationProgress(
+/**
+ * Throws when a page of a run's log says more follows (`hasMore`) and gives
+ * no way to read it: no cursor, or one a request of this read already used.
+ */
+export function assertEventPaginationProgress(
   runId: string,
   hasMore: boolean,
   cursor: string | null,
@@ -637,7 +641,7 @@ function assertEventPaginationProgress(
   }
 }
 
-function shouldRetryWithoutEventCursor(
+export function shouldRetryWithoutEventCursor(
   error: unknown,
   cursor: string | null,
   alreadyRetried: boolean
@@ -1630,7 +1634,7 @@ export async function resolveRunEncryptionKey(
   world: World,
   runOrId: WorkflowRun | string,
   context?: Record<string, unknown>
-): Promise<PayloadKey | undefined> {
+): Promise<RunPayloadKeys | undefined> {
   const rawKey =
     typeof runOrId === 'string'
       ? await world.getEncryptionKeyForRun?.(runOrId, context)
@@ -1645,8 +1649,8 @@ export async function resolveRunEncryptionKey(
 export function memoizeEncryptionKey(
   world: World,
   runOrId: WorkflowRun | string
-): () => Promise<PayloadKey | undefined> {
-  let cached: Promise<PayloadKey | undefined> | undefined;
+): () => Promise<RunPayloadKeys | undefined> {
+  let cached: Promise<RunPayloadKeys | undefined> | undefined;
   return () => {
     if (!cached) {
       cached = resolveRunEncryptionKey(world, runOrId);

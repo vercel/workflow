@@ -26,7 +26,7 @@ Real-time data streaming via **PostgreSQL LISTEN/NOTIFY**:
 
 - Stream chunks stored in `workflow_stream_chunks` table
 - `pg_notify` triggers sent on writes to `workflow_event_chunk` topic
-- Subscribers receive notifications and fetch chunk data
+- Subscribers receive notifications and fetch chunk data. A write of several chunks (`writeMulti`) still sends one notification per chunk, so readers on earlier versions see each one, but marks all but the last with `rangeFollows`. The last names the batch's first chunk, and a reader on this version loads the whole batch with one range query and skips the others
 - ULID-based ordering ensures correct sequence
 - One long-lived dedicated `LISTEN` client, with an in-process EventEmitter for distributing events to multiple subscribers
 

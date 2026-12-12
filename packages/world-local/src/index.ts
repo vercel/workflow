@@ -7,7 +7,11 @@ import type {
 import { mintedSpecVersion, reenqueueActiveRuns } from '@workflow/world';
 import { warnIfRunningInVercelDeployment } from './build-target-mismatch.js';
 import type { Config } from './config.js';
-import { config, resolveRecoverActiveRuns } from './config.js';
+import {
+  config,
+  resolveLocalAnalytics,
+  resolveRecoverActiveRuns,
+} from './config.js';
 import { decode } from './db/codec.js';
 import { databaseFor } from './db/index.js';
 import { initDataDir } from './init.js';
@@ -112,10 +116,11 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
       },
     }),
   });
-  const { clearCache: _clearStorageCache, ...storage } = createStorage(
-    mergedConfig.dataDir,
-    tag
-  );
+  const {
+    clearCache: _clearStorageCache,
+    analytics,
+    ...storage
+  } = createStorage(mergedConfig.dataDir, tag);
   const { clearCache: _clearStreamerCache, ...streamer } = createStreamer(
     mergedConfig.dataDir,
     tag
@@ -143,6 +148,9 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
     // The per-run in-band count is a column of the run's row, checked and
     // advanced in the write's transaction.
     inBandFence: true,
+    // An in-band write's `consumedThrough` is stored on its event, so a
+    // replay consumes the log in the order the live run did.
+    consumedThrough: true,
     // `experimental_rateLimit()`: each key's next free slot is a row of the
     // database, reserved in the `rate_created` write's transaction.
     rateLimits: true,
@@ -159,6 +167,14 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
     // the World's own, below.
     ...queue,
     ...storage,
+    // Off (`WORKFLOW_LOCAL_ANALYTICS=0`), the CLI and the web UI read
+    // listings from storage, as they did before the Local World had it.
+    ...(resolveLocalAnalytics(mergedConfig) && { analytics }),
+    // Deprecated: run usage under its old name, kept even with analytics
+    // off, as before the Local World had analytics.
+    experimental_usage: {
+      getRun: (runId: string) => analytics.usage!.getRun(runId),
+    },
     ...instrumentObject('world.streams', {
       ...streamer,
       ...(mergedConfig.streamFlushIntervalMs !== undefined && {

@@ -10,23 +10,32 @@ related:
   - /worlds/vercel
 ---
 
-The Postgres World is a self-hosted backend that uses PostgreSQL for durable storage and [graphile-worker](https://github.com/graphile/worker) for reliable job processing.
-
-Use the Postgres World to deploy workflows on your own infrastructure outside Vercel, such as a Docker container, Kubernetes cluster, or any cloud that supports long-running servers.
+The Postgres World is a self-hosted backend that uses PostgreSQL for durable storage and job queueing. Use it to deploy workflows on your own infrastructure outside Vercel, such as a Docker container, Kubernetes cluster, or any cloud that supports long-running servers.
 
 <Callout type="warn">
-  The Postgres World is a **reference implementation**: it implements the
-  complete World spec and is tested, but it is not optimized for scale, speed,
-  or security, and it ships with **no authentication** on the workflow HTTP
-  routes. For production use-cases we recommend cloning it and adapting it to
-  your persistence, network stack, scale, and security requirements. If you
-  deploy it as is, you must restrict those routes yourself. Read
-  [Security](#security) before you expose the app.
+  While this is a complete reference implementation, it still requires manual
+  management of authentication. If you deploy it as is, you must restrict
+  access to HTTP routes yourself.
 </Callout>
+
+<Cards>
+  <Card title="Deploying to production" href="/worlds/postgres-production">
+    Database requirements, migrations, run pinning, route security, crash recovery, retention, Kubernetes, and upgrades.
+  </Card>
+  <Card title="Configuration" href="/worlds/postgres-configuration">
+    Every environment variable and `createWorld()` option, with defaults.
+  </Card>
+  <Card title="Encryption" href="/worlds/postgres-encryption">
+    Encrypt run data with a root key list or your own key function.
+  </Card>
+  <Card title="Self-hosted web UI" href="/worlds/self-hosted-web-ui">
+    Run the observability UI next to your app, with authentication.
+  </Card>
+</Cards>
 
 ## Quickstart
 
-These steps take an existing workflow app (see [Getting Started](/docs/getting-started)) from the Local World to the Postgres World. Everything after this section is for production and tuning, and none of it is needed to get a first run going.
+These steps take an existing workflow app (see [Getting Started](/docs/getting-started)) from the Local World to the Postgres World. You don't need anything from the other Postgres World pages for a first run.
 
 <Steps>
 
@@ -65,7 +74,7 @@ WORKFLOW_TARGET_WORLD="@workflow/world-postgres"
 WORKFLOW_POSTGRES_URL="postgres://world:world@localhost:5432/world"
 ```
 
-`WORKFLOW_POSTGRES_URL` falls back to `DATABASE_URL`, then to the default above. See [Configuration](#configuration) for everything else you can set.
+`WORKFLOW_POSTGRES_URL` falls back to `DATABASE_URL`, then to the default above. See [Postgres World configuration](/worlds/postgres-configuration) for everything else you can set.
 
 </Step>
 
@@ -101,7 +110,9 @@ The command is idempotent, so you can run it on every deploy.
 
 The Postgres World runs a background worker that pulls jobs from graphile-worker, so your app has to start it once when the server boots:
 
-<TabsWithChildren tabs={["Next.js","SvelteKit","Nitro"]}>
+Express, Hono, Fastify, Vite and TanStack Start apps set up with the [getting-started guides](/docs/getting-started) run on Nitro, so use the Nitro tab. With Vite and TanStack Start, list the plugin under `nitro.plugins` in `vite.config.ts`.
+
+<TabsWithChildren tabs={["Next.js","SvelteKit","Nitro","Nuxt","Astro"]}>
 
 <TabContent order={1}>
 
@@ -174,6 +185,42 @@ Learn more about [Nitro Plugins](https://v3.nitro.build/docs/plugins).
 
 </TabContent>
 
+<TabContent order={4}>
+
+Create a server plugin:
+
+{/*@skip-typecheck: defineNitroPlugin is a Nuxt auto-import*/}
+
+```ts title="server/plugins/start-pg-world.ts" lineNumbers
+export default defineNitroPlugin(async () => {
+  const { getWorld } = await import("workflow/runtime");
+  const world = await getWorld();
+  await world.start?.();
+});
+```
+
+Nuxt registers every file in `server/plugins` automatically.
+
+</TabContent>
+
+<TabContent order={5}>
+
+Astro has no server startup hook, so start the World in a script that then loads the built server:
+
+{/*@skip-typecheck: imports the Astro build output*/}
+
+```js title="scripts/start.mjs" lineNumbers
+const { getWorld } = await import("workflow/runtime");
+const world = await getWorld();
+await world.start?.();
+
+await import("../dist/server/entry.mjs");
+```
+
+Run it in place of the server entry, for example with `"start": "node scripts/start.mjs"` in `package.json`. This needs the [Node.js adapter](https://docs.astro.build/en/guides/integrations-guide/node/) in `standalone` mode.
+
+</TabContent>
+
 </TabsWithChildren>
 
 <Callout type="info">
@@ -203,73 +250,6 @@ npx workflow web --backend @workflow/world-postgres
 
 </Steps>
 
-## Deploying to production
-
-The Postgres World needs a long-lived process to run its worker, so it does not work on serverless platforms. Deploy your application to any cloud that supports long-running servers:
-
-- Docker containers
-- Kubernetes clusters
-- Virtual machines
-- Platform-as-a-service (PaaS) providers, such as Railway, Render, and Fly.io
-
-Before you go live, make sure that:
-
-- The app can reach your PostgreSQL database, and `WORKFLOW_TARGET_WORLD` and `WORKFLOW_POSTGRES_URL` are set in its runtime environment
-- `bootstrap` runs on every deploy, for example as a post-deployment lifecycle script (see [Upgrading](#upgrading))
-- `start()` is called on server initialization
-- `/.well-known/workflow/v1/flow` is restricted so untrusted clients cannot reach it (see [Security](#security))
-- If more than one process shares the database, you have set [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](#workflow_postgres_job_lock_stale_seconds) to the same value on every process, so another process picks up the jobs of one that dies
-
-### Kubernetes
-
-The package includes a Helm chart for Kubernetes in its `chart` directory, and the helpers it relies on in `@workflow/world-postgres/kubernetes`. Each release pins its runs to its image tag with [`WORKFLOW_POSTGRES_DEPLOYMENT_ID`](#workflow_postgres_deployment_id), and older releases keep worker pods that finish their own runs:
-
-- **Workers per version.** Each release gets a worker Deployment that runs only the runs it started. A rollout leaves the previous release's workers in place.
-- **Scale to zero.** KEDA scales each version's workers on its due deliveries, which the application reports through `createBacklogEndpoints`. Workers drop to zero while that version's runs sleep or wait on a hook.
-- **Pruning.** A CronJob deletes a version's workers once all its runs have finished, and recreates them for a version that still has unfinished runs. A run with `experimental_retention: 0` counts as unfinished until its data deletion is confirmed, about a minute after it ends.
-- **Graceful shutdown.** `createLifecycle` stops a pod from receiving traffic, then lets its running deliveries finish before it exits.
-- **Migrations.** An optional init container runs `bootstrap` before each pod starts.
-
-The chart can also run the [web UI](/worlds/self-hosted-web-ui#postgres-world-and-kubernetes) as a Deployment of its own. It needs KEDA in the cluster, and an image whose entrypoint reads `WORKFLOW_ROLE` (`service`, `worker` or `prune`). The chart's README, in the same directory, covers the entrypoint, the image, and how long old versions keep running. To deploy workers with your own tooling instead, run `npx workflow-postgres-prune` after each deploy.
-The package includes a Helm chart for Kubernetes in its `chart` directory, as an optional way for production deployments into Kubernetes clusters. It works by pinning each run to its image tag, and by keeping around older releases' worker pods until their runs finish. It's scale-to-zero and supports pruning.
-
-See [`chart/README.md`](./chart/README.md) for more information.
-<Callout type="info">
-The Postgres World is not compatible with Vercel deployments. On Vercel, workflows automatically use the [Vercel World](/worlds/vercel) with zero configuration.
-</Callout>
-
-## Security
-
-Unlike the [Vercel World](/worlds/vercel), which authenticates and [encrypts](/docs/how-it-works/encryption) workflow traffic automatically, the Postgres World does **not** automatically authenticate requests that drive workflow execution. Adding that is your responsibility and should be in place before an app using this World is used in production and reachable by untrusted clients. We also recommend [enabling encryption](/worlds/postgres-encryption).
-
-### Protect the queue route
-
-`POST /.well-known/workflow/v1/flow` is where the worker delivers workflow orchestration and queued step invocations. It is mounted in your application like any other route, so it is publicly reachable by default, and it accepts any request whose headers and body are well-formed: there is no signature, shared secret, or caller check. Anyone who can reach it can forge or replay a workflow or step invocation, including steps your application would only reach after its own gating. Restrict it before you expose the app.
-
-The runtime does not check deliveries to this route with a [queue key](/worlds/building-a-world#authenticating-deliveries): the Postgres World declares `queueAuthMode: 'skip'` until its messages are delivered in-process and the route is denied ([#5258](https://github.com/vercel/workflow/issues/5258)).
-
-The other routes under `/.well-known/workflow/v1/` differ:
-
-- `webhook/:token`, created by [`createWebhook()`](/docs/api-reference/workflow/create-webhook), is authorized by the token in the URL and nothing else. Use [`createHook()`](/docs/api-reference/workflow/create-hook) behind your own authenticated route and [`resumeHook()`](/docs/api-reference/workflow-api/resume-hook) when you need more than that.
-- `manifest.json` responds with `404` unless the app was built with `WORKFLOW_PUBLIC_MANIFEST=1`. That variable is read at build time, so unsetting it in the runtime environment of an already-built deployment does not withdraw the manifest. Leave it unset outside of testing, because the manifest lists your workflow and step names.
-
-A queue consumer that registered its own route with [`registerRoute()`](#queue-consumers-other-than-the-workflow-sdk) receives deliveries the same way, so protect that route like the flow route.
-
-### Bringing your own auth
-
-Workflow does not prescribe an auth mechanism for self-hosted Worlds, so restrict the flow route at the network edge rather than inside the application:
-
-- **Keep the flow route unreachable from outside.** By default the worker delivers to a loopback address (`http://localhost:{PORT}`, or `WORKFLOW_LOCAL_BASE_URL` when set), so in the common single-process topology nothing outside the container needs to reach it. Blocking external requests to `/.well-known/workflow/v1/flow` at your ingress, reverse proxy, or firewall costs you nothing, because loopback delivery never traverses that layer. Do not block the whole `/.well-known/workflow/` prefix if you use [`createWebhook()`](/docs/api-reference/workflow/create-webhook): its `webhook/:token` route sits under the same prefix and has to stay reachable by whoever calls it.
-- **Authenticate at the proxy when the routes must cross hosts.** If your web tier and workers are separate deployments, require mTLS or a shared-secret header at the proxy in front of the application, and strip any client-supplied copy of that header at the edge.
-- **Do not gate these paths in framework middleware.** The [Next.js setup guide](/docs/getting-started/next) tells you to exclude `/.well-known/workflow/*` from your proxy matcher, because a handler that consumes the internal request body breaks execution. Adding the paths back in order to gate them reintroduces that failure mode.
-- **Do not expect the World to present a credential.** It does not sign its delivery requests or attach a secret to them, so an in-application check that requires one will reject the World's own deliveries.
-
-### Data at rest
-
-Without encryption keys, workflow and step inputs and return values, hook payloads and metadata, and stream chunks are all stored in your database in readable form. To store them with Workflow's [end-to-end encryption](/docs/how-it-works/encryption), set [`WORKFLOW_POSTGRES_ENCRYPTION_KEYS`](#workflow_postgres_encryption_keys); see [Encrypting Postgres World data](/worlds/postgres-encryption). Without it, protect the database, its credentials, and its backups accordingly.
-
-Everyone the [observability UI](/docs/observability) lets in can read every run. A self-hosted `@workflow/web` serves only loopback clients until you configure its authentication: a JWT from your proxy, or an OpenID Connect sign-in. See [Self-hosting the web UI with the Postgres World](/worlds/self-hosted-web-ui#postgres-world-and-kubernetes).
-
 ## Observability
 
 Use the Workflow CLI to inspect workflows stored in PostgreSQL:
@@ -289,386 +269,15 @@ If `WORKFLOW_POSTGRES_URL` is not set, the CLI defaults to `postgres://world:wor
 
 To run the web UI as a server next to your application, in a container or with the Helm chart, see [Self-hosting the web UI with the Postgres World](/worlds/self-hosted-web-ui#postgres-world-and-kubernetes). Learn more in the [Observability](/docs/observability) documentation.
 
-## Configuration
-
-The defaults work for a single process on a local database, so most apps set only `WORKFLOW_TARGET_WORLD` and `WORKFLOW_POSTGRES_URL`, and every option can also be set programmatically through `createWorld()` (see [Programmatic configuration](#programmatic-configuration)).
-
-**Common**
-
-| Variable | Default | What it does |
-| --- | --- | --- |
-| [`WORKFLOW_POSTGRES_URL`](#workflow_postgres_url) | `DATABASE_URL`, then `postgres://world:world@localhost:5432/world` | Database connection |
-| [`WORKFLOW_POSTGRES_JOB_PREFIX`](#workflow_postgres_job_prefix) | `workflow_` | Job name prefix, for sharing a database between apps |
-| [`WORKFLOW_POSTGRES_ENCRYPTION_KEYS`](#workflow_postgres_encryption_keys) | unset (no encryption) | End-to-end encryption of run data |
-
-**Advanced**
-
-| Variable | Default | What it does |
-| --- | --- | --- |
-| [`WORKFLOW_POSTGRES_DEPLOYMENT_ID`](#workflow_postgres_deployment_id) | unset | Pins each run to the deployment that started it |
-| [`WORKFLOW_POSTGRES_WORKER_CONCURRENCY`](#workflow_postgres_worker_concurrency) | `50` | Concurrent jobs per process |
-| [`WORKFLOW_POSTGRES_POLL_INTERVAL_MS`](#workflow_postgres_poll_interval_ms) | `500` ms | Idle job polling |
-| [`WORKFLOW_POSTGRES_MAX_POOL_SIZE`](#workflow_postgres_max_pool_size) | `10` | Connection pool size |
-| [`WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN`](#workflow_postgres_application_managed_shutdown) | off | Who coordinates shutdown |
-| [`WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS`](#workflow_postgres_shutdown_grace_ms) | `5000` ms | Time running deliveries get at shutdown |
-| [`WORKFLOW_POSTGRES_SKIP_WORKERS`](#workflow_postgres_skip_workers) | off | Send work without executing it |
-| [`WORKFLOW_POSTGRES_HEADERS_TIMEOUT_MS`](#workflow_postgres_headers_timeout_ms) | `0` ms (no deadline) | Hung delivery detection |
-| [`WORKFLOW_POSTGRES_BODY_TIMEOUT_MS`](#workflow_postgres_body_timeout_ms) | `0` ms (no deadline) | Stalled response detection |
-| [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](#workflow_postgres_job_lock_stale_seconds) | unset: 300 s for run-lease jobs only | Redelivery after a process dies |
-| [`WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS`](#workflow_postgres_hook_retention_limit_days) | `30` days | Maximum hook retention |
-| [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](#workflow_postgres_data_retention_days) | off | Deletes finished runs' data |
-| [`WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`](#workflow_postgres_metadata_retention_days) | off | Deletes finished runs |
-| [`WORKFLOW_QUEUE_NAMESPACE`](#workflow_queue_namespace) | unset | Queue topic namespace |
-| [`WORKFLOW_STREAM_FLUSH_INTERVAL_MS`](#workflow_stream_flush_interval_ms) | `0` ms | Stream write batching |
-
-**Experimental**
-
-| Variable | Default | What it does |
-| --- | --- | --- |
-| [`WORKFLOW_POSTGRES_INVOKE`](#experimental-invocation-delivery) | off | Invocation delivery, for hook resumes only |
-
-### `WORKFLOW_POSTGRES_URL`
-
-- Default: `DATABASE_URL`, then `postgres://world:world@localhost:5432/world`
-- Factory option: `connectionString`
-
-PostgreSQL connection string used by the runtime World.
-
-Precedence: `WORKFLOW_POSTGRES_URL` > `DATABASE_URL` > `postgres://world:world@localhost:5432/world`. The `bootstrap` migration command uses the same precedence.
-
-### `WORKFLOW_POSTGRES_JOB_PREFIX`
-
-- Default: `workflow_`
-- Factory option: `jobPrefix`
-
-Prefix for graphile-worker queue job names.
-
-Change it when: more than one application shares the database. Give each one its own prefix.
-
-A World claims jobs only under its own prefix and stamps that prefix on every run it creates. On `start()`, it re-enqueues only the active runs stamped with its prefix, so restarting one application does not hand another application's runs to its worker. `WORKFLOW_QUEUE_NAMESPACE` does not separate applications that share a database.
-
-The prefix also scopes [`experimental_rateLimit()`](/docs/api-reference/workflow/rate-limit) keys: every deployment of an application shares a key's rate, and applications with different prefixes do not.
-
-Set the prefix through `WORKFLOW_POSTGRES_JOB_PREFIX` rather than only in code. The CLI and the observability UI build their World from the environment, so a run they create, such as a re-run, is stamped with the prefix they see, and only a World with that prefix runs and recovers it.
-
-### `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`
-
-- Default: unset (run data is stored unencrypted)
-- Factory option: `encryptionKeys`, or `getEncryptionKeyForRun` for your own key function
-
-A JSON list of root keys for [end-to-end encryption](/worlds/postgres-encryption), each with the run creation time from which it applies:
-
-```bash title=".env"
-WORKFLOW_POSTGRES_ENCRYPTION_KEYS='[{ "id": "k1", "from": "2027-01-15T00:00:00Z", "key": "your_root_key_base64_here" }]'
-```
-
-Each run uses the newest entry whose `from` (an ISO 8601 time with `Z` or a UTC offset) is at or before its creation time, and derives its own key from that entry's 32-byte root key. Runs created before the oldest entry, or under an entry whose `key` is `null`, are stored unencrypted. `createWorld()` throws on a malformed list. An `encryptionKeys` option passed to `createWorld()` overrides it.
-
-Change it when: you want run data encrypted in the database. Set the same list on every process that shares the database, including the web UI and the CLI. Available in `@workflow/world-postgres` 5.6.0 and later.
-
-### `WORKFLOW_POSTGRES_DEPLOYMENT_ID`
-
-- Default: unset
-- Factory option: `deploymentId`
-
-Pins every run to the deployment that started it, the way the [Vercel World](/worlds/vercel) does.
-
-Set it to a value that names one immutable build, such as a container image tag or a commit SHA: letters, digits, `.`, `-`, `_` and `@`, but not `postgres`. It becomes part of Graphile job and queue names, which are limited to 128 characters, so it can be at most 72 characters with the default job prefix (the job prefix and the deployment ID together, at most 81).
-
-When it is set:
-
-- **Each deployment claims only its own runs.** The deployment ID becomes part of the World's job prefix (`${jobPrefix}${deploymentId}_`), so a deployment's processes claim only the jobs of runs it started. On `start()`, they re-enqueue only those runs.
-- **Messages follow the run.** A message for a run that another deployment started, such as the wake-up when a newer deployment calls `resumeHook()`, is routed to that deployment's jobs.
-- **`getDeploymentId()` returns the value,** and the World declares deployment affinity. If a delivery still reaches the wrong deployment, the runtime sends it back to the run's own deployment instead of replaying the run there.
-
-Keep at least one process of a deployment running, or able to start, until its runs finish. Nothing else claims them, so a run whose deployment is gone waits for it.
-
-Unset, every process that shares the job prefix claims every run. A run started before a deploy then continues on the new code, which must replay it the same way.
-
-Runs started before you set it stay unpinned: they record the deployment ID `postgres`, and only a process without `WORKFLOW_POSTGRES_DEPLOYMENT_ID` claims them. Messages for them are routed there, including from pinned processes. When you turn pinning on, keep one process without it running until those runs finish.
-
-### `WORKFLOW_POSTGRES_WORKER_CONCURRENCY`
-
-- Default: `50`
-- Factory option: `queueConcurrency`
-
-Number of concurrent workers polling for jobs.
-
-Change it when: you need more jobs in flight per process, including `returnValue` polls that hold a worker slot (see below).
-
-A parent workflow awaiting `childRun.returnValue` of a child it started does not hold a worker slot: it suspends on a system hook the child resumes when it finishes (see [Child Workflows](/cookbook/advanced/child-workflows#how-the-parent-waits)). A `returnValue` that falls back to polling still does, for example one awaited inside a step, or any await while `WORKFLOW_CHILD_RUN_COMPLETION_HOOK=0` is set. Each of those holds a worker slot until its child run terminates, so raise this ceiling above the peak number of such polls in flight.
-
-### `WORKFLOW_POSTGRES_POLL_INTERVAL_MS`
-
-- Default: `500`
-- Factory option: `pollInterval`
-
-Milliseconds between idle job fetches per worker.
-
-Each worker polls on its own, so an idle process runs about `queueConcurrency × 1000 / pollInterval` fetches per second.
-
-### `WORKFLOW_POSTGRES_MAX_POOL_SIZE`
-
-- Default: the `pg` default (`10`)
-- Factory option: `maxPoolSize`
-
-Maximum size of the internal `pg.Pool` used when `createWorld()` constructs the pool.
-
-Change it when: you raise worker concurrency. Graphile Worker recommends setting `maxPoolSize` to `10` or `queueConcurrency + 2`, whichever is larger.
-
-### `WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN`
-
-- Default: unset (`false`)
-- Factory option: `applicationManagedShutdown`
-
-Whether the application, instead of Graphile Worker, coordinates shutdown. Set to `1` to enable.
-
-Change it when: the application or framework coordinates shutdown and awaits `world.close()` before closing its workflow HTTP server and any caller-owned pool. See [Application-managed shutdown](#application-managed-shutdown).
-
-### `WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS`
-
-- Default: `5000`
-- Factory option: `shutdownGraceMs`
-
-Milliseconds `world.close()`, or Graphile Worker's own signal handler, lets running deliveries finish before it aborts them. An aborted delivery is failed for a retry, and its step runs again on another process.
-
-Change it when: your platform gives a stopping process longer than a few seconds, such as a Kubernetes pod's `terminationGracePeriodSeconds`. Set it a little below that period, less what your shutdown hook needs around `world.close()`. The Helm chart sets it from `terminationGracePeriodSeconds`. See [Application-managed shutdown](#application-managed-shutdown).
-
-### `WORKFLOW_POSTGRES_SKIP_WORKERS`
-
-- Default: unset (`false`)
-- Factory option: `skipWorkers`
-
-Runs no workers in this process. Set to `1` to enable. The process can still start runs, resume hooks, cancel runs and read them, but it claims none of the jobs those create, and it doesn't recover interrupted runs at startup.
-
-Its runs execute on processes with workers on the same database, `WORKFLOW_POSTGRES_JOB_PREFIX` and, when one is set, `WORKFLOW_POSTGRES_DEPLOYMENT_ID`, so at least one must be running. A run on a deployment ID that no worker claims stays pending. A run this process created but didn't get to enqueue (it stopped in between) is recovered the next time a process with workers starts. At startup the process logs the job prefix and deployment ID its runs need.
-
-Change it when: some processes should send work without executing it, for example application instances in a region far from the database, whose step executions would wait on many cross-region round trips. Run the workers near the database.
-
-### `WORKFLOW_POSTGRES_HEADERS_TIMEOUT_MS`
-
-- Default: `0` (no deadline)
-
-Maximum time in milliseconds a queue delivery waits for the workflow handler to begin responding before the delivery is failed and Graphile Worker redelivers the message.
-
-Change it when: you would rather a hung handler be redelivered than hold its worker slot until the process restarts. Set it above the longest inline work you expect.
-
-A delivery executes the workflow body inline, so the handler responds only once that work is done. A deadline shorter than your longest inline step declares a healthy delivery crashed and redelivers it while the original is still running, executing the same steps twice.
-
-### `WORKFLOW_POSTGRES_BODY_TIMEOUT_MS`
-
-- Default: `0` (no deadline)
-
-Maximum gap in milliseconds between response body chunks from the workflow handler before the delivery is failed and redelivered.
-
-The same caution as [`WORKFLOW_POSTGRES_HEADERS_TIMEOUT_MS`](#workflow_postgres_headers_timeout_ms) applies.
-
-### `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`
-
-- Default: unset (see below)
-- Factory option: `jobLockStaleSeconds`
-
-Seconds a running delivery's job lock may go unrenewed before another process releases the job for redelivery.
-
-Change it when: more than one process shares the database, once every one of them runs a version that includes this option. `30` is a good value. Use the same value on every process that shares the database.
-
-A running delivery renews its lock every quarter of the window, and at least every 10 seconds. When a process dies mid-delivery, another process redelivers its jobs within about one and a half windows (about 45 seconds at `30`), instead of after Graphile Worker's fixed 4 hour stale-lock reset or the next restart.
-
-Unset, every delivery still renews its lock, and its worker registers as renewing in `workflow.workflow_job_lock_holders` (migration 0030, which `bootstrap` applies). Then only the jobs holding a run's delivery lease (its orchestrator deliveries, and invoke mode's executor lane; migration 0031) are released, after 300 seconds unrenewed, and only those whose holder registered. A run whose worker was killed therefore continues within about 8 minutes (one and a half windows) instead of 4 hours. A job held by a process on an earlier version, which does not register, is never released this way, so the default is safe during a rolling upgrade. `0` turns renewal and release off.
-
-<Spec8Note>
-a run's jobs hold no delivery lease, so unset releases none of them: a job a killed worker held waits for Graphile Worker's 4 hour reset or the next restart. Set this option to have them released.
-</Spec8Note>
-
-Keep the value well above the longest a process can go without running its timers (synchronous work that blocks the event loop) or getting a pool connection. A delivery whose renewals stall past the window is redelivered while it still runs, and is not acknowledged when it finishes. While you change the value across processes, a stalled delivery is redelivered after the shortest window in use.
-
-Setting it releases every job of this World, whoever holds it, so set it only after a rolling upgrade has finished. A process on an earlier version doesn't renew its locks, so a process that has this set would redeliver any of that process's deliveries that run longer than the window. When the earlier-version process then finishes such a delivery, its acknowledgement, which isn't fenced on the lock holder, can delete the redelivered job's row, and the redelivery loses its retry.
-
-### `WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS`
-
-- Default: `30`
-
-Maximum [`minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends) accepted by the Postgres World, in days.
-
-Change it when: your production World uses a different limit. Set the same limit so oversized values fail during development.
-
-### `WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`
-
-- Default: unset (data is kept)
-- Factory option: `dataRetentionDays`
-
-Days after a run finishes until its data is deleted: inputs, outputs, errors, event payloads, hook metadata, stream contents and VM snapshots. Fractions of a day are accepted. The run itself stays: it is still listed and traceable, and the CLI and web UI show its data as expired, as for a run started with [`experimental_retention: 0`](/docs/api-reference/workflow-api/start), which deletes its data when it finishes whatever this is set to.
-
-See [Retention](#retention) for how it is enforced.
-
-### `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`
-
-- Default: unset (runs are kept)
-- Factory option: `metadataRetentionDays`
-
-Days after a run finishes until the run is deleted, with its steps, events, hooks, waits, streams and every other row of it. Fractions of a day are accepted. A run with a hook whose token is still held by [`minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends) is kept until that retention ends.
-
-Deleting a run deletes its data, so a [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](#workflow_postgres_data_retention_days) at or above this only matters for runs kept for a hook token, whose data is still deleted on time. See [Retention](#retention) for how it is enforced.
-
-### `WORKFLOW_QUEUE_NAMESPACE`
-
-- Default: unset
-- Factory option: `namespace`
-
-Queue topic namespace shared by build output and the Postgres World.
-
-For example, `custom` changes the queue topic prefix from `__wkf_workflow_` to `__custom_wkf_workflow_`. The value must be lowercase alphanumeric and start with a letter.
-
-### `WORKFLOW_STREAM_FLUSH_INTERVAL_MS`
-
-- Default: `0` (dispatch immediately)
-- Factory option: `streamFlushIntervalMs`
-
-Group-commit window, in milliseconds, for the leading chunk of an idle stream.
-
-A positive value holds the first chunk up to that long to collect a group, trading first-chunk latency for fewer requests. Chunks arriving while a request is in flight always coalesce into the next group regardless.
-
-## Upgrading
-
-Run `bootstrap` again whenever you upgrade `@workflow/world-postgres`: a release can add migrations that the upgraded World needs before it handles workflows. Upgrade `workflow` alongside it so both stay on the same release cycle.
-
-<Callout type="warn">
-Migration 0027 converts every timestamp column to `timestamp with time zone`.
-On a server whose time zone is UTC (the default on most hosted providers) it
-only changes the catalog and rebuilds one small index, and the upgrade order
-does not matter. On a server in another time zone it also rewrites each
-`created_at` value from local time to the instant it recorded, about one
-rewrite of each table, holding the tables' locks until it finishes. There, stop
-the previous version's workers, run `bootstrap`, then start the upgraded app:
-older versions read the converted columns shifted by the server's UTC offset,
-so you cannot roll back past this migration either. If your app's connection
-pool set a session time zone other than the server's, pass it to the migration
-with `?options=-c%20workflow.legacy_timezone%3DEurope%2FBerlin` in the
-connection string, or with `ALTER DATABASE ... SET workflow.legacy_timezone =
-'Europe/Berlin'` where your pooler drops startup `options`. The migration waits
-at most 10 seconds for its locks; if a long transaction holds them,
-`bootstrap` fails and can be run again.
-</Callout>
-
-### Start Hooks
-
-Migration `0028_add_start_hook_admissions` adds [`start({ hook })`](/docs/api-reference/workflow-api/start#prevent-duplicate-starts) support. It is required for every Postgres World on this version, because every Hook insert writes its `claims_token` column. It takes table locks on `workflow_hooks` and then `workflow_runs` (building the new unique index scans `workflow_hooks` first), and gives up after 10 seconds (unless the session sets its own `lock_timeout`), leaving the migration to retry, rather than stall traffic. Apply it with the rest of the migrations before deploying this version.
-
-Stop workers running a previous version before your app passes `hook` to `start()`. The queue does not route by deployment, so an older worker that picks up a candidate's queued message would create its run without the start Hook, and the start would no longer be idempotent (`start()` reports that the World did not confirm the start Hook). An older runtime replaying a start Hook run can't bind the workflow's `createHook({ token })` to the start Hook either. For the same reason, don't roll back past migration `0028_add_start_hook_admissions` while start Hooks are in use.
-
-## Advanced
-
-Most apps don't need anything in this section. It covers building your own World module, sharing the queue with other consumers, coordinating shutdown yourself, and an experimental delivery mode.
-
-### Programmatic configuration
-
-{/*@skip-typecheck: incomplete code sample*/}
-
-```typescript title="my-world.ts" lineNumbers
-import { createWorld } from "@workflow/world-postgres";
-
-export default createWorld({
-  connectionString:
-    process.env.WORKFLOW_POSTGRES_URL ?? process.env.DATABASE_URL!,
-  jobPrefix: "myapp_",
-  namespace: "myapp",
-  queueConcurrency: 50,
-  maxPoolSize: 52, // overrides WORKFLOW_POSTGRES_MAX_POOL_SIZE
-  streamFlushIntervalMs: 10,
-});
-```
-
-Options passed to `createWorld()` take precedence over the environment variables above, and every option you leave out keeps its variable. Before `@workflow/world-postgres` 5.6.0, passing any option ignored the job prefix, deployment ID, worker, concurrency, poll interval, shutdown and invoke variables. Export the World from a module and point `WORKFLOW_TARGET_WORLD` at that module:
-
-```bash title=".env"
-WORKFLOW_TARGET_WORLD="./my-world.ts"
-```
-
-You can also pass an existing `pg.Pool` as `pool` instead of a connection string. The World then leaves that pool's `'error'` events to you. A connection the server ends, in a restart, a failover or an idle timeout, emits one, and an `'error'` event with no listener ends the process. Listen on each client the pool connects as well as on the pool: pg-pool listens only on idle clients, and the World holds a checked-out client across a transaction's statements.
-
-{/*@skip-typecheck: requires pg, which the docs type-check does not install*/}
-
-```typescript title="my-world.ts" lineNumbers
-import { createWorld } from "@workflow/world-postgres";
-import { Pool } from "pg";
-
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-pool.on("connect", (client) =>
-  client.on("error", (error) => console.error(error.message))
-);
-pool.on("error", () => {}); // An idle client's error, logged just above
-
-export default createWorld({ pool });
-```
-
-A pool the World creates from `connectionString` already has these listeners.
-
-### Retention
-
-By default the Postgres World keeps every run forever. [`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`](#workflow_postgres_data_retention_days) and [`WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`](#workflow_postgres_metadata_retention_days) turn on deleting finished runs' data and finished runs, each on its own, counted from when the run finished. Runs that have not finished are never deleted.
-
-A sweep enforces them every 5 minutes, on Graphile Worker's cron. One sweep runs per tick across every process sharing the database, on any process of the app with workers and retention set, so:
-
-- Set the same values on every process with the same `WORKFLOW_POSTGRES_JOB_PREFIX`. Whichever process claims a tick sweeps with its own values.
-- A process with [`WORKFLOW_POSTGRES_SKIP_WORKERS`](#workflow_postgres_skip_workers) doesn't sweep, and nothing is swept while no process with workers is running, such as a Kubernetes release scaled to zero. A missed tick isn't made up, but the next sweep deletes everything due by then.
-- Each app sweeps only the runs it created (stamped with its job prefix), plus runs created by versions before the stamp, so apps sharing a database keep their own retention.
-
-A deleted run leaves a tombstone, its ID and when it was deleted, so that nothing still on its way to the run can create it again or write to its streams: a start, step or hook still queued for it is refused as it would be for a finished run. Tombstones are kept, because a pinned deployment's queued jobs can arrive whenever its workers come back. Each holds only the run's ID and when it was deleted.
-
-<Callout type="warn">
-  Turn on `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS` only once every process of the app runs a version that supports it, including the workers you keep for older pinned deployments. An earlier version doesn't check tombstones: a start still queued on it can create a deleted run again.
-</Callout>
-
-A sweep deletes at most a minute's worth of runs, in batches of 100, and leaves the rest to the next one. The first sweep after turning retention on for a large database works off the backlog over several ticks. Deleted rows free their space for reuse after Postgres vacuums the tables, which autovacuum does on its own. They don't shrink the files on disk.
-
-The sweep finds due runs through two indexes on `workflow_runs.completed_at`, added by migration `0035_add_run_retention`. Building them blocks writes to `workflow_runs` until they're built, which on a large table can take a while. To avoid that, build them first with `CREATE INDEX CONCURRENTLY`, as the migration file describes, and then migrate.
-
-### Queue consumers other than the Workflow SDK
-
-The worker delivers every job over HTTP, and by default to the Workflow SDK's flow route, `/.well-known/workflow/v1/flow`. A library that consumes messages of its own on the same World, such as a durable agent harness, uses its own queue prefix (`__{namespace}_wkf_workflow_`) and registers where those go: `world.registerRoute(prefix, "/api/agent/queue")` to deliver them to its own route, or `world.registerHandler(prefix, handler)` to deliver them inside the process that took the job, without HTTP. A job keeps the prefix it was enqueued under and the route its producer had registered, so a worker in another process delivers it to the same place. Register before calling `start()`, which re-enqueues each active run to the queue namespace it recorded at creation (`executionContext.queueNamespace`).
-
-### Application-managed shutdown
-
-Graphile Worker responds automatically when the application is asked to shut down. If your application or framework already coordinates a broader shutdown sequence, set `WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN=1` when selecting the package directly with `WORKFLOW_TARGET_WORLD`, or set `applicationManagedShutdown: true` in a programmatic World. Use the application's normal shutdown hook. This prevents Graphile Worker's default handler from terminating the process as soon as its queue stops. The hook must handle cleanup errors and await resources in this order:
-
-1. `world.close()`
-2. The workflow HTTP server
-3. Any caller-owned `pg.Pool`
-
-Closing the world stops new queue claims and waits for active jobs. After [`WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS`](#workflow_postgres_shutdown_grace_ms) (5 seconds by default), a pending workflow HTTP request is aborted. Graphile Worker unlocks that same row through its normal failure handling. The already-claimed delivery consumes a Graphile attempt and is retried only if its attempt budget remains; a one-attempt or final-attempt job is not retried. The shutdown handler does not insert a successor row. Because a client abort does not prove the server handler stopped, workflow and step handlers must tolerate at-least-once execution.
-
-### Experimental invocation delivery
-
-Invocation delivery is off by default, and you don't need it to run the Postgres World.
-
-Normally [`resumeHook()`](/docs/api-reference/workflow-api/resume-hook) writes the hook's event itself and then enqueues the run to wake up. With invocation delivery on, `resumeHook()` instead sends the payload to the run's executor and resolves once the executor has validated the input and persisted the hook event. It covers hook resumes only for now.
-
-To turn it on, set `WORKFLOW_POSTGRES_INVOKE=1` or pass `enableInvoke: true` to `createWorld()`. Apply the migrations and upgrade producers and workers together before enabling it.
-
-Workflow user code can consume the event later. The World stores inputs and responses in `workflow.workflow_invocations`. Inserting an input and enqueueing a workflow execution job share one transaction. Retries also enqueue an execution job, including when a retained response already exists, so committed events can be replayed after a runner failure.
-
-With the default job prefix, Graphile uses `workflow_flows_executor` for workflow execution and `workflow_flows` for step jobs and health checks. Each execution job takes its run's delivery lease, a row in `workflow.workflow_run_delivery_leases` that exists only while a delivery holds it, so one execution job runs per run across workers. A delivery that finds the lease held leaves its message for the holder, which re-adds it when it releases. Other runs, steps, and health checks can run concurrently. `queueConcurrency` limits total active jobs per worker process and defaults to 50. A custom job prefix replaces `workflow_` in these names.
-
-The HTTP receiver checks each execution request against its active Graphile job before processing pending inputs. Updated workers and receivers move legacy orchestration requests to the executor task. Before acknowledging an execution job, the World finishes any input already being processed and replays newly committed events. These entry checks do not stop an old handler from writing after its job is reclaimed.
-
-The caller receives a stored return value or a restored Workflow error. Terminal errors are retained as outcomes; transient or unrecognized failures leave inputs pending for Graphile to retry. Migration 0022 preserves the meaning of responses stored by earlier previews. Failure to store or read a response leaves the processing outcome unknown. Durable resume identities deduplicate the hook event when response storage must be retried.
-
-A shared `LISTEN/NOTIFY` connection signals changes to pending inputs and responses. Notifications contain identifiers, and readers fetch data from the table. Use a session-capable connection for `LISTEN`. Readers fall back to polling at 1s intervals if notifications fail, and connection retries use a 1s backoff. Notification failure and recovery are logged once per transition without payloads or connection details.
-
-The response-wait timeout defaults to 30s and can be set with `timeoutMs`. Encoded inputs and outcomes are limited to 1 MiB each. A timeout does not cancel processing. `$retention: 0` purges invocation data and prevents late writes from restoring it. Callers whose result has expired receive a 410 error with code `INVOCATION_DATA_EXPIRED`, even if the hook event committed earlier.
-
-Automatic cleanup of other results, stopping writes from reclaimed handlers, and routing requests across incompatible worker versions remain unimplemented.
-
 ## How it works
 
-The Postgres World uses PostgreSQL as a durable backend:
+The Postgres World keeps runs, steps, events, hooks, and stream chunks in PostgreSQL tables, and uses [Graphile Worker](https://github.com/graphile/worker) as its job queue. When a run has work due, Graphile Worker holds a job for it. One of your processes' workers claims the job and delivers it to your app's workflow route.
 
-- **Storage**: Workflow runs, events, steps, and hooks are stored in PostgreSQL tables.
-- **Job queue**: [graphile-worker](https://github.com/graphile/worker) handles reliable job processing with retries.
-- **Crash recovery**: The next `start()` re-enqueues active runs, except a run parked on a hook or a wait that is not yet due with no wake left to deliver and no delivery in progress. A run's recovery job is keyed by the run, so repeated boots do not stack duplicates. A running delivery also renews its job lock. If its process dies, any other process redelivers a run's orchestrator job once its lock has gone unrenewed for 300 seconds, and with [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](#workflow_postgres_job_lock_stale_seconds) set, any job of this World once its lock has gone unrenewed for that many seconds.
-- **Streaming**: PostgreSQL NOTIFY/LISTEN enables real-time event distribution. If the database drops the `LISTEN` connection, the World reconnects every second and re-reads persisted chunks for open stream readers, so readers don't miss chunks written during the outage.
+Stream readers get new chunks through `LISTEN` and `NOTIFY`. If the database drops the `LISTEN` connection, the World reconnects every second and re-reads stored chunks for open readers, so they don't miss anything written during the outage.
 
-This architecture ensures workflows survive application restarts with all state reliably persisted. For implementation details, see the [source code](https://github.com/vercel/workflow/tree/main/packages/world-postgres).
+Workers renew the lock on each job while they deliver it. When a process dies, another process redelivers its orchestrator jobs once their locks go 300 seconds without renewal, or any of its jobs after [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](/worlds/postgres-configuration#workflow_postgres_job_lock_stale_seconds) when you set it. Each process also re-enqueues the active runs on `start()`, except runs parked on a hook or on a wait that isn't due yet. Recovery jobs are keyed by run, so repeated restarts don't stack duplicates.
+
+For implementation details, see the [source code](https://github.com/vercel/workflow/tree/main/packages/world-postgres).
 
 ## Testing & compatibility
 
@@ -676,11 +285,10 @@ This architecture ensures workflows survive application restarts with all state 
 
 ## Limitations
 
-- **Reference implementation**: Tested and implements the complete World spec, but is not optimized for scale, speed, or security; a production deployment typically clones it and adapts it, or runs workers in separate processes with a more robust queuing system
-- **No built-in authentication**: The workflow HTTP routes accept any request that reaches them; you must restrict them yourself (see [Security](#security))
-- **Encryption is opt-in**: Workflow and step data is stored unencrypted until you set an encryption key list; see [Encrypting Postgres World data](/worlds/postgres-encryption)
-- **Requires long-running process**: Must call `start()` on server initialization; not compatible with serverless platforms
-- **PostgreSQL infrastructure**: Requires a PostgreSQL database (self-hosted or managed)
-- **Not compatible with Vercel**: Use the [Vercel World](/worlds/vercel) for Vercel deployments
+- It's a reference implementation. It implements the complete World spec and is tested, but it isn't tuned for scale, speed, or security. Production deployments often clone it and adapt it, or run workers in separate processes with a different queue.
+- The workflow routes accept any request that reaches them, so you have to restrict them yourself. See [Restrict the workflow routes](/worlds/postgres-production#restrict-the-workflow-routes).
+- Run data is stored unencrypted until you set an encryption key list. See [Encrypting Postgres World data](/worlds/postgres-encryption).
+- It needs a long-running server that calls `start()` when it boots, so serverless platforms don't work.
+- It doesn't run on Vercel, where deployments use the [Vercel World](/worlds/vercel).
 
-For local development, use the [Local World](/worlds/local) which requires no external services.
+For local development, use the [Local World](/worlds/local), which needs no external services.

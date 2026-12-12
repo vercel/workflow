@@ -6,19 +6,67 @@ import { SPEC_VERSION_CURRENT, type World } from '@workflow/world';
 import { decode, encode } from 'cbor-x';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ withoutUsage: false }));
+const state = vi.hoisted(() => ({
+  withoutUsage: false,
+  onlyAlias: false,
+  unavailable: false,
+  readFailed: false,
+}));
 
-// The real Local World, optionally without `experimental_usage`, to stand in
+// The real Local World, optionally without `analytics.usage`, to stand in
 // for a backend that does not count usage.
 vi.mock('@workflow/world-local', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@workflow/world-local')>();
+  const { WorkflowWorldError } = await import('@workflow/errors');
+  const { USAGE_READ_FAILED, USAGE_READ_FAILED_MESSAGE, USAGE_UNAVAILABLE } =
+    await import('@workflow/world');
   return {
     ...actual,
     createWorld: (...args: Parameters<typeof actual.createWorld>) => {
       const world = actual.createWorld(...args);
+      // A World whose backend supports usage but couldn't read it this time.
+      if (state.readFailed) {
+        return {
+          ...world,
+          analytics: {
+            ...world.analytics!,
+            usage: {
+              getRun: async () => {
+                throw new WorkflowWorldError(USAGE_READ_FAILED_MESSAGE, {
+                  code: USAGE_READ_FAILED,
+                });
+              },
+            },
+          },
+        };
+      }
+      // A World with usage whose backend has none for the run yet.
+      if (state.unavailable) {
+        return {
+          ...world,
+          analytics: {
+            ...world.analytics!,
+            usage: {
+              getRun: async () => {
+                throw new WorkflowWorldError(
+                  "Run usage isn't available from this backend yet.",
+                  { code: USAGE_UNAVAILABLE }
+                );
+              },
+            },
+          },
+        };
+      }
+      // A World written against the earlier interface: usage only at the
+      // deprecated top-level name.
+      if (state.onlyAlias) {
+        const { analytics: _omitAnalytics, ...earlier } = world;
+        return earlier;
+      }
       if (!state.withoutUsage) return world;
-      const { experimental_usage: _omit, ...rest } = world;
-      return rest;
+      const { usage: _omit, ...analytics } = world.analytics!;
+      const { experimental_usage: _omitAlias, ...rest } = world;
+      return { ...rest, analytics };
     },
   };
 });
@@ -147,7 +195,7 @@ describe('the web UI reads run usage from the World', () => {
         error: {
           layer: 'API',
           request: {
-            operation: 'world.experimental_usage.getRun',
+            operation: 'world.analytics.usage.getRun',
             status: 404,
             params: { runId: missing },
           },
@@ -169,6 +217,23 @@ describe('the web UI reads run usage from the World', () => {
   );
 
   it(
+    'reads the deprecated experimental_usage from a World without analytics.usage',
+    { timeout: 20_000 },
+    async () => {
+      const expected = await actions.fetchRunUsage({}, runId);
+      state.onlyAlias = true;
+      vi.stubEnv('WORKFLOW_USAGE_TEST_CACHE_BUST', 'alias');
+      try {
+        const result = await actions.fetchRunUsage({}, runId);
+        expect(result).toEqual(expected);
+        expect(result).toMatchObject({ success: true, data: { runId } });
+      } finally {
+        state.onlyAlias = false;
+      }
+    }
+  );
+
+  it(
     'returns null on a World without usage, instead of a partial count',
     { timeout: 20_000 },
     async () => {
@@ -181,6 +246,61 @@ describe('the web UI reads run usage from the World', () => {
         expect(result).toEqual({ success: true, data: null });
       } finally {
         state.withoutUsage = false;
+      }
+    }
+  );
+
+  it(
+    'returns a failed read as an error the page shows as is, with its code',
+    { timeout: 20_000 },
+    async () => {
+      state.readFailed = true;
+      vi.stubEnv('WORKFLOW_USAGE_TEST_CACHE_BUST', '3');
+      try {
+        const result = await actions.fetchRunUsage({}, runId);
+        expect(result).toMatchObject({
+          success: false,
+          error: {
+            message: "Couldn't load usage for this run right now. Try again.",
+            layer: 'API',
+            request: {
+              operation: 'world.analytics.usage.getRun',
+              code: 'USAGE_READ_FAILED',
+              params: { runId },
+            },
+          },
+        });
+        // The cause is the message only: no stack, so no server paths.
+        const failure = result as { error: { cause?: string } };
+        expect(failure.error.cause).toBe(
+          "Couldn't load usage for this run right now. Try again."
+        );
+        expect(failure.error.cause).not.toMatch(/\n\s+at /);
+        // What useRunUsage does with it: an error the page recognises.
+        const { isUsageReadFailed, unwrapOrThrow } = await import(
+          '../lib/client/workflow-errors'
+        );
+        const thrown = await unwrapOrThrow(Promise.resolve(result)).catch(
+          (error: unknown) => error
+        );
+        expect(isUsageReadFailed(thrown)).toBe(true);
+      } finally {
+        state.readFailed = false;
+      }
+    }
+  );
+
+  it(
+    'returns null when the backend has no usage for the run yet, so the page stops asking',
+    { timeout: 20_000 },
+    async () => {
+      state.unavailable = true;
+      vi.stubEnv('WORKFLOW_USAGE_TEST_CACHE_BUST', '2');
+      try {
+        const result = await actions.fetchRunUsage({}, runId);
+        expect(result).toEqual({ success: true, data: null });
+      } finally {
+        state.unavailable = false;
       }
     }
   );

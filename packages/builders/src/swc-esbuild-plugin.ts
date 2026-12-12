@@ -190,11 +190,19 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           if (specifierIsPath) {
             resolvedPath = await enhancedResolve(args.resolveDir, specifier);
           } else {
-            // Resolve from project root so nested deps aren't externalized
-            resolvedPath = await enhancedResolve(
-              build.initialOptions.absWorkingDir || process.cwd(),
-              specifier
-            ).catch(() => undefined); // swallow so esbuild fallback below can try
+            // Resolve from the importer first, as Node does, so a dependency
+            // gets the copy it declares. Fall back to the project root for
+            // importers that can't see the package themselves, e.g. a
+            // workspace package outside the project whose dependency is only
+            // installed in the app.
+            resolvedPath =
+              (await enhancedResolve(args.resolveDir, specifier).catch(
+                () => undefined
+              )) ||
+              (await enhancedResolve(
+                build.initialOptions.absWorkingDir || process.cwd(),
+                specifier
+              ).catch(() => undefined)); // swallow so esbuild fallback below can try
 
             // Fall back to esbuild for aliases/tsconfig paths.
             //
@@ -339,6 +347,13 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
                   .replace(/\.cts$/, '.cjs');
               }
             } else {
+              const runtimePath = await enhancedResolve(
+                workingDir,
+                specifier
+              ).catch(() => undefined);
+              if (runtimePath !== resolvedPath) {
+                return null;
+              }
               externalPath = specifier;
             }
 
@@ -441,15 +456,20 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             relativeFilepath = normalizedPath.split('/').pop() || 'unknown.ts';
           }
 
-          const { code: transformedCode, workflowManifest } =
-            await applySwcTransform(
-              relativeFilepath,
-              normalizedSource,
-              options.mode,
-              args.path, // Pass absolute path for module specifier resolution
-              projectRoot,
-              moduleSpecifierRoot
-            );
+          const {
+            code: transformedCode,
+            map,
+            workflowManifest,
+          } = await applySwcTransform(
+            relativeFilepath,
+            normalizedSource,
+            options.mode,
+            args.path, // Pass absolute path for module specifier resolution
+            projectRoot,
+            moduleSpecifierRoot,
+            // esbuild combines the map with its own only when it emits one.
+            { sourceMaps: Boolean(build.initialOptions.sourcemap) }
+          );
 
           if (!options.workflowManifest) {
             options.workflowManifest = {};
@@ -482,7 +502,9 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           });
 
           return {
-            contents: transformedCode,
+            contents: map
+              ? `${transformedCode}\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(map).toString('base64')}`
+              : transformedCode,
             loader,
           };
         } catch (error) {

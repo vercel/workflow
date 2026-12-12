@@ -39,6 +39,17 @@ export type { APIConfig } from './utils.js';
  */
 export { openWsChannel as openEventsChannel } from './ws-transport.js';
 
+/**
+ * `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE` is `1` or `true` (any case), the same
+ * values `WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS` accepts. Read when the
+ * World is created.
+ */
+function isVercelUsageEnabled(): boolean {
+  const raw = process.env.WORKFLOW_EXPERIMENTAL_VERCEL_USAGE;
+  if (raw === undefined) return false;
+  return raw === '1' || raw.toLowerCase() === 'true';
+}
+
 export function createWorld(config?: APIConfig): World {
   // Project ID for HKDF key derivation context.
   // Use config value first (set correctly by CLI/web), fall back to env var (runtime).
@@ -54,6 +65,9 @@ export function createWorld(config?: APIConfig): World {
     rateLimits: true,
   });
   config = { ...config, mintedSpecVersion: specVersion };
+  // `analytics.usage` only with WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1.
+  const analytics = createAnalytics(config, { usage: isVercelUsageEnabled() });
+  const usage = analytics.usage;
 
   return {
     // The version is what tells the backend which id scheme a run uses: it is
@@ -105,6 +119,16 @@ export function createWorld(config?: APIConfig): World {
       // carry the counters. Single-orchestrator runs (spec >= 9) always list
       // one, which the runtime requires.
       inBandFence: true,
+      // The backend stores an in-band write's `consumedThrough` with its
+      // event and returns it on every read, so a replay consumes the log in
+      // the order the live run did. The runtime checks each answer: against
+      // a backend that drops the field it stops the delivery once and stays
+      // off for the process (`isRunAheadLiveOrderDisabledFor`).
+      consumedThrough: true,
+      // The backend refuses every item of an in-band batch behind an
+      // outcome it refused, so a step's start never commits above the
+      // missing outcome it was decided from.
+      batchOutcomeBarrier: true,
       // `experimental_rateLimit()`: the backend reserves each call's slot
       // when the call's in-band `rate_created` is written, and commits the
       // decision in its place. It refuses rate events on runs below spec 10,
@@ -140,7 +164,13 @@ export function createWorld(config?: APIConfig): World {
     getRuntimeDeadline: getDeadline,
     ...createQueue(config),
     ...createStorage(config),
-    analytics: createAnalytics(config),
+    analytics,
+    // Deprecated: run usage under its old name, while the flag is on.
+    ...(usage && {
+      experimental_usage: {
+        getRun: (runId: string) => usage.getRun(runId),
+      },
+    }),
     ...instrumentObject('world.streams', createStreamer(config)),
     createRunId,
     regionForRunId,

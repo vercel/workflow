@@ -123,7 +123,7 @@ On the [Local World](/worlds/local) and any World that declares `queueAuthMode: 
 
 A World that declares nothing is not checked; the runtime logs a warning when its flow route starts (once, then at most once a minute when routes restart). Worlds that declare `queueAuthMode: 'skip'` are not checked and are not affected. A queue consumer's own route (built with `world.createQueueHandler()` and registered with `registerRoute()`) is not checked; it must authenticate deliveries itself, or sit behind the network edge.
 
-The [Vercel World](/worlds/vercel) delivers to a route only Vercel Queues can trigger (see its [security section](/worlds/vercel#security)). The [Postgres World](/worlds/postgres) relies on its database credentials to control who can enqueue, and its flow route accepts any well-formed request, so protect that route at the network edge, as its [security section](/worlds/postgres#protect-the-queue-route) describes.
+The [Vercel World](/worlds/vercel) delivers to a route only Vercel Queues can trigger (see its [security section](/worlds/vercel#security)). The [Postgres World](/worlds/postgres) relies on its database credentials to control who can enqueue, and its flow route accepts any well-formed request, so protect that route at the network edge, as its [security section](/worlds/postgres-production#protect-the-queue-route) describes.
 
 Change it when: a process that cannot read the app's data directory has to send deliveries. If the sender is the CLI or the web UI, point it at the app's data directory (`WORKFLOW_LOCAL_DATA_DIR`) instead. Set `off` on the app only when that isn't possible. `off` accepts unauthenticated deliveries, so use it only for local development or on a trusted network. The runtime logs a warning when a route starts with `off`.
 
@@ -238,6 +238,7 @@ Unlike an in-process restart, which re-reads immediately, a re-invocation only h
 | [`WORKFLOW_OPTIMISTIC_BACKGROUND_START`](#workflow_optimistic_background_start) | unset | Starts background step bodies before `step_started` commits |
 | [`WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS`](#workflow_inline_step_deadline_margin_ms) | `60000` ms | When the orchestrator stops starting inline steps |
 | [`WORKFLOW_RUN_AHEAD_DEPTH`](#workflow_run_ahead_depth) | `10` | Unconfirmed inline step outcomes allowed at once |
+| [`WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`](#workflow_allow_speculative_decisions) | unset | `1` lets steps start ahead of their writes beside hooks, background steps and sleeps (recommended) |
 | [`WORKFLOW_RETAINED_VM`](#workflow_retained_vm) | enabled | Keeps the Node.js workflow VM alive across inline steps |
 | [`WORKFLOW_INLINE_OWNERSHIP_LEASE_SECONDS`](#workflow_inline_ownership_lease_seconds) | `860` s | How long an inline step's owner is assumed to still be running it |
 
@@ -315,9 +316,33 @@ the runtime ignores this setting.
 
 - Default: `10`
 
-Maximum number of inline step outcomes that may be unconfirmed at once while the orchestrator runs ahead of its writes. Clamped to `0`-`16`; `0` disables run-ahead. Node.js VM engine only.
+Maximum number of inline step outcomes that may be unconfirmed at once while the orchestrator runs ahead of its writes. Clamped to `0`-`16`; `0` disables run-ahead. Applies to both the `node` and `quickjs` engines.
 
-When no other writer could change what the workflow does next (no awaited hook, no `AbortController`, no step running elsewhere, no wait due), an inline step's outcome reaches the workflow when its body returns, before its write commits. Writes still land in order.
+When no other writer could change what the workflow does next (no awaited hook, no `AbortController`, no step running elsewhere, no wait due), an inline step's outcome reaches the workflow when its body returns, before its write commits. Writes still land in order. A run that [allows speculative decisions](#workflow_allow_speculative_decisions) does this in those situations too.
+
+<Spec8Note>
+the orchestrator never runs ahead of its writes, and the runtime ignores this setting.
+</Spec8Note>
+
+### `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`
+
+- Default: unset
+
+Whether runs start steps ahead of their event writes while something else could still change what the workflow does next: a payload for a hook it awaits, an `AbortController` it holds, a step running in another invocation, or a sleep about to end.
+
+- `1`: every run this process starts allows it, unless `start()` was given `allowSpeculativeDecisions: false`. A run started elsewhere with no setting of its own follows the process that runs it, when it was started with an engine ([`runtime`](/docs/advanced/quickjs-runtime#choose-the-engine-per-run) or [`WORKFLOW_VM`](#workflow_vm)).
+- `0`: no run this process runs does, whatever it was started with.
+- Unset: only runs started with [`allowSpeculativeDecisions: true`](/docs/advanced/speculative-decisions).
+
+A run started with it on keeps one engine for its whole life: the `runtime` option of `start()`, else [`WORKFLOW_VM`](#workflow_vm) in the process that starts the run, else `node`. `WORKFLOW_VM` in the process that runs the workflow does not change it.
+
+<Callout type="info">
+A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.10.0. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.
+</Callout>
+
+Takes effect on the Local, Postgres and Vercel Worlds.
+
+If another writer takes the position a speculative write was placed at, the `node` engine repairs the delivery in place. The `quickjs` engine restarts the delivery from a fresh load of the event log, with run-ahead off for the rest of that delivery. On `quickjs`, a workflow that reads the clock (`Date.now()`, `new Date()`) while a step outcome is still unconfirmed waits for that outcome's write to commit before its next steps start.
 
 <Spec8Note>
 the orchestrator never runs ahead of its writes, and the runtime ignores this setting.
@@ -357,6 +382,8 @@ the runtime reads this setting only for these runs. Runs that use the in-band fe
 | [`WORKFLOW_QUICKJS_BASELINE_SNAPSHOT`](#workflow_quickjs_baseline_snapshot) | enabled | Restores a snapshot of the evaluated bundle instead of re-evaluating it |
 | [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold) | `1000` with QuickJS | Events between QuickJS VM-memory snapshots; `0` disables |
 | [`WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED`](#workflow_snapshot_allow_unencrypted) | disabled | Snapshots runs without an encryption key |
+| [`WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES`](#workflow_quickjs_parked_cache_max_bytes) | `67108864` (64 MB) | Memory for suspended QuickJS heaps kept in process; `0` disables |
+| [`WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS`](#workflow_quickjs_parked_cache_min_events) | `8` | Events a run needs before its heap is kept in process |
 
 ### `WORKFLOW_VM`
 
@@ -396,6 +423,22 @@ Whether the QuickJS engine persists VM snapshots for runs without an encryption 
 
 See [What a snapshot contains](/docs/advanced/quickjs-runtime#what-a-snapshot-contains) for what that stores.
 
+### `WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES`
+
+- Default: `67108864` (64 MB)
+
+Memory each function instance spends keeping suspended QuickJS heaps, so the next invocation for a run on the same instance restores from memory instead of snapshot storage or a full replay. At most 16 runs are kept, and a heap over 16 MB is never kept. The least recently used run is dropped first. A non-negative integer in bytes; `0` disables the cache. An invalid value uses the default. The cache is also off for runs whose [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold) is `0`.
+
+Change it when: function instances run close to their memory limit. Lower it, or set `0`.
+
+See [In-process snapshot cache](/docs/advanced/quickjs-runtime#in-process-snapshot-cache).
+
+### `WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS`
+
+- Default: `8`
+
+Events a run's log needs before a suspension keeps its heap in process. Runs shorter than this replay quickly, so caching them mostly costs a heap copy per suspension. A non-negative integer; an invalid value uses the default.
+
 ## Dynamic workflows
 
 | Variable | Default | What it does |
@@ -411,6 +454,14 @@ Whether this deployment may start [dynamic workflows](/docs/advanced/dynamic-wor
 Dynamic source runs with the full privileges of the deployment's functions. Enable it only on deployments whose dynamic source you trust as much as your own code.
 
 When disabled, `start()` with source throws before writing anything, and a delivered dynamic run fails instead of executing.
+
+## Run usage
+
+### `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE`
+
+- Default: disabled
+- Set `1` or `true` (case-insensitive) to read a run's [usage](/docs/observability/usage) from the Vercel backend, for `workflow inspect run <id> --usage --backend vercel`. Any other value leaves it disabled. Experimental: it needs backend support, and its output may change.
+- With `workflow web --backend vercel --localUi`, it also turns on the local web UI's Usage page for Vercel runs, which shows the same counts and the pricing link, without the time they were taken. Without `--localUi`, `workflow web` opens the Vercel dashboard.
 
 ## Compression and tracing
 

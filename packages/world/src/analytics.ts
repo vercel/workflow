@@ -3,6 +3,7 @@ import { EventTypeSchema } from './events.js';
 import { WorkflowRunStatusSchema } from './runs.js';
 import type { PaginatedResponse, PaginationOptions } from './shared.js';
 import { StepStatusSchema } from './steps.js';
+import type { RunUsage } from './usage.js';
 import { WaitStatusSchema } from './waits.js';
 
 /**
@@ -53,6 +54,133 @@ export const AnalyticsRunSchema = z.object({
   errorCode: NullableStringSchema,
   workflowCoreVersion: NullableStringSchema,
   workflowEncryptionEnabled: NullableBooleanSchema,
+});
+
+/**
+ * A non-negative count. CBOR delivers an integer of 2^32 or more that was
+ * encoded as a 64-bit integer as a `bigint`; it is read as a number.
+ */
+const UsageCountSchema = z.preprocess(
+  (value) => (typeof value === 'bigint' ? Number(value) : value),
+  z.number().int().nonnegative()
+);
+
+const UsageAmountSchema = z.preprocess(
+  (value) => (typeof value === 'bigint' ? Number(value) : value),
+  z.number().nonnegative()
+);
+
+/**
+ * A run's usage aggregates, returned by `GET /v2/analytics/runs/:runId`
+ * with `include=usage`. Experimental, read only behind
+ * `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`.
+ *
+ * - `asOf`: when the counts were taken. Analytics ingestion can lag behind
+ *   it, so the newest events may be missing.
+ * - `eventGroups` and `stepGroups`: event counts, as in
+ *   `RunUsageAggregates`. Step events are counted once, in `stepGroups`;
+ *   a `step_*` type in `eventGroups` is rejected, since it would count those
+ *   events twice.
+ * - `hookGroups`: events per hook. Metadata only, like the rest of this
+ *   namespace: no token (a token resumes its hook), so hooks are labelled by
+ *   their id. Each hook appears once, and together they hold no more events
+ *   than the `hook_*` event groups.
+ * - `dataWritten`: the Workflow Storage Writes the backend bills for the run, by
+ *   entity. Bytes are totals per entity, not per event type or per step.
+ *   Writes for sleeps and attributes count under `run`, as on the Local
+ *   World. `null` when the backend has no storage record for the run (a run
+ *   older than its storage records), which is not the same as nothing
+ *   written.
+ * - `stepGroups[].dataWritten`: optional, the bytes the steps with that name
+ *   wrote. Their sum can be less than `dataWritten.step`, since bytes a
+ *   backend cannot tie to a named step count only in the total.
+ * - `dataRetained`: Workflow Storage Retention, or `null`/absent when there
+ *   is none.
+ */
+export const AnalyticsRunUsageSchema = z
+  .object({
+    // A time string only: `z.coerce.date()` alone would read `null`, `0` or
+    // `true` as 1970. A naive string is UTC, as in `UTCDateSchema`.
+    asOf: z
+      .string()
+      .transform((value) =>
+        NAIVE_DATETIME.test(value) ? `${value.replace(' ', 'T')}Z` : value
+      )
+      .pipe(z.coerce.date()),
+    eventGroups: z.array(
+      z.object({
+        eventType: z.string().refine((type) => !type.startsWith('step_'), {
+          message: 'step events belong in stepGroups, not eventGroups',
+        }),
+        events: UsageCountSchema,
+      })
+    ),
+    stepGroups: z.array(
+      z.object({
+        stepName: z.string().nullable(),
+        steps: UsageCountSchema,
+        events: UsageCountSchema,
+        created: UsageCountSchema,
+        started: UsageCountSchema,
+        completed: UsageCountSchema,
+        failed: UsageCountSchema,
+        retries: UsageCountSchema,
+        restarts: UsageCountSchema,
+        dataWritten: UsageCountSchema.optional(),
+      })
+    ),
+    hookGroups: z
+      .array(z.object({ hookId: z.string(), events: UsageCountSchema }))
+      .optional(),
+    dataWritten: z
+      .object({
+        run: UsageCountSchema,
+        step: UsageCountSchema,
+        hook: UsageCountSchema,
+        stream: UsageCountSchema,
+      })
+      .nullable(),
+    dataRetained: z
+      .object({
+        byteMonths: UsageAmountSchema,
+        // Positive, and not necessarily whole: a retention of days is a
+        // fraction of a month.
+        retentionMonths: UsageAmountSchema.refine((months) => months > 0, {
+          message: 'retentionMonths must be greater than 0',
+        }),
+      })
+      .nullish()
+      .transform((value) => value ?? null),
+  })
+  .superRefine((usage, ctx) => {
+    if (!usage.hookGroups) return;
+    const seen = new Set<string>();
+    for (const [index, group] of usage.hookGroups.entries()) {
+      if (seen.has(group.hookId)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['hookGroups', index, 'hookId'],
+          message: `hook ${group.hookId} appears more than once`,
+        });
+      }
+      seen.add(group.hookId);
+    }
+    const grouped = usage.hookGroups.reduce((n, g) => n + g.events, 0);
+    const hookEvents = usage.eventGroups
+      .filter((group) => group.eventType.startsWith('hook_'))
+      .reduce((n, g) => n + g.events, 0);
+    if (grouped > hookEvents) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['hookGroups'],
+        message: `hook groups hold ${grouped} events, more than the ${hookEvents} hook_* events`,
+      });
+    }
+  });
+
+/** {@link AnalyticsRunSchema} plus `usage`, absent or `null` from a backend without it. */
+export const AnalyticsRunWithUsageSchema = AnalyticsRunSchema.extend({
+  usage: AnalyticsRunUsageSchema.nullish(),
 });
 
 export const AnalyticsStepSchema = z.object({
@@ -133,6 +261,7 @@ export const AnalyticsAttributeKeySchema = z.object({
 });
 
 export type AnalyticsRun = z.infer<typeof AnalyticsRunSchema>;
+export type AnalyticsRunUsage = z.infer<typeof AnalyticsRunUsageSchema>;
 export type AnalyticsStep = z.infer<typeof AnalyticsStepSchema>;
 export type AnalyticsEvent = z.infer<typeof AnalyticsEventSchema>;
 export type AnalyticsHook = z.infer<typeof AnalyticsHookSchema>;
@@ -306,5 +435,32 @@ export interface Analytics {
     list(
       params: AnalyticsListWaitsParams
     ): Promise<PaginatedResponse<AnalyticsWait>>;
+  };
+  /**
+   * Per-run usage (events, retries, data written) for observability
+   * surfaces such as `workflow inspect run --usage`.
+   *
+   * @experimental OPTIONAL, and its shape (`RunUsage`) may change without a
+   * major version bump. world-local implements it, and world-vercel does
+   * behind `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`; consumers feature-detect
+   * (`world.analytics?.usage?.…`) and show nothing when it is absent.
+   *
+   * Implementations must count the run's whole log, not a page of it, and
+   * must not read every event to do so. One that reads analytics, which can
+   * lag behind the log, sets `RunUsage.asOf` to when its counts were taken.
+   *
+   * Unlike the listings above, `RunUsage` may name a hook by its token
+   * (`hookGroups[].token`): world-local does, world-vercel names hooks by id.
+   */
+  usage?: {
+    /**
+     * Usage of one run, read from one consistent view of its log (or, from
+     * analytics, as of `RunUsage.asOf`). Rejects with
+     * `WorkflowRunNotFoundError` for a run this World does not see, with a
+     * `USAGE_UNAVAILABLE` error when its backend has no usage for the run,
+     * and with a retryable `USAGE_READ_FAILED` error when its backend
+     * couldn't read it this time.
+     */
+    getRun(runId: string): Promise<RunUsage>;
   };
 }

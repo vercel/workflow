@@ -88,11 +88,17 @@ These differences apply to workflow functions only.
 
 Snapshotting needs no configuration on Worlds that provide run encryption keys. To change how often a run snapshots, set [`WORKFLOW_SNAPSHOT_THRESHOLD`](/docs/configuration/runtime-tuning#workflow_snapshot_threshold) (default `1000`, `0` disables).
 
+Inline steps run ahead of their writes on QuickJS as on `node:vm`, up to [`WORKFLOW_RUN_AHEAD_DEPTH`](/docs/configuration/runtime-tuning#workflow_run_ahead_depth) unconfirmed outcomes. A workflow that reads the clock while a step outcome is unconfirmed waits for that outcome to commit, so reading `Date.now()` on every step gives up run-ahead.
+
 A run's invocations restore the VM from its latest snapshot and replay only the events recorded since, instead of re-executing the workflow from the top against the full event log. Short-lived runs below the threshold never pay the snapshot cost; long-running or unbounded runs stop scaling their resume cost with total event-log length.
 
 Like the engine, the snapshot policy is stamped into the run's `executionContext` at start, so a run keeps the policy it started with. Runs started on QuickJS, with `WORKFLOW_VM=quickjs` or `runtime: 'quickjs'`, are stamped with the calling process's threshold, or the default when unset. Runs without a stamped policy use the handler's value, or the default. Runs stamped with `workflowVm: "quickjs"` and a positive threshold are exempt from the default [per-run event limit](/docs/errors/max-events-exceeded) on the Local and Vercel Worlds.
 
 Snapshots are an optimization, not a source of truth: the event log remains authoritative, and a missing, corrupt, oversized, or incompatible snapshot automatically falls back to a full replay. Snapshots over 32 MB uncompressed are not saved.
+
+### In-process snapshot cache
+
+A function instance also keeps each suspended run's VM heap in memory (up to 64 MB per process by default). When the next invocation for that run lands on the same instance, it restores the heap from memory and reads only the events recorded since, with no snapshot storage read. This works below the threshold and on Worlds without snapshot storage or encryption keys, because nothing leaves the process. Runs with fewer than 8 events are not cached. Every cached heap is checked against the run's event log before it is used, and anything that doesn't match falls back to the snapshot in storage or a full replay. Set [`WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES`](/docs/configuration/runtime-tuning#workflow_quickjs_parked_cache_max_bytes) to change the memory budget, or `0` to turn it off. Setting `WORKFLOW_SNAPSHOT_THRESHOLD=0` turns it off too.
 
 ### Choosing a threshold
 

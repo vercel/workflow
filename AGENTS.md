@@ -27,6 +27,17 @@ Repository rules outside the `lat:begin` / `lat:end` markers are maintained here
 
 Local Lat embeddings need no API key. If search is unavailable, use `lat locate` / `lat section` or read the files above; follow [setup](lat.md/development.md#knowledge-graph-setup) to select a local or hosted backend.
 
+## CI labels for the E2E matrix
+
+CI runs the QuickJS engine and `world-postgres` on a subset of the workbench apps. When a PR changes one of them, add its label so CI runs it on every app:
+
+| Label | Add it when the PR changes | Effect |
+| --- | --- | --- |
+| `e2e-quickjs-all-apps` | The QuickJS engine or its snapshots (`packages/core/src/runtime/quickjs-*`, `vm-mode.ts`, `packages/core/scripts/build-quickjs-assets.js`), or how a framework integration or builder bundles the workflow engine | Every E2E leg also runs on QuickJS |
+| `e2e-postgres-all-apps` | `packages/world-postgres`, how the runtime loads a World (`packages/core/src/runtime/world.ts`), or how an integration bundles or externalizes World packages | E2E Local Postgres runs every app |
+
+Add both when a change touches both. `gh pr create --label <label>` works, and a label added later takes effect on the next push or on "Re-run all jobs". See [E2E matrix coverage](lat.md/testing.md#e2e-matrix-coverage) for what the default matrix covers.
+
 ## Code review
 
 Agentic code review tools (Vercel Agent Code Review, Claude Code, Codex, Cursor, and others) read this file when reviewing PRs. Before commenting on a diff, load the skill that owns the changed code, so feedback rests on this repository's rules rather than the reviewer's training data:

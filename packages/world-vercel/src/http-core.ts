@@ -340,6 +340,20 @@ export function logCurlRepro(
   );
 }
 
+/**
+ * How long after a response deadline ended a wait the request is checked
+ * again: one that has still not settled by then was not ended by its abort,
+ * which is logged (see `instrumentedFetch`).
+ */
+export const ABANDONED_REQUEST_CHECK_MS = 5_000;
+
+function isResponseDeadlineError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error as { code?: unknown }).code === RESPONSE_DEADLINE_CODE
+  );
+}
+
 /** Parse `Retry-After` seconds or an HTTP date into seconds. Used by 425 and 429. */
 export function parseRetryAfter(
   value: string | null | undefined
@@ -768,6 +782,9 @@ export interface InstrumentedFetchOptions extends HttpClientSpanOptions {
    * on a connection yet. undici's `headersTimeout` starts when the request
    * reaches a socket (an HTTP/2 stream), so one held in a pool or client queue
    * has no timer at all and waits until the process is stopped.
+   *
+   * At the deadline the request is aborted and the call rejects at once,
+   * whether or not the abort ends the request.
    */
   responseTimeoutMs?: number | null;
   /** Optional caller abort signal, composed with the timeouts. */
@@ -1011,28 +1028,76 @@ export async function instrumentedFetch(
         if (retry === 0) onRequestDispatched?.();
         return pending;
       };
+      // The deadline both aborts the request and settles the wait itself. The
+      // abort is what cancels the request, but it reaches `fetch` through
+      // layers this module does not own (the composed signal, the Request's
+      // own controller, whatever wraps `fetch` in the host), and a wait that
+      // ends only when all of them pass it on has been seen to outlive the
+      // deadline in production. Racing the wait against the timer ends it
+      // even when the abort is never delivered.
+      let onResponseDeadline: ((error: Error) => void) | undefined;
+      const responseDeadlineExpired =
+        responseDeadline && responseTimeoutMs != null
+          ? new Promise<never>((_resolve, reject) => {
+              onResponseDeadline = reject;
+            })
+          : undefined;
       const responseTimer =
         responseDeadline && responseTimeoutMs != null
           ? setTimeout(() => {
-              responseDeadline.abort(
-                Object.assign(
-                  new Error(
-                    `No response within the ${responseTimeoutMs}ms response deadline`
-                  ),
-                  // `TimeoutError` takes the timeout mapping below; the code
-                  // lets the dispatcher recycler count it as a transport that
-                  // stopped delivering (see RECYCLABLE_ERROR_CODES).
-                  { name: 'TimeoutError', code: RESPONSE_DEADLINE_CODE }
-                )
+              const expired = Object.assign(
+                new Error(
+                  `No response within the ${responseTimeoutMs}ms response deadline`
+                ),
+                // `TimeoutError` takes the timeout mapping below; the code
+                // lets the dispatcher recycler count it as a transport that
+                // stopped delivering (see RECYCLABLE_ERROR_CODES).
+                { name: 'TimeoutError', code: RESPONSE_DEADLINE_CODE }
               );
+              responseDeadline.abort(expired);
+              onResponseDeadline?.(expired);
             }, responseTimeoutMs)
           : undefined;
       // Never hold the process open for a deadline with nothing left to abort.
       responseTimer?.unref?.();
       try {
-        response = await (retryAppend
+        const pending = retryAppend
           ? fetchStreamAppend(request, signal)
-          : request());
+          : request();
+        if (responseDeadlineExpired) {
+          try {
+            response = await Promise.race([pending, responseDeadlineExpired]);
+          } catch (error) {
+            // The request may have been left behind by the deadline. If it
+            // is answered after all, release the response nobody will read.
+            let abandoned = true;
+            pending.then(
+              (late) => {
+                abandoned = false;
+                return late.body?.cancel().catch(() => undefined);
+              },
+              () => {
+                abandoned = false;
+              }
+            );
+            if (isResponseDeadlineError(error)) {
+              // Breadcrumb on stderr: both "the abort ended the request" and
+              // "the wait was ended over a request that is still held" fail
+              // with the same error, and only the second says the abort was
+              // not delivered.
+              const check = setTimeout(() => {
+                if (!abandoned) return;
+                console.warn(
+                  `[workflow] ${method} ${label}: still pending ${Date.now() - start}ms after it was sent, past its ${responseTimeoutMs}ms response deadline; the abort did not end the request`
+                );
+              }, ABANDONED_REQUEST_CHECK_MS);
+              check.unref?.();
+            }
+            throw error;
+          }
+        } else {
+          response = await pending;
+        }
         clearTimeout(responseTimer);
       } catch (error) {
         clearTimeout(responseTimer);
