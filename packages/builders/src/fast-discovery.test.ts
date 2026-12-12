@@ -4,6 +4,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -135,6 +136,66 @@ export async function run() {
     expect(parentHasChild(normalize(entryFile), normalize(promptFile))).toBe(
       true
     );
+  });
+
+  it('records Markdown from a workspace package with no workflow dependency', async () => {
+    const entryFile = join(testRoot, 'src', 'entry.ts');
+    const promptsPackageDir = join(testRoot, 'packages', 'prompts');
+    const promptFile = join(promptsPackageDir, 'system.md');
+
+    writeFile(
+      join(promptsPackageDir, 'package.json'),
+      JSON.stringify({ name: '@acme/prompts', version: '0.0.0' })
+    );
+    writeFile(promptFile, '# System prompt\n');
+    // Linked into node_modules the way a package manager links a workspace.
+    mkdirSync(join(testRoot, 'node_modules', '@acme'), { recursive: true });
+    symlinkSync(
+      promptsPackageDir,
+      join(testRoot, 'node_modules', '@acme', 'prompts'),
+      'junction'
+    );
+    writeFile(
+      entryFile,
+      `import prompt from '@acme/prompts/system.md';
+export async function run() {
+  'use workflow';
+  return prompt;
+}
+`
+    );
+
+    const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+      [entryFile],
+      join(testRoot, 'out')
+    );
+
+    expect(discovered.discoveredFiles?.has(normalize(promptFile))).toBe(true);
+    expect(parentHasChild(normalize(entryFile), normalize(promptFile))).toBe(
+      true
+    );
+  });
+
+  it('watches the exact path of a Markdown import that does not exist yet', async () => {
+    const entryFile = join(testRoot, 'src', 'entry.ts');
+    writeFile(
+      entryFile,
+      `import prompt from './missing.md';
+export async function run() {
+  'use workflow';
+  return prompt;
+}
+`
+    );
+
+    const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+      [entryFile],
+      join(testRoot, 'out')
+    );
+
+    expect([...(discovered.unresolvedImportCandidates ?? [])]).toEqual([
+      normalize(join(testRoot, 'src', 'missing.md')),
+    ]);
   });
 
   it('exposes the result of the last finished discovery', async () => {

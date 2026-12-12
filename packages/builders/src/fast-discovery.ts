@@ -893,6 +893,13 @@ export async function fastDiscoverEntries({
     if (packageName === 'workflow' || packageName.startsWith('@workflow/')) {
       return true;
     }
+    // A text asset is inlined into the bundle whichever package ships it, so
+    // it belongs in the graph the dev watcher follows. A shared prompts
+    // package usually has no workflow dependency. Installed third-party
+    // packages stay out: the node_modules check after resolution drops them.
+    if (ASSET_EXTENSIONS.has(extname(stripImportSpecifierQuery(specifier)))) {
+      return true;
+    }
 
     const packageInfo = await findPackageInfoBySpecifier(packageName);
     if (!packageInfo) {

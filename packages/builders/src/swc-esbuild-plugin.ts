@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { relative } from 'node:path';
+import { extname, relative } from 'node:path';
 import { promisify } from 'node:util';
 import enhancedResolveOrig from 'enhanced-resolve';
 import type { Plugin } from 'esbuild';
@@ -7,6 +7,7 @@ import {
   applySwcTransform,
   type WorkflowManifest,
 } from './apply-swc-transform.js';
+import { ASSET_EXTENSIONS } from './asset-loaders.js';
 import { importParents, jsTsRegex } from './discover-entries-esbuild-plugin.js';
 import { type EntryReachability, entryReachability } from './import-graph.js';
 import {
@@ -279,6 +280,16 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           const hasSideEffects = normalizedSideEffectEntries.has(
             normalizedResolvedPath
           );
+
+          if (
+            options.entriesToBundle &&
+            ASSET_EXTENSIONS.has(extname(normalizedResolvedPath))
+          ) {
+            // Text assets are inlined by esbuild's loader, wherever they
+            // live. Externalized, they would reach a runtime or downstream
+            // bundler that has no loader for them.
+            return { path: resolvedPath };
+          }
 
           if (options.entriesToBundle) {
             // Reachability is computed once per build and recomputed only

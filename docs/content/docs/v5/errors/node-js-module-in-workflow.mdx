@@ -134,7 +134,9 @@ export async function agentWorkflow() {
 }
 ```
 
-If your framework also bundles the file (for example a Next.js route that imports the same module), configure its bundler to load `.md` files as raw text as well. TypeScript needs a `declare module "*.md" { const content: string; export default content; }` declaration.
+The same works for a `.md` file that a workspace package exports, such as `import system from "@acme/prompts/system.md"`.
+
+If your framework also bundles the module that imports the file, configure its bundler to load `.md` files as raw text as well. In Next.js that covers routes that import the module, and also every `"use step"` and serde module: Next.js compiles those itself, even when no route imports them. Add a `turbopack.rules` entry for `*.md` (or a raw loader under webpack). TypeScript needs a `declare module "*.md" { const content: string; export default content; }` declaration.
 
 ## Common Node.js modules
 
