@@ -10,20 +10,28 @@ related:
   - /worlds/vercel
 ---
 
-The Postgres World is a self-hosted backend that uses PostgreSQL for durable storage and [graphile-worker](https://github.com/graphile/worker) for reliable job processing.
-
-Use the Postgres World to deploy workflows on your own infrastructure outside Vercel, such as a Docker container, Kubernetes cluster, or any cloud that supports long-running servers.
+The Postgres World is a self-hosted backend that uses PostgreSQL for durable storage and job queueing. Use it to deploy workflows on your own infrastructure outside Vercel, such as a Docker container, Kubernetes cluster, or any cloud that supports long-running servers.
 
 <Callout type="warn">
-  The Postgres World is a **reference implementation**: it implements the
-  complete World spec and is tested, but it is not optimized for scale, speed,
-  or security, and it ships with **no authentication** on the workflow HTTP
-  routes. For production use-cases we recommend cloning it and adapting it to
-  your persistence, network stack, scale, and security requirements. If you
-  deploy it as is, you must restrict those routes yourself. Read
-  [Restrict the workflow routes](/worlds/postgres-production#restrict-the-workflow-routes)
-  before you expose the app.
+  While this is a complete reference implementation, it still requires manual
+  management of authentication. If you deploy it as is, you must restrict
+  access to HTTP routes yourself.
 </Callout>
+
+<Cards>
+  <Card title="Deploying to production" href="/worlds/postgres-production">
+    Database requirements, migrations, run pinning, route security, crash recovery, retention, Kubernetes, and upgrades.
+  </Card>
+  <Card title="Configuration" href="/worlds/postgres-configuration">
+    Every environment variable and `createWorld()` option, with defaults.
+  </Card>
+  <Card title="Encryption" href="/worlds/postgres-encryption">
+    Encrypt run data with a root key list or your own key function.
+  </Card>
+  <Card title="Self-hosted web UI" href="/worlds/self-hosted-web-ui">
+    Run the observability UI next to your app, with authentication.
+  </Card>
+</Cards>
 
 ## Quickstart
 
@@ -241,25 +249,6 @@ npx workflow web --backend @workflow/world-postgres
 </Step>
 
 </Steps>
-
-## Going to production
-
-The quickstart gets one process running against a local database. Production adds a few decisions: how processes share work, which build finishes a run after a deploy, who can reach the workflow routes, and how long finished runs stay in the database.
-
-<Cards>
-  <Card title="Deploying to production" href="/worlds/postgres-production">
-    Database requirements, migrations, run pinning, route security, crash recovery, retention, Kubernetes, and upgrades.
-  </Card>
-  <Card title="Configuration" href="/worlds/postgres-configuration">
-    Every environment variable and `createWorld()` option, with defaults.
-  </Card>
-  <Card title="Encryption" href="/worlds/postgres-encryption">
-    Encrypt run data with a root key list or your own key function.
-  </Card>
-  <Card title="Self-hosted web UI" href="/worlds/self-hosted-web-ui">
-    Run the observability UI next to your app, with authentication.
-  </Card>
-</Cards>
 
 ## Observability
 
