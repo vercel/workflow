@@ -100,7 +100,7 @@ less than world-postgres's own 5s default.
 - name: WORKFLOW_POSTGRES_DEPLOYMENT_ID
   value: {{ include "workflow-postgres.tag" . | quote }}
 {{- end }}
-{{- if not (hasKey .Values.env "WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS") }}
+{{- if not (and .Values.env (hasKey .Values.env "WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS")) }}
 - name: WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS
   value: {{ include "workflow-postgres.shutdownGraceMs" . | quote }}
 {{- end }}
@@ -116,7 +116,7 @@ less than world-postgres's own 5s default.
   value: {{ .Values.port | quote }}
 - name: WORKFLOW_POSTGRES_JOB_PREFIX
   value: {{ include "workflow-postgres.jobPrefix" . | quote }}
-{{- if not (hasKey .Values.env "WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS") }}
+{{- if not (and .Values.env (hasKey .Values.env "WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS")) }}
 - name: WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS
   value: {{ include "workflow-postgres.shutdownGraceMs" . | quote }}
 {{- end }}

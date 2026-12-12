@@ -18,7 +18,7 @@ import {
   parseEncryptionKeysEnv,
   toWorldKeyFunction,
 } from './encryption.js';
-import { createQueue } from './queue.js';
+import { createQueue, MAX_SHUTDOWN_GRACE_MS } from './queue.js';
 import { worldPurgeTask } from './retention.js';
 import { createRunEventsFeed, type RunEventsFeed } from './run-events.js';
 import {
@@ -75,10 +75,12 @@ function getPositiveIntEnv(name: string): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-function getNonNegativeIntEnv(name: string): number | undefined {
+/** An integer from 0 to `max`, or `undefined` for a variable unset or out of range. */
+function getNonNegativeIntEnv(name: string, max: number): number | undefined {
   const raw = process.env[name]?.trim();
   if (!raw || !/^\d+$/.test(raw)) return undefined;
-  return Number(raw);
+  const parsed = Number(raw);
+  return parsed <= max ? parsed : undefined;
 }
 
 function getDefaultConnectionString(): string {
@@ -113,7 +115,10 @@ function withEnvDefaults(options: PostgresWorldOptions): PostgresWorldConfig {
       process.env.WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN === '1',
     shutdownGraceMs:
       options.shutdownGraceMs ??
-      getNonNegativeIntEnv('WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS'),
+      getNonNegativeIntEnv(
+        'WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS',
+        MAX_SHUTDOWN_GRACE_MS
+      ),
     skipWorkers:
       options.skipWorkers ?? process.env.WORKFLOW_POSTGRES_SKIP_WORKERS === '1',
     enableInvoke:

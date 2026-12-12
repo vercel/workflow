@@ -124,6 +124,13 @@ describe.skipIf(!hasHelm)('Helm chart', () => {
     expect(graceMs(overridden)).toEqual([1234]);
   });
 
+  it('renders with `env: null`', () => {
+    const docs = documents({ env: 'null', 'unpinnedWorker.enabled': 'true' });
+    expect(get(docs, 'Deployment/billing')).toContain(
+      'WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS'
+    );
+  });
+
   it('runs migrations in an init container of every pod when enabled', () => {
     const docs = documents({
       'migrations.enabled': 'true',

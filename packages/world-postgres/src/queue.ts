@@ -170,7 +170,7 @@ export const DEFAULT_DELIVERY_BODY_TIMEOUT_MS = 0;
  */
 export const DEFAULT_SHUTDOWN_GRACE_MS = 5000;
 /** The longest delay Node's timers keep: Graphile Worker arms one with it. */
-const MAX_SHUTDOWN_GRACE_MS = 2 ** 31 - 1;
+export const MAX_SHUTDOWN_GRACE_MS = 2 ** 31 - 1;
 
 export function resolveShutdownGraceMs(configured?: number): number {
   if (configured === undefined) return DEFAULT_SHUTDOWN_GRACE_MS;

@@ -27,6 +27,7 @@ import {
   DEFAULT_DELIVERY_HEADERS_TIMEOUT_MS,
   DEFAULT_SHUTDOWN_GRACE_MS,
   getDeliveryTimeouts,
+  MAX_SHUTDOWN_GRACE_MS,
 } from './queue.js';
 
 const transport = new JsonTransport();
@@ -278,7 +279,7 @@ describe('postgres queue http execution', () => {
     -1,
     1.5,
     Number.NaN,
-    2 ** 31,
+    MAX_SHUTDOWN_GRACE_MS + 1,
   ])('rejects shutdownGraceMs %s when the queue is created', (shutdownGraceMs) => {
     expect(() =>
       buildQueue({ connectionString: 'postgres://test', shutdownGraceMs }, pool)

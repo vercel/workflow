@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveJobPrefix } from './config.js';
 import { createWorld } from './index.js';
 import { MessageData } from './message.js';
+import { DEFAULT_SHUTDOWN_GRACE_MS, MAX_SHUTDOWN_GRACE_MS } from './queue.js';
 import {
   createEventsStorage,
   createHooksStorage,
@@ -226,6 +227,40 @@ describe('re-enqueue active runs on start', () => {
       expect.objectContaining({ gracefulShutdownAbortTimeout: 0 })
     );
     await fromOption.close();
+  });
+
+  it.each([
+    String(MAX_SHUTDOWN_GRACE_MS + 1),
+    '99999999999999999999',
+    '-1',
+    '1.5',
+    'soon',
+  ])('ignores WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS=%s and keeps the default grace', async (value) => {
+    process.env.WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS = value;
+
+    const world = createWorld();
+    await world.start();
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        gracefulShutdownAbortTimeout: DEFAULT_SHUTDOWN_GRACE_MS,
+      })
+    );
+    await world.close();
+  });
+
+  it('accepts WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS at the longest grace', async () => {
+    process.env.WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS = String(
+      MAX_SHUTDOWN_GRACE_MS
+    );
+
+    const world = createWorld();
+    await world.start();
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        gracefulShutdownAbortTimeout: MAX_SHUTDOWN_GRACE_MS,
+      })
+    );
+    await world.close();
   });
 
   it('re-enqueues active runs via graphile-worker on start', async () => {
