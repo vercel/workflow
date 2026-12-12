@@ -106,7 +106,7 @@ for (const [name, value] of [
 const ABORTED_INCREMENT = 100;
 /** Bodies of `lo_slow` that return at once, before one waits for its signal. */
 const QUICK_BODIES = 2;
-/** How long the outcome of a quick body waits for the body after it. */
+/** How long an outcome held in flight waits for the body after it. */
 const AHEAD_WAIT_MS = 2_000;
 /** How long that body waits for its signal before it gives up. */
 const ABORT_WAIT_MS = 10_000;
@@ -324,7 +324,12 @@ describe.each([
 
   async function run(
     kind: 'hook' | 'background' | 'sleep',
-    options: { stamp?: boolean; replayOn?: 'node' | 'quickjs' } = {}
+    options: {
+      stamp?: boolean;
+      replayOn?: 'node' | 'quickjs';
+      /** The run is expected to run ahead of its writes. */
+      runsAhead?: boolean;
+    } = {}
   ) {
     const info = vi.spyOn(runtimeLogger, 'info');
     const error = vi.spyOn(console, 'error');
@@ -332,12 +337,36 @@ describe.each([
     // goes to another invocation.
     if (kind === 'background') vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', '1');
     let injected = false;
+    /** `step_completed` writes the delivery sent so far. */
+    let outcomesSent = 0;
+    // The outcome of the loop's first step. Beside a sleep, the boundary
+    // after the step before the loop also creates the sleep, and a boundary
+    // with a new wait commits its creations first, in order behind that
+    // outcome, so no body can start ahead of it.
+    const firstLoopOutcome = kind === 'sleep' ? 1 : 0;
     const { world, runId, start } = await setupOrchestratorRun(
       besideWorkflow,
       [kind, LOOP_LIMIT],
       {
         async beforeCreate(data: { eventType: string }) {
           if (data.eventType !== 'step_completed') return;
+          // In a run expected to run ahead, the loop's first outcome stays
+          // in flight until the body after it has started, so the run is
+          // ahead of the write whatever the pace of the event loop: beside
+          // a hook the loop runs only a few steps before the payload ends
+          // it, and on a loaded machine each of those writes can commit
+          // before the next body starts. A run that does not run ahead
+          // never starts that body, and the write goes through once the
+          // wait gives up.
+          const outcome = outcomesSent++;
+          if (options.runsAhead && outcome === firstLoopOutcome) {
+            await vi
+              .waitFor(
+                () => expect(bodies.length).toBeGreaterThan(outcome + 1),
+                { timeout: AHEAD_WAIT_MS, interval: 1 }
+              )
+              .catch(() => {});
+          }
           await new Promise((r) => setTimeout(r, WRITE_MS));
           if (injected || eventsOf(world, 'step_completed').length < 3) return;
           injected = true;
@@ -418,7 +447,10 @@ describe.each([
     'sleep',
   ] as const)('beside %s', (kind) => {
     it('runs ahead where the run was started with the option, and a replay agrees', async () => {
-      const { live, f, ahead } = await run(kind, { stamp: true });
+      const { live, f, ahead } = await run(kind, {
+        stamp: true,
+        runsAhead: true,
+      });
       expect(live[1]).toEqual([EXPECTED[kind]]);
       expect(ahead).toBeGreaterThan(0);
       expect(f.marked).toBeGreaterThan(0);
@@ -441,6 +473,7 @@ describe.each([
   ] as const)('a log written beside %s replays the same on the other engine', async (kind) => {
     const { live } = await run(kind, {
       stamp: true,
+      runsAhead: true,
       replayOn: engine === 'node' ? 'quickjs' : 'node',
     });
     expect(live[1]).toEqual([EXPECTED[kind]]);
@@ -494,7 +527,7 @@ describe.each([
 
   it('follows the environment of the process that runs a run with no stamp', async () => {
     vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
-    const { ahead, f } = await run('hook');
+    const { ahead, f } = await run('hook', { runsAhead: true });
     expect(ahead).toBeGreaterThan(0);
     expect(f.marked).toBeGreaterThan(0);
   });

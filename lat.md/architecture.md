@@ -64,6 +64,8 @@ The `executionContext` field on workflow runs is a flexible JSONB/CBOR object th
 
 [[packages/core/src/serialization-format.ts|`packages/core/src/serialization-format.ts`]] contains [[packages/core/src/serialization-format.ts#hydrateResourceIO|`hydrateResourceIO`]] which strips certain fields (like `executionContext`) before UI display. If you need to display data from stripped fields, extract it before the stripping occurs.
 
+In the standalone web app, [[packages/web/app/lib/client/hooks/use-resource-data.ts#fetchSpanDetailResource|span details]] read eligible finished steps by the creation and terminal event IDs already in the trace. Older specs, retries, expired data, incomplete traces, and unavailable event payloads use the normal step lookup. Both paths use the same run hydrator for encrypted and by-reference data.
+
 ### World packages must not hold mutable module state
 
 `@workflow/world-local` and `@workflow/world-vercel` are bundled into the host
@@ -128,6 +130,14 @@ The generated module and the user's step files sit under the app's `package.json
 
 [[packages/core/e2e/side-effects-false-build.test.ts]] builds minimal Next.js (both bundlers) and SvelteKit apps with a root `"sideEffects": false` and checks the flow route registers their step.
 
+### World analytics read namespace
+
+`World.analytics` is an optional, metadata-only read API for the CLI and the web UI; the Vercel and Local Worlds implement it, and run usage lives under it as `analytics.usage`.
+
+The contract is [[packages/world/src/analytics.ts#Analytics]]. [[packages/world-vercel/src/analytics.ts#createAnalytics]] serves it from the observability backend and adds `usage` only with `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`. [[packages/world-local/src/storage/analytics-storage.ts#createAnalyticsStorage]] serves it from the data directory's SQLite database: rows are projected with `json_extract`, so payloads and hook tokens are never decoded, and hooks and waits are rebuilt from the run's `hook_*` and `wait_*` events because their tables drop rows when a hook is disposed or its run ends. A page of hooks reads only its own creation events through the partial index `events_hook_creations` ([[packages/world-local/src/storage/analytics-storage.ts#HOOK_CREATIONS_INDEX]]), created on first use outside the migrations so `user_version` is unchanged, then each hook's newest delivery or disposal; without the index (it can't be created) it lists only the run's live hooks, from the `hooks` table, rather than scan the run's history. Each hook is one row, its first creation, even where a retried conflicting create wrote several. Its tag scoping follows storage: `runs.get` and `usage.getRun` see only the World's tag and untagged runs, `runs.list` and the run-scoped listings read every tag. It has no plan window, so it never returns `pageInfo` or `observability-upgrade-required`.
+
+`@workflow/world-postgres`, `@workflow/world-cloudflare`, `@workflow/world-sim` and `@workflow/world-testing` have no `analytics`, so the CLI ([[packages/cli/src/lib/inspect/output.ts#listRuns]], [[packages/cli/src/lib/bulk-cancel.ts#performBulkCancel]], [[packages/cli/src/lib/inspect/workflow-name.ts#resolveWorkflowNameFilter]]) and the web server actions keep their storage fallbacks. Removing them would need `analytics` to become a required World member, which breaks third-party Worlds.
+
 ### Postgres World encryption keys
 
 `@workflow/world-postgres` implements `getEncryptionKeyForRun()` from a root key list or a user callback, chosen once in [[packages/world-postgres/src/index.ts#resolveEncryptionKeyFunction|`resolveEncryptionKeyFunction`]].
@@ -153,3 +163,13 @@ Both entry points, the standalone server ([[packages/web/server.js#startServer|`
 The decision travels to the React Router app as `auth` in the load context ([[packages/web/server/app.ts#createFetchHandler|`createFetchHandler`]]'s second argument). The RPC route refuses the methods in [[packages/web/app/lib/rpc-access.ts#WRITE_RPC_METHODS|`WRITE_RPC_METHODS`]] to read access. The route accepts only a string that is an own key of its handler map ([[packages/web/app/lib/rpc-access.ts#isRpcMethod|`isRpcMethod`]]), so the check and the dispatch see the same name, and strips every `token` property from responses to read access ([[packages/web/app/lib/rpc-access.ts#redactForAccess|`redactForAccess`]]): hooks and `hook_created` event data carry the token, which resumes the hook. It also withholds `hook_received` payloads from read access: a webhook delivery's payload is the serialized `Request`, whose URL carries the token (as the `/.well-known/workflow/v1/webhook/{token}` path segment or a query parameter on a custom route) inside opaque, often encrypted bytes the server cannot scrub. The event log keeps the full request; only the read-access response drops it. A new RPC method that changes a run or a hook, or hands out such a capability, belongs in that set. The UI does not hide its buttons for read access; the server's `403` is the enforcement.
 
 An embedding application can hand the dashboard its own World (`createWorkflowWebHandler({ world })`). [[packages/web/handler.js|`handler.js`]] registers it under `Symbol.for('@workflow/web//world')`, and the server build's data access reads it before building a World from env vars; the server build keeps that access in module scope, so a process has one provided World.
+
+For the Vercel backend, [[packages/web/app/server/workflow-server-actions.server.ts#getWorldFromEnv|`getWorldFromEnv`]] applies caller-supplied `worldEnv` project, team, and environment overrides only when the caller also supplies `WORKFLOW_VERCEL_AUTH_TOKEN`; otherwise `worldEnv` is ignored and the server's environment configuration is used exclusively.
+
+### Run usage UI
+
+The run Usage UI is presentational code in `@workflow/web-shared`, so the local UI and the Vercel dashboard can render the same views; each host keeps its own data, routes and errors.
+
+[[packages/web-shared/src/components/run-usage.tsx#RunUsageHeaderStats|`RunUsageHeaderStats`]], [[packages/web-shared/src/components/run-usage.tsx#RunUsagePage|`RunUsagePage`]] and [[packages/web-shared/src/components/run-usage.tsx#RunUsagePageSkeleton|`RunUsagePageSkeleton`]] take a `RunUsage` as props, the hrefs to link to, the host's check for its own `USAGE_READ_FAILED` error, and optionally the host's router link and skeleton. They fetch nothing.
+
+`packages/web` keeps the read ([[packages/web/app/lib/client/hooks/use-run-usage.ts#useRunUsage|`useRunUsage`]]), the `/run/:runId/usage` route and the server action, and binds the shared components to its router in [[packages/web/app/components/run-usage.tsx|`run-usage.tsx`]]. No existing shared component renders usage, so a host shows it only where it renders these components.

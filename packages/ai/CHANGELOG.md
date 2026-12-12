@@ -1,5 +1,11 @@
 # @workflow/ai
 
+## 5.0.8
+
+### Patch Changes
+
+- [#5961](https://github.com/vercel/workflow/pull/5961) [`333d390`](https://github.com/vercel/workflow/commit/333d390f2e4964b78daf46e9b043dc16dd445e4e) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix `DurableAgent` rejecting tools whose input schema has no validator, such as MCP tools
+
 ## 5.0.7
 
 ### Patch Changes

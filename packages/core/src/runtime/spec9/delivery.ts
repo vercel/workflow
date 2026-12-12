@@ -40,6 +40,7 @@ import {
   isTerminalWorkflowRunStatus,
   type RunInput,
   type SerializedData,
+  SNAPSHOT_FORMAT_VERSION,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_COMPRESSION,
@@ -136,9 +137,20 @@ import {
   rootRunIdFrom,
   type SlotSnapshotParams,
   settleEventSlotGap,
+  shouldRetryWithoutEventCursor,
   slotSnapshotParams,
 } from '../helpers.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
+import {
+  forgetRunAtSnapshotThreshold,
+  tick,
+  warnOnce,
+} from '../quickjs-delivery-shared.js';
+import {
+  checkSnapshotMetadataBounds,
+  openSnapshot,
+  SnapshotRejectedError,
+} from '../quickjs-snapshot-codec.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
 import {
@@ -156,7 +168,12 @@ import {
   recordAcceptedStartHookCandidate,
 } from '../start-hook-delivery.js';
 import { computeStepLatencyTracking } from '../step-latency.js';
-import { useQuickJSVm } from '../vm-mode.js';
+import {
+  getSnapshotThresholdForHandler,
+  isSnapshotThresholdConfigured,
+  isUnencryptedSnapshottingAllowed,
+  useQuickJSVm,
+} from '../vm-mode.js';
 import { getNearDueWaitWindowSeconds } from '../wait-continuation.js';
 import { consumeOwnResolvingWrite } from './consume-after-commit.js';
 import {
@@ -224,6 +241,10 @@ import {
   stepCreationOf,
 } from './log-state.js';
 import {
+  deleteParkedQuickJSSnapshot,
+  getParkedQuickJSSnapshot,
+} from './quickjs-parked-cache.js';
+import {
   getOrchestratorReadTimeoutMs,
   readWithDeadline,
 } from './read-deadline.js';
@@ -238,6 +259,13 @@ import {
   runAheadContextFor,
   runAheadHazard,
 } from './run-ahead.js';
+import {
+  loadSnapshotTail,
+  type PreloadedQuickJSSnapshot,
+  type ProbedQuickJSSnapshot,
+  shouldProbeSnapshotBeforeFullLoad,
+  validateSnapshotTail,
+} from './snapshot-tail.js';
 import {
   committedBelowPrediction,
   displacesSpeculation,
@@ -1946,6 +1974,8 @@ async function runDelivery(
     { timeoutSeconds: number } | undefined
   > {
     let run: WorkflowRun | undefined;
+    let preloadedSnapshot: PreloadedQuickJSSnapshot | undefined;
+    let snapshotAlreadyProbed: ProbedQuickJSSnapshot | undefined;
     if (turbo && runInput) {
       run = startTurbo(runInput);
       try {
@@ -1980,6 +2010,13 @@ async function runDelivery(
         return undefined;
       }
     } else {
+      const parkedSnapshot =
+        !runInput &&
+        hookInput === undefined &&
+        !recoveryDelivery &&
+        runAheadRestarts === 0
+          ? getParkedQuickJSSnapshot(world, runId)
+          : undefined;
       if (startHookFirstDelivery && runInput) {
         // --- Run setup: a start-hook candidate's first delivery ---
         // Its `run_started` decides admission (and creates the run if
@@ -2001,6 +2038,495 @@ async function runDelivery(
           cursor: null,
         };
         run = synthesizedRun(runInput);
+      } else if (parkedSnapshot !== undefined) {
+        // --- Run setup: in-process parked QuickJS snapshot + tail load ---
+        // The heap and its cursor are already in RAM, so `runs.get` and the
+        // tail `events.list(cursor)` run in parallel in ONE round trip — no
+        // storage read, decompression, or decryption. Any mismatch, rejected
+        // cursor, gap, or mark below the cursor evicts the entry and falls
+        // back cleanly to `fullLoad()`.
+        const snapshotLoadStart = tick();
+        const parkedCursor = parkedSnapshot.metadata.eventsCursor;
+        const parkedEventCount = parkedSnapshot.metadata.eventCount;
+        const parkedMetadataValid =
+          parkedSnapshot.metadata.formatVersion === SNAPSHOT_FORMAT_VERSION &&
+          parkedSnapshot.metadata.rngDraws !== undefined &&
+          parkedSnapshot.metadata.serdeRootPtr !== undefined &&
+          !checkSnapshotMetadataBounds(parkedSnapshot.metadata) &&
+          typeof parkedCursor === 'string' &&
+          parkedCursor.length > 0 &&
+          parkedEventCount !== undefined &&
+          parkedEventCount >= 2;
+        const [runOutcome, tailOutcome, keyOutcome, quickjsModule] =
+          await Promise.allSettled([
+            prefetchedRun ?? world.runs.get(runId, { resolveData: 'none' }),
+            parkedMetadataValid
+              ? writer.exclusive(async () => {
+                  const read = await loadSnapshotTail({
+                    world,
+                    runId,
+                    afterCursor: parkedCursor,
+                    snapshotEventCount: parkedEventCount,
+                    eventLimit: clampMaxEvents,
+                  });
+                  if (read.snapshot) {
+                    writer.adoptSnapshot(read.snapshot);
+                  }
+                  return read;
+                })
+              : Promise.resolve(undefined),
+            encryptionKey.value,
+            import('./quickjs-entrypoint.js'),
+          ]);
+        run =
+          runOutcome.status === 'fulfilled'
+            ? (runOutcome.value as WorkflowRun)
+            : undefined;
+        if (!run) {
+          deleteParkedQuickJSSnapshot(world, runId);
+          throw runOutcome.status === 'rejected'
+            ? runOutcome.reason
+            : new WorkflowRuntimeError(`Workflow run "${runId}" not found`);
+        }
+        if (isTerminalWorkflowRunStatus(run.status)) {
+          deleteParkedQuickJSSnapshot(world, runId);
+          forgetRunAtSnapshotThreshold(runId);
+          runtimeLogger.info('Workflow already completed or failed, skipping', {
+            workflowRunId: runId,
+            status: run.status,
+          });
+          return undefined;
+        }
+        if (
+          await handOffToRunOrchestrator({
+            world,
+            message: delivery.message,
+            metadata,
+            run,
+            singleOrchestrator: true,
+          })
+        ) {
+          return undefined;
+        }
+        let isQuickJS = false;
+        try {
+          isQuickJS = useQuickJSVm(run);
+        } catch {
+          isQuickJS = false;
+        }
+        let parkedMissReason: string | undefined;
+        if (
+          parkedMetadataValid &&
+          isQuickJS &&
+          run.status === 'running' &&
+          tailOutcome.status === 'fulfilled' &&
+          tailOutcome.value?.snapshot !== undefined &&
+          quickjsModule.status === 'fulfilled' &&
+          keyOutcome.status === 'fulfilled' &&
+          parkedSnapshot.metadata.engineVersion ===
+            quickjsModule.value.quickjsWasiVersion
+        ) {
+          const tail = tailOutcome.value;
+          const fenceSnapshot = tail.snapshot;
+          const validation = fenceSnapshot
+            ? validateSnapshotTail({
+                snapshotEventCount: parkedEventCount,
+                events: tail.events,
+                fenceSnapshot,
+                stoppedAtEventLimit: tail.stoppedAtEventLimit !== undefined,
+              })
+            : { ok: false as const, reason: 'missing_fence_snapshot' };
+          if (!validation.ok) parkedMissReason = validation.reason;
+          if (validation.ok) {
+            if (tail.maxEvents !== undefined) {
+              maxEventsLimit = clampMaxEvents(tail.maxEvents);
+            }
+            logStoppedAtEventLimit = tail.stoppedAtEventLimit !== undefined;
+            logBehind = false;
+            log = { events: tail.events, cursor: tail.cursor };
+            writer.observeSlot(
+              Math.max(
+                indexOf(log.events).maxSlot() ?? 0,
+                validation.tailPosition
+              )
+            );
+            preloadedSnapshot = {
+              data: parkedSnapshot.data,
+              metadata: parkedSnapshot.metadata,
+              deltaEvents: tail.events,
+              deltaCursor: tail.cursor,
+              deltaCovered: tail.covered,
+              deltaPages: tail.pages,
+              tailPosition: validation.tailPosition,
+              effectiveRestoredEventCount:
+                validation.effectiveRestoredEventCount,
+              loadMs: Math.round(tick() - snapshotLoadStart),
+              encryptionKey: keyOutcome.value,
+              source: 'parked',
+              eventsSincePersisted: parkedSnapshot.eventsSincePersisted,
+              retryExhaustionScan: parkedSnapshot.retryExhaustionScan,
+            };
+          }
+        } else if (
+          tailOutcome.status === 'rejected' &&
+          !shouldRetryWithoutEventCursor(
+            tailOutcome.reason,
+            parkedCursor ?? '',
+            false
+          )
+        ) {
+          deleteParkedQuickJSSnapshot(world, runId, parkedSnapshot.data);
+          workflowRun ??= run;
+          if (await recordWorkflowSetupFailure(tailOutcome.reason)) {
+            return undefined;
+          }
+          throw tailOutcome.reason;
+        }
+        if (!preloadedSnapshot) {
+          parkedMissReason ??= !parkedMetadataValid
+            ? 'invalid_metadata'
+            : !isQuickJS || run.status !== 'running'
+              ? 'not_applicable'
+              : tailOutcome.status === 'rejected'
+                ? 'cursor_rejected'
+                : tailOutcome.value?.snapshot === undefined
+                  ? 'missing_fence_snapshot'
+                  : quickjsModule.status === 'fulfilled' &&
+                      parkedSnapshot.metadata.engineVersion !==
+                        quickjsModule.value.quickjsWasiVersion
+                    ? 'format_mismatch'
+                    : 'load_failed';
+          span?.addEvent('workflow.quickjs.snapshot.parked_miss', {
+            reason: parkedMissReason,
+          });
+          runtimeLogger.debug(
+            'QuickJS runtime: parked snapshot not usable, falling back to a full load',
+            { workflowRunId: runId, reason: parkedMissReason }
+          );
+          deleteParkedQuickJSSnapshot(world, runId, parkedSnapshot.data);
+          try {
+            await fullLoad();
+          } catch (error) {
+            try {
+              if (
+                !WorkflowRunNotFoundError.is(error) &&
+                !(WorkflowWorldError.is(error) && error.status === 404)
+              ) {
+                throw error;
+              }
+              span?.addEvent('workflow.replay.load.not_found_retry');
+              await fullLoad();
+            } catch (retryError) {
+              workflowRun ??= run;
+              if (await recordWorkflowSetupFailure(retryError)) {
+                return undefined;
+              }
+              throw retryError;
+            }
+          }
+        }
+      } else if (
+        shouldProbeSnapshotBeforeFullLoad({
+          world,
+          runId,
+          prefetchedRun,
+          hasRunInput: runInput !== undefined,
+          hasHookInput: hookInput !== undefined,
+          recoveryDelivery,
+          runAheadRestarts,
+        })
+      ) {
+        // --- Run setup: QuickJS snapshot probe + tail load ---
+        // When a usable VM snapshot exists, read only the events recorded
+        // after its cursor (carrying the in-band fence snapshot on the first
+        // page) instead of streaming the entire event log. Any miss, mismatch,
+        // gap, or consumption-order mark crossing the cursor falls back to
+        // `fullLoad()` below.
+        const snapshotsStorage = world.experimental_snapshots!;
+        const snapshotLoadStart = tick();
+        const [runOutcome, snapshotOutcome] = await Promise.allSettled([
+          prefetchedRun ?? world.runs.get(runId, { resolveData: 'none' }),
+          snapshotsStorage.load(runId),
+        ]);
+        run =
+          runOutcome.status === 'fulfilled'
+            ? (runOutcome.value as WorkflowRun)
+            : undefined;
+        if (!run) {
+          if (!runInput) {
+            throw runOutcome.status === 'rejected'
+              ? runOutcome.reason
+              : new WorkflowRuntimeError(`Workflow run "${runId}" not found`);
+          }
+          log = { events: [], cursor: null };
+          if (!writer.hasSnapshot) {
+            writer.adoptSnapshot(RESILIENT_START_SNAPSHOT);
+          }
+        } else {
+          if (isTerminalWorkflowRunStatus(run.status)) {
+            forgetRunAtSnapshotThreshold(runId);
+            runtimeLogger.info(
+              'Workflow already completed or failed, skipping',
+              {
+                workflowRunId: runId,
+                status: run.status,
+              }
+            );
+            return undefined;
+          }
+          if (
+            await handOffToRunOrchestrator({
+              world,
+              message: delivery.message,
+              metadata,
+              run,
+              singleOrchestrator: true,
+            })
+          ) {
+            return undefined;
+          }
+          let isQuickJS = false;
+          try {
+            isQuickJS = useQuickJSVm(run);
+          } catch {
+            // Invalid `executionContext.workflowVm` surfaces on the normal
+            // setup path below after `fullLoad()`.
+            isQuickJS = false;
+          }
+          const snapshotThreshold = isQuickJS
+            ? getSnapshotThresholdForHandler(run, (message) =>
+                warnOnce(`snapshot-threshold:${message}`, () =>
+                  runtimeLogger.warn(
+                    'QuickJS runtime: invalid snapshot threshold, snapshotting disabled',
+                    { workflowRunId: runId, message }
+                  )
+                )
+              )
+            : 0;
+          if (isQuickJS && snapshotThreshold > 0 && run.status === 'running') {
+            if (snapshotOutcome.status === 'rejected') {
+              snapshotAlreadyProbed = {
+                stored: false,
+                fallbackReason: 'load_failed',
+              };
+              runtimeLogger.warn(
+                'QuickJS runtime: snapshot load failed, falling back to full replay',
+                {
+                  workflowRunId: runId,
+                  reason: 'load_failed',
+                  message: (snapshotOutcome.reason as Error)?.message,
+                }
+              );
+            } else if (snapshotOutcome.value !== null) {
+              const loaded = snapshotOutcome.value;
+              let fallbackReason: string | undefined;
+              const [resolvedKey, quickjsModule] = await Promise.all([
+                encryptionKey.value,
+                import('./quickjs-entrypoint.js'),
+              ]);
+              if (!resolvedKey && !isUnencryptedSnapshottingAllowed()) {
+                if (isSnapshotThresholdConfigured(run)) {
+                  warnOnce('snapshot-unencrypted', () =>
+                    runtimeLogger.warn(
+                      'QuickJS runtime: VM snapshotting is configured but this run has no encryption key; ' +
+                        'snapshots are disabled. Set WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED=1 to store them unencrypted.',
+                      { workflowRunId: runId }
+                    )
+                  );
+                }
+              } else {
+                const version = loaded.metadata.formatVersion;
+                const outOfBounds = checkSnapshotMetadataBounds(
+                  loaded.metadata
+                );
+                if (
+                  version !== SNAPSHOT_FORMAT_VERSION ||
+                  loaded.metadata.rngDraws === undefined ||
+                  loaded.metadata.serdeRootPtr === undefined ||
+                  loaded.metadata.engineVersion !==
+                    quickjsModule.quickjsWasiVersion
+                ) {
+                  fallbackReason = 'format_mismatch';
+                  runtimeLogger.warn(
+                    'QuickJS runtime: snapshot format/engine mismatch, falling back to full replay',
+                    {
+                      workflowRunId: runId,
+                      snapshotVersion: version,
+                      expectedVersion: SNAPSHOT_FORMAT_VERSION,
+                      snapshotEngine: loaded.metadata.engineVersion,
+                      expectedEngine: quickjsModule.quickjsWasiVersion,
+                    }
+                  );
+                } else if (outOfBounds) {
+                  fallbackReason = 'out_of_bounds';
+                  runtimeLogger.warn(
+                    'QuickJS runtime: snapshot metadata out of bounds, falling back to full replay',
+                    { workflowRunId: runId, message: outOfBounds }
+                  );
+                } else if (
+                  typeof loaded.metadata.eventsCursor !== 'string' ||
+                  loaded.metadata.eventsCursor.length === 0 ||
+                  loaded.metadata.eventCount === undefined ||
+                  loaded.metadata.eventCount < 2
+                ) {
+                  fallbackReason = 'invalid_count';
+                } else {
+                  const snapshotCursor = loaded.metadata.eventsCursor;
+                  const snapshotEventCount = loaded.metadata.eventCount;
+                  const [openOutcome, tailOutcome] = await Promise.allSettled([
+                    openSnapshot({
+                      runId,
+                      stored: loaded.data,
+                      metadata: loaded.metadata,
+                      encryptionKey: resolvedKey,
+                    }),
+                    writer.exclusive(async () => {
+                      const read = await loadSnapshotTail({
+                        world,
+                        runId,
+                        afterCursor: snapshotCursor,
+                        snapshotEventCount,
+                        eventLimit: clampMaxEvents,
+                      });
+                      if (read.snapshot) {
+                        writer.adoptSnapshot(read.snapshot);
+                      }
+                      return read;
+                    }),
+                  ]);
+                  if (openOutcome.status === 'rejected') {
+                    const err = openOutcome.reason;
+                    fallbackReason =
+                      err instanceof SnapshotRejectedError
+                        ? err.reason
+                        : 'load_failed';
+                    runtimeLogger.warn(
+                      'QuickJS runtime: snapshot load failed, falling back to full replay',
+                      {
+                        workflowRunId: runId,
+                        reason: fallbackReason,
+                        message: (err as Error)?.message,
+                      }
+                    );
+                  } else if (tailOutcome.status === 'rejected') {
+                    const err = tailOutcome.reason;
+                    if (
+                      shouldRetryWithoutEventCursor(err, snapshotCursor, false)
+                    ) {
+                      fallbackReason = 'cursor_rejected';
+                      runtimeLogger.warn(
+                        'QuickJS runtime: snapshot cursor rejected, falling back to full replay',
+                        {
+                          workflowRunId: runId,
+                          eventsCursor: snapshotCursor,
+                          message: (err as Error)?.message,
+                        }
+                      );
+                    } else {
+                      workflowRun ??= run;
+                      if (await recordWorkflowSetupFailure(err)) {
+                        return undefined;
+                      }
+                      throw err;
+                    }
+                  } else {
+                    const tail = tailOutcome.value;
+                    if (!tail.snapshot) {
+                      fallbackReason = 'missing_fence_snapshot';
+                    } else {
+                      const validation = validateSnapshotTail({
+                        snapshotEventCount,
+                        events: tail.events,
+                        fenceSnapshot: tail.snapshot,
+                        stoppedAtEventLimit:
+                          tail.stoppedAtEventLimit !== undefined,
+                      });
+                      if (!validation.ok) {
+                        fallbackReason = validation.reason;
+                        if (validation.reason === 'mark_below_cursor') {
+                          runtimeLogger.info(
+                            'QuickJS runtime: a later write is ordered before the snapshot cursor, falling back to full replay',
+                            {
+                              workflowRunId: runId,
+                              eventsCursor: snapshotCursor,
+                            }
+                          );
+                        } else {
+                          runtimeLogger.warn(
+                            'QuickJS runtime: snapshot tail failed integrity check, falling back to full replay',
+                            {
+                              workflowRunId: runId,
+                              reason: validation.reason,
+                              eventsCursor: snapshotCursor,
+                            }
+                          );
+                        }
+                      } else {
+                        if (tail.maxEvents !== undefined) {
+                          maxEventsLimit = clampMaxEvents(tail.maxEvents);
+                        }
+                        logStoppedAtEventLimit =
+                          tail.stoppedAtEventLimit !== undefined;
+                        logBehind = false;
+                        log = { events: tail.events, cursor: tail.cursor };
+                        writer.observeSlot(
+                          Math.max(
+                            indexOf(log.events).maxSlot() ?? 0,
+                            validation.tailPosition
+                          )
+                        );
+                        preloadedSnapshot = {
+                          data: openOutcome.value,
+                          metadata: loaded.metadata,
+                          deltaEvents: tail.events,
+                          deltaCursor: tail.cursor,
+                          deltaCovered: tail.covered,
+                          deltaPages: tail.pages,
+                          tailPosition: validation.tailPosition,
+                          effectiveRestoredEventCount:
+                            validation.effectiveRestoredEventCount,
+                          loadMs: Math.round(tick() - snapshotLoadStart),
+                          encryptionKey: resolvedKey,
+                          source: 'storage',
+                        };
+                      }
+                    }
+                  }
+                }
+              }
+              if (!preloadedSnapshot) {
+                snapshotAlreadyProbed = {
+                  stored: true,
+                  ...(fallbackReason ? { fallbackReason } : {}),
+                };
+              }
+            } else {
+              snapshotAlreadyProbed = { stored: false };
+            }
+          }
+          if (!preloadedSnapshot) {
+            try {
+              await fullLoad();
+            } catch (error) {
+              try {
+                if (
+                  !WorkflowRunNotFoundError.is(error) &&
+                  !(WorkflowWorldError.is(error) && error.status === 404)
+                ) {
+                  throw error;
+                }
+                span?.addEvent('workflow.replay.load.not_found_retry');
+                await fullLoad();
+              } catch (retryError) {
+                workflowRun ??= run;
+                if (await recordWorkflowSetupFailure(retryError)) {
+                  return undefined;
+                }
+                throw retryError;
+              }
+            }
+          }
+        }
       } else {
         // --- Run setup: full load (with the fence snapshot) ---
         const [loadOutcome, runOutcome] = await Promise.allSettled([
@@ -2052,6 +2578,7 @@ async function runDelivery(
         }
       }
       if (run && isTerminalWorkflowRunStatus(run.status)) {
+        forgetRunAtSnapshotThreshold(runId);
         runtimeLogger.info('Workflow already completed or failed, skipping', {
           workflowRunId: runId,
           status: run.status,
@@ -2091,11 +2618,17 @@ async function runDelivery(
       // missing the events after it.
       if (logStoppedAtEventLimit) {
         workflowRun ??= run;
-        return await failRun(eventLimitError(log.events), '');
+        return await failRun(
+          eventLimitError(
+            log.events,
+            preloadedSnapshot?.effectiveRestoredEventCount ?? 0
+          ),
+          ''
+        );
       }
-      const hasRunStarted = log.events.some(
-        (event) => event.eventType === 'run_started'
-      );
+      const hasRunStarted =
+        preloadedSnapshot !== undefined ||
+        log.events.some((event) => event.eventType === 'run_started');
       if (!hasRunStarted) {
         try {
           startWorkflowCompile(runInput);
@@ -2241,13 +2774,15 @@ async function runDelivery(
     }
     assert(run, 'Workflow run must be loaded before replay');
     assert(log, 'The event log is loaded before replay');
-    invocationStartedClean = log.events.every(
-      (e) =>
-        e.eventType === 'run_created' ||
-        e.eventType === 'run_started' ||
-        e.eventType === 'attr_set' ||
-        isSealedNoopEvent(e)
-    );
+    invocationStartedClean =
+      preloadedSnapshot === undefined &&
+      log.events.every(
+        (e) =>
+          e.eventType === 'run_created' ||
+          e.eventType === 'run_started' ||
+          e.eventType === 'attr_set' ||
+          isSealedNoopEvent(e)
+      );
     // The run's creation: its `run_created`, or the `run_started`
     // that created it at the first slot (`isRunCreationEvent`).
     const runCreated = log.events.find(isRunCreationEvent);
@@ -2257,19 +2792,25 @@ async function runDelivery(
         : undefined;
     // A log without its creation (a legacy run, or a World
     // whose log starts later), or whose creation was listed
-    // without its input, takes the input from the run.
+    // without its input, takes the input from the run. When
+    // restoring a QuickJS VM snapshot from a tail load, the
+    // workflow arguments are already in the snapshot heap (and a
+    // restore failure refetches the full log including
+    // `run_created`), so skip the extra `runs.get(resolveData: 'all')`.
     let runInputValue: unknown;
     try {
       runInputValue =
         createdInput !== undefined
           ? createdInput
-          : turbo && runInput
-            ? runInput.input
-            : (
-                await world.runs.get(runId, {
-                  resolveData: 'all',
-                })
-              ).input;
+          : preloadedSnapshot !== undefined
+            ? run.input
+            : turbo && runInput
+              ? runInput.input
+              : (
+                  await world.runs.get(runId, {
+                    resolveData: 'all',
+                  })
+                ).input;
     } catch (err) {
       if (!(await recordWorkflowSetupFailure(err))) throw err;
       return undefined;
@@ -2388,9 +2929,15 @@ async function runDelivery(
           workflowCode: effectiveWorkflowCode,
           workflowName,
           workflowRun,
-          preloadedEvents: log.events,
-          preloadedEventsComplete: true,
-          preloadedCursor: log.cursor,
+          getEncryptionKey: () => encryptionKey.value,
+          ...(preloadedSnapshot
+            ? { preloadedSnapshot }
+            : {
+                preloadedEvents: log.events,
+                preloadedEventsComplete: true,
+                preloadedCursor: log.cursor,
+                ...(snapshotAlreadyProbed ? { snapshotAlreadyProbed } : {}),
+              }),
           runInput,
           parentSpan: span,
           maxEventsLimit,
@@ -2428,6 +2975,9 @@ async function runDelivery(
           onStepMessageSent: noteStepMessageSent,
           onWaitTimerSent: (correlationId) => timedWaits.add(correlationId),
           completedWaits,
+          invocationStartedClean: invocationStartedClean === true,
+          runStartedReceivedAtMs,
+          ...(resumeTracking ? { resumeTracking } : {}),
           ...(wakeUpWaits.size > 0 ? { wakeUpWaits } : {}),
           ...(turboRunStarted && runReadyBarrier
             ? {
@@ -2442,6 +2992,7 @@ async function runDelivery(
         if (quickjsResult?.timeoutSeconds !== undefined) {
           await wakeSelf(undefined, quickjsResult.timeoutSeconds);
         }
+        resumeTracking = undefined;
         return undefined;
       } catch (err) {
         if (
@@ -2458,6 +3009,8 @@ async function runDelivery(
         return await failRun(err, effectiveWorkflowCode);
       }
     }
+
+    span?.setAttributes(Attribute.WorkflowVm('node'));
 
     let session: WorkflowSession | null = null;
     const continuedHookIds = new Set<string>();
@@ -5971,10 +6524,13 @@ async function runDelivery(
    * The error for a log at the run's ceiling. Its count is a lower bound
    * when the log is a prefix a load stopped at the ceiling.
    */
-  function eventLimitError(events: readonly Event[]): MaxEventsExceededError {
+  function eventLimitError(
+    events: readonly Event[],
+    baseEventCount = 0
+  ): MaxEventsExceededError {
     assert(maxEventsLimit !== undefined, 'The ceiling is known');
     return new MaxEventsExceededError(
-      countWorkflowEvents(events),
+      baseEventCount + countWorkflowEvents(events),
       maxEventsLimit,
       { eventCountIsLowerBound: logStoppedAtEventLimit }
     );

@@ -3,10 +3,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Config } from '@oclif/core';
+import { WorkflowWorldError } from '@workflow/errors';
 import {
+  buildRunUsage,
   RETENTION_ATTRIBUTE,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  USAGE_READ_FAILED,
+  USAGE_READ_FAILED_MESSAGE,
+  USAGE_UNAVAILABLE,
   type World,
 } from '@workflow/world';
 import { createWorld } from '@workflow/world-local';
@@ -207,7 +212,7 @@ describe('workflow inspect run <id> --usage', () => {
     const usage = JSON.parse(stdout);
     // The same numbers the World computed, and so the same the UI shows.
     expect(usage).toEqual(
-      JSON.parse(JSON.stringify(await world.experimental_usage!.getRun(runId)))
+      JSON.parse(JSON.stringify(await world.analytics!.usage!.getRun(runId)))
     );
     expect(usage).toMatchObject({
       // run 3, chargeCard 3 + 2 for its retry, sendEmail 3 × 3,
@@ -416,13 +421,144 @@ describe('workflow inspect run <id> --usage', () => {
 
   it('fails on a backend without usage instead of printing the run', async () => {
     const runId = await seedRun();
-    const { experimental_usage: _omit, ...withoutUsage } = world;
+    // A World without analytics at all, like world-postgres.
+    const {
+      analytics: _omit,
+      experimental_usage: _omitAlias,
+      ...withoutUsage
+    } = world;
     state.world = withoutUsage as World;
     const getRun = vi.spyOn(world.runs, 'get');
     const { stdout, stderr } = await runInspect(['run', runId, '--usage']);
     expect(stderr).toContain('only available for the local backend');
     expect(stdout).toBe('');
     expect(getRun).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('reads the deprecated experimental_usage from a World without analytics.usage', async () => {
+    const runId = await seedRun();
+    const expected = await world.analytics!.usage!.getRun(runId);
+    // A custom World written against the earlier interface: no analytics,
+    // usage at the old top-level name only.
+    const { analytics: _omit, ...earlier } = world;
+    state.world = {
+      ...earlier,
+      experimental_usage: { getRun: vi.fn().mockResolvedValue(expected) },
+    } as World;
+    const { stdout } = await runInspect(['run', runId, '--usage', '--json']);
+    expect(JSON.parse(stdout)).toEqual(JSON.parse(JSON.stringify(expected)));
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('prints usage from a billed backend, with asOf in --json and pricing in text', async () => {
+    const runId = await seedRun();
+    const billed = buildRunUsage({
+      runId,
+      status: 'completed',
+      workflowName: 'workflow//./src/workflows/order//processOrder',
+      eventGroups: [{ eventType: 'run_created', events: 1, bytes: 10 }],
+      stepGroups: [],
+      streamBytes: 0,
+      billed: true,
+      asOf: '2026-11-20T17:10:00.000Z',
+    });
+    state.world = {
+      ...world,
+      analytics: {
+        ...world.analytics!,
+        usage: { getRun: vi.fn().mockResolvedValue(billed) },
+      },
+    } as World;
+
+    const json = await runInspect([
+      'run',
+      runId,
+      '--usage',
+      '--json',
+      '--backend',
+      'vercel',
+    ]);
+    expect(JSON.parse(json.stdout)).toMatchObject({
+      billed: true,
+      asOf: '2026-11-20T17:10:00.000Z',
+    });
+
+    const text = await runInspect([
+      'run',
+      runId,
+      '--usage',
+      '--backend',
+      'vercel',
+    ]);
+    expect(text.stdout).toContain('Counted as of 2026-11-20T17:10:00.000Z.');
+    expect(text.stdout).toContain('See pricing: ');
+    expect(text.stdout).toContain('Not your final bill.');
+  });
+
+  it('tells a failed usage read apart from a backend without usage', async () => {
+    const runId = await seedRun();
+    const reject = (message: string, code: string) => {
+      state.world = {
+        ...world,
+        analytics: {
+          ...world.analytics!,
+          usage: {
+            getRun: vi
+              .fn()
+              .mockRejectedValue(new WorkflowWorldError(message, { code })),
+          },
+        },
+      } as World;
+    };
+
+    reject(USAGE_READ_FAILED_MESSAGE, USAGE_READ_FAILED);
+    const failed = await runInspect([
+      'run',
+      runId,
+      '--usage',
+      '--backend',
+      'vercel',
+    ]);
+    expect(failed.stderr).toContain(
+      "Couldn't load usage for this run right now. Try again."
+    );
+    expect(failed.stderr).not.toContain("isn't available from this backend");
+    expect(failed.stdout).toBe('');
+
+    reject(
+      "Run usage isn't available from this backend yet.",
+      USAGE_UNAVAILABLE
+    );
+    const unsupported = await runInspect([
+      'run',
+      runId,
+      '--usage',
+      '--backend',
+      'vercel',
+    ]);
+    expect(unsupported.stderr).toContain(
+      "Run usage isn't available from this backend yet."
+    );
+    expect(unsupported.stderr).not.toContain("Couldn't load usage");
+  });
+
+  it('names the experimental flag on the Vercel backend without usage', async () => {
+    const runId = await seedRun();
+    // Analytics without usage, and no alias: world-vercel without the flag.
+    const { usage: _omit, ...analytics } = world.analytics!;
+    const { experimental_usage: _omitAlias, ...rest } = world;
+    state.world = { ...rest, analytics } as World;
+    const { stdout, stderr } = await runInspect([
+      'run',
+      runId,
+      '--usage',
+      '--backend',
+      'vercel',
+    ]);
+    expect(stderr).toContain('WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1');
+    expect(stderr).not.toContain('only available for the local backend');
+    expect(stdout).toBe('');
     expect(process.exitCode).toBe(1);
   });
 
@@ -457,7 +593,7 @@ describe('workflow inspect run <id> --usage', () => {
 describe('default output is unchanged', () => {
   it('`inspect run <id>` prints the run, not its usage', async () => {
     const runId = await seedRun();
-    const usage = vi.spyOn(world.experimental_usage!, 'getRun');
+    const usage = vi.spyOn(world.analytics!.usage!, 'getRun');
     const { stdout } = await runInspect([
       'run',
       runId,
@@ -478,7 +614,7 @@ describe('default output is unchanged', () => {
 
   it('`inspect run <id>` without --json logs the run object, as before', async () => {
     const runId = await seedRun();
-    const usage = vi.spyOn(world.experimental_usage!, 'getRun');
+    const usage = vi.spyOn(world.analytics!.usage!, 'getRun');
     const { logged } = await runInspect(['run', runId, '--backend', 'local']);
     expect(usage).not.toHaveBeenCalled();
     // One log call carrying the run itself, exactly as `showRun` printed it

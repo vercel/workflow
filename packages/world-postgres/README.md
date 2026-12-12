@@ -16,6 +16,12 @@ An embedded worker and workflow system backed by PostgreSQL for multi-host self-
 > implementation and adapting it to your persistence, network stack, scale and
 > security requirements.
 
+To deploy it, follow the quickstart and the production walkthrough in the
+[Postgres World docs](https://workflow-sdk.dev/worlds/postgres-production).
+They cover topology, database requirements, migrations, run pinning, route
+restrictions, crash recovery, retention, encryption and observability, in that
+order. This README is the package reference.
+
 ## Security
 
 The Postgres World does **not** automatically authenticate the requests that
@@ -173,8 +179,8 @@ export WORKFLOW_POSTGRES_JOB_PREFIX="myapp"
 # Optional: Pin each run to the deployment that started it (an image tag or commit SHA)
 export WORKFLOW_POSTGRES_DEPLOYMENT_ID="v1.2.3"
 
-# Optional: Worker concurrency (default: 10)
-export WORKFLOW_POSTGRES_WORKER_CONCURRENCY="10"
+# Optional: Worker concurrency (default: 50)
+export WORKFLOW_POSTGRES_WORKER_CONCURRENCY="50"
 
 # Optional: Internal pg.Pool max size (default: 10)
 export WORKFLOW_POSTGRES_MAX_POOL_SIZE="10"
@@ -321,13 +327,13 @@ The CLI and runtime World automatically load the connection string from:
 
 ### Database schema
 
-The setup creates the following tables:
+The setup creates two schemas:
 
-- `workflow_runs`: Stores workflow execution runs
-- `workflow_events`: Stores workflow events
-- `workflow_steps`: Stores individual workflow steps
-- `workflow_hooks`: Stores webhook hooks
-- `workflow_stream_chunks`: Stores streaming data chunks
+- `workflow`: the World's tables. Runs, events, steps, hooks, waits and stream
+  chunks hold run state; the rest are bookkeeping for delivery leases, job
+  locks, rate limits, start hooks, invocations, VM snapshots and retention
+  tombstones.
+- `graphile_worker`: Graphile Worker's job queue.
 
 You can also access the schema programmatically:
 
@@ -337,7 +343,9 @@ import { runs, events, steps, hooks, streams } from '@workflow/world-postgres';
 import * as schema from '@workflow/world-postgres/schema';
 ```
 
-Make sure your PostgreSQL database is accessible and the user has sufficient permissions to create tables and manage jobs.
+Make sure your PostgreSQL database (12 or later) is accessible and the user has sufficient permissions to create tables and manage jobs. `start()` also applies Graphile Worker's migrations, so the app's role needs the same access to `graphile_worker` as `bootstrap`.
+
+Connect the World directly or through a session-mode pooler. A transaction-mode pooler drops `LISTEN`/`NOTIFY` without an error, so live stream readers hang and job pickup falls back to polling; without prepared statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) runs don't complete. `bootstrap` works through either mode.
 
 ### Timestamps and time zones
 
@@ -412,9 +420,7 @@ as absent and its token can be reused. Without metadata retention, the expired
 
 ## Kubernetes
 
-The package includes a Helm chart for Kubernetes in its `chart` directory, as an optional way for production deployments into Kubernetes clusters. It works by pinning each run to its image tag, and by keeping around older releases' worker pods until their runs finish. It's scale-to-zero and supports pruning.
-
-World postgres comes with optional Kubernetes support. See [`chart/README.md`](./chart/README.md) for more information, including the optional web UI Deployment.
+The package includes an optional Helm chart for Kubernetes in its `chart` directory. It pins each run to its image tag and keeps older releases' worker pods until their runs finish, scales each version's workers to zero, and prunes them. See [`chart/README.md`](./chart/README.md), including the optional web UI Deployment.
 
 ## Features
 
@@ -445,7 +451,7 @@ Use the same value on every process that shares the database. Keep it well above
 
 Setting it is a choice to make after a rolling upgrade. Processes on an earlier version don't renew their locks, so an upgraded process would redeliver any of their deliveries that run longer than the window, and when the earlier-version process finishes such a delivery, its acknowledgement isn't fenced on the lock holder and can delete the redelivered job's row. So set it only once every process that shares the database runs a version that includes `jobLockStaleSeconds`, and set the same value on all of them. `0` turns renewal and release off entirely.
 
-A database outage (a failover, a restart, a server moving to another host) doesn't leave a run waiting for the stale window. A delivery that loses its connection while it checks for a coalesced wake (when the error proves no wake was cleared) or releases its run's delivery lease retries until the database is back, fenced on the worker holding the job lock. When Graphile Worker gives up a worker because a transient database failure kept it from recording the outcome of the worker's job, the queue unlocks that job, so it's redelivered within a poll interval rather than after Graphile Worker's 4 hours.
+A database outage (a failover, a restart, a server moving to another host) doesn't leave a run waiting for the stale window. A delivery that loses its connection while it checks for a coalesced wake (when the error proves no wake was cleared) or releases its run's delivery lease retries until the database is back, fenced on the worker holding the job lock. When Graphile Worker gives up a worker because a transient database failure kept it from recording the outcome of the worker's job, the queue unlocks that job, so it's redelivered within a poll interval rather than after Graphile Worker's 4 hours. A worker whose job claim loses its connection may have locked a job it never hears about: the queue unlocks every job still locked under that worker's id, holding the workers' next claims until the unlock lands, so the job is delivered once the database answers again.
 
 ### Experimental synchronous invocation
 

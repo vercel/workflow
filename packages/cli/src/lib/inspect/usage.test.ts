@@ -52,8 +52,8 @@ describe('formatRunUsageText', () => {
     expect(formatRunUsageText(usageOf())).toMatchInlineSnapshot(`
       "processOrder  wrun_01K5WAJZ8W367CV2RFKDSDNWB8  ● completed
 
-      Events           25
-      Storage (local)  1.11 KB
+      Workflow Events                  25
+      Workflow Storage Writes (local)  1.11 KB
 
       TYPE    NAME                               EVENTS  SHARE
       Steps   6 calls  ↻ 1 retry                     20    80%  ████████░░
@@ -65,10 +65,10 @@ describe('formatRunUsageText', () => {
 
       How usage is counted: https://workflow-sdk.dev/docs/observability/usage
 
-      STORAGE (LOCAL)     SIZE
-      Run                510 B
-      Steps              600 B
-      TOTAL            1.11 KB
+      STORAGE WRITES (LOCAL)     SIZE
+      Run                       510 B
+      Steps                     600 B
+      TOTAL                   1.11 KB
 
       Local runs aren't billed. Counted from this run's log in your local data directory.
       Machine-readable: --json"
@@ -86,7 +86,7 @@ describe('formatRunUsageText', () => {
 
   it('prints the events without retries, and the retries on step rows', () => {
     const text = formatRunUsageText(usageOf());
-    expect(text).toMatch(/^Events +25$/m);
+    expect(text).toMatch(/^Workflow Events +25$/m);
     expect(text).toMatch(/^Steps .*↻ 1 retry/m);
     expect(text).toMatch(/└─ chargeCard {2}2 calls {2}↻ 1 retry/);
   });
@@ -130,8 +130,8 @@ describe('formatRunUsageText', () => {
     expect(text).not.toContain('On Vercel');
     expect(text).not.toContain('(local)');
     expect(text).toContain('Not your final bill.');
-    expect(text).toContain('STORAGE  ');
-    expect(text).toMatch(/^Storage {2}/m);
+    expect(text).toMatch(/^STORAGE WRITES +SIZE$/m);
+    expect(text).toMatch(/^Workflow Storage Writes {2}/m);
   });
 
   it('folds the steps past five into one row and ends the tree there', () => {
@@ -168,10 +168,10 @@ describe('formatRunUsageText', () => {
     expect(rows).toEqual(['├─ send (./src/a)', '└─ send (./src/b)']);
   });
 
-  it('labels a local run’s storage "Storage (local)", not "Data written"', () => {
+  it('labels a local run’s storage with the pricing page name, marked (local)', () => {
     const text = formatRunUsageText(usageOf());
-    expect(text).toMatch(/^Storage \(local\) {2}1\.11 KB$/m);
-    expect(text).toMatch(/^STORAGE \(LOCAL\) +SIZE$/m);
+    expect(text).toMatch(/^Workflow Storage Writes \(local\) {2}1\.11 KB$/m);
+    expect(text).toMatch(/^STORAGE WRITES \(LOCAL\) +SIZE$/m);
     expect(text).not.toMatch(/data written/i);
   });
 
@@ -188,6 +188,113 @@ describe('formatRunUsageText', () => {
     const pricing = `See pricing: ${WORKFLOW_PRICING_DOCS_URL}`;
     expect(formatRunUsageText(usageOf())).not.toContain(pricing);
     expect(formatRunUsageText(usageOf(), { pricing: true })).toContain(pricing);
+  });
+
+  it('prints a billed run from analytics with pricing and when it was counted', () => {
+    const asOf = '2026-11-20T17:10:00.000Z';
+    const text = formatRunUsageText(usageOf({ billed: true, asOf }), {
+      pricing: true,
+    });
+    expect(text).toContain(`See pricing: ${WORKFLOW_PRICING_DOCS_URL}`);
+    expect(text).toContain(
+      `Counted as of ${asOf}. Analytics can lag, so the newest events may be missing.`
+    );
+    // What the backend's storage includes is the backend's to say: no
+    // note about it is printed for a billed run.
+    expect(text).not.toContain('QuickJS');
+    // The as-of line sits with the run, above the numbers it qualifies.
+    const lines = text.split('\n');
+    expect(
+      lines.findIndex((line) => line.startsWith('Counted as of'))
+    ).toBeLessThan(
+      lines.findIndex((line) => line.startsWith('Workflow Events'))
+    );
+  });
+
+  it('prints an unknown storage size as unknown, with a note instead of a table', () => {
+    const text = formatRunUsageText(
+      usageOf({ billed: true, dataWritten: null })
+    );
+    expect(text).toMatch(/^Workflow Storage Writes +unknown$/m);
+    expect(text).toContain(
+      "This run's storage isn't recorded, so its size is unknown."
+    );
+    // No table of zeros.
+    expect(text).not.toMatch(/^STORAGE WRITES +SIZE/m);
+    // The same run with a known size has that table.
+    expect(
+      formatRunUsageText(
+        usageOf({
+          billed: true,
+          dataWritten: { run: 0, step: 0, hook: 0, stream: 0 },
+        })
+      )
+    ).toMatch(/^STORAGE WRITES +SIZE/m);
+    // The events are still printed.
+    expect(text).toMatch(/^Workflow Events +\d/m);
+  });
+
+  it('prints a step’s Storage Writes on its row only when the backend sends them', () => {
+    const text = formatRunUsageText(
+      usageOf({
+        billed: true,
+        stepGroups: [
+          { ...step('chargeCard', 2, 1), dataWritten: 1200 },
+          step('sendEmail', 4),
+        ],
+        dataWritten: { run: 0, step: 1500, hook: 0, stream: 0 },
+      })
+    );
+    expect(text).toMatch(
+      /└─ chargeCard {2}2 calls {2}1\.2 KB Storage Writes {2}↻ 1 retry/
+    );
+    expect(text).toMatch(/├─ sendEmail {2}4 calls *\d/);
+    expect(text).not.toMatch(/sendEmail.*Storage Writes/);
+    // A local run never has them.
+    expect(formatRunUsageText(usageOf())).not.toMatch(/─ .*Storage Writes/);
+  });
+
+  it('prints the storage retention rounded, not as the raw fraction of months', () => {
+    const text = formatRunUsageText(
+      usageOf({
+        billed: true,
+        dataWritten: { run: 1000, step: 0, hook: 0, stream: 0 },
+        dataRetained: { byteMonths: 1072.87, retentionMonths: 7 / 30 },
+      })
+    );
+    expect(text).toContain(
+      'Workflow Storage Retention: 1.07 KB-months (0.23 months storage retention)'
+    );
+    expect(text).not.toContain('0.2333');
+  });
+
+  it('prints a local run exactly as before: no as-of line and no storage note', () => {
+    const text = formatRunUsageText(usageOf());
+    expect(text).not.toContain('Counted as of');
+    expect(text).not.toContain('QuickJS');
+  });
+
+  it('says a running billed run can still grow and may be missing its newest events', () => {
+    const text = formatRunUsageText(
+      usageOf({
+        billed: true,
+        status: 'running',
+        asOf: '2026-11-20T17:10:00.000Z',
+      })
+    );
+    const lines = text.split('\n');
+    expect(lines[1]).toBe(
+      'This run has not finished; its usage can still grow.'
+    );
+    expect(lines[2]).toMatch(/^Counted as of 2026-11-20T17:10:00\.000Z\./);
+  });
+
+  it('escapes control characters in an as-of time from the backend', () => {
+    const text = formatRunUsageText(
+      usageOf({ billed: true, asOf: 'now\u001b[2J' })
+    );
+    expect(text).not.toMatch(ANSI);
+    expect(text).toContain('now\\x1b[2J');
   });
 
   it('escapes control characters in names from the run, and keeps the table lined up', () => {

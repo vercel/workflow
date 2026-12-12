@@ -57,7 +57,7 @@ Set `from` to a time after every process has loaded the key list, such as a day 
 
 With a raw root key, the whole `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` value is a secret. Store it in your secret store, not in a committed `.env` file.
 
-If you configure the World [in code](/worlds/postgres#programmatic-configuration), you can pass the list as the `encryptionKeys` option instead. The World still reads `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` when you pass other options, so the variable alone is enough.
+If you configure the World [in code](/worlds/postgres-configuration#programmatic-configuration), you can pass the list as the `encryptionKeys` option instead. The World still reads `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` when you pass other options, so the variable alone is enough.
 </Step>
 
 <Step>
@@ -125,7 +125,7 @@ An envelope key in the database avoids shipping configuration, but adds a table,
 
 Don't derive the root key from anything an attacker with database access can see or guess. A key derived only from values like these can be derived again by whoever reads the database, so it protects nothing:
 
-- **Deployment IDs.** Every run stores its deployment ID in plaintext. With [`WORKFLOW_POSTGRES_DEPLOYMENT_ID`](/worlds/postgres#workflow_postgres_deployment_id) it is an image tag or a commit SHA; without it, every run records `postgres`.
+- **Deployment IDs.** Every run stores its deployment ID in plaintext. With [`WORKFLOW_POSTGRES_DEPLOYMENT_ID`](/worlds/postgres-configuration#workflow_postgres_deployment_id) it is an image tag or a commit SHA; without it, every run records `postgres`.
 - **Rollout identifiers.** Image digests, commit SHAs and Kubernetes pod template hashes are visible in your registry, your CI logs and the cluster's own objects.
 - **Run IDs.** They are the primary keys of the tables you are protecting.
 
