@@ -332,9 +332,9 @@ function closedCallOf(
 
 /**
  * Whether an unclaimed grant may go back to the end of the queue: once the
- * grace has run out and its waiter has missed both the retry time it was last
- * given and a near-head backstop from the grant, each plus
- * {@link LOCK_RETRY_SLACK_MS}, whichever comes first.
+ * grace has run out and the earlier of two deadlines has passed: the retry
+ * time its waiter was last given, or a near-head backstop from the grant,
+ * each plus {@link LOCK_RETRY_SLACK_MS}.
  *
  * A waiter that last asked within twice its concurrency of the head was given
  * a retry time no later than a near-head backstop after that ask, so it keeps
