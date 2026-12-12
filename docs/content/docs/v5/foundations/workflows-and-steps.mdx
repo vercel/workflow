@@ -150,6 +150,37 @@ export async function documentReviewProcess(userId: string) {
 }
 ```
 
+### Unawaited work when a workflow returns
+
+A run ends as soon as the workflow function returns or throws. It does not wait for promises that the workflow started but never awaited:
+
+| Left pending at return | What happens |
+| --- | --- |
+| A step called after the workflow's last `await` | The call is recorded, but the step never runs: the run has ended before it could start. |
+| A step called before a later `await` | It starts together with the work of that `await`, usually in the same invocation. If it is still waiting in the queue when the run ends, it never runs. |
+| A step that is still running, such as the losing side of a `Promise.race()` | Its body runs to completion, but the run has already ended, so its result is unused and a retryable failure is not retried. Call `abort()` on an [`AbortController`](/docs/foundations/cancellation#abortsignal) before returning to stop it. |
+| A step that failed and was never awaited | The failure does not fail the run. |
+| A `sleep()` | The wait is recorded, and the run does not wait for it. |
+| A hook or webhook | The token is released when the run ends, unless the hook sets [`minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends). Resuming it afterwards throws `HookNotFoundError`. |
+
+To make sure work finishes, await it before returning:
+
+```typescript lineNumbers
+declare function sendReceipt(orderId: string): Promise<void>; // @setup
+declare function notifyWarehouse(orderId: string): Promise<void>; // @setup
+
+export async function fulfillOrder(orderId: string) {
+  "use workflow";
+
+  // Not awaited: the run can end before either step runs.
+  // void sendReceipt(orderId);
+  // void notifyWarehouse(orderId);
+
+  await Promise.all([sendReceipt(orderId), notifyWarehouse(orderId)]); // [!code highlight]
+  return { orderId };
+}
+```
+
 ## Writing workflows
 
 ### Basic structure
