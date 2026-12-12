@@ -2017,6 +2017,11 @@ async function runQuickJSDelivery(
   // that landed and whose read lagged), where the step is no longer fresh
   // and no pass would queue it.
   const unsentConflictedSteps = new Map<string, PendingStep>();
+  // Where the log view ended when the oldest of those steps was refused. A
+  // later read for them starts here, not at the view's current end: the
+  // feed may since have carried the view past a creation that landed, with
+  // no pass run to send the step's message.
+  let conflictedSince: { cursor: string | null } | undefined;
   /** The steps of {@link unsentConflictedSteps} still owed a decision. */
   const openConflictedSteps = (): PendingStep[] => {
     for (const cid of [...unsentConflictedSteps.keys()]) {
@@ -2024,6 +2029,7 @@ async function runQuickJSDelivery(
         unsentConflictedSteps.delete(cid);
       }
     }
+    if (unsentConflictedSteps.size === 0) conflictedSince = undefined;
     return [...unsentConflictedSteps.values()];
   };
   // Overflow steps currently being created and queued in the background
@@ -3168,10 +3174,11 @@ async function runQuickJSDelivery(
    * The creations of `steps` (a `step_created`, or an inline step's
    * creation-bearing `step_started`) as the log holds them now, by
    * correlation id: from this invocation's view of the log, and for the steps
-   * it lacks, from ONE forward read of the log from the view's cursor,
-   * whatever the number of steps. A creation this invocation has not seen
-   * sits above that cursor: one below it reached the workflow, which would
-   * not have asked for the step again.
+   * it lacks, from ONE forward read of the log from `from` (the view's cursor
+   * by default), whatever the number of steps. A creation this invocation
+   * had not seen when it asked for the step sits above the view's cursor of
+   * that moment: one below it reached the workflow, which would not have
+   * asked for the step. A read made later passes that earlier cursor.
    *
    * The read costs what the pass's own listing costs (only the events past
    * the cursor) and runs under the orchestrator's read deadline. It folds
@@ -3180,7 +3187,8 @@ async function runQuickJSDelivery(
    * log. Rejects when the read fails.
    */
   const readStepCreations = async (
-    steps: readonly PendingStep[]
+    steps: readonly PendingStep[],
+    from: { cursor: string | null } = { cursor: logView.logCursor }
   ): Promise<Map<string, Event>> => {
     const wanted = new Set(steps.map((step) => step.correlationId));
     const found = new Map<string, Event>();
@@ -3196,7 +3204,7 @@ async function runQuickJSDelivery(
       }
     };
     for (const event of fullLog()) note(event);
-    let cursor: string | null = logView.logCursor;
+    let cursor: string | null = from.cursor;
     const requested = new Set<string>();
     let hasMore = found.size < wanted.size;
     while (hasMore) {
@@ -4313,24 +4321,28 @@ async function runQuickJSDelivery(
       // later pass creates the step. One read settles all of them. A read
       // that fails settles none: they are remembered as uncreated, and the
       // exit reads again before the delivery hands the run on.
+      // Where the view ends as this pass asks for its steps: a background
+      // creation settles after the feed may have moved the view on.
+      const viewEnd = { cursor: logView.logCursor };
       const settleConflictedSteps = async (
         conflictedSteps: readonly PendingStep[]
       ): Promise<void> => {
         if (conflictedSteps.length === 0) return;
-        const creations = await readStepCreations(conflictedSteps).catch(
-          (error: unknown) => {
-            params.writer?.noteWorldError(error);
-            runtimeLogger.warn(
-              'QuickJS runtime: could not read the creations of steps the World refused',
-              {
-                workflowRunId: runId,
-                count: conflictedSteps.length,
-                error: error instanceof Error ? error.message : String(error),
-              }
-            );
-            return new Map<string, Event>();
-          }
-        );
+        const creations = await readStepCreations(
+          conflictedSteps,
+          viewEnd
+        ).catch((error: unknown) => {
+          params.writer?.noteWorldError(error);
+          runtimeLogger.warn(
+            'QuickJS runtime: could not read the creations of steps the World refused',
+            {
+              workflowRunId: runId,
+              count: conflictedSteps.length,
+              error: error instanceof Error ? error.message : String(error),
+            }
+          );
+          return new Map<string, Event>();
+        });
         const uncreated: PendingStep[] = [];
         await Promise.all(
           conflictedSteps.map(async (step) => {
@@ -4353,6 +4365,7 @@ async function runQuickJSDelivery(
         // the requeue at the exit brings a delivery that does. Remembered
         // until then (`unsentConflictedSteps`), in case its creation turns
         // up in the log after all.
+        conflictedSince ??= viewEnd;
         for (const step of uncreated) {
           unsentConflictedSteps.set(step.correlationId, step);
           backgroundDispatchingCids.delete(step.correlationId);
@@ -5657,7 +5670,9 @@ async function runQuickJSDelivery(
 
     // A step whose creation the World answered 409 has no message from this
     // invocation. Before any of the exits below hands the run on, read the
-    // creations once more: a step that exists gets its message now, since
+    // creations once more, from where the view ended when the first of them
+    // was refused (the feed may have passed a creation since, with no pass
+    // after it): a step that exists gets its message now, since
     // the first delivery of a fresh message never sends one for a step
     // already created, and one that still has none is created by the next
     // delivery, which every exit below (or the requeue after them) brings.
@@ -5666,7 +5681,7 @@ async function runQuickJSDelivery(
     if (conflictedAtExit.length > 0) {
       let creations: Map<string, Event>;
       try {
-        creations = await readStepCreations(conflictedAtExit);
+        creations = await readStepCreations(conflictedAtExit, conflictedSince);
       } catch (error) {
         // Unknown whether the steps exist. A handoff continuation is not its
         // message's first delivery, so it re-sends every step that has a
