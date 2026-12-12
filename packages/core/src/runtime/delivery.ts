@@ -25,6 +25,7 @@ import type { Queue } from '@workflow/world';
 import {
   type CreateEventRequest,
   type Event,
+  requiresNewerWorld,
   type resolveQueueNamespace,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_COMPRESSION,
@@ -118,6 +119,10 @@ export interface WorkflowDelivery {
  * as its hint, which the next delivery routes to the right orchestrator. The
  * caller acknowledges its message without writing anything else.
  *
+ * A run whose row is above `SPEC_VERSION_MAX_SUPPORTED` is handed on the
+ * same way when its message carried a lower hint, so routing sees the row's
+ * version and refuses it.
+ *
  * A first delivery (`runInput`) is never handed on: its version is the one
  * `start()` stamped the run with. Nor is a delivery whose run row records no
  * version.
@@ -135,9 +140,14 @@ export async function handOffToRunOrchestrator(params: {
   // orchestrator, so the routing decision stands.
   if (message.runInput || typeof run.specVersion !== 'number') return false;
   const runSpecVersion = run.specVersion;
+  // A run above what this runtime supports goes back through routing with its
+  // own version, which refuses it there (see `orchestratorForSpecVersion`).
+  const unsupported =
+    requiresNewerWorld(runSpecVersion) &&
+    message.runSpecVersion !== runSpecVersion;
   if (
-    runSpecVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR ===
-    singleOrchestrator
+    !unsupported &&
+    runSpecVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR === singleOrchestrator
   ) {
     return false;
   }
