@@ -1902,40 +1902,34 @@ describe('DurableAgent', () => {
   });
 
   describe('callbacks', () => {
-    it('should pass onError callback to streamTextIterator', async () => {
+    it('should report a model stream failure once', async () => {
+      const providerError = new Error('Model stream failed');
       const mockModel = createMockModel();
+      vi.mocked(mockModel.doStream).mockRejectedValue(providerError);
 
       const agent = new DurableAgent({
         model: async () => mockModel,
         tools: {},
       });
 
-      const mockWritable = new WritableStream({
-        write: vi.fn(),
-        close: vi.fn(),
-      });
-
       const { streamTextIterator } = await import('./stream-text-iterator.js');
-      const mockIterator = {
-        next: vi.fn().mockResolvedValueOnce({ done: true, value: [] }),
-      };
-      vi.mocked(streamTextIterator).mockReturnValue(
-        mockIterator as unknown as MockIterator
+      const actual = await vi.importActual<
+        typeof import('./stream-text-iterator.js')
+      >('./stream-text-iterator.js');
+      vi.mocked(streamTextIterator).mockImplementationOnce(
+        actual.streamTextIterator
       );
 
       const onError = vi.fn();
-
-      await agent.stream({
-        messages: [{ role: 'user', content: 'test' }],
-        writable: mockWritable,
-        onError,
-      });
-
-      expect(streamTextIterator).toHaveBeenCalledWith(
-        expect.objectContaining({
+      await expect(
+        agent.stream({
+          messages: [{ role: 'user', content: 'test' }],
+          writable: new WritableStream(),
           onError,
         })
-      );
+      ).rejects.toBe(providerError);
+
+      expect(onError).toHaveBeenCalledExactlyOnceWith({ error: providerError });
     });
 
     it('should convert tool execution error to error-text result instead of failing stream', async () => {
