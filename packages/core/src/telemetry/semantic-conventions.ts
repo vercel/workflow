@@ -1023,8 +1023,8 @@ export const StepDeliveryDecision = SemanticConvention<
 
 /**
  * Why a background step's delivery did not run the body: `step-terminal`,
- * `run-terminal`, `retry-after`, `max-retries` or `max-deliveries`. Absent
- * for `run`.
+ * `run-terminal`, `retry-after`, `throttled` (the step-tail read was refused
+ * for load), `max-retries` or `max-deliveries`. Absent for `run`.
  */
 export const StepDeliveryReason = SemanticConvention<string>(
   'step.delivery.reason'
@@ -1033,7 +1033,8 @@ export const StepDeliveryReason = SemanticConvention<string>(
 /**
  * What a background step's delivery read to decide: `none` (a plain first
  * delivery), `step_tail` (the step's latest event, which showed a retry not
- * yet due) or `full_log` (the run's whole log).
+ * yet due, or whose read was refused for load) or `full_log` (the run's
+ * whole log).
  */
 export const StepDeliveryLogRead = SemanticConvention<
   'none' | 'step_tail' | 'full_log'
