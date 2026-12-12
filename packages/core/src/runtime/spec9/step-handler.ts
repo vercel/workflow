@@ -396,10 +396,11 @@ async function readPendingRetry(
     return pendingRetryDecision(page.data[0], Date.now());
   } catch (error) {
     if (ThrottleError.is(error)) {
-      const timeoutSeconds = Math.max(
-        1,
-        typeof error.retryAfter === 'number' ? Math.ceil(error.retryAfter) : 1
-      );
+      const retryAfter = error.retryAfter;
+      const timeoutSeconds =
+        typeof retryAfter === 'number' && Number.isFinite(retryAfter)
+          ? Math.max(1, Math.ceil(retryAfter))
+          : 1;
       runtimeLogger.info('Pending-retry read throttled; deferring delivery', {
         workflowRunId: runId,
         stepId: payload.stepId,

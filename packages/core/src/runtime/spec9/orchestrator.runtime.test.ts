@@ -1005,6 +1005,15 @@ describe.each([
       expect(eventsOf(world, 'step_started')).toHaveLength(1);
     });
 
+    it('defers by a second when the World gives no usable retryAfter', async () => {
+      const { world, redelivery } = await retryingStep(
+        () => new ThrottleError('slow down', { retryAfter: Number.NaN })
+      );
+      const fullReads = world.listCalls.length;
+      expect(await world.deliver(redelivery)).toEqual({ timeoutSeconds: 1 });
+      expect(world.listCalls.length).toBe(fullReads);
+    });
+
     it('still reads the full log when the tail read fails otherwise', async () => {
       const { world, redelivery } = await retryingStep(
         () => new Error('socket hang up')
