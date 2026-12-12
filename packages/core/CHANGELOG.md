@@ -1,5 +1,30 @@
 # @workflow/core
 
+## 5.10.2
+
+### Patch Changes
+
+- [#5760](https://github.com/vercel/workflow/pull/5760) [`fa040d4`](https://github.com/vercel/workflow/commit/fa040d4973604cb3db3ca60b8ad3d9238e29668d) Thanks [@div-cowboy](https://github.com/div-cowboy)! - Reuse a "no listening port" answer for 5 seconds, so a process without a detectable port no longer queries the OS (`lsof`, `netstat` or `/proc`) on every workflow replay and step.
+
+- [#6064](https://github.com/vercel/workflow/pull/6064) [`b3443bb`](https://github.com/vercel/workflow/commit/b3443bbd38a2c7de5b40baded0a4361e6a7a1097) Thanks [@pranaygp](https://github.com/pranaygp)! - Serialize native `Response` objects (such as what `fetch()` returns) when the host replaces `globalThis.Response` with a subclass. Nitro 3.0.261211-rc installs srvx's `FastResponse` this way, so steps returning a fetched `Response` failed with "Failed to serialize step return value".
+
+- [#6049](https://github.com/vercel/workflow/pull/6049) [`cf2c22a`](https://github.com/vercel/workflow/commit/cf2c22a85430e1abf55a9fa59653a1e0a5a4e8dc) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Improve QuickJS event replay performance
+
+- [#6046](https://github.com/vercel/workflow/pull/6046) [`c37f9e8`](https://github.com/vercel/workflow/commit/c37f9e881f3482ba03f34814eb25f459132c31c9) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Acknowledge duplicate QuickJS orchestrator wakes without replaying the event log
+
+- [#6051](https://github.com/vercel/workflow/pull/6051) [`aaf9621`](https://github.com/vercel/workflow/commit/aaf9621999bc515d2ea7cd6c54f681b4eb4c50d2) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Improve QuickJS fan-out latency by starting inline steps before background step creations finish
+
+- [#6047](https://github.com/vercel/workflow/pull/6047) [`6b05783`](https://github.com/vercel/workflow/commit/6b05783baac9c801752546cd26ece45f87fb95e0) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Reduce per-turn overhead and encryption key lookups in the QuickJS workflow runtime
+
+- [#6052](https://github.com/vercel/workflow/pull/6052) [`9a9209e`](https://github.com/vercel/workflow/commit/9a9209e28f6a08e3105c0462ab307dcec9200eeb) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add an in-process QuickJS snapshot cache for faster warm resumes
+
+- [#6048](https://github.com/vercel/workflow/pull/6048) [`cac567e`](https://github.com/vercel/workflow/commit/cac567e825e3699b6d0d85344dd1f2cd21c19e83) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add QuickJS startup phase spans, tag `workflow.vm: 'node'` on `node:vm` spans, and emit step and hook-resume latency telemetry on spec 9 QuickJS runs
+- Updated dependencies [[`fdc6b9b`](https://github.com/vercel/workflow/commit/fdc6b9b662e3d4aba11d2cac192c33c51c2adc11), [`fdc6b9b`](https://github.com/vercel/workflow/commit/fdc6b9b662e3d4aba11d2cac192c33c51c2adc11), [`fdc6b9b`](https://github.com/vercel/workflow/commit/fdc6b9b662e3d4aba11d2cac192c33c51c2adc11), [`4b4a3d3`](https://github.com/vercel/workflow/commit/4b4a3d3f5e6774638f9a052e2a2c58d07fa9edbc), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2), [`d094697`](https://github.com/vercel/workflow/commit/d0946976aac59d71afb5c42188e22baaf3782987), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2)]:
+  - @workflow/world-local@5.7.0
+  - @workflow/world-vercel@5.10.2
+  - @workflow/world@5.5.0
+  - @workflow/errors@5.2.6
+
 ## 5.10.1
 
 ### Patch Changes

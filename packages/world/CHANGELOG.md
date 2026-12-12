@@ -1,5 +1,25 @@
 # @workflow/world
 
+## 5.5.0
+
+### Minor Changes
+
+- [#6055](https://github.com/vercel/workflow/pull/6055) [`fdc6b9b`](https://github.com/vercel/workflow/commit/fdc6b9b662e3d4aba11d2cac192c33c51c2adc11) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Add run usage at `world.analytics.usage` and deprecate `experimental_usage`.
+
+### Patch Changes
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Run usage uses the pricing page's names (Workflow Events, Workflow Storage Writes, Workflow Storage Retention) and shows a step's Storage Writes on its row when the backend reports them.
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Run usage tells a usage read the backend couldn't do this time (`usage: null`, `USAGE_READ_FAILED`, "Couldn't load usage for this run right now. Try again.") apart from a backend without usage support.
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Run usage says `months` for a storage retention other than 1 (`2 months storage retention`).
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Run usage rounds the storage retention to two decimals (`0.23 month storage retention`, not `0.23333333333333334`).
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Run usage reports an unknown storage size as `dataWritten: null` instead of zero, and accepts optional per-step `dataWritten` from analytics.
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Add `asOf` and per-entity `dataWritten` to run usage, the experimental `AnalyticsRunUsageSchema` for usage read from analytics, `formatUsageAsOf`, and the `USAGE_UNAVAILABLE` error code.
+
 ## 5.4.5
 
 ### Patch Changes

@@ -1,5 +1,22 @@
 # @workflow/world-vercel
 
+## 5.10.2
+
+### Patch Changes
+
+- [#6055](https://github.com/vercel/workflow/pull/6055) [`fdc6b9b`](https://github.com/vercel/workflow/commit/fdc6b9b662e3d4aba11d2cac192c33c51c2adc11) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Read experimental run usage from `world.analytics.usage`; `experimental_usage` is a deprecated alias.
+
+- [#6059](https://github.com/vercel/workflow/pull/6059) [`4b4a3d3`](https://github.com/vercel/workflow/commit/4b4a3d3f5e6774638f9a052e2a2c58d07fa9edbc) Thanks [@pranaygp](https://github.com/pranaygp)! - End the wait for an events API response at its deadline even when the request's abort is never delivered, which left a run resuming about 18 minutes late
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Run usage tells a usage read the backend couldn't do this time (`usage: null`, `USAGE_READ_FAILED`, "Couldn't load usage for this run right now. Try again.") apart from a backend without usage support.
+
+- [#5984](https://github.com/vercel/workflow/pull/5984) [`d094697`](https://github.com/vercel/workflow/commit/d0946976aac59d71afb5c42188e22baaf3782987) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fail a step without retries when a stream write is rejected because the stream takes no more chunks
+
+- [#5689](https://github.com/vercel/workflow/pull/5689) [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Add experimental `experimental_usage.getRun` behind `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`, built from the analytics run endpoint with `include=usage`.
+- Updated dependencies [[`fdc6b9b`](https://github.com/vercel/workflow/commit/fdc6b9b662e3d4aba11d2cac192c33c51c2adc11), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2)]:
+  - @workflow/world@5.5.0
+  - @workflow/errors@5.2.6
+
 ## 5.10.1
 
 No changes in this release.
