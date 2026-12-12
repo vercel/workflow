@@ -40,6 +40,7 @@ export const WorldCapabilitiesSchema = z
     hookForceClaim: flag,
     deploymentAffinity: flag,
     dynamicWorkflowCode: flag,
+    runAttributeFilter: flag,
   })
   .optional()
   .catch(undefined);

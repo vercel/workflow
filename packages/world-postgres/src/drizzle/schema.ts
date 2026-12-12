@@ -221,6 +221,8 @@ export const runs = schema.table(
     index('workflow_runs_data_retention_idx')
       .on(tb.completedAt)
       .where(sql`${tb.completedAt} IS NOT NULL AND ${tb.expiredAt} IS NULL`),
+    // `runs.list({ attributes })` matches (migration 0037) with `attributes @> ...`.
+    index().using('gin', tb.attributes.op('jsonb_path_ops')),
   ]
 );
 

@@ -198,6 +198,7 @@ const result = await world.runs.list({ // [!code highlight]
 |-----------|------|-------------|
 | `params.workflowName` | `string` | Only return runs of this workflow |
 | `params.status` | `WorkflowRunStatus \| WorkflowRunStatus[]` | Only return runs in this status. Pass an array to match any of the listed statuses; an empty array matches no runs. `@workflow/world-vercel` accepts a single status only and throws `WorkflowWorldError` (`INVALID_ARGUMENT`) for an array |
+| `params.attributes` | `Record<string, string>` | Only return runs whose attributes hold every listed key with exactly the listed value. `{}` is no filter. Requires `capabilities.runAttributeFilter`; see [Finding runs by attribute](#finding-runs-by-attribute) |
 | `params.pagination.cursor` | `string` | Cursor for the next page |
 | `params.pagination.sortOrder` | `"asc" \| "desc"` | Run creation order. Default: `"desc"` (newest first) |
 | `params.resolveData` | `'all' \| 'none'` | Whether to include input/output data |
@@ -231,6 +232,27 @@ const finished = await world.runs.list({
   it; the Vercel World's `/v2/runs` endpoint takes a single status today and
   throws a `WorkflowWorldError` (`INVALID_ARGUMENT`) when given an array, rather
   than silently filtering on something else.
+</Callout>
+
+#### Finding runs by attribute
+
+`attributes` lists the runs carrying every listed key with exactly the listed value, combined with `workflowName`, `status` and pagination. Use it to look up a run by a business key you set with [`setAttributes`](/docs/api-reference/workflow/set-attributes) or `start(..., { attributes })`:
+
+```typescript lineNumbers
+const { data } = await world.runs.list({
+  attributes: { orderId: "7" }, // [!code highlight]
+  resolveData: "none",
+});
+const alreadyStarted = data.length > 0;
+```
+
+The result only includes runs the World still stores. A run removed by retention or cleanup is not found, whatever attributes it had.
+
+<Callout type="warn">
+  Support is per World. The Local and Postgres Worlds declare
+  `capabilities.runAttributeFilter`. Worlds without it, including the Vercel
+  World, throw a `WorkflowWorldError` (`INVALID_ARGUMENT`, `field: 'attributes'`)
+  for a non-empty filter rather than listing runs that do not match.
 </Callout>
 
 <Callout type="warn">

@@ -1018,6 +1018,20 @@ export interface WorldCapabilities {
    * otherwise it is always sent inline.
    */
   dynamicWorkflowCode?: boolean;
+
+  /**
+   * `runs.list` applies `attributes`: it returns only runs whose attributes
+   * hold every listed key with exactly the listed value, combined with the
+   * other filters and paged over the matching runs only (see
+   * `ListWorkflowRunsParams.attributes`). The filter follows every attribute
+   * write, including `attr_set` and `runs.experimentalSetAttributes`.
+   *
+   * A World that leaves this unset must refuse a non-empty filter with a
+   * `WorkflowWorldError` (`code: 'INVALID_ARGUMENT'`, `field: 'attributes'`)
+   * and never ignore it. `test-support/run-attribute-filter-conformance.ts`
+   * checks both.
+   */
+  runAttributeFilter?: boolean;
 }
 
 /**

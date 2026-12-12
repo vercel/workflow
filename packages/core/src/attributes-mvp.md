@@ -28,7 +28,7 @@ Calling `experimental_setAttributes` from a step body was intentionally not supp
 
 - Reading attributes from inside a workflow or step (`getAttribute` / `getAttributes`)
 - `start(workflow, input, { attributes })` (initial attributes at run creation)
-- Filtering runs by attribute value (`runs.list({ attributes: { ... } })`)
+- Filtering runs by attribute value (`runs.list({ attributes: { ... } })`). Since added behind `WorldCapabilities.runAttributeFilter`: world-local keeps a `run_attributes (run_id, key, value)` table in step with the run row, world-postgres matches `attributes @> $1::jsonb` on a `jsonb_path_ops` GIN index, and world-vercel refuses the filter until `/v2/runs` supports it.
 - Enumerating attribute keys or values (`listAttributeKeys`, `listAttributeValues`)
 - Writer attribution / event-log history of attribute changes
 - Any non-string value type
