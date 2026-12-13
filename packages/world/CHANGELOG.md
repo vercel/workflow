@@ -1,5 +1,24 @@
 # @workflow/world
 
+## 5.4.5
+
+### Patch Changes
+
+- [#5785](https://github.com/vercel/workflow/pull/5785) [`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add new performance opt-in feature: `allowSpeculativeDecisions` option on `start()`. Can also be enabled for the whole deployment using `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`. This option lets a run start steps ahead of its event writes beside awaited hooks, background steps and sleeps.
+
+## 5.4.4
+
+### Patch Changes
+
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/utils@5.2.1
+
+## 5.4.3
+
+### Patch Changes
+
+- [#5844](https://github.com/vercel/workflow/pull/5844) [`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix a failed step running a second time on Vercel when its `step_failed` was written in a batch with other events.
+
 ## 5.4.2
 
 ### Patch Changes

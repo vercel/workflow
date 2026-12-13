@@ -64,6 +64,11 @@ The builder system uses:
 2. **SWC** for transforming workflow directives (`"use workflow"`, `"use step"`)
 3. **Enhanced resolve** for TypeScript path mapping
 
+When a transitive dependency imports a Node.js built-in that survives tree-shaking,
+the workflow builder can bundle a stand-in and warn which file imported it.
+Dependencies can declare subclasses of built-ins such as `EventEmitter` at load
+time. Calling or constructing the stand-in throws in the workflow sandbox.
+
 ## License
 
 MIT

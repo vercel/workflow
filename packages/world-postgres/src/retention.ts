@@ -226,7 +226,7 @@ const PURGE_MAX_ATTEMPTS = 3;
 /** `deadlock_detected` and `serialization_failure`. */
 const TRANSIENT_LOCK_FAILURES = new Set(['40P01', '40001']);
 
-function isTransientLockFailure(err: unknown): boolean {
+export function isTransientLockFailure(err: unknown): boolean {
   const code =
     (err as { code?: unknown })?.code ??
     (err as { cause?: { code?: unknown } })?.cause?.code;

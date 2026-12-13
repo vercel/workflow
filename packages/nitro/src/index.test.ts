@@ -1,7 +1,7 @@
 import { WORKFLOW_QUEUE_TRIGGER } from '@workflow/builders';
 import { describe, expect, it, vi } from 'vitest';
 import { LocalBuilder, VercelBuilder } from './builders.js';
-import nitroModule from './index.js';
+import nitroModule, { WITH_FORWARDED_PROTO_SOURCE } from './index.js';
 import { workflow as viteWorkflow } from './vite.js';
 
 type StubOptions = {
@@ -98,6 +98,76 @@ describe('@workflow/nitro virtual handlers', () => {
       'import "/tmp/.nitro/workflow/webhook.mjs";'
     );
     expect(webhookSource).not.toContain('fromWebHandler');
+  });
+
+  it('restores the forwarded https scheme in the webhook handler on Nitro v3 Vercel deploys only', async () => {
+    const vercel = createNitroStub({ routing: true, preset: 'vercel' });
+    await nitroModule.setup(vercel);
+    expect(vercel.options.virtual['#workflow/webhook.mjs']).toContain(
+      'POST(withForwardedProto(req))'
+    );
+    // The flow route is reached by the queue, not by webhook senders.
+    expect(vercel.options.virtual['#workflow/workflows.mjs']).not.toContain(
+      'withForwardedProto'
+    );
+
+    const local = createNitroStub({ routing: true });
+    await nitroModule.setup(local);
+    expect(local.options.virtual['#workflow/webhook.mjs']).not.toContain(
+      'withForwardedProto'
+    );
+  });
+
+  describe('withForwardedProto', () => {
+    const withForwardedProto = new Function(
+      `${WITH_FORWARDED_PROTO_SOURCE}; return withForwardedProto;`
+    )() as (req: any) => any;
+
+    // Shaped like srvx's NodeRequest: `url` reads through a `_url` accessor.
+    class SrvxLikeRequest {
+      #url: URL;
+      headers: Headers;
+      constructor(url: string, headers: Record<string, string>) {
+        this.#url = new URL(url);
+        this.headers = new Headers(headers);
+      }
+      get _url() {
+        return this.#url;
+      }
+      set _url(url: URL) {
+        this.#url = url;
+      }
+      get url() {
+        return this._url.href;
+      }
+    }
+
+    it('rewrites an http:// srvx request URL when Vercel forwarded https', () => {
+      const req = new SrvxLikeRequest(
+        'http://app.vercel.app/.well-known/workflow/v1/webhook/abc?x=1',
+        { 'x-forwarded-proto': 'https' }
+      );
+      expect(withForwardedProto(req)).toBe(req);
+      expect(req.url).toBe(
+        'https://app.vercel.app/.well-known/workflow/v1/webhook/abc?x=1'
+      );
+    });
+
+    it('leaves the request alone without a forwarded https scheme', () => {
+      const req = new SrvxLikeRequest('http://localhost:3000/hook', {
+        'x-forwarded-proto': 'http',
+      });
+      withForwardedProto(req);
+      expect(req.url).toBe('http://localhost:3000/hook');
+    });
+
+    it('returns a native Request unchanged', () => {
+      const req = new Request('http://app.vercel.app/hook', {
+        headers: { 'x-forwarded-proto': 'https' },
+      });
+      expect(withForwardedProto(req)).toBe(req);
+      expect(req.url).toBe('http://app.vercel.app/hook');
+    });
   });
 
   it('preserves the side-effect import alongside POST so step registrations are not tree-shaken', async () => {

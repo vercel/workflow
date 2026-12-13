@@ -64,6 +64,8 @@ The `executionContext` field on workflow runs is a flexible JSONB/CBOR object th
 
 [[packages/core/src/serialization-format.ts|`packages/core/src/serialization-format.ts`]] contains [[packages/core/src/serialization-format.ts#hydrateResourceIO|`hydrateResourceIO`]] which strips certain fields (like `executionContext`) before UI display. If you need to display data from stripped fields, extract it before the stripping occurs.
 
+In the standalone web app, [[packages/web/app/lib/client/hooks/use-resource-data.ts#fetchSpanDetailResource|span details]] read eligible finished steps by the creation and terminal event IDs already in the trace. Older specs, retries, expired data, incomplete traces, and unavailable event payloads use the normal step lookup. Both paths use the same run hydrator for encrypted and by-reference data.
+
 ### World packages must not hold mutable module state
 
 `@workflow/world-local` and `@workflow/world-vercel` are bundled into the host
@@ -105,6 +107,43 @@ impossible: `next`, `builders` and `sveltekit` (build-time code), `cli` (its own
 process), `web` and `web-shared` (the observability UI), `vitest` (the test
 runner's process), and private packages such as `world-sim`.
 
+### One @workflow/core release per deployment
+
+A deployment must bundle one release of `@workflow/core`: a run written by one release and replayed by another can fail with `CORRUPTED_EVENT_LOG`.
+
+Every function in a deployment shares its runs, so the copy that calls `start()` and the copies that replay the run in the flow and step routes must agree on step IDs, event shapes and the default spec version. Two releases end up side by side when a dependency pins its own `workflow` (installed as a nested copy) or when a package that vendors core into its `dist`, such as eve, is installed at more than one version.
+
+Each release carries a copy marker, the literal `__WORKFLOW_CORE_COPY__@<version>__`, written into `src/version.ts` by [[packages/core/scripts/write-version.mjs]]. [[packages/core/src/runtime/core-copy.ts#registerWorkflowCoreCopy]] registers it on `globalThis` at module load, which keeps the literal in every bundle that includes the runtime (bundlers rename bindings but keep string literals) and logs once when one process loads two releases. [[packages/core/src/copy-marker.ts#findWorkflowCoreCopyVersions]] (exported as `@workflow/core/copy-marker`) reads markers back out of build output.
+
+[[packages/builders/src/base-builder.ts#BaseBuilder#checkWorkflowCoreCopies]] runs after every bundle a builder writes and fails the build once the bundles hold more than one version. [[packages/builders/src/workflow-core-copies.ts#WorkflowCoreCopyTracker]] combines two sources: the `@workflow/core` `package.json` nearest to each metafile input, which also sees releases older than the marker, and markers in the written output, which also see copies vendored without a `package.json`. Watch builds only warn, and [[packages/builders/src/workflow-core-copies.ts#ALLOW_MIXED_WORKFLOW_CORE_VERSIONS_ENV]] downgrades the error to a warning.
+
+The check covers the bundles a workflow builder writes itself. Output another bundler finishes, such as a Next.js app route that calls `start()`, is outside it; tooling that sees the whole deployment output can scan it for markers with the same helper.
+
+### Step registrations under "sideEffects": false
+
+The flow route imports its step registrations module only for the registrations it runs, so every bundler in the chain must treat it as side-effectful even when the app's `package.json` says `"sideEffects": false`.
+
+The generated module and the user's step files sit under the app's `package.json`, and bundlers drop modules nothing reads from when it declares `"sideEffects": false`. Each framework path opts out:
+
+- Next.js (webpack and Turbopack) consumes the source registrations file from [[packages/builders/src/base-builder.ts#BaseBuilder#createStepSourceRegistrationFile]] directly. It imports every step and serde-only file as a namespace that the `__steps_registered` sentinel export references, because a bare `import "./file"` of such a module is dropped.
+- Vite and Rollup integrations (SvelteKit among them) get `moduleSideEffects: true` for every generated `.well-known/workflow/` file from [[packages/rollup/src/index.ts#workflowTransformPlugin]]'s transform hook, which takes precedence over `package.json`.
+
+[[packages/core/e2e/side-effects-false-build.test.ts]] builds minimal Next.js (both bundlers) and SvelteKit apps with a root `"sideEffects": false` and checks the flow route registers their step.
+
+### World analytics read namespace
+
+`World.analytics` is an optional, metadata-only read API for the CLI and the web UI; the Vercel and Local Worlds implement it, and run usage lives under it as `analytics.usage`.
+
+The contract is [[packages/world/src/analytics.ts#Analytics]]. [[packages/world-vercel/src/analytics.ts#createAnalytics]] serves it from the observability backend and adds `usage` only with `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`. [[packages/world-local/src/storage/analytics-storage.ts#createAnalyticsStorage]] serves it from the data directory's SQLite database: rows are projected with `json_extract`, so payloads and hook tokens are never decoded, and hooks and waits are rebuilt from the run's `hook_*` and `wait_*` events because their tables drop rows when a hook is disposed or its run ends. A page of hooks reads only its own creation events through the partial index `events_hook_creations` ([[packages/world-local/src/storage/analytics-storage.ts#HOOK_CREATIONS_INDEX]]), created on first use outside the migrations so `user_version` is unchanged, then each hook's newest delivery or disposal; without the index (it can't be created) it lists only the run's live hooks, from the `hooks` table, rather than scan the run's history. Each hook is one row, its first creation, even where a retried conflicting create wrote several. Its tag scoping follows storage: `runs.get` and `usage.getRun` see only the World's tag and untagged runs, `runs.list` and the run-scoped listings read every tag. It has no plan window, so it never returns `pageInfo` or `observability-upgrade-required`.
+
+`@workflow/world-postgres`, `@workflow/world-cloudflare`, `@workflow/world-sim` and `@workflow/world-testing` have no `analytics`, so the CLI ([[packages/cli/src/lib/inspect/output.ts#listRuns]], [[packages/cli/src/lib/bulk-cancel.ts#performBulkCancel]], [[packages/cli/src/lib/inspect/workflow-name.ts#resolveWorkflowNameFilter]]) and the web server actions keep their storage fallbacks. Removing them would need `analytics` to become a required World member, which breaks third-party Worlds.
+
+### Postgres World encryption keys
+
+`@workflow/world-postgres` implements `getEncryptionKeyForRun()` from a root key list or a user callback, chosen once in [[packages/world-postgres/src/index.ts#resolveEncryptionKeyFunction|`resolveEncryptionKeyFunction`]].
+
+The list comes from the `encryptionKeys` option or the `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` JSON. [[packages/world-postgres/src/index.ts#withEnvDefaults|`withEnvDefaults`]] gives every option a caller leaves out its `WORKFLOW_POSTGRES_*` variable, so a module passing only a callback keeps the deployment's job prefix and deployment ID. [[packages/world-postgres/src/encryption.ts#createKeyListResolver|`createKeyListResolver`]] picks the newest entry whose `from` is at or before the ULID time in the run ID and derives the run key with HKDF-SHA256 (zero salt, `workflow-postgres|<runId>` info). That derivation matches the World module the docs described before the option existed, so changing it makes stored runs unreadable. A malformed list, or a callback combined with keys, throws from `createWorld()` before a connection opens. Without either, the World has no `getEncryptionKeyForRun` and stores payloads unencrypted.
+
 ### Trace context propagation (world-vercel HTTP requests)
 
 Every outgoing HTTP request from `@workflow/world-vercel` to the backend (or the queue) MUST explicitly inject W3C trace context so the server can parent its spans to the caller and traces stay correlated end to end.
@@ -121,6 +160,16 @@ The self-hosted UI authenticates every request in [[packages/web/auth.js|`auth.j
 
 Both entry points, the standalone server ([[packages/web/server.js#startServer|`startServer`]]) and the embedded handler ([[packages/web/handler.js#createWorkflowWebHandler|`createWorkflowWebHandler`]]), build it with [[packages/web/auth.js#createAuth|`createAuth`]], which throws for an invalid configuration so the server never starts with less protection than configured. Without `WORKFLOW_WEB_AUTH` it serves loopback clients only, by socket address (srvx's `request.ip`) and `Host`; `jwt` verifies a token per request, `oidc` runs an authorization code login with PKCE and seals the session in an encrypted cookie.
 
-The decision travels to the React Router app as `auth` in the load context ([[packages/web/server/app.ts#createFetchHandler|`createFetchHandler`]]'s second argument). The RPC route refuses the methods in [[packages/web/app/lib/rpc-access.ts#WRITE_RPC_METHODS|`WRITE_RPC_METHODS`]] to read access. The route accepts only a string that is an own key of its handler map ([[packages/web/app/lib/rpc-access.ts#isRpcMethod|`isRpcMethod`]]), so the check and the dispatch see the same name, and strips every `token` property from responses to read access ([[packages/web/app/lib/rpc-access.ts#redactForAccess|`redactForAccess`]]): hooks and `hook_created` event data carry the token, which resumes the hook. A new RPC method that changes a run or a hook, or hands out such a capability, belongs in that set. The UI does not hide its buttons for read access; the server's `403` is the enforcement.
+The decision travels to the React Router app as `auth` in the load context ([[packages/web/server/app.ts#createFetchHandler|`createFetchHandler`]]'s second argument). The RPC route refuses the methods in [[packages/web/app/lib/rpc-access.ts#WRITE_RPC_METHODS|`WRITE_RPC_METHODS`]] to read access. The route accepts only a string that is an own key of its handler map ([[packages/web/app/lib/rpc-access.ts#isRpcMethod|`isRpcMethod`]]), so the check and the dispatch see the same name, and strips every `token` property from responses to read access ([[packages/web/app/lib/rpc-access.ts#redactForAccess|`redactForAccess`]]): hooks and `hook_created` event data carry the token, which resumes the hook. It also withholds `hook_received` payloads from read access: a webhook delivery's payload is the serialized `Request`, whose URL carries the token (as the `/.well-known/workflow/v1/webhook/{token}` path segment or a query parameter on a custom route) inside opaque, often encrypted bytes the server cannot scrub. The event log keeps the full request; only the read-access response drops it. A new RPC method that changes a run or a hook, or hands out such a capability, belongs in that set. The UI does not hide its buttons for read access; the server's `403` is the enforcement.
 
 An embedding application can hand the dashboard its own World (`createWorkflowWebHandler({ world })`). [[packages/web/handler.js|`handler.js`]] registers it under `Symbol.for('@workflow/web//world')`, and the server build's data access reads it before building a World from env vars; the server build keeps that access in module scope, so a process has one provided World.
+
+For the Vercel backend, [[packages/web/app/server/workflow-server-actions.server.ts#getWorldFromEnv|`getWorldFromEnv`]] applies caller-supplied `worldEnv` project, team, and environment overrides only when the caller also supplies `WORKFLOW_VERCEL_AUTH_TOKEN`; otherwise `worldEnv` is ignored and the server's environment configuration is used exclusively.
+
+### Run usage UI
+
+The run Usage UI is presentational code in `@workflow/web-shared`, so the local UI and the Vercel dashboard can render the same views; each host keeps its own data, routes and errors.
+
+[[packages/web-shared/src/components/run-usage.tsx#RunUsageHeaderStats|`RunUsageHeaderStats`]], [[packages/web-shared/src/components/run-usage.tsx#RunUsagePage|`RunUsagePage`]] and [[packages/web-shared/src/components/run-usage.tsx#RunUsagePageSkeleton|`RunUsagePageSkeleton`]] take a `RunUsage` as props, the hrefs to link to, the host's check for its own `USAGE_READ_FAILED` error, and optionally the host's router link and skeleton. They fetch nothing.
+
+`packages/web` keeps the read ([[packages/web/app/lib/client/hooks/use-run-usage.ts#useRunUsage|`useRunUsage`]]), the `/run/:runId/usage` route and the server action, and binds the shared components to its router in [[packages/web/app/components/run-usage.tsx|`run-usage.tsx`]]. No existing shared component renders usage, so a host shows it only where it renders these components.

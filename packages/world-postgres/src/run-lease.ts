@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { markUnsent } from './transport-errors.js';
 
 /**
  * Per-run delivery leases: what serializes a spec 9 run's orchestrator
@@ -94,11 +95,18 @@ export interface RunLeases {
   ): Promise<ClaimResult>;
   /**
    * The wake left on the owner's lease, cleared from the row, or `undefined`
-   * when there is none (or `jobId` no longer owns the lease). An executor
-   * wake is not taken: an ordinary delivery's re-run does not drive the
-   * invocation mailbox, so it stays for release to re-add.
+   * when there is none (or `jobId` no longer owns the lease, or when
+   * `workerId` is given and `jobId` is no longer locked by that worker). An
+   * executor wake is not taken: an ordinary delivery's re-run does not drive
+   * the invocation mailbox, so it stays for release to re-add. A failure to
+   * connect is thrown marked as unsent (`markUnsent`): the wake is still on
+   * the row.
    */
-  takeWake(runId: string, jobId: string): Promise<LeftJob | undefined>;
+  takeWake(
+    runId: string,
+    jobId: string,
+    workerId?: string
+  ): Promise<LeftJob | undefined>;
   /**
    * Add a handoff's continuation job and hand it the lease `jobId` owns, in
    * one transaction. The continuation is not visible to any worker before it
@@ -106,15 +114,24 @@ export interface RunLeases {
    * still held, leave its message on the row and complete, and the lease
    * would pass to a job that no longer exists, leaving the run nothing to
    * run. Returns whether the lease was handed over (`false` when `jobId` no
-   * longer owns it; the continuation is added either way).
+   * longer owns it, or when `workerId` is given and `jobId` is no longer
+   * locked by that worker; the continuation is added either way). The
+   * `workerId` fence keeps a delivery whose job was swept and redelivered
+   * under the same job id from handing its successor's lease away.
    */
   handoff(
     runId: string,
     jobId: string,
-    continuation: ContinuationJob
+    continuation: ContinuationJob,
+    workerId?: string
   ): Promise<boolean>;
-  /** Release the lease, re-adding as jobs what was left on it. */
-  release(runId: string, jobId: string): Promise<void>;
+  /**
+   * Release the lease, re-adding as jobs what was left on it. When `workerId`
+   * is given, the release is fenced on `jobId` still being locked by
+   * `workerId`, so a late release after the job was swept and redelivered
+   * cannot delete the redelivery's reclaimed lease.
+   */
+  release(runId: string, jobId: string, workerId?: string): Promise<void>;
   /**
    * Recover the leases whose owner can no longer run (its job is gone, or
    * used its last attempt and is not locked), of every deployment sharing
@@ -185,25 +202,49 @@ WHERE leases.run_id = $1 AND leases.owner_job_id <> $2::bigint
   AND jsonb_array_length(leases.deferred) >= $3::int
   AND ${liveOwner(graphileSchema, 'leases')}`;
 
-const takeWakeSql = `WITH old AS (
-  SELECT run_id, wake FROM ${LEASES_TABLE}
-  WHERE run_id = $1 AND owner_job_id = $2::bigint AND wake IS NOT NULL
-    AND NOT coalesce((wake->>'executor')::boolean, false)
-  FOR UPDATE
+/**
+ * Fence an owner-side lease operation on `owner_job_id` still being locked by
+ * `workerParam` (when provided). A redelivery after a stale-lock sweep reuses
+ * the same Graphile job id (`owner_job_id`) with a new `locked_by`, so
+ * matching only `owner_job_id` would let a partitioned or retrying predecessor
+ * take a wake from or delete its successor's active lease.
+ */
+const heldByWorker = (
+  graphileSchema: string,
+  leases: string,
+  workerParam: string
+) => `(${workerParam}::text IS NULL OR EXISTS (
+  SELECT 1 FROM ${graphileSchema}._private_jobs AS owner_job
+  WHERE owner_job.id = ${leases}.owner_job_id
+    AND owner_job.locked_by = ${workerParam}::text
+))`;
+
+const takeWakeSql = (graphileSchema: string) => `WITH old AS (
+  SELECT leases.run_id, leases.wake FROM ${LEASES_TABLE} AS leases
+  WHERE leases.run_id = $1 AND leases.owner_job_id = $2::bigint AND leases.wake IS NOT NULL
+    AND NOT coalesce((leases.wake->>'executor')::boolean, false)
+    AND ${heldByWorker(graphileSchema, 'leases', '$3')}
+  FOR UPDATE OF leases
 )
 UPDATE ${LEASES_TABLE} AS leases SET wake = NULL, wake_resume = false
 FROM old WHERE leases.run_id = old.run_id
 RETURNING old.wake`;
 
-const transferSql = `UPDATE ${LEASES_TABLE}
+const transferSql = (
+  graphileSchema: string
+) => `UPDATE ${LEASES_TABLE} AS leases
 SET owner_job_id = $3::bigint, claimed_at = now()
-WHERE run_id = $1 AND owner_job_id = $2::bigint
+WHERE leases.run_id = $1 AND leases.owner_job_id = $2::bigint
+  AND ${heldByWorker(graphileSchema, 'leases', '$4')}
 RETURNING 1`;
 
 // The common release: nothing was left on the lease, so one statement does.
-const releaseEmptySql = `DELETE FROM ${LEASES_TABLE}
-WHERE run_id = $1 AND owner_job_id = $2::bigint
-  AND wake IS NULL AND deferred = '[]'::jsonb
+const releaseEmptySql = (
+  graphileSchema: string
+) => `DELETE FROM ${LEASES_TABLE} AS leases
+WHERE leases.run_id = $1 AND leases.owner_job_id = $2::bigint
+  AND leases.wake IS NULL AND leases.deferred = '[]'::jsonb
+  AND ${heldByWorker(graphileSchema, 'leases', '$3')}
 RETURNING 1`;
 
 // Recovering orphaned leases takes two statements in one transaction. The
@@ -243,8 +284,11 @@ const recoverOrphansSql = (graphileSchema: string) => `WITH removed AS (
 SELECT (SELECT count(*)::int FROM removed) AS leases,
   (SELECT count(*)::int FROM added) AS jobs`;
 
-const releaseSql = `DELETE FROM ${LEASES_TABLE}
-WHERE run_id = $1 AND owner_job_id = $2::bigint
+const releaseSql = (
+  graphileSchema: string
+) => `DELETE FROM ${LEASES_TABLE} AS leases
+WHERE leases.run_id = $1 AND leases.owner_job_id = $2::bigint
+  AND ${heldByWorker(graphileSchema, 'leases', '$3')}
 RETURNING wake, deferred`;
 
 const addContinuationSql = (graphileSchema: string) =>
@@ -276,6 +320,10 @@ export function createRunLeases(
   const claimQuery = claimSql(graphileSchema);
   const leaveQuery = leaveSql(graphileSchema);
   const fullQuery = fullSql(graphileSchema);
+  const takeWakeQuery = takeWakeSql(graphileSchema);
+  const transferQuery = transferSql(graphileSchema);
+  const releaseEmptyQuery = releaseEmptySql(graphileSchema);
+  const releaseQuery = releaseSql(graphileSchema);
   const addJobQuery = addJobSql(graphileSchema);
   const addContinuationQuery = addContinuationSql(graphileSchema);
   const lockOrphansQuery = lockOrphansSql(graphileSchema);
@@ -325,14 +373,25 @@ export function createRunLeases(
       // the lease existed. The in-band fence keeps an overlap safe.
       return { owner: undefined };
     },
-    async takeWake(runId, jobId) {
-      const { rows } = await pool.query<{ wake: LeftJob }>(takeWakeSql, [
-        runId,
-        jobId,
-      ]);
-      return rows[0]?.wake;
+    async takeWake(runId, jobId, workerId) {
+      // Connects apart from the statement, so a failure to connect (nothing
+      // sent) is told apart from one on an open connection, which may follow
+      // a statement that cleared the wake (`isUncommittedConnectionLoss`).
+      const client = await pool.connect().catch((error: unknown) => {
+        throw markUnsent(error);
+      });
+      try {
+        const { rows } = await client.query<{ wake: LeftJob }>(takeWakeQuery, [
+          runId,
+          jobId,
+          workerId ?? null,
+        ]);
+        return rows[0]?.wake;
+      } finally {
+        client.release();
+      }
     },
-    async handoff(runId, jobId, continuation) {
+    async handoff(runId, jobId, continuation, workerId) {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -348,10 +407,11 @@ export function createRunLeases(
             continuation.jobKeyMode,
           ]
         );
-        const moved = await client.query(transferSql, [
+        const moved = await client.query(transferQuery, [
           runId,
           jobId,
           rows[0]!.id,
+          workerId ?? null,
         ]);
         await client.query('COMMIT');
         return Boolean(moved.rowCount);
@@ -387,8 +447,9 @@ export function createRunLeases(
         client.release();
       }
     },
-    async release(runId, jobId) {
-      const empty = await pool.query(releaseEmptySql, [runId, jobId]);
+    async release(runId, jobId, workerId) {
+      const worker = workerId ?? null;
+      const empty = await pool.query(releaseEmptyQuery, [runId, jobId, worker]);
       if (empty.rowCount) return;
       const client = await pool.connect();
       try {
@@ -396,7 +457,7 @@ export function createRunLeases(
         const { rows } = await client.query<{
           wake: LeftJob | null;
           deferred: LeftJob[];
-        }>(releaseSql, [runId, jobId]);
+        }>(releaseQuery, [runId, jobId, worker]);
         const row = rows[0];
         const left = row
           ? [...row.deferred, ...(row.wake ? [row.wake] : [])]

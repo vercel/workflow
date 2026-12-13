@@ -32,6 +32,8 @@ npx workflow web
 
 `npx workflow inspect run <run_id> --usage` shows where a run's events come from and how much it stores; see [Usage](/docs/observability/usage).
 
+The Local World implements [`world.analytics`](/docs/api-reference/workflow-runtime/world/analytics) from its local database, so `workflow inspect` and the web UI list runs, steps, events, sleeps and attributes through it, and `--attribute`, `--since` and `--until` filter local runs. A listing without `startTime`/`endTime` covers the whole data directory; there is no lookback window, so no request fails with `observability-upgrade-required` and responses carry no `pageInfo`. `attributes.list()` reads each run's current attributes.
+
 Learn more in the [Observability](/docs/observability) documentation.
 
 ## Testing & compatibility

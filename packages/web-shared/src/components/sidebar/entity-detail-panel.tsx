@@ -331,7 +331,10 @@ export function EntityDetailPanel({
       >
         <div className="flex-1 overflow-y-auto px-4 pb-8">
           {hasPendingActions && (
-            <div className="mb-4 flex flex-col gap-2">
+            // The buttons draw their border and focus ring as an outer
+            // box-shadow, which the scroll container clips at its top edge.
+            // The top padding keeps both inside the container.
+            <div className="mb-4 flex flex-col gap-2 pt-1">
               {/* Wake up button for pending sleep calls */}
               {resource === 'sleep' && canWakeUp && (
                 <Button

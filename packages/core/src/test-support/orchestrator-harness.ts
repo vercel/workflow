@@ -25,7 +25,8 @@ export async function setupOrchestratorRun(
   code: string,
   args: unknown[],
   options: ConstructorParameters<typeof AppendOnlyWorld>[0] = {},
-  engine: 'node' | 'quickjs' = 'node'
+  /** The engine stamped on the run; `null` seeds a run that records none. */
+  engine: 'node' | 'quickjs' | null = 'node'
 ) {
   const runId = `wrun_so_${Math.random().toString(36).slice(2)}`;
   const world = new AppendOnlyWorld(options);
@@ -34,7 +35,7 @@ export async function setupOrchestratorRun(
     workflowName: 'workflow',
     deploymentId: 'dpl_test',
     status: 'pending',
-    executionContext: { workflowVm: engine },
+    executionContext: engine ? { workflowVm: engine } : {},
     input: await dehydrateWorkflowArguments(args, runId, undefined, []),
     createdAt: new Date(),
     updatedAt: new Date(),

@@ -5,6 +5,7 @@ import {
   EntityConflictError,
   FatalError,
   RetryableError,
+  StreamError,
 } from '@workflow/errors';
 import { withResolvers } from '@workflow/utils';
 import type {
@@ -43,9 +44,13 @@ import {
 } from '../unserializable-step.js';
 import { setWorld } from '../world.js';
 import {
+  BatchStartReports,
   exceededMaxRetriesMessage,
   executeStep,
+  failStepForExhaustedDeliveries,
   failStepForExhaustedRetries,
+  START_REFUSED_WARNING,
+  START_UNANSWERED_WARNING,
   type StepEventWriter,
 } from './step-executor.js';
 
@@ -236,6 +241,7 @@ describe('executeStep', () => {
     const result = await failStepForExhaustedRetries({
       createEvent,
       workflowRunId: RUN,
+      workflowName: base.workflowName,
       stepId: 'step_a',
       stepName: 'exec_ok',
       attempt: 2,
@@ -249,6 +255,70 @@ describe('executeStep', () => {
         eventData: expect.objectContaining({ attempt: 2 }),
       }),
     ]);
+  });
+
+  it('names the workflow on every step_failed', async () => {
+    // world-vercel stores an outcome's payload under the workflow name. It
+    // looks the name up for a write sent alone, but refuses a batch whose
+    // payload frames do not carry it, and a run-ahead step_failed is batched
+    // with the writes queued next to it.
+    const { written, createEvent } = recordingWriter();
+    const maxRetries = 0;
+    const fatal = uniqueStepName();
+    registerStepFunction(fatal, async () => {
+      throw new FatalError('no');
+    });
+    const exhausted = uniqueStepName();
+    registerStepFunction(
+      exhausted,
+      Object.assign(async () => {}, { maxRetries })
+    );
+    const step = { ...base, createEvent, input: await input([]) };
+    const results = [
+      // The body throws.
+      await executeStep({ ...step, stepName: fatal, attempt: 1 }),
+      // A retry the step's message would not live to see.
+      await executeStep({
+        ...step,
+        stepName: 'exec_retry',
+        attempt: 1,
+        retryOutlivesMessage: () => true,
+      }),
+      // No such step in this deployment.
+      await executeStep({
+        ...step,
+        stepName: 'step//./step-executor-test//neverRegistered',
+        attempt: 1,
+      }),
+      // An attempt past the retry budget.
+      await executeStep({
+        ...step,
+        stepName: exhausted,
+        attempt: maxRetries + 2,
+      }),
+      // A message delivered past the delivery cap.
+      await failStepForExhaustedDeliveries({
+        createEvent,
+        workflowRunId: RUN,
+        workflowName: base.workflowName,
+        stepId: base.stepId,
+        stepName: 'exec_ok',
+        attempt: 1,
+        deliveries: 2,
+        maxDeliveries: 1,
+        encryptionKey: undefined,
+      }),
+    ];
+    expect(results.map((result) => result.type)).toEqual(
+      results.map(() => 'failed')
+    );
+    const failures = written.filter((e) => e.eventType === 'step_failed');
+    expect(failures).toHaveLength(results.length);
+    for (const failure of failures) {
+      expect(failure.eventData).toMatchObject({
+        workflowName: base.workflowName,
+      });
+    }
   });
 
   it('names the attempt that left no outcome in the exhausted-retries message', () => {
@@ -388,6 +458,46 @@ async function runWritableStep(options: {
   const { runId, stepId, params } = await setupStep(world, stepName);
   return { execution: executeStep(params), world, runId, stepId };
 }
+
+describe('executeStep — a stream write the World marks fatal', () => {
+  afterEach(() => {
+    setWorld(undefined);
+    vi.restoreAllMocks();
+  });
+
+  it('fails the step without a retry', async () => {
+    const world = makeLocalWorld();
+    setWorld(world);
+    // As world-vercel reports an append to a stream that takes no more
+    // chunks (HTTP 409).
+    world.streams.write = vi.fn(async () => {
+      throw Object.assign(
+        new StreamError('Stream write failed: HTTP 409', { status: 409 }),
+        { fatal: true }
+      );
+    }) as typeof world.streams.write;
+    world.streams.writeMulti = world.streams.write as never;
+    const stepName = uniqueStepName();
+    registerStepFunction(stepName, async () => {
+      const writer = getWritable<string>().getWriter();
+      await writer.write('chunk');
+      writer.releaseLock();
+      return 'done';
+    });
+    const { runId, stepId, params } = await setupStep(world, stepName);
+    vi.spyOn(runtimeLogger, 'error').mockImplementation(() => {});
+
+    await expect(executeStep(params)).resolves.toMatchObject({
+      type: 'failed',
+    });
+    expect(await eventsFor(world, runId, stepId, 'step_failed')).toHaveLength(
+      1
+    );
+    expect(await eventsFor(world, runId, stepId, 'step_retrying')).toHaveLength(
+      0
+    );
+  });
+});
 
 describe('executeStep — stream durability barrier', () => {
   afterEach(() => {
@@ -921,6 +1031,55 @@ describe('executeStep — unserializable-argument placeholder guard', () => {
     )) as Error;
     expect(hydrated.name).toBe('SerializationError');
     expect(hydrated.message).toContain('Failed to serialize step arguments');
+  });
+
+  it.each([
+    { input: 'the placeholder', entersBody: false },
+    { input: 'arguments', entersBody: true },
+  ] as const)('reports a refused optimistic start as a body that ran ahead only once user code was entered ($input)', async ({
+    entersBody,
+  }) => {
+    const world = makeLocalWorld();
+    const stepName = uniqueStepName();
+    let bodyRuns = 0;
+    registerStepFunction(stepName, async () => {
+      bodyRuns++;
+      return 'ok';
+    });
+    const { stepId, params } = await setupStep(
+      world,
+      stepName,
+      entersBody ? {} : { input: unserializableStepInputPlaceholder() }
+    );
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const beforeBody = vi.fn();
+    const onBodyEntered = vi.fn();
+    await executeStep({
+      ...params,
+      forceOptimisticStart: true,
+      startAfter: Promise.reject(
+        new EntityConflictError('step is not startable')
+      ),
+      beforeBody,
+      onBodyEntered,
+    }).catch(() => {});
+    const expected = entersBody ? 1 : 0;
+    expect(bodyRuns).toBe(expected);
+    // The fence check comes before the input is read either way.
+    expect(beforeBody).toHaveBeenCalledTimes(1);
+    expect(onBodyEntered).toHaveBeenCalledTimes(expected);
+    expect(
+      warn.mock.calls
+        .filter(
+          ([message]) =>
+            message === START_REFUSED_WARNING ||
+            message === START_UNANSWERED_WARNING
+        )
+        .map(([message, fields]) => [
+          message,
+          (fields as { stepId: string }).stepId,
+        ])
+    ).toEqual(entersBody ? [[START_REFUSED_WARNING, stepId]] : []);
   });
 
   it('does not trip on a genuine input that merely contains the marker string', async () => {
@@ -1628,5 +1787,63 @@ describe('executeStep — turbo run-ready barrier', () => {
       chunks.push(value);
     }
     expect(chunks).toHaveLength(operation === 'chunk' ? 1 : 0);
+  });
+});
+
+describe('BatchStartReports', () => {
+  const stepId = 'step_reported';
+  const refusal = new EntityConflictError('step is not startable');
+  const fields = { stepId, stepName: 'reported', attempt: 1 };
+  /** The start warnings logged, by message and step. */
+  function logged(warn: { mock: { calls: unknown[][] } }) {
+    return warn.mock.calls
+      .filter(
+        ([message]) =>
+          message === START_REFUSED_WARNING ||
+          message === START_UNANSWERED_WARNING
+      )
+      .map(([message, logFields]) => [
+        message,
+        (logFields as { stepId: string }).stepId,
+      ]);
+  }
+
+  it('reports a failed start once the body enters user code, when the batch failed first', () => {
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const reports = new BatchStartReports('wrun_test');
+    reports.batchFailed({
+      starts: [fields],
+      answered: undefined,
+      error: refusal,
+    });
+    expect(logged(warn)).toEqual([]);
+    reports.bodyEntered(stepId);
+    reports.bodyEntered(stepId);
+    expect(logged(warn)).toEqual([[START_REFUSED_WARNING, stepId]]);
+  });
+
+  it('reports a failed start at once for a body that already entered user code', () => {
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const reports = new BatchStartReports('wrun_test');
+    reports.bodyEntered(stepId);
+    reports.batchFailed({
+      starts: [fields],
+      answered: undefined,
+      error: new Error('connection reset'),
+    });
+    expect(logged(warn)).toEqual([[START_UNANSWERED_WARNING, stepId]]);
+  });
+
+  it('reports nothing for a start the answer holds, or for a body that never enters user code', () => {
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const reports = new BatchStartReports('wrun_test');
+    const other = 'step_never_entered';
+    reports.batchFailed({
+      starts: [fields, { ...fields, stepId: other }],
+      answered: new Set([stepId]),
+      error: refusal,
+    });
+    reports.bodyEntered(stepId);
+    expect(logged(warn)).toEqual([]);
   });
 });

@@ -276,6 +276,33 @@ if (process.platform === 'win32') {
       expect(await schemaOf(name)).toEqual(await schemaOf(fresh));
     });
 
+    test('gives up on 0036 while a reader holds off its lock', async () => {
+      const { name, pool } = await createDatabase();
+      const before = journal
+        .filter((e) => e.when < entry('0036').when)
+        .map((e) => e.tag);
+      await migrate(pool, { migrationsFolder: migrationsFolder(before) });
+
+      // A transaction that has only read the table 0036 alters.
+      const reader = await pool.connect();
+      try {
+        await reader.query('BEGIN');
+        await reader.query('SELECT 1 FROM workflow.workflow_events LIMIT 1');
+        await expect(
+          migrate(pool, { migrationsFolder: MIGRATIONS })
+        ).rejects.toMatchObject({ cause: { code: '55P03' } });
+      } finally {
+        await reader.query('ROLLBACK');
+        reader.release();
+      }
+      expect(await recorded(pool)).not.toContain(entry('0036').when);
+
+      const { applied } = await migrate(pool, { migrationsFolder: MIGRATIONS });
+
+      expect(applied).toEqual(missingFrom(before));
+      expect(await schemaOf(name)).toEqual(await schemaOf(fresh));
+    }, 60_000);
+
     test('applies each migration once when two callers race', async () => {
       const { name, pool } = await createDatabase();
       await drizzleBootstrap(pool, migrationsFolder(V4_3));

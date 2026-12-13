@@ -4,16 +4,143 @@ import {
   type RunStateHydrator,
   rateEventsToRateEntity,
   type SpanSelectionInfo,
+  stepEventsToStepEntity,
   waitEventsToWaitEntity,
 } from '@workflow/web-shared';
-import type { Event, Hook, Step, WorkflowRun } from '@workflow/world';
+import {
+  type Event,
+  type Hook,
+  isSlotEventId,
+  isStepEventType,
+  isTerminalStepEventType,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  type Step,
+  type WorkflowRun,
+} from '@workflow/world';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   unwrapOrThrow,
   WorkflowWebAPIError,
 } from '~/lib/client/workflow-errors';
-import { fetchEvents, fetchHook, fetchRun, fetchStep } from '~/lib/rpc-client';
+import {
+  fetchEvent,
+  fetchEvents,
+  fetchHook,
+  fetchRun,
+  fetchStep,
+} from '~/lib/rpc-client';
 import type { EnvMap } from '~/lib/types';
+
+type StepTrace = {
+  events: readonly Event[] | null;
+  expiredAt?: Date;
+};
+
+function matchesTraceEvent(event: Event, expected: Event): boolean {
+  return (
+    event.eventId === expected.eventId &&
+    event.eventType === expected.eventType &&
+    event.runId === expected.runId &&
+    event.correlationId === expected.correlationId
+  );
+}
+
+function selectStepEvents(
+  traceEvents: readonly Event[],
+  runId: string,
+  stepId: string
+) {
+  const events = traceEvents
+    .filter(
+      (event) =>
+        event.runId === runId &&
+        event.correlationId === stepId &&
+        isStepEventType(event.eventType)
+    )
+    .toSorted((a, b) => a.eventId.localeCompare(b.eventId));
+  const creation = events[0];
+  if (
+    !creation ||
+    (creation.specVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR ||
+    (creation.eventType !== 'step_created' &&
+      !(creation.eventType === 'step_started' && creation.eventData?.inline)) ||
+    !events.every((event) => isSlotEventId(event.eventId))
+  ) {
+    return;
+  }
+
+  // The first terminal event in log order wins. Retries use the step lookup
+  // so its retry timing and previous error are preserved.
+  const terminal = events.find((event) =>
+    isTerminalStepEventType(event.eventType)
+  );
+  if (!terminal) return;
+  const preceding = events.slice(0, events.indexOf(terminal));
+  if (preceding.some((event) => event.eventType === 'step_retrying')) return;
+  const step = stepEventsToStepEntity([...preceding, terminal]);
+  if (!step) return;
+  const attempt = preceding.filter(
+    (event) => event.eventType === 'step_started'
+  ).length;
+  return { creation, terminal, step: { ...step, attempt } };
+}
+
+async function fetchStepFromTrace(
+  env: EnvMap,
+  trace: StepTrace,
+  runId: string,
+  stepId: string
+): Promise<Step | undefined> {
+  // A finished run may carry a future expiry date.
+  if (
+    !trace.events ||
+    (trace.expiredAt && !(new Date(trace.expiredAt).getTime() > Date.now()))
+  ) {
+    return;
+  }
+  const selected = selectStepEvents(trace.events, runId, stepId);
+  if (!selected) return;
+  const { creation, terminal, step } = selected;
+
+  try {
+    const [input, outcome] = await Promise.all([
+      unwrapOrThrow(fetchEvent(env, runId, creation.eventId, 'all')),
+      unwrapOrThrow(fetchEvent(env, runId, terminal.eventId, 'all')),
+    ]);
+    if (
+      !matchesTraceEvent(input, creation) ||
+      !matchesTraceEvent(outcome, terminal) ||
+      (input.eventType !== 'step_created' &&
+        input.eventType !== 'step_started') ||
+      input.eventData?.input === undefined
+    ) {
+      return;
+    }
+
+    if (
+      outcome.eventType === 'step_completed' &&
+      outcome.eventData?.result !== undefined
+    ) {
+      return {
+        ...step,
+        input: input.eventData.input,
+        output: outcome.eventData.result,
+      };
+    }
+    if (
+      outcome.eventType === 'step_failed' &&
+      outcome.eventData?.error !== undefined
+    ) {
+      return {
+        ...step,
+        input: input.eventData.input,
+        error: outcome.eventData.error,
+      };
+    }
+  } catch {
+    // An unavailable event payload is not a reason to break the sidebar.
+  }
+}
 
 // Helper function to fetch resource and get correlation ID
 async function fetchResourceWithCorrelationId(
@@ -84,10 +211,14 @@ export function createRunStateHydratorForEnv(
 export async function fetchSpanDetailResource(
   env: EnvMap,
   selection: SpanSelectionInfo,
-  options: { encryptionKey?: Uint8Array; stateHydrator?: RunStateHydrator } = {}
+  options: {
+    encryptionKey?: Uint8Array;
+    stateHydrator?: RunStateHydrator;
+    stepTrace?: StepTrace;
+  } = {}
 ): Promise<WorkflowRun | Step | Hook | Event> {
   const { resource, resourceId, runId } = selection;
-  const { encryptionKey, stateHydrator } = options;
+  const { encryptionKey, stateHydrator, stepTrace } = options;
   const hydrate = async <T>(value: T): Promise<T> =>
     stateHydrator
       ? stateHydrator.hydrate(value, encryptionKey)
@@ -128,6 +259,11 @@ export async function fetchSpanDetailResource(
       );
     }
     return data as unknown as Event;
+  }
+
+  if (resource === 'step' && runId && stepTrace) {
+    const step = await fetchStepFromTrace(env, stepTrace, runId, resourceId);
+    if (step) return hydrate(step);
   }
 
   const { data } = await fetchResourceWithCorrelationId(

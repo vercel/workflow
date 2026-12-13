@@ -23,6 +23,7 @@ import {
   rateLateAdmitMaxMs,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  type Storage,
 } from '@workflow/world';
 import type { Pool } from 'pg';
 import { ulid } from 'ulid';
@@ -84,8 +85,13 @@ afterEach(() => {
 const serialized = (value: unknown) =>
   new TextEncoder().encode(JSON.stringify(value)) as never;
 
-async function createRun(specVersion: number = SPEC_VERSION_RATE_LIMITS) {
-  const created = await storage.events.create('', {
+type Events = Storage['events'];
+
+async function createRun(
+  specVersion: number = SPEC_VERSION_RATE_LIMITS,
+  events: Events = storage.events
+) {
+  const created = await events.create('', {
     eventType: 'run_created',
     specVersion,
     eventData: {
@@ -95,14 +101,18 @@ async function createRun(specVersion: number = SPEC_VERSION_RATE_LIMITS) {
     },
   } as AnyEventRequest);
   const runId = created.event?.runId as string;
-  await inBand(runId, { eventType: 'run_started', specVersion });
+  await inBand(runId, { eventType: 'run_started', specVersion }, events);
   return runId;
 }
 
 /** An in-band write carrying the run's current fence count. */
-async function inBand(runId: string, data: Record<string, unknown>) {
-  const page = await storage.events.list({ runId });
-  return storage.events.create(runId, data as AnyEventRequest, {
+async function inBand(
+  runId: string,
+  data: Record<string, unknown>,
+  events: Events = storage.events
+) {
+  const page = await events.list({ runId });
+  return events.create(runId, data as AnyEventRequest, {
     inBand: true,
     expectedSeqInBand: page.snapshot?.seqInBand,
   });
@@ -620,6 +630,36 @@ describe.skipIf(skip)('rate limits on the Postgres World', () => {
       expect(slots[i]! - slots[i - 1]!).toBeGreaterThanOrEqual(100);
     }
   }, 60_000);
+
+  it('shares a key across the pinned deployments of one jobPrefix', async () => {
+    // Two deployments of one app on one database, as on the Vercel World,
+    // where a key is shared by a project's deployments in one environment.
+    const jobPrefix = `shared_${ulid().toLowerCase()}_`;
+    const v1 = createWorld({ pool, jobPrefix, deploymentId: 'v1' });
+    const v2 = createWorld({ pool, jobPrefix, deploymentId: 'v2' });
+    // Another app on the same database keeps keys of its own.
+    const other = createWorld({
+      pool,
+      jobPrefix: `other_${ulid().toLowerCase()}_`,
+      deploymentId: 'v1',
+    });
+    try {
+      const a = await createRun(SPEC_VERSION_RATE_LIMITS, v1.events);
+      const b = await createRun(SPEC_VERSION_RATE_LIMITS, v2.events);
+      const c = await createRun(SPEC_VERSION_RATE_LIMITS, other.events);
+      expect(
+        committed(await inBand(a, rateCreated(), v1.events)).eventType
+      ).toBe('rate_acquired');
+      expect(
+        committed(await inBand(b, rateCreated(), v2.events)).eventType
+      ).toBe('rate_created');
+      expect(
+        committed(await inBand(c, rateCreated(), other.events)).eventType
+      ).toBe('rate_acquired');
+    } finally {
+      await Promise.all([v1.close?.(), v2.close?.(), other.close?.()]);
+    }
+  });
 
   it('declares rateLimits, and mints spec 10 by default', async () => {
     const previous = process.env.WORKFLOW_SPEC_VERSION;

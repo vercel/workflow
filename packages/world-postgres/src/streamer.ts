@@ -6,9 +6,9 @@ import type {
   Streamer,
   StreamInfoResponse,
 } from '@workflow/world';
-import { and, asc, eq, gt, lt, sql } from 'drizzle-orm';
+import { and, asc, between, eq, gt, lt, sql } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
-import { Client, type Pool } from 'pg';
+import { Client, type Pool, type PoolClient } from 'pg';
 import { incrementBase32, monotonicFactory, TIME_LEN } from 'ulid';
 import * as z from 'zod';
 import { type Drizzle, Schema } from './drizzle/index.js';
@@ -18,6 +18,8 @@ import { cloneClientConfig, connectionErrorCode, Mutex } from './util.js';
 const StreamPublishMessage = z.object({
   streamId: z.string(),
   chunkId: z.templateLiteral(['chnk_', z.string()]),
+  firstChunkId: z.templateLiteral(['chnk_', z.string()]).optional(),
+  rangeFollows: z.literal(true).optional(),
 });
 
 interface StreamChunkEvent {
@@ -283,9 +285,16 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
   // deletion blanks every chunk itself, and inserts are refused after it
   // (see `appendChunks`); reads check the run as well, so bytes that
   // reach the table some other way are still never served.
+  //
+  // A run the retention sweep deleted has no row to check, and its
+  // tombstone stands for it: a chunk a producer still open wrote as the
+  // sweep committed is refused too (see `appendChunks`), and this keeps any
+  // that got past that unreadable as well.
   const chunkDataUnlessRunDeleted = sql<Buffer>`CASE WHEN EXISTS (
       SELECT 1 FROM ${Schema.runs} r
       WHERE r.id = ${streams.runId} AND r.expired_at IS NOT NULL
+    ) OR EXISTS (
+      SELECT 1 FROM ${Schema.sweptRuns} t WHERE t.run_id = ${streams.runId}
     ) THEN ''::bytea ELSE ${streams.chunkData} END`.mapWith(streams.chunkData);
 
   const STREAM_TOPIC = 'workflow_event_chunk';
@@ -297,25 +306,33 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       const parsed = StreamPublishMessage.parse(JSON.parse(msg));
 
       const key = `strm:${parsed.streamId}` as const;
-      if (!events.listenerCount(key)) {
+      if (parsed.rangeFollows || !events.listenerCount(key)) {
         return;
       }
 
       const resource = getMutex(key);
       await resource.mutex.andThen(async () => {
-        const [value] = await drizzle
-          .select({ eof: streams.eof, data: chunkDataUnlessRunDeleted })
+        const chunks = await drizzle
+          .select({
+            id: streams.chunkId,
+            eof: streams.eof,
+            data: chunkDataUnlessRunDeleted,
+          })
           .from(streams)
           .where(
             and(
               eq(streams.streamId, parsed.streamId),
-              eq(streams.chunkId, parsed.chunkId)
+              between(
+                streams.chunkId,
+                parsed.firstChunkId ?? parsed.chunkId,
+                parsed.chunkId
+              )
             )
           )
-          .limit(1);
-        if (!value) return;
-        const { data, eof } = value;
-        events.emit(key, { id: parsed.chunkId, data, eof });
+          .orderBy(streams.chunkId);
+        for (const chunk of chunks) {
+          events.emit(key, chunk);
+        }
       });
     },
     { onReconnect: () => replayActiveStreams() }
@@ -358,12 +375,25 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
     }
   };
 
-  const loadPersistedChunks = (name: string): Promise<StreamChunkEvent[]> =>
+  const loadPersistedChunks = (
+    name: string,
+    skip = 0
+  ): Promise<StreamChunkEvent[]> =>
     drizzle
       .select({
         id: streams.chunkId,
         eof: streams.eof,
-        data: chunkDataUnlessRunDeleted,
+        // With `skip`, the first `skip` data rows in id order come back with an
+        // empty payload: exactly the rows `get()`'s `enqueue` drops for its
+        // start index, which counts data rows but not EOF markers. A change to
+        // how `enqueue` counts must change this filter too. `float8` so an
+        // `Infinity` start index compares as a number.
+        data:
+          skip > 0
+            ? sql<Buffer>`CASE WHEN ${streams.eof} OR count(*) FILTER (WHERE NOT ${streams.eof}) OVER (ORDER BY ${streams.chunkId} ROWS UNBOUNDED PRECEDING) > ${skip}::float8 THEN ${chunkDataUnlessRunDeleted} ELSE ''::bytea END`.mapWith(
+                streams.chunkData
+              )
+            : chunkDataUnlessRunDeleted,
       })
       .from(streams)
       .where(and(eq(streams.streamId, name)))
@@ -433,6 +463,18 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
    * writes that overlap without a gap keep that updater waiting. A deletion
    * never takes the stream lock, so the two locks cannot deadlock.
    *
+   * Without `skipIfRunDeleted` (`close()`, whose EOF row holds no data), the
+   * insert takes the same lock but ignores `expired_at`.
+   *
+   * The retention sweep deletes a finished run's row instead (see
+   * `deleteRunBatch` in retention-sweep.ts), under the same row lock, and
+   * leaves a tombstone in the same transaction. An insert that waits on it
+   * finds no row once it commits, which the insert reads as a run whose
+   * stream is written without one, so every write that inserted chunks for
+   * a missing run, `close()` included, checks for the tombstone in a
+   * statement of its own, which sees the sweep's commit, and rolls back if
+   * there is one.
+   *
    * `tla/StreamPurge.tla` models this interlock and the variants that break
    * it; `test/stream-deletion-race.test.ts` races it against real Postgres,
    * and `test/stream-concurrent-writers.test.ts` covers the ordering.
@@ -450,35 +492,22 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       await client.query(
         `BEGIN ISOLATION LEVEL READ COMMITTED; SELECT pg_advisory_xact_lock(${STREAM_LOCK_CLASS}, ${streamLockKey(name)})`
       );
-      let chunkIds = chunks.map(() => genChunkId());
-      let written = false;
-      for (let attempt = 1; ; attempt++) {
-        // A writer that does not take the lock (an earlier version of this
-        // World) can still move the highest id between attempts. After a few
-        // attempts, insert regardless rather than never.
-        const checkHead = attempt <= MAX_APPEND_ATTEMPTS;
-        const query = dialect.sqlToQuery(
-          appendStatement(runId, name, chunks, chunkIds, {
-            checkHead,
-            skipIfRunDeleted,
-          })
-        );
-        const { rows } = await client.query<{
-          head: `chnk_${string}` | null;
-          inserted: number;
-        }>(query.sql, query.params);
-        const [{ head, inserted }] = rows;
-        if (inserted > 0) {
-          written = true;
-          break;
-        }
-        if (checkHead && head !== null && head >= chunkIds[0]) {
-          chunkIds = chunkIdsAfter(head, chunkIds.length);
-          continue;
-        }
-        break;
-      }
-      await client.query('COMMIT');
+      const { inserted, runExists } = await insertUnderStreamLock(
+        client,
+        runId,
+        name,
+        chunks,
+        skipIfRunDeleted
+      );
+      // A run with no row is either one whose stream is written without it,
+      // or one the retention sweep deleted, which leaves a tombstone. Checked
+      // by its own statement: the insert's read of the run may have waited
+      // for the sweep, and then found no row while its snapshot predates the
+      // tombstone. This one sees it.
+      const written =
+        inserted && !(!runExists && (await runWasSwept(client, runId)));
+      // Nothing written rolls back: a swept run's chunks were inserted above.
+      await client.query(written ? 'COMMIT' : 'ROLLBACK');
       if (!written) {
         // The caller's write resolves either way, so this is the only trace
         // of the dropped chunks. No stream name: it can carry user data.
@@ -493,6 +522,53 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
     } finally {
       client.release();
     }
+  };
+
+  /**
+   * Insert the chunks in `appendChunks`'s transaction, which holds the stream
+   * lock: retry with ids above the stream's highest while it is ahead.
+   * Returns whether they were inserted, and whether the run's row was there.
+   */
+  const insertUnderStreamLock = async (
+    client: PoolClient,
+    runId: string,
+    name: string,
+    chunks: { data: Buffer; eof: boolean }[],
+    skipIfRunDeleted: boolean
+  ): Promise<{ inserted: boolean; runExists: boolean }> => {
+    let chunkIds = chunks.map(() => genChunkId());
+    for (let attempt = 1; ; attempt++) {
+      // A writer that does not take the lock (an earlier version of this
+      // World) can still move the highest id between attempts. After a few
+      // attempts, insert regardless rather than never.
+      const checkHead = attempt <= MAX_APPEND_ATTEMPTS;
+      const query = dialect.sqlToQuery(
+        appendStatement(runId, name, chunks, chunkIds, {
+          checkHead,
+          skipIfRunDeleted,
+        })
+      );
+      const { rows } = await client.query<{
+        head: `chnk_${string}` | null;
+        inserted: number;
+        run_exists: boolean;
+      }>(query.sql, query.params);
+      const [{ head, inserted, run_exists: runExists }] = rows;
+      if (inserted === 0 && checkHead && head !== null && head >= chunkIds[0]) {
+        chunkIds = chunkIdsAfter(head, chunkIds.length);
+        continue;
+      }
+      return { inserted: inserted > 0, runExists };
+    }
+  };
+
+  /** Whether the retention sweep deleted run `runId` (see `wasSwept`). */
+  const runWasSwept = async (client: PoolClient, runId: string) => {
+    const query = dialect.sqlToQuery(
+      sql`SELECT 1 FROM ${Schema.sweptRuns} WHERE run_id = ${runId}`
+    );
+    const { rowCount } = await client.query(query.sql, query.params);
+    return (rowCount ?? 0) > 0;
   };
 
   /**
@@ -522,17 +598,20 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
     const aboveHead = checkHead
       ? sql`COALESCE(${chunkIds[0]} > (SELECT id FROM head), true)`
       : sql`true`;
+    // The run's row, read under its row lock: once, for both the insert's
+    // condition and whether the run was there at all. Read for every write,
+    // `close()` included: a swept run takes no chunk, not even an EOF.
     const runDataExists = skipIfRunDeleted
-      ? sql`NOT COALESCE(
-          (SELECT r.expired_at IS NOT NULL FROM ${Schema.runs} r
-           WHERE r.id = ${runId}
-           FOR SHARE),
-          false
-        )`
+      ? sql`NOT COALESCE((SELECT expired_at IS NOT NULL FROM run_row), false)`
       : sql`true`;
     return sql`
       WITH head AS (
         SELECT max(id) AS id FROM ${streams} WHERE stream_id = ${name}
+      ),
+      run_row AS (
+        SELECT r.expired_at FROM ${Schema.runs} r
+        WHERE r.id = ${runId}
+        FOR SHARE
       ),
       ins AS (
         INSERT INTO ${streams} (id, stream_id, run_id, data, eof)
@@ -544,13 +623,20 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       notified AS (
         SELECT pg_notify(
           ${STREAM_TOPIC},
-          json_build_object('streamId', ${name}::text, 'chunkId', s.id)::text
+          CASE WHEN s.id = s.last_id
+            THEN json_build_object('streamId', ${name}::text, 'chunkId', s.id, 'firstChunkId', s.first_id)
+            ELSE json_build_object('streamId', ${name}::text, 'chunkId', s.id, 'rangeFollows', true)
+          END::text
         )
-        FROM (SELECT id FROM ins ORDER BY id) AS s
+        FROM (
+          SELECT id, min(id) OVER () AS first_id, max(id) OVER () AS last_id
+          FROM ins ORDER BY id
+        ) AS s
       )
       SELECT
         (SELECT id FROM head) AS head,
-        (SELECT count(*) FROM notified)::int AS inserted`;
+        (SELECT count(*) FROM notified)::int AS inserted,
+        EXISTS (SELECT 1 FROM run_row) AS run_exists`;
   };
 
   /**
@@ -864,10 +950,12 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
 
             // A rejection here fails the stream; detach the listener that was
             // registered above so a failing stream does not leak on each read.
-            const chunks = await loadPersistedChunks(name).catch((err) => {
-              cleanup();
-              throw asTransportError(err);
-            });
+            const chunks = await loadPersistedChunks(name, offset).catch(
+              (err) => {
+                cleanup();
+                throw asTransportError(err);
+              }
+            );
 
             // Resolve negative offset relative to the data chunk count: the
             // rows before the first EOF marker. Rows after it (a retried

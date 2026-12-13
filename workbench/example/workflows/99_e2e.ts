@@ -4007,6 +4007,23 @@ export async function awaitChildrenFanOutWorkflow(
 }
 
 /**
+ * Parent that starts `gatedChildWorkflow` with a start Hook on `token` and
+ * awaits its `returnValue`. The child opens that start Hook as its gate, so
+ * it finishes only once the test resumes `token`.
+ */
+export async function awaitStartHookedChildWorkflow(
+  token: string,
+  value: number
+) {
+  'use workflow';
+  const childRun = await start(gatedChildWorkflow, [token, value], {
+    hook: { token },
+  });
+  const childResult = await childRun.returnValue;
+  return { childRunId: childRun.runId, childResult };
+}
+
+/**
  * Recursive Fibonacci workflow. start() is called directly to spawn
  * child workflows for fib(n-1) and fib(n-2).
  *
@@ -4909,4 +4926,52 @@ export async function rateLimitMaxWaitUncaughtWorkflow(
     maxWait: maxWaitMs,
   });
   return 'unreachable';
+}
+
+//////////////////////////////////////////////////////////
+
+/**
+ * Runs a `using` block whose disposer throws while the block is already
+ * throwing, and reports the error that reaches the `catch`: a
+ * `SuppressedError` carrying both. Written out in the workflow and in a step,
+ * since each is compiled by its own pipeline.
+ */
+async function usingDisposalErrorStep() {
+  'use step';
+  try {
+    using _resource = {
+      [Symbol.dispose]() {
+        throw new Error('dispose failed');
+      },
+    };
+    throw new Error('body failed');
+  } catch (error) {
+    const e = error as Error & { error?: Error; suppressed?: Error };
+    return {
+      name: e.name,
+      error: e.error?.message,
+      suppressed: e.suppressed?.message,
+    };
+  }
+}
+
+export async function usingDisposalErrorWorkflow() {
+  'use workflow';
+  let inWorkflow: Record<string, string | undefined>;
+  try {
+    using _resource = {
+      [Symbol.dispose]() {
+        throw new Error('dispose failed');
+      },
+    };
+    throw new Error('body failed');
+  } catch (error) {
+    const e = error as Error & { error?: Error; suppressed?: Error };
+    inWorkflow = {
+      name: e.name,
+      error: e.error?.message,
+      suppressed: e.suppressed?.message,
+    };
+  }
+  return { inWorkflow, inStep: await usingDisposalErrorStep() };
 }

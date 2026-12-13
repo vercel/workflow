@@ -20,7 +20,10 @@ import { FORCE_CLAIM_WAKE_REPUBLISH_WINDOW_MS } from '../hook-wake.js';
 import { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
 import { handleSuspension } from './suspension-handler.js';
 
-vi.mock('../../version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('../../version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 
 vi.mock('@vercel/functions', () => ({
   waitUntil: vi.fn(),

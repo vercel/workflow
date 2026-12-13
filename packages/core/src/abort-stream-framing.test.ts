@@ -30,7 +30,10 @@ const { world, resumeHook } = vi.hoisted(() => ({
 }));
 vi.mock('./runtime/get-world-lazy.js', () => ({ getWorldLazy: () => world }));
 vi.mock('./runtime/resume-hook.js', () => ({ resumeHook }));
-vi.mock('./version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('./version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 
 const runId = 'wrun_abort_framing';
 const reason = new DOMException('cancel this turn', 'AbortError');

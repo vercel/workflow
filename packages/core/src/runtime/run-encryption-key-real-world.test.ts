@@ -16,7 +16,10 @@ import { createWorld } from '@workflow/world-local';
 import { createGetEncryptionKeyForRun } from '@workflow/world-vercel';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('../version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 
 import { getRun } from './run.js';
 import { setWorld } from './world.js';
@@ -44,16 +47,24 @@ describe('Run#getReadable() key resolution over a real World', () => {
     process.env.VERCEL_DEPLOYMENT_KEY = Buffer.alloc(32, 9).toString('base64');
     dir = await mkdtemp(join(tmpdir(), 'run-key-real-world-'));
     world = Object.assign(createWorld({ dataDir: dir }) as unknown as World, {
-      getEncryptionKeyForRun: createGetEncryptionKeyForRun(
-        'prj_test',
-        'team_test',
-        'token_test',
-        // Any dispatcher keeps the key fetch on global `fetch`, stubbed below.
-        {}
-      ),
+      getEncryptionKeyForRun: createKeyResolver(),
     });
     setWorld(world);
   });
+
+  /**
+   * world-vercel's real resolver. Each one caches the keys it fetches, so a
+   * new one stands in for another process that has not read the run yet.
+   */
+  function createKeyResolver() {
+    return createGetEncryptionKeyForRun(
+      'prj_test',
+      'team_test',
+      'token_test',
+      // Any dispatcher keeps the key fetch on global `fetch`, stubbed below.
+      {}
+    );
+  }
 
   afterEach(async () => {
     vi.restoreAllMocks();
@@ -157,6 +168,8 @@ describe('Run#getReadable() key resolution over a real World', () => {
     });
     await write(runId, ['x', 'y']);
     keyUrls.length = 0;
+    // Read as a process that has not fetched this run's key yet.
+    world.getEncryptionKeyForRun = createKeyResolver();
 
     const runsGet = vi.spyOn(world.runs, 'get');
     expect(await read(runId)).toEqual(['x', 'y']);
@@ -166,5 +179,25 @@ describe('Run#getReadable() key resolution over a real World', () => {
     // The deploymentId from the metadata-only read is what the lookup used.
     expect(keyUrls).toHaveLength(1);
     expect(keyUrls[0]).toContain(`${RUN_KEY_URL}dpl_other?`);
+  });
+
+  it('fetches a cross-deployment key once across fresh run handles', async () => {
+    const runId = await startRun('dpl_other');
+    const keyUrls: string[] = [];
+    const realFetch = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (!url.startsWith(RUN_KEY_URL)) return realFetch(input, init);
+      keyUrls.push(url);
+      return Response.json({ key: Buffer.alloc(32, 3).toString('base64') });
+    });
+    await write(runId, ['x', 'y']);
+
+    // Every `getRun(id)` is a new `Run`, so its own key memo is empty each
+    // time; the World's resolver is what keeps the key between reads.
+    for (let i = 0; i < 3; i++) {
+      expect(await read(runId)).toEqual(['x', 'y']);
+    }
+    expect(keyUrls).toHaveLength(1);
   });
 });

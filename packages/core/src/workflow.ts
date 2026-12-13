@@ -414,12 +414,29 @@ export async function runWorkflow(
   return result.output;
 }
 
+/**
+ * Teardown for a session the build never finished handing back, filled in by
+ * {@link createWorkflowSessionInner} as soon as it has something that outlives
+ * the throw. Passed in rather than returned because the only way out of a
+ * failed build is the throw itself.
+ */
+interface AbandonHandle {
+  current?: () => void;
+}
+
 async function createWorkflowSession(options: WorkflowSessionOptions) {
   const vmTrace = await startTraceSpan('workflow.vm.create_context');
-  return createWorkflowSessionInner(options, vmTrace.end).catch((error) => {
-    vmTrace.fail(error);
-    throw error;
-  });
+  const abandon: AbandonHandle = {};
+  return createWorkflowSessionInner(options, vmTrace.end, abandon).catch(
+    (error) => {
+      // Runs on a microtask off the rejection, so it always beats the deferred
+      // check's timer. A check that already fired is why the interruption
+      // promise carries a handler of its own (see `initialInterruption`).
+      abandon.current?.();
+      vmTrace.fail(error);
+      throw error;
+    }
+  );
 }
 
 async function createWorkflowSessionInner(
@@ -434,7 +451,8 @@ async function createWorkflowSessionInner(
     worldCapabilities,
     startHook,
   }: WorkflowSessionOptions,
-  endVmTrace: () => void
+  endVmTrace: () => void,
+  abandon: AbandonHandle
 ): Promise<{
   session: WorkflowSession;
   execution: Promise<WorkflowResult>;
@@ -485,6 +503,16 @@ async function createWorkflowSessionInner(
   bindStateContext(vmGlobalThis, replayPayloadCache.stateContext);
 
   const initialInterruption = withResolvers<never>();
+  // `waitForExecution` is what races this promise, and it is the last thing
+  // this function does. Everything between here and there can throw — the
+  // workflow not being registered in this deployment, a bundle that will not
+  // evaluate, input that will not hydrate — and by then the consumer walk is
+  // already armed and can reach `onWorkflowError` on its own timer. Rejecting
+  // a promise nothing is holding is a process-level `unhandledRejection`, so
+  // one bad run took the worker down (#4231). Keep a handler attached from
+  // creation: a rejection marked handled is still the rejection `Promise.race`
+  // observes, so the interruption a live replay is waiting on is unaffected.
+  initialInterruption.promise.catch(() => {});
   let state: WorkflowSessionState = {
     type: 'running',
     interruption: initialInterruption,
@@ -633,6 +661,20 @@ async function createWorkflowSessionInner(
     // park at once rather than after the deferred check.
     ...(startHook ? { eagerParkCorrelationId: startHook.hookId } : {}),
   });
+
+  // Registered before the structural consumer below subscribes, which is what
+  // starts the walk: from that point on a throw anywhere in the rest of this
+  // function leaves a consumer armed against a replay that will never run, and
+  // the caller has no other handle on it.
+  abandon.current = () => {
+    // Out of `running` as well as off the timer. The state machine is what
+    // makes `onWorkflowError` a no-op, so it covers anything else still
+    // holding this context, and `'replay'` is the same demotion `failWorkflow`
+    // makes for a control-flow signal: this session is unusable, cold-replay
+    // instead.
+    state = { type: 'replay' };
+    eventsConsumer.abandon();
+  };
 
   const workflowContext: WorkflowOrchestratorContext = {
     runId: workflowRun.runId,
@@ -1377,17 +1419,19 @@ async function createWorkflowSessionInner(
     workflowFn(...args)
   );
 
-  /** Ids consumed ahead of their write, mapped to the ids they committed at. */
-  const aliases = new Map<string, string>();
+  /**
+   * For each event this session consumed ahead of its write, at an id other
+   * than the one it committed under: that id. Keyed by the consumed event,
+   * not by its id: the id it was consumed at now belongs to the event another
+   * writer committed there, which this session may consume too.
+   */
+  const committedIds = new WeakMap<Event, string>();
+  /** Whether a rebase ever applied: the log may no longer extend by index. */
+  let rebased = false;
   /** Events admitted below events consumed before them (see the rebase). */
   const admittedBelow = new Set<string>();
-  const committedId = (eventId: string): string => {
-    let id = eventId;
-    for (let hops = 0; hops < 16 && aliases.has(id); hops++) {
-      id = aliases.get(id)!;
-    }
-    return id;
-  };
+  const committedId = (event: Event): string =>
+    committedIds.get(event) ?? event.eventId;
   /**
    * The events of `nextEvents` this session has not consumed, when the rest
    * of it is what the session consumed under the rebase: every consumed
@@ -1399,6 +1443,16 @@ async function createWorkflowSessionInner(
     nextEvents: Event[],
     rebase: WorkflowSessionRebase | undefined
   ): Event[] | undefined => {
+    if (rebase) {
+      // Only an event consumed before this rebase can be one it renames: the
+      // event that committed at a renamed id reaches the session with this
+      // rebase at the earliest.
+      for (const event of eventsConsumer.events) {
+        if (committedIds.has(event)) continue;
+        const committed = rebase.aliases.get(event.eventId);
+        if (committed !== undefined) committedIds.set(event, committed);
+      }
+    }
     const indexById = new Map<string, number>();
     for (const [index, event] of nextEvents.entries()) {
       indexById.set(event.eventId, index);
@@ -1406,9 +1460,12 @@ async function createWorkflowSessionInner(
     const consumedIds = new Set<string>();
     let last = -1;
     for (const event of eventsConsumer.events) {
-      const id = committedId(event.eventId);
+      const id = committedId(event);
       const index = indexById.get(id);
       if (index === undefined) return undefined;
+      // Two consumed events at one committed id: not a log this session
+      // can be matched against.
+      if (consumedIds.has(id)) return undefined;
       consumedIds.add(id);
       if (admittedBelow.has(id)) continue;
       if (index < last) return undefined;
@@ -1432,10 +1489,8 @@ async function createWorkflowSessionInner(
     async resume(nextEvents, rebase) {
       switch (state.type) {
         case 'suspended': {
-          if (rebase || aliases.size > 0 || admittedBelow.size > 0) {
-            for (const [from, to] of rebase?.aliases ?? []) {
-              aliases.set(from, to);
-            }
+          if (rebase || rebased) {
+            rebased = true;
             const fresh = rebasedExtension(nextEvents, rebase);
             if (!fresh) {
               state = { type: 'replay' };

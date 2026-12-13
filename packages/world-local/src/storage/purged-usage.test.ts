@@ -95,7 +95,7 @@ async function writeAndFinish(
   });
 }
 
-const usageOf = (runId: string) => storage.experimental_usage!.getRun(runId);
+const usageOf = (runId: string) => storage.analytics.usage!.getRun(runId);
 
 const savedRows = (runId: string) =>
   databaseFor(dataDir).all(
