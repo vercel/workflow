@@ -277,12 +277,15 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
       return releaseOrphanedSteps(storage, runId);
     },
     async close() {
-      await queue.close();
-      // The key is written behind createWorld(): never leave that write in
-      // flight past close() (a caller may remove the directory next).
-      await queueAuthKey.current().catch(() => {});
-      // Other Worlds on the data directory reopen it on their next use.
-      databaseFor(mergedConfig.dataDir).close();
+      try {
+        await queue.close();
+      } finally {
+        // The key is written behind createWorld(): never leave that write in
+        // flight past close() (a caller may remove the directory next).
+        await queueAuthKey.current().catch(() => {});
+        // Other Worlds on the data directory reopen it on their next use.
+        databaseFor(mergedConfig.dataDir).close();
+      }
     },
     async clear() {
       const db = databaseFor(mergedConfig.dataDir);
