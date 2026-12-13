@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createWorkflowUrl } from '@workflow/utils';
 import { createWorld as createVercelTestWorld } from '@workflow/world-vercel';
-import { onTestFailed, TestRunner } from 'vitest';
+import { expect, onTestFailed, TestRunner } from 'vitest';
 import { fetchWithTrustedSources } from '../../../scripts/trusted-sources-headers.mjs';
 import type { Run } from '../src/runtime';
 import { getWorld, start as runtimeStart, setWorld } from '../src/runtime';
@@ -387,6 +387,37 @@ export function hasNestedStepStackFrames(): boolean {
   // Turbopack production-style builds can collapse the non-exported helper
   // frame while preserving the exported step frame and error message.
   return appName !== 'nextjs-turbopack' || Boolean(process.env.DEV_TEST_CONFIG);
+}
+
+export function expectStepFrame(
+  stack: string,
+  name: string,
+  file: string,
+  statement: string
+): void {
+  if (!hasStepSourceMaps()) {
+    expect(stack).toContain(name);
+    return;
+  }
+
+  const source = fs.readFileSync(
+    path.join(__dirname, '../../../workbench/example/workflows', file),
+    'utf8'
+  );
+  const lines = source
+    .split('\n')
+    .flatMap((line, index) => (line.includes(statement) ? [index + 1] : []));
+  expect(lines, `"${statement}" in ${file}`).toHaveLength(1);
+
+  // node can name a mapped frame from another module's caller site (#6082), so its line also counts
+  const position = `${file}:${lines[0]}:`;
+  const frames = stack
+    .split('\n')
+    .filter((frame) => frame.includes(`${file}:`));
+  expect(
+    frames.some((frame) => frame.includes(name) || frame.includes(position)),
+    `a ${file} frame named ${name} or at ${position}\n${stack}`
+  ).toBe(true);
 }
 
 /**
