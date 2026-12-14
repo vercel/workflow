@@ -330,6 +330,24 @@ The CLI and runtime World automatically load the connection string from:
 2. `DATABASE_URL` environment variable
 3. Default: `postgres://world:world@localhost:5432/world`
 
+### Migrating from code
+
+`migrateDatabase` runs the same migrations as `bootstrap` from your own code,
+for example on server startup or over a `pg.Pool` with custom authentication:
+
+```typescript
+import { migrateDatabase } from '@workflow/world-postgres';
+
+await migrateDatabase(pool); // or a connection string
+```
+
+Processes that call it at the same time take turns, so every replica can call
+it before `start()`. Given a pool, it leaves the pool open and takes its lock
+on one extra connection made with the pool's settings and client class. If
+your build bundles `@workflow/world-postgres`, copy the package's
+`src/drizzle/migrations` folder into the build output and pass its path as
+`migrationsFolder`.
+
 ### Database schema
 
 The setup creates two schemas:
@@ -350,7 +368,7 @@ import * as schema from '@workflow/world-postgres/schema';
 
 Make sure your PostgreSQL database (12 or later) is accessible and the user has sufficient permissions to create tables and manage jobs. `start()` also applies Graphile Worker's migrations, so the app's role needs the same access to `graphile_worker` as `bootstrap`.
 
-Connect the World directly or through a session-mode pooler. A transaction-mode pooler drops `LISTEN`/`NOTIFY` without an error, so live stream readers hang and job pickup falls back to polling; without prepared statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) runs don't complete. `bootstrap` works through either mode.
+Connect the World directly or through a session-mode pooler. A transaction-mode pooler drops `LISTEN`/`NOTIFY` without an error, so live stream readers hang and job pickup falls back to polling; without prepared statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) runs don't complete. `bootstrap` and `migrateDatabase` work through either mode.
 
 ### Timestamps and time zones
 

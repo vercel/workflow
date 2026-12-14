@@ -6,6 +6,7 @@ import {
   PostgreSqlContainer,
   type StartedPostgreSqlContainer,
 } from '@testcontainers/postgresql';
+import { Client } from 'pg';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { migrateDatabase } from '../src/migrate-database.js';
 import { TestPool } from './pool.js';
@@ -16,6 +17,34 @@ const MIGRATIONS = fileURLToPath(
 const journalTags: string[] = JSON.parse(
   readFileSync(join(MIGRATIONS, 'meta', '_journal.json'), 'utf8')
 ).entries.map((entry: { tag: string }) => entry.tag);
+
+/**
+ * A client that leaves its backend session open when it disconnects, the way
+ * a transaction-mode pooler (PgBouncer, Supabase, Neon) keeps the backend and
+ * hands it to its next client. A session-level lock taken on it outlives the
+ * caller.
+ */
+class PoolerClient extends Client {
+  static readonly keptOpen = new Set<PoolerClient>();
+
+  static async closeKeptOpen(): Promise<void> {
+    const clients = [...PoolerClient.keptOpen];
+    PoolerClient.keptOpen.clear();
+    await Promise.all(clients.map((client) => client.closeSession()));
+  }
+
+  override end(): Promise<void>;
+  override end(callback: (error: Error) => void): void;
+  override end(callback?: (error: Error) => void): Promise<void> | void {
+    PoolerClient.keptOpen.add(this);
+    if (!callback) return Promise.resolve();
+    (callback as () => void)();
+  }
+
+  closeSession(): Promise<void> {
+    return super.end();
+  }
+}
 
 if (process.platform === 'win32') {
   // These tests rely on a docker container.
@@ -101,6 +130,30 @@ if (process.platform === 'win32') {
         'SELECT count(*) FROM workflow_drizzle.workflow_migrations'
       );
       expect(Number(rows[0]?.count)).toBe(journalTags.length);
+    });
+
+    test('releases its lock when disconnecting leaves the session open', async () => {
+      const url = await createDatabase();
+      const pool = new TestPool({
+        connectionString: url,
+        max: 1,
+        Client: PoolerClient,
+      });
+      try {
+        await migrateDatabase(pool);
+
+        const { rows } = await poolOn(url, 1).query<{ count: string }>(
+          `SELECT count(*) FROM pg_locks
+           JOIN pg_database ON pg_database.oid = pg_locks.database
+           WHERE locktype = 'advisory' AND granted
+             AND datname = current_database()`
+        );
+        expect(PoolerClient.keptOpen.size).toBeGreaterThan(0);
+        expect(Number(rows[0]?.count)).toBe(0);
+      } finally {
+        await pool.end();
+        await PoolerClient.closeKeptOpen();
+      }
     });
 
     test('reads migrations from migrationsFolder', async () => {

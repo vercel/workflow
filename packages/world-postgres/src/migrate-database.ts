@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { makeWorkerUtils } from 'graphile-worker';
-import { Client, Pool } from 'pg';
+import { Client, type ClientConfig, Pool } from 'pg';
 import { migrate } from './migrator.js';
 import { cloneClientConfig } from './util.js';
 
@@ -27,6 +27,14 @@ export interface MigrateDatabaseResult {
  * this one is held.
  */
 const SETUP_LOCK = 'workflow_postgres.migrate_database';
+
+/** How long a caller waits between attempts to take {@link SETUP_LOCK}. */
+const LOCK_RETRY_MS = 250;
+
+/** `pg.Pool` keeps the client class it connects with, which typings omit. */
+type PoolWithClient = Pool & {
+  Client?: new (config: ClientConfig) => Client;
+};
 
 /**
  * Brings a database up to the schema this release needs: the World's
@@ -64,7 +72,10 @@ async function migrateWithPool(
   pool: Pool,
   migrationsFolder: string
 ): Promise<MigrateDatabaseResult> {
-  const lock = new Client(
+  // The pool's own client class, so a custom one passed as `new Pool({
+  // Client })` (for example for authentication) also makes this connection.
+  const PoolClientClass = (pool as PoolWithClient).Client ?? Client;
+  const lock = new PoolClientClass(
     cloneClientConfig(pool.options, {
       application_name: `${pool.options.application_name ?? 'workflow'}:migrate`,
     })
@@ -74,7 +85,7 @@ async function migrateWithPool(
   lock.on('error', () => {});
   await lock.connect();
   try {
-    await lock.query('SELECT pg_advisory_lock(hashtext($1))', [SETUP_LOCK]);
+    await takeSetupLock(lock);
     const result = await migrate(pool, { migrationsFolder });
     const workerUtils = await makeWorkerUtils({ pgPool: pool });
     try {
@@ -84,8 +95,41 @@ async function migrateWithPool(
     }
     return result;
   } finally {
-    // Ending the session releases the lock, also when unlocking would fail.
+    // Ending the transaction releases the lock; closing the connection
+    // releases it too if the rollback can't be sent.
+    await lock.query('ROLLBACK').catch(() => {});
     await lock.end().catch(() => {});
+  }
+}
+
+/**
+ * Takes {@link SETUP_LOCK} on `lock` and returns with its transaction open;
+ * ending the transaction or the connection releases it.
+ *
+ * The lock is transaction-scoped. A session lock would outlive the call
+ * behind a transaction-mode pooler (PgBouncer, Supabase, Neon), which keeps
+ * the backend session open after the client disconnects, and block every
+ * later caller. The open transaction also pins `lock` to one backend while
+ * the migrations run.
+ *
+ * Waiting callers retry rather than block on the lock, so they hold no
+ * backend between attempts: behind a pooler with no more server connections
+ * than there are callers, blocked waiters would take every connection and leave
+ * none for the holder's migrations.
+ */
+async function takeSetupLock(lock: Client): Promise<void> {
+  for (;;) {
+    await lock.query('BEGIN');
+    // The transaction sits idle while the migrations run on the pool, so a
+    // database-level idle-in-transaction timeout must not end it early.
+    await lock.query('SET LOCAL idle_in_transaction_session_timeout = 0');
+    const { rows } = await lock.query<{ locked: boolean }>(
+      'SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked',
+      [SETUP_LOCK]
+    );
+    if (rows[0]?.locked) return;
+    await lock.query('ROLLBACK');
+    await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
   }
 }
 
