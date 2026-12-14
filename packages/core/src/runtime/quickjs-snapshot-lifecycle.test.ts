@@ -19,6 +19,7 @@ import {
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runtimeLogger } from '../logger.js';
 import {
   deriveRunPayloadKeys,
   type RunPayloadKeys,
@@ -148,6 +149,7 @@ async function invoke(options: {
   restoreThrows?: boolean;
   /** The baseline heap this instance derives for the bundle, if any. */
   dictionary?: SnapshotDictionary;
+  dictionaryError?: Error;
   /** Suspend instead of completing, with this heap to snapshot. */
   suspendWithHeap?: Uint8Array;
   /** The orchestrator to run: spec 9's (the default) or spec 8's. */
@@ -155,7 +157,10 @@ async function invoke(options: {
 }) {
   const getDictionary = vi
     .spyOn(quickjsBaselineStubs, 'getQuickJSBaselineDictionary')
-    .mockImplementation(async () => options.dictionary as never);
+    .mockImplementation(async () => {
+      if (options.dictionaryError) throw options.dictionaryError;
+      return options.dictionary as never;
+    });
   const startedAt = new Date('2026-05-19T12:00:00.000Z');
   const workflowRun: WorkflowRun = {
     runId,
@@ -443,6 +448,7 @@ describe('QuickJS snapshot lifecycle', () => {
         expect(metadata.baselineDigest).toBe(dictionary.digest);
         // The live heap at capture, for size tracking.
         expect(metadata.heapBytes).toBe(123_456);
+        expect(metadata.plaintextBytes).toBe(heap.byteLength);
         await expect(
           openSnapshot({
             runId,
@@ -478,6 +484,31 @@ describe('QuickJS snapshot lifecycle', () => {
         await expect(
           openSnapshot({ runId, stored: data, metadata, encryptionKey: key })
         ).resolves.toEqual(heap);
+      });
+
+      it('warns once across a failed restore lookup and a failed save lookup', async () => {
+        const warn = vi.spyOn(runtimeLogger, 'warn');
+        const dictionary = makeDictionary(1);
+        const metadata = snapshotMetadata({
+          baselineDigest: dictionary.digest,
+        });
+        const error = new Error('baseline preparation failed');
+        const { restoredFrom, save, getDictionary } = await invoke({
+          log: makeLog(3),
+          threshold: 1,
+          withKey: true,
+          stored: await sealed(metadata, key, undefined, dictionary),
+          dictionaryError: error,
+          suspendWithHeap: new Uint8Array(8192),
+        });
+        expect(getDictionary).toHaveBeenCalledTimes(2);
+        expect(restoredFrom).toEqual([undefined]);
+        expect(save).toHaveBeenCalledOnce();
+        expect(
+          warn.mock.calls.filter(([message]) =>
+            message.includes('baseline dictionary')
+          )
+        ).toEqual([[expect.any(String), { error }]]);
       });
 
       it('treats a snapshot as a miss when this instance has no baseline', async () => {

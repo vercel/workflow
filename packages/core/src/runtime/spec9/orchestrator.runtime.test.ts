@@ -817,7 +817,7 @@ describe.each([
       .spyOn(Date, 'now')
       .mockImplementation(() => realNow() + offsetMs);
     try {
-      const { world } = await setup(
+      const { world, runId } = await setup(
         `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("so_long_retry");
          async function workflow() { return await step(); }${transform('workflow')}`,
         [],
@@ -842,17 +842,14 @@ describe.each([
           return (result?.timeoutSeconds ?? 0) > 0;
         })
       ).toBe(true);
-      // Each early hop decided from the step's latest event alone: one
-      // newest-first read of the step, no full log read.
       const earlyHops = stepDeliveries.slice(1, -1);
       expect(earlyHops.length).toBeGreaterThanOrEqual(3);
-      const stepReads = world.correlationListCalls.filter(
-        (call) =>
-          (call.pagination as { sortOrder?: string } | undefined)?.sortOrder ===
-          'desc'
-      );
-      expect(stepReads.length).toBeGreaterThanOrEqual(earlyHops.length);
-      expect(stepReads.every((call) => call.resolveData === 'none')).toBe(true);
+      // Every early hop decided from the run's full log: no delivery asked for
+      // the step's events alone.
+      expect(world.correlationListCalls).toEqual([]);
+      expect(
+        world.listCalls.filter((call) => call.runId === runId).length
+      ).toBeGreaterThanOrEqual(earlyHops.length);
       // Only two attempts ran: the early hops ran no body.
       expect(calls.so_long_retry).toBe(2);
       expect(
@@ -934,8 +931,7 @@ describe.each([
       for (const attributes of redelivered) {
         expect(attributes['step.delivery.reason']).toBe('retry-after');
         expect(attributes['step.delivery.timeout_seconds']).toBeGreaterThan(0);
-        // Decided from the step's latest event, without the full log.
-        expect(attributes['step.delivery.log_read']).toBe('step_tail');
+        expect(attributes['step.delivery.log_read']).toBe('full_log');
       }
       const ran = decided.filter(
         (attributes) => attributes['step.delivery.decision'] === 'run'

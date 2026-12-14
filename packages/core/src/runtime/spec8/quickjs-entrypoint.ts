@@ -69,7 +69,6 @@ import {
   oversizedSnapshotRuns,
   runsBelowSnapshotThreshold,
   tick,
-  warnOnce,
 } from '../quickjs-delivery-shared.js';
 import { QuickJSLogView } from '../quickjs-log-view.js';
 import { dispatchPendingOps } from '../quickjs-pending-ops.js';
@@ -92,6 +91,10 @@ import {
   SnapshotRejectedError,
   sealSnapshot,
 } from '../quickjs-snapshot-codec.js';
+import {
+  warnDictionaryFailure,
+  warnOnce,
+} from '../quickjs-snapshot-warnings.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
 import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
@@ -1759,9 +1762,12 @@ export async function runWorkflowWithQuickJS(params: {
             ? await getQuickJSBaselineDictionary(
                 workflowCodeForVM,
                 workflowId
-              ).catch(() => undefined)
+              ).catch(warnDictionaryFailure)
             : undefined;
         if (dictionary) metadata.baselineDigest = dictionary.digest;
+        // Informational (not sealed): lets the World report the heap size
+        // the size ceiling applies to.
+        metadata.plaintextBytes = snapshot.data.byteLength;
         const toStore = await sealSnapshot({
           runId,
           heap: snapshot.data,

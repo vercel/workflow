@@ -1407,14 +1407,12 @@ The step's invocation never replays the workflow. It decides from the message al
 flowchart TD
     A["Step message delivered"] --> B{"deliveryCount 1 and stepAttempt 1?"}
     B -->|"yes"| RUN["step_started committed, then the body runs"]
-    B -->|"no"| T{"Maybe a retry's early redelivery?"}
-    T -->|"yes, and the step's latest event is a step_retrying not yet due"| RD["Redeliver after the rest, no full read"]
-    T -->|"otherwise"| L["Read the run's full log"]
+    B -->|"no"| L["Read the run's full log"]
     L --> C{"Step or run terminal?"}
     C -->|"step terminal"| ACKW["Send the wake again, acknowledge"]
     C -->|"run terminal"| ACK["Acknowledge, no wake"]
     C -->|"no"| D{"retryAfter not reached?"}
-    D -->|"yes"| RD
+    D -->|"yes"| RD["Redeliver after the rest"]
     D -->|"no"| LK{"A retry under a lock slot whose lease passed?"}
     LK -->|"yes"| LL["step_failed with LockLostError, wake, acknowledge"]
     LK -->|"no"| E{"starts + 1 above maxRetries + 1?"}
@@ -1425,7 +1423,7 @@ flowchart TD
     G -->|"retryable"| J["step_retrying, wake, redeliver after retryAfter"]
 ```
 
-**Retry hops read one event.** A delivery that may be a retry's early redelivery (counted above 1, or the first delivery of an inline step's retry moved to the background) first reads only the step's latest event (`events.listByCorrelationId`, newest first, limit 1, no payloads). While that is a `step_retrying` whose `retryAfter` is still ahead, it asks for a redelivery without reading the whole log; anything else, a failed read included, takes the full read. Deferring is the only decision the short read makes, so a stale read is safe: nothing newer can exist for the step, because only a delivery of this message writes its next start, after a full read past `retryAfter`, and a missed terminal state only delays the acknowledgement. A long `retryAfter` on world-vercel costs one small read per 900-second redelivery. The span records `step.delivery.log_read` (`none`, `step_tail` or `full_log`).
+**Retry hops read the full log.** A queue that caps its redelivery delay (Vercel Queues: 900 s) delivers a step whose `retryAfter` is further out early, once per cap, and each early delivery reads the run's full log, finds the `step_retrying` not yet due, and asks for the rest. There is no shorter read first. The step's latest event alone could defer an early delivery, but only a retry longer than the cap is ever delivered early: every other delivery past the first (a due retry, a redelivery after a crash or a thrown error) found nothing pending and read the full log after it, and on world-vercel that lookup could cost as much as the full read on a run with many steps. A read the World refuses for load rejects the delivery, and the queue redelivers it with its own backoff. The span records `step.delivery.log_read` (`none` or `full_log`).
 
 #### The re-send rule
 

@@ -54,6 +54,12 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Workflow files must contain `"use workflow"` or `"use step"` directives to be processed
 - Add `.swc` directory to `.gitignore` for SWC plugin cache artifacts
 
+## QuickJS snapshot dictionaries
+
+[[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromDictionary]] keeps the baseline VM’s linear memory and its serialized zstd dictionary in one read-only allocation. This applies to both locally prepared and prebuilt baselines.
+
+If dictionary preparation throws, [[packages/core/src/runtime/quickjs-snapshot-warnings.ts#warnDictionaryFailure]] logs the cause once per process. Saves fall back to ordinary compression and restores that require the missing dictionary replay the event log.
+
 ## Architecture notes
 
 These notes describe shared runtime state, observability data and trace propagation constraints.
@@ -145,6 +151,12 @@ The contract is [[packages/world/src/analytics.ts#Analytics]]. [[packages/world-
 `@workflow/world-postgres` implements `getEncryptionKeyForRun()` from a root key list or a user callback, chosen once in [[packages/world-postgres/src/index.ts#resolveEncryptionKeyFunction|`resolveEncryptionKeyFunction`]].
 
 The list comes from the `encryptionKeys` option or the `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` JSON. [[packages/world-postgres/src/index.ts#withEnvDefaults|`withEnvDefaults`]] gives every option a caller leaves out its `WORKFLOW_POSTGRES_*` variable, so a module passing only a callback keeps the deployment's job prefix and deployment ID. [[packages/world-postgres/src/encryption.ts#createKeyListResolver|`createKeyListResolver`]] picks the newest entry whose `from` is at or before the ULID time in the run ID and derives the run key with HKDF-SHA256 (zero salt, `workflow-postgres|<runId>` info). That derivation matches the World module the docs described before the option existed, so changing it makes stored runs unreadable. A malformed list, or a callback combined with keys, throws from `createWorld()` before a connection opens. Without either, the World has no `getEncryptionKeyForRun` and stores payloads unencrypted.
+
+### Postgres World migrations
+
+[[packages/world-postgres/src/migrate-database.ts#migrateDatabase|`migrateDatabase`]] applies the World's migrations, then Graphile Worker's, over a caller's pool or a connection string; the `bootstrap` CLI calls it.
+
+The World's migrations go through [[packages/world-postgres/src/migrator.ts#migrate|`migrate`]], which matches applied migrations by journal timestamp under a transaction advisory lock. Graphile Worker's first `installSchema` is not safe against a concurrent caller, so `migrateDatabase` holds a transaction advisory lock, with a different key from the migrator's, on a dedicated connection built from the pool's settings and client class. A pool of size one therefore works. The lock is transaction-scoped because a transaction-mode pooler keeps the backend session open after the client disconnects, so a session lock would outlive the call. Waiters poll `pg_try_advisory_xact_lock` instead of blocking, so behind a pooler they hold no backend between attempts and can't starve the holder's migrations of connections. The default migrations folder is resolved relative to the module and does not exist in a bundle, so bundled callers pass `migrationsFolder`.
 
 ### Trace context propagation (world-vercel HTTP requests)
 

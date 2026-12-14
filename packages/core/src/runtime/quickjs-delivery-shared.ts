@@ -103,12 +103,6 @@ export const runsAtSnapshotThreshold = globalSingleton(
 
 export const RUNS_AT_SNAPSHOT_THRESHOLD_MAX = 4096;
 
-export const snapshotWarnings = globalSingleton(
-  '@workflow/core//quickjsSnapshotWarnings',
-  1,
-  () => new Set<string>()
-);
-
 /** Tiny ms timer using performance.now(), already monotonic on Node. */
 export function tick(): number {
   return performance.now();
@@ -350,11 +344,4 @@ export function liveHeapBytes(session: {
   } catch {
     return undefined;
   }
-}
-
-/** Log a snapshot-configuration warning once per process per key. */
-export function warnOnce(key: string, log: () => void): void {
-  if (snapshotWarnings.has(key)) return;
-  snapshotWarnings.add(key);
-  log();
 }

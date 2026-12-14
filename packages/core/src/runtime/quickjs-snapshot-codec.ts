@@ -48,6 +48,7 @@ import {
   type RunPayloadKeys,
 } from '../serialization/encryption.js';
 import { isEncrypted } from '../serialization/format.js';
+import { warnDictionaryFailure } from './quickjs-snapshot-warnings.js';
 
 /**
  * Plaintext size ceiling for persisted VM snapshots. A heap beyond this
@@ -264,7 +265,7 @@ export async function openSnapshot(params: {
   if (digest !== undefined) {
     dictionary = isZstdDictionaryAvailable()
       ? (params.dictionary ??
-        (await params.getDictionary?.().catch(() => undefined)))
+        (await params.getDictionary?.().catch(warnDictionaryFailure)))
       : undefined;
     if (dictionary?.digest !== digest) {
       throw new SnapshotRejectedError(

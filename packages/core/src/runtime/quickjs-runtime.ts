@@ -2355,6 +2355,17 @@ export function registerPrebuiltQuickJSBaseline(
   baselines.prebuilt.set(prebuilt.codeDigest, prebuilt);
 }
 
+/**
+ * quickjs-wasi extracts linear memory with slice(). Give it a Buffer view
+ * so that slice shares the dictionary's storage instead of retaining a
+ * second heap. Both the snapshot and its serialized bytes are read-only.
+ */
+function snapshotFromDictionary(bytes: Uint8Array): Snapshot {
+  return QuickJS.deserializeSnapshot(
+    Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  );
+}
+
 /** Decode a prebuilt baseline, or undefined when it can't be used here. */
 function loadPrebuiltBaseline(
   prebuilt: PrebuiltQuickJSBaseline
@@ -2384,11 +2395,9 @@ function loadPrebuiltBaseline(
     }
   ).process?.getBuiltinModule?.('node:zlib');
   if (typeof zlib?.zstdDecompressSync !== 'function') return undefined;
-  const bytes = new Uint8Array(
-    zlib.zstdDecompressSync(Buffer.from(prebuilt.data, 'base64'), {
-      maxOutputLength: QUICKJS_MEMORY_LIMIT_BYTES * 2,
-    })
-  );
+  const bytes = zlib.zstdDecompressSync(Buffer.from(prebuilt.data, 'base64'), {
+    maxOutputLength: QUICKJS_MEMORY_LIMIT_BYTES * 2,
+  });
   if (sha256Hex(bytes) !== prebuilt.digest) {
     runtimeLogger.warn(
       'QuickJS prebuilt baseline is corrupt (digest mismatch); hydrating instead'
@@ -2397,7 +2406,7 @@ function loadPrebuiltBaseline(
   }
   return {
     state: 'ready',
-    snapshot: QuickJS.deserializeSnapshot(bytes),
+    snapshot: snapshotFromDictionary(bytes),
     serdeRootPtr: prebuilt.serdeRootPtr,
     dictionary: { bytes, digest: prebuilt.digest },
   };
@@ -2458,6 +2467,7 @@ export async function getQuickJSBaselineDictionary(
   if (entry.state !== 'ready') return undefined;
   if (!entry.dictionary) {
     const bytes = QuickJS.serializeSnapshot(entry.snapshot);
+    entry.snapshot = snapshotFromDictionary(bytes);
     entry.dictionary = { bytes, digest: sha256Hex(bytes) };
   }
   return entry.dictionary;

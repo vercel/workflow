@@ -29,8 +29,6 @@ import { stepCreationOf } from './log-state.js';
 import {
   decideStepDelivery,
   firstDeliveryDecision,
-  mayBePendingRetry,
-  pendingRetryDecision,
   type StepDeliveryDecision,
   stepDeliveryNeedsLogRead,
   stepDeliveryStalled,
@@ -313,7 +311,7 @@ async function readDeliveryDecision(
   log: Event[] | undefined;
   decision: StepDeliveryDecision;
   pastCap?: { attempt: number; deliveries: number; maxDeliveries: number };
-  logRead: 'none' | 'step_tail' | 'full_log';
+  logRead: 'none' | 'full_log';
 }> {
   const { runId, payload, meta } = ctx;
   const { stepId, stepName } = payload;
@@ -344,19 +342,6 @@ async function readDeliveryDecision(
       logRead: 'none',
     };
   }
-  // A retry's early redelivery: the step's own latest event says the retry
-  // is not due yet, so it waits again without reading the whole log.
-  if (
-    mayBePendingRetry({
-      deliveryCount: meta.deliveryCount,
-      stepAttempt: payload.stepAttempt,
-    })
-  ) {
-    const deferred = await readPendingRetry(ctx);
-    if (deferred) {
-      return { log: undefined, decision: deferred, logRead: 'step_tail' };
-    }
-  }
   const log = (
     await loadWorkflowRunEvents(runId, undefined, {
       specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -382,33 +367,6 @@ async function readDeliveryDecision(
     };
   }
   return { log, decision, logRead: 'full_log' };
-}
-
-/**
- * {@link pendingRetryDecision} from the step's latest event: one event,
- * newest first, without payloads. `undefined` when the retry is not pending,
- * or when the read fails: the caller reads the full log, as before.
- */
-async function readPendingRetry(
-  ctx: StepMessageContext
-): Promise<StepDeliveryDecision | undefined> {
-  const { world, runId, payload } = ctx;
-  try {
-    const page = await world.events.listByCorrelationId({
-      correlationId: payload.stepId,
-      runId,
-      pagination: { sortOrder: 'desc', limit: 1 },
-      resolveData: 'none',
-    });
-    return pendingRetryDecision(page.data[0], Date.now());
-  } catch (error) {
-    runtimeLogger.debug('Pending-retry read failed; reading the full log', {
-      workflowRunId: runId,
-      stepId: payload.stepId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return undefined;
-  }
 }
 
 /**

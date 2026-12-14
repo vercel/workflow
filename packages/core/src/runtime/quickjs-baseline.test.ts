@@ -92,6 +92,25 @@ afterEach(() => {
 });
 
 describe('QuickJS baseline heap', () => {
+  it.each([
+    'hydrated',
+    'prebuilt',
+  ])('shares the %s heap with its dictionary across restores', async (source) => {
+    if (source === 'prebuilt') {
+      const prebuilt = await createPrebuiltQuickJSBaseline(workflowCode);
+      assert(prebuilt);
+      __clearBaselineSnapshotCacheForTests();
+      registerPrebuiltQuickJSBaseline(prebuilt);
+    }
+    const dictionary = await getQuickJSBaselineDictionary(workflowCode, 'w');
+    const entry = await __peekBaselineEntryForTests(workflowCode);
+    assert(dictionary && entry?.state === 'ready');
+    expect(entry.snapshot.memory.buffer).toBe(dictionary.bytes.buffer);
+    const before = new Uint8Array(dictionary.bytes);
+    expect(await run()).toBe(2005);
+    expect(Buffer.compare(dictionary.bytes, before)).toBe(0);
+  });
+
   it('is byte-identical across independent hydrates', async () => {
     const first = await getQuickJSBaselineDictionary(workflowCode, 'w');
     __clearBaselineSnapshotCacheForTests();

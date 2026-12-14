@@ -146,13 +146,13 @@ import { observeOutOfBandWriters } from '../out-of-band-observation.js';
 import {
   forgetRunAtSnapshotThreshold,
   tick,
-  warnOnce,
 } from '../quickjs-delivery-shared.js';
 import {
   checkSnapshotMetadataBounds,
   openSnapshot,
   SnapshotRejectedError,
 } from '../quickjs-snapshot-codec.js';
+import { warnOnce } from '../quickjs-snapshot-warnings.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
 import {
