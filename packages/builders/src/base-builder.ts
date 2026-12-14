@@ -23,6 +23,7 @@ import {
   applySwcTransform,
   type WorkflowManifest,
 } from './apply-swc-transform.js';
+import { ASSET_LOADERS } from './asset-loaders.js';
 import {
   createWorkflowEntrypointOptionsCode,
   createWorkflowRouteHandlersCode,
@@ -1336,6 +1337,7 @@ export const __steps_registered = ${stepsRegistered};
       format,
       platform: 'node',
       conditions: ['node'],
+      loader: ASSET_LOADERS,
       target: 'es2022',
       supported: NODE_ESBUILD_SUPPORTED,
       write: true,
@@ -1571,6 +1573,7 @@ export const __steps_registered = ${stepsRegistered};
       platform: 'neutral', // The platform is neither node nor browser
       mainFields: ['module', 'main'], // To support npm style imports
       conditions: ['workflow'], // Allow packages to export 'workflow' compliant versions
+      loader: ASSET_LOADERS,
       // No `supported: NODE_ESBUILD_SUPPORTED` here: this bundle runs in the
       // workflow VM, which has no module loader, and it has no `external`, so
       // every JSON import is inlined and no import attribute reaches the output.
@@ -2192,6 +2195,7 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
       bundle: true,
       format: 'esm',
       platform: 'node',
+      loader: ASSET_LOADERS,
       jsx: 'preserve',
       target: 'es2022',
       supported: NODE_ESBUILD_SUPPORTED,

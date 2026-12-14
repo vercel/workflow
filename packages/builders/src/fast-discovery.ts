@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import enhancedResolveOriginal from 'enhanced-resolve';
 import { findUp } from 'find-up';
 import JSON5 from 'json5';
+import { ASSET_EXTENSIONS } from './asset-loaders.js';
 import { importParents } from './discover-entries-esbuild-plugin.js';
 import {
   detectWorkflowPatterns,
@@ -83,7 +84,8 @@ export interface DiscoveredEntries {
   discoveredWorkflows: Set<string>;
   discoveredSerdeFiles: Set<string>;
   /**
-   * All JS/TS files visited while walking the workflow import graph.
+   * All JS/TS files visited while walking the workflow import graph, plus the
+   * text assets (e.g. Markdown) they import.
    * Watch-mode integrations use this to distinguish relevant HMR changes from
    * unrelated application file edits.
    */
@@ -646,6 +648,9 @@ export async function fastDiscoverEntries({
   /** Every source path `resolvePathLikeSpecifier` would accept for `basePath`. */
   const pathLikeCandidates = (basePath: string): string[] => {
     const extension = extname(basePath);
+    if (ASSET_EXTENSIONS.has(extension)) {
+      return [basePath];
+    }
     if (FAST_DISCOVERY_SOURCE_EXTENSION_SET.has(extension)) {
       const aliases = FAST_DISCOVERY_EXTENSION_ALIASES[extension];
       if (!aliases) {
@@ -888,6 +893,13 @@ export async function fastDiscoverEntries({
     if (packageName === 'workflow' || packageName.startsWith('@workflow/')) {
       return true;
     }
+    // A text asset is inlined into the bundle whichever package ships it, so
+    // it belongs in the graph the dev watcher follows. A shared prompts
+    // package usually has no workflow dependency. Installed third-party
+    // packages stay out: the node_modules check after resolution drops them.
+    if (ASSET_EXTENSIONS.has(extname(stripImportSpecifierQuery(specifier)))) {
+      return true;
+    }
 
     const packageInfo = await findPackageInfoBySpecifier(packageName);
     if (!packageInfo) {
@@ -1122,6 +1134,12 @@ export async function fastDiscoverEntries({
     }
 
     addImportParent(filePath, resolved);
+    if (ASSET_EXTENSIONS.has(extname(resolved))) {
+      // Inlined into the bundle as text: part of the graph the build
+      // consumed, but nothing to scan.
+      processedFiles.add(normalizePath(resolved));
+      return;
+    }
     // `enqueueFile` filters these too, but stopping here keeps a non-source
     // import out of the queue entirely.
     if (!isJsTsFile(resolved) || isGeneratedBuildArtifactPath(resolved)) {

@@ -2,6 +2,7 @@ import { constants, type Dirent } from 'node:fs';
 import { access, mkdir, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
+  ASSET_EXTENSIONS,
   assertFlowBundleIsSandboxSafe,
   type NextConfig as BuilderNextConfig,
   removeGeneratedDir,
@@ -271,6 +272,7 @@ export async function getNextBuilderEager(
           '.cts',
           '.cjs',
           '.mjs',
+          ...ASSET_EXTENSIONS,
         ]);
         const normalizedGeneratedDir = workflowGeneratedDir.replace(/\\/g, '/');
         const normalizedDistDir = normalizePath(this.config.distDir);
