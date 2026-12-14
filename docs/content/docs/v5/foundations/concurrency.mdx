@@ -221,6 +221,10 @@ export async function exportTable(tableId: string) {
 
 ## Protect a resource with the fencing token
 
+<Callout type="info">
+This is optional. Most workflows don't need it: with a lease longer than the work it covers, two holders overlap only in the rare cases below. Use a fencing token when an overlap would do real damage and you need a strict guarantee, since it means changing the resource, for example adding a column to a table.
+</Callout>
+
 A lock decides which runs hold a slot, but it can't stop work that is already running. Two holders can overlap:
 
 - **A holder whose lease ran out** may still have a step running when the next call takes its slot. The SDK stops it from starting more, but can't stop a step in flight.
