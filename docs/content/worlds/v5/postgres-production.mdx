@@ -132,7 +132,7 @@ The chart needs KEDA in the cluster and an image whose entrypoint reads `WORKFLO
 
 ## Upgrade an existing database
 
-Run `bootstrap` whenever you upgrade `@workflow/world-postgres`, before the new version handles workflows, and upgrade `workflow` with it so both stay on the same release. On a new database, that's all. Existing databases need care with three migrations.
+Run `bootstrap` whenever you upgrade `@workflow/world-postgres`, before the new version handles workflows, and upgrade `workflow` with it so both stay on the same release. On a new database, that's all. Existing databases need care with two migrations.
 
 ### Timestamp time zones
 
@@ -147,12 +147,6 @@ If your app's connection pool set a session time zone other than the server's, p
 Migration `0028_add_start_hook_admissions` adds [`start({ hook })`](/docs/api-reference/workflow-api/start#prevent-duplicate-starts) support. Every Postgres World on this version needs it, because every Hook insert writes its `claims_token` column. It takes table locks on `workflow_hooks` and then `workflow_runs`, since building the new unique index scans `workflow_hooks` first. It gives up after 10 seconds, unless the session sets its own `lock_timeout`, so a retry can apply it later without stalling traffic. Apply it with the rest of the migrations before deploying this version.
 
 Stop workers running a previous version before your app passes `hook` to `start()`. The queue doesn't route by deployment, so an older worker that picks up a candidate's queued message creates its run without the start Hook, and the start is no longer idempotent. `start()` then reports that the World didn't confirm the start Hook. An older runtime replaying a start Hook run can't bind the workflow's `createHook({ token })` to the start Hook either. For the same reason, don't roll back past migration `0028_add_start_hook_admissions` while you use start Hooks.
-
-### Concurrency locks
-
-Migration `0037_add_locks` adds the `workflow_lock_keys` and `workflow_lock_calls` tables that [`experimental_lock()`](/docs/api-reference/workflow/lock) keeps its keys in. Every Postgres World on this version needs it, because the end of every run releases the lock calls it made. It only creates tables, so it takes no locks on existing ones. Apply it with the rest of the migrations before deploying this version.
-
-`workflow_lock_keys` keeps one row for every key ever locked, even once no call holds or waits on it. The row holds the key's last fencing token, which is how a key's tokens keep increasing for as long as the database lives, so neither the retention sweep nor a purge deletes it. An idle key's row is small, but an app that locks one key per entity (such as `stripe:${accountId}`) adds a row per entity.
 
 ## Related
 

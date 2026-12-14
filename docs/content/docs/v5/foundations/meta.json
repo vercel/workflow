@@ -7,7 +7,6 @@
     "hooks",
     "streaming",
     "rate-limits",
-    "concurrency-locks",
     "cancellation",
     "serialization",
     "idempotency",
