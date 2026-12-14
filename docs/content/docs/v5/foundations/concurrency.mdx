@@ -65,6 +65,10 @@ export async function generateReport(reportId: string) {
 }
 ```
 
+Play the scenarios below, or change the options, to see runs take a key's slots, wait in its queue, and get a released slot handed to them:
+
+<LockExplainer />
+
 ## Combine a per-customer limit with a global one
 
 A workflow can take more than one lock, each with its own key and `concurrency`. A common pairing is a limit per customer, so one customer can't take every slot, and a global limit for an upstream that every customer shares. With the two locks below, each customer runs at most two syncs at once, and all customers together run at most fifty:
@@ -179,6 +183,10 @@ export async function reindex(tenantId: string) {
 ```
 
 A lease can't be extended. `slot.leaseExpiresAt` is when the slot frees itself.
+
+Here Run 1 never releases its slot. Its lease runs out, the slot goes to the next waiting call, and Run 1 has lost the lock:
+
+<LockExplainer scenario="lease" />
 
 ## When a lease runs out
 
