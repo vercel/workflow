@@ -14,7 +14,7 @@ import type {
   LockInvocationQueueItem,
   LockReleaseInvocationQueueItem,
 } from '../global.js';
-import type { LockOptions, LockSlot } from '../lock.js';
+import type { LockCall, LockOptions, LockSlot } from '../lock.js';
 import {
   awaitEarlierDeliveries,
   registerDeliveryBarrier,
@@ -68,6 +68,15 @@ export function lockFailedError(
  *
  * The slot's `release()` writes `lock_released` under the same correlation
  * id, and resolves on it.
+ *
+ * The call returns a {@link LockCall}: its promise, which can also be
+ * disposed. Disposing it once the call holds its slot releases the slot;
+ * disposing it while the call waits abandons the call, so the slot is
+ * released the moment it is granted, without ever entering
+ * `heldLockLeases`; disposing it after a rejection does nothing. Whether the
+ * call is abandoned when its grant reaches the workflow is decided by
+ * workflow code alone, so every replay decides the same, and the release is
+ * the same `lock_released` a `release()` writes.
  */
 export function createLock(
   ctx: WorkflowOrchestratorContext,
@@ -183,41 +192,62 @@ export function createLock(
       leaseExpiresAt: held.leaseExpiresAt,
       release: releaseOnce,
     } as LockSlot;
-    // `await using` looks the disposer up on the VM's own Symbol, and code
-    // compiled for runtimes without it on `Symbol.for('Symbol.asyncDispose')`.
-    const dispose = async () => {
+    defineAsyncDispose(slot, async () => {
       await releaseOnce();
-    };
-    const vmSymbol = ctx.globalThis.Symbol as SymbolConstructor & {
-      asyncDispose?: symbol;
-    };
-    if (vmSymbol.asyncDispose !== undefined) {
-      Object.defineProperty(slot, vmSymbol.asyncDispose, { value: dispose });
-    }
-    Object.defineProperty(slot, Symbol.for('Symbol.asyncDispose'), {
-      value: dispose,
     });
     return slot;
   };
 
-  return async function lockImpl(
-    key: string,
-    options?: LockOptions
-  ): Promise<LockSlot> {
-    // Only the single orchestrator drives lock calls. Whether the run is at
-    // spec 11 is the World's to say when the call's `lock_created` is
-    // written, as for rate limits: it refuses a lock event on a run stamped
-    // below 11.
-    if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
-      throw new Error(lockSpecVersionMessage(runSpecVersion));
+  // `await using` looks the disposer up on the VM's own Symbol, and code
+  // compiled for runtimes without it on `Symbol.for('Symbol.asyncDispose')`.
+  const defineAsyncDispose = (target: object, dispose: () => Promise<void>) => {
+    const vmSymbol = ctx.globalThis.Symbol as SymbolConstructor & {
+      asyncDispose?: symbol;
+    };
+    if (vmSymbol.asyncDispose !== undefined) {
+      Object.defineProperty(target, vmSymbol.asyncDispose, { value: dispose });
     }
-    const call = resolveLockCall(key, options);
-    // Acquiring another lock is protected work: refused once the lease of a
-    // slot the run still holds has passed (see `lock-lease.ts`).
-    const lost = lockLeaseLost(ctx);
-    if (lost) throw lost;
+    Object.defineProperty(target, Symbol.for('Symbol.asyncDispose'), {
+      value: dispose,
+    });
+  };
+
+  /** A call refused before it was made: disposing it does nothing. */
+  const refusedCall = (error: unknown): LockCall => {
+    const refused = Promise.reject(error) as LockCall;
+    defineAsyncDispose(refused, async () => {});
+    return refused;
+  };
+
+  return function lockImpl(key: string, options?: LockOptions): LockCall {
+    let call: ReturnType<typeof resolveLockCall>;
+    try {
+      // Only the single orchestrator drives lock calls. Whether the run is at
+      // spec 11 is the World's to say when the call's `lock_created` is
+      // written, as for rate limits: it refuses a lock event on a run stamped
+      // below 11.
+      if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+        throw new Error(lockSpecVersionMessage(runSpecVersion));
+      }
+      call = resolveLockCall(key, options);
+      // Acquiring another lock is protected work: refused once the lease of a
+      // slot the run still holds has passed (see `lock-lease.ts`).
+      const lost = lockLeaseLost(ctx);
+      if (lost) throw lost;
+    } catch (error) {
+      return refusedCall(error);
+    }
 
     const { promise, resolve, reject } = withResolvers<LockSlot>();
+    /**
+     * What the workflow has seen of the call: its slot once that reached
+     * the workflow, whether it rejected, and whether the workflow disposed
+     * of the call before either.
+     */
+    const seen: { slot?: LockSlot; rejected: boolean; abandoned: boolean } = {
+      rejected: false,
+      abandoned: false,
+    };
     const correlationId = `lock_${ctx.generateUlid()}`;
     const item: LockInvocationQueueItem = {
       type: 'lock',
@@ -273,12 +303,20 @@ export function createLock(
           acquiredSlot: eventIdToSlot(event.eventId),
         });
         settleInOrder(event, () => {
-          // Held from the moment the workflow gets the slot.
-          heldLockLeases(ctx).set(correlationId, {
-            key: call.key,
-            fencingToken,
-            leaseExpiresAtMs: +new Date(leaseExpiresAt),
-          });
+          seen.slot = slot;
+          if (seen.abandoned) {
+            // The workflow disposed of the call while it waited: give the
+            // slot back at once. It never enters `heldLockLeases`, so its
+            // lease can never trip the lease rule.
+            void slot.release();
+          } else {
+            // Held from the moment the workflow gets the slot.
+            heldLockLeases(ctx).set(correlationId, {
+              key: call.key,
+              fencingToken,
+              leaseExpiresAtMs: +new Date(leaseExpiresAt),
+            });
+          }
           resolve(slot);
         });
         return EventConsumerResult.Finished;
@@ -287,7 +325,10 @@ export function createLock(
       if (event.eventType === 'lock_failed') {
         ctx.invocationsQueue.delete(correlationId);
         const { eventData } = event;
-        settleInOrder(event, () => reject(lockFailedError(call, eventData)));
+        settleInOrder(event, () => {
+          seen.rejected = true;
+          reject(lockFailedError(call, eventData));
+        });
         return EventConsumerResult.Finished;
       }
 
@@ -297,6 +338,19 @@ export function createLock(
       );
     });
 
-    return promise;
+    const lockCall = promise as LockCall;
+    defineAsyncDispose(lockCall, async () => {
+      // Held: give the slot back, as disposing the slot does.
+      if (seen.slot !== undefined) {
+        await seen.slot.release();
+        return;
+      }
+      if (seen.rejected || seen.abandoned) return;
+      // Still waiting: the slot is released when it comes. Nothing is left
+      // to observe a later rejection, so it is handled here.
+      seen.abandoned = true;
+      promise.catch(() => {});
+    });
+    return lockCall;
   };
 }

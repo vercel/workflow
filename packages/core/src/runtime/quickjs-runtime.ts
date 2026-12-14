@@ -954,27 +954,42 @@ globalThis.__lockSlot = function(correlationId, call, held) {
     leaseExpiresAt: new Date(held.leaseExpiresAt),
     release: releaseOnce,
   };
-  // await using looks the disposer up on Symbol.asyncDispose, and code
-  // compiled for runtimes without it on Symbol.for("Symbol.asyncDispose").
-  var dispose = function() {
+  globalThis.__lockDisposable(slot, function() {
     return releaseOnce().then(function() {});
-  };
-  var forSymbol = Symbol.for("Symbol.asyncDispose");
-  Object.defineProperty(slot, forSymbol, { value: dispose });
-  if (typeof Symbol.asyncDispose === "symbol" && Symbol.asyncDispose !== forSymbol) {
-    Object.defineProperty(slot, Symbol.asyncDispose, { value: dispose });
-  }
+  });
   return slot;
 };
+// await using looks the disposer up on Symbol.asyncDispose, and code
+// compiled for runtimes without it on Symbol.for("Symbol.asyncDispose").
+globalThis.__lockDisposable = function(target, dispose) {
+  var forSymbol = Symbol.for("Symbol.asyncDispose");
+  Object.defineProperty(target, forSymbol, { value: dispose });
+  if (typeof Symbol.asyncDispose === "symbol" && Symbol.asyncDispose !== forSymbol) {
+    Object.defineProperty(target, Symbol.asyncDispose, { value: dispose });
+  }
+  return target;
+};
+// A call refused before it was made: disposing it does nothing.
+var __lockRefused = function(error) {
+  return globalThis.__lockDisposable(Promise.reject(error), function() {
+    return Promise.resolve();
+  });
+};
+// The call returns its promise, which can also be disposed (see LockCall,
+// and createLock on the host): once the slot reached the workflow, disposing
+// releases it; while the call waits, it abandons the call, whose slot is
+// released the moment it is granted without entering __lockLeases; after a
+// rejection it does nothing.
 globalThis[Symbol.for("WORKFLOW_LOCK")] = function(key, options) {
   var call = __rateJsonParse(globalThis.__resolveLockCall(key, options));
   if (call.error) {
     var Ctor = call.error.name === "TypeError" ? TypeError : call.error.name === "RangeError" ? RangeError : Error;
-    return Promise.reject(new Ctor(call.error.message));
+    return __lockRefused(new Ctor(call.error.message));
   }
   var lostLease = globalThis.__lockLeaseLost();
-  if (lostLease) return Promise.reject(lostLease);
+  if (lostLease) return __lockRefused(lostLease);
   var correlationId = "lock_" + globalThis.__generateUlid();
+  var seen = { slot: undefined, rejected: false, abandoned: false };
   var op = {
     type: "lock",
     correlationId: correlationId,
@@ -985,20 +1000,43 @@ globalThis[Symbol.for("WORKFLOW_LOCK")] = function(key, options) {
   };
   if (call.allowReservedKey === true) op.allowReservedKey = true;
   globalThis.__pushPending(op);
-  return new Promise(function(resolve, reject) {
+  var promise = new Promise(function(resolve, reject) {
     globalThis.__registerResolver(
       correlationId,
       function(held) {
-        // Held from the moment the workflow gets the slot.
-        globalThis.__lockLeases.set(correlationId, {
-          key: call.key,
-          fencingToken: held.fencingToken,
-          leaseExpiresAtMs: new Date(held.leaseExpiresAt).getTime(),
-        });
-        resolve(globalThis.__lockSlot(correlationId, call, held));
+        var slot = globalThis.__lockSlot(correlationId, call, held);
+        seen.slot = slot;
+        if (seen.abandoned) {
+          // Disposed of while it waited: give the slot back at once. It
+          // never enters __lockLeases, so its lease never trips the rule.
+          slot.release();
+        } else {
+          // Held from the moment the workflow gets the slot.
+          globalThis.__lockLeases.set(correlationId, {
+            key: call.key,
+            fencingToken: held.fencingToken,
+            leaseExpiresAtMs: new Date(held.leaseExpiresAt).getTime(),
+          });
+        }
+        resolve(slot);
       },
-      reject
+      function(error) {
+        seen.rejected = true;
+        reject(error);
+      }
     );
+  });
+  return globalThis.__lockDisposable(promise, function() {
+    if (seen.slot !== undefined) {
+      return seen.slot.release().then(function() {});
+    }
+    if (!seen.rejected && !seen.abandoned) {
+      // Still waiting: the slot is released when it comes. Nothing is left
+      // to observe a later rejection, so it is handled here.
+      seen.abandoned = true;
+      promise.catch(function() {});
+    }
+    return Promise.resolve();
   });
 };
 

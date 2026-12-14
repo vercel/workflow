@@ -70,6 +70,36 @@ export interface LockSlot {
 }
 
 /**
+ * What `experimental_lock()` returns: the promise of the call's slot, which
+ * can also be disposed, so `await using` gives the slot back on every exit
+ * from the block, including one before the call was ever granted.
+ *
+ * It resolves and rejects as the call does. Disposing it:
+ *
+ * - once it has resolved, releases the slot and waits for the release, as
+ *   disposing the slot does;
+ * - while the call still waits, abandons the call and returns at once. The
+ *   call keeps its place in the queue, and when its slot comes, the slot is
+ *   given back straight away: the run never holds it, so its lease can never
+ *   make the run throw `LockLostError`;
+ * - once it has rejected, does nothing.
+ *
+ * Disposing it again does nothing more.
+ *
+ * @example
+ * ```ts
+ * await using acquiring = experimental_lock(`sync:${accountId}`);
+ * const slot = await Promise.race([acquiring, sleep('30s').then(() => null)]);
+ * if (slot === null) return 'skipped'; // the slot is given back when it comes
+ * await syncAccount(accountId, slot.fencingToken); // held
+ * // released at the end of the block
+ * ```
+ */
+export interface LockCall extends Promise<LockSlot> {
+  [Symbol.asyncDispose](): Promise<void>;
+}
+
+/**
  * Hold one of at most `concurrency` slots on a key shared by every run of the
  * project and environment, inside a workflow.
  *
@@ -86,23 +116,24 @@ export interface LockSlot {
  * it, the next step, sleep, hook, lock or rate limit call throws
  * `LockLostError`, while a step already running finishes.
  *
- * A call keeps its place in the queue even when the workflow stops waiting
- * for it, so don't `Promise.race()` it against a timeout: the call still
- * takes its slot when its turn comes, and holds it until its lease runs out
- * or its run ends. The run holds that slot like any other: once its lease
- * runs out, the run's next step, sleep, hook, lock or rate limit call throws
- * `LockLostError`, though the workflow never used the slot. To give up
- * waiting, keep the promise and give the slot back once it resolves:
+ * The returned promise is itself disposable (see {@link LockCall}). A call
+ * keeps its place in the queue even when the workflow stops waiting for it,
+ * as when it loses a `Promise.race()` against a timeout, and still takes its
+ * slot when its turn comes. Hold the call itself with `await using`, and the
+ * end of the block gives that slot back as soon as it comes, so the run never
+ * holds it:
  *
  * ```ts
- * const acquiring = experimental_lock('exporter');
+ * await using acquiring = experimental_lock('exporter');
  * const slot = await Promise.race([acquiring, sleep('1m').then(() => null)]);
- * if (slot === null) {
- *   acquiring.then((late) => late.release());
- *   return 'busy';
- * }
- * await using held = slot;
+ * if (slot === null) return 'busy';
+ * await exportAll(slot.fencingToken); // held until the end of the block
  * ```
+ *
+ * Without that, a call the workflow stopped waiting for holds its slot like
+ * any other once it comes, until its lease runs out or its run ends, and once
+ * the lease runs out the run's next step, sleep, hook, lock or rate limit
+ * call throws `LockLostError`, though the workflow never used the slot.
  *
  * A slot belongs to its run: it can't be returned from the workflow or
  * passed to a step or `start()`. Pass its `fencingToken` instead.
@@ -128,20 +159,40 @@ export interface LockSlot {
  * so don't put personal data in them.
  * @param options - The key's `concurrency` and the slot's `lease`. See
  * {@link LockOptions}.
+ * @returns The call's {@link LockCall}: a promise of its slot that can be
+ * disposed.
  */
-export async function experimental_lock(
+export function experimental_lock(
   key: string,
   options?: LockOptions
-): Promise<LockSlot> {
+): LockCall {
   // Inside the workflow VM the implementation is stored on globalThis behind
   // a symbol, like `sleep()`'s.
   const lockFn = (globalThis as any)[WORKFLOW_LOCK];
   if (!lockFn) {
-    throwNotInWorkflowContext(
-      'experimental_lock()',
-      'https://workflow-sdk.dev/docs/api-reference/workflow/lock',
-      experimental_lock
-    );
+    // Rejects, as it always has, with a call whose disposal does nothing.
+    try {
+      throwNotInWorkflowContext(
+        'experimental_lock()',
+        'https://workflow-sdk.dev/docs/api-reference/workflow/lock',
+        experimental_lock
+      );
+    } catch (error) {
+      return rejectedLockCall(error);
+    }
   }
   return lockFn(key, options);
+}
+
+/** A call that rejected before it was made: disposing it does nothing. */
+function rejectedLockCall(error: unknown): LockCall {
+  const call = Promise.reject(error) as LockCall;
+  const dispose = async () => {};
+  if (typeof Symbol.asyncDispose === 'symbol') {
+    Object.defineProperty(call, Symbol.asyncDispose, { value: dispose });
+  }
+  Object.defineProperty(call, Symbol.for('Symbol.asyncDispose'), {
+    value: dispose,
+  });
+  return call;
 }

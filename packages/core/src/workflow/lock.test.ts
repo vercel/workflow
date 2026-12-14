@@ -426,6 +426,108 @@ describe('createLock', () => {
     if (native !== undefined) expect(slot[native]).toBe(dispose);
   });
 
+  describe('the call is disposable', () => {
+    type Disposable = Promise<LockSlot> & Record<symbol, () => Promise<void>>;
+    const disposeOf = (call: Promise<LockSlot>) =>
+      (call as Disposable)[Symbol.for('Symbol.asyncDispose')]!;
+
+    it('has the disposer on the native symbol and the Symbol.for fallback', () => {
+      const { lock } = lockFor([event('lock_acquired', HELD)]);
+      const call = lock('stripe') as Disposable;
+      const dispose = disposeOf(call);
+      expect(dispose).toBeTypeOf('function');
+      const native = (Symbol as { asyncDispose?: symbol }).asyncDispose;
+      if (native !== undefined) expect(call[native]).toBe(dispose);
+    });
+
+    it('releases a held slot, once however often it is disposed', async () => {
+      const { lock, ctx } = lockFor([
+        event('lock_acquired', HELD, 0),
+        event('lock_released', { fencingToken: 7, released: true }, 1),
+      ]);
+      const call = lock('stripe');
+      const slot = await call;
+      expect(ctx.heldLockLeases?.has(CID)).toBe(true);
+      await disposeOf(call)();
+      expect(ctx.heldLockLeases?.has(CID)).toBe(false);
+      expect(ctx.invocationsQueue.has(CID)).toBe(false);
+      // Again, through the call or the slot: the same release.
+      await disposeOf(call)();
+      await expect(slot.release()).resolves.toEqual({
+        released: true,
+        leaseExpired: false,
+      });
+    });
+
+    it('gives a slot granted after it was disposed back at once, never holding it', async () => {
+      const { lock, ctx } = lockFor([
+        event('lock_created', { ...CALL, retryAt: new Date() }, 0),
+        event('lock_acquired', { ...HELD, createdSlot: 1 }, 1),
+        event('lock_released', { fencingToken: 7, released: true }, 2),
+      ]);
+      const call = lock('stripe');
+      // Returns without waiting for the grant.
+      await disposeOf(call)();
+      await disposeOf(call)();
+      const slot = await call;
+      expect(slot.fencingToken).toBe(7);
+      // Never held for the lease rule.
+      expect(ctx.heldLockLeases?.has(CID) ?? false).toBe(false);
+      // Already released, by the same release the slot's own uses.
+      await expect(slot.release()).resolves.toEqual({
+        released: true,
+        leaseExpired: false,
+      });
+      expect(ctx.invocationsQueue.has(CID)).toBe(false);
+    });
+
+    it('queues the release of a late grant when the log has none yet', async () => {
+      const { lock, ctx, errorReceived } = lockFor([
+        event('lock_created', { ...CALL, retryAt: new Date() }, 0),
+        event('lock_acquired', { ...HELD, createdSlot: 1 }, 1),
+      ]);
+      const call = lock('stripe');
+      await disposeOf(call)();
+      expect(await errorReceived.promise).toBeInstanceOf(WorkflowSuspension);
+      expect(ctx.invocationsQueue.get(CID)).toEqual({
+        type: 'lock_release',
+        correlationId: CID,
+        key: 'stripe',
+        fencingToken: 7,
+      });
+      expect(ctx.heldLockLeases?.has(CID) ?? false).toBe(false);
+    });
+
+    it('does nothing after a rejection', async () => {
+      const { lock, ctx } = lockFor([
+        event('lock_failed', { ...CALL, reason: 'waitlist_full' }),
+      ]);
+      const call = lock('stripe');
+      await expect(call).rejects.toBeInstanceOf(LockWaitlistFullError);
+      await expect(disposeOf(call)()).resolves.toBeUndefined();
+      await expect(disposeOf(call)()).resolves.toBeUndefined();
+      expect(ctx.invocationsQueue.size).toBe(0);
+    });
+
+    it('handles the rejection of a call disposed of while it waited', async () => {
+      const { lock } = lockFor([
+        event('lock_created', { ...CALL, retryAt: new Date() }, 0),
+        event('lock_failed', { ...CALL, reason: 'expired' }, 1),
+      ]);
+      const call = lock('stripe');
+      await disposeOf(call)();
+      await expect(call).rejects.toBeInstanceOf(LockFailedError);
+    });
+
+    it('does nothing for a call refused before it was made', async () => {
+      const { lock, ctx } = lockFor([]);
+      const call = lock('');
+      await expect(call).rejects.toBeInstanceOf(RangeError);
+      await expect(disposeOf(call)()).resolves.toBeUndefined();
+      expect(ctx.invocationsQueue.size).toBe(0);
+    });
+  });
+
   it('suspends to write the release when the log has no lock_released yet', async () => {
     const { lock, ctx, errorReceived } = lockFor([
       event('lock_acquired', HELD),
