@@ -1,8 +1,10 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import {
   classifyRebuild,
+  createFileChangeScheduler,
   createSourceSnapshotFromSource,
   extractImportSignature,
+  type FileChanges,
   pinBaselinesAcrossFullRebuild,
   type SourceSnapshot,
   stripCommentsFromSource,
@@ -445,5 +447,118 @@ export default function Page() {
     const decision = await classifyAddedFile(newPageFile);
 
     expect(decision.kind).toBe('none');
+  });
+});
+
+describe('watch-rebuild file change scheduler', () => {
+  const added = (file: string): FileChanges => ({
+    addedFiles: [file],
+    modifiedFiles: [],
+    removedFiles: [],
+  });
+  const modified = (file: string): FileChanges => ({
+    addedFiles: [],
+    modifiedFiles: [file],
+    removedFiles: [],
+  });
+
+  const setup = () => {
+    const batches: FileChanges[] = [];
+    let release: () => void = () => {};
+    let blocked = false;
+    const processChanges = vi.fn(async (fileChanges: FileChanges) => {
+      batches.push(fileChanges);
+      if (blocked) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+    });
+    const onError = vi.fn();
+    const scheduler = createFileChangeScheduler({
+      delayMs: 10,
+      processChanges,
+      onError,
+    });
+    return {
+      batches,
+      processChanges,
+      onError,
+      scheduler,
+      block: () => {
+        blocked = true;
+      },
+      unblock: () => {
+        blocked = false;
+        release();
+      },
+    };
+  };
+
+  test('merges changes that arrive within the delay into one batch', async () => {
+    const { batches, processChanges, scheduler } = setup();
+
+    scheduler.schedule(added('/app/a.ts'));
+    scheduler.schedule(modified('/app/b.ts'));
+
+    await vi.waitFor(() => expect(processChanges).toHaveBeenCalledOnce());
+    expect(batches[0]).toEqual({
+      addedFiles: ['/app/a.ts'],
+      modifiedFiles: ['/app/b.ts'],
+      removedFiles: [],
+    });
+  });
+
+  test('merges every batch that arrives while a rebuild runs into one follow-up', async () => {
+    const { batches, processChanges, scheduler, block, unblock } = setup();
+
+    block();
+    scheduler.schedule(added('/app/first.ts'));
+    await vi.waitFor(() => expect(processChanges).toHaveBeenCalledOnce());
+
+    // Each edit lands in its own collection window, as separate saves would.
+    const files = Array.from({ length: 10 }, (_, i) => `/app/later${i}.ts`);
+    for (const file of files) {
+      scheduler.schedule(added(file));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    unblock();
+
+    await vi.waitFor(() => expect(processChanges).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(processChanges).toHaveBeenCalledTimes(2);
+    expect(batches[1].addedFiles).toEqual(files);
+  });
+
+  test('queues one more batch for a change made after the follow-up started', async () => {
+    const { batches, processChanges, scheduler, block, unblock } = setup();
+
+    block();
+    scheduler.schedule(added('/app/first.ts'));
+    await vi.waitFor(() => expect(processChanges).toHaveBeenCalledOnce());
+    scheduler.schedule(added('/app/second.ts'));
+    unblock();
+    await vi.waitFor(() => expect(processChanges).toHaveBeenCalledTimes(2));
+
+    scheduler.schedule(added('/app/third.ts'));
+
+    await vi.waitFor(() => expect(processChanges).toHaveBeenCalledTimes(3));
+    expect(batches.map((batch) => batch.addedFiles)).toEqual([
+      ['/app/first.ts'],
+      ['/app/second.ts'],
+      ['/app/third.ts'],
+    ]);
+  });
+
+  test('keeps processing after a batch fails', async () => {
+    const { processChanges, onError, scheduler } = setup();
+    const failure = new Error('rebuild failed');
+    processChanges.mockRejectedValueOnce(failure);
+
+    scheduler.schedule(added('/app/a.ts'));
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledWith(failure));
+    scheduler.schedule(added('/app/b.ts'));
+
+    await vi.waitFor(() => expect(processChanges).toHaveBeenCalledTimes(2));
   });
 });
