@@ -14,6 +14,8 @@ import {
   type DeleteRunsDataResult,
   type Event,
   getQueueTopicPrefix,
+  isLockTickQueueName,
+  LockTickPayloadSchema,
   type RunInput,
   resolveQueueNamespace,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -37,6 +39,7 @@ import {
   withHealthCheck,
 } from './runtime/helpers.js';
 import { withRunInputs } from './runtime/invocations.js';
+import { handleLockTick } from './runtime/lock-tick.js';
 import {
   authorizeQueueDelivery,
   createQueueAuthRefusalLogger,
@@ -322,6 +325,25 @@ export function workflowEntrypoint(
         // when the message turns out to carry resume timing; taking it
         // unconditionally keeps it honest for the deliveries that do.
         const handlerEnteredAtMs = Date.now();
+        // A lock tick (`WorldCapabilities.lockTicks`) travels on its own
+        // reserved queue inside the workflow topics. It is no run's
+        // message: run it before anything below reads one.
+        if (isLockTickQueueName(metadata.queueName)) {
+          const tick = LockTickPayloadSchema.safeParse(message_);
+          if (!tick.success) {
+            runtimeLogger.error('Dropping a malformed lock tick message', {
+              messageId: metadata.messageId,
+            });
+            return;
+          }
+          // The re-arm and the wakes go to this route's own namespace,
+          // resolved at build time, not to what this process's env says.
+          await handleLockTick(worldHandlers, tick.data, metadata, {
+            namespace,
+          });
+          return;
+        }
+
         // Check if this is a health check message. It is a queue delivery
         // like any other, so it passed the route's queue auth check (the
         // World's queue sends it with the key). It only writes a status
@@ -466,7 +488,8 @@ export function workflowEntrypoint(
                 error: dehydratedError,
                 errorCode: RUN_ERROR_CODES.MAX_DELIVERIES_EXCEEDED,
               },
-              requestId
+              requestId,
+              namespace
             );
             if (written === 'superseded') {
               // A refusal does not prove that another orchestrator is

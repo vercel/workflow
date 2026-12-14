@@ -1,5 +1,73 @@
 # @workflow/builders
 
+## 5.2.3
+
+### Patch Changes
+
+- [#4957](https://github.com/vercel/workflow/pull/4957) [`2800528`](https://github.com/vercel/workflow/commit/2800528a9fa0462126491fdcf441533ef01b9812) Thanks [@sebxt](https://github.com/sebxt)! - Fix module resolution for packages whose root `exports` is written as bare conditions
+
+- [#5761](https://github.com/vercel/workflow/pull/5761) [`7bbb99b`](https://github.com/vercel/workflow/commit/7bbb99bd4821649eb87d6020738cfaae2f9d5f0a) Thanks [@div-cowboy](https://github.com/div-cowboy)! - Declare `workflow` as a peer dependency of `@workflow/builders` and `@workflow/next`
+
+- [#5412](https://github.com/vercel/workflow/pull/5412) [`e295de3`](https://github.com/vercel/workflow/commit/e295de3db9cff61d5445ceb2662790dcbeb726e1) Thanks [@div-cowboy](https://github.com/div-cowboy)! - Point Node.js module errors at the first use of any binding the module is imported as, instead of dropping or misplacing the error when the first named import is unused or type-only.
+
+- [#5585](https://github.com/vercel/workflow/pull/5585) [`88c137d`](https://github.com/vercel/workflow/commit/88c137d047506f908f9dfc51c14659c6372d5d52) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Remove the public manifest an earlier build generated once `WORKFLOW_PUBLIC_MANIFEST` is no longer set, so it stops being served
+
+- [#5879](https://github.com/vercel/workflow/pull/5879) [`49cf016`](https://github.com/vercel/workflow/commit/49cf0166a587cf4fc44ffa0e7bbd5b0d8b2a807b) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Point step stack frames at the line that threw in the original source, by passing the SWC transform's source map on to esbuild
+
+- [#5125](https://github.com/vercel/workflow/pull/5125) [`fc2ce1a`](https://github.com/vercel/workflow/commit/fc2ce1af0a625965cc80491f8349c2004cc65c36) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Stop `vite dev` from running one full workflow build per deleted file. Deleting a file now rebuilds only when the file was in the workflow import graph the last discovery walked, and builds requested while another build runs are merged into one follow up build.
+- Updated dependencies [[`fa040d4`](https://github.com/vercel/workflow/commit/fa040d4973604cb3db3ca60b8ad3d9238e29668d), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`b3443bb`](https://github.com/vercel/workflow/commit/b3443bbd38a2c7de5b40baded0a4361e6a7a1097), [`cf2c22a`](https://github.com/vercel/workflow/commit/cf2c22a85430e1abf55a9fa59653a1e0a5a4e8dc), [`c37f9e8`](https://github.com/vercel/workflow/commit/c37f9e881f3482ba03f34814eb25f459132c31c9), [`aaf9621`](https://github.com/vercel/workflow/commit/aaf9621999bc515d2ea7cd6c54f681b4eb4c50d2), [`6b05783`](https://github.com/vercel/workflow/commit/6b05783baac9c801752546cd26ece45f87fb95e0), [`9a9209e`](https://github.com/vercel/workflow/commit/9a9209e28f6a08e3105c0462ab307dcec9200eeb), [`cac567e`](https://github.com/vercel/workflow/commit/cac567e825e3699b6d0d85344dd1f2cd21c19e83), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`996057d`](https://github.com/vercel/workflow/commit/996057d1c2ecab012f33b40702edeba42e5690ba), [`911f052`](https://github.com/vercel/workflow/commit/911f0526548d2d4bcd0f0154a7bcc98ca82ffd72)]:
+  - @workflow/core@5.11.0
+  - @workflow/errors@5.3.0
+
+## 5.2.2
+
+### Patch Changes
+
+- Updated dependencies [[`6d320ca`](https://github.com/vercel/workflow/commit/6d320ca9bc90affc4ec0770c528e60ab230bae83)]:
+  - @workflow/core@5.10.1
+
+## 5.2.1
+
+### Patch Changes
+
+- [#5124](https://github.com/vercel/workflow/pull/5124) [`8f0d2ae`](https://github.com/vercel/workflow/commit/8f0d2ae230d906f7b08cd04525d90bb1287eb990) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Fix steps bundles loading the app's version of a package when a dependency needs a different one
+
+- [#5116](https://github.com/vercel/workflow/pull/5116) [`08c541c`](https://github.com/vercel/workflow/commit/08c541c05a81c6d35c7c4e1258f71cbd22fcfaf1) Thanks [@pranaygp](https://github.com/pranaygp)! - Stop workflow discovery from losing imports silently, which caused builds to miss some workflows that then failed to start. Better following of js-to-ts import rewrites. Stop reading template-literal text as imports.
+  
+  Fail a production build when the workflow manifest cannot be created, instead of warning and reporting success.
+- Updated dependencies [[`e5afd16`](https://github.com/vercel/workflow/commit/e5afd166b2278e3168c54bed60e01a92b390739d), [`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d)]:
+  - @workflow/core@5.10.0
+  - @workflow/errors@5.2.5
+
+## 5.2.0
+
+### Minor Changes
+
+- [#5839](https://github.com/vercel/workflow/pull/5839) [`5098b84`](https://github.com/vercel/workflow/commit/5098b84153044199ce5e74feb584db550003d35a) Thanks [@NishitaSikka](https://github.com/NishitaSikka)! - Upgrade `@swc/core` to 1.16
+
+### Patch Changes
+
+- [#5644](https://github.com/vercel/workflow/pull/5644) [`6cc9d55`](https://github.com/vercel/workflow/commit/6cc9d55137cae1e2459e396e0c7e588bff0c64dd) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Improve steps bundle build time for apps with many step files
+
+- [#5939](https://github.com/vercel/workflow/pull/5939) [`4331190`](https://github.com/vercel/workflow/commit/4331190e50b521a1a7338f9cb55037bcebb41096) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Keep step registrations in the Next.js and SvelteKit flow route when the app's root `package.json` sets `"sideEffects": false`.
+
+- [#5764](https://github.com/vercel/workflow/pull/5764) [`8237806`](https://github.com/vercel/workflow/commit/8237806a25e2639482bd23143201916e9c66a46a) Thanks [@bluepegasus123](https://github.com/bluepegasus123)! - Keep step registrations in the Vercel Build Output and standalone bundles when the app's root `package.json` sets `"sideEffects": false`.
+- Updated dependencies [[`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`558faa4`](https://github.com/vercel/workflow/commit/558faa47c82677d11910242173b777f13ced4b1b), [`61f0fcf`](https://github.com/vercel/workflow/commit/61f0fcf8db874ae968831c78397f93eb990978ae)]:
+  - @workflow/core@5.9.3
+  - @workflow/swc-plugin@5.1.1
+
+## 5.1.11
+
+### Patch Changes
+
+- [#5911](https://github.com/vercel/workflow/pull/5911) [`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9) Thanks [@pranaygp](https://github.com/pranaygp)! - Fail the build when its bundles contain more than one version of `@workflow/core`, which makes runs fail with `CORRUPTED_EVENT_LOG` when one version replays a run written by another. Set `WORKFLOW_ALLOW_MIXED_CORE_VERSIONS=1` to downgrade the error to a warning.
+
+- [#5415](https://github.com/vercel/workflow/pull/5415) [`e41a04a`](https://github.com/vercel/workflow/commit/e41a04ac8d0cf59416baf1b46fcbb94f158fba13) Thanks [@pranaygp](https://github.com/pranaygp)! - Allow the workflow bundle to load when a dependency imports a Node.js built-in or subclasses a built-in such as `EventEmitter`. The build warns about each built-in it replaces and names its importer. Calling or constructing a stand-in throws a `NodeJsModuleInWorkflowError`, including during module initialization. Node.js modules imported from your own code still fail the build.
+- Updated dependencies [[`c37705c`](https://github.com/vercel/workflow/commit/c37705c1bbf9e6362cb80c4ef7eda135d1677871), [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f), [`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9), [`8f96aba`](https://github.com/vercel/workflow/commit/8f96abac023112d1ecb1ba9298527874ca7847c2), [`1a9fbef`](https://github.com/vercel/workflow/commit/1a9fbefacd6b1f916daba0aac4cc74745ab47bcd)]:
+  - @workflow/core@5.9.2
+  - @workflow/utils@5.2.1
+  - @workflow/errors@5.2.4
+
 ## 5.1.10
 
 ### Patch Changes

@@ -18,7 +18,7 @@ import {
   parseEncryptionKeysEnv,
   toWorldKeyFunction,
 } from './encryption.js';
-import { createQueue } from './queue.js';
+import { createQueue, MAX_SHUTDOWN_GRACE_MS } from './queue.js';
 import { worldPurgeTask } from './retention.js';
 import { createRunEventsFeed, type RunEventsFeed } from './run-events.js';
 import {
@@ -75,6 +75,14 @@ function getPositiveIntEnv(name: string): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+/** An integer from 0 to `max`, or `undefined` for a variable unset or out of range. */
+function getNonNegativeIntEnv(name: string, max: number): number | undefined {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  const parsed = Number(raw);
+  return parsed <= max ? parsed : undefined;
+}
+
 function getDefaultConnectionString(): string {
   return (
     process.env.WORKFLOW_POSTGRES_URL ||
@@ -105,6 +113,12 @@ function withEnvDefaults(options: PostgresWorldOptions): PostgresWorldConfig {
     applicationManagedShutdown:
       options.applicationManagedShutdown ??
       process.env.WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN === '1',
+    shutdownGraceMs:
+      options.shutdownGraceMs ??
+      getNonNegativeIntEnv(
+        'WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS',
+        MAX_SHUTDOWN_GRACE_MS
+      ),
     skipWorkers:
       options.skipWorkers ?? process.env.WORKFLOW_POSTGRES_SKIP_WORKERS === '1',
     enableInvoke:
@@ -188,11 +202,19 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     maxConcurrency: true,
     // Required by the runtime; see in-band-fence.test.ts for conformance.
     inBandFence: true,
+    // An in-band write's `consumedThrough` is a column of its event row
+    // (migration 0036), set by the fenced insert and read back with the row.
+    consumedThrough: true,
     // `experimental_rateLimit()`: each key's next free slot is a row of
     // `workflow_rate_limits`, reserved under its lock in the fenced
     // `rate_created` write's transaction (see `reserveRateSlot` in
     // storage.ts). Not `rateEventsInBatch`: this World has no batch write.
     rateLimits: true,
+    // `experimental_lock()`: each key's `LockKeyState` is a row of
+    // `workflow_lock_keys`, decided under its lock in the fenced lock
+    // write's transaction (see locks.ts), and a run's lock calls are
+    // reclaimed in its terminal write's. Not batched either.
+    locks: true,
     // With a `deploymentId`, each deployment's workers claim only its own
     // runs' jobs and messages for another deployment's runs are routed to
     // its task (queue.ts), so a run executes only where it started.
@@ -201,11 +223,12 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
       : {}),
   } satisfies WorldCapabilities;
   return {
-    // Spec 10 runs by default, which need the in-band fence and rate limits
-    // declared above; `WORKFLOW_SPEC_VERSION=8` keeps new runs on spec 8.
+    // Spec 11 runs by default, which need the in-band fence, rate limits and
+    // locks declared above; `WORKFLOW_SPEC_VERSION=8` keeps new runs on spec 8.
     specVersion: mintedSpecVersion(process.env, {
       inBandFence: capabilities.inBandFence,
       rateLimits: capabilities.rateLimits,
+      locks: capabilities.locks,
     }),
     capabilities,
     ...storage,

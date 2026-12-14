@@ -1,6 +1,7 @@
 import { WorkflowRuntimeError } from '@workflow/errors';
 import type { World } from '@workflow/world';
 import {
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_MAX_SUPPORTED,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -113,5 +114,24 @@ export function assertWorldSupportsRateLimits(
       '`specVersion: mintedSpecVersion(process.env, { inBandFence: true })`, ' +
       `which never creates spec ${SPEC_VERSION_RATE_LIMITS} runs. ` +
       'See "Building a World" in the Workflow docs.'
+  );
+}
+
+/**
+ * Rejects a World that does not keep concurrency locks
+ * (`WorldCapabilities.locks`) for a run at spec `SPEC_VERSION_LOCKS` or
+ * later. Such a run may write lock events, and only a World that decides them
+ * may hold one.
+ */
+export function assertWorldSupportsLocks(
+  world: Pick<World, 'capabilities'>
+): void {
+  if (world.capabilities?.locks === true) return;
+  throw new WorkflowRuntimeError(
+    `Spec version ${SPEC_VERSION_LOCKS} runs require a World that keeps ` +
+      'concurrency locks (`capabilities.locks`), which the configured World ' +
+      'does not declare. A World that has not implemented them should not pass ' +
+      '`locks: true` to `mintedSpecVersion`, which then never creates spec ' +
+      `${SPEC_VERSION_LOCKS} runs. See "Building a World" in the Workflow docs.`
   );
 }

@@ -104,4 +104,55 @@ describe('redactForAccess', () => {
     expect(redactForAccess(result, writer)).toBe(result);
     expect(redactForAccess(result, undefined)).toBe(result);
   });
+
+  describe('hook_received payloads', () => {
+    // A webhook delivery's payload is the serialized Request, whose URL can
+    // carry the hook's token inside the (possibly encrypted) bytes.
+    const payload = new TextEncoder().encode(
+      'https://app.example/.well-known/workflow/v1/webhook/secret'
+    );
+    const hookReceived = {
+      eventId: 'evnt_2',
+      eventType: 'hook_received',
+      correlationId: 'hook_1',
+      eventData: { payload, resumeId: 'r1' },
+    };
+    const otherEvent = {
+      eventId: 'evnt_3',
+      eventType: 'step_completed',
+      eventData: { result: payload },
+    };
+
+    it('withholds them from read access in single events and lists', () => {
+      const single = redactForAccess(
+        { success: true, data: hookReceived },
+        reader
+      );
+      expect(single.data.eventData).toEqual({ resumeId: 'r1' });
+      expect(single.data.correlationId).toBe('hook_1');
+
+      const list = redactForAccess(
+        { success: true, data: { data: [hookReceived, otherEvent] } },
+        reader
+      );
+      expect(list.data.data[0].eventData).toEqual({ resumeId: 'r1' });
+      // Other events keep their serialized data.
+      expect(list.data.data[1].eventData).toEqual({ result: payload });
+      expect(redactForAccess(otherEvent, reader).eventData.result).toBe(
+        payload
+      );
+    });
+
+    it('keeps them for write access', () => {
+      const value = { success: true, data: hookReceived };
+      expect(redactForAccess(value, writer).data.eventData.payload).toBe(
+        payload
+      );
+    });
+
+    it('leaves a hook_received event without data as it is', () => {
+      const bare = { eventType: 'hook_received', correlationId: 'hook_1' };
+      expect(redactForAccess(bare, reader)).toEqual(bare);
+    });
+  });
 });

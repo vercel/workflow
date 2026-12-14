@@ -59,6 +59,7 @@ import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
   type EventCreator,
+  forgetRunAtSnapshotThreshold,
   isFirstInvocation,
   latchOversizedSnapshotRun,
   listRunLogFrom,
@@ -514,7 +515,6 @@ export async function runWorkflowWithQuickJS(params: {
       );
     }
   }
-  const snapshotRestoreMs = Math.round(tick() - snapshotLoadStart);
   wfdiag('snapshot_load', {
     threshold: snapshotThreshold,
     restored: !!existingSnapshot,
@@ -559,6 +559,7 @@ export async function runWorkflowWithQuickJS(params: {
     loadedCursor = read.cursor;
     loadedCovered = read.covered;
   }
+  const snapshotLoadMs = Math.round(tick() - snapshotLoadStart);
 
   // This invocation's view of the log, and the queue of events a World has
   // handed back on a write that the VM has not been given yet. Every write
@@ -750,6 +751,8 @@ export async function runWorkflowWithQuickJS(params: {
   });
 
   let session: Awaited<ReturnType<typeof startQuickJSWorkflow>>;
+  let vmRestoreAndReplayMs = 0;
+  const vmRestoreStart = tick();
   try {
     session = await startQuickJSWorkflow({
       // Pass the STRIPPED bundle to the VM so the inline source map
@@ -766,6 +769,7 @@ export async function runWorkflowWithQuickJS(params: {
       port,
       runInput,
     });
+    vmRestoreAndReplayMs = tick() - vmRestoreStart;
   } catch (err) {
     if (!existingSnapshot) throw err;
     // Snapshot restore failed (corrupt bytes, incompatible quickjs-wasi
@@ -804,12 +808,24 @@ export async function runWorkflowWithQuickJS(params: {
     });
   }
   let result = session.result;
+  const snapshotRestoreMs = Math.round(snapshotLoadMs + vmRestoreAndReplayMs);
 
   if (existingSnapshot) {
     runtimeLogger.info('QuickJS runtime: restored VM snapshot', {
       workflowRunId: runId,
       deltaEvents: events.length,
+      loadMs: snapshotLoadMs,
       restoreMs: snapshotRestoreMs,
+    });
+  }
+  if (session.phases) {
+    parentSpan?.setAttributes({
+      ...Attribute.QuickJSWasmCompileMs(session.phases.wasmCompileMs),
+      ...Attribute.QuickJSBaseline(session.phases.baseline),
+      ...Attribute.QuickJSBaselineMs(session.phases.baselineMs),
+      ...Attribute.QuickJSVmBootMs(session.phases.vmBootMs),
+      ...Attribute.QuickJSReplayMs(session.phases.replayMs),
+      ...Attribute.QuickJSEventsReplayed(session.phases.eventsReplayed),
     });
   }
   if (snapshotThreshold > 0) {
@@ -818,6 +834,7 @@ export async function runWorkflowWithQuickJS(params: {
       ...(existingSnapshot
         ? {
             ...Attribute.QuickJSSnapshotDeltaEvents(events.length),
+            ...Attribute.QuickJSSnapshotLoadMs(snapshotLoadMs),
             ...Attribute.QuickJSSnapshotRestoreMs(snapshotRestoreMs),
           }
         : {}),
@@ -1768,6 +1785,8 @@ export async function runWorkflowWithQuickJS(params: {
   // Runs that end with no invocation observing it (cancelled externally)
   // are left to the World: storage-side retention is the backstop there.
   const scheduleSnapshotDelete = (): void => {
+    forgetRunAtSnapshotThreshold(runId);
+    runsBelowSnapshotThreshold.delete(runId);
     if (!snapshotsStorage) return;
     const mayExist =
       snapshotStored ||

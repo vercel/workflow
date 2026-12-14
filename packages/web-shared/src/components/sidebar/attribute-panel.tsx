@@ -234,6 +234,19 @@ type AttributeKey =
   | 'expiresAt'
   | 'lateWakes'
   | 'reason'
+  // Lock span fields (`key` and `reason` are shared with rate limits)
+  | 'lockId'
+  | 'outcome'
+  | 'concurrency'
+  | 'leaseTtlMs'
+  | 'fencingToken'
+  | 'maxConcurrency'
+  | 'released'
+  | 'leaseExpired'
+  | 'acquiredAt'
+  | 'retryAt'
+  | 'leaseExpiresAt'
+  | 'releasedAt'
   // Analytics-only provenance (AnalyticsEvent / AnalyticsStep), not on Event.
   | 'computeInstanceId'
   // Analytics-only, and event-grained: only AnalyticsEvent carries it. The key
@@ -250,12 +263,20 @@ const attributeOrder: AttributeKey[] = [
   'stepId',
   'hookId',
   'rateId',
+  'lockId',
   'key',
+  'outcome',
   'limit',
   'periodMs',
   'burst',
   'lateWakes',
+  'concurrency',
+  'leaseTtlMs',
+  'fencingToken',
+  'released',
+  'leaseExpired',
   'reason',
+  'maxConcurrency',
   'eventId',
   'runId',
   'attempt',
@@ -284,9 +305,13 @@ const attributeOrder: AttributeKey[] = [
   'createdAt',
   'startedAt',
   'updatedAt',
+  'acquiredAt',
+  'leaseExpiresAt',
+  'releasedAt',
   'completedAt',
   'expiredAt',
   'retryAfter',
+  'retryAt',
   'errorCode',
   'error',
   'metadata',
@@ -329,6 +354,18 @@ const attributeDisplayNames: Partial<Record<AttributeKey, string>> = {
   burst: 'Burst',
   lateWakes: 'Late Wakes',
   reason: 'Failure Reason',
+  lockId: 'Lock ID',
+  outcome: 'Outcome',
+  concurrency: 'Concurrency',
+  leaseTtlMs: 'Lease',
+  fencingToken: 'Fencing Token',
+  maxConcurrency: 'Max Concurrency',
+  released: 'Held Until Release',
+  leaseExpired: 'Lease Expired',
+  acquiredAt: 'Acquired',
+  retryAt: 'Retry At',
+  leaseExpiresAt: 'Lease Expires',
+  releasedAt: 'Released',
   attempt: 'Attempts',
   eventId: 'Event ID',
   runId: 'Run ID',
@@ -464,6 +501,26 @@ const attributeToDisplayFn: Record<
   lateWakes: (value: unknown) =>
     typeof value === 'number' && value > 0 ? String(value) : null,
   reason: (value: unknown) => (hasDisplayContent(value) ? String(value) : null),
+  // Lock details
+  lockId: (value: unknown) => String(value),
+  outcome: (value: unknown) =>
+    hasDisplayContent(value) ? String(value) : null,
+  concurrency: (value: unknown) =>
+    typeof value === 'number' ? String(value) : null,
+  leaseTtlMs: (value: unknown) =>
+    typeof value === 'number' ? formatDurationPrecise(value) : null,
+  fencingToken: (value: unknown) =>
+    typeof value === 'number' ? String(value) : null,
+  maxConcurrency: (value: unknown) =>
+    typeof value === 'number' ? String(value) : null,
+  released: (value: unknown) =>
+    typeof value === 'boolean' ? (value ? 'Yes' : 'No') : null,
+  leaseExpired: (value: unknown) =>
+    typeof value === 'boolean' ? (value ? 'Yes' : 'No') : null,
+  acquiredAt: timestampWithTooltipOrNull,
+  retryAt: timestampWithTooltipOrNull,
+  leaseExpiresAt: timestampWithTooltipOrNull,
+  releasedAt: timestampWithTooltipOrNull,
   // Run/step details
   status: (_value: unknown) => null,
   attempt: (value: unknown) => String(value),
@@ -484,6 +541,8 @@ const attributeToDisplayFn: Record<
   resumeContext: (_value: unknown) => null,
   resumeId: (_value: unknown) => null,
   resumeCapabilities: (_value: unknown) => null,
+  // Replay ordering of a run-ahead write, not surfaced in the UI
+  consumedThrough: (_value: unknown) => null,
   // Event details
   eventType: (value: unknown) => String(value),
   correlationId: (value: unknown) => String(value),
@@ -787,6 +846,7 @@ const copyableBasicAttributes = new Set<AttributeKey>([
   'stepId',
   'hookId',
   'rateId',
+  'lockId',
   'key',
   'eventId',
   'deploymentId',

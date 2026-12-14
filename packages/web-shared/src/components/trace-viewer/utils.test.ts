@@ -216,6 +216,118 @@ describe('computeSpanSegments (rate)', () => {
   });
 });
 
+describe('computeSpanSegments (lock)', () => {
+  function lockSpan(opts: {
+    endMs: number;
+    data: Record<string, unknown>;
+  }): Span {
+    return {
+      name: 'db-migrations',
+      kind: 1,
+      resource: 'lock',
+      library: { name: 'workflow' },
+      spanId: 'lock_1',
+      status: { code: opts.data.status === 'failed' ? 2 : 0 },
+      traceFlags: 1,
+      attributes: { resource: 'lock', data: opts.data },
+      links: [],
+      events: [],
+      startTime: ts(0),
+      endTime: ts(opts.endMs),
+      duration: ts(opts.endMs),
+    };
+  }
+  const at = (ms: number) => new Date(ms);
+
+  it('draws a still-waiting call as a lead-in only', () => {
+    expect(
+      computeSpanSegments(
+        lockSpan({ endMs: 2_000, data: { status: 'waiting' } })
+      )
+    ).toEqual([{ startFraction: 0, endFraction: 1, status: 'queued' }]);
+  });
+
+  it('draws the wait as a lead-in and the hold as a bar', () => {
+    expect(
+      computeSpanSegments(
+        lockSpan({
+          endMs: 4_000,
+          data: { status: 'released', acquiredAt: at(1_000) },
+        })
+      )
+    ).toEqual([
+      { startFraction: 0, endFraction: 0.25, status: 'queued' },
+      { startFraction: 0.25, endFraction: 1, status: 'succeeded' },
+    ]);
+  });
+
+  it('stripes a hold the live run still has, with no lead-in for an immediate grant', () => {
+    expect(
+      computeSpanSegments(
+        lockSpan({
+          endMs: 4_000,
+          data: { status: 'held', acquiredAt: at(0).toISOString() },
+        })
+      )
+    ).toEqual([{ startFraction: 0, endFraction: 1, status: 'running' }]);
+  });
+
+  it('turns the hold amber from the lease expiry when the release came after it', () => {
+    expect(
+      computeSpanSegments(
+        lockSpan({
+          endMs: 4_000,
+          data: {
+            status: 'released',
+            acquiredAt: at(0),
+            leaseExpiresAt: at(3_000),
+            leaseExpired: true,
+          },
+        })
+      )
+    ).toEqual([
+      { startFraction: 0, endFraction: 0.75, status: 'succeeded' },
+      { startFraction: 0.75, endFraction: 1, status: 'expired' },
+    ]);
+  });
+
+  it('keeps a held segment visible when a long wait is followed by a very short hold', () => {
+    expect(
+      computeSpanSegments(
+        lockSpan({
+          endMs: 60_020,
+          data: { status: 'released', acquiredAt: at(60_000) },
+        })
+      )
+    ).toEqual([
+      { startFraction: 0, endFraction: 0.999, status: 'queued' },
+      { startFraction: 0.999, endFraction: 1, status: 'succeeded' },
+    ]);
+    expect(
+      computeSpanSegments(
+        lockSpan({
+          endMs: 60_000,
+          data: { status: 'released', acquiredAt: at(60_000) },
+        })
+      )
+    ).toEqual([
+      { startFraction: 0, endFraction: 0.999, status: 'queued' },
+      { startFraction: 0.999, endFraction: 1, status: 'succeeded' },
+    ]);
+  });
+
+  it('draws a failed call red throughout, and nothing for an instant refusal', () => {
+    expect(
+      computeSpanSegments(
+        lockSpan({ endMs: 2_000, data: { status: 'failed' } })
+      )
+    ).toEqual([{ startFraction: 0, endFraction: 1, status: 'failed' }]);
+    expect(
+      computeSpanSegments(lockSpan({ endMs: 0, data: { status: 'failed' } }))
+    ).toEqual([]);
+  });
+});
+
 describe('computeSpanFocusViewport', () => {
   it('gives a 0ms span in a long trace a context window instead of slamming to max zoom', () => {
     const start = 1_796_187_600_000;

@@ -3,6 +3,7 @@ export {
   applySwcTransform,
   getCachedDecoratorOptions,
 } from './apply-swc-transform.js';
+export { ASSET_EXTENSIONS, ASSET_LOADERS } from './asset-loaders.js';
 export { BaseBuilder } from './base-builder.js';
 export { createBuildQueue } from './build-queue.js';
 export {
@@ -47,6 +48,7 @@ export {
   createPseudoPackagePlugin,
   PSEUDO_PACKAGES,
 } from './pseudo-package-esbuild-plugin.js';
+export { removeGeneratedDir } from './remove-generated-dir.js';
 export { NORMALIZE_REQUEST_CODE } from './request-converter.js';
 export {
   analyzeSerdeCompliance,
@@ -60,6 +62,12 @@ export {
   type WorkflowAfterTransformHook,
   type WorkflowTransformResult,
 } from './swc-esbuild-plugin.js';
+export {
+  SWC_PLUGIN_BUILDS,
+  type SwcPluginBuild,
+  swcPluginBuildFor,
+  swcPluginSpecifierFor,
+} from './swc-plugin-build.js';
 export {
   detectWorkflowPatterns,
   generatedWorkflowPathPattern,

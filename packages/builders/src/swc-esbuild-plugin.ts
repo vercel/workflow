@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { relative } from 'node:path';
+import { extname, relative } from 'node:path';
 import { promisify } from 'node:util';
 import enhancedResolveOrig from 'enhanced-resolve';
 import type { Plugin } from 'esbuild';
@@ -7,10 +7,9 @@ import {
   applySwcTransform,
   type WorkflowManifest,
 } from './apply-swc-transform.js';
-import {
-  jsTsRegex,
-  parentHasChild,
-} from './discover-entries-esbuild-plugin.js';
+import { ASSET_EXTENSIONS } from './asset-loaders.js';
+import { importParents, jsTsRegex } from './discover-entries-esbuild-plugin.js';
+import { type EntryReachability, entryReachability } from './import-graph.js';
 import {
   hashManifestSource,
   type ManifestEntryLocation,
@@ -125,10 +124,12 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
     setup(build) {
       let stepIdsForCurrentBuild = new Map<string, ManifestEntryLocation>();
       let workflowIdsForCurrentBuild = new Map<string, ManifestEntryLocation>();
+      let reachability: (EntryReachability & { version: number }) | undefined;
 
       build.onStart(() => {
         stepIdsForCurrentBuild = new Map();
         workflowIdsForCurrentBuild = new Map();
+        reachability = undefined;
         if (options.workflowManifest) {
           delete options.workflowManifest.steps;
           delete options.workflowManifest.workflows;
@@ -190,11 +191,19 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           if (specifierIsPath) {
             resolvedPath = await enhancedResolve(args.resolveDir, specifier);
           } else {
-            // Resolve from project root so nested deps aren't externalized
-            resolvedPath = await enhancedResolve(
-              build.initialOptions.absWorkingDir || process.cwd(),
-              specifier
-            ).catch(() => undefined); // swallow so esbuild fallback below can try
+            // Resolve from the importer first, as Node does, so a dependency
+            // gets the copy it declares. Fall back to the project root for
+            // importers that can't see the package themselves, e.g. a
+            // workspace package outside the project whose dependency is only
+            // installed in the app.
+            resolvedPath =
+              (await enhancedResolve(args.resolveDir, specifier).catch(
+                () => undefined
+              )) ||
+              (await enhancedResolve(
+                build.initialOptions.absWorkingDir || process.cwd(),
+                specifier
+              ).catch(() => undefined)); // swallow so esbuild fallback below can try
 
             // Fall back to esbuild for aliases/tsconfig paths.
             //
@@ -272,41 +281,45 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             normalizedResolvedPath
           );
 
+          if (
+            options.entriesToBundle &&
+            ASSET_EXTENSIONS.has(extname(normalizedResolvedPath))
+          ) {
+            // Text assets are inlined by esbuild's loader, wherever they
+            // live. Externalized, they would reach a runtime or downstream
+            // bundler that has no loader for them.
+            return { path: resolvedPath };
+          }
+
           if (options.entriesToBundle) {
-            let shouldBundle = false;
-            for (const entryToBundle of options.entriesToBundle) {
-              const normalizedEntry = entryToBundle.replace(/\\/g, '/');
-
-              if (normalizedResolvedPath === normalizedEntry) {
-                shouldBundle = true;
-                break;
-              }
-
-              // if the current entry imports a child that needs
-              // to be bundled then it needs to also be bundled so
-              // that the child can have our transform applied
-              if (parentHasChild(normalizedResolvedPath, normalizedEntry)) {
-                shouldBundle = true;
-                break;
-              }
-
-              // Bundle project-local source files that are imported by a
-              // step/serde entry so direct runtime loaders do not see raw TS
-              // extensionless imports. Keep package dependencies external
-              // unless they are themselves in entriesToBundle or are parents
-              // of a discovered workflow/step/serde file via the check above.
-              if (
-                options.bundleTransitiveLocalStepDependencies &&
+            // Reachability is computed once per build and recomputed only
+            // when discovery mutates `importParents` (its `version` changes),
+            // so each resolve is a few set lookups instead of one graph walk
+            // per entry.
+            if (reachability?.version !== importParents.version) {
+              reachability = {
+                version: importParents.version,
+                ...entryReachability(
+                  importParents,
+                  options.entriesToBundle.map(normalizePath)
+                ),
+              };
+            }
+            const shouldBundle =
+              reachability.entries.has(normalizedResolvedPath) ||
+              // A file that imports an entry (directly or transitively) is
+              // bundled so that the entry can have our transform applied.
+              reachability.leadsToEntry.has(normalizedResolvedPath) ||
+              // Project-local source files imported by a step/serde entry are
+              // bundled so direct runtime loaders do not see raw TS
+              // extensionless imports. Package dependencies stay external
+              // unless they are entries or lead to one (checked above).
+              (!!options.bundleTransitiveLocalStepDependencies &&
                 isProjectLocalFile(
                   normalizedResolvedPath,
                   moduleSpecifierRoot
                 ) &&
-                parentHasChild(normalizedEntry, normalizedResolvedPath)
-              ) {
-                shouldBundle = true;
-                break;
-              }
-            }
+                reachability.reachedFromEntry.has(normalizedResolvedPath));
 
             if (shouldBundle) {
               // Let esbuild bundle this entry, but override sideEffects if needed.
@@ -345,6 +358,13 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
                   .replace(/\.cts$/, '.cjs');
               }
             } else {
+              const runtimePath = await enhancedResolve(
+                workingDir,
+                specifier
+              ).catch(() => undefined);
+              if (runtimePath !== resolvedPath) {
+                return null;
+              }
               externalPath = specifier;
             }
 
@@ -447,15 +467,20 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             relativeFilepath = normalizedPath.split('/').pop() || 'unknown.ts';
           }
 
-          const { code: transformedCode, workflowManifest } =
-            await applySwcTransform(
-              relativeFilepath,
-              normalizedSource,
-              options.mode,
-              args.path, // Pass absolute path for module specifier resolution
-              projectRoot,
-              moduleSpecifierRoot
-            );
+          const {
+            code: transformedCode,
+            map,
+            workflowManifest,
+          } = await applySwcTransform(
+            relativeFilepath,
+            normalizedSource,
+            options.mode,
+            args.path, // Pass absolute path for module specifier resolution
+            projectRoot,
+            moduleSpecifierRoot,
+            // esbuild combines the map with its own only when it emits one.
+            { sourceMaps: Boolean(build.initialOptions.sourcemap) }
+          );
 
           if (!options.workflowManifest) {
             options.workflowManifest = {};
@@ -488,7 +513,9 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           });
 
           return {
-            contents: transformedCode,
+            contents: map
+              ? `${transformedCode}\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(map).toString('base64')}`
+              : transformedCode,
             loader,
           };
         } catch (error) {
