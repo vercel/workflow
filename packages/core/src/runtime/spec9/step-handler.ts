@@ -39,6 +39,7 @@ import {
   executeStep,
   failStepForExhaustedDeliveries,
   failStepForExhaustedRetries,
+  failStepForLostLock,
 } from './step-executor.js';
 import {
   retryOutlivesMessage,
@@ -201,6 +202,21 @@ export async function handleStepMessage(
     case 'redeliver':
       return { timeoutSeconds: decision.timeoutSeconds };
     case 'fail': {
+      if (decision.reason === 'lock-lost') {
+        const failed = await failStepForLostLock({
+          createEvent,
+          workflowRunId: runId,
+          workflowName,
+          stepId,
+          stepName,
+          attempt: decision.attempt,
+          lock: decision.lock,
+          encryptionKey: await getEncryptionKey(),
+          runSpecVersion: runIdentity.specVersion,
+        });
+        if (failed.type !== 'gone') await wakeOrchestrator(wakeCtx);
+        return undefined;
+      }
       const failed = await failStepForExhaustedRetries({
         createEvent,
         workflowRunId: runId,

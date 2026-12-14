@@ -71,6 +71,7 @@ export {
   isChildEntityCreationEventType,
   isHookEventRequiringExistence,
   isHookLifecycleEventType,
+  isLockEventType,
   isRateEventType,
   isRunEventType,
   isSealedNoopEvent,
@@ -78,6 +79,9 @@ export {
   isTerminalRunEventType,
   isTerminalStepEventType,
   isWaitEventType,
+  LOCK_EVENT_TYPES,
+  type LockEventType,
+  LockFailedReasonSchema,
   RATE_EVENT_TYPES,
   RUN_ENTITY_KEY,
   RUN_EVENT_TYPES,
@@ -102,6 +106,47 @@ export type {
   InvocationOutcome,
   SerializedWorkflowError,
 } from './invocation.js';
+export {
+  decodeLockTickRef,
+  isLockTickId,
+  LOCK_TICK_GRID_MS,
+  LOCK_TICK_REARM_MARGIN_MS,
+  type LockTickParams,
+  type LockTickRef,
+  type LockTickResult,
+  lockTickConcurrencyKey,
+  lockTickGridTime,
+  lockTickMessageKeys,
+  lockTickRearmAt,
+  type WorldLocks,
+} from './lock-ticks.js';
+export {
+  DEFAULT_LOCK_LEASE_MS,
+  decideLockAcquire,
+  decideLockClose,
+  decideLockRelease,
+  emptyLockKeyState,
+  LOCK_BACKSTOP_MS,
+  LOCK_GRANT_GRACE_MS,
+  LOCK_NEAR_HEAD_BACKSTOP_MS,
+  LOCK_RETRY_SLACK_MS,
+  type LockCallState,
+  type LockClosedCall,
+  type LockClosedReason,
+  type LockDecision,
+  type LockEntry,
+  type LockHandoff,
+  type LockKeyState,
+  type LockWake,
+  lockEntryId,
+  lockGraceRanOut,
+  lockStateEventData,
+  MAX_LOCK_KEY_BYTES,
+  MAX_LOCK_LEASE_MS,
+  MAX_LOCK_WAITERS,
+  MIN_LOCK_LEASE_MS,
+  validateLockCall,
+} from './locks.js';
 // The client this flag selects lives in `./node-http.js`, which is reachable
 // only by subpath: it imports node builtins statically, and this index is also
 // pulled into browser bundles.
@@ -112,11 +157,16 @@ export {
 } from './node-http-flag.js';
 export type * from './queue.js';
 export {
+  getLockTickQueueName,
   getQueueTopicPrefix,
   getRunQueueNamespace,
   HealthCheckPayloadSchema,
   isIntermediateWaitHop,
+  isLockTickPayload,
+  isLockTickQueueName,
   isSingleOrchestratorMessage,
+  LOCK_TICK_QUEUE_ID,
+  LockTickPayloadSchema,
   MessageId,
   messageRunSpecVersion,
   orchestratorRunIdOf,
@@ -157,6 +207,7 @@ export {
   validateRateLimitCall,
 } from './rate-limits.js';
 export { reenqueueActiveRuns } from './recovery.js';
+export { describeRefusedValue } from './refused-value.js';
 export type * from './runs.js';
 export {
   BULK_CANCEL_MAX_RUN_IDS,
@@ -224,9 +275,11 @@ export {
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_DEFAULT_MINTED,
   SPEC_VERSION_DEFAULT_MINTED_FENCED,
+  SPEC_VERSION_DEFAULT_MINTED_LOCKS,
   SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS,
   SPEC_VERSION_ENV_VAR,
   SPEC_VERSION_LEGACY,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_MAX_SUPPORTED,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,

@@ -22,6 +22,7 @@ import {
 } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { databaseFor } from '../db/index.js';
+import { SCHEMA_VERSION } from '../db/schema.js';
 import { createWorld } from '../index.js';
 import { createStorage, type LocalStorage } from '../storage/index.js';
 import {
@@ -1117,7 +1118,7 @@ describe('Local World analytics', () => {
         databaseFor(dataDir).get<{ user_version: number }>(
           'PRAGMA user_version'
         )?.user_version
-      ).toBe(2);
+      ).toBe(SCHEMA_VERSION);
     });
 
     it('lists each hook once when its conflicting create was retried', async () => {
