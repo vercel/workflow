@@ -6,7 +6,7 @@ summary: Handle LockLostError when a held lock slot's lease runs out, and reconc
 prerequisites:
   - /docs/api-reference/workflow/lock
 related:
-  - /docs/foundations/concurrency-locks
+  - /docs/foundations/concurrency
   - /docs/api-reference/workflow/lock
   - /docs/errors/lock-failed
 ---
@@ -33,14 +33,14 @@ Lock "<key>": its lease expired at <time> while held. A step that was already ru
 
 A lease is a deadline for the slot, not a timeout on the work. The workflow ran longer under the slot than its `lease`, for example because a step took longer than expected, retried, or the workflow slept or waited on a hook while holding it.
 
-It also happens when the workflow stopped waiting for a lock call, for example because the call lost a `Promise.race()`, and never gave its slot back. The call still got its slot when its turn came, and the run held it until its lease ran out. See [Don't race a lock](/docs/foundations/concurrency-locks#dont-race-a-lock).
+It also happens when the workflow stopped waiting for a lock call, for example because the call lost a `Promise.race()`, and never released its slot. The call still got its slot when its turn came, and the run held it until its lease ran out. See [Don't race a lock](/docs/foundations/concurrency#dont-race-a-lock).
 
 Whether the lease has run out is decided on the workflow's clock, which moves with the events in the run's log, so a replay throws at the same point.
 
 ## How to fix it
 
 - Catch it with `LockLostError.is(error)` from `workflow/errors` and reconcile. Release the slot first: `release()` resolves with `{ released: false, leaseExpired: true }`, and after it the workflow can run steps again. Then check the resource the lock protected. Work done under the slot may have overlapped with the next holder's.
-- Use `error.fencingToken` to tell this holder's writes from a later holder's, and pass `slot.fencingToken` to the resource up front, so it refuses a stale holder (see [Protect a resource with the fencing token](/docs/foundations/concurrency-locks#protect-a-resource-with-the-fencing-token)). `error.key` is the lock's key, and `error.leaseExpiresAt` is when the lease ran out.
+- Use `error.fencingToken` to tell this holder's writes from a later holder's, and pass `slot.fencingToken` to the resource up front, so it refuses a stale holder (see [Protect a resource with the fencing token](/docs/foundations/concurrency#protect-a-resource-with-the-fencing-token)). `error.key` is the lock's key, and `error.leaseExpiresAt` is when the lease ran out.
 - Choose a `lease` longer than the work it covers can take, including step retries and any sleeps or hooks in between, or hold the lock around less work.
 
 ```typescript lineNumbers
