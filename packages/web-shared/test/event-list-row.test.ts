@@ -97,4 +97,97 @@ describe('buildEventRow', () => {
       message: 'max wait exceeded',
     });
   });
+
+  it('times lock waits and holds, and tints failures and late releases', () => {
+    const lockEvent = (
+      eventId: string,
+      eventType: string,
+      correlationId: string,
+      seconds: number,
+      eventData: Record<string, unknown>
+    ) =>
+      ({
+        eventId,
+        eventType,
+        correlationId,
+        createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, seconds)),
+        eventData,
+      }) as unknown as Event;
+    const call = { key: 'db-migrations', concurrency: 2, leaseTtlMs: 60_000 };
+    const created = lockEvent('e1', 'lock_created', 'lock_a', 0, call);
+    const acquired = lockEvent('e2', 'lock_acquired', 'lock_a', 2, {
+      ...call,
+      fencingToken: 7,
+      createdSlot: 3,
+    });
+    const released = lockEvent('e3', 'lock_released', 'lock_a', 7, {
+      fencingToken: 7,
+      released: true,
+      leaseExpired: false,
+    });
+    const immediate = lockEvent('e4', 'lock_acquired', 'lock_b', 1, {
+      ...call,
+      key: 'billing',
+      fencingToken: 1,
+    });
+    const lateRelease = lockEvent('e5', 'lock_released', 'lock_b', 9, {
+      fencingToken: 1,
+      released: false,
+      leaseExpired: true,
+    });
+    const full = lockEvent('e6', 'lock_failed', 'lock_c', 3, {
+      ...call,
+      reason: 'waitlist_full',
+    });
+    const tooHigh = lockEvent('e7', 'lock_failed', 'lock_d', 3, {
+      ...call,
+      reason: 'concurrency_too_high',
+      maxConcurrency: 1,
+    });
+    const events = [
+      created,
+      acquired,
+      released,
+      immediate,
+      lateRelease,
+      full,
+      tooHigh,
+    ];
+    const lookups = buildEventLookups(events, null, new Set());
+    const row = (event: Event) => buildEventRow(event, lookups);
+
+    expect(row(created)).toMatchObject({
+      resource: 'lock',
+      name: 'db-migrations',
+      level: 'default',
+      message: 'concurrency 2 · queued',
+    });
+    // The wait, then the hold.
+    expect(row(acquired)).toMatchObject({
+      durationMs: 2000,
+      message: 'token 7',
+    });
+    expect(row(released)).toMatchObject({
+      name: 'db-migrations',
+      level: 'default',
+      durationMs: 5000,
+    });
+    // An immediate grant has no wait to time.
+    expect(row(immediate).durationMs).toBeUndefined();
+    expect(row(immediate).message).toBe('held at once · token 1');
+    expect(row(lateRelease)).toMatchObject({
+      name: 'billing',
+      level: 'warning',
+      message: 'lease expired before release',
+      durationMs: 8000,
+    });
+    expect(row(full)).toMatchObject({
+      level: 'error',
+      message: 'waitlist full',
+    });
+    expect(row(tooHigh)).toMatchObject({
+      level: 'error',
+      message: 'concurrency too high (max 1)',
+    });
+  });
 });

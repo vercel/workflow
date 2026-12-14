@@ -1,6 +1,7 @@
 import {
   createRunStateHydrator,
   hydrateResourceIOAsync,
+  lockEventsToLockEntity,
   type RunStateHydrator,
   rateEventsToRateEntity,
   type SpanSelectionInfo,
@@ -229,7 +230,7 @@ export async function fetchSpanDetailResource(
     return hydrate(result);
   }
 
-  if (resource === 'sleep' || resource === 'rate') {
+  if (resource === 'sleep' || resource === 'rate' || resource === 'lock') {
     if (!runId) {
       throw new WorkflowWebAPIError(
         `runId is required for loading ${resource} details`,
@@ -251,7 +252,9 @@ export async function fetchSpanDetailResource(
     const data =
       resource === 'sleep'
         ? waitEventsToWaitEntity(correlatedEvents)
-        : rateEventsToRateEntity(correlatedEvents);
+        : resource === 'rate'
+          ? rateEventsToRateEntity(correlatedEvents)
+          : lockEventsToLockEntity(correlatedEvents);
     if (data === null) {
       throw new WorkflowWebAPIError(
         `Failed to load ${resource} details: missing required event data`,
