@@ -623,6 +623,7 @@ describe('awaitChildRunCompletion when a lock lease has passed', () => {
     try {
       g[keys[0]] = () => ({
         getConflict: async () => null,
+        // biome-ignore lint/suspicious/noThenProperty: stands in for a Hook, which is thenable
         then: () => {},
       });
       g[keys[1]] = async () => {
