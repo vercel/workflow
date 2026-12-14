@@ -1,5 +1,9 @@
 ---
 '@workflow/world': minor
+'@workflow/world-local': minor
+'@workflow/world-vercel': patch
+'@workflow/cli': patch
+'@workflow/web': patch
 ---
 
-Add run usage at `world.analytics.usage` and deprecate `experimental_usage`.
+Move run usage to `world.analytics.usage` and deprecate `experimental_usage`
