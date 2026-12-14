@@ -650,7 +650,7 @@ function KeyState({
             const holder = holders.get(slot);
             return (
               <div
-                className="flex h-12 w-[84px] flex-col justify-center rounded-md border px-2"
+                className="flex min-h-14 min-w-[104px] flex-col justify-center gap-0.5 rounded-md border px-3 py-2"
                 // biome-ignore lint/suspicious/noArrayIndexKey: slots are positional
                 key={slot}
                 style={
@@ -664,10 +664,10 @@ function KeyState({
               >
                 {holder ? (
                   <>
-                    <span className="font-medium text-copy-13 text-gray-1000">
+                    <span className="font-medium text-copy-13 leading-5 text-gray-1000">
                       Run {holder.run + 1}
                     </span>
-                    <span className="font-mono text-[12px] text-gray-900">
+                    <span className="font-mono text-[12px] leading-4 text-gray-900">
                       token {holder.token}
                     </span>
                   </>
@@ -683,11 +683,11 @@ function KeyState({
         <span className="text-gray-900 text-label-13">
           Queue, first come first served
         </span>
-        <div className="flex min-h-7 flex-wrap items-center gap-2">
+        <div className="flex min-h-8 flex-wrap items-center gap-2">
           {queue.length ? (
             queue.map((h, i) => (
               <span
-                className="flex h-7 items-center rounded-md border border-gray-alpha-400 px-2 text-copy-13 text-gray-1000"
+                className="flex h-8 items-center rounded-md border border-gray-alpha-400 px-3 text-copy-13 text-gray-1000"
                 key={h.run}
               >
                 {i === 0 ? `Run ${h.run + 1} (next)` : `Run ${h.run + 1}`}
