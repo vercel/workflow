@@ -5931,7 +5931,7 @@ async function workflow() {
 
     const FIRE_AND_FORGET_RETAINED_HOOK = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
       async function workflow() {
-        createHook({ token: 'fire-and-forget', experimental_minRetention: '30d' });
+        createHook({ token: 'fire-and-forget', minRetention: '30d' });
         return 'done';
       }`;
 
@@ -5978,7 +5978,7 @@ async function workflow() {
           { hookRetention: { active: false } }
         )
       ).rejects.toThrow(
-        'The configured World does not support `experimental_minRetention` for Hooks.'
+        'The configured World does not support `minRetention` for Hooks.'
       );
     });
 

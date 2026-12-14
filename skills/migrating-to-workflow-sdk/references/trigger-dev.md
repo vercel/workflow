@@ -13,7 +13,7 @@
 | `task.trigger()` | `start()` from `workflow/api` |
 | `batch.triggerAndWait()` / `batchTriggerAndWait()` | `Promise.all(items.map((item) => start(childWorkflow, [item])))`, then `Promise.all(runs.map((run) => run.returnValue))` |
 | `tasks.trigger()` from API route / server action | `start()` from `workflow/api` |
-| `idempotencyKey` / `idempotencyKeyTTL` on `trigger()` | `start(wf, args, { experimental_hook: { token, experimental_minRetention } })`; duplicates throw `HookConflictError` |
+| `idempotencyKey` / `idempotencyKeyTTL` on `trigger()` | `start(wf, args, { hook: { token, minRetention } })`; duplicates throw `HookConflictError` |
 | `tags` on `trigger()` | `start(wf, args, { attributes })` (string `key=value` pairs) |
 | `runs.cancel(runId)` | `getRun(runId).cancel({ cancelReason })` from app code; `run.cancel()` on a `Run` returned by `start()` in a workflow |
 | `signal` (`AbortSignal`) in the task `run` context | `AbortController` in the workflow; pass its `signal` into the step |
@@ -54,7 +54,7 @@
 - `FatalError` at step boundaries (replaces `AbortTaskRunError`)
 - `start()` called directly in the workflow for child runs, collected with `await run.returnValue` (replaces `task.triggerAndWait()`); see `references/shared-patterns.md` -> `## Child workflow via start() in the workflow`
 - Parallel fan-out via `Promise.all()` over `start()` calls, then over the returned `Run` handles' `returnValue` (replaces `batch.triggerAndWait()`)
-- `start({ experimental_hook: { token } })` at the app boundary when the source passed `idempotencyKey`; map `idempotencyKeyTTL` to `experimental_minRetention`. See `references/shared-patterns.md` -> `## Idempotent start (one run per business key)`
+- `start({ hook: { token } })` at the app boundary when the source passed `idempotencyKey`; map `idempotencyKeyTTL` to `minRetention`. See `references/shared-patterns.md` -> `## Idempotent start (one run per business key)`
 - `setAttributes()` / `start({ attributes })` for run tags; see `references/shared-patterns.md` -> `## Run attributes (searchable metadata)`
 - App-boundary `start()` from `workflow/api` in API routes / server actions (replaces `tasks.trigger()`)
 - Rollback stack for compensation-heavy flows (use instead of `onFailure` when the cleanup needs to undo prior successful steps)

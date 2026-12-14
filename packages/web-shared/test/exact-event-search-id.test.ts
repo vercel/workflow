@@ -26,6 +26,20 @@ describe('parseExactWorkflowSearchId', () => {
     });
   });
 
+  it('accepts full lock IDs, normalizing the ULID to uppercase', () => {
+    expect(
+      parseExactWorkflowSearchId('lock_01ksg94dwmwzrqbk04d3gs2caq')
+    ).toEqual({ kind: 'lock', id: 'lock_01KSG94DWMWZRQBK04D3GS2CAQ' });
+  });
+
+  it('accepts full rate IDs', () => {
+    const id = 'rate_01KSG94DWMWZRQBK04D3GS2CAQ';
+    expect(parseExactWorkflowSearchId(id)).toEqual({
+      kind: 'rate',
+      id,
+    });
+  });
+
   it('accepts full event IDs', () => {
     const id = 'evnt_01KSG94CMGCPMC3PPACDCJR9AQ';
     expect(parseExactWorkflowSearchId(id)).toEqual({

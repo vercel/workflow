@@ -128,6 +128,60 @@ describe.skipIf(!hasHelm)('Helm chart', () => {
     expect(unpinned).not.toContain('WORKFLOW_POSTGRES_DEPLOYMENT_ID');
   });
 
+  it('serves the web UI on an opt-in Deployment of its own, outside pruning', () => {
+    expect(documents().has('Deployment/billing-web')).toBe(false);
+    const docs = documents({
+      'web.enabled': 'true',
+      'web.allowedHosts': '{workflows.example.com,.internal}',
+      'web.basename': '/workflows',
+      'env.WORKFLOW_POSTGRES_URL': 'postgres://db/app',
+      'web.env.WORKFLOW_WEB_AUTH': 'jwt',
+    });
+    const web = get(docs, 'Deployment/billing-web');
+    expect(web).toContain(`image: "registry.example/billing:${SHA}"`);
+    expect(web).toMatch(
+      /command:\s+- node\s+- node_modules\/@workflow\/web\/server\.js/
+    );
+    expect(web).toMatch(
+      /- name: WORKFLOW_TARGET_WORLD\s+value: "@workflow\/world-postgres"\s+- name: WORKFLOW_POSTGRES_JOB_PREFIX\s+value: "billing_"/
+    );
+    expect(web).toMatch(/- name: WORKFLOW_POSTGRES_SKIP_WORKERS\s+value: "1"/);
+    expect(web).toMatch(
+      /- name: WORKFLOW_WEB_ALLOWED_HOSTS\s+value: "workflows.example.com,.internal"/
+    );
+    expect(web).toMatch(/- name: WORKFLOW_WEB_BASENAME\s+value: "\/workflows"/);
+    expect(web).toMatch(
+      /- name: WORKFLOW_POSTGRES_URL\s+value: "postgres:\/\/db\/app"/
+    );
+    expect(web).toMatch(/- name: WORKFLOW_WEB_AUTH\s+value: "jwt"/);
+    // Runs it recreates keep their own version, and pruning never sees it.
+    expect(web).not.toContain('WORKFLOW_POSTGRES_DEPLOYMENT_ID');
+    expect(web).not.toContain('workflow.vercel.com/');
+    expect(web).toContain('tcpSocket');
+    expect(get(docs, 'Service/billing-web')).toContain(
+      'app.kubernetes.io/name: billing-web'
+    );
+    // The application's Service does not select the UI's pods.
+    expect(get(docs, 'Service/billing')).toContain(
+      'app.kubernetes.io/component: service'
+    );
+  });
+
+  it('runs the web UI on an image of its own when given one', () => {
+    const web = get(
+      documents({
+        'web.enabled': 'true',
+        'web.image.repository': 'registry.example/workflow-web',
+        'web.image.tag': 'v1',
+      }),
+      'Deployment/billing-web'
+    );
+    expect(web).toContain('image: "registry.example/workflow-web:v1"');
+    expect(
+      render({ 'web.enabled': 'true', 'web.command': 'null' }).stderr
+    ).toMatch(/web.command is required/);
+  });
+
   it('renders no workers or prune job without version pinning', () => {
     const docs = documents({ 'versionPinning.enabled': 'false' });
     expect([...docs.keys()].sort()).toEqual([

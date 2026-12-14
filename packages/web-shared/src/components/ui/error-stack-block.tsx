@@ -1,6 +1,7 @@
 'use client';
 
 import { AlertCircle } from 'lucide-react';
+import { Fragment, type ReactNode } from 'react';
 import { CopyButton } from './copy-button';
 
 export type StructuredErrorRecord = Record<string, unknown> & {
@@ -51,6 +52,34 @@ function deriveTitle(message: string): string {
   return firstLine.trim();
 }
 
+const URL_PATTERN = /(https?:\/\/[^\s<>"'`]+)/g;
+const TRAILING_PUNCTUATION = /[),.;:!?]+$/;
+
+function renderLinkedText(text: string): ReactNode {
+  const parts = text.split(URL_PATTERN);
+  if (parts.length === 1) return text;
+  return parts.map((part, index) => {
+    if (index % 2 === 0) {
+      return <Fragment key={index}>{part}</Fragment>;
+    }
+    const trailing = part.match(TRAILING_PUNCTUATION)?.[0] ?? '';
+    const href = trailing ? part.slice(0, -trailing.length) : part;
+    return (
+      <Fragment key={index}>
+        <a
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline underline-offset-2 hover:opacity-80"
+        >
+          {href}
+        </a>
+        {trailing}
+      </Fragment>
+    );
+  });
+}
+
 /**
  * Renders a structured error as a visually distinct error block. Shows the
  * error message with an alert icon at the top, separated from the stack trace
@@ -98,7 +127,6 @@ export function ErrorStackBlock({ value }: { value: StructuredErrorRecord }) {
             // shows the first line, single-line, with overflow
             // ellipsised so a long title doesn't push the copy button or
             // wrap into the framed hint/docs lines.
-            title={message}
           >
             {title}
           </p>
@@ -112,7 +140,7 @@ export function ErrorStackBlock({ value }: { value: StructuredErrorRecord }) {
             background: 'var(--ds-red-200)',
           }}
         >
-          {body}
+          {renderLinkedText(body)}
         </pre>
       )}
     </div>

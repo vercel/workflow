@@ -1,5 +1,8 @@
 import { types } from 'node:util';
 import { FatalError } from '@workflow/errors';
+import { MAX_TIMER_MS } from '@workflow/utils';
+import { inspectValue } from '@workflow/utils/inspect-value';
+import { envNumber } from '@workflow/world/env-config';
 
 export function getErrorName(v: unknown): string {
   if (types.isNativeError(v)) {
@@ -14,13 +17,14 @@ export function getErrorMessage(v: unknown): string {
 
 export function getErrorStack(v: unknown): string {
   if (types.isNativeError(v)) {
-    return v.stack ?? '';
+    const stack = readProperty(v, 'stack');
+    return typeof stack === 'string' ? stack : '';
   }
   return '';
 }
 
-/** Upper bound on the links {@link formatErrorCauseChain} renders. */
-const MAX_CAUSE_LINKS = 4;
+/** Upper bound on the links {@link formatErrorCauseChain} renders and {@link toPlainError} copies. */
+export const MAX_CAUSE_LINKS = 4;
 
 /** One `Name: message (CODE)` line for a link in a cause chain. */
 function describeErrorLink(value: unknown): string {
@@ -137,46 +141,183 @@ export interface NormalizedUnknownError {
   name: string;
   message: string;
   stack: string;
+  unwrapped?: unknown;
 }
 
-function isThenable(value: unknown): value is Promise<unknown> {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    'then' in value &&
-    typeof (value as { then?: unknown }).then === 'function'
+export const THROWN_THENABLE_TIMEOUT_MS = 10_000;
+/** Rounds a thrown thenable may resolve to another thenable before it is given up on. */
+export const THENABLE_MAX_DEPTH = 8;
+
+export function getThrownThenableTimeoutMs(): number {
+  return envNumber(
+    'WORKFLOW_THROWN_THENABLE_TIMEOUT_MS',
+    THROWN_THENABLE_TIMEOUT_MS,
+    { integer: true, min: 1, max: MAX_TIMER_MS }
   );
 }
 
-function normalizeSyncError(v: unknown): NormalizedUnknownError {
-  if (types.isNativeError(v)) {
-    return {
-      name: v.name,
-      message: v.message,
-      stack: v.stack ?? '',
-    };
-  }
+type Then = (
+  onFulfilled: (value: unknown) => void,
+  onRejected: (reason: unknown) => void
+) => unknown;
 
-  if (typeof v === 'string') {
-    return {
-      name: 'Error',
-      message: v,
-      stack: '',
-    };
-  }
-
+function readProperty(value: object, key: string): unknown {
   try {
-    return {
-      name: 'Error',
-      message: JSON.stringify(v),
-      stack: '',
-    };
+    return (value as Record<string, unknown>)[key];
   } catch {
+    return undefined;
+  }
+}
+
+function getThen(value: unknown): Then | undefined {
+  if (
+    (typeof value !== 'object' || value === null) &&
+    typeof value !== 'function'
+  ) {
+    return undefined;
+  }
+  const then = readProperty(value as object, 'then');
+  return typeof then === 'function' ? (then as Then) : undefined;
+}
+
+// settlements are boxed so a thenable never reaches native promise adoption
+function settle(value: unknown, then: Then): Promise<{ value: unknown }> {
+  return new Promise((resolve) => {
+    try {
+      then.call(
+        value,
+        (fulfilled) => resolve({ value: fulfilled }),
+        (rejected) => resolve({ value: rejected })
+      );
+    } catch (error) {
+      resolve({ value: error });
+    }
+  });
+}
+
+/**
+ * Describes a thrown value as it is, without settling a thenable: for a
+ * thenable, {@link normalizeUnknownError} describes its settled reason instead.
+ */
+export function normalizeSyncError(v: unknown): NormalizedUnknownError {
+  if (types.isNativeError(v)) {
+    const name = readProperty(v, 'name');
+    const message = readProperty(v, 'message');
     return {
-      name: 'Error',
-      message: String(v),
-      stack: '',
+      name: typeof name === 'string' ? name : 'Error',
+      message: typeof message === 'string' ? message : inspectValue(message),
+      stack: getErrorStack(v),
     };
+  }
+
+  return {
+    name: 'Error',
+    message: typeof v === 'string' ? v : inspectValue(v),
+    stack: '',
+  };
+}
+
+function readErrors(value: object): unknown[] {
+  try {
+    const errors = readProperty(value, 'errors');
+    return Array.isArray(errors) ? [...errors] : [];
+  } catch {
+    return [];
+  }
+}
+
+function isPrimitive(value: unknown): boolean {
+  return (
+    value === null ||
+    ['string', 'number', 'boolean', 'undefined'].includes(typeof value)
+  );
+}
+
+export function toPlainError(
+  value: unknown,
+  normalized: NormalizedUnknownError,
+  path: unknown[] = [],
+  copies = new Map<unknown, Error>()
+): Error {
+  const expand =
+    typeof value === 'object' &&
+    value !== null &&
+    path.length < MAX_CAUSE_LINKS &&
+    !path.includes(value);
+  const name =
+    !expand && normalized.name === 'AggregateError' ? 'Error' : normalized.name;
+  const error = Object.assign(new Error(normalized.message), {
+    name,
+    stack: normalized.stack,
+  });
+  if (!expand) return error;
+
+  path.push(value);
+  const reduce = (link: unknown): unknown =>
+    isPrimitive(link)
+      ? link
+      : (copies.get(link) ??
+        toPlainError(link, normalizeSyncError(link), path, copies));
+  const cause = readProperty(value, 'cause');
+  if (cause !== undefined) Object.assign(error, { cause: reduce(cause) });
+  // the AggregateError reviver throws when errors is missing
+  if (name === 'AggregateError') {
+    Object.assign(error, { errors: readErrors(value).map(reduce) });
+  }
+  path.pop();
+  copies.set(value, error);
+  return error;
+}
+
+/**
+ * Dehydrates a thrown value for a `step_failed`, `step_retrying` or
+ * `run_failed` event. When the value cannot be dehydrated (an unserializable
+ * `cause`, a class instance among an aggregate's `errors`), it dehydrates the
+ * {@link toPlainError} copy instead and calls `onPlainCopy` with the original
+ * failure, so the event is still written. When the copy fails too, what is
+ * left is not the value's shape (encryption is down, for example): it
+ * rethrows the original failure, and the delivery is retried.
+ */
+export async function dehydrateOrPlainCopy<T>(
+  value: unknown,
+  fallback: NormalizedUnknownError,
+  dehydrate: (value: unknown) => Promise<T>,
+  onPlainCopy: (error: unknown) => void
+): Promise<T> {
+  try {
+    return await dehydrate(value);
+  } catch (error) {
+    let plain: T;
+    try {
+      plain = await dehydrate(toPlainError(value, fallback));
+    } catch {
+      throw error;
+    }
+    onPlainCopy(error);
+    return plain;
+  }
+}
+
+function promiseRejection(message: string): NormalizedUnknownError {
+  const normalized = {
+    name: 'Error',
+    message: `Promise rejection: ${message}`,
+    stack: '',
+  };
+  return { ...normalized, unwrapped: toPlainError(undefined, normalized) };
+}
+
+/**
+ * Gives a thrown native promise a rejection handler. A step's `catch` can await
+ * I/O (an optimistic start's claim, pre-completion ops) before
+ * {@link normalizeUnknownError} reads the reason, and a promise still rejected
+ * without a handler at that point is reported as an `unhandledRejection`,
+ * which ends the process. Other thenables are left alone: calling their `then`
+ * here would run user code outside the bounded settle.
+ */
+export function markThrownPromiseHandled(value: unknown): void {
+  if (types.isPromise(value)) {
+    Promise.prototype.then.call(value, undefined, () => {});
   }
 }
 
@@ -188,22 +329,39 @@ function normalizeSyncError(v: unknown): NormalizedUnknownError {
 export async function normalizeUnknownError(
   value: unknown
 ): Promise<NormalizedUnknownError> {
-  if (isThenable(value)) {
-    try {
-      const resolved = await value;
-      const normalized = await normalizeUnknownError(resolved);
-      return {
-        ...normalized,
-        message: `Promise rejection: ${normalized.message}`,
-      };
-    } catch (rejection) {
-      const normalized = await normalizeUnknownError(rejection);
-      return {
-        ...normalized,
-        message: `Promise rejection: ${normalized.message}`,
-      };
-    }
-  }
+  let then = getThen(value);
+  if (!then) return normalizeSyncError(value);
 
-  return normalizeSyncError(value);
+  const timeoutMs = getThrownThenableTimeoutMs();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), timeoutMs);
+  });
+
+  try {
+    let current = value;
+    for (let depth = 0; then && depth < THENABLE_MAX_DEPTH; depth++) {
+      const settled = await Promise.race([settle(current, then), deadline]);
+      if (!settled) {
+        return promiseRejection(
+          `thrown thenable did not settle within ${timeoutMs}ms`
+        );
+      }
+      current = settled.value;
+      then = getThen(current);
+    }
+    if (then) {
+      return promiseRejection(
+        `thrown thenable kept resolving to another thenable after ${THENABLE_MAX_DEPTH} steps`
+      );
+    }
+    const normalized = normalizeSyncError(current);
+    return {
+      ...normalized,
+      message: `Promise rejection: ${normalized.message}`,
+      unwrapped: current,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }

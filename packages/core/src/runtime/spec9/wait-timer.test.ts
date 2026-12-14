@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import { getWaitContinuationMaxDelaySeconds } from '../wait-continuation.js';
 import {
+  LOCK_TIMER_GRID_MS,
+  LOCK_TIMER_MARGIN_MS,
+  lockTimerAtMs,
   nearDueTimerIdempotencyKey,
   rearmsCoalescableTimer,
   SENT_NEAR_DUE_TIMER_KEYS_LIMIT,
   sendNearDueTimerOnce,
+  waitTimerDelaySeconds,
   waitTimerHopAtMs,
   waitTimerIdempotencyKey,
   waitTimerMessage,
@@ -182,5 +186,121 @@ describe('sendNearDueTimerOnce', () => {
     }
     const send = vi.fn(async () => {});
     expect(await sendNearDueTimerOnce(first, send)).toBe(true);
+  });
+});
+
+describe('waitTimerDelaySeconds', () => {
+  it('rounds a sleep up to its deadline', () => {
+    expect(waitTimerDelaySeconds({ remainingMs: 2_500, windowMs: 2_000 })).toBe(
+      3
+    );
+    expect(
+      waitTimerDelaySeconds({
+        kind: 'wait',
+        remainingMs: 9_000,
+        windowMs: 2_000,
+      })
+    ).toBe(9);
+  });
+
+  it('wakes a rate limit call in the last window before its slot', () => {
+    // 2.5s out: woken after 1s, with 1.5s left for the in-process wait.
+    expect(
+      waitTimerDelaySeconds({
+        kind: 'rate',
+        remainingMs: 2_500,
+        windowMs: 2_000,
+      })
+    ).toBe(1);
+    // 10s out: woken after 8s, with 2s left.
+    expect(
+      waitTimerDelaySeconds({
+        kind: 'rate',
+        remainingMs: 10_000,
+        windowMs: 2_000,
+      })
+    ).toBe(8);
+    // Never earlier than the window: at most one window left on waking.
+    for (let remainingMs = 2_001; remainingMs < 60_000; remainingMs += 337) {
+      const seconds = waitTimerDelaySeconds({
+        kind: 'rate',
+        remainingMs,
+        windowMs: 2_000,
+      });
+      expect(remainingMs - seconds * 1_000).toBeLessThanOrEqual(2_000);
+      expect(remainingMs - seconds * 1_000).toBeGreaterThan(1_000);
+    }
+  });
+
+  it('rounds up as before when the call is within the window, or it is off', () => {
+    expect(
+      waitTimerDelaySeconds({
+        kind: 'rate',
+        remainingMs: 1_500,
+        windowMs: 2_000,
+      })
+    ).toBe(2);
+    expect(
+      waitTimerDelaySeconds({ kind: 'rate', remainingMs: 2_500, windowMs: 0 })
+    ).toBe(3);
+  });
+});
+
+describe('lockTimerAtMs', () => {
+  const anchorMs = 1_900_000_065_000;
+  const near = 65_000;
+
+  it('gives every ask within one step the same point, never after the retry time', () => {
+    const points = new Set<number>();
+    // Asks a second apart through one grid step, each answered a near-head
+    // backstop later.
+    for (let t = 1; t < LOCK_TIMER_GRID_MS; t += 1_000) {
+      const nowMs = anchorMs + LOCK_TIMER_GRID_MS + t - 5_000;
+      const at = lockTimerAtMs({ anchorMs, retryAtMs: nowMs + near, nowMs });
+      expect(at).toBeLessThanOrEqual(nowMs + near);
+      expect(at).toBeGreaterThan(nowMs + LOCK_TIMER_MARGIN_MS);
+      points.add(at);
+    }
+    // Two points at most: a step's asks straddle one boundary.
+    expect(points.size).toBeLessThanOrEqual(2);
+  });
+
+  it("re-arms the chain's next link where a later ask already armed it", () => {
+    const link = anchorMs + 3 * LOCK_TIMER_GRID_MS;
+    const fromLink = lockTimerAtMs({
+      anchorMs,
+      retryAtMs: link + 200 + near,
+      nowMs: link + 200,
+    });
+    const fromWake = lockTimerAtMs({
+      anchorMs,
+      retryAtMs: link + 30_000 + near,
+      nowMs: link + 30_000,
+    });
+    expect(fromLink).toBe(link + LOCK_TIMER_GRID_MS);
+    expect(fromWake).toBe(fromLink);
+  });
+
+  it('spaces a far waiter by a coarser step', () => {
+    const nowMs = anchorMs + 10_000;
+    const at = lockTimerAtMs({
+      anchorMs,
+      retryAtMs: nowMs + 60 * 60_000,
+      nowMs,
+    });
+    expect(at - nowMs).toBeGreaterThanOrEqual(30 * 60_000);
+    expect(at).toBeLessThanOrEqual(nowMs + 60 * 60_000);
+    expect((at - anchorMs) % (32 * LOCK_TIMER_GRID_MS)).toBe(0);
+  });
+
+  it('takes a retry time too close for the grid as it is', () => {
+    const nowMs = anchorMs + 5_000;
+    expect(lockTimerAtMs({ anchorMs, retryAtMs: nowMs + 3_000, nowMs })).toBe(
+      nowMs + 3_000
+    );
+    // The logged retry time itself, before it is due: the anchor.
+    expect(
+      lockTimerAtMs({ anchorMs, retryAtMs: anchorMs, nowMs: anchorMs - near })
+    ).toBe(anchorMs);
   });
 });

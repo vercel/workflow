@@ -2,14 +2,18 @@
  * When a wide `Promise.all` fan-out's queued branches become startable, driven
  * through one real `workflowEntrypoint` delivery.
  *
- * A 64-branch fan-out suspends with 64 pending steps. The first
- * `getMaxInlineSteps()` (3) run inline in this delivery off the pre-claimed
- * pair chunk; the other 61 are created by plain `createBatch` chunks and each
- * chunk's queue messages are published once that chunk commits. The fake
- * World's `createBatch` and `queueBatch` take longer the more events or
- * messages they carry, the shape production shows, so the time until the
- * last queued branch's message is out depends on how the plain creates are
- * chunked (MAX_BATCH_FANOUT_EVENTS).
+ * A wide fan-out suspends with one pending step per branch. The first
+ * `getMaxInlineSteps()` run inline in this delivery off the pre-claimed pair
+ * chunk; the rest are created by plain `createBatch` chunks of at most
+ * MAX_BATCH_FANOUT_EVENTS rows, all in flight at once, and each chunk's queue
+ * messages are published once that chunk commits.
+ *
+ * The fake World holds every `createBatch` open until the test commits it, so
+ * the test decides which chunk is durable when and reads the dispatch shape
+ * off what the runtime does in between. Nothing here depends on how long a
+ * call takes. (An earlier version gave the World size-scaled latencies and
+ * bounded the wall-clock time to the last publish, which a loaded CI runner
+ * exceeded.)
  */
 import {
   type Event,
@@ -22,7 +26,11 @@ import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
 import { dehydrateWorkflowArguments } from '../../serialization.js';
 import { setWorld } from '../world.js';
-import { SPEC8_EVENT_SPEC_VERSION } from './constants.js';
+import {
+  getMaxInlineSteps,
+  MAX_BATCH_FANOUT_EVENTS,
+  SPEC8_EVENT_SPEC_VERSION,
+} from './constants.js';
 
 vi.mock('@vercel/functions', () => ({
   waitUntil: vi.fn((p: Promise<unknown>) => {
@@ -30,14 +38,30 @@ vi.mock('@vercel/functions', () => ({
   }),
 }));
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/** Size-scaled latencies: a 32-row chunk costs 170 ms, a 16-row one 90 ms. */
-const createBatchMs = (events: number) => 10 + 5 * events;
-/** A 32-message publish costs 160 ms, a 16-message one 80 ms. */
-const queueBatchMs = (messages: number) => 5 * messages;
 const BRANCHES = 64;
-const INLINE = 3;
+const INLINE = getMaxInlineSteps();
+/** Branches past the inline ones: created by plain chunks, then queued. */
+const QUEUED = BRANCHES - INLINE;
+
+/**
+ * How long a wait below may take before the test gives up. Each wait ends as
+ * soon as its condition holds, so this is never a latency bound: only a
+ * dispatch that is stuck behind a held chunk or a held inline body reaches
+ * it, and it then fails with the condition that never held.
+ */
+const LIVENESS_WAIT = { timeout: 30_000, interval: 5 };
+
+/**
+ * One `createBatch` request of the fold, held open until the test commits it.
+ */
+interface Chunk {
+  rows: number;
+  /** Carries the pre-claimed inline pairs (`step_created` + `step_started`). */
+  inlinePairs: boolean;
+  /** The queued branches whose `step_created` this chunk carries. */
+  queuedStepIds: string[];
+  commit: () => void;
+}
 
 /**
  * Inline bodies hold until the test lets them go, so the test can see what
@@ -106,10 +130,16 @@ async function runFanout(specVersion: SpecVersion) {
     updatedAt: new Date(),
   });
 
-  const batchSizes: number[] = [];
-  let firstBatchPostAt: number | undefined;
-  /** When each queued branch's step message was published. */
-  const stepPublishedAt = new Map<string, number>();
+  /** Every `createBatch` request so far, in the order the fold posted them. */
+  const chunks: Chunk[] = [];
+  /** The step ids each publish request carried, in request order. */
+  const publishes: string[][] = [];
+  const publish = (messages: any[]) => {
+    const stepIds = messages.flatMap((message) =>
+      message.stepId ? [message.stepId as string] : []
+    );
+    if (stepIds.length > 0) publishes.push(stepIds);
+  };
 
   let handler!: (message: unknown, metadata: unknown) => Promise<unknown>;
   setWorld({
@@ -135,9 +165,25 @@ async function runFanout(specVersion: SpecVersion) {
         return { event: record(data) };
       }),
       createBatch: vi.fn(async (_runId: string, events: any[]) => {
-        firstBatchPostAt ??= Date.now();
-        batchSizes.push(events.length);
-        await sleep(createBatchMs(events.length));
+        const inlineStepIds = new Set(
+          events
+            .filter(({ event }) => event.eventType === 'step_started')
+            .map(({ event }) => event.correlationId)
+        );
+        await new Promise<void>((commit) => {
+          chunks.push({
+            rows: events.length,
+            inlinePairs: inlineStepIds.size > 0,
+            queuedStepIds: events
+              .filter(
+                ({ event }) =>
+                  event.eventType === 'step_created' &&
+                  !inlineStepIds.has(event.correlationId)
+              )
+              .map(({ event }) => event.correlationId),
+            commit,
+          });
+        });
         return {
           results: events.map(({ event }) => {
             if (event.eventType === 'step_created') {
@@ -166,19 +212,11 @@ async function runFanout(specVersion: SpecVersion) {
     },
     runs: { get: vi.fn(async () => workflowRun) },
     queue: vi.fn(async (_queueName: string, message: any) => {
-      await sleep(queueBatchMs(1));
-      if (message.stepId && !stepPublishedAt.has(message.stepId)) {
-        stepPublishedAt.set(message.stepId, Date.now());
-      }
+      publish([message]);
       return { messageId: null };
     }),
     queueBatch: vi.fn(async (_queueName: string, messages: any[]) => {
-      await sleep(queueBatchMs(messages.length));
-      for (const { message } of messages) {
-        if (message.stepId && !stepPublishedAt.has(message.stepId)) {
-          stepPublishedAt.set(message.stepId, Date.now());
-        }
-      }
+      publish(messages.map(({ message }) => message));
       return messages.map(() => ({ messageId: null }));
     }),
     getEncryptionKeyForRun: vi.fn(async () => undefined),
@@ -204,25 +242,64 @@ async function runFanout(specVersion: SpecVersion) {
     }
   );
 
-  // Every queued branch's message must go out while the inline bodies are
-  // still running: their dispatch never waits on inline step execution.
-  const deadline = Date.now() + 5_000;
-  while (stepPublishedAt.size < BRANCHES - INLINE && Date.now() < deadline) {
-    await sleep(5);
+  /** The plain chunks, in the order the test committed them. */
+  const committedPlainChunks: Chunk[] = [];
+  /** `publishes` as it stood with every inline body still running. */
+  let publishedWhileInlineRan: string[][] = [];
+  try {
+    // The fold posts every chunk before any of them has committed: all of
+    // its rows (one `step_created` per branch, one `step_started` per inline
+    // branch) are in flight at once.
+    await vi.waitFor(
+      () =>
+        expect(chunks.reduce((rows, chunk) => rows + chunk.rows, 0)).toBe(
+          BRANCHES + INLINE
+        ),
+      LIVENESS_WAIT
+    );
+    const pairChunks = chunks.filter((chunk) => chunk.inlinePairs);
+    const plainChunks = chunks.filter((chunk) => !chunk.inlinePairs);
+
+    // The inline bodies wait for the pair chunk and for nothing else: they
+    // start with every plain chunk still uncommitted.
+    for (const chunk of pairChunks) chunk.commit();
+    await vi.waitFor(
+      () => expect(inlineBodiesStarted).toHaveLength(INLINE),
+      LIVENESS_WAIT
+    );
+
+    // A plain chunk's messages go out once that chunk commits. Committing
+    // one chunk at a time, last posted first, shows each publish waits on
+    // neither a sibling chunk (the rest are still held) nor an inline body
+    // (all of them are still running).
+    for (const chunk of [...plainChunks].reverse()) {
+      chunk.commit();
+      committedPlainChunks.push(chunk);
+      await vi.waitFor(
+        () =>
+          expect(publishes.flat()).toEqual(
+            expect.arrayContaining(chunk.queuedStepIds)
+          ),
+        LIVENESS_WAIT
+      );
+    }
+    publishedWhileInlineRan = publishes.map((stepIds) => [...stepIds]);
+  } finally {
+    // Let the delivery finish whether or not a wait above gave up; the wait's
+    // own failure is the one to report then.
+    for (const chunk of chunks) chunk.commit();
+    releaseInlineBodies();
+    delivery.catch(() => {});
   }
-  const allQueuedPublishedWhileInlineRan =
-    stepPublishedAt.size === BRANCHES - INLINE;
-  releaseInlineBodies();
   await delivery;
 
   return {
-    batchSizes,
+    batchSizes: chunks.map((chunk) => chunk.rows),
     inlineBodiesStarted: inlineBodiesStarted.length,
-    allQueuedPublishedWhileInlineRan,
-    queuedBranchesPublished: stepPublishedAt.size,
-    /** From the fold's first createBatch POST to the last queued message. */
-    lastQueuedVisibleMs:
-      Math.max(...stepPublishedAt.values()) - (firstBatchPostAt ?? 0),
+    publishedWhileInlineRan,
+    queuedStepIdsByCommit: committedPlainChunks.map(
+      (chunk) => chunk.queuedStepIds
+    ),
   };
 }
 
@@ -235,19 +312,29 @@ describe('wide fan-out dispatch', () => {
     });
   });
 
-  it('publishes every queued branch while the inline bodies run, in chunks of at most 16', async () => {
+  it('publishes every queued branch while the inline bodies run, in chunks of at most MAX_BATCH_FANOUT_EVENTS', async () => {
     const result = await runFanout(SPEC8_EVENT_SPEC_VERSION);
 
     expect(result.inlineBodiesStarted).toBe(INLINE);
-    expect(result.allQueuedPublishedWhileInlineRan).toBe(true);
-    expect(result.queuedBranchesPublished).toBe(BRANCHES - INLINE);
-    // The pair chunk (6 rows), then the 61 plain creates in chunks of at
-    // most 16.
-    expect([...result.batchSizes].sort((a, b) => b - a)).toEqual([
-      16, 16, 16, 13, 6,
+    // The pair chunk (two rows per inline step), then the plain creates in
+    // chunks of at most MAX_BATCH_FANOUT_EVENTS.
+    expect(result.batchSizes).toEqual([
+      2 * INLINE,
+      ...Array.from(
+        { length: Math.ceil(QUEUED / MAX_BATCH_FANOUT_EVENTS) },
+        (_, index) =>
+          Math.min(
+            MAX_BATCH_FANOUT_EVENTS,
+            QUEUED - index * MAX_BATCH_FANOUT_EVENTS
+          )
+      ),
     ]);
-    // A 16-row chunk commits in ~90 ms and publishes in ~80 ms here, where a
-    // 32-row chunk takes ~170 ms and then ~160 ms.
-    expect(result.lastQueuedVisibleMs).toBeLessThan(260);
+    // One publish per plain chunk, carrying that chunk's steps and no
+    // others, in the order the chunks committed: every queued branch went
+    // out while the inline bodies ran, in batches no larger than a chunk.
+    expect(result.publishedWhileInlineRan).toEqual(
+      result.queuedStepIdsByCommit
+    );
+    expect(result.publishedWhileInlineRan.flat()).toHaveLength(QUEUED);
   });
 });

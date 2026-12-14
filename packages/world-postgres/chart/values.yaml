@@ -92,3 +92,34 @@ versionPinning:
     # bundled CLI, for example
     #   command: [node, node_modules/@workflow/world-postgres/bin/prune.js, --in-cluster]
     command: []
+
+# The observability web UI (@workflow/web) as its own Deployment and Service,
+# `<serviceName>-web`, reading the release's database. It gets PORT,
+# WORKFLOW_TARGET_WORLD, WORKFLOW_POSTGRES_JOB_PREFIX,
+# WORKFLOW_POSTGRES_SKIP_WORKERS=1, `env` and `envFrom`, then its own `env`
+# and `envFrom`: put the WORKFLOW_WEB_AUTH* settings there, secrets in a
+# Secret. Without them it serves only loopback clients, such as
+# `kubectl port-forward`.
+web:
+  enabled: false
+  replicas: 1
+  # Default: the release's image, which then needs @workflow/web (and
+  # @workflow/world-postgres) installed. Or an image of its own.
+  image:
+    repository: ''
+    tag: ''
+  command: [node, node_modules/@workflow/web/server.js]
+  args: []
+  port: 3456
+  # Host names the UI is reached by, through an Ingress or a proxy
+  # (WORKFLOW_WEB_ALLOWED_HOSTS). Cluster-internal callers can use the
+  # Service's IP; a name such as `<serviceName>-web.<namespace>.svc` must be
+  # listed.
+  allowedHosts: []
+  # Path to serve the UI under, such as /workflows (WORKFLOW_WEB_BASENAME).
+  basename: ''
+  env: {}
+  envFrom: []
+  resources: {}
+  service:
+    port: 80

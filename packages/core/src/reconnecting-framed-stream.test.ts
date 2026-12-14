@@ -2,7 +2,10 @@ import { StreamError, StreamExpiredError } from '@workflow/errors';
 import { SPEC_VERSION_CURRENT, type World } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('./version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('./version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 
 import { setWorld } from './runtime/world.js';
 import {

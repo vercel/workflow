@@ -113,13 +113,13 @@ const STEP_METHODS = new Set([
 /** Inngest function options and what to do about them. */
 const CONFIG_GUIDANCE: Record<string, string> = {
   concurrency:
-    'Inngest `concurrency` has no function-level equivalent yet (native locks are in development). With limit 1 where overlapping runs can be dropped, start with experimental_hook: { token } and skip on HookConflictError; otherwise keep your existing lock inside the steps that need it.',
+    'Inngest `concurrency` has no function-level equivalent yet (native locks are in development). With limit 1 where overlapping runs can be dropped, start with hook: { token } and skip on HookConflictError; otherwise keep your existing lock inside the steps that need it.',
   throttle:
     'Inngest `throttle` has no function-level equivalent. For a downstream limit, throw RetryableError with retryAfter from the step; otherwise throttle where you call start().',
   rateLimit:
-    'Inngest `rateLimit` maps to a start token per key retained for the period: start(workflow, [event], { experimental_hook: { token: key, experimental_minRetention: period } }), skipping on HookConflictError.',
+    'Inngest `rateLimit` maps to a start token per key retained for the period: start(workflow, [event], { hook: { token: key, minRetention: period } }), skipping on HookConflictError.',
   debounce:
-    'Inngest `debounce` maps to one run per key and window: start with experimental_hook: { token: `${key}:${windowEnd}` }, skip on HookConflictError, and have the run sleep until the window ends and read the current state in a step.',
+    'Inngest `debounce` maps to one run per key and window: start with hook: { token: `${key}:${windowEnd}` }, skip on HookConflictError, and have the run sleep until the window ends and read the current state in a step.',
   batchEvents:
     'Inngest `batchEvents` has no equivalent. Store each event, start one run per batch key and window (like debounce), and read the batch in a step once the window ends; or start one run per event.',
   priority:
@@ -133,9 +133,9 @@ const CONFIG_GUIDANCE: Record<string, string> = {
   middleware:
     'Inngest middleware does not run in the Workflow SDK. Move what it did into steps.',
   singleton:
-    'Inngest `singleton` maps to start(workflow, [event], { experimental_hook: { token } }) with no retention: one run per token at a time, HookConflictError for an overlapping start. For mode "skip", catch it; for mode "cancel", cancel getRun(error.conflictingRunId) and start again.',
+    'Inngest `singleton` maps to start(workflow, [event], { hook: { token } }) with no retention: one run per token at a time, HookConflictError for an overlapping start. For mode "skip", catch it; for mode "cancel", cancel getRun(error.conflictingRunId) and start again.',
   idempotency:
-    'Inngest `idempotency` maps to an idempotent start: start(workflow, [event], { experimental_hook: { token, experimental_minRetention: "24h" } }).',
+    'Inngest `idempotency` maps to an idempotent start: start(workflow, [event], { hook: { token, minRetention: "24h" } }).',
 };
 
 const IGNORED_CONFIG = new Set([
@@ -559,7 +559,7 @@ export function transformInngestFile(
     }
     for (const trigger of fn.triggers) {
       if (trigger.kind === 'cron') {
-        const message = `Inngest ran this function on the cron schedule ${trigger.value}. Point a Vercel Schedule at a queue topic whose consumer calls start(${workflowName}, [...]) with the occurrence's executionId in an experimental_hook token, retained with experimental_minRetention (for example '7 days') so a redelivery after the run ends is refused too (https://vercel.com/docs/schedules/workflows).`;
+        const message = `Inngest ran this function on the cron schedule ${trigger.value}. Point a Vercel Schedule at a queue topic whose consumer calls start(${workflowName}, [...]) with the occurrence's executionId as the hook token, retained with minRetention (for example '7 days') so a redelivery after the run ends is refused too (https://vercel.com/docs/schedules/workflows).`;
         configTodos.push(message);
         fnNotes.push({ severity: 'todo', line: line(call), message });
       }

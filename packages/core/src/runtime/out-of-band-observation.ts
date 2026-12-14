@@ -58,11 +58,17 @@ import { CHILD_RUN_COMPLETION_TOKEN_PREFIX } from './child-run-completion.js';
  * ## Waits
  *
  * Sleep promises are native, so whether anything still awaits a wait cannot be
- * told. A wait is instead classified by time: one whose `resumeAt` falls within
- * the invocation's inline window plus the clock-skew allowance
- * (`OPEN_WAIT_CLOCK_SKEW_MS`) can have its timer fire while this invocation is
- * still deciding, and counts as path-changing; one due later cannot. The
- * caller computes this from both the log and the suspension's own queue,
+ * told. A wait is instead classified by time: one whose `resumeAt` falls
+ * within run-ahead's wait window (`getRunAheadWaitWindowEndMs`: now plus the
+ * clock-skew allowance, at least `MIN_RUN_AHEAD_WAIT_ALLOWANCE_MS`, capped at
+ * the inline deadline plus that allowance) counts as path-changing. One due
+ * later is completed in-band at the top of a later pass, after the writes in
+ * flight, or by its timer's delivery, which the in-band fence orders against
+ * this one; a boundary classified once it falls in the window drains first.
+ * On spec 9 the window therefore decides cost, not correctness. Past the
+ * inline deadline the window stops moving, so a wait due after its end is not
+ * counted. Spec 8 ends the window at the inline deadline plus the allowance.
+ * The caller computes this from both the log and the suspension's own queue,
  * because either can hold a wait the other lacks.
  *
  * `run.wakeUp()` completes waits regardless of `resumeAt`. On a
@@ -159,15 +165,24 @@ export interface OutOfBandObservation {
    * any of them is counted as path-changing.
    */
   externalStepCount: number;
-  /** An open wait can fire before this invocation's inline window ends. */
+  /** An open wait is due within run-ahead's wait window (`getRunAheadWaitWindowEndMs`). */
   waitDue: boolean;
   /**
    * No writer this classification can see is able to append an event that
-   * changes the decisions this suspension leads to. A second orchestrator is
+   * changes the decisions this suspension leads to, or the run allows
+   * speculative decisions and replay follows the order the live run
+   * consumed its log in (`speculativeDecisions`). A second orchestrator is
    * excluded by the in-band fence, and `run.wakeUp()` by writing in-band on
    * single-orchestrator runs; see the module documentation.
    */
   inert: boolean;
+  /**
+   * The boundary is {@link inert} only because the run allows speculative
+   * decisions: a writer counted above could still change its path, and the
+   * orchestrator runs ahead of it anyway. Telemetry counts these boundaries
+   * by what was open, apart from the ones nothing could change.
+   */
+  speculative: boolean;
 }
 
 /**
@@ -194,8 +209,16 @@ export function observeOutOfBandWriters(input: {
   observedHookIds: ReadonlySet<string> | undefined;
   /** Steps this invocation executes itself (inline or as owner recovery). */
   selfExecutedStepIds: ReadonlySet<string>;
-  /** Whether an open wait is due within the invocation's inline window. */
+  /** Whether an open wait is due within run-ahead's wait window (`getRunAheadWaitWindowEndMs`). */
   waitDue: boolean;
+  /**
+   * The run allows speculative decisions and its run-ahead writes carry
+   * `consumedThrough`: a replay consumes another writer's event where the
+   * live run did (`spec9/consumption-order.ts`), so no hook, no step running
+   * elsewhere and no wait about to come due makes the boundary
+   * path-changing. The counts still say what was open.
+   */
+  speculativeDecisions?: boolean;
 }): OutOfBandObservation {
   let observedHookCount = 0;
   let unobservedHookCount = 0;
@@ -225,6 +248,12 @@ export function observeOutOfBandWriters(input: {
       unobservedHookCount++;
     }
   }
+  const quiet =
+    observedHookCount === 0 &&
+    unknownHookCount === 0 &&
+    abortSignalHookCount === 0 &&
+    externalStepCount === 0 &&
+    !input.waitDue;
   return {
     observedHookCount,
     unobservedHookCount,
@@ -233,11 +262,7 @@ export function observeOutOfBandWriters(input: {
     systemHookCount,
     externalStepCount,
     waitDue: input.waitDue,
-    inert:
-      observedHookCount === 0 &&
-      unknownHookCount === 0 &&
-      abortSignalHookCount === 0 &&
-      externalStepCount === 0 &&
-      !input.waitDue,
+    inert: quiet || input.speculativeDecisions === true,
+    speculative: !quiet && input.speculativeDecisions === true,
   };
 }

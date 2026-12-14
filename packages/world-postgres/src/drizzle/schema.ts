@@ -1,6 +1,8 @@
 import {
   type Event,
   type Hook,
+  type LockClosedReason,
+  type LockKeyState,
   type SerializedData,
   type StartHook,
   type Step,
@@ -166,7 +168,27 @@ export const runs = schema.table(
      */
     jobPrefix: varchar('job_prefix'),
     /**
-     * The start Hook this run was admitted with through `start({ experimental_hook })`,
+     * The base `jobPrefix` (without a deployment) of the World that created
+     * the run: the app the run belongs to, and the scope of the retention
+     * sweep (`retention-sweep.ts`) that may delete it. Internal, stripped
+     * from the run returned to callers.
+     *
+     * Null on runs created before this column existed (migration 0035), and
+     * on runs written by storage constructed without a World. The sweep
+     * scopes those by `jobPrefix` instead.
+     */
+    appPrefix: varchar('app_prefix'),
+    /**
+     * Whether an orchestrator delivery is owed: set in the transaction of an
+     * event that wakes the run (or of `run_started`), cleared when an
+     * orchestrator delivery completes. Startup recovery skips a run parked
+     * on a hook or wait only while it is clear, so a wake whose job was
+     * never queued (the process died between the two) still recovers.
+     * Internal, stripped from the run returned to callers.
+     */
+    wakePending: boolean('wake_pending').notNull().default(false),
+    /**
+     * The start Hook this run was admitted with through `start({ hook })`,
      * without its metadata (which lives on the start Hook's own row in
      * `workflow_hooks`). Echo only: the Hook row is what holds the token.
      * Null on every other run.
@@ -184,9 +206,24 @@ export const runs = schema.table(
     Cborized<
       Omit<WorkflowRun, 'input'> & { input?: unknown },
       'input' | 'output' | 'executionContext' | 'error'
-    > & { dynamicWorkflowCode?: SerializedData; jobPrefix?: string }
+    > & {
+      dynamicWorkflowCode?: SerializedData;
+      jobPrefix?: string;
+      appPrefix?: string;
+      wakePending?: boolean;
+    }
   >,
-  (tb) => [index().on(tb.workflowName), index().on(tb.status)]
+  (tb) => [
+    index().on(tb.workflowName),
+    index().on(tb.status),
+    // The retention sweep's scans (`retention-sweep.ts`, migration 0035).
+    index('workflow_runs_retention_idx')
+      .on(tb.completedAt)
+      .where(sql`${tb.completedAt} IS NOT NULL`),
+    index('workflow_runs_data_retention_idx')
+      .on(tb.completedAt)
+      .where(sql`${tb.completedAt} IS NOT NULL AND ${tb.expiredAt} IS NULL`),
+  ]
 );
 
 export const events = schema.table(
@@ -203,6 +240,12 @@ export const events = schema.table(
     specVersion: integer('spec_version'),
     resumeId: varchar('resume_id'),
     resumePayloadDigest: varchar('resume_payload_digest'),
+    /**
+     * An in-band write's `consumedThrough` (`CreateEventParams`), returned
+     * with the event on every read: a replay orders the log by it. NULL on
+     * every other event.
+     */
+    consumedThrough: integer('consumed_through'),
   } satisfies DrizzlishOfType<
     Cborized<
       Omit<Event, 'occurredAt'> & {
@@ -266,7 +309,68 @@ export const eventSlots = schema.table('workflow_event_slots', {
 });
 
 /**
- * One immutable `start({ experimental_hook })` admission decision per candidate run (see
+ * `experimental_rateLimit()`: each key's next free slot (GCRA's `tat`), in
+ * epoch microseconds, per app (`scope`, the World's base `jobPrefix`).
+ * NULL is an idle key. Reserved in the `rate_created` write's transaction,
+ * under this row's lock (see `reserveRateSlot` in storage.ts).
+ */
+export const rateLimits = schema.table(
+  'workflow_rate_limits',
+  {
+    scope: varchar('scope').notNull(),
+    key: varchar('key').notNull(),
+    tatUs: bigint('tat_us', { mode: 'number' }),
+  },
+  (tb) => [primaryKey({ columns: [tb.scope, tb.key] })]
+);
+
+/**
+ * `experimental_lock()`: each key's `LockKeyState` (its open calls, queue
+ * place counter and last fencing token), per app (`scope`, as for {@link rateLimits}). Decided
+ * in the lock write's transaction, under this row's lock (see `lockKeyRow`
+ * in locks.ts). Never deleted, by retention or purge, even once the key has
+ * no open calls: its `lastToken` is the key's fencing-token high-water mark,
+ * and a new row would start the key's tokens again from 1, below a token a
+ * resource may already have accepted. So the table grows by one small row
+ * per distinct key.
+ */
+export const lockKeys = schema.table(
+  'workflow_lock_keys',
+  {
+    scope: varchar('scope').notNull(),
+    key: varchar('key').notNull(),
+    state: jsonb('state').$type<LockKeyState>().notNull(),
+  },
+  (tb) => [primaryKey({ columns: [tb.scope, tb.key] })]
+);
+
+/**
+ * Which key each `experimental_lock()` call of a run is on and what it asked
+ * for, written with the call's `lock_created`, so the run's end closes every
+ * one of them (reclaim) and a later lock write of the call finds its key.
+ * Once the call ended, how (`closedReason`, `fencingToken`, `closedAtMs`):
+ * kept here, with the call, rather than in the key's state, so a retry or a
+ * late release still finds it however busy the key has been since.
+ */
+export const lockCalls = schema.table(
+  'workflow_lock_calls',
+  {
+    runId: varchar('run_id').notNull(),
+    correlationId: varchar('correlation_id').notNull(),
+    scope: varchar('scope').notNull(),
+    key: varchar('key').notNull(),
+    // bigint: the SDK sets no maximum concurrency, so any safe integer fits.
+    concurrency: bigint('concurrency', { mode: 'number' }).notNull(),
+    leaseTtlMs: bigint('lease_ttl_ms', { mode: 'number' }).notNull(),
+    closedReason: varchar('closed_reason').$type<LockClosedReason>(),
+    fencingToken: bigint('fencing_token', { mode: 'number' }),
+    closedAtMs: bigint('closed_at_ms', { mode: 'number' }),
+  },
+  (tb) => [primaryKey({ columns: [tb.runId, tb.correlationId] })]
+);
+
+/**
+ * One immutable `start({ hook })` admission decision per candidate run (see
  * `start-hook.ts` in @workflow/world, and `../start-hook.ts` here).
  *
  * - `accepted` rows are written in the same transaction as the run they
@@ -363,7 +467,7 @@ export const hooks = schema.table(
     // each by-token lookup, never persisted), so it must not become a column.
     /**
      * This row's claim on `token` is unique: at most one row per token has
-     * it (`workflow_hooks_token_claim_unique`), so two `start({ experimental_hook })`
+     * it (`workflow_hooks_token_claim_unique`), so two `start({ hook })`
      * admissions racing for a token conflict on the insert instead of both
      * winning, and an admission racing another run's `createHook` leaves
      * one owner. Every Hook written since migration 0028 sets it; rows
@@ -459,6 +563,19 @@ export const snapshots = schema.table('workflow_snapshots', {
 export const jobLockHolders = schema.table('workflow_job_lock_holders', {
   workerId: text('worker_id').primaryKey(),
   renewedAt: timestamptz('renewed_at').default(sql`now()`).notNull(),
+});
+
+/**
+ * The runs the retention sweep deleted, by id (`retention-sweep.ts`,
+ * migration 0035). A deleted run's row no longer records that it finished,
+ * so its tombstone is what refuses what could still arrive for it: a queued
+ * start carrying the run's input, which would otherwise create the run
+ * again (resilient start), and stream chunks from a producer still open.
+ * Never deleted by the sweep: see `deleteRunBatch` in retention-sweep.ts.
+ */
+export const sweptRuns = schema.table('workflow_swept_runs', {
+  runId: varchar('run_id').primaryKey(),
+  sweptAt: timestamptz('swept_at').default(sql`now()`).notNull(),
 });
 
 /**

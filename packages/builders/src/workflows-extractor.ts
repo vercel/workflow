@@ -111,6 +111,20 @@ interface FunctionInfo {
   stepId?: string;
 }
 
+/**
+ * Whether a function's body is a block of statements. `@swc/core` 1.16 gives
+ * function and arrow bodies the type `FunctionBody` (1.15 and earlier:
+ * `BlockStatement`), with the same `stmts`; `@swc/types` still declares
+ * `BlockStatement`.
+ */
+function isBlockBody(
+  body: BlockStatement | Expression
+): body is BlockStatement {
+  return (
+    body.type === 'BlockStatement' || (body.type as string) === 'FunctionBody'
+  );
+}
+
 interface AnalysisContext {
   parallelCounter: number;
   loopCounter: number;
@@ -2015,7 +2029,7 @@ function analyzeTransitiveCall(
 
   try {
     if (funcInfo.body) {
-      if (funcInfo.body.type === 'BlockStatement') {
+      if (isBlockBody(funcInfo.body)) {
         const bodyResult = analyzeBlock(
           funcInfo.body.stmts,
           stepDeclarations,

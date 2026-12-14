@@ -1,5 +1,5 @@
 /**
- * The queued copy of a `start({ experimental_hook })` candidate on the single-orchestrator
+ * The queued copy of a `start({ hook })` candidate on the single-orchestrator
  * engine: its `run_started` carries the start Hook request and may be the write
  * that admits or refuses the candidate. A refused candidate runs no code, creates
  * nothing and acknowledges, through every path a delivery can take before
@@ -85,12 +85,19 @@ async function candidate(
   failFirstRunStarted?: {
     when: 'before-commit' | 'after-commit';
     error: () => unknown;
+    /**
+     * `false`: the invocation has no time left to send a failed write again
+     * (`InBandWriteResendPolicy`), so the failure ends the delivery.
+     */
+    resend?: false;
   },
   /**
    * `false`: a World that ignores `startHook`, which echoes it neither on
    * `run_started` nor on `runs.get`.
    */
-  echo = true
+  echo = true,
+  /** Options of the World: `reportIncomplete`, `creationOnStart`. */
+  worldOptions: { reportIncomplete?: boolean; creationOnStart?: boolean } = {}
 ) {
   const runId = `wrun_${ulid()}`;
   const input = await dehydrateWorkflowArguments([1], runId, undefined, []);
@@ -99,6 +106,7 @@ async function candidate(
   const listsBeforeRunStarted: number[] = [];
   const world: AppendOnlyWorld = new AppendOnlyWorld({
     fence: true,
+    ...worldOptions,
     async beforeCreate(data) {
       if (data.eventType !== 'run_started') return;
       runStartedData.push(data.eventData ?? {});
@@ -181,6 +189,9 @@ async function candidate(
       }
       return result;
     }) as typeof create;
+  }
+  if (failFirstRunStarted?.resend === false) {
+    asWorld.getRuntimeDeadline = async () => new Date();
   }
   if (failFirstRunStarted) {
     const { when, error } = failFirstRunStarted;
@@ -273,6 +284,60 @@ describe.each([
 
     expectAcknowledged(world, result, start);
     expect(listsBeforeRunStarted).toEqual([0]);
+    expect(bodies).toBe(1);
+    expect(world.events.map((e) => e.eventType)).toContain('run_completed');
+  });
+
+  it.each([
+    ['admitted by run_created', 'accept'],
+    ['admitted by its own run_started', 'admit-on-run-started'],
+  ] as const)('reads no log on a first delivery whose run_started report covers it (%s)', async (_, decision) => {
+    const { world, start } = await candidate(decision);
+
+    const result = await world.deliver(start);
+
+    expectAcknowledged(world, result, start);
+    expect(world.listCalls).toHaveLength(0);
+    expect(bodies).toBe(1);
+    await world.runUntilIdle();
+    expect(world.events.map((e) => e.eventType)).toContain('run_completed');
+  });
+
+  it('reads no log on a first delivery whose run_started the World records as the creation', async () => {
+    const { world, start } = await candidate(
+      'admit-on-run-started',
+      0,
+      undefined,
+      true,
+      { creationOnStart: true }
+    );
+
+    const result = await world.deliver(start);
+
+    expectAcknowledged(world, result, start);
+    expect(world.listCalls).toHaveLength(0);
+    expect(bodies).toBe(1);
+    await world.runUntilIdle();
+    const types = world.events.map((e) => e.eventType);
+    expect(types).not.toContain('run_created');
+    expect(types).toContain('run_completed');
+  });
+
+  it('loads the log after a first delivery’s run_started when its report stops short', async () => {
+    const { world, start, listsBeforeRunStarted } = await candidate(
+      'accept',
+      0,
+      undefined,
+      true,
+      { reportIncomplete: true }
+    );
+
+    const result = await world.deliver(start);
+
+    expectAcknowledged(world, result, start);
+    expect(listsBeforeRunStarted).toEqual([0]);
+    expect(world.listCalls.length).toBeGreaterThan(0);
+    await world.runUntilIdle();
     expect(bodies).toBe(1);
     expect(world.events.map((e) => e.eventType)).toContain('run_completed');
   });
@@ -549,7 +614,7 @@ describe.each([
   it.each([
     'before-commit',
     'after-commit',
-  ] as const)('redelivers a run_started whose outcome the World could not settle (%s), never acknowledging it as a refusal', async (when) => {
+  ] as const)('redelivers a run_started whose outcome the World could not settle (%s) with no time to send it again, never acknowledging it as a refusal', async (when) => {
     const { world, start } = await candidate('accept', 0, {
       when,
       error: () =>
@@ -558,6 +623,7 @@ describe.each([
           code: 'in-band-outcome-unknown',
           retryAfter: 1,
         }),
+      resend: false,
     });
 
     await expect(world.deliver(start)).rejects.toMatchObject({ status: 503 });
@@ -568,6 +634,51 @@ describe.each([
 
     await world.runUntilIdle();
     const types = world.events.map((e) => e.eventType);
+    expect(types).toContain('run_completed');
+    expect(types).not.toContain('run_failed');
+  });
+
+  // With time left, the writer sends the write again with the same fence
+  // count: one that never committed is admitted in the same delivery, and one
+  // that did is refused, which is never read as the candidate's refusal.
+  it('admits a candidate in the same delivery when a run_started that never committed is sent again', async () => {
+    const { world, start } = await candidate('accept', 0, {
+      when: 'before-commit',
+      error: () =>
+        new WorkflowWorldError('in-band outcome unknown', {
+          status: 503,
+          code: 'in-band-outcome-unknown',
+        }),
+    });
+
+    const result = await world.deliver(start);
+
+    expectAcknowledged(world, result, start);
+    expect(bodies).toBe(1);
+    const types = world.events.map((e) => e.eventType);
+    expect(types.filter((t) => t === 'run_started')).toHaveLength(1);
+    expect(types).toContain('run_completed');
+  });
+
+  it('never acknowledges a candidate as refused when a run_started that did commit is sent again', async () => {
+    const { world, start } = await candidate('accept', 0, {
+      when: 'after-commit',
+      error: () =>
+        new WorkflowWorldError('in-band outcome unknown', {
+          status: 503,
+          code: 'in-band-outcome-unknown',
+        }),
+    });
+
+    // The second attempt is refused: this World answers it as a conflict
+    // with the first's start, and the delivery continues from a full load; a
+    // World that checks the fence first refuses it as superseded, and the
+    // same message is redelivered. Either way the run runs once.
+    await world.deliver(start).catch(() => undefined);
+    await world.runUntilIdle();
+    expect(bodies).toBe(1);
+    const types = world.events.map((e) => e.eventType);
+    expect(types.filter((t) => t === 'run_started')).toHaveLength(1);
     expect(types).toContain('run_completed');
     expect(types).not.toContain('run_failed');
   });
@@ -690,7 +801,9 @@ describe.each([
     const { world, start, runStartedData } = await candidate(
       'admit-on-run-started',
       0,
-      { when: 'before-commit', error }
+      // A 503 is sent again while the invocation has time; this covers the
+      // exit once it has none (a 429 is never sent again).
+      { when: 'before-commit', error, resend: false }
     );
 
     const outcome = await world.deliver(start).then(
@@ -752,7 +865,7 @@ describe.each([
 });
 
 /**
- * A `start({ experimental_hook })` run the World admitted with a payload already resumed
+ * A `start({ hook })` run the World admitted with a payload already resumed
  * into its start Hook: the log holds `run_created` (carrying the start Hook)
  * and a `hook_received` for `startHookId(runId)` while the run is still
  * pending, and the first orchestrator message is still queued.
@@ -764,7 +877,10 @@ describe.each([
 async function admittedWithEarlyPayload(
   code: string,
   engine: 'node' | 'quickjs',
-  { payloadInBand = false }: { payloadInBand?: boolean } = {}
+  {
+    payloadInBand = false,
+    noReport = false,
+  }: { payloadInBand?: boolean; noReport?: boolean } = {}
 ) {
   const runId = `wrun_${ulid()}`;
   const hookId = startHookId(runId);
@@ -808,6 +924,7 @@ async function admittedWithEarlyPayload(
   const listsBeforeRunStarted: number[] = [];
   const world: AppendOnlyWorld = new AppendOnlyWorld({
     fence: true,
+    noReport,
     async beforeCreate(data) {
       if (data.eventType === 'run_started') {
         listsBeforeRunStarted.push(world.listCalls.length);
@@ -861,18 +978,19 @@ describe.each([
   'node',
   'quickjs',
 ] as const)('start Hook deliveries to a pending run on the single-orchestrator engine (%s)', (engine) => {
+  const opens = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+    async function workflow(n) {
+      const hook = createHook({ token: ${JSON.stringify(TOKEN)} });
+      const conflict = await hook.getConflict();
+      const payload = await hook;
+      return { conflict, message: payload.message };
+    }
+    ;globalThis.__private_workflows = new Map([["workflow", workflow]]);`;
+
   it.each([
     ['out-of-band, as every World writes it', false],
     ['counted in-band', true],
   ] as const)('delivers a payload resumed while the run was pending once the body opens the start Hook (%s)', async (_, payloadInBand) => {
-    const opens = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
-      async function workflow(n) {
-        const hook = createHook({ token: ${JSON.stringify(TOKEN)} });
-        const conflict = await hook.getConflict();
-        const payload = await hook;
-        return { conflict, message: payload.message };
-      }
-      ;globalThis.__private_workflows = new Map([["workflow", workflow]]);`;
     const { world, start, runId, hookId, listsBeforeRunStarted } =
       await admittedWithEarlyPayload(opens, engine, { payloadInBand });
     const info = vi.spyOn(runtimeLogger, 'info');
@@ -895,13 +1013,14 @@ describe.each([
       expect(listsBeforeRunStarted[1]).toBeGreaterThan(0);
     } else {
       // The hook_received left the count at the run's creation: run_started
-      // lands at it before any read, and the one load after it picks up the
-      // early payload.
+      // lands at it before any read, and its skipped-slot report brings the
+      // early payload, so nothing is read.
       expect(info).not.toHaveBeenCalledWith(
         expect.stringMatching(/run_started refused, setting up again/),
         expect.anything()
       );
       expect(listsBeforeRunStarted).toEqual([0]);
+      expect(world.listCalls).toHaveLength(0);
     }
     expect(await outputOf(world, runId)).toEqual({
       conflict: null,
@@ -913,6 +1032,26 @@ describe.each([
         (e) => e.eventType === 'hook_created' && e.correlationId === hookId
       )
     ).toEqual([]);
+  });
+
+  it('loads the log once after run_started when the World reports nothing below it', async () => {
+    const { world, start, runId } = await admittedWithEarlyPayload(
+      opens,
+      engine,
+      { noReport: true }
+    );
+
+    const result = await world.deliver(start);
+    await world.runUntilIdle();
+
+    expectAcknowledged(world, result, start);
+    // run_started landed above the unreported hook_received: the hole check
+    // reads the log once.
+    expect(world.listCalls).toHaveLength(1);
+    expect(await outputOf(world, runId)).toEqual({
+      conflict: null,
+      message: 'early',
+    });
   });
 
   it('completes a run that never opens its start Hook, leaving the payload unread', async () => {

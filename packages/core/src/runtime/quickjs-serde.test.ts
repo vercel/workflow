@@ -21,6 +21,9 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import {
   HookConflictError,
+  LockLostError,
+  LockWaitlistFullError,
+  RateLimitMaxWaitError,
   StreamError,
   WorkflowStartError,
 } from '@workflow/errors';
@@ -32,6 +35,9 @@ import {
   serialize as referenceSerialize,
 } from '../serialization/workflow-vm.js';
 import { createQuickJSSerde, type QuickJSSerde } from './quickjs-serde.js';
+
+/** When the LockLostError in these cases lost its lease. */
+const LOST_AT = Date.UTC(2026, 11, 11, 10);
 
 const require = createRequire(import.meta.url);
 
@@ -90,6 +96,25 @@ describe('wire parity: guest serialize matches the reference codec', () => {
       'bigint',
       '123456789012345678901234567890n',
       () => 123456789012345678901234567890n,
+    ],
+    // Doubles whose low 32 bits match (0.1 and 0.2, 8104.4 and 30925.6)
+    // must stay distinct values, not devalue back-references (#5774).
+    // quickjs-wasi < 3.7.1 gave doubles a non-zero handle identity.
+    ['doubles sharing low words', '[0.1, 0.2]', () => [0.1, 0.2]],
+    [
+      'repeated doubles sharing low words',
+      '[31260, 8104.4, 16056, 30925.6, 4400]',
+      () => [31260, 8104.4, 16056, 30925.6, 4400],
+    ],
+    [
+      'integers held as doubles',
+      '[2 ** 32 + 1, 1, 2 ** 53]',
+      () => [2 ** 32 + 1, 1, 2 ** 53],
+    ],
+    [
+      'doubles next to objects',
+      '[{a: 1}, 1.5, {b: 2}, 2.5, [3.5]]',
+      () => [{ a: 1 }, 1.5, { b: 2 }, 2.5, [3.5]],
     ],
     [
       'plain object',
@@ -220,6 +245,36 @@ describe('wire parity: guest serialize matches the reference codec', () => {
         cause.stack = 'cause-stack';
         const error = new WorkflowStartError('wrun_c', 'admission', cause);
         error.stack = 'start-stack';
+        return error;
+      },
+    ],
+    [
+      'RateLimitMaxWaitError',
+      '(() => { const e = new Error(\'Rate limit "openai" has no slot within the call\\\'s maxWait (next slot at 2026-01-01T00:05:00.000Z)\\n\u2570\u25b6 docs: https://workflow-sdk.dev/err/rate-limit-max-wait\', { cause: undefined }); e.name = "RateLimitMaxWaitError"; e.stack = "rate-stack"; e.key = "openai"; e.wouldAcquireAt = new Date("2026-01-01T00:05:00.000Z"); return e; })()',
+      () => {
+        const error = new RateLimitMaxWaitError(
+          'openai',
+          new Date('2026-01-01T00:05:00.000Z')
+        );
+        error.stack = 'rate-stack';
+        return error;
+      },
+    ],
+    [
+      'LockWaitlistFullError',
+      `(() => { const e = new Error(${JSON.stringify(new LockWaitlistFullError('db').message)}, { cause: undefined }); e.name = "LockWaitlistFullError"; e.stack = "full-stack"; e.key = "db"; return e; })()`,
+      () => {
+        const error = new LockWaitlistFullError('db');
+        error.stack = 'full-stack';
+        return error;
+      },
+    ],
+    [
+      'LockLostError',
+      `(() => { const e = new Error(${JSON.stringify(new LockLostError('db', 7, new Date(LOST_AT)).message)}, { cause: undefined }); e.name = "LockLostError"; e.stack = "lost-stack"; e.key = "db"; e.fencingToken = 7; e.leaseExpiresAt = new Date(${LOST_AT}); e.reason = "lease_expired"; return e; })()`,
+      () => {
+        const error = new LockLostError('db', 7, new Date(LOST_AT));
+        error.stack = 'lost-stack';
         return error;
       },
     ],
@@ -357,6 +412,53 @@ describe('wire parity: reference-codec bytes revive correctly in the VM', () => 
     });
   });
 
+  it('revives the experimental_lock() errors with their fields', () => {
+    const full = new LockWaitlistFullError('db');
+    full.stack = 'full-stack';
+    const lost = new LockLostError('db', 7, new Date(LOST_AT));
+    lost.stack = 'lost-stack';
+    expect(
+      checkInGuest(
+        referenceSerialize([full, lost]),
+        `function (errors) {
+          return errors.map(function (e) {
+            return {
+              isError: e instanceof Error,
+              name: e.name,
+              message: e.message,
+              stack: e.stack,
+              key: e.key,
+              fencingToken: e.fencingToken,
+              leaseExpiresAt:
+                e.leaseExpiresAt instanceof Date
+                  ? e.leaseExpiresAt.getTime()
+                  : e.leaseExpiresAt,
+              reason: e.reason,
+            };
+          });
+        }`
+      )
+    ).toEqual([
+      {
+        isError: true,
+        name: 'LockWaitlistFullError',
+        message: full.message,
+        stack: 'full-stack',
+        key: 'db',
+      },
+      {
+        isError: true,
+        name: 'LockLostError',
+        message: lost.message,
+        stack: 'lost-stack',
+        key: 'db',
+        fencingToken: 7,
+        leaseExpiresAt: LOST_AT,
+        reason: 'lease_expired',
+      },
+    ]);
+  });
+
   it('revives shared references and cycles with identity intact', () => {
     const shared = { tag: 'shared' };
     const cyclic: Record<string, unknown> = { a: shared, b: shared };
@@ -374,6 +476,37 @@ describe('wire parity: reference-codec bytes revive correctly in the VM', () => 
 });
 
 describe('full round trip through the host serde only', () => {
+  // quickjs-wasi < 3.7.1 wrapped these to 64 bits (#5774).
+  it('revives bigints outside int64 exactly', () => {
+    const values = [
+      2n ** 70n,
+      -(2n ** 70n),
+      2n ** 63n,
+      -(2n ** 63n) - 1n,
+      123456789012345678901234567890n,
+      42n,
+    ];
+    const check = `function (v) {
+      return v.map((x) => typeof x + ":" + x.toString());
+    }`;
+    const expected = values.map((x) => `bigint:${x}`);
+    // Reference-codec bytes, then the host serde's own round trip.
+    expect(checkInGuest(referenceSerialize(values), check)).toEqual(expected);
+    expect(
+      checkInGuest(
+        serializeGuest(`[${values.map((x) => `${x}n`).join(', ')}]`),
+        check
+      )
+    ).toEqual(expected);
+    // Boxed BigInt objects take the BigInt reviver.
+    expect(
+      checkInGuest(
+        referenceSerialize([Object(2n ** 70n)]),
+        `function (v) { return typeof v[0] + ":" + v[0].valueOf(); }`
+      )
+    ).toBe(`object:${2n ** 70n}`);
+  });
+
   it('guest → bytes → guest preserves values and identity', () => {
     const bytes = serializeGuest(
       `(() => {

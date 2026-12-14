@@ -22,12 +22,12 @@ function isReservedAttributeKey(key: string): boolean {
 }
 
 const rowValueVariants = cva(
-  'min-w-0 flex-1 truncate text-right text-copy-13 text-gray-1000',
+  'min-w-0 flex-1 truncate text-right text-gray-1000',
   {
     variants: {
       variant: {
-        default: '',
-        mono: 'font-mono',
+        default: 'text-copy-13',
+        mono: 'text-copy-13-mono',
       },
     },
     defaultVariants: {
@@ -36,13 +36,17 @@ const rowValueVariants = cva(
   }
 );
 
+// `-mr-1` lets the copy button's hit area extend into the row's padding, so its
+// icon lines up with the row's right edge. The margin sits on this container,
+// not the button: on the button, it made the container overflow when a value
+// filled the row, which pushed that row's button out of line with the others.
 const rowCopyValueVariants = cva(
-  'flex min-w-0 flex-1 items-center justify-end gap-1 overflow-hidden text-copy-13 text-gray-1000',
+  '-mr-1 flex min-w-0 flex-1 items-center justify-end gap-1 overflow-hidden text-gray-1000',
   {
     variants: {
       variant: {
-        default: '',
-        mono: 'font-mono',
+        default: 'text-copy-13',
+        mono: 'text-copy-13-mono',
       },
     },
     defaultVariants: {
@@ -57,7 +61,16 @@ type DetailKeyValueRowProps = {
   copyText?: string;
   href?: string;
   removed?: boolean;
+  /**
+   * Reserve the copy button's width on a row without one, so its value lines
+   * up with the values of copyable rows in the same list.
+   */
+  reserveCopySpace?: boolean;
 };
+
+// The copy button is 24px wide and its container hangs 4px into the row's
+// padding, so it takes up 20px of the row.
+const copyButtonSpacerClassName = 'w-5 shrink-0';
 
 function DetailKeyValueRowBase({
   label,
@@ -65,9 +78,12 @@ function DetailKeyValueRowBase({
   copyText,
   href,
   removed = false,
+  reserveCopySpace = false,
   variant,
 }: DetailKeyValueRowProps & VariantProps<typeof rowValueVariants>) {
-  const stringValue = typeof value === 'string' ? value : undefined;
+  const copySpacer = reserveCopySpace ? (
+    <span aria-hidden className={copyButtonSpacerClassName} />
+  ) : null;
 
   return (
     <div className="px-1.5 hover:bg-gray-100 flex justify-between gap-3 -mx-1.5 py-0.5 rounded items-center">
@@ -75,11 +91,12 @@ function DetailKeyValueRowBase({
         {label}
       </span>
       {removed ? (
-        <span className="shrink-0 text-copy-13 italic text-gray-700">
-          removed
+        <span className="flex shrink-0 items-center gap-1">
+          <span className="text-copy-13 italic text-gray-700">removed</span>
+          {copySpacer}
         </span>
       ) : copyText ? (
-        <div className={cn(rowCopyValueVariants({ variant }))} title={copyText}>
+        <div className={cn(rowCopyValueVariants({ variant }))}>
           {href ? (
             <a
               href={href}
@@ -87,7 +104,7 @@ function DetailKeyValueRowBase({
               rel="noreferrer"
               className={cn(
                 rowValueVariants({ variant }),
-                'flex min-w-0 items-center gap-0.5 hover:underline'
+                'flex min-w-0 items-center justify-end gap-0.5 hover:underline'
               )}
             >
               <MiddleTruncate
@@ -109,24 +126,27 @@ function DetailKeyValueRowBase({
             textToCopy={copyText}
             aria-label={`Copy ${label}`}
             size="small"
-            className="-my-0.5 -mr-1"
+            className="-my-0.5"
           />
         </div>
       ) : (
-        <span className={cn(rowValueVariants({ variant }))} title={stringValue}>
-          {href ? (
-            <a
-              href={href}
-              target="_blank"
-              rel="noreferrer"
-              className="hover:underline"
-            >
-              {value}
-            </a>
-          ) : (
-            value
-          )}
-        </span>
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-1">
+          <span className={cn(rowValueVariants({ variant }))}>
+            {href ? (
+              <a
+                href={href}
+                target="_blank"
+                rel="noreferrer"
+                className="hover:underline"
+              >
+                {value}
+              </a>
+            ) : (
+              value
+            )}
+          </span>
+          {copySpacer}
+        </div>
       )}
     </div>
   );

@@ -1,11 +1,13 @@
-import type { Storage } from '@workflow/world';
+import type { Analytics, Storage } from '@workflow/world';
 import { databaseFor } from '../db/index.js';
 import { instrumentObject } from '../instrumentObject.js';
+import { createAnalyticsStorage } from './analytics-storage.js';
 import { createEventsStorage } from './events-storage.js';
 import { createHooksStorage } from './hooks-storage.js';
 import { createRunsStorage, type LocalRunsStorage } from './runs-storage.js';
 import { createSnapshotsStorage } from './snapshots-storage.js';
 import { createStepsStorage } from './steps-storage.js';
+import { createUsageStorage } from './usage-storage.js';
 
 /**
  * Storage shape used inside world-local: identical to `Storage`, but `runs`
@@ -14,6 +16,8 @@ import { createStepsStorage } from './steps-storage.js';
  */
 export type LocalStorage = Omit<Storage, 'runs'> & {
   runs: LocalRunsStorage;
+  /** `World['analytics']`, read from the same database. */
+  analytics: Analytics;
   clearCache(): void;
 };
 
@@ -31,6 +35,12 @@ export function createStorage(basedir: string, tag?: string): LocalStorage {
   const events = createEventsStorage(db, tag);
   const hooks = createHooksStorage(db, tag);
   const snapshots = createSnapshotsStorage(db);
+  const usage = createUsageStorage(db, tag);
+  const analytics = createAnalyticsStorage(
+    db,
+    tag,
+    instrumentObject('world.analytics.usage', usage)
+  );
 
   // NOTE: Span names are lowercase per OTEL semantic conventions
   return {
@@ -42,6 +52,18 @@ export function createStorage(basedir: string, tag?: string): LocalStorage {
       'world.experimental_snapshots',
       snapshots
     ),
+    analytics: {
+      runs: instrumentObject('world.analytics.runs', analytics.runs),
+      attributes: instrumentObject(
+        'world.analytics.attributes',
+        analytics.attributes
+      ),
+      steps: instrumentObject('world.analytics.steps', analytics.steps),
+      events: instrumentObject('world.analytics.events', analytics.events),
+      hooks: instrumentObject('world.analytics.hooks', analytics.hooks),
+      waits: instrumentObject('world.analytics.waits', analytics.waits),
+      usage: analytics.usage,
+    },
     clearCache: () => {},
   };
 }

@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { globalSingleton } from '@workflow/utils';
 import { runtimeLogger } from '../logger.js';
 
-// All three live on `globalThis` (see `globalSingleton`) rather than at module
+// The state lives on `globalThis` (see `globalSingleton`) rather than at module
 // scope. The resolved port is a fact about the process, not about one copy of
 // this module, and per-copy caches would each pay the ~60ms `lsof` discovery
 // and could each pin their own answer.
@@ -20,7 +20,16 @@ const portState = globalSingleton('@workflow/core//devServerPort', 1, () => ({
   getPort: undefined as (() => Promise<number | undefined>) | undefined,
   cachedPort: undefined as number | undefined,
   inFlight: undefined as Promise<number | undefined> | undefined,
+  // Until this time (ms since epoch), discovery is known to find no port.
+  // Optional because a copy from an older release may have created the state.
+  noPortUntil: undefined as number | undefined,
 }));
+
+// How long a "no port" answer is reused before the OS is asked again. Long
+// enough that a process without a listening port (a separate worker) does not
+// query the OS on every step, short enough that a server that starts
+// listening later is still found.
+const NO_PORT_TTL_MS = 5_000;
 
 // Per-process cache of the resolved port. The workflow server listens on a
 // stable port for the lifetime of the process, but `getPort()` rediscovers it
@@ -53,6 +62,13 @@ export async function getPortLazy(): Promise<number | undefined> {
     return envPort;
   }
 
+  if (
+    portState.noPortUntil !== undefined &&
+    Date.now() < portState.noPortUntil
+  ) {
+    return undefined;
+  }
+
   if (!portState.getPort) {
     portState.getPort = loadGetPort();
   }
@@ -62,11 +78,13 @@ export async function getPortLazy(): Promise<number | undefined> {
   const resolver = portState.getPort ?? (async () => undefined);
   portState.inFlight = resolver()
     .then((port) => {
-      // Only cache a concrete port. A transient `undefined` (e.g. the server is
-      // not listening yet on the first replay) must not poison the cache:
-      // leaving it unset lets the next call retry discovery.
+      // Pin a concrete port. Keep `undefined` (e.g. the server is not
+      // listening yet on the first replay) only for `NO_PORT_TTL_MS`, so a
+      // later call retries discovery.
       if (typeof port === 'number') {
         portState.cachedPort = port;
+      } else {
+        portState.noPortUntil = Date.now() + NO_PORT_TTL_MS;
       }
       return port;
     })
@@ -158,6 +176,7 @@ export function resetPortCacheForTesting(): void {
   portState.getPort = undefined;
   portState.cachedPort = undefined;
   portState.inFlight = undefined;
+  portState.noPortUntil = undefined;
 }
 
 /**
@@ -172,4 +191,5 @@ export function setPortResolverForTesting(
   portState.getPort = fn;
   portState.cachedPort = undefined;
   portState.inFlight = undefined;
+  portState.noPortUntil = undefined;
 }

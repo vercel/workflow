@@ -1,12 +1,14 @@
 import { globalSingleton } from '@workflow/utils';
-import { parse } from 'devalue';
+import { unflatten } from 'devalue';
 import {
   applyStateOps,
   diffState,
   isPlainObject,
   opsBytes,
   type StateOp,
+  shareState,
 } from '../state.js';
+import { PayloadAliases } from './payload-aliases.js';
 
 /**
  * Stores frozen values passed between steps by reference.
@@ -410,6 +412,10 @@ export class StateContext {
   private recentInputs: string[] = [];
   /** Registration order of versions, to prefer the newest when choosing a base. */
   private readonly order = new Map<string, number>();
+  /** The newest version this context registered for each log. */
+  private readonly latestOfLog = new Map<string, string>();
+  /** The flattened payload being read (see `readFlattened`). */
+  private reading: PayloadAliases | undefined;
   /** Objects inside a record being written, which are not records themselves. */
   private inside = new WeakSet<object>();
   /**
@@ -463,6 +469,11 @@ export class StateContext {
   private rank(version: string): number {
     return this.order.get(version) ?? this.parent?.rank(version) ?? 0;
   }
+  private latestVersionOf(logId: string): Version | undefined {
+    const own = this.latestOfLog.get(logId);
+    const entry = own === undefined ? undefined : this.versions.get(own);
+    return entry ?? this.parent?.latestVersionOf(logId);
+  }
 
   /** A context for payloads read without the run's log: it writes no records. */
   static standalone(): StateContext {
@@ -501,7 +512,27 @@ export class StateContext {
     recoveryFetches: 0,
     recoveryBytes: 0,
     recoveryMs: 0,
+    /** Recoveries needed because the replay's context a step input was bound to had been collected. */
+    collectedReplayContexts: 0,
   };
+
+  /**
+   * Reads one flattened devalue payload with this context's revivers. A whole
+   * record read inside it can share objects with the previous version of its
+   * log without breaking references the payload holds to them; a record read
+   * any other way is kept as read.
+   */
+  readFlattened<T>(flat: unknown, read: () => T): T {
+    const outer = this.reading;
+    this.reading = Array.isArray(flat)
+      ? new PayloadAliases(flat, STATE_REF_REDUCER)
+      : undefined;
+    try {
+      return read();
+    } finally {
+      this.reading = outer;
+    }
+  }
 
   /** Starts writing one payload: what counted as inside its records is forgotten. */
   beginWrite(): void {
@@ -628,6 +659,7 @@ export class StateContext {
   private register(version: string, entry: Version): void {
     this.versions.set(version, entry);
     this.order.set(version, ++this.registrations.count);
+    this.latestOfLog.set(entry.logId, version);
     const { value } = entry;
     if (value === null || typeof value !== 'object') return;
     this.versionOf.set(value, version);
@@ -644,6 +676,32 @@ export class StateContext {
       if (Array.isArray(node)) for (const child of node) stack.push(child);
       else for (const key of Object.keys(node)) stack.push((node as Dict)[key]);
     }
+  }
+
+  /**
+   * A whole copy read from the log, rebuilt on the newest version of its log
+   * this context knows, so the objects it shares with that version are the
+   * same objects. Whole copies repeat the log's history each time the value
+   * doubles; without this, every one of them would be a separate copy in
+   * memory. Objects the payload also holds outside the record stay as read.
+   * Which version is newest depends on the order versions were registered,
+   * which replay makes the same each time.
+   */
+  private shareWithPrevious(
+    logId: string,
+    version: string,
+    fresh: unknown
+  ): unknown {
+    const previous = this.latestVersionOf(logId)?.value;
+    if (
+      previous === null ||
+      typeof previous !== 'object' ||
+      fresh === null ||
+      typeof fresh !== 'object'
+    )
+      return fresh;
+    const pinned = this.reading?.pinned(logId, version, fresh);
+    return pinned === undefined ? fresh : shareState(previous, fresh, pinned);
   }
 
   /** devalue reducer for the strings inside a state change that a source already holds. */
@@ -798,10 +856,14 @@ export class StateContext {
     let fresh: unknown;
     let bytesSinceFull = 0;
     let recordsSinceFull = 0;
+    let placeholder: boolean;
     if (d.kind === 'full') {
-      value = d.value;
-      fresh = value;
-      this.assertKnownTypes(value);
+      fresh = d.value;
+      this.assertKnownTypes(fresh);
+      placeholder = this.placeholders.size > 0 && this.holdsPlaceholder(fresh);
+      value = placeholder
+        ? fresh
+        : this.shareWithPrevious(logId, version, fresh);
     } else {
       const base =
         typeof d.base === 'string' ? this.version(d.base) : undefined;
@@ -819,12 +881,12 @@ export class StateContext {
       value = applyStateOps(base.value, ops);
       bytesSinceFull = base.bytesSinceFull + opsBytes(ops);
       recordsSinceFull = base.recordsSinceFull + 1;
+      placeholder = this.placeholders.size > 0 && this.holdsPlaceholder(fresh);
     }
     // A value built around a placeholder (inspection only) is not the stored
     // value: keep it out of the context so a later read can rebuild it. Only
     // the new data can hold one: a registered base never does.
-    if (this.placeholders.size > 0 && this.holdsPlaceholder(fresh))
-      return value;
+    if (placeholder) return value;
     deepFreeze(value);
     if (register)
       this.register(version, {
@@ -1066,7 +1128,10 @@ export class StateContext {
           : { value, enumerable: true, configurable: true };
       },
     });
-    const value = parse(text, revivers);
+    const flat: unknown = JSON.parse(text);
+    const value = this.readFlattened(flat, () =>
+      unflatten(flat as number | unknown[], revivers)
+    );
     if (source !== undefined) this.addSource(source, value);
   }
 
@@ -1100,7 +1165,21 @@ export function stateRefsEnabled(): boolean {
   return process.env.WORKFLOW_VM !== 'quickjs';
 }
 
-const bindings = globalSingleton(
+interface StateContextBindings {
+  globals: WeakMap<object, StateContext>;
+  data: WeakMap<object, StateContext>;
+  /**
+   * Step inputs a replay wrote, to the replay's context. Held weakly: the
+   * inputs stay in the invocation's event list after a newer replay takes
+   * over, and a strong entry would keep every superseded replay's versions
+   * alive until the invocation ends. A lookup that misses recovers the context
+   * from the log. Added to the shared bindings on first use, so copies of this
+   * module without it still share `globals` and `data`.
+   */
+  replayInputs?: WeakMap<object, WeakRef<StateContext>>;
+}
+
+const bindings = globalSingleton<StateContextBindings>(
   '@workflow/core//state-ref-contexts',
   1,
   () => ({
@@ -1108,6 +1187,10 @@ const bindings = globalSingleton(
     data: new WeakMap<object, StateContext>(),
   })
 );
+function replayInputs(): WeakMap<object, WeakRef<StateContext>> {
+  bindings.replayInputs ??= new WeakMap();
+  return bindings.replayInputs;
+}
 export function bindStateContext(global: object, context: StateContext): void {
   bindings.globals.set(global, context);
 }
@@ -1132,10 +1215,26 @@ export function bindStateContextData(
   if (data !== null && typeof data === 'object' && context)
     bindings.data.set(data, context);
 }
+/** Binds a step input a replay just wrote to the replay's context, weakly. */
+export function bindReplayInputStateContext(
+  data: unknown,
+  context: StateContext | undefined
+): void {
+  if (data !== null && typeof data === 'object' && context)
+    replayInputs().set(data, new WeakRef(context));
+}
+/**
+ * Whether a step input was bound to a replay's context that has since been
+ * garbage collected, so reading it needs a recovery from the log.
+ */
+export function replayContextCollected(data: unknown): boolean {
+  if (data === null || typeof data !== 'object') return false;
+  const ref = bindings.replayInputs?.get(data);
+  return ref !== undefined && ref.deref() === undefined;
+}
 export function stateContextForData(data: unknown): StateContext | undefined {
-  return data !== null && typeof data === 'object'
-    ? bindings.data.get(data)
-    : undefined;
+  if (data === null || typeof data !== 'object') return undefined;
+  return bindings.data.get(data) ?? bindings.replayInputs?.get(data)?.deref();
 }
 
 /** Span attributes for reading a step input: what rebuilding its state cost. */
@@ -1143,11 +1242,17 @@ export function stateHydrateAttributes(
   context: StateContext | undefined
 ): Record<string, number> {
   if (context === undefined) return {};
-  const { recoveryFetches, recoveryBytes, recoveryMs } = context.stats;
+  const {
+    recoveryFetches,
+    recoveryBytes,
+    recoveryMs,
+    collectedReplayContexts,
+  } = context.stats;
   return {
     'workflow.state_refs.recovery_fetches': recoveryFetches,
     'workflow.state_refs.recovery_bytes': recoveryBytes,
     'workflow.state_refs.recovery_ms': recoveryMs,
+    'workflow.state_refs.collected_replay_contexts': collectedReplayContexts,
   };
 }
 

@@ -539,6 +539,8 @@ if (process.platform === 'win32') {
         const after = await storageFiles(pool);
         expect(Object.keys(after).filter((name) => !(name in before))).toEqual([
           'workflow_hooks_token_claim_unique',
+          'workflow_runs_data_retention_idx',
+          'workflow_runs_retention_idx',
         ]);
         expect(Object.keys(after)).toEqual(
           expect.arrayContaining(Object.keys(before))

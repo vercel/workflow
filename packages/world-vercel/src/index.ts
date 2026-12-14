@@ -7,6 +7,7 @@ import { createGetEncryptionKeyForRun } from './encryption.js';
 import { validateRunExecutionContext } from './execution-context.js';
 import { getDeadline } from './get-deadline.js';
 import { instrumentObject } from './instrumentObject.js';
+import { createLockTick } from './lock-ticks.js';
 import { createQueue, recordStepExecution } from './queue.js';
 import { createResolveLatestDeploymentId } from './resolve-latest-deployment.js';
 import { createStorage } from './storage.js';
@@ -39,6 +40,17 @@ export type { APIConfig } from './utils.js';
  */
 export { openWsChannel as openEventsChannel } from './ws-transport.js';
 
+/**
+ * `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE` is `1` or `true` (any case), the same
+ * values `WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS` accepts. Read when the
+ * World is created.
+ */
+function isVercelUsageEnabled(): boolean {
+  const raw = process.env.WORKFLOW_EXPERIMENTAL_VERCEL_USAGE;
+  if (raw === undefined) return false;
+  return raw === '1' || raw.toLowerCase() === 'true';
+}
+
 export function createWorld(config?: APIConfig): World {
   // Project ID for HKDF key derivation context.
   // Use config value first (set correctly by CLI/web), fall back to env var (runtime).
@@ -46,10 +58,19 @@ export function createWorld(config?: APIConfig): World {
     config?.projectConfig?.projectId || process.env.VERCEL_PROJECT_ID;
   // Read once: the runtime validates this declaration, and `run_started`
   // attests the same value (see `APIConfig.mintedSpecVersion`). The backend
-  // fences in-band writes (`capabilities.inBandFence` below), so
-  // `WORKFLOW_SPEC_VERSION=9` creates spec 9 runs; spec 8 otherwise.
-  const specVersion = mintedSpecVersion(process.env, { inBandFence: true });
+  // fences in-band writes (`capabilities.inBandFence` below), reserves rate
+  // limit slots (`capabilities.rateLimits`) and keeps concurrency locks
+  // (`capabilities.locks`), so new runs are spec 11 by default;
+  // `WORKFLOW_SPEC_VERSION=8` keeps them on spec 8.
+  const specVersion = mintedSpecVersion(process.env, {
+    inBandFence: true,
+    rateLimits: true,
+    locks: true,
+  });
   config = { ...config, mintedSpecVersion: specVersion };
+  // `analytics.usage` only with WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1.
+  const analytics = createAnalytics(config, { usage: isVercelUsageEnabled() });
+  const usage = analytics.usage;
 
   return {
     // The version is what tells the backend which id scheme a run uses: it is
@@ -64,7 +85,7 @@ export function createWorld(config?: APIConfig): World {
     specVersion,
     capabilities: {
       hookRetention: { active: true },
-      // `start({ experimental_hook })` admission. Only used when a caller passes `experimental_hook` to
+      // `start({ hook })` admission. Only used when a caller passes `hook` to
       // `start()`. See `start-hook.ts` in @workflow/world for the contract the
       // server implements.
       atomicStartHook: { active: true },
@@ -101,6 +122,43 @@ export function createWorld(config?: APIConfig): World {
       // carry the counters. Single-orchestrator runs (spec >= 9) always list
       // one, which the runtime requires.
       inBandFence: true,
+      // The backend stores an in-band write's `consumedThrough` with its
+      // event and returns it on every read, so a replay consumes the log in
+      // the order the live run did. The runtime checks each answer: against
+      // a backend that drops the field it stops the delivery once and stays
+      // off for the process (`isRunAheadLiveOrderDisabledFor`).
+      consumedThrough: true,
+      // The backend refuses every item of an in-band batch behind an
+      // outcome it refused, so a step's start never commits above the
+      // missing outcome it was decided from.
+      batchOutcomeBarrier: true,
+      // `experimental_rateLimit()`: the backend reserves each call's slot
+      // when the call's in-band `rate_created` is written, and commits the
+      // decision in its place. It refuses rate events on runs below spec 10,
+      // and any it cannot decide, so no call is recorded without a
+      // reservation.
+      rateLimits: true,
+      // world-vercel's batch decides a rate event on a spec 10 run as the
+      // single write does, so the in-band writer sends rate limit calls made
+      // at once in one batch, and a call's write beside the step outcome
+      // before it.
+      rateEventsInBatch: true,
+      // `experimental_lock()`: the World asks the key's lock when a call's
+      // in-band `lock_created` is written and commits what it decided in its
+      // place, claims and releases on `lock_acquired` and `lock_released`,
+      // and reclaims a run's calls when it ends, answering every write that
+      // hands a slot on with `lockHandoffs`. It refuses lock events on runs
+      // below spec 11. Lock writes are never batched (`createBatch` refuses
+      // them), so `rateEventsInBatch` above stays rate-only.
+      locks: true,
+      // Lock ticks (`locks.tick` below): the runtime marks each
+      // `lock_created` with `lockTicks`, and the World may answer a waiting
+      // call with the tick serving its queue. The runtime arms it on this
+      // deployment's lock tick queue, inside the flow topics, and the flow
+      // route runs it. Tick messages carry `lock-tick:<id>` as their
+      // concurrency key (`concurrencyKeyOf` in queue.ts). Against a World
+      // that names no tick, nothing changes.
+      lockTicks: true,
       // The server implements the takeover protocol behind
       // `createHook({ experimental_force: true })`. Static rather than
       // attested per lookup,
@@ -124,8 +182,15 @@ export function createWorld(config?: APIConfig): World {
     validateRunExecutionContext,
     getRuntimeDeadline: getDeadline,
     ...createQueue(config),
+    locks: { tick: createLockTick(config) },
     ...createStorage(config),
-    analytics: createAnalytics(config),
+    analytics,
+    // Deprecated: run usage under its old name, while the flag is on.
+    ...(usage && {
+      experimental_usage: {
+        getRun: (runId: string) => usage.getRun(runId),
+      },
+    }),
     ...instrumentObject('world.streams', createStreamer(config)),
     createRunId,
     regionForRunId,
@@ -142,7 +207,8 @@ export function createWorld(config?: APIConfig): World {
       projectId,
       config?.projectConfig?.teamId,
       config?.token,
-      config?.dispatcher
+      config?.dispatcher,
+      config?.vercelApiUrl
     ),
     resolveLatestDeploymentId: createResolveLatestDeploymentId(config),
     telemetry: { recordStepExecution },

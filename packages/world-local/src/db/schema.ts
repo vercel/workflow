@@ -5,12 +5,16 @@ import type { RawDatabase } from './driver.js';
  * how many have run. Append; never edit a shipped migration.
  *
  * Conventions:
- * - Times are epoch milliseconds (INTEGER).
+ * - Times are epoch milliseconds (INTEGER), except `rate_limits.tat_us`.
  * - `doc` columns hold the entity or event as written by `codec.encode`; the
  *   other columns are what the rows are looked up and ordered by.
  * - `tag` is the World's `tag` option (test isolation), NULL when untagged.
  *   Steps, waits and events belong to their run's tag.
  */
+// `run_usage_purged` is not here: it is created on first use, outside the
+// migrations (see storage/purged-usage.ts), so `user_version` does not change
+// and an older world-local still opens the database. A future migration must
+// not create or drop it blindly.
 const MIGRATIONS: string[] = [
   `
   CREATE TABLE runs (
@@ -97,7 +101,7 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (run_id, resume_id)
   ) WITHOUT ROWID;
 
-  -- A refused start({ experimental_hook }) candidate: its decision is permanent.
+  -- A refused start({ hook }) candidate: its decision is permanent.
   CREATE TABLE start_hook_rejections (
     run_id TEXT PRIMARY KEY,
     tag TEXT,
@@ -120,6 +124,48 @@ const MIGRATIONS: string[] = [
     run_id TEXT PRIMARY KEY,
     envelope BLOB NOT NULL
   );
+  `,
+  `
+  -- experimental_rateLimit(): each key's next free slot (GCRA's tat), in
+  -- epoch microseconds. Keys are scoped to the World's tag ('' untagged),
+  -- like everything else a tagged World sees.
+  CREATE TABLE rate_limits (
+    tag TEXT NOT NULL,
+    key TEXT NOT NULL,
+    tat_us INTEGER NOT NULL,
+    PRIMARY KEY (tag, key)
+  ) WITHOUT ROWID;
+  `,
+  `
+  -- experimental_lock(): each key's state (its open calls and its counters,
+  -- a LockKeyState as codec.encode writes it). Keys are scoped
+  -- to the World's tag ('' untagged), as rate_limits keys are. A row is
+  -- never deleted, even once the key has no open calls: its lastToken keeps
+  -- the key's fencing tokens increasing.
+  CREATE TABLE locks (
+    tag TEXT NOT NULL,
+    key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (tag, key)
+  ) WITHOUT ROWID;
+
+  -- Every lock call a run made: the key it is on, so a run that ends finds
+  -- the calls to reclaim, what it asked for, and how it ended once it did
+  -- (closed_reason, the fencing_token it got, closed_at_ms). Kept with its
+  -- run rather than in its key's state, so a key's state holds only its open
+  -- calls and a retry, a replay or a late release still finds its answer.
+  CREATE TABLE lock_calls (
+    run_id TEXT NOT NULL,
+    correlation_id TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    key TEXT NOT NULL,
+    concurrency INTEGER NOT NULL,
+    lease_ttl_ms INTEGER NOT NULL,
+    closed_reason TEXT,
+    fencing_token INTEGER,
+    closed_at_ms INTEGER,
+    PRIMARY KEY (run_id, correlation_id)
+  ) WITHOUT ROWID;
   `,
 ];
 

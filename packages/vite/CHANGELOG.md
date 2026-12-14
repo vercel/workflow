@@ -1,5 +1,90 @@
 # @workflow/vite
 
+## 5.0.23
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.2.2
+
+## 5.0.22
+
+### Patch Changes
+
+- Updated dependencies [[`8f0d2ae`](https://github.com/vercel/workflow/commit/8f0d2ae230d906f7b08cd04525d90bb1287eb990), [`08c541c`](https://github.com/vercel/workflow/commit/08c541c05a81c6d35c7c4e1258f71cbd22fcfaf1)]:
+  - @workflow/builders@5.2.1
+
+## 5.0.21
+
+### Patch Changes
+
+- Updated dependencies [[`6cc9d55`](https://github.com/vercel/workflow/commit/6cc9d55137cae1e2459e396e0c7e588bff0c64dd), [`4331190`](https://github.com/vercel/workflow/commit/4331190e50b521a1a7338f9cb55037bcebb41096), [`8237806`](https://github.com/vercel/workflow/commit/8237806a25e2639482bd23143201916e9c66a46a), [`5098b84`](https://github.com/vercel/workflow/commit/5098b84153044199ce5e74feb584db550003d35a)]:
+  - @workflow/builders@5.2.0
+
+## 5.0.20
+
+### Patch Changes
+
+- Updated dependencies [[`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9), [`e41a04a`](https://github.com/vercel/workflow/commit/e41a04ac8d0cf59416baf1b46fcbb94f158fba13)]:
+  - @workflow/builders@5.1.11
+
+## 5.0.19
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.10
+
+## 5.0.18
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.9
+
+## 5.0.17
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.8
+
+## 5.0.16
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.7
+
+## 5.0.15
+
+### Patch Changes
+
+- [#5676](https://github.com/vercel/workflow/pull/5676) [`7b2fc6c`](https://github.com/vercel/workflow/commit/7b2fc6c49436b8f86d8334f17f756c4ec34add15) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Bump dev dependency `vite` to patched releases (7.3.8, 8.3.8) to pick up a security fix.
+- Updated dependencies []:
+  - @workflow/builders@5.1.6
+
+## 5.0.14
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.5
+
+## 5.0.13
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.4
+
+## 5.0.12
+
+### Patch Changes
+
+- Updated dependencies [[`953e917`](https://github.com/vercel/workflow/commit/953e9174b116e8897ca802fcb1158c4f80ffe1cc)]:
+  - @workflow/builders@5.1.3
+
 ## 5.0.11
 
 ### Patch Changes

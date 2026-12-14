@@ -182,6 +182,7 @@ const next = Object.freeze([
 - **Some payloads are always stored in full:** run inputs, including values passed to another run through `start()`, workflow return values (so `run.returnValue` reads them as usual), and hook payloads.
 - **Parallel steps.** Passing a frozen value to several parallel steps writes, in each step's input, a small reference if a step returned it unchanged, or only its change if you made the next version in workflow code with `produce` or `Object.freeze`. A frozen value built entirely in workflow code, sharing no objects with a step's output, is written in full to each input, because one step's input can't refer to another's.
 - **A value is written whole again from time to time:** once its changes since the last whole copy pass half its size (for growing state, each time it doubles), or after 1,000 changes. That bounds how much a replay has to apply to about the value's own size.
+- **Versions share their unchanged objects when read back,** whether a version was stored as a change or whole, so `previous.log[0] === next.log[0]` can be `true`. Don't rely on two versions holding different objects.
 - With `WORKFLOW_VM=quickjs`, values are stored in full, because that VM can't read references yet.
 
 <Callout type="warn">

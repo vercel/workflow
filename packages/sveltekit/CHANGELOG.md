@@ -1,5 +1,117 @@
 # @workflow/sveltekit
 
+## 5.0.23
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.2.2
+  - @workflow/rollup@5.0.23
+  - @workflow/vite@5.0.23
+
+## 5.0.22
+
+### Patch Changes
+
+- Updated dependencies [[`8f0d2ae`](https://github.com/vercel/workflow/commit/8f0d2ae230d906f7b08cd04525d90bb1287eb990), [`08c541c`](https://github.com/vercel/workflow/commit/08c541c05a81c6d35c7c4e1258f71cbd22fcfaf1)]:
+  - @workflow/builders@5.2.1
+  - @workflow/rollup@5.0.22
+  - @workflow/vite@5.0.22
+
+## 5.0.21
+
+### Patch Changes
+
+- Updated dependencies [[`6cc9d55`](https://github.com/vercel/workflow/commit/6cc9d55137cae1e2459e396e0c7e588bff0c64dd), [`4331190`](https://github.com/vercel/workflow/commit/4331190e50b521a1a7338f9cb55037bcebb41096), [`8237806`](https://github.com/vercel/workflow/commit/8237806a25e2639482bd23143201916e9c66a46a), [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`5098b84`](https://github.com/vercel/workflow/commit/5098b84153044199ce5e74feb584db550003d35a), [`5098b84`](https://github.com/vercel/workflow/commit/5098b84153044199ce5e74feb584db550003d35a)]:
+  - @workflow/builders@5.2.0
+  - @workflow/rollup@5.0.21
+  - @workflow/vite@5.0.21
+
+## 5.0.20
+
+### Patch Changes
+
+- [#5482](https://github.com/vercel/workflow/pull/5482) [`02e618e`](https://github.com/vercel/workflow/commit/02e618e0ff0c901037e5460c6baed2dc6a5c1c4d) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Read SvelteKit's options from its Vite plugin in a `config` hook instead of loading the config again, so `svelte-check` and the Svelte language server no longer hang and exit silently with SvelteKit 3. A custom `files.routes` in SvelteKit 3 is now honored too.
+- Updated dependencies [[`91f57da`](https://github.com/vercel/workflow/commit/91f57dacf229318ff0fdcb41dc9fcddc4b492ac9), [`e41a04a`](https://github.com/vercel/workflow/commit/e41a04ac8d0cf59416baf1b46fcbb94f158fba13)]:
+  - @workflow/builders@5.1.11
+  - @workflow/rollup@5.0.20
+  - @workflow/vite@5.0.20
+
+## 5.0.19
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.10
+  - @workflow/rollup@5.0.19
+  - @workflow/vite@5.0.19
+
+## 5.0.18
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.9
+  - @workflow/rollup@5.0.18
+  - @workflow/vite@5.0.18
+
+## 5.0.17
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.8
+  - @workflow/rollup@5.0.17
+  - @workflow/vite@5.0.17
+
+## 5.0.16
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.7
+  - @workflow/rollup@5.0.16
+  - @workflow/vite@5.0.16
+
+## 5.0.15
+
+### Patch Changes
+
+- [#5676](https://github.com/vercel/workflow/pull/5676) [`7b2fc6c`](https://github.com/vercel/workflow/commit/7b2fc6c49436b8f86d8334f17f756c4ec34add15) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Bump dev dependency `vite` to patched releases (7.3.8, 8.3.8) to pick up a security fix.
+
+- [#5691](https://github.com/vercel/workflow/pull/5691) [`7436d2b`](https://github.com/vercel/workflow/commit/7436d2b02b54f9b1c56b8f906d39f2b43461bdb6) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Keep `workflow` and `@workflow/*` in the server bundle on SvelteKit 3, whose adapters otherwise leave them external, so a step can return the `Run` from `start()` again.
+- Updated dependencies [[`7b2fc6c`](https://github.com/vercel/workflow/commit/7b2fc6c49436b8f86d8334f17f756c4ec34add15)]:
+  - @workflow/vite@5.0.15
+  - @workflow/builders@5.1.6
+  - @workflow/rollup@5.0.15
+
+## 5.0.14
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.5
+  - @workflow/rollup@5.0.14
+  - @workflow/vite@5.0.14
+
+## 5.0.13
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.1.4
+  - @workflow/rollup@5.0.13
+  - @workflow/vite@5.0.13
+
+## 5.0.12
+
+### Patch Changes
+
+- Updated dependencies [[`953e917`](https://github.com/vercel/workflow/commit/953e9174b116e8897ca802fcb1158c4f80ffe1cc)]:
+  - @workflow/rollup@5.0.12
+  - @workflow/builders@5.1.3
+  - @workflow/vite@5.0.12
+
 ## 5.0.11
 
 ### Patch Changes

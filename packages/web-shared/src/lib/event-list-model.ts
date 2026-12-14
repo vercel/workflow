@@ -8,6 +8,8 @@ import { parseStepName, parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type Event,
   isHookLifecycleEventType,
+  isLockEventType,
+  isRateEventType,
   isStepEventType,
   isWaitEventType,
   type WorkflowRun,
@@ -63,7 +65,7 @@ function formatClock(value: unknown): string | null {
   return date ? formatTimestampParts(date).clock : null;
 }
 
-export function formatSinceStart(ms: number): string {
+export function formatElapsed(ms: number): string {
   return ms <= 0 ? '0ms' : `+${formatDurationPrecise(ms)}`;
 }
 
@@ -105,7 +107,13 @@ export function hasEncryptedValues(data: unknown): boolean {
 // Entity
 // ──────────────────────────────────────────────────────────────────────────
 
-export type EventEntityKind = 'run' | 'step' | 'hook' | 'wait';
+export type EventEntityKind =
+  | 'run'
+  | 'step'
+  | 'hook'
+  | 'wait'
+  | 'rate'
+  | 'lock';
 
 export interface EventEntity {
   kind: EventEntityKind;
@@ -122,6 +130,8 @@ const RUN_ENTITY_KEY = '__run__';
 function getEntityKind(eventType: string): EventEntityKind {
   if (isStepEventType(eventType)) return 'step';
   if (isWaitEventType(eventType)) return 'wait';
+  if (isRateEventType(eventType)) return 'rate';
+  if (isLockEventType(eventType)) return 'lock';
   // hook_conflict is written instead of hook_created when the token is taken,
   // and carries the correlationId of the hook it would have created.
   if (isHookLifecycleEventType(eventType) || eventType === 'hook_conflict') {
@@ -157,13 +167,18 @@ export interface EventNames {
   correlationNameMap: Map<string, string>;
   /** Hook correlationId → token. */
   hookNameMap: Map<string, string>;
+  /** Rate limit correlationId → key. */
+  rateNameMap: Map<string, string>;
+  /** Lock call correlationId → key. */
+  lockNameMap: Map<string, string>;
   workflowName: string | null;
 }
 
 /**
  * Step names from step_created (or step_started, for a step whose creation
- * the World recorded on its start alone), hook tokens from hook_created, and
- * the workflow name from the run.
+ * the World recorded on its start alone), hook tokens from hook_created, rate
+ * limit and lock keys from their events (`lock_released` carries none, so it
+ * takes its call's), and the workflow name from the run.
  */
 export function buildNameMaps(
   events: readonly Event[] | null,
@@ -171,6 +186,8 @@ export function buildNameMaps(
 ): EventNames {
   const correlationNameMap = new Map<string, string>();
   const hookNameMap = new Map<string, string>();
+  const rateNameMap = new Map<string, string>();
+  const lockNameMap = new Map<string, string>();
 
   for (const event of events ?? []) {
     if (!event.correlationId) continue;
@@ -179,6 +196,20 @@ export function buildNameMaps(
       const token = (event.eventData as { token?: unknown } | undefined)?.token;
       if (typeof token === 'string')
         hookNameMap.set(event.correlationId, token);
+      continue;
+    }
+    if (isRateEventType(event.eventType)) {
+      const key = (event.eventData as { key?: unknown } | undefined)?.key;
+      if (typeof key === 'string' && !rateNameMap.has(event.correlationId)) {
+        rateNameMap.set(event.correlationId, key);
+      }
+      continue;
+    }
+    if (isLockEventType(event.eventType)) {
+      const key = (event.eventData as { key?: unknown } | undefined)?.key;
+      if (typeof key === 'string' && !lockNameMap.has(event.correlationId)) {
+        lockNameMap.set(event.correlationId, key);
+      }
       continue;
     }
     if (
@@ -203,7 +234,13 @@ export function buildNameMaps(
     ? (parseWorkflowName(run.workflowName)?.shortName ?? run.workflowName)
     : null;
 
-  return { correlationNameMap, hookNameMap, workflowName };
+  return {
+    correlationNameMap,
+    hookNameMap,
+    rateNameMap,
+    lockNameMap,
+    workflowName,
+  };
 }
 
 function getEventName(entity: EventEntity, names: EventNames): string {
@@ -212,6 +249,10 @@ function getEventName(entity: EventEntity, names: EventNames): string {
   if (entity.kind === 'hook')
     return names.hookNameMap.get(entity.key) ?? 'hook';
   if (entity.kind === 'wait') return 'sleep';
+  if (entity.kind === 'rate')
+    return names.rateNameMap.get(entity.key) ?? 'rate limit';
+  if (entity.kind === 'lock')
+    return names.lockNameMap.get(entity.key) ?? 'lock';
   return names.correlationNameMap.get(entity.key) ?? '';
 }
 
@@ -317,13 +358,32 @@ export function buildEventTiming(
       case 'wait_created':
         clock.openedAt = ts;
         break;
+      case 'rate_created':
+        clock.openedAt ??= ts;
+        break;
+      // A lock call has two clocks in a row: the wait in the key's queue
+      // (`lock_created` → `lock_acquired` / `lock_failed`), then the hold
+      // (`lock_acquired` → `lock_released`). An immediate grant has no wait.
+      case 'lock_created':
+        clock.openedAt ??= ts;
+        break;
+      case 'lock_acquired':
+        if (clock.openedAt !== undefined) {
+          eventDurations.set(event.eventId, ts - clock.openedAt);
+        }
+        clock.openedAt = ts;
+        break;
       case 'step_completed':
       case 'step_failed':
       case 'step_retrying':
       case 'run_completed':
       case 'run_failed':
       case 'run_cancelled':
-      case 'wait_completed': {
+      case 'wait_completed':
+      case 'rate_acquired':
+      case 'rate_failed':
+      case 'lock_released':
+      case 'lock_failed': {
         if (type === 'step_retrying') clock.backoffStart = ts;
         if (clock.openedAt === undefined) break;
         const ms = ts - clock.openedAt;
@@ -367,14 +427,49 @@ function getEventLevel(event: Event): EventLevel {
   switch (event.eventType) {
     case 'step_failed':
     case 'run_failed':
+    case 'rate_failed':
+    case 'lock_failed':
       return 'error';
     case 'step_retrying':
     case 'hook_conflict':
       return 'warning';
+    case 'lock_released':
+      return (event.eventData as { leaseExpired?: unknown } | undefined)
+        ?.leaseExpired === true
+        ? 'warning'
+        : 'default';
     default:
       return 'default';
   }
 }
+
+/** A `lock_failed` reason in words, for its row. */
+function describeLockFailure(data: Record<string, unknown>): string {
+  switch (data.reason) {
+    case 'waitlist_full':
+      return 'waitlist full';
+    case 'concurrency_too_high':
+      return typeof data.maxConcurrency === 'number'
+        ? `concurrency too high (max ${data.maxConcurrency})`
+        : 'concurrency too high';
+    case 'expired':
+      return 'grant expired before it was claimed';
+    case 'reclaimed':
+      return 'run ended before it was held';
+    default:
+      return typeof data.reason === 'string'
+        ? `ended before it was held (${data.reason})`
+        : 'lock failed';
+  }
+}
+
+/** Lock failures in place of a `lock_acquired`: the call had been waiting. */
+const LOCK_FAILURES_AFTER_WAIT = new Set([
+  'expired',
+  'reclaimed',
+  'released',
+  'withdrawn',
+]);
 
 /**
  * One-line summary from what a list response carries inline. Payload fields
@@ -404,6 +499,63 @@ function getEventMessage(event: Event, queuedMs?: number): string {
       const resumeAt = formatClock(data.resumeAt);
       return resumeAt ? `resumes at ${resumeAt}` : '';
     }
+    case 'rate_created': {
+      const parts: string[] = [];
+      if (typeof data.limit === 'number' && typeof data.periodMs === 'number') {
+        parts.push(`${data.limit}/${formatDurationPrecise(data.periodMs)}`);
+      }
+      const acquireAt = formatClock(data.acquireAt);
+      if (acquireAt) parts.push(`slot at ${acquireAt}`);
+      if (typeof data.lateWakes === 'number' && data.lateWakes > 0) {
+        parts.push(`late wake #${data.lateWakes}`);
+      }
+      return parts.join(' · ');
+    }
+    case 'rate_acquired': {
+      const parts: string[] = [];
+      if (typeof data.limit === 'number' && typeof data.periodMs === 'number') {
+        parts.push(`${data.limit}/${formatDurationPrecise(data.periodMs)}`);
+      }
+      const acquireAt = formatClock(data.acquireAt);
+      if (acquireAt) parts.push(`slot at ${acquireAt}`);
+      return parts.join(' · ');
+    }
+    case 'rate_failed':
+      return typeof data.reason === 'string'
+        ? data.reason === 'max_wait'
+          ? 'max wait exceeded'
+          : data.reason
+        : 'rate limit failed';
+    case 'lock_created': {
+      const parts: string[] = [];
+      if (typeof data.concurrency === 'number') {
+        parts.push(`concurrency ${data.concurrency}`);
+      }
+      parts.push('queued');
+      const retryAt = formatClock(data.retryAt);
+      if (retryAt) parts.push(`retry at ${retryAt}`);
+      return parts.join(' · ');
+    }
+    case 'lock_acquired': {
+      const parts: string[] = [];
+      // `createdSlot` names the call's `lock_created`; without one the World
+      // granted the call at once.
+      if (typeof data.createdSlot !== 'number') parts.push('held at once');
+      if (typeof data.fencingToken === 'number') {
+        parts.push(`token ${data.fencingToken}`);
+      }
+      const leaseExpiresAt = formatClock(data.leaseExpiresAt);
+      if (leaseExpiresAt) parts.push(`lease until ${leaseExpiresAt}`);
+      return parts.join(' · ');
+    }
+    case 'lock_released':
+      if (data.leaseExpired === true) return 'lease expired before release';
+      if (data.released === false) return 'slot was no longer held';
+      return typeof data.fencingToken === 'number'
+        ? `token ${data.fencingToken}`
+        : '';
+    case 'lock_failed':
+      return describeLockFailure(data);
     case 'hook_created':
       return data.isWebhook ? 'webhook' : '';
     case 'hook_conflict':
@@ -433,27 +585,7 @@ function getEventMessage(event: Event, queuedMs?: number): string {
 export interface EventListLookups {
   names: EventNames;
   timing: EventTiming;
-  /** Epoch ms the "Since start" column is measured from. */
-  runStartMs?: number;
   duplicateEventIds: ReadonlySet<string>;
-}
-
-/**
- * "Since start" is measured from the run, falling back to the earliest event
- * when the run record isn't available.
- */
-function getRunStartMs(
-  events: readonly Event[],
-  run: WorkflowRun | null
-): number | undefined {
-  const created = parseEventDate(run?.createdAt);
-  if (created) return created.getTime();
-  let min: number | undefined;
-  for (const event of events) {
-    const t = getEffectiveEventTime(event);
-    if (min === undefined || t < min) min = t;
-  }
-  return min;
 }
 
 /**
@@ -468,7 +600,6 @@ export function buildEventLookups(
   return {
     names: buildNameMaps(events, run),
     timing: buildEventTiming(events, duplicateEventIds),
-    runStartMs: getRunStartMs(events, run),
     duplicateEventIds,
   };
 }
@@ -487,7 +618,6 @@ export interface EventListRow {
   /** The step's queued, attempt and backoff breakdown; empty for other events. */
   segments: TimingSegment[];
   durationMs?: number;
-  sinceStartMs?: number;
 }
 
 export function buildEventRow(
@@ -526,10 +656,6 @@ export function buildEventRow(
     notice: ignored?.notice,
     segments,
     durationMs: lookups.timing.eventDurations.get(event.eventId),
-    sinceStartMs:
-      lookups.runStartMs === undefined
-        ? undefined
-        : getEffectiveEventTime(event) - lookups.runStartMs,
   };
 }
 
@@ -541,11 +667,36 @@ export function buildEventRow(
 const IDLE_GAP_MS = 30_000;
 
 export type EventListItem =
-  | { kind: 'event'; row: EventListRow; index: number }
+  | {
+      kind: 'event';
+      row: EventListRow;
+      index: number;
+      sincePreviousMs?: number;
+    }
   | { kind: 'gap'; key: string; ms: number; reason: string };
+
+/** Whether `event` ends a lock call's wait in the key's queue. */
+function isLockWaitEnd(event: Event): boolean {
+  const data = (event.eventData ?? {}) as Record<string, unknown>;
+  if (event.eventType === 'lock_acquired') {
+    return typeof data.createdSlot === 'number';
+  }
+  return (
+    event.eventType === 'lock_failed' &&
+    typeof data.reason === 'string' &&
+    LOCK_FAILURES_AFTER_WAIT.has(data.reason)
+  );
+}
 
 function describeGap(later: Event, hookNameMap: Map<string, string>): string {
   if (later.eventType === 'wait_completed') return 'waiting on sleep';
+  if (
+    later.eventType === 'rate_acquired' ||
+    later.eventType === 'rate_failed'
+  ) {
+    return 'waiting on rate limit';
+  }
+  if (isLockWaitEnd(later)) return 'waiting on lock';
   if (later.eventType === 'hook_received') {
     const token = later.correlationId
       ? hookNameMap.get(later.correlationId)
@@ -561,6 +712,11 @@ export function buildListItems(
   options: { showGaps: boolean; hookNameMap: Map<string, string> }
 ): EventListItem[] {
   const items: EventListItem[] = [];
+  const isNewestFirst =
+    rows.length > 1 &&
+    getEffectiveEventTime(rows[0].event) >
+      getEffectiveEventTime(rows[rows.length - 1].event);
+  const previousOffset = isNewestFirst ? 1 : -1;
   rows.forEach((row, index) => {
     if (options.showGaps && index > 0) {
       const prev = rows[index - 1].event;
@@ -578,7 +734,16 @@ export function buildListItems(
         });
       }
     }
-    items.push({ kind: 'event', row, index });
+    const previous = rows[index + previousOffset];
+    items.push({
+      kind: 'event',
+      row,
+      index,
+      sincePreviousMs: previous
+        ? getEffectiveEventTime(row.event) -
+          getEffectiveEventTime(previous.event)
+        : undefined,
+    });
   });
   return items;
 }
@@ -657,7 +822,7 @@ export function getEmptyMessage(search: EventSearchState): string {
 export function getSearchHint(search: EventSearchState): string | null {
   switch (search.status) {
     case 'incomplete':
-      return 'Enter a full step, wait, hook, or event ID to search';
+      return 'Enter a full step, wait, hook, rate, lock, or event ID to search';
     case 'unavailable':
       return 'Search isn’t available in this view';
     default:

@@ -48,7 +48,10 @@ export interface StreamTextIteratorYieldValue {
   toolCalls: LanguageModelV3ToolCall[];
   /** The conversation messages up to (and including) the tool call request */
   messages: LanguageModelV3Prompt;
-  /** The step result from the current step */
+  /**
+   * The step result from the current step. Absent on the final yield that
+   * only carries the tool outputs of a tool-calls step that ended the loop.
+   */
   step?: StepResult<ToolSet>;
   /** The current experimental context */
   context?: unknown;
@@ -126,6 +129,7 @@ export async function* streamTextIterator({
   let lastStep: StepResult<any> | undefined;
   let lastStepWasToolCalls = false;
   let lastStepUIChunks: UIMessageChunk[] | undefined;
+  let lastStepToolOutputChunks: UIMessageChunk[] = [];
   let allAccumulatedUIChunks: UIMessageChunk[] = [];
 
   // Outer ai.streamText span matching AI SDK convention.
@@ -321,6 +325,7 @@ export async function* streamTextIterator({
         lastStep = step;
         lastStepWasToolCalls = false;
         lastStepUIChunks = stepUIChunks;
+        lastStepToolOutputChunks = [];
 
         // Aggregate UIChunks from this step (may include tool output chunks later)
         let allStepUIChunks = [
@@ -391,6 +396,7 @@ export async function* streamTextIterator({
             toolResults,
             collectUIChunks
           );
+          lastStepToolOutputChunks = toolOutputChunks;
           // Merge tool output chunks into allStepUIChunks for the next iteration
           if (collectUIChunks && toolOutputChunks.length > 0) {
             allStepUIChunks = [...(allStepUIChunks ?? []), ...toolOutputChunks];
@@ -475,6 +481,17 @@ export async function* streamTextIterator({
         step: lastStep,
         context: currentContext,
         uiChunks: finalUIChunks,
+        spanHandle: outerSpanHandle,
+      };
+    } else if (lastStepToolOutputChunks.length > 0) {
+      // The loop stopped after a tool-calls step (stopWhen or maxSteps).
+      // Its tool outputs were written after that step was yielded, and no
+      // later step will carry them, so hand them to the caller here.
+      yield {
+        toolCalls: [],
+        messages: conversationPrompt,
+        context: currentContext,
+        uiChunks: lastStepToolOutputChunks,
         spanHandle: outerSpanHandle,
       };
     }

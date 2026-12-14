@@ -314,7 +314,9 @@ export function ownedWaitChains(params: {
     waitCreatorMessageId(
       events.find(
         (event) =>
-          event.eventType === 'wait_created' &&
+          (event.eventType === 'wait_created' ||
+            event.eventType === 'rate_created' ||
+            event.eventType === 'lock_created') &&
           event.correlationId === correlationId
       )
     );
@@ -346,6 +348,17 @@ export function schedulesWaitTimer(params: {
   if (timerFor === correlationId) return true;
   if (wait === undefined) {
     // Not in the log yet: this delivery is about to write it.
+    return true;
+  }
+  // A rate limit call's slot is known only once its `rate_created` commits,
+  // so its timer cannot go out before the creation the way a sleep's does
+  // (`armWaitsBeforeCreation`). A creating delivery that lost the response,
+  // and whose redelivery the queue coalesced into another message's, would
+  // then leave the call with no timer. Every delivery that sees one open
+  // arms it instead: the hop's key depends only on the call and its slot,
+  // so the queue keeps one timer however many send it.
+  // So is a lock call's backstop (`retryAt` on its committed `lock_created`).
+  if (wait.eventType === 'rate_created' || wait.eventType === 'lock_created') {
     return true;
   }
   const creator = waitCreatorMessageId(wait);
@@ -410,7 +423,13 @@ export function waitTimersToArm<
   const out: W[] = [];
   for (const wait of waits) {
     if (wait.correlationId === timerFor) out.push(wait);
-    const chain = waitCreatorMessageId(wait.event) ?? messageId;
+    // A rate limit or lock call is its own chain (see `schedulesWaitTimer`).
+    const chain =
+      wait.event?.eventType === 'rate_created'
+        ? `rate:${wait.correlationId}`
+        : wait.event?.eventType === 'lock_created'
+          ? `lock:${wait.correlationId}`
+          : (waitCreatorMessageId(wait.event) ?? messageId);
     const current = earliest.get(chain);
     if (!current || wait.resumeAtMs < current.resumeAtMs) {
       earliest.set(chain, wait);
@@ -422,11 +441,18 @@ export function waitTimersToArm<
   return out;
 }
 
-/** The message whose invocation wrote `wait`'s `wait_created`, if recorded. */
+/**
+ * The message whose invocation wrote `wait`'s `wait_created`, or a rate
+ * call's `rate_created`, if recorded.
+ */
 export function waitCreatorMessageId(
   wait: Event | undefined
 ): string | undefined {
-  return wait?.eventType === 'wait_created'
-    ? wait.eventData.creatorMessageId
-    : undefined;
+  if (wait?.eventType === 'wait_created')
+    return wait.eventData.creatorMessageId;
+  if (wait?.eventType === 'rate_created')
+    return wait.eventData.creatorMessageId;
+  if (wait?.eventType === 'lock_created')
+    return wait.eventData.creatorMessageId;
+  return undefined;
 }

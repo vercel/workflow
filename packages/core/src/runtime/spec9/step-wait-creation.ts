@@ -663,6 +663,7 @@ async function finalizeUnserializableStep(
     correlationId: item.correlationId,
     eventData: {
       stepName: item.stepName,
+      workflowName: run.workflowName,
       attempt: 1,
       error: await dehydrateStepError(
         error,

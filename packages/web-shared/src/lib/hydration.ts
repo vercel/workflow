@@ -212,6 +212,73 @@ export function getWebRevivers(): Revivers {
       if (value.stack !== undefined) error.stack = value.stack;
       return error;
     },
+    RateLimitMaxWaitError: (value) => {
+      const opts = 'cause' in value ? { cause: value.cause } : undefined;
+      const error = new Error(value.message, opts) as Error & {
+        key?: string;
+        wouldAcquireAt?: Date;
+      };
+      error.name = 'RateLimitMaxWaitError';
+      error.key = value.key;
+      if (value.wouldAcquireAt !== undefined) {
+        error.wouldAcquireAt = value.wouldAcquireAt;
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      return error;
+    },
+    LockWaitlistFullError: (value) => {
+      const opts = 'cause' in value ? { cause: value.cause } : undefined;
+      const error = new Error(value.message, opts) as Error & { key?: string };
+      error.name = 'LockWaitlistFullError';
+      error.key = value.key;
+      if (value.stack !== undefined) error.stack = value.stack;
+      return error;
+    },
+    LockLostError: (value) => {
+      const opts = 'cause' in value ? { cause: value.cause } : undefined;
+      const error = new Error(value.message, opts) as Error & {
+        key?: string;
+        fencingToken?: number;
+        leaseExpiresAt?: Date;
+        reason?: 'lease_expired';
+      };
+      error.name = 'LockLostError';
+      error.key = value.key;
+      error.fencingToken = value.fencingToken;
+      error.leaseExpiresAt = value.leaseExpiresAt;
+      // Not on the wire: a lost slot's only reason, as the SDK's revivers set it.
+      error.reason = 'lease_expired';
+      if (value.stack !== undefined) error.stack = value.stack;
+      return error;
+    },
+    LockConcurrencyTooHighError: (value) => {
+      const opts = 'cause' in value ? { cause: value.cause } : undefined;
+      const error = new Error(value.message, opts) as Error & {
+        key?: string;
+        concurrency?: number;
+        maxConcurrency?: number;
+      };
+      error.name = 'LockConcurrencyTooHighError';
+      error.key = value.key;
+      error.concurrency = value.concurrency;
+      if (value.maxConcurrency !== undefined) {
+        error.maxConcurrency = value.maxConcurrency;
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      return error;
+    },
+    LockFailedError: (value) => {
+      const opts = 'cause' in value ? { cause: value.cause } : undefined;
+      const error = new Error(value.message, opts) as Error & {
+        key?: string;
+        reason?: string;
+      };
+      error.name = 'LockFailedError';
+      error.key = value.key;
+      error.reason = value.reason;
+      if (value.stack !== undefined) error.stack = value.stack;
+      return error;
+    },
     WorkflowStartError: (value) => {
       const opts = 'cause' in value ? { cause: value.cause } : undefined;
       const error = new Error(value.message, opts) as Error & {

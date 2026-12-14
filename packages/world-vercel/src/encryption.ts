@@ -14,17 +14,45 @@ import { webcrypto } from 'node:crypto';
 import type { WorkflowRun, World } from '@workflow/world';
 import * as z from 'zod';
 import { getDispatcher } from './http-client.js';
-import { instrumentedFetch, resolveVercelApiToken } from './http-core.js';
+import {
+  formatVercelDiagnostics,
+  instrumentedFetch,
+  resolveVercelApiToken,
+} from './http-core.js';
+import {
+  getRunKeyRateLimit,
+  type RunKeyRateLimit,
+  RunKeyRateLimitRetry,
+} from './run-key-retry.js';
+import { HttpRequestResendCount } from './telemetry.js';
+import { getVercelApiUrl } from './utils.js';
 
 const KEY_BYTES = 32; // 256 bits = 32 bytes (AES-256)
 
+/**
+ * Most cross-deployment run keys one `getEncryptionKeyForRun` instance holds.
+ * Least recently used entries are evicted first. Each entry is a 32-byte key
+ * plus its lookup string, so a full cache stays well under 1 MB.
+ */
+export const RUN_KEY_CACHE_MAX_ENTRIES = 1000;
+
 class RunKeyFetchError extends Error {
   readonly status: number;
+  /** Set when the run-key rate limiter itself returned the 429. */
+  readonly rateLimit?: RunKeyRateLimit;
 
-  constructor(message: string, status: number) {
-    super(message);
+  constructor(
+    message: string,
+    status: number,
+    options?: { rateLimit?: RunKeyRateLimit; cause?: unknown }
+  ) {
+    super(
+      message,
+      options?.cause === undefined ? undefined : { cause: options.cause }
+    );
     this.name = 'RunKeyFetchError';
     this.status = status;
+    this.rateLimit = options?.rateLimit;
   }
 }
 
@@ -82,6 +110,49 @@ export async function deriveRunKey(
 }
 
 /**
+ * Send one run-key request. A non-2xx response throws a RunKeyFetchError,
+ * carrying the rate limit when the run-key limiter itself returned the 429.
+ */
+function requestRunKey(args: {
+  url: string;
+  token: string | null | undefined;
+  dispatcher: unknown;
+  runId: string;
+  deploymentId: string;
+  resendCount: number;
+}): Promise<Response> {
+  const { url, token, dispatcher, runId, deploymentId, resendCount } = args;
+  // One client span per attempt. Headers are built per attempt because
+  // instrumentedFetch writes the trace context and cache-bust header into
+  // them. It also adds the DEBUG logging the v3/v4 paths have.
+  return instrumentedFetch({
+    method: 'GET',
+    url,
+    headers: new Headers(token ? { Authorization: `Bearer ${token}` } : {}),
+    dispatcher,
+    peerService: 'vercel-api',
+    attributes:
+      resendCount > 0 ? HttpRequestResendCount(resendCount) : undefined,
+    // Preserve the prior no-timeout behavior for this Vercel-API call; the
+    // shared RetryAgent still handles transient/5xx retries.
+    timeoutMs: null,
+    buildError: async (res) => {
+      let body: string;
+      try {
+        body = await res.text();
+      } catch {
+        body = '<unable to read response body>';
+      }
+      return new RunKeyFetchError(
+        `Failed to fetch run key for ${runId} (deployment ${deploymentId}): HTTP ${res.status} ${res.statusText}${body ? ` — ${body}` : ''}${formatVercelDiagnostics(res.headers)}`,
+        res.status,
+        { rateLimit: getRunKeyRateLimit(res) }
+      );
+    },
+  });
+}
+
+/**
  * Fetch the per-run encryption key from the Vercel API.
  *
  * The API performs HKDF-SHA256 derivation server-side, so the raw
@@ -110,10 +181,16 @@ export async function fetchRunKey(
     teamId?: string;
     /** Custom HTTP dispatcher. Defaults to the shared undici agent. */
     dispatcher?: unknown;
+    /** Vercel API base URL; see `APIConfig.vercelApiUrl`. */
+    vercelApiUrl?: string;
   }
 ): Promise<Uint8Array | undefined> {
-  const token = await resolveVercelApiToken({ token: options?.token });
-  if (!token) {
+  // A custom `vercelApiUrl` authenticates requests itself, so only an
+  // explicit token is sent to it, and none is required.
+  const token = options?.vercelApiUrl
+    ? options.token
+    : await resolveVercelApiToken({ token: options?.token });
+  if (!token && !options?.vercelApiUrl) {
     throw new Error(
       'Cannot fetch run key: no OIDC token or VERCEL_TOKEN available'
     );
@@ -123,31 +200,40 @@ export async function fetchRunKey(
   if (options?.teamId) {
     params.set('teamId', options.teamId);
   }
-  // 429/5xx retries are handled by the shared RetryAgent from getDispatcher().
-  // instrumentedFetch adds the OpenTelemetry client span + DEBUG logging the
-  // v3/v4 paths have.
-  const response = await instrumentedFetch({
-    method: 'GET',
-    url: `https://api.vercel.com/v1/workflow/run-key/${deploymentId}?${params}`,
-    headers: new Headers({ Authorization: `Bearer ${token}` }),
-    dispatcher: getDispatcher({ dispatcher: options?.dispatcher }),
-    peerService: 'vercel-api',
-    // Preserve the prior no-timeout behavior for this Vercel-API call; the
-    // shared RetryAgent still handles transient/5xx retries.
-    timeoutMs: null,
-    buildError: async (res) => {
-      let body: string;
-      try {
-        body = await res.text();
-      } catch {
-        body = '<unable to read response body>';
+  const url = `${getVercelApiUrl(options)}/v1/workflow/run-key/${deploymentId}?${params}`;
+  const dispatcher = getDispatcher({ dispatcher: options?.dispatcher });
+  // The shared RetryAgent from getDispatcher() retries transport errors and
+  // 5xx, but deliberately not 429 (see RETRY_AGENT_OPTIONS in http-client.ts).
+  // A 429 from the run-key rate limiter is retried here instead, within the
+  // bounds RunKeyRateLimitRetry describes; a firewall 429 is not retried.
+  const rateLimitRetry = new RunKeyRateLimitRetry(
+    `fetching run key for ${runId}`
+  );
+  let response: Response;
+  for (let resendCount = 0; ; resendCount++) {
+    try {
+      response = await requestRunKey({
+        url,
+        token,
+        dispatcher,
+        runId,
+        deploymentId,
+        resendCount,
+      });
+      break;
+    } catch (error) {
+      if (!(error instanceof RunKeyFetchError) || !error.rateLimit) {
+        throw error;
       }
-      return new RunKeyFetchError(
-        `Failed to fetch run key for ${runId} (deployment ${deploymentId}): HTTP ${res.status} ${res.statusText}${body ? ` — ${body}` : ''}`,
-        res.status
-      );
-    },
-  });
+      if (!(await rateLimitRetry.wait(error.rateLimit))) {
+        throw new RunKeyFetchError(
+          `${error.message} (rate limited; ${rateLimitRetry.stopReason})`,
+          error.status,
+          { rateLimit: error.rateLimit, cause: error }
+        );
+      }
+    }
+  }
 
   const data = await response.json();
   const result = z.object({ key: z.string().nullable() }).safeParse(data);
@@ -172,13 +258,16 @@ export async function fetchRunKey(
  * @param projectId - Vercel project ID for HKDF context isolation
  * @param teamId - Optional team ID for team-scoped API requests
  * @param token - Optional auth token from config
+ * @param dispatcher - Optional custom HTTP dispatcher from config
+ * @param vercelApiUrl - Optional Vercel API base URL from config
  * @returns The `getEncryptionKeyForRun` function, or `undefined` if no projectId
  */
 export function createGetEncryptionKeyForRun(
   projectId: string | undefined,
   teamId?: string,
   token?: string,
-  dispatcher?: unknown
+  dispatcher?: unknown,
+  vercelApiUrl?: string
 ): World['getEncryptionKeyForRun'] {
   if (!projectId) return undefined;
 
@@ -197,6 +286,48 @@ export function createGetEncryptionKeyForRun(
     localDeploymentKey = Buffer.from(deploymentKeyBase64, 'base64');
     return localDeploymentKey;
   }
+
+  // Run keys fetched from the Vercel API, as in-flight promises so concurrent
+  // callers share one request. A run's key is HKDF(deployment key,
+  // projectId|runId), so it never changes for a given entry, and a deployment
+  // without a key never gains one: `undefined` is cached too. A rejected
+  // fetch is removed, so the next call retries it. The cache lives in this
+  // closure, whose projectId, teamId, token and API URL are fixed, so a key
+  // is only ever returned to the same World configuration that fetched it.
+  const runKeyCache = new Map<string, Promise<Uint8Array | undefined>>();
+
+  const getCachedRunKey = (
+    deploymentId: string,
+    runId: string
+  ): Promise<Uint8Array | undefined> => {
+    const cacheKey = JSON.stringify([deploymentId, projectId, runId]);
+    let promise = runKeyCache.get(cacheKey);
+    if (promise) {
+      // Re-insert to mark the entry as most recently used.
+      runKeyCache.delete(cacheKey);
+    } else {
+      promise = fetchRunKey(deploymentId, projectId, runId, {
+        token,
+        teamId,
+        dispatcher,
+        vercelApiUrl,
+      });
+      const pending = promise;
+      pending.catch(() => {
+        if (runKeyCache.get(cacheKey) === pending) {
+          runKeyCache.delete(cacheKey);
+        }
+      });
+      if (runKeyCache.size >= RUN_KEY_CACHE_MAX_ENTRIES) {
+        const oldest = runKeyCache.keys().next().value;
+        if (oldest !== undefined) runKeyCache.delete(oldest);
+      }
+    }
+    runKeyCache.set(cacheKey, promise);
+    // Each caller gets its own copy, so one caller mutating its key cannot
+    // corrupt the cached one.
+    return promise.then((key) => (key ? Buffer.from(key) : undefined));
+  };
 
   return async function getEncryptionKeyForRun(
     run: WorkflowRun | string,
@@ -221,12 +352,8 @@ export function createGetEncryptionKeyForRun(
     // External context (CLI, e2e tests, web dashboard) or cross-deployment:
     // fetch the derived per-run key from the Vercel API. The API performs
     // HKDF derivation server-side so the raw deployment key never leaves
-    // the API boundary.
+    // the API boundary. The result is cached per run; see `runKeyCache`.
     if (!deploymentId) return undefined;
-    return fetchRunKey(deploymentId, projectId, runId, {
-      token,
-      teamId,
-      dispatcher,
-    });
+    return getCachedRunKey(deploymentId, runId);
   };
 }

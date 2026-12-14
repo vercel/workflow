@@ -23,6 +23,7 @@ import { DYNAMIC_WORKFLOWS_ENV } from './constants.js';
 import { getWorkflowQueueName, healthCheck } from './helpers.js';
 import {
   normalizeStartHook,
+  resolveStartHookOption,
   START_HOOK_CONFIRM_DELAYS_MS,
   start,
 } from './start.js';
@@ -122,7 +123,7 @@ describe('normalizeStartHook', () => {
     const before = Date.now();
     const { tokenRetentionUntil } = normalizeStartHook({
       token: TOKEN,
-      experimental_minRetention: '1h',
+      minRetention: '1h',
     });
     expect(tokenRetentionUntil!.getTime()).toBeGreaterThanOrEqual(
       before + 3_600_000
@@ -133,18 +134,95 @@ describe('normalizeStartHook', () => {
     expect(() =>
       normalizeStartHook({
         token: TOKEN,
-        experimental_minRetention: new Date(Date.now() - 1000),
+        minRetention: new Date(Date.now() - 1000),
       })
     ).toThrow(/future time/);
   });
+
+  it('accepts the deprecated experimental_minRetention alias', () => {
+    const before = Date.now();
+    const { tokenRetentionUntil } = normalizeStartHook({
+      token: TOKEN,
+      experimental_minRetention: '1h',
+    });
+    expect(tokenRetentionUntil!.getTime()).toBeGreaterThanOrEqual(
+      before + 3_600_000
+    );
+  });
+
+  it('names the alias the caller passed when its retention is not in the future', () => {
+    expect(() =>
+      normalizeStartHook({
+        token: TOKEN,
+        experimental_minRetention: new Date(Date.now() - 1000),
+      })
+    ).toThrow('hook.experimental_minRetention to resolve to a future time');
+  });
+
+  it('accepts both retention names when they agree', () => {
+    const at = new Date(Date.now() + 3_600_000);
+    expect(
+      normalizeStartHook({
+        token: TOKEN,
+        minRetention: at,
+        experimental_minRetention: new Date(at.getTime()),
+      }).tokenRetentionUntil
+    ).toEqual(at);
+  });
+
+  it('rejects both retention names when they disagree', () => {
+    expect(() =>
+      normalizeStartHook({
+        token: TOKEN,
+        minRetention: '1h',
+        experimental_minRetention: '2h',
+      })
+    ).toThrow(
+      '`start({ hook })` was called with both `minRetention` and `experimental_minRetention` set to different values. `experimental_minRetention` is a deprecated alias for `minRetention`; pass only `minRetention`.'
+    );
+  });
 });
 
-describe('start({ experimental_hook })', () => {
+describe('resolveStartHookOption', () => {
+  it('reads hook', () => {
+    const hook = { token: TOKEN };
+    expect(resolveStartHookOption({ hook })).toBe(hook);
+  });
+
+  it('reads the deprecated experimental_hook alias', () => {
+    const hook = { token: TOKEN };
+    expect(resolveStartHookOption({ experimental_hook: hook })).toBe(hook);
+  });
+
+  it('is undefined without either', () => {
+    expect(resolveStartHookOption({})).toBeUndefined();
+  });
+
+  it('accepts the same object under both names', () => {
+    const hook = { token: TOKEN };
+    expect(resolveStartHookOption({ hook, experimental_hook: hook })).toBe(
+      hook
+    );
+  });
+
+  it('rejects different objects under both names', () => {
+    expect(() =>
+      resolveStartHookOption({
+        hook: { token: TOKEN },
+        experimental_hook: { token: TOKEN },
+      })
+    ).toThrow(
+      '`start()` was called with both `hook` and `experimental_hook`. `experimental_hook` is a deprecated alias for `hook`; pass only `hook`.'
+    );
+  });
+});
+
+describe('start({ hook })', () => {
   it('publishes the candidate first, then admits it, both carrying the reservation', async () => {
     admittingWorld();
 
     const run = await start(workflow, ['a'], {
-      experimental_hook: { token: TOKEN },
+      hook: { token: TOKEN },
     });
 
     expect(calls).toEqual(['queue', 'create']);
@@ -159,7 +237,7 @@ describe('start({ experimental_hook })', () => {
   it('admits a single-orchestrator run the same way', async () => {
     admittingWorld({ specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR });
 
-    await start(workflow, ['a'], { experimental_hook: { token: TOKEN } });
+    await start(workflow, ['a'], { hook: { token: TOKEN } });
 
     expect(calls).toEqual(['queue', 'create']);
     const [, event] = eventsCreate.mock.calls[0];
@@ -175,7 +253,7 @@ describe('start({ experimental_hook })', () => {
     it('sets none by default: the token is released when the run ends', async () => {
       admittingWorld();
 
-      await start(workflow, [], { experimental_hook: { token: TOKEN } });
+      await start(workflow, [], { hook: { token: TOKEN } });
 
       expect(eventsCreate.mock.calls[0][1].eventData.startHook).toEqual({
         token: TOKEN,
@@ -185,11 +263,11 @@ describe('start({ experimental_hook })', () => {
       });
     });
 
-    it('treats experimental_minRetention: 0 as omitted', async () => {
+    it('treats minRetention: 0 as omitted', async () => {
       admittingWorld();
 
       await start(workflow, [], {
-        experimental_hook: { token: TOKEN, experimental_minRetention: 0 },
+        hook: { token: TOKEN, minRetention: 0 },
       });
 
       expect(eventsCreate.mock.calls[0][1].eventData.startHook).toEqual({
@@ -202,7 +280,7 @@ describe('start({ experimental_hook })', () => {
         capabilities: { inBandFence: true, atomicStartHook: { active: true } },
       });
 
-      await start(workflow, [], { experimental_hook: { token: TOKEN } });
+      await start(workflow, [], { hook: { token: TOKEN } });
 
       expect(eventsCreate.mock.calls[0][1].eventData.startHook).toEqual({
         token: TOKEN,
@@ -214,7 +292,7 @@ describe('start({ experimental_hook })', () => {
     admittingWorld();
 
     await start(workflow, [], {
-      experimental_hook: { token: TOKEN, metadata: { sessionId: 's_1' } },
+      hook: { token: TOKEN, metadata: { sessionId: 's_1' } },
     });
 
     const [runId, event] = eventsCreate.mock.calls[0];
@@ -255,9 +333,7 @@ describe('start({ experimental_hook })', () => {
       );
 
       const error = await rejection(
-        inStep(() =>
-          start(workflow, [], { experimental_hook: { token: TOKEN } })
-        )
+        inStep(() => start(workflow, [], { hook: { token: TOKEN } }))
       );
 
       expect(HookConflictError.is(error)).toBe(true);
@@ -274,9 +350,7 @@ describe('start({ experimental_hook })', () => {
       );
 
       const error = await rejection(
-        inStep(() =>
-          start(workflow, [], { experimental_hook: { token: TOKEN } })
-        )
+        inStep(() => start(workflow, [], { hook: { token: TOKEN } }))
       );
 
       expect(FatalError.is(error)).toBe(true);
@@ -289,9 +363,7 @@ describe('start({ experimental_hook })', () => {
       );
 
       const error = await rejection(
-        inStep(() =>
-          start(workflow, [], { experimental_hook: { token: TOKEN } })
-        )
+        inStep(() => start(workflow, [], { hook: { token: TOKEN } }))
       );
 
       expect(WorkflowStartError.is(error)).toBe(true);
@@ -305,7 +377,7 @@ describe('start({ experimental_hook })', () => {
       );
 
       const error = await rejection(
-        start(workflow, [], { experimental_hook: { token: TOKEN } })
+        start(workflow, [], { hook: { token: TOKEN } })
       );
 
       expect(FatalError.is(error)).toBe(false);
@@ -317,7 +389,7 @@ describe('start({ experimental_hook })', () => {
     const until = new Date(Date.now() + 60_000);
 
     await start(workflow, [], {
-      experimental_hook: { token: TOKEN, experimental_minRetention: until },
+      hook: { token: TOKEN, minRetention: until },
     });
 
     expect(eventsCreate.mock.calls[0][1].eventData.startHook).toEqual({
@@ -332,7 +404,7 @@ describe('start({ experimental_hook })', () => {
     });
 
     const error = await rejection(
-      start(workflow, [], { experimental_hook: { token: TOKEN } })
+      start(workflow, [], { hook: { token: TOKEN } })
     );
 
     expect(WorkflowWorldError.is(error)).toBe(true);
@@ -348,7 +420,7 @@ describe('start({ experimental_hook })', () => {
 
     const error = await rejection(
       start(workflow, [], {
-        experimental_hook: { token: TOKEN, experimental_minRetention: '1h' },
+        hook: { token: TOKEN, minRetention: '1h' },
       })
     );
 
@@ -363,7 +435,7 @@ describe('start({ experimental_hook })', () => {
     const error = await rejection(
       start('async function w() { "use workflow"; }', [], {
         experimental_dynamic: { steps: {} },
-        experimental_hook: { token: TOKEN },
+        hook: { token: TOKEN },
       } as any)
     );
 
@@ -376,7 +448,7 @@ describe('start({ experimental_hook })', () => {
     eventsCreate.mockRejectedValue(new HookConflictError(TOKEN, 'wrun_owner'));
 
     const error = await rejection(
-      start(workflow, [], { experimental_hook: { token: TOKEN } })
+      start(workflow, [], { hook: { token: TOKEN } })
     );
 
     expect(HookConflictError.is(error)).toBe(true);
@@ -414,7 +486,7 @@ describe('start({ experimental_hook })', () => {
       refusingWorld(get);
 
       const error = await rejection(
-        start(workflow, [], { experimental_hook: { token: TOKEN } })
+        start(workflow, [], { hook: { token: TOKEN } })
       );
 
       expect(HookConflictError.is(error)).toBe(true);
@@ -449,9 +521,7 @@ describe('start({ experimental_hook })', () => {
         );
       refusingWorld(get);
 
-      await rejection(
-        start(workflow, [], { experimental_hook: { token: TOKEN } })
-      );
+      await rejection(start(workflow, [], { hook: { token: TOKEN } }));
 
       await vi.waitFor(() => expect(queue).toHaveBeenCalledTimes(2));
       const [, payload, opts] = queue.mock.calls[1];
@@ -525,7 +595,7 @@ describe('start({ experimental_hook })', () => {
       refusingWorld(get);
 
       const error = await rejection(
-        start(workflow, [], { experimental_hook: { token: TOKEN } })
+        start(workflow, [], { hook: { token: TOKEN } })
       );
 
       expect(HookConflictError.is(error)).toBe(true);
@@ -540,7 +610,7 @@ describe('start({ experimental_hook })', () => {
       refusingWorld(vi.fn().mockResolvedValue(holderRun(status, age)));
 
       const error = await rejection(
-        start(workflow, [], { experimental_hook: { token: TOKEN } })
+        start(workflow, [], { hook: { token: TOKEN } })
       );
 
       expect(HookConflictError.is(error)).toBe(true);
@@ -555,7 +625,7 @@ describe('start({ experimental_hook })', () => {
       );
 
       const error = await rejection(
-        start(workflow, [], { experimental_hook: { token: TOKEN } })
+        start(workflow, [], { hook: { token: TOKEN } })
       );
 
       expect(HookConflictError.is(error)).toBe(true);
@@ -580,7 +650,7 @@ describe('start({ experimental_hook })', () => {
       });
 
       const error = await rejection(
-        start(workflow, [], { experimental_hook: { token: TOKEN } })
+        start(workflow, [], { hook: { token: TOKEN } })
       );
 
       expect(HookConflictError.is(error)).toBe(true);
@@ -605,7 +675,7 @@ describe('start({ experimental_hook })', () => {
     eventsCreate.mockRejectedValue(new HookConflictError(TOKEN));
 
     const error = await rejection(
-      start(workflow, [], { experimental_hook: { token: TOKEN } })
+      start(workflow, [], { hook: { token: TOKEN } })
     );
 
     expect(error).toMatchObject({ code: RUN_ERROR_CODES.WORLD_CONTRACT_ERROR });
@@ -616,7 +686,7 @@ describe('start({ experimental_hook })', () => {
     eventsCreate.mockRejectedValue(new EntityConflictError('exists'));
 
     const error = await rejection(
-      start(workflow, [], { experimental_hook: { token: TOKEN } })
+      start(workflow, [], { hook: { token: TOKEN } })
     );
 
     expect(error).toMatchObject({ code: RUN_ERROR_CODES.WORLD_CONTRACT_ERROR });
@@ -634,7 +704,7 @@ describe('start({ experimental_hook })', () => {
     queue.mockRejectedValue(cause);
 
     const error = await rejection(
-      start(workflow, [], { experimental_hook: { token: TOKEN } })
+      start(workflow, [], { hook: { token: TOKEN } })
     );
 
     expect(WorkflowStartError.is(error)).toBe(true);
@@ -652,7 +722,7 @@ describe('start({ experimental_hook })', () => {
     queue.mockRejectedValue(new WorkflowWorldError('down', { status: 503 }));
 
     const error = await rejection(
-      start(workflow, [], { experimental_hook: { token: TOKEN } })
+      start(workflow, [], { hook: { token: TOKEN } })
     );
 
     expect(WorkflowStartError.is(error)).toBe(true);
@@ -693,9 +763,7 @@ describe('start({ experimental_hook })', () => {
     queue.mockRejectedValue(cause);
 
     expect(
-      await rejection(
-        start(workflow, [], { experimental_hook: { token: TOKEN } })
-      )
+      await rejection(start(workflow, [], { hook: { token: TOKEN } }))
     ).toBe(cause);
   });
 
@@ -723,7 +791,7 @@ describe('start({ experimental_hook })', () => {
     eventsCreate.mockRejectedValue(cause);
 
     const error = await rejection(
-      start(workflow, [], { experimental_hook: { token: TOKEN } })
+      start(workflow, [], { hook: { token: TOKEN } })
     );
 
     expect(WorkflowStartError.is(error)).toBe(true);
@@ -747,9 +815,7 @@ describe('start({ experimental_hook })', () => {
     eventsCreate.mockRejectedValue(cause);
 
     expect(
-      await rejection(
-        start(workflow, [], { experimental_hook: { token: TOKEN } })
-      )
+      await rejection(start(workflow, [], { hook: { token: TOKEN } }))
     ).toBe(cause);
   });
 
@@ -760,7 +826,7 @@ describe('start({ experimental_hook })', () => {
     }));
 
     const error = await rejection(
-      start(workflow, [], { experimental_hook: { token: TOKEN } })
+      start(workflow, [], { hook: { token: TOKEN } })
     );
 
     expect(error).toMatchObject({ code: RUN_ERROR_CODES.WORLD_CONTRACT_ERROR });
@@ -804,7 +870,7 @@ describe('start({ experimental_hook })', () => {
       const { stream, reads } = oneShotSource();
 
       await start(workflow, [stream], {
-        experimental_hook: { token: TOKEN },
+        hook: { token: TOKEN },
       }).catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 20));
 
@@ -822,7 +888,7 @@ describe('start({ experimental_hook })', () => {
       const sink = new WritableStream<string>();
 
       await start(workflow, [sink], {
-        experimental_hook: { token: TOKEN },
+        hook: { token: TOKEN },
       }).catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 20));
 
@@ -842,7 +908,7 @@ describe('start({ experimental_hook })', () => {
       const { stream, reads } = oneShotSource();
 
       const run = await start(workflow, [stream], {
-        experimental_hook: { token: TOKEN },
+        hook: { token: TOKEN },
       });
 
       expect(run.runId).toBe(queue.mock.calls[0][1].runId);
@@ -860,7 +926,7 @@ describe('start({ experimental_hook })', () => {
       const { stream, reads } = oneShotSource();
 
       const error = await rejection(
-        start(workflow, [stream], { experimental_hook: { token: TOKEN } })
+        start(workflow, [stream], { hook: { token: TOKEN } })
       );
       await new Promise((resolve) => setTimeout(resolve, 20));
 
@@ -879,7 +945,7 @@ describe('start({ experimental_hook })', () => {
       const { stream, reads } = oneShotSource();
 
       const run = await start(workflow, [stream], {
-        experimental_hook: { token: TOKEN },
+        hook: { token: TOKEN },
       });
 
       expect(queue).toHaveBeenCalledTimes(2);
@@ -896,7 +962,7 @@ describe('start({ experimental_hook })', () => {
       const { stream } = oneShotSource();
 
       const error = await rejection(
-        start(workflow, [stream], { experimental_hook: { token: TOKEN } })
+        start(workflow, [stream], { hook: { token: TOKEN } })
       );
 
       expect(WorkflowStartError.is(error)).toBe(true);
@@ -918,7 +984,7 @@ describe('start({ experimental_hook })', () => {
       const { stream, reads } = oneShotSource();
 
       const pending = start(workflow, [stream], {
-        experimental_hook: { token: TOKEN },
+        hook: { token: TOKEN },
       });
       await vi.waitFor(() => expect(eventsCreate).toHaveBeenCalledOnce());
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -939,7 +1005,7 @@ describe('start({ experimental_hook })', () => {
       const error = await rejection(
         start(workflow, [], {
           deploymentId: 'dpl_other',
-          experimental_hook: { token: TOKEN },
+          hook: { token: TOKEN },
         })
       );
 
@@ -977,7 +1043,7 @@ describe('start({ experimental_hook })', () => {
       const error = await rejection(
         start(workflow, [], {
           deploymentId: 'dpl_other',
-          experimental_hook: { token: TOKEN },
+          hook: { token: TOKEN },
         })
       );
 
@@ -998,7 +1064,7 @@ describe('start({ experimental_hook })', () => {
       const error = await rejection(
         start(workflow, [], {
           deploymentId: 'dpl_other',
-          experimental_hook: { token: TOKEN },
+          hook: { token: TOKEN },
         })
       );
 
@@ -1018,7 +1084,7 @@ describe('start({ experimental_hook })', () => {
 
       await start(workflow, [], {
         deploymentId: 'dpl_other',
-        experimental_hook: { token: TOKEN },
+        hook: { token: TOKEN },
       });
 
       expect(calls).toEqual(['queue', 'create']);

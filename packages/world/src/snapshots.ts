@@ -117,16 +117,21 @@ export const SnapshotMetadataSchema = z.object({
  * of an append-only array). v3 heaps carry the old bookkeeping layout and
  * are treated as a miss.
  *
- * v5: the bytes may be compressed against the deployment's baseline heap,
+ * v5: on a single-orchestrator run, `eventsCursor` covers every event the
+ * heap consumed. A v4 heap can hold events above its cursor, where a restore
+ * does not look for a later write ordered before them, so v4 snapshots are
+ * treated as a miss.
+ *
+ * v6: the bytes may be compressed against the deployment's baseline heap,
  * named by `baselineDigest`, which is sealed with the rest of the metadata.
- * A v4 reader does not know to look for that dictionary, so it must see a
- * v5 snapshot as a miss rather than try to decode it; in turn a v5 reader
- * treats a v4 snapshot as a miss, which costs each in-flight run one full
+ * A v5 reader does not know to look for that dictionary, so it must see a
+ * v6 snapshot as a miss rather than try to decode it; in turn a v6 reader
+ * treats a v5 snapshot as a miss, which costs each in-flight run one full
  * replay after an upgrade.
  *
  * @experimental See `Storage.experimental_snapshots`.
  */
-export const SNAPSHOT_FORMAT_VERSION = 5;
+export const SNAPSHOT_FORMAT_VERSION = 6;
 
 /** @experimental See `Storage.experimental_snapshots`. */
 export type SnapshotMetadata = z.infer<typeof SnapshotMetadataSchema>;

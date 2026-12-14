@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { connect } from 'node:net';
 import * as Stream from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -24,6 +25,8 @@ import {
   parseQueueName,
   parseQueueRoute,
   type Queue,
+  type QueueOptions,
+  type QueuePayload,
   QueuePayloadSchema,
   QueuePrefix,
   resolveQueueNamespace,
@@ -41,8 +44,11 @@ import { createWorld } from '@workflow/world-local';
 import {
   Logger,
   makeWorkerUtils,
+  parseCronItems,
   type Runner,
   run,
+  type Worker,
+  type WorkerEvents,
   type WorkerUtils,
 } from 'graphile-worker';
 import type { Pool } from 'pg';
@@ -53,15 +59,36 @@ import {
   resolveJobPrefix,
   UNPINNED_DEPLOYMENT_ID,
 } from './config.js';
+import { createClient } from './drizzle/index.js';
 import { executeWithInputs } from './executor.js';
 import { createInvocations } from './invocations.js';
 import {
   createJobLeases,
+  DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS,
   type JobLeasePolicy,
   resolveJobLeasePolicy,
 } from './job-lease.js';
+import { createLegacyJobQueues } from './legacy-job-queues.js';
 import { MessageData } from './message.js';
-import { createRunLeases, isMissingTable, type LeftJob } from './run-lease.js';
+import { createPurgeBackstopTask, worldPurgeTask } from './retention.js';
+import {
+  createRetentionSweepTask,
+  RETENTION_SWEEP_CRON,
+  resolveRetentionPolicy,
+  worldRetentionSweepTask,
+} from './retention-sweep.js';
+import {
+  createRunLeases,
+  graphileSchemaIdentifier,
+  isMissingTable,
+  type LeftJob,
+} from './run-lease.js';
+import {
+  connectionLossOf,
+  isUncommittedConnectionLoss,
+  retryOnConnectionLoss,
+} from './transport-errors.js';
+import { connectionErrorCode } from './util.js';
 
 /**
  * Serialize Graphile Worker log metadata. `JSON.stringify` alone renders an
@@ -185,8 +212,10 @@ const MAX_GRAPHILE_JOB_ATTEMPTS =
 export const MAX_COALESCED_RERUNS = 32;
 /**
  * How often a process with a runner recovers orphaned run leases (see
- * `RunLeases.recoverOrphans`). An owner can stop being able to run only
- * after the stale-lock sweep released it, so this need not be frequent.
+ * `RunLeases.recoverOrphans`), and removes the per-run Graphile queues that
+ * earlier versions left (see `legacy-job-queues.ts`). An owner can stop
+ * being able to run only after the stale-lock sweep released it, so this
+ * need not be frequent.
  */
 const ORPHANED_LEASE_INTERVAL_MS = 60_000;
 /**
@@ -236,10 +265,11 @@ type HttpExecutionResult =
 type RunnerStart = { controller: AbortController; promise: Promise<void> };
 type LoopbackTarget = { hosts: string[]; port: number };
 
-/** A hook resume's timing, carried from a coalesced wake to the re-run. */
+/** A coalesced hook wake's resume timing and event, for the re-run. */
 interface CoalescedResume {
   hookResumeTiming: unknown;
   traceCarrier?: unknown;
+  wakeEventId?: unknown;
 }
 
 /** Whether a queue message is a step's execution message. */
@@ -260,7 +290,21 @@ function executorInput(message: unknown) {
 /**
  * Process workflow and step jobs, with optional run-scoped execution queues for invoke().
  */
-export type PostgresQueue = Queue & {
+export type PostgresQueue = Omit<Queue, 'queue'> & {
+  queue(
+    queueName: ValidQueueName,
+    message: QueuePayload,
+    opts?: QueueOptions & {
+      /**
+       * The Graphile `jobKey`, in place of the idempotency key or the
+       * message id. It is carried on the message for the jobs that continue
+       * it (see `MessageData.jobKey`), but unlike `idempotencyKey` the
+       * delivery is not deduplicated as a completed message. Startup
+       * recovery keys its job by run with it.
+       */
+      jobKey?: string;
+    }
+  ): ReturnType<Queue['queue']>;
   start(): Promise<void>;
   close(): Promise<void>;
   /** Deliver a queue prefix's messages to `handler` in this process (see `Queue.registerHandler`). */
@@ -270,6 +314,13 @@ export type PostgresQueue = Queue & {
   ): void;
   /** Deliver a queue prefix's messages over HTTP to `path` on the app (see `Queue.registerRoute`). */
   registerRoute(prefix: QueuePrefix, path: string): void;
+  /**
+   * The runs with an orchestrator job that a worker holds locked: a delivery
+   * running here or in a live peer, or cut off by a process that died.
+   * Startup recovery lists them even when they look parked (see
+   * `createRecoverableRunsList`). `undefined` when the jobs cannot be read.
+   */
+  lockedOrchestratorRunIds(): Promise<string[] | undefined>;
 };
 
 export function createQueue(
@@ -285,6 +336,9 @@ export function createQueue(
     maxDeferredPerLease?: number;
   }
 ): PostgresQueue {
+  // Resolved here, so that a malformed retention setting fails `createWorld`
+  // rather than the first sweep.
+  const retentionPolicy = resolveRetentionPolicy(config);
   const port = process.env.PORT ? Number(process.env.PORT) : undefined;
   // Only for its queue handler. 'read' so a Postgres app never creates a
   // queue auth key file or a `.workflow-data` directory: this World declares
@@ -379,6 +433,9 @@ export function createQueue(
     config.jobLockStaleSeconds,
     internal?.defaultJobLockStaleSeconds
   );
+  const legacyJobQueues = createLegacyJobQueues(pool, {
+    jobPrefix: resolveJobPrefix({ jobPrefix: config.jobPrefix }),
+  });
   const runLeases = createRunLeases(
     pool,
     internal?.maxDeferredPerLease !== undefined
@@ -416,6 +473,30 @@ export function createQueue(
    * deployment switches `enableInvoke`.
    */
   const executorTask = () => `${getJobQueueName()}_executor`;
+  /**
+   * The query that adds an executor wake for a run: a job on the executor
+   * task whose delivery reads the run's invocation mailbox. No job_key:
+   * every invoke (including a completed request's retry) gets a wake.
+   */
+  const addExecutorWake = (
+    queueId: string,
+    runId: string
+  ): [text: string, values: unknown[]] => [
+    `SELECT ${graphileSchemaIdentifier()}.add_job(identifier => $1, payload => $2::json,
+          max_attempts => $3)`,
+    [
+      executorTask(),
+      JSON.stringify(
+        MessageData.encode({
+          id: queueId,
+          data: transport.serialize({ runId }) as Buffer,
+          messageId: MessageId.parse(`msg_${generateMessageId()}`),
+          attempt: 1,
+        })
+      ),
+      MAX_GRAPHILE_JOB_ATTEMPTS,
+    ],
+  ];
 
   const createQueueHandler: Queue['createQueueHandler'] = (
     prefix,
@@ -483,7 +564,7 @@ export function createQueue(
           // rather than trusting a boolean header. It is an admission check,
           // NOT a fence on later journal writes.
           const { rows } = await pool.query(
-            `SELECT jobs.id FROM graphile_worker.jobs AS jobs
+            `SELECT jobs.id FROM ${graphileSchemaIdentifier()}.jobs AS jobs
          JOIN workflow.workflow_run_delivery_leases AS leases
            ON leases.owner_job_id = jobs.id AND leases.run_id = $3
          WHERE jobs.id = $1 AND jobs.task_identifier = $2
@@ -538,6 +619,22 @@ export function createQueue(
                 pending.id,
                 outcome
               );
+            },
+            async () => {
+              // Intake has stopped. An invocation still in the mailbox was
+              // not delivered, and this delivery may be the only wake it
+              // had: the wakes of invocations submitted while the run's
+              // lease was held collapse into one (see `run-lease.ts`). Leave
+              // a wake for it. One submitted during this delivery has a wake
+              // of its own, and a second one costs a delivery that finds
+              // nothing to do.
+              if ((await invocations.pending(input.runId)).length === 0) return;
+              await pool.query(
+                ...addExecutorWake(
+                  parseQueueName(metadata.queueName).id,
+                  input.runId
+                )
+              );
             }
           );
         }
@@ -559,6 +656,273 @@ export function createQueue(
   let runnerStart: RunnerStart | null = null;
   let closing = false;
   let startPromise: Promise<void> | null = null;
+  /** Aborted by `close()`: stops retries that would outlive the queue. */
+  const closeController = new AbortController();
+
+  /**
+   * How long a delivery retries its run lease's release while the database
+   * connection is lost: the stale window, after which the stale-lock sweep may
+   * have released the job for redelivery anyway (its lock renewals fail
+   * through the same outage).
+   */
+  const leaseReleaseRetryMs =
+    (leasePolicy.staleSeconds || DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS) * 1000;
+
+  /**
+   * Check for a coalesced wake on the delivery's run lease, retrying only when
+   * the database error proves the statement was never sent to the server
+   * (connecting failed, `isUncommittedConnectionLoss`).
+   *
+   * `takeWake` clears the wake in the statement that returns it, so an
+   * ambiguous disconnect on an open connection (`Connection terminated
+   * unexpectedly`, `ECONNRESET`, `EHOSTUNREACH`, `57P01`) is not retried: the error falls through to
+   * `finally` (which releases the lease once the database is back) and fails
+   * the job so Graphile Worker redelivers it, covering any wake that may have
+   * been cleared.
+   */
+  async function takeRunLeaseWake(
+    runId: string,
+    jobId: string,
+    workerId: string | undefined,
+    signal: AbortSignal | undefined
+  ): Promise<LeftJob | undefined> {
+    let warned = false;
+    return await retryOnConnectionLoss(
+      () => runLeases.takeWake(runId, jobId, workerId),
+      {
+        forMs: leaseReleaseRetryMs,
+        signal,
+        shouldRetry: isUncommittedConnectionLoss,
+        onRetry(error) {
+          if (warned || process.env.WORKFLOW_JSON_MODE === '1') return;
+          warned = true;
+          console.warn(
+            `[world-postgres] Could not reach the database while checking run ${runId}'s delivery lease for a wake (job ${jobId}); retrying: ${connectionErrorCode(error)}`
+          );
+        },
+      }
+    );
+  }
+
+  /**
+   * Release a delivery's run lease, retrying while the database connection
+   * is lost (a failover, a restart, a server moving to another host).
+   *
+   * Without the retry, a delivery whose release fails leaves its job failed;
+   * if Graphile Worker then could not record that failure either, it would
+   * give up the worker and leave the job locked, and every message for the
+   * run would wait on the lease until the stale-lock sweep.
+   *
+   * Repeating a release is safe: it deletes only the row this job owns while
+   * this worker still holds the job's lock (`workerId`), and re-adds what was
+   * left on it in the same transaction. A retry after a commit whose reply
+   * was lost — or after the job was swept and redelivered to another worker
+   * under the same job id — deletes nothing and adds nothing twice. The
+   * delivery's lock is still renewed while it retries. It stops retrying when
+   * Graphile Worker aborts the job (a shutdown).
+   */
+  async function releaseRunLease(
+    runId: string,
+    jobId: string,
+    workerId: string | undefined,
+    signal: AbortSignal | undefined
+  ) {
+    let warned = false;
+    await retryOnConnectionLoss(
+      () => runLeases.release(runId, jobId, workerId),
+      {
+        forMs: leaseReleaseRetryMs,
+        signal,
+        onRetry(error) {
+          if (warned || process.env.WORKFLOW_JSON_MODE === '1') return;
+          warned = true;
+          console.warn(
+            `[world-postgres] Lost the database connection while releasing run ${runId}'s delivery lease (job ${jobId}); retrying: ${connectionErrorCode(error)}`
+          );
+        },
+      }
+    );
+  }
+
+  /** Unlocks of lost workers' jobs still in progress, awaited by `close()`. */
+  const lostWorkerUnlocks = new Set<Promise<void>>();
+
+  /**
+   * Whether a `worker:fatalError` from `completeJob` or `failJob` is a
+   * transient database failure (lost connection, or serialization/deadlock
+   * contention that outlasted Graphile Worker's 100 retries). Permanent
+   * statement errors (e.g. invalid UTF-8 `22021` in a job's error message)
+   * are not unlocked immediately, or a single poisoned job would kill every
+   * remaining worker in a tight loop.
+   */
+  function isTransientWorkerFatalError(error: unknown): boolean {
+    if (connectionLossOf(error)) return true;
+    const code =
+      typeof error === 'object' && error !== null
+        ? (error as { code?: unknown }).code
+        : undefined;
+    return code === '40001' || code === '40P01';
+  }
+
+  /**
+   * Unlock the job of a worker that Graphile Worker gave up on after a
+   * transient database error.
+   *
+   * Graphile Worker 0.16 gives up a worker when it cannot record the outcome
+   * of the job the worker ran (`completeJob` or `failJob` failed with an
+   * error it does not retry, such as a lost connection). It leaves the job
+   * locked by that worker until it resets locks older than 4 hours. If the
+   * job owns a run's delivery lease, the lease looks live all that time, and
+   * every message for the run is left on it.
+   *
+   * The worker has exited and its task has returned, so nothing runs the
+   * job any more. Unlocking it by the worker's own id leaves any other
+   * worker's job alone, as well as a job whose release did commit before the
+   * error. The job is then claimed again within a poll interval: it takes
+   * its lease back and runs for what was left on it. Retried while the
+   * connection is lost, until `close()`.
+   */
+  function unlockLostWorker(worker: Worker, fatalError: unknown) {
+    if (closeController.signal.aborted) return;
+    const jobId = worker.getActiveJob()?.id;
+    if (!isTransientWorkerFatalError(fatalError)) {
+      if (process.env.WORKFLOW_JSON_MODE !== '1') {
+        console.warn(
+          `[world-postgres] Graphile Worker gave up worker ${worker.workerId} after failing to release job ${jobId ?? '(unknown)'} with a non-transient error (${connectionErrorCode(fatalError)}); leaving the job to the stale-lock sweep or Graphile Worker's 4 hour reset`
+        );
+      }
+      return;
+    }
+    if (process.env.WORKFLOW_JSON_MODE !== '1') {
+      console.warn(
+        `[world-postgres] Graphile Worker gave up worker ${worker.workerId} after failing to release job ${jobId ?? '(unknown)'}; unlocking the worker's job for redelivery`
+      );
+    }
+    const unlockQuery = `SELECT ${graphileSchemaIdentifier()}.force_unlock_workers($1::text[])`;
+    const unlock = retryOnConnectionLoss(
+      () => pool.query(unlockQuery, [[worker.workerId]]),
+      {
+        forMs: Number.POSITIVE_INFINITY,
+        signal: closeController.signal,
+        unref: true,
+      }
+    )
+      .then(() => {})
+      .catch((error: unknown) => {
+        if (
+          closeController.signal.aborted ||
+          process.env.WORKFLOW_JSON_MODE === '1'
+        ) {
+          return;
+        }
+        console.warn(
+          `[world-postgres] Could not unlock the job of lost Graphile worker ${worker.workerId}; the stale-lock sweep or Graphile Worker's 4 hour reset releases it later: ${connectionErrorCode(error)}`
+        );
+      })
+      .finally(() => {
+        lostWorkerUnlocks.delete(unlock);
+      });
+    lostWorkerUnlocks.add(unlock);
+  }
+
+  /**
+   * Aborted when the worker pool starts shutting down (`close()`, or Graphile
+   * Worker's own signal handling), whose graceful shutdown waits for the
+   * workers held at {@link claimGate}.
+   */
+  const claimUnlockController = new AbortController();
+  /** Workers whose claim lost its connection, for the next unlock batch. */
+  const failedClaimWorkerIds = new Set<string>();
+  /** The latest unlock batch of failed claims, until it settles. */
+  let failedClaimUnlock: Promise<void> | undefined;
+
+  /**
+   * Unlock the job a worker's claim may have locked when the claim lost its
+   * connection.
+   *
+   * Graphile Worker 0.16 claims a job with one autocommit statement
+   * (`getJob`). When the connection drops after that statement commits but
+   * before its reply arrives, the worker only sees the lost connection: it
+   * goes back to polling, and the job stays locked under its id until
+   * Graphile Worker resets locks older than 4 hours. The job has not been
+   * delivered, so it owns no run lease, and the default stale-lock sweep
+   * does not release it either.
+   *
+   * A worker holds no job while it claims, so every job still locked under
+   * its id after a failed claim is one it will never run, and unlocking them
+   * by its id is safe as long as it does not claim again first. Each worker
+   * reads Graphile Worker's `forbiddenFlags` before every claim, which
+   * {@link claimGate} holds until the unlock has landed. Failed claims of
+   * several workers (every polling worker in an outage) share one unlock.
+   * Retried while the connection is lost, until the pool shuts down.
+   *
+   * A claim that failed to open its connection (a refused connection, a
+   * server starting up, a pool checkout timeout) never reached the server
+   * and locked nothing, so it neither unlocks nor holds the next claims.
+   */
+  function unlockFailedClaim(worker: Worker, error: unknown) {
+    if (
+      claimUnlockController.signal.aborted ||
+      !connectionLossOf(error) ||
+      isUncommittedConnectionLoss(error)
+    ) {
+      // Any other error rolled the claim back, or the claim was never sent.
+      return;
+    }
+    const batchPending = failedClaimWorkerIds.size > 0;
+    failedClaimWorkerIds.add(worker.workerId);
+    if (batchPending) return;
+    const unlock = (failedClaimUnlock ?? Promise.resolve()).then(async () => {
+      const workerIds = [...failedClaimWorkerIds];
+      failedClaimWorkerIds.clear();
+      if (claimUnlockController.signal.aborted) return;
+      if (process.env.WORKFLOW_JSON_MODE !== '1') {
+        console.warn(
+          `[world-postgres] Lost the database connection while Graphile worker(s) ${workerIds.join(', ')} claimed a job; unlocking any job the claim locked`
+        );
+      }
+      const unlockQuery = `SELECT ${graphileSchemaIdentifier()}.force_unlock_workers($1::text[])`;
+      try {
+        await retryOnConnectionLoss(
+          () => pool.query(unlockQuery, [workerIds]),
+          {
+            forMs: Number.POSITIVE_INFINITY,
+            signal: claimUnlockController.signal,
+            unref: true,
+          }
+        );
+      } catch (unlockError) {
+        if (
+          claimUnlockController.signal.aborted ||
+          process.env.WORKFLOW_JSON_MODE === '1'
+        ) {
+          return;
+        }
+        console.warn(
+          `[world-postgres] Could not unlock the jobs claimed by Graphile worker(s) ${workerIds.join(', ')}; the stale-lock sweep or Graphile Worker's 4 hour reset releases them later: ${connectionErrorCode(unlockError)}`
+        );
+      }
+    });
+    failedClaimUnlock = unlock;
+    void unlock.finally(() => {
+      if (failedClaimUnlock === unlock) failedClaimUnlock = undefined;
+    });
+  }
+
+  /**
+   * Graphile Worker's `forbiddenFlags`, read by each worker before every
+   * claim: holds the claim until the unlock of failed claims has settled
+   * (see {@link unlockFailedClaim}). Skips no flags.
+   *
+   * A worker released by a shutdown while held here still claims once more
+   * when the hold ends, as a worker caught in the middle of a claim does:
+   * Graphile Worker 0.16 does not check whether the worker is still active
+   * between this hook and the claim. Failing the hook instead would make
+   * Graphile Worker report every held worker as exited with an error.
+   */
+  function claimGate(): null | Promise<null> {
+    return failedClaimUnlock?.then(() => null) ?? null;
+  }
 
   function markMessageCompleted(idempotencyKey: string) {
     completedMessages.delete(idempotencyKey);
@@ -582,6 +946,7 @@ export function createQueue(
     headers,
     delaySeconds,
     jobKey,
+    messageJobKey,
     executorRunId,
     attemptOffset,
     deliveryOffset,
@@ -603,6 +968,8 @@ export function createQueue(
     headers?: Record<string, string>;
     delaySeconds?: number;
     jobKey?: string;
+    /** Stored on the message as `MessageData.jobKey`. */
+    messageJobKey?: string;
     /** Run the job on the invoke executor task. */
     executorRunId?: string;
     attemptOffset?: number;
@@ -622,7 +989,7 @@ export function createQueue(
      * The run lease this job continues, as a handoff: the job is added and
      * handed the lease in one transaction (see `RunLeases.handoff`).
      */
-    handoffLease?: { runId: string; jobId: string };
+    handoffLease?: { runId: string; jobId: string; workerId?: string };
     /** Another deployment's task ({@link deploymentTask}); default this World's. */
     task?: string;
   }): Promise<{ handedOff: boolean }> {
@@ -649,6 +1016,7 @@ export function createQueue(
       messageId,
       ...(createdAt ? { createdAt } : {}),
       idempotencyKey,
+      ...(messageJobKey ? { jobKey: messageJobKey } : {}),
       headers,
     });
     if (handoffLease) {
@@ -663,7 +1031,8 @@ export function createQueue(
           maxAttempts,
           priority,
           runAt,
-        }
+        },
+        handoffLease.workerId
       );
       return { handedOff };
     }
@@ -696,6 +1065,7 @@ export function createQueue(
       deliveryOffset: deliveryCount - 1,
       maxAttempts: remainingAttempts,
       idempotencyKey: message.idempotencyKey,
+      messageJobKey: message.jobKey,
       headers: message.headers,
       // A distinct key avoids replacing the legacy job that is still locked.
       jobKey: `${executorTask()}:transfer:${message.messageId}`,
@@ -1038,7 +1408,9 @@ export function createQueue(
           });
           await workerUtils.migrate();
           await migratePgBossJobs(workerUtils);
-          await startRunnerWhenExecutorIsReady();
+          if (!config.skipWorkers) {
+            await startRunnerWhenExecutorIsReady();
+          }
         } catch (err) {
           startPromise = null;
           throw err;
@@ -1046,7 +1418,7 @@ export function createQueue(
       })();
     }
     await startPromise;
-    if (!closing && !runner && !runnerStart) {
+    if (!closing && !config.skipWorkers && !runner && !runnerStart) {
       await startRunnerWhenExecutorIsReady();
     }
   }
@@ -1076,6 +1448,10 @@ export function createQueue(
    *   immediate replay of a delayed retry, and keeping the first job's
    *   `run_at` keeps that backoff.
    */
+  /** The Graphile key of a job that continues `message`'s own job. */
+  const followUpJobKey = (message: MessageData) =>
+    message.jobKey ?? message.idempotencyKey ?? message.messageId;
+
   const jobKeyModeFor = (
     message: unknown,
     idempotencyKey: string | undefined
@@ -1085,7 +1461,7 @@ export function createQueue(
       ? 'unsafe_dedupe'
       : 'preserve_run_at';
 
-  const queue: Queue['queue'] = async (queue, message, opts) => {
+  const queue: PostgresQueue['queue'] = async (queue, message, opts) => {
     await start();
     const { prefix, id: queueId } = parseQueueName(queue);
     const body = transport.serialize(message) as Buffer;
@@ -1111,7 +1487,8 @@ export function createQueue(
       idempotencyKey: opts?.idempotencyKey,
       headers: opts?.headers,
       delaySeconds: opts?.delaySeconds,
-      jobKey: opts?.idempotencyKey ?? messageId,
+      jobKey: opts?.jobKey ?? opts?.idempotencyKey ?? messageId,
+      messageJobKey: opts?.jobKey,
       jobKeyMode: jobKeyModeFor(message, opts?.idempotencyKey),
       ...(input ? { executorRunId: input.runId } : {}),
     });
@@ -1130,19 +1507,8 @@ export function createQueue(
       payload,
       options,
       async (client, _id, run) => {
-        const wake = MessageData.encode({
-          id: run.workflowName,
-          data: transport.serialize({ runId }) as Buffer,
-          messageId: MessageId.parse(`msg_${generateMessageId()}`),
-          attempt: 1,
-        });
-        // The mailbox insertion and wake share this transaction. No job_key:
-        // every invoke (including a completed request's retry) gets a wake.
-        await client.query(
-          `SELECT graphile_worker.add_job(identifier => $1, payload => $2::json,
-          max_attempts => $3)`,
-          [executorTask(), JSON.stringify(wake), MAX_GRAPHILE_JOB_ATTEMPTS]
-        );
+        // The mailbox insertion and wake share this transaction.
+        await client.query(...addExecutorWake(run.workflowName, runId));
       }
     );
   };
@@ -1186,13 +1552,15 @@ export function createQueue(
    * `hookResumeTiming` of the message it handles, and the re-run is what
    * consumes the absorbed resume, so without this the measurement would be
    * lost. Its own timing is dropped either way: the first run consumed it,
-   * and a re-run must not report that resume again.
+   * and a re-run must not report that resume again. The same goes for its
+   * `wakeEventId`, which the first run consumed.
    */
   function rerunBody(body: unknown, resume: CoalescedResume | undefined) {
-    const { hookResumeTiming: _consumed, ...rest } = body as Record<
-      string,
-      unknown
-    >;
+    const {
+      hookResumeTiming: _consumed,
+      wakeEventId: _consumedWake,
+      ...rest
+    } = body as Record<string, unknown>;
     return transport.serialize(
       resume
         ? {
@@ -1200,6 +1568,9 @@ export function createQueue(
             hookResumeTiming: resume.hookResumeTiming,
             ...(resume.traceCarrier !== undefined && {
               traceCarrier: resume.traceCarrier,
+            }),
+            ...(resume.wakeEventId !== undefined && {
+              wakeEventId: resume.wakeEventId,
             }),
           }
         : rest
@@ -1217,12 +1588,16 @@ export function createQueue(
       return undefined;
     }
     if (typeof body !== 'object' || body === null) return undefined;
-    const { hookResumeTiming, traceCarrier } = body as Record<string, unknown>;
+    const { hookResumeTiming, traceCarrier, wakeEventId } = body as Record<
+      string,
+      unknown
+    >;
     return hookResumeTiming === undefined
       ? undefined
       : {
           hookResumeTiming,
           ...(traceCarrier !== undefined && { traceCarrier }),
+          ...(wakeEventId !== undefined && { wakeEventId }),
         };
   }
 
@@ -1334,6 +1709,7 @@ export function createQueue(
               attemptOffset: attempt - 1,
               deliveryOffset: deliveryCount - 1,
               idempotencyKey: messageData.idempotencyKey,
+              messageJobKey: messageData.jobKey,
               headers: messageData.headers,
               jobKey: `${getJobQueueName()}:stamped:${messageData.messageId}`,
             });
@@ -1345,6 +1721,7 @@ export function createQueue(
         ? graphileHelpers.data.job
         : undefined;
       const ownJobId = job?.id;
+      const ownWorkerId = job?.locked_by ?? undefined;
       /**
        * The run whose delivery lease this delivery takes (`run-lease.ts`): a
        * spec 9 orchestrator delivery's, or an invoke executor delivery's.
@@ -1385,7 +1762,7 @@ export function createQueue(
                 attemptOffset: attempt - 1,
                 deliveryOffset: deliveryCount - 1,
               }),
-              jobKey: messageData.idempotencyKey ?? messageData.messageId,
+              jobKey: followUpJobKey(messageData),
               maxAttempts: remainingAttempts,
               ...(orchestration ? { executor: true } : {}),
             },
@@ -1422,6 +1799,7 @@ export function createQueue(
               attemptOffset: attempt - 1,
               deliveryOffset: deliveryCount - 1,
               idempotencyKey: messageData.idempotencyKey,
+              messageJobKey: messageData.jobKey,
               headers: messageData.headers,
               delaySeconds: Number.isFinite(createdAtMs)
                 ? Math.min(
@@ -1429,7 +1807,7 @@ export function createQueue(
                     Math.max(1, Math.round((Date.now() - createdAtMs) / 2000))
                   )
                 : 5,
-              jobKey: messageData.idempotencyKey ?? messageData.messageId,
+              jobKey: followUpJobKey(messageData),
               maxAttempts: remainingAttempts,
               ...(orchestration ? { executorRunId: orchestration.runId } : {}),
             });
@@ -1442,7 +1820,14 @@ export function createQueue(
           return await deliverLeased();
         } finally {
           if (leased && !handedOff && leaseRunId && ownJobId) {
-            await runLeases.release(leaseRunId, ownJobId);
+            await releaseRunLease(
+              leaseRunId,
+              ownJobId,
+              ownWorkerId,
+              graphileHelpers.success
+                ? graphileHelpers.data.abortSignal
+                : undefined
+            );
           }
         }
 
@@ -1480,13 +1865,51 @@ export function createQueue(
             ) {
               break;
             }
-            const wake = await runLeases.takeWake(leaseRunId, ownJobId);
+            const wake = await takeRunLeaseWake(
+              leaseRunId,
+              ownJobId,
+              ownWorkerId,
+              graphileHelpers.success
+                ? graphileHelpers.data.abortSignal
+                : undefined
+            );
             if (wake === undefined) break;
             deliveryBody = rerunBody(body, await resumeOf(wake));
             rerun++;
           }
 
           if (result.type === 'completed') {
+            // The run has consumed the wakes it had, and a wake stored while
+            // this delivery ran queued its own job or was left on the run's
+            // lease (re-added when the lease is released, or by orphan
+            // recovery), so startup recovery may treat the run as parked
+            // again (see `createRecoverableRunsList`). A step delivery or
+            // wait-timer hop is not an orchestrator delivery and leaves the
+            // flag set, and neither is a message on another queue prefix (a
+            // queue consumer of its own), whatever `runId` it carries.
+            // Cleared before the lease is released. Best effort: a flag left
+            // set costs the run one replay at the next start(), which is no
+            // reason to fail a delivery that completed.
+            const completedRunId =
+              prefix === queue ? orchestratorRunIdOf(body) : undefined;
+            if (completedRunId) {
+              await pool
+                .query(
+                  `UPDATE workflow.workflow_runs
+                   SET wake_pending = false
+                   WHERE id = $1 AND wake_pending IS TRUE`,
+                  [completedRunId]
+                )
+                .catch((error: { code?: unknown }) => {
+                  // No runs table (the queue used on its own) or no
+                  // migration 0032: nothing to clear.
+                  if (error?.code === '42P01' || error?.code === '42703')
+                    return;
+                  console.warn(
+                    `[world-postgres] Could not clear wake_pending for run ${completedRunId}: ${error}`
+                  );
+                });
+            }
             return 'completed';
           }
 
@@ -1541,16 +1964,23 @@ export function createQueue(
                   : messageData.attemptOffset,
               deliveryOffset: currentDeliveryCount,
               idempotencyKey: messageData.idempotencyKey,
+              messageJobKey: messageData.jobKey,
               headers: messageData.headers,
               delaySeconds: result.timeoutSeconds,
               ...(handoff ? { priority: HANDOFF_JOB_PRIORITY } : {}),
-              jobKey: messageData.idempotencyKey ?? messageData.messageId,
+              jobKey: followUpJobKey(messageData),
               ...(orchestration ? { executorRunId: orchestration.runId } : {}),
               // A handoff's continuation takes the run's lease over, with the
               // wakes left on it, so the run's other deliveries keep waiting
               // for it rather than starting between the two.
               ...(handoff && leased && leaseRunId && ownJobId
-                ? { handoffLease: { runId: leaseRunId, jobId: ownJobId } }
+                ? {
+                    handoffLease: {
+                      runId: leaseRunId,
+                      jobId: ownJobId,
+                      workerId: ownWorkerId,
+                    },
+                  }
                 : {}),
             });
             handedOff = next.handedOff;
@@ -1620,9 +2050,44 @@ export function createQueue(
       taskList[executorTask()] = jobLeases.wrap(
         createTaskHandler(workflowPrefix, true)
       );
+    // The backstop of a zero-retention run's purge, which its terminal
+    // transaction adds (see `purgeTask`). Not a delivery: no run lease.
+    // Shared by every deployment (see `worldPurgeTask`).
+    taskList[worldPurgeTask(config)] = createPurgeBackstopTask(
+      createClient(pool)
+    );
+    // The retention sweep, on Graphile Worker's cron: one job per tick across
+    // every runner sharing the database, claimed by any process of this app
+    // that has retention set. Off unless it is.
+    const retentionSweepTask = worldRetentionSweepTask(config);
+    if (retentionPolicy) {
+      taskList[retentionSweepTask] = createRetentionSweepTask(
+        createClient(pool),
+        retentionPolicy,
+        resolveJobPrefix({ jobPrefix: config.jobPrefix })
+      );
+    }
 
+    const events: WorkerEvents = new EventEmitter();
+    events.on('worker:fatalError', ({ worker, error }) =>
+      unlockLostWorker(worker, error)
+    );
+    events.on('worker:getJob:error', ({ worker, error }) =>
+      unlockFailedClaim(worker, error)
+    );
+    // A graceful shutdown waits for every worker, including those held at the
+    // claim gate. With Graphile Worker's own signal handling (no
+    // `applicationManagedShutdown`), SIGTERM starts one without `close()`, so
+    // releasing the hold only in `close()` would leave that shutdown waiting
+    // for the database. A forceful shutdown does not wait for its workers,
+    // but stops the retries all the same.
+    const stopClaimUnlock = () => claimUnlockController.abort();
+    events.on('pool:gracefulShutdown', stopClaimUnlock);
+    events.on('pool:forcefulShutdown', stopClaimUnlock);
     runner = await run({
       pgPool: pool,
+      events,
+      forbiddenFlags: claimGate,
       // Default of 50 is high enough to avoid worker-pool exhaustion in
       // workflows that use parent→child polling patterns (e.g. awaiting a
       // child workflow via `childRun.returnValue` inside the parent).
@@ -1639,6 +2104,24 @@ export function createQueue(
       }),
       pollInterval: config.pollInterval ?? 500, // per worker; LISTEN/NOTIFY only wakes idle workers early
       taskList,
+      ...(retentionPolicy && {
+        parsedCronItems: parseCronItems([
+          {
+            task: retentionSweepTask,
+            match: RETENTION_SWEEP_CRON,
+            // Scopes the tick, which `_private_known_crontabs` records once
+            // for every runner sharing the database.
+            identifier: retentionSweepTask,
+            options: {
+              // A missed tick is not made up: the next sweep takes whatever
+              // is due by then.
+              backfillPeriod: 0,
+              // Failing again would only overlap the next tick's sweep.
+              maxAttempts: 1,
+            },
+          },
+        ]),
+      }),
     });
     // Graphile Worker only resets locks older than 4 hours. Release this
     // World's jobs (including spec 9 orchestrator and invoke executor jobs)
@@ -1654,10 +2137,12 @@ export function createQueue(
   let orphanTimer: ReturnType<typeof setTimeout> | undefined;
   let recoveringOrphans: Promise<void> | undefined;
   let orphanRecoveryFailing = false;
+  let legacyQueueReclaimFailing = false;
 
   /**
    * Periodically recover the run leases whose owner can no longer run (see
-   * `RunLeases.recoverOrphans`), with jitter so the processes sharing the
+   * `RunLeases.recoverOrphans`), and remove the per-run Graphile queues
+   * earlier versions left, with jitter so the processes sharing the
    * database spread their checks. Every process with a runner recovers
    * every deployment's leases: a pinned deployment whose workers scaled to
    * zero runs no process of its own to recover them.
@@ -1667,10 +2152,12 @@ export function createQueue(
     orphanTimer = setTimeout(
       () => {
         orphanTimer = undefined;
-        recoveringOrphans = recoverOrphanedLeases().finally(() => {
-          recoveringOrphans = undefined;
-          scheduleOrphanRecovery();
-        });
+        recoveringOrphans = recoverOrphanedLeases()
+          .then(reclaimLegacyJobQueues)
+          .finally(() => {
+            recoveringOrphans = undefined;
+            scheduleOrphanRecovery();
+          });
       },
       orphanedLeaseIntervalMs * (0.8 + 0.4 * Math.random())
     );
@@ -1703,7 +2190,75 @@ export function createQueue(
     }
   }
 
+  /**
+   * Remove the per-run Graphile queues earlier versions left behind (see
+   * `legacy-job-queues.ts`). Every process with a runner does, for every
+   * deployment sharing this World's job prefix and for none other, as for
+   * orphaned leases.
+   */
+  async function reclaimLegacyJobQueues() {
+    try {
+      const reclaimed = await legacyJobQueues.reclaim(() => closing);
+      legacyQueueReclaimFailing = false;
+      if (process.env.WORKFLOW_JSON_MODE === '1') return;
+      if (reclaimed.queues > 0) {
+        console.warn(
+          `[world-postgres] Removed ${reclaimed.queues} empty per-run Graphile job queue(s) left by an earlier version`
+        );
+      }
+      if (reclaimed.jobs > 0) {
+        console.warn(
+          `[world-postgres] Moved ${reclaimed.jobs} Graphile job(s) whose named queue no longer exists out of it, so that they run`
+        );
+      }
+    } catch (error) {
+      if (
+        !legacyQueueReclaimFailing &&
+        process.env.WORKFLOW_JSON_MODE !== '1'
+      ) {
+        console.warn(
+          '[world-postgres] Failed to remove per-run Graphile job queues left by an earlier version; retrying:',
+          error
+        );
+      }
+      legacyQueueReclaimFailing = true;
+    }
+  }
+
+  async function lockedOrchestratorRunIds(): Promise<string[] | undefined> {
+    const graphileSchema = graphileSchemaIdentifier();
+    try {
+      // Only the jobs being delivered: a few per worker, whatever the
+      // backlog.
+      const { rows } = await pool.query<{ payload: unknown }>(
+        `SELECT payload FROM ${graphileSchema}._private_jobs
+         WHERE locked_at IS NOT NULL`
+      );
+      const runIds = new Set<string>();
+      for (const { payload } of rows) {
+        const message = MessageData.safeParse(payload);
+        // Another queue consumer's job, whatever `runId` it carries.
+        if (
+          !message.success ||
+          (message.data.prefix ?? ownPrefix()) !== ownPrefix()
+        )
+          continue;
+        const runId = orchestratorRunIdOf(
+          await deserializeMessageBody(message.data.data).catch(() => undefined)
+        );
+        if (runId) runIds.add(runId);
+      }
+      return [...runIds];
+    } catch (error) {
+      console.warn(
+        `[world-postgres] Could not read locked jobs; startup recovery re-enqueues every active run: ${error}`
+      );
+      return undefined;
+    }
+  }
+
   return {
+    lockedOrchestratorRunIds,
     // The runtime does not check the flow route until messages are delivered
     // in-process and the route is denied
     // (https://github.com/vercel/workflow/issues/5258). Meanwhile the database
@@ -1731,6 +2286,10 @@ export function createQueue(
       }
       await startPromise?.catch(() => {});
       const activeRunner = runner;
+      // Releases the workers held at the claim gate once no unlock query is
+      // in flight, so the runner can stop during an outage.
+      claimUnlockController.abort();
+      await failedClaimUnlock;
       if (activeRunner) {
         try {
           await activeRunner.stop();
@@ -1748,6 +2307,8 @@ export function createQueue(
       // After the runner, whose active deliveries keep renewing while it
       // drains them.
       await jobLeases.stop();
+      closeController.abort();
+      await Promise.all(lostWorkerUnlocks);
       clearTimeout(orphanTimer);
       orphanTimer = undefined;
       await recoveringOrphans;

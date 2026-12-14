@@ -29,7 +29,7 @@ function isHook(data: unknown): data is Hook {
  * Info about the currently selected span
  */
 export type SpanSelectionInfo = {
-  resource: 'run' | 'step' | 'hook' | 'sleep';
+  resource: 'run' | 'step' | 'hook' | 'sleep' | 'rate' | 'lock';
   resourceId: string;
   runId?: string;
 };
@@ -204,7 +204,7 @@ export function EntityDetailPanel({
   const handleWakeUp = async () => {
     if (stoppingSleep || !resourceId) return;
     if (!onWakeUpSleep) {
-      toast.error('Unable to wake up sleep', {
+      toast.error('Failed to wake up run', {
         description: 'No wake-up handler provided.',
       });
       return;
@@ -226,8 +226,7 @@ export function EntityDetailPanel({
     } catch (err) {
       console.error('Failed to wake up run:', err);
       toast.error('Failed to wake up run', {
-        description:
-          err instanceof Error ? err.message : 'An unknown error occurred',
+        description: err instanceof Error ? err.message : 'Try again.',
       });
     } finally {
       setStoppingSleep(false);
@@ -238,15 +237,15 @@ export function EntityDetailPanel({
     async (payload: unknown) => {
       if (resolvingHook) return;
       if (!onResolveHook) {
-        toast.error('Unable to resolve hook', {
+        toast.error('Failed to resolve hook', {
           description: 'No resolve handler provided.',
         });
         return;
       }
       if (!hookToken) {
-        toast.error('Unable to resolve hook', {
+        toast.error('Failed to resolve hook', {
           description:
-            'Missing hook token. Try refreshing the run data and retry.',
+            'The hook token is missing. Reload the page, then try again.',
         });
         return;
       }
@@ -267,8 +266,7 @@ export function EntityDetailPanel({
       } catch (err) {
         console.error('Failed to resolve hook:', err);
         toast.error('Failed to resolve hook', {
-          description:
-            err instanceof Error ? err.message : 'An unknown error occurred',
+          description: err instanceof Error ? err.message : 'Try again.',
         });
       } finally {
         setResolvingHook(false);
@@ -333,7 +331,10 @@ export function EntityDetailPanel({
       >
         <div className="flex-1 overflow-y-auto px-4 pb-8">
           {hasPendingActions && (
-            <div className="mb-4 flex flex-col gap-2">
+            // The buttons draw their border and focus ring as an outer
+            // box-shadow, which the scroll container clips at its top edge.
+            // The top padding keeps both inside the container.
+            <div className="mb-4 flex flex-col gap-2 pt-1">
               {/* Wake up button for pending sleep calls */}
               {resource === 'sleep' && canWakeUp && (
                 <Button

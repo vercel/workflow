@@ -8,6 +8,7 @@ prerequisites:
 related:
   - /docs/how-it-works/event-sourcing
   - /docs/how-it-works/encryption
+  - /worlds/self-hosted-web-ui
 ---
 
 Workflow SDK provides a Workflow CLI and web UI to inspect, monitor, and debug workflows. You can inspect workflow runs, steps, webhooks, [events](/docs/how-it-works/event-sourcing), and stream output.
@@ -44,6 +45,8 @@ npx workflow inspect runs --web
 
 On [Nitro](/docs/getting-started/nitro), the dev server has the web UI built
 in: open `/_workflow` while `nitro dev` is running. No separate command is required.
+
+To run the web UI next to a self-hosted World (standalone, embedded in your own server, or in Kubernetes) with JWT or OpenID Connect authentication, see [Self-hosting the web UI](/worlds/self-hosted-web-ui).
 
 In the runs table, select one or more runs and choose **Cancel** to cancel the batch in a single request. Runs that fail with a retryable error stay selected so you can retry them.
 

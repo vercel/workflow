@@ -32,6 +32,7 @@ import {
 } from '@workflow/errors';
 import { globalSingleton } from '@workflow/utils';
 import {
+  decodeLockTickRef,
   type Event,
   type EventLogSnapshot,
   type EventResult,
@@ -67,12 +68,15 @@ import {
   noteEventsTransportOutcome,
 } from './http-client.js';
 import {
+  decodeLockHandoffs,
   describeTransportFailure,
   errorForResponse,
+  getRequestTimeoutMs,
   headersToRecord,
   httpLog,
   inBandCounter,
   instrumentedFetch,
+  LOCK_NOT_GRANTED_CODE,
   parseRetryAfter,
   recordClientSpanStatus,
   recordInBandRefusal,
@@ -127,9 +131,19 @@ import {
  * stays on HTTP/1.1 because H2 deadlocks the queue's webhook respondWith
  * mechanism. See http-client.ts.
  *
- * No per-request timeout: a LIST response streams the full event-log page, which
- * for a large run can legitimately take a while to drain, so a whole-request
- * deadline would abort it mid-stream.
+ * No whole-request timeout: a LIST response streams the full event-log page,
+ * which for a large run can legitimately take a while to drain, so a deadline
+ * on the whole request would abort it mid-stream. The wait for the response
+ * itself is bounded instead (`responseTimeoutMs`), from the `fetch()` call to
+ * the response headers.
+ *
+ * That bound is what covers a request the dispatcher never sends. The events
+ * agent's `headersTimeout` starts once a request is on an HTTP/2 stream, so a
+ * request held in undici's pool or client queue has no timer: in production an
+ * event-log read at the start of a delivery sat there until the function's
+ * `maxDuration`, and the run resumed only when the queue redelivered the
+ * message about 18 minutes later. With the bound the read fails as a transport
+ * error and the delivery fails, so the queue retries it.
  */
 async function fetchV4(
   url: string,
@@ -159,6 +173,7 @@ async function fetchV4(
       noteEventsTransportOutcome(dispatcher, error),
     deferTransportSuccessUntilBody: true,
     timeoutMs: null,
+    responseTimeoutMs: getRequestTimeoutMs(),
     signal: init.signal,
     transportErrorCode: 'STREAM_ERROR',
     logLabel: opName,
@@ -311,6 +326,13 @@ interface CreateEventV4InputBase {
   stepCreatedAt?: number;
   /** Client-side time at which the event occurred. */
   occurredAt?: Date;
+  /**
+   * An in-band write the workflow consumed before it committed: the highest
+   * slot of a committed event the workflow had consumed by then. The backend
+   * stores it with the event (in `eventData`) and returns it on every read;
+   * see `CreateEventParams.consumedThrough` in @workflow/world.
+   */
+  consumedThrough?: number;
   remoteRefBehavior?: 'resolve' | 'lazy';
   /** How the event-log page this POST returns (a replay preload or a
    *  `sinceCursor` delta) resolves its payloads; `remoteRefBehavior` covers
@@ -430,6 +452,8 @@ interface CreateEventV4InputBase {
   maxSlot?: number;
   /** Number of consecutive replay divergences resolved by this write. */
   replayDivergenceCount?: number;
+  /** The events those replays diverged at, oldest first. Telemetry only. */
+  replayDivergenceEventIds?: readonly string[];
   /**
    * Whether the run's orchestrator made this write (spec >= 9). Required by
    * the backend on every write to a single-orchestrator run; ignored for
@@ -444,9 +468,33 @@ interface CreateEventV4InputBase {
   expectedSeqInBand?: number;
   /** step_created: whether the orchestrator may run the step in-process. */
   inline?: boolean;
-  /** step_created / wait_created: queue message id of the orchestrator
-   *  delivery that wrote the event. */
+  /** step_created / wait_created / rate_created / lock_created: queue
+   *  message id of the orchestrator delivery that wrote the event. */
   creatorMessageId?: string;
+  /** rate_created (spec >= 10): the call's key, limit, period and deadline. */
+  rateKey?: string;
+  rateLimit?: number;
+  ratePeriodMs?: number;
+  /** rate_created: how many calls may go at once. Absent for no burst. */
+  rateBurst?: number;
+  rateExpiresAt?: Date;
+  /** rate_acquired after a wait: the log slot of the call's rate_created. */
+  rateCreatedSlot?: number;
+  /** rate_created: the call opted in to a reserved `$` key. */
+  rateAllowReservedKey?: boolean;
+  /** lock_created (spec >= 11): the call's key, concurrency and lease. */
+  lockKey?: string;
+  lockConcurrency?: number;
+  lockLeaseTtlMs?: number;
+  /** lock_created, and a lock_acquired claim: the runtime arms the lock
+   *  ticks the World names. */
+  lockTicks?: boolean;
+  /** lock_acquired after a wait: the log slot of the call's lock_created. */
+  lockCreatedSlot?: number;
+  /** lock_released: the fencing token of the slot given back. */
+  lockFencingToken?: number;
+  /** lock_released: the log slot of the call's lock_acquired, when known. */
+  lockAcquiredSlot?: number;
   /** Content digest of the serialized resume payload. Forwarded alongside
    *  `resumeId` so the direct write and the queue re-ensure record an identical
    *  digest on the server's `(runId, resumeId)` constraint (the v4 payload ref
@@ -497,13 +545,28 @@ export interface PreconditionFailureDetails {
  * responses with the same omitted-payload tolerance the v4 sites use.
  */
 const OMITTED_EVENT_PAYLOAD = Symbol('omitted event payload');
+function withConsumedThroughLifted(
+  event: Record<string, unknown>
+): Record<string, unknown> {
+  const stored = event.eventData as Record<string, unknown> | undefined;
+  return event.consumedThrough === undefined &&
+    typeof stored === 'object' &&
+    stored !== null &&
+    !Array.isArray(stored) &&
+    typeof stored.consumedThrough === 'number'
+    ? { ...event, consumedThrough: stored.consumedThrough }
+    : event;
+}
 export const VercelEventWireSchema = z
-  .preprocess((value) => {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-      return value;
+  .preprocess((wire) => {
+    if (typeof wire !== 'object' || wire === null || Array.isArray(wire)) {
+      return wire;
     }
 
-    const event = value as Record<string, unknown>;
+    // The backend keeps `consumedThrough` in the event's stored `eventData`;
+    // the World's `Event` carries it at the top level.
+    const value = withConsumedThroughLifted(wire as Record<string, unknown>);
+    const event = value;
     const payloadField =
       typeof event.eventType === 'string'
         ? getEventDataPayloadField(event.eventType)
@@ -564,6 +627,17 @@ const CreateEventV4BodyBaseSchema = z.object({
   // block and its count is not passed on, nor is one on the streamed
   // `run_started` and `hook_received` preload responses.
   allocated: z.number().int().nonnegative().optional(),
+  // The waiting lock calls this write handed a slot to (a release, a run's
+  // terminal write reclaiming its calls, or any write's housekeeping): the
+  // runtime wakes their runs (`EventResult.lockHandoffs`). Absent when none.
+  // Read leniently: the write committed, so a malformed entry is dropped
+  // (its waiter still has its backstop) rather than failing the answer.
+  lockHandoffs: z.unknown().transform(decodeLockHandoffs).optional(),
+  // On a lock answer, from a World that runs lock ticks: the tick serving
+  // the key's queue, which the runtime arms (`EventResult.lockTick`). Read
+  // leniently, like the handoffs: a malformed tick is dropped, as if the
+  // World named none.
+  lockTick: z.unknown().transform(decodeLockTickRef).optional(),
 });
 
 const CreateEventV4PageSchema = z.union([
@@ -621,6 +695,14 @@ const CreateEventV4BodySchemas: {
   hook_conflict: CreateEventV4BodySchema,
   wait_created: CreateEventV4BodySchema,
   wait_completed: CreateEventV4BodySchema,
+  rate_created: CreateEventV4BodySchema,
+  rate_acquired: CreateEventV4BodySchema,
+  rate_failed: CreateEventV4BodySchema,
+  lock_created: CreateEventV4BodySchema,
+  lock_acquired: CreateEventV4BodySchema,
+  lock_released: CreateEventV4BodySchema,
+  // Server-originated: committed in place of a lock_created or lock_acquired.
+  lock_failed: CreateEventV4BodySchema,
   // Never POSTed by the SDK (server-originated sealed-log filler); present
   // only because the map is exhaustive over EventType.
   noop: CreateEventV4BodySchema,
@@ -785,6 +867,9 @@ function buildPostFrameMeta(
     meta.stepCreatedAt = input.stepCreatedAt;
   }
   if (input.occurredAt !== undefined) meta.occurredAt = input.occurredAt;
+  if (input.consumedThrough !== undefined) {
+    meta.consumedThrough = input.consumedThrough;
+  }
   if (input.remoteRefBehavior !== undefined) {
     meta.remoteRefBehavior = input.remoteRefBehavior;
   }
@@ -847,6 +932,9 @@ function buildPostFrameMeta(
   if (input.replayDivergenceCount !== undefined) {
     meta.replayDivergenceCount = input.replayDivergenceCount;
   }
+  if (input.replayDivergenceEventIds !== undefined) {
+    meta.replayDivergenceEventIds = input.replayDivergenceEventIds;
+  }
   if (input.resumePayloadDigest !== undefined) {
     meta.resumePayloadDigest = input.resumePayloadDigest;
   }
@@ -860,6 +948,36 @@ function buildPostFrameMeta(
   if (input.inline !== undefined) meta.inline = input.inline;
   if (input.creatorMessageId !== undefined) {
     meta.creatorMessageId = input.creatorMessageId;
+  }
+  if (input.rateKey !== undefined) meta.rateKey = input.rateKey;
+  if (input.rateLimit !== undefined) meta.rateLimit = input.rateLimit;
+  if (input.ratePeriodMs !== undefined) meta.ratePeriodMs = input.ratePeriodMs;
+  if (input.rateBurst !== undefined) meta.rateBurst = input.rateBurst;
+  if (input.rateExpiresAt !== undefined) {
+    meta.rateExpiresAt = input.rateExpiresAt;
+  }
+  if (input.rateCreatedSlot !== undefined) {
+    meta.rateCreatedSlot = input.rateCreatedSlot;
+  }
+  if (input.rateAllowReservedKey !== undefined) {
+    meta.rateAllowReservedKey = input.rateAllowReservedKey;
+  }
+  if (input.lockKey !== undefined) meta.lockKey = input.lockKey;
+  if (input.lockConcurrency !== undefined) {
+    meta.lockConcurrency = input.lockConcurrency;
+  }
+  if (input.lockLeaseTtlMs !== undefined) {
+    meta.lockLeaseTtlMs = input.lockLeaseTtlMs;
+  }
+  if (input.lockTicks === true) meta.lockTicks = true;
+  if (input.lockCreatedSlot !== undefined) {
+    meta.lockCreatedSlot = input.lockCreatedSlot;
+  }
+  if (input.lockFencingToken !== undefined) {
+    meta.lockFencingToken = input.lockFencingToken;
+  }
+  if (input.lockAcquiredSlot !== undefined) {
+    meta.lockAcquiredSlot = input.lockAcquiredSlot;
   }
   return meta;
 }
@@ -927,6 +1045,19 @@ function errorFromV4Response(
         conflictingRunId: record.conflictingRunId,
       };
     }
+    if (statusCode === 425 && code === LOCK_NOT_GRANTED_CODE) {
+      // `retryAt` is in the body's `details`, the handoffs beside it.
+      const lockDetails =
+        typeof record.details === 'object' && record.details !== null
+          ? (record.details as { retryAt?: unknown; lockTick?: unknown })
+          : undefined;
+      details = {
+        retryAt: lockDetails?.retryAt,
+        lockHandoffs: record.lockHandoffs,
+        // Beside the handoffs, at the top level; read from `details` too.
+        lockTick: record.lockTick ?? lockDetails?.lockTick,
+      };
+    }
   } else if (text) {
     // body wasn't a structured object, so keep the default message and append
     // whatever the server did send
@@ -964,6 +1095,12 @@ interface V4ErrorBody {
   /** 412 in-band-superseded: the backend's counters at the refusal. */
   seq?: unknown;
   seqInBand?: unknown;
+  /** 425 lock-not-granted: the waiting calls the refused write handed a
+   *  slot to (its `details` carry `{ retryAt, waitMs }`). */
+  lockHandoffs?: unknown;
+  /** 425 lock-not-granted: the tick serving the still-waiting call's
+   *  queue, from a World that runs lock ticks. */
+  lockTick?: unknown;
 }
 
 /**
@@ -1291,13 +1428,41 @@ const createEventResponseSchemas = new Map<
   z.ZodType<EventResult & { event: Event }>
 >();
 
+/**
+ * Whether a write of `requested` may commit `committed` in its place: the
+ * event type itself, or what the World decides instead of the request.
+ * Shared by the single write and the batch, so both accept the same answers.
+ */
+export function commitsInPlaceOf(
+  requested: EventType,
+  committed: string
+): boolean {
+  return (
+    committed === requested ||
+    (requested === 'hook_created' && committed === 'hook_conflict') ||
+    // The World commits what a rate_created's reservation decided in its
+    // place (see the rate events in @workflow/world).
+    (requested === 'rate_created' &&
+      (committed === 'rate_acquired' || committed === 'rate_failed')) ||
+    // A rate_acquired woken past its grace window is reserved again, and
+    // what that decided is committed in its place: a new rate_created (the
+    // call waits again) or rate_failed (past its deadline).
+    (requested === 'rate_acquired' &&
+      (committed === 'rate_created' || committed === 'rate_failed')) ||
+    // A lock_created is answered with what the key's lock decided: held now
+    // (lock_acquired), queued (lock_created), or refused (lock_failed).
+    (requested === 'lock_created' &&
+      (committed === 'lock_acquired' || committed === 'lock_failed')) ||
+    // A lock_acquired whose call ended before it claimed commits lock_failed.
+    (requested === 'lock_acquired' && committed === 'lock_failed')
+  );
+}
+
 export function createEventResponseSchema<T extends EventType>(
   eventType: T
 ): z.ZodType<EventResult<T> & { event: Event }> {
   return CreateEventV4BodySchemas[eventType].refine(
-    ({ event }) =>
-      event.eventType === eventType ||
-      (eventType === 'hook_created' && event.eventType === 'hook_conflict'),
+    ({ event }) => commitsInPlaceOf(eventType, event.eventType),
     { path: ['event', 'eventType'] }
   );
 }
@@ -1635,8 +1800,9 @@ export async function createWorkflowRunEventsBatchV4(
       }
       // Results are consumed positionally; an item whose committed event is
       // of a different type than the frame submitted at this index is a
-      // server protocol violation, same as a wrong-length results array.
-      if (parsed.data.event.eventType !== eventType) {
+      // server protocol violation, same as a wrong-length results array,
+      // unless the World commits it in the request's place (a rate event).
+      if (!commitsInPlaceOf(eventType, parsed.data.event.eventType)) {
         throw new WorkflowWorldError(
           `v4 createEventBatch: result at index ${index} carries a ` +
             `${parsed.data.event.eventType} event, expected ${eventType}`,

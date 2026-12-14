@@ -6,6 +6,10 @@ export {
 export type { Event, Hook, Step, WorkflowRun } from '@workflow/world';
 export * from './components';
 export {
+  type LockCallStatus,
+  type LockEntity,
+  lockEventsToLockEntity,
+  rateEventsToRateEntity,
   stepEventsToStepEntity,
   waitEventsToWaitEntity,
 } from './components/workflow-traces/trace-span-construction';
@@ -24,6 +28,7 @@ export {
   hydrateResourceIO,
   hydrateResourceIOAsync,
 } from './lib/hydration';
+export { STATUS_DOT } from './lib/palette';
 export {
   getRunLimitGuidance,
   type RunLimitGuidance,

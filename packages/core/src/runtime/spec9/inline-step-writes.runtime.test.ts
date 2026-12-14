@@ -1,16 +1,17 @@
 import { ThrottleError, WorkflowWorldError } from '@workflow/errors';
 import { withResolvers } from '@workflow/utils';
-import type { Event } from '@workflow/world';
+import { type Event, RETENTION_ATTRIBUTE } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
 import { dehydrateStepReturnValue } from '../../serialization.js';
 import { setAttributes } from '../../set-attributes.js';
-import type { AppendOnlyWorld } from '../../test-support/append-only-world.js';
+import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import {
   creationsOf,
   dataOf,
   eventsOf,
+  ORCHESTRATOR_QUEUE,
   orchestratorMessagesOf,
   registerWorkflow,
   runResult,
@@ -122,12 +123,10 @@ const stepMessageIds = (world: AppendOnlyWorld) =>
   );
 
 /**
- * How many of a fan-out's inline steps ride its first creation batch: on the
- * node engine their creation-bearing starts do; the QuickJS engine writes
- * them after the pass's creation batches, one at a time.
+ * How many of a fan-out's inline steps ride its first creation batch: both
+ * engines put their creation-bearing starts first in the initial batch.
  */
-const inlineInFirstBatch = (engine: 'node' | 'quickjs') =>
-  engine === 'node' ? getMaxInlineSteps() : 0;
+const inlineInFirstBatch = (_engine: 'node' | 'quickjs') => getMaxInlineSteps();
 
 /** The background steps the second creation batch of a fan-out created. */
 const secondBatchSteps = (world: AppendOnlyWorld, engine: 'node' | 'quickjs') =>
@@ -376,7 +375,19 @@ describe.each([
     expect(stepMessagesOf(world)).toEqual([]);
   });
 
-  it('feeds an out-of-band event that landed below an inline outcome before the outcome', async () => {
+  // Where the app allows speculative decisions the orchestrator runs ahead
+  // beside an awaited hook: the step's outcome is made when the body
+  // returns, before the orchestrator can know of the payload, and every
+  // replay consumes the two in that order (`./consumption-order.ts`).
+  // Otherwise the outcome waits for its commit, and slot order decides.
+  it.each([
+    { speculative: false, winner: 'hook' },
+    { speculative: true, winner: 'step' },
+  ])('consumes an out-of-band event that landed below an inline outcome in the order every replay does (speculative decisions $speculative)', async ({
+    speculative,
+    winner,
+  }) => {
+    if (speculative) vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
     const { world, runId, start } = await setupOrchestratorRun(
       hookRaceWorkflow,
       [],
@@ -402,8 +413,7 @@ describe.each([
     await world.runUntilIdle();
 
     // The step outcome's write named the delivery's position, and its
-    // skipped-slot report carried the hook payload, which the workflow
-    // consumed first, as every later replay does.
+    // skipped-slot report carried the hook payload.
     const outcome = world.creates.find(
       (c) => c.event.eventType === 'step_completed'
     );
@@ -411,7 +421,26 @@ describe.each([
       inBand: true,
       eventCount: expect.any(Number),
     });
-    expect(await runResult(world)).toBe('hook');
+    expect(await runResult(world)).toBe(winner);
+    expect(calls.iw_gated).toBe(1);
+
+    // A cold replay of the committed log settles the race the same way.
+    const cold = new AppendOnlyWorld();
+    const run = await world.asWorld().runs.get(runId);
+    cold.seedLog(
+      { ...run, status: 'running' },
+      world.events.slice(
+        0,
+        world.events.findIndex((event) => event.eventType === 'run_completed')
+      )
+    );
+    setWorld(cold.asWorld());
+    await workflowEntrypoint(hookRaceWorkflow)(
+      new Request('https://example.test')
+    );
+    await cold.deliver(cold.enqueue(ORCHESTRATOR_QUEUE, { runId }));
+    await cold.runUntilIdle();
+    expect(await runResult(cold)).toBe(winner);
     expect(calls.iw_gated).toBe(1);
   });
 
@@ -499,150 +528,140 @@ describe.each([
   // next waits on, so every creation batch of a fan-out adds a round trip to
   // its last branch's start. A latency budget: a 64-wide fan-out (the
   // durabench fan-out shape) commits its inline steps' starts and all its
-  // background creations in one batch. The QuickJS engine batches only the
-  // background creations; it writes the inline starts after them, one at a
-  // time (see `spec9/round-trips.runtime.test.ts`).
-  it.skipIf(engine !== 'node')(
-    'commits a 64-wide fan-out in one creation round trip',
-    async () => {
-      const width = MAX_IN_BAND_CREATION_BATCH_EVENTS;
-      const { world } = await setupOrchestratorRun(
-        fanOutWorkflow,
-        [width],
-        {},
-        engine
-      );
-      vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
-      await world.runUntilIdle(4 * width);
+  // background creations in one batch on both engines.
+  it('commits a 64-wide fan-out in one creation round trip', async () => {
+    const width = MAX_IN_BAND_CREATION_BATCH_EVENTS;
+    const { world } = await setupOrchestratorRun(
+      fanOutWorkflow,
+      [width],
+      {},
+      engine
+    );
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+    await world.runUntilIdle(4 * width);
 
-      expect(await runResult(world)).toBe(width);
-      const background = width - getMaxInlineSteps();
-      expect(eventsOf(world, 'step_created')).toHaveLength(background);
-      const creationBatches = world.batches.filter(
-        (batch) =>
-          batch.includes('step_created') || batch.includes('step_started')
-      );
-      // The inline steps' creation-bearing starts go first, in the batch
-      // that also carries every background creation.
-      expect(creationBatches[0]).toEqual([
-        ...Array.from({ length: getMaxInlineSteps() }, () => 'step_started'),
-        ...Array.from({ length: background }, () => 'step_created'),
-      ]);
-      expect(
-        creationBatches.filter((batch) => batch.includes('step_created'))
-      ).toHaveLength(1);
-    }
-  );
+    expect(await runResult(world)).toBe(width);
+    const background = width - getMaxInlineSteps();
+    expect(eventsOf(world, 'step_created')).toHaveLength(background);
+    const creationBatches = world.batches.filter(
+      (batch) =>
+        batch.includes('step_created') || batch.includes('step_started')
+    );
+    // The inline steps' creation-bearing starts go first, in the batch
+    // that also carries every background creation.
+    expect(creationBatches[0]).toEqual([
+      ...Array.from({ length: getMaxInlineSteps() }, () => 'step_started'),
+      ...Array.from({ length: background }, () => 'step_created'),
+    ]);
+    expect(
+      creationBatches.filter((batch) => batch.includes('step_created'))
+    ).toHaveLength(1);
+  });
 
   // The inline bodies start once the first creation batch committed and
   // finish while the later batches are still going out. Their outcomes are
   // single writes on the same serialized writer: queued between two creation
   // batches, each would hold up every background creation behind it.
-  it.skipIf(engine !== 'node')(
-    'queues inline outcomes behind every creation batch of a fan-out',
-    async () => {
-      const width = 2 * MAX_IN_BAND_CREATION_BATCH_EVENTS + MAX_BATCH_EVENTS;
-      // The first delivery's writes in send order: `batch` per creation
-      // batch, the event type per single write.
-      const writes: string[] = [];
-      let seenBatches = 0;
-      let current: AppendOnlyWorld | undefined;
+  it('queues inline outcomes behind every creation batch of a fan-out', async () => {
+    const width = 2 * MAX_IN_BAND_CREATION_BATCH_EVENTS + MAX_BATCH_EVENTS;
+    // The first delivery's writes in send order: `batch` per creation
+    // batch, the event type per single write.
+    const writes: string[] = [];
+    let seenBatches = 0;
+    let current: AppendOnlyWorld | undefined;
+    const { world } = await setupOrchestratorRun(
+      fanOutWorkflow,
+      [width],
+      {
+        async beforeCreate(data, _params, source) {
+          if (!source?.batch) {
+            writes.push(data.eventType);
+            return;
+          }
+          const batches = current?.batches.length ?? 0;
+          if (batches === seenBatches) return;
+          seenBatches = batches;
+          writes.push('batch');
+          // A slow batch round trip, so the inline bodies finish while
+          // a later creation batch is in flight.
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        },
+      },
+      engine
+    );
+    current = world;
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+    await world.deliver(world.held[0]!);
+    const firstDelivery = [...writes];
+    await world.runUntilIdle(4 * width);
+
+    expect(await runResult(world)).toBe(width);
+    const creationBatches = Math.ceil(
+      width / MAX_IN_BAND_CREATION_BATCH_EVENTS
+    );
+    const lastBatch = firstDelivery.lastIndexOf('batch');
+    expect(firstDelivery.filter((w) => w === 'batch')).toHaveLength(
+      creationBatches
+    );
+    // Every inline outcome went out after the last creation batch.
+    const outcomes = firstDelivery.flatMap((w, index) =>
+      w === 'step_completed' ? [index] : []
+    );
+    expect(outcomes).toHaveLength(getMaxInlineSteps());
+    expect(Math.min(...outcomes)).toBeGreaterThan(lastBatch);
+  });
+
+  // The inline steps ride the first creation batch, so their bodies start
+  // once it commits instead of after every batch of the fan-out.
+  it('starts a wide fan-out once its first creation batch committed', async () => {
+    const bodyStarted = withResolvers<void>();
+    onStepA = () => bodyStarted.resolve();
+    let heldBatches = 0;
+    let releasedByBody = 0;
+    let timedOut = false;
+    let current: AppendOnlyWorld | undefined;
+    try {
       const { world } = await setupOrchestratorRun(
         fanOutWorkflow,
-        [width],
+        [FAN_OUT],
         {
+          // Holds every later creation batch until a body started, or
+          // for 20s if none does: long enough for a loaded runner, short
+          // enough to fail a regression within the test's timeout.
           async beforeCreate(data, _params, source) {
-            if (!source?.batch) {
-              writes.push(data.eventType);
+            if (
+              timedOut ||
+              !source?.batch ||
+              data.eventType !== 'step_created' ||
+              (current?.batches.length ?? 0) < 2
+            ) {
               return;
             }
-            const batches = current?.batches.length ?? 0;
-            if (batches === seenBatches) return;
-            seenBatches = batches;
-            writes.push('batch');
-            // A slow batch round trip, so the inline bodies finish while
-            // a later creation batch is in flight.
-            await new Promise((resolve) => setTimeout(resolve, 50));
+            heldBatches++;
+            const byBody = await Promise.race([
+              bodyStarted.promise.then(() => true),
+              new Promise<boolean>((resolve) =>
+                setTimeout(() => resolve(false), 20_000)
+              ),
+            ]);
+            if (byBody) releasedByBody++;
+            else timedOut = true;
           },
         },
         engine
       );
       current = world;
       vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
-      await world.deliver(world.held[0]!);
-      const firstDelivery = [...writes];
-      await world.runUntilIdle(4 * width);
+      await world.runUntilIdle(4 * FAN_OUT);
 
-      expect(await runResult(world)).toBe(width);
-      const creationBatches = Math.ceil(
-        width / MAX_IN_BAND_CREATION_BATCH_EVENTS
-      );
-      const lastBatch = firstDelivery.lastIndexOf('batch');
-      expect(firstDelivery.filter((w) => w === 'batch')).toHaveLength(
-        creationBatches
-      );
-      // Every inline outcome went out after the last creation batch.
-      const outcomes = firstDelivery.flatMap((w, index) =>
-        w === 'step_completed' ? [index] : []
-      );
-      expect(outcomes).toHaveLength(getMaxInlineSteps());
-      expect(Math.min(...outcomes)).toBeGreaterThan(lastBatch);
+      expect(await runResult(world)).toBe(FAN_OUT);
+      expect(creationsOf(world)).toHaveLength(FAN_OUT);
+    } finally {
+      onStepA = undefined;
     }
-  );
-
-  // The inline steps ride the first creation batch, so their bodies start
-  // once it commits instead of after every batch of the fan-out.
-  it.skipIf(engine !== 'node')(
-    'starts a wide fan-out once its first creation batch committed',
-    async () => {
-      const bodyStarted = withResolvers<void>();
-      onStepA = () => bodyStarted.resolve();
-      let heldBatches = 0;
-      let releasedByBody = 0;
-      let timedOut = false;
-      let current: AppendOnlyWorld | undefined;
-      try {
-        const { world } = await setupOrchestratorRun(
-          fanOutWorkflow,
-          [FAN_OUT],
-          {
-            // Holds every later creation batch until a body started, or
-            // for 2s if none does.
-            async beforeCreate(data, _params, source) {
-              if (
-                timedOut ||
-                !source?.batch ||
-                data.eventType !== 'step_created' ||
-                (current?.batches.length ?? 0) < 2
-              ) {
-                return;
-              }
-              heldBatches++;
-              const byBody = await Promise.race([
-                bodyStarted.promise.then(() => true),
-                new Promise<boolean>((resolve) =>
-                  setTimeout(() => resolve(false), 2000)
-                ),
-              ]);
-              if (byBody) releasedByBody++;
-              else timedOut = true;
-            },
-          },
-          engine
-        );
-        current = world;
-        vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
-        await world.runUntilIdle(4 * FAN_OUT);
-
-        expect(await runResult(world)).toBe(FAN_OUT);
-        expect(creationsOf(world)).toHaveLength(FAN_OUT);
-      } finally {
-        onStepA = undefined;
-      }
-      expect(heldBatches).toBeGreaterThan(0);
-      expect(releasedByBody).toBe(heldBatches);
-    }
-  );
+    expect(heldBatches).toBeGreaterThan(0);
+    expect(releasedByBody).toBe(heldBatches);
+  });
 
   // A later creation batch the World refuses fails the delivery even though
   // the inline steps already ran; its redelivery creates what is missing,
@@ -731,8 +750,9 @@ describe.each([
   );
 
   // A creation batch the World refuses after the batch before it committed
-  // and sent its steps: no step is sent before its creation committed, the
-  // steps sent are sent once, and the redelivery finishes the run.
+  // and sent its steps, with no time left to send it again: no step is sent
+  // before its creation committed, the steps sent are sent once, and the
+  // redelivery finishes the run.
   it(
     'redelivers a fan-out whose third creation batch failed after the second was sent',
     async () => {
@@ -762,6 +782,8 @@ describe.each([
       // Every step message names a step whose creation is in the log.
       const uncreated: string[] = [];
       const asWorld = world.asWorld();
+      // No time to send the failed batch again (`InBandWriteResendPolicy`).
+      asWorld.getRuntimeDeadline = async () => new Date();
       const queue = asWorld.queue.bind(asWorld);
       asWorld.queue = (async (...args: Parameters<typeof queue>) => {
         const stepId = (args[1] as { stepId?: string }).stepId;
@@ -810,6 +832,48 @@ describe.each([
       expect(calls.iw_a).toBeLessThanOrEqual(
         THREE_BATCH_FAN_OUT + getMaxInlineSteps()
       );
+    },
+    THREE_BATCH_FAN_OUT_TIMEOUT_MS
+  );
+
+  // The same failure with time left: the writer sends the batch again with
+  // the same fence count, the delivery finishes the run, and no step body
+  // runs twice.
+  it(
+    'finishes a fan-out in one delivery when its third creation batch fails once and is sent again',
+    async () => {
+      let current: AppendOnlyWorld | undefined;
+      let refused = false;
+      const { world, start } = await setupOrchestratorRun(
+        fanOutWorkflow,
+        [THREE_BATCH_FAN_OUT],
+        {
+          async beforeCreate(_data, _params, source) {
+            if (
+              refused ||
+              !source?.batch ||
+              (current?.batches.length ?? 0) < 3
+            ) {
+              return;
+            }
+            refused = true;
+            throw new WorkflowWorldError('unavailable', { status: 503 });
+          },
+        },
+        engine
+      );
+      current = world;
+      vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+
+      await world.deliver(start);
+      expect(refused).toBe(true);
+      await world.runUntilIdle(4 * THREE_BATCH_FAN_OUT);
+
+      expect(await runResult(world)).toBe(THREE_BATCH_FAN_OUT);
+      const created = creationsOf(world).map((event) => event.correlationId);
+      expect(created).toHaveLength(THREE_BATCH_FAN_OUT);
+      expect(new Set(created).size).toBe(THREE_BATCH_FAN_OUT);
+      expect(calls.iw_a).toBe(THREE_BATCH_FAN_OUT);
     },
     THREE_BATCH_FAN_OUT_TIMEOUT_MS
   );
@@ -956,4 +1020,77 @@ describe.each([
     },
     THREE_BATCH_FAN_OUT_TIMEOUT_MS
   );
+});
+
+describe.each([
+  ['quickjs', '0'],
+  ['quickjs', 'default'],
+  ['quickjs', undefined],
+  ['node', '0'],
+  ['node', 'default'],
+  ['node', undefined],
+] as const)('%s inline race losers (retention: %s)', (engine, retention) => {
+  it.each([
+    'completed',
+    'failed',
+  ] as const)('writes run_%s without waiting for the losing body', async (status) => {
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '1');
+    const code =
+      status === 'completed'
+        ? hookRaceWorkflow
+        : hookRaceWorkflow.replace(
+            '() => "hook"',
+            '() => { throw new Error("hook failed"); }'
+          );
+    const terminal = withResolvers<void>();
+    const { world, runId, start } = await setupOrchestratorRun(
+      code,
+      [],
+      {
+        beforeCreate: (data) => {
+          if (data.eventType === `run_${status}`) terminal.resolve();
+        },
+      },
+      engine
+    );
+    const run = await world.asWorld().runs.get(runId);
+    run.attributes =
+      retention === undefined ? {} : { [RETENTION_ATTRIBUTE]: retention };
+    const delivery = world.deliver(start);
+    try {
+      await bodyEntered.promise;
+      const hook = eventsOf(world, 'hook_created')[0];
+      if (!hook) throw new Error('expected the racing hook to be created');
+      world.appendOutOfBand({
+        eventType: 'hook_received',
+        correlationId: hook.correlationId,
+        eventData: {
+          token: dataOf(hook)?.token,
+          payload: await dehydrateStepReturnValue('payload', runId, undefined),
+        },
+      } as Partial<Event>);
+      // The hook winner finishes the run while the loser's body is held
+      // open, whatever the run's retention.
+      await Promise.race([
+        terminal.promise,
+        new Promise((resolve) => setTimeout(resolve, 5_000)),
+      ]);
+    } finally {
+      bodyGate.resolve();
+      await delivery;
+    }
+    await world.runUntilIdle();
+    expect(eventsOf(world, 'step_completed')).toHaveLength(1);
+    expect(eventsOf(world, `run_${status}`)).toHaveLength(1);
+    // The run's end is not held up by a race's loser, as on spec 8. On a
+    // zero-retention run the World discards what the loser writes after the
+    // purge; the Worlds' own tests cover that.
+    const outcomeAt = world.events.findIndex(
+      (e) => e.eventType === 'step_completed'
+    );
+    const terminalAt = world.events.findIndex(
+      (e) => e.eventType === `run_${status}`
+    );
+    expect(terminalAt).toBeLessThan(outcomeAt);
+  });
 });
