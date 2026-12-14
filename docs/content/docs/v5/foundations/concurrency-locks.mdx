@@ -236,6 +236,59 @@ export async function updateBalance(accountId: string, balance: number) {
 
 When a run ends, whether it completes, fails or is [cancelled](/docs/foundations/cancellation), every lock call it made is released: its slots go to the next waiting calls, and its places in queues are removed. A run that forgets to give a slot back holds it only until it ends, and a cancelled run that was waiting never takes a slot.
 
+## Avoid deadlocks
+
+A run that holds one lock and waits for another can deadlock: two runs each hold what the other is waiting for, and neither gives it back. Nothing detects a deadlock. The lease is the only thing that ends one, so the runs in it, and every run queued behind them, wait until a lease runs out: 1 hour by default. The run whose lease ran out then gets [`LockLostError`](/docs/errors/lock-lost) from its next step, though the work it did under the slot may have overlapped with the next holder's.
+
+A single lock can't deadlock. These are the ways that more than one can:
+
+- **Two runs take the same keys in opposite orders.** One takes `A` then `B`, the other `B` then `A`. Three or more runs in a ring do the same.
+- **A run takes several locks at once with `Promise.all()`.** Each call joins its key's queue on its own, so one run can be ahead on `A` while another is ahead on `B`, even when both list the keys in the same order.
+- **A run takes a key it already holds.** It waits for itself until its own lease runs out. The same happens when one run asks a key for more slots than the key's `concurrency`, one call at a time.
+- **A run waits for work that needs a key it holds,** such as a [child workflow](/cookbook/advanced/child-workflows) that takes the same lock, or a hook that a run waiting on that key would resume.
+
+To take more than one lock, sort the keys, drop duplicates, and take them one after another:
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+declare function moveFunds(from: string, to: string, amount: number): Promise<void>; // @setup
+
+export async function transfer(from: string, to: string, amount: number) {
+  "use workflow";
+  // One order everywhere, each key once, one at a time.
+  const keys = [...new Set([from, to])].sort().map((id) => `account:${id}`); // [!code highlight]
+  const slots = [];
+  try {
+    for (const key of keys) {
+      slots.push(await experimental_lock(key, { lease: "10m" })); // [!code highlight]
+    }
+    await moveFunds(from, to, amount);
+  } finally {
+    for (const slot of slots.reverse()) await slot.release();
+  }
+}
+```
+
+Don't take them together:
+
+{/* @skip-typecheck: fragment of the transfer example above */}
+
+```typescript
+// Don't: both calls queue at once, and two runs can each get one of them.
+const [a, b] = await Promise.all([
+  experimental_lock(`account:${from}`),
+  experimental_lock(`account:${to}`),
+]);
+```
+
+`Promise.all()` is safe when each branch takes one lock, as when you bound a fan-out with one key: the branches share that key's slots, and none of them holds one while it waits for another.
+
+When you can't fix the order, keep the deadlock short:
+
+- **Use a short lease for nested locks.** It bounds how long a deadlock can last.
+- **Give up and try again later.** Race the inner call against a `sleep()`, give back everything the run holds, and hand the inner slot back when it comes (see [Don't race a lock](#dont-race-a-lock)). Wait a different, random time in each run before trying again, or the same runs collide again.
+- **Cancel one run in the cycle** to free its slots at once. A run's events show what it holds and what it waits for: a `lock_acquired` for each slot it holds, and a `lock_created` with no `lock_acquired` for each call still waiting.
+
 ## How to choose a lock key
 
 A key names one thing whose concurrency you limit. Calls with the same key share it across every run and every workflow in the project. On Vercel each environment has its own: preview and production deployments never share a key's slots.
