@@ -822,7 +822,7 @@ export function getEmptyMessage(search: EventSearchState): string {
 export function getSearchHint(search: EventSearchState): string | null {
   switch (search.status) {
     case 'incomplete':
-      return 'Enter a full step, wait, hook, or event ID to search';
+      return 'Enter a full step, wait, hook, rate, lock, or event ID to search';
     case 'unavailable':
       return 'Search isn’t available in this view';
     default:

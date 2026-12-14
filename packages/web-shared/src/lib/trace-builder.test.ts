@@ -403,11 +403,12 @@ describe('buildTrace lock spans', () => {
       outcome: 'Released',
       acquiredAt: at(3),
       releasedAt: at(8),
-      completedAt: at(8),
       fencingToken: 7,
       released: true,
       leaseExpired: false,
     });
+    expect(span.attributes.data).not.toHaveProperty('completedAt');
+    expect(span.attributes.data).not.toHaveProperty('retryAt');
     expect(span.attributes.data).not.toHaveProperty('error');
   });
 
@@ -454,7 +455,7 @@ describe('buildTrace lock spans', () => {
     expect(bounds(span)).toEqual([1000, 9000]);
     expect(span.attributes.data).toMatchObject({
       status: 'released',
-      outcome: 'Released after its lease expired',
+      outcome: 'Released after lease expired',
       released: false,
       leaseExpired: true,
     });
@@ -506,6 +507,29 @@ describe('buildTrace lock spans', () => {
     const [live] = lockSpans(buildTrace(run, events.slice(0, 3), at(10)));
     expect(bounds(live)).toEqual([1000, 6000]);
     expect(live.attributes.data).toMatchObject({ status: 'expired' });
+  });
+
+  it('caps a held slot at latestKnownTime while a completed run is still paging in', () => {
+    const events = [
+      ...runStart(),
+      event('lock_acquired', {
+        correlationId: 'lock_partial',
+        at: 1,
+        eventData: held(3, 1, 61),
+      }),
+      event('step_created', { correlationId: 'step_a', at: 5 }),
+    ];
+    const [span] = lockSpans(
+      buildTrace(completedRun(120), events, at(200), {
+        isCompleteHistory: false,
+      })
+    );
+
+    expect(bounds(span)).toEqual([1000, 5000]);
+    expect(span.attributes.data).toMatchObject({
+      status: 'held',
+      outcome: 'Held',
+    });
   });
 
   it('fails each reason class with the SDK error message and docs link', () => {

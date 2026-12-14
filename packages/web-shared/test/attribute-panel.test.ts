@@ -149,7 +149,7 @@ describe('AttributePanel row ordering', () => {
     const markup = render({
       lockId: 'lock_01KSG94DWMWZRQBK04D3GS2CAQ',
       key: 'db-migrations',
-      outcome: 'Released after its lease expired',
+      outcome: 'Released after lease expired',
       concurrency: 2,
       leaseTtlMs: 60_000,
       fencingToken: 7,
@@ -167,7 +167,7 @@ describe('AttributePanel row ordering', () => {
     expect(markup).toContain('Lock ID');
     expect(markup).toContain('aria-label="Copy Lock ID"');
     expect(markup).toContain('Outcome');
-    expect(markup).toContain('Released after its lease expired');
+    expect(markup).toContain('Released after lease expired');
     expect(markup).toContain('Concurrency');
     expect(markup).toContain('Lease');
     expect(markup).toContain('1m');

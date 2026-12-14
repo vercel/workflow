@@ -291,6 +291,31 @@ describe('computeSpanSegments (lock)', () => {
     ]);
   });
 
+  it('keeps a held segment visible when a long wait is followed by a very short hold', () => {
+    expect(
+      computeSpanSegments(
+        lockSpan({
+          endMs: 60_020,
+          data: { status: 'released', acquiredAt: at(60_000) },
+        })
+      )
+    ).toEqual([
+      { startFraction: 0, endFraction: 0.999, status: 'queued' },
+      { startFraction: 0.999, endFraction: 1, status: 'succeeded' },
+    ]);
+    expect(
+      computeSpanSegments(
+        lockSpan({
+          endMs: 60_000,
+          data: { status: 'released', acquiredAt: at(60_000) },
+        })
+      )
+    ).toEqual([
+      { startFraction: 0, endFraction: 0.999, status: 'queued' },
+      { startFraction: 0.999, endFraction: 1, status: 'succeeded' },
+    ]);
+  });
+
   it('draws a failed call red throughout, and nothing for an instant refusal', () => {
     expect(
       computeSpanSegments(

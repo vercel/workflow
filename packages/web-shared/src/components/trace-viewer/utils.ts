@@ -551,24 +551,24 @@ function computeLockSegmentsFromSpan(
     return [{ startFraction: 0, endFraction: 1, status: 'queued' }];
   }
 
+  const holdStart = Math.min(heldFrac, 0.999);
   const segments: Segment[] = [];
-  if (heldFrac > 0.001) {
+  if (holdStart > 0.001) {
     segments.push({
       startFraction: 0,
-      endFraction: heldFrac,
+      endFraction: holdStart,
       status: 'queued',
     });
   }
-  if (heldFrac >= 0.999) return segments;
 
   const expiredFrac =
     lock?.status === 'released' && lock.leaseExpired
       ? toFraction(lock.leaseExpiresAt)
       : undefined;
   const heldEnd =
-    expiredFrac !== undefined && expiredFrac > heldFrac ? expiredFrac : 1;
+    expiredFrac !== undefined && expiredFrac > holdStart ? expiredFrac : 1;
   segments.push({
-    startFraction: heldFrac,
+    startFraction: holdStart,
     endFraction: heldEnd,
     status: lock?.status === 'held' ? 'running' : 'succeeded',
   });

@@ -174,6 +174,7 @@ function buildSpans(
   now: Date,
   latestKnownTime: Date,
   startHook: StartHookCreation | undefined,
+  isCompleteHistory: boolean,
   getStepAttributes?: GetStepAttributes
 ) {
   // Active child spans cap at latestKnownTime so they don't extend into
@@ -210,9 +211,20 @@ function buildSpans(
     .map((events) => rateToSpan(events, childMaxEnd, runMaxEnd))
     .filter((span): span is Span => span !== null);
 
-  const runEndedAt = run.completedAt ? new Date(run.completedAt) : undefined;
+  const completedAt = run.completedAt ? new Date(run.completedAt) : undefined;
+  const hasReachedRunEnd =
+    completedAt !== undefined &&
+    (isCompleteHistory || childMaxEnd.getTime() >= completedAt.getTime());
+  const runEndedAt = hasReachedRunEnd ? completedAt : undefined;
+  // On a completed run whose log is still paging in, a held lock's release
+  // event may live on an unloaded page; cap at childMaxEnd instead of
+  // prematurely inferring expiry or reclamation against run.completedAt.
+  const lockFallbackEnd =
+    completedAt !== undefined && !hasReachedRunEnd ? childMaxEnd : runMaxEnd;
   const lockSpans = Array.from(groupedEvents.lockEvents.values())
-    .map((events) => lockToSpan(events, childMaxEnd, runMaxEnd, runEndedAt))
+    .map((events) =>
+      lockToSpan(events, childMaxEnd, lockFallbackEnd, runEndedAt)
+    )
     .filter((span): span is Span => span !== null);
 
   return {
@@ -304,6 +316,7 @@ export function buildTrace(
     now,
     latestKnownTime,
     findStartHookCreation(actedOnEvents, run),
+    isCompleteHistory,
     getStepAttributes
   );
   const sortedCascadingSpans = cascadeSpans(runSpan, spans);

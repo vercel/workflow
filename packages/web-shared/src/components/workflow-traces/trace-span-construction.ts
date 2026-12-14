@@ -490,7 +490,7 @@ export interface LockEntity {
   released?: boolean;
   /** From `lock_released`: the lease ran out before the release. */
   leaseExpired?: boolean;
-  /** When the call settled: released or failed. */
+  /** When a failed call settled (`lock_failed`). */
   completedAt?: Date;
   reason?: string;
   maxConcurrency?: number;
@@ -571,7 +571,6 @@ export const lockEventsToLockEntity = (
   const key = pick('key', isString);
   const concurrency = pick('concurrency', isNumber);
   const leaseTtlMs = pick('leaseTtlMs', isNumber);
-  const retryAt = parseOptionalDate(createdData?.retryAt);
   const acquiredAt = acquired
     ? (getEventTimestamp(acquired) ?? acquired.createdAt)
     : undefined;
@@ -611,12 +610,9 @@ export const lockEventsToLockEntity = (
   });
 
   const createdAt = getEventTimestamp(anchor) ?? anchor.createdAt;
-  const completedAt =
-    status === 'failed'
-      ? failedAt
-      : status === 'released'
-        ? releasedAt
-        : undefined;
+  const retryAt =
+    status === 'waiting' ? parseOptionalDate(createdData?.retryAt) : undefined;
+  const completedAt = status === 'failed' ? failedAt : undefined;
   const error =
     status === 'failed'
       ? buildLockFailedError({ key, concurrency, reason, maxConcurrency })
@@ -631,7 +627,7 @@ export const lockEventsToLockEntity = (
     status,
     outcome:
       status === 'released' && leaseExpired
-        ? 'Released after its lease expired'
+        ? 'Released after lease expired'
         : LOCK_OUTCOME_LABELS[status],
     createdAt,
     ...(retryAt !== undefined ? { retryAt } : {}),
@@ -687,8 +683,10 @@ export function lockToSpan(
   let endTime: Date;
   switch (lock.status) {
     case 'failed':
-    case 'released':
       endTime = lock.completedAt ?? startTime;
+      break;
+    case 'released':
+      endTime = lock.releasedAt ?? startTime;
       break;
     case 'expired':
       endTime = lock.leaseExpiresAt ?? fallbackEndTime;
@@ -697,11 +695,7 @@ export function lockToSpan(
       endTime = runEndedAt ?? fallbackEndTime;
       break;
     case 'held':
-      endTime = openEnd(
-        lock.leaseExpiresAt && lock.leaseExpiresAt < fallbackEndTime
-          ? lock.leaseExpiresAt
-          : fallbackEndTime
-      );
+      endTime = openEnd(fallbackEndTime);
       break;
     default:
       endTime = openEnd(fallbackEndTime);
