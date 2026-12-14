@@ -322,6 +322,10 @@ const checks = [
     run: () => assertNoSetupLines('/docs/foundations/rate-limits'),
   },
   {
+    name: 'No @setup lines - foundations concurrency locks',
+    run: () => assertNoSetupLines('/docs/foundations/concurrency-locks'),
+  },
+  {
     name: 'No @setup lines - cookbook rate limiting',
     run: () => assertNoSetupLines('/cookbook/common-patterns/rate-limiting'),
   },

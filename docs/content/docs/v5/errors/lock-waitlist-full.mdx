@@ -1,0 +1,31 @@
+---
+title: lock-waitlist-full
+description: An experimental_lock() call found its key's queue already full.
+type: troubleshooting
+summary: Handle LockWaitlistFullError when a lock key already has about 100,000 calls waiting for it.
+prerequisites:
+  - /docs/api-reference/workflow/lock
+related:
+  - /docs/foundations/concurrency-locks
+  - /docs/api-reference/workflow/lock
+---
+
+This error is thrown by [`experimental_lock()`](/docs/api-reference/workflow/lock) when the key has no free slot and already has about 100,000 calls waiting for it. The call took no place in the queue and holds nothing.
+
+## Error message
+
+```text
+Lock "<key>" has too many calls waiting for it already
+```
+
+## Why this happens
+
+A call that can't hold a slot at once waits in the key's queue, with no deadline. When runs call the lock faster than its slots are given back, the queue grows until it reaches the limit, and every call after that fails at once until calls ahead of it go through.
+
+## How to fix it
+
+- Catch it with `LockWaitlistFullError.is(error)` from `workflow/errors` and skip, defer or report the work. `error.key` is the lock's key.
+- Give slots back sooner: release each slot as soon as the work it protects is done, with `await using` or `slot.release()`.
+- Raise the key's `concurrency` if the resource can take more calls at once.
+- Split the work across keys, such as one per account, when the resource allows it.
+- Start fewer runs at once, for example with a [start token](/docs/foundations/idempotency#run-idempotency) per piece of work, so duplicates never join the queue.

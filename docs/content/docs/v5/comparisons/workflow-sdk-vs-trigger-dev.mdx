@@ -28,7 +28,7 @@ related:
 | **Where it runs** | Co-located with your app (Vercel managed or self-host) | trigger.dev's run engine (isolated containers) |
 | **Versioning** | Runs pinned to immutable deployment, safe by default | **Atomic versioning**: runs lock to their deploy version; new deploys never touch in-flight runs (same safety property) |
 | **AI and streaming** | `WorkflowAgent` in the AI SDK; native resumable streaming | AI SDK tools, native `useChat` transport, resumable Realtime, durable multi-turn Sessions, human-in-the-loop (HITL) via `wait.forToken` |
-| **Concurrency control** | Enforce in steps / at the publisher | First-class queues + concurrency keys |
+| **Concurrency control** | [`experimental_lock()`](/docs/foundations/concurrency-locks): calls at once on a key every run shares | First-class queues + concurrency keys |
 | **Rate limiting** | [`experimental_rateLimit()`](/docs/foundations/rate-limits): calls per period on a key every run shares | Queue concurrency limits cap how many runs execute at once, which trigger.dev suggests for APIs that have rate limits |
 | **Portability** | Apache-2.0; World abstraction; runs anywhere Node runs | Apache-2.0; self-host on Docker/Kubernetes, but CRIU needs a compatible host (heavier than plain Docker); TypeScript-only |
 | **Pricing** | SDK free; pay your platform | Cloud: compute-seconds + per-run ($0.0000338/s Small + $0.000025/run); no charge while checkpointed |
@@ -100,7 +100,7 @@ Each row is a trigger.dev capability the Workflow SDK does not replicate one-to-
 
 | trigger.dev feature | How to cover it with the Workflow SDK |
 | --- | --- |
-| Concurrency keys / queue concurrency limits | To stay under an upstream API's rate limit, call [`experimental_rateLimit()`](/docs/foundations/rate-limits) before the step. To cap how many runs execute at once, enforce limits inside steps or debounce at the publisher |
+| Concurrency keys / queue concurrency limits | To cap how many runs work on a key at once, hold [`experimental_lock()`](/docs/foundations/concurrency-locks) with that `concurrency` around the work. To stay under an upstream API's rate limit, call [`experimental_rateLimit()`](/docs/foundations/rate-limits) before the step |
 | `schedules.task()` / cron | Trigger from Vercel Cron or a system cron calling `start()` |
 | `machine` presets / custom images | Function resources are per-deployment (configured via your hosting platform) |
 
