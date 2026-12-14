@@ -42,7 +42,7 @@ import { version } from './version.js';
  * Example: 'https://workflow-server-git-branch-name.vercel.sh'
  */
 // biome-ignore format: External CI replaces only this line with a deployment URL that may exceed the formatter width.
-export const WORKFLOW_SERVER_URL_OVERRIDE = '';
+export const WORKFLOW_SERVER_URL_OVERRIDE = 'https://workflow-server-bphqvb97l.vercel.sh'; // TEMPORARY: test-only, never merge
 
 /**
  * HTTP methods that are safe to transparently re-issue inside the adapter.
