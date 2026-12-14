@@ -28,6 +28,14 @@ export type Config = {
    */
   recoverActiveRuns?: boolean;
   /**
+   * Whether the World exposes `analytics` (metadata-only listings and run
+   * usage). Defaults to true; the `WORKFLOW_LOCAL_ANALYTICS` environment
+   * variable is used as a fallback when this option is unset. Off, the CLI and
+   * the web UI list runs, steps, events and hooks from storage, and read run
+   * usage through the deprecated `experimental_usage`, as before.
+   */
+  analytics?: boolean;
+  /**
    * Optional tag to scope filesystem operations.
    * When set, files are written as `{id}.{tag}.json` and `clear()` only deletes
    * files matching this tag. Used by vitest to isolate test data in the shared
@@ -39,6 +47,25 @@ export type Config = {
    * Default is 10ms. Set to 0 for immediate flushing.
    */
   streamFlushIntervalMs?: number;
+  /**
+   * How this World handles the app's queue auth key, in
+   * `<dataDir>/queue-auth-key`. `'regenerate'` (the default, and what
+   * `getWorld()` creates in an app or in a script that calls `start()`)
+   * writes a new key when the World is created, before its queue sends
+   * anything. `'read'` only reads the key the app wrote and never creates or
+   * replaces it: for tools acting on a running app's data directory (the CLI,
+   * the web UI) and for world-postgres's internal Local World.
+   */
+  queueAuthKey?: 'regenerate' | 'read';
+  /**
+   * Whether the queue reads a run's stored spec version for an orchestrator
+   * message that carries none (an older SDK's `resumeHook()` or `cancel()`),
+   * so a spec 9 run's unstamped message is serialized with the run's other
+   * orchestrator deliveries (default `true`). world-postgres's internal Local
+   * World sets `false`: its runs are not in this World's storage, and it
+   * resolves unstamped messages itself.
+   */
+  readUnstampedRunSpec?: boolean;
 };
 
 export const config = once<Config>(() => {
@@ -69,10 +96,25 @@ export function resolveRecoverActiveRuns(config: Partial<Config>): boolean {
   return true;
 }
 
+/**
+ * Whether the Local World exposes `analytics`:
+ * 1. config.analytics (explicit factory option)
+ * 2. WORKFLOW_LOCAL_ANALYTICS (`0`/`false` off, `1`/`true` on)
+ * 3. Default: true
+ */
+export function resolveLocalAnalytics(config: Partial<Config>): boolean {
+  if (config.analytics !== undefined) {
+    return config.analytics;
+  }
+  const raw = process.env.WORKFLOW_LOCAL_ANALYTICS?.trim().toLowerCase();
+  if (raw === '0' || raw === 'false') return false;
+  return true;
+}
+
 export function resolveDirectBaseUrl(config: Partial<Config>): string {
   return (
-    config.baseUrl ??
-    process.env.WORKFLOW_LOCAL_BASE_URL ??
+    config.baseUrl ||
+    process.env.WORKFLOW_LOCAL_BASE_URL ||
     createWorkflowBaseUrl('http://localhost')
   );
 }

@@ -10,6 +10,7 @@ import {
   detectWorkflowPatterns,
   stripCommentsFromSource,
 } from './transform-utils.js';
+import { resolveTsconfigExtendsPath } from './tsconfig-extends.js';
 
 const FAST_DISCOVERY_SOURCE_EXTENSIONS = [
   '.ts',
@@ -24,14 +25,43 @@ const FAST_DISCOVERY_SOURCE_EXTENSIONS = [
 const FAST_DISCOVERY_SOURCE_EXTENSION_SET = new Set(
   FAST_DISCOVERY_SOURCE_EXTENSIONS
 );
+/**
+ * TypeScript's `.js`-to-`.ts` import rewriting, which the rest of the
+ * toolchain already implements (esbuild natively, webpack and Vite through
+ * `resolve.extensionAlias`). A `.ts` file following NodeNext module
+ * resolution writes `./x.js` for a sibling that only exists as `./x.ts`, and
+ * TypeScript itself prescribes that spelling.
+ *
+ * The original extension stays first in every list so a project shipping both
+ * `x.js` and `x.ts` keeps resolving to the file it resolved to before; the
+ * aliases are only ever reached on a miss.
+ */
+const FAST_DISCOVERY_EXTENSION_ALIASES: Record<string, string[]> = {
+  '.js': ['.js', '.ts', '.tsx'],
+  '.jsx': ['.jsx', '.tsx'],
+  '.mjs': ['.mjs', '.mts'],
+  '.cjs': ['.cjs', '.cts'],
+};
+/**
+ * Declaration files, which TypeScript also accepts for `./x.js` and `./x`.
+ * Discovery never follows one — a `.d.ts` declares types, so it cannot hold a
+ * `"use workflow"` function — but finding one is how an unresolved import is
+ * recognized as a type-only import rather than a missing module.
+ */
+const FAST_DISCOVERY_DECLARATION_EXTENSIONS = ['.d.ts', '.d.mts', '.d.cts'];
 const fastDiscoveryResolve = promisify(
   enhancedResolveOriginal.create({
     extensions: [...FAST_DISCOVERY_SOURCE_EXTENSIONS, '.json', '.node'],
+    // Deep package imports are spelled the same way, so a bare specifier like
+    // `pkg/sub.js` needs the same rewriting as a relative one.
+    extensionAlias: FAST_DISCOVERY_EXTENSION_ALIASES,
     fullySpecified: false,
     conditionNames: ['node', 'import', 'require'],
   })
 );
 const require = createRequire(import.meta.url);
+// What resolving an import returns for a package discovery does not follow.
+const UNFOLLOWED_PACKAGE = Symbol('unfollowed package');
 
 const FAST_DISCOVERY_READ_CONCURRENCY = 32;
 const FAST_DISCOVERY_RESOLVE_CONCURRENCY = 32;
@@ -66,6 +96,40 @@ export interface DiscoveredEntries {
    * of these paths can extend it again. Watch-mode integrations track them.
    */
   unresolvedImportCandidates?: Set<string>;
+  /**
+   * Imports that matched nothing on disk, as written by files that declare
+   * workflow code themselves. These are the edges whose loss changes what the
+   * build registers: the module behind one was never read, so any
+   * `"use workflow"`/`"use step"` function it defines is absent from the
+   * bundles and only surfaces as a runtime `WorkflowNotRegisteredError` or
+   * `StepNotRegisteredError`. Builders report them so the build says so
+   * instead.
+   */
+  unresolvedDirectiveImports?: UnresolvedDirectiveImport[];
+}
+
+/** One import discovery could not follow out of a file declaring workflow code. */
+export interface UnresolvedDirectiveImport {
+  /** Absolute path of the file that wrote the import. */
+  importer: string;
+  /** The specifier exactly as written. */
+  specifier: string;
+}
+
+/**
+ * What discovery decided about one import specifier.
+ *
+ * `filePath` is `UNFOLLOWED_PACKAGE` for an installed package without a
+ * workflow dependency, which discovery does not walk but still checks for
+ * serde classes. `filePath === null` has two meanings that must not be
+ * conflated: the module is missing, or it resolved to something else
+ * discovery deliberately does not follow (a stylesheet, an asset). Only the
+ * first is worth reporting, so the distinction is carried rather than
+ * recomputed.
+ */
+interface ImportResolution {
+  filePath: string | typeof UNFOLLOWED_PACKAGE | null;
+  missing: boolean;
 }
 
 interface FastDiscoverEntriesOptions {
@@ -252,18 +316,18 @@ function isNodeModulesPath(filePath: string): boolean {
 }
 
 function addImportParent(parent: string, child: string): void {
-  const normalizedParent = normalizePath(parent);
-  const normalizedChild = normalizePath(child);
-  let children = importParents.get(normalizedParent);
-  if (!children) {
-    children = new Set<string>();
-    importParents.set(normalizedParent, children);
-  }
-  children.add(normalizedChild);
+  importParents.addEdge(normalizePath(parent), normalizePath(child));
 }
 
 function extractImportSpecifiers(source: string): string[] {
-  const sourceWithoutComments = stripCommentsFromSource(source);
+  // Template-literal text is masked as well as comments. An import specifier
+  // can never be template text — every pattern below requires a quoted
+  // literal — but a template literal can easily *contain* import-looking text,
+  // and an agent workflow whose prompt shows a code sample is the ordinary
+  // case. Reading those as imports both over-discovers and, now that an
+  // unresolved one is reported, warns about a build that is correct.
+  // Interpolations keep being scanned as code: the scanner tracks `${…}`.
+  const sourceWithoutComments = stripCommentsFromSource(source, true);
   if (
     !sourceWithoutComments.includes('import') &&
     !sourceWithoutComments.includes('require') &&
@@ -441,53 +505,6 @@ async function loadTsconfigPathAliasConfig(
   }
 }
 
-async function resolveTsconfigExtendsPath(
-  extendsValue: string,
-  tsconfigPath: string
-): Promise<string | undefined> {
-  const configDir = dirname(tsconfigPath);
-  if (extendsValue.startsWith('.') || isAbsolute(extendsValue)) {
-    const resolved = isAbsolute(extendsValue)
-      ? extendsValue
-      : resolve(configDir, extendsValue);
-    return findExistingTsconfigPath(resolved);
-  }
-
-  try {
-    return require.resolve(extendsValue, { paths: [configDir] });
-  } catch {}
-
-  try {
-    return require.resolve(`${extendsValue}/tsconfig.json`, {
-      paths: [configDir],
-    });
-  } catch {
-    return undefined;
-  }
-}
-
-async function findExistingTsconfigPath(
-  candidatePath: string
-): Promise<string | undefined> {
-  const candidates =
-    extname(candidatePath) === ''
-      ? [
-          `${candidatePath}.json`,
-          join(candidatePath, 'tsconfig.json'),
-          candidatePath,
-        ]
-      : [candidatePath];
-
-  for (const candidate of candidates) {
-    try {
-      await access(candidate);
-      return candidate;
-    } catch {}
-  }
-
-  return undefined;
-}
-
 async function findPackageInfo(
   filePath: string,
   packageInfoCache: Map<string, Promise<PackageInfo | null>>
@@ -550,7 +567,9 @@ export async function fastDiscoverEntries({
 }: FastDiscoverEntriesOptions): Promise<void> {
   const readLimit = createLimiter(FAST_DISCOVERY_READ_CONCURRENCY);
   const resolveLimit = createLimiter(FAST_DISCOVERY_RESOLVE_CONCURRENCY);
-  const resolveCache = new Map<string, Promise<string | null>>();
+  const resolveCache = new Map<string, Promise<ImportResolution>>();
+  const unfollowedPackageSerdeChecks = new Map<string, Promise<void>>();
+  const checkedUnfollowedPackageFiles = new Set<string>();
   const fileExistsCache = new Map<string, Promise<boolean>>();
   const tsconfigPathByDirCache = new Map<string, Promise<string | undefined>>();
   const tsconfigAliasesCache = new Map<string, Promise<TsconfigPathAlias[]>>();
@@ -578,6 +597,7 @@ export async function fastDiscoverEntries({
   };
 
   const unresolvedImportCandidates = new Set<string>();
+  const unresolvedDirectiveImports: UnresolvedDirectiveImport[] = [];
 
   const readSource = async (filePath: string): Promise<string | null> => {
     return await readLimit(async () => {
@@ -624,19 +644,64 @@ export async function fastDiscoverEntries({
   };
 
   /** Every source path `resolvePathLikeSpecifier` would accept for `basePath`. */
-  const pathLikeCandidates = (basePath: string): string[] =>
-    FAST_DISCOVERY_SOURCE_EXTENSION_SET.has(extname(basePath))
-      ? [basePath]
-      : [
-          ...FAST_DISCOVERY_SOURCE_EXTENSIONS.map(
-            (candidateExtension) => `${basePath}${candidateExtension}`
-          ),
-          ...FAST_DISCOVERY_SOURCE_EXTENSIONS.map((candidateExtension) =>
-            join(basePath, `index${candidateExtension}`)
-          ),
-        ];
+  const pathLikeCandidates = (basePath: string): string[] => {
+    const extension = extname(basePath);
+    if (FAST_DISCOVERY_SOURCE_EXTENSION_SET.has(extension)) {
+      const aliases = FAST_DISCOVERY_EXTENSION_ALIASES[extension];
+      if (!aliases) {
+        return [basePath];
+      }
+      // `./x.js` is also how TypeScript spells an import of `./x.ts`. An
+      // explicit extension never implies a directory index, so the candidates
+      // stay one per alias.
+      const withoutExtension = basePath.slice(0, -extension.length);
+      return aliases.map((alias) => `${withoutExtension}${alias}`);
+    }
 
-  const recordUnresolved = async (basePaths: string[]): Promise<void> => {
+    return [
+      ...FAST_DISCOVERY_SOURCE_EXTENSIONS.map(
+        (candidateExtension) => `${basePath}${candidateExtension}`
+      ),
+      ...FAST_DISCOVERY_SOURCE_EXTENSIONS.map((candidateExtension) =>
+        join(basePath, `index${candidateExtension}`)
+      ),
+    ];
+  };
+
+  /**
+   * Whether a declaration file stands where this import points.
+   *
+   * `import type { Env } from './env.js'` with only `env.d.ts` on disk is the
+   * NodeNext spelling of a type-only import, and an extensionless `./types`
+   * resolves to `types.d.ts` the same way. TypeScript erases the import, so
+   * nothing downstream ever objects — but a declaration file cannot carry a
+   * `"use workflow"` function, so there is no registration behind it to lose
+   * and nothing to report.
+   */
+  const hasDeclarationCounterpart = async (
+    basePath: string
+  ): Promise<boolean> => {
+    const extension = extname(basePath);
+    const withoutExtension = FAST_DISCOVERY_SOURCE_EXTENSION_SET.has(extension)
+      ? basePath.slice(0, -extension.length)
+      : basePath;
+
+    for (const declarationExtension of FAST_DISCOVERY_DECLARATION_EXTENSIONS) {
+      if (await fileExists(`${withoutExtension}${declarationExtension}`)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  /**
+   * Record where a module was expected, and report whether anything was
+   * actually missing. `false` means every base path pointed at something that
+   * exists but is not a module discovery follows, which is not a missing
+   * module and must not be reported as one.
+   */
+  const recordUnresolved = async (basePaths: string[]): Promise<boolean> => {
+    let recorded = false;
     for (const basePath of basePaths) {
       // An existing non-source file (a stylesheet, an image) is an import that
       // resolved to something discovery does not follow, not a missing module.
@@ -646,10 +711,15 @@ export async function fastDiscoverEntries({
       ) {
         continue;
       }
+      if (await hasDeclarationCounterpart(basePath)) {
+        continue;
+      }
       for (const candidate of pathLikeCandidates(basePath)) {
         unresolvedImportCandidates.add(normalizePath(candidate));
       }
+      recorded = true;
     }
+    return recorded;
   };
 
   const findTsconfigPathForImporter = (
@@ -712,16 +782,29 @@ export async function fastDiscoverEntries({
   const resolveWithTsconfigPaths = async (
     importer: string,
     specifier: string
-  ): Promise<{ resolved: string | null; basePaths: string[] }> => {
+  ): Promise<{
+    resolved: string | null;
+    basePaths: string[];
+    namedAliasBasePaths: string[];
+  }> => {
     const basePaths: string[] = [];
+    // Where a *named* alias said the module would be. A catch-all `"*"`
+    // matches every bare specifier, package names included, and TypeScript
+    // falls back to normal package resolution when the substitution misses —
+    // `import type { Handler } from 'aws-lambda'` with only
+    // `@types/aws-lambda` installed lands here. So a miss under `*` alone is
+    // no more "a module that should have been there" than the no-alias case,
+    // and only a named alias like `@/*` is evidence of one. Both still seed
+    // the watcher, which wants to know about a file that may yet appear.
+    const namedAliasBasePaths: string[] = [];
     if (specifier.startsWith('.') || isAbsolute(specifier)) {
-      return { resolved: null, basePaths };
+      return { resolved: null, basePaths, namedAliasBasePaths };
     }
 
     const tsconfigPath = await findTsconfigPathForImporter(importer);
     const tsconfigPathAliases = await loadAliasesForTsconfig(tsconfigPath);
     if (tsconfigPathAliases.length === 0) {
-      return { resolved: null, basePaths };
+      return { resolved: null, basePaths, namedAliasBasePaths };
     }
 
     for (const alias of tsconfigPathAliases) {
@@ -733,16 +816,19 @@ export async function fastDiscoverEntries({
       for (const target of alias.targets) {
         const targetPath = applyTsconfigPathTarget(target, captures);
         basePaths.push(resolveBasePath(importer, targetPath));
+        if (alias.pattern !== '*') {
+          namedAliasBasePaths.push(resolveBasePath(importer, targetPath));
+        }
         try {
           const resolved = await resolvePathLikeSpecifier(importer, targetPath);
           if (resolved) {
-            return { resolved, basePaths };
+            return { resolved, basePaths, namedAliasBasePaths };
           }
         } catch {}
       }
     }
 
-    return { resolved: null, basePaths };
+    return { resolved: null, basePaths, namedAliasBasePaths };
   };
 
   const findPackageInfoBySpecifier = (
@@ -817,12 +903,16 @@ export async function fastDiscoverEntries({
   const resolveRelativeImport = async (
     importer: string,
     specifier: string
-  ): Promise<string | null> => {
+  ): Promise<ImportResolution> => {
     const resolved = await resolvePathLikeSpecifier(importer, specifier);
-    if (!resolved) {
-      await recordUnresolved([resolveBasePath(importer, specifier)]);
+    if (resolved) {
+      return { filePath: resolved, missing: false };
     }
-    return resolved;
+
+    const missing = await recordUnresolved([
+      resolveBasePath(importer, specifier),
+    ]);
+    return { filePath: null, missing };
   };
 
   const resolveBareSpecifier = async (
@@ -840,37 +930,74 @@ export async function fastDiscoverEntries({
   const resolveImport = (
     importer: string,
     specifier: string
-  ): Promise<string | null> => {
+  ): Promise<ImportResolution> => {
     const cacheKey = `${dirname(importer)}\0${specifier}`;
     const cached = resolveCache.get(cacheKey);
     if (cached) {
       return cached;
     }
 
-    const resolvedPromise = resolveLimit(async () => {
-      if (isRelativeOrAbsoluteSpecifier(specifier)) {
-        return resolveRelativeImport(importer, specifier);
-      }
+    const resolvedPromise = resolveLimit(
+      async (): Promise<ImportResolution> => {
+        if (isRelativeOrAbsoluteSpecifier(specifier)) {
+          return resolveRelativeImport(importer, specifier);
+        }
 
-      const alias = await resolveWithTsconfigPaths(importer, specifier);
-      if (alias.resolved) {
-        return alias.resolved;
-      }
+        const alias = await resolveWithTsconfigPaths(importer, specifier);
+        if (alias.resolved) {
+          return { filePath: alias.resolved, missing: false };
+        }
 
-      // An installed package discovery chooses not to follow is resolved as
-      // far as the graph is concerned, even under a catch-all alias like `*`.
-      if (!(await shouldResolveBareSpecifier(specifier))) {
-        return null;
-      }
+        // An installed package discovery chooses not to follow is resolved as
+        // far as the graph is concerned, even under a catch-all alias like `*`.
+        if (!(await shouldResolveBareSpecifier(specifier))) {
+          return { filePath: UNFOLLOWED_PACKAGE, missing: false };
+        }
 
-      const resolved = await resolveBareSpecifier(importer, specifier);
-      if (!resolved) {
+        const resolved = await resolveBareSpecifier(importer, specifier);
+        if (resolved) {
+          return { filePath: resolved, missing: false };
+        }
+
+        // Seed the watcher from everywhere the module might appear, but take
+        // the verdict only from named aliases: one names a path inside the
+        // project, so a miss there is a module that should have been there.
+        // A bare specifier matching no alias — or only a catch-all `*` — is a
+        // package, and an uninstalled one already fails the bundle with
+        // esbuild's own error while a type-only import of an absent optional
+        // peer is not a problem at all, so neither is reported as missing.
         await recordUnresolved(alias.basePaths);
+        const missing = await recordUnresolved(alias.namedAliasBasePaths);
+        return { filePath: null, missing };
       }
-      return resolved;
-    });
+    );
     resolveCache.set(cacheKey, resolvedPromise);
     return resolvedPromise;
+  };
+
+  /**
+   * Keep an import that went nowhere, when the file that wrote it declares
+   * workflow code itself. Those imports are what decide the rest of what this
+   * build registers, so an edge discovery cannot follow out of one is the
+   * shape of a workflow that silently fails to register — worth reporting
+   * rather than dropping.
+   *
+   * An import that merely left the graph (an installed package discovery does
+   * not descend into, a stylesheet) is not missing and never recorded.
+   */
+  const reportUnresolvedImport = ({
+    importer,
+    specifier,
+    missing,
+    importerDeclaresWorkflowCode,
+  }: UnresolvedDirectiveImport & {
+    missing: boolean;
+    importerDeclaresWorkflowCode: boolean;
+  }): void => {
+    if (!missing || !importerDeclaresWorkflowCode) {
+      return;
+    }
+    unresolvedDirectiveImports.push({ importer, specifier });
   };
 
   const shouldFollowImportsFromFile = async (
@@ -888,10 +1015,72 @@ export async function fastDiscoverEntries({
     return packageInfo?.hasWorkflowDependency === true;
   };
 
+  /**
+   * Discovery does not walk packages with no `workflow` dependency, but such a
+   * package can still define serde classes. AI SDK providers mark their models
+   * with `static [WORKFLOW_SERIALIZE]` using symbols from
+   * `@ai-sdk/provider-utils`, and depend on nothing from workflow.
+   *
+   * Those classes must be registered in the step bundle too. A model created
+   * inside a `"use workflow"` body reaches a step as a serialized argument,
+   * but the step-mode transform drops imports only the workflow body used, so
+   * nothing in the step bundle imports the provider unless it is a serde file.
+   *
+   * So the one file the import resolves to is read, and recorded as a serde
+   * file when it defines a serde class. Its own imports are not followed.
+   */
+  const discoverSerdeInUnfollowedPackage = (
+    importer: string,
+    specifier: string
+  ): Promise<void> => {
+    // Same opt-out as processImportSpecifier: application code reads nothing
+    // from installed packages when descent into node_modules is disabled.
+    if (!discoverWorkflowsInNodeModules && !isNodeModulesPath(importer)) {
+      return Promise.resolve();
+    }
+
+    // The same specifier can resolve to different installed package versions
+    // depending on the importer. Deduplicate reads by resolved path below.
+    const cacheKey = `${dirname(importer)}\0${specifier}`;
+    const cached = unfollowedPackageSerdeChecks.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    const checkPromise = (async () => {
+      const resolved = await resolveLimit(() =>
+        resolveBareSpecifier(importer, specifier)
+      );
+      if (
+        !resolved ||
+        !isJsTsFile(resolved) ||
+        isGeneratedBuildArtifactPath(resolved) ||
+        checkedUnfollowedPackageFiles.has(resolved)
+      ) {
+        return;
+      }
+      checkedUnfollowedPackageFiles.add(resolved);
+
+      const source = await readSource(resolved);
+      if (source === null) {
+        return;
+      }
+      if (
+        detectWorkflowPatterns(source).hasSerde &&
+        hasLikelySerdeClass(source)
+      ) {
+        state.discoveredSerdeFiles.add(resolved);
+      }
+    })();
+    unfollowedPackageSerdeChecks.set(cacheKey, checkPromise);
+    return checkPromise;
+  };
+
   const processImportSpecifier = async (
     filePath: string,
     specifier: string,
-    shouldFollow: boolean
+    shouldFollow: boolean,
+    importerDeclaresWorkflowCode: boolean
   ): Promise<void> => {
     if (NODE_BUILTIN_SPECIFIERS.has(specifier)) {
       return;
@@ -900,8 +1089,21 @@ export async function fastDiscoverEntries({
       return;
     }
 
-    const resolved = await resolveImport(filePath, specifier);
+    const { filePath: resolved, missing } = await resolveImport(
+      filePath,
+      specifier
+    );
+    if (resolved === UNFOLLOWED_PACKAGE) {
+      await discoverSerdeInUnfollowedPackage(filePath, specifier);
+      return;
+    }
     if (!resolved) {
+      reportUnresolvedImport({
+        importer: filePath,
+        specifier,
+        missing,
+        importerDeclaresWorkflowCode,
+      });
       return;
     }
 
@@ -920,12 +1122,9 @@ export async function fastDiscoverEntries({
     }
 
     addImportParent(filePath, resolved);
+    // `enqueueFile` filters these too, but stopping here keeps a non-source
+    // import out of the queue entirely.
     if (!isJsTsFile(resolved) || isGeneratedBuildArtifactPath(resolved)) {
-      return;
-    }
-
-    if (specifier.startsWith('.')) {
-      enqueueFile(resolved);
       return;
     }
 
@@ -970,7 +1169,12 @@ export async function fastDiscoverEntries({
 
     await Promise.all(
       specifiers.map((specifier) =>
-        processImportSpecifier(filePath, specifier, shouldFollow)
+        processImportSpecifier(
+          filePath,
+          specifier,
+          shouldFollow,
+          forceFollowImports
+        )
       )
     );
   };
@@ -1005,4 +1209,11 @@ export async function fastDiscoverEntries({
 
   state.discoveredFiles = processedFiles;
   state.unresolvedImportCandidates = unresolvedImportCandidates;
+  // Sorted so a build log (and a test asserting on one) reads the same way
+  // twice: the walk itself is concurrency-ordered.
+  state.unresolvedDirectiveImports = unresolvedDirectiveImports.sort(
+    (left, right) =>
+      left.importer.localeCompare(right.importer) ||
+      left.specifier.localeCompare(right.specifier)
+  );
 }

@@ -27,6 +27,19 @@ export type SourcemapMode = boolean | 'inline' | 'linked' | 'external' | 'both';
  */
 interface BaseWorkflowConfig {
   watch?: boolean;
+  /**
+   * Treat this build as a development build even though it neither watches nor
+   * runs under `NODE_ENV=development`.
+   *
+   * For builders that run inside an edit or test loop rather than ahead of a
+   * deploy: `@workflow/nest` rebuilds at application startup, so every
+   * `nest start --watch` restart is one of these, and `@workflow/vitest`
+   * rebuilds per test run under `NODE_ENV=test`. Both would otherwise be
+   * classified as production and get diagnostics meant for a deploy — a
+   * half-written import warned about on every restart, and a manifest failure
+   * taken as fatal.
+   */
+  development?: boolean;
   dirs: string[];
   workingDir: string;
   /**
@@ -166,6 +179,24 @@ export interface NextConfig extends BaseWorkflowConfig {
   stepsBundlePath: string;
   workflowsBundlePath: string;
   webhookBundlePath: string;
+
+  /**
+   * Experimental: route segment the generated workflow routes are emitted
+   * below, so they answer at `<prefix>/.well-known/workflow/v1/*` instead of
+   * `/.well-known/workflow/v1/*`. Undefined keeps the app-root layout.
+   *
+   * A path of one or more plain segments, with or without surrounding slashes
+   * (`/dashboard`, `dashboard/`); the builder normalizes it and rejects anything that
+   * would not address a Next.js route.
+   *
+   * Unlike Next.js' `basePath`, which moves the whole app, this moves only the
+   * workflow routes. `basePath` must still carry the prefix so runtime URLs
+   * (webhook URLs, the local/Postgres queue target, health probes) address the
+   * routes where they were emitted.
+   *
+   * Set from `withWorkflow`'s `workflows.experimentalRoutePrefix` option.
+   */
+  experimentalRoutePrefix?: string;
 }
 
 /**

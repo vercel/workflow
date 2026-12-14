@@ -7,12 +7,16 @@ import {
   createRequestHandler as createReactRouterRequestHandler,
   type ServerBuild,
 } from 'react-router';
+import type { WebAuthContext } from '~/lib/rpc-access';
 
 // Expose `basename` on the React Router load context so the root route can
-// surface the embed mount path to the client (see app/root.tsx + lib/api-base).
+// surface the embed mount path to the client (see app/root.tsx + lib/api-base),
+// and `auth`, the request's authentication decision from `auth.js`, so the RPC
+// route can refuse writes to read-only users (see app/lib/rpc-access.ts).
 declare module 'react-router' {
   interface AppLoadContext {
     basename?: string;
+    auth?: WebAuthContext;
   }
 }
 
@@ -92,16 +96,26 @@ function reprefixBuild(build: ServerBuild, basename: string): ServerBuild {
  * `/` (the default) mounts at the root.
  *
  * The mount prefix is threaded into the React Router load context so the root
- * route can expose it to the client (RPC/stream fetches need the prefix).
+ * route can expose it to the client (RPC/stream fetches need the prefix). The
+ * returned handler takes the request's `auth` decision as its second argument
+ * and adds it to the same context.
  */
 export function createFetchHandler(
   basename = '/'
-): (request: Request) => Promise<Response> {
+): (
+  request: Request,
+  context?: { auth?: WebAuthContext }
+) => Promise<Response> {
   const normalized = normalizeBasename(basename);
   const build = normalized
     ? reprefixBuild(serverBuild as unknown as ServerBuild, normalized)
     : (serverBuild as unknown as ServerBuild);
   const handler = createReactRouterRequestHandler(build, 'production');
-  const loadContext: AppLoadContext = { basename: normalized };
-  return (request: Request) => handler(request, loadContext);
+  return (request, context) => {
+    const loadContext: AppLoadContext = {
+      basename: normalized,
+      auth: context?.auth,
+    };
+    return handler(request, loadContext);
+  };
 }

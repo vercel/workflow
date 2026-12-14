@@ -326,13 +326,20 @@ export default {
           DEFAULT_DASHBOARD_PATH
       );
       if (dashboardEnabled && !isVercelDeploy) {
-        addDashboardHandler(nitro, dashboardPath);
+        addDashboardHandler(
+          nitro,
+          dashboardPath,
+          typeof dashboardOption === 'object'
+            ? dashboardOption.allowedHosts
+            : undefined
+        );
       }
 
       addVirtualHandler(
         nitro,
         '/.well-known/workflow/v1/webhook/:token',
-        'workflow/webhook.mjs'
+        'workflow/webhook.mjs',
+        { restoreForwardedProto: isVercelDeploy }
       );
 
       // V2: single combined handler for both workflow and step execution.
@@ -433,7 +440,11 @@ function normalizeDashboardPath(path: string): string {
  * second server, no separate port, no redirect. The handler is framework-
  * neutral; this is its first consumer.
  */
-function addDashboardHandler(nitro: Nitro, basename: string) {
+function addDashboardHandler(
+  nitro: Nitro,
+  basename: string,
+  allowedHosts: string[] | true | undefined
+) {
   // Resolve `@workflow/web/handler` relative to this module so consumers don't
   // need a direct dependency on `@workflow/web`. Inlined into the virtual
   // handler as a file:// URL and imported with @vite-ignore/webpackIgnore so
@@ -452,12 +463,16 @@ function addDashboardHandler(nitro: Nitro, basename: string) {
   const handlerSource = /* js */ `
     const __workflowWebHandlerUrl = ${JSON.stringify(webHandlerUrl)};
     const __workflowDashboardBasename = ${JSON.stringify(basename)};
+    const __workflowDashboardAllowedHosts = ${JSON.stringify(allowedHosts ?? null)};
     let handlerPromise = null;
     async function getDashboardHandler() {
       if (!handlerPromise) {
         handlerPromise = (async () => {
           const mod = await import(/* @vite-ignore */ /* webpackIgnore: true */ __workflowWebHandlerUrl);
-          return mod.createWorkflowWebHandler({ basename: __workflowDashboardBasename });
+          return mod.createWorkflowWebHandler({
+            basename: __workflowDashboardBasename,
+            allowedHosts: __workflowDashboardAllowedHosts ?? undefined,
+          });
         })().catch((error) => {
           handlerPromise = null;
           throw error;
@@ -508,10 +523,38 @@ function addDashboardHandler(nitro: Nitro, basename: string) {
 
 type VirtualHandlerPath = 'workflow/webhook.mjs' | 'workflow/workflows.mjs';
 
+/**
+ * Source of `withForwardedProto(req)`, emitted into the Nitro v3 webhook
+ * handler on Vercel deploys.
+ *
+ * Nitro's Vercel node entry (`vercel: { entryFormat: 'node' }`, used by
+ * express and fastify apps) builds srvx requests without `trustProxy`, and
+ * srvx >= 0.11.22 only honors `X-Forwarded-Proto` behind a trusted proxy. So
+ * behind Vercel's TLS termination `req.url` reads `http://`, and the webhook
+ * `Request` a workflow receives carries the wrong scheme. Vercel's edge sets
+ * `X-Forwarded-Proto` itself (it does not pass a client's through), so on a
+ * Vercel deploy the header is trustworthy and the scheme can be restored.
+ *
+ * srvx's `NodeRequest` exposes a `_url` setter that `url` reads through;
+ * any other request (the web entry already has the right URL) is returned
+ * unchanged.
+ */
+export const WITH_FORWARDED_PROTO_SOURCE = /* js */ `
+function withForwardedProto(req) {
+  if (req.headers.get("x-forwarded-proto") !== "https") return req;
+  if (!req.url.startsWith("http:") || !("_url" in req)) return req;
+  const url = new URL(req.url);
+  url.protocol = "https:";
+  req._url = url;
+  return req;
+}
+`;
+
 function addVirtualHandler(
   nitro: Nitro,
   route: string,
-  buildPath: VirtualHandlerPath
+  buildPath: VirtualHandlerPath,
+  { restoreForwardedProto = false }: { restoreForwardedProto?: boolean } = {}
 ) {
   nitro.options.handlers.push({
     route,
@@ -609,9 +652,10 @@ function addVirtualHandler(
     nitro.options.virtual[`#${buildPath}`] = /* js */ `
     import ${handlerImportPath};
     import { POST } from ${handlerImportPath};
+    ${restoreForwardedProto ? WITH_FORWARDED_PROTO_SOURCE : ''}
     export default async ({ req }) => {
       try {
-        return await POST(req);
+        return await POST(${restoreForwardedProto ? 'withForwardedProto(req)' : 'req'});
       } catch (error) {
         console.error('Handler error:', error);
         return new Response('Internal Server Error', { status: 500 });

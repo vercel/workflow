@@ -4,6 +4,8 @@ import { pathsAliasHelper } from '@repo/lib/steps/paths-alias-test';
 import {
   createHook,
   createWebhook,
+  experimental_lock,
+  experimental_rateLimit,
   FatalError,
   fetch,
   getStepMetadata,
@@ -15,7 +17,13 @@ import {
   sleep,
 } from 'workflow';
 import { getHookByToken, getRun, Run, resumeHook, start } from 'workflow/api';
-import { HookConflictError, HookForceClaimedError } from 'workflow/errors';
+import {
+  HookConflictError,
+  HookForceClaimedError,
+  LockLostError,
+  LockWaitlistFullError,
+  RateLimitMaxWaitError,
+} from 'workflow/errors';
 import { importedStepOnly } from './_imported_step_only';
 import { callThrower, stepThatThrowsFromHelper } from './helpers';
 
@@ -247,6 +255,34 @@ export async function stepWinsRaceWorkflow() {
 
 //////////////////////////////////////////////////////////
 
+// Times come from inside the step, on the host clock: the workflow's own
+// `Date.now()` is the replay clock, which says nothing about when a step ran.
+async function timedDelayStep(ms: number, label: string) {
+  'use step';
+  const startedAt = Date.now();
+  await new Promise((resolve) => setTimeout(resolve, ms));
+  return { label, startedAt, endedAt: Date.now() };
+}
+
+/**
+ * A two-step chain beside one long step (vercel/workflow#4457). The chain's
+ * second step should start once its first settles, not once the long step
+ * beside it does.
+ */
+export async function parallelBranchesAdvanceIndependentlyWorkflow() {
+  'use workflow';
+  const [chain, long] = await Promise.all([
+    (async () => [
+      await timedDelayStep(500, 'chain1'),
+      await timedDelayStep(500, 'chain2'),
+    ])(),
+    timedDelayStep(10_000, 'long'),
+  ]);
+  return { chain, long };
+}
+
+//////////////////////////////////////////////////////////
+
 // Takes an OBJECT argument: under VM retention (WORKFLOW_RETAINED_VM), a
 // boundary whose new step has a non-primitive input falls back to cold
 // replay instead of resuming the retained VM.
@@ -298,6 +334,22 @@ export async function nullByteWorkflow() {
   'use workflow';
   const a = await nullByteStep();
   return a;
+}
+
+//////////////////////////////////////////////////////////
+
+/**
+ * Reports which engine runs the workflow body. QuickJS has no ICU, so its
+ * `Intl` constructors throw; the `node:vm` engine formats normally.
+ */
+export async function workflowRuntimeWorkflow() {
+  'use workflow';
+  try {
+    new Intl.NumberFormat('en-US').format(1);
+    return 'node';
+  } catch {
+    return 'quickjs';
+  }
 }
 
 //////////////////////////////////////////////////////////
@@ -801,7 +853,7 @@ export async function hookMinRetentionWorkflow(
 
   const hook = createHook({
     token,
-    experimental_minRetention: minRetentionMs,
+    minRetention: minRetentionMs,
   });
   const conflict = await hook.getConflict();
   if (conflict) {
@@ -905,6 +957,215 @@ export async function hookSignalOwnerWorkflow(token: string, message: string) {
   return {
     role: 'owner' as const,
     received: payload.message,
+  };
+}
+
+/**
+ * The owner of a `start({ hook })` token. The start Hook exists from
+ * admission; `createHook()` with the start token binds this run to it (no
+ * write, never a conflict) and collects `expected` payloads, including any
+ * resumed before the body got here.
+ */
+export async function startHookOwnerWorkflow(token: string, expected: number) {
+  'use workflow';
+
+  using hook = createHook<{ message: string }>({ token });
+
+  // The start Hook is this run's own, so binding to it never conflicts.
+  const conflict = await hook.getConflict();
+  if (conflict) {
+    return { conflictRunId: conflict.runId, messages: [] as string[] };
+  }
+
+  const messages: string[] = [];
+  for await (const payload of hook) {
+    messages.push(payload.message);
+    if (messages.length >= expected) break;
+  }
+  return { conflictRunId: null, messages };
+}
+
+/**
+ * A `start({ hook })` run that waits on a separate gate token before it opens
+ * its start Hook, then reads `expected` payloads from it: payloads resumed
+ * before the gate opens are already in the log when `createHook()` runs.
+ */
+export async function startHookGateThenClaimWorkflow(
+  token: string,
+  gateToken: string,
+  expected: number
+) {
+  'use workflow';
+
+  {
+    using gate = createHook<{ release: true }>({ token: gateToken });
+    await gate;
+  }
+  using hook = createHook<{ message: string }>({ token });
+  const messages: string[] = [];
+  for await (const payload of hook) {
+    messages.push(payload.message);
+    if (messages.length >= expected) break;
+  }
+  return { messages };
+}
+
+/**
+ * A `start({ hook })` run that never opens its start Hook: the token is only
+ * its idempotency key. It waits on a separate gate token so a test can
+ * observe it while it runs.
+ */
+export async function startHookUnclaimedWorkflow(
+  gateToken: string,
+  value: string
+) {
+  'use workflow';
+
+  using gate = createHook<{ release: true }>({ token: gateToken });
+  await gate;
+  return { value };
+}
+
+/**
+ * A `start({ hook })` run that opens its start Hook late: it first waits on
+ * a gate token, then calls `createHook()` with the start token and awaits one
+ * payload. If another run force-claimed the token meanwhile, the await
+ * rejects with HookForceClaimedError, which this reports.
+ */
+export async function startHookLateClaimWorkflow(
+  token: string,
+  gateToken: string
+) {
+  'use workflow';
+
+  {
+    using gate = createHook<{ release: true }>({ token: gateToken });
+    await gate;
+  }
+
+  using hook = createHook<{ message: string }>({ token });
+  try {
+    const payload = await hook;
+    return { role: 'owner' as const, message: payload.message };
+  } catch (err) {
+    if (HookForceClaimedError.is(err)) {
+      return {
+        role: 'force_claimed' as const,
+        claimedByRunId: err.claimedByRunId,
+      };
+    }
+    throw err;
+  }
+}
+
+/**
+ * A `start({ hook })` run that reads one payload from its start Hook and
+ * disposes it (which frees the token), waits on a gate token, then calls
+ * `createHook()` with the same token again: an ordinary new Hook, which
+ * conflicts if another run took the token in between.
+ */
+export async function startHookReclaimWorkflow(
+  token: string,
+  gateToken: string
+) {
+  'use workflow';
+
+  const messages: string[] = [];
+  {
+    using hook = createHook<{ message: string }>({ token });
+    messages.push((await hook).message);
+  }
+  {
+    using gate = createHook<{ release: true }>({ token: gateToken });
+    await gate;
+  }
+  using again = createHook<{ message: string }>({ token });
+  const conflict = await again.getConflict();
+  if (conflict) {
+    return { messages, conflictRunId: conflict.runId };
+  }
+  messages.push((await again).message);
+  return { messages, conflictRunId: null };
+}
+
+/**
+ * A `start({ hook })` run that opens its start Hook but never reads from it:
+ * payloads resumed to it stay unconsumed, and the run still completes.
+ */
+export async function startHookClaimUnreadWorkflow(
+  token: string,
+  gateToken: string
+) {
+  'use workflow';
+
+  using hook = createHook<{ message: string }>({ token });
+  using gate = createHook<{ release: true }>({ token: gateToken });
+  await gate;
+  return { hookToken: hook.token };
+}
+
+/**
+ * Reads one payload from its start Hook and ends without disposing it, so a
+ * retention set on `start({ hook })` keeps the token past the run's end.
+ */
+export async function startHookRetainedOwnerWorkflow(token: string) {
+  'use workflow';
+
+  // Deliberately not `using`: disposing would free the token at scope exit.
+  const hook = createHook<{ message: string }>({ token });
+  const payload = await hook;
+  return { message: payload.message };
+}
+
+/**
+ * Passes an option that belongs on `start({ hook })` to `createHook()` with
+ * the start token, which throws.
+ */
+export async function startHookOptionsOnStartTokenWorkflow(
+  token: string,
+  option: 'metadata' | 'retention'
+) {
+  'use workflow';
+
+  using hook =
+    option === 'metadata'
+      ? createHook<{ message: string }>({ token, metadata: { late: true } })
+      : createHook<{ message: string }>({
+          token,
+          minRetention: '1h',
+        });
+  const payload = await hook;
+  return { message: payload.message };
+}
+
+/**
+ * Opens its start Hook, then calls `createHook()` with the same token again
+ * while the first is live: an ordinary second Hook, which conflicts with this
+ * very run. The start Hook still receives its payload.
+ */
+export async function startHookSecondCreateWorkflow(token: string) {
+  'use workflow';
+
+  using first = createHook<{ message: string }>({ token });
+  const second = createHook<{ message: string }>({ token });
+  const firstConflict = await first.getConflict();
+  const secondConflict = await second.getConflict();
+  const secondError = secondConflict
+    ? await second.then(
+        () => null,
+        (err: unknown) =>
+          HookConflictError.is(err)
+            ? (err.conflictingRunId ?? null)
+            : Promise.reject(err)
+      )
+    : null;
+  const payload = await first;
+  return {
+    runId: getWorkflowMetadata().workflowRunId,
+    firstConflictRunId: firstConflict ? firstConflict.runId : null,
+    secondConflictRunId: secondConflict ? secondConflict.runId : null,
+    secondErrorRunId: secondError,
+    message: payload.message,
   };
 }
 
@@ -1052,7 +1313,7 @@ export async function hookForceClaimCollectorWorkflow(
 }
 
 /**
- * Holds `token` past its own completion (`experimental_minRetention`), so a
+ * Holds `token` past its own completion (`minRetention`), so a
  * later forced creation takes it from a finished run.
  */
 export async function hookForceClaimRetainedVictimWorkflow(token: string) {
@@ -1062,7 +1323,7 @@ export async function hookForceClaimRetainedVictimWorkflow(token: string) {
   // exit, and the point is a token that outlives its run.
   const hook = createHook<{ message: string }>({
     token,
-    experimental_minRetention: '1h',
+    minRetention: '1h',
   });
   const payload = await hook;
   return { received: payload.message };
@@ -2091,6 +2352,29 @@ export async function crossContextSerdeWorkflow() {
     sum: { x: sum.x, y: sum.y, z: sum.z },
     scaled: { x: scaled.x, y: scaled.y, z: scaled.z },
     arraySum: { x: arraySum.x, y: arraySum.y, z: arraySum.z },
+  };
+}
+
+//////////////////////////////////////////////////////////
+// Serde classes keyed by imported WORKFLOW_SERIALIZE symbols
+//////////////////////////////////////////////////////////
+
+import { createTemperature, warmTemperature } from './serde-steps';
+
+/**
+ * Round-trips a class whose only serde marker is a computed key imported from
+ * a non-`@workflow` module (the `@ai-sdk/openai` shape from #4897). The
+ * workflow never imports Temperature; it only moves instances between steps.
+ */
+export async function importedSerdeKeyWorkflow() {
+  'use workflow';
+
+  const cold = await createTemperature(20);
+  const warm = await warmTemperature(cold, 5);
+
+  return {
+    cold: { celsius: cold.celsius },
+    warm: { celsius: warm.celsius },
   };
 }
 
@@ -3655,18 +3939,105 @@ export async function startFromWorkflow(inputValue: number) {
 }
 
 /**
+ * Child for the child-run completion tests: sleeps first so the parent's
+ * first read finds it still running and the parent has to suspend on the
+ * completion hook, then doubles `value` or fails.
+ */
+export async function slowChildWorkflow(value: number, fail: boolean) {
+  'use workflow';
+  await sleep('2s');
+  if (fail) {
+    throw new FatalError(`slow child failed for ${value}`);
+  }
+  return await doubleValue(value);
+}
+
+/**
+ * Parent that awaits a child's `returnValue` directly from workflow code.
+ * The wait goes through the system completion hook rather than a polling
+ * step; the e2e test checks the parent's event log for it.
+ */
+export async function awaitChildReturnValueWorkflow(
+  value: number,
+  fail: boolean
+) {
+  'use workflow';
+  const childRun = await start(slowChildWorkflow, [value, fail]);
+  try {
+    const childResult = await childRun.returnValue;
+    return { childRunId: childRun.runId, childResult };
+  } catch (error) {
+    return {
+      childRunId: childRun.runId,
+      childError: (error as Error).name,
+      childErrorCause: ((error as Error).cause as Error | undefined)?.message,
+    };
+  }
+}
+
+/**
+ * Child for the fan-out completion test: finishes only once the test resumes
+ * its hook, then doubles `value`. The test resumes it after the parent is
+ * suspended on its completion hook, so the child's resume always lands on it
+ * (a child that finished before the parent registered would be answered by
+ * the parent's status read instead, with no `hook_received`).
+ */
+export async function gatedChildWorkflow(token: string, value: number) {
+  'use workflow';
+  using hook = createHook<Record<string, never>>({ token });
+  await hook;
+  return await doubleValue(value);
+}
+
+/**
+ * Parent that fans out to several children and awaits them all. Every child
+ * resumes the parent's one completion hook, so the parent's log holds a
+ * single system hook however many children it waits on. Child `i` waits on
+ * the hook `${tokenPrefix}:${i}`.
+ */
+export async function awaitChildrenFanOutWorkflow(
+  values: number[],
+  tokenPrefix: string
+) {
+  'use workflow';
+  const runs = await Promise.all(
+    values.map((value, i) =>
+      start(gatedChildWorkflow, [`${tokenPrefix}:${i}`, value])
+    )
+  );
+  const results = await Promise.all(runs.map((run) => run.returnValue));
+  return { childRunIds: runs.map((run) => run.runId), results };
+}
+
+/**
+ * Parent that starts `gatedChildWorkflow` with a start Hook on `token` and
+ * awaits its `returnValue`. The child opens that start Hook as its gate, so
+ * it finishes only once the test resumes `token`.
+ */
+export async function awaitStartHookedChildWorkflow(
+  token: string,
+  value: number
+) {
+  'use workflow';
+  const childRun = await start(gatedChildWorkflow, [token, value], {
+    hook: { token },
+  });
+  const childResult = await childRun.returnValue;
+  return { childRunId: childRun.runId, childResult };
+}
+
+/**
  * Recursive Fibonacci workflow. start() is called directly to spawn
  * child workflows for fib(n-1) and fib(n-2).
  *
- * WORKER POOL CAVEAT: each `runA.returnValue` / `runB.returnValue` await
- * resolves by polling the child run's status inside a step that holds a
- * worker slot until the child completes. In worker-based worlds (notably
- * `world-postgres`), the peak number of these in-flight polls must fit
- * within `queueConcurrency`, or the workflow will deadlock — all slots
- * end up held by parents waiting for children that can't get a slot to
- * start. For `fib(n)`, the recursion tree produces roughly `2·(T(n)−leaves)`
- * concurrent polls at peak; fib(6) needs ~24 slots, fib(10) needs
- * hundreds. If you raise `n`, raise `queueConcurrency` accordingly.
+ * Each `runA.returnValue` / `runB.returnValue` await suspends the parent on
+ * the child-run completion hook, which the child resumes when it finishes,
+ * so a waiting parent holds no worker slot. (Before that hook existed, each
+ * await polled inside a step that held a slot until the child completed, and
+ * a deep enough tree deadlocked worker-based worlds such as `world-postgres`
+ * once every slot was held by a waiting parent. With
+ * `WORKFLOW_CHILD_RUN_COMPLETION_HOOK=0` the awaits poll again, and that
+ * caveat applies: fib(6) needs ~24 slots, fib(10) hundreds.)
  */
 export async function fibonacciWorkflow(n: number): Promise<number> {
   'use workflow';
@@ -4331,4 +4702,432 @@ export async function dynamicWorkflowDisallowedStep(value: number) {
   'use workflow';
   const child = await startDisallowedDynamicRun(value);
   return { childRunId: child.runId };
+}
+
+//////////////////////////////////////////////////////////
+// Frozen values stored by reference
+//////////////////////////////////////////////////////////
+
+type StateRefsMessage = { readonly role: string; readonly content: string };
+type StateRefsChat = {
+  readonly history: readonly StateRefsMessage[];
+  readonly turns: number;
+};
+
+/** The next chat, frozen, reusing the unchanged (already frozen) messages. */
+const stateRefsNext = (
+  chat: StateRefsChat,
+  added: StateRefsMessage[]
+): StateRefsChat =>
+  Object.freeze({
+    history: Object.freeze([
+      ...chat.history,
+      ...added.map((m) => Object.freeze({ ...m })),
+    ]),
+    turns: chat.turns + 1,
+  });
+
+const stateRefsMessage = (i: number) =>
+  `Turn ${i}: please summarise the attached report and list its three biggest risks. `.repeat(
+    2
+  );
+
+async function stateRefsReply(
+  chat: StateRefsChat,
+  text: string,
+  failOnce: boolean
+) {
+  'use step';
+  // A failed first attempt makes the retry run in a new invocation, which
+  // rebuilds its input from the run's log.
+  if (failOnce && getStepMetadata().attempt < 2)
+    throw new Error('transient: retry in a new invocation');
+  return stateRefsNext(chat, [
+    { role: 'user', content: text },
+    { role: 'assistant', content: `re ${text.length}` },
+  ]);
+}
+
+async function stateRefsSummary(chat: StateRefsChat, i: number) {
+  'use step';
+  return `${i}:${chat.turns}:${chat.history.length}`;
+}
+
+/**
+ * Frozen state passed from step to step: step inputs are stored as references
+ * and outputs as changes. Covers a hook string referenced by later
+ * state, a retry that rebuilds cold, a replay after a sleep, and a fan-out
+ * wider than the inline limit (queued steps rebuild cold).
+ */
+export async function stateRefsWorkflow(
+  token: string,
+  turns: number,
+  width: number
+) {
+  'use workflow';
+  let chat: StateRefsChat = Object.freeze({
+    history: Object.freeze([]),
+    turns: 0,
+  });
+  using hook = createHook<{ text: string }>({ token });
+  const { text } = await hook;
+  chat = await stateRefsReply(chat, text, false);
+  for (let i = 1; i < turns; i++) {
+    chat = await stateRefsReply(
+      chat,
+      i === 2 ? text : stateRefsMessage(i),
+      i === 3
+    );
+    if (i === 4) await sleep('1s');
+  }
+  const fan = await Promise.all(
+    Array.from({ length: width }, (_, i) => stateRefsSummary(chat, i))
+  );
+  return {
+    turns: chat.turns,
+    first: chat.history[0]?.content,
+    last: chat.history.at(-2)?.content.slice(0, 7),
+    fan,
+  };
+}
+
+//////////////////////////////////////////////////////////
+// experimental_rateLimit()
+//
+// Every fixture takes its key from the test, which makes one up per test:
+// a key's rate is shared by every run of the project and environment, so a
+// fixed key would couple concurrent tests, and CI runs, to each other.
+
+type RateLimitFixtureOptions = {
+  limit: number;
+  periodMs: number;
+  burst?: number;
+};
+
+/** Wall-clock time, from a step: the workflow's own clock is deterministic. */
+async function rateLimitNow() {
+  'use step';
+  return Date.now();
+}
+
+/**
+ * Calls `experimental_rateLimit()` `calls` times on one key, one after the
+ * other, and reports when the run got past each call.
+ */
+export async function rateLimitSequentialWorkflow(
+  key: string,
+  calls: number,
+  options: RateLimitFixtureOptions
+) {
+  'use workflow';
+  const startedAt = await rateLimitNow();
+  const passedAt: number[] = [];
+  for (let i = 0; i < calls; i++) {
+    await experimental_rateLimit({
+      key,
+      limit: options.limit,
+      period: options.periodMs,
+      ...(options.burst !== undefined && { burst: options.burst }),
+    });
+    passedAt.push(await rateLimitNow());
+  }
+  return { startedAt, passedAt };
+}
+
+/**
+ * Calls `experimental_rateLimit()` `calls` times on one key at once, so the
+ * calls reach the World together, and reports when each branch got past its
+ * call.
+ */
+export async function rateLimitParallelWorkflow(
+  key: string,
+  calls: number,
+  options: RateLimitFixtureOptions
+) {
+  'use workflow';
+  const startedAt = await rateLimitNow();
+  const passedAt = await Promise.all(
+    Array.from({ length: calls }, async () => {
+      await experimental_rateLimit({
+        key,
+        limit: options.limit,
+        period: options.periodMs,
+        ...(options.burst !== undefined && { burst: options.burst }),
+      });
+      return rateLimitNow();
+    })
+  );
+  return { startedAt, passedAt };
+}
+
+/**
+ * Takes the key's slot, then calls again with a `maxWait` shorter than the
+ * wait for the next slot and catches the rejection, then calls a third time
+ * without one: a rejected call reserves nothing, so the third call gets the
+ * slot the second was refused.
+ */
+export async function rateLimitMaxWaitWorkflow(
+  key: string,
+  options: RateLimitFixtureOptions,
+  maxWaitMs: number
+) {
+  'use workflow';
+  await experimental_rateLimit({
+    key,
+    limit: options.limit,
+    period: options.periodMs,
+  });
+  const firstPassedAt = await rateLimitNow();
+
+  let rejected:
+    | { isRateLimitMaxWaitError: boolean; name: string; key?: string }
+    | undefined;
+  try {
+    await experimental_rateLimit({
+      key,
+      limit: options.limit,
+      period: options.periodMs,
+      maxWait: maxWaitMs,
+    });
+  } catch (error) {
+    rejected = {
+      isRateLimitMaxWaitError: RateLimitMaxWaitError.is(error),
+      name: (error as Error).name,
+      key: RateLimitMaxWaitError.is(error) ? error.key : undefined,
+    };
+  }
+  const rejectedAt = await rateLimitNow();
+
+  await experimental_rateLimit({
+    key,
+    limit: options.limit,
+    period: options.periodMs,
+  });
+  const thirdPassedAt = await rateLimitNow();
+  return { firstPassedAt, rejected, rejectedAt, thirdPassedAt };
+}
+
+/**
+ * Calls with a `maxWait` that cannot be met and lets the rejection escape,
+ * so the run fails with it.
+ */
+export async function rateLimitMaxWaitUncaughtWorkflow(
+  key: string,
+  options: RateLimitFixtureOptions,
+  maxWaitMs: number
+) {
+  'use workflow';
+  await experimental_rateLimit({
+    key,
+    limit: options.limit,
+    period: options.periodMs,
+  });
+  await experimental_rateLimit({
+    key,
+    limit: options.limit,
+    period: options.periodMs,
+    maxWait: maxWaitMs,
+  });
+  return 'unreachable';
+}
+
+//////////////////////////////////////////////////////////
+
+/**
+ * Runs a `using` block whose disposer throws while the block is already
+ * throwing, and reports the error that reaches the `catch`: a
+ * `SuppressedError` carrying both. Written out in the workflow and in a step,
+ * since each is compiled by its own pipeline.
+ */
+async function usingDisposalErrorStep() {
+  'use step';
+  try {
+    using _resource = {
+      [Symbol.dispose]() {
+        throw new Error('dispose failed');
+      },
+    };
+    throw new Error('body failed');
+  } catch (error) {
+    const e = error as Error & { error?: Error; suppressed?: Error };
+    return {
+      name: e.name,
+      error: e.error?.message,
+      suppressed: e.suppressed?.message,
+    };
+  }
+}
+
+export async function usingDisposalErrorWorkflow() {
+  'use workflow';
+  let inWorkflow: Record<string, string | undefined>;
+  try {
+    using _resource = {
+      [Symbol.dispose]() {
+        throw new Error('dispose failed');
+      },
+    };
+    throw new Error('body failed');
+  } catch (error) {
+    const e = error as Error & { error?: Error; suppressed?: Error };
+    inWorkflow = {
+      name: e.name,
+      error: e.error?.message,
+      suppressed: e.suppressed?.message,
+    };
+  }
+  return { inWorkflow, inStep: await usingDisposalErrorStep() };
+}
+
+//////////////////////////////////////////////////////////
+// experimental_lock()
+//
+// As for rate limits, every fixture takes its key from the test: a key is
+// shared by every run of the project and environment.
+
+/** Wall-clock time, from a step: the workflow's own clock is deterministic. */
+async function lockNow() {
+  'use step';
+  return Date.now();
+}
+
+/**
+ * Holds a slot on `key` for about `holdMs`, timing the hold from inside it
+ * (both stamps are taken while the slot is held), then gives it back.
+ */
+export async function lockHoldWorkflow(
+  key: string,
+  holdMs: number,
+  concurrency = 1
+) {
+  'use workflow';
+  const requestedAt = await lockNow();
+  const slot = await experimental_lock(key, { concurrency, lease: '5m' });
+  const heldAt = await lockNow();
+  if (holdMs > 0) await sleep(holdMs);
+  const releasingAt = await lockNow();
+  const released = await slot.release();
+  return {
+    requestedAt,
+    heldAt,
+    releasingAt,
+    fencingToken: slot.fencingToken,
+    leaseExpiresAt: slot.leaseExpiresAt.getTime(),
+    released,
+  };
+}
+
+/**
+ * Holds a slot and releases it through the slot's async disposer, as
+ * `await using` does at the end of its block.
+ */
+export async function lockDisposeWorkflow(key: string) {
+  'use workflow';
+  const slot = await experimental_lock(key);
+  const dispose = (slot as unknown as Record<symbol, () => Promise<void>>)[
+    Symbol.for('Symbol.asyncDispose')
+  ];
+  await dispose.call(slot);
+  // Releasing again returns the same result and writes nothing more.
+  const again = await slot.release();
+  return { fencingToken: slot.fencingToken, again };
+}
+
+/**
+ * Holds a slot with `await using`, the form the docs lead with: the block's
+ * end gives the slot back, before the step after it runs.
+ */
+export async function lockAwaitUsingWorkflow(key: string) {
+  'use workflow';
+  let fencingToken: number;
+  {
+    await using slot = await experimental_lock(key);
+    fencingToken = slot.fencingToken;
+  }
+  // The block's end released the slot, so a second call on the key, with
+  // room for one, holds at once.
+  const next = await experimental_lock(key);
+  await next.release();
+  return { fencingToken, nextFencingToken: next.fencingToken };
+}
+
+/** Holds a slot and ends without giving it back: the run's end reclaims it. */
+export async function lockKeepWorkflow(key: string) {
+  'use workflow';
+  const slot = await experimental_lock(key);
+  return slot.fencingToken;
+}
+
+/**
+ * Two calls on one key with room for one, in one run: the second waits for
+ * the first's release.
+ */
+export async function lockTwoInTurnWorkflow(key: string) {
+  'use workflow';
+  const first = await experimental_lock(key);
+  const second = experimental_lock(key);
+  await first.release();
+  const held = await second;
+  await held.release();
+  return [first.fencingToken, held.fencingToken];
+}
+
+/** A call whose rejection is caught and reported. */
+export async function lockCaughtWorkflow(key: string) {
+  'use workflow';
+  try {
+    const slot = await experimental_lock(key);
+    await slot.release();
+    return { held: true };
+  } catch (error) {
+    return {
+      held: false,
+      name: (error as Error).name,
+      isWaitlistFull: LockWaitlistFullError.is(error),
+      message: (error as Error).message,
+    };
+  }
+}
+
+/**
+ * Holds a slot with the shortest lease and sleeps past it. The sleep began
+ * while the lease held, so it finishes; the step after it is refused with
+ * `LockLostError` and never runs. The workflow then releases (which reports
+ * the lease ran out) and reconciles with a step that no longer needs the
+ * lock.
+ */
+export async function lockLeaseLostWorkflow(key: string) {
+  'use workflow';
+  const slot = await experimental_lock(key, { lease: '1m' });
+  await sleep('70s');
+  let lost:
+    | {
+        name: string;
+        isLockLost: boolean;
+        key: string;
+        fencingToken: number;
+        leaseExpiresAt: number;
+      }
+    | undefined;
+  try {
+    await lockNow();
+  } catch (error) {
+    if (!LockLostError.is(error)) throw error;
+    lost = {
+      name: error.name,
+      isLockLost: true,
+      key: error.key,
+      fencingToken: error.fencingToken,
+      leaseExpiresAt: error.leaseExpiresAt.getTime(),
+    };
+  }
+  const released = await slot.release();
+  const reconciledAt = await lockNow();
+  return {
+    lost,
+    released,
+    reconciledAt,
+    fencingToken: slot.fencingToken,
+    leaseExpiresAt: slot.leaseExpiresAt.getTime(),
+  };
 }

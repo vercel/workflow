@@ -1,7 +1,7 @@
 import { WORKFLOW_QUEUE_TRIGGER } from '@workflow/builders';
 import { describe, expect, it, vi } from 'vitest';
 import { LocalBuilder, VercelBuilder } from './builders.js';
-import nitroModule from './index.js';
+import nitroModule, { WITH_FORWARDED_PROTO_SOURCE } from './index.js';
 import { workflow as viteWorkflow } from './vite.js';
 
 type StubOptions = {
@@ -100,6 +100,76 @@ describe('@workflow/nitro virtual handlers', () => {
     expect(webhookSource).not.toContain('fromWebHandler');
   });
 
+  it('restores the forwarded https scheme in the webhook handler on Nitro v3 Vercel deploys only', async () => {
+    const vercel = createNitroStub({ routing: true, preset: 'vercel' });
+    await nitroModule.setup(vercel);
+    expect(vercel.options.virtual['#workflow/webhook.mjs']).toContain(
+      'POST(withForwardedProto(req))'
+    );
+    // The flow route is reached by the queue, not by webhook senders.
+    expect(vercel.options.virtual['#workflow/workflows.mjs']).not.toContain(
+      'withForwardedProto'
+    );
+
+    const local = createNitroStub({ routing: true });
+    await nitroModule.setup(local);
+    expect(local.options.virtual['#workflow/webhook.mjs']).not.toContain(
+      'withForwardedProto'
+    );
+  });
+
+  describe('withForwardedProto', () => {
+    const withForwardedProto = new Function(
+      `${WITH_FORWARDED_PROTO_SOURCE}; return withForwardedProto;`
+    )() as (req: any) => any;
+
+    // Shaped like srvx's NodeRequest: `url` reads through a `_url` accessor.
+    class SrvxLikeRequest {
+      #url: URL;
+      headers: Headers;
+      constructor(url: string, headers: Record<string, string>) {
+        this.#url = new URL(url);
+        this.headers = new Headers(headers);
+      }
+      get _url() {
+        return this.#url;
+      }
+      set _url(url: URL) {
+        this.#url = url;
+      }
+      get url() {
+        return this._url.href;
+      }
+    }
+
+    it('rewrites an http:// srvx request URL when Vercel forwarded https', () => {
+      const req = new SrvxLikeRequest(
+        'http://app.vercel.app/.well-known/workflow/v1/webhook/abc?x=1',
+        { 'x-forwarded-proto': 'https' }
+      );
+      expect(withForwardedProto(req)).toBe(req);
+      expect(req.url).toBe(
+        'https://app.vercel.app/.well-known/workflow/v1/webhook/abc?x=1'
+      );
+    });
+
+    it('leaves the request alone without a forwarded https scheme', () => {
+      const req = new SrvxLikeRequest('http://localhost:3000/hook', {
+        'x-forwarded-proto': 'http',
+      });
+      withForwardedProto(req);
+      expect(req.url).toBe('http://localhost:3000/hook');
+    });
+
+    it('returns a native Request unchanged', () => {
+      const req = new Request('http://app.vercel.app/hook', {
+        headers: { 'x-forwarded-proto': 'https' },
+      });
+      expect(withForwardedProto(req)).toBe(req);
+      expect(req.url).toBe('http://app.vercel.app/hook');
+    });
+  });
+
   it('preserves the side-effect import alongside POST so step registrations are not tree-shaken', async () => {
     // Regression: in Nuxt + Nitro production builds, importing only the
     // `POST` symbol could let the bundler drop top-level step
@@ -152,6 +222,77 @@ describe('@workflow/nitro builder lifecycle', () => {
     await builder.build();
 
     expect(dispose).toHaveBeenCalledTimes(2);
+  });
+
+  /**
+   * A LocalBuilder whose builds each take a few milliseconds and log when
+   * they start and finish; `failNext` makes the next build that starts fail.
+   */
+  function recordingBuilder() {
+    const builder = new LocalBuilder(
+      createNitroStub({ routing: true, dev: true })
+    );
+    const log: string[] = [];
+    let builds = 0;
+    let failNext = false;
+    Object.assign(builder, {
+      getInputFiles: async () => {
+        const id = ++builds;
+        const fail = failNext;
+        failNext = false;
+        log.push(`start ${id}`);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        log.push(`end ${id}`);
+        if (fail) throw new Error(`build ${id} failed`);
+        return [];
+      },
+      createCombinedBundle: async () => ({ manifest: {} }),
+      createWebhookBundle: async () => {},
+      createManifest: async () => {},
+    });
+    return {
+      builder,
+      log,
+      failNextBuild: () => {
+        failNext = true;
+      },
+    };
+  }
+
+  it('coalesces the builds requested while one runs into one build after it', async () => {
+    const { builder, log } = recordingBuilder();
+
+    // A burst of dev reloads: the first starts a build, the rest arrive
+    // while it runs.
+    const burst = [
+      builder.build(),
+      builder.build(),
+      builder.build(),
+      builder.build(),
+    ];
+    await Promise.all(burst);
+
+    // One build covers the rest of the burst, and it starts only after the
+    // first finished, so it reads every change the burst was made for.
+    expect(log).toEqual(['start 1', 'end 1', 'start 2', 'end 2']);
+
+    // A request made once that build started gets a build of its own.
+    const running = builder.build();
+    await vi.waitFor(() => expect(log).toContain('start 3'));
+    await Promise.all([running, builder.build()]);
+    expect(log.slice(4)).toEqual(['start 3', 'end 3', 'start 4', 'end 4']);
+  });
+
+  it('runs a queued build after a failed one, and reports each outcome to its callers', async () => {
+    const { builder, log, failNextBuild } = recordingBuilder();
+
+    failNextBuild();
+    const failing = builder.build();
+    const queued = builder.build();
+
+    await expect(failing).rejects.toThrow('build 1 failed');
+    await expect(queued).resolves.toBeUndefined();
+    expect(log).toEqual(['start 1', 'end 1', 'start 2', 'end 2']);
   });
 });
 

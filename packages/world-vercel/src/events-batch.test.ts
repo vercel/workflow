@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import type { BatchEventRequest } from '@workflow/world';
+import { SPEC_VERSION_SINGLE_ORCHESTRATOR } from '@workflow/world';
 import { decode, encode } from 'cbor-x';
 import { MockAgent } from 'undici';
 import { describe, expect, it } from 'vitest';
@@ -234,6 +235,93 @@ describe('createWorkflowRunEventBatch', () => {
       expect(frame.meta).not.toHaveProperty('logicalCreatedAt');
     }
     agent.assertNoPendingInterceptors();
+  });
+
+  it('names the workflow on a payload frame that precedes the only frame naming it', async () => {
+    const agent = mockAgent();
+    let requestBody: Uint8Array | undefined;
+    agent
+      .get(ORIGIN)
+      .intercept({
+        path: `/api/v5/runs/${RUN_ID}/events/batch`,
+        method: 'POST',
+        body: (raw) => {
+          requestBody = new Uint8Array(Buffer.from(raw, 'binary'));
+          return true;
+        },
+      })
+      .reply(
+        200,
+        encode({
+          results: [
+            { status: 409, error: 'conflict', message: 'not under test' },
+            { status: 409, error: 'conflict', message: 'not under test' },
+            { status: 409, error: 'conflict', message: 'not under test' },
+          ],
+        }),
+        { headers: { 'content-type': 'application/cbor' } }
+      );
+
+    // A failed inline step's outcome, then what the workflow does next: a
+    // wait and the next inline step's creation. Only the last names the
+    // workflow.
+    await createWorkflowRunEventBatch(
+      RUN_ID,
+      [
+        {
+          event: {
+            eventType: 'step_failed',
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            correlationId: 'step_a',
+            eventData: {
+              stepName: 'step-a',
+              attempt: 1,
+              error: utf8('"boom"'),
+            },
+          },
+        },
+        {
+          event: {
+            eventType: 'wait_created',
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            correlationId: 'wait_a',
+            eventData: { resumeAt: new Date(CREATED_AT) },
+          },
+        },
+        {
+          event: {
+            eventType: 'step_started',
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            correlationId: 'step_b',
+            eventData: {
+              stepName: 'step-b',
+              workflowName: 'wf',
+              input: utf8('"b-input"'),
+              inline: true,
+              attempt: 1,
+            },
+          },
+        },
+      ],
+      { inBand: true, expectedSeqInBand: 4 },
+      { token: 'test-token', dispatcher: agent }
+    );
+
+    expect(requestBody).toBeDefined();
+    // biome-ignore lint/style/noNonNullAssertion: asserted above
+    const frames = decodeBatchFrames(requestBody!);
+    expect(frames.map((frame) => frame.meta.eventType)).toEqual([
+      'step_failed',
+      'wait_created',
+      'step_started',
+    ]);
+    // The payload frame takes the name; a frame with no payload is left as
+    // its event wrote it.
+    expect(frames.map((frame) => frame.meta.workflowName)).toEqual([
+      'wf',
+      undefined,
+      'wf',
+    ]);
   });
 
   it('puts per-event computeInstanceId in the frame meta, and omits it when unset', async () => {
@@ -691,5 +779,114 @@ describe('createWorkflowRunEventBatch — retry-convergence and attribution', ()
         dispatcher: agent,
       })
     ).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION' });
+  });
+  it('takes what the World committed in place of a batched rate event', async () => {
+    const call = {
+      key: 'k',
+      limit: 10,
+      periodMs: 1_000,
+      expiresAt: new Date(CREATED_AT),
+    };
+    const events: BatchEventRequest[] = [
+      {
+        event: {
+          eventType: 'rate_created',
+          specVersion: 10,
+          correlationId: 'rate_01M7TV42E3D71ZYRJNTZ91XWA1',
+          eventData: call,
+        } as never,
+      },
+    ];
+    const answer = (eventType: string) => ({
+      status: 200,
+      event: {
+        eventType,
+        specVersion: 10,
+        correlationId: 'rate_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventId: slotEventId(4),
+        runId: RUN_ID,
+        createdAt: CREATED_AT,
+        eventData: { ...call, acquireAt: CREATED_AT },
+      },
+    });
+    for (const committed of ['rate_acquired', 'rate_created']) {
+      const agent = mockAgent();
+      let frames: { meta: Record<string, unknown> }[] = [];
+      agent
+        .get(ORIGIN)
+        .intercept({
+          path: `/api/v5/runs/${RUN_ID}/events/batch`,
+          method: 'POST',
+        })
+        .reply(
+          200,
+          (opts) => {
+            frames = decodeBatchFrames(
+              new Uint8Array(Buffer.from(opts.body as Uint8Array))
+            );
+            return encode({ results: [answer(committed)] });
+          },
+          { headers: { 'content-type': 'application/cbor' } }
+        );
+      const { results } = await createWorkflowRunEventBatch(
+        RUN_ID,
+        events,
+        undefined,
+        { token: 'test-token', dispatcher: agent }
+      );
+      expect(results[0]?.event?.eventType).toBe(committed);
+      // The call rides on the frame as on a single write.
+      expect(frames[0]?.meta).toMatchObject({ rateKey: 'k', rateLimit: 10 });
+    }
+  });
+
+  it('refuses a lock event without touching the network, alone or beside others', async () => {
+    const lockEvents: BatchEventRequest['event'][] = [
+      {
+        eventType: 'lock_created',
+        specVersion: 11,
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: { key: 'k', concurrency: 1, leaseTtlMs: 60_000 },
+      },
+      {
+        eventType: 'lock_acquired',
+        specVersion: 11,
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: { createdSlot: 4 },
+      },
+      {
+        eventType: 'lock_released',
+        specVersion: 11,
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: { fencingToken: 65 },
+      },
+    ] as never;
+    const rateEvent = {
+      eventType: 'rate_created',
+      specVersion: 11,
+      correlationId: 'rate_01M7TV42E3D71ZYRJNTZ91XWA1',
+      eventData: {
+        key: 'k',
+        limit: 10,
+        periodMs: 1_000,
+        expiresAt: new Date(CREATED_AT),
+      },
+    } as never;
+    for (const event of lockEvents) {
+      for (const batch of [[{ event }], [{ event: rateEvent }, { event }]]) {
+        // mockAgent() refuses any request, so a send would fail differently.
+        await expect(
+          createWorkflowRunEventBatch(RUN_ID, batch, undefined, {
+            token: 'test-token',
+            dispatcher: mockAgent(),
+          })
+        ).rejects.toMatchObject({
+          status: 400,
+          message: expect.stringContaining(
+            `${event.eventType} cannot be batched`
+          ),
+        });
+      }
+    }
   });
 });

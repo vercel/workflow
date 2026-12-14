@@ -4,6 +4,7 @@ import {
   __clearBaselineSnapshotCacheForTests,
   __peekBaselineEntryForTests,
   BASELINE_BUNDLE_FILENAME,
+  incrementUlidRandom,
   runQuickJSWorkflow,
   startQuickJSWorkflow,
 } from './quickjs-runtime.js';
@@ -99,7 +100,7 @@ describe('runQuickJSWorkflow', () => {
         async function workflow() {
           var hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
             token: "retained",
-            experimental_minRetention: 60000,
+            minRetention: 60000,
           });
           await hook.getConflict();
         }
@@ -122,13 +123,66 @@ describe('runQuickJSWorkflow', () => {
     );
   });
 
+  it('accepts the deprecated experimental_minRetention alias', async () => {
+    const result = await runQuickJSWorkflow({
+      workflowCode: `
+        async function workflow() {
+          var hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
+            token: "retained-alias",
+            experimental_minRetention: 60000,
+          });
+          await hook.getConflict();
+        }
+        workflow.workflowId = "workflow//test//workflow";
+        globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+      `,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: makeRun(),
+      worldCapabilities: { hookRetention: { active: true } },
+      events: [],
+    });
+
+    expect(result.suspended?.pendingOperations).toContainEqual(
+      expect.objectContaining({
+        type: 'hook',
+        token: 'retained-alias',
+        tokenRetentionUntil:
+          new Date('2025-01-01T00:00:00Z').getTime() + 60_000,
+      })
+    );
+  });
+
+  it('rejects both retention names when they disagree', async () => {
+    const result = await runQuickJSWorkflow({
+      workflowCode: `
+        async function workflow() {
+          globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
+            token: "retained-both",
+            minRetention: 60000,
+            experimental_minRetention: 1000,
+          });
+        }
+        workflow.workflowId = "workflow//test//workflow";
+        globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+      `,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: makeRun(),
+      worldCapabilities: { hookRetention: { active: true } },
+      events: [],
+    });
+
+    expect(result.failed?.message).toBe(
+      '`createHook()` was called with both `minRetention` and `experimental_minRetention` set to different values. `experimental_minRetention` is a deprecated alias for `minRetention`; pass only `minRetention`.'
+    );
+  });
+
   it('rejects unsupported Hook retention inside the workflow', async () => {
     const result = await runQuickJSWorkflow({
       workflowCode: `
         async function workflow() {
           try {
             globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
-              experimental_minRetention: 60000,
+              minRetention: 60000,
             });
             return "registered";
           } catch (error) {
@@ -160,7 +214,7 @@ describe('runQuickJSWorkflow', () => {
         async function workflow() {
           var hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
             token: "retained-datelike",
-            experimental_minRetention: { getTime: function() { return 1234567890; } },
+            minRetention: { getTime: function() { return 1234567890; } },
           });
           await hook.getConflict();
         }
@@ -188,7 +242,7 @@ describe('runQuickJSWorkflow', () => {
         async function workflow() {
           globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
             isWebhook: true,
-            experimental_minRetention: 60000,
+            minRetention: 60000,
           });
         }
         workflow.workflowId = "workflow//test//workflow";
@@ -200,7 +254,7 @@ describe('runQuickJSWorkflow', () => {
     });
 
     expect(result.failed?.message).toBe(
-      'Webhook hooks do not support `experimental_minRetention`. Use a non-webhook `createHook()` with `resumeHook()`.'
+      'Webhook hooks do not support `minRetention`. Use a non-webhook `createHook()` with `resumeHook()`.'
     );
   });
 
@@ -1065,18 +1119,11 @@ describe('AbortController (hook-backed)', () => {
     expect(value.observed).toEqual(['listener:stop it']);
   });
 
-  it('carries the system hook token into the completion-drain disposal', async () => {
-    // The completion drain synthesizes a `hook_dispose` for a durable system
-    // hook the workflow never aborted, and the entrypoint turns that op into a
-    // `hook_disposed` event. The op therefore has to carry the token: the
-    // node:vm engine sends one here (its drain marks the queue item disposed
-    // and reuses it, token included), and a world that releases a hook's token
-    // claim alongside the hook needs to be told which token this is.
+  it('leaves system-hook cleanup to run termination', async () => {
     const code = `
       var checkStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//test//check");
       async function workflow() {
-        // Never aborted and never explicitly disposed: exactly the hook the
-        // completion drain has to clean up.
+        // Never aborted or explicitly disposed: run termination cleans it up.
         var controller = new AbortController();
         await checkStep(1);
         return controller.signal.aborted;
@@ -1137,12 +1184,7 @@ describe('AbortController (hook-backed)', () => {
     });
 
     expect(r2.completed).toBeDefined();
-    const disposal = r2.completed!.drainOperations?.find(
-      (o) => o.type === 'hook_dispose'
-    ) as any;
-    expect(disposal).toBeDefined();
-    expect(disposal.correlationId).toBe(hookOp.correlationId);
-    expect(disposal.token).toBe(hookOp.token);
+    expect(r2.completed!.drainOperations).toBeUndefined();
   });
 
   it('AbortSignal statics work in the VM', async () => {
@@ -1262,6 +1304,77 @@ describe('hook payload buffering', () => {
     expect(r2.completed).toBeDefined();
     expect(unwrapResult(r2.completed!.result)).toEqual(trickyPayload);
   });
+
+  it('marks a hook created from a payload processed before the hook existed', async () => {
+    // A peer invocation already wrote h1's hook_created and payload while
+    // this VM had not reached createHook. The payload is buffered on the
+    // first scan and skipped as processed on the second, both before h1
+    // exists; only the third scan, after h0's conflict unblocks the
+    // workflow, can mark h1 created. A re-scan must not stop visiting the
+    // payload before then, or the host would record h1's creation again.
+    const code = `
+      var s = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//test//s");
+      var createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+      async function workflow() {
+        await s("x");
+        var h0 = createHook({ token: "t0" });
+        try { await h0; } catch (e) {}
+        var h1 = createHook({ token: "t1" });
+        var v = await h1;
+        await s("end");
+        return v;
+      }
+      workflow.workflowId = "workflow//test//workflow";
+      globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+    `;
+    const run = makeRun();
+    const session = await startQuickJSWorkflow({
+      workflowCode: code,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: run,
+      events: [runCreatedEvent(run)] as never,
+    });
+    try {
+      assert(session.result.suspended);
+      const stepCid =
+        session.result.suspended.pendingOperations[0].correlationId;
+      const h0 = `hook_${incrementUlidRandom(stepCid.slice('step_'.length))}`;
+      const h1 = `hook_${incrementUlidRandom(h0.slice('hook_'.length))}`;
+      let seconds = 0;
+      const event = (
+        eventType: string,
+        correlationId: string,
+        eventData: object
+      ) => ({
+        eventId: `evnt_${++seconds}`,
+        runId: run.runId,
+        eventType,
+        correlationId,
+        eventData,
+        createdAt: new Date(Date.UTC(2025, 0, 1, 0, 0, seconds)),
+      });
+      await session.continueWithEvents([
+        event('step_created', stepCid, { stepName: 'step//test//s' }),
+        event('hook_created', h1, { token: 't1' }),
+      ] as never);
+      const result = await session.continueWithEvents([
+        event('hook_received', h1, { payload: serialize('P') }),
+        event('hook_conflict', h0, { token: 't0' }),
+        event('step_completed', stepCid, { result: serialize('X') }),
+      ] as never);
+      assert(result.suspended);
+      const hook = result.suspended.pendingOperations.find(
+        (op) => op.correlationId === h1
+      );
+      // Created and payload consumed: the hook needs nothing from the host.
+      expect(hook).toBeUndefined();
+      expect(result.suspended.pendingOperations.map((op) => op.type)).toEqual([
+        'step',
+      ]);
+    } finally {
+      session.dispose();
+    }
+  });
 });
 
 describe('hook_conflict on a forced hook', () => {
@@ -1345,14 +1458,16 @@ describe('hook_conflict on a forced hook', () => {
     expect(out.conflict).toEqual({ name: 'FatalError', fatal: true });
   });
 
-  it('stays an ordinary HookConflictError when the World declined on purpose (forceRefusedReason)', async () => {
+  it.each([
+    'victim-spec-version',
+  ] as const)('stays an ordinary HookConflictError when the World declined on purpose (%s)', async (forceRefusedReason) => {
     // The run holding the token predates involuntary disposal, so the World
     // would not take it: the caller gets
     // the everyday conflict and the owning run's handle, exactly as without
     // `experimental_force`.
     const out = await runWithConflict({
       conflictingRunId: 'wrun_legacy_victim',
-      forceRefusedReason: 'victim-spec-version',
+      forceRefusedReason,
     });
     expect(out.awaited).toEqual({
       name: 'HookConflictError',
@@ -1499,6 +1614,24 @@ describe('global surface parity', () => {
     const value = unwrapResult(result.completed!.result) as any;
     expect(value.threw).toBe(true);
     expect(value.message).toContain('step function');
+  });
+
+  it.each([
+    ['getReader()', 'res.body.getReader();'],
+    ['for await', 'for await (const _ of res.body) {}'],
+  ])('reading response.body with %s throws', async (_label, read) => {
+    const result = await runToCompletion(`
+      const res = new Response("Hello, world!");
+      try {
+        ${read}
+        return { threw: false };
+      } catch (e) {
+        return { threw: true, message: e.message };
+      }
+    `);
+    const value = unwrapResult(result.completed!.result) as any;
+    expect(value.threw).toBe(true);
+    expect(value.message).toContain('not available inside a workflow function');
   });
 
   it('process.env is present (frozen copy, matching the node engine)', async () => {

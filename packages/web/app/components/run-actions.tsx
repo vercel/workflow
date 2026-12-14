@@ -13,7 +13,7 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
   DropdownMenu,
@@ -399,8 +399,8 @@ export function RunActionsButtons({
               size="small"
               onClick={onRerunClick}
               disabled={!canRerun}
+              prefix={<RotateCw />}
             >
-              <RotateCw className="h-4 w-4" />
               Replay
             </Button>
           </span>
@@ -427,8 +427,8 @@ export function RunActionsButtons({
               size="small"
               onClick={onCancelClick}
               disabled={!canCancel}
+              prefix={<XCircle />}
             >
-              <XCircle className="h-4 w-4" />
               Cancel
             </Button>
           </span>
@@ -497,46 +497,4 @@ export function RunActionsButtons({
       </DropdownMenu>
     </>
   );
-}
-
-// ============================================================================
-// Hook for lazy loading events (alternative approach)
-// ============================================================================
-
-export function useLazyEvents(
-  fetchEvents: () => Promise<Event[]>,
-  enabled: boolean
-) {
-  const [events, setEvents] = useState<Event[] | undefined>(undefined);
-  const [loading, setLoading] = useState(false);
-  const [hasFetched, setHasFetched] = useState(false);
-
-  useEffect(() => {
-    if (!enabled || hasFetched) return;
-
-    let cancelled = false;
-    setLoading(true);
-
-    fetchEvents()
-      .then((result) => {
-        if (!cancelled) {
-          setEvents(result);
-          setHasFetched(true);
-        }
-      })
-      .catch((err) => {
-        console.error('Failed to fetch events:', err);
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [enabled, hasFetched, fetchEvents]);
-
-  return { events, loading };
 }

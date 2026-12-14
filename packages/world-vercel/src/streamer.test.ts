@@ -1,4 +1,5 @@
 import {
+  FatalError,
   StreamError,
   StreamExpiredError,
   ThrottleError,
@@ -254,25 +255,27 @@ describe('stream writer session capability', () => {
 });
 
 describe('session HTTP fallback', () => {
-  it('paginates with the configured request-work cap', async () => {
-    vi.stubEnv('WORKFLOW_MAX_CHUNKS_PER_REQUEST', '2');
+  it('paginates at the per-request chunk cap', async () => {
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')
       .mockImplementation(async () => new Response(null, { status: 200 }));
     const { writeStreamSessionOverHttp } = await import('./streamer.js');
+    const chunks = Array.from(
+      { length: MAX_CHUNKS_PER_REQUEST + 1 },
+      (_, i) => new Uint8Array([i % 256])
+    );
 
-    await writeStreamSessionOverHttp('run-123', 'stream', [
-      new Uint8Array([1]),
-      new Uint8Array([2]),
-      new Uint8Array([3]),
-    ]);
+    await writeStreamSessionOverHttp('run-123', 'stream', chunks);
 
     expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(
       fetchSpy.mock.calls.map(
         (call) => (call[1]?.body as Uint8Array).byteLength
       )
-    ).toEqual([10, 5]);
+    ).toEqual([
+      encodeMultiChunks(chunks.slice(0, MAX_CHUNKS_PER_REQUEST)).byteLength,
+      encodeMultiChunks(chunks.slice(MAX_CHUNKS_PER_REQUEST)).byteLength,
+    ]);
   });
 });
 
@@ -423,6 +426,52 @@ describe('streams.write error diagnostics', () => {
       'message',
       'Stream write failed: HTTP 500 (PUT https://test.example.com/v2/runs/wrun_test/stream/user; x-vercel-id=sfo1::abc; x-vercel-error=FUNCTION_INVOCATION_FAILED): Internal Server Error\nrequest-token'
     );
+  });
+
+  it('marks a 409 write fatal, since the stream takes no more chunks', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          '{"success":false,"error":"conflict","message":"Stream is already completed"}',
+          { status: 409 }
+        )
+    );
+
+    const streamer = await getStreamer();
+    const single = await streamer.streams
+      .write('wrun_test', 'user', 'chunk')
+      .catch((cause: unknown) => cause);
+    const multi = await streamer.streams
+      .writeMulti?.('wrun_test', 'user', ['a', 'b'])
+      .catch((cause: unknown) => cause);
+
+    for (const error of [single, multi]) {
+      expect(StreamError.is(error)).toBe(true);
+      expect(error).toMatchObject({ status: 409, code: 'STREAM_ERROR' });
+      expect(FatalError.is(error)).toBe(true);
+    }
+  });
+
+  it('keeps other failed writes and a 409 close retryable', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async (_input, init) =>
+        new Response('nope', {
+          status: new Headers(init?.headers).get('X-Stream-Done') ? 409 : 500,
+        })
+    );
+
+    const streamer = await getStreamer();
+    const write = await streamer.streams
+      .write('wrun_test', 'user', 'chunk')
+      .catch((cause: unknown) => cause);
+    const close = await streamer.streams
+      .close('wrun_test', 'user')
+      .catch((cause: unknown) => cause);
+
+    expect(write).toMatchObject({ status: 500 });
+    expect(close).toMatchObject({ status: 409 });
+    expect(FatalError.is(write)).toBe(false);
+    expect(FatalError.is(close)).toBe(false);
   });
 });
 

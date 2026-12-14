@@ -151,6 +151,7 @@ export function getCommonReducers(): Partial<Reducers> {
       if ((value as any).conflictingRunId !== undefined) {
         reduced.conflictingRunId = (value as any).conflictingRunId;
       }
+      if ((value as any).kind === 'start') reduced.kind = 'start';
       if ('cause' in value) reduced.cause = (value as any).cause;
       return reduced;
     },
@@ -168,6 +169,90 @@ export function getCommonReducers(): Partial<Reducers> {
       if ((value as any).claimedByHookId !== undefined) {
         reduced.claimedByHookId = (value as any).claimedByHookId;
       }
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    // RateLimitMaxWaitError carries the key and the slot it would have had;
+    // mirror the host-side common.ts reducer.
+    RateLimitMaxWaitError: (value) => {
+      if (!(value instanceof Error) || value.name !== 'RateLimitMaxWaitError')
+        return false;
+      const reduced: SerializableSpecial['RateLimitMaxWaitError'] = {
+        message: value.message,
+        stack: value.stack,
+        key: (value as any).key,
+      };
+      if ((value as any).wouldAcquireAt !== undefined) {
+        reduced.wouldAcquireAt = (value as any).wouldAcquireAt;
+      }
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    // The lock errors: mirror the host-side common.ts reducers.
+    LockWaitlistFullError: (value) => {
+      if (!(value instanceof Error) || value.name !== 'LockWaitlistFullError')
+        return false;
+      const reduced: SerializableSpecial['LockWaitlistFullError'] = {
+        message: value.message,
+        stack: value.stack,
+        key: (value as any).key,
+      };
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    LockLostError: (value) => {
+      if (!(value instanceof Error) || value.name !== 'LockLostError')
+        return false;
+      const reduced: SerializableSpecial['LockLostError'] = {
+        message: value.message,
+        stack: value.stack,
+        key: (value as any).key,
+        fencingToken: (value as any).fencingToken,
+        leaseExpiresAt: (value as any).leaseExpiresAt,
+      };
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    LockConcurrencyTooHighError: (value) => {
+      if (
+        !(value instanceof Error) ||
+        value.name !== 'LockConcurrencyTooHighError'
+      )
+        return false;
+      const reduced: SerializableSpecial['LockConcurrencyTooHighError'] = {
+        message: value.message,
+        stack: value.stack,
+        key: (value as any).key,
+        concurrency: (value as any).concurrency,
+      };
+      if ((value as any).maxConcurrency !== undefined) {
+        reduced.maxConcurrency = (value as any).maxConcurrency;
+      }
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    LockFailedError: (value) => {
+      if (!(value instanceof Error) || value.name !== 'LockFailedError')
+        return false;
+      const reduced: SerializableSpecial['LockFailedError'] = {
+        message: value.message,
+        stack: value.stack,
+        key: (value as any).key,
+        reason: (value as any).reason,
+      };
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    // WorkflowStartError: mirror the host-side common.ts reducer.
+    WorkflowStartError: (value) => {
+      if (!(value instanceof Error) || value.name !== 'WorkflowStartError')
+        return false;
+      const reduced: SerializableSpecial['WorkflowStartError'] = {
+        message: value.message,
+        stack: value.stack,
+        runId: (value as any).runId,
+        stage: (value as any).stage,
+      };
       if ('cause' in value) reduced.cause = (value as any).cause;
       return reduced;
     },
@@ -437,7 +522,11 @@ export function getCommonRevivers(): Partial<Revivers> {
       ];
       let error: Error;
       if (typeof Cls === 'function') {
-        error = new Cls(value.token, value.conflictingRunId);
+        error = new Cls(
+          value.token,
+          value.conflictingRunId,
+          value.kind === 'start' ? { kind: 'start' } : undefined
+        );
       } else {
         error = new Error(value.message);
         error.name = 'HookConflictError';
@@ -445,6 +534,7 @@ export function getCommonRevivers(): Partial<Revivers> {
         if (value.conflictingRunId !== undefined) {
           (error as any).conflictingRunId = value.conflictingRunId;
         }
+        if (value.kind === 'start') (error as any).kind = 'start';
       }
       if (value.stack !== undefined) error.stack = value.stack;
       if ('cause' in value) (error as any).cause = (value as any).cause;
@@ -472,6 +562,120 @@ export function getCommonRevivers(): Partial<Revivers> {
       }
       if (value.stack !== undefined) error.stack = value.stack;
       if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    RateLimitMaxWaitError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//RateLimitMaxWaitError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.key, value.wouldAcquireAt);
+        error.message = value.message;
+      } else {
+        error = new Error(value.message);
+        error.name = 'RateLimitMaxWaitError';
+        (error as any).key = value.key;
+        if (value.wouldAcquireAt !== undefined) {
+          (error as any).wouldAcquireAt = value.wouldAcquireAt;
+        }
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    LockWaitlistFullError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//LockWaitlistFullError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.key);
+        error.message = value.message;
+      } else {
+        error = new Error(value.message);
+        error.name = 'LockWaitlistFullError';
+        (error as any).key = value.key;
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    LockLostError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//LockLostError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.key, value.fencingToken, value.leaseExpiresAt);
+        error.message = value.message;
+      } else {
+        error = new Error(value.message);
+        error.name = 'LockLostError';
+        (error as any).key = value.key;
+        (error as any).fencingToken = value.fencingToken;
+        (error as any).leaseExpiresAt = value.leaseExpiresAt;
+        (error as any).reason = 'lease_expired';
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    LockConcurrencyTooHighError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//LockConcurrencyTooHighError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.key, value.concurrency, value.maxConcurrency);
+        error.message = value.message;
+      } else {
+        error = new Error(value.message);
+        error.name = 'LockConcurrencyTooHighError';
+        (error as any).key = value.key;
+        (error as any).concurrency = value.concurrency;
+        if (value.maxConcurrency !== undefined) {
+          (error as any).maxConcurrency = value.maxConcurrency;
+        }
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    LockFailedError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//LockFailedError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.key, value.reason);
+        error.message = value.message;
+      } else {
+        error = new Error(value.message);
+        error.name = 'LockFailedError';
+        (error as any).key = value.key;
+        (error as any).reason = value.reason;
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    WorkflowStartError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//WorkflowStartError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.runId, value.stage, value.cause);
+      } else {
+        error = new Error(value.message);
+        error.name = 'WorkflowStartError';
+        (error as any).runId = value.runId;
+        (error as any).stage = value.stage;
+        if ('cause' in value) (error as any).cause = (value as any).cause;
+      }
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
       return error;
     },
     RangeError: makeNamedErrorSubclassReviver('RangeError'),

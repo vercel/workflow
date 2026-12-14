@@ -56,6 +56,17 @@ export type StepContext = {
    * the ordering guarantee back to background-flush behavior.
    */
   preCompletionOps: Promise<void>[];
+  /**
+   * Counts the events this step's body wrote to its own run's log from
+   * outside the orchestrator: `resumeHook()` on a hook of the run it belongs
+   * to. Such an event committed before the step returned, so the workflow
+   * must consume it before the step's outcome. An orchestrator that hands
+   * outcomes to the workflow before they commit (run-ahead) reads this to
+   * write that outcome the ordinary way instead, behind what its write
+   * reports. A step-initiated abort is counted through
+   * {@link preCompletionOps}, which is not empty then.
+   */
+  ownRunWrites?: { count: number };
   closureVars?: Record<string, any>;
   encryptionKey?: PayloadKey;
   writables?: Map<string, CachedWritable>;
@@ -71,6 +82,8 @@ export type StepContext = {
    * path, where `run_started` was already durable before the body ran.
    */
   runReadyBarrier?: Promise<unknown>;
+  /** The run's spec version, which a step body's direct writes are stamped with. */
+  runSpecVersion?: number;
 };
 
 /**

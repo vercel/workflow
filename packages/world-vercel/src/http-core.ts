@@ -21,18 +21,27 @@ import type { Attributes, Span } from '@opentelemetry/api';
 import { getVercelOidcToken } from '@vercel/oidc';
 import {
   EntityConflictError,
+  HookConflictError,
   HookForceClaimedError,
   IN_BAND_SUPERSEDED_CODE,
   InBandSupersededError,
   PreconditionFailedError,
   RunExpiredError,
+  START_HOOK_ADMISSION_DISABLED,
+  START_HOOK_ADMISSION_REJECTED,
+  START_HOOK_CANDIDATE_CANCELLED,
   StreamError,
   StreamExpiredError,
   ThrottleError,
   TooEarlyError,
   WorkflowWorldError,
 } from '@workflow/errors';
-import { envNumber } from '@workflow/world';
+import {
+  decodeLockTickRef,
+  envNumber,
+  type LockTickRef,
+  START_HOOK_WIRE_CODES,
+} from '@workflow/world';
 import { nodeHttpFetch } from '@workflow/world/node-http.js';
 import { createThrottleWaiter, sleep } from './event-retry.js';
 import {
@@ -40,6 +49,8 @@ import {
   NODE_HTTP_BODY_TIMEOUT_MS,
   NODE_HTTP_HEADERS_TIMEOUT_MS,
 } from './http-client.js';
+import { QUEUE_REQUEST_DEADLINE_CODE } from './queue-request-deadline.js';
+import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
 import {
   ErrorType,
   getSpanKind,
@@ -58,9 +69,9 @@ import {
 } from './telemetry.js';
 
 /**
- * Per-request timeout for HTTP calls to workflow-server (in ms).
+ * Per-request timeout for HTTP calls to the backend (in ms).
  *
- * Without this, a hung workflow-server response would keep the caller blocked
+ * Without this, a hung backend response would keep the caller blocked
  * until the platform's `maxDuration` SIGTERM, burning compute and defeating
  * upstream timeout handlers (e.g. the replay timeout).
  */
@@ -86,6 +97,8 @@ const TRANSIENT_TRANSPORT_ERROR_CODES = new Set([
   'EAI_AGAIN',
   'EPIPE',
   'ETIMEDOUT',
+  // The queue dispatcher's own request deadline (see http-client.ts).
+  QUEUE_REQUEST_DEADLINE_CODE,
 ]);
 
 export function getTransientTransportCode(error: unknown): string | undefined {
@@ -210,7 +223,7 @@ export function describeTransportFailure(error: unknown): string | undefined {
  * into range:
  *
  * - **Floor.** Below ~10s this stops being a safety net and becomes the thing
- *   that breaks working requests: a cold workflow-server route, a large event
+ *   that breaks working requests: a cold backend route, a large event
  *   page, or an ordinary tail-latency blip all exceed a few seconds, and the
  *   resulting timeout is indistinguishable from a broken backend, so the
  *   runtime redrives via the queue instead of making progress.
@@ -219,7 +232,8 @@ export function describeTransportFailure(error: unknown): string | undefined {
  *   outlive the callers this deadline exists to protect, which is the failure
  *   mode described on {@link REQUEST_TIMEOUT_MS}. Paths that legitimately
  *   outlast it opt out entirely with `timeoutMs: null` rather than raising
- *   this (see the streamer and the v4 events transport).
+ *   this (see the streamer and the v4 events transport, which applies this
+ *   value to the wait for a response only, as `responseTimeoutMs`).
  *
  * Note the floor interacts with the run-status long poll: its budget is this
  * value minus the long poll's 10s of headroom, so at exactly the floor
@@ -309,9 +323,9 @@ export function httpLog(
 
 /**
  * On a failed request with `DEBUG` set, print a copy-pasteable `curl` that
- * reproduces it (authorization header stripped). Separate from
- * HTTP_DEBUG_ENABLED so any DEBUG value opts in, matching the original v3
- * behavior.
+ * reproduces it (authorization and private backend headers stripped). Separate
+ * from HTTP_DEBUG_ENABLED so any DEBUG value opts in, matching the original
+ * v3 behavior.
  */
 export function logCurlRepro(
   method: string,
@@ -320,11 +334,28 @@ export function logCurlRepro(
 ): void {
   if (!process.env.DEBUG) return;
   const stringifiedHeaders = Array.from(headers.entries())
-    .filter(([key]) => key.toLowerCase() !== 'authorization')
+    .filter(([key]) => {
+      const name = key.toLowerCase();
+      return name !== 'authorization' && name !== 'x-vercel-workflow-api-url';
+    })
     .map(([key, value]) => `-H "${key}: ${value}"`)
     .join(' ');
   console.error(
     `Failed to fetch, reproduce with:\ncurl -X ${method} ${stringifiedHeaders} "${url}"`
+  );
+}
+
+/**
+ * How long after a response deadline ended a wait the request is checked
+ * again: one that has still not settled by then was not ended by its abort,
+ * which is logged (see `instrumentedFetch`).
+ */
+export const ABANDONED_REQUEST_CHECK_MS = 5_000;
+
+function isResponseDeadlineError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error as { code?: unknown }).code === RESPONSE_DEADLINE_CODE
   );
 }
 
@@ -371,6 +402,80 @@ export function recordInBandRefusal(
 }
 
 /**
+ * The code of the `425` answering a `lock_acquired` whose call
+ * still waits for a slot.
+ */
+export const LOCK_NOT_GRANTED_CODE = 'lock-not-granted';
+
+type LockHandoffs = NonNullable<TooEarlyError['lockHandoffs']>;
+
+/**
+ * The lock handoffs a response carries, keeping only well-formed entries:
+ * a malformed one is dropped rather than failing the response, since the
+ * waiter it names still has its own backstop.
+ */
+export function decodeLockHandoffs(value: unknown): LockHandoffs | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const handoffs: LockHandoffs = [];
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null) continue;
+    const h = item as Record<string, unknown>;
+    if (
+      typeof h.runId !== 'string' ||
+      typeof h.correlationId !== 'string' ||
+      typeof h.fencingToken !== 'number' ||
+      !Number.isSafeInteger(h.fencingToken) ||
+      h.fencingToken <= 0
+    ) {
+      continue;
+    }
+    handoffs.push({
+      runId: h.runId,
+      correlationId: h.correlationId,
+      fencingToken: h.fencingToken,
+      ...(typeof h.deploymentId === 'string'
+        ? { deploymentId: h.deploymentId }
+        : {}),
+      ...(typeof h.workflowName === 'string'
+        ? { workflowName: h.workflowName }
+        : {}),
+    });
+  }
+  return handoffs.length > 0 ? handoffs : undefined;
+}
+
+/**
+ * A `425 lock-not-granted`'s detail: `retryAt` (an ISO time, from the body's
+ * `details`) and `lockHandoffs` (from the body itself, which the v4 error
+ * decoder passes along beside it).
+ */
+function decodeLockNotGrantedDetails(details: unknown): {
+  retryAt?: Date;
+  lockHandoffs?: LockHandoffs;
+  lockTick?: LockTickRef;
+} {
+  if (typeof details !== 'object' || details === null) return {};
+  const d = details as {
+    retryAt?: unknown;
+    lockHandoffs?: unknown;
+    lockTick?: unknown;
+  };
+  const retryAt =
+    typeof d.retryAt === 'string' || typeof d.retryAt === 'number'
+      ? new Date(d.retryAt)
+      : undefined;
+  const lockHandoffs = decodeLockHandoffs(d.lockHandoffs);
+  const lockTick = decodeLockTickRef(d.lockTick);
+  return {
+    ...(retryAt !== undefined && !Number.isNaN(retryAt.getTime())
+      ? { retryAt }
+      : {}),
+    ...(lockHandoffs !== undefined ? { lockHandoffs } : {}),
+    ...(lockTick !== undefined ? { lockTick } : {}),
+  };
+}
+
+/**
  * A diagnostic counter from a 412 `in-band-superseded` body: kept only when it
  * is a nonnegative safe integer, dropped otherwise.
  */
@@ -384,7 +489,16 @@ export function inBandCounter(value: unknown): number | undefined {
  * Build the typed error for a non-2xx response. This is the single source of
  * truth for the status → error-type contract the runtime branches on:
  *
+ *   - 409 with code `start-hook-conflict` → HookConflictError naming the
+ *     token's owner (a refused `start({ hook })` candidate)
  *   - 409 → EntityConflictError (start() dedupe, terminal-state transitions)
+ *   - 400 with code `start-hook-admission-rejected` → WorkflowWorldError with
+ *     code START_HOOK_ADMISSION_REJECTED (permanent)
+ *   - 400 with code `start-hook-disabled` → WorkflowWorldError with code
+ *     START_HOOK_ADMISSION_DISABLED (not final: nothing was recorded)
+ *   - 409 with code `start-hook-candidate-cancelled` → WorkflowWorldError
+ *     with code START_HOOK_CANDIDATE_CANCELLED (a cancel fenced a candidate
+ *     that never became a run)
  *   - 410 → StreamExpiredError when the response code is `stream-expired`,
  *     otherwise RunExpiredError (both terminal)
  *   - 412 with code `in-band-superseded` → InBandSupersededError (the in-band
@@ -393,13 +507,27 @@ export function inBandCounter(value: unknown): number | undefined {
  *   - other 412 → PreconditionFailedError + retryAfter + details (stale precondition
  *     snapshot, the optimistic-concurrency guard on event creation; `details`
  *     carries the events the backend returned inline, when it did)
- *   - 425 → TooEarlyError + retryAfter (step retry pacing; see #1806 for what
- *     happens when a 425 degrades into an untyped error)
+ *   - 425 with code `lock-not-granted` → TooEarlyError + retryAfter, plus the
+ *     call's `retryAt`, the `lockHandoffs` the refused write still made, and
+ *     the `lockTick` serving the call's queue (from a World with lock ticks)
+ *   - other 425 → TooEarlyError + retryAfter (step retry pacing; see #1806 for
+ *     what happens when a 425 degrades into an untyped error)
  *   - 429 → ThrottleError + retryAfter, EXCEPT a firewall challenge (429 +
  *     `x-vercel-mitigated: challenge`) → retryable transport WorkflowWorldError
  *     (`code: 'TRANSPORT'`); see isFirewallChallenge429
+ *   - 503 with code `start-hook-run-pending` → WorkflowWorldError with
+ *     `status`, `code` and retryAfter, like any other status below; the event
+ *     write path re-sends it in-process (see `event-retry.ts`)
  *   - anything else → WorkflowWorldError with `status` (the hook 404 →
- *     HookNotFoundError translation in events.ts keys off status === 404)
+ *     HookNotFoundError translation in events.ts keys off status === 404),
+ *     `code` and retryAfter. That includes the lock refusals: 422
+ *     `lock-request-mismatch`, `lock-acquired-without-lock-created`,
+ *     `lock-not-held` and `lock-call-unknown` (nothing was committed, so
+ *     deliberately not a 409, which a caller reads as "already created"),
+ *     the 400 in-band-only and `lock-requires-spec-11` refusals, and the
+ *     retryable 503s `lock-store-contended` (the write lost every race on
+ *     the key) and `lock-store-throttled` (the World's lock store is busy),
+ *     which take the same path
  *
  * Returns the error rather than throwing so callers can `throw` it inside a
  * span helper or pass it through a `buildError` callback.
@@ -435,7 +563,62 @@ export function errorForResponse(
       typeof claimedBy?.hookId === 'string' ? claimedBy.hookId : undefined
     );
   }
-  if (status === 409) return new EntityConflictError(message);
+  if (status === 409 && code === START_HOOK_WIRE_CODES.conflict) {
+    // A start Hook admission refused because another run owns the token. The
+    // decision is immutable per candidate run, so every retry of this
+    // candidate answers the same owner.
+    const conflict =
+      details && typeof details === 'object'
+        ? (details as { token?: unknown; conflictingRunId?: unknown })
+        : undefined;
+    return new HookConflictError(
+      typeof conflict?.token === 'string' ? conflict.token : '',
+      typeof conflict?.conflictingRunId === 'string'
+        ? conflict.conflictingRunId
+        : undefined
+    );
+  }
+  if (status === 400 && code === START_HOOK_WIRE_CODES.admissionRejected) {
+    // Permanent: the backend will never admit this start Hook request. The
+    // distinct code lets the queued copy of the candidate stop retrying
+    // without swallowing unrelated 400s; the reason tells a kill switch from
+    // an expired candidate.
+    const reason =
+      details && typeof details === 'object'
+        ? (details as { reason?: unknown }).reason
+        : undefined;
+    return new WorkflowWorldError(message, {
+      url,
+      status,
+      code: START_HOOK_ADMISSION_REJECTED,
+      ...(typeof reason === 'string' ? { reason } : {}),
+    });
+  }
+  if (status === 400 && code === START_HOOK_WIRE_CODES.disabled) {
+    // Admission is switched off and nothing was recorded for the candidate:
+    // not final, since another copy may be admitted once it is back on.
+    return new WorkflowWorldError(message, {
+      url,
+      status,
+      code: START_HOOK_ADMISSION_DISABLED,
+      reason: 'disabled',
+    });
+  }
+  if (status === 409 && code === START_HOOK_WIRE_CODES.candidateCancelled) {
+    return new WorkflowWorldError(message, {
+      url,
+      status,
+      code: START_HOOK_CANDIDATE_CANCELLED,
+    });
+  }
+  // The code (e.g. `run-already-started`) is the only thing that tells one
+  // conflict from another, so it is kept for the caller.
+  if (status === 409) {
+    return new EntityConflictError(message, {
+      ...(code !== undefined ? { code } : {}),
+      ...(url !== undefined ? { url } : {}),
+    });
+  }
   if (status === 410) {
     if (code === 'stream-expired') {
       const streamDetails =
@@ -464,9 +647,11 @@ export function errorForResponse(
     return new RunExpiredError(message);
   }
   if (status === 412 && code === IN_BAND_SUPERSEDED_CODE) {
-    // Distinct from the generic 412 precondition below: another orchestrator
-    // invocation of the run wrote in-band since this one loaded the log, and
-    // the caller must stop writing rather than reload and retry the write.
+    // The in-band writer fence refused an orchestrator write: another
+    // orchestrator invocation of the run wrote in-band since this one loaded
+    // the log. Distinct from the generic 412 precondition below and from
+    // every 409: the caller stops writing and redelivers, it never reads this
+    // as "already applied".
     const counters =
       details && typeof details === 'object'
         ? (details as { seq?: unknown; seqInBand?: unknown })
@@ -478,6 +663,19 @@ export function errorForResponse(
   }
   if (status === 412)
     return new PreconditionFailedError(message, { retryAfter, details });
+  if (status === 425 && code === LOCK_NOT_GRANTED_CODE) {
+    // A lock_acquired whose call still waits: nothing was committed. The
+    // answer says when to ask again to the millisecond, and which waiting
+    // calls this write's housekeeping still handed a slot to.
+    const { retryAt, lockHandoffs, lockTick } =
+      decodeLockNotGrantedDetails(details);
+    return new TooEarlyError(message, {
+      retryAfter,
+      ...(retryAt !== undefined ? { retryAt } : {}),
+      ...(lockHandoffs !== undefined ? { lockHandoffs } : {}),
+      ...(lockTick !== undefined ? { lockTick } : {}),
+    });
+  }
   if (status === 425) return new TooEarlyError(message, { retryAfter });
   if (status === 429) {
     // A firewall challenge can't be solved by a server-to-server client, so map
@@ -678,7 +876,21 @@ export interface InstrumentedFetchOptions extends HttpClientSpanOptions {
    * disable (e.g. stream writes, which buffer arbitrarily large bodies).
    */
   timeoutMs?: number | null;
-  /** Optional caller abort signal, composed with the timeout. */
+  /**
+   * How long the request may go without a response, in ms, measured from the
+   * `fetch()` call until its response headers arrive. Unlike `timeoutMs` it
+   * stops there, so a body that keeps streaming is not bounded by it.
+   *
+   * This is the only deadline that covers a request the dispatcher has not put
+   * on a connection yet. undici's `headersTimeout` starts when the request
+   * reaches a socket (an HTTP/2 stream), so one held in a pool or client queue
+   * has no timer at all and waits until the process is stopped.
+   *
+   * At the deadline the request is aborted and the call rejects at once,
+   * whether or not the abort ends the request.
+   */
+  responseTimeoutMs?: number | null;
+  /** Optional caller abort signal, composed with the timeouts. */
   signal?: AbortSignal;
   /**
    * Retry confirmed 429 append rejections and pre-connect failures with fresh
@@ -818,6 +1030,7 @@ export async function instrumentedFetch(
     dispatcher,
     peerService,
     timeoutMs = getRequestTimeoutMs(),
+    responseTimeoutMs,
     signal: callerSignal,
     retryStreamAppend = false,
     injectTraceContext = true,
@@ -852,10 +1065,16 @@ export async function instrumentedFetch(
 
       const timeoutSignal =
         timeoutMs != null ? AbortSignal.timeout(timeoutMs) : undefined;
-      const signal =
-        callerSignal && timeoutSignal
-          ? AbortSignal.any([callerSignal, timeoutSignal])
-          : (callerSignal ?? timeoutSignal);
+      // Aborted by a timer rather than `AbortSignal.timeout()`, so it can be
+      // disarmed once the response arrives and leave the body unbounded.
+      const responseDeadline =
+        responseTimeoutMs != null ? new AbortController() : undefined;
+      const signals = [
+        callerSignal,
+        timeoutSignal,
+        responseDeadline?.signal,
+      ].filter((signal): signal is AbortSignal => signal !== undefined);
+      const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 
       // With no dispatcher to honor, `WORKFLOW_NODE_HTTP` takes the request
       // off undici altogether rather than leaving it on the undici behind
@@ -899,17 +1118,92 @@ export async function instrumentedFetch(
               headers,
               body: requestBody,
               signal,
+              // Every Worlds endpoint answers directly, so a 3xx is a
+              // misdirected request, not a hop to take. Following it would
+              // re-send `x-vercel-trusted-oidc-idp-token` to whatever host the
+              // `Location` names — fetch only strips `Authorization` across
+              // origins, not other credential headers. Matches the node:http
+              // transport, which never follows redirects.
+              redirect: 'manual',
               // eslint-disable-next-line @typescript-eslint/no-explicit-any -- undici dispatcher type doesn't match @types/node's RequestInit
               dispatcher,
             } as any);
         if (retry === 0) onRequestDispatched?.();
         return pending;
       };
+      // The deadline both aborts the request and settles the wait itself. The
+      // abort is what cancels the request, but it reaches `fetch` through
+      // layers this module does not own (the composed signal, the Request's
+      // own controller, whatever wraps `fetch` in the host), and a wait that
+      // ends only when all of them pass it on has been seen to outlive the
+      // deadline in production. Racing the wait against the timer ends it
+      // even when the abort is never delivered.
+      let onResponseDeadline: ((error: Error) => void) | undefined;
+      const responseDeadlineExpired =
+        responseDeadline && responseTimeoutMs != null
+          ? new Promise<never>((_resolve, reject) => {
+              onResponseDeadline = reject;
+            })
+          : undefined;
+      const responseTimer =
+        responseDeadline && responseTimeoutMs != null
+          ? setTimeout(() => {
+              const expired = Object.assign(
+                new Error(
+                  `No response within the ${responseTimeoutMs}ms response deadline`
+                ),
+                // `TimeoutError` takes the timeout mapping below; the code
+                // lets the dispatcher recycler count it as a transport that
+                // stopped delivering (see RECYCLABLE_ERROR_CODES).
+                { name: 'TimeoutError', code: RESPONSE_DEADLINE_CODE }
+              );
+              responseDeadline.abort(expired);
+              onResponseDeadline?.(expired);
+            }, responseTimeoutMs)
+          : undefined;
+      // Never hold the process open for a deadline with nothing left to abort.
+      responseTimer?.unref?.();
       try {
-        response = await (retryAppend
+        const pending = retryAppend
           ? fetchStreamAppend(request, signal)
-          : request());
+          : request();
+        if (responseDeadlineExpired) {
+          try {
+            response = await Promise.race([pending, responseDeadlineExpired]);
+          } catch (error) {
+            // The request may have been left behind by the deadline. If it
+            // is answered after all, release the response nobody will read.
+            let abandoned = true;
+            pending.then(
+              (late) => {
+                abandoned = false;
+                return late.body?.cancel().catch(() => undefined);
+              },
+              () => {
+                abandoned = false;
+              }
+            );
+            if (isResponseDeadlineError(error)) {
+              // Breadcrumb on stderr: both "the abort ended the request" and
+              // "the wait was ended over a request that is still held" fail
+              // with the same error, and only the second says the abort was
+              // not delivered.
+              const check = setTimeout(() => {
+                if (!abandoned) return;
+                console.warn(
+                  `[workflow] ${method} ${label}: still pending ${Date.now() - start}ms after it was sent, past its ${responseTimeoutMs}ms response deadline; the abort did not end the request`
+                );
+              }, ABANDONED_REQUEST_CHECK_MS);
+              check.unref?.();
+            }
+            throw error;
+          }
+        } else {
+          response = await pending;
+        }
+        clearTimeout(responseTimer);
       } catch (error) {
+        clearTimeout(responseTimer);
         const elapsed = Date.now() - start;
         // Report the raw error, before the timeout mapping below rewraps it: the
         // undici error code the caller matches on lives in this chain.

@@ -12,14 +12,15 @@ import {
   performBulkCancel,
   validateBulkCancelLimit,
 } from '../lib/bulk-cancel.js';
-import { LOGGING_CONFIG, logger } from '../lib/config/log.js';
-import { reportActionableApiError } from '../lib/inspect/errors.js';
-import { cliFlags } from '../lib/inspect/flags.js';
+import { logger } from '../lib/config/log.js';
+import { parseAttributeFilters } from '../lib/inspect/attribute-filter.js';
+import { reportCommandError } from '../lib/inspect/errors.js';
+import { targetFlags } from '../lib/inspect/flags.js';
 import { setupCliWorld } from '../lib/inspect/setup.js';
 
 export default class Cancel extends BaseCommand {
   static description =
-    'Cancel a workflow run, or bulk-cancel runs by status/name';
+    'Cancel a workflow run, or bulk-cancel runs by status/name/attribute';
 
   static aliases = ['c'];
 
@@ -27,6 +28,7 @@ export default class Cancel extends BaseCommand {
     '$ workflow cancel <run-id>',
     '$ workflow cancel --status=running',
     '$ workflow cancel --status=running --workflowName=myWorkflow',
+    '$ workflow cancel --attribute campaignRunId=cmp_123',
     '$ workflow cancel --status=running -y',
   ];
 
@@ -41,17 +43,7 @@ export default class Cancel extends BaseCommand {
   private backend?: string;
 
   async catch(error: any) {
-    // Print the errors that name something the caller can fix. Only the plan
-    // gate was handled before, so an argument the World rejected locally —
-    // `--limit` above the listing cap, say — reached oclif's default handler
-    // and exited 1 with nothing on screen unless -v was set.
-    if (reportActionableApiError(error, this.backend)) {
-      process.exit(1);
-    }
-    if (LOGGING_CONFIG.VERBOSE_MODE) {
-      console.error(error);
-    }
-    throw error;
+    reportCommandError(error, this.backend);
   }
 
   static args = {
@@ -62,7 +54,7 @@ export default class Cancel extends BaseCommand {
   } as const;
 
   static flags = {
-    ...cliFlags,
+    ...targetFlags,
     status: Flags.string({
       // Only cancellable statuses are offered: cancelling a terminal run
       // (completed / failed / cancelled) is a no-op, so pinning one would list
@@ -79,6 +71,15 @@ export default class Cancel extends BaseCommand {
       char: 'n',
       helpGroup: 'Bulk Cancel',
       helpLabel: '-n, --workflowName',
+    }),
+    attribute: Flags.string({
+      description:
+        'Filter runs by attribute for bulk cancel, as key=value; repeatable up to 8 times',
+      required: false,
+      multiple: true,
+      helpGroup: 'Bulk Cancel',
+      helpLabel: '--attribute',
+      helpValue: 'KEY=VALUE',
     }),
     limit: Flags.integer({
       description: `Max runs to cancel in bulk mode (${BULK_CANCEL_MIN_LIMIT}-${BULK_CANCEL_MAX_LIMIT})`,
@@ -102,6 +103,51 @@ export default class Cancel extends BaseCommand {
     const { flags, args } = await this.parse(Cancel);
     this.backend = flags.backend;
 
+    // Validate flags before any backend setup, so invalid arguments fail fast
+    // instead of costing an auth and project lookup first. Scope is checked
+    // before syntax so `cancel <run-id> --attribute bad` reports the conflict,
+    // matching `inspect`.
+    if (args.runId && flags.attribute?.length) {
+      logger.error(
+        '--attribute filters a bulk cancel; `workflow cancel <run-id>` already names one run. Drop the flag or the ID.'
+      );
+      process.exit(1);
+      return;
+    }
+
+    let attributes: Record<string, string> | undefined;
+    try {
+      attributes = parseAttributeFilters(flags.attribute);
+    } catch (error) {
+      logger.error((error as Error).message);
+      process.exit(1);
+      return;
+    }
+
+    const limit = flags.limit ?? 50;
+    if (!args.runId) {
+      // Bulk mode requires at least one filter
+      if (!flags.status && !flags.workflowName && !attributes) {
+        logger.error(
+          'Provide a run ID or use --status/--workflowName/--attribute to bulk cancel.\n' +
+            'Examples:\n' +
+            '  workflow cancel <run-id>\n' +
+            '  workflow cancel --status=running\n' +
+            '  workflow cancel --status=running --workflowName=myWorkflow\n' +
+            '  workflow cancel --attribute campaignRunId=cmp_123'
+        );
+        process.exit(1);
+        return;
+      }
+
+      const limitError = validateBulkCancelLimit(limit);
+      if (limitError) {
+        logger.error(limitError);
+        process.exit(1);
+        return;
+      }
+    }
+
     const world = await setupCliWorld(flags, this.config.version);
     if (!world) {
       throw new Error(
@@ -118,25 +164,6 @@ export default class Cancel extends BaseCommand {
       return;
     }
 
-    // Bulk mode requires at least one filter
-    if (!flags.status && !flags.workflowName) {
-      logger.error(
-        'Provide a run ID or use --status/--workflowName to bulk cancel.\n' +
-          'Examples:\n' +
-          '  workflow cancel <run-id>\n' +
-          '  workflow cancel --status=running\n' +
-          '  workflow cancel --status=running --workflowName=myWorkflow'
-      );
-      process.exit(1);
-    }
-
-    const limit = flags.limit ?? 50;
-    const limitError = validateBulkCancelLimit(limit);
-    if (limitError) {
-      logger.error(limitError);
-      process.exit(1);
-    }
-
     const status = flags.status
       ? WorkflowRunStatusSchema.parse(flags.status)
       : undefined;
@@ -145,6 +172,7 @@ export default class Cancel extends BaseCommand {
       world,
       status,
       workflowName: flags.workflowName,
+      attributes,
       limit,
       confirm: flags.confirm,
       logger,

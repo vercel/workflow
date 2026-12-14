@@ -12,8 +12,10 @@ import {
 import { runtimeLogger } from '../logger.js';
 import { dehydrateRunError } from '../serialization.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
+import { afterRunFailed } from './after-terminal-write.js';
 import { getDeploymentMismatchMaxRetries } from './constants.js';
-import { dispatchRunFailedHooks } from './lifecycle-hooks.js';
+import type { EventCreator } from './helpers.js';
+import { publishLockHandoffWakes } from './lock-wake.js';
 import { specVersionForRunWrite } from './run-spec-version.js';
 
 /** Cap on the re-route backoff, in seconds. */
@@ -124,6 +126,8 @@ export async function guardDeploymentAffinity({
   reenqueue,
   isDeploymentUnavailableError,
   beforeStop,
+  writeEvent,
+  namespace,
 }: {
   world: World;
   run: Pick<WorkflowRun, 'runId' | 'deploymentId' | 'specVersion'>;
@@ -150,6 +154,14 @@ export async function guardDeploymentAffinity({
    * deployment's own `run_started`), so that write must have landed first.
    */
   beforeStop?: () => Promise<void>;
+  /**
+   * Writes the terminal `run_failed`. The orchestrator passes its in-band
+   * writer; a background step's invocation passes nothing and the event is
+   * written out-of-band.
+   */
+  writeEvent?: EventCreator;
+  /** The flow route's queue namespace, for the lock handoff wakes. */
+  namespace?: string;
 }): Promise<DeploymentAffinityResult> {
   // Deployment affinity is only meaningful in worlds whose deployments are
   // atomic and immutable, which the World declares (world-vercel does) and
@@ -203,19 +215,32 @@ export async function guardDeploymentAffinity({
         undefined,
         (run.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
       );
-      await world.events.create(
-        run.runId,
-        {
-          eventType: 'run_failed',
-          // Written by a deployment that is, by definition, not the run's own.
-          specVersion: specVersionForRunWrite(run.specVersion),
-          eventData: {
-            error: dehydratedError,
-            errorCode: RUN_ERROR_CODES.DEPLOYMENT_MISMATCH,
-          },
+      const runFailed = {
+        eventType: 'run_failed',
+        // Written by a deployment that is, by definition, not the run's own.
+        specVersion: specVersionForRunWrite(run.specVersion),
+        eventData: {
+          error: dehydratedError,
+          errorCode: RUN_ERROR_CODES.DEPLOYMENT_MISMATCH,
         },
-        { requestId }
-      );
+      } as const;
+      if (writeEvent) {
+        // The delivery's writer wakes the runs a write hands lock slots to.
+        await writeEvent(runFailed, { requestId });
+      } else {
+        const written = await world.events.create(run.runId, runFailed, {
+          requestId,
+          inBand: false,
+        });
+        // The World reclaimed the run's lock slots on this write: wake the
+        // runs it handed them to.
+        await publishLockHandoffWakes(
+          world,
+          run.runId,
+          written?.lockHandoffs,
+          namespace
+        );
+      }
     } catch (failError) {
       // Run already reached a terminal state (a concurrent writer failed it, or
       // it was canceled/expired), so still stop. Anything else is a transient
@@ -228,8 +253,9 @@ export async function guardDeploymentAffinity({
       }
       return result('failed', run.deploymentId, recoveryAttempts);
     }
-    dispatchRunFailedHooks(
-      run.runId,
+    await afterRunFailed(
+      world,
+      run,
       workflowName,
       dehydratedError,
       undefined,

@@ -7,16 +7,16 @@ import type {
 } from '../events.js';
 import type { Storage, WorldCapabilities } from '../interfaces.js';
 import { eventIdToSlot } from '../slot-identity.js';
-import { SPEC_VERSION_CURRENT } from '../spec-version.js';
+import { SPEC_VERSION_SINGLE_ORCHESTRATOR } from '../spec-version.js';
 
 /**
- * Conformance for the optional in-band writer fence (see
- * `WorldCapabilities.inBandFence` and `CreateEventParams.inBand`).
+ * Conformance for the in-band writer fence a World that creates spec 9 runs
+ * implements (see `Storage['events']` and `CreateEventParams.inBand`).
  *
- * What every World that implements it must agree on, whatever it stores the
- * count in:
+ * What every such World must agree on, whatever it stores the count in:
  *
- * - It declares `capabilities.inBandFence`.
+ * - It declares `capabilities.inBandFence`, without which the runtime refuses
+ *   it.
  * - `list` returns `snapshot: { seq, seqInBand }`, and a new run holds one
  *   in-band position (`run_created`'s), which `atRunCreation` names.
  * - An in-band write at the current count is accepted and advances it by one.
@@ -27,9 +27,20 @@ import { SPEC_VERSION_CURRENT } from '../spec-version.js';
  * - Of several concurrent in-band writers holding the same count, exactly one
  *   wins.
  * - An in-band write with no expected count is refused with a 400.
+ * - The single-orchestrator step bookkeeping (`inline`, `creatorMessageId`,
+ *   `stepName`, `attempt`) survives the round trip, including the
+ *   `creatorMessageId` of an inline step's `step_retrying`.
+ * - An in-band write is stored with the `occurredAt` it was sent with as its
+ *   `createdAt`.
+ * - An out-of-band `wait_completed` is refused with a 409
+ *   (`wait-completion-in-band-only`) and allocates nothing: only the
+ *   orchestrator completes a spec 9 run's waits.
  *
  * Import it from a World's own test file (by relative path, like the other
  * test-support modules) and call it at module level.
+ *
+ * The rules come from "The in-band fence" and "Implementing spec 9 in a World"
+ * in `packages/core/src/runtime/spec9/README.md`.
  */
 export interface InBandFenceConformanceOptions {
   /** Describe-block name, usually the World's name. */
@@ -53,7 +64,7 @@ export interface InBandFenceConformanceOptions {
   concurrentWriters?: number;
 }
 
-const SPEC = SPEC_VERSION_CURRENT;
+const SPEC = SPEC_VERSION_SINGLE_ORCHESTRATOR;
 
 /**
  * `@workflow/world` cannot depend on `@workflow/errors`, so errors are
@@ -219,6 +230,46 @@ export function inBandFenceConformance(
       ).resolves.toBeDefined();
     });
 
+    test('refuses an out-of-band wait_completed and allocates nothing', async () => {
+      const events = options.events();
+      const runId = await createRun(events);
+      const waitId = uniqueId('wait');
+      await (events.create as CreateAny)(runId, runStarted, {
+        inBand: true,
+        expectedSeqInBand: atRunCreation,
+      });
+      await (events.create as CreateAny)(runId, waitCreated(waitId), {
+        inBand: true,
+        expectedSeqInBand: atRunCreation + 1,
+      });
+      const before = await load(events, runId);
+      const waitCompleted = {
+        eventType: 'wait_completed',
+        correlationId: waitId,
+        specVersion: SPEC,
+        eventData: { resumeAt: new Date() },
+      } as AnyEventRequest;
+
+      const error = await (events.create as CreateAny)(runId, waitCompleted, {
+        inBand: false,
+      }).catch((err: unknown) => err);
+
+      expect(error).toMatchObject({
+        status: 409,
+        code: 'wait-completion-in-band-only',
+      });
+      expect(await load(events, runId)).toEqual(before);
+      // The orchestrator still completes it, at the very next slot.
+      const completed = await (events.create as CreateAny)(
+        runId,
+        waitCompleted,
+        { inBand: true, expectedSeqInBand: before.snapshot?.seqInBand }
+      );
+      expect(eventIdToSlot(completed.event?.eventId ?? '')).toBe(
+        (before.snapshot?.seq ?? 0) + 1
+      );
+    });
+
     test('of concurrent in-band writers holding the same count, exactly one wins', async () => {
       const events = options.events();
       const runId = await createRun(events);
@@ -311,6 +362,252 @@ export function inBandFenceConformance(
       expect(errorNamed(error, 'WorkflowWorldError')).toBe(true);
       expect((error as { status?: unknown }).status).toBe(400);
       expect((await load(events, runId)).slots).toEqual([1]);
+    });
+
+    test('stores an in-band write at the occurredAt it was sent with', async () => {
+      const events = options.events();
+      const runId = await createRun(events);
+      // Well clear of the write's own time, so a World that stamps its own
+      // clock cannot pass by accident.
+      const occurredAt = new Date(Date.now() - 3_600_000);
+      const written = await (events.create as CreateAny)(
+        runId,
+        waitCreated(uniqueId('wait')),
+        { inBand: true, expectedSeqInBand: atRunCreation, occurredAt }
+      );
+      expect(+new Date(written.event?.createdAt ?? 0)).toBe(+occurredAt);
+      const page = await events.list({ runId });
+      const stored = page.data.find(
+        (event) => event.eventId === written.event?.eventId
+      );
+      expect(+new Date(stored?.createdAt ?? 0)).toBe(+occurredAt);
+    });
+
+    test('keeps the step bookkeeping fields on the stored events', async () => {
+      const events = options.events();
+      const runId = await createRun(events);
+      const stepId = uniqueId('step');
+      await (events.create as CreateAny)(
+        runId,
+        {
+          eventType: 'step_created',
+          correlationId: stepId,
+          specVersion: SPEC,
+          eventData: {
+            stepName: 'add',
+            input: new Uint8Array([1]),
+            inline: false,
+            creatorMessageId: 'msg_creator',
+          },
+        } as AnyEventRequest,
+        { inBand: true, expectedSeqInBand: atRunCreation }
+      );
+      await (events.create as CreateAny)(
+        runId,
+        {
+          eventType: 'step_started',
+          correlationId: stepId,
+          specVersion: SPEC,
+          eventData: { stepName: 'add', attempt: 1 },
+        } as AnyEventRequest,
+        { inBand: false }
+      );
+      const page = await events.list({ runId });
+      const [created, started] = page.data.slice(1);
+      expect(created?.eventData).toMatchObject({
+        stepName: 'add',
+        inline: false,
+        creatorMessageId: 'msg_creator',
+      });
+      expect(started?.eventData).toMatchObject({
+        stepName: 'add',
+        attempt: 1,
+      });
+    });
+
+    test("keeps the creator on an inline step's step_retrying", async () => {
+      const events = options.events();
+      const runId = await createRun(events);
+      const stepId = uniqueId('step');
+      await (events.create as CreateAny)(
+        runId,
+        {
+          eventType: 'step_started',
+          correlationId: stepId,
+          specVersion: SPEC,
+          eventData: {
+            stepName: 'add',
+            workflowName: 'fenceConformance',
+            input: new Uint8Array([1]),
+            inline: true,
+            attempt: 1,
+          },
+        } as AnyEventRequest,
+        { inBand: true, expectedSeqInBand: atRunCreation }
+      );
+      // The orchestrator moves the failed attempt's retry to the background.
+      await (events.create as CreateAny)(
+        runId,
+        {
+          eventType: 'step_retrying',
+          correlationId: stepId,
+          specVersion: SPEC,
+          eventData: {
+            stepName: 'add',
+            attempt: 1,
+            error: new Uint8Array([2]),
+            creatorMessageId: 'msg_orchestrator',
+          },
+        } as AnyEventRequest,
+        { inBand: true, expectedSeqInBand: atRunCreation + 1 }
+      );
+      const page = await events.list({ runId });
+      const retrying = page.data.find(
+        (event) => event.eventType === 'step_retrying'
+      );
+      expect(retrying?.eventData).toMatchObject({
+        stepName: 'add',
+        attempt: 1,
+        creatorMessageId: 'msg_orchestrator',
+      });
+    });
+
+    test("records an inline step created by its first step_started alone, keeping the start's input", async () => {
+      const events = options.events();
+      const runId = await createRun(events);
+      const stepId = uniqueId('step');
+      await (events.create as CreateAny)(
+        runId,
+        {
+          eventType: 'step_started',
+          correlationId: stepId,
+          specVersion: SPEC,
+          eventData: {
+            stepName: 'add',
+            workflowName: 'fenceConformance',
+            input: new Uint8Array([7, 8]),
+            inline: true,
+            attempt: 1,
+          },
+        } as AnyEventRequest,
+        { inBand: true, expectedSeqInBand: atRunCreation }
+      );
+      // The step exists: its outcome is accepted.
+      await (events.create as CreateAny)(
+        runId,
+        {
+          eventType: 'step_completed',
+          correlationId: stepId,
+          specVersion: SPEC,
+          eventData: { stepName: 'add', result: new Uint8Array([9]) },
+        } as AnyEventRequest,
+        { inBand: false }
+      );
+      const page = await events.list({ runId, resolveData: 'all' });
+      expect(page.data.map((event) => event.eventType)).toEqual([
+        'run_created',
+        'step_started',
+        'step_completed',
+      ]);
+      expect(page.snapshot?.seqInBand).toBe(atRunCreation + 1);
+      const started = page.data[1];
+      expect(started?.eventData).toMatchObject({
+        stepName: 'add',
+        inline: true,
+        attempt: 1,
+      });
+      const input = (started?.eventData as { input?: unknown }).input;
+      expect(input).toBeDefined();
+      expect([...new Uint8Array(input as Uint8Array)]).toEqual([7, 8]);
+    });
+
+    // `capabilities.consumedThrough`: a replay orders the log by this field
+    // (`consumptionOrder` in `@workflow/core`), so a World that declares the
+    // capability and loses the value on any read path corrupts replays.
+    describe('consumedThrough', () => {
+      const stepWith = (
+        stepId: string,
+        eventType: 'step_started' | 'step_completed'
+      ) =>
+        ({
+          eventType,
+          correlationId: stepId,
+          specVersion: SPEC,
+          eventData:
+            eventType === 'step_started'
+              ? {
+                  stepName: 'add',
+                  workflowName: 'fenceConformance',
+                  input: new Uint8Array([7]),
+                  inline: true,
+                  attempt: 1,
+                }
+              : { stepName: 'add', result: new Uint8Array([9]) },
+        }) as AnyEventRequest;
+
+      // The capability is read inside each test: a World under test may
+      // only exist once the suite's setup has run.
+      test("stores an in-band write's consumedThrough and returns it on the answer and on a list", async (context) => {
+        if (options.capabilities()?.consumedThrough !== true) context.skip();
+        const events = options.events();
+        const runId = await createRun(events);
+        const stepId = uniqueId('step');
+        const started = await (events.create as CreateAny)(
+          runId,
+          stepWith(stepId, 'step_started'),
+          {
+            inBand: true,
+            expectedSeqInBand: atRunCreation,
+            eventCount: 1,
+            consumedThrough: 1,
+          }
+        );
+        expect(started.event?.consumedThrough).toBe(1);
+        // Another writer's event lands below the outcome.
+        await (events.create as CreateAny)(runId, attrSet('a'), {
+          inBand: false,
+        });
+        const completed = await (events.create as CreateAny)(
+          runId,
+          stepWith(stepId, 'step_completed'),
+          {
+            inBand: true,
+            expectedSeqInBand: atRunCreation + 1,
+            eventCount: 2,
+            consumedThrough: 2,
+          }
+        );
+        expect(completed.event?.consumedThrough).toBe(2);
+        const page = await events.list({ runId });
+        expect(
+          page.data.map((event) => [event.eventType, event.consumedThrough])
+        ).toEqual([
+          ['run_created', undefined],
+          ['step_started', 1],
+          ['attr_set', undefined],
+          ['step_completed', 2],
+        ]);
+      });
+
+      test('stores no consumedThrough for a write that sends none, or that is not in-band', async (context) => {
+        if (options.capabilities()?.consumedThrough !== true) context.skip();
+        const events = options.events();
+        const runId = await createRun(events);
+        await (events.create as CreateAny)(runId, runStarted, {
+          inBand: true,
+          expectedSeqInBand: atRunCreation,
+        });
+        await (events.create as CreateAny)(runId, attrSet('a'), {
+          inBand: false,
+          consumedThrough: 1,
+        } as never);
+        const page = await events.list({ runId });
+        expect(page.data.map((event) => event.consumedThrough)).toEqual([
+          undefined,
+          undefined,
+          undefined,
+        ]);
+      });
     });
   });
 }

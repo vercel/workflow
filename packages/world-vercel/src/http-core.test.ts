@@ -1,5 +1,9 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import {
   EntityConflictError,
+  isRunAlreadyStartedError,
+  RUN_ALREADY_STARTED_CODE,
   RunExpiredError,
   StreamError,
   StreamExpiredError,
@@ -8,6 +12,7 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import { NODE_HTTP_ENV_VAR } from '@workflow/world';
+import { Agent } from 'undici';
 import {
   afterEach,
   beforeAll,
@@ -19,6 +24,7 @@ import {
 } from 'vitest';
 import { getDeadline } from './get-deadline.js';
 import {
+  ABANDONED_REQUEST_CHECK_MS,
   describeTransportFailure,
   errorForResponse,
   formatVercelDiagnostics,
@@ -27,10 +33,12 @@ import {
   getVercelDiagnostics,
   type InstrumentedFetchOptions,
   instrumentedFetch,
+  logCurlRepro,
   parseRetryAfter,
   REQUEST_TIMEOUT_MS,
   resolveVercelApiToken,
 } from './http-core.js';
+import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
 import { trace } from './telemetry.js';
 
 vi.mock('@vercel/oidc', () => ({
@@ -98,6 +106,23 @@ describe('errorForResponse', () => {
     expect(errorForResponse(409, 'boom')).toBeInstanceOf(EntityConflictError);
   });
 
+  it("keeps a 409's code, so a started run is told apart from a finished one", () => {
+    const started = errorForResponse(409, 'already started', {
+      code: RUN_ALREADY_STARTED_CODE,
+      url: 'https://example.test/v5/runs/wrun_1/events/run_started',
+    });
+    expect(started).toBeInstanceOf(EntityConflictError);
+    expect(isRunAlreadyStartedError(started)).toBe(true);
+    expect((started as EntityConflictError).url).toBe(
+      'https://example.test/v5/runs/wrun_1/events/run_started'
+    );
+
+    const bare = errorForResponse(409, 'conflict');
+    expect(bare).toBeInstanceOf(EntityConflictError);
+    expect((bare as EntityConflictError).code).toBeUndefined();
+    expect(isRunAlreadyStartedError(bare)).toBe(false);
+  });
+
   it('maps an unstructured 410 to RunExpiredError', () => {
     expect(errorForResponse(410, 'boom')).toBeInstanceOf(RunExpiredError);
   });
@@ -125,6 +150,41 @@ describe('errorForResponse', () => {
     const err = errorForResponse(425, 'too early', { retryAfter: 7 });
     expect(err).toBeInstanceOf(TooEarlyError);
     expect((err as TooEarlyError).retryAfter).toBe(7);
+  });
+
+  it('maps 425 lock-not-granted to TooEarlyError carrying retryAt and the handoffs', () => {
+    const handoff = {
+      runId: 'wrun_2',
+      correlationId: 'lock_1',
+      fencingToken: 129,
+      workflowName: 'w',
+    };
+    const err = errorForResponse(425, 'still waiting', {
+      retryAfter: 66,
+      code: 'lock-not-granted',
+      details: {
+        retryAt: '2026-06-10T00:01:05.250Z',
+        waitMs: 65_250,
+        lockHandoffs: [handoff, { runId: 'wrun_3' }],
+      },
+    });
+    expect(err).toBeInstanceOf(TooEarlyError);
+    expect((err as TooEarlyError).retryAfter).toBe(66);
+    expect((err as TooEarlyError).retryAt).toEqual(
+      new Date('2026-06-10T00:01:05.250Z')
+    );
+    // A malformed handoff is dropped.
+    expect((err as TooEarlyError).lockHandoffs).toEqual([handoff]);
+
+    // An unreadable retryAt is left off; retryAfter still paces the call.
+    const bare = errorForResponse(425, 'still waiting', {
+      retryAfter: 66,
+      code: 'lock-not-granted',
+      details: { retryAt: 'soon' },
+    }) as TooEarlyError;
+    expect(bare.retryAt).toBeUndefined();
+    expect(bare.lockHandoffs).toBeUndefined();
+    expect(bare.retryAfter).toBe(66);
   });
 
   it('maps 429 to ThrottleError carrying retryAfter', () => {
@@ -252,6 +312,187 @@ describe('instrumentedFetch URL validation', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(onTransportOutcome).not.toHaveBeenCalled();
     expect(onRequestDispatched).not.toHaveBeenCalled();
+  });
+});
+
+describe('instrumentedFetch response deadline', () => {
+  beforeEach(() => {
+    vi.stubEnv(NODE_HTTP_ENV_VAR, '0');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  // The production case: undici's `headersTimeout` starts when a request
+  // reaches a connection, so one still queued in the pool has no timer. A pool
+  // with a single busy connection holds the second request the same way.
+  it('fails a request the dispatcher never sends', async () => {
+    const seen: string[] = [];
+    const server = createServer((req, res) => {
+      seen.push(req.url ?? '');
+      // `/held` is never answered, so it occupies the only connection.
+      if (req.url !== '/held') res.end('ok');
+    });
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const { port } = server.address() as AddressInfo;
+    const dispatcher = new Agent({ connections: 1, pipelining: 1 });
+    try {
+      const held = fetch(`http://127.0.0.1:${port}/held`, {
+        dispatcher,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- undici dispatcher type doesn't match @types/node's RequestInit
+      } as any).catch(() => undefined);
+      await vi.waitFor(() => expect(seen).toEqual(['/held']));
+
+      const outcomes: unknown[] = [];
+      const start = Date.now();
+      const rejection = await instrumentedFetch({
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/queued`,
+        headers: new Headers(),
+        peerService: 'workflow-server',
+        dispatcher,
+        timeoutMs: null,
+        responseTimeoutMs: 200,
+        transportErrorCode: 'STREAM_ERROR',
+        onTransportOutcome: (error) => outcomes.push(error),
+      }).catch((error: unknown) => error);
+
+      expect(StreamError.is(rejection)).toBe(true);
+      expect((rejection as Error).cause).toMatchObject({
+        name: 'TimeoutError',
+        code: RESPONSE_DEADLINE_CODE,
+      });
+      expect(Date.now() - start).toBeLessThan(5_000);
+      // The request never left the process, and the caller that owns the
+      // dispatcher was told the transport stopped delivering.
+      expect(seen).toEqual(['/held']);
+      expect(outcomes).toEqual([
+        expect.objectContaining({ code: RESPONSE_DEADLINE_CODE }),
+      ]);
+      await dispatcher.destroy();
+      await held;
+    } finally {
+      await dispatcher.destroy().catch(() => undefined);
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('stops at the response headers, leaving the body unbounded', async () => {
+    await trace('response deadline test setup', async () => {});
+    vi.useFakeTimers();
+    let sentSignal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      sentSignal = init?.signal ?? undefined;
+      return new Response('page');
+    });
+
+    const response = await instrumentedFetch({
+      method: 'GET',
+      url: 'https://workflow.example/events',
+      headers: new Headers(),
+      peerService: 'workflow-server',
+      dispatcher: {},
+      timeoutMs: null,
+      responseTimeoutMs: 1_000,
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(sentSignal?.aborted).toBe(false);
+    expect(await response.text()).toBe('page');
+  });
+
+  // Nothing guarantees the abort reaches the request: it travels through the
+  // composed signal, the Request's own controller and whatever wraps `fetch`
+  // in the host. The deadline has to end the wait on its own.
+  it('fails a request whose fetch ignores the abort', async () => {
+    await trace('response deadline test setup', async () => {});
+    vi.useFakeTimers();
+    let sentSignal: AbortSignal | undefined;
+    let answer: ((response: Response) => void) | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      sentSignal = init?.signal ?? undefined;
+      return new Promise<Response>((resolve) => {
+        answer = resolve;
+      });
+    });
+
+    const outcomes: unknown[] = [];
+    const pending = instrumentedFetch({
+      method: 'GET',
+      url: 'https://workflow.example/events',
+      headers: new Headers(),
+      peerService: 'workflow-server',
+      dispatcher: {},
+      timeoutMs: null,
+      responseTimeoutMs: 1_000,
+      transportErrorCode: 'STREAM_ERROR',
+      onTransportOutcome: (error) => outcomes.push(error),
+    }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const rejection = await pending;
+    expect(StreamError.is(rejection)).toBe(true);
+    expect((rejection as Error).cause).toMatchObject({
+      name: 'TimeoutError',
+      code: RESPONSE_DEADLINE_CODE,
+    });
+    expect(sentSignal?.aborted).toBe(true);
+    expect(outcomes).toEqual([
+      expect.objectContaining({ code: RESPONSE_DEADLINE_CODE }),
+    ]);
+
+    // The request outlived its abort, which is worth a line in the logs.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await vi.advanceTimersByTimeAsync(ABANDONED_REQUEST_CHECK_MS);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toContain(
+      'the abort did not end the request'
+    );
+
+    // A response that arrives after the wait ended is released, not leaked.
+    const cancel = vi.fn(async () => undefined);
+    const late = new Response(new ReadableStream({ cancel }));
+    answer?.(late);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('maps an expired deadline to the timeout world error by default', async () => {
+    await trace('response deadline test setup', async () => {});
+    vi.useFakeTimers();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          const signal = init?.signal as AbortSignal;
+          signal.addEventListener('abort', () => reject(signal.reason));
+        })
+    );
+
+    const pending = instrumentedFetch({
+      method: 'POST',
+      url: 'https://workflow.example/events',
+      headers: new Headers(),
+      peerService: 'workflow-server',
+      dispatcher: {},
+      timeoutMs: null,
+      responseTimeoutMs: 1_000,
+    }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const rejection = await pending;
+    expect(WorkflowWorldError.is(rejection)).toBe(true);
+    expect(rejection).toMatchObject({
+      code: 'TIMEOUT',
+      cause: { code: RESPONSE_DEADLINE_CODE },
+    });
+    // The abort ended the request, so there is nothing to report.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await vi.advanceTimersByTimeAsync(ABANDONED_REQUEST_CHECK_MS);
+    expect(warn).not.toHaveBeenCalled();
   });
 });
 
@@ -649,5 +890,39 @@ describe('resolveVercelApiToken', () => {
     process.env = { ...originalEnv };
     delete process.env.VERCEL_TOKEN;
     expect(await resolveVercelApiToken()).toBeNull();
+  });
+});
+
+describe('logCurlRepro', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('omits authorization and the private backend URL but keeps safe headers', () => {
+    vi.stubEnv('DEBUG', '1');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    logCurlRepro(
+      'GET',
+      'https://api.vercel.com/workflow/events',
+      new Headers({
+        Authorization: 'Bearer test-token',
+        'X-Vercel-Workflow-Api-Url': 'https://private-backend.invalid',
+        'content-type': 'application/json',
+      })
+    );
+    const output = JSON.stringify(log.mock.calls);
+    expect(output).toContain('curl -X GET');
+    expect(output).toContain('content-type: application/json');
+    expect(output).not.toContain('test-token');
+    expect(output).not.toContain('private-backend.invalid');
+    expect(output).not.toContain('x-vercel-workflow-api-url');
+  });
+
+  it('does not log without DEBUG', () => {
+    vi.stubEnv('DEBUG', '');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    logCurlRepro('GET', 'https://example.invalid', new Headers());
+    expect(log).not.toHaveBeenCalled();
   });
 });

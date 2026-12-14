@@ -116,13 +116,18 @@ async function deliver(options: {
       },
     };
   });
-  const runsGet = vi.fn(async () => ({
-    ...workflowRun,
-    ...(await options.readBack?.()),
-  }));
+  // Only a resolved read returns the stored code; the orchestrator's
+  // identity read (`resolveData: 'none'`) does not touch it.
+  const runsGet = vi.fn(
+    async (_runId: string, params?: { resolveData?: string }) => ({
+      ...workflowRun,
+      ...(params?.resolveData === 'none' ? {} : await options.readBack?.()),
+    })
+  );
 
   setWorld({
     specVersion: SPEC_VERSION_CURRENT,
+    capabilities: { inBandFence: true },
     getDeploymentId: vi.fn(async () => 'dpl_current'),
     createQueueHandler: vi.fn(
       (
@@ -261,12 +266,14 @@ describe('dynamic workflow delivery', () => {
       storedCode: await encryptedCode(compiled.workflowCode),
     });
 
-    // Acked, not thrown: a redelivery would reach the same verdict.
+    // Acked, not thrown: a redelivery would reach the same verdict. The
+    // missing opt-in is the project's configuration, so it is USER_ERROR,
+    // not an SDK RUNTIME_ERROR.
     expect(response.status).toBe(204);
     expect(eventTypes).not.toContain('run_completed');
-    expect(runFailed?.eventData.errorCode).toBe(RUN_ERROR_CODES.RUNTIME_ERROR);
+    expect(runFailed?.eventData.errorCode).toBe(RUN_ERROR_CODES.USER_ERROR);
     expect(failureMessages().join('\n')).toMatch(
-      /has not enabled dynamic workflows.*WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS=1/
+      /dynamic workflows are not enabled for this project on the deployment that received it[\s\S]*WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS=1 environment variable on your project, then redeploy/
     );
     expect(
       exporter
@@ -290,7 +297,7 @@ describe('dynamic workflow delivery', () => {
     expect(failureMessages().join('\n')).toMatch(
       /does not match the dynamic id/
     );
-    expect(runsGet).not.toHaveBeenCalled();
+    expect(runsGet).toHaveBeenCalled();
   });
 
   it('fails the run when its stored code is missing', async () => {
