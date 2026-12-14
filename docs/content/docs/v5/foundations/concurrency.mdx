@@ -65,6 +65,28 @@ export async function generateReport(reportId: string) {
 }
 ```
 
+## Combine a per-customer limit with a global one
+
+A workflow can take more than one lock, each with its own key and `concurrency`. A common pairing is a limit per customer, so one customer can't take every slot, and a global limit for an upstream that every customer shares. With the two locks below, each customer runs at most two syncs at once, and all customers together run at most fifty:
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+declare function syncAccount(customerId: string): Promise<void>; // @setup
+
+export async function syncCustomer(customerId: string) {
+  "use workflow";
+  // The narrower lock first, then the global one.
+  await using perCustomer = await experimental_lock(`sync:${customerId}`, { concurrency: 2 }); // [!code highlight]
+  await using allCustomers = await experimental_lock("sync:all", { concurrency: 50 }); // [!code highlight]
+  await syncAccount(customerId);
+}
+```
+
+- **Take the narrower lock first.** A call waiting for a customer slot then holds no global slot, so a busy customer's queue never ties up the shared capacity that other customers could use.
+- **Take them one after the other**, in the same order in every workflow that uses both keys. Don't take them together with `Promise.all()`: two runs could each get one and wait for the other. See [Avoid deadlocks](#avoid-deadlocks).
+- **Release in reverse order.** `await using` does this at the end of the block: the global slot goes back first, then the customer's.
+- **Set each lease to cover the work.** The customer lock's lease includes the time spent waiting for the global lock, so make it the longer of the two.
+
 ## How a lock decides who goes next
 
 Each key has a number of slots, its `concurrency`, and a queue:
