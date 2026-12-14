@@ -337,7 +337,9 @@ for example on server startup or over a `pg.Pool` with custom authentication:
 
 ```typescript
 import { migrateDatabase } from '@workflow/world-postgres';
+import { Pool } from 'pg';
 
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 await migrateDatabase(pool); // or a connection string
 ```
 
