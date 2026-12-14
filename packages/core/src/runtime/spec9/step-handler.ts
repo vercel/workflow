@@ -1,4 +1,3 @@
-import { ThrottleError } from '@workflow/errors';
 import {
   type CreateEventParams,
   type CreateEventRequest,
@@ -30,8 +29,6 @@ import { stepCreationOf } from './log-state.js';
 import {
   decideStepDelivery,
   firstDeliveryDecision,
-  mayBePendingRetry,
-  pendingRetryDecision,
   type StepDeliveryDecision,
   stepDeliveryNeedsLogRead,
   stepDeliveryStalled,
@@ -314,7 +311,7 @@ async function readDeliveryDecision(
   log: Event[] | undefined;
   decision: StepDeliveryDecision;
   pastCap?: { attempt: number; deliveries: number; maxDeliveries: number };
-  logRead: 'none' | 'step_tail' | 'full_log';
+  logRead: 'none' | 'full_log';
 }> {
   const { runId, payload, meta } = ctx;
   const { stepId, stepName } = payload;
@@ -345,19 +342,6 @@ async function readDeliveryDecision(
       logRead: 'none',
     };
   }
-  // A retry's early redelivery: the step's own latest event says the retry
-  // is not due yet, so it waits again without reading the whole log.
-  if (
-    mayBePendingRetry({
-      deliveryCount: meta.deliveryCount,
-      stepAttempt: payload.stepAttempt,
-    })
-  ) {
-    const deferred = await readPendingRetry(ctx);
-    if (deferred) {
-      return { log: undefined, decision: deferred, logRead: 'step_tail' };
-    }
-  }
   const log = (
     await loadWorkflowRunEvents(runId, undefined, {
       specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -383,54 +367,6 @@ async function readDeliveryDecision(
     };
   }
   return { log, decision, logRead: 'full_log' };
-}
-
-/**
- * {@link pendingRetryDecision} from the step's latest event: one event,
- * newest first, without payloads. `undefined` when the retry is not pending,
- * or when the read fails for any reason but load: the caller reads the full
- * log.
- *
- * A read the World refused for load (`ThrottleError`) defers the delivery by
- * the World's `retryAfter` instead. The full log is the larger read of the
- * same run, so it would be refused too, or add to the load that refused this
- * one, and each refusal is followed by another redelivery and another read.
- * Deferring is safe for the reasons {@link pendingRetryDecision} gives: it
- * only delays the delivery that reads the full log.
- */
-async function readPendingRetry(
-  ctx: StepMessageContext
-): Promise<StepDeliveryDecision | undefined> {
-  const { world, runId, payload } = ctx;
-  try {
-    const page = await world.events.listByCorrelationId({
-      correlationId: payload.stepId,
-      runId,
-      pagination: { sortOrder: 'desc', limit: 1 },
-      resolveData: 'none',
-    });
-    return pendingRetryDecision(page.data[0], Date.now());
-  } catch (error) {
-    if (ThrottleError.is(error)) {
-      const retryAfter = error.retryAfter;
-      const timeoutSeconds =
-        typeof retryAfter === 'number' && Number.isFinite(retryAfter)
-          ? Math.max(1, Math.ceil(retryAfter))
-          : 1;
-      runtimeLogger.info('Pending-retry read throttled; deferring delivery', {
-        workflowRunId: runId,
-        stepId: payload.stepId,
-        retryAfterSeconds: timeoutSeconds,
-      });
-      return { action: 'redeliver', timeoutSeconds, reason: 'throttled' };
-    }
-    runtimeLogger.debug('Pending-retry read failed; reading the full log', {
-      workflowRunId: runId,
-      stepId: payload.stepId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return undefined;
-  }
 }
 
 /**

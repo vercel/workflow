@@ -444,15 +444,6 @@ export class AppendOnlyWorld {
        */
       maxCoalescedReruns?: number;
       /**
-       * Called on every `events.listByCorrelationId`, after the call is
-       * recorded and before it reads. A test throws from it to refuse the
-       * read.
-       */
-      beforeCorrelationList?: (params: {
-        correlationId: string;
-        runId?: string;
-      }) => Promise<void> | void;
-      /**
        * Called before every `events.create`, before anything is checked or
        * written. A test throws from it to refuse a write, or awaits in it to
        * hold one back.
@@ -1862,7 +1853,6 @@ export class AppendOnlyWorld {
       },
       async listByCorrelationId(params) {
         self.correlationListCalls.push({ ...(params as object) });
-        await self.options.beforeCorrelationList?.(params);
         const matching = self.events.filter(
           (e) =>
             e.correlationId === params.correlationId &&
