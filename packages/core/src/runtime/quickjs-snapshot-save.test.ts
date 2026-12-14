@@ -71,7 +71,7 @@ beforeEach(async () => {
   // No encryption key here; opt in so the save path runs.
   process.env.WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED = '1';
   const { __resetSnapshotLatchesForTests } = await import(
-    './quickjs-entrypoint.js'
+    './quickjs-delivery-shared.js'
   );
   __resetSnapshotLatchesForTests();
 });
@@ -140,7 +140,9 @@ it('reports the uncompressed heap size and the covered event count', async () =>
     dispose: vi.fn(),
   });
 
-  const { runWorkflowWithQuickJS } = await import('./quickjs-entrypoint.js');
+  const { runWorkflowWithQuickJS } = await import(
+    './spec8/quickjs-entrypoint.js'
+  );
   await runWorkflowWithQuickJS({
     workflowCode: '// not evaluated: the VM is mocked',
     workflowName: 'workflow',

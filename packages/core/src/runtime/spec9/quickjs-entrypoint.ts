@@ -5464,6 +5464,9 @@ async function runQuickJSDelivery(
             retryExhaustionScan: parkedRetryExhaustionScan,
           });
         }
+        // Informational (not sealed): lets the World report the heap size
+        // the size ceiling applies to.
+        metadata.plaintextBytes = snapshot.data.byteLength;
         const toStore = await sealSnapshot({
           runId,
           heap: snapshot.data,
