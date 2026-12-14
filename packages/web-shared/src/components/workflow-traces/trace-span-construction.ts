@@ -35,6 +35,10 @@ const MARKER_EVENT_TYPES: Set<Event['eventType']> = new Set([
   'rate_created',
   'rate_acquired',
   'rate_failed',
+  'lock_created',
+  'lock_acquired',
+  'lock_released',
+  'lock_failed',
   'attr_set',
 ]);
 
@@ -369,6 +373,361 @@ export function rateToSpan(
     attributes: {
       resource: 'rate' as const,
       data: rate,
+    },
+    links: [],
+    events: spanEvents,
+    duration,
+    startTime: start,
+    endTime: end,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency locks (`experimental_lock()`)
+// ---------------------------------------------------------------------------
+
+/**
+ * The docs slugs of the errors `experimental_lock()` rejects a failed call
+ * with. They mirror `ERROR_SLUGS` in `@workflow/errors`, which this package
+ * only has as a dev dependency.
+ */
+const LOCK_ERROR_DOCS_BASE_URL = 'https://workflow-sdk.dev/err';
+const LOCK_ERROR_SLUGS = {
+  waitlistFull: 'lock-waitlist-full',
+  concurrencyTooHigh: 'lock-concurrency-too-high',
+  failed: 'lock-failed',
+} as const;
+
+/**
+ * The error the SDK rejects a `lock_failed` call with, as its message reads:
+ * a full waitlist and too high a concurrency have their own, and every other
+ * reason means the call ended before it ever held a slot.
+ */
+export function buildLockFailedError(params: {
+  key?: string;
+  concurrency?: number;
+  reason?: string;
+  maxConcurrency?: number;
+}): { message: string } {
+  const { key, concurrency, reason, maxConcurrency } = params;
+  const target = key !== undefined ? `Lock ${JSON.stringify(key)}` : 'Lock';
+  const withDocs = (title: string, slug: string) => ({
+    message: `${title}\n╰▶ docs: ${LOCK_ERROR_DOCS_BASE_URL}/${slug}`,
+  });
+  if (reason === 'waitlist_full') {
+    return withDocs(
+      `${target} has too many calls waiting for it already`,
+      LOCK_ERROR_SLUGS.waitlistFull
+    );
+  }
+  if (reason === 'concurrency_too_high') {
+    const asked =
+      concurrency !== undefined
+        ? `asked for concurrency ${concurrency}`
+        : 'asked for too high a concurrency';
+    return withDocs(
+      maxConcurrency === undefined
+        ? `${target} ${asked}, which is more than this World accepts`
+        : `${target} ${asked}, but this World accepts at most ${maxConcurrency}`,
+      LOCK_ERROR_SLUGS.concurrencyTooHigh
+    );
+  }
+  return withDocs(
+    `${target} failed before it was held (${reason ?? 'unknown'})`,
+    LOCK_ERROR_SLUGS.failed
+  );
+}
+
+/**
+ * Where a lock call stands:
+ *
+ * - `waiting`: queued (`lock_created`), not held yet;
+ * - `held`: holds a slot, and the run is still live with the lease unspent;
+ * - `released`: gave its slot back (`lock_released`);
+ * - `expired`: never released, and its lease ran out first;
+ * - `reclaimed`: never released, and the run ended first, so the World freed
+ *   the slot;
+ * - `failed`: the World refused the call or its entry ended before it was
+ *   held (`lock_failed`).
+ */
+export type LockCallStatus =
+  | 'waiting'
+  | 'held'
+  | 'released'
+  | 'expired'
+  | 'reclaimed'
+  | 'failed';
+
+const LOCK_OUTCOME_LABELS: Record<LockCallStatus, string> = {
+  waiting: 'Waiting for a slot',
+  held: 'Held',
+  released: 'Released',
+  expired: 'Lease expired before release',
+  reclaimed: 'Freed when the run ended',
+  failed: 'Failed before it was held',
+};
+
+export interface LockEntity {
+  lockId: string;
+  runId: string;
+  key?: string;
+  concurrency?: number;
+  leaseTtlMs?: number;
+  status: LockCallStatus;
+  /** {@link status} in words, for the detail panel. */
+  outcome: string;
+  /** When the call was made: its `lock_created`, or an immediate grant. */
+  createdAt: Date;
+  /** The waiting call's backstop. */
+  retryAt?: Date;
+  /** When the call got its slot (`lock_acquired`). */
+  acquiredAt?: Date;
+  fencingToken?: number;
+  leaseExpiresAt?: Date;
+  /** When the call gave its slot back (`lock_released`). */
+  releasedAt?: Date;
+  /** From `lock_released`: whether the slot was still held. */
+  released?: boolean;
+  /** From `lock_released`: the lease ran out before the release. */
+  leaseExpired?: boolean;
+  /** When the call settled: released or failed. */
+  completedAt?: Date;
+  reason?: string;
+  maxConcurrency?: number;
+  error?: { message: string };
+  specVersion?: number;
+}
+
+const eventDataOf = (event: Event | undefined) =>
+  event && 'eventData' in event
+    ? (event.eventData as Record<string, unknown> | undefined)
+    : undefined;
+
+const firstOfType = (events: Event[], type: Event['eventType']) =>
+  events.find((event) => event.eventType === type);
+
+/** Where a call stands, from which of its events exist. */
+function lockCallStatus(call: {
+  failed: boolean;
+  acquired: boolean;
+  released: boolean;
+  leaseExpiresAt?: Date;
+  runEndedAt?: Date;
+  now?: Date;
+}): LockCallStatus {
+  if (call.failed && !call.acquired) return 'failed';
+  if (call.released) return 'released';
+  if (!call.acquired) return 'waiting';
+  const horizon = call.runEndedAt ?? call.now;
+  if (call.leaseExpiresAt && horizon && call.leaseExpiresAt <= horizon) {
+    return 'expired';
+  }
+  return call.runEndedAt ? 'reclaimed' : 'held';
+}
+
+/**
+ * Folds one `experimental_lock()` call's events (one `lock_<ulid>`
+ * correlation id) into the entity the trace viewer and detail panel show.
+ *
+ * A call the World granted at once has a `lock_acquired` and no
+ * `lock_created`. A held call that was never released is `expired` once its
+ * lease is behind `now` (or behind the run's end), `reclaimed` when the run
+ * ended first, and `held` otherwise. Without `now` or `runEndedAt`, it stays
+ * `held`.
+ */
+export const lockEventsToLockEntity = (
+  events: Event[],
+  options: { runEndedAt?: Date; now?: Date } = {}
+): LockEntity | null => {
+  if (events.length === 0) {
+    return null;
+  }
+  const created = firstOfType(events, 'lock_created');
+  const acquired = firstOfType(events, 'lock_acquired');
+  const releasedEvent = firstOfType(events, 'lock_released');
+  const failed = firstOfType(events, 'lock_failed');
+  const anchor = created ?? acquired ?? failed ?? events[0];
+
+  const createdData = eventDataOf(created);
+  const acquiredData = eventDataOf(acquired);
+  const releasedData = eventDataOf(releasedEvent);
+  const failedData = eventDataOf(failed);
+  const callData = [createdData, acquiredData, failedData];
+  const pick = <T>(
+    field: string,
+    guard: (value: unknown) => value is T
+  ): T | undefined => {
+    for (const data of callData) {
+      const value = data?.[field];
+      if (guard(value)) return value;
+    }
+    return undefined;
+  };
+  const isString = (value: unknown): value is string =>
+    typeof value === 'string';
+  const isNumber = (value: unknown): value is number =>
+    typeof value === 'number';
+
+  const key = pick('key', isString);
+  const concurrency = pick('concurrency', isNumber);
+  const leaseTtlMs = pick('leaseTtlMs', isNumber);
+  const retryAt = parseOptionalDate(createdData?.retryAt);
+  const acquiredAt = acquired
+    ? (getEventTimestamp(acquired) ?? acquired.createdAt)
+    : undefined;
+  const fencingToken = isNumber(acquiredData?.fencingToken)
+    ? acquiredData.fencingToken
+    : isNumber(releasedData?.fencingToken)
+      ? releasedData.fencingToken
+      : undefined;
+  const leaseExpiresAt = parseOptionalDate(acquiredData?.leaseExpiresAt);
+  const releasedAt = releasedEvent
+    ? (getEventTimestamp(releasedEvent) ?? releasedEvent.createdAt)
+    : undefined;
+  const released =
+    typeof releasedData?.released === 'boolean'
+      ? releasedData.released
+      : undefined;
+  const leaseExpired =
+    typeof releasedData?.leaseExpired === 'boolean'
+      ? releasedData.leaseExpired
+      : undefined;
+  const failedAt = failed
+    ? (getEventTimestamp(failed) ?? failed.createdAt)
+    : undefined;
+  const reason =
+    failed && isString(failedData?.reason) ? failedData.reason : undefined;
+  const maxConcurrency =
+    failed && isNumber(failedData?.maxConcurrency)
+      ? failedData.maxConcurrency
+      : undefined;
+
+  const status = lockCallStatus({
+    failed: failed !== undefined,
+    acquired: acquired !== undefined,
+    released: releasedEvent !== undefined,
+    leaseExpiresAt,
+    ...options,
+  });
+
+  const createdAt = getEventTimestamp(anchor) ?? anchor.createdAt;
+  const completedAt =
+    status === 'failed'
+      ? failedAt
+      : status === 'released'
+        ? releasedAt
+        : undefined;
+  const error =
+    status === 'failed'
+      ? buildLockFailedError({ key, concurrency, reason, maxConcurrency })
+      : undefined;
+
+  return {
+    lockId: anchor.correlationId ?? '',
+    runId: anchor.runId,
+    ...(key !== undefined ? { key } : {}),
+    ...(concurrency !== undefined ? { concurrency } : {}),
+    ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
+    status,
+    outcome:
+      status === 'released' && leaseExpired
+        ? 'Released after its lease expired'
+        : LOCK_OUTCOME_LABELS[status],
+    createdAt,
+    ...(retryAt !== undefined ? { retryAt } : {}),
+    ...(acquiredAt !== undefined ? { acquiredAt } : {}),
+    ...(fencingToken !== undefined ? { fencingToken } : {}),
+    ...(leaseExpiresAt !== undefined ? { leaseExpiresAt } : {}),
+    ...(releasedAt !== undefined ? { releasedAt } : {}),
+    ...(released !== undefined ? { released } : {}),
+    ...(leaseExpired !== undefined ? { leaseExpired } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+    ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
+    ...(error !== undefined ? { error } : {}),
+    ...(anchor.specVersion !== undefined
+      ? { specVersion: anchor.specVersion }
+      : {}),
+  };
+};
+
+/**
+ * Converts one `experimental_lock()` call to a single OpenTelemetry span: the
+ * wait for a slot (`lock_created` → `lock_acquired` / `lock_failed`) and the
+ * hold (`lock_acquired` → `lock_released`) are two segments of the same bar,
+ * so the span id stays the call's correlation id.
+ *
+ * - A call still waiting runs open to the latest known event.
+ * - A slot never released ends at its lease expiry when that came first, at
+ *   the run's end when the run ended first, and runs open to the latest known
+ *   event while the run is live.
+ * - A failed call carries OTel error status and a structured `error`.
+ */
+export function lockToSpan(
+  events: Event[],
+  maxEndTime: Date,
+  fallbackEndTime = maxEndTime,
+  runEndedAt?: Date
+): Span | null {
+  const lock = lockEventsToLockEntity(events, {
+    runEndedAt,
+    now: fallbackEndTime,
+  });
+  if (!lock) {
+    return null;
+  }
+
+  const startTime = lock.createdAt;
+  const startMs = startTime.getTime();
+  const openEnd = (cap: Date) =>
+    maxEndTime.getTime() > startMs && maxEndTime.getTime() < cap.getTime()
+      ? maxEndTime
+      : cap;
+
+  let endTime: Date;
+  switch (lock.status) {
+    case 'failed':
+    case 'released':
+      endTime = lock.completedAt ?? startTime;
+      break;
+    case 'expired':
+      endTime = lock.leaseExpiresAt ?? fallbackEndTime;
+      break;
+    case 'reclaimed':
+      endTime = runEndedAt ?? fallbackEndTime;
+      break;
+    case 'held':
+      endTime = openEnd(
+        lock.leaseExpiresAt && lock.leaseExpiresAt < fallbackEndTime
+          ? lock.leaseExpiresAt
+          : fallbackEndTime
+      );
+      break;
+    default:
+      endTime = openEnd(fallbackEndTime);
+  }
+  if (endTime.getTime() < startMs) {
+    endTime = startTime;
+  }
+
+  const start = dateToOtelTime(startTime);
+  const end = dateToOtelTime(endTime);
+  const duration = calculateDuration(startTime, endTime);
+  const spanEvents = convertEventsToSpanEvents(events, false, {
+    preferOccurredAt: true,
+  });
+
+  return {
+    spanId: lock.lockId,
+    name: lock.key ?? (lock.lockId || 'lock'),
+    kind: 1, // INTERNAL span kind
+    resource: 'lock',
+    library: WORKFLOW_LIBRARY,
+    status: { code: lock.status === 'failed' ? 2 : 0 },
+    traceFlags: 1,
+    attributes: {
+      resource: 'lock' as const,
+      data: lock,
     },
     links: [],
     events: spanEvents,

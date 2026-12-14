@@ -144,4 +144,39 @@ describe('AttributePanel row ordering', () => {
       'href="https://workflow-sdk.dev/docs/errors/rate-limit-max-wait"'
     );
   });
+
+  it('renders lock metadata rows and the Error card for a failed lock', () => {
+    const markup = render({
+      lockId: 'lock_01KSG94DWMWZRQBK04D3GS2CAQ',
+      key: 'db-migrations',
+      outcome: 'Released after its lease expired',
+      concurrency: 2,
+      leaseTtlMs: 60_000,
+      fencingToken: 7,
+      released: false,
+      leaseExpired: true,
+      acquiredAt: new Date('2026-01-01T00:00:02.000Z'),
+      leaseExpiresAt: new Date('2026-01-01T00:01:02.000Z'),
+      releasedAt: new Date('2026-01-01T00:01:05.000Z'),
+      error: {
+        message:
+          'Lock "db-migrations" has too many calls waiting for it already\n╰▶ docs: https://workflow-sdk.dev/err/lock-waitlist-full',
+      },
+    });
+
+    expect(markup).toContain('Lock ID');
+    expect(markup).toContain('aria-label="Copy Lock ID"');
+    expect(markup).toContain('Outcome');
+    expect(markup).toContain('Released after its lease expired');
+    expect(markup).toContain('Concurrency');
+    expect(markup).toContain('Lease');
+    expect(markup).toContain('1m');
+    expect(markup).toContain('Fencing Token');
+    expect(markup).toContain('Held Until Release');
+    expect(markup).toContain('Lease Expired');
+    expect(markup).toContain('Lease Expires');
+    expect(markup).toContain(
+      'href="https://workflow-sdk.dev/err/lock-waitlist-full"'
+    );
+  });
 });
