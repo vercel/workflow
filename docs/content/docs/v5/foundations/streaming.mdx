@@ -661,7 +661,7 @@ A World's read connection can end before the stream does, for example when the W
 
 The read fails with a `StreamError` (exported from `workflow/errors`) when:
 
-- **Consecutive reconnects deliver nothing.** After 50 reconnects in a row without a chunk, the read gives up. The count resets whenever a chunk arrives. A connection that ends without delivering a chunk counts too, so a reader of a stream that receives nothing for a long time eventually fails. Configure with [`WORKFLOW_FRAMED_STREAM_MAX_RECONNECTS`](/docs/configuration/runtime-tuning#workflow_framed_stream_max_reconnects).
+- **Consecutive reconnects deliver nothing.** After 50 reconnects in a row without a chunk, the read gives up. The count resets whenever a chunk arrives. A connection that ends without delivering a chunk counts too, so on a World that ends read connections after a fixed time, a reader of a stream that receives nothing for a long time eventually fails. Configure with [`WORKFLOW_FRAMED_STREAM_MAX_RECONNECTS`](/docs/configuration/runtime-tuning#workflow_framed_stream_max_reconnects).
 - **A read reconnects too often in total.** One read reconnects at most 1,000 times. Configure with [`WORKFLOW_FRAMED_STREAM_MAX_TOTAL_RECONNECTS`](/docs/configuration/runtime-tuning#workflow_framed_stream_max_total_reconnects).
 - **A chunk is missing from storage.** When three connections in a row each stay open for at least 10 seconds without delivering anything, while the World reports a chunk at the resume index, the read fails with an error naming that index. The reader never skips a chunk by itself. To continue past it, start a new read at the next index.
 
