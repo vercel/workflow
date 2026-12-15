@@ -3,6 +3,10 @@ import {
   formatCount,
   formatDataPurgedNote,
   formatDataWrittenHeading,
+  formatDataWrittenUnavailableNote,
+  formatRetentionMonths,
+  formatStepStorageWrites,
+  formatUsageAsOf,
   formatUsageBytes,
   formatUsageFooter,
   formatUsageShare,
@@ -10,6 +14,7 @@ import {
   type RunUsage,
   type RunUsageEntity,
   USAGE_DOCS_URL,
+  USAGE_LABELS,
   USAGE_ROW_TYPE_LABELS,
   type UsageRowGroup,
   usageRows,
@@ -146,15 +151,15 @@ export function formatRunUsageText(
   if (usage.inProgress) {
     lines.push(c.dim('This run has not finished; its usage can still grow.'));
   }
+  // Usage read from analytics, which can lag (absent on a local run).
+  const asOf = formatUsageAsOf(usage);
+  if (asOf) lines.push(c.dim(escapeControlChars(asOf)));
   lines.push('');
 
   // Summary block. Retries are on the step rows.
   const summary: [string, string][] = [
-    ['Events', usage.events.toLocaleString('en-US')],
-    [
-      formatDataWrittenHeading(usage),
-      formatUsageBytes(usage.dataWritten.bytes),
-    ],
+    [USAGE_LABELS.events, usage.events.toLocaleString('en-US')],
+    [formatDataWrittenHeading(usage), storageSize(usage)],
   ];
   const labelWidth = Math.max(...summary.map(([label]) => label.length));
   for (const [label, value] of summary) {
@@ -182,6 +187,10 @@ export function formatRunUsageText(
             // A hook is one hook: only a step function has calls to count.
             group.type === 'steps'
               ? formatCount(child.calls, 'call', 'calls')
+              : '',
+            // Only when the backend reports a step's storage writes.
+            child.dataWritten !== undefined
+              ? formatStepStorageWrites(child.dataWritten)
               : '',
             retryTag(child.retries)
           ),
@@ -261,34 +270,13 @@ export function formatRunUsageText(
   lines.push('');
   lines.push(c.dim(`How usage is counted: ${USAGE_DOCS_URL}`));
 
-  // Storage, without the entities that wrote nothing.
   lines.push('');
-  const dataRows = RUN_USAGE_ENTITIES.filter(
-    (entity) => usage.dataWritten.byEntity[entity] > 0
-  ).map((entity) => [
-    ENTITY_LABELS[entity],
-    formatUsageBytes(usage.dataWritten.byEntity[entity]),
-  ]);
-  const dataTable = [
-    [formatDataWrittenHeading(usage).toUpperCase(), 'SIZE'],
-    ...dataRows,
-    ['TOTAL', formatUsageBytes(usage.dataWritten.bytes)],
-  ];
-  const dataWidth = [
-    Math.max(...dataTable.map((row) => row[0].length)),
-    Math.max(...dataTable.map((row) => row[1].length)),
-  ];
-  dataTable.forEach((row, i) => {
-    const text = `${row[0].padEnd(dataWidth[0])}  ${row[1].padStart(dataWidth[1])}`;
-    lines.push(
-      i === 0 ? c.dim(text) : i === dataTable.length - 1 ? c.bold(text) : text
-    );
-  });
+  lines.push(...storageLines(usage, c));
   const purged = formatDataPurgedNote(usage);
   if (purged) lines.push(c.dim(purged));
   if (usage.dataRetained) {
     lines.push(
-      `Data retained: ${formatUsageBytes(usage.dataRetained.byteMonths)}-months (${usage.dataRetained.retentionMonths} month retention)`
+      `${USAGE_LABELS.storageRetention}: ${formatUsageBytes(usage.dataRetained.byteMonths)}-months (${formatRetentionMonths(usage.dataRetained.retentionMonths)})`
     );
   }
 
@@ -298,4 +286,46 @@ export function formatRunUsageText(
   if (pricing) lines.push(`See pricing: ${WORKFLOW_PRICING_DOCS_URL}`);
   lines.push(c.dim('Machine-readable: --json'));
   return lines.join('\n');
+}
+
+/**
+ * The run's storage, without the entities that wrote nothing. A run whose
+ * size the backend does not know gets a note instead of a table of zeros.
+ */
+function storageLines(usage: RunUsage, c: ChalkInstance): string[] {
+  const dataWritten = usage.dataWritten;
+  if (!dataWritten) {
+    const unavailable = formatDataWrittenUnavailableNote(usage);
+    return unavailable ? [c.dim(unavailable)] : [];
+  }
+  const dataRows = RUN_USAGE_ENTITIES.filter(
+    (entity) => dataWritten.byEntity[entity] > 0
+  ).map((entity) => [
+    ENTITY_LABELS[entity],
+    formatUsageBytes(dataWritten.byEntity[entity]),
+  ]);
+  const dataTable = [
+    [formatDataWrittenHeading(usage, { short: true }).toUpperCase(), 'SIZE'],
+    ...dataRows,
+    ['TOTAL', formatUsageBytes(dataWritten.bytes)],
+  ];
+  const dataWidth = [
+    Math.max(...dataTable.map((row) => row[0].length)),
+    Math.max(...dataTable.map((row) => row[1].length)),
+  ];
+  return dataTable.map((row, i) => {
+    const text = `${row[0].padEnd(dataWidth[0])}  ${row[1].padStart(dataWidth[1])}`;
+    return i === 0
+      ? c.dim(text)
+      : i === dataTable.length - 1
+        ? c.bold(text)
+        : text;
+  });
+}
+
+/** The run's storage size, or `unknown` when the backend does not know it. */
+function storageSize(usage: RunUsage): string {
+  return usage.dataWritten
+    ? formatUsageBytes(usage.dataWritten.bytes)
+    : 'unknown';
 }

@@ -60,6 +60,7 @@ function writeFile(path: string, contents: string): void {
 
 describe('withWorkflow builder config', () => {
   const originalCwd = process.cwd();
+  const originalArgv1 = process.argv[1];
   const originalEnv = {
     PORT: process.env.PORT,
     VERCEL_DEPLOYMENT_ID: process.env.VERCEL_DEPLOYMENT_ID,
@@ -95,6 +96,8 @@ describe('withWorkflow builder config', () => {
     if (process.cwd() !== originalCwd) {
       process.chdir(originalCwd);
     }
+
+    process.argv[1] = originalArgv1;
 
     for (const [key, value] of Object.entries(originalEnv)) {
       if (value === undefined) {
@@ -202,6 +205,24 @@ describe('withWorkflow builder config', () => {
     });
 
     expect(buildMock).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    '/app/node_modules/next/dist/telemetry/detached-flush.js',
+    'C:\\app\\node_modules\\next\\dist\\telemetry\\detached-flush.js',
+  ])('does not build when Next telemetry flush (%s) evaluates the config', async (script) => {
+    // `next dev` spawns this helper on exit; it reads distDir from the config
+    // in the development phase and must be able to exit afterwards.
+    process.argv[1] = script;
+
+    const nextConfig = await withWorkflow({ distDir: 'out' })(
+      'phase-development-server',
+      { defaultConfig: {} }
+    );
+
+    expect(nextConfig.distDir).toBe('out');
+    expect(getNextBuilderMock).not.toHaveBeenCalled();
+    expect(buildMock).not.toHaveBeenCalled();
   });
 
   it('does not prewarm the SWC plugin cache for the production server', async () => {
@@ -357,7 +378,35 @@ describe('withWorkflow builder config', () => {
       '@vercel/cli-auth',
       '@napi-rs/keyring',
     ]);
-    expect(nextConfig.outputFileTracingIncludes).toBeUndefined();
+    // Only the flow route's assets are traced in; nothing else.
+    expect(nextConfig.outputFileTracingIncludes).toEqual({
+      '/.well-known/workflow/v1/flow': [
+        './app/.well-known/workflow/v1/flow/__workflow_assets/**',
+        './src/app/.well-known/workflow/v1/flow/__workflow_assets/**',
+      ],
+    });
+  });
+
+  it("adds the flow assets to the user's file-tracing includes", async () => {
+    const config = withWorkflow({
+      outputFileTracingIncludes: {
+        '/api/**': ['./data/**'],
+        '/.well-known/workflow/v1/flow': ['./extra/**'],
+      },
+    });
+
+    const nextConfig = await config('phase-production-build', {
+      defaultConfig: {},
+    });
+
+    expect(nextConfig.outputFileTracingIncludes).toEqual({
+      '/api/**': ['./data/**'],
+      '/.well-known/workflow/v1/flow': [
+        './extra/**',
+        './app/.well-known/workflow/v1/flow/__workflow_assets/**',
+        './src/app/.well-known/workflow/v1/flow/__workflow_assets/**',
+      ],
+    });
   });
 
   function writeProjectWithQueueVersion(version: string): string {

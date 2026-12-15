@@ -1,5 +1,42 @@
 # @workflow/astro
 
+## 5.0.24
+
+### Patch Changes
+
+- [#5585](https://github.com/vercel/workflow/pull/5585) [`88c137d`](https://github.com/vercel/workflow/commit/88c137d047506f908f9dfc51c14659c6372d5d52) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Remove the public manifest an earlier build generated once `WORKFLOW_PUBLIC_MANIFEST` is no longer set, so it stops being served
+- Updated dependencies [[`2800528`](https://github.com/vercel/workflow/commit/2800528a9fa0462126491fdcf441533ef01b9812), [`7bbb99b`](https://github.com/vercel/workflow/commit/7bbb99bd4821649eb87d6020738cfaae2f9d5f0a), [`e295de3`](https://github.com/vercel/workflow/commit/e295de3db9cff61d5445ceb2662790dcbeb726e1), [`88c137d`](https://github.com/vercel/workflow/commit/88c137d047506f908f9dfc51c14659c6372d5d52), [`49cf016`](https://github.com/vercel/workflow/commit/49cf0166a587cf4fc44ffa0e7bbd5b0d8b2a807b), [`fc2ce1a`](https://github.com/vercel/workflow/commit/fc2ce1af0a625965cc80491f8349c2004cc65c36)]:
+  - @workflow/builders@5.2.3
+  - @workflow/vite@5.0.24
+  - @workflow/rollup@5.0.24
+
+## 5.0.23
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.2.2
+  - @workflow/rollup@5.0.23
+  - @workflow/vite@5.0.23
+
+## 5.0.22
+
+### Patch Changes
+
+- Updated dependencies [[`8f0d2ae`](https://github.com/vercel/workflow/commit/8f0d2ae230d906f7b08cd04525d90bb1287eb990), [`08c541c`](https://github.com/vercel/workflow/commit/08c541c05a81c6d35c7c4e1258f71cbd22fcfaf1)]:
+  - @workflow/builders@5.2.1
+  - @workflow/rollup@5.0.22
+  - @workflow/vite@5.0.22
+
+## 5.0.21
+
+### Patch Changes
+
+- Updated dependencies [[`6cc9d55`](https://github.com/vercel/workflow/commit/6cc9d55137cae1e2459e396e0c7e588bff0c64dd), [`4331190`](https://github.com/vercel/workflow/commit/4331190e50b521a1a7338f9cb55037bcebb41096), [`8237806`](https://github.com/vercel/workflow/commit/8237806a25e2639482bd23143201916e9c66a46a), [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`5098b84`](https://github.com/vercel/workflow/commit/5098b84153044199ce5e74feb584db550003d35a), [`5098b84`](https://github.com/vercel/workflow/commit/5098b84153044199ce5e74feb584db550003d35a)]:
+  - @workflow/builders@5.2.0
+  - @workflow/rollup@5.0.21
+  - @workflow/vite@5.0.21
+
 ## 5.0.20
 
 ### Patch Changes

@@ -1,5 +1,6 @@
 import {
   assertRateLimitKeyAllowed,
+  describeRefusedValue,
   MAX_RATE_WAIT_MS,
   SPEC_VERSION_RATE_LIMITS,
   validateRateLimitCall,
@@ -8,10 +9,20 @@ import ms, { type StringValue } from 'ms';
 import type { RateLimitOptions } from '../rate-limit.js';
 
 function durationMs(value: StringValue | number, name: string): number {
-  const parsed = typeof value === 'number' ? value : ms(value);
+  let parsed: unknown;
+  try {
+    parsed = typeof value === 'number' ? value : ms(value);
+  } catch {
+    // `ms` throws on an empty string and on anything but a string or a
+    // number, with the value in its message: the same invalid duration.
+    parsed = undefined;
+  }
   if (typeof parsed !== 'number' || !Number.isFinite(parsed) || parsed < 0) {
+    // A refused value is shown only when it is a number (see
+    // `describeRefusedValue`): it may come from the workflow's encrypted
+    // input, and the message can reach plaintext logs.
     throw new RangeError(
-      `experimental_rateLimit(): invalid ${name} ${JSON.stringify(value)}. Expected a duration like "1s", "1m" or "1h", or milliseconds.`
+      `experimental_rateLimit(): invalid ${name}, got ${describeRefusedValue(value)}. Expected a duration like "1s", "1m" or "1h", or milliseconds.`
     );
   }
   return parsed;
@@ -44,7 +55,7 @@ export function resolveRateLimitCall(
       options.burst < 1)
   ) {
     throw new RangeError(
-      `experimental_rateLimit(): burst must be a whole number of at least 1, got ${JSON.stringify(options.burst)}`
+      `experimental_rateLimit(): burst must be a whole number of at least 1, got ${describeRefusedValue(options.burst)}`
     );
   }
   const call = {
@@ -61,7 +72,7 @@ export function resolveRateLimitCall(
     typeof options.allowReservedKey !== 'boolean'
   ) {
     throw new TypeError(
-      `experimental_rateLimit(): allowReservedKey must be true or false, got ${JSON.stringify(options.allowReservedKey)}`
+      `experimental_rateLimit(): allowReservedKey must be true or false, got ${describeRefusedValue(options.allowReservedKey)}`
     );
   }
   try {

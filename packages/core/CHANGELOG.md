@@ -1,5 +1,76 @@
 # @workflow/core
 
+## 5.11.0
+
+### Minor Changes
+
+- [#5825](https://github.com/vercel/workflow/pull/5825) [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e) Thanks [@elliotdauber](https://github.com/elliotdauber)! - Add `experimental_lock()` to limit how many calls across all runs hold a key at once. Once a held slot's lease has passed, nothing more runs under it: the next step, sleep, hook, rate limit or lock call throws `LockLostError`.
+
+### Patch Changes
+
+- [#5760](https://github.com/vercel/workflow/pull/5760) [`fa040d4`](https://github.com/vercel/workflow/commit/fa040d4973604cb3db3ca60b8ad3d9238e29668d) Thanks [@div-cowboy](https://github.com/div-cowboy)! - Reuse a "no listening port" answer for 5 seconds, so a process without a detectable port no longer queries the OS (`lsof`, `netstat` or `/proc`) on every workflow replay and step.
+
+- [#6064](https://github.com/vercel/workflow/pull/6064) [`b3443bb`](https://github.com/vercel/workflow/commit/b3443bbd38a2c7de5b40baded0a4361e6a7a1097) Thanks [@pranaygp](https://github.com/pranaygp)! - Serialize native `Response` objects (such as what `fetch()` returns) when the host replaces `globalThis.Response` with a subclass. Nitro 3.0.261211-rc installs srvx's `FastResponse` this way, so steps returning a fetched `Response` failed with "Failed to serialize step return value".
+
+- [#6049](https://github.com/vercel/workflow/pull/6049) [`cf2c22a`](https://github.com/vercel/workflow/commit/cf2c22a85430e1abf55a9fa59653a1e0a5a4e8dc) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Improve QuickJS event replay performance
+
+- [#6046](https://github.com/vercel/workflow/pull/6046) [`c37f9e8`](https://github.com/vercel/workflow/commit/c37f9e881f3482ba03f34814eb25f459132c31c9) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Acknowledge duplicate QuickJS orchestrator wakes without replaying the event log
+
+- [#6051](https://github.com/vercel/workflow/pull/6051) [`aaf9621`](https://github.com/vercel/workflow/commit/aaf9621999bc515d2ea7cd6c54f681b4eb4c50d2) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Improve QuickJS fan-out latency by starting inline steps before background step creations finish
+
+- [#6047](https://github.com/vercel/workflow/pull/6047) [`6b05783`](https://github.com/vercel/workflow/commit/6b05783baac9c801752546cd26ece45f87fb95e0) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Reduce per-turn overhead and encryption key lookups in the QuickJS workflow runtime
+
+- [#6052](https://github.com/vercel/workflow/pull/6052) [`9a9209e`](https://github.com/vercel/workflow/commit/9a9209e28f6a08e3105c0462ab307dcec9200eeb) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add an in-process QuickJS snapshot cache for faster warm resumes
+
+- [#6048](https://github.com/vercel/workflow/pull/6048) [`cac567e`](https://github.com/vercel/workflow/commit/cac567e825e3699b6d0d85344dd1f2cd21c19e83) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add QuickJS startup phase spans, tag `workflow.vm: 'node'` on `node:vm` spans, and emit step and hook-resume latency telemetry on spec 9 QuickJS runs
+
+- [#5825](https://github.com/vercel/workflow/pull/5825) [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e) Thanks [@elliotdauber](https://github.com/elliotdauber)! - `experimental_rateLimit()` validation errors show a refused `limit`, `period`, `maxWait`, `burst` or `allowReservedKey` only when it is a number, and otherwise only its type, so a value from a workflow's encrypted input does not reach plaintext logs.
+
+- [#6102](https://github.com/vercel/workflow/pull/6102) [`996057d`](https://github.com/vercel/workflow/commit/996057d1c2ecab012f33b40702edeba42e5690ba) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Remove the extra event lookup before a step retry's redelivery reads the event log
+
+- [#6091](https://github.com/vercel/workflow/pull/6091) [`911f052`](https://github.com/vercel/workflow/commit/911f0526548d2d4bcd0f0154a7bcc98ca82ffd72) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Back off instead of reading the full event log when a step retry's status check is throttled
+- Updated dependencies [[`fdc6b9b`](https://github.com/vercel/workflow/commit/fdc6b9b662e3d4aba11d2cac192c33c51c2adc11), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`4b4a3d3`](https://github.com/vercel/workflow/commit/4b4a3d3f5e6774638f9a052e2a2c58d07fa9edbc), [`d094697`](https://github.com/vercel/workflow/commit/d0946976aac59d71afb5c42188e22baaf3782987), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2)]:
+  - @workflow/world@5.5.0
+  - @workflow/world-local@5.7.0
+  - @workflow/world-vercel@5.11.0
+  - @workflow/errors@5.3.0
+
+## 5.10.1
+
+### Patch Changes
+
+- [#6040](https://github.com/vercel/workflow/pull/6040) [`6d320ca`](https://github.com/vercel/workflow/commit/6d320ca9bc90affc4ec0770c528e60ab230bae83) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Speed up QuickJS VM snapshot resumes on long-running workflows
+- Updated dependencies []:
+  - @workflow/world-vercel@5.10.1
+
+## 5.10.0
+
+### Minor Changes
+
+- [#5785](https://github.com/vercel/workflow/pull/5785) [`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add new performance opt-in feature: `allowSpeculativeDecisions` option on `start()`. Can also be enabled for the whole deployment using `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`. This option lets a run start steps ahead of its event writes beside awaited hooks, background steps and sleeps.
+
+### Patch Changes
+
+- [#4329](https://github.com/vercel/workflow/pull/4329) [`e5afd16`](https://github.com/vercel/workflow/commit/e5afd166b2278e3168c54bed60e01a92b390739d) Thanks [@pranaygp](https://github.com/pranaygp)! - Fix an unrunnable run crashing the process with an unhandled `ReplayDivergenceError`
+- Updated dependencies [[`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d)]:
+  - @workflow/world@5.4.5
+  - @workflow/world-local@5.6.6
+  - @workflow/world-vercel@5.10.0
+  - @workflow/errors@5.2.5
+
+## 5.9.3
+
+### Patch Changes
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+
+- [#5927](https://github.com/vercel/workflow/pull/5927) [`558faa4`](https://github.com/vercel/workflow/commit/558faa47c82677d11910242173b777f13ced4b1b) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix QuickJS workflows slowing down per step as long runs grow
+
+- [#5925](https://github.com/vercel/workflow/pull/5925) [`61f0fcf`](https://github.com/vercel/workflow/commit/61f0fcf8db874ae968831c78397f93eb990978ae) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Make `Temporal.Now` inside workflow functions read the workflow's logical clock, like `Date`
+- Updated dependencies [[`bd78795`](https://github.com/vercel/workflow/commit/bd78795a9b93ef262c32111d2cca4b84794b2b2c), [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade), [`c4ee415`](https://github.com/vercel/workflow/commit/c4ee4154a1bdf72a6e908c03abea0f529b6ff22d)]:
+  - @workflow/world-vercel@5.9.3
+  - @workflow/world-local@5.6.5
+
 ## 5.9.2
 
 ### Patch Changes

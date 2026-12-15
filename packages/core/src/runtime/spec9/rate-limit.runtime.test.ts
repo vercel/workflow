@@ -615,6 +615,73 @@ describe.each(
     expect(eventsOf(world, 'rate_acquired')).toHaveLength(1);
   }, 60_000);
 
+  // @lat: [[testing#Testing#Speculative decisions#Rate limit call behind a refused outcome]]
+  it.each([
+    { barrier: true },
+    { barrier: false },
+  ])('commits nothing for a call made after a refused step outcome (batch outcome barrier $barrier)', async ({
+    barrier,
+  }) => {
+    const unavailable = 'Step outcome write temporarily unavailable';
+    const hold = holdStepStartUntilRateCall();
+    let refused = false;
+    let refusedInBatch = false;
+    const { world, start } = await setupOrchestratorRun(
+      stepThenFreeCall,
+      [],
+      {
+        runSpecVersion: SPEC_VERSION_RATE_LIMITS,
+        rateEventsInBatch: true,
+        batchOutcomeBarrier: barrier,
+        async beforeCreate(data, params, source) {
+          await hold(data, params, source);
+          if (
+            !source?.batch &&
+            !refused &&
+            data.eventType === 'step_completed'
+          ) {
+            refused = true;
+            throw new Error(unavailable);
+          }
+        },
+        // The first outcome sent in a batch is refused, and the World
+        // decides what becomes of the items behind it.
+        refuseBatched(event) {
+          if (refused || event.eventType !== 'step_completed') return undefined;
+          refused = true;
+          refusedInBatch = true;
+          return {
+            status: 503,
+            error: 'event-write-failed',
+            message: unavailable,
+          };
+        },
+      },
+      engine
+    );
+    await world.deliver(start).catch(() => {});
+    expect(refused).toBe(true);
+    // Only a World that keeps the barrier is sent the outcome and the call
+    // made after it in one batch.
+    expect(refusedInBatch).toBe(barrier);
+    expect(eventsOf(world, 'step_completed')).toHaveLength(0);
+    // The call was made by a workflow that had consumed the refused
+    // outcome, so nothing of it is in the log.
+    expect(world.events.filter((e) => e.eventType.startsWith('rate_'))).toEqual(
+      []
+    );
+
+    if (!world.held.some((message) => message.messageId === start.messageId)) {
+      world.held.push({ ...start, deliveryCount: 2 });
+    }
+    await world.runOnClock();
+    expect(
+      eventsOf(world, 'run_failed').map((e) => dataOf(e)?.errorCode)
+    ).toEqual([]);
+    expect(await runResult(world)).toBe(2);
+    expect(eventsOf(world, 'rate_acquired')).toHaveLength(1);
+  }, 60_000);
+
   it('still fails a run below spec 10 clearly when the call was batched', async () => {
     const { world } = await setupOrchestratorRun(
       stepThenFreeCall,

@@ -106,12 +106,12 @@ export async function createUser(email: string) {
     var __wf_sym = Symbol.for("@workflow/core//registeredSteps"), __wf_reg = globalThis[__wf_sym] || (globalThis[__wf_sym] = new Map()); // [!code highlight]
     __wf_reg.set(__wf_id, __wf_fn); // [!code highlight]
     __wf_fn.stepId = __wf_id; // [!code highlight]
-})(createUser, "step//workflows/user.js//createUser"); // [!code highlight]
+})(createUser, "step//./workflows/user//createUser"); // [!code highlight]
 
 export async function handleUserSignup(email: string) {
   throw new Error("You attempted to execute ..."); // [!code highlight]
 }
-handleUserSignup.workflowId = "workflow//workflows/user.js//handleUserSignup"; // [!code highlight]
+handleUserSignup.workflowId = "workflow//./workflows/user//handleUserSignup"; // [!code highlight]
 ```
 
 **What happens:**
@@ -125,7 +125,7 @@ handleUserSignup.workflowId = "workflow//workflows/user.js//handleUserSignup"; /
 
 **Why no step transformation?** Step functions execute in your main runtime with full access to Node.js APIs, the file system, databases, and other resources. They run normally without special handling.
 
-**ID format:** Step IDs follow the pattern `step//{filepath}//{functionName}`, where the file path is relative to your project root.
+**ID format:** Step IDs follow the pattern `step//./{filepath}//{functionName}`, where the file path is relative to your project root, without its extension. Functions shipped in a package use a different form; see [ID generation](#id-generation).
 
 </TabContent>
 
@@ -153,14 +153,14 @@ export async function handleUserSignup(email: string) {
 {/* @skip-typecheck: incomplete code sample */}
 ```typescript
 export async function createUser(email: string) {
-  return globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//workflows/user.js//createUser")(email); // [!code highlight]
+  return globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//./workflows/user//createUser")(email); // [!code highlight]
 }
 
 export async function handleUserSignup(email: string) {
   const user = await createUser(email);
   return { userId: user.id };
 }
-handleUserSignup.workflowId = "workflow//workflows/user.js//handleUserSignup"; // [!code highlight]
+handleUserSignup.workflowId = "workflow//./workflows/user//handleUserSignup"; // [!code highlight]
 ```
 
 **What happens:**
@@ -176,7 +176,7 @@ handleUserSignup.workflowId = "workflow//workflows/user.js//handleUserSignup"; /
 2. If yes: Returns the cached result
 3. If no: Suspends the replay and executes the step, usually inline in the same invocation. The runtime returns the run to the queue only when the invocation's inline budget is exhausted or its timeout approaches
 
-**ID format:** Workflow IDs follow the pattern `workflow//{filepath}//{functionName}`. The `workflowId` property is attached to the function so [`start()`](/docs/api-reference/workflow-api/start) works at runtime.
+**ID format:** Workflow IDs follow the pattern `workflow//./{filepath}//{functionName}`. The `workflowId` property is attached to the function so [`start()`](/docs/api-reference/workflow-api/start) works at runtime.
 
 </TabContent>
 
@@ -199,7 +199,7 @@ export async function handleUserSignup(email: string) {
 
 {/* @skip-typecheck: incomplete code sample */}
 ```typescript
-/**__internal_workflows{"workflows":{"user.js":{"handleUserSignup":{"workflowId":"workflow//workflows/user.js//handleUserSignup"}}}}*/; // [!code highlight]
+/**__internal_workflows{"workflows":{"user.js":{"handleUserSignup":{"workflowId":"workflow//./workflows/user//handleUserSignup"}}}}*/; // [!code highlight]
 export async function handleUserSignup(email: string) {
   "use workflow";
   const user = await createUser(email);
@@ -216,7 +216,7 @@ export async function handleUserSignup(email: string) {
 **Why a separate mode?** The build system first runs a fast regular expression pre-scan to find candidate files containing directive-like strings. It then runs detect mode on those candidates to validate them at the abstract syntax tree (AST) level. The plugin eliminates false positives, such as a directive-like string inside a template literal, because it only recognizes genuine directive statements.
 
 <Callout type="info">
-  **Working without the app-code loader:** Frameworks apply the step-mode transform to application code by default, which is what gives `start(handleUserSignup)` its automatic IDs and type safety. If your setup can't run the loader, you can instead construct workflow IDs manually using the pattern `workflow//{filepath}//{functionName}`, look them up in the build manifest, and pass them to `start()` as strings.
+  **Working without the app-code loader:** Frameworks apply the step-mode transform to application code by default, which is what gives `start(handleUserSignup)` its automatic IDs and type safety. If your setup can't run the loader, you can instead construct workflow IDs manually using the pattern `workflow//./{filepath}//{functionName}`, look them up in the build manifest, and pass them to `start()` as strings.
 </Callout>
 
 </TabContent>
@@ -324,19 +324,35 @@ Learn more about [Workflows and Steps](/docs/foundations/workflows-and-steps).
 
 ## ID generation
 
-The compiler generates stable IDs for workflows and steps based on file paths and function names:
+The compiler generates stable IDs for workflows and steps from where the function is defined and its name. There are two forms.
 
-**Pattern:** `{type}//{filepath}//{functionName}`
+**Local files** (your application code):
+
+**Pattern:** `{type}//./{filepath}//{functionName}`, where `filepath` is relative to the project root, without its extension.
 
 **Examples:**
 
-- `workflow//workflows/user-signup.js//handleUserSignup`
-- `step//workflows/user-signup.js//createUser`
-- `step//workflows/payments/checkout.ts//processPayment`
+- `workflow//./workflows/user-signup//handleUserSignup`
+- `step//./workflows/user-signup//createUser`
+- `step//./workflows/payments/checkout//processPayment`
+
+**Package files:**
+
+Files inside an npm package (`node_modules`) or inside a workspace package your app depends on get an ID based on the package specifier instead, when the file is reachable through the package's `exports` (or is its `main`/`module` entry). Package files that aren't reachable that way fall back to the local file form.
+
+**Pattern:** `{type}//{packageName}[/{subpath}]@{version}//{functionName}`
+
+**Examples:**
+
+- `step//@acme/tasks@2.0.0//processOrder` (root export)
+- `step//@acme/media/workflows@1.4.0//transcode` (the `./workflows` export)
+- `workflow//shared-workflows@1.0.0//handleOrder`
+
+A package function keeps its package ID wherever it's imported from. Re-exporting it from a file in your app doesn't give it a local ID, and upgrading the package to a new version changes its ID.
 
 **Key properties:**
 
-- **Stable**: IDs don't change unless you rename files or functions
+- **Stable**: IDs don't change unless you rename files or functions, or upgrade the package that ships them
 - **Unique**: Each workflow/step has a unique identifier
 - **Portable**: Works across different runtimes and deployments
 

@@ -75,11 +75,21 @@ async function resumed(token) {
   const value = await hook;
   return await afterResume(value);
 }
-globalThis.__private_workflows = new Map([['resumed', resumed]]);
+async function plain(value) {
+  return await afterResume(value);
+}
+globalThis.__private_workflows = new Map([
+  ['resumed', resumed],
+  ['plain', plain],
+]);
 `;
 
     beforeAll(async () => {
-      container = await new PostgreSqlContainer('postgres:15-alpine').start();
+      // `synchronous_commit = local` behaves as the default `on` until a
+      // synchronous standby is named, which `stallNextClaim` does.
+      container = await new PostgreSqlContainer('postgres:15-alpine')
+        .withCommand(['postgres', '-c', 'synchronous_commit=local'])
+        .start();
       pool = new TestPool({
         connectionString: container.getConnectionUri(),
         max: 20,
@@ -157,15 +167,22 @@ globalThis.__private_workflows = new Map([['resumed', resumed]]);
         DROP TRIGGER IF EXISTS refuse_fail_job ON graphile_worker._private_jobs;
         DROP TRIGGER IF EXISTS refuse_complete_job ON graphile_worker._private_jobs;
         DROP TRIGGER IF EXISTS refuse_unlock_job ON graphile_worker._private_jobs;
+        DROP TRIGGER IF EXISTS stall_claim ON graphile_worker._private_jobs;
         DROP FUNCTION IF EXISTS refuse_lease_release();
         DROP FUNCTION IF EXISTS refuse_fail_job();
         DROP FUNCTION IF EXISTS refuse_complete_job();
         DROP FUNCTION IF EXISTS refuse_unlock_job();
+        DROP FUNCTION IF EXISTS stall_claim();
         DROP SEQUENCE IF EXISTS lease_release_refusals;
         DROP SEQUENCE IF EXISTS fail_job_refusals;
         DROP SEQUENCE IF EXISTS complete_job_refusals;
         DROP SEQUENCE IF EXISTS unlock_job_refusals;
+        DROP SEQUENCE IF EXISTS stalled_claims;
       `);
+      // ALTER SYSTEM cannot run in the implicit transaction of a
+      // multi-statement query.
+      await pool.query('ALTER SYSTEM RESET synchronous_standby_names');
+      await pool.query('SELECT pg_reload_conf()');
       stderr = [];
     });
 
@@ -258,6 +275,43 @@ globalThis.__private_workflows = new Map([['resumed', resumed]]);
         CREATE TRIGGER refuse_complete_job
           BEFORE DELETE ON graphile_worker._private_jobs
           FOR EACH ROW EXECUTE FUNCTION refuse_complete_job();
+      `);
+    }
+
+    /**
+     * Make the next job claim (Graphile Worker's `getJob`, the only update
+     * that sets `locked_at` on an unlocked job) commit locally and then wait
+     * for a synchronous standby that never answers, so ending its backend
+     * loses only the reply: the job stays locked by the claiming worker.
+     * Every other commit runs with `synchronous_commit = local` (see
+     * `beforeAll`) and does not wait.
+     */
+    async function stallNextClaim() {
+      await pool.query("ALTER SYSTEM SET synchronous_standby_names = 'nobody'");
+      await pool.query('SELECT pg_reload_conf()');
+      await until(
+        async () =>
+          (
+            await pool.query<{ names: string }>(
+              "SELECT current_setting('synchronous_standby_names') AS names"
+            )
+          ).rows[0]?.names,
+        (names) => names === 'nobody'
+      );
+      await pool.query(`
+        CREATE SEQUENCE stalled_claims;
+        CREATE FUNCTION stall_claim() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+          IF OLD.locked_at IS NULL AND NEW.locked_at IS NOT NULL
+            AND nextval('stalled_claims') = 1 THEN
+            PERFORM set_config('synchronous_commit', 'on', true);
+          END IF;
+          RETURN NEW;
+        END $$;
+        CREATE TRIGGER stall_claim
+          BEFORE UPDATE ON graphile_worker._private_jobs
+          FOR EACH ROW EXECUTE FUNCTION stall_claim();
       `);
     }
 
@@ -372,18 +426,19 @@ globalThis.__private_workflows = new Map([['resumed', resumed]]);
       );
     }, 60_000);
 
-    it('unlocks a job left locked when completeJob fails with a lost connection', async () => {
-      // Release succeeds, then Graphile Worker's completeJob hits 57P01 and
-      // commits seppuku with the job still locked.
+    it('retries an acknowledgement refused by a lost connection instead of leaving the job locked', async () => {
+      // The delivery acknowledges its own job, fenced on its lock, before
+      // Graphile Worker's completeJob, which then has no row to delete. The
+      // refused delete is the delivery's acknowledgement: it is retried, so
+      // the job is neither left locked (Graphile Worker giving up the worker)
+      // nor failed and redelivered.
       await refuseCompleteJob('57P01', 1);
+      await refuseFailJob('57P01', 1);
       const { runId, token } = await startRunWaitingOnHook();
       await until(
-        async () => stderr.some((line) => line.includes(SEPPUKU)),
-        Boolean
+        () => refusals('complete_job_refusals'),
+        (count) => count >= 1
       );
-
-      // The lost worker's job is unlocked and redelivered instead of staying
-      // locked for Graphile Worker's 4 hour reset.
       await until(
         () => lockedJobs(),
         (count) => count === 0,
@@ -399,6 +454,59 @@ globalThis.__private_workflows = new Map([['resumed', resumed]]);
         RESUMED_WITHIN_MS
       );
       expect(run.status).toBe('completed');
+      expect(await refusals('fail_job_refusals')).toBe(0);
+      expect(stderr.some((line) => line.includes(SEPPUKU))).toBe(false);
+    }, 60_000);
+
+    it('unlocks a job whose claim committed but whose reply was lost', async () => {
+      // The claim commits, then its connection ends before the reply: the
+      // worker sees a lost connection and goes back to polling, while the job
+      // stays locked under its id with no delivery lease, which the default
+      // stale-lock sweep does not release.
+      await stallNextClaim();
+      const runId = `wrun_${ulid()}`;
+      await world.events.create(runId, {
+        eventType: 'run_created',
+        specVersion: SPEC,
+        eventData: {
+          deploymentId: 'postgres',
+          workflowName: 'plain',
+          input: await dehydrateWorkflowArguments(
+            ['claimed'],
+            runId,
+            undefined
+          ),
+          executionContext: { workflowCoreVersion: '5.0.0' },
+        },
+      });
+      await world.queue('__wkf_workflow_plain', {
+        runId,
+        runSpecVersion: SPEC,
+      });
+      const terminated = await until(
+        async () =>
+          (
+            await pool.query(
+              "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'"
+            )
+          ).rowCount ?? 0,
+        (count) => count > 0
+      );
+      expect(terminated).toBe(1);
+
+      const run = await until(
+        () => world.runs.get(runId),
+        (current) =>
+          current.status === 'completed' || current.status === 'failed',
+        RESUMED_WITHIN_MS
+      );
+      expect(run.status).toBe('completed');
+      expect(await refusals('stalled_claims')).toBeGreaterThanOrEqual(1);
+      await until(
+        () => lockedJobs(),
+        (count) => count === 0,
+        5_000
+      );
     }, 60_000);
   }
 );

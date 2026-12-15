@@ -17,6 +17,7 @@ import {
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { WorkflowWebAPIError } from '~/lib/client/workflow-errors';
 import {
   dataWrittenLabel,
   RunUsageHeaderStats,
@@ -158,7 +159,7 @@ describe('RunUsageHeaderStats', () => {
       name: `${usage.events.toLocaleString('en-US')} events, open usage`,
     });
     const storage = screen.getByRole('link', {
-      name: '41.4 KB storage (local), open usage',
+      name: '41.4 KB workflow storage writes (local), open usage',
     });
     expect(events.getAttribute('href')).toBe('/run/wrun_1/usage');
     expect(storage.getAttribute('href')).toBe('/run/wrun_1/usage');
@@ -184,7 +185,7 @@ describe('RunUsageHeaderStats', () => {
       '41.4 KB'
     );
   });
-  it('labels a local run’s figure “Storage (local)”', () => {
+  it('labels a local run’s figure “Workflow Storage Writes (local)”', () => {
     render(
       <RunUsageHeaderStats
         runId="wrun_1"
@@ -194,12 +195,12 @@ describe('RunUsageHeaderStats', () => {
       />
     );
     expect(screen.getByTestId('run-usage-data-label').textContent).toBe(
-      'Storage (local)'
+      'Workflow Storage Writes (local)'
     );
     expect(document.body.textContent).not.toMatch(/data written/i);
   });
 
-  it('labels a billed run’s figure plain “Storage”, with no local note', () => {
+  it('labels a billed run’s figure “Workflow Storage Writes”, with no local note', () => {
     render(
       <RunUsageHeaderStats
         runId="wrun_1"
@@ -209,7 +210,7 @@ describe('RunUsageHeaderStats', () => {
       />
     );
     expect(screen.getByTestId('run-usage-data-label').textContent).toBe(
-      'Storage'
+      'Workflow Storage Writes'
     );
     expect(screen.queryByTestId('run-usage-data-help')).toBeNull();
   });
@@ -224,11 +225,11 @@ describe('RunUsageHeaderStats', () => {
       />
     );
     expect(screen.getByTestId('run-usage-data-label').textContent).toBe(
-      'Storage (local)'
+      'Workflow Storage Writes (local)'
     );
     expect(screen.queryByTestId('run-usage-events')).toBeNull();
     expect(screen.queryByRole('link')).toBeNull();
-    expect(dataWrittenLabel(undefined, false)).toBe('Storage');
+    expect(dataWrittenLabel(undefined, false)).toBe('Workflow Storage Writes');
   });
 
   it('says what storage counts in a tooltip, and links the docs section', async () => {
@@ -250,12 +251,12 @@ describe('RunUsageHeaderStats', () => {
       />
     );
     const help = screen.getByRole('link', {
-      name: 'How Storage (local) is counted (opens in a new tab)',
+      name: 'How Workflow Storage Writes (local) is counted (opens in a new tab)',
     });
     // The Usage page's storage section, in a new tab.
     expect(help.getAttribute('href')).toBe(STORAGE_DOCS_URL);
     expect(STORAGE_DOCS_URL).toBe(
-      'https://workflow-sdk.dev/docs/observability/usage#storage'
+      'https://workflow-sdk.dev/docs/observability/usage#workflow-storage-writes'
     );
     expect(help.getAttribute('target')).toBe('_blank');
     fireEvent.focus(help);
@@ -264,6 +265,72 @@ describe('RunUsageHeaderStats', () => {
     expect(tooltip).toBe(formatLocalDataWrittenNote(bigRun()));
     expect(tooltip).toContain('QuickJS VM snapshots');
     expect(tooltip).toContain("dynamic workflow's code");
+  });
+});
+
+describe('a run whose storage size is unknown', () => {
+  const unknownSize = () =>
+    runOf({
+      eventGroups: [{ eventType: 'run_created', events: 1, bytes: 400 }],
+      stepGroups: [stepGroup(step('a'), 1)],
+      billed: true,
+      dataWritten: null,
+    });
+
+  it('shows a dash in the header, not 0 B, and says why', () => {
+    render(
+      <RunUsageHeaderStats
+        runId="wrun_1"
+        usage={unknownSize()}
+        error={null}
+        isLocalBackend={false}
+      />
+    );
+    const figure = screen.getByTestId('run-usage-data-written');
+    expect(figure.textContent).toBe('—');
+    expect(figure.getAttribute('aria-label')).toBe(
+      'Workflow Storage Writes unknown, open usage'
+    );
+    // The events are still counted.
+    expect(screen.getByTestId('run-usage-events').textContent).toBe('4');
+  });
+
+  it('replaces the storage table with a note on the Usage page', () => {
+    render(<RunUsagePage runId="wrun_1" usage={unknownSize()} error={null} />);
+    expect(screen.queryByTestId('run-usage-data')).toBeNull();
+    expect(screen.queryByTestId('run-usage-total')).toBeNull();
+    expect(screen.getByTestId('run-usage-data-unavailable').textContent).toBe(
+      "This run's storage isn't recorded, so its size is unknown."
+    );
+  });
+});
+
+describe('a step’s Storage Writes', () => {
+  it('shows them on the step’s row when the backend sends them, and not otherwise', () => {
+    const usage = runOf({
+      eventGroups: [{ eventType: 'run_created', events: 1, bytes: 0 }],
+      stepGroups: [
+        { ...stepGroup(step('chargeCard'), 3), dataWritten: 1200 },
+        stepGroup(step('sendEmail'), 2),
+      ],
+      billed: true,
+      dataWritten: { run: 0, step: 1500, hook: 0, stream: 0 },
+    });
+    render(<RunUsagePage runId="wrun_1" usage={usage} error={null} />);
+    const rows = screen.getAllByTestId('run-usage-child');
+    const writesOf = (row: HTMLElement) =>
+      row.querySelector('[data-testid="run-usage-step-storage-writes"]')
+        ?.textContent ?? null;
+    expect(rows.map((row) => row.getAttribute('data-key'))).toEqual([
+      step('chargeCard'),
+      step('sendEmail'),
+    ]);
+    expect(rows.map(writesOf)).toEqual(['1.2 KB Storage Writes', null]);
+  });
+
+  it('shows none on a local run', () => {
+    render(<RunUsagePage runId="wrun_1" usage={bigRun()} error={null} />);
+    expect(screen.queryByTestId('run-usage-step-storage-writes')).toBeNull();
   });
 });
 
@@ -609,10 +676,10 @@ describe('the storage table', () => {
     expect(screen.getByTestId('run-usage-total').textContent).toBe('500 B');
   });
 
-  it('heads it “Storage (local)” and lists it by entity with a total', () => {
+  it('heads it “Storage Writes (local)” and lists it by entity with a total', () => {
     render(<RunUsagePage runId="wrun_1" usage={bigRun()} error={null} />);
     expect(screen.getByTestId('run-usage-data-heading').textContent).toBe(
-      'Storage (local)'
+      'Storage Writes (local)'
     );
     expect(
       screen.getAllByTestId('run-usage-entity').map((row) => row.textContent)
@@ -621,7 +688,7 @@ describe('the storage table', () => {
     expect(screen.queryByTestId('run-usage-retained')).toBeNull();
   });
 
-  it('heads it plain “Storage” on a billed run, with Data retained', () => {
+  it('heads it “Storage Writes” on a billed run, with Workflow Storage Retention', () => {
     render(
       <RunUsagePage
         runId="wrun_1"
@@ -633,11 +700,27 @@ describe('the storage table', () => {
       />
     );
     expect(screen.getByTestId('run-usage-data-heading').textContent).toBe(
-      'Storage'
+      'Storage Writes'
     );
     expect(screen.getByTestId('run-usage-retained').textContent).toContain(
       '41.4 KB-months'
     );
+  });
+
+  it('shows the storage retention rounded, not as the raw fraction of months', () => {
+    render(
+      <RunUsagePage
+        runId="wrun_1"
+        usage={bigRun({
+          billed: true,
+          dataRetained: { byteMonths: 1072.87, retentionMonths: 7 / 30 },
+        })}
+        error={null}
+      />
+    );
+    const retained = screen.getByTestId('run-usage-retained').textContent;
+    expect(retained).toContain('0.23 months storage retention');
+    expect(retained).not.toContain('0.2333');
   });
 
   it('says when a run’s data was deleted and its sizes are what it wrote', () => {
@@ -680,9 +763,7 @@ describe('the footer', () => {
     const footer = screen.getByTestId('run-usage-footer-line');
     expect(footer.querySelectorAll('a')).toHaveLength(1);
   });
-  it('never links pricing, even on a billed run', () => {
-    // Usage is counted on the Local World only; the page never shows on
-    // Vercel, so there is no pricing link to show.
+  it('links pricing on a billed run, after the docs link', () => {
     render(
       <RunUsagePage
         runId="wrun_1"
@@ -690,12 +771,23 @@ describe('the footer', () => {
         error={null}
       />
     );
-    expect(screen.queryByRole('link', { name: /pricing/i })).toBeNull();
-    expect(document.body.innerHTML).not.toContain(WORKFLOW_PRICING_DOCS_URL);
+    const pricing = screen.getByRole('link', {
+      name: 'Pricing (opens in a new tab)',
+    });
+    expect(pricing.getAttribute('href')).toBe(WORKFLOW_PRICING_DOCS_URL);
+    expect(pricing.getAttribute('target')).toBe('_blank');
     const footer = screen.getByTestId('run-usage-footer-line');
     expect(
       [...footer.querySelectorAll('a')].map((a) => a.getAttribute('href'))
-    ).toEqual([USAGE_DOCS_URL]);
+    ).toEqual([USAGE_DOCS_URL, WORKFLOW_PRICING_DOCS_URL]);
+    expect(footer.textContent).toBe(
+      'Not your final bill. How usage is counted (opens in a new tab) Pricing (opens in a new tab)'
+    );
+  });
+  it('never links pricing on a local run, which is not billed', () => {
+    render(<RunUsagePage runId="wrun_1" usage={bigRun()} error={null} />);
+    expect(screen.queryByRole('link', { name: /pricing/i })).toBeNull();
+    expect(document.body.innerHTML).not.toContain(WORKFLOW_PRICING_DOCS_URL);
   });
   it('puts the link inline, right after its sentence, with no arrow', () => {
     render(<RunUsagePage runId="wrun_1" usage={bigRun()} error={null} />);
@@ -728,6 +820,28 @@ describe('RunUsagePage states', () => {
       'Showing the last numbers read. Failed to refresh: locked'
     );
     expect(screen.getByTestId('run-usage-types')).toBeTruthy();
+  });
+
+  it('shows the backend’s retry message as is when it couldn’t read usage this time', () => {
+    const readFailed = new WorkflowWebAPIError(
+      "Couldn't load usage for this run right now. Try again.",
+      { layer: 'API', request: { code: 'USAGE_READ_FAILED' } }
+    );
+    render(
+      <RunUsagePage
+        runId="wrun_1"
+        usage={undefined}
+        error={readFailed}
+        onRetry={vi.fn()}
+      />
+    );
+    const shown = screen.getByTestId('run-usage-error').textContent;
+    expect(shown).toContain(
+      "Couldn't load usage for this run right now. Try again."
+    );
+    expect(shown).not.toContain('Failed to read this run’s usage');
+    // Still retryable.
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
   });
 
   it('shows a failed first read with “Try again”, busy while it reads', () => {

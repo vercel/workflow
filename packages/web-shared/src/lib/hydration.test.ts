@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  getWebRevivers,
   hasEncryptedFields,
   hydrateResourceIO,
   isEncryptedMarker,
@@ -59,5 +60,25 @@ describe('hydrateResourceIO: dynamicWorkflowCode', () => {
       dynamicWorkflowCode: encr(),
     });
     expect(hasEncryptedFields(run)).toBe(true);
+  });
+});
+
+describe('getWebRevivers: LockLostError', () => {
+  it("sets reason to 'lease_expired', which is not on the wire", () => {
+    const leaseExpiresAt = new Date('2026-01-01T00:00:00.000Z');
+    const error = getWebRevivers().LockLostError({
+      message: 'lease expired',
+      key: 'k',
+      fencingToken: 3,
+      leaseExpiresAt,
+    }) as Error & Record<string, unknown>;
+    expect(error).toMatchObject({
+      name: 'LockLostError',
+      message: 'lease expired',
+      key: 'k',
+      fencingToken: 3,
+      leaseExpiresAt,
+      reason: 'lease_expired',
+    });
   });
 });
