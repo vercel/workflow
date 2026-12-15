@@ -319,6 +319,8 @@ describe('analytics.usage.getRun (world-local)', () => {
   });
 
   it('looks up each hook’s token through events_by_correlation', async () => {
+    // The plan assertion below is what pins the index. Timing can't: at 3000
+    // hooks an unindexed lookup ran only ~25% slower than the indexed one.
     const HOOKS = 300;
     const runId = await startRun();
     for (let i = 0; i < HOOKS; i++) {
