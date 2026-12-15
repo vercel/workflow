@@ -1932,6 +1932,40 @@ describe('DurableAgent', () => {
       expect(onError).toHaveBeenCalledExactlyOnceWith({ error: providerError });
     });
 
+    it('should report an aborted model stream to onAbort only', async () => {
+      const mockModel = createMockModel();
+      vi.mocked(mockModel.doStream).mockRejectedValue(
+        new DOMException('aborted', 'AbortError')
+      );
+
+      const agent = new DurableAgent({
+        model: async () => mockModel,
+        tools: {},
+      });
+
+      const { streamTextIterator } = await import('./stream-text-iterator.js');
+      const actual = await vi.importActual<
+        typeof import('./stream-text-iterator.js')
+      >('./stream-text-iterator.js');
+      vi.mocked(streamTextIterator).mockImplementationOnce(
+        actual.streamTextIterator
+      );
+
+      const onError = vi.fn();
+      const onAbort = vi.fn();
+      await agent
+        .stream({
+          messages: [{ role: 'user', content: 'test' }],
+          writable: new WritableStream(),
+          onError,
+          onAbort,
+        })
+        .catch(() => {});
+
+      expect(onAbort).toHaveBeenCalledOnce();
+      expect(onError).not.toHaveBeenCalled();
+    });
+
     it('should convert tool execution error to error-text result instead of failing stream', async () => {
       const errorMessage = 'Tool execution failed';
       const tools: ToolSet = {
