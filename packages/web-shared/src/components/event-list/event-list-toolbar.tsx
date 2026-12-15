@@ -35,7 +35,7 @@ export function EventListToolbar({
       <SearchInput
         name="event-list-search"
         label="Search events"
-        placeholder="Search by step ID, wait ID, hook ID, or event ID…"
+        placeholder="Search by step, wait, hook, rate, lock, or event ID…"
         aria-describedby={hintId}
         value={query}
         onValueChange={handleQueryChange}

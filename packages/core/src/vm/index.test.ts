@@ -172,6 +172,32 @@ describe('createContext', () => {
     );
   });
 
+  it('uses an ordinary global object, not a contextified host object', () => {
+    const { context, globalThis: g } = createContext({ seed, fixedTimestamp });
+
+    // Under `vm.constants.DONT_CONTEXTIFY` the context object is the VM's own
+    // `globalThis`, so global reads skip Node's named-property interceptor.
+    expect(g).toBe(context);
+    expect(vm.isContext(context)).toBe(true);
+  });
+
+  it('shares top-level declarations of a classic script with the host', () => {
+    const { context, globalThis: g } = createContext({ seed, fixedTimestamp });
+    (g as any).hostValue = 41;
+
+    vm.runInContext(
+      'var bundleVar = hostValue + 1; function bundleFn() { return bundleVar; } globalThis.__private_registry = { bundleFn };',
+      context
+    );
+
+    expect((g as any).bundleVar).toBe(42);
+    expect((g as any).bundleFn()).toBe(42);
+    expect((g as any).__private_registry.bundleFn).toBe((g as any).bundleFn);
+    expect(vm.runInContext('typeof exports + typeof module', context)).toBe(
+      'objectobject'
+    );
+  });
+
   it('should allow setting a Symbol on the globalThis object', async () => {
     const { context } = createContext({ seed, fixedTimestamp });
     const symbol = Symbol('foo');

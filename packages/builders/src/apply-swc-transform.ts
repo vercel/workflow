@@ -1,7 +1,9 @@
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { dirname, isAbsolute, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { version as swcVersion, transform, type WasmPlugin } from '@swc/core';
+import { buildLogger } from '@workflow/core/logger';
 import { getDecoratorOptionsForDirectory } from './config-helpers.js';
 import { resolveModuleSpecifier } from './module-specifier.js';
 import { swcPluginSpecifierFor } from './swc-plugin-build.js';
@@ -21,6 +23,41 @@ export function getCachedDecoratorOptions(projectRoot?: string) {
     decoratorOptionsCache.set(cwd, cached);
   }
   return cached;
+}
+
+async function readInputSourceMap(
+  source: string,
+  absoluteFilename: string
+): Promise<string | boolean> {
+  const url = source.match(/\/\/[#@] sourceMappingURL=(\S+)\s*$/)?.[1];
+  if (!url) return false;
+  if (url.startsWith('data:')) return true;
+  try {
+    const mapUrl = new URL(url, pathToFileURL(absoluteFilename));
+    return resolveMapSources(
+      JSON.parse(await readFile(mapUrl, 'utf8')),
+      mapUrl
+    );
+  } catch (error) {
+    buildLogger.debug(
+      `Ignoring source map "${url}" for ${absoluteFilename}: ${error instanceof Error ? error.message : String(error)}`
+    );
+    return false;
+  }
+}
+
+function resolveMapSources(
+  map: { sources?: (string | null)[]; sourceRoot?: string },
+  mapUrl: URL
+): string {
+  const root = map.sourceRoot ? map.sourceRoot.replace(/\/?$/, '/') : '';
+  map.sources = map.sources?.map((source) => {
+    if (source === null) return null;
+    const joined = root + source;
+    return URL.canParse(joined) ? joined : new URL(joined, mapUrl).href;
+  });
+  delete map.sourceRoot;
+  return JSON.stringify(map);
 }
 
 export type WorkflowManifest = {
@@ -66,9 +103,21 @@ export async function applySwcTransform(
    * Optional project root used for package/workspace module-specifier
    * resolution. Defaults to projectRoot for backwards compatibility.
    */
-  moduleSpecifierRoot?: string
+  moduleSpecifierRoot?: string,
+  {
+    sourceMaps = false,
+  }: {
+    /**
+     * Return a source map from the original file to `code`, combined with the
+     * map the file already references. Off by default: only a bundle that
+     * emits source maps reads it, and generating it slows the transform.
+     */
+    sourceMaps?: boolean;
+  } = {}
 ): Promise<{
   code: string;
+  /** Set when `sourceMaps` is on. */
+  map?: string;
   workflowManifest: WorkflowManifest;
 }> {
   const resolvedProjectRoot = projectRoot ?? process.cwd();
@@ -136,10 +185,11 @@ export async function applySwcTransform(
         decoratorMetadata: decoratorOptions.decoratorMetadata,
       },
     },
-    // TODO: investigate proper source map support as they
-    // won't even be used in Node.js by default unless we
-    // intercept errors and apply them ourselves
-    sourceMaps: false,
+    sourceMaps,
+    ...(sourceMaps && {
+      sourceFileName: basename(absoluteFilename),
+      inputSourceMap: await readInputSourceMap(source, absoluteFilename),
+    }),
     minify: false,
   });
 
@@ -153,6 +203,7 @@ export async function applySwcTransform(
 
   return {
     code: result.code,
+    map: result.map,
     workflowManifest: parsedWorkflows || {},
   };
 }

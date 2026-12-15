@@ -3,6 +3,7 @@ import {
   mkdtempSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -895,6 +896,94 @@ export const client = { provider: providerName };`
     expect(output).not.toMatch(/from\s+["']workflow-pkg["']/);
   });
 
+  describe('package.json subpath imports that lead to a bundled entry', () => {
+    let outdir: string;
+    let stepFile: string;
+    let serdeFile: string;
+
+    beforeEach(async () => {
+      outdir = join(testRoot, 'out');
+      stepFile = join(testRoot, 'src', 'workflows', 'my-workflow.ts');
+      serdeFile = join(testRoot, 'src', 'lib', 'server', 'emails', 'serde.ts');
+      const emailsIndex = join(
+        testRoot,
+        'src',
+        'lib',
+        'server',
+        'emails',
+        'index.ts'
+      );
+
+      writeFile(
+        join(testRoot, 'package.json'),
+        JSON.stringify({ imports: { '#lib/*': './src/lib/*' } })
+      );
+      writeFile(serdeFile, `export const value = "from-serde";`);
+      writeFile(emailsIndex, `export { value } from './serde';`);
+      writeFile(
+        stepFile,
+        `import { value } from '#lib/server/emails';\nexport async function myStep() {\n  'use step';\n  return value;\n}`
+      );
+
+      // Record that the emails module leads to the serde file, as discovery
+      // does when it walks the app's files.
+      await esbuild.build({
+        entryPoints: [emailsIndex],
+        absWorkingDir: testRoot,
+        bundle: true,
+        format: 'esm',
+        platform: 'node',
+        write: false,
+        plugins: [
+          createDiscoverEntriesPlugin(
+            {
+              discoveredSteps: new Set<string>(),
+              discoveredWorkflows: new Set<string>(),
+              discoveredSerdeFiles: new Set<string>(),
+            },
+            testRoot
+          ),
+        ],
+      });
+    });
+
+    function buildStep(external?: string[]) {
+      return esbuild.build({
+        entryPoints: [stepFile],
+        absWorkingDir: testRoot,
+        outdir,
+        bundle: true,
+        format: 'esm',
+        platform: 'node',
+        write: false,
+        logLevel: 'silent',
+        external,
+        plugins: [
+          createSwcPlugin({
+            mode: 'step',
+            entriesToBundle: [stepFile, serdeFile],
+            outdir,
+          }),
+        ],
+      });
+    }
+
+    it('keeps the import when it matches an external pattern', async () => {
+      const result = await buildStep(['#lib/*']);
+
+      expect(result.errors).toHaveLength(0);
+      const output = result.outputFiles[0].text;
+      expect(output).toMatch(/from\s+["']#lib\/server\/emails["']/);
+      expect(output).not.toContain('from-serde');
+    });
+
+    it('fails to resolve an extensionless import without the external', async () => {
+      await expect(buildStep()).rejects.toThrow(
+        /Could not resolve "#lib\/server\/emails"/
+      );
+    });
+  });
+
   it('picks up import graph changes on rebuild', async () => {
     const outdir = join(testRoot, 'out');
     const stepFile = join(testRoot, 'server', 'workflows', 'my-workflow.ts');
@@ -962,6 +1051,160 @@ export const client = { provider: providerName };`
     } finally {
       await ctx.dispose();
     }
+  });
+
+  function writeJose(dir: string, major: number): void {
+    writeFile(
+      join(dir, 'package.json'),
+      JSON.stringify({
+        name: 'jose',
+        version: `${major}.0.0`,
+        main: 'index.js',
+      })
+    );
+    writeFile(join(dir, 'index.js'), `exports.version = 'jose-${major}';`);
+  }
+
+  function writeOidc(dir: string): string {
+    const index = join(dir, 'index.js');
+    writeFile(
+      join(dir, 'package.json'),
+      JSON.stringify({ name: 'oidc', main: 'index.js' })
+    );
+    writeFile(index, `exports.version = require('jose').version;`);
+    return index;
+  }
+
+  function link(target: string, path: string): void {
+    mkdirSync(dirname(path), { recursive: true });
+    symlinkSync(target, path, 'dir');
+  }
+
+  function npmLayout(root: string, nestedMajor: number): string {
+    const modules = join(root, 'node_modules');
+    writeJose(join(modules, 'jose'), 6);
+    if (nestedMajor !== 6) {
+      writeJose(join(modules, 'oidc', 'node_modules', 'jose'), nestedMajor);
+    }
+    return writeOidc(join(modules, 'oidc'));
+  }
+
+  function pnpmLayout(root: string, nestedMajor: number): string {
+    const modules = join(root, 'node_modules');
+    const store = join(modules, '.pnpm');
+    const oidcModules = join(store, 'oidc@1.0.0', 'node_modules');
+    for (const major of new Set([6, nestedMajor])) {
+      writeJose(
+        join(store, `jose@${major}.0.0`, 'node_modules', 'jose'),
+        major
+      );
+    }
+    link(
+      join(store, `jose@${nestedMajor}.0.0`, 'node_modules', 'jose'),
+      join(oidcModules, 'jose')
+    );
+    link(
+      join(store, 'jose@6.0.0', 'node_modules', 'jose'),
+      join(modules, 'jose')
+    );
+    link(join(oidcModules, 'oidc'), join(modules, 'oidc'));
+    return writeOidc(join(oidcModules, 'oidc'));
+  }
+
+  async function buildStepImportingOidc(
+    layout: (root: string, nestedMajor: number) => string,
+    nestedMajor: number
+  ): Promise<string> {
+    const outdir = join(testRoot, 'out');
+    const stepFile = join(testRoot, 'src', 'step.ts');
+    const oidcIndex = layout(testRoot, nestedMajor);
+    writeFile(
+      stepFile,
+      `import { version } from 'oidc';\nconsole.log(version);`
+    );
+
+    const result = await esbuild.build({
+      entryPoints: [stepFile],
+      absWorkingDir: testRoot,
+      outdir,
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      write: false,
+      plugins: [
+        createSwcPlugin({
+          mode: 'step',
+          entriesToBundle: [stepFile, realpathSync(oidcIndex)],
+          outdir,
+        }),
+      ],
+    });
+
+    expect(result.errors).toHaveLength(0);
+    return result.outputFiles[0].text;
+  }
+
+  it.each([
+    ['npm', npmLayout],
+    ['pnpm', pnpmLayout],
+  ])('bundles the copy a dependency declares when the project root has another major (%s layout)', async (_name, layout) => {
+    const output = await buildStepImportingOidc(layout, 5);
+
+    expect(output).toContain('jose-5');
+    expect(output).not.toContain('jose-6');
+    expect(output).not.toMatch(/["']jose["']/);
+  });
+
+  it.each([
+    ['npm', npmLayout],
+    ['pnpm', pnpmLayout],
+  ])('keeps a dependency import external when it shares the project root copy (%s layout)', async (_name, layout) => {
+    const output = await buildStepImportingOidc(layout, 6);
+
+    expect(output).toMatch(/["']jose["']/);
+    expect(output).not.toContain('jose-6');
+  });
+
+  it('keeps a bare import external when only the project root can resolve it', async () => {
+    // A workspace package outside the project imports a package that only
+    // the app installs, so resolving from the importer finds nothing.
+    const appRoot = join(testRoot, 'apps', 'app');
+    const outdir = join(appRoot, 'out');
+    const stepFile = join(testRoot, 'packages', 'agent', 'src', 'step.ts');
+    writeFile(
+      join(appRoot, 'node_modules', 'app-only', 'package.json'),
+      JSON.stringify({ name: 'app-only', main: 'index.js' })
+    );
+    writeFile(
+      join(appRoot, 'node_modules', 'app-only', 'index.js'),
+      `exports.value = 'app-only-value';`
+    );
+    writeFile(
+      stepFile,
+      `import { value } from 'app-only';\nexport async function myStep() {\n  'use step';\n  return value;\n}`
+    );
+
+    const result = await esbuild.build({
+      entryPoints: [stepFile],
+      absWorkingDir: appRoot,
+      outdir,
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      write: false,
+      plugins: [
+        createSwcPlugin({
+          mode: 'step',
+          entriesToBundle: [stepFile],
+          outdir,
+        }),
+      ],
+    });
+
+    expect(result.errors).toHaveLength(0);
+    const output = result.outputFiles[0].text;
+    expect(output).toMatch(/from\s+["']app-only["']/);
+    expect(output).not.toContain('app-only-value');
   });
 });
 
@@ -1349,7 +1592,40 @@ describe('createSwcPlugin projectRoot', () => {
       'workflow',
       fixture.workflowFile,
       fixture.appRoot,
-      fixture.appRoot
+      fixture.appRoot,
+      { sourceMaps: false }
+    );
+  });
+
+  it('asks applySwcTransform for a source map when the build emits one', async () => {
+    const fixture = setupFixture();
+
+    const result = await esbuild.build({
+      entryPoints: [fixture.workflowFile],
+      absWorkingDir: fixture.packageRoot,
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      write: false,
+      sourcemap: 'inline',
+      plugins: [
+        createSwcPlugin({
+          mode: 'workflow',
+          projectRoot: fixture.appRoot,
+          workflowManifest: {},
+        }),
+      ],
+    });
+
+    expect(result.errors).toHaveLength(0);
+    expect(applySwcTransformMock).toHaveBeenCalledWith(
+      'src/internal/message/workflow/handle-message.ts',
+      expect.stringContaining('"use workflow"'),
+      'workflow',
+      fixture.workflowFile,
+      fixture.appRoot,
+      fixture.appRoot,
+      { sourceMaps: true }
     );
   });
 
@@ -1381,7 +1657,8 @@ describe('createSwcPlugin projectRoot', () => {
       'workflow',
       fixture.workflowFile,
       tracingRoot,
-      fixture.appRoot
+      fixture.appRoot,
+      { sourceMaps: false }
     );
   });
 
@@ -1410,7 +1687,8 @@ describe('createSwcPlugin projectRoot', () => {
       'workflow',
       fixture.workflowFile,
       fixture.packageRoot,
-      fixture.packageRoot
+      fixture.packageRoot,
+      { sourceMaps: false }
     );
   });
 });

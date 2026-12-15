@@ -24,6 +24,11 @@ export const SPAN_COLORS = {
     bar: 'border-gray-500 bg-gray-400',
     line: '--ds-gray-400',
   },
+  lock: {
+    icon: 'text-purple-900',
+    bar: 'border-purple-500 bg-purple-200',
+    line: '--ds-purple-400',
+  },
   failed: {
     icon: 'text-red-800',
     bar: 'border-red-500 bg-red-200',
@@ -48,12 +53,15 @@ const RESOURCE_TONE: Record<string, Tone> = {
   step: 'step',
   sleep: 'sleep',
   rate: 'rate',
+  lock: 'lock',
 };
 
 const STATE_TONE: Record<string, Tone> = {
   failed: 'failed',
   cancelled: 'cancelled',
   retrying: 'retrying',
+  // A lock hold past its lease reads as a warning, like a retry.
+  expired: 'retrying',
   pending: 'hook',
 };
 
