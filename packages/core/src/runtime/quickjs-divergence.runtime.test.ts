@@ -11,6 +11,8 @@ import { setWorld } from './world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
+const MAX_RETRIES = 1;
+
 afterEach(() => {
   setWorld(undefined);
   vi.unstubAllEnvs();
@@ -19,7 +21,7 @@ afterEach(() => {
 it.each([
   8, 9,
 ])('rejects a stray inline start behind an unresumed hook on spec %i', async (runSpecVersion) => {
-  vi.stubEnv('WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES', '1');
+  vi.stubEnv('WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES', String(MAX_RETRIES));
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_HOOK_LINGER_MS', '0');
   vi.stubEnv('WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS', '1');
   const code = `const hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
@@ -45,9 +47,9 @@ it.each([
   expect(dataOf(failed?.event)?.errorCode).toBe(
     RUN_ERROR_CODES.CORRUPTED_EVENT_LOG
   );
-  expect(failed?.params?.replayDivergenceEventIds).toEqual([
-    stray.eventId,
-    stray.eventId,
-  ]);
+  // The initial replay plus every recovery replay diverges at the stray.
+  expect(failed?.params?.replayDivergenceEventIds).toEqual(
+    Array(MAX_RETRIES + 1).fill(stray.eventId)
+  );
   expect(eventsOf(world, 'run_completed')).toHaveLength(0);
 });
