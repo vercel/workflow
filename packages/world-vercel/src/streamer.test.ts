@@ -254,6 +254,54 @@ describe('stream writer session capability', () => {
   });
 });
 
+vi.mock('./ws-stream-session.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('./ws-stream-session.js')>();
+  return {
+    ...actual,
+    createStreamWriteSession: vi.fn(actual.createStreamWriteSession),
+  };
+});
+
+describe('write session tail reader', () => {
+  it('reads the stream the session writes', async () => {
+    vi.stubEnv('WORKFLOW_STREAMS_TRANSPORT', undefined);
+    const { makeRequest } = await import('./utils.js');
+    const { createStreamWriteSession } = await import('./ws-stream-session.js');
+    const { createStreamer } = await import('./streamer.js');
+    const session = createStreamer().streams.createWriteSession?.(
+      'wrun_test',
+      'stream/1',
+      { writerId: 'wrtr_01ARZ3NDEKTSV4RRFFQ69G5FAV' }
+    );
+    session?.dispose?.();
+    const reader = vi.mocked(createStreamWriteSession).mock.lastCall?.[7];
+    expect(reader).toBeDefined();
+
+    vi.mocked(makeRequest).mockResolvedValueOnce({ tailIndex: 3, done: false });
+    await expect(reader?.getInfo()).resolves.toEqual({
+      tailIndex: 3,
+      done: false,
+    });
+    vi.mocked(makeRequest).mockResolvedValueOnce({
+      data: [],
+      cursor: null,
+      hasMore: false,
+      done: false,
+    });
+    await reader?.getChunks('next', 7);
+    expect(
+      vi
+        .mocked(makeRequest)
+        .mock.calls.slice(-2)
+        .map(([{ endpoint }]) => endpoint)
+    ).toEqual([
+      '/v2/runs/wrun_test/streams/stream%2F1/info',
+      '/v2/runs/wrun_test/streams/stream%2F1/chunks?limit=7&cursor=next',
+    ]);
+  });
+});
+
 describe('session HTTP fallback', () => {
   it('paginates at the per-request chunk cap', async () => {
     const fetchSpy = vi

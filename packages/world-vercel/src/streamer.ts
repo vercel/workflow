@@ -195,6 +195,49 @@ const StreamChunksResponseSchema = z.object({
   done: z.boolean(),
 });
 
+async function getStreamChunks(
+  runId: string,
+  name: string,
+  config: APIConfig | undefined,
+  options?: GetChunksOptions
+): Promise<StreamChunksResponse> {
+  const params = new URLSearchParams();
+  if (options?.limit != null) {
+    params.set('limit', String(options.limit));
+  }
+  if (options?.cursor) {
+    params.set('cursor', options.cursor);
+  }
+  const qs = params.toString();
+  const endpoint = `/v2/runs/${encodeURIComponent(runId)}/streams/${encodeURIComponent(name)}/chunks${qs ? `?${qs}` : ''}`;
+  try {
+    return await makeRequest({
+      endpoint,
+      config,
+      schema: StreamChunksResponseSchema,
+    });
+  } catch (cause) {
+    throw toStreamError(`Failed to read stream chunks for ${name}`, cause);
+  }
+}
+
+async function getStreamInfo(
+  runId: string,
+  name: string,
+  config: APIConfig | undefined
+): Promise<StreamInfoResponse> {
+  const endpoint = `/v2/runs/${encodeURIComponent(runId)}/streams/${encodeURIComponent(name)}/info`;
+  try {
+    return await makeRequest({
+      endpoint,
+      config,
+      schema: StreamInfoResponseSchema,
+    });
+  } catch (cause) {
+    throw toStreamError(`Failed to read stream info for ${name}`, cause);
+  }
+}
+
 export async function writeStreamSessionOverHttp(
   runId: string,
   name: string,
@@ -286,7 +329,13 @@ export function createStreamer(config?: APIConfig): Streamer {
                     attributes,
                     onRequestDispatched
                   ),
-                () => closeStreamSessionOverHttp(runId, name, config)
+                () => closeStreamSessionOverHttp(runId, name, config),
+                true,
+                {
+                  getInfo: () => getStreamInfo(runId, name, config),
+                  getChunks: (cursor, limit) =>
+                    getStreamChunks(runId, name, config, { cursor, limit }),
+                }
               );
             },
           }
@@ -454,45 +503,16 @@ export function createStreamer(config?: APIConfig): Streamer {
         return response.body as ReadableStream<Uint8Array>;
       },
 
-      async getChunks(
+      getChunks(
         runId: string,
         name: string,
         options?: GetChunksOptions
       ): Promise<StreamChunksResponse> {
-        const params = new URLSearchParams();
-        if (options?.limit != null) {
-          params.set('limit', String(options.limit));
-        }
-        if (options?.cursor) {
-          params.set('cursor', options.cursor);
-        }
-        const qs = params.toString();
-        const endpoint = `/v2/runs/${encodeURIComponent(runId)}/streams/${encodeURIComponent(name)}/chunks${qs ? `?${qs}` : ''}`;
-        try {
-          return await makeRequest({
-            endpoint,
-            config,
-            schema: StreamChunksResponseSchema,
-          });
-        } catch (cause) {
-          throw toStreamError(
-            `Failed to read stream chunks for ${name}`,
-            cause
-          );
-        }
+        return getStreamChunks(runId, name, config, options);
       },
 
-      async getInfo(runId: string, name: string): Promise<StreamInfoResponse> {
-        const endpoint = `/v2/runs/${encodeURIComponent(runId)}/streams/${encodeURIComponent(name)}/info`;
-        try {
-          return await makeRequest({
-            endpoint,
-            config,
-            schema: StreamInfoResponseSchema,
-          });
-        } catch (cause) {
-          throw toStreamError(`Failed to read stream info for ${name}`, cause);
-        }
+      getInfo(runId: string, name: string): Promise<StreamInfoResponse> {
+        return getStreamInfo(runId, name, config);
       },
 
       async list(runId: string) {

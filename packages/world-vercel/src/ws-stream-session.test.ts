@@ -1,6 +1,7 @@
-import { FatalError, StreamError } from '@workflow/errors';
+import { FatalError, StreamError, WorkflowWorldError } from '@workflow/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeFrame, encodeFrame } from './frames.js';
+import type { StreamTailReader } from './stream-write-recovery.js';
 import type { APIConfig } from './utils.js';
 
 const {
@@ -89,6 +90,19 @@ const { waitUntil } = vi.hoisted(() => ({
   waitUntil: vi.fn((_promise: Promise<unknown>) => {}),
 }));
 
+// The tail check's settle wait, recorded and skipped. Only external callers
+// of `sleep` see this; event-retry's own throttle waits keep the real one.
+const { settleWaits } = vi.hoisted(() => ({ settleWaits: [] as number[] }));
+vi.mock('./event-retry.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./event-retry.js')>();
+  return {
+    ...actual,
+    sleep: vi.fn(async (ms: number) => {
+      settleWaits.push(ms);
+    }),
+  };
+});
+
 vi.mock('@vercel/oidc', () => ({ getVercelOidcToken }));
 vi.mock('@vercel/functions', () => ({ waitUntil }));
 vi.mock('./stream-ws-protocol-v1.js', async (importOriginal) => {
@@ -136,6 +150,9 @@ const { STREAM_WS_IDLE_REUSE_MS, resetIdleStreamSocketsForTest } = await import(
 const { DEFAULT_WS_MAX_MESSAGE_BYTES, MIN_WS_MAX_MESSAGE_BYTES } = await import(
   './ws-parts.js'
 );
+const { STREAM_WRITE_RECOVERY_SETTLE_MS } = await import(
+  './stream-write-recovery.js'
+);
 
 async function decodeOne(raw: Uint8Array) {
   return decodeFrame(raw);
@@ -162,6 +179,7 @@ beforeEach(() => {
   delete process.env.WORKFLOW_REQUEST_TIMEOUT_MS;
   delete process.env.WORKFLOW_WS_MAX_MESSAGE_BYTES;
   batchEndOverride.fn = undefined;
+  settleWaits.length = 0;
 });
 
 afterEach(() => {
@@ -174,7 +192,11 @@ afterEach(() => {
 function makeSession(
   config: APIConfig | undefined = { token: 'token' },
   connectAfterFirstWrite = false,
-  { name = 'stream/1', id = writerId } = {}
+  {
+    name = 'stream/1',
+    id = writerId,
+    tailReader,
+  }: { name?: string; id?: string; tailReader?: StreamTailReader } = {}
 ) {
   const writeHttp = vi.fn(
     async (
@@ -193,7 +215,8 @@ function makeSession(
     config,
     writeHttp,
     closeHttp,
-    connectAfterFirstWrite
+    connectAfterFirstWrite,
+    tailReader
   );
   activeSessions.push(session);
   return { session, writeHttp, closeHttp };
@@ -2081,5 +2104,337 @@ describe('v1 stream WebSocket reuse across writers', () => {
     await vi.waitFor(() => expect(settled.has(pending[0])).toBe(true));
     ack(sockets[0], 2);
     await writing;
+  });
+});
+
+describe('v1 stream WebSocket tail check after an unknown outcome', () => {
+  const encoder = new TextEncoder();
+
+  /** One length-prefixed frame, as core writes each stream chunk. */
+  function frame(payload: Uint8Array): Uint8Array {
+    const out = new Uint8Array(4 + payload.byteLength);
+    new DataView(out.buffer).setUint32(0, payload.byteLength);
+    out.set(payload, 4);
+    return out;
+  }
+
+  /** An `encr` frame: prefix, random nonce, ciphertext and tag. */
+  function encrypted(): Uint8Array {
+    return frame(
+      new Uint8Array([
+        ...encoder.encode('encr'),
+        ...crypto.getRandomValues(new Uint8Array(36)),
+      ])
+    );
+  }
+
+  function plain(text: string): Uint8Array {
+    return frame(encoder.encode(`devl${text}`));
+  }
+
+  /** The stream as the backend stores it, read page by page. */
+  function memoryStream() {
+    const chunks: Uint8Array[] = [];
+    const reader = {
+      getInfo: vi.fn(async () => ({
+        tailIndex: chunks.length - 1,
+        done: false,
+      })),
+      getChunks: vi.fn(async (cursor: string | undefined, limit: number) => {
+        const start = cursor ? Number(cursor) : 0;
+        const end = Math.min(chunks.length, start + limit);
+        return {
+          data: chunks
+            .slice(start, end)
+            .map((data, i) => ({ index: start + i, data })),
+          cursor: end < chunks.length ? String(end) : null,
+          hasMore: end < chunks.length,
+          done: false,
+        };
+      }),
+    } satisfies StreamTailReader;
+    return { chunks, reader };
+  }
+
+  function reply(
+    socket: InstanceType<typeof FakeWebSocket>,
+    meta: Record<string, unknown>
+  ): void {
+    socket.reply(encodeFrame(meta, new Uint8Array()));
+  }
+
+  /** The `count`th request sent on `socket`, decoded. */
+  async function sentRequest(
+    socket: InstanceType<typeof FakeWebSocket>,
+    count: number
+  ) {
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(count));
+    const request = await decodeOne(socket.sent[count - 1]);
+    return { meta: request.meta, chunks: decodeChunks(request.body) };
+  }
+
+  /**
+   * An open writer with one acknowledged chunk (`anchor`), then a write of
+   * `lost` that is sent and still waiting for its reply.
+   */
+  async function writerWithLostWrite({
+    anchor,
+    lost,
+    applied,
+    foreign = [],
+    readError,
+  }: {
+    anchor: Uint8Array;
+    lost: Uint8Array;
+    /** Whether the backend stored `lost` before the connection was lost. */
+    applied: boolean;
+    /** Chunks another writer appends between `anchor` and `lost`. */
+    foreign?: Uint8Array[];
+    /** Fails every read of the stream from the loss on. */
+    readError?: Error;
+  }) {
+    process.env.WORKFLOW_STREAMS_TRANSPORT = 'ws';
+    const stream = memoryStream();
+    const created = makeSession(undefined, false, {
+      tailReader: stream.reader,
+    });
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = sockets[0];
+    socket.open();
+
+    const first = created.session.write(0, [anchor]);
+    const firstRequest = await sentRequest(socket, 1);
+    stream.chunks.push(...firstRequest.chunks);
+    reply(socket, { type: 'write_ack', reqId: firstRequest.meta.reqId });
+    await first;
+
+    const writing = created.session.write(1, [lost]);
+    // Observed now, so a rejection is handled when it happens.
+    const settled = writing.then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error })
+    );
+    const lostRequest = await sentRequest(socket, 2);
+    stream.chunks.push(...foreign);
+    if (applied) stream.chunks.push(...lostRequest.chunks);
+    if (readError) stream.reader.getInfo.mockRejectedValue(readError);
+    socket.emit('close', 1006);
+    return { ...created, socket, stream, settled };
+  }
+
+  it('continues on a new socket when the stream holds the write, among another writer’s chunks', async () => {
+    const lost = encrypted();
+    const { session, writeHttp, socket, stream, settled } =
+      await writerWithLostWrite({
+        anchor: encrypted(),
+        lost,
+        applied: true,
+        foreign: [encrypted()],
+      });
+
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    sockets[1].open();
+    expect(await settled).toEqual({ ok: true });
+    expect(settleWaits).toEqual([STREAM_WRITE_RECOVERY_SETTLE_MS]);
+    expect(socket.closed).toContainEqual([
+      1011,
+      'unknown stream write outcome',
+    ]);
+
+    const next = session.write(2, [encrypted()]);
+    const nextRequest = await sentRequest(sockets[1], 1);
+    expect(nextRequest.meta).toMatchObject({ chunkSeq: 2, numChunks: 1 });
+    reply(sockets[1], { type: 'write_ack', reqId: nextRequest.meta.reqId });
+    await next;
+
+    // Never sent again: the stream holds it exactly once.
+    expect(socket.sent).toHaveLength(2);
+    expect(
+      stream.chunks.filter((chunk) => sameBytes(chunk, lost))
+    ).toHaveLength(1);
+    expect(writeHttp).not.toHaveBeenCalled();
+  });
+
+  it('sends the write once more when the stream does not hold it', async () => {
+    const lost = encrypted();
+    const { writeHttp, socket, settled } = await writerWithLostWrite({
+      anchor: encrypted(),
+      lost,
+      applied: false,
+    });
+
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    sockets[1].open();
+    const resent = await sentRequest(sockets[1], 1);
+    expect(resent.meta).toMatchObject({ chunkSeq: 1, numChunks: 1 });
+    expect(resent.chunks).toHaveLength(1);
+    expect(sameBytes(resent.chunks[0], lost)).toBe(true);
+    reply(sockets[1], { type: 'write_ack', reqId: resent.meta.reqId });
+
+    expect(await settled).toEqual({ ok: true });
+    expect(socket.sent).toHaveLength(2);
+    expect(writeHttp).not.toHaveBeenCalled();
+  });
+
+  it('resends over HTTP when the new socket does not open in time', async () => {
+    const lost = encrypted();
+    const { writeHttp, settled } = await writerWithLostWrite({
+      anchor: encrypted(),
+      lost,
+      applied: false,
+    });
+
+    // sockets[1] never opens: the reconnect budget hands the resend to HTTP.
+    expect(await settled).toEqual({ ok: true });
+    expect(writeHttp).toHaveBeenCalledTimes(1);
+    const [resent] = writeHttp.mock.calls[0];
+    expect(resent).toHaveLength(1);
+    expect(sameBytes(resent[0] as Uint8Array, lost)).toBe(true);
+  });
+
+  it('keeps a 409 on the resend fatal', async () => {
+    const { settled } = await writerWithLostWrite({
+      anchor: encrypted(),
+      lost: encrypted(),
+      applied: false,
+    });
+
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    sockets[1].open();
+    const resent = await sentRequest(sockets[1], 1);
+    reply(sockets[1], {
+      type: 'error',
+      reqId: resent.meta.reqId,
+      status: 409,
+      message: 'Stream is already completed',
+    });
+
+    const result = await settled;
+    expect(result.ok).toBe(false);
+    const error = (result as { error: unknown }).error;
+    expect(StreamError.is(error)).toBe(true);
+    expect(error).toMatchObject({ status: 409 });
+    expect(FatalError.is(error)).toBe(true);
+  });
+
+  it('fails as before when the stream cannot be read', async () => {
+    const { session, writeHttp, stream, socket, settled } =
+      await writerWithLostWrite({
+        anchor: encrypted(),
+        lost: encrypted(),
+        applied: false,
+        readError: new StreamError('Failed to read stream info', {
+          status: 503,
+        }),
+      });
+
+    const result = await settled;
+    expect(result).toMatchObject({ ok: false });
+    expect((result as { error: Error }).error.message).toBe(
+      'stream WebSocket closed before reply'
+    );
+    await expect(session.write(2, [encrypted()])).rejects.toThrow(
+      'closed before reply'
+    );
+    expect(stream.reader.getInfo).toHaveBeenCalled();
+    expect(socket.sent).toHaveLength(2);
+    expect(sockets).toHaveLength(1);
+    expect(writeHttp).not.toHaveBeenCalled();
+  });
+
+  it('fails as before when another writer may have written the same unencrypted bytes', async () => {
+    const { session, writeHttp, socket, settled } = await writerWithLostWrite({
+      anchor: plain('a'),
+      lost: plain('delta'),
+      applied: false,
+      // Another writer appended a byte-identical chunk, then more.
+      foreign: [plain('delta'), plain('other writer')],
+    });
+
+    const result = await settled;
+    expect(result).toMatchObject({ ok: false });
+    expect((result as { error: Error }).error.message).toBe(
+      'stream WebSocket closed before reply'
+    );
+    await expect(session.write(2, [plain('b')])).rejects.toThrow(
+      'closed before reply'
+    );
+    expect(socket.sent).toHaveLength(2);
+    expect(sockets).toHaveLength(1);
+    expect(writeHttp).not.toHaveBeenCalled();
+  });
+
+  describe('over HTTP', () => {
+    async function httpWriterWithFailedAppend({
+      applied,
+      error,
+    }: {
+      applied: boolean;
+      error: Error;
+    }) {
+      process.env.WORKFLOW_STREAMS_TRANSPORT = 'http';
+      const stream = memoryStream();
+      const created = makeSession(undefined, false, {
+        tailReader: stream.reader,
+      });
+      created.writeHttp.mockImplementation(async (chunks) => {
+        stream.chunks.push(...(chunks as Uint8Array[]));
+      });
+      await created.session.write(0, [encrypted()]);
+      created.writeHttp.mockImplementationOnce(async (chunks) => {
+        if (applied) stream.chunks.push(...(chunks as Uint8Array[]));
+        throw error;
+      });
+      const lost = encrypted();
+      const writing = created.session.write(1, [lost]);
+      return { ...created, stream, lost, writing };
+    }
+
+    const transportFailure = () =>
+      new WorkflowWorldError(
+        'PUT /v2/runs/wrun_1/stream/stream%2F1 transport failure after 5ms (UND_ERR_SOCKET)',
+        { code: 'TRANSPORT' }
+      );
+
+    it('continues when the stream holds an append whose response was lost', async () => {
+      const { writeHttp, stream, lost, writing } =
+        await httpWriterWithFailedAppend({
+          applied: true,
+          error: transportFailure(),
+        });
+      await writing;
+      expect(writeHttp).toHaveBeenCalledTimes(2);
+      expect(
+        stream.chunks.filter((chunk) => sameBytes(chunk, lost))
+      ).toHaveLength(1);
+    });
+
+    it('sends an append the stream does not hold once more', async () => {
+      const { writeHttp, stream, lost, writing } =
+        await httpWriterWithFailedAppend({
+          applied: false,
+          error: new StreamError('Stream write failed: HTTP 502', {
+            status: 502,
+          }),
+        });
+      await writing;
+      expect(writeHttp).toHaveBeenCalledTimes(3);
+      expect(writeHttp.mock.calls[2][0]).toEqual([lost]);
+      expect(
+        stream.chunks.filter((chunk) => sameBytes(chunk, lost))
+      ).toHaveLength(1);
+    });
+
+    it('does not check the stream after a rejected append', async () => {
+      const error = new StreamError('Stream write failed: HTTP 409', {
+        status: 409,
+      });
+      const { stream, writing } = await httpWriterWithFailedAppend({
+        applied: false,
+        error,
+      });
+      await expect(writing).rejects.toBe(error);
+      expect(stream.reader.getInfo).not.toHaveBeenCalled();
+    });
   });
 });

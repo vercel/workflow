@@ -1,5 +1,6 @@
 import type { Attributes, Span } from '@opentelemetry/api';
 import { getVercelOidcToken } from '@vercel/oidc';
+import { StreamError, WorkflowWorldError } from '@workflow/errors';
 import { timerDelayMs } from '@workflow/utils';
 import type { StreamWriteSession } from '@workflow/world';
 import type { WebSocket } from 'ws';
@@ -11,8 +12,17 @@ import {
   parseRetryAfter,
   withHttpClientSpan,
 } from './http-core.js';
-import { normalizeStreamChunks } from './stream-chunks.js';
+import {
+  MAX_CHUNKS_PER_STREAM_WRITE,
+  normalizeStreamChunks,
+} from './stream-chunks.js';
 import { streamUnwritableError } from './stream-errors.js';
+import {
+  checkStreamWriteOutcome,
+  STREAM_WRITE_MAX_RECOVERIES,
+  type StreamTailReader,
+  type StreamWriteTailCheck,
+} from './stream-write-recovery.js';
 import {
   encodeStreamWsCloseRequest,
   encodeStreamWsWriteRequest,
@@ -23,7 +33,11 @@ import {
   type StreamWsErrorMeta,
   streamWsWriteBatchEnd,
 } from './stream-ws-protocol-v1.js';
-import { injectTraceContextIntoHeaders } from './telemetry.js';
+import {
+  getSpanKind,
+  injectTraceContextIntoHeaders,
+  trace,
+} from './telemetry.js';
 import type { APIConfig } from './utils.js';
 import { getHttpConfig, getHttpUrl } from './utils.js';
 import { wsMaxMessageBytes } from './ws-parts.js';
@@ -76,13 +90,68 @@ type PendingRequest = {
   resolve: (meta: Record<string, unknown>) => void;
   reject: (error: unknown) => void;
   timer: ReturnType<typeof setTimeout>;
+  /**
+   * Losing the connection before the reply rejects with
+   * StreamWsWriteLostError instead of poisoning, so the writer can run a tail
+   * check. Only a write that has not been recovered before sets it.
+   */
+  recoverable: boolean;
   sentAt?: number;
   replyReceivedAt?: number;
 };
 const MAX_IDLE_RECONNECTS = 3;
 
+/** How a tail check for a write with an unknown outcome ended. */
+type StreamWriteRecoveryOutcome =
+  | 'applied'
+  | 'resent'
+  | 'ambiguous'
+  | 'read_failed';
+const STREAM_WRITE_RECOVERY_MESSAGES: Record<
+  StreamWriteRecoveryOutcome,
+  string
+> = {
+  applied: 'the stream holds it, so the writer continues',
+  resent: 'the stream does not hold it, so it is sent once more',
+  ambiguous: 'the stream cannot show whether it applied, so the writer fails',
+  read_failed: 'the stream could not be read, so the writer fails',
+};
+
 function now(): number {
   return performance.now();
+}
+
+const chunkEncoder = new TextEncoder();
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function recoveryAttributes(
+  outcome: StreamWriteRecoveryOutcome,
+  check: StreamWriteTailCheck | undefined
+): Attributes {
+  return {
+    'workflow.stream.write.recovery.outcome': outcome,
+    ...(check
+      ? {
+          'workflow.stream.write.recovery.rule': check.rule,
+          'workflow.stream.write.recovery.scanned_chunks': check.scannedChunks,
+        }
+      : {}),
+    ...(check?.reason
+      ? { 'workflow.stream.write.recovery.reason': check.reason }
+      : {}),
+  };
+}
+
+function describeTailCheck(
+  check: StreamWriteTailCheck | undefined,
+  readError: unknown
+): string {
+  if (!check) return `read failed: ${errorMessage(readError)}`;
+  const reason = check.reason ? `, ${check.reason}` : '';
+  return `rule ${check.rule}, ${check.scannedChunks} chunks read${reason}`;
 }
 
 function firstWriteAttributes(
@@ -219,6 +288,33 @@ class StreamWsCloseRetriableError extends Error {
   }
 }
 
+/**
+ * The connection ended after a write was sent and before its reply: the write
+ * may or may not have applied. The writer is not poisoned yet; `cause` is the
+ * error it fails with when the tail check cannot decide.
+ */
+class StreamWsWriteLostError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = 'StreamWsWriteLostError';
+  }
+}
+
+/**
+ * Whether a failed HTTP append may have applied, so a tail check can decide
+ * it. A 4xx is a rejection (a 409 stays fatal, see `markStreamUnwritable`), and
+ * an error without a request behind it never reached the backend.
+ */
+function isUnknownHttpWriteOutcome(error: unknown): boolean {
+  if (!StreamError.is(error) && !WorkflowWorldError.is(error)) return false;
+  if (typeof error.status === 'number') return error.status >= 500;
+  return (
+    error.code === 'STREAM_ERROR' ||
+    error.code === 'TRANSPORT' ||
+    error.code === 'TIMEOUT'
+  );
+}
+
 function asBytes(raw: unknown): Uint8Array {
   if (raw instanceof Uint8Array) return raw;
   if (typeof raw === 'string') return new TextEncoder().encode(raw);
@@ -226,9 +322,13 @@ function asBytes(raw: unknown): Uint8Array {
 }
 
 /**
- * One stateful stream-writer lifetime. Requests are deliberately serialized;
- * an unacknowledged frame has an unknown outcome and poisons the session rather
- * than being replayed over HTTP or another socket. Serialization is also what
+ * One stateful stream-writer lifetime. Requests are deliberately serialized.
+ * A write whose connection is lost before its reply (or whose HTTP append
+ * fails after it may have reached the backend) has an unknown outcome. With a
+ * tail reader, the writer reads the stream to decide it
+ * (`stream-write-recovery.ts`): found, it continues on a new socket; missing,
+ * it sends the write once more; undecidable, it poisons the session. Nothing
+ * else with an unknown outcome is replayed. Serialization is also what
  * makes a correlated 429 retryable: v1 permits a resend only when no other
  * request was outstanding when the rejection arrived, which always holds here.
  *
@@ -279,6 +379,13 @@ class VercelStreamWriteSession implements StreamWriteSession {
    * the backend attributes every request on that connection to.
    */
   private connectionWriterId: string | undefined;
+  /**
+   * The last chunk this writer had acknowledged, over either transport. A
+   * tail check looks for an unacknowledged write after it.
+   */
+  private lastAckedChunk: Uint8Array | undefined;
+  /** Tail checks run so far; bounded by STREAM_WRITE_MAX_RECOVERIES. */
+  private recoveries = 0;
 
   constructor(
     private readonly runId: string,
@@ -291,7 +398,9 @@ class VercelStreamWriteSession implements StreamWriteSession {
       onRequestDispatched?: () => void
     ) => Promise<void>,
     private readonly closeHttp: () => Promise<void>,
-    private readonly connectAfterFirstWrite: boolean
+    private readonly connectAfterFirstWrite: boolean,
+    /** Without one, an unknown write outcome fails the writer at once. */
+    private readonly tailReader: StreamTailReader | undefined
   ) {
     if (connectAfterFirstWrite) {
       this.mode = 'deferred';
@@ -343,52 +452,291 @@ class VercelStreamWriteSession implements StreamWriteSession {
     const binaryChunks = normalizeStreamChunks(chunks);
     for (let offset = 0; offset < chunks.length; ) {
       const end = streamWsWriteBatchEnd(binaryChunks, offset, maxMessageBytes);
-      const batch = binaryChunks.slice(offset, end);
-      let reply: Record<string, unknown>;
-      try {
-        reply = await this.requestRetryingThrottle(
-          'write',
-          (reqId) =>
-            encodeStreamWsWriteRequest(
-              {
-                type: 'write',
-                reqId,
-                chunkSeq: chunkSeq + offset,
-                numChunks: batch.length,
-              },
-              batch
-            ),
-          offset === 0 ? timing : undefined,
-          { chunkSeq: chunkSeq + offset, numChunks: batch.length },
-          maxMessageBytes
-        );
-      } catch (error) {
-        if (!(error instanceof StreamWsRequestNotSentError)) throw error;
+      const sent = await this.writeWsBatch(
+        binaryChunks.slice(offset, end),
+        chunkSeq + offset,
+        maxMessageBytes,
+        offset === 0 ? timing : undefined
+      );
+      if (!sent) {
         this.fallbackToHttpBeforeSend();
         await this.writeHttpOrFail(chunks.slice(offset));
         return;
-      }
-      if (reply.type !== 'write_ack') {
-        throw this.poison(
-          new Error(`stream WebSocket write received ${reply.type}`)
-        );
       }
       offset = end;
     }
   }
 
   /**
-   * An HTTP write whose outcome may be unknown fails the writer, as on every
-   * other transport, so a queued write cannot apply ahead of it.
+   * One write request over the socket. Returns false when it was not sent, so
+   * HTTP takes it and everything after it. A connection lost before the reply
+   * gets a tail check, then a new socket, and a resend if the write is missing.
+   */
+  private async writeWsBatch(
+    batch: Uint8Array[],
+    chunkSeq: number,
+    maxMessageBytes: number,
+    timing: WriteTiming | undefined
+  ): Promise<boolean> {
+    let reply: Record<string, unknown>;
+    try {
+      reply = await this.requestWriteBatch(
+        batch,
+        chunkSeq,
+        maxMessageBytes,
+        this.canRecover(),
+        timing
+      );
+    } catch (error) {
+      if (error instanceof StreamWsRequestNotSentError) return false;
+      if (!(error instanceof StreamWsWriteLostError)) throw error;
+      const applied = await this.recoverLostWrite(batch, 'ws', error.cause);
+      await this.reconnectAfterLostWrite();
+      if (!applied)
+        await this.resendLostBatch(batch, chunkSeq, maxMessageBytes);
+      return true;
+    }
+    this.acceptWriteReply(reply, batch);
+    return true;
+  }
+
+  private acceptWriteReply(
+    reply: Record<string, unknown>,
+    batch: Uint8Array[]
+  ): void {
+    if (reply.type !== 'write_ack') {
+      throw this.poison(
+        new Error(`stream WebSocket write received ${reply.type}`)
+      );
+    }
+    this.lastAckedChunk = batch[batch.length - 1];
+  }
+
+  private requestWriteBatch(
+    batch: Uint8Array[],
+    chunkSeq: number,
+    maxMessageBytes: number,
+    recoverable: boolean,
+    timing?: WriteTiming
+  ): Promise<Record<string, unknown>> {
+    return this.requestRetryingThrottle(
+      'write',
+      (reqId) =>
+        encodeStreamWsWriteRequest(
+          { type: 'write', reqId, chunkSeq, numChunks: batch.length },
+          batch
+        ),
+      timing,
+      { chunkSeq, numChunks: batch.length },
+      maxMessageBytes,
+      recoverable
+    );
+  }
+
+  /**
+   * Sends a write the tail check found missing, once: over the replacement
+   * socket if it opened, otherwise over HTTP. Any unknown outcome of the resend
+   * fails the writer, and a 409 (the stream closed meanwhile) stays fatal.
+   */
+  private async resendLostBatch(
+    batch: Uint8Array[],
+    chunkSeq: number,
+    maxMessageBytes: number
+  ): Promise<void> {
+    if (this.mode === 'ws') {
+      try {
+        const reply = await this.requestWriteBatch(
+          batch,
+          chunkSeq,
+          maxMessageBytes,
+          false
+        );
+        this.acceptWriteReply(reply, batch);
+        return;
+      } catch (error) {
+        if (!(error instanceof StreamWsRequestNotSentError)) throw error;
+        this.fallbackToHttpBeforeSend();
+      }
+    }
+    await this.writeHttpOrFail(batch, false);
+  }
+
+  private canRecover(): boolean {
+    return (
+      this.tailReader !== undefined &&
+      this.recoveries < STREAM_WRITE_MAX_RECOVERIES
+    );
+  }
+
+  /**
+   * Runs a tail check for `pending`, a write whose outcome is unknown. Returns
+   * whether it applied. When the check cannot tell, or a read fails, the
+   * writer fails with `cause`, as it would without the check.
+   */
+  private async recoverLostWrite(
+    pending: Uint8Array[],
+    transport: 'ws' | 'http',
+    cause: unknown
+  ): Promise<boolean> {
+    const reader = this.tailReader;
+    if (!reader) {
+      this.failUnknown(cause);
+      throw this.poisonError;
+    }
+    this.recoveries++;
+    const startedAt = now();
+    const { outcome, check, readError } = await trace(
+      'workflow.stream.write.recover',
+      { kind: await getSpanKind('INTERNAL') },
+      async (span) => {
+        const result = await this.runTailCheck(reader, pending);
+        span?.setAttributes({
+          'workflow.run.id': this.runId,
+          'workflow.stream.name': this.name,
+          'workflow.stream.ws.writer_id': this.writerId,
+          'workflow.stream.write.recovery.transport': transport,
+          'workflow.stream.write.recovery.num_chunks': pending.length,
+          'workflow.stream.write.recovery.attempt': this.recoveries,
+          'workflow.stream.write.recovery.ms': now() - startedAt,
+          ...recoveryAttributes(result.outcome, result.check),
+        });
+        return result;
+      }
+    );
+    // Disposed during the check.
+    this.assertUsable();
+    console.warn(
+      `[workflow] Stream write over ${transport} had an unknown outcome (${errorMessage(cause)}); ${STREAM_WRITE_RECOVERY_MESSAGES[outcome]} (run ${this.runId}, stream ${this.name}, ${describeTailCheck(check, readError)})`
+    );
+    if (outcome === 'applied') {
+      this.lastAckedChunk = pending[pending.length - 1];
+      return true;
+    }
+    if (outcome === 'resent') return false;
+    this.failUnknown(cause);
+    throw this.poisonError;
+  }
+
+  private async runTailCheck(
+    reader: StreamTailReader,
+    pending: Uint8Array[]
+  ): Promise<{
+    outcome: StreamWriteRecoveryOutcome;
+    check?: StreamWriteTailCheck;
+    readError?: unknown;
+  }> {
+    let check: StreamWriteTailCheck;
+    try {
+      check = await checkStreamWriteOutcome({
+        reader,
+        pending,
+        anchor: this.lastAckedChunk,
+        signal: this.terminated.signal,
+      });
+    } catch (readError) {
+      return { outcome: 'read_failed', readError };
+    }
+    const outcome = (
+      {
+        applied: 'applied',
+        not_applied: 'resent',
+        ambiguous: 'ambiguous',
+      } as const
+    )[check.verdict];
+    return { outcome, check };
+  }
+
+  /**
+   * After a lost write, opens a new socket for the rest of the writer's work,
+   * on the bounded reconnect budget idle closes use. Past it, or when the
+   * socket does not open in time, the writer continues over HTTP.
+   */
+  private async reconnectAfterLostWrite(): Promise<void> {
+    if (this.mode !== 'http' || this.idleReconnects >= MAX_IDLE_RECONNECTS) {
+      return;
+    }
+    this.idleReconnects++;
+    this.mode = 'connecting';
+    this.connect = this.startConnect();
+    this.transportDecision = this.makeTransportDecision(true);
+    await this.transportDecision;
+    this.assertUsable();
+  }
+
+  /**
+   * HTTP appends, one request per page, so a tail check covers exactly one
+   * request. Only the first page carries `attributes` and
+   * `onRequestDispatched`.
    */
   private async writeHttpOrFail(
-    chunks: (string | Uint8Array)[]
+    chunks: (string | Uint8Array)[],
+    recoverable = true,
+    attributes?: Attributes,
+    onRequestDispatched?: () => void
+  ): Promise<void> {
+    if (chunks.length <= MAX_CHUNKS_PER_STREAM_WRITE) {
+      await this.writeHttpPage(
+        chunks,
+        recoverable,
+        attributes,
+        onRequestDispatched
+      );
+      return;
+    }
+    for (
+      let offset = 0;
+      offset < chunks.length;
+      offset += MAX_CHUNKS_PER_STREAM_WRITE
+    ) {
+      await this.writeHttpPage(
+        chunks.slice(offset, offset + MAX_CHUNKS_PER_STREAM_WRITE),
+        recoverable,
+        offset === 0 ? attributes : undefined,
+        offset === 0 ? onRequestDispatched : undefined
+      );
+    }
+  }
+
+  /**
+   * A failure whose outcome may be unknown gets a tail check when
+   * `recoverable` and a reader allow; otherwise, or when the check cannot
+   * tell, it fails the writer, as on every other transport, so a queued write
+   * cannot apply ahead of it.
+   */
+  private async writeHttpPage(
+    page: (string | Uint8Array)[],
+    recoverable: boolean,
+    attributes: Attributes | undefined,
+    onRequestDispatched: (() => void) | undefined
   ): Promise<void> {
     try {
-      await this.writeHttp(chunks);
+      await (!attributes
+        ? this.writeHttp(page)
+        : onRequestDispatched
+          ? this.writeHttp(page, attributes, onRequestDispatched)
+          : this.writeHttp(page, attributes));
     } catch (error) {
-      this.failUnknown(error);
-      throw this.poisonError;
+      if (
+        !recoverable ||
+        !this.canRecover() ||
+        !isUnknownHttpWriteOutcome(error)
+      ) {
+        this.failUnknown(error);
+        throw this.poisonError;
+      }
+      const binaryPage = normalizeStreamChunks(page);
+      if (await this.recoverLostWrite(binaryPage, 'http', error)) return;
+      try {
+        await this.writeHttp(page);
+      } catch (resendError) {
+        this.failUnknown(resendError);
+        throw this.poisonError;
+      }
+    }
+    const last = page[page.length - 1];
+    if (last !== undefined) {
+      this.lastAckedChunk =
+        typeof last === 'string' ? chunkEncoder.encode(last) : last;
     }
   }
 
@@ -402,46 +750,37 @@ class VercelStreamWriteSession implements StreamWriteSession {
   ): Promise<void> {
     // Continue complete groups over HTTP while the initial socket opens in the
     // background. No write waits for the upgrade; the serial operation chain
-    // prevents WS from overtaking HTTP. An HTTP failure poisons the writer
-    // because its outcome may be unknown and must never be replayed over WS.
-    try {
-      await this.writeHttp(chunks, {
-        'workflow.stream.ws.session_first_write': timing.sessionFirstWrite,
-        'workflow.stream.ws.connection_attempt': this.connectionAttempt,
-        'workflow.stream.ws.connecting_at_write': true,
-        'workflow.stream.ws.session_to_write_ms':
-          timing.startedAt - this.sessionCreatedAt,
-      });
-    } catch (error) {
-      this.failUnknown(error);
-      throw this.poisonError;
-    }
+    // prevents WS from overtaking HTTP. An HTTP failure whose outcome stays
+    // unknown poisons the writer and is never replayed over WS.
+    await this.writeHttpOrFail(chunks, true, {
+      'workflow.stream.ws.session_first_write': timing.sessionFirstWrite,
+      'workflow.stream.ws.connection_attempt': this.connectionAttempt,
+      'workflow.stream.ws.connecting_at_write': true,
+      'workflow.stream.ws.session_to_write_ms':
+        timing.startedAt - this.sessionCreatedAt,
+    });
   }
 
   private async writeSecondGroupAndStartConnect(
     chunks: (string | Uint8Array)[],
     timing: WriteTiming
   ): Promise<void> {
-    try {
-      await this.writeHttp(
-        chunks,
-        {
-          'workflow.stream.ws.session_first_write': timing.sessionFirstWrite,
-          'workflow.stream.ws.connection_attempt': 0,
-          'workflow.stream.ws.connecting_at_write': false,
-          'workflow.stream.ws.connect_after_http_group': 2,
-          'workflow.stream.ws.session_to_write_ms':
-            timing.startedAt - this.sessionCreatedAt,
-        },
-        () => {
-          if (this.mode !== 'waiting_to_connect') return;
-          this.startInitialConnect();
-        }
-      );
-    } catch (error) {
-      this.failUnknown(error);
-      throw this.poisonError;
-    }
+    await this.writeHttpOrFail(
+      chunks,
+      true,
+      {
+        'workflow.stream.ws.session_first_write': timing.sessionFirstWrite,
+        'workflow.stream.ws.connection_attempt': 0,
+        'workflow.stream.ws.connecting_at_write': false,
+        'workflow.stream.ws.connect_after_http_group': 2,
+        'workflow.stream.ws.session_to_write_ms':
+          timing.startedAt - this.sessionCreatedAt,
+      },
+      () => {
+        if (this.mode !== 'waiting_to_connect') return;
+        this.startInitialConnect();
+      }
+    );
   }
 
   private async writeFirstGroup(
@@ -449,22 +788,18 @@ class VercelStreamWriteSession implements StreamWriteSession {
     timing: WriteTiming
   ): Promise<void> {
     // Keep socket setup off the first-chunk critical path. Only a confirmed
-    // HTTP success may start the background upgrade; an ambiguous outcome must
-    // never be followed by work on another transport.
-    try {
-      await this.writeHttp(chunks, {
-        'workflow.stream.ws.session_first_write': timing.sessionFirstWrite,
-        'workflow.stream.ws.connection_attempt': 0,
-        'workflow.stream.ws.connecting_at_write': false,
-        'workflow.stream.ws.connect_deferred_at_write': true,
-        'workflow.stream.ws.http_group_ordinal': 1,
-        'workflow.stream.ws.session_to_write_ms':
-          timing.startedAt - this.sessionCreatedAt,
-      });
-    } catch (error) {
-      this.failUnknown(error);
-      throw this.poisonError;
-    }
+    // HTTP success (or one a tail check confirmed) may start the background
+    // upgrade; an unknown outcome must never be followed by work on another
+    // transport.
+    await this.writeHttpOrFail(chunks, true, {
+      'workflow.stream.ws.session_first_write': timing.sessionFirstWrite,
+      'workflow.stream.ws.connection_attempt': 0,
+      'workflow.stream.ws.connecting_at_write': false,
+      'workflow.stream.ws.connect_deferred_at_write': true,
+      'workflow.stream.ws.http_group_ordinal': 1,
+      'workflow.stream.ws.session_to_write_ms':
+        timing.startedAt - this.sessionCreatedAt,
+    });
     if (this.mode === 'deferred') this.mode = 'waiting_to_connect';
   }
 
@@ -744,7 +1079,7 @@ class VercelStreamWriteSession implements StreamWriteSession {
           this.leaveThrottledSocketForHttp();
           return;
         }
-        this.failUnknown(error);
+        this.loseOrFail(error);
       });
     };
     const onClose = (code: unknown) => {
@@ -994,7 +1329,7 @@ class VercelStreamWriteSession implements StreamWriteSession {
       return;
     }
     if (this.pending) {
-      this.failUnknown(new Error('stream WebSocket closed before reply'));
+      this.loseOrFail(new Error('stream WebSocket closed before reply'));
       return;
     }
     if (socket && this.isIdleThrottledSocket(socket) && this.mode === 'ws') {
@@ -1054,7 +1389,8 @@ class VercelStreamWriteSession implements StreamWriteSession {
     buildFrame: (reqId: number) => Uint8Array,
     writeTiming?: WriteTiming,
     writeMetadata?: WriteMetadata,
-    maxMessageBytes = wsMaxMessageBytes()
+    maxMessageBytes = wsMaxMessageBytes(),
+    recoverable = false
   ): Promise<Record<string, unknown>> {
     this.assertUsable();
     const ws = this.socket;
@@ -1130,7 +1466,14 @@ class VercelStreamWriteSession implements StreamWriteSession {
               );
             }, getRequestTimeoutMs());
             timer.unref?.();
-            pending = { reqId, operation, resolve, reject, timer };
+            pending = {
+              reqId,
+              operation,
+              resolve,
+              reject,
+              timer,
+              recoverable,
+            };
             this.pending = pending;
             try {
               if (detailedTiming) {
@@ -1143,10 +1486,11 @@ class VercelStreamWriteSession implements StreamWriteSession {
               }
               ws.send(frame, (error) => {
                 if (!error) return;
-                this.failUnknown(error);
+                if (this.pending === pending) this.loseOrFail(error);
+                else this.failUnknown(error);
               });
             } catch (error) {
-              this.failUnknown(error);
+              this.loseOrFail(error);
             }
           }
         );
@@ -1236,7 +1580,8 @@ class VercelStreamWriteSession implements StreamWriteSession {
     buildFrame: (reqId: number) => Uint8Array,
     writeTiming?: WriteTiming,
     writeMetadata?: WriteMetadata,
-    maxMessageBytes?: number
+    maxMessageBytes?: number,
+    recoverable = false
   ): Promise<Record<string, unknown>> {
     // `bounded`: past the budget the request falls back to HTTP, whose default
     // undici transport has its own 429 policy, rather than failing the write,
@@ -1252,7 +1597,8 @@ class VercelStreamWriteSession implements StreamWriteSession {
           buildFrame,
           attempt === 0 ? writeTiming : undefined,
           writeMetadata,
-          maxMessageBytes
+          maxMessageBytes,
+          recoverable
         );
       } catch (error) {
         if (!(error instanceof StreamWsThrottledError)) throw error;
@@ -1302,6 +1648,33 @@ class VercelStreamWriteSession implements StreamWriteSession {
     this.finishDrainWait();
   }
 
+  /**
+   * The connection was lost with a request outstanding. A recoverable write is
+   * rejected with StreamWsWriteLostError and its socket retired, leaving the
+   * writer usable for the tail check; anything else poisons it.
+   */
+  private loseOrFail(error: unknown): void {
+    const pending = this.pending;
+    if (!pending?.recoverable || this.mode === 'poisoned') {
+      this.failUnknown(error);
+      return;
+    }
+    this.pending = undefined;
+    clearTimeout(pending.timer);
+    const socket = this.socket;
+    this.detachSocket?.();
+    this.detachSocket = undefined;
+    this.socket = undefined;
+    this.drainReason = undefined;
+    // Nothing is sent until the check decides; the queued operation chain
+    // keeps every later write behind it.
+    this.mode = 'http';
+    this.transportDecision = Promise.resolve();
+    this.finishDrainWait();
+    socket?.close(1011, 'unknown stream write outcome');
+    pending.reject(new StreamWsWriteLostError(error));
+  }
+
   private failUnknown(error: unknown): void {
     const poisoned = this.poison(error);
     this.finishDrainWait();
@@ -1335,7 +1708,8 @@ export function createStreamWriteSession(
     onRequestDispatched?: () => void
   ) => Promise<void>,
   closeHttp: () => Promise<void>,
-  connectAfterFirstWrite = true
+  connectAfterFirstWrite = true,
+  tailReader?: StreamTailReader
 ): StreamWriteSession {
   return new VercelStreamWriteSession(
     runId,
@@ -1344,6 +1718,7 @@ export function createStreamWriteSession(
     config,
     writeHttp,
     closeHttp,
-    connectAfterFirstWrite
+    connectAfterFirstWrite,
+    tailReader
   );
 }
