@@ -34,6 +34,7 @@ import {
   type SnapshotDictionary,
   sealSnapshot,
 } from './quickjs-snapshot-codec.js';
+import * as background from './wait-until.js';
 import { setWorld } from './world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
@@ -246,13 +247,15 @@ async function invoke(options: {
     options.spec === 'spec8'
       ? await import('./spec8/quickjs-entrypoint.js')
       : await import('./spec9/quickjs-entrypoint.js');
+  const scheduled = vi.spyOn(background, 'safeWaitUntil');
   await runWorkflowWithQuickJS({
     workflowCode: '// not evaluated: the VM is mocked',
     workflowName: 'workflow',
     workflowRun,
   });
-  // Deletes run off the response path.
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  // Snapshot saves and deletes outlive the response. Finish them before
+  // assertions or teardown can observe or replace this invocation's mocks.
+  await Promise.all(scheduled.mock.calls.map(([pending]) => pending));
 
   const restoredFrom = startQuickJSWorkflow.mock.calls.map(
     ([opts]) =>
