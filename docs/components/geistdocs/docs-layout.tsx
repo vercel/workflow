@@ -1,6 +1,13 @@
+import { IconWorkflow } from '@vercel/geistdocs/assets/icons/icon-workflow';
 import { GeistdocsDocsLayout as PackageDocsLayout } from '@vercel/geistdocs/layout';
 import { GeistdocsVersionSelect } from '@vercel/geistdocs/versions';
 import type { ComponentProps, ReactNode } from 'react';
+import {
+  CANARY_ROUTE_PREFIX,
+  CANARY_VERSION_ID,
+  docsReleaseVersion,
+  hasCanaryDocs,
+} from '@/lib/geistdocs/canary-docs';
 import { config } from '@/lib/geistdocs/config';
 import { getVersionSwitchPaths } from '@/lib/geistdocs/version-switch-paths';
 
@@ -128,6 +135,40 @@ const addSidebarBadgesToTree = (tree: DocsTree): DocsTree => ({
   children: addSidebarBadges(withFallbackFolderIndex(tree.children)),
 });
 
+type VersionsConfig = NonNullable<typeof config.versions>;
+
+/**
+ * The configured versions (latest, maintenance), following the nextjs.org
+ * switcher: one entry per major, with the latest naming the exact release it
+ * describes, plus Canary for the unreleased docs when `/docs` is pinned to a
+ * release. Minors and patches get no entry of their own.
+ */
+const withReleaseVersions = (
+  versions: VersionsConfig,
+  lang: string
+): VersionsConfig => {
+  const [latest, ...rest] = versions.items;
+  if (!latest || !hasCanaryDocs(lang)) {
+    return versions;
+  }
+  return {
+    ...versions,
+    items: [
+      docsReleaseVersion
+        ? { ...latest, description: `Workflow ${docsReleaseVersion}` }
+        : latest,
+      {
+        id: CANARY_VERSION_ID,
+        label: 'Canary',
+        description: 'Unreleased docs',
+        routePrefix: CANARY_ROUTE_PREFIX,
+        icon: <IconWorkflow size={20} />,
+      },
+      ...rest,
+    ],
+  };
+};
+
 interface DocsLayoutProps {
   /** Slug of the active page, used to tune sidebar drill-in behavior. */
   activeSlug?: string[];
@@ -159,7 +200,7 @@ export const DocsLayout = ({
         <GeistdocsVersionSelect
           current={currentVersion}
           paths={getVersionSwitchPaths(lang)}
-          versions={config.versions}
+          versions={withReleaseVersions(config.versions, lang)}
         />
       ) : null
     }

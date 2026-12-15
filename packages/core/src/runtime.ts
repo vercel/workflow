@@ -45,6 +45,10 @@ import {
   createQueueAuthRefusalLogger,
   logQueueAuthSetting,
 } from './runtime/queue-auth.js';
+import type {
+  PrebuiltQuickJSBaseline,
+  WorkflowAssetLoader,
+} from './runtime/quickjs-runtime.js';
 import { ReplayBudget } from './runtime/replay-budget.js';
 import { resumeTrackingFromMessage } from './runtime/resume-latency.js';
 import { resolveRunSpec } from './runtime/run-spec-routing.js';
@@ -305,6 +309,20 @@ export function workflowEntrypoint(
     namespace?: string;
     routeModuleBodyStartedAt?: number;
     basePath?: string;
+    /**
+     * Header of the QuickJS engine's baseline heap for `workflowCode`,
+     * prebuilt by the workflow builder; the heap itself is a file read with
+     * `loadAsset`. Only read by runs on the QuickJS engine; ignored when it
+     * was built by different engine code or for different workflow code.
+     */
+    quickjsBaseline?: PrebuiltQuickJSBaseline;
+    /**
+     * Reads a file the workflow builder shipped with this route, by name.
+     * Generated per framework integration, which knows where its
+     * deployment output puts the files. Only called by QuickJS runs, and a
+     * failed read falls back to computing the data in memory.
+     */
+    loadAsset?: WorkflowAssetLoader;
   }
 ): (req: Request) => Promise<Response> {
   setWorkflowBasePath(options?.basePath);
@@ -673,6 +691,8 @@ export function workflowEntrypoint(
                     replayBudget,
                     prefetchedRun: runSpec.run,
                     runSpecVersion: runSpec.specVersion,
+                    quickjsBaseline: options?.quickjsBaseline,
+                    loadAsset: options?.loadAsset,
                   });
                 }
               );

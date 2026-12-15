@@ -29,6 +29,7 @@
  * `node:vm` engine's replay determinism.
  */
 
+import { createHash } from 'node:crypto';
 import { SerializationError } from '@workflow/errors';
 import { globalSingleton } from '@workflow/utils';
 import {
@@ -70,6 +71,8 @@ import {
   formatSerializationError,
   LOCK_SLOT_NOT_SERIALIZABLE,
 } from '../serialization/errors.js';
+import { stripInlineSourceMap } from '../source-map.js';
+import { version as coreVersion } from '../version.js';
 import {
   lockSpecVersionMessage,
   resolveLockCall,
@@ -2046,6 +2049,9 @@ const debugTextDecoder = new TextDecoder();
 
 // ---- Runtime ----
 
+/** Memory limit of every workflow VM (`JS_SetMemoryLimit`). */
+const QUICKJS_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
+
 /**
  * Phase 1: static (run-independent) VM initialization.
  *
@@ -2177,7 +2183,7 @@ async function initWorkflowVM(
   const assets = await getCompiledAssets();
   const vm = await QuickJS.create({
     wasm: assets.wasm as never,
-    memoryLimit: 256 * 1024 * 1024,
+    memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
     interruptHandler: createInterruptHandler(interruptBudget),
     extensions: assets.extensions,
     wasi: makeDeterministicClockWasi(getNowMs),
@@ -2203,10 +2209,14 @@ async function initWorkflowVM(
 // run-seeded PRNG and the run's deterministic clock. A restored heap
 // carries whatever module scope computed at HYDRATE time, so the
 // optimization is only sound when module scope consumed neither
-// randomness nor time. Both are detected during hydrate (the placeholder
-// host fns count draws, the hydrate clock counts reads) and a bundle
-// that used either is marked ineligible: every invocation falls back to
-// fresh evaluation, preserving exact node:vm-parity semantics. When the
+// randomness, time, nor the host's timezone (local-date operations such
+// as `new Date(2024, 0, 1)` or `getHours()` read it without reading the
+// clock, and a prebuilt baseline would bake the build machine's offset).
+// All three are detected during hydrate (the placeholder host fns count
+// draws, the hydrate clock counts reads, the hydrate timezone hook counts
+// lookups) and a bundle that used any of them is marked ineligible: every
+// invocation falls back to fresh evaluation, preserving exact
+// node:vm-parity semantics. When the
 // gate passes, restore is byte-equivalent to fresh eval (verified by the
 // parity tests): the per-run host fns are re-registered by name on the
 // restored VM (quickjs-wasi restore semantics) before the workflow body
@@ -2217,6 +2227,15 @@ async function initWorkflowVM(
 // (reference-stable: the generated flow route holds it in a module-level
 // const). Capped at a few entries so tests with many distinct bundles
 // don't accumulate 16MB snapshots.
+//
+// Reproducibility: the hydrate runs against a constant clock and constant
+// entropy, so the heap is a pure function of the engine fingerprint
+// (quickjsBaselineEngineId) and the bundle. Two consequences:
+// - The build can produce it ahead of time (createPrebuiltQuickJSBaseline)
+//   and ship it with the deployment, sparing each instance the hydrate.
+// - Every instance of a deployment derives the same bytes, so the baseline
+//   doubles as the zstd dictionary for per-run snapshots
+//   (getQuickJSBaselineDictionary): a run's heap mostly repeats it.
 
 /**
  * Eval filename used when hydrating the baseline VM. The baseline is
@@ -2243,24 +2262,302 @@ type BaselineEntry =
        * identical to the fresh path.
        */
       serdeRootPtr: number;
+      /**
+       * The serialized heap and its SHA-256, computed on first use as a
+       * snapshot dictionary (or carried in from a prebuilt baseline).
+       */
+      dictionary?: { bytes: Uint8Array; digest: string };
     }
-  | { state: 'ineligible'; reason: string };
+  | {
+      state: 'ineligible';
+      reason: string;
+      /** What module scope threw, when that is the reason. */
+      error?: { name?: string; message: string; stack?: string };
+    };
 
 // On `globalThis` (see `globalSingleton`): a snapshot is expensive to build and
 // is keyed by bundle, so per-copy caches would build the same baseline once per
 // bundler layer while each enforcing its own bound.
 const baselines = globalSingleton(
   '@workflow/core//quickjsBaselines',
-  1,
+  3,
   () => ({
     byKey: new Map<string, Promise<BaselineEntry>>(),
+    /** Prebuilt baselines shipped with the deployment, by code digest. */
+    prebuilt: new Map<
+      string,
+      { header: PrebuiltQuickJSBaseline; loadAsset?: WorkflowAssetLoader }
+    >(),
   })
 );
 const BASELINE_CACHE_MAX_ENTRIES = 4;
+const PREBUILT_BASELINE_MAX_ENTRIES = 4;
 
 /** Test-only: reset the baseline cache between test cases. */
 export function __clearBaselineSnapshotCacheForTests(): void {
   baselines.byKey.clear();
+  baselines.prebuilt.clear();
+}
+
+function sha256Hex(data: Uint8Array | string): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+/**
+ * Identity of everything other than the bundle that shapes a baseline heap:
+ * the engine build, this package's version, and the bootstrap source (which
+ * changes between versions during development). A prebuilt baseline is only
+ * used when it matches, since restoring a heap built by different code would
+ * run that code instead.
+ */
+export function quickjsBaselineEngineId(): string {
+  // Joined, not a template with `\0` separators: a bundler that inlines the
+  // version constants would turn `\0` followed by a digit into an octal
+  // escape, which is a syntax error in a template literal.
+  return sha256Hex(
+    [quickjsWasiVersion, coreVersion, VM_BOOTSTRAP].join('\n')
+  ).slice(0, 32);
+}
+
+/**
+ * File name of the prebuilt baseline heap among the flow route's assets
+ * (see {@link WorkflowAssetLoader}): the serialized heap, zstd-compressed.
+ */
+export const QUICKJS_BASELINE_ASSET = 'quickjs-baseline.bin';
+
+/**
+ * Reads a file the workflow builder shipped with the flow route, by name.
+ * Each framework integration ships the files and supplies the loader that
+ * finds them in its deployment output (see `workflowEntrypoint`'s
+ * `loadAsset` option).
+ */
+export type WorkflowAssetLoader = (name: string) => Promise<Uint8Array>;
+
+/**
+ * The header of a baseline heap built ahead of time by the workflow
+ * builder. It is emitted inline in the generated flow route, so a mismatch
+ * (different engine, different code) never costs a file read; the heap
+ * itself is the {@link QUICKJS_BASELINE_ASSET} file. Plain JSON.
+ */
+export type PrebuiltQuickJSBaseline = {
+  /** Format of this object. */
+  v: 2;
+  /** {@link quickjsBaselineEngineId} of the code that built it. */
+  engineId: string;
+  /** SHA-256 of the workflow code it was built from, source map stripped. */
+  codeDigest: string;
+} & (
+  | {
+      ineligible: string;
+      serdeRootPtr?: never;
+      digest?: never;
+      assetDigest?: never;
+    }
+  | {
+      ineligible?: never;
+      serdeRootPtr: number;
+      /** SHA-256 of the serialized heap used as a dictionary. */
+      digest: string;
+      /** SHA-256 of the compressed file, checked before decompression. */
+      assetDigest: string;
+    }
+);
+
+/**
+ * What {@link createPrebuiltQuickJSBaseline} produces: the header for the
+ * route, and the asset file to ship next to it.
+ */
+export interface PrebuiltQuickJSBaselineBuild {
+  header: PrebuiltQuickJSBaseline;
+  /** Contents of {@link QUICKJS_BASELINE_ASSET}; absent when ineligible. */
+  asset?: Uint8Array;
+  /**
+   * The error the bundle's module scope threw in the QuickJS VM, when that
+   * is why it is ineligible. QuickJS runs of this bundle would fail with it.
+   */
+  error?: { name?: string; message: string; stack?: string };
+}
+
+/**
+ * Make a prebuilt baseline available to this process. Matched against a
+ * bundle by code digest the first time that bundle needs a baseline; a
+ * baseline built by different engine code is ignored, and one whose asset
+ * cannot be read falls back to building it in memory.
+ */
+export function registerPrebuiltQuickJSBaseline(
+  header: PrebuiltQuickJSBaseline | undefined,
+  loadAsset?: WorkflowAssetLoader
+): void {
+  if (!header || header.v !== 2) return;
+  if (baselines.prebuilt.has(header.codeDigest)) return;
+  if (baselines.prebuilt.size >= PREBUILT_BASELINE_MAX_ENTRIES) {
+    const oldest = baselines.prebuilt.keys().next().value;
+    if (oldest !== undefined) baselines.prebuilt.delete(oldest);
+  }
+  baselines.prebuilt.set(header.codeDigest, { header, loadAsset });
+}
+
+/**
+ * quickjs-wasi extracts linear memory with slice(). Give it a Buffer view
+ * so that slice shares the dictionary's storage instead of retaining a
+ * second heap. Both the snapshot and its serialized bytes are read-only.
+ */
+function snapshotFromDictionary(bytes: Uint8Array): Snapshot {
+  return QuickJS.deserializeSnapshot(
+    Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  );
+}
+
+function getNodeZlib(): typeof import('node:zlib') | undefined {
+  return (
+    globalThis as {
+      process?: {
+        getBuiltinModule?: (id: string) => typeof import('node:zlib');
+      };
+    }
+  ).process?.getBuiltinModule?.('node:zlib');
+}
+
+/** Load a prebuilt baseline, or undefined when it can't be used here. */
+async function loadPrebuiltBaseline(prebuilt: {
+  header: PrebuiltQuickJSBaseline;
+  loadAsset?: WorkflowAssetLoader;
+}): Promise<BaselineEntry | undefined> {
+  const { header, loadAsset } = prebuilt;
+  if (header.engineId !== quickjsBaselineEngineId()) {
+    runtimeLogger.debug(
+      'QuickJS prebuilt baseline was built by a different engine; hydrating instead',
+      { prebuiltEngineId: header.engineId }
+    );
+    return undefined;
+  }
+  if (header.ineligible !== undefined) {
+    return { state: 'ineligible', reason: header.ineligible };
+  }
+  if (
+    !loadAsset ||
+    header.digest === undefined ||
+    header.serdeRootPtr === undefined
+  ) {
+    return undefined;
+  }
+  const zlib = getNodeZlib();
+  if (typeof zlib?.zstdDecompressSync !== 'function') return undefined;
+  const loadStart = Date.now();
+  const compressed = await loadAsset(QUICKJS_BASELINE_ASSET);
+  if (sha256Hex(compressed) !== header.assetDigest) {
+    runtimeLogger.warn(
+      'QuickJS prebuilt baseline is corrupt (digest mismatch); hydrating instead'
+    );
+    return undefined;
+  }
+  const bytes = zlib.zstdDecompressSync(compressed, {
+    maxOutputLength: QUICKJS_MEMORY_LIMIT_BYTES * 2,
+  });
+  runtimeLogger.debug('QuickJS prebuilt baseline loaded', {
+    loadMs: Date.now() - loadStart,
+    storedBytes: compressed.byteLength,
+    heapBytes: bytes.byteLength,
+  });
+  return {
+    state: 'ready',
+    snapshot: snapshotFromDictionary(bytes),
+    serdeRootPtr: header.serdeRootPtr,
+    dictionary: { bytes, digest: header.digest },
+  };
+}
+
+/**
+ * Build the prebuilt baseline for a workflow bundle. Called by the workflow
+ * builder at build time; produces the same heap an instance would hydrate
+ * (see prepareBaselineSnapshot). Returns undefined where the build runtime
+ * lacks zstd.
+ */
+export async function createPrebuiltQuickJSBaseline(
+  workflowCode: string
+): Promise<PrebuiltQuickJSBaselineBuild | undefined> {
+  const zlib = getNodeZlib();
+  if (typeof zlib?.zstdCompressSync !== 'function') return undefined;
+  const code = stripInlineSourceMap(workflowCode);
+  const header = {
+    v: 2 as const,
+    engineId: quickjsBaselineEngineId(),
+    codeDigest: sha256Hex(code),
+  };
+  const entry = await prepareBaselineSnapshot(code, 'build');
+  if (entry.state === 'ineligible') {
+    return {
+      header: { ...header, ineligible: entry.reason },
+      ...(entry.error ? { error: entry.error } : {}),
+    };
+  }
+  const bytes = QuickJS.serializeSnapshot(entry.snapshot);
+  // Level 9 with zstd's default window: on a 13 MB heap it decompresses
+  // about 10 ms faster per cold instance than level 12 with a 128 MB window,
+  // and builds about 0.5 s faster, for a file about 7% larger. The checksum
+  // makes a damaged frame fail to decode rather than decode to garbage.
+  const asset = new Uint8Array(
+    zlib.zstdCompressSync(bytes, {
+      params: {
+        [zlib.constants.ZSTD_c_compressionLevel]: 9,
+        [zlib.constants.ZSTD_c_checksumFlag]: 1,
+      },
+    })
+  );
+  return {
+    header: {
+      ...header,
+      serdeRootPtr: entry.serdeRootPtr,
+      digest: sha256Hex(bytes),
+      assetDigest: sha256Hex(asset),
+    },
+    asset,
+  };
+}
+
+/**
+ * The baseline heap of a bundle as a snapshot compression dictionary, or
+ * undefined when the bundle has none (ineligible, or the hydrate failed).
+ * Prepares the baseline when this process has not yet.
+ */
+export async function getQuickJSBaselineDictionary(
+  workflowCode: string,
+  workflowId: string
+): Promise<{ bytes: Uint8Array; digest: string } | undefined> {
+  const entry = await getBaselineEntry(workflowCode, workflowId);
+  if (entry.state !== 'ready') return undefined;
+  if (!entry.dictionary) {
+    const bytes = QuickJS.serializeSnapshot(entry.snapshot);
+    entry.snapshot = snapshotFromDictionary(bytes);
+    entry.dictionary = { bytes, digest: sha256Hex(bytes) };
+  }
+  return entry.dictionary;
+}
+
+/** The name, message and stack of an error thrown out of guest code. */
+function describeHydrateError(
+  vm: QuickJS,
+  err: unknown
+): { name?: string; message: string; stack?: string } {
+  if (err instanceof JSException) {
+    try {
+      const dumped = vm.dump(err.handle) as Record<string, unknown> | null;
+      if (dumped && typeof dumped === 'object') {
+        return {
+          name: typeof dumped.name === 'string' ? dumped.name : undefined,
+          message: String(dumped.message ?? err.message),
+          stack: typeof dumped.stack === 'string' ? dumped.stack : undefined,
+        };
+      }
+      return { message: String(dumped ?? err.message) };
+    } finally {
+      err.handle.dispose();
+    }
+  }
+  if (err instanceof Error) {
+    return { name: err.name, message: err.message, stack: err.stack };
+  }
+  return { message: String(err) };
 }
 
 /** Test-only: observe how a bundle was classified. */
@@ -2282,18 +2579,36 @@ async function prepareBaselineSnapshot(
 ): Promise<BaselineEntry> {
   const hydrateStart = Date.now();
   let clockReads = 0;
+  let timezoneReads = 0;
   const budget: InterruptBudget = { start: Date.now() };
   const assets = await getCompiledAssets();
   const vm = await QuickJS.create({
     wasm: assets.wasm as never,
-    memoryLimit: 256 * 1024 * 1024,
+    memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
     interruptHandler: createInterruptHandler(budget),
     extensions: assets.extensions,
+    // Constant clock and entropy: the hydrated heap must be a pure function
+    // of (engine, bootstrap, bundle), so every process (and the build,
+    // which can prebuild it) produces byte-identical bytes. That is what
+    // lets the baseline double as the per-run snapshots' compression
+    // dictionary (see getQuickJSBaselineDictionary). The engine reads both
+    // while booting (its own PRNG seed); module scope reading the clock
+    // makes the bundle ineligible below anyway. The timezone is held at UTC
+    // for the same reason, and any module-scope lookup of it (a local-date
+    // operation) makes the bundle ineligible: a heap restored on a host in
+    // another timezone would otherwise carry the hydrating host's values.
+    timezoneOffset: () => {
+      timezoneReads++;
+      return 0;
+    },
     wasi: ((memory) => ({
       clock_time_get(_clockId: number, _precision: bigint, resultPtr: number) {
         clockReads++;
-        const timeNs = BigInt(hydrateStart) * 1_000_000n;
-        new DataView(memory.buffer).setBigUint64(resultPtr, timeNs, true);
+        new DataView(memory.buffer).setBigUint64(resultPtr, 0n, true);
+        return 0;
+      },
+      random_get(bufPtr: number, bufLen: number) {
+        new Uint8Array(memory.buffer, bufPtr, bufLen).fill(0x5a);
         return 0;
       },
     })) satisfies WasiOptions,
@@ -2343,27 +2658,32 @@ async function prepareBaselineSnapshot(
     // freeing individual boxes).
     const serdeRoot = captureSerdeRoot(vm);
 
-    clockReads = 0; // only count reads made by the bundle itself
+    // Only count reads made by the bundle itself.
+    clockReads = 0;
+    timezoneReads = 0;
     try {
       // Workflow-independent filename. See BASELINE_BUNDLE_FILENAME.
       vm.evalCode(workflowCode, BASELINE_BUNDLE_FILENAME).dispose();
-    } catch {
+    } catch (err) {
       // Let the fresh path re-evaluate and surface the real error with
-      // proper filename / source-map handling.
+      // proper filename / source-map handling. The error is kept for the
+      // build, which reports it (see createPrebuiltQuickJSBaseline).
+      const error = describeHydrateError(vm, err);
       return {
         state: 'ineligible',
-        reason: 'module scope threw during hydrate',
+        reason: `module scope threw during hydrate: ${error.message}`,
+        error,
       };
     }
 
-    if (draws > 0 || clockReads > 0) {
+    if (draws > 0 || clockReads > 0 || timezoneReads > 0) {
       runtimeLogger.info(
         'QuickJS baseline snapshot disabled for this bundle: module scope consumed nondeterministic inputs; every invocation will evaluate the bundle fresh',
-        { workflowId, draws, clockReads }
+        { workflowId, draws, clockReads, timezoneReads }
       );
       return {
         state: 'ineligible',
-        reason: `module scope consumed ${draws} PRNG draw(s) and ${clockReads} clock read(s)`,
+        reason: `module scope consumed ${draws} PRNG draw(s), ${clockReads} clock read(s) and ${timezoneReads} timezone lookup(s)`,
       };
     }
 
@@ -2398,7 +2718,33 @@ function getBaselineEntry(
       const oldest = baselines.byKey.keys().next().value;
       if (oldest !== undefined) baselines.byKey.delete(oldest);
     }
-    entry = prepareBaselineSnapshot(workflowCode, workflowId);
+    entry = (async () => {
+      if (baselines.prebuilt.size > 0) {
+        const prebuilt = baselines.prebuilt.get(sha256Hex(workflowCode));
+        if (prebuilt) {
+          try {
+            const loaded = await loadPrebuiltBaseline(prebuilt);
+            if (loaded) return loaded;
+          } catch (err) {
+            runtimeLogger.warn(
+              'QuickJS prebuilt baseline could not be loaded; hydrating instead',
+              { workflowId, error: err }
+            );
+          }
+        }
+      }
+      return prepareBaselineSnapshot(workflowCode, workflowId);
+    })().then((baseline) => {
+      runtimeLogger.info('QuickJS baseline source', {
+        source:
+          baseline.state === 'ineligible'
+            ? 'ineligible'
+            : baseline.dictionary
+              ? 'prebuilt'
+              : 'hydrated',
+      });
+      return baseline;
+    });
     baselines.byKey.set(workflowCode, entry);
     entry.catch(() => baselines.byKey.delete(workflowCode));
   }
@@ -2455,7 +2801,7 @@ async function restoreWorkflowVM(
   const snapshot = QuickJS.deserializeSnapshot(data);
   return QuickJS.restore(snapshot, {
     wasm: assets.wasm as never,
-    memoryLimit: 256 * 1024 * 1024,
+    memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
     interruptHandler: createInterruptHandler(interruptBudget),
     extensions: assets.extensions,
     wasi: makeDeterministicClockWasi(getNowMs),
@@ -3076,7 +3422,7 @@ export async function startQuickJSWorkflow(
     const assets = await getCompiledAssets();
     vm = await QuickJS.restore(baselineSnapshot, {
       wasm: assets.wasm as never,
-      memoryLimit: 256 * 1024 * 1024,
+      memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
       interruptHandler: createInterruptHandler(interruptBudget),
       extensions: assets.extensions,
       wasi: makeDeterministicClockWasi(readClock),
