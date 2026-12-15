@@ -24,6 +24,7 @@ import {
 } from 'vitest';
 import { getDeadline } from './get-deadline.js';
 import {
+  ABANDONED_REQUEST_CHECK_MS,
   describeTransportFailure,
   errorForResponse,
   formatVercelDiagnostics,
@@ -149,6 +150,41 @@ describe('errorForResponse', () => {
     const err = errorForResponse(425, 'too early', { retryAfter: 7 });
     expect(err).toBeInstanceOf(TooEarlyError);
     expect((err as TooEarlyError).retryAfter).toBe(7);
+  });
+
+  it('maps 425 lock-not-granted to TooEarlyError carrying retryAt and the handoffs', () => {
+    const handoff = {
+      runId: 'wrun_2',
+      correlationId: 'lock_1',
+      fencingToken: 129,
+      workflowName: 'w',
+    };
+    const err = errorForResponse(425, 'still waiting', {
+      retryAfter: 66,
+      code: 'lock-not-granted',
+      details: {
+        retryAt: '2026-06-10T00:01:05.250Z',
+        waitMs: 65_250,
+        lockHandoffs: [handoff, { runId: 'wrun_3' }],
+      },
+    });
+    expect(err).toBeInstanceOf(TooEarlyError);
+    expect((err as TooEarlyError).retryAfter).toBe(66);
+    expect((err as TooEarlyError).retryAt).toEqual(
+      new Date('2026-06-10T00:01:05.250Z')
+    );
+    // A malformed handoff is dropped.
+    expect((err as TooEarlyError).lockHandoffs).toEqual([handoff]);
+
+    // An unreadable retryAt is left off; retryAfter still paces the call.
+    const bare = errorForResponse(425, 'still waiting', {
+      retryAfter: 66,
+      code: 'lock-not-granted',
+      details: { retryAt: 'soon' },
+    }) as TooEarlyError;
+    expect(bare.retryAt).toBeUndefined();
+    expect(bare.lockHandoffs).toBeUndefined();
+    expect(bare.retryAfter).toBe(66);
   });
 
   it('maps 429 to ThrottleError carrying retryAfter', () => {
@@ -369,6 +405,62 @@ describe('instrumentedFetch response deadline', () => {
     expect(await response.text()).toBe('page');
   });
 
+  // Nothing guarantees the abort reaches the request: it travels through the
+  // composed signal, the Request's own controller and whatever wraps `fetch`
+  // in the host. The deadline has to end the wait on its own.
+  it('fails a request whose fetch ignores the abort', async () => {
+    await trace('response deadline test setup', async () => {});
+    vi.useFakeTimers();
+    let sentSignal: AbortSignal | undefined;
+    let answer: ((response: Response) => void) | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      sentSignal = init?.signal ?? undefined;
+      return new Promise<Response>((resolve) => {
+        answer = resolve;
+      });
+    });
+
+    const outcomes: unknown[] = [];
+    const pending = instrumentedFetch({
+      method: 'GET',
+      url: 'https://workflow.example/events',
+      headers: new Headers(),
+      peerService: 'workflow-server',
+      dispatcher: {},
+      timeoutMs: null,
+      responseTimeoutMs: 1_000,
+      transportErrorCode: 'STREAM_ERROR',
+      onTransportOutcome: (error) => outcomes.push(error),
+    }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const rejection = await pending;
+    expect(StreamError.is(rejection)).toBe(true);
+    expect((rejection as Error).cause).toMatchObject({
+      name: 'TimeoutError',
+      code: RESPONSE_DEADLINE_CODE,
+    });
+    expect(sentSignal?.aborted).toBe(true);
+    expect(outcomes).toEqual([
+      expect.objectContaining({ code: RESPONSE_DEADLINE_CODE }),
+    ]);
+
+    // The request outlived its abort, which is worth a line in the logs.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await vi.advanceTimersByTimeAsync(ABANDONED_REQUEST_CHECK_MS);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toContain(
+      'the abort did not end the request'
+    );
+
+    // A response that arrives after the wait ended is released, not leaked.
+    const cancel = vi.fn(async () => undefined);
+    const late = new Response(new ReadableStream({ cancel }));
+    answer?.(late);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
   it('maps an expired deadline to the timeout world error by default', async () => {
     await trace('response deadline test setup', async () => {});
     vi.useFakeTimers();
@@ -397,6 +489,10 @@ describe('instrumentedFetch response deadline', () => {
       code: 'TIMEOUT',
       cause: { code: RESPONSE_DEADLINE_CODE },
     });
+    // The abort ended the request, so there is nothing to report.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await vi.advanceTimersByTimeAsync(ABANDONED_REQUEST_CHECK_MS);
+    expect(warn).not.toHaveBeenCalled();
   });
 });
 

@@ -1,17 +1,19 @@
 import { constants, type Dirent } from 'node:fs';
+import { access, mkdir, readdir, realpath, rm, stat } from 'node:fs/promises';
 import {
-  access,
-  mkdir,
-  readdir,
-  readFile,
-  realpath,
-  rm,
-  stat,
-} from 'node:fs/promises';
-import { extname, isAbsolute, join, relative, resolve } from 'node:path';
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from 'node:path';
 import {
+  ASSET_EXTENSIONS,
   assertFlowBundleIsSandboxSafe,
   type NextConfig as BuilderNextConfig,
+  FLOW_ASSETS_DIR,
+  removeGeneratedDir,
   type WorkflowManifest,
 } from '@workflow/builders';
 import type { NextConfig as ProjectNextConfig } from 'next';
@@ -167,7 +169,9 @@ export async function getNextBuilderEager(
       // keep answering at its old URL with a frozen workflow list.
       await this.removeStaleGeneratedDirs({
         roots: [outputDir, publicDir],
-        keep: [workflowGeneratedDir, publicManifestDir],
+        keep: this.shouldExposePublicManifest
+          ? [workflowGeneratedDir, publicManifestDir]
+          : [workflowGeneratedDir],
       });
 
       // Ensure output directories exist
@@ -276,6 +280,7 @@ export async function getNextBuilderEager(
           '.cts',
           '.cjs',
           '.mjs',
+          ...ASSET_EXTENSIONS,
         ]);
         const normalizedGeneratedDir = workflowGeneratedDir.replace(/\\/g, '/');
         const normalizedDistDir = normalizePath(this.config.distDir);
@@ -872,11 +877,7 @@ export async function getNextBuilderEager(
       await Promise.all(
         candidates
           .filter((dir) => !kept.has(dir))
-          .map(async (dir) => {
-            if (await this.isGeneratedDir(dir)) {
-              await rm(dir, { recursive: true, force: true });
-            }
-          })
+          .map((dir) => removeGeneratedDir(dir))
       );
     }
 
@@ -916,15 +917,6 @@ export async function getNextBuilderEager(
       return found;
     }
 
-    private async isGeneratedDir(dir: string): Promise<boolean> {
-      try {
-        const marker = await readFile(join(dir, '.gitignore'), 'utf-8');
-        return marker.trim() === '*';
-      } catch {
-        return false;
-      }
-    }
-
     /**
      * Writes the Vercel function config for the flow route. It lives one level
      * above the route directory (`../config.json` relative to
@@ -952,6 +944,25 @@ export async function getNextBuilderEager(
         join(workflowGeneratedDir, 'config.json'),
         JSON.stringify(generatedConfig, null, 2)
       );
+    }
+
+    /**
+     * The flow route is re-bundled by Next.js into `.next/server`, where
+     * `import.meta.url` does not point at the generated route, so the files
+     * next to it are read relative to the project directory instead: the
+     * working directory under `next start`, on Vercel, and in `standalone`
+     * output. `withWorkflow` adds them to the flow function's file traces.
+     * The path is resolved per call, so Turbopack doesn't trace the
+     * directory as a dependency of the route.
+     */
+    protected override getFlowAssetLoaderCode(
+      flowOutfile: string
+    ): string | undefined {
+      const assetsDir = relative(
+        this.config.workingDir,
+        join(dirname(flowOutfile), FLOW_ASSETS_DIR)
+      ).replaceAll('\\', '/');
+      return `(name) => Promise.all([import('node:fs/promises'), import('node:path')]).then(([fs, path]) => fs.readFile(path.join(/* turbopackIgnore: true */ process.cwd(), ${JSON.stringify(assetsDir)}, name)))`;
     }
 
     /**

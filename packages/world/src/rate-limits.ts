@@ -31,6 +31,9 @@
  * World's backend makes the same decision.
  */
 
+import { describeRefusedValue } from './refused-value.js';
+import { hasLoneSurrogate } from './well-formed.js';
+
 /** The longest key a call may use, in UTF-8 bytes. */
 export const MAX_RATE_KEY_BYTES = 512;
 
@@ -196,6 +199,11 @@ export function validateRateLimitCall(call: RateLimitCall): void {
   if (typeof call.key !== 'string' || call.key.length === 0) {
     throw new RangeError('rate limit key must be a non-empty string');
   }
+  if (hasLoneSurrogate(call.key)) {
+    throw new RangeError(
+      'rate limit key must be well-formed UTF-16 (it contains a lone surrogate)'
+    );
+  }
   const keyBytes = new TextEncoder().encode(call.key).byteLength;
   if (keyBytes > MAX_RATE_KEY_BYTES) {
     throw new RangeError(
@@ -204,12 +212,12 @@ export function validateRateLimitCall(call: RateLimitCall): void {
   }
   if (!Number.isSafeInteger(call.limit) || call.limit < 1) {
     throw new RangeError(
-      `rate limit must be a positive integer, got ${call.limit}`
+      `rate limit must be a positive integer, got ${describeRefusedValue(call.limit)}`
     );
   }
   if (!Number.isSafeInteger(call.periodMs) || call.periodMs < 1) {
     throw new RangeError(
-      `rate limit period must be a positive whole number of milliseconds, got ${call.periodMs}`
+      `rate limit period must be a positive whole number of milliseconds, got ${describeRefusedValue(call.periodMs)}`
     );
   }
   if (call.periodMs > MAX_RATE_PERIOD_MS) {
@@ -222,7 +230,7 @@ export function validateRateLimitCall(call: RateLimitCall): void {
     (!Number.isSafeInteger(call.burst) || call.burst < 1)
   ) {
     throw new RangeError(
-      `rate limit burst must be a whole number of at least 1, got ${call.burst}`
+      `rate limit burst must be a whole number of at least 1, got ${describeRefusedValue(call.burst)}`
     );
   }
   // A burst saves up `(burst - 1) * period / limit` of the key's time: at

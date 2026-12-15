@@ -340,7 +340,8 @@ export type SegmentStatus =
   | 'retrying'
   | 'succeeded'
   | 'waiting'
-  | 'sleeping';
+  | 'sleeping'
+  | 'expired';
 
 export interface Segment {
   startFraction: number;
@@ -516,6 +517,71 @@ function computeRateSegmentsFromSpan(
   ];
 }
 
+/**
+ * A lock call's bar: a lead-in for the wait in the key's queue (like a step's
+ * queue time), then the hold. The hold is striped while the run still holds
+ * the slot, and turns amber from the lease expiry when the run released the
+ * slot only after its lease had run out. A failed call is red throughout.
+ */
+function computeLockSegmentsFromSpan(
+  startMs: number,
+  duration: number,
+  attributes: Record<string, unknown>
+): Segment[] {
+  if (duration <= 0) return [];
+  const lock = attributes?.data as
+    | {
+        status?: string;
+        acquiredAt?: Date | string;
+        leaseExpiresAt?: Date | string;
+        leaseExpired?: boolean;
+      }
+    | undefined;
+  if (lock?.status === 'failed') {
+    return [{ startFraction: 0, endFraction: 1, status: 'failed' }];
+  }
+  const toFraction = (value: Date | string | undefined) => {
+    if (value === undefined) return undefined;
+    const ms = new Date(value).getTime();
+    return Number.isNaN(ms) ? undefined : timeToFraction(ms, startMs, duration);
+  };
+
+  const heldFrac = toFraction(lock?.acquiredAt);
+  if (heldFrac === undefined) {
+    return [{ startFraction: 0, endFraction: 1, status: 'queued' }];
+  }
+
+  const holdStart = Math.min(heldFrac, 0.999);
+  const segments: Segment[] = [];
+  if (holdStart > 0.001) {
+    segments.push({
+      startFraction: 0,
+      endFraction: holdStart,
+      status: 'queued',
+    });
+  }
+
+  const expiredFrac =
+    lock?.status === 'released' && lock.leaseExpired
+      ? toFraction(lock.leaseExpiresAt)
+      : undefined;
+  const heldEnd =
+    expiredFrac !== undefined && expiredFrac > holdStart ? expiredFrac : 1;
+  segments.push({
+    startFraction: holdStart,
+    endFraction: heldEnd,
+    status: lock?.status === 'held' ? 'running' : 'succeeded',
+  });
+  if (heldEnd < 0.999) {
+    segments.push({
+      startFraction: heldEnd,
+      endFraction: 1,
+      status: 'expired',
+    });
+  }
+  return segments;
+}
+
 function runSegmentStatus(runStatus: string | undefined): SegmentStatus {
   if (runStatus === 'failed') return 'failed';
   if (runStatus === 'cancelled') return 'cancelled';
@@ -638,6 +704,8 @@ export function computeSpanSegments(span: Span): Segment[] {
         span.events,
         span.attributes
       );
+    case 'lock':
+      return computeLockSegmentsFromSpan(startMs, duration, span.attributes);
     case 'run':
       return computeRunSegmentsFromSpan(
         startMs,

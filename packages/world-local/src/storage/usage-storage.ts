@@ -1,5 +1,5 @@
 /**
- * Per-run usage (`world.experimental_usage`), counted from the run's rows
+ * Per-run usage (`world.analytics.usage`), counted from the run's rows
  * with aggregate queries. Nothing here decodes an event.
  *
  * Data written counts what Vercel's Data Written counts: the bytes of each

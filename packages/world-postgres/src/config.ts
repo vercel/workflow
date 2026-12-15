@@ -96,6 +96,16 @@ type PostgresWorldSettings = {
    */
   applicationManagedShutdown?: boolean;
   /**
+   * Milliseconds `close()` (and Graphile Worker's own signal handler) lets
+   * running deliveries finish before it aborts them. An aborted delivery is
+   * failed for a retry and its step runs again on another process. Set it a
+   * little below the time the platform gives a stopping process, such as a
+   * Kubernetes pod's `terminationGracePeriodSeconds`, less what the
+   * application needs to shut down around `close()`. Defaults to
+   * WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS, then 5000.
+   */
+  shutdownGraceMs?: number;
+  /**
    * Days after a run finishes until its user data (inputs, outputs, errors,
    * event payloads, hook metadata, stream chunks and VM snapshots) is
    * deleted, the way `start({ retention: 0 })` deletes it at finish: the
