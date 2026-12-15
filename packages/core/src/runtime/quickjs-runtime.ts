@@ -85,11 +85,12 @@ import {
   getReplayTimeoutMs,
   isQuickJSBaselineSnapshotEnabled,
 } from './constants.js';
+import { QuickJSAssetError } from './quickjs-asset-error.js';
 import {
   quickjsExtensions,
   quickjsWasiVersion,
-  quickjsWasm,
 } from './quickjs-assets.generated.js';
+import { readQuickJSAssets } from './quickjs-assets.js';
 import { getPrecompiledQuickJSModules } from './quickjs-precompiled.js';
 import {
   adoptSerdeRoot,
@@ -339,6 +340,8 @@ export interface QuickJSRuntimeResult {
 }
 
 export interface QuickJSRuntimeOptions {
+  /** Deployment-specific loader for the engine and its extensions. */
+  loadAsset?: WorkflowAssetLoader;
   /** The compiled workflow bundle code (workflow mode output from SWC) */
   workflowCode: string;
   /** The workflow ID (e.g. "workflow//./workflows/1_simple//simple") */
@@ -2109,7 +2112,35 @@ const quickjsAssets = globalSingleton(
   })
 );
 
-function getCompiledAssets() {
+/** Test-only: simulate a cold worker on the next delivery. */
+export function __clearCompiledQuickJSAssetsForTests(): void {
+  quickjsAssets.promise = undefined;
+}
+
+async function loadEngineFiles(loadAsset?: WorkflowAssetLoader) {
+  if (!loadAsset) return readQuickJSAssets();
+  try {
+    return await readQuickJSAssets(loadAsset);
+  } catch (routeError) {
+    // Self-hosted deployments may still have the runtime's own dependency.
+    // Verify the entire set against the same digests, never mix sources.
+    try {
+      const files = await readQuickJSAssets();
+      runtimeLogger.warn(
+        'QuickJS route assets unavailable; using verified files from installed quickjs-wasi',
+        { routeError }
+      );
+      return files;
+    } catch (installedError) {
+      throw new AggregateError(
+        [routeError, installedError],
+        `Could not load QuickJS from the flow route (${String(routeError)}) or installed quickjs-wasi (${String(installedError)})`
+      );
+    }
+  }
+}
+
+function getCompiledAssets(loadAsset?: WorkflowAssetLoader) {
   if (!quickjsAssets.promise) {
     const precompiled = getPrecompiledQuickJSModules();
     if (precompiled) {
@@ -2130,10 +2161,11 @@ function getCompiledAssets() {
       return quickjsAssets.promise;
     }
     quickjsAssets.promise = (async () => {
+      const binaries = await loadEngineFiles(loadAsset);
       const [wasm, ...extensionModules] = await Promise.all([
-        WebAssemblyGlobal.compile(quickjsWasm),
+        WebAssemblyGlobal.compile(binaries['quickjs.wasm']),
         ...quickjsExtensions.map((ext) =>
-          WebAssemblyGlobal.compile(ext.wasm as Uint8Array)
+          WebAssemblyGlobal.compile(binaries[`${ext.name}.so`])
         ),
       ]);
       return {
@@ -2143,11 +2175,11 @@ function getCompiledAssets() {
           wasm: extensionModules[i] as ExtensionDescriptor['wasm'],
         })),
       };
-    })();
-    // On failure, clear the cache so a later invocation can retry rather
-    // than being stuck with a rejected promise forever.
-    quickjsAssets.promise.catch(() => {
+    })().catch((error) => {
+      // Only host-side file loading and compilation are retryable here.
+      // A VM failure while evaluating a workflow still belongs to the run.
       quickjsAssets.promise = undefined;
+      throw new QuickJSAssetError(error);
     });
   }
   return quickjsAssets.promise;
@@ -2522,9 +2554,10 @@ export async function createPrebuiltQuickJSBaseline(
  */
 export async function getQuickJSBaselineDictionary(
   workflowCode: string,
-  workflowId: string
+  workflowId: string,
+  loadAsset?: WorkflowAssetLoader
 ): Promise<{ bytes: Uint8Array; digest: string } | undefined> {
-  const entry = await getBaselineEntry(workflowCode, workflowId);
+  const entry = await getBaselineEntry(workflowCode, workflowId, loadAsset);
   if (entry.state !== 'ready') return undefined;
   if (!entry.dictionary) {
     const bytes = QuickJS.serializeSnapshot(entry.snapshot);
@@ -2575,13 +2608,14 @@ export async function __peekBaselineEntryForTests(
  */
 async function prepareBaselineSnapshot(
   workflowCode: string,
-  workflowId: string
+  workflowId: string,
+  loadAsset?: WorkflowAssetLoader
 ): Promise<BaselineEntry> {
   const hydrateStart = Date.now();
   let clockReads = 0;
   let timezoneReads = 0;
   const budget: InterruptBudget = { start: Date.now() };
-  const assets = await getCompiledAssets();
+  const assets = await getCompiledAssets(loadAsset);
   const vm = await QuickJS.create({
     wasm: assets.wasm as never,
     memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
@@ -2710,7 +2744,8 @@ async function prepareBaselineSnapshot(
  */
 function getBaselineEntry(
   workflowCode: string,
-  workflowId: string
+  workflowId: string,
+  loadAsset?: WorkflowAssetLoader
 ): Promise<BaselineEntry> {
   let entry = baselines.byKey.get(workflowCode);
   if (!entry) {
@@ -2733,7 +2768,7 @@ function getBaselineEntry(
           }
         }
       }
-      return prepareBaselineSnapshot(workflowCode, workflowId);
+      return prepareBaselineSnapshot(workflowCode, workflowId, loadAsset);
     })().then((baseline) => {
       runtimeLogger.info('QuickJS baseline source', {
         source:
@@ -3244,7 +3279,7 @@ export async function startQuickJSWorkflow(
       advanceClock(restoredMeta.clockMs);
     }
     const wasmStart = performance.now();
-    await getCompiledAssets();
+    await getCompiledAssets(options.loadAsset);
     const wasmCompileMs = Math.round(performance.now() - wasmStart);
     const vmBootStart = performance.now();
     const vm = await restoreWorkflowVM(
@@ -3380,7 +3415,7 @@ export async function startQuickJSWorkflow(
   // (module-scope nondeterminism, eval failure) take the fresh path with
   // identical semantics.
   const wasmStart = performance.now();
-  await getCompiledAssets();
+  await getCompiledAssets(options.loadAsset);
   const wasmCompileMs = Math.round(performance.now() - wasmStart);
 
   let baselineSnapshot: Snapshot | undefined;

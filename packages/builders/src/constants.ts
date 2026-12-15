@@ -49,7 +49,7 @@ export function createWorkflowQueueTrigger(options?: { namespace?: string }) {
 
 /**
  * Directory, next to the generated flow route, holding the files the builder
- * ships with it (the QuickJS engine's prebuilt baseline heap). Integrations
+ * ships with it (the QuickJS engine and optional baseline heap). Integrations
  * whose framework re-bundles the route copy it into their output and point
  * the route's asset loader at the copy.
  */

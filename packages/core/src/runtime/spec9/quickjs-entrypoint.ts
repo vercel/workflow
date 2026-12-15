@@ -97,6 +97,7 @@ import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
 import { worldRunsLockTicks } from '../lock-tick.js';
 import { isLockRefusal } from '../lock-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
+import { QuickJSAssetError } from '../quickjs-asset-error.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
   type EventCreator,
@@ -481,7 +482,11 @@ export async function resolveBaselineDictionary(
   registerPrebuiltQuickJSBaseline(quickjsBaseline, loadAsset);
   if (!isQuickJSBaselineSnapshotEnabled()) return undefined;
   const workflowCodeForVM = stripInlineSourceMap(workflowCode);
-  return getQuickJSBaselineDictionary(workflowCodeForVM, workflowName);
+  return getQuickJSBaselineDictionary(
+    workflowCodeForVM,
+    workflowName,
+    loadAsset
+  );
 }
 
 /**
@@ -1174,7 +1179,11 @@ async function runQuickJSDelivery(
               encryptionKey,
               getDictionary: async () =>
                 isQuickJSBaselineSnapshotEnabled()
-                  ? getQuickJSBaselineDictionary(workflowCodeForVM, workflowId)
+                  ? getQuickJSBaselineDictionary(
+                      workflowCodeForVM,
+                      workflowId,
+                      params.loadAsset
+                    )
                   : undefined,
             }),
             metadata: loaded.metadata,
@@ -2018,6 +2027,7 @@ async function runQuickJSDelivery(
 
   try {
     session = await startQuickJSWorkflow({
+      loadAsset: params.loadAsset,
       // Pass the STRIPPED bundle to the VM so the inline source map
       // doesn't end up in the QuickJS heap. The original (unstripped)
       // `workflowCode` is still kept in this host-side scope and is used
@@ -2034,7 +2044,7 @@ async function runQuickJSDelivery(
     });
     vmRestoreAndReplayMs = tick() - vmRestoreStart;
   } catch (err) {
-    if (!existingSnapshot) throw err;
+    if (!existingSnapshot || QuickJSAssetError.is(err)) throw err;
     // Snapshot restore failed (corrupt bytes, incompatible quickjs-wasi
     // build across a redeploy without version-skew protection, ...).
     // Fall back to a fresh boot + full event replay — always correct,
@@ -2065,6 +2075,7 @@ async function runQuickJSDelivery(
     events = read.events;
     logView.resetForFullReplay(events, read.cursor, read.covered);
     session = await startQuickJSWorkflow({
+      loadAsset: params.loadAsset,
       workflowCode: workflowCodeForVM,
       workflowId,
       workflowRun,
@@ -5719,7 +5730,8 @@ async function runQuickJSDelivery(
           isSnapshotDictionaryCompressionAvailable()
             ? await getQuickJSBaselineDictionary(
                 workflowCodeForVM,
-                workflowId
+                workflowId,
+                params.loadAsset
               ).catch(warnDictionaryFailure)
             : undefined;
         if (dictionary) metadata.baselineDigest = dictionary.digest;

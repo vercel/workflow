@@ -8,6 +8,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { readQuickJSAssets } from '@workflow/core/runtime/quickjs-assets';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BaseBuilder, type DiscoveredEntries } from './base-builder.js';
 import { FLOW_ASSETS_DIR } from './constants.js';
@@ -109,7 +110,31 @@ describe('prebuilt QuickJS baseline', () => {
     vi.stubEnv('WORKFLOW_QUICKJS_PREBUILT_BASELINE', override);
     const { route, assetPath } = await buildRoute();
     expect(route).not.toContain('workflowQuickJSBaseline');
-    expect(route).not.toContain('workflowLoadAsset');
+    expect(route).toContain('loadAsset: workflowLoadAsset');
+    expect(existsSync(assetPath)).toBe(false);
+  });
+
+  it('ships the engine for per-run QuickJS without embedding it in Node routes', async () => {
+    const { route, routePath, assetPath } = await buildRoute();
+    const probe = join(dirname(routePath), 'probe.mjs');
+    writeFileSync(
+      probe,
+      `export default ${constant(route, 'workflowLoadAsset')};\n`
+    );
+    const { default: loadAsset } = await import(pathToFileURL(probe).href);
+    const binaries = await readQuickJSAssets(loadAsset);
+    expect(Object.keys(binaries).sort()).toEqual([
+      'encoding.so',
+      'headers.so',
+      'quickjs.wasm',
+      'structured-clone.so',
+      'url.so',
+    ]);
+    for (const bytes of Object.values(binaries)) {
+      expect(route).not.toContain(
+        Buffer.from(bytes).toString('base64').slice(0, 128)
+      );
+    }
     expect(existsSync(assetPath)).toBe(false);
   });
 
@@ -151,6 +176,8 @@ describe('prebuilt QuickJS baseline', () => {
     vi.stubEnv('WORKFLOW_QUICKJS_PREBUILT_BASELINE', '1');
     const { route, assetPath } = await buildRoute(undefined, { watch: true });
     expect(route).not.toContain('quickjsBaseline');
+    expect(route).not.toContain('loadAsset');
+    expect(existsSync(dirname(assetPath))).toBe(false);
     expect(existsSync(assetPath)).toBe(false);
   });
 
@@ -163,7 +190,7 @@ describe('prebuilt QuickJS baseline', () => {
       constant(route, 'workflowQuickJSBaseline') ?? 'null'
     );
     expect(header.ineligible).toMatch(/clock read/);
-    expect(route).not.toContain('loadAsset');
+    expect(route).toContain('loadAsset: workflowLoadAsset');
     expect(existsSync(assetPath)).toBe(false);
   });
 

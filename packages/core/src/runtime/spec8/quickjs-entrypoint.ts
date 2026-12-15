@@ -57,6 +57,7 @@ import {
   stepDispatchIdempotencyKey,
 } from '../helpers.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import { QuickJSAssetError } from '../quickjs-asset-error.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
   type EventCreator,
@@ -522,7 +523,11 @@ export async function runWorkflowWithQuickJS(params: {
               encryptionKey,
               getDictionary: async () =>
                 isQuickJSBaselineSnapshotEnabled()
-                  ? getQuickJSBaselineDictionary(workflowCodeForVM, workflowId)
+                  ? getQuickJSBaselineDictionary(
+                      workflowCodeForVM,
+                      workflowId,
+                      params.loadAsset
+                    )
                   : undefined,
             }),
             metadata: loaded.metadata,
@@ -785,6 +790,7 @@ export async function runWorkflowWithQuickJS(params: {
   const vmRestoreStart = tick();
   try {
     session = await startQuickJSWorkflow({
+      loadAsset: params.loadAsset,
       // Pass the STRIPPED bundle to the VM so the inline source map
       // doesn't end up in the QuickJS heap. The original (unstripped)
       // `workflowCode` is still kept in this host-side scope and is used
@@ -801,7 +807,7 @@ export async function runWorkflowWithQuickJS(params: {
     });
     vmRestoreAndReplayMs = tick() - vmRestoreStart;
   } catch (err) {
-    if (!existingSnapshot) throw err;
+    if (!existingSnapshot || QuickJSAssetError.is(err)) throw err;
     // Snapshot restore failed (corrupt bytes, incompatible quickjs-wasi
     // build across a redeploy without version-skew protection, ...).
     // Fall back to a fresh boot + full event replay — always correct,
@@ -827,6 +833,7 @@ export async function runWorkflowWithQuickJS(params: {
     if (read.covered) logView.setPosition(read.cursor, events.length);
     else logView.advanceCursor(read.cursor);
     session = await startQuickJSWorkflow({
+      loadAsset: params.loadAsset,
       workflowCode: workflowCodeForVM,
       workflowId,
       workflowRun,
@@ -1765,7 +1772,8 @@ export async function runWorkflowWithQuickJS(params: {
           isSnapshotDictionaryCompressionAvailable()
             ? await getQuickJSBaselineDictionary(
                 workflowCodeForVM,
-                workflowId
+                workflowId,
+                params.loadAsset
               ).catch(warnDictionaryFailure)
             : undefined;
         if (dictionary) metadata.baselineDigest = dictionary.digest;

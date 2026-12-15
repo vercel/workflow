@@ -93,6 +93,10 @@ Lazy inline step start, batched step claims, optimistic inline start outside tur
 
 The public documentation describes spec 9 runs as the default, and marks what differs for spec 8 runs with a note. This section collects what differs for a spec 9 run in more depth. [Runtime tuning](https://workflow-sdk.dev/docs/configuration/runtime-tuning#orchestrator) lists the orchestrator settings briefly.
 
+### QuickJS engine startup
+
+Both orchestrators treat a failure to load or compile the QuickJS engine as a host failure. If the route files cannot be verified, the runtime tries the installed `quickjs-wasi` package against the same digests. An unrecovered failure rejects the delivery for queue redelivery under the normal delivery cap. It does not invalidate a stored snapshot or record a workflow failure. Errors evaluating the workflow itself still follow the run failure path.
+
 ### Runtime settings
 
 Settings that apply to every run, read differently on spec 9 runs:
@@ -2292,4 +2296,3 @@ Verified on an earlier build that signalled the handoff with a `handoff: true` r
 - **Deadline handoff.** A run of 100-second inline steps reached the 5-minute inline deadline (`elapsedMs: 300421`) and handed off. The same message was redelivered 1.2 seconds later with `deliveryCount: 2` and `attempt: 1`: the handoff counts as a delivery but not as an attempt.
 - **Stream-flush handoffs.** All 28 stream-flush handoffs on the e2e deployments were redelivered once, on the same message, about 2 seconds after the first invocation started.
 - **Queue outcome.** The queue's answer to a handoff was not logged at the time; a redelivery within about a second implies `accepted`. world-vercel logs the outcome (see [Handoff outcomes rely on a `@vercel/queue` internal](#handoff-outcomes-rely-on-a-vercelqueue-internal)).
-

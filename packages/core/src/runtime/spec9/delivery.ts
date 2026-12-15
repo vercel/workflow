@@ -143,6 +143,7 @@ import {
 import { armLockTick, worldRunsLockTicks } from '../lock-tick.js';
 import { isLockRefusal, publishLockHandoffWakes } from '../lock-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
+import { QuickJSAssetError } from '../quickjs-asset-error.js';
 import {
   forgetRunAtSnapshotThreshold,
   tick,
@@ -3121,6 +3122,7 @@ async function runDelivery(
         if (
           OrchestratorSupersededError.is(err) ||
           turboStartFailure ||
+          QuickJSAssetError.is(err) ||
           isRetryableWorldError(err) ||
           isQueueSendFailure(err) ||
           // Run-ahead stopped the pass: the delivery restarts in place.
