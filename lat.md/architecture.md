@@ -57,6 +57,10 @@ Design notes live as markdown next to the code they describe, not in the docs si
 
 [[packages/core/src/runtime/quickjs-runtime.ts#dumpPendingOps]] reads projected metadata separately from raw values. Suspension and terminal drain share the serialized byte cache so a getter cannot change an already captured input.
 
+## Workflow abort signals
+
+Both engines expose an `AbortSignal` function that rejects direct construction but recognizes controller and static factory signals via their shared prototype. [[packages/core/src/runtime/abort-signal.runtime.test.ts]] checks this contract across engines.
+
 ## File structure conventions
 
 **These are only relevant when writing code using the Workflow SDK**

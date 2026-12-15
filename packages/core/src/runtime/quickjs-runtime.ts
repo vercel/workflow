@@ -1513,7 +1513,11 @@ globalThis.AbortController.prototype.abort = function(reason) {
   }
 };
 
-globalThis.AbortSignal = {
+globalThis.AbortSignal = function AbortSignal() {
+  throw new TypeError("Illegal constructor");
+};
+globalThis.AbortSignal.prototype = WorkflowAbortSignal.prototype;
+Object.assign(globalThis.AbortSignal, {
   abort: function(reason) {
     var s = new WorkflowAbortSignal("", "");
     s._setAborted(reason !== undefined ? reason : __makeAbortError());
@@ -1557,7 +1561,7 @@ globalThis.AbortSignal = {
         "See: /docs/errors/abort-signal-timeout-in-workflow"
     );
   },
-};
+});
 
 // WORKFLOW_GET_STREAM_ID — generates a stream ID for a workflow run.
 // Replicates getWorkflowRunStreamId() from util.ts inside the QuickJS VM.

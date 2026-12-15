@@ -68,6 +68,7 @@ import { getCachedWorkflowScript } from './vm/script-cache.js';
 import {
   createAbortSignalStatics,
   createCreateAbortController,
+  WorkflowAbortSignal,
 } from './workflow/abort-controller.js';
 import { createSetAttributes } from './workflow/attribute-dispatcher.js';
 import type { WorkflowMetadata } from './workflow/get-workflow-metadata.js';
@@ -852,12 +853,14 @@ async function createWorkflowSessionInner(
   // and signal.aborted is updated when the hook event is processed during replay.
   (vmGlobalThis as any).AbortController =
     createCreateAbortController(workflowContext);
-  const abortSignalStatics = createAbortSignalStatics();
-  (vmGlobalThis as any).AbortSignal = {
-    abort: abortSignalStatics.abort,
-    any: abortSignalStatics.any,
-    timeout: abortSignalStatics.timeout,
+  const AbortSignal = function AbortSignal() {
+    throw new vmGlobalThis.TypeError('Illegal constructor');
   };
+  AbortSignal.prototype = WorkflowAbortSignal.prototype;
+  (vmGlobalThis as any).AbortSignal = Object.assign(
+    AbortSignal,
+    createAbortSignalStatics()
+  );
 
   // `Request` and `Response` are special built-in classes that invoke steps
   // for the `json()`, `text()` and `arrayBuffer()` instance methods
