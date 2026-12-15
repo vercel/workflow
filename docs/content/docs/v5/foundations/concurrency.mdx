@@ -333,7 +333,7 @@ A key names one thing whose concurrency you limit. Calls with the same key share
 - **One key per upstream**: Use a fixed key, such as `"warehouse"`, for a limit that covers your whole account with the upstream.
 - **Keep keys free of personal data**: Keys are stored as-is in the run's event log.
 
-A key is 1 character to 512 bytes (UTF-8).
+A key is 1 character to 512 bytes (UTF-8). Keys that start with `$` are reserved for Workflow SDK libraries, and `experimental_lock()` throws for one.
 
 ## Use one concurrency per key
 
