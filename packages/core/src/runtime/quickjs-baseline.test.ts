@@ -108,10 +108,14 @@ describe('QuickJS baseline heap', () => {
       assert(asset);
       registerPrebuiltQuickJSBaseline(header, async () => asset);
     }
-    const dictionary = await getQuickJSBaselineDictionary(workflowCode, 'w');
+    expect(await run()).toBe(2005);
     const entry = await __peekBaselineEntryForTests(workflowCode);
-    assert(dictionary && entry?.state === 'ready');
-    expect(entry.snapshot.memory.buffer).toBe(dictionary.bytes.buffer);
+    assert(entry?.state === 'ready');
+    const memory = entry.snapshot.memory;
+    const dictionary = await getQuickJSBaselineDictionary(workflowCode, 'w');
+    assert(dictionary);
+    expect(dictionary.bytes.buffer).toBe(memory.buffer);
+    expect(dictionary.bytes).toBe(entry.bytes);
     const before = new Uint8Array(dictionary.bytes);
     expect(await run()).toBe(2005);
     expect(Buffer.compare(dictionary.bytes, before)).toBe(0);
@@ -174,12 +178,11 @@ describe('QuickJS baseline heap', () => {
       registerPrebuiltQuickJSBaseline(header, loadAsset);
       expect(await run()).toBe(2005);
       expect(reads).toEqual([QUICKJS_BASELINE_ASSET]);
-      // A hydrated entry computes its dictionary lazily; a prebuilt one
-      // arrives with it.
+      // Only the digest is lazy on a hydrated entry.
       const entry = await __peekBaselineEntryForTests(workflowCode);
       expect(entry).toMatchObject({
         state: 'ready',
-        dictionary: { digest: header.digest },
+        digest: header.digest,
       });
     });
 
@@ -208,7 +211,7 @@ describe('QuickJS baseline heap', () => {
       expect(read.length > 0).toBe(reads);
       const entry = await __peekBaselineEntryForTests(workflowCode);
       expect(entry?.state).toBe('ready');
-      expect(entry && 'dictionary' in entry && entry.dictionary).toBeFalsy();
+      expect(entry && 'digest' in entry && entry.digest).toBeFalsy();
     });
 
     it.each([
@@ -227,7 +230,7 @@ describe('QuickJS baseline heap', () => {
       expect(await run()).toBe(2005);
       const entry = await __peekBaselineEntryForTests(workflowCode);
       expect(entry?.state).toBe('ready');
-      expect(entry && 'dictionary' in entry && entry.dictionary).toBeFalsy();
+      expect(entry && 'digest' in entry && entry.digest).toBeFalsy();
     });
 
     it('records an ineligible bundle so instances skip the hydrate', async () => {
@@ -264,7 +267,7 @@ describe('QuickJS baseline heap', () => {
       expect(await run(other)).toBe(2005);
       expect(reads).toEqual([]);
       const entry = await __peekBaselineEntryForTests(other);
-      expect(entry && 'dictionary' in entry && entry.dictionary).toBeFalsy();
+      expect(entry && 'digest' in entry && entry.digest).toBeFalsy();
     });
   });
 });
