@@ -12,7 +12,7 @@ related:
 ---
 
 <CopyPrompt
-  text="Make this Chat SDK bot durable with Workflow SDK. Install/use `workflow`. Create one exported workflow function with &quot;use workflow&quot; per chat thread. Store the Chat SDK thread ID, Workflow run ID, and any serialized conversation state in the project data store. Use `defineHook()` from `workflow` for incoming turns and call `resumeHook()` from `workflow/api` from the Chat SDK webhook or message handler. Put provider calls, database writes, and outbound platform messages in &quot;use step&quot; helper functions. Start a new run with `start(workflowFn, [initialThreadState])` when no run exists, otherwise resume the existing hook. Use `getRun(runId)` for status, cancellation, or stream reads. Verify first message, follow-up message, restart/reconnect, duplicate webhook, and failed-send retry behavior."
+  text="Make this Chat SDK bot durable with Workflow SDK. Install/use `workflow`. Create one exported workflow function with &quot;use workflow&quot; per chat thread. Key each session by its Chat SDK thread ID: use `defineHook()` from `workflow` for incoming turns, create the hook in the workflow with a token derived from the thread ID, and call `resumeHook(token, payload)` from `workflow/api` in the Chat SDK message handler. Put provider calls, database writes, and outbound platform messages in &quot;use step&quot; helper functions. When `resumeHook()` throws `HookNotFoundError`, start a new run with `start(workflowFn, [payload], { hook: { token } })`, and resume the hook instead if that throws `HookConflictError`. Verify first message, follow-up message, restart/reconnect, duplicate webhook, and failed-send retry behavior."
 />
 
 [Chat SDK](https://chat-sdk.dev/) is a unified TypeScript SDK for building bots across Slack, Microsoft Teams, Google Chat, Discord, Telegram, GitHub, Linear, and WhatsApp. A single bot can support each platform. Chat SDK handles webhook verification, event normalization, subscriptions, and cross-platform features such as cards and modals.
@@ -37,14 +37,14 @@ Chat SDK owns the edge: webhook verification, event routing, `thread.post()` / `
 ```mermaid
 flowchart TD
     A["Platform webhook"] --> B["Chat SDK event handler<br/>(onNewMention, onSubscribedMessage, …)"]
-    B -->|"no runId in thread state"| C["start(durableChatSession, …)"]
-    B -->|"runId in thread state"| D["resumeHook(runId, { message })"]
+    B -->|"session running"| D["resumeHook(threadToken, { message })"]
+    B -->|"no session (HookNotFoundError)"| C["start(durableChatSession, …, { hook: { token: threadToken } })"]
     C --> E["Workflow run (durable)<br/>one per thread; suspends between turns"]
     D --> E
     E --> F["&quot;use step&quot; helpers<br/>thread.post(), thread.subscribe(), thread.setState(), …"]
 ```
 
-- **Inbound**: Chat SDK handlers decide whether to `start(workflow, [thread, message])` or `resumeHook(runId, { message })`. The `runId` lives in Chat SDK's thread state (Redis, Postgres, or any state adapter).
+- **Inbound**: Chat SDK handlers resume the thread's session with `resumeHook(token, { message })`, where the token is derived from the thread ID, and call `start(workflow, [payload], { hook: { token } })` when no session is running. Nothing needs to store the run ID.
 - **Outbound**: the workflow calls Chat SDK APIs (`thread.post()`, `thread.subscribe()`, `thread.setState()`) from inside step functions. Never from the top level of a workflow file, since adapter packages use Node-only modules that aren't available in the workflow sandbox.
 
 ## Why Workflow + Chat SDK
@@ -81,9 +81,9 @@ const adapters = {
   slack: createSlackAdapter(),
 };
 
-export interface ThreadState {
-  runId?: string; // [!code highlight]
-}
+// Chat SDK's per-thread state. Sessions are found by thread ID, so the
+// run ID doesn't need to be stored here.
+export type ThreadState = Record<string, unknown>;
 
 export const bot = new Chat<typeof adapters, ThreadState>({
   userName: "durable-bot",
@@ -103,7 +103,7 @@ The workflow is a plain loop over a hook. It receives the serialized thread + fi
 
 ```typescript title="workflows/durable-chat-session.ts" lineNumbers
 import { Message, reviver, type Thread } from "chat";
-import { defineHook, getWorkflowMetadata } from "workflow";
+import { defineHook } from "workflow";
 import type { ThreadState } from "@/lib/bot";
 
 // Hook payload lives in its own file so the webhook side can import it without
@@ -144,13 +144,13 @@ async function handleMessage(
 export async function durableChatSession(payload: string) {
   "use workflow";
 
-  const { workflowRunId } = getWorkflowMetadata();
   const { thread, message } = JSON.parse(payload, reviver) as { // [!code highlight]
     thread: Thread<ThreadState>;
     message: Message;
   };
 
-  const hook = chatTurnHook.create({ token: workflowRunId });
+  // Binds to the start Hook the handler created for this thread
+  const hook = chatTurnHook.create({ token: `thread:${thread.id}` }); // [!code highlight]
 
   await postAssistantMessage(thread, "Session started. Reply here; send `done` to stop.");
 
@@ -178,50 +178,39 @@ export type ChatTurnPayload = {
 
 <TabContent order={3}>
 
-Handlers live outside the workflow file so adapter dependencies don't leak in. They decide whether to start a new workflow or resume an existing one, then store the `runId` in thread state:
-
-<Callout type="info">
-If the platform can deliver the same first message concurrently, use a deterministic hook token derived from the thread ID so duplicate handlers route to the active chat session hook. See [Run idempotency](/docs/foundations/idempotency#run-idempotency).
-</Callout>
+Handlers live outside the workflow file so adapter dependencies don't leak in. They resume the thread's session, or start one with a [start Hook](/docs/api-reference/workflow-api/start#prevent-duplicate-starts) on the thread's token when none is running:
 
 ```typescript title="lib/chat-session-handlers.ts" lineNumbers
 import type { Message, Thread } from "chat";
-import { getRun, resumeHook, start } from "workflow/api";
+import { resumeHook, start } from "workflow/api";
+import { HookConflictError, HookNotFoundError } from "workflow/errors";
 import { bot, type ThreadState } from "@/lib/bot";
 import { durableChatSession } from "@/workflows/durable-chat-session";
 import type { ChatTurnPayload } from "@/workflows/chat-turn-hook";
 
-async function startSession(thread: Thread<ThreadState>, message: Message) {
-  const run = await start(durableChatSession, [ // [!code highlight]
-    JSON.stringify({
-      thread: thread.toJSON(),
-      message: message.toJSON(),
-    }),
-  ]);
-  await thread.setState({ runId: run.runId });
-}
-
 async function routeTurn(thread: Thread<ThreadState>, message: Message) {
-  const state = await thread.state;
+  // Must match the token the workflow creates its hook with
+  const token = `thread:${thread.id}`; // [!code highlight]
+  const turn: ChatTurnPayload = { message: message.toJSON() };
 
-  // No run yet, or the previous run finished: start fresh.
-  if (!state?.runId || !(await getRun(state.runId).exists)) {
-    await startSession(thread, message);
+  try {
+    await resumeHook<ChatTurnPayload>(token, turn); // [!code highlight]
     return;
+  } catch (err) {
+    // No session is running for this thread: start one below.
+    if (!HookNotFoundError.is(err)) throw err;
   }
 
   try {
-    await resumeHook<ChatTurnPayload>(state.runId, { // [!code highlight]
-      message: message.toJSON(),
-    });
+    await start( // [!code highlight]
+      durableChatSession,
+      [JSON.stringify({ thread: thread.toJSON(), message: message.toJSON() })],
+      { hook: { token } } // [!code highlight]
+    );
   } catch (err) {
-    const msg = err instanceof Error ? err.message.toLowerCase() : "";
-    if (msg.includes("not found") || msg.includes("expired")) {
-      // Stale runId: start a new session rather than dropping the message.
-      await startSession(thread, message);
-      return;
-    }
-    throw err;
+    if (!HookConflictError.is(err)) throw err;
+    // Another handler started the session first: deliver the message to it.
+    await resumeHook<ChatTurnPayload>(token, turn);
   }
 }
 
@@ -262,11 +251,11 @@ export async function POST(
 
 ## How it works
 
-1. **Thread state stores the `runId`**: Chat SDK's state adapter (Redis, Postgres, or memory) holds `{ runId }` per thread. This state connects the two SDKs.
-2. **The first mention calls `start()`**: The handler serializes `thread` and `message` with `toJSON()`, passes them through `start(durableChatSession, [payload])`, and stores the returned `runId` in thread state.
-3. **Subsequent messages call `resumeHook()`**: The handler looks up the `runId`, serializes the new message, and resumes the workflow's hook. The workflow continues on the next `await hook` iteration.
+1. **The thread ID is the session key**: The hook token is derived from the thread ID, so handlers find the session without storing a run ID anywhere.
+2. **Messages call `resumeHook()` first**: The handler serializes the message and resumes the thread's hook. The workflow continues on the next `await hook` iteration.
+3. **No running session starts one**: When `resumeHook()` throws `HookNotFoundError`, the handler serializes `thread` and `message` with `toJSON()` and calls `start(durableChatSession, [payload], { hook: { token } })`. The run and its hook are created together, so a message that arrives right after is delivered even before the workflow starts executing.
 4. **The workflow posts through steps**: All Chat SDK side effects (`thread.post`, `thread.subscribe`, and `thread.setState`) happen inside `"use step"` helpers that dynamically import the bot. This keeps adapter packages outside the workflow sandbox.
-5. **The session ends in two ways**: The workflow returns normally when the user sends `done` or an approval is granted, or the workflow throws. Either way, the run completes. The next inbound message with the stale `runId` falls through to `startSession()`.
+5. **The session ends in two ways**: The workflow returns normally when the user sends `done` or an approval is granted, or the workflow throws. Either way, the run ends and releases the thread's token. The next inbound message gets `HookNotFoundError` and starts a new session.
 
 The workflow is fully durable between turns: `await hook` suspends with zero compute cost, and platform webhooks can fire from anywhere without concern for which server instance handled the previous turn.
 
@@ -293,17 +282,19 @@ Adapter packages such as `@chat-adapter/slack` and `@chat-adapter/telegram` depe
 
 `Message` and `Thread` have methods, so pass them through `.toJSON()` / `Message.fromJSON()` across the hook boundary. Define a `ChatTurnPayload` type in its own file so both the webhook handler (in the Node bundle) and the workflow (in the workflow sandbox) can share it without dragging in adapter code.
 
-### Handle stale `runId`s
+### Handle ended sessions
 
-A workflow run ends but its `runId` is still cached in thread state. The next message calls `resumeHook` on a dead run and throws `not found` / `expired`. Gate on `getRun(runId).exists` before resuming, or catch the error and fall through to `startSession`. Either way the user's message must not be dropped.
+When a session's run ends, its thread token is released and `resumeHook()` throws `HookNotFoundError`. Catch that error and start a new session, so the user's message isn't dropped.
 
-### Make first-message routing atomic
+### First-message routing is atomic
 
-Thread state is also the idempotency boundary for starting sessions. Back it with a state adapter or database operation that can atomically claim the thread before `startSession()` runs when duplicate sessions would be harmful.
+Exactly one run owns a start Hook's token. When two handlers try to start a session for the same thread at once, one `start()` creates the run and the other throws `HookConflictError`; the handler then resumes the winner's hook with its message. See [Start or route to the owner](/docs/foundations/idempotency#start-or-route-to-the-owner).
+
+`start({ hook })` needs a World that supports atomic start Hooks, and it isn't supported for [dynamic workflows](/docs/advanced/dynamic-workflows). Otherwise, create the hook with `getWorkflowMetadata().workflowRunId` as its token, store the run ID in thread state, and make claiming the thread atomic in your state adapter or database when duplicate sessions would be harmful.
 
 ### Keep the hook outside the loop
 
-One `chatTurnHook.create({ token: workflowRunId })` per workflow run, reused every iteration. Creating a new hook with the same token throws `HookConflictError`. This is the same rule as the [AI SDK](/docs/cookbook/integrations/ai-sdk) and [Sandbox](/docs/cookbook/integrations/sandbox) session patterns.
+One `chatTurnHook.create({ token })` per workflow run, reused every iteration. Creating a new hook with the same token throws `HookConflictError`. This is the same rule as the [AI SDK](/docs/cookbook/integrations/ai-sdk) and [Sandbox](/docs/cookbook/integrations/sandbox) session patterns.
 
 ### Platform timeouts are separate from workflow timeouts
 
@@ -312,9 +303,9 @@ Slack requires an HTTP 200 response within 3s. The webhook handler returns after
 ## Key APIs
 
 - [`Chat`](https://chat-sdk.dev/docs/api/chat) / [`Thread`](https://chat-sdk.dev/docs/api/thread) / [`Message`](https://chat-sdk.dev/docs/api/message): Chat SDK primitives. `toJSON()` / `fromJSON()` / `reviver` are the serialization layer.
-- [`start()`](/docs/api-reference/workflow-api/start): start a new session workflow. Store the returned `runId` in thread state.
+- [`start()`](/docs/api-reference/workflow-api/start#prevent-duplicate-starts): start a new session workflow with `hook: { token }`, so the run owns the thread's token from the start.
 - [`resumeHook()`](/docs/api-reference/workflow-api/resume-hook): forward a new platform message to the running workflow.
-- [`getRun()`](/docs/api-reference/workflow-api/get-run): `run.exists` before resuming, to detect stale `runId`s.
+- [`getRun()`](/docs/api-reference/workflow-api/get-run): inspect a session's status, cancel it, or read its streams.
 - [`defineHook()`](/docs/api-reference/workflow/define-hook): per-turn suspension point inside the workflow.
 - [`registerSingleton()`](https://chat-sdk.dev/docs/api/chat): makes the bot resolvable from inside step functions.
 - [Idempotency](/docs/foundations/idempotency): protect duplicate-sensitive first messages and side effects.

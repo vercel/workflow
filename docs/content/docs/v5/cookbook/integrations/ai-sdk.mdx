@@ -12,7 +12,7 @@ related:
 ---
 
 <CopyPrompt
-  text="Implement the durable AI SDK multi-turn pattern. Use `streamText`, `stepCountIs`, and `createUIMessageStreamResponse` from `ai`; `defineHook`, `getWritable`, and `getWorkflowMetadata` from `workflow`; and `start`/`getRun` from `workflow/api`. Put the model call in a `&quot;use step&quot;` function such as `runTurn(messages)` and pipe `result.toUIMessageStream()` to `getWritable<UIMessageChunk>()` with `{ preventClose: true }`. In the workflow, create one hook with `turnHook.create({ token: workflowRunId })`, loop over turns, and await the hook between user messages. Add an API route that starts a run on first message, stores/returns the run ID in `x-workflow-run-id`, resumes the hook for follow-up messages, reads from `run.getReadable({ startIndex })`, and handles stale run IDs by starting fresh. Wire the client transport to send `runId` with each request and verify first turn, follow-up turn, `/done`, and reconnect behavior."
+  text="Implement the durable AI SDK multi-turn pattern. Use `streamText`, `stepCountIs`, and `createUIMessageStreamResponse` from `ai`; `defineHook` and `getWritable` from `workflow`; and `start`/`getRun`/`getHookByToken` from `workflow/api`. Put the model call in a `&quot;use step&quot;` function such as `runTurn(messages)` and pipe `result.toUIMessageStream()` to `getWritable<UIMessageChunk>()` with `{ preventClose: true }`. Key the session by the chat ID: start the run with `start(supportWorkflow, [chatId, messages], { hook: { token: `support:${chatId}` } })`, and in the workflow create one hook with `turnHook.create({ token: `support:${chatId}` })` outside the turn loop, awaiting it between user messages. Add an API route that starts the run on the first message (streaming the existing run on `HookConflictError`), finds the chat's run with `getHookByToken(token)` for follow-up messages, resumes the hook with the same token, reads from `run.getReadable({ startIndex })`, returns the run ID in `x-workflow-run-id`, and starts fresh when the hook is no longer found. Wire the client transport to send the chat ID with each request and verify first turn, follow-up turn, `/done`, and reconnect behavior."
 />
 
 [AI SDK](https://ai-sdk.dev/) is Vercel's framework-agnostic TypeScript toolkit for building AI-powered apps and agents. It provides unified provider access, streaming, tool calling, structured output, and UI hooks. Workflow SDK makes the multi-turn loop durable, so the conversation state, hooks, and per-turn responses survive restarts and timeouts. In this pattern, the durability boundary is the entire turn, and individual tool calls inside a turn are **not** durable on their own (see [Pitfalls](#tools-are-not-individually-durable)).
@@ -47,7 +47,7 @@ Because the conversation is one workflow run, it stays on the deployment that st
 
 ```typescript title="workflows/support.ts" lineNumbers
 import { streamText, stepCountIs } from "ai";
-import { defineHook, getWritable, getWorkflowMetadata } from "workflow";
+import { defineHook, getWritable } from "workflow";
 import type { ModelMessage, UIMessageChunk } from "ai";
 import { z } from "zod";
 
@@ -107,12 +107,15 @@ async function runTurn(messages: ModelMessage[]) {
   return { responseMessages: response.messages };
 }
 
-export async function supportWorkflow(initialMessages: ModelMessage[]) {
+export async function supportWorkflow(
+  chatId: string,
+  initialMessages: ModelMessage[]
+) {
   "use workflow";
 
-  const { workflowRunId } = getWorkflowMetadata();
-  // Create the hook once, outside the loop: same token = HookConflictError // [!code highlight]
-  const hook = turnHook.create({ token: workflowRunId }); // [!code highlight]
+  // Binds to the start Hook the route created for this chat. Create it once, // [!code highlight]
+  // outside the loop: the same token twice = HookConflictError // [!code highlight]
+  const hook = turnHook.create({ token: `support:${chatId}` }); // [!code highlight]
   let allMessages = initialMessages;
 
   for (let turn = 0; turn < MAX_TURNS; turn++) {
@@ -133,16 +136,13 @@ export async function supportWorkflow(initialMessages: ModelMessage[]) {
 
 <TabContent order={2}>
 
-One endpoint handles first turn, follow-ups, and the `/done` exit. The client sends `runId` in the body to distinguish first vs follow-up.
-
-<Callout type="info">
-The first turn calls `start()` and then returns the `runId`. If your client or platform can retry that first request before it receives and stores the `runId`, use an atomic conversation or request key before starting the workflow. See [Run idempotency](/docs/foundations/idempotency#run-idempotency).
-</Callout>
+One endpoint handles first turn, follow-ups, and the `/done` exit. The session's hook token is derived from the chat ID the client sends, so the client never needs the run ID: the first turn starts the run with a [start Hook](/docs/api-reference/workflow-api/start#prevent-duplicate-starts) on that token, and follow-ups resume it.
 
 ```typescript title="app/api/support/route.ts" lineNumbers
-import type { UIMessage, UIMessageChunk } from "ai";
+import type { ModelMessage, UIMessage, UIMessageChunk } from "ai";
 import { convertToModelMessages, createUIMessageStreamResponse } from "ai";
-import { start, getRun } from "workflow/api";
+import { getHookByToken, getRun, start } from "workflow/api";
+import { HookConflictError, HookNotFoundError } from "workflow/errors";
 import { supportWorkflow, turnHook } from "@/workflows/support";
 
 // Pump the durable stream until this turn's `finish` chunk, then close the
@@ -183,14 +183,30 @@ function emptyTurnStream(): ReadableStream<UIMessageChunk> {
   });
 }
 
+function lastUserText(modelMessages: ModelMessage[]): string {
+  const lastUser = modelMessages.filter((m) => m.role === "user").at(-1);
+  if (typeof lastUser?.content === "string") return lastUser.content;
+  if (!Array.isArray(lastUser?.content)) return "";
+  return lastUser.content
+    .filter((p): p is { type: "text"; text: string } =>
+      "type" in p && p.type === "text"
+    )
+    .map((p) => p.text)
+    .join("");
+}
+
 export async function POST(req: Request) {
-  const { messages, runId }: { messages: UIMessage[]; runId?: string } =
+  const { chatId, messages }: { chatId: string; messages: UIMessage[] } =
     await req.json();
+  const token = `support:${chatId}`; // [!code highlight]
   const modelMessages = await convertToModelMessages(messages);
+  const isFirstTurn = messages.filter((m) => m.role === "user").length === 1;
 
   // Follow-up turn: resume hook, return stream starting AFTER the last turn // [!code highlight]
-  if (runId) {
+  if (!isFirstTurn) {
     try {
+      // The run that holds the chat's token // [!code highlight]
+      const { runId } = await getHookByToken(token); // [!code highlight]
       const run = getRun(runId);
 
       // Snapshot tail before resuming so our slice only contains this turn // [!code highlight]
@@ -198,20 +214,8 @@ export async function POST(req: Request) {
       const tailIndex = await probe.getTailIndex();
       await probe.cancel();
 
-      const lastUser = modelMessages.filter((m) => m.role === "user").at(-1);
-      const text =
-        typeof lastUser?.content === "string"
-          ? lastUser.content
-          : Array.isArray(lastUser?.content)
-            ? lastUser.content
-                .filter((p): p is { type: "text"; text: string } =>
-                  "type" in p && p.type === "text"
-                )
-                .map((p) => p.text)
-                .join("")
-            : "";
-
-      await turnHook.resume(runId, { message: text }); // [!code highlight]
+      const text = lastUserText(modelMessages);
+      await turnHook.resume(token, { message: text }); // [!code highlight]
 
       if (text === "/done") {
         return createUIMessageStreamResponse({
@@ -228,21 +232,31 @@ export async function POST(req: Request) {
         stream,
         headers: { "x-workflow-run-id": runId },
       });
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message.toLowerCase() : "";
-      if (!msg.includes("not found") && !msg.includes("expired")) throw e;
-      // Stale runId: fall through to start fresh
+    } catch (error) {
+      // The chat's run has ended: fall through to start a new one
+      if (!HookNotFoundError.is(error)) throw error;
     }
   }
 
-  // First turn: start a new workflow // [!code highlight]
-  const run = await start(supportWorkflow, [modelMessages]);
-  const stream = sliceUntilFinish(run.readable);
-
-  return createUIMessageStreamResponse({
-    stream,
-    headers: { "x-workflow-run-id": run.runId },
-  });
+  // First turn: start the run together with its start Hook // [!code highlight]
+  try {
+    const run = await start(supportWorkflow, [chatId, modelMessages], {
+      hook: { token }, // [!code highlight]
+    });
+    return createUIMessageStreamResponse({
+      stream: sliceUntilFinish(run.readable),
+      headers: { "x-workflow-run-id": run.runId },
+    });
+  } catch (error) {
+    if (!HookConflictError.is(error)) throw error;
+    // A retried first request: stream the existing run instead of starting
+    // a second one
+    const runId = error.conflictingRunId ?? (await getHookByToken(token)).runId;
+    return createUIMessageStreamResponse({
+      stream: sliceUntilFinish(getRun(runId).getReadable()),
+      headers: { "x-workflow-run-id": runId },
+    });
+  }
 }
 ```
 
@@ -250,30 +264,25 @@ export async function POST(req: Request) {
 
 <TabContent order={3}>
 
-Store the `runId` in a ref and pass it in the body of every follow-up. `WorkflowChatTransport` forwards it for you.
+Send the chat ID with every request. `useChat` passes its `id` to `prepareSendMessagesRequest`.
 
 ```tsx title="components/support-chat.tsx" lineNumbers
 "use client";
 
 import { useChat } from "@ai-sdk/react";
 import { WorkflowChatTransport } from "@ai-sdk/workflow/client";
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 
 export function SupportChat() {
   const [input, setInput] = useState("");
-  const runIdRef = useRef<string | null>(null); // [!code highlight]
 
   const transport = useMemo(
     () =>
       new WorkflowChatTransport({
         api: "/api/support",
-        prepareSendMessagesRequest: ({ messages, body }) => ({
-          body: { ...body, messages, runId: runIdRef.current }, // [!code highlight]
+        prepareSendMessagesRequest: ({ id, messages, body }) => ({
+          body: { ...body, chatId: id, messages }, // [!code highlight]
         }),
-        onChatSendMessage: (response) => {
-          const id = response.headers.get("x-workflow-run-id");
-          if (id) runIdRef.current = id; // [!code highlight]
-        },
       }),
     []
   );
@@ -307,7 +316,7 @@ export function SupportChat() {
 
 1. **One workflow represents one conversation**: The workflow loops on a hook, keeping `allMessages`, tool history, and state alive across turns.
 2. **`runTurn` is the durability boundary**: Each turn is one step. The model request and all tool calls inside it run as plain inline functions within that step. If anything throws mid-turn, the whole `runTurn` retries. Individual tool calls are not separately durable. See [Pitfalls](#tools-are-not-individually-durable).
-3. **The hook is created once**: Call `turnHook.create({ token: workflowRunId })` outside the loop. Calling it twice with the same token throws `HookConflictError`.
+3. **The hook is keyed by the chat ID and created once**: The route starts the run with `start(..., { hook: { token } })`, so the hook exists from the moment the run is admitted and the client only needs the chat ID. In the workflow, `turnHook.create({ token })` with the same token binds to that start Hook. Call it outside the loop: calling it twice with the same token throws `HookConflictError`. A retried first request also gets `HookConflictError` from `start()` and streams the existing run instead of starting a second one.
 4. **`preventClose: true` keeps the writable open**: Set this option on `pipeTo` so the next turn can write to the durable writable.
 5. **`sliceUntilFinish` closes each HTTP response**: The API reads chunks until `type === "finish"`, then closes the HTTP response. The source reader is released, not canceled, so the workflow stream keeps flowing.
 6. **`startIndex: tailIndex + 1` returns only new chunks**: Each follow-up response avoids replaying previous turns.
@@ -338,7 +347,7 @@ The consequences:
 ```typescript
 const tailIndex = await probe.getTailIndex(); // [!code highlight] FIRST
 await probe.cancel();
-await turnHook.resume(runId, { message: text }); // [!code highlight] THEN
+await turnHook.resume(token, { message: text }); // [!code highlight] THEN
 const stream = run.getReadable({ startIndex: tailIndex + 1 });
 ```
 
@@ -346,7 +355,7 @@ Reversing the order races the workflow: by the time you read `tailIndex`, the ne
 
 ### Don't call `writable.close()` inside a workflow function
 
-I/O operations like closing streams must happen inside a `"use step"` function. Calling `writable.close()` directly in the workflow body throws `Not supported in workflow functions`. When the workflow returns, the runtime closes the underlying writable for you.
+I/O operations like closing streams must happen inside a `"use step"` function. Calling `writable.close()` directly in the workflow body throws `Not supported in workflow functions`. The runtime doesn't close the writable when the workflow returns, so close it from a step if readers need to reach the end of the stream (see [End of stream](/docs/foundations/streaming#end-of-stream)). The route above doesn't need that, because each response ends at its turn's `finish` chunk.
 
 ### Don't use `TransformStream.terminate()` to slice the stream
 
@@ -356,13 +365,13 @@ A `TransformStream` with `controller.terminate()` on the `finish` chunk seems li
 
 In `sliceUntilFinish`, use `reader.releaseLock()` in the `finally` block rather than `source.cancel()`. Canceling propagates upstream and closes the durable writable, breaking the next turn. Releasing the lock only detaches our reader; the durable stream keeps flowing.
 
-### Handle stale `runId` gracefully
+### Handle ended sessions
 
-Clients can send a `runId` from a workflow that no longer exists, such as after using local storage, navigating back, or restarting the server. Wrap the follow-up path in a `try/catch` for `not found` or `expired`, then use the first-turn code path to start a new workflow.
+The token is released when the session's run ends, for example after `/done`. A later message in the same chat then gets `HookNotFoundError` from `getHookByToken()` or `resume()`, and the route falls through to the first-turn code path, which starts a new run with the full message history.
 
-### Make the first turn idempotent when needed
+### Use the run ID when start Hooks aren't available
 
-This example stores the `runId` after the first response. For strict one-session-per-thread behavior, use a deterministic hook token derived from the thread ID or conversation ID and route retries through the active hook. See [Idempotency](/docs/foundations/idempotency).
+`start({ hook })` needs a World that supports atomic start Hooks, and it isn't supported for [dynamic workflows](/docs/advanced/dynamic-workflows). Otherwise, create the hook in the workflow with `getWorkflowMetadata().workflowRunId` as its token, return the run ID in `x-workflow-run-id`, and have the client send it back with each follow-up. A follow-up can then only be sent once the first response has arrived, and a retried first request starts a second run unless you guard it with your own key. See [Idempotency](/docs/foundations/idempotency).
 
 ## streamText vs WorkflowAgent
 
@@ -394,5 +403,7 @@ Use `WorkflowAgent` for most agent use cases. Use `streamText` when you need the
 * [`defineHook()`](/docs/api-reference/workflow/define-hook): suspension point for follow-up messages
 * [`getWritable()`](/docs/api-reference/workflow/get-writable): resumable stream output
 * [`getRun()`](/docs/api-reference/workflow-api/get-run): `run.getReadable({ startIndex })` for slicing per-turn streams
-* [`WorkflowChatTransport`](/docs/api-reference/workflow-ai/workflow-chat-transport): passes `runId` between turns
+* [`start()`](/docs/api-reference/workflow-api/start#prevent-duplicate-starts): `hook: { token }` creates the session's hook together with the run
+* [`getHookByToken()`](/docs/api-reference/workflow-api/get-hook-by-token): finds the chat's run from its token
+* [`WorkflowChatTransport`](/docs/api-reference/workflow-ai/workflow-chat-transport): reconnects when a response ends before its turn's `finish` chunk
 * [Idempotency](/docs/foundations/idempotency): protect duplicate-sensitive first turns and side effects
