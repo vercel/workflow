@@ -754,8 +754,9 @@ export async function fetchRuns(
      * Optional listing window (ISO timestamps, both required together).
      * Honored by the analytics read path, where it bounds the backend scan;
      * the runtime storage APIs have no time filter, so the fallback path
-     * ignores it. Windows outside the plan's observability lookback surface
-     * as a 402 `observability-upgrade-required` error.
+     * ignores it. Windows extending past the plan's observability lookback
+     * (up to 180 days) return only non-terminal (`pending`/`running`) runs for
+     * the portion outside the plan window.
      */
     startTime?: string;
     endTime?: string;

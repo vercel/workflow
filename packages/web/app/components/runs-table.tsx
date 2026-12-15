@@ -199,8 +199,9 @@ const DAY_MS = 24 * HOUR_MS;
  * Listing-window presets for the period picker.
  * The selected preset is sent to the backend as an explicit
  * startTime/endTime window so the analytics scan stays bounded. Presets
- * longer than the plan's observability lookback are disabled in the picker
- * (the backend would reject them with 402 observability-upgrade-required).
+ * longer than the plan's observability lookback remain selectable: for the
+ * portion outside the plan window, the backend returns only non-terminal
+ * (pending/running) runs up to 180 days.
  */
 const PERIOD_PRESETS = [
   { id: '1h', label: 'Last hour', ms: HOUR_MS },
@@ -209,6 +210,8 @@ const PERIOD_PRESETS = [
   { id: '3d', label: 'Last 3 days', ms: 3 * DAY_MS },
   { id: '7d', label: 'Last 7 days', ms: 7 * DAY_MS },
   { id: '30d', label: 'Last 30 days', ms: 30 * DAY_MS },
+  { id: '90d', label: 'Last 90 days', ms: 90 * DAY_MS },
+  { id: '180d', label: 'Last 180 days', ms: 180 * DAY_MS },
 ] as const;
 type PeriodId = (typeof PERIOD_PRESETS)[number]['id'];
 const DEFAULT_PERIOD: PeriodId = '24h';
@@ -346,16 +349,12 @@ function FilterControls({
                       const beyondPlan =
                         planWindowMs !== undefined && preset.ms > planWindowMs;
                       return (
-                        <SelectItem
-                          key={preset.id}
-                          value={preset.id}
-                          disabled={beyondPlan}
-                        >
+                        <SelectItem key={preset.id} value={preset.id}>
                           <div className="flex items-center gap-2">
                             {preset.label}
-                            {beyondPlan && planUpgradeAvailable && (
+                            {beyondPlan && (
                               <span className="text-xs text-muted-foreground">
-                                Observability Plus
+                                Active only
                               </span>
                             )}
                           </div>
@@ -368,8 +367,8 @@ function FilterControls({
             </TooltipTrigger>
             <TooltipContent>
               {planUpgradeAvailable
-                ? 'Time window for the runs list. Longer windows require Observability Plus.'
-                : 'Time window for the runs list'}
+                ? 'Time window for the runs list. Beyond your plan window, only active (pending/running) runs are shown.'
+                : 'Time window for the runs list. Beyond your plan retention window, only active (pending/running) runs are shown.'}
             </TooltipContent>
           </Tooltip>
         )}
@@ -969,9 +968,13 @@ export function RunsTable({ onRunClick }: RunsTableProps) {
         {isVercelBackend && (
           <div>
             {periodPreset.label}
-            {planInfo?.upgradeAvailable
-              ? ` · plan window ${planInfo.currentLookbackDays} day${planInfo.currentLookbackDays === 1 ? '' : 's'}`
-              : ''}
+            {planInfo &&
+            planWindowMs !== undefined &&
+            periodPreset.ms > planWindowMs
+              ? ` · active runs only beyond ${planInfo.currentLookbackDays} day${planInfo.currentLookbackDays === 1 ? '' : 's'}`
+              : planInfo?.upgradeAvailable
+                ? ` · plan window ${planInfo.currentLookbackDays} day${planInfo.currentLookbackDays === 1 ? '' : 's'}`
+                : ''}
           </div>
         )}
       </div>
