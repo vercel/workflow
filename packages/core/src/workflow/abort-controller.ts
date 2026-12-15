@@ -1,4 +1,5 @@
 import { ReplayDivergenceError } from '@workflow/errors';
+import { globalSingleton } from '@workflow/utils';
 import { EventConsumerResult } from '../events-consumer.js';
 import {
   awaitEarlierDeliveries,
@@ -11,6 +12,24 @@ import { hydrateStepReturnValue } from '../serialization.js';
 import { ABORT_HOOK_TOKEN, ABORT_STREAM_NAME } from '../symbols.js';
 import { getAbortStreamId } from '../util.js';
 
+export interface WorkflowAbortSignal {
+  aborted: boolean;
+  reason: unknown;
+  readonly [ABORT_STREAM_NAME]: string;
+  readonly [ABORT_HOOK_TOKEN]: string;
+  onabort: ((this: WorkflowAbortSignal) => void) | null;
+  _setAborted(reason?: unknown): void;
+  addEventListener(type: string, listener: () => void): void;
+  removeEventListener(type: string, listener: () => void): void;
+  throwIfAborted(): void;
+}
+
+type WorkflowAbortSignalInstance = WorkflowAbortSignal;
+type WorkflowAbortSignalClass = {
+  new (streamName: string, hookToken: string): WorkflowAbortSignal;
+  readonly prototype: WorkflowAbortSignal;
+};
+
 /**
  * A lightweight AbortSignal implementation for the workflow VM context.
  *
@@ -22,76 +41,103 @@ import { getAbortStreamId } from '../util.js';
  * On replay, `abort()` in the workflow code becomes a no-op since
  * `_setAborted` was already called by the events consumer.
  */
-export class WorkflowAbortSignal {
-  aborted = false;
-  reason: unknown = undefined;
+export function createWorkflowAbortSignalClass(): WorkflowAbortSignalClass {
+  return class WorkflowAbortSignal implements WorkflowAbortSignalInstance {
+    aborted = false;
+    reason: unknown = undefined;
 
-  readonly [ABORT_STREAM_NAME]: string;
-  readonly [ABORT_HOOK_TOKEN]: string;
+    readonly [ABORT_STREAM_NAME]: string;
+    readonly [ABORT_HOOK_TOKEN]: string;
 
-  #listeners: Array<() => void> = [];
-  #onabort: ((this: WorkflowAbortSignal) => void) | null = null;
+    #listeners: Array<() => void> = [];
+    #onabort: ((this: WorkflowAbortSignalInstance) => void) | null = null;
 
-  get onabort(): ((this: WorkflowAbortSignal) => void) | null {
-    return this.#onabort;
-  }
-
-  set onabort(handler: ((this: WorkflowAbortSignal) => void) | null) {
-    this.#onabort = handler;
-    if (handler && this.aborted) {
-      handler.call(this);
+    get onabort(): ((this: WorkflowAbortSignalInstance) => void) | null {
+      return this.#onabort;
     }
-  }
 
-  constructor(streamName: string, hookToken: string) {
-    this[ABORT_STREAM_NAME] = streamName;
-    this[ABORT_HOOK_TOKEN] = hookToken;
-  }
-
-  /**
-   * @internal Sets aborted state and fires listeners.
-   * Called by abort() on first-run, or by the events consumer on replay.
-   * Idempotent: second call is a no-op.
-   */
-  _setAborted(reason?: unknown): void {
-    if (this.aborted) return;
-    this.aborted = true;
-    this.reason = reason;
-    if (this.#onabort) {
-      this.#onabort.call(this);
+    set onabort(handler: ((this: WorkflowAbortSignalInstance) => void) | null) {
+      this.#onabort = handler;
+      if (handler && this.aborted) {
+        handler.call(this);
+      }
     }
-    for (const listener of this.#listeners) {
-      listener();
-    }
-    this.#listeners = [];
-  }
 
-  addEventListener(type: string, listener: () => void): void {
-    if (type !== 'abort') return;
-    if (this.aborted) {
-      // Fire synchronously, not on a microtask. Native AbortSignal fires on a
-      // microtask per spec, but inside the workflow VM we deliberately diverge
-      // for deterministic replay: listener ordering must be tied to the
-      // orchestrator's sync execution path, not to microtask scheduling.
-      listener();
-      return;
+    constructor(streamName: string, hookToken: string) {
+      this[ABORT_STREAM_NAME] = streamName;
+      this[ABORT_HOOK_TOKEN] = hookToken;
     }
-    this.#listeners.push(listener);
-  }
 
-  removeEventListener(type: string, listener: () => void): void {
-    if (type !== 'abort') return;
-    this.#listeners = this.#listeners.filter((l) => l !== listener);
-  }
-
-  throwIfAborted(): void {
-    if (this.aborted) {
-      throw (
-        this.reason ??
-        new DOMException('The operation was aborted.', 'AbortError')
-      );
+    /**
+     * @internal Sets aborted state and fires listeners.
+     * Called by abort() on first-run, or by the events consumer on replay.
+     * Idempotent: second call is a no-op.
+     */
+    _setAborted(reason?: unknown): void {
+      if (this.aborted) return;
+      this.aborted = true;
+      this.reason = reason;
+      if (this.#onabort) {
+        this.#onabort.call(this);
+      }
+      for (const listener of this.#listeners) {
+        listener();
+      }
+      this.#listeners = [];
     }
-  }
+
+    addEventListener(type: string, listener: () => void): void {
+      if (type !== 'abort') return;
+      if (this.aborted) {
+        // Fire synchronously, not on a microtask. Native AbortSignal fires on a
+        // microtask per spec, but inside the workflow VM we deliberately diverge
+        // for deterministic replay: listener ordering must be tied to the
+        // orchestrator's sync execution path, not to microtask scheduling.
+        listener();
+        return;
+      }
+      this.#listeners.push(listener);
+    }
+
+    removeEventListener(type: string, listener: () => void): void {
+      if (type !== 'abort') return;
+      this.#listeners = this.#listeners.filter((l) => l !== listener);
+    }
+
+    throwIfAborted(): void {
+      if (this.aborted) {
+        throw (
+          this.reason ??
+          new DOMException('The operation was aborted.', 'AbortError')
+        );
+      }
+    }
+  };
+}
+
+// Fallback for callers that use the serializer without a workflow session.
+export const WorkflowAbortSignal = createWorkflowAbortSignalClass();
+
+// Workflow globals are weak keys so completed sessions are not retained. Keep
+// the class host-side rather than trusting the guest-mutable AbortSignal global
+// when a signal is revived after user code has run.
+const signalClassesByGlobal = globalSingleton(
+  '@workflow/core//workflowAbortSignalClasses',
+  1,
+  () => new WeakMap<object, WorkflowAbortSignalClass>()
+);
+
+export function registerWorkflowAbortSignalClass(
+  global: object,
+  SignalClass: WorkflowAbortSignalClass
+): void {
+  signalClassesByGlobal.set(global, SignalClass);
+}
+
+export function getWorkflowAbortSignalClass(
+  global: object
+): WorkflowAbortSignalClass {
+  return signalClassesByGlobal.get(global) ?? WorkflowAbortSignal;
 }
 
 /**
@@ -106,7 +152,10 @@ export class WorkflowAbortSignal {
  * - On replay, the events consumer calls `_setAborted` when hook_received
  *   is processed, and `abort()` in the workflow code becomes a no-op
  */
-export function createCreateAbortController(ctx: WorkflowOrchestratorContext) {
+export function createCreateAbortController(
+  ctx: WorkflowOrchestratorContext,
+  SignalClass: WorkflowAbortSignalClass = WorkflowAbortSignal
+) {
   return class WorkflowAbortController {
     readonly signal: WorkflowAbortSignal;
     readonly [ABORT_STREAM_NAME]: string;
@@ -119,7 +168,7 @@ export function createCreateAbortController(ctx: WorkflowOrchestratorContext) {
 
       this[ABORT_STREAM_NAME] = streamName;
       this[ABORT_HOOK_TOKEN] = hookToken;
-      this.signal = new WorkflowAbortSignal(streamName, hookToken);
+      this.signal = new SignalClass(streamName, hookToken);
 
       // Register an internal system hook in the invocations queue. Its token
       // is unique by construction. Never the run's start Hook id (see `mintHookCorrelationId`).
@@ -316,7 +365,9 @@ export function createCreateAbortController(ctx: WorkflowOrchestratorContext) {
 /**
  * Creates a workflow-context `AbortSignal` object with static methods.
  */
-export function createAbortSignalStatics(): {
+export function createAbortSignalStatics(
+  SignalClass: WorkflowAbortSignalClass = WorkflowAbortSignal
+): {
   abort: (reason?: unknown) => WorkflowAbortSignal;
   any: (
     signals: Iterable<{
@@ -329,7 +380,7 @@ export function createAbortSignalStatics(): {
 } {
   return {
     abort(reason?: unknown): WorkflowAbortSignal {
-      const signal = new WorkflowAbortSignal('', '');
+      const signal = new SignalClass('', '');
       signal._setAborted(
         reason ?? new DOMException('The operation was aborted.', 'AbortError')
       );
@@ -344,7 +395,7 @@ export function createAbortSignalStatics(): {
         removeEventListener?: Function;
       }>
     ): WorkflowAbortSignal {
-      const composite = new WorkflowAbortSignal('', '');
+      const composite = new SignalClass('', '');
 
       // Materialize the iterable once. Native AbortSignal.any does the same:
       // single-shot iterables (e.g. generators) would otherwise produce zero
@@ -405,7 +456,7 @@ export function createAbortSignalStatics(): {
  *
  * Like the native `AbortSignal`, it is a function that cannot be constructed
  * directly (calling it throws `TypeError: Illegal constructor`), carries the
- * `abort`/`any`/`timeout` statics, and has `WorkflowAbortSignal.prototype` as
+ * `abort`/`any`/`timeout` statics, and has the session's signal prototype as
  * its `prototype`. That makes `instanceof AbortSignal` true for every signal
  * the workflow VM hands out (`new AbortController().signal`, the statics'
  * return values, and signals revived from serialized arguments) and false for
@@ -415,12 +466,13 @@ export function createAbortSignalStatics(): {
  * catch the error with `instanceof TypeError`.
  */
 export function createAbortSignalConstructor(
-  TypeErrorCtor: new (message: string) => Error = TypeError
+  TypeErrorCtor: new (message: string) => Error = TypeError,
+  SignalClass: WorkflowAbortSignalClass = WorkflowAbortSignal
 ): ReturnType<typeof createAbortSignalStatics> & {
   (): never;
   readonly prototype: WorkflowAbortSignal;
 } {
-  const statics = createAbortSignalStatics();
+  const statics = createAbortSignalStatics(SignalClass);
   // biome-ignore lint/complexity/useArrowFunction: must be constructible so `new AbortSignal()` throws "Illegal constructor", not "is not a constructor"
   const ctor = function (): never {
     throw new TypeErrorCtor('Illegal constructor');
@@ -429,7 +481,7 @@ export function createAbortSignalConstructor(
   Object.defineProperties(ctor, {
     name: { value: 'AbortSignal', configurable: true },
     prototype: {
-      value: WorkflowAbortSignal.prototype,
+      value: SignalClass.prototype,
       writable: false,
       enumerable: false,
       configurable: false,

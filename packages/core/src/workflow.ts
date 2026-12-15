@@ -68,6 +68,8 @@ import { getCachedWorkflowScript } from './vm/script-cache.js';
 import {
   createAbortSignalConstructor,
   createCreateAbortController,
+  createWorkflowAbortSignalClass,
+  registerWorkflowAbortSignalClass,
 } from './workflow/abort-controller.js';
 import { createSetAttributes } from './workflow/attribute-dispatcher.js';
 import type { WorkflowMetadata } from './workflow/get-workflow-metadata.js';
@@ -850,10 +852,15 @@ async function createWorkflowSessionInner(
   // `AbortController` and `AbortSignal` in the workflow VM are hook-backed
   // for deterministic replay. The controller's abort() queues a hook resumption,
   // and signal.aborted is updated when the hook event is processed during replay.
-  (vmGlobalThis as any).AbortController =
-    createCreateAbortController(workflowContext);
+  const WorkflowAbortSignal = createWorkflowAbortSignalClass();
+  registerWorkflowAbortSignalClass(vmGlobalThis, WorkflowAbortSignal);
+  (vmGlobalThis as any).AbortController = createCreateAbortController(
+    workflowContext,
+    WorkflowAbortSignal
+  );
   (vmGlobalThis as any).AbortSignal = createAbortSignalConstructor(
-    vmGlobalThis.TypeError
+    vmGlobalThis.TypeError,
+    WorkflowAbortSignal
   );
 
   // `Request` and `Response` are special built-in classes that invoke steps
