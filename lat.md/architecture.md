@@ -57,6 +57,10 @@ Design notes live as markdown next to the code they describe, not in the docs si
 
 [[packages/core/src/runtime/quickjs-runtime.ts#dumpPendingOps]] reads projected metadata separately from raw values. Suspension and terminal drain share the serialized byte cache so a getter cannot change an already captured input.
 
+[[packages/core/scripts/build-quickjs-assets.js]] bundles [[packages/core/src/runtime/quickjs-state-guest.ts]] into the private serde root. The guest uses [[packages/core/src/serialization/state-refs.ts#StateContext]] so frozen identity, source strings and patches survive snapshots. Only step inputs opt into record writes; standalone outputs stay self-contained.
+
+[[packages/core/src/runtime/quickjs-inline-state.ts#QuickJSInlineState]] mirrors delivered records for spec 9 inline steps. A restored VM retains guest versions but rebuilds the host copy from the log on first dependency. Older heaps without the state helper keep sending unmarked step inputs.
+
 ## File structure conventions
 
 **These are only relevant when writing code using the Workflow SDK**

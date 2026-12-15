@@ -2941,6 +2941,7 @@ export interface QuickJSStartupPhases {
  * session (idempotent).
  */
 export interface QuickJSWorkflowSession {
+  readonly inlineState?: QuickJSSerde['inlineState'];
   /** Lower bound on the serialized snapshot length, excluding its header. */
   readonly linearMemoryBytes: number;
   result: QuickJSRuntimeResult;
@@ -3365,7 +3366,7 @@ export async function startQuickJSWorkflow(
       // so a follow-up save can export it again (see makeLiveSession's
       // snapshot()).
       const serdeRoot = adoptSerdeRoot(vm, restoredMeta.serdeRootPtr);
-      const serde = createQuickJSSerde(vm, serdeRoot);
+      const serde = createQuickJSSerde(vm, serdeRoot, true);
 
       // Re-register every host callback from the shared list — host
       // functions are referenced from the WASM heap by name and the
@@ -3670,7 +3671,7 @@ export async function startQuickJSWorkflow(
       });
       // Build the argument value directly in the VM via the host-side
       // serde (guest code never sees the wire bytes).
-      const inputHandle = serde.deserialize(decryptedInput);
+      const inputHandle = serde.deserialize(decryptedInput, 'run');
       vm.setProp(vm.global, '__wdk_input', inputHandle);
       inputHandle.dispose();
     } else if (runInput === undefined && events.length > 0) {
@@ -3926,6 +3927,7 @@ function makeLiveSession(
   let alive = !!result.suspended;
 
   const session: QuickJSWorkflowSession = {
+    inlineState: serde.inlineState,
     get linearMemoryBytes() {
       // Allocator counters can shrink; snapshots include all WASM pages.
       return alive ? vm.getLinearMemorySize() : 0;
@@ -4864,7 +4866,10 @@ async function processEvents(
               rawPayload,
               encryptionKey
             );
-            payloadHandle = serde.deserialize(decryptedPayload);
+            payloadHandle = serde.deserialize(
+              decryptedPayload,
+              event.eventId ? `hook:${event.eventId}` : undefined
+            );
           } catch (error) {
             errName = error instanceof Error ? error.name : 'Error';
             errMsg = error instanceof Error ? error.message : String(error);
@@ -5382,7 +5387,10 @@ function dumpPendingOps(
       if (!bytes) {
         using valueHandle = rawFields.getProp(String(index));
         try {
-          bytes = serde.serialize(valueHandle);
+          bytes = serde.serialize(
+            valueHandle,
+            op.type === 'step' && field === 'input'
+          );
         } catch (err) {
           // A step input that refuses to serialize is a deterministic user
           // error: failing the whole collection here would fail the run
