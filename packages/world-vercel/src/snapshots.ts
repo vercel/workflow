@@ -98,6 +98,16 @@ export function createSnapshotsStorage(
       // Observability-only denormalized copies (see module docstring).
       headers.set('X-Snapshot-Events-Cursor', metadata.eventsCursor ?? '');
       headers.set('X-Snapshot-Created-At', metadata.createdAt.toISOString());
+      // Size tracking: whether the body was compressed against the
+      // deployment's baseline heap (which changes what its size means),
+      // and the VM's live heap, which unlike the heap image can shrink.
+      headers.set(
+        'X-Snapshot-Dictionary',
+        metadata.baselineDigest !== undefined ? 'baseline' : 'none'
+      );
+      if (metadata.heapBytes !== undefined) {
+        headers.set('X-Snapshot-Heap-Bytes', String(metadata.heapBytes));
+      }
       // Size tracking: the uncompressed heap (what the runtime's size
       // ceiling applies to) and the log length it covers. The body size
       // alone can't tell a growing run from a compressible one.

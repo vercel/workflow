@@ -18,6 +18,8 @@ This package contains the core build logic for transforming workflow source file
 
 ## Usage
 
+Supported production builds prebuild the QuickJS baseline when `WORKFLOW_VM=quickjs` is set at build time. Set `WORKFLOW_QUICKJS_PREBUILT_BASELINE=1` to opt in with another default engine, or `0` to skip the prebuild. Watch builds always skip it.
+
 This package is typically not used directly. Instead, use one of the framework-specific packages that extend `BaseBuilder`:
 
 ```typescript

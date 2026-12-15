@@ -78,6 +78,7 @@ import {
   getMaxInlineSteps,
   getRunAheadWaitWindowEndMs,
   isOptimisticInlineStartExplicitlyDisabled,
+  isQuickJSBaselineSnapshotEnabled,
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
   MAX_IN_BAND_CREATION_BATCH_EVENTS,
@@ -103,13 +104,13 @@ import {
   isFirstInvocation,
   latchOversizedSnapshotRun,
   listRunLogFrom,
+  liveHeapBytes,
   logReadGoesOn,
   noteSnapshotThresholdProgress,
   oversizedSnapshotRuns,
   runsBelowSnapshotThreshold,
   sliceSnapshotDelta,
   tick,
-  warnOnce,
 } from '../quickjs-delivery-shared.js';
 import { QuickJSLogView } from '../quickjs-log-view.js';
 import {
@@ -118,22 +119,31 @@ import {
 } from '../quickjs-pending-ops.js';
 import {
   BASELINE_BUNDLE_FILENAME,
+  getQuickJSBaselineDictionary,
   type PendingHook,
   type PendingLock,
   type PendingOperation,
   type PendingRate,
   type PendingStep,
   type PendingWait,
+  type PrebuiltQuickJSBaseline,
   type QuickJSOpenHook,
+  registerPrebuiltQuickJSBaseline,
   startQuickJSWorkflow,
+  type WorkflowAssetLoader,
 } from '../quickjs-runtime.js';
 import {
   checkSnapshotMetadataBounds,
+  isSnapshotDictionaryCompressionAvailable,
   MAX_SNAPSHOT_PLAINTEXT_BYTES,
   openSnapshot,
   SnapshotRejectedError,
   sealSnapshot,
 } from '../quickjs-snapshot-codec.js';
+import {
+  warnDictionaryFailure,
+  warnOnce,
+} from '../quickjs-snapshot-warnings.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
 import {
@@ -458,6 +468,23 @@ async function queueStepMessage(params: {
 }
 
 /**
+ * Resolve the deployment's baseline heap dictionary for `openSnapshot` during
+ * `delivery.ts`'s early snapshot tail-load setup. Kept in this module so
+ * `delivery.ts` does not statically import QuickJS on `node:vm` deliveries.
+ */
+export async function resolveBaselineDictionary(
+  workflowCode: string,
+  workflowName: string,
+  quickjsBaseline?: PrebuiltQuickJSBaseline,
+  loadAsset?: WorkflowAssetLoader
+) {
+  registerPrebuiltQuickJSBaseline(quickjsBaseline, loadAsset);
+  if (!isQuickJSBaselineSnapshotEnabled()) return undefined;
+  const workflowCodeForVM = stripInlineSourceMap(workflowCode);
+  return getQuickJSBaselineDictionary(workflowCodeForVM, workflowName);
+}
+
+/**
  * Inline bodies still running when the delivery's run ended (a race's
  * loser), which settle after its terminal event is written. See
  * {@link runWorkflowWithQuickJS}.
@@ -470,6 +497,7 @@ export async function runWorkflowWithQuickJS(
   // A workflow that finishes while an inline body still runs does not wait
   // for that body before its terminal event, as on node:vm: the body settles
   // after it, before the delivery returns.
+  registerPrebuiltQuickJSBaseline(params.quickjsBaseline, params.loadAsset);
   const afterTerminal: InlineBodiesAfterTerminal = {};
   // The delivery notes the lock handoffs of its writes (see
   // `ownLockHandoffs`) by wrapping the writer's callback for its length.
@@ -687,6 +715,14 @@ async function runQuickJSDelivery(
     runStartedReceivedAtMs?: number;
     /** Hook-triggered TTR tracking threaded from `delivery.ts`. */
     resumeTracking?: ResumeTtrTracking;
+    /**
+     * The deployment bundle's baseline heap, prebuilt by the workflow builder
+     * (see `workflowEntrypoint`'s `quickjsBaseline` option). Registered so
+     * this instance restores it instead of evaluating the bundle to build it.
+     */
+    quickjsBaseline?: PrebuiltQuickJSBaseline;
+    /** Reads the files shipped with the flow route (the baseline heap). */
+    loadAsset?: WorkflowAssetLoader;
   },
   afterTerminal: InlineBodiesAfterTerminal
 ): Promise<{ timeoutSeconds?: number } | void> {
@@ -1124,12 +1160,22 @@ async function runQuickJSDelivery(
             { workflowRunId: runId, message: outOfBounds }
           );
         } else {
+          // A snapshot compressed against the baseline heap needs that
+          // heap to decode. Every instance of the deployment derives the
+          // same one; openSnapshot rejects a digest that doesn't match, and
+          // asks for it only once the bytes decrypted. With baseline
+          // snapshots turned off there is no baseline to build, so such a
+          // snapshot is a miss.
           existingSnapshot = {
             data: await openSnapshot({
               runId,
               stored: loaded.data,
               metadata: loaded.metadata,
               encryptionKey,
+              getDictionary: async () =>
+                isQuickJSBaselineSnapshotEnabled()
+                  ? getQuickJSBaselineDictionary(workflowCodeForVM, workflowId)
+                  : undefined,
             }),
             metadata: loaded.metadata,
           };
@@ -2261,6 +2307,8 @@ async function runQuickJSDelivery(
         serdeRootPtr: number;
         clockMs: number;
         engineVersion: string;
+        /** Live QuickJS heap at capture (see `SnapshotMetadata.heapBytes`). */
+        heapBytes?: number;
       } & CapturedLogPosition)
     | undefined;
   let capturedForStorage = false;
@@ -5309,6 +5357,7 @@ async function runQuickJSDelivery(
           ...session.snapshot(),
           eventsCursor: positionCursor,
           eventsThroughCursor: positionCount,
+          heapBytes: liveHeapBytes(session),
           slotTracked: logView.tracking,
           neverMarked: neverAllowsSpeculativeDecisions(
             workflowRun.executionContext as Record<string, unknown> | undefined
@@ -5377,6 +5426,9 @@ async function runQuickJSDelivery(
     clockMs: snapshot.clockMs,
     engineVersion: snapshot.engineVersion,
     formatVersion: SNAPSHOT_FORMAT_VERSION,
+    ...(snapshot.heapBytes !== undefined
+      ? { heapBytes: snapshot.heapBytes }
+      : {}),
   });
 
   // Park in process memory synchronously whenever the captured cursor already
@@ -5464,6 +5516,19 @@ async function runQuickJSDelivery(
             retryExhaustionScan: parkedRetryExhaustionScan,
           });
         }
+        // Compress against the deployment's baseline heap when there is
+        // one: a run's heap mostly repeats it, so only the run's own state
+        // is stored. Respects WORKFLOW_QUICKJS_BASELINE_SNAPSHOT=0 (no
+        // baseline is prepared for this purpose alone).
+        const dictionary =
+          isQuickJSBaselineSnapshotEnabled() &&
+          isSnapshotDictionaryCompressionAvailable()
+            ? await getQuickJSBaselineDictionary(
+                workflowCodeForVM,
+                workflowId
+              ).catch(warnDictionaryFailure)
+            : undefined;
+        if (dictionary) metadata.baselineDigest = dictionary.digest;
         // Informational (not sealed): lets the World report the heap size
         // the size ceiling applies to.
         metadata.plaintextBytes = snapshot.data.byteLength;
@@ -5472,6 +5537,7 @@ async function runQuickJSDelivery(
           heap: snapshot.data,
           metadata,
           encryptionKey,
+          dictionary,
         });
         await snapshotsStorage.save(runId, toStore, metadata);
         // A concurrent invocation may have finished the run while this

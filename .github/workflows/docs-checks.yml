@@ -49,7 +49,11 @@ jobs:
     # smoke-test. Their docs content is identical to main's, which this job
     # already checked against production on the push that produced the bump.
     if: ${{ !startsWith(github.head_ref, 'changeset-release/') }}
-    timeout-minutes: 5
+    # The production docs build of a release commit waits for that release to
+    # reach npm, for up to 20 minutes (docs/scripts/sync-release-docs.mjs), so
+    # on `main` this job has to outlast that wait plus the build. Previews
+    # never wait.
+    timeout-minutes: ${{ github.ref == 'refs/heads/main' && 35 || 5 }}
     permissions:
       id-token: write
       contents: read
@@ -75,7 +79,7 @@ jobs:
         uses: vercel/wait-for-deployment-action@0e2b0c5c5cce31f1648108aeec56467187aca037
         with:
           project-slug: workflow-docs
-          timeout: 1000
+          timeout: ${{ github.ref == 'refs/heads/main' && 1800 || 1000 }}
           check-interval: 15
           environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'preview' }}
 
