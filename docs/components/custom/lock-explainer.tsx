@@ -766,34 +766,18 @@ const Select = ({
     <label className="text-gray-900 text-label-13" htmlFor={id}>
       {label}
     </label>
-    <div className="relative inline-flex self-start">
-      <select
-        className="h-8 appearance-none rounded-md border border-gray-alpha-400 bg-background-100 pr-8 pl-3 font-mono text-[13px] text-gray-1000"
-        id={id}
-        onChange={(event) => onChange(event.target.value)}
-        value={value}
-      >
-        {options.map((o) => (
-          <option key={o.value} value={o.value}>
-            {o.label}
-          </option>
-        ))}
-      </select>
-      <svg
-        aria-hidden="true"
-        className="-translate-y-1/2 pointer-events-none absolute top-1/2 right-2.5 size-3.5 text-gray-900"
-        fill="none"
-        viewBox="0 0 16 16"
-      >
-        <path
-          d="M4 6l4 4 4-4"
-          stroke="currentColor"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth="1.5"
-        />
-      </svg>
-    </div>
+    <select
+      className="h-8 rounded-md border border-gray-alpha-400 bg-background-100 px-2 font-mono text-[13px] text-gray-1000"
+      id={id}
+      onChange={(event) => onChange(event.target.value)}
+      value={value}
+    >
+      {options.map((o) => (
+        <option key={o.value} value={o.value}>
+          {o.label}
+        </option>
+      ))}
+    </select>
   </div>
 );
 
