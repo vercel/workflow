@@ -72,7 +72,7 @@ For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#Loca
 
 ## QuickJS snapshot dictionaries
 
-[[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromDictionary]] keeps the baseline VM’s linear memory and its serialized zstd dictionary in one read-only allocation. This applies to both locally prepared and prebuilt baselines.
+[[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromBytes]] shares serialized storage with the read-only heap view for baselines and run snapshots. [[packages/core/src/serialization/compression.ts#zstdDecompressWithDictionary]] returns a view into the inflated frame. Each restored VM owns its writable memory.
 
 [[packages/builders/src/base-builder.ts#BaseBuilder#shouldPrebuildQuickJSBaseline]] defaults to the build-time QuickJS selection. `WORKFLOW_QUICKJS_PREBUILT_BASELINE` overrides that choice for supported production builds. Watch builds skip it. Without a shipped baseline, QuickJS prepares one on demand.
 
