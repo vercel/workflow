@@ -1,26 +1,73 @@
-import { constants } from 'node:fs';
+import { constants, readFileSync } from 'node:fs';
 import { access, mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import {
   BaseBuilder,
   createBaseBuilderConfig,
+  createChunkRelativeFlowAssetLoaderCode,
+  FLOW_ASSETS_DIR,
   NORMALIZE_REQUEST_CODE,
+  removeGeneratedDir,
   resolveProjectRoot,
   type SvelteKitConfig,
   writeFileIfChanged,
 } from '@workflow/builders';
 
-const SVELTEKIT_VIRTUAL_MODULES = [
+// Specifiers left to Vite: SvelteKit's virtual modules and the `#lib`
+// package.json subpath import that replaces `$lib` in SvelteKit 3.
+const SVELTEKIT_EXTERNALS = [
   '$env/*', // All $env subpaths
   '$lib', // Exact $lib import
   '$lib/*', // All $lib subpaths
   '$app/*', // All $app subpaths
+  '#lib', // Exact #lib import (SvelteKit 3 package.json subpath import)
+  '#lib/*', // All #lib subpaths
 ];
 
 export class SvelteKitBuilder extends BaseBuilder {
   #routesDir: string;
 
-  constructor(config: Partial<SvelteKitConfig> & { routesDir?: string } = {}) {
+  /**
+   * SvelteKit re-bundles the flow route into its server build. The
+   * `workflow:flow-assets` Vite plugin emits the assets into that build
+   * outside `appDir` (so SvelteKit keeps them server-only) and points the
+   * loader at them relative to the bundled route.
+   *
+   * Where they ship depends on the adapter. adapter-node 6+ deploys the
+   * whole server output; adapter-vercel traces the files. adapter-node 5
+   * drops non-JS server files, so the plugin selects the inline loader instead.
+   */
+  protected override getFlowAssetLoaderCode(): string | undefined {
+    return createChunkRelativeFlowAssetLoaderCode();
+  }
+
+  /**
+   * Only for `vite build`. The builder is created while Vite loads its config,
+   * before the command is known to plugins, so this reads it from the CLI
+   * arguments. (`NODE_ENV` can't tell `vite build` from `vite preview`, which
+   * also loads the config and runs this builder.) In `vite dev`,
+   * `vite preview` and `svelte-kit sync`, or a build driven through Vite's
+   * JavaScript API, the runtime computes the assets in memory on first use.
+   */
+  protected override get prebuildsFlowAssets(): boolean {
+    return process.argv[2] === 'build' && super.prebuildsFlowAssets;
+  }
+
+  /** Where this builder writes the flow route's assets. */
+  get flowAssetsDir(): string {
+    return join(
+      this.#routesDir,
+      '.well-known/workflow/v1/flow',
+      FLOW_ASSETS_DIR
+    );
+  }
+
+  constructor(
+    config: Partial<SvelteKitConfig> & {
+      routesDir?: string;
+      inlineFlowAssets?: boolean;
+    } = {}
+  ) {
     const workingDir = resolve(config.workingDir || process.cwd());
     const dirs = config.dirs ?? [
       'workflows',
@@ -30,13 +77,16 @@ export class SvelteKitBuilder extends BaseBuilder {
     ];
     const projectRoot = config.projectRoot ?? resolveProjectRoot(workingDir);
     const routesDir = resolve(workingDir, config.routesDir ?? 'src/routes');
+    const externalPackages = [
+      ...new Set([...SVELTEKIT_EXTERNALS, ...readSubpathImports(workingDir)]),
+    ];
     super({
       ...createBaseBuilderConfig({
         workingDir,
         projectRoot,
         dirs,
         watch: config.watch,
-        externalPackages: [...SVELTEKIT_VIRTUAL_MODULES],
+        externalPackages,
         sourcemap: config.sourcemap,
       }),
       ...config,
@@ -45,9 +95,10 @@ export class SvelteKitBuilder extends BaseBuilder {
       workingDir,
       projectRoot,
       moduleSpecifierRoot: config.moduleSpecifierRoot ?? workingDir,
-      externalPackages: [...SVELTEKIT_VIRTUAL_MODULES],
+      externalPackages,
     });
     this.#routesDir = routesDir;
+    this.inlineFlowAssets = config.inlineFlowAssets ?? false;
   }
 
   override async build(): Promise<void> {
@@ -116,11 +167,11 @@ export const POST = async ({request}) => {
 
     // Expose manifest as a static file when WORKFLOW_PUBLIC_MANIFEST=1.
     // SvelteKit serves files from static/ at the root URL.
+    const staticManifestDir = join(
+      this.config.workingDir,
+      'static/.well-known/workflow/v1'
+    );
     if (this.shouldExposePublicManifest && manifestJson) {
-      const staticManifestDir = join(
-        this.config.workingDir,
-        'static/.well-known/workflow/v1'
-      );
       await mkdir(staticManifestDir, { recursive: true });
       if (process.env.VERCEL_DEPLOYMENT_ID === undefined) {
         await writeFileIfChanged(join(staticManifestDir, '.gitignore'), '*');
@@ -131,6 +182,8 @@ export const POST = async ({request}) => {
         join(staticManifestDir, 'manifest.json'),
         manifestJson
       );
+    } else if (!this.shouldExposePublicManifest) {
+      await removeGeneratedDir(staticManifestDir);
     }
   }
 
@@ -193,6 +246,37 @@ export const OPTIONS = createSvelteKitHandler('OPTIONS');`
   private async loadRoutesDirectory(): Promise<string> {
     await assertDirectory(this.#routesDir);
     return this.#routesDir;
+  }
+}
+
+/**
+ * Keys of the app's package.json `imports` field. SvelteKit 3 recommends
+ * subpath imports for custom aliases, so they are left to Vite like `$lib`.
+ *
+ * Keys that do not start with `#` or that have more than one `*` are ignored:
+ * Node ignores them too, and esbuild fails the build on an external pattern
+ * with more than one wildcard.
+ *
+ * The file is read once, when the builder is created, so a key added while
+ * the dev server is running takes effect after a restart.
+ */
+function readSubpathImports(workingDir: string): string[] {
+  try {
+    const { imports } = JSON.parse(
+      readFileSync(join(workingDir, 'package.json'), 'utf-8')
+    ) as { imports?: unknown };
+    if (
+      typeof imports !== 'object' ||
+      imports === null ||
+      Array.isArray(imports)
+    ) {
+      return [];
+    }
+    return Object.keys(imports).filter(
+      (key) => key.startsWith('#') && key.split('*').length <= 2
+    );
+  } catch {
+    return [];
   }
 }
 

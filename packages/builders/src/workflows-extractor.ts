@@ -111,6 +111,20 @@ interface FunctionInfo {
   stepId?: string;
 }
 
+/**
+ * Whether a function's body is a block of statements. `@swc/core` 1.16 gives
+ * function and arrow bodies the type `FunctionBody` (1.15 and earlier:
+ * `BlockStatement`), with the same `stmts`; `@swc/types` still declares
+ * `BlockStatement`.
+ */
+function isBlockBody(
+  body: BlockStatement | Expression
+): body is BlockStatement {
+  return (
+    body.type === 'BlockStatement' || (body.type as string) === 'FunctionBody'
+  );
+}
+
 interface AnalysisContext {
   parallelCounter: number;
   loopCounter: number;
@@ -122,6 +136,11 @@ interface AnalysisContext {
   webhookVariables: Set<string>;
   /** Tracks array variables that have step calls pushed into them (for Promise.all pattern) */
   promiseArrays: Map<string, ManifestNode[]>; // arrayName -> list of nodes
+  /**
+   * Functions on the current analysis path, starting with the workflow itself.
+   * A call to one of them is recursion, so its body is not expanded again.
+   */
+  visitedFunctions: Set<string>;
 }
 
 interface AnalysisResult {
@@ -589,6 +608,7 @@ function analyzeWorkflowFunction(
     inConditional: null,
     webhookVariables: new Set(),
     promiseArrays: new Map(),
+    visitedFunctions: new Set([workflowName]),
   };
 
   let prevExitIds = ['start'];
@@ -1209,8 +1229,7 @@ function analyzeExpression(
   stepDeclarations: Map<string, { stepId: string }>,
   context: AnalysisContext,
   functionMap: Map<string, FunctionInfo>,
-  variableMap: Map<string, any>,
-  visitedFunctions: Set<string> = new Set()
+  variableMap: Map<string, any>
 ): AnalysisResult {
   const nodes: ManifestNode[] = [];
   const edges: ManifestEdge[] = [];
@@ -1244,8 +1263,7 @@ function analyzeExpression(
                       stepDeclarations,
                       context,
                       functionMap,
-                      variableMap,
-                      visitedFunctions
+                      variableMap
                     );
 
                     for (const node of elemResult.nodes) {
@@ -1291,8 +1309,7 @@ function analyzeExpression(
                   stepDeclarations,
                   context,
                   functionMap,
-                  variableMap,
-                  visitedFunctions
+                  variableMap
                 );
 
                 for (const node of argResult.nodes) {
@@ -1377,8 +1394,7 @@ function analyzeExpression(
             stepDeclarations,
             context,
             functionMap,
-            variableMap,
-            visitedFunctions
+            variableMap
           );
           nodes.push(...transitiveResult.nodes);
           edges.push(...transitiveResult.edges);
@@ -1498,8 +1514,7 @@ function analyzeExpression(
           stepDeclarations,
           context,
           functionMap,
-          variableMap,
-          visitedFunctions
+          variableMap
         );
         nodes.push(...transitiveResult.nodes);
         edges.push(...transitiveResult.edges);
@@ -1715,8 +1730,7 @@ function analyzeExpression(
         stepDeclarations,
         context,
         functionMap,
-        variableMap,
-        visitedFunctions
+        variableMap
       );
       nodes.push(...rightResult.nodes);
       edges.push(...rightResult.edges);
@@ -1994,14 +2008,14 @@ function analyzeTransitiveCall(
   stepDeclarations: Map<string, { stepId: string }>,
   context: AnalysisContext,
   functionMap: Map<string, FunctionInfo>,
-  variableMap: Map<string, any>,
-  visitedFunctions: Set<string>
+  variableMap: Map<string, any>
 ): AnalysisResult {
   const nodes: ManifestNode[] = [];
   const edges: ManifestEdge[] = [];
   const entryNodeIds: string[] = [];
   const exitNodeIds: string[] = [];
 
+  const { visitedFunctions } = context;
   if (visitedFunctions.has(funcName)) {
     return { nodes, edges, entryNodeIds, exitNodeIds };
   }
@@ -2015,7 +2029,7 @@ function analyzeTransitiveCall(
 
   try {
     if (funcInfo.body) {
-      if (funcInfo.body.type === 'BlockStatement') {
+      if (isBlockBody(funcInfo.body)) {
         const bodyResult = analyzeBlock(
           funcInfo.body.stmts,
           stepDeclarations,
@@ -2033,8 +2047,7 @@ function analyzeTransitiveCall(
           stepDeclarations,
           context,
           functionMap,
-          variableMap,
-          visitedFunctions
+          variableMap
         );
         nodes.push(...exprResult.nodes);
         edges.push(...exprResult.edges);

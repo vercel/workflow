@@ -1,5 +1,11 @@
 # @workflow/utils
 
+## 5.2.1
+
+### Patch Changes
+
+- [#5875](https://github.com/vercel/workflow/pull/5875) [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f) Thanks [@simonechiarlo](https://github.com/simonechiarlo)! - Fix deliveries waking every millisecond while their run holds a `sleep()` more than about 24.8 days away
+
 ## 5.2.0
 
 ### Minor Changes

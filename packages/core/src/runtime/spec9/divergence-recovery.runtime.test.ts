@@ -46,14 +46,17 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('replay divergence on a single-orchestrator run (node engine)', () => {
+describe.each([
+  'node',
+  'quickjs',
+] as const)('replay divergence on a single-orchestrator run (%s engine)', (engine) => {
   /**
    * A run parked on its hook, with the hook's payload in the log and a wake
    * for it held; `corruptLoads` full loads of the next delivery serve the
    * `hook_created` with another token, which no replay creates.
    */
   async function parkedRun(corruptLoads: number) {
-    const setup = await setupOrchestratorRun(hookWorkflow, []);
+    const setup = await setupOrchestratorRun(hookWorkflow, [], {}, engine);
     const { world, runId } = setup;
     await world.deliver(setup.start);
     const hook = eventsOf(world, 'hook_created')[0];

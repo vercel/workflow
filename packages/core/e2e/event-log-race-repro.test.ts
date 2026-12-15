@@ -475,6 +475,17 @@ function stormInput(token: string) {
   };
 }
 
+/** Runs started so far; see {@link start}. */
+let startedRuns = 0;
+
+/**
+ * Starts a run. Every other run is started with
+ * `allowSpeculativeDecisions`: its orchestrator then runs ahead of its
+ * writes beside awaited hooks, steps in other invocations and sleeps about
+ * to end, and replay orders the log by `consumedThrough`. Alternating gives
+ * each scenario runs of both behaviours in every lane. A spec 8 run ignores
+ * the option.
+ */
 async function start(
   scenario: Scenario,
   workflowFile: string,
@@ -482,7 +493,9 @@ async function start(
   workflow: { workflowId: string },
   args: unknown[]
 ): Promise<Run<unknown>> {
-  const run = await rawStart(workflow, args);
+  const run = await rawStart(workflow, args, {
+    allowSpeculativeDecisions: startedRuns++ % 2 === 1,
+  });
   trackRun(run, {
     testName: `event-log-race-repro:${scenario}`,
     workflowFile,
@@ -1717,15 +1730,16 @@ let lastCheckpointAt = 0;
 
 /**
  * The spec version this lane's runs must have: what the lane's World mints,
- * spec 10 by default and `WORKFLOW_SPEC_VERSION` when the lane pins one (set
+ * spec 11 by default and `WORKFLOW_SPEC_VERSION` when the lane pins one (set
  * on both the deployment and this runner: a cross-deployment `start()` stamps
  * the lower of the two). Every World this harness races declares the in-band
- * fence and rate limits, so the default cells pin spec 10 too and fail if the
- * default ever stops being spec 10.
+ * fence, rate limits and locks, so the default cells pin spec 11 too and fail
+ * if the default ever stops being spec 11.
  */
 const expectedSpecVersion: number = mintedSpecVersion(process.env, {
   inBandFence: true,
   rateLimits: true,
+  locks: true,
 });
 
 function writeResults(results: ReproRunResult[], complete: boolean) {

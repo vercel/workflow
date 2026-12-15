@@ -201,18 +201,27 @@ describe('spec 9 run-ahead beside a child run (node engine)', () => {
     expect(unconfirmed).toEqual(RAN_AHEAD);
   });
 
-  it('drains while the workflow is actually waiting on the child', async () => {
-    // The child's completion schedules `readReturnValue` at whichever
-    // boundary it lands on, so every boundary of the wait is path-changing.
-    await run(
-      `
+  const waitingOnChild = `
       const id = await startChild();
       const [n] = await Promise.all([loop(steps), returnValue(id)]);
       return n;
-    `,
-      { untilSteps: true, holdMs: DRAIN_HOLD_MS }
-    );
+    `;
+
+  it('drains while the workflow is actually waiting on the child', async () => {
+    // The child's completion schedules `readReturnValue` at whichever
+    // boundary it lands on, so every boundary of the wait is path-changing.
+    await run(waitingOnChild, { untilSteps: true, holdMs: DRAIN_HOLD_MS });
     expect(unconfirmed).toEqual(DRAINED);
+  });
+
+  it('runs ahead while the workflow is waiting on the child, where the app allows speculative decisions', async () => {
+    // A replay consumes the child's completion where the live run did
+    // (`./consumption-order.ts`), so the boundary runs ahead.
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+    await run(waitingOnChild, { untilSteps: true });
+    // The first boundary also starts the wait on the child, so not every
+    // body starts ahead; the loop's later ones do.
+    expect(Math.max(...unconfirmed)).toBeGreaterThan(0);
   });
 });
 

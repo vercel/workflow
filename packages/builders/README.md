@@ -18,6 +18,10 @@ This package contains the core build logic for transforming workflow source file
 
 ## Usage
 
+Production builds ship the QuickJS engine even with the default Node runtime, since a run can select QuickJS individually. Keep the `__workflow_assets` directory with the flow route when packaging it. Integrations without private asset output embed the files in server code instead.
+
+Supported production builds prebuild the QuickJS baseline when `WORKFLOW_VM=quickjs` is set at build time. Set `WORKFLOW_QUICKJS_PREBUILT_BASELINE=1` to opt in with another default engine, or `0` to skip the prebuild. Watch builds always skip it.
+
 This package is typically not used directly. Instead, use one of the framework-specific packages that extend `BaseBuilder`:
 
 ```typescript
@@ -63,6 +67,11 @@ The builder system uses:
 1. **esbuild** for bundling and tree-shaking
 2. **SWC** for transforming workflow directives (`"use workflow"`, `"use step"`)
 3. **Enhanced resolve** for TypeScript path mapping
+
+When a transitive dependency imports a Node.js built-in that survives tree-shaking,
+the workflow builder can bundle a stand-in and warn which file imported it.
+Dependencies can declare subclasses of built-ins such as `EventEmitter` at load
+time. Calling or constructing the stand-in throws in the workflow sandbox.
 
 ## License
 

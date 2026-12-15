@@ -26,6 +26,21 @@ export const WORKFLOW_VMS = ['node', 'quickjs'] as const;
 
 export type WorkflowVmMode = (typeof WORKFLOW_VMS)[number];
 
+/** The engine of a run when neither the run nor `WORKFLOW_VM` names one. */
+export const DEFAULT_WORKFLOW_VM: WorkflowVmMode = 'node';
+
+/**
+ * Whether the run records its engine (`executionContext.workflowVm`), so
+ * every delivery of it runs on that engine. A run that records none runs
+ * on whatever `WORKFLOW_VM` says on the process that handles each delivery,
+ * which can differ from one delivery to the next.
+ */
+export function recordsWorkflowVm(
+  executionContext: Record<string, unknown> | undefined
+): boolean {
+  return typeof executionContext?.workflowVm === 'string';
+}
+
 /**
  * Read and validate the `WORKFLOW_VM` env var.
  *
@@ -100,7 +115,7 @@ export function useQuickJSVm(
     }
     return vmFromRun === 'quickjs';
   }
-  return getWorkflowVmFromEnv() === 'quickjs';
+  return (getWorkflowVmFromEnv() ?? DEFAULT_WORKFLOW_VM) === 'quickjs';
 }
 
 /**

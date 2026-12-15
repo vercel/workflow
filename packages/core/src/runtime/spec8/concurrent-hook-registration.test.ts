@@ -19,7 +19,10 @@ import { hydrateStepArguments } from '../../serialization.js';
 import { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
 import { handleSuspension } from './suspension-handler.js';
 
-vi.mock('../../version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('../../version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 
 const run = {
   runId: 'wrun_concurrent_hooks',

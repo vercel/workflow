@@ -1,5 +1,5 @@
+import { MAX_TIMER_MS } from '@workflow/utils';
 import { expect, it } from 'vitest';
-import { MAX_SAFE_TIMEOUT_MS } from './queue.js';
 import { backstopWakeDelaySeconds } from './recovery-wake.js';
 
 const now = Date.UTC(2026, 0, 1);
@@ -18,10 +18,8 @@ it("sends no wake for a wait due after the queue's longest timer", () => {
   // `sleep('30d')`: a plain wake would fire early, after ~24.8 days, and
   // re-arm nothing; the recovery delivery arms the wait's hop chain.
   expect(backstopWakeDelaySeconds(now + 30 * DAY_MS, now)).toBeUndefined();
-  expect(
-    backstopWakeDelaySeconds(now + MAX_SAFE_TIMEOUT_MS + 1, now)
-  ).toBeUndefined();
-  expect(backstopWakeDelaySeconds(now + MAX_SAFE_TIMEOUT_MS, now)).toBe(
-    Math.ceil(MAX_SAFE_TIMEOUT_MS / 1000)
+  expect(backstopWakeDelaySeconds(now + MAX_TIMER_MS + 1, now)).toBeUndefined();
+  expect(backstopWakeDelaySeconds(now + MAX_TIMER_MS, now)).toBe(
+    Math.ceil(MAX_TIMER_MS / 1000)
   );
 });

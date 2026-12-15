@@ -1,7 +1,12 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cp } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { WORKFLOW_QUEUE_TRIGGER } from '@workflow/builders';
+import {
+  FLOW_ASSETS_DIR,
+  replaceFlowAssetsPlaceholder,
+  WORKFLOW_QUEUE_TRIGGER,
+} from '@workflow/builders';
 import { workflowTransformPlugin } from '@workflow/rollup';
 import type { Nitro, NitroModule, RollupConfig } from 'nitro/types';
 import { join } from 'pathe';
@@ -66,6 +71,36 @@ function addNodeRequireBanner(config: RollupConfig): void {
   }
 }
 
+/**
+ * Ship the files the workflow builder writes next to the flow route (the
+ * QuickJS baseline heap, in `<buildDir>/workflow/__workflow_assets`) with the
+ * server build, and point the route's asset loader at them.
+ *
+ * The route is bundled into a chunk whose location only the bundler knows,
+ * so the loader is generated with a placeholder base directory that
+ * `renderChunk` replaces with the path from that chunk to the copy. The
+ * files are copied in `writeBundle` rather than emitted as assets: Vite's
+ * server environments discard emitted assets, and a copy behaves the same
+ * under Rollup, Rolldown and Vite. The copy lands in the server output
+ * directory, which Nitro's presets (Vercel included) ship whole.
+ */
+function workflowFlowAssetsPlugin(nitro: Nitro) {
+  const sourceDir = join(nitro.options.buildDir, 'workflow', FLOW_ASSETS_DIR);
+  return {
+    name: 'workflow:flow-assets',
+    renderChunk(code: string, chunk: { fileName: string }) {
+      const replaced = replaceFlowAssetsPlaceholder(code, chunk.fileName);
+      return replaced === undefined ? null : { code: replaced, map: null };
+    },
+    async writeBundle(options: { dir?: string }) {
+      if (!options.dir || !existsSync(sourceDir)) return;
+      await cp(sourceDir, join(options.dir, FLOW_ASSETS_DIR), {
+        recursive: true,
+      });
+    },
+  };
+}
+
 const WORKFLOW_MODULE_SIDE_EFFECT_PREFIXES = ['@workflow/', 'workflow/'];
 
 const INSTALLED_WORKFLOW_PACKAGE_DIR =
@@ -123,6 +158,9 @@ export default {
       // real `node:http2` resolves. Skipped in dev (Vite SSR provides require).
       if (!nitro.options.dev) {
         addNodeRequireBanner(config);
+        (config.plugins as Array<unknown>).push(
+          workflowFlowAssetsPlugin(nitro)
+        );
       }
     });
 
@@ -338,7 +376,8 @@ export default {
       addVirtualHandler(
         nitro,
         '/.well-known/workflow/v1/webhook/:token',
-        'workflow/webhook.mjs'
+        'workflow/webhook.mjs',
+        { restoreForwardedProto: isVercelDeploy }
       );
 
       // V2: single combined handler for both workflow and step execution.
@@ -522,10 +561,38 @@ function addDashboardHandler(
 
 type VirtualHandlerPath = 'workflow/webhook.mjs' | 'workflow/workflows.mjs';
 
+/**
+ * Source of `withForwardedProto(req)`, emitted into the Nitro v3 webhook
+ * handler on Vercel deploys.
+ *
+ * Nitro's Vercel node entry (`vercel: { entryFormat: 'node' }`, used by
+ * express and fastify apps) builds srvx requests without `trustProxy`, and
+ * srvx >= 0.11.22 only honors `X-Forwarded-Proto` behind a trusted proxy. So
+ * behind Vercel's TLS termination `req.url` reads `http://`, and the webhook
+ * `Request` a workflow receives carries the wrong scheme. Vercel's edge sets
+ * `X-Forwarded-Proto` itself (it does not pass a client's through), so on a
+ * Vercel deploy the header is trustworthy and the scheme can be restored.
+ *
+ * srvx's `NodeRequest` exposes a `_url` setter that `url` reads through;
+ * any other request (the web entry already has the right URL) is returned
+ * unchanged.
+ */
+export const WITH_FORWARDED_PROTO_SOURCE = /* js */ `
+function withForwardedProto(req) {
+  if (req.headers.get("x-forwarded-proto") !== "https") return req;
+  if (!req.url.startsWith("http:") || !("_url" in req)) return req;
+  const url = new URL(req.url);
+  url.protocol = "https:";
+  req._url = url;
+  return req;
+}
+`;
+
 function addVirtualHandler(
   nitro: Nitro,
   route: string,
-  buildPath: VirtualHandlerPath
+  buildPath: VirtualHandlerPath,
+  { restoreForwardedProto = false }: { restoreForwardedProto?: boolean } = {}
 ) {
   nitro.options.handlers.push({
     route,
@@ -623,9 +690,10 @@ function addVirtualHandler(
     nitro.options.virtual[`#${buildPath}`] = /* js */ `
     import ${handlerImportPath};
     import { POST } from ${handlerImportPath};
+    ${restoreForwardedProto ? WITH_FORWARDED_PROTO_SOURCE : ''}
     export default async ({ req }) => {
       try {
-        return await POST(req);
+        return await POST(${restoreForwardedProto ? 'withForwardedProto(req)' : 'req'});
       } catch (error) {
         console.error('Handler error:', error);
         return new Response('Internal Server Error', { status: 500 });

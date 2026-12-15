@@ -189,12 +189,7 @@ describe.each([
       );
       expect(
         world.batches.filter((batch) => batch.includes('step_created'))
-      ).toHaveLength(
-        Math.ceil(
-          (engine === 'node' ? width : background) /
-            MAX_IN_BAND_CREATION_BATCH_EVENTS
-        )
-      );
+      ).toHaveLength(Math.ceil(width / MAX_IN_BAND_CREATION_BATCH_EVENTS));
 
       await world.runUntilIdle(4 * width);
       expect(await runResult(world)).toBe(fanOutResult(width));

@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { transformSync } from '@swc/core';
+import { workflowSwcPluginSpecifier } from './swc-plugin-build.js';
 
 /**
  * SWC does not atomically write its Wasmer cache. Compile the plugin before
@@ -13,7 +14,9 @@ export function prewarmWorkflowSwcPluginCache(projectRoot: string): void {
     jsc: {
       experimental: {
         cacheRoot: join(projectRoot, '.swc'),
-        plugins: [[require.resolve('@workflow/swc-plugin'), { mode: 'step' }]],
+        plugins: [
+          [require.resolve(workflowSwcPluginSpecifier()), { mode: 'step' }],
+        ],
       },
     },
   });
