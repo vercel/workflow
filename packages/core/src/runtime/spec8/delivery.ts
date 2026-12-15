@@ -2680,6 +2680,9 @@ async function runDelivery(
         );
         const quickjsResult = await runWorkflowWithQuickJS({
           workflowCode: effectiveWorkflowCode,
+          replayRecoveryReporter: replayDivergence
+            ? replayRecoveryReporter
+            : undefined,
           workflowName,
           workflowRun,
           preloadedEvents:

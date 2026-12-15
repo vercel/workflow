@@ -21,6 +21,7 @@ import {
   EntityConflictError,
   FatalError,
   MaxEventsExceededError,
+  ReplayDivergenceError,
   RunExpiredError,
   ThrottleError,
   TooEarlyError,
@@ -147,6 +148,7 @@ import {
 } from '../quickjs-snapshot-warnings.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
+import type { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
 import {
   type ResumeTtrTracking,
   resumeTimingForMessage,
@@ -517,6 +519,7 @@ export async function runWorkflowWithQuickJS(
 
 async function runQuickJSDelivery(
   params: {
+    replayRecoveryReporter?: ReplayRecoveryReporter;
     workflowCode: string;
     workflowName: string;
     workflowRun: WorkflowRun;
@@ -1118,6 +1121,7 @@ async function runQuickJSDelivery(
   if (
     !preloadedSnapshot &&
     !snapshotAlreadyProbed &&
+    !params.replayRecoveryReporter &&
     snapshotsStorage &&
     snapshotThreshold > 0 &&
     !turbo &&
@@ -1430,10 +1434,15 @@ async function runQuickJSDelivery(
       attempt: 1,
     },
   });
-  const writeEvent: EventCreator = (data, eventParams) =>
+  const write: EventCreator = (data, eventParams) =>
     params.writer
       ? params.writer.create(data, eventParams)
       : world.events.create(runId, data, eventParams);
+  const reporter = params.replayRecoveryReporter;
+  const writeEvent: EventCreator = reporter
+    ? (data, eventParams) =>
+        reporter.withEventCreate(eventParams, (p) => write(data, p))
+    : write;
   /**
    * Whether a write's own event is delivered to the VM off its response:
    * `wait_completed` (nothing in it for a VM to resolve), and the run's
@@ -2027,6 +2036,7 @@ async function runQuickJSDelivery(
 
   try {
     session = await startQuickJSWorkflow({
+      requireEventClaims: true,
       loadAsset: params.loadAsset,
       // Pass the STRIPPED bundle to the VM so the inline source map
       // doesn't end up in the QuickJS heap. The original (unstripped)
@@ -2044,7 +2054,12 @@ async function runQuickJSDelivery(
     });
     vmRestoreAndReplayMs = tick() - vmRestoreStart;
   } catch (err) {
-    if (!existingSnapshot || QuickJSAssetError.is(err)) throw err;
+    if (
+      !existingSnapshot ||
+      QuickJSAssetError.is(err) ||
+      ReplayDivergenceError.is(err)
+    )
+      throw err;
     // Snapshot restore failed (corrupt bytes, incompatible quickjs-wasi
     // build across a redeploy without version-skew protection, ...).
     // Fall back to a fresh boot + full event replay — always correct,
@@ -2075,6 +2090,7 @@ async function runQuickJSDelivery(
     events = read.events;
     logView.resetForFullReplay(events, read.cursor, read.covered);
     session = await startQuickJSWorkflow({
+      requireEventClaims: true,
       loadAsset: params.loadAsset,
       workflowCode: workflowCodeForVM,
       workflowId,
@@ -2087,6 +2103,7 @@ async function runQuickJSDelivery(
     });
   }
   let result = session.result;
+  params.replayRecoveryReporter?.activate();
   lastTurnReplayMs = Date.now() - initialReplayStartMs;
   if (
     resumeTracking &&

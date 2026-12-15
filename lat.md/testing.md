@@ -140,7 +140,7 @@ The run makes no speculative decisions: no event carries a mark, and the replay 
 
 The same workflow on a run that records the node engine: a step's creation is written ahead with a mark below the racing payload, and a replay stays on node when `WORKFLOW_VM` names QuickJS.
 
-The test also replays the log with the stamp changed to QuickJS, which no run reaches: the workflow picks the other step and consumes the first one's recorded outcome. That is the difference the recorded engine guards against ([[packages/core/src/runtime/vm-mode.ts#useQuickJSVm]]).
+The test also replays the log with the stamp changed to QuickJS, which no run reaches. The workflow picks the other step and [[packages/core/src/runtime/quickjs-runtime.ts#checkReplayClaim]] rejects the mismatched name instead of consuming the recorded outcome. The engine stamp prevents this switch ([[packages/core/src/runtime/vm-mode.ts#useQuickJSVm]]).
 
 ### Start of a body that ran ahead
 

@@ -30,7 +30,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { SerializationError } from '@workflow/errors';
+import { ReplayDivergenceError, SerializationError } from '@workflow/errors';
 import { globalSingleton } from '@workflow/utils';
 import {
   classifyEntityEvent,
@@ -340,6 +340,12 @@ export interface QuickJSRuntimeResult {
 }
 
 export interface QuickJSRuntimeOptions {
+  /**
+   * Orchestrators feed complete replay batches. A low-level session can
+   * instead be handed an arbitrary prefix, including an outcome before
+   * the event that lets workflow code draw its id.
+   */
+  requireEventClaims?: boolean;
   /** Deployment-specific loader for the engine and its extensions. */
   loadAsset?: WorkflowAssetLoader;
   /** The compiled workflow bundle code (workflow mode output from SWC) */
@@ -1635,6 +1641,26 @@ globalThis.__replayHelpers = (function() {
     },
     hasResolver: function(cid) {
       return !!globalThis.__resolvers[cid];
+    },
+    // Check while the op still exists: a terminal can release it as soon
+    // as it resolves. A missing op can still be drawn later in this batch.
+    claim: function(cid, family, identity, creation) {
+      var op = globalThis.__findPending(cid);
+      if (!op && family === "hook" && globalThis.__startHook && globalThis.__startHook.hookId === cid) {
+        op = { type: "hook", token: globalThis.__startHook.token };
+      }
+      if (!op) return false;
+      if (op.type !== family) return "operation is a " + op.type;
+      if (identity !== undefined) {
+        if (family === "step" && op.stepId !== identity) return "stepName mismatch";
+        if (family === "hook" && op.token !== identity) return "hook token mismatch";
+        if (family === "wait") {
+          // The recorded wait wins over a duration recomputed on replay.
+          if (creation) op.resumeAt = identity;
+          else if (op.resumeAt !== identity) return "resumeAt mismatch";
+        }
+      }
+      return true;
     },
     markCreated: function(cid, opType) {
       return globalThis.__markCreated(cid, opType);
@@ -2965,7 +2991,10 @@ export interface QuickJSOpenHook {
 export async function runQuickJSWorkflow(
   options: QuickJSRuntimeOptions
 ): Promise<QuickJSRuntimeResult> {
-  const session = await startQuickJSWorkflow(options);
+  const session = await startQuickJSWorkflow({
+    requireEventClaims: true,
+    ...options,
+  });
   session.dispose();
   return session.result;
 }
@@ -3364,7 +3393,13 @@ export async function startQuickJSWorkflow(
             if (batch > 0) madeProgress = true;
           } while (batch > 0);
         } while (madeProgress && --maxIterations > 0);
-        endTerminalInertBatch(vm, helpers, inert, lastUlid);
+        endTerminalInertBatch(
+          vm,
+          helpers,
+          inert,
+          lastUlid,
+          options.requireEventClaims
+        );
       }
       const replayMs = Math.round(performance.now() - replayStart);
 
@@ -3383,6 +3418,7 @@ export async function startQuickJSWorkflow(
         historicalAttributeIds,
         () => lastUlid,
         () => clockReads,
+        options.requireEventClaims,
         options.encryptionKey,
         {
           wasmCompileMs,
@@ -3729,7 +3765,13 @@ export async function startQuickJSWorkflow(
           if (batch > 0) madeProgress = true;
         } while (batch > 0);
       } while (madeProgress && --maxIterations > 0);
-      endTerminalInertBatch(vm, helpers, inert, lastUlid);
+      endTerminalInertBatch(
+        vm,
+        helpers,
+        inert,
+        lastUlid,
+        options.requireEventClaims
+      );
       if (madeProgress && maxIterations === 0) {
         // The drain loop hit its bound while still making progress:
         // proceeding as if it converged would present as a mysterious
@@ -3762,6 +3804,7 @@ export async function startQuickJSWorkflow(
       historicalAttributeIds,
       () => lastUlid,
       () => clockReads,
+      options.requireEventClaims,
       options.encryptionKey,
       {
         wasmCompileMs,
@@ -3834,6 +3877,7 @@ function makeLiveSession(
   getLastUlid: () => string | undefined,
   /** See {@link QuickJSWorkflowSession.clockReads}. */
   getClockReads: () => number,
+  requireEventClaims?: boolean,
   encryptionKey?: DecryptionKey,
   phases?: QuickJSStartupPhases
 ): QuickJSWorkflowSession {
@@ -3897,7 +3941,13 @@ function makeLiveSession(
             if (batch > 0) madeProgress = true;
           } while (batch > 0);
         } while (madeProgress && --maxIterations > 0);
-        endTerminalInertBatch(vm, helpers, inert, getLastUlid());
+        endTerminalInertBatch(
+          vm,
+          helpers,
+          inert,
+          getLastUlid(),
+          requireEventClaims
+        );
       }
 
       const next = checkWorkflowState(vm, serde, {
@@ -3979,6 +4029,7 @@ function makeLiveSession(
 // ---- Event Processing ----
 
 interface ReplayHelpers extends Disposable {
+  claim: JSValueHandle;
   isSettled: JSValueHandle;
   hasResolver: JSValueHandle;
   markCreated: JSValueHandle;
@@ -4017,12 +4068,9 @@ interface ReplayHelpers extends Disposable {
   modeErrorHandle: JSValueHandle;
 }
 
-/**
- * Whether a helper table (one a snapshot from before the lock helpers
- * installed) has no `deliverLock`, so it is installed again.
- */
-function lacksLockHelpers(table: JSValueHandle): boolean {
-  using fn = table.getProp('deliverLock');
+/** Snapshots can predate identity checks. */
+function lacksClaimHelper(table: JSValueHandle): boolean {
+  using fn = table.getProp('claim');
   return fn.isUndefined;
 }
 
@@ -4034,7 +4082,7 @@ function lacksLockHelpers(table: JSValueHandle): boolean {
  */
 function openReplayHelpers(vm: QuickJS): ReplayHelpers {
   let table = vm.global.getProp('__replayHelpers');
-  if (table.isUndefined || lacksLockHelpers(table)) {
+  if (table.isUndefined || lacksClaimHelper(table)) {
     table.dispose();
     vm.evalCode(REPLAY_HELPERS_JS, 'replay-helpers.js').dispose();
     table = vm.global.getProp('__replayHelpers');
@@ -4057,6 +4105,7 @@ function openReplayHelpers(vm: QuickJS): ReplayHelpers {
   };
   try {
     return {
+      claim: get('claim'),
       isSettled: get('isSettled'),
       hasResolver: get('hasResolver'),
       markCreated: get('markCreated'),
@@ -4157,6 +4206,8 @@ async function processEvents(
   // a pass that scans the batch again.
   let settled = workflowSettled(vm, helpers);
   const debugOn = Boolean(process.env.DEBUG);
+  const firstPass = !inert.scanned;
+  inert.scanned = true;
 
   for (let index = 0; index < events.length; index++) {
     if (doneEvents[index] === 1) continue;
@@ -4166,12 +4217,20 @@ async function processEvents(
       resolved = false;
       settled = workflowSettled(vm, helpers);
     }
+    const cid = event.correlationId;
+    using cidHandle = cid ? vm.newString(cid) : undefined;
+    // A rescan may release an op as soon as it marks its creation. Check
+    // all early events for that id first, while its identity is still live.
+    if (cid && inert.unclaimed) {
+      const early = inert.unclaimed.get(cid);
+      if (early?.every((e) => checkReplayClaim(vm, helpers, e, cidHandle))) {
+        inert.unclaimed.delete(cid);
+      }
+    }
     if (settled) {
       // Inert for the workflow. The pending-op bookkeeping still applies,
       // as for an entity's events after its terminal one below.
-      const settledCid = event.correlationId;
-      if (settledCid && !isSealedNoopEvent(event)) {
-        using cidHandle = vm.newString(settledCid);
+      if (cidHandle && !isSealedNoopEvent(event)) {
         const marked = callBool(vm, helpers.markCreated, cidHandle);
         if (event.eventType === 'hook_disposed') {
           const markedDispose = callBool(
@@ -4220,13 +4279,13 @@ async function processEvents(
     // earlier scan of this batch, so skipping it cannot move the clock.
     advanceClock(+event.createdAt);
 
-    const cid = event.correlationId;
-    if (!cid) {
+    if (!cid || !cidHandle) {
+      if (!checkReplayClaim(vm, helpers, event, undefined)) {
+        throw unclaimedEvent(event);
+      }
       doneEvents[index] = 1;
       continue;
     }
-
-    using cidHandle = vm.newString(cid);
 
     // Terminal-inert, the rule `EventsConsumer` applies on the node:vm
     // engine: once an entity's terminal event (step outcome, wait
@@ -4261,6 +4320,12 @@ async function processEvents(
       continue;
     }
 
+    if (firstPass && !checkReplayClaim(vm, helpers, event, cidHandle)) {
+      inert.unclaimed ??= new Map();
+      const group = inert.unclaimed.get(cid);
+      if (group) group.push(event);
+      else inert.unclaimed.set(cid, [event]);
+    }
     const eventData =
       'eventData' in event
         ? (event.eventData as Record<string, unknown>)
@@ -4972,12 +5037,78 @@ async function processEvents(
  *   fed only the events after the snapshot, and a straggler among them is
  *   recognized against a terminal it saw before.
  *
- * Both are host-side and live for one batch only. Nothing here grows with
+ * - `unclaimed`: events for operations the workflow has not reached yet.
+ *   A later event can unblock the code that draws their id.
+ *
+ * These are host-side and live for one batch only. Nothing here grows with
  * the run's length.
  */
 interface TerminalInertBatch {
   firstTerminalIndex: Map<string, number>;
   closedBefore: Set<string>;
+  scanned?: boolean;
+  unclaimed?: Map<string, Event[]>;
+}
+
+function unclaimedEvent(event: Event): ReplayDivergenceError {
+  return new ReplayDivergenceError(
+    `Replay could not consume event: eventType=${event.eventType}, correlationId=${event.correlationId}, eventId=${event.eventId}.`,
+    { eventId: event.eventId }
+  );
+}
+
+/** False means not drawn yet; a known but incompatible op cannot recover in this VM. */
+function checkReplayClaim(
+  vm: QuickJS,
+  helpers: ReplayHelpers,
+  event: Event,
+  id: JSValueHandle | undefined
+): boolean {
+  const cid = event.correlationId;
+  const type = event.eventType;
+  const data =
+    'eventData' in event
+      ? (event.eventData as Record<string, unknown>)
+      : undefined;
+  let family: string;
+  let identity: unknown;
+  if (type.startsWith('step_')) {
+    family = 'step';
+    identity = data?.stepName;
+  } else if (type.startsWith('hook_')) {
+    family = 'hook';
+    identity = data?.token;
+  } else if (type.startsWith('wait_')) {
+    family = 'wait';
+    if (data?.resumeAt !== undefined) {
+      const date = new Date(data.resumeAt as string);
+      identity = Number.isFinite(+date) ? date.toISOString() : 'invalid date';
+    }
+  } else if (
+    type === 'attr_set' &&
+    event.eventData?.writer?.type === 'workflow'
+  ) {
+    family = 'attribute';
+  } else return true;
+  if (!id) return false;
+  using kind = vm.newString(family);
+  using expected =
+    typeof identity === 'string' ? vm.newString(identity) : undefined;
+  using result = vm.callFunction(
+    helpers.claim,
+    vm.undefined,
+    id,
+    kind,
+    expected ?? vm.undefined,
+    type === 'wait_created' ? vm.true : vm.false
+  );
+  if (result.isString) {
+    throw new ReplayDivergenceError(
+      `Replay divergence: ${type} for ${cid}: ${result.toString()}`,
+      { eventId: event.eventId }
+    );
+  }
+  return result.toBoolean();
 }
 
 /**
@@ -5045,8 +5176,21 @@ function endTerminalInertBatch(
   vm: QuickJS,
   helpers: ReplayHelpers,
   inert: TerminalInertBatch,
-  lastUlid: string | undefined
+  lastUlid: string | undefined,
+  requireEventClaims?: boolean
 ): void {
+  if (requireEventClaims && inert.unclaimed?.size) {
+    using failure = vm.global.getProp('__workflowError');
+    if (failure.isUndefined) {
+      for (const [cid, group] of inert.unclaimed) {
+        using id = vm.newString(cid);
+        for (const event of group) {
+          if (!checkReplayClaim(vm, helpers, event, id))
+            throw unclaimedEvent(event);
+        }
+      }
+    }
+  }
   if (inert.firstTerminalIndex.size === 0) return;
   using cidsJsonHandle = vm.newString(
     JSON.stringify([...inert.firstTerminalIndex.keys()])

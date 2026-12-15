@@ -595,7 +595,7 @@ sequenceDiagram
 
 #### One engine per run
 
-A log written with marks is replayed by the engine that wrote it. The two engines read the workflow clock by different rules: node moves it when a delivery reaches workflow code (a step result, a hook payload, a wait completion), QuickJS on every event the VM reads, a step's creation included. In slot order the two agree while event times do not decrease: by the time a delivery reaches the workflow, no event before it is newer. Marks break that. A creation written ahead carries the time it was decided at and is consumed before another writer's event that committed below it, so it can be newer than the event consumed after it. QuickJS then reads the creation's time at that event, and node reads the event's own. A workflow that compares two readings can take a different branch on each engine, and QuickJS does not detect it: the replay calls another step and consumes the recorded outcome of the first.
+A log written with marks is replayed by the engine that wrote it. The two engines read the workflow clock by different rules: node moves it when a delivery reaches workflow code (a step result, a hook payload, a wait completion), QuickJS on every event the VM reads, a step's creation included. In slot order the two agree while event times do not decrease: by the time a delivery reaches the workflow, no event before it is newer. Marks break that. A creation written ahead carries the time it was decided at and is consumed before another writer's event that committed below it, so it can be newer than the event consumed after it. QuickJS then reads the creation's time at that event, and node reads the event's own. A workflow that compares two readings can take a different branch on each engine. If that changes the step name at the same ordinal, QuickJS rejects the mismatch rather than consuming the other step's result.
 
 So a run makes speculative decisions only when it records its engine (`recordsWorkflowVm`), which every delivery then uses whatever `WORKFLOW_VM` says where it runs (`useQuickJSVm`). `start()` records the engine on each run it stamps as allowing them: the `runtime` option, else `WORKFLOW_VM` on the process that starts the run, else node (`DEFAULT_WORKFLOW_VM`). The last case differs from a run that does not allow them, which records nothing and follows `WORKFLOW_VM` on the process that runs it: a process that starts runs for a handler with another `WORKFLOW_VM` names the engine itself. A run with no recorded engine, such as one started by an earlier version, writes no marks, and either engine replays it as before.
 
@@ -615,7 +615,9 @@ QuickJS runs ahead with the same writer, classification, depth and hazard rules,
 
 #### Replay divergence
 
-On the node engine, a replay that diverges from the log discards the VM, reloads the log and replays from cold in a fresh VM in the same delivery, up to [`WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES`](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_replay_divergence_max_retries) times (3 by default), then fails the run with `CORRUPTED_EVENT_LOG`. The first natural write after a recovered divergence, and the `run_failed` of an exhausted budget, carry `replayDivergenceCount` and `replayDivergenceEventIds` (the newest 8 events the replays diverged at, ids only), so a divergence can be located even when the run's error payload is encrypted. Across crashes and redeliveries the count starts again, and the delivery cap bounds it. The QuickJS engine has no in-delivery divergence recovery.
+On either engine, a replay that diverges from the log discards the VM, reloads the log and replays from cold in a fresh VM in the same delivery, up to [`WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES`](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_replay_divergence_max_retries) times (3 by default), then fails the run with `CORRUPTED_EVENT_LOG`. The first natural write after a recovered divergence, and the `run_failed` of an exhausted budget, carry `replayDivergenceCount` and `replayDivergenceEventIds` (the newest 8 events the replays diverged at, ids only), so a divergence can be located even when the run's error payload is encrypted. Across crashes and redeliveries the count starts again, and the delivery cap bounds it.
+
+QuickJS checks step names, hook tokens, wait completion times and operation families while the operation is live. It defers unclaimed events until the batch stops making progress because a later event can unblock the call that claims them. Recovery skips the parked heap and persistent snapshot, reloads the full log with its fence, and turns off run-ahead.
 
 ### Turbo
 
@@ -1197,7 +1199,7 @@ The redelivery costs one more invocation, after at least 5 seconds on Vercel (th
 
 **Run-ahead stop.** The delivery lets the outcomes the stop still allows commit, sends what its writes owe, takes a fresh writer, reloads the log and replays from cold in the same delivery with run-ahead off for the rest of it. `MAX_RUN_AHEAD_RESTARTS` (1) bounds the restarts, and a stop past it hands off. A hazard stop detects a classification gap rather than recovering from one (the check runs on a write that already committed), so it is logged at error level with `possibleLogCorruption: true`.
 
-**Replay divergence.** The delivery discards the VM, reloads the log and replays from cold in a fresh VM, up to `WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES` (3) times, then fails the run with `CORRUPTED_EVENT_LOG`. The first natural write after a recovered divergence, and the `run_failed` of an exhausted budget, carry `replayDivergenceCount` and `replayDivergenceEventIds` (the newest 8 events the replays diverged at, ids only), so a divergence can be located even when the run's error payload is encrypted. Across crashes and redeliveries the count starts again, and the delivery cap bounds it. The QuickJS engine has no divergence recovery.
+**Replay divergence.** Both engines use [in-delivery recovery](#replay-divergence), including the same retry budget and diagnostic event ids.
 
 ### world-local and world-postgres
 
@@ -1323,7 +1325,7 @@ Three exceptions take other exits: a fence refusal sends the messages the delive
 - **An event that landed after the VM decided.** Before suspending, a foreign event above the pass's consumed slot starts another pass instead of acknowledging, because its own wake would find the position already recorded and exit.
 - **Throttled inline start.** Defers the run by the longest backoff once every sibling settled.
 - **Wakes behind a running delivery.** world-vercel, world-postgres and world-local cover the wakes queued behind a running orchestrator delivery with re-runs of it; on world-local, a wake that another process's queue sent is its own delivery, after the running one. A wake that finds nothing new acknowledges after one tail read; the others load the log and replay ([Known limitations](#known-limitations)).
-- **QuickJS engine.** Same delivery, writer and run-ahead depth after setup, but no divergence recovery ([QuickJS run-ahead](#quickjs-run-ahead)).
+- **QuickJS engine.** Same delivery, writer and run-ahead depth after setup ([QuickJS run-ahead](#quickjs-run-ahead)).
 
 ### Event posting with consume-after-commit
 
@@ -2037,7 +2039,7 @@ A spec 8 run's `{ timeoutSeconds }` always sends a new message before acknowledg
 ### QuickJS differences
 
 - **Run-ahead.** QuickJS runs ahead as node does, but a speculative write another writer displaced restarts the delivery in place instead of being repaired (see [QuickJS run-ahead](#quickjs-run-ahead)).
-- **No divergence recovery.** A replay divergence fails the run.
+- **Divergence recovery.** QuickJS restarts from a full load without snapshots or speculation.
 - **Deadline.** QuickJS applies the node engine's deadline check and inline-start margin: a turn that begins at or past the inline deadline starts nothing more, lets the bodies still running settle, and hands off on the same message; inside the margin new steps are created as background steps, and linger is capped at the deadline minus the margin. One difference: an inline step an earlier delivery left open still runs once per delivery inside the margin on QuickJS, where the node engine leaves it unstarted.
 - **Other continuations.** Exits on the replay budget, an elapsed wait, or an unread write of its own hand off the same way; no test triggers them.
 - **Race losers, as on node.** A spec 9 run that finishes while an inline step body still runs (a race's loser) writes its terminal event without waiting for that body; the loser's outcome, if it lands, follows the terminal event and is inert. Speculative writes still settle first. This holds whatever the run's retention, as on spec 8: on an `experimental_retention: 0` run, world-local and world-postgres discard what a step that settles after the run's end writes (its `step_completed`, `step_failed` or `step_retrying` payload, and any stream chunks), so the run's end is not held up and its data stays gone.
@@ -2215,7 +2217,7 @@ Vercel Queues bills operations on keyed messages at a higher rate than on unkeye
 Spec 9 runs on both engines, and every spec 9 runtime test file runs on both. Differences and gaps:
 
 - **Run-ahead restarts instead of repairing** (see [QuickJS run-ahead](#quickjs-run-ahead)).
-- **No replay-divergence recovery.** QuickJS fails the run on a VM failure; recovery is tested on node only.
+- **Replay-divergence recovery.** `divergence-recovery.runtime.test.ts` covers recovery and budget exhaustion on both engines.
 - **Deadline handoff and inline-start margin, as on node.** Past the inline deadline a turn starts nothing more and the run hands off on the same message once running bodies settle. Within `WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS` of the deadline, new steps are background steps. An inline step an earlier delivery left open still runs once per delivery inside the margin on QuickJS, where node leaves it unstarted. The handoff verified on Vercel ran on node.
 - **Other continuations untested.** Its other exit continuations (replay budget, an elapsed wait, an unread write of its own) hand off the same way; no test triggers them.
 - **Fan-out order.** Both engines batch inline starts first and overlap background `step_created` batches and step message sends with running inline bodies.
