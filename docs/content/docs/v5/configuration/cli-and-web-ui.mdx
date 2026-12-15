@@ -181,7 +181,7 @@ per flag.
 - Command: `workflow inspect runs`, `workflow cancel`
 - Default: unset
 - Filters runs to those whose [attributes](/docs/observability/attributes) match every `key=value` pair given. Repeatable up to 8 times, and splits on the first `=` so a value may contain one.
-- Requires a backend with the analytics read path. `workflow inspect runs` ignores it with a warning otherwise; `workflow cancel` fails without cancelling anything, since dropping the filter would cancel runs you didn't select.
+- Requires a backend with the analytics read path, such as the Vercel and Local Worlds. `workflow inspect runs` ignores it with a warning otherwise; `workflow cancel` fails without cancelling anything, since dropping the filter would cancel runs you didn't select.
 - With `workflow cancel`, it narrows a [bulk cancel](#bulk-cancel) and combines with `--status` and `--workflowName`, such as `workflow cancel --attribute campaignRunId=cmp_123`. It matches the analytics index, which can trail execution, so a run started moments ago may not be listed yet and a batch you just cancelled can briefly reappear as already cancelled; wait a few seconds before running the command again for the next batch. It cannot be combined with a run ID.
 - With `workflow inspect runs`, cannot be combined with `--url` or `--web`, which hand off to the dashboard, or with `--withData`, which reads payloads from storage. Storage carries no attribute index.
 - Use `workflow inspect attributes` to discover which keys exist.
@@ -191,13 +191,15 @@ per flag.
 - Command: `workflow inspect runs`, `workflow inspect attributes`
 - Default: the backend's own window
 - Bounds the listing to a window. `--since` opens the window and accepts a relative duration (`30m`, `12h`, `7d`, `2w`) or a timestamp. `--until` is optional and defaults to now, so `--until` on its own is rejected.
-- Requires a backend with the analytics read path; ignored with a warning otherwise.
+- Requires a backend with the analytics read path, such as the Vercel and Local Worlds; ignored with a warning otherwise.
+- On the Local World, a run is in the window if it was created before the window ends and hadn't finished before it starts. A run that never finished, such as one left running when a dev server stopped, is therefore in every window. Narrow the listing with `--status`, or cancel runs you no longer need.
 
 ### `--withData` / `-d`
 
 - Command: `workflow inspect`
 - Default: disabled
 - Includes full input and output payloads in list views. Deprecated for list views — use `workflow inspect <resource> <id>` to read one item's payloads. Setting it also moves the read off the analytics path, which carries metadata only.
+- List views read the analytics path on the Vercel and Local Worlds, so `--json` lists carry an `errorCode` but not a failed run's or step's error, and events carry no `eventData`. To see them, use `workflow inspect run <id>` or `workflow inspect step <id> --runId <run-id>`, add `--withData`, or, on the Local World, set [`WORKFLOW_LOCAL_ANALYTICS=0`](/docs/configuration/worlds#analytics) to read every listing from storage as before.
 
 ### `--decrypt`
 

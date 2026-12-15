@@ -1,12 +1,13 @@
 import type { World } from '@workflow/world';
 import { mintedSpecVersion } from '@workflow/world';
-import { createAnalytics, getRunUsage } from './analytics.js';
+import { createAnalytics } from './analytics.js';
 import { createRunId, describeRun, regionForRunId } from './create-run-id.js';
 import { uploadDynamicWorkflowCode } from './dynamic-code.js';
 import { createGetEncryptionKeyForRun } from './encryption.js';
 import { validateRunExecutionContext } from './execution-context.js';
 import { getDeadline } from './get-deadline.js';
 import { instrumentObject } from './instrumentObject.js';
+import { createLockTick } from './lock-ticks.js';
 import { createQueue, recordStepExecution } from './queue.js';
 import { createResolveLatestDeploymentId } from './resolve-latest-deployment.js';
 import { createStorage } from './storage.js';
@@ -57,14 +58,19 @@ export function createWorld(config?: APIConfig): World {
     config?.projectConfig?.projectId || process.env.VERCEL_PROJECT_ID;
   // Read once: the runtime validates this declaration, and `run_started`
   // attests the same value (see `APIConfig.mintedSpecVersion`). The backend
-  // fences in-band writes (`capabilities.inBandFence` below) and reserves
-  // rate limit slots (`capabilities.rateLimits`), so new runs are spec 10 by
-  // default; `WORKFLOW_SPEC_VERSION=8` keeps them on spec 8.
+  // fences in-band writes (`capabilities.inBandFence` below), reserves rate
+  // limit slots (`capabilities.rateLimits`) and keeps concurrency locks
+  // (`capabilities.locks`), so new runs are spec 11 by default;
+  // `WORKFLOW_SPEC_VERSION=8` keeps them on spec 8.
   const specVersion = mintedSpecVersion(process.env, {
     inBandFence: true,
     rateLimits: true,
+    locks: true,
   });
   config = { ...config, mintedSpecVersion: specVersion };
+  // `analytics.usage` only with WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1.
+  const analytics = createAnalytics(config, { usage: isVercelUsageEnabled() });
+  const usage = analytics.usage;
 
   return {
     // The version is what tells the backend which id scheme a run uses: it is
@@ -137,6 +143,22 @@ export function createWorld(config?: APIConfig): World {
       // at once in one batch, and a call's write beside the step outcome
       // before it.
       rateEventsInBatch: true,
+      // `experimental_lock()`: the World asks the key's lock when a call's
+      // in-band `lock_created` is written and commits what it decided in its
+      // place, claims and releases on `lock_acquired` and `lock_released`,
+      // and reclaims a run's calls when it ends, answering every write that
+      // hands a slot on with `lockHandoffs`. It refuses lock events on runs
+      // below spec 11. Lock writes are never batched (`createBatch` refuses
+      // them), so `rateEventsInBatch` above stays rate-only.
+      locks: true,
+      // Lock ticks (`locks.tick` below): the runtime marks each
+      // `lock_created` with `lockTicks`, and the World may answer a waiting
+      // call with the tick serving its queue. The runtime arms it on this
+      // deployment's lock tick queue, inside the flow topics, and the flow
+      // route runs it. Tick messages carry `lock-tick:<id>` as their
+      // concurrency key (`concurrencyKeyOf` in queue.ts). Against a World
+      // that names no tick, nothing changes.
+      lockTicks: true,
       // The server implements the takeover protocol behind
       // `createHook({ experimental_force: true })`. Static rather than
       // attested per lookup,
@@ -160,18 +182,15 @@ export function createWorld(config?: APIConfig): World {
     validateRunExecutionContext,
     getRuntimeDeadline: getDeadline,
     ...createQueue(config),
+    locks: { tick: createLockTick(config) },
     ...createStorage(config),
-    analytics: createAnalytics(config),
-    // Experimental and off by default: the web UI and the CLI show usage
-    // whenever this exists, and the backend half (`include=usage`) is not
-    // available everywhere yet.
-    ...(isVercelUsageEnabled()
-      ? {
-          experimental_usage: instrumentObject('world.experimental_usage', {
-            getRun: (runId: string) => getRunUsage(runId, config),
-          }),
-        }
-      : {}),
+    analytics,
+    // Deprecated: run usage under its old name, while the flag is on.
+    ...(usage && {
+      experimental_usage: {
+        getRun: (runId: string) => usage.getRun(runId),
+      },
+    }),
     ...instrumentObject('world.streams', createStreamer(config)),
     createRunId,
     regionForRunId,

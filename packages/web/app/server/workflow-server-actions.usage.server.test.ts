@@ -8,11 +8,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
   withoutUsage: false,
+  onlyAlias: false,
   unavailable: false,
   readFailed: false,
 }));
 
-// The real Local World, optionally without `experimental_usage`, to stand in
+// The real Local World, optionally without `analytics.usage`, to stand in
 // for a backend that does not count usage.
 vi.mock('@workflow/world-local', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@workflow/world-local')>();
@@ -27,11 +28,14 @@ vi.mock('@workflow/world-local', async (importOriginal) => {
       if (state.readFailed) {
         return {
           ...world,
-          experimental_usage: {
-            getRun: async () => {
-              throw new WorkflowWorldError(USAGE_READ_FAILED_MESSAGE, {
-                code: USAGE_READ_FAILED,
-              });
+          analytics: {
+            ...world.analytics!,
+            usage: {
+              getRun: async () => {
+                throw new WorkflowWorldError(USAGE_READ_FAILED_MESSAGE, {
+                  code: USAGE_READ_FAILED,
+                });
+              },
             },
           },
         };
@@ -40,19 +44,29 @@ vi.mock('@workflow/world-local', async (importOriginal) => {
       if (state.unavailable) {
         return {
           ...world,
-          experimental_usage: {
-            getRun: async () => {
-              throw new WorkflowWorldError(
-                "Run usage isn't available from this backend yet.",
-                { code: USAGE_UNAVAILABLE }
-              );
+          analytics: {
+            ...world.analytics!,
+            usage: {
+              getRun: async () => {
+                throw new WorkflowWorldError(
+                  "Run usage isn't available from this backend yet.",
+                  { code: USAGE_UNAVAILABLE }
+                );
+              },
             },
           },
         };
       }
+      // A World written against the earlier interface: usage only at the
+      // deprecated top-level name.
+      if (state.onlyAlias) {
+        const { analytics: _omitAnalytics, ...earlier } = world;
+        return earlier;
+      }
       if (!state.withoutUsage) return world;
-      const { experimental_usage: _omit, ...rest } = world;
-      return rest;
+      const { usage: _omit, ...analytics } = world.analytics!;
+      const { experimental_usage: _omitAlias, ...rest } = world;
+      return { ...rest, analytics };
     },
   };
 });
@@ -181,7 +195,7 @@ describe('the web UI reads run usage from the World', () => {
         error: {
           layer: 'API',
           request: {
-            operation: 'world.experimental_usage.getRun',
+            operation: 'world.analytics.usage.getRun',
             status: 404,
             params: { runId: missing },
           },
@@ -199,6 +213,23 @@ describe('the web UI reads run usage from the World', () => {
       );
       expect(thrown).toBeInstanceOf(WorkflowWebAPIError);
       expect((thrown as Error).message).toBe(body.error.message);
+    }
+  );
+
+  it(
+    'reads the deprecated experimental_usage from a World without analytics.usage',
+    { timeout: 20_000 },
+    async () => {
+      const expected = await actions.fetchRunUsage({}, runId);
+      state.onlyAlias = true;
+      vi.stubEnv('WORKFLOW_USAGE_TEST_CACHE_BUST', 'alias');
+      try {
+        const result = await actions.fetchRunUsage({}, runId);
+        expect(result).toEqual(expected);
+        expect(result).toMatchObject({ success: true, data: { runId } });
+      } finally {
+        state.onlyAlias = false;
+      }
     }
   );
 
@@ -233,7 +264,7 @@ describe('the web UI reads run usage from the World', () => {
             message: "Couldn't load usage for this run right now. Try again.",
             layer: 'API',
             request: {
-              operation: 'world.experimental_usage.getRun',
+              operation: 'world.analytics.usage.getRun',
               code: 'USAGE_READ_FAILED',
               params: { runId },
             },

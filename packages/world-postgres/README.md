@@ -16,6 +16,12 @@ An embedded worker and workflow system backed by PostgreSQL for multi-host self-
 > implementation and adapting it to your persistence, network stack, scale and
 > security requirements.
 
+To deploy it, follow the quickstart and the production walkthrough in the
+[Postgres World docs](https://workflow-sdk.dev/worlds/postgres-production).
+They cover topology, database requirements, migrations, run pinning, route
+restrictions, crash recovery, retention, encryption and observability, in that
+order. This README is the package reference.
+
 ## Security
 
 The Postgres World does **not** automatically authenticate the requests that
@@ -173,14 +179,17 @@ export WORKFLOW_POSTGRES_JOB_PREFIX="myapp"
 # Optional: Pin each run to the deployment that started it (an image tag or commit SHA)
 export WORKFLOW_POSTGRES_DEPLOYMENT_ID="v1.2.3"
 
-# Optional: Worker concurrency (default: 10)
-export WORKFLOW_POSTGRES_WORKER_CONCURRENCY="10"
+# Optional: Worker concurrency (default: 50)
+export WORKFLOW_POSTGRES_WORKER_CONCURRENCY="50"
 
 # Optional: Internal pg.Pool max size (default: 10)
 export WORKFLOW_POSTGRES_MAX_POOL_SIZE="10"
 
 # Optional: Let the application coordinate shutdown (default: false)
 export WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN="1"
+
+# Optional: How long world.close() lets running deliveries finish (default: 5000)
+export WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS="60000"
 
 # Optional: Maximum Hook minimum retention in days (default: 30)
 export WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS="30"
@@ -242,7 +251,7 @@ await world.start();
 
 Use this option only when your application or framework has its own shutdown hook. Handle cleanup errors there and await `world.close()` first, then close the workflow HTTP server and any caller-owned `pg.Pool`.
 
-Closing the world stops the queue from accepting new jobs and waits for active jobs. After Graphile Worker's graceful-shutdown timeout (5s by default), it aborts any workflow HTTP request that is still pending. Graphile Worker then unlocks the same row through its normal failure handling. Graphile counts a delivery attempt when it claims the row, so the aborted delivery consumes that attempt and is retried only if its Graphile attempt budget remains. A one-attempt or final-attempt job is unlocked but not retried. The shutdown handler does not create a replacement row.
+Closing the world stops the queue from accepting new jobs and waits for active jobs. After `shutdownGraceMs` (`WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS`, 5000 by default), it aborts any workflow HTTP request that is still pending. Set it a little below the time your platform gives a stopping process, such as a Kubernetes pod's `terminationGracePeriodSeconds`, less what your shutdown hook needs around `world.close()`: a step running past it is aborted and runs again on another process. Graphile Worker then unlocks the same row through its normal failure handling. Graphile counts a delivery attempt when it claims the row, so the aborted delivery consumes that attempt and is retried only if its Graphile attempt budget remains. A one-attempt or final-attempt job is unlocked but not retried. The shutdown handler does not create a replacement row.
 
 An aborted HTTP request does not guarantee that its server-side handler stopped, so workflow and step handlers must continue to tolerate at-least-once execution. Keep the workflow HTTP routes and any caller-owned pool available until `world.close()` resolves.
 
@@ -258,6 +267,7 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | `queueConcurrency` | `number`  | `process.env.WORKFLOW_POSTGRES_WORKER_CONCURRENCY` or `50`                             | Number of concurrent active step executions per process. A parent workflow awaiting `returnValue` of a child it started suspends on a system hook and holds no slot, but a `returnValue` polled inside a step holds one until the child run terminates, so cover the peak number of those in flight. |
 | `pollInterval`     | `number`  | `process.env.WORKFLOW_POSTGRES_POLL_INTERVAL_MS` or `500`                              | Milliseconds between idle job fetches per worker. |
 | `applicationManagedShutdown` | `boolean` | `WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN=1`, otherwise `false` | Whether the application coordinates shutdown and awaits `world.close()` instead of Graphile Worker responding automatically. |
+| `shutdownGraceMs` | `number` | `process.env.WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS` or `5000` | Milliseconds `world.close()`, or Graphile Worker's own signal handler, lets running deliveries finish before it aborts them. See [Application-managed shutdown](#application-managed-shutdown). |
 | `skipWorkers` | `boolean` | `WORKFLOW_POSTGRES_SKIP_WORKERS=1`, otherwise `false` | Run no workers in this process: it can start, resume, cancel and read runs, but claims no jobs and doesn't recover interrupted runs at startup. Its runs execute on processes with workers on the same database, `jobPrefix` and `deploymentId` (when one is set); a run this process created but didn't enqueue is recovered the next time one of them starts. |
 | `encryptionKeys` | `{ id: string; from: string \| Date \| number; key: string \| Uint8Array \| null }[]` | `process.env.WORKFLOW_POSTGRES_ENCRYPTION_KEYS`, or unset: no encryption | Root keys for end-to-end encryption. Each run uses the newest entry whose `from` is at or before its creation time and derives its own key with HKDF; runs created before the oldest entry, or under a `null` key, are stored unencrypted. See [Data at rest](#data-at-rest). |
 | `getEncryptionKeyForRun` | `(runId: string, context?: { deploymentId?: string }) => Promise<Uint8Array \| undefined>` | Not applicable | Resolves a run's 32-byte key for key schemes `encryptionKeys` doesn't cover. Every process must return the same key for a run. Can't be combined with `encryptionKeys` or `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`. |
@@ -277,6 +287,7 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | `WORKFLOW_POSTGRES_POLL_INTERVAL_MS`   | Milliseconds between idle job fetches per worker             | `500`                                           |
 | `WORKFLOW_POSTGRES_MAX_POOL_SIZE`      | Internal `pg.Pool` max size                                  | `10`                                            |
 | `WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN` | Set to `1` when the application coordinates shutdown and awaits `world.close()` | unset (`false`) |
+| `WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS` | Milliseconds `world.close()` lets running deliveries finish before it aborts them | `5000` |
 | `WORKFLOW_POSTGRES_SKIP_WORKERS` | Set to `1` to run no workers in this process: it sends work, which processes with workers on the same database, job prefix and deployment ID execute | unset (`false`) |
 | `WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS` | Maximum Hook minimum retention in days | `30` |
 | `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` | JSON list of `{ "id", "from", "key" }` root keys (base64, 32 bytes) for end-to-end encryption; see [Data at rest](#data-at-rest) | unset (no encryption) |
@@ -319,15 +330,35 @@ The CLI and runtime World automatically load the connection string from:
 2. `DATABASE_URL` environment variable
 3. Default: `postgres://world:world@localhost:5432/world`
 
+### Migrating from code
+
+`migrateDatabase` runs the same migrations as `bootstrap` from your own code,
+for example on server startup or over a `pg.Pool` with custom authentication:
+
+```typescript
+import { migrateDatabase } from '@workflow/world-postgres';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await migrateDatabase(pool); // or a connection string
+```
+
+Processes that call it at the same time take turns, so every replica can call
+it before `start()`. Given a pool, it leaves the pool open and takes its lock
+on one extra connection made with the pool's settings and client class. If
+your build bundles `@workflow/world-postgres`, copy the package's
+`src/drizzle/migrations` folder into the build output and pass its path as
+`migrationsFolder`.
+
 ### Database schema
 
-The setup creates the following tables:
+The setup creates two schemas:
 
-- `workflow_runs`: Stores workflow execution runs
-- `workflow_events`: Stores workflow events
-- `workflow_steps`: Stores individual workflow steps
-- `workflow_hooks`: Stores webhook hooks
-- `workflow_stream_chunks`: Stores streaming data chunks
+- `workflow`: the World's tables. Runs, events, steps, hooks, waits and stream
+  chunks hold run state; the rest are bookkeeping for delivery leases, job
+  locks, rate limits, start hooks, invocations, VM snapshots and retention
+  tombstones.
+- `graphile_worker`: Graphile Worker's job queue.
 
 You can also access the schema programmatically:
 
@@ -337,7 +368,9 @@ import { runs, events, steps, hooks, streams } from '@workflow/world-postgres';
 import * as schema from '@workflow/world-postgres/schema';
 ```
 
-Make sure your PostgreSQL database is accessible and the user has sufficient permissions to create tables and manage jobs.
+Make sure your PostgreSQL database (12 or later) is accessible and the user has sufficient permissions to create tables and manage jobs. `start()` also applies Graphile Worker's migrations, so the app's role needs the same access to `graphile_worker` as `bootstrap`.
+
+Connect the World directly or through a session-mode pooler. A transaction-mode pooler drops `LISTEN`/`NOTIFY` without an error, so live stream readers hang and job pickup falls back to polling; without prepared statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) runs don't complete. `bootstrap` and `migrateDatabase` work through either mode.
 
 ### Timestamps and time zones
 
@@ -412,9 +445,7 @@ as absent and its token can be reused. Without metadata retention, the expired
 
 ## Kubernetes
 
-The package includes a Helm chart for Kubernetes in its `chart` directory, as an optional way for production deployments into Kubernetes clusters. It works by pinning each run to its image tag, and by keeping around older releases' worker pods until their runs finish. It's scale-to-zero and supports pruning.
-
-World postgres comes with optional Kubernetes support. See [`chart/README.md`](./chart/README.md) for more information, including the optional web UI Deployment.
+The package includes an optional Helm chart for Kubernetes in its `chart` directory. It pins each run to its image tag and keeps older releases' worker pods until their runs finish, scales each version's workers to zero, and prunes them. See [`chart/README.md`](./chart/README.md), including the optional web UI Deployment.
 
 ## Features
 

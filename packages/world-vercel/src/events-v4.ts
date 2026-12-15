@@ -32,6 +32,7 @@ import {
 } from '@workflow/errors';
 import { globalSingleton } from '@workflow/utils';
 import {
+  decodeLockTickRef,
   type Event,
   type EventLogSnapshot,
   type EventResult,
@@ -67,6 +68,7 @@ import {
   noteEventsTransportOutcome,
 } from './http-client.js';
 import {
+  decodeLockHandoffs,
   describeTransportFailure,
   errorForResponse,
   getRequestTimeoutMs,
@@ -74,6 +76,7 @@ import {
   httpLog,
   inBandCounter,
   instrumentedFetch,
+  LOCK_NOT_GRANTED_CODE,
   parseRetryAfter,
   recordClientSpanStatus,
   recordInBandRefusal,
@@ -465,8 +468,8 @@ interface CreateEventV4InputBase {
   expectedSeqInBand?: number;
   /** step_created: whether the orchestrator may run the step in-process. */
   inline?: boolean;
-  /** step_created / wait_created / rate_created: queue message id of the
-   *  orchestrator delivery that wrote the event. */
+  /** step_created / wait_created / rate_created / lock_created: queue
+   *  message id of the orchestrator delivery that wrote the event. */
   creatorMessageId?: string;
   /** rate_created (spec >= 10): the call's key, limit, period and deadline. */
   rateKey?: string;
@@ -479,6 +482,19 @@ interface CreateEventV4InputBase {
   rateCreatedSlot?: number;
   /** rate_created: the call opted in to a reserved `$` key. */
   rateAllowReservedKey?: boolean;
+  /** lock_created (spec >= 11): the call's key, concurrency and lease. */
+  lockKey?: string;
+  lockConcurrency?: number;
+  lockLeaseTtlMs?: number;
+  /** lock_created, and a lock_acquired claim: the runtime arms the lock
+   *  ticks the World names. */
+  lockTicks?: boolean;
+  /** lock_acquired after a wait: the log slot of the call's lock_created. */
+  lockCreatedSlot?: number;
+  /** lock_released: the fencing token of the slot given back. */
+  lockFencingToken?: number;
+  /** lock_released: the log slot of the call's lock_acquired, when known. */
+  lockAcquiredSlot?: number;
   /** Content digest of the serialized resume payload. Forwarded alongside
    *  `resumeId` so the direct write and the queue re-ensure record an identical
    *  digest on the server's `(runId, resumeId)` constraint (the v4 payload ref
@@ -611,6 +627,17 @@ const CreateEventV4BodyBaseSchema = z.object({
   // block and its count is not passed on, nor is one on the streamed
   // `run_started` and `hook_received` preload responses.
   allocated: z.number().int().nonnegative().optional(),
+  // The waiting lock calls this write handed a slot to (a release, a run's
+  // terminal write reclaiming its calls, or any write's housekeeping): the
+  // runtime wakes their runs (`EventResult.lockHandoffs`). Absent when none.
+  // Read leniently: the write committed, so a malformed entry is dropped
+  // (its waiter still has its backstop) rather than failing the answer.
+  lockHandoffs: z.unknown().transform(decodeLockHandoffs).optional(),
+  // On a lock answer, from a World that runs lock ticks: the tick serving
+  // the key's queue, which the runtime arms (`EventResult.lockTick`). Read
+  // leniently, like the handoffs: a malformed tick is dropped, as if the
+  // World named none.
+  lockTick: z.unknown().transform(decodeLockTickRef).optional(),
 });
 
 const CreateEventV4PageSchema = z.union([
@@ -671,6 +698,11 @@ const CreateEventV4BodySchemas: {
   rate_created: CreateEventV4BodySchema,
   rate_acquired: CreateEventV4BodySchema,
   rate_failed: CreateEventV4BodySchema,
+  lock_created: CreateEventV4BodySchema,
+  lock_acquired: CreateEventV4BodySchema,
+  lock_released: CreateEventV4BodySchema,
+  // Server-originated: committed in place of a lock_created or lock_acquired.
+  lock_failed: CreateEventV4BodySchema,
   // Never POSTed by the SDK (server-originated sealed-log filler); present
   // only because the map is exhaustive over EventType.
   noop: CreateEventV4BodySchema,
@@ -930,6 +962,23 @@ function buildPostFrameMeta(
   if (input.rateAllowReservedKey !== undefined) {
     meta.rateAllowReservedKey = input.rateAllowReservedKey;
   }
+  if (input.lockKey !== undefined) meta.lockKey = input.lockKey;
+  if (input.lockConcurrency !== undefined) {
+    meta.lockConcurrency = input.lockConcurrency;
+  }
+  if (input.lockLeaseTtlMs !== undefined) {
+    meta.lockLeaseTtlMs = input.lockLeaseTtlMs;
+  }
+  if (input.lockTicks === true) meta.lockTicks = true;
+  if (input.lockCreatedSlot !== undefined) {
+    meta.lockCreatedSlot = input.lockCreatedSlot;
+  }
+  if (input.lockFencingToken !== undefined) {
+    meta.lockFencingToken = input.lockFencingToken;
+  }
+  if (input.lockAcquiredSlot !== undefined) {
+    meta.lockAcquiredSlot = input.lockAcquiredSlot;
+  }
   return meta;
 }
 
@@ -996,6 +1045,19 @@ function errorFromV4Response(
         conflictingRunId: record.conflictingRunId,
       };
     }
+    if (statusCode === 425 && code === LOCK_NOT_GRANTED_CODE) {
+      // `retryAt` is in the body's `details`, the handoffs beside it.
+      const lockDetails =
+        typeof record.details === 'object' && record.details !== null
+          ? (record.details as { retryAt?: unknown; lockTick?: unknown })
+          : undefined;
+      details = {
+        retryAt: lockDetails?.retryAt,
+        lockHandoffs: record.lockHandoffs,
+        // Beside the handoffs, at the top level; read from `details` too.
+        lockTick: record.lockTick ?? lockDetails?.lockTick,
+      };
+    }
   } else if (text) {
     // body wasn't a structured object, so keep the default message and append
     // whatever the server did send
@@ -1033,6 +1095,12 @@ interface V4ErrorBody {
   /** 412 in-band-superseded: the backend's counters at the refusal. */
   seq?: unknown;
   seqInBand?: unknown;
+  /** 425 lock-not-granted: the waiting calls the refused write handed a
+   *  slot to (its `details` carry `{ retryAt, waitMs }`). */
+  lockHandoffs?: unknown;
+  /** 425 lock-not-granted: the tick serving the still-waiting call's
+   *  queue, from a World that runs lock ticks. */
+  lockTick?: unknown;
 }
 
 /**
@@ -1380,7 +1448,13 @@ export function commitsInPlaceOf(
     // what that decided is committed in its place: a new rate_created (the
     // call waits again) or rate_failed (past its deadline).
     (requested === 'rate_acquired' &&
-      (committed === 'rate_created' || committed === 'rate_failed'))
+      (committed === 'rate_created' || committed === 'rate_failed')) ||
+    // A lock_created is answered with what the key's lock decided: held now
+    // (lock_acquired), queued (lock_created), or refused (lock_failed).
+    (requested === 'lock_created' &&
+      (committed === 'lock_acquired' || committed === 'lock_failed')) ||
+    // A lock_acquired whose call ended before it claimed commits lock_failed.
+    (requested === 'lock_acquired' && committed === 'lock_failed')
   );
 }
 

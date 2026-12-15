@@ -1,4 +1,8 @@
-import type { Event, WorkflowRun } from '@workflow/world';
+import {
+  type Event,
+  resolveQueueNamespace,
+  type WorkflowRun,
+} from '@workflow/world';
 import { FENCE_REFUSAL_REDELIVERY_SECONDS } from '../runtime/spec9/fence-refusals.js';
 import { setWorld } from '../runtime/world.js';
 import { workflowEntrypoint } from '../runtime.js';
@@ -26,7 +30,13 @@ export async function setupOrchestratorRun(
   args: unknown[],
   options: ConstructorParameters<typeof AppendOnlyWorld>[0] = {},
   /** The engine stamped on the run; `null` seeds a run that records none. */
-  engine: 'node' | 'quickjs' | null = 'node'
+  engine: 'node' | 'quickjs' | null = 'node',
+  /**
+   * The flow route's `workflowEntrypoint()` options, as a generated route
+   * passes them. The start message goes to the orchestrator queue of the
+   * namespace the route consumes (the option, or `WORKFLOW_QUEUE_NAMESPACE`).
+   */
+  entrypointOptions?: Parameters<typeof workflowEntrypoint>[1]
 ) {
   const runId = `wrun_so_${Math.random().toString(36).slice(2)}`;
   const world = new AppendOnlyWorld(options);
@@ -41,11 +51,18 @@ export async function setupOrchestratorRun(
     updatedAt: new Date(),
   } as unknown as WorkflowRun);
   setWorld(world.asWorld());
-  await workflowEntrypoint(code)(new Request('https://example.test'));
-  const start = world.enqueue(ORCHESTRATOR_QUEUE, {
-    runId,
-    requestedAt: new Date(),
-  });
+  await workflowEntrypoint(
+    code,
+    entrypointOptions
+  )(new Request('https://example.test'));
+  const namespace = resolveQueueNamespace(entrypointOptions?.namespace);
+  const start = world.enqueue(
+    namespace ? `__${namespace}_wkf_workflow_workflow` : ORCHESTRATOR_QUEUE,
+    {
+      runId,
+      requestedAt: new Date(),
+    }
+  );
   return { world, runId, start };
 }
 

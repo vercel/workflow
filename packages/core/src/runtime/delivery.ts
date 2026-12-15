@@ -55,6 +55,11 @@ import {
 } from './dynamic-workflow.js';
 import { memoizeEncryptionKey, queueMessage } from './helpers.js';
 import type { RunInputActivity } from './invocations.js';
+import { publishLockHandoffWakes } from './lock-wake.js';
+import type {
+  PrebuiltQuickJSBaseline,
+  WorkflowAssetLoader,
+} from './quickjs-runtime.js';
 import type { ReplayBudget } from './replay-budget.js';
 import type { ResumeTtrTracking } from './resume-latency.js';
 import { specVersionForRunWrite } from './run-spec-version.js';
@@ -106,6 +111,17 @@ export interface WorkflowDelivery {
    * reads the run's spec off the payload never sees an unstamped one.
    */
   readonly runSpecVersion: number;
+  /**
+   * The deployment bundle's prebuilt QuickJS baseline heap (see
+   * `workflowEntrypoint`'s `quickjsBaseline` option), handed to the QuickJS
+   * engine so this instance restores it instead of building it.
+   */
+  readonly quickjsBaseline: PrebuiltQuickJSBaseline | undefined;
+  /**
+   * Reads the files the builder shipped with the flow route (see
+   * `workflowEntrypoint`'s `loadAsset` option): the baseline heap above.
+   */
+  readonly loadAsset: WorkflowAssetLoader | undefined;
 }
 
 /**
@@ -173,7 +189,9 @@ export interface Orchestrator {
     world: World,
     runId: string,
     eventData: RunFailedEventRequest['eventData'],
-    requestId: string | undefined
+    requestId: string | undefined,
+    /** The flow route's queue namespace, for the lock handoff wakes. */
+    namespace?: string
   ): Promise<{ run: WorkflowRun | undefined } | 'superseded'>;
   /** Runs one delivery of the run's queue message. */
   runDelivery(delivery: WorkflowDelivery): Promise<DeliveryResult>;
@@ -430,6 +448,7 @@ export async function recordFatalRunError({
   err,
   errorCode,
   logMessage,
+  namespace,
 }: {
   world: World;
   workflowRun: WorkflowRun | undefined;
@@ -439,6 +458,8 @@ export async function recordFatalRunError({
   err: unknown;
   errorCode: RunErrorCode;
   logMessage: string;
+  /** The flow route's queue namespace, for the lock handoff wakes. */
+  namespace?: string;
 }) {
   runtimeLogger.error(logMessage, {
     workflowRunId: runId,
@@ -474,6 +495,14 @@ export async function recordFatalRunError({
       { requestId, inBand: false }
     );
     failedRun = written?.run;
+    // The World reclaimed the run's lock slots on this write: wake the runs
+    // it handed them to.
+    await publishLockHandoffWakes(
+      world,
+      runId,
+      written?.lockHandoffs,
+      namespace
+    );
   } catch (failErr) {
     if (EntityConflictError.is(failErr) || RunExpiredError.is(failErr)) {
       return;

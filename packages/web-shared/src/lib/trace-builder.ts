@@ -9,6 +9,7 @@
 import {
   type Event,
   isHookLifecycleEventType,
+  isLockEventType,
   isRateEventType,
   isStepEventType,
   isWaitEventType,
@@ -18,6 +19,7 @@ import {
   type GetStepAttributes,
   getEventTimestamp,
   hookToSpan,
+  lockToSpan,
   rateToSpan,
   runToSpan,
   stepToSpan,
@@ -41,6 +43,7 @@ const isRunLevelEvent = (event: Event): boolean =>
   !event.correlationId ||
   (!isWaitEventType(event.eventType) &&
     !isRateEventType(event.eventType) &&
+    !isLockEventType(event.eventType) &&
     !isHookLifecycleEventType(event.eventType) &&
     !isStepEventType(event.eventType));
 
@@ -77,6 +80,8 @@ export type GroupedEvents = {
   timerEvents: Map<string, Event[]>;
   hookEvents: Map<string, Event[]>;
   rateEvents: Map<string, Event[]>;
+  /** One `experimental_lock()` call per correlation id (`lock_<ulid>`). */
+  lockEvents: Map<string, Event[]>;
 };
 
 function pushEvent(
@@ -98,6 +103,7 @@ export function groupEventsByCorrelation(events: Event[]): GroupedEvents {
   const timerEvents = new Map<string, Event[]>();
   const hookEvents = new Map<string, Event[]>();
   const rateEvents = new Map<string, Event[]>();
+  const lockEvents = new Map<string, Event[]>();
 
   for (const event of events) {
     const correlationId = event.correlationId;
@@ -113,6 +119,11 @@ export function groupEventsByCorrelation(events: Event[]): GroupedEvents {
 
     if (isRateEventType(event.eventType)) {
       pushEvent(rateEvents, correlationId, event);
+      continue;
+    }
+
+    if (isLockEventType(event.eventType)) {
+      pushEvent(lockEvents, correlationId, event);
       continue;
     }
 
@@ -135,6 +146,7 @@ export function groupEventsByCorrelation(events: Event[]): GroupedEvents {
     timerEvents,
     hookEvents,
     rateEvents,
+    lockEvents,
   };
 }
 
@@ -162,6 +174,7 @@ function buildSpans(
   now: Date,
   latestKnownTime: Date,
   startHook: StartHookCreation | undefined,
+  isCompleteHistory: boolean,
   getStepAttributes?: GetStepAttributes
 ) {
   // Active child spans cap at latestKnownTime so they don't extend into
@@ -198,9 +211,31 @@ function buildSpans(
     .map((events) => rateToSpan(events, childMaxEnd, runMaxEnd))
     .filter((span): span is Span => span !== null);
 
+  const completedAt = run.completedAt ? new Date(run.completedAt) : undefined;
+  const hasReachedRunEnd =
+    completedAt !== undefined &&
+    (isCompleteHistory || childMaxEnd.getTime() >= completedAt.getTime());
+  const runEndedAt = hasReachedRunEnd ? completedAt : undefined;
+  // On a completed run whose log is still paging in, a held lock's release
+  // event may live on an unloaded page; cap at childMaxEnd instead of
+  // prematurely inferring expiry or reclamation against run.completedAt.
+  const lockFallbackEnd =
+    completedAt !== undefined && !hasReachedRunEnd ? childMaxEnd : runMaxEnd;
+  const lockSpans = Array.from(groupedEvents.lockEvents.values())
+    .map((events) =>
+      lockToSpan(events, childMaxEnd, lockFallbackEnd, runEndedAt)
+    )
+    .filter((span): span is Span => span !== null);
+
   return {
     runSpan: runToSpan(run, groupedEvents.runLevelEvents, now),
-    spans: [...stepSpans, ...hookSpans, ...waitSpans, ...rateSpans],
+    spans: [
+      ...stepSpans,
+      ...hookSpans,
+      ...waitSpans,
+      ...rateSpans,
+      ...lockSpans,
+    ],
   };
 }
 
@@ -281,6 +316,7 @@ export function buildTrace(
     now,
     latestKnownTime,
     findStartHookCreation(actedOnEvents, run),
+    isCompleteHistory,
     getStepAttributes
   );
   const sortedCascadingSpans = cascadeSpans(runSpan, spans);

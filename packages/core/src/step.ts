@@ -14,6 +14,7 @@ import type { Serializable } from './schemas.js';
 import { markUseStepClosureFn } from './serialization/hardened.js';
 import { serializeInstanceAtCallSite } from './serialization/reducers/class.js';
 import { hydrateStepError, hydrateStepReturnValue } from './serialization.js';
+import { lockLeaseLost } from './workflow/lock-lease.js';
 
 /**
  * Reduces custom-serialized class instances among a step's top-level
@@ -54,6 +55,12 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
       this: unknown,
       ...args: Args
     ): Promise<Result> {
+      // A new step is protected work: once the lease of a lock slot the run
+      // still holds has passed, it rejects instead of being queued, and
+      // writes nothing (see `workflow/lock-lease.ts`).
+      const lost = lockLeaseLost(ctx);
+      if (lost) return Promise.reject(lost);
+
       const { promise, resolve, reject } = withResolvers<Result>();
 
       const correlationId = `step_${ctx.generateUlid()}`;

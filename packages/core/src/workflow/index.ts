@@ -11,6 +11,11 @@ export {
 } from '@workflow/errors';
 export type { Hook, HookOptions } from '../create-hook.js';
 export {
+  experimental_lock,
+  type LockOptions,
+  type LockSlot,
+} from '../lock.js';
+export {
   experimental_rateLimit,
   type RateLimitOptions,
 } from '../rate-limit.js';

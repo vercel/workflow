@@ -29,6 +29,7 @@
  * `node:vm` engine's replay determinism.
  */
 
+import { createHash } from 'node:crypto';
 import { SerializationError } from '@workflow/errors';
 import { globalSingleton } from '@workflow/utils';
 import {
@@ -59,13 +60,23 @@ import {
 } from 'quickjs-wasi';
 import seedrandom from 'seedrandom';
 import { monotonicFactory } from 'ulid';
+import type { LockOptions } from '../lock.js';
 import { runtimeLogger } from '../logger.js';
 import type { RateLimitOptions } from '../rate-limit.js';
 import { createSeededNanoid } from '../seeded-nanoid.js';
 import { decompress } from '../serialization/compression.js';
 import type { DecryptionKey } from '../serialization/encryption.js';
 import { decrypt } from '../serialization/encryption.js';
-import { formatSerializationError } from '../serialization/errors.js';
+import {
+  formatSerializationError,
+  LOCK_SLOT_NOT_SERIALIZABLE,
+} from '../serialization/errors.js';
+import { stripInlineSourceMap } from '../source-map.js';
+import { version as coreVersion } from '../version.js';
+import {
+  lockSpecVersionMessage,
+  resolveLockCall,
+} from '../workflow/lock-call.js';
 import {
   rateLimitSpecVersionMessage,
   resolveRateLimitCall,
@@ -175,6 +186,46 @@ export interface PendingRate {
   createdSlot?: number;
 }
 
+/** One `experimental_lock()` call (`lock_<ulid>`). */
+export interface PendingLock {
+  type: 'lock';
+  correlationId: string;
+  key: string;
+  concurrency: number;
+  leaseTtlMs: number;
+  /** Whether the call's `lock_created` (or what the World committed in its place) is in the log. */
+  hasCreatedEvent: boolean;
+  /**
+   * ISO string of the call's backstop (`retryAt`), once the VM has read its
+   * waiting `lock_created`, when the World set one. A call the World
+   * answered without one has no timer: a handoff's wake, or the World's lock
+   * tick, wakes it.
+   */
+  retryAt?: string;
+  /**
+   * The log slot of the call's waiting `lock_created`, which its
+   * `lock_acquired` names, once the VM has read it: the call is then an open
+   * wait until its `lock_acquired` or `lock_failed`.
+   */
+  createdSlot?: number;
+}
+
+/**
+ * The release of a held `experimental_lock()` slot: `lock_released` under
+ * the call's correlation id. Keyed apart from the call's own op and resolver
+ * (`lock_release:<id>`, see `__pendingKey`).
+ */
+export interface PendingLockRelease {
+  type: 'lock_release';
+  correlationId: string;
+  key: string;
+  fencingToken: number;
+  /** The log slot of the call's own `lock_acquired`, when known. */
+  acquiredSlot?: number;
+  /** Whether the `lock_released` is in the log. */
+  hasCreatedEvent: boolean;
+}
+
 export interface PendingHook {
   type: 'hook';
   correlationId: string;
@@ -243,6 +294,8 @@ export type PendingOperation =
   | PendingStep
   | PendingWait
   | PendingRate
+  | PendingLock
+  | PendingLockRelease
   | PendingHook
   | PendingAttribute
   | PendingHookDispose;
@@ -378,10 +431,16 @@ globalThis.__pending = new Map();
 // __releasedCids lists released ids until the host drains it at the next
 // collection, so it can evict their cached serialized bytes.
 globalThis.__releasedCids = [];
-// A hook and its hook_dispose op share a correlationId; every other op
-// owns its id.
+// A hook and its hook_dispose op share a correlationId, as do a lock call
+// and the release of its slot; every other op owns its id.
 globalThis.__pendingKey = function(correlationId, type) {
-  return type === "hook_dispose" ? "hook_dispose:" + correlationId : correlationId;
+  return type === "hook_dispose" || type === "lock_release" ? type + ":" + correlationId : correlationId;
+};
+// The key an op's resolver is registered under: its correlation id, but for
+// a lock release, which has its own (the call's resolver is gone by then,
+// and a lock_released must not read as a re-scan of the call's terminal).
+globalThis.__resolverKey = function(correlationId, type) {
+  return type === "lock_release" ? "lock_release:" + correlationId : correlationId;
 };
 globalThis.__pushPending = function(op) {
   globalThis.__pending.set(globalThis.__pendingKey(op.correlationId, op.type), op);
@@ -405,8 +464,8 @@ globalThis.__releasePending = function(op) {
 globalThis.__releaseIfSettled = function(op) {
   if (
     op.hasCreatedEvent &&
-    (op.type === "step" || op.type === "wait" || op.type === "rate" || op.type === "attribute") &&
-    !globalThis.__resolvers[op.correlationId]
+    (op.type === "step" || op.type === "wait" || op.type === "rate" || op.type === "lock" || op.type === "lock_release" || op.type === "attribute") &&
+    !globalThis.__resolvers[globalThis.__resolverKey(op.correlationId, op.type)]
   ) {
     globalThis.__releasePending(op);
   }
@@ -637,8 +696,43 @@ globalThis.module = { exports: globalThis.exports };
   })();
 })();
 
+// ---- experimental_lock() lease rule (see workflow/lock-lease.ts) ----
+// The slots the workflow holds, by lock call id, from the call's resolution
+// with its slot until the workflow calls the slot's release(). Once the lease
+// of one has passed on the workflow's clock, nothing more runs under it: a
+// new step, a sleep, a hook (created or awaited), a rate limit call or
+// another lock call rejects (or, for createHook, throws) LockLostError at its
+// call site, before it draws an id, so it writes no event. The clock is the
+// VM's own Date.now(), captured here before workflow code can replace it;
+// the host moves it to the times of logged events, so every replay decides
+// the same at the same point.
+globalThis.__lockLeases = new Map();
+var __lockLeaseNow = Date.now;
+globalThis.__lockLeaseLost = function() {
+  var leases = globalThis.__lockLeases;
+  if (!leases || leases.size === 0) return undefined;
+  var now = __lockLeaseNow();
+  var found;
+  leases.forEach(function(lease) {
+    if (found === undefined && now >= lease.leaseExpiresAtMs) found = lease;
+  });
+  if (found === undefined) return undefined;
+  var at = new Date(found.leaseExpiresAtMs);
+  var LostCls = globalThis[Symbol.for('@workflow/errors//LockLostError')];
+  if (typeof LostCls === 'function') return new LostCls(found.key, found.fencingToken, at);
+  var err = new Error('Lock ' + JSON.stringify(found.key) + ': its lease expired at ' + at.toISOString() + ' while held. A step that was already running could finish, but nothing more can run under it');
+  err.name = 'LockLostError';
+  err.key = found.key;
+  err.fencingToken = found.fencingToken;
+  err.leaseExpiresAt = at;
+  err.reason = 'lease_expired';
+  return err;
+};
+
 globalThis[Symbol.for("WORKFLOW_USE_STEP")] = function(stepId, closureVarsFn) {
   var fn = function() {
+    var lost = globalThis.__lockLeaseLost();
+    if (lost) return Promise.reject(lost);
     var args = Array.prototype.slice.call(arguments);
     var correlationId = "step_" + globalThis.__generateUlid();
     // Capture 'this' for method invocations (e.g., MyClass.method())
@@ -711,6 +805,8 @@ globalThis.__parseDurationMs = function(str) {
 };
 
 globalThis[Symbol.for("WORKFLOW_SLEEP")] = function(param) {
+  var lost = globalThis.__lockLeaseLost();
+  if (lost) return Promise.reject(lost);
   var correlationId = "wait_" + globalThis.__generateUlid();
   var resumeAt;
   if (typeof param === "number") {
@@ -767,6 +863,8 @@ globalThis[Symbol.for("WORKFLOW_RATE_LIMIT")] = function(options) {
     var Ctor = call.error.name === "TypeError" ? TypeError : call.error.name === "RangeError" ? RangeError : Error;
     return Promise.reject(new Ctor(call.error.message));
   }
+  var lostLease = globalThis.__lockLeaseLost();
+  if (lostLease) return Promise.reject(lostLease);
   var correlationId = "rate_" + globalThis.__generateUlid();
   var op = {
     type: "rate",
@@ -793,6 +891,98 @@ globalThis.__rateDivergence = function(message) {
   var err = new Error("Replay divergence: " + message);
   err.name = "ReplayDivergenceError";
   globalThis.__workflowError = { message: err.message, stack: err.stack || "", name: err.name, value: err };
+};
+
+// experimental_lock(): one call is one lock_<ulid> id. The call is checked on
+// the host (__resolveLockCall) the way the node:vm engine checks it, before
+// an id is drawn. It settles on the event the World committed for it (see
+// processEvents): lock_acquired resolves with the held slot, lock_failed
+// rejects, and a waiting lock_created leaves it pending until the slot is
+// handed to it. The slot's release() writes lock_released under the same id,
+// with its own op and resolver ("lock_release:<id>").
+globalThis.__resolveLockCall = function() {
+  return JSON.stringify({ error: { name: "Error", message: "experimental_lock() cannot be called at module scope." } });
+};
+// Calls holding a slot, from their lock_acquired until their lock_released
+// is consumed: the call's terminal is the lock_released, so its id is not
+// closed while it holds (see reflected() in REPLAY_HELPERS_JS).
+globalThis.__locksHeld = {};
+globalThis.__lockRelease = function(correlationId, key, fencingToken, acquiredSlot) {
+  var op = {
+    type: "lock_release",
+    correlationId: correlationId,
+    key: key,
+    fencingToken: fencingToken,
+    hasCreatedEvent: false,
+  };
+  if (typeof acquiredSlot === "number") op.acquiredSlot = acquiredSlot;
+  globalThis.__pushPending(op);
+  return new Promise(function(resolve, reject) {
+    globalThis.__registerResolver(globalThis.__resolverKey(correlationId, "lock_release"), resolve, reject);
+  });
+};
+globalThis.__lockSlot = function(correlationId, call, held) {
+  var released;
+  var releaseOnce = function() {
+    // Released from here on: the lease rule no longer reads this slot.
+    globalThis.__lockLeases.delete(correlationId);
+    if (!released) released = globalThis.__lockRelease(correlationId, call.key, held.fencingToken, held.acquiredSlot);
+    return released;
+  };
+  // Branded, so a slot that would leave the run fails with an error that
+  // names it (see LOCK_SLOT_BRAND on the host).
+  Object.defineProperty(releaseOnce, Symbol.for("@workflow/core//LockSlot"), { value: "release" });
+  var slot = {
+    key: call.key,
+    concurrency: call.concurrency,
+    fencingToken: held.fencingToken,
+    leaseExpiresAt: new Date(held.leaseExpiresAt),
+    release: releaseOnce,
+  };
+  // await using looks the disposer up on Symbol.asyncDispose, and code
+  // compiled for runtimes without it on Symbol.for("Symbol.asyncDispose").
+  var dispose = function() {
+    return releaseOnce().then(function() {});
+  };
+  var forSymbol = Symbol.for("Symbol.asyncDispose");
+  Object.defineProperty(slot, forSymbol, { value: dispose });
+  if (typeof Symbol.asyncDispose === "symbol" && Symbol.asyncDispose !== forSymbol) {
+    Object.defineProperty(slot, Symbol.asyncDispose, { value: dispose });
+  }
+  return slot;
+};
+globalThis[Symbol.for("WORKFLOW_LOCK")] = function(key, options) {
+  var call = __rateJsonParse(globalThis.__resolveLockCall(key, options));
+  if (call.error) {
+    var Ctor = call.error.name === "TypeError" ? TypeError : call.error.name === "RangeError" ? RangeError : Error;
+    return Promise.reject(new Ctor(call.error.message));
+  }
+  var lostLease = globalThis.__lockLeaseLost();
+  if (lostLease) return Promise.reject(lostLease);
+  var correlationId = "lock_" + globalThis.__generateUlid();
+  globalThis.__pushPending({
+    type: "lock",
+    correlationId: correlationId,
+    key: call.key,
+    concurrency: call.concurrency,
+    leaseTtlMs: call.leaseTtlMs,
+    hasCreatedEvent: false,
+  });
+  return new Promise(function(resolve, reject) {
+    globalThis.__registerResolver(
+      correlationId,
+      function(held) {
+        // Held from the moment the workflow gets the slot.
+        globalThis.__lockLeases.set(correlationId, {
+          key: call.key,
+          fencingToken: held.fencingToken,
+          leaseExpiresAtMs: new Date(held.leaseExpiresAt).getTime(),
+        });
+        resolve(globalThis.__lockSlot(correlationId, call, held));
+      },
+      reject
+    );
+  });
 };
 
 // Response/Request polyfills — .json()/.text()/.arrayBuffer() are useStep
@@ -959,6 +1149,13 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
       throw unsupportedForceError;
     }
   }
+  // The SDK's own hooks (an AbortController's, a child run's completion)
+  // are not the workflow's protected work (see workflow/hook.ts).
+  var systemHook = options.isSystem === true;
+  if (!systemHook) {
+    var lostLease = globalThis.__lockLeaseLost();
+    if (lostLease) throw lostLease;
+  }
   var token = options.token || globalThis.__generateNanoid();
   var correlationId;
   if (bindsStartHook) {
@@ -1120,6 +1317,10 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
   var hook = {
     token: token,
     then: function(onFulfilled, onRejected) {
+      if (!systemHook) {
+        var lost = globalThis.__lockLeaseLost();
+        if (lost) return Promise.reject(lost).then(onFulfilled, onRejected);
+      }
       return createHookPromise().then(onFulfilled, onRejected);
     },
     getConflict: getConflict,
@@ -1142,6 +1343,10 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
       next: function() {
         if (isDisposed) {
           return Promise.resolve({ done: true, value: undefined });
+        }
+        if (!systemHook) {
+          var lost = globalThis.__lockLeaseLost();
+          if (lost) return Promise.reject(lost);
         }
         return createHookPromise().then(function(value) {
           // If disposed while waiting, signal done
@@ -1396,11 +1601,22 @@ globalThis.__replayHelpers = (function() {
   // Captured at install (before any workflow code on a fresh VM), so a
   // workflow that patches JSON.parse cannot change how replay reads values.
   var parse = JSON.parse;
-  var reTerminal = /^(step|wait|rate|attr|hook)_([0-9A-HJKMNP-TV-Z]{26})$/;
+  var reTerminal = /^(step|wait|rate|lock|attr|hook)_([0-9A-HJKMNP-TV-Z]{26})$/;
   function reflected(cid, lastUlid) {
     var m = reTerminal.exec(cid);
     if (!m) return false;
     var drawn = lastUlid !== null && m[2] <= lastUlid;
+    if (m[1] === "lock") {
+      // A lock call's terminal is its lock_released (or lock_failed): a call
+      // holding a slot is not closed, though its own resolver is gone.
+      if (globalThis.__locksHeld && globalThis.__locksHeld[cid]) return false;
+      if (drawn) {
+        return !globalThis.__resolvers[cid] &&
+          !globalThis.__resolvers["lock_release:" + cid];
+      }
+      var buffered = globalThis.__terminalBuffer[cid];
+      return !!buffered && !buffered.held;
+    }
     if (m[1] !== "hook") {
       return drawn ? !globalThis.__resolvers[cid] : !!globalThis.__terminalBuffer[cid];
     }
@@ -1591,6 +1807,114 @@ globalThis.__replayHelpers = (function() {
       }
       return globalThis.__markCreated(cid, "rate") ? 2 : 0;
     },
+    // experimental_lock(): settles a lock call on its lock_created,
+    // lock_acquired or lock_failed. dataJson is the event's fields as JSON.
+    // 1 = settled or diverged (drain), plus 2 when its op was marked created.
+    deliverLock: function(cid, type, dataJson, shouldBuffer) {
+      var d = parse(dataJson);
+      var key = d.key;
+      var op = globalThis.__findPending(cid, "lock");
+      if (op && key !== null && op.key !== key) {
+        globalThis.__rateDivergence(type + " for " + cid + " is for lock key " + JSON.stringify(key) + ", but the current call is for " + JSON.stringify(op.key));
+        return 1 | (globalThis.__markCreated(cid, "lock") ? 2 : 0);
+      }
+      if (type === "lock_created") {
+        if (op) {
+          if (d.retryAt !== null) op.retryAt = d.retryAt;
+          op.createdSlot = d.createdSlot;
+        }
+        return globalThis.__markCreated(cid, "lock") ? 2 : 0;
+      }
+      var callKey = key !== null ? key : (op ? op.key : "");
+      var settle;
+      if (type === "lock_acquired") {
+        if (d.fencingToken === null || d.leaseExpiresAt === null) {
+          globalThis.__rateDivergence("lock_acquired for " + cid + " carries no fencing token or lease");
+          return 1 | (globalThis.__markCreated(cid, "lock") ? 2 : 0);
+        }
+        settle = { kind: "resolve_value", value: { fencingToken: d.fencingToken, leaseExpiresAt: d.leaseExpiresAt, acquiredSlot: d.acquiredSlot }, held: true };
+      } else {
+        var reason = d.reason;
+        var err;
+        if (reason === "waitlist_full") {
+          var FullCls = globalThis[Symbol.for('@workflow/errors//LockWaitlistFullError')];
+          if (typeof FullCls === 'function') {
+            err = new FullCls(callKey);
+          } else {
+            err = new Error('Lock ' + JSON.stringify(callKey) + ' has too many calls waiting for it already');
+            err.name = 'LockWaitlistFullError';
+            err.key = callKey;
+          }
+        } else if (reason === "concurrency_too_high") {
+          // The concurrency the call asked for, and the World's maximum.
+          var asked = op ? op.concurrency : d.concurrency;
+          var most = d.maxConcurrency;
+          var HighCls = globalThis[Symbol.for('@workflow/errors//LockConcurrencyTooHighError')];
+          if (typeof HighCls === 'function') {
+            err = most === null ? new HighCls(callKey, asked) : new HighCls(callKey, asked, most);
+          } else {
+            err = new Error(most === null
+              ? 'Lock ' + JSON.stringify(callKey) + ' asked for concurrency ' + asked + ', which is more than this World accepts'
+              : 'Lock ' + JSON.stringify(callKey) + ' asked for concurrency ' + asked + ', but this World accepts at most ' + most);
+            err.name = 'LockConcurrencyTooHighError';
+            err.key = callKey;
+            err.concurrency = asked;
+            if (most !== null) err.maxConcurrency = most;
+          }
+        } else {
+          // Every other reason the call ended before it held a slot
+          // (expired, reclaimed, released, withdrawn, or one this SDK does
+          // not know): the World's own, carried on a LockFailedError (see
+          // lockFailedError on the host).
+          var FailedCls = globalThis[Symbol.for('@workflow/errors//LockFailedError')];
+          if (typeof FailedCls === 'function') {
+            err = new FailedCls(callKey, reason);
+          } else {
+            err = new Error('Lock ' + JSON.stringify(callKey) + ' failed before it was held (' + reason + ')');
+            err.name = 'LockFailedError';
+            err.key = callKey;
+            err.reason = reason;
+          }
+        }
+        settle = { kind: "reject_value", value: err };
+      }
+      var resolver = globalThis.__resolvers[cid];
+      if (resolver) {
+        delete globalThis.__resolvers[cid];
+        if (settle.held) globalThis.__locksHeld[cid] = true;
+        if (settle.kind === "resolve_value") resolver.resolve(settle.value); else resolver.reject(settle.value);
+        return 1 | (globalThis.__markCreated(cid, "lock") ? 2 : 0);
+      }
+      if (shouldBuffer) {
+        // No resolver yet, so buffer (see step_completed on the host).
+        if (settle.held) globalThis.__locksHeld[cid] = true;
+        globalThis.__terminalBuffer[cid] = settle;
+      }
+      return globalThis.__markCreated(cid, "lock") ? 2 : 0;
+    },
+    // The release of a held slot, on its own resolver ("lock_release:<id>").
+    // 1 = settled or diverged (drain), plus 2 when its op was marked created.
+    deliverLockReleased: function(cid, token, released, leaseExpired) {
+      var rkey = "lock_release:" + cid;
+      var op = globalThis.__findPending(cid, "lock_release");
+      var bits = 0;
+      if (op && op.fencingToken !== token) {
+        globalThis.__rateDivergence("lock_released for " + cid + " gives back token " + token + ", but the call holds " + op.fencingToken);
+        bits = 1;
+      } else if (globalThis.__resolvers[cid]) {
+        globalThis.__rateDivergence("Unexpected event type for lock call " + cid + ' "lock_released"');
+        bits = 1;
+      } else {
+        var resolver = globalThis.__resolvers[rkey];
+        if (resolver) {
+          delete globalThis.__resolvers[rkey];
+          delete globalThis.__locksHeld[cid];
+          resolver.resolve({ released: released, leaseExpired: leaseExpired });
+          bits = 1;
+        }
+      }
+      return bits | (globalThis.__markCreated(cid, "lock_release") ? 2 : 0);
+    },
     deliverHookConflict: function(cid, token, conflictingRunId, forceRefused) {
       var ErrCls = globalThis[Symbol.for('@workflow/errors//HookConflictError')];
       var err;
@@ -1725,6 +2049,9 @@ const debugTextDecoder = new TextDecoder();
 
 // ---- Runtime ----
 
+/** Memory limit of every workflow VM (`JS_SetMemoryLimit`). */
+const QUICKJS_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
+
 /**
  * Phase 1: static (run-independent) VM initialization.
  *
@@ -1856,7 +2183,7 @@ async function initWorkflowVM(
   const assets = await getCompiledAssets();
   const vm = await QuickJS.create({
     wasm: assets.wasm as never,
-    memoryLimit: 256 * 1024 * 1024,
+    memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
     interruptHandler: createInterruptHandler(interruptBudget),
     extensions: assets.extensions,
     wasi: makeDeterministicClockWasi(getNowMs),
@@ -1882,10 +2209,14 @@ async function initWorkflowVM(
 // run-seeded PRNG and the run's deterministic clock. A restored heap
 // carries whatever module scope computed at HYDRATE time, so the
 // optimization is only sound when module scope consumed neither
-// randomness nor time. Both are detected during hydrate (the placeholder
-// host fns count draws, the hydrate clock counts reads) and a bundle
-// that used either is marked ineligible: every invocation falls back to
-// fresh evaluation, preserving exact node:vm-parity semantics. When the
+// randomness, time, nor the host's timezone (local-date operations such
+// as `new Date(2024, 0, 1)` or `getHours()` read it without reading the
+// clock, and a prebuilt baseline would bake the build machine's offset).
+// All three are detected during hydrate (the placeholder host fns count
+// draws, the hydrate clock counts reads, the hydrate timezone hook counts
+// lookups) and a bundle that used any of them is marked ineligible: every
+// invocation falls back to fresh evaluation, preserving exact
+// node:vm-parity semantics. When the
 // gate passes, restore is byte-equivalent to fresh eval (verified by the
 // parity tests): the per-run host fns are re-registered by name on the
 // restored VM (quickjs-wasi restore semantics) before the workflow body
@@ -1896,6 +2227,15 @@ async function initWorkflowVM(
 // (reference-stable: the generated flow route holds it in a module-level
 // const). Capped at a few entries so tests with many distinct bundles
 // don't accumulate 16MB snapshots.
+//
+// Reproducibility: the hydrate runs against a constant clock and constant
+// entropy, so the heap is a pure function of the engine fingerprint
+// (quickjsBaselineEngineId) and the bundle. Two consequences:
+// - The build can produce it ahead of time (createPrebuiltQuickJSBaseline)
+//   and ship it with the deployment, sparing each instance the hydrate.
+// - Every instance of a deployment derives the same bytes, so the baseline
+//   doubles as the zstd dictionary for per-run snapshots
+//   (getQuickJSBaselineDictionary): a run's heap mostly repeats it.
 
 /**
  * Eval filename used when hydrating the baseline VM. The baseline is
@@ -1922,24 +2262,302 @@ type BaselineEntry =
        * identical to the fresh path.
        */
       serdeRootPtr: number;
+      /**
+       * The serialized heap and its SHA-256, computed on first use as a
+       * snapshot dictionary (or carried in from a prebuilt baseline).
+       */
+      dictionary?: { bytes: Uint8Array; digest: string };
     }
-  | { state: 'ineligible'; reason: string };
+  | {
+      state: 'ineligible';
+      reason: string;
+      /** What module scope threw, when that is the reason. */
+      error?: { name?: string; message: string; stack?: string };
+    };
 
 // On `globalThis` (see `globalSingleton`): a snapshot is expensive to build and
 // is keyed by bundle, so per-copy caches would build the same baseline once per
 // bundler layer while each enforcing its own bound.
 const baselines = globalSingleton(
   '@workflow/core//quickjsBaselines',
-  1,
+  3,
   () => ({
     byKey: new Map<string, Promise<BaselineEntry>>(),
+    /** Prebuilt baselines shipped with the deployment, by code digest. */
+    prebuilt: new Map<
+      string,
+      { header: PrebuiltQuickJSBaseline; loadAsset?: WorkflowAssetLoader }
+    >(),
   })
 );
 const BASELINE_CACHE_MAX_ENTRIES = 4;
+const PREBUILT_BASELINE_MAX_ENTRIES = 4;
 
 /** Test-only: reset the baseline cache between test cases. */
 export function __clearBaselineSnapshotCacheForTests(): void {
   baselines.byKey.clear();
+  baselines.prebuilt.clear();
+}
+
+function sha256Hex(data: Uint8Array | string): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+/**
+ * Identity of everything other than the bundle that shapes a baseline heap:
+ * the engine build, this package's version, and the bootstrap source (which
+ * changes between versions during development). A prebuilt baseline is only
+ * used when it matches, since restoring a heap built by different code would
+ * run that code instead.
+ */
+export function quickjsBaselineEngineId(): string {
+  // Joined, not a template with `\0` separators: a bundler that inlines the
+  // version constants would turn `\0` followed by a digit into an octal
+  // escape, which is a syntax error in a template literal.
+  return sha256Hex(
+    [quickjsWasiVersion, coreVersion, VM_BOOTSTRAP].join('\n')
+  ).slice(0, 32);
+}
+
+/**
+ * File name of the prebuilt baseline heap among the flow route's assets
+ * (see {@link WorkflowAssetLoader}): the serialized heap, zstd-compressed.
+ */
+export const QUICKJS_BASELINE_ASSET = 'quickjs-baseline.bin';
+
+/**
+ * Reads a file the workflow builder shipped with the flow route, by name.
+ * Each framework integration ships the files and supplies the loader that
+ * finds them in its deployment output (see `workflowEntrypoint`'s
+ * `loadAsset` option).
+ */
+export type WorkflowAssetLoader = (name: string) => Promise<Uint8Array>;
+
+/**
+ * The header of a baseline heap built ahead of time by the workflow
+ * builder. It is emitted inline in the generated flow route, so a mismatch
+ * (different engine, different code) never costs a file read; the heap
+ * itself is the {@link QUICKJS_BASELINE_ASSET} file. Plain JSON.
+ */
+export type PrebuiltQuickJSBaseline = {
+  /** Format of this object. */
+  v: 2;
+  /** {@link quickjsBaselineEngineId} of the code that built it. */
+  engineId: string;
+  /** SHA-256 of the workflow code it was built from, source map stripped. */
+  codeDigest: string;
+} & (
+  | {
+      ineligible: string;
+      serdeRootPtr?: never;
+      digest?: never;
+      assetDigest?: never;
+    }
+  | {
+      ineligible?: never;
+      serdeRootPtr: number;
+      /** SHA-256 of the serialized heap used as a dictionary. */
+      digest: string;
+      /** SHA-256 of the compressed file, checked before decompression. */
+      assetDigest: string;
+    }
+);
+
+/**
+ * What {@link createPrebuiltQuickJSBaseline} produces: the header for the
+ * route, and the asset file to ship next to it.
+ */
+export interface PrebuiltQuickJSBaselineBuild {
+  header: PrebuiltQuickJSBaseline;
+  /** Contents of {@link QUICKJS_BASELINE_ASSET}; absent when ineligible. */
+  asset?: Uint8Array;
+  /**
+   * The error the bundle's module scope threw in the QuickJS VM, when that
+   * is why it is ineligible. QuickJS runs of this bundle would fail with it.
+   */
+  error?: { name?: string; message: string; stack?: string };
+}
+
+/**
+ * Make a prebuilt baseline available to this process. Matched against a
+ * bundle by code digest the first time that bundle needs a baseline; a
+ * baseline built by different engine code is ignored, and one whose asset
+ * cannot be read falls back to building it in memory.
+ */
+export function registerPrebuiltQuickJSBaseline(
+  header: PrebuiltQuickJSBaseline | undefined,
+  loadAsset?: WorkflowAssetLoader
+): void {
+  if (!header || header.v !== 2) return;
+  if (baselines.prebuilt.has(header.codeDigest)) return;
+  if (baselines.prebuilt.size >= PREBUILT_BASELINE_MAX_ENTRIES) {
+    const oldest = baselines.prebuilt.keys().next().value;
+    if (oldest !== undefined) baselines.prebuilt.delete(oldest);
+  }
+  baselines.prebuilt.set(header.codeDigest, { header, loadAsset });
+}
+
+/**
+ * quickjs-wasi extracts linear memory with slice(). Give it a Buffer view
+ * so that slice shares the dictionary's storage instead of retaining a
+ * second heap. Both the snapshot and its serialized bytes are read-only.
+ */
+function snapshotFromDictionary(bytes: Uint8Array): Snapshot {
+  return QuickJS.deserializeSnapshot(
+    Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  );
+}
+
+function getNodeZlib(): typeof import('node:zlib') | undefined {
+  return (
+    globalThis as {
+      process?: {
+        getBuiltinModule?: (id: string) => typeof import('node:zlib');
+      };
+    }
+  ).process?.getBuiltinModule?.('node:zlib');
+}
+
+/** Load a prebuilt baseline, or undefined when it can't be used here. */
+async function loadPrebuiltBaseline(prebuilt: {
+  header: PrebuiltQuickJSBaseline;
+  loadAsset?: WorkflowAssetLoader;
+}): Promise<BaselineEntry | undefined> {
+  const { header, loadAsset } = prebuilt;
+  if (header.engineId !== quickjsBaselineEngineId()) {
+    runtimeLogger.debug(
+      'QuickJS prebuilt baseline was built by a different engine; hydrating instead',
+      { prebuiltEngineId: header.engineId }
+    );
+    return undefined;
+  }
+  if (header.ineligible !== undefined) {
+    return { state: 'ineligible', reason: header.ineligible };
+  }
+  if (
+    !loadAsset ||
+    header.digest === undefined ||
+    header.serdeRootPtr === undefined
+  ) {
+    return undefined;
+  }
+  const zlib = getNodeZlib();
+  if (typeof zlib?.zstdDecompressSync !== 'function') return undefined;
+  const loadStart = Date.now();
+  const compressed = await loadAsset(QUICKJS_BASELINE_ASSET);
+  if (sha256Hex(compressed) !== header.assetDigest) {
+    runtimeLogger.warn(
+      'QuickJS prebuilt baseline is corrupt (digest mismatch); hydrating instead'
+    );
+    return undefined;
+  }
+  const bytes = zlib.zstdDecompressSync(compressed, {
+    maxOutputLength: QUICKJS_MEMORY_LIMIT_BYTES * 2,
+  });
+  runtimeLogger.debug('QuickJS prebuilt baseline loaded', {
+    loadMs: Date.now() - loadStart,
+    storedBytes: compressed.byteLength,
+    heapBytes: bytes.byteLength,
+  });
+  return {
+    state: 'ready',
+    snapshot: snapshotFromDictionary(bytes),
+    serdeRootPtr: header.serdeRootPtr,
+    dictionary: { bytes, digest: header.digest },
+  };
+}
+
+/**
+ * Build the prebuilt baseline for a workflow bundle. Called by the workflow
+ * builder at build time; produces the same heap an instance would hydrate
+ * (see prepareBaselineSnapshot). Returns undefined where the build runtime
+ * lacks zstd.
+ */
+export async function createPrebuiltQuickJSBaseline(
+  workflowCode: string
+): Promise<PrebuiltQuickJSBaselineBuild | undefined> {
+  const zlib = getNodeZlib();
+  if (typeof zlib?.zstdCompressSync !== 'function') return undefined;
+  const code = stripInlineSourceMap(workflowCode);
+  const header = {
+    v: 2 as const,
+    engineId: quickjsBaselineEngineId(),
+    codeDigest: sha256Hex(code),
+  };
+  const entry = await prepareBaselineSnapshot(code, 'build');
+  if (entry.state === 'ineligible') {
+    return {
+      header: { ...header, ineligible: entry.reason },
+      ...(entry.error ? { error: entry.error } : {}),
+    };
+  }
+  const bytes = QuickJS.serializeSnapshot(entry.snapshot);
+  // Level 9 with zstd's default window: on a 13 MB heap it decompresses
+  // about 10 ms faster per cold instance than level 12 with a 128 MB window,
+  // and builds about 0.5 s faster, for a file about 7% larger. The checksum
+  // makes a damaged frame fail to decode rather than decode to garbage.
+  const asset = new Uint8Array(
+    zlib.zstdCompressSync(bytes, {
+      params: {
+        [zlib.constants.ZSTD_c_compressionLevel]: 9,
+        [zlib.constants.ZSTD_c_checksumFlag]: 1,
+      },
+    })
+  );
+  return {
+    header: {
+      ...header,
+      serdeRootPtr: entry.serdeRootPtr,
+      digest: sha256Hex(bytes),
+      assetDigest: sha256Hex(asset),
+    },
+    asset,
+  };
+}
+
+/**
+ * The baseline heap of a bundle as a snapshot compression dictionary, or
+ * undefined when the bundle has none (ineligible, or the hydrate failed).
+ * Prepares the baseline when this process has not yet.
+ */
+export async function getQuickJSBaselineDictionary(
+  workflowCode: string,
+  workflowId: string
+): Promise<{ bytes: Uint8Array; digest: string } | undefined> {
+  const entry = await getBaselineEntry(workflowCode, workflowId);
+  if (entry.state !== 'ready') return undefined;
+  if (!entry.dictionary) {
+    const bytes = QuickJS.serializeSnapshot(entry.snapshot);
+    entry.snapshot = snapshotFromDictionary(bytes);
+    entry.dictionary = { bytes, digest: sha256Hex(bytes) };
+  }
+  return entry.dictionary;
+}
+
+/** The name, message and stack of an error thrown out of guest code. */
+function describeHydrateError(
+  vm: QuickJS,
+  err: unknown
+): { name?: string; message: string; stack?: string } {
+  if (err instanceof JSException) {
+    try {
+      const dumped = vm.dump(err.handle) as Record<string, unknown> | null;
+      if (dumped && typeof dumped === 'object') {
+        return {
+          name: typeof dumped.name === 'string' ? dumped.name : undefined,
+          message: String(dumped.message ?? err.message),
+          stack: typeof dumped.stack === 'string' ? dumped.stack : undefined,
+        };
+      }
+      return { message: String(dumped ?? err.message) };
+    } finally {
+      err.handle.dispose();
+    }
+  }
+  if (err instanceof Error) {
+    return { name: err.name, message: err.message, stack: err.stack };
+  }
+  return { message: String(err) };
 }
 
 /** Test-only: observe how a bundle was classified. */
@@ -1961,18 +2579,36 @@ async function prepareBaselineSnapshot(
 ): Promise<BaselineEntry> {
   const hydrateStart = Date.now();
   let clockReads = 0;
+  let timezoneReads = 0;
   const budget: InterruptBudget = { start: Date.now() };
   const assets = await getCompiledAssets();
   const vm = await QuickJS.create({
     wasm: assets.wasm as never,
-    memoryLimit: 256 * 1024 * 1024,
+    memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
     interruptHandler: createInterruptHandler(budget),
     extensions: assets.extensions,
+    // Constant clock and entropy: the hydrated heap must be a pure function
+    // of (engine, bootstrap, bundle), so every process (and the build,
+    // which can prebuild it) produces byte-identical bytes. That is what
+    // lets the baseline double as the per-run snapshots' compression
+    // dictionary (see getQuickJSBaselineDictionary). The engine reads both
+    // while booting (its own PRNG seed); module scope reading the clock
+    // makes the bundle ineligible below anyway. The timezone is held at UTC
+    // for the same reason, and any module-scope lookup of it (a local-date
+    // operation) makes the bundle ineligible: a heap restored on a host in
+    // another timezone would otherwise carry the hydrating host's values.
+    timezoneOffset: () => {
+      timezoneReads++;
+      return 0;
+    },
     wasi: ((memory) => ({
       clock_time_get(_clockId: number, _precision: bigint, resultPtr: number) {
         clockReads++;
-        const timeNs = BigInt(hydrateStart) * 1_000_000n;
-        new DataView(memory.buffer).setBigUint64(resultPtr, timeNs, true);
+        new DataView(memory.buffer).setBigUint64(resultPtr, 0n, true);
+        return 0;
+      },
+      random_get(bufPtr: number, bufLen: number) {
+        new Uint8Array(memory.buffer, bufPtr, bufLen).fill(0x5a);
         return 0;
       },
     })) satisfies WasiOptions,
@@ -2022,27 +2658,32 @@ async function prepareBaselineSnapshot(
     // freeing individual boxes).
     const serdeRoot = captureSerdeRoot(vm);
 
-    clockReads = 0; // only count reads made by the bundle itself
+    // Only count reads made by the bundle itself.
+    clockReads = 0;
+    timezoneReads = 0;
     try {
       // Workflow-independent filename. See BASELINE_BUNDLE_FILENAME.
       vm.evalCode(workflowCode, BASELINE_BUNDLE_FILENAME).dispose();
-    } catch {
+    } catch (err) {
       // Let the fresh path re-evaluate and surface the real error with
-      // proper filename / source-map handling.
+      // proper filename / source-map handling. The error is kept for the
+      // build, which reports it (see createPrebuiltQuickJSBaseline).
+      const error = describeHydrateError(vm, err);
       return {
         state: 'ineligible',
-        reason: 'module scope threw during hydrate',
+        reason: `module scope threw during hydrate: ${error.message}`,
+        error,
       };
     }
 
-    if (draws > 0 || clockReads > 0) {
+    if (draws > 0 || clockReads > 0 || timezoneReads > 0) {
       runtimeLogger.info(
         'QuickJS baseline snapshot disabled for this bundle: module scope consumed nondeterministic inputs; every invocation will evaluate the bundle fresh',
-        { workflowId, draws, clockReads }
+        { workflowId, draws, clockReads, timezoneReads }
       );
       return {
         state: 'ineligible',
-        reason: `module scope consumed ${draws} PRNG draw(s) and ${clockReads} clock read(s)`,
+        reason: `module scope consumed ${draws} PRNG draw(s), ${clockReads} clock read(s) and ${timezoneReads} timezone lookup(s)`,
       };
     }
 
@@ -2077,7 +2718,33 @@ function getBaselineEntry(
       const oldest = baselines.byKey.keys().next().value;
       if (oldest !== undefined) baselines.byKey.delete(oldest);
     }
-    entry = prepareBaselineSnapshot(workflowCode, workflowId);
+    entry = (async () => {
+      if (baselines.prebuilt.size > 0) {
+        const prebuilt = baselines.prebuilt.get(sha256Hex(workflowCode));
+        if (prebuilt) {
+          try {
+            const loaded = await loadPrebuiltBaseline(prebuilt);
+            if (loaded) return loaded;
+          } catch (err) {
+            runtimeLogger.warn(
+              'QuickJS prebuilt baseline could not be loaded; hydrating instead',
+              { workflowId, error: err }
+            );
+          }
+        }
+      }
+      return prepareBaselineSnapshot(workflowCode, workflowId);
+    })().then((baseline) => {
+      runtimeLogger.info('QuickJS baseline source', {
+        source:
+          baseline.state === 'ineligible'
+            ? 'ineligible'
+            : baseline.dictionary
+              ? 'prebuilt'
+              : 'hydrated',
+      });
+      return baseline;
+    });
     baselines.byKey.set(workflowCode, entry);
     entry.catch(() => baselines.byKey.delete(workflowCode));
   }
@@ -2134,7 +2801,7 @@ async function restoreWorkflowVM(
   const snapshot = QuickJS.deserializeSnapshot(data);
   return QuickJS.restore(snapshot, {
     wasm: assets.wasm as never,
-    memoryLimit: 256 * 1024 * 1024,
+    memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
     interruptHandler: createInterruptHandler(interruptBudget),
     extensions: assets.extensions,
     wasi: makeDeterministicClockWasi(getNowMs),
@@ -2519,6 +3186,42 @@ export async function startQuickJSWorkflow(
         vm.setProp(vm.global, '__resolveRateLimitCall', fnHandle);
       },
     },
+    {
+      // experimental_lock(): checks the call exactly as the node:vm engine
+      // does (`resolveLockCall`), and answers with the call as its
+      // `lock_created` carries it, or the error to reject with. Only the
+      // single orchestrator drives lock calls; whether the run is at spec 11
+      // is the World's to say (see `createLock`).
+      name: '__resolveLockCall',
+      fn: (vm) => (keyHandle, optionsHandle) => {
+        const answer = (value: unknown) =>
+          vm.newString(JSON.stringify(value)) as never;
+        const runSpecVersion = options.workflowRun.specVersion;
+        if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+          return answer({
+            error: {
+              name: 'Error',
+              message: lockSpecVersionMessage(runSpecVersion),
+            },
+          });
+        }
+        try {
+          const call = resolveLockCall(
+            vm.dump(keyHandle) as string,
+            vm.dump(optionsHandle) as LockOptions | undefined
+          );
+          return answer(call);
+        } catch (err) {
+          const error = err as Error;
+          return answer({
+            error: { name: error.name, message: error.message },
+          });
+        }
+      },
+      install: (vm, fnHandle) => {
+        vm.setProp(vm.global, '__resolveLockCall', fnHandle);
+      },
+    },
   ];
 
   if (options.existingSnapshot) {
@@ -2719,7 +3422,7 @@ export async function startQuickJSWorkflow(
     const assets = await getCompiledAssets();
     vm = await QuickJS.restore(baselineSnapshot, {
       wasm: assets.wasm as never,
-      memoryLimit: 256 * 1024 * 1024,
+      memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
       interruptHandler: createInterruptHandler(interruptBudget),
       extensions: assets.extensions,
       wasi: makeDeterministicClockWasi(readClock),
@@ -3256,6 +3959,8 @@ interface ReplayHelpers extends Disposable {
   deliverAbort: JSValueHandle;
   deliverHook: JSValueHandle;
   deliverRate: JSValueHandle;
+  deliverLock: JSValueHandle;
+  deliverLockReleased: JSValueHandle;
   deliverHookConflict: JSValueHandle;
   deliverHookCreated: JSValueHandle;
   deliverHookForceClaimed: JSValueHandle;
@@ -3278,6 +3983,15 @@ interface ReplayHelpers extends Disposable {
 }
 
 /**
+ * Whether a helper table (one a snapshot from before the lock helpers
+ * installed) has no `deliverLock`, so it is installed again.
+ */
+function lacksLockHelpers(table: JSValueHandle): boolean {
+  using fn = table.getProp('deliverLock');
+  return fn.isUndefined;
+}
+
+/**
  * Borrow handles to the VM's precompiled `globalThis.__replayHelpers` table
  * for one event-drain batch. Disposed deterministically via `using` before
  * `vm.snapshot()` or `vm.dispose()` is ever called. Lazily installs the
@@ -3285,7 +3999,7 @@ interface ReplayHelpers extends Disposable {
  */
 function openReplayHelpers(vm: QuickJS): ReplayHelpers {
   let table = vm.global.getProp('__replayHelpers');
-  if (table.isUndefined) {
+  if (table.isUndefined || lacksLockHelpers(table)) {
     table.dispose();
     vm.evalCode(REPLAY_HELPERS_JS, 'replay-helpers.js').dispose();
     table = vm.global.getProp('__replayHelpers');
@@ -3323,6 +4037,8 @@ function openReplayHelpers(vm: QuickJS): ReplayHelpers {
       deliverAbort: get('deliverAbort'),
       deliverHook: get('deliverHook'),
       deliverRate: get('deliverRate'),
+      deliverLock: get('deliverLock'),
+      deliverLockReleased: get('deliverLockReleased'),
       deliverHookConflict: get('deliverHookConflict'),
       deliverHookCreated: get('deliverHookCreated'),
       deliverHookForceClaimed: get('deliverHookForceClaimed'),
@@ -3783,6 +4499,94 @@ async function processEvents(
         }
         break;
       }
+      case 'lock_created':
+      case 'lock_acquired':
+      case 'lock_failed': {
+        // experimental_lock(): the call settles on the event the World
+        // committed for it, in log order, as a rate limit call does. A
+        // waiting lock_created records its backstop and slot on the call's
+        // op, so the entrypoint treats it as an open wait; lock_acquired
+        // resolves the call with its slot, lock_failed rejects it (see
+        // `deliverLock` in REPLAY_HELPERS_JS).
+        const retryAt = eventData?.retryAt as Date | string | undefined;
+        const leaseExpiresAt = eventData?.leaseExpiresAt as
+          | Date
+          | string
+          | undefined;
+        const consumed = isConsumedTerminal(cid, getLastUlid());
+        using typeHandle = vm.newString(event.eventType);
+        using dataHandle = vm.newString(
+          JSON.stringify({
+            key: (eventData?.key as string | undefined) ?? null,
+            retryAt:
+              retryAt === undefined ? null : new Date(retryAt).toISOString(),
+            createdSlot:
+              event.eventType === 'lock_created' && event.eventId
+                ? eventIdToSlot(event.eventId)
+                : null,
+            fencingToken: eventData?.fencingToken ?? null,
+            leaseExpiresAt:
+              leaseExpiresAt === undefined
+                ? null
+                : new Date(leaseExpiresAt).toISOString(),
+            // The release of a held slot names its lock_acquired by log slot.
+            acquiredSlot:
+              event.eventType === 'lock_acquired' && event.eventId
+                ? eventIdToSlot(event.eventId)
+                : null,
+            reason: (eventData?.reason as string | undefined) ?? null,
+            concurrency: eventData?.concurrency ?? null,
+            maxConcurrency:
+              (eventData?.maxConcurrency as number | undefined) ?? null,
+          })
+        );
+        const bits = callNumber(
+          vm,
+          helpers.deliverLock,
+          cidHandle,
+          typeHandle,
+          dataHandle,
+          consumed ? vm.false : vm.true
+        );
+        if ((bits & 1) !== 0) {
+          resolved = true;
+          drainMicrotasks(vm);
+          if ((bits & 2) !== 0) doneEvents[index] = 1;
+        } else if (
+          event.eventType !== 'lock_created' &&
+          ((bits & 2) !== 0 || consumed)
+        ) {
+          doneEvents[index] = 1;
+        }
+        break;
+      }
+      case 'lock_released': {
+        // The release of a held slot settles on its own resolver
+        // (`lock_release:<id>`), with what the World recorded (see
+        // `deliverLockReleased` in REPLAY_HELPERS_JS).
+        using tokenHandle =
+          typeof eventData?.fencingToken === 'number'
+            ? vm.newNumber(eventData.fencingToken)
+            : undefined;
+        const bits = callNumber(
+          vm,
+          helpers.deliverLockReleased,
+          cidHandle,
+          tokenHandle ?? vm.null,
+          (eventData?.released as boolean | undefined) === false
+            ? vm.false
+            : vm.true,
+          (eventData?.leaseExpired as boolean | undefined) === true
+            ? vm.true
+            : vm.false
+        );
+        if ((bits & 1) !== 0) {
+          resolved = true;
+          drainMicrotasks(vm);
+        }
+        if ((bits & 2) !== 0) doneEvents[index] = 1;
+        break;
+      }
       case 'attr_set': {
         // Only workflow-written attribute events resolve a pending
         // setAttributes() promise; step/system writers share no
@@ -4142,6 +4946,15 @@ interface TerminalInertBatch {
 }
 
 /**
+ * Guest expression: the key the resolver of pending op `p` is registered
+ * under (see `__resolverKey` in the bootstrap). Spelled out rather than
+ * calling it, so host code also reads a VM restored from a snapshot whose
+ * bootstrap predates it.
+ */
+const RESOLVER_KEY_JS =
+  'p.type === "lock_release" ? "lock_release:" + p.correlationId : p.correlationId';
+
+/**
  * Starts a batch: finds each correlation id's first terminal event in it,
  * and asks the VM which ids were already closed by an earlier batch. Also
  * drops record entries the VM state reflects by now, which keeps the record
@@ -4219,7 +5032,7 @@ function endTerminalInertBatch(
  * synchronous call that draws the id.
  */
 const AWAITED_CORRELATION_ID =
-  /^(?:step|wait|rate|attr)_([0-9A-HJKMNP-TV-Z]{26})$/;
+  /^(?:step|wait|rate|lock|attr)_([0-9A-HJKMNP-TV-Z]{26})$/;
 
 /**
  * Whether the VM already consumed the terminal for this correlation id.
@@ -4298,7 +5111,7 @@ function dumpPendingOps(
     var settled = globalThis.__releasedCids;
     globalThis.__releasedCids = [];
     globalThis.__pending.forEach(function(p){
-      if (p.hasCreatedEvent && !globalThis.__resolvers[p.correlationId] && !p.abortRequested) {
+      if (p.hasCreatedEvent && !globalThis.__resolvers[${RESOLVER_KEY_JS}] && !p.abortRequested) {
         settled.push(p.correlationId);
       }
     });
@@ -4426,6 +5239,9 @@ function collectDrainOperations(
       // A finished run has nobody to wait for a slot, so the drain reserves
       // none (as the node:vm engine's terminal drain does).
       if (p.type === "rate") return false;
+      // Likewise no lock slot: the World reclaims a finished run's lock
+      // calls, so the drain asks for none and gives none back.
+      if (p.type === "lock" || p.type === "lock_release") return false;
       // Skip system hooks that were disposed before ever being created.
       if (p.type === "hook" && p.disposed) return false;
       return true;
@@ -4447,7 +5263,20 @@ function checkWorkflowState(
     using done = vm.evalCode('globalThis.__workflowDone === true');
     if (done.toBoolean()) {
       using h = vm.evalCode('globalThis.__workflowResult');
-      const resultBytes = serde.serialize(h);
+      let resultBytes: Uint8Array;
+      try {
+        resultBytes = serde.serialize(h);
+      } catch (err) {
+        // A returned lock slot, framed as the node:vm engine frames it.
+        if (err instanceof Error && err.name === LOCK_SLOT_NOT_SERIALIZABLE) {
+          const { message, hint } = formatSerializationError(
+            'workflow return value',
+            err
+          );
+          throw new SerializationError(message, { hint, cause: err });
+        }
+        throw err;
+      }
       const drainOperations = collectDrainOperations(vm, serde);
       vm.dispose();
       return {
@@ -4535,7 +5364,7 @@ function checkWorkflowState(
       const pendingOps = dumpPendingOps(
         vm,
         serde,
-        `globalThis.__pendingList().filter(function(p){return!!globalThis.__resolvers[p.correlationId] || !p.hasCreatedEvent || p.abortRequested;})`,
+        `globalThis.__pendingList().filter(function(p){return!!globalThis.__resolvers[${RESOLVER_KEY_JS}] || !p.hasCreatedEvent || p.abortRequested;})`,
         ensurePendingByteCache(vm)
       );
       if (!opts.keepAliveOnSuspend) vm.dispose();

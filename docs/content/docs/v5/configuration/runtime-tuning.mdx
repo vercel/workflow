@@ -123,7 +123,7 @@ On the [Local World](/worlds/local) and any World that declares `queueAuthMode: 
 
 A World that declares nothing is not checked; the runtime logs a warning when its flow route starts (once, then at most once a minute when routes restart). Worlds that declare `queueAuthMode: 'skip'` are not checked and are not affected. A queue consumer's own route (built with `world.createQueueHandler()` and registered with `registerRoute()`) is not checked; it must authenticate deliveries itself, or sit behind the network edge.
 
-The [Vercel World](/worlds/vercel) delivers to a route only Vercel Queues can trigger (see its [security section](/worlds/vercel#security)). The [Postgres World](/worlds/postgres) relies on its database credentials to control who can enqueue, and its flow route accepts any well-formed request, so protect that route at the network edge, as its [security section](/worlds/postgres#protect-the-queue-route) describes.
+The [Vercel World](/worlds/vercel) delivers to a route only Vercel Queues can trigger (see its [security section](/worlds/vercel#security)). The [Postgres World](/worlds/postgres) relies on its database credentials to control who can enqueue, and its flow route accepts any well-formed request, so protect that route at the network edge, as its [security section](/worlds/postgres-production#protect-the-queue-route) describes.
 
 Change it when: a process that cannot read the app's data directory has to send deliveries. If the sender is the CLI or the web UI, point it at the app's data directory (`WORKFLOW_LOCAL_DATA_DIR`) instead. Set `off` on the app only when that isn't possible. `off` accepts unauthenticated deliveries, so use it only for local development or on a trusted network. The runtime logs a warning when a route starts with `off`.
 
@@ -380,6 +380,7 @@ the runtime reads this setting only for these runs. Runs that use the in-band fe
 | --- | --- | --- |
 | [`WORKFLOW_VM`](#workflow_vm) | `node` | Engine that runs workflow functions: `node` or `quickjs` |
 | [`WORKFLOW_QUICKJS_BASELINE_SNAPSHOT`](#workflow_quickjs_baseline_snapshot) | enabled | Restores a snapshot of the evaluated bundle instead of re-evaluating it |
+| [`WORKFLOW_QUICKJS_PREBUILT_BASELINE`](#workflow_quickjs_prebuilt_baseline) | enabled for `WORKFLOW_VM=quickjs` at build time | Ships the baseline with the flow function |
 | [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold) | `1000` with QuickJS | Events between QuickJS VM-memory snapshots; `0` disables |
 | [`WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED`](#workflow_snapshot_allow_unencrypted) | disabled | Snapshots runs without an encryption key |
 | [`WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES`](#workflow_quickjs_parked_cache_max_bytes) | `67108864` (64 MB) | Memory for suspended QuickJS heaps kept in process; `0` disables |
@@ -401,13 +402,30 @@ A run keeps the engine it started on. See [QuickJS runtime](/docs/advanced/quick
 
 Evaluates the workflow bundle once per function instance, snapshots the resulting VM, and restores that snapshot at the start of every invocation instead of re-evaluating the bundle. Only read when `WORKFLOW_VM=quickjs`. Set `0` or `false` to always evaluate the bundle per invocation.
 
+The baseline is built against a fixed clock and fixed entropy, so every instance of a deployment produces the same bytes. That lets it serve as the compression dictionary for per-run snapshots (see [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold)). With it disabled, snapshots are compressed without one, and a snapshot that was compressed against one is replayed in full instead of restored.
+
 See [Startup snapshot](/docs/advanced/quickjs-runtime#startup-snapshot) for what it saves and when the runtime skips it.
+
+### `WORKFLOW_QUICKJS_PREBUILT_BASELINE`
+
+- Default: enabled when `WORKFLOW_VM=quickjs` is set **at build time**, disabled otherwise.
+
+Set `1` or `true` at build time to prebuild the baseline even when you select QuickJS only for individual runs. Set `0` or `false` to skip prebuilding even with `WORKFLOW_VM=quickjs`. This setting does not select the runtime engine.
+
+Prebuilding trades build time and deployment size for faster QuickJS cold starts. Most integrations ship `__workflow_assets/quickjs-baseline.bin` with the flow function. Only QuickJS reads the file. Without a prebuilt baseline, the first QuickJS run on each instance builds one in memory.
+
+- Development builds (`next dev` and similar), and builds that run at application startup (NestJS without `workflow-nest build`), skip it: instances build the baseline in memory instead.
+- SvelteKit with `@sveltejs/adapter-node` 5 and Astro outside Vercel embed the baseline as base64 in server JavaScript when prebuilding is enabled.
+- If prebuilding detects that a bundle can't be snapshotted, it records that result so instances skip the attempt. If module scope throws in QuickJS (for example, a top-level `Intl.NumberFormat`), prebuilding fails the build when `WORKFLOW_VM=quickjs` is set. Otherwise the build logs the error and continues.
+- A baseline built by a different SDK or engine version than the one serving the run is ignored.
 
 ### `WORKFLOW_SNAPSHOT_THRESHOLD`
 
 - Default: `1000` when the QuickJS engine is selected
 
 When above `0`, the runtime persists a **VM-memory snapshot** at a suspension once at least this many events have been processed since the last snapshot. A non-negative integer; `0` disables snapshotting, and `1` snapshots at every qualifying suspension.
+
+When a [baseline snapshot](#workflow_quickjs_baseline_snapshot) is available and the Node.js release supports zstd dictionaries, snapshots are compressed against it as a dictionary (recording `baselineDigest` in the sealed metadata; otherwise compressed without a dictionary, or uncompressed under `WORKFLOW_DISABLE_COMPRESSION=1`).
 
 Change it when: you want to opt out and always replay the full event log. Set `0`. To tune the threshold instead, see [Choosing a threshold](/docs/advanced/quickjs-runtime#choosing-a-threshold).
 

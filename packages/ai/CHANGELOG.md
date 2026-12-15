@@ -1,5 +1,11 @@
 # @workflow/ai
 
+## 5.0.9
+
+### Patch Changes
+
+- [#5762](https://github.com/vercel/workflow/pull/5762) [`f63bf73`](https://github.com/vercel/workflow/commit/f63bf73437980bdb859ada441b21cf6c91b64105) Thanks [@div-cowboy](https://github.com/div-cowboy)! - Fix `DurableAgent` `uiMessages` missing tool output when `stopWhen` or `maxSteps` ends the loop on a tool call
+
 ## 5.0.8
 
 ### Patch Changes

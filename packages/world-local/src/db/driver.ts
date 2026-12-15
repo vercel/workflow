@@ -32,34 +32,31 @@ export interface RawDatabase {
   close(): void;
 }
 
+interface NativeStatement {
+  run(...params: unknown[]): { changes: number | bigint };
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
+  finalize?(): void;
+}
+
+interface NativeDatabase {
+  exec(sql: string): void;
+  prepare(sql: string): NativeStatement;
+  close(): void;
+}
+
 interface NodeSqliteModule {
   DatabaseSync: new (
     path: string,
     options?: Record<string, unknown>
-  ) => {
-    exec(sql: string): void;
-    prepare(sql: string): {
-      run(...params: unknown[]): { changes: number | bigint };
-      get(...params: unknown[]): unknown;
-      all(...params: unknown[]): unknown[];
-    };
-    close(): void;
-  };
+  ) => NativeDatabase;
 }
 
 interface BunSqliteModule {
   Database: new (
     path: string,
     options?: Record<string, unknown>
-  ) => {
-    exec(sql: string): void;
-    prepare(sql: string): {
-      run(...params: unknown[]): { changes: number | bigint };
-      get(...params: unknown[]): unknown;
-      all(...params: unknown[]): unknown[];
-    };
-    close(): void;
-  };
+  ) => NativeDatabase;
 }
 
 /** Thrown when this runtime has no built-in SQLite driver. */
@@ -150,11 +147,7 @@ function bind(params: unknown[]): unknown[] {
   return params;
 }
 
-function wrapStatement(statement: {
-  run(...params: unknown[]): { changes: number | bigint };
-  get(...params: unknown[]): unknown;
-  all(...params: unknown[]): unknown[];
-}): Statement {
+function wrapStatement(statement: NativeStatement): Statement {
   return {
     run: (...params) => statement.run(...bind(params)),
     get: (...params) =>
@@ -168,15 +161,7 @@ function wrapStatement(statement: {
 
 /** Opens a SQLite database file with this runtime's built-in driver. */
 export function openRawDatabase(filePath: string): RawDatabase {
-  let db: {
-    exec(sql: string): void;
-    prepare(sql: string): {
-      run(...params: unknown[]): { changes: number | bigint };
-      get(...params: unknown[]): unknown;
-      all(...params: unknown[]): unknown[];
-    };
-    close(): void;
-  };
+  let db: NativeDatabase;
   try {
     if (isBun()) {
       const { Database } = loadModule<BunSqliteModule>('bun:sqlite');
@@ -198,18 +183,24 @@ export function openRawDatabase(filePath: string): RawDatabase {
     }
     throw error;
   }
-  const statements = new Map<string, Statement>();
+  const statements = new Map<
+    string,
+    { native: NativeStatement; wrapped: Statement }
+  >();
   return {
     exec: (sql) => db.exec(sql),
     prepare(sql) {
       let statement = statements.get(sql);
       if (!statement) {
-        statement = wrapStatement(db.prepare(sql));
+        const native = db.prepare(sql);
+        statement = { native, wrapped: wrapStatement(native) };
         statements.set(sql, statement);
       }
-      return statement;
+      return statement.wrapped;
     },
     close() {
+      // bun:sqlite keeps the file open until every statement is finalized
+      for (const { native } of statements.values()) native.finalize?.();
       statements.clear();
       db.close();
     },

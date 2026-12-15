@@ -18,7 +18,7 @@ import { isTerminalWorkflowRunStatus } from './runs.js';
  * Events, Workflow Storage Writes and Workflow Storage Retention
  * ({@link USAGE_LABELS}), so a run's usage reads like the bill.
  *
- * world-local computes it (`world.experimental_usage`) from aggregate queries
+ * world-local computes it (`world.analytics.usage`) from aggregate queries
  * over its database. world-vercel, behind
  * `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`, builds it from per-run aggregates
  * its analytics API returns (`AnalyticsRunUsageSchema`), not from reading the
@@ -36,7 +36,7 @@ import { isTerminalWorkflowRunStatus } from './runs.js';
 export const WORKFLOW_PRICING_DOCS_URL = 'https://vercel.com/pricing';
 
 /**
- * Error code a World's `experimental_usage.getRun` rejects with when its
+ * Error code a World's `analytics.usage.getRun` rejects with when its
  * backend has the run but returns no usage for it (a backend without usage
  * support yet, which leaves `usage` out). Not retryable: surfaces treat it
  * as "no usage".
@@ -44,7 +44,7 @@ export const WORKFLOW_PRICING_DOCS_URL = 'https://vercel.com/pricing';
 export const USAGE_UNAVAILABLE = 'USAGE_UNAVAILABLE';
 
 /**
- * Error code a World's `experimental_usage.getRun` rejects with when its
+ * Error code a World's `analytics.usage.getRun` rejects with when its
  * backend supports usage but couldn't read it for the run this time
  * (`usage: null`: a timeout or a failed query). Retryable.
  */
