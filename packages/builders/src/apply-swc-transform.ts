@@ -66,7 +66,12 @@ export async function applySwcTransform(
    * Optional project root used for package/workspace module-specifier
    * resolution. Defaults to projectRoot for backwards compatibility.
    */
-  moduleSpecifierRoot?: string
+  moduleSpecifierRoot?: string,
+  /** Preserve module initialization in explicitly configured host modules. */
+  options?: {
+    preserveSideEffectImports?: boolean;
+    preserveModuleSideEffects?: boolean;
+  }
 ): Promise<{
   code: string;
   workflowManifest: WorkflowManifest;
@@ -99,7 +104,21 @@ export async function applySwcTransform(
   );
 
   const plugins: WasmPlugin[] | undefined = mode
-    ? [[swcPluginPath, { mode, moduleSpecifier }]]
+    ? [
+        [
+          swcPluginPath,
+          {
+            mode,
+            moduleSpecifier,
+            ...(options?.preserveSideEffectImports
+              ? { preserveSideEffectImports: true }
+              : {}),
+            ...(options?.preserveModuleSideEffects
+              ? { preserveModuleSideEffects: true }
+              : {}),
+          },
+        ],
+      ]
     : undefined;
 
   // Transform with SWC to support syntax esbuild doesn't

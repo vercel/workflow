@@ -428,9 +428,15 @@ imports it once per instance, before any step module:
 workflow-nest build --vercel --dirs src/workflows --entry _vercel/entry.ts --instrumentation ./src/instrumentation.ts
 ```
 
-The module is bundled into the workflow function. It can also run in the app function if `main.ts`
-imports it, so make its setup idempotent. In local development, steps run inside the Nest process,
-which has already run `main.ts`, so the option has no effect there.
+The module is bundled into the workflow function. Import setup files that are needed only for their
+side effects explicitly, for example `import './setup'`: unused named imports may be removed. Such
+side-effect imports within the same package are preserved even if it declares `sideEffects: false`.
+Other packages should correctly declare their own side-effectful files. Like esbuild, the build
+resolves static imports even in modules later removed by tree-shaking. Pass missing optional
+dependencies to `--external`; any dependency actually used at runtime must be available in the
+deployed function. The module can also run in the app function if `main.ts` imports it, so make its
+setup idempotent. In local development, steps run inside the Nest process, which has already run
+`main.ts`, so the option has no effect there.
 
 <Callout type="warn">
 The module runs before the workflow runtime and the step modules, but after the packages passed to

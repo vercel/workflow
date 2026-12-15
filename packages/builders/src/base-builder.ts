@@ -9,7 +9,15 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { promisify } from 'node:util';
 import { buildLogger } from '@workflow/core/logger';
 import { WorkflowBuildError } from '@workflow/errors';
@@ -48,7 +56,10 @@ import {
   formatUnavailableBuiltinWarning,
 } from './node-module-esbuild-plugin.js';
 import { createPseudoPackagePlugin } from './pseudo-package-esbuild-plugin.js';
-import { createSwcPlugin } from './swc-esbuild-plugin.js';
+import {
+  createSwcPlugin,
+  type SwcPluginOptions,
+} from './swc-esbuild-plugin.js';
 import { detectWorkflowPatterns } from './transform-utils.js';
 import type { SourcemapMode, WorkflowConfig } from './types.js';
 import { WorkflowCoreCopyTracker } from './workflow-core-copies.js';
@@ -180,6 +191,154 @@ async function withRealpaths(entries: string[]): Promise<string[]> {
       ).flat()
     )
   );
+}
+
+function instrumentationPathKey(path: string): string {
+  const normalized = path.replace(/\\/g, '/');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/** @internal Exported for regression tests. */
+export async function resolveMetafileInput(
+  workingDir: string,
+  input: string
+): Promise<string | undefined> {
+  // esbuild appends query/fragment suffixes to metafile keys. Try the full
+  // path first, then remove suffix candidates from right to left so literal
+  // `?` and `#` characters in directory and file names are not discarded.
+  let candidate = input;
+  while (true) {
+    const path = await realpath(resolve(workingDir, candidate)).catch(
+      () => undefined
+    );
+    if (path) return path;
+    const suffix = Math.max(
+      candidate.lastIndexOf('?'),
+      candidate.lastIndexOf('#')
+    );
+    if (suffix < 0) return undefined;
+    candidate = candidate.slice(0, suffix);
+  }
+}
+
+/**
+ * Discover the instrumentation graph without writing output or merging its
+ * transforms into the real build's manifest. esbuild's metafile.inputs lists
+ * parsed inputs even when package sideEffects metadata later tree-shakes them,
+ * so no annotation override is needed in either pass.
+ */
+async function discoverInstrumentationSideEffects({
+  instrumentationFile,
+  stepsBuildOptions,
+  swcOptions,
+}: {
+  instrumentationFile: string;
+  stepsBuildOptions: esbuild.BuildOptions;
+  swcOptions: SwcPluginOptions;
+}): Promise<{ allEntries: string[]; ownedEntries: string[] }> {
+  let entry: string | undefined;
+  let ownerRealpath: string | undefined;
+  let resolvedEntry = false;
+  const workingDir = stepsBuildOptions.absWorkingDir || process.cwd();
+  const packageCache = new Map<string, Promise<string | undefined>>();
+  const nearestPackage = (dir: string) => {
+    let pending = packageCache.get(dir);
+    if (!pending) {
+      pending = findUp('package.json', { cwd: dir }).then((path) =>
+        path ? realpath(path) : undefined
+      );
+      packageCache.set(dir, pending);
+    }
+    return pending;
+  };
+  const isOwned = async (path: string) => {
+    if (ownerRealpath) {
+      const fromOwner = relative(dirname(ownerRealpath), path);
+      if (
+        fromOwner === '..' ||
+        fromOwner.startsWith(`..${sep}`) ||
+        isAbsolute(fromOwner)
+      ) {
+        return false;
+      }
+    }
+    return (await nearestPackage(dirname(path))) === ownerRealpath;
+  };
+  const result = await esbuild.build({
+    ...stepsBuildOptions,
+    stdin: {
+      contents: `import ${JSON.stringify(instrumentationFile.replace(/\\/g, '/'))};`,
+      resolveDir: workingDir,
+      sourcefile: '<workflow-instrumentation-entry>',
+      loader: 'js',
+    },
+    write: false,
+    plugins: [
+      createPseudoPackagePlugin(),
+      {
+        name: 'instrumentation-root',
+        setup(build) {
+          build.onResolve({ filter: /.*/ }, async (args) => {
+            if (resolvedEntry || args.pluginData?.skipSwcPlugin) return null;
+            resolvedEntry = true;
+            const resolved = await build.resolve(args.path, {
+              importer: args.importer,
+              namespace: args.namespace,
+              resolveDir: args.resolveDir,
+              kind: args.kind,
+              with: args.with,
+              pluginData: { skipSwcPlugin: true },
+            });
+            if (resolved.external) {
+              return {
+                errors: [
+                  {
+                    text: `The instrumentation module ${instrumentationFile} is marked external. It must be bundled into the workflow function.`,
+                  },
+                ],
+              };
+            }
+            if (resolved.errors.length || resolved.namespace !== 'file') {
+              return resolved;
+            }
+            entry = await realpath(resolved.path);
+            ownerRealpath = await nearestPackage(dirname(entry));
+            return { ...resolved, sideEffects: true };
+          });
+        },
+      },
+      createSwcPlugin({
+        ...swcOptions,
+        skipManifestCollection: true,
+        preserveSideEffectImports: () => true,
+      }),
+    ],
+  });
+
+  if (!entry || !result.metafile) {
+    throw new Error(
+      `Could not resolve instrumentation module ${instrumentationFile}.`
+    );
+  }
+  const inputs = await Promise.all(
+    Object.keys(result.metafile.inputs).map(async (input) => {
+      if (input.startsWith('<')) return undefined;
+      if (input.startsWith('file:')) input = input.slice(5);
+      else if (!isAbsolute(input) && /^[a-z][\w-]+:/i.test(input))
+        return undefined;
+      return resolveMetafileInput(workingDir, input);
+    })
+  );
+  const allEntries = [
+    ...new Set([entry, ...inputs.filter((x): x is string => !!x)]),
+  ].sort();
+  const owned = await Promise.all(
+    allEntries.map(async (path) => ((await isOwned(path)) ? path : undefined))
+  );
+  return {
+    allEntries,
+    ownedEntries: owned.filter((x): x is string => !!x),
+  };
 }
 
 /**
@@ -1241,12 +1400,6 @@ export const __steps_registered = ${stepsRegistered};
     const normalizedEntriesToBundle = entriesToBundle
       ? await withRealpaths(entriesToBundle)
       : undefined;
-    const normalizedSideEffectEntries = await withRealpaths([
-      ...(instrumentationFile ? [instrumentationFile] : []),
-      ...stepFiles,
-      ...serdeOnlyFiles,
-      ...(resolvedBuiltInSteps ? [resolvedBuiltInSteps] : []),
-    ]);
     const esbuildTsconfigOptions =
       await getEsbuildTsconfigOptions(tsconfigPath);
     const { banner: importMetaBanner, define: importMetaDefine } =
@@ -1255,7 +1408,7 @@ export const __steps_registered = ${stepsRegistered};
       ? ''
       : this.getEsmRequireBanner(format);
 
-    const esbuildCtx = await esbuild.context({
+    const stepsBuildOptions: esbuild.BuildOptions = {
       banner: {
         js: `// biome-ignore-all lint: generated file\n/* eslint-disable */\n${importMetaBanner}${esmRequireBanner}`,
       },
@@ -1303,28 +1456,53 @@ export const __steps_registered = ${stepsRegistered};
       // production function bundles small; override with the `sourcemap`
       // config option or the `WORKFLOW_SOURCEMAP` env var.
       sourcemap: this.resolveSourcemap(this.defaultSourcemapMode),
-      plugins: [
-        // Handle pseudo-packages like 'server-only' and 'client-only' by providing
-        // empty modules. Must run first to intercept these before other resolution.
-        createPseudoPackagePlugin(),
-        createSwcPlugin({
-          mode: 'step',
-          entriesToBundle: normalizedEntriesToBundle,
-          outdir: outfile ? dirname(outfile) : undefined,
-          projectRoot: this.transformProjectRoot,
-          moduleSpecifierRoot: this.moduleSpecifierRoot,
-          workflowManifest,
-          onAfterTransform: this.config.onAfterTransform,
-          bundleTransitiveLocalStepDependencies,
-          rewriteTsExtensions,
-          sideEffectEntries: normalizedSideEffectEntries,
-        }),
-      ],
       // Plugin should catch most things, but this lets users hard override
       // if the plugin misses anything that should be externalized
       external: ['bun', 'bun:*', ...(this.config.externalPackages || [])],
       // Read by checkWorkflowCoreCopies().
       metafile: true,
+    };
+
+    const swcOptions = {
+      mode: 'step' as const,
+      entriesToBundle: normalizedEntriesToBundle,
+      outdir: dirname(outfile),
+      projectRoot: this.transformProjectRoot,
+      moduleSpecifierRoot: this.moduleSpecifierRoot,
+      bundleTransitiveLocalStepDependencies,
+      rewriteTsExtensions,
+    };
+    const instrumentationGraph = instrumentationFile
+      ? await discoverInstrumentationSideEffects({
+          instrumentationFile,
+          stepsBuildOptions,
+          swcOptions,
+        })
+      : undefined;
+    const instrumentationPaths = new Set(
+      instrumentationGraph?.allEntries.map(instrumentationPathKey)
+    );
+    const normalizedSideEffectEntries = await withRealpaths([
+      ...stepFiles,
+      ...serdeOnlyFiles,
+      ...(resolvedBuiltInSteps ? [resolvedBuiltInSteps] : []),
+    ]);
+    const esbuildCtx = await esbuild.context({
+      ...stepsBuildOptions,
+      metafile: true,
+      plugins: [
+        createPseudoPackagePlugin(),
+        createSwcPlugin({
+          ...swcOptions,
+          workflowManifest,
+          onAfterTransform: this.config.onAfterTransform,
+          sideEffectEntries: normalizedSideEffectEntries,
+          instrumentationSideEffectEntries: instrumentationGraph?.ownedEntries,
+          preserveSideEffectImports: instrumentationGraph
+            ? (path) => instrumentationPaths.has(instrumentationPathKey(path))
+            : undefined,
+        }),
+      ],
     });
 
     await this.rebuildStepsBundle(esbuildCtx);

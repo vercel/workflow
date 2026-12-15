@@ -128,6 +128,12 @@ The generated module and the user's step files sit under the app's `package.json
 
 [[packages/core/e2e/side-effects-false-build.test.ts]] builds minimal Next.js (both bundlers) and SvelteKit apps with a root `"sideEffects": false` and checks the flow route registers their step.
 
+### Workflow instrumentation side effects
+
+The Vercel Build Output workflow function preserves the instrumentation entry and its side-effect-only setup imports in the same package, even when it declares `"sideEffects": false`.
+
+[[packages/builders/src/base-builder.ts#discoverInstrumentationSideEffects]] discovers the entry's resolved module graph before the steps bundle. The workflow transform retains bare imports and effectful module initializers throughout that graph, while unused named imports can still be removed. The builder overrides package side-effect metadata only for files owned by the entry's package; other packages and unrelated steps retain their tree-shaking rules.
+
 ### Postgres World encryption keys
 
 `@workflow/world-postgres` implements `getEncryptionKeyForRun()` from a root key list or a user callback, chosen once in [[packages/world-postgres/src/index.ts#resolveEncryptionKeyFunction|`resolveEncryptionKeyFunction`]].

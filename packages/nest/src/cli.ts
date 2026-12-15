@@ -100,6 +100,18 @@ function parseArg(args: string[], flag: string): string | undefined {
   return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
 }
 
+function parseInstrumentationArg(args: string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] !== '--instrumentation') continue;
+    const value = args[i + 1];
+    if (!value || value.startsWith('-')) {
+      console.error('Invalid --instrumentation: expected a path.');
+      process.exit(1);
+    }
+  }
+  return parseArg(args, '--instrumentation');
+}
+
 function parseNumberArg(args: string[], flag: string): number | undefined {
   const raw = parseArg(args, flag);
   if (raw === undefined) return undefined;
@@ -191,7 +203,7 @@ function parseBuildFlags(args: string[]): BuildFlags {
     maxDuration: parseNumberArg(args, '--max-duration'),
     appFunctionName: parseArg(args, '--app-function'),
     external: parseListArg(args, '--external'),
-    instrumentation: parseArg(args, '--instrumentation'),
+    instrumentation: parseInstrumentationArg(args),
   };
 }
 
