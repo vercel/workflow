@@ -1530,6 +1530,8 @@ export async function start<TArgs extends unknown[], TResult>(
           ? { hookResumeInputVersion: targetHookResumeInputVersion }
           : {}),
         ...(stampedVm ? { workflowVm: stampedVm } : {}),
+        // Never reinterpret the clock of a run created by an older SDK.
+        ...(stampedVm === 'quickjs' ? { quickjsClock: 'delivery' } : {}),
         ...(speculativeDecisions !== undefined
           ? { [SPECULATIVE_DECISIONS_CONTEXT_KEY]: speculativeDecisions }
           : {}),

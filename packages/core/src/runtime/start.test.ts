@@ -2226,6 +2226,7 @@ async function workflow() {
       });
 
       expect(executionContext().workflowVm).toBe('quickjs');
+      expect(executionContext().quickjsClock).toBe('delivery');
     });
 
     it('stamps no engine on a run that forbids speculative decisions', async () => {

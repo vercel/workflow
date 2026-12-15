@@ -848,6 +848,72 @@ describe('correlationId determinism', () => {
 });
 
 describe('deterministic replay clock', () => {
+  it('moves to a buffered hook timestamp only when claimed, including across restore', async () => {
+    const run = makeRun({ executionContext: { quickjsClock: 'delivery' } });
+    const options = {
+      workflowRun: run,
+      workflowId: 'workflow//test//workflow',
+      workflowCode: `
+        async function workflow() {
+          const hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({token:"clock"});
+          await globalThis[Symbol.for("WORKFLOW_SLEEP")]("1s");
+          const before = Date.now();
+          await hook;
+          return [before, Date.now()];
+        }
+        workflow.workflowId = "workflow//test//workflow";
+        globalThis.__private_workflows.set(workflow.workflowId, workflow);`,
+    };
+    const session = await startQuickJSWorkflow({
+      ...options,
+      events: [runCreatedEvent(run)],
+    });
+    const [hook, wait] = session.result.suspended!.pendingOperations;
+    const payloadAt = +run.createdAt + 9000;
+    const wakeAt = +run.createdAt + 1000;
+    const wake = {
+      eventType: 'wait_completed' as const,
+      correlationId: wait.correlationId,
+      eventId: 'wake',
+      runId: run.runId,
+      createdAt: new Date(wakeAt),
+    };
+    try {
+      await session.continueWithEvents([
+        {
+          eventType: 'hook_received',
+          correlationId: hook.correlationId,
+          eventId: 'payload',
+          runId: run.runId,
+          createdAt: new Date(payloadAt),
+          eventData: { token: 'clock', payload: 1 },
+        },
+      ]);
+      const { data, ...metadata } = session.snapshot();
+      expect(metadata.clockMs).toBe(+run.createdAt);
+      const restored = await runQuickJSWorkflow({
+        ...options,
+        events: [wake],
+        existingSnapshot: {
+          data,
+          metadata: {
+            ...metadata,
+            eventsCursor: 'payload',
+            createdAt: new Date(),
+          },
+        },
+      });
+      expect(unwrapResult(restored.completed!.result)).toEqual([
+        wakeAt,
+        payloadAt,
+      ]);
+      const live = await session.continueWithEvents([wake]);
+      expect(unwrapResult(live.completed!.result)).toEqual([wakeAt, payloadAt]);
+    } finally {
+      session.dispose();
+    }
+  });
+
   // Date.now() inside the VM is a host-controlled clock that starts at
   // the run's creation time and advances to each processed event's
   // createdAt — mirroring the node:vm engine. Replay re-executes the

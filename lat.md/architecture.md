@@ -51,6 +51,10 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Built-in retry semantics for step functions with [[packages/errors/src/index.ts#FatalError|`FatalError`]]/[[packages/errors/src/index.ts#RetryableError|`RetryableError`]] controls
 - Standard JavaScript async patterns work: `Promise.all()`, `Promise.race()`, etc.
 
+## QuickJS delivery clock
+
+[[packages/core/src/runtime/start.ts]] stamps new QuickJS runs with a delivery clock. [[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] preserves read-time advancement for older histories and defers buffered payload timestamps until the guest claims them on new runs.
+
 ## QuickJS guest state
 
 [[packages/core/src/runtime/quickjs-runtime.ts#REPLAY_HELPERS_JS]] compiles state inspection, open-hook enumeration and pending operation projection once per VM. [[packages/core/src/runtime/quickjs-runtime.ts#openReplayHelpers]] replaces tables whose source hash is missing or differs on restore.
