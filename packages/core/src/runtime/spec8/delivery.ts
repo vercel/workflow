@@ -65,9 +65,12 @@ import { remapErrorStack } from '../../source-map.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { bindActiveTraceContext, trace } from '../../telemetry.js';
 import {
+  dehydrateOrPlainCopy,
   formatErrorCauseChain,
+  getErrorMessage,
   getErrorName,
   getErrorStack,
+  normalizeSyncError,
   normalizeUnknownError,
 } from '../../types.js';
 import { buildWorkflowSuspensionMessage } from '../../util.js';
@@ -130,12 +133,15 @@ import {
   type OutOfBandObservation,
   observeOutOfBandWriters,
 } from '../out-of-band-observation.js';
+import { QuickJSAssetError } from '../quickjs-asset-error.js';
+import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
 import {
   ReplayRecoveryReporter,
   reportedDivergenceEventIds,
 } from '../replay-recovery-reporter.js';
 import { resumeTimingForMessage } from '../resume-latency.js';
+import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
 import {
@@ -326,6 +332,8 @@ async function runDelivery(
     replayBudget,
     prefetchedRun,
     runSpecVersion,
+    quickjsBaseline,
+    loadAsset,
   } = delivery;
   let { resumeTracking } = delivery;
   const {
@@ -1818,7 +1826,7 @@ async function runDelivery(
               // Without the key, a run this event creates could never
               // receive sealed writes.
               encryptionPublicKey: runInput.encryptionPublicKey,
-              // The queued copy of `start({ experimental_hook })`: this
+              // The queued copy of `start({ hook })`: this
               // write may be the one that admits or refuses
               // the candidate.
               startHook: runInput.startHook,
@@ -2017,7 +2025,7 @@ async function runDelivery(
         }
         startWorkflowCompile(workflowRun);
       } catch (err) {
-        // A refused `start({ experimental_hook })` candidate's queued copy: nothing
+        // A refused `start({ hook })` candidate's queued copy: nothing
         // ran, ack. Narrowed to the two admission answers.
         if (ackRefusedStartHookCandidate(err, runInput, runId, span)) {
           return;
@@ -2667,16 +2675,14 @@ async function runDelivery(
           );
           eventLog = { ...eventLog, type: 'ready' };
         }
-        // Lazy import: the QuickJS entrypoint's import chain
-        // embeds the base64 WASM binary + extensions
-        // (~1.3 MB decoded at module scope). Loading it here
-        // keeps that out of node-engine deployments entirely,
-        // so only the opt-in path pays, on first dispatch.
         const { runWorkflowWithQuickJS } = await import(
           './quickjs-entrypoint.js'
         );
         const quickjsResult = await runWorkflowWithQuickJS({
           workflowCode: effectiveWorkflowCode,
+          replayRecoveryReporter: replayDivergence
+            ? replayRecoveryReporter
+            : undefined,
           workflowName,
           workflowRun,
           preloadedEvents:
@@ -2697,6 +2703,8 @@ async function runDelivery(
           // that arrives before its wait elapses re-arms
           // under a fresh key instead of losing the timer.
           waitContinuation,
+          quickjsBaseline,
+          loadAsset,
           // Inline-step ownership plumbing: redeliveries of
           // this message drive crash recovery for steps an
           // earlier invocation claimed inline (see the
@@ -2722,6 +2730,8 @@ async function runDelivery(
         }
         return;
       }
+
+      span?.setAttributes(Attribute.WorkflowVm('node'));
 
       if (eventLog.type !== 'ready') {
         eventLogFromInlineDelta = false;
@@ -2930,6 +2940,24 @@ async function runDelivery(
           isQuickJS: false,
         });
       }
+      // Runs with no event ceiling (QuickJS snapshot runs) are the ones
+      // most in need of this, so it runs whatever the limit.
+      const replayedEvents = eventLog.events;
+      maybeWarnRepeatedSteps({
+        runId,
+        workflowName,
+        events: replayedEvents,
+        eventCount: () =>
+          replayedEvents.reduce(
+            (n, e) => (isSealedNoopEvent(e) ? n : n + 1),
+            0
+          ),
+      });
+      maybeWarnRepeatedRetryExhaustion({
+        runId,
+        workflowName,
+        events: eventLog.events,
+      });
 
       // Latency telemetry: judge TTFS eligibility against the
       // invocation's first snapshot. Waits completed above
@@ -3025,7 +3053,7 @@ async function runDelivery(
             inlineStepsInFlight.ids
           ),
           worldCapabilities: world.capabilities,
-          // `start({ experimental_hook })` runs: the body's createHook with the start
+          // `start({ hook })` runs: the body's createHook with the start
           // token binds to the Hook the admission created. Undefined for
           // every other run.
           startHook: resolveRunStartHook({
@@ -4783,6 +4811,9 @@ async function runDelivery(
         }
         eventLog = nextEventLogLoad(eventLog);
       } else {
+        // A missing engine is a host failure, not a workflow outcome.
+        if (QuickJSAssetError.is(err)) throw err;
+
         // Stale-snapshot rejection of a guarded write made
         // directly by the replay loop: the result-bearing
         // `run_completed`, or the `wait_completed` of the wait
@@ -4933,14 +4964,19 @@ async function runDelivery(
         }
 
         // User code errors and terminal runtime errors fail the run.
-        if (terminalError instanceof Error) {
-          span?.recordException?.(terminalError);
-        }
-
         const normalizedError = await normalizeUnknownError(terminalError);
-        const errorName = normalizedError.name || getErrorName(terminalError);
+        // A thrown thenable is recorded by its settled reason, as a
+        // step's is.
+        const thrown =
+          'unwrapped' in normalizedError
+            ? normalizedError.unwrapped
+            : terminalError;
+        if (thrown instanceof Error) {
+          span?.recordException?.(thrown);
+        }
+        const errorName = normalizedError.name || getErrorName(thrown);
         const errorMessage = normalizedError.message;
-        let errorStack = normalizedError.stack || getErrorStack(terminalError);
+        let errorStack = normalizedError.stack || getErrorStack(thrown);
 
         if (errorStack) {
           const parsedName = parseWorkflowName(workflowName);
@@ -4955,7 +4991,7 @@ async function runDelivery(
         // Classify the error: WorkflowRuntimeError indicates
         // an SDK/runtime issue, and selected subclasses use
         // more specific codes for backend tracking.
-        const errorCode = classifyRunError(terminalError);
+        const errorCode = classifyRunError(thrown);
 
         runtimeLogger.error('Error while running workflow', {
           // Divergence context first so the classified code
@@ -4978,7 +5014,7 @@ async function runDelivery(
           // rather than what failed about it. Undefined
           // when there is no cause, so the row disappears
           // for an ordinary user throw.
-          errorCause: formatErrorCauseChain(terminalError) || undefined,
+          errorCause: formatErrorCauseChain(thrown) || undefined,
         });
 
         // Apply the source-map-remapped stack to the thrown
@@ -4989,8 +5025,8 @@ async function runDelivery(
         // class is distinct from the host's, so `instanceof
         // Error` is `false` for VM-thrown errors. The V8
         // type tag works across realms.
-        if (types.isNativeError(terminalError) && errorStack) {
-          setErrorStack(terminalError, errorStack);
+        if (types.isNativeError(thrown) && errorStack) {
+          setErrorStack(thrown, errorStack);
         }
 
         // Fail the workflow run via event (event-sourced).
@@ -5013,12 +5049,24 @@ async function runDelivery(
           // backgrounded run_started so the run exists.
           await awaitRunReady();
           failureKey = await encryptionKey.value;
-          dehydratedError = await dehydrateRunError(
-            terminalError,
-            runId,
-            failureKey,
-            globalThis,
-            (workflowRun?.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+          const key = failureKey;
+          dehydratedError = await dehydrateOrPlainCopy(
+            thrown,
+            { ...normalizeSyncError(thrown), stack: errorStack },
+            (error) =>
+              dehydrateRunError(
+                error,
+                runId,
+                key,
+                globalThis,
+                (workflowRun?.specVersion ?? 0) >=
+                  SPEC_VERSION_SUPPORTS_COMPRESSION
+              ),
+            (error) =>
+              runtimeLogger.warn(
+                'Run error could not be serialized, recording it as plain errors',
+                { workflowRunId: runId, message: getErrorMessage(error) }
+              )
           );
           await createEvent(
             {

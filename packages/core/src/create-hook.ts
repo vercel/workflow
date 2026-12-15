@@ -157,7 +157,7 @@ export interface HookOptions {
   token?: string;
 
   /**
-   * **Experimental.** Keeps this Hook's token unavailable for at least the
+   * Keeps this Hook's token unavailable for at least the
    * configured time after `createHook()` runs.
    *
    * Accepts the same values as `sleep()`: a duration string, a number of
@@ -173,17 +173,23 @@ export interface HookOptions {
    * Calling `dispose()` (including through `using`) releases the token
    * immediately.
    *
-   * `createHook()` throws if the configured World does not support this
-   * experimental option.
+   * `createHook()` throws if the configured World does not support Hook
+   * retention.
    *
    * @example
    *
    * ```ts
    * const hook = createHook({
    *   token: `order:${orderId}`,
-   *   experimental_minRetention: '30d',
+   *   minRetention: '30d',
    * });
    * ```
+   */
+  minRetention?: StringValue | Date | number;
+
+  /**
+   * @deprecated Use `minRetention`. Kept as an alias; passing both with
+   * different values throws.
    */
   experimental_minRetention?: StringValue | Date | number;
 
@@ -200,7 +206,7 @@ export interface HookOptions {
    *
    * Any number of runs forcing the same token converge on one owner; each
    * run that loses it gets `HookForceClaimedError`, and none can get stuck.
-   * A finished run holding the token under `experimental_minRetention` is
+   * A finished run holding the token under `minRetention` is
    * taken over silently. A run can also take over a token held by its own
    * earlier hook.
    *
@@ -262,7 +268,11 @@ export interface HookOptions {
 export interface WebhookOptions
   extends Omit<
     HookOptions,
-    'token' | 'isWebhook' | 'experimental_minRetention' | 'experimental_force'
+    | 'token'
+    | 'isWebhook'
+    | 'minRetention'
+    | 'experimental_minRetention'
+    | 'experimental_force'
   > {
   /**
    * If set to a `Response` object, the webhook will automatically

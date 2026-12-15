@@ -15,6 +15,18 @@ describe('getSpanColors', () => {
     expect(getSpanColors('step', 'succeeded')).toBe(getSpanColors('step'));
     expect(getSpanColors('run', 'running')).toBe(getSpanColors('run'));
     expect(getSpanColors('sleep', 'sleeping')).toBe(getSpanColors('sleep'));
+    expect(getSpanColors('rate', 'waiting')).toBe(getSpanColors('rate'));
+    expect(getSpanColors('rate', 'failed')).toBe(
+      getSpanColors('step', 'failed')
+    );
+    expect(getSpanColors('lock', 'running')).toBe(getSpanColors('lock'));
+    expect(getSpanColors('lock', 'failed')).toBe(
+      getSpanColors('step', 'failed')
+    );
+    // A hold past its lease is a warning.
+    expect(getSpanColors('lock', 'expired')).toBe(
+      getSpanColors('step', 'retrying')
+    );
   });
 
   it('draws a pending span and an unknown resource like a hook', () => {

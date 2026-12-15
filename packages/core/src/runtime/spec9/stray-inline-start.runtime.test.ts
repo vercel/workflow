@@ -13,13 +13,10 @@
  * same workflow run normally against this World (with and without the hook,
  * with and without coalescing and the live feed) completes on both engines.
  *
- * - On node:vm the delivery fails the run with `CORRUPTED_EVENT_LOG`, the
- *   same outcome as production.
- * - On QuickJS the delivery does not fail the run (this test fails there):
- *   it ends with the run still running and the stray start unconsumed. The
- *   engines should agree.
+ * Both engines must identify the same stray slot on every recovery replay
+ * and exhaust the budget within one delivery.
  */
-import { HookNotFoundError } from '@workflow/errors';
+import { HookNotFoundError, RUN_ERROR_CODES } from '@workflow/errors';
 import {
   type Event,
   type Hook,
@@ -27,22 +24,22 @@ import {
   type WorkflowRun,
   type World,
 } from '@workflow/world';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
 import { dehydrateWorkflowArguments } from '../../serialization.js';
 import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
+import {
+  dataOf,
+  ORCHESTRATOR_QUEUE as QUEUE,
+  registerWorkflow,
+} from '../../test-support/orchestrator-harness.js';
 import { resumeHook } from '../resume-hook.js';
 import { setWorld } from '../world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
-const QUEUE = '__wkf_workflow_workflow';
 const TOKEN = 'stray-start-token';
-
-function transform(name: string) {
-  return `;globalThis.__private_workflows = new Map([[${JSON.stringify(name)}, ${name}]]);`;
-}
 
 registerStepFunction('ss_first', async (input: { id: string }) => ({
   ...input,
@@ -65,7 +62,7 @@ const HOOK_WORKFLOW = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE
     const hook = createHook({ token: ${JSON.stringify(TOKEN)} });
     const payload = await hook;
     return await second(prev, payload);
-  }${transform('workflow')}`;
+  }${registerWorkflow()}`;
 
 const NO_HOOK_WORKFLOW = `const first = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("ss_first");
   const second = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("ss_second");
@@ -74,7 +71,7 @@ const NO_HOOK_WORKFLOW = `const first = globalThis[Symbol.for("WORKFLOW_USE_STEP
     const prev = await first(input);
     const next = await second(prev, { value: 1.1 });
     return await third(next);
-  }${transform('workflow')}`;
+  }${registerWorkflow()}`;
 
 type WorldOptions = ConstructorParameters<typeof AppendOnlyWorld>[0];
 
@@ -84,9 +81,7 @@ function view(world: AppendOnlyWorld, runId: string): World {
   (base as { hooks: unknown }).hooks = {
     async getByToken(token: string): Promise<Hook> {
       const created = world.events.find(
-        (e) =>
-          e.eventType === 'hook_created' &&
-          (e as { eventData?: { token?: string } }).eventData?.token === token
+        (e) => e.eventType === 'hook_created' && dataOf(e)?.token === token
       );
       if (!created) throw new HookNotFoundError(token);
       return {
@@ -138,13 +133,19 @@ async function setup(
 }
 
 const label = (event: Event) => {
-  const stepName = (event as { eventData?: { stepName?: string } }).eventData
-    ?.stepName;
+  const stepName = dataOf(event)?.stepName;
   return stepName ? `${event.eventType}:${stepName}` : event.eventType;
 };
 
+beforeEach(() => {
+  // The test resumes the hook only after the first delivery returns.
+  vi.stubEnv('WORKFLOW_ORCHESTRATOR_HOOK_LINGER_MS', '0');
+  vi.stubEnv('WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES', '3');
+});
+
 afterEach(() => {
   setWorld(undefined);
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -234,8 +235,10 @@ describe.each([
       world.seqInBand = world.seq;
 
       // Any later delivery of the run (a wake, a redelivery) replays it.
-      world.enqueue(QUEUE, { runId });
-      await world.runUntilIdle();
+      const deliveries = world.deliveries.length;
+      await world.deliver(world.enqueue(QUEUE, { runId }));
+      expect(world.deliveries).toHaveLength(deliveries + 1);
+      expect(world.held).toHaveLength(0);
 
       expect(world.events.map(label)).toEqual([
         'run_created',
@@ -248,12 +251,16 @@ describe.each([
       ]);
       const run = await world.asWorld().runs.get(runId);
       expect(run.status).toBe('failed');
-      expect(
-        (run as { error?: { code?: string } }).error?.code ??
-          (world.events.at(-1) as { eventData?: { errorCode?: string } })
-            .eventData?.errorCode
-      ).toBe('CORRUPTED_EVENT_LOG');
-      expect(strayEvent.eventId).toBe('evnt_00000000000000000000000006');
+      const failed = world.creates.find(
+        (c) => c.event.eventType === 'run_failed'
+      );
+      expect(dataOf(failed?.event)?.errorCode).toBe(
+        RUN_ERROR_CODES.CORRUPTED_EVENT_LOG
+      );
+      expect(failed?.params?.replayDivergenceCount).toBe(4);
+      expect(failed?.params?.replayDivergenceEventIds).toEqual(
+        Array(4).fill(strayEvent.eventId)
+      );
     }
   );
 });

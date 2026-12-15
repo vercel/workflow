@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Plugin, PluginOption } from 'vite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -23,6 +24,10 @@ vi.mock('@workflow/rollup', () => ({
 
 vi.mock('@workflow/vite', () => ({
   workflowHotUpdatePlugin: () => ({ name: 'workflow:hot-update' }),
+  workflowFlowAssetsPlugin: (options: { assetsDir: string }) => ({
+    name: 'workflow:flow-assets',
+    assetsDir: options.assetsDir,
+  }),
 }));
 
 vi.mock('./builder.js', () => ({
@@ -32,12 +37,33 @@ vi.mock('./builder.js', () => ({
     }
 
     build = mocks.build;
+
+    get flowAssetsDir() {
+      return 'flow-assets-dir';
+    }
   },
 }));
 
 import { workflowPlugin } from './plugin.js';
 
 const originalWorkingDir = process.cwd();
+
+function kitPlugin(options: object = {}): Promise<Plugin[]> {
+  return Promise.resolve([
+    { name: 'vite-plugin-sveltekit-setup', api: { options } },
+  ]);
+}
+
+async function resolvePlugins(
+  plugins: PluginOption[],
+  userPlugins: PluginOption[] = []
+): Promise<void> {
+  const [routes] = plugins as Plugin[];
+  const hook = routes.config as {
+    handler: (config: { plugins: PluginOption[] }) => Promise<void>;
+  };
+  await hook.handler({ plugins: [...userPlugins, plugins] });
+}
 let workingDir: string;
 
 beforeEach(async () => {
@@ -55,7 +81,50 @@ afterEach(async () => {
 });
 
 describe('workflowPlugin', () => {
-  it('loads svelte.config.js directly and uses the default routes directory', async () => {
+  it.each([
+    ['@sveltejs/adapter-node', '5.5.8', true],
+    ['@sveltejs/adapter-node', '6.0.6', false],
+    ['@sveltejs/adapter-vercel', '5.5.8', false],
+  ] as const)('selects the baseline loader for %s with adapter-node %s installed', async (name, version, inline) => {
+    const dir = join(workingDir, 'node_modules/@sveltejs/adapter-node');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ version }));
+    await resolvePlugins(workflowPlugin(), [
+      kitPlugin({ kit: { adapter: { name } } }),
+    ]);
+    expect(mocks.builderConfigs[0].inlineFlowAssets ?? false).toBe(inline);
+  });
+
+  it('reads SvelteKit 3 routes from the SvelteKit plugin without loading the config', async () => {
+    const routesDir = join(workingDir, 'app/routes');
+    mocks.loadConfig.mockReturnValue(new Promise(() => {}));
+
+    const plugins = workflowPlugin();
+    await resolvePlugins(plugins, [
+      kitPlugin({ files: { routes: routesDir } }),
+    ]);
+
+    expect(plugins[0]).toMatchObject({
+      enforce: 'pre',
+      config: { order: 'pre' },
+    });
+    expect(mocks.loadConfig).not.toHaveBeenCalled();
+    expect(mocks.builderConfigs).toEqual([{ routesDir, workingDir }]);
+    expect(mocks.build).toHaveBeenCalledOnce();
+  });
+
+  it('reads SvelteKit 2 routes from the SvelteKit plugin', async () => {
+    const routesDir = join(workingDir, 'app/routes');
+
+    await resolvePlugins(workflowPlugin(), [
+      kitPlugin({ kit: { files: { routes: routesDir } } }),
+    ]);
+
+    expect(mocks.loadConfig).not.toHaveBeenCalled();
+    expect(mocks.builderConfigs).toEqual([{ routesDir, workingDir }]);
+  });
+
+  it('loads svelte.config.js when the SvelteKit plugin has no options', async () => {
     const configPath = join(workingDir, 'svelte.config.js');
     await writeFile(configPath, 'export default {};');
     mocks.loadConfig.mockResolvedValue({
@@ -64,8 +133,9 @@ describe('workflowPlugin', () => {
       configSource: 'svelte',
     });
 
-    const [plugins] = workflowPlugin();
-    await plugins;
+    await resolvePlugins(workflowPlugin(), [
+      { name: 'vite-plugin-sveltekit-setup' },
+    ]);
 
     expect(mocks.loadConfig).toHaveBeenCalledWith(configPath, {
       traverse: false,
@@ -76,27 +146,13 @@ describe('workflowPlugin', () => {
     expect(mocks.build).toHaveBeenCalledOnce();
   });
 
-  it('loads routes from the SvelteKit Vite plugin without recursing', async () => {
-    const routesDir = join(workingDir, 'app/routes');
-    let nestedPlugins: ReturnType<typeof workflowPlugin> | undefined;
-    mocks.loadConfig.mockImplementation(async () => {
-      nestedPlugins = workflowPlugin();
-      return {
-        config: { kit: { files: { routes: routesDir } } },
-        configFilePath: join(workingDir, 'vite.config.ts'),
-        configSource: 'vite',
-      };
-    });
+  it('uses the default routes directory without any Svelte config', async () => {
+    await resolvePlugins(workflowPlugin());
 
-    const [plugins] = workflowPlugin();
-    await plugins;
-
-    expect(nestedPlugins).toEqual([]);
-    expect(mocks.loadConfig).toHaveBeenCalledWith(workingDir, {
-      traverse: false,
-    });
-    expect(mocks.builderConfigs).toEqual([{ routesDir, workingDir }]);
-    expect(mocks.build).toHaveBeenCalledOnce();
+    expect(mocks.loadConfig).not.toHaveBeenCalled();
+    expect(mocks.builderConfigs).toEqual([
+      { routesDir: join(workingDir, 'src/routes'), workingDir },
+    ]);
   });
 
   it('reuses routes generated by another Vite config context', async () => {
@@ -116,23 +172,15 @@ describe('workflowPlugin', () => {
       ''
     );
 
-    const [plugins] = workflowPlugin();
-    await plugins;
+    await resolvePlugins(workflowPlugin());
 
     expect(mocks.loadConfig).not.toHaveBeenCalled();
     expect(mocks.builderConfigs).toEqual([{ routesDir, workingDir }]);
     expect(mocks.build).not.toHaveBeenCalled();
   });
 
-  it('keeps the SDK in the server bundle for builds only', async () => {
-    mocks.loadConfig.mockResolvedValue({
-      config: {},
-      configFilePath: join(workingDir, 'vite.config.ts'),
-      configSource: 'vite',
-    });
-
-    const [pending] = workflowPlugin();
-    const plugin = (await pending).find(
+  it('keeps the SDK in the server bundle for builds only', () => {
+    const plugin = (workflowPlugin() as Plugin[]).find(
       (candidate) => candidate.name === 'workflow:sveltekit'
     );
     const config = plugin?.config as (
@@ -157,16 +205,9 @@ describe('workflowPlugin', () => {
   });
 
   it('passes source map options to the builder', async () => {
-    const configPath = join(workingDir, 'svelte.config.js');
-    await writeFile(configPath, 'export default {};');
-    mocks.loadConfig.mockResolvedValue({
-      config: {},
-      configFilePath: configPath,
-      configSource: 'svelte',
-    });
-
-    const [plugins] = workflowPlugin({ sourcemap: 'external' });
-    await plugins;
+    await resolvePlugins(workflowPlugin({ sourcemap: 'external' }), [
+      kitPlugin(),
+    ]);
 
     expect(mocks.builderConfigs).toEqual([
       {

@@ -4,6 +4,10 @@ import {
   EncryptionKeyLookupError,
   FatalError,
   HookConflictError,
+  LockConcurrencyTooHighError,
+  LockFailedError,
+  LockLostError,
+  LockWaitlistFullError,
   RateLimitMaxWaitError,
   RetryableError,
   RUN_ERROR_CODES,
@@ -1414,6 +1418,75 @@ describe('workflow arguments', () => {
     // Verify stream name is generated correctly
     const bodyStreamName = hydrated.body[STREAM_NAME_SYMBOL];
     expect(bodyStreamName).toMatch(/^strm_[0-9A-Z]{26}$/);
+  });
+
+  // Nitro's `fast-response` polyfill replaces `globalThis.Response` with
+  // srvx's `FastResponse`, which extends the native class by prototype
+  // linking (`Object.setPrototypeOf`). `fetch()` still returns native
+  // responses, which don't carry the subclass's prototype.
+  describe('when globalThis.Response is replaced with a subclass', () => {
+    const NativeResponse = globalThis.Response;
+    function FastResponse(
+      this: unknown,
+      body?: BodyInit | null,
+      init?: ResponseInit
+    ) {
+      return Reflect.construct(NativeResponse, [body, init], FastResponse);
+    }
+    Object.setPrototypeOf(FastResponse, NativeResponse);
+    FastResponse.prototype = Object.create(NativeResponse.prototype, {
+      constructor: { value: FastResponse, writable: true, configurable: true },
+    });
+
+    afterEach(() => {
+      globalThis.Response = NativeResponse;
+    });
+
+    it('serializes a native Response returned from a step', async () => {
+      const response = new NativeResponse('{"id":1}', {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      });
+      globalThis.Response = FastResponse as unknown as typeof Response;
+      expect(response instanceof FastResponse).toBe(false);
+
+      const serialized = await dehydrateStepReturnValue(
+        response,
+        mockRunId,
+        noEncryptionKey,
+        []
+      );
+      const wire = new TextDecoder().decode(serialized as Uint8Array);
+      expect(wire).toContain('Response');
+
+      const hydrated = (await hydrateStepReturnValue(
+        serialized,
+        mockRunId,
+        noEncryptionKey
+      )) as Response;
+      expect(hydrated.status).toBe(201);
+      expect(hydrated.headers.get('content-type')).toBe('application/json');
+    });
+
+    it("still serializes the subclass's own instances", async () => {
+      globalThis.Response = FastResponse as unknown as typeof Response;
+      const response = new (FastResponse as unknown as typeof Response)('ok', {
+        status: 202,
+      });
+
+      const serialized = await dehydrateStepReturnValue(
+        response,
+        mockRunId,
+        noEncryptionKey,
+        []
+      );
+      const hydrated = (await hydrateStepReturnValue(
+        serialized,
+        mockRunId,
+        noEncryptionKey
+      )) as Response;
+      expect(hydrated.status).toBe(202);
+    });
   });
 
   it('should work with URLSearchParams', async () => {
@@ -4497,6 +4570,16 @@ describe('built-in Error subclass serialization', () => {
     expect(hydrated.errors[2]).toEqual({ code: 'ERR' });
   });
 
+  it('should round-trip an Error renamed to AggregateError without errors', async () => {
+    const error = Object.assign(new Error('all upstreams failed'), {
+      name: 'AggregateError',
+    });
+    const hydrated = (await roundTrip(error)) as AggregateError;
+    expect(hydrated).toBeInstanceOf(AggregateError);
+    expect(hydrated.message).toBe('all upstreams failed');
+    expect(hydrated.errors).toEqual([]);
+  });
+
   it('should round-trip plain Error with custom name', async () => {
     const error = new Error('something failed');
     error.name = 'CustomError';
@@ -4851,6 +4934,57 @@ describe('Workflow error serialization', () => {
     expect(hydrated.stage).toBe('admission');
     expect(hydrated.message).toBe(error.message);
     expect((hydrated.cause as Error).message).toBe('gateway timed out');
+  });
+
+  it('should round-trip the lock errors preserving their fields', async () => {
+    const full = (await roundTrip(
+      new LockWaitlistFullError('stripe:acct')
+    )) as LockWaitlistFullError;
+    expect(full).toBeInstanceOf(LockWaitlistFullError);
+    expect(full).toMatchObject({
+      name: 'LockWaitlistFullError',
+      key: 'stripe:acct',
+    });
+    const leaseExpiresAt = new Date('2026-12-11T10:00:00.000Z');
+    const original = new LockLostError('stripe:acct', 42, leaseExpiresAt);
+    const lost = (await roundTrip(original)) as LockLostError;
+    expect(lost).toBeInstanceOf(LockLostError);
+    expect(lost).toMatchObject({
+      name: 'LockLostError',
+      key: 'stripe:acct',
+      fencingToken: 42,
+      reason: 'lease_expired',
+      message: original.message,
+    });
+    expect(lost.leaseExpiresAt).toBeInstanceOf(Date);
+    expect(+lost.leaseExpiresAt).toBe(+leaseExpiresAt);
+    expect(LockLostError.is(lost)).toBe(true);
+    const high = (await roundTrip(
+      new LockConcurrencyTooHighError('stripe:acct', 300, 256)
+    )) as LockConcurrencyTooHighError;
+    expect(high).toBeInstanceOf(LockConcurrencyTooHighError);
+    expect(high).toMatchObject({
+      name: 'LockConcurrencyTooHighError',
+      key: 'stripe:acct',
+      concurrency: 300,
+      maxConcurrency: 256,
+    });
+    expect(LockConcurrencyTooHighError.is(high)).toBe(true);
+    const highNoMost = (await roundTrip(
+      new LockConcurrencyTooHighError('stripe:acct', 300)
+    )) as LockConcurrencyTooHighError;
+    expect(highNoMost.concurrency).toBe(300);
+    expect(highNoMost.maxConcurrency).toBeUndefined();
+    const failed = (await roundTrip(
+      new LockFailedError('stripe:acct', 'some_future_reason')
+    )) as LockFailedError;
+    expect(failed).toBeInstanceOf(LockFailedError);
+    expect(failed).toMatchObject({
+      name: 'LockFailedError',
+      key: 'stripe:acct',
+      reason: 'some_future_reason',
+    });
+    expect(LockFailedError.is(failed)).toBe(true);
   });
 
   it('should round-trip RateLimitMaxWaitError preserving the key and slot', async () => {

@@ -14,12 +14,15 @@ import { join, relative, resolve } from 'node:path';
 // Resolve symlinks in tmpdir to avoid macOS /var -> /private/var issues
 const realTmpdir = realpathSync(tmpdir());
 
+import { createContext, runInContext } from 'node:vm';
 import * as esbuild from 'esbuild';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createNodeModuleErrorPlugin,
+  createUnavailableBuiltinModule,
   escapeRegExp,
-  getImportedIdentifier,
+  formatUnavailableBuiltinWarning,
+  getImportedIdentifiers,
   getPackageName,
   getViolationLocation,
 } from './node-module-esbuild-plugin.js';
@@ -383,6 +386,33 @@ describe('workflow-node-module-error plugin', () => {
     expect(violation.location?.lineText).toContain('read(');
   });
 
+  it.each([
+    [
+      'the first named import is unused',
+      'import { readFile, writeFile } from "fs";',
+    ],
+    [
+      'the module also has a type-only import',
+      'import type { Stats } from "fs";\nimport { writeFile } from "fs";',
+    ],
+  ])('should point at the call site when %s', async (_, imports) => {
+    const testCode = `${imports}
+      export function workflow(stats?: Stats) {
+        return writeFile("test.txt", "ok");
+      }
+    `;
+
+    const { failure, relativeEntry } =
+      await buildWorkflowWithViolation(testCode);
+
+    expect(failure.errors).toHaveLength(1);
+    expect(failure.errors[0].text).toContain('"fs" which is a Node.js module');
+    expect(failure.errors[0].location).toMatchObject({
+      file: relativeEntry,
+      lineText: '        return writeFile("test.txt", "ok");',
+    });
+  });
+
   it('should not error when import is unused (tree-shaken)', async () => {
     // Note: esbuild tree-shakes unused imports, so they never trigger resolution.
     // This is expected behavior - if the import isn't used, the module won't be bundled.
@@ -690,6 +720,146 @@ export function workflow() {
   });
 });
 
+describe('builtins imported only by dependencies', () => {
+  async function bundle(files: Record<string, string>) {
+    const tempDir = mkdtempSync(join(realTmpdir, 'node-module-plugin-test-'));
+    const { mkdirSync } = await import('node:fs');
+    for (const [path, contents] of Object.entries(files)) {
+      const absolutePath = join(tempDir, path);
+      mkdirSync(resolve(absolutePath, '..'), { recursive: true });
+      writeFileSync(absolutePath, contents);
+    }
+    try {
+      return await esbuild.build({
+        entryPoints: [join(tempDir, 'workflow.ts')],
+        absWorkingDir: tempDir,
+        bundle: true,
+        write: false,
+        format: 'cjs',
+        platform: 'neutral',
+        mainFields: ['module', 'main'],
+        logLevel: 'silent',
+        plugins: [createNodeModuleErrorPlugin()],
+      });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  const pkg = (name: string, index: string) => ({
+    [`node_modules/${name}/package.json`]: JSON.stringify({
+      name,
+      main: 'index.js',
+    }),
+    [`node_modules/${name}/index.js`]: index,
+  });
+
+  it('bundles a stand-in instead of leaving the builtin external', async () => {
+    const result = await bundle({
+      ...pkg(
+        'dep',
+        [
+          "const os = require('node:os');",
+          'module.exports.host = () => os.hostname();',
+          "module.exports.ok = () => 'ok';",
+        ].join('\n')
+      ),
+      ...pkg('wrapper', "module.exports = require('dep');"),
+      'workflow.ts': "import { ok } from 'wrapper';\nexport const run = ok;",
+    });
+    const text = result.outputFiles[0].text;
+
+    expect(result.errors).toHaveLength(0);
+    expect(text).not.toContain('require("node:os")');
+    expect(formatUnavailableBuiltinWarning(result.metafile)).toContain(
+      '"node:os" imported by node_modules/dep/index.js'
+    );
+  });
+
+  it('does not report a stand-in that tree-shaking removed', async () => {
+    const result = await bundle({
+      'node_modules/dep/package.json': JSON.stringify({
+        name: 'dep',
+        type: 'module',
+        module: 'index.js',
+        sideEffects: false,
+      }),
+      'node_modules/dep/index.js': [
+        "import { hostname } from 'node:os';",
+        'export const host = () => hostname();',
+        "export const ok = () => 'ok';",
+      ].join('\n'),
+      'node_modules/wrapper/package.json': JSON.stringify({
+        name: 'wrapper',
+        type: 'module',
+        module: 'index.js',
+        sideEffects: false,
+      }),
+      'node_modules/wrapper/index.js': "export * from 'dep';",
+      'workflow.ts': "import { ok } from 'wrapper';\nexport const run = ok;",
+    });
+
+    expect(result.errors).toHaveLength(0);
+    // The stand-in was resolved, then dropped with the unused export.
+    expect(Object.keys(result.metafile?.inputs ?? {})).toContain(
+      'workflow-unavailable-builtin:node:os'
+    );
+    expect(result.outputFiles[0].text).not.toContain(
+      'NodeJsModuleInWorkflowError'
+    );
+    expect(formatUnavailableBuiltinWarning(result.metafile)).toBeUndefined();
+  });
+});
+
+describe('createUnavailableBuiltinModule', () => {
+  function load(specifier: string) {
+    const module = { exports: {} as Record<string, any> };
+    runInContext(
+      createUnavailableBuiltinModule(specifier),
+      createContext({ module, exports: module.exports })
+    );
+    return module.exports;
+  }
+
+  it('loads without throwing and keeps the named exports', () => {
+    const zlib = load('node:zlib');
+    expect(typeof zlib).toBe('object');
+    expect(Object.keys(zlib)).toContain('gzipSync');
+    // Feature detection at module load keeps working.
+    expect(typeof zlib.crc32).toBe('function');
+    expect(zlib.crc32.then).toBeUndefined();
+  });
+
+  it.each([
+    'node:wasi',
+    'node:sqlite',
+    'punycode',
+  ])('does not print a load-time warning for %s at build time', (specifier) => {
+    const emitWarning = vi
+      .spyOn(process, 'emitWarning')
+      .mockImplementation(() => {});
+    try {
+      expect(Object.keys(load(specifier))).toEqual([]);
+      expect(emitWarning).not.toHaveBeenCalled();
+    } finally {
+      emitWarning.mockRestore();
+    }
+  });
+
+  it('throws a descriptive error when called, constructed or read through', () => {
+    const { Buffer } = load('node:buffer');
+    const { EventEmitter } = load('node:events');
+    expect(() => Buffer.from('x')).toThrow(
+      /Cannot use node:buffer\.Buffer\.from: "node:buffer" is a Node\.js module/
+    );
+    expect(() => new EventEmitter()).toThrow(/use step/);
+    // Subclassing at module load still works; only instantiation throws.
+    class Emitter extends EventEmitter {}
+    expect(() => new Emitter()).toThrow(/node:events\.EventEmitter/);
+    expect({} instanceof Buffer).toBe(false);
+  });
+});
+
 describe('workflow-node-module-error helper functions', () => {
   describe('getPackageName', () => {
     it('should get the package name from simple node_modules path', () => {
@@ -755,53 +925,68 @@ describe('workflow-node-module-error helper functions', () => {
     });
   });
 
-  describe('getImportedIdentifier', () => {
+  describe('getImportedIdentifiers', () => {
     it('should extract namespace import identifier', () => {
-      expect(getImportedIdentifier('* as fs')).toBe('fs');
-      expect(getImportedIdentifier('*   as   path')).toBe('path');
+      expect(getImportedIdentifiers('* as fs')).toEqual(['fs']);
+      expect(getImportedIdentifiers('*   as   path')).toEqual(['path']);
     });
 
-    it('should extract first named import', () => {
-      expect(getImportedIdentifier('{ readFile }')).toBe('readFile');
-      expect(getImportedIdentifier('{ readFile, writeFile }')).toBe('readFile');
-    });
-
-    it('should extract aliased named import', () => {
-      expect(getImportedIdentifier('{ readFile as read }')).toBe('read');
-      expect(getImportedIdentifier('{ readFile as read, writeFile }')).toBe(
-        'read'
+    it('should extract every named import', () => {
+      expect(getImportedIdentifiers('{ readFile }')).toEqual(['readFile']);
+      expect(getImportedIdentifiers('{ readFile, writeFile }')).toEqual([
+        'readFile',
+        'writeFile',
+      ]);
+      expect(getImportedIdentifiers('{\n  readFile,\n  writeFile,\n}')).toEqual(
+        ['readFile', 'writeFile']
       );
+    });
+
+    it('should extract aliased named imports', () => {
+      expect(getImportedIdentifiers('{ readFile as read }')).toEqual(['read']);
+      expect(
+        getImportedIdentifiers('{ readFile, writeFile as write }')
+      ).toEqual(['readFile', 'write']);
+      expect(getImportedIdentifiers('{ default as fs }')).toEqual(['fs']);
     });
 
     it('should extract default import', () => {
-      expect(getImportedIdentifier('fs')).toBe('fs');
-      expect(getImportedIdentifier('myDefault')).toBe('myDefault');
+      expect(getImportedIdentifiers('fs')).toEqual(['fs']);
+      expect(getImportedIdentifiers('myDefault')).toEqual(['myDefault']);
     });
 
-    it('should extract first identifier from mixed imports', () => {
-      // The function checks for braces first, so it extracts from named imports
-      expect(getImportedIdentifier('fs, { readFile }')).toBe('readFile');
-      expect(getImportedIdentifier('defaultExport, { named }')).toBe('named');
+    it('should extract default import alongside named or namespace imports', () => {
+      expect(getImportedIdentifiers('fs, { readFile }')).toEqual([
+        'fs',
+        'readFile',
+      ]);
+      expect(getImportedIdentifiers('fs, * as ns')).toEqual(['fs', 'ns']);
     });
 
     it('should handle whitespace variations', () => {
-      expect(getImportedIdentifier('  { readFile }  ')).toBe('readFile');
-      expect(getImportedIdentifier('{readFile}')).toBe('readFile');
-      expect(getImportedIdentifier('{ readFile , writeFile }')).toBe(
-        'readFile'
-      );
+      expect(getImportedIdentifiers('  { readFile }  ')).toEqual(['readFile']);
+      expect(getImportedIdentifiers('{readFile}')).toEqual(['readFile']);
+      expect(getImportedIdentifiers('{ readFile , writeFile }')).toEqual([
+        'readFile',
+        'writeFile',
+      ]);
     });
 
-    it('should handle complex named imports', () => {
-      expect(getImportedIdentifier('type { ReadStream }')).toBe('ReadStream');
-      expect(getImportedIdentifier('{ default as fs }')).toBe('fs');
+    it('should skip type-only imports', () => {
+      expect(getImportedIdentifiers('type { ReadStream }')).toEqual([]);
+      expect(getImportedIdentifiers('type * as fs')).toEqual([]);
+      expect(
+        getImportedIdentifiers('{ type Stats, type Dirent as D, readFile }')
+      ).toEqual(['readFile']);
+      // `type` is also a valid binding name
+      expect(getImportedIdentifiers('type')).toEqual(['type']);
+      expect(getImportedIdentifiers('{ type as kind }')).toEqual(['kind']);
     });
 
-    it('should return undefined for edge cases', () => {
-      expect(getImportedIdentifier('*')).toBeUndefined();
-      expect(getImportedIdentifier('')).toBeUndefined();
-      // Empty braces should return undefined since there's no valid identifier
-      expect(getImportedIdentifier('{}')).toBeUndefined();
+    it('should return no identifiers for edge cases', () => {
+      expect(getImportedIdentifiers('*')).toEqual([]);
+      expect(getImportedIdentifiers('')).toEqual([]);
+      expect(getImportedIdentifiers('{}')).toEqual([]);
     });
   });
 
@@ -897,6 +1082,128 @@ export const read = readFile;
       }
     });
 
+    it('should find the first usage of any imported binding', async () => {
+      const tempDir = mkdtempSync(join(realTmpdir, 'violation-location-'));
+      writeFileSync(
+        join(tempDir, 'file.ts'),
+        `import { readFile, writeFile as write } from "node:fs";
+
+export const first = write;
+export const second = readFile;
+`
+      );
+
+      try {
+        const location = await getViolationLocation(
+          tempDir,
+          'file.ts',
+          'node:fs'
+        );
+        expect(location).toEqual({
+          file: 'file.ts',
+          line: 3,
+          column: 'export const first = '.length,
+          lineText: 'export const first = write;',
+          length: 'write'.length,
+        });
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([
+      [
+        'an inline type specifier',
+        'import { type Stats, writeFile }',
+        'writeFile',
+      ],
+      ['a default import with named imports', 'import fs, { readFile }', 'fs'],
+      [
+        'a separate type-only import',
+        'import type { Stats } from "node:fs";\nimport { writeFile }',
+        'writeFile',
+      ],
+    ])('should find the usage past %s', async (_, imports, identifier) => {
+      const tempDir = mkdtempSync(join(realTmpdir, 'violation-location-'));
+      writeFileSync(
+        join(tempDir, 'file.ts'),
+        `${imports} from "node:fs";\n\nexport const value = ${identifier};\n`
+      );
+
+      try {
+        const location = await getViolationLocation(
+          tempDir,
+          'file.ts',
+          'node:fs'
+        );
+        expect(location).toMatchObject({
+          lineText: `export const value = ${identifier};`,
+          column: 'export const value = '.length,
+          length: identifier.length,
+        });
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should find a usage that comes before a later import of the module', async () => {
+      const tempDir = mkdtempSync(join(realTmpdir, 'violation-location-'));
+      writeFileSync(
+        join(tempDir, 'file.ts'),
+        [
+          'import { writeFile } from "node:fs";',
+          'export const value = writeFile;',
+          'import type { Stats } from "node:fs";',
+          'export type S = Stats;',
+          '',
+        ].join('\n')
+      );
+
+      try {
+        const location = await getViolationLocation(
+          tempDir,
+          'file.ts',
+          'node:fs'
+        );
+        expect(location).toMatchObject({
+          line: 2,
+          lineText: 'export const value = writeFile;',
+          column: 'export const value = '.length,
+          length: 'writeFile'.length,
+        });
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it("should not read a later import's bindings as a usage", async () => {
+      const tempDir = mkdtempSync(join(realTmpdir, 'violation-location-'));
+      writeFileSync(
+        join(tempDir, 'file.ts'),
+        [
+          'import type { Stats } from "node:fs";',
+          'import { writeFile } from "node:fs";',
+          '',
+          'export const value = writeFile;',
+          '',
+        ].join('\n')
+      );
+
+      try {
+        const location = await getViolationLocation(
+          tempDir,
+          'file.ts',
+          'node:fs'
+        );
+        expect(location).toMatchObject({
+          line: 4,
+          lineText: 'export const value = writeFile;',
+        });
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
     it('should not match across a preceding import statement', async () => {
       // A lazy cross-line match starting at the first `import` would capture
       // `a from "x";\nimport { b }` and pick the wrong identifier.
@@ -951,6 +1258,25 @@ export const second = b;
           lineText: 'export const read = fs.readFile;',
           column: 'export const read = '.length,
           length: 'fs'.length,
+        });
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should find an identifier that contains `$`', async () => {
+      const tempDir = mkdtempSync(join(realTmpdir, 'violation-location-'));
+      writeFileSync(
+        join(tempDir, 'file.ts'),
+        'import { $ } from "bun";\n\nexport const list = () => $`ls`;\n'
+      );
+
+      try {
+        const location = await getViolationLocation(tempDir, 'file.ts', 'bun');
+        expect(location).toMatchObject({
+          line: 3,
+          column: 'export const list = () => '.length,
+          length: 1,
         });
       } finally {
         rmSync(tempDir, { recursive: true, force: true });

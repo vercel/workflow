@@ -25,7 +25,14 @@ describe('command flags', () => {
     [
       'cancel',
       Cancel.flags,
-      [...TARGET_FLAGS, 'confirm', 'limit', 'status', 'workflowName'],
+      [
+        ...TARGET_FLAGS,
+        'attribute',
+        'confirm',
+        'limit',
+        'status',
+        'workflowName',
+      ],
     ],
     ['start', Start.flags, [...TARGET_FLAGS, 'branch', 'deployment']],
   ])('%s declares only the flags it uses', (_name, flags, expected) => {

@@ -13,6 +13,19 @@ export {
   ResolveHookDropdownItem,
   useHookActions,
 } from './hook-actions';
+export {
+  dataWrittenLabel,
+  formatRunEventTypes,
+  type IsUsageReadFailed,
+  type RunUsageComponents,
+  RunUsageHeaderStats,
+  type RunUsageLinkProps,
+  RunUsagePage,
+  RunUsagePageSkeleton,
+  STORAGE_DOCS_URL,
+  USAGE_TABLES_LAYOUT,
+  usageVisible,
+} from './run-usage';
 export type { SpanSelectionInfo } from './sidebar/entity-detail-panel';
 export type { SidebarDataContextValue } from './sidebar/sidebar-data-context';
 export type {
@@ -28,6 +41,14 @@ export { Button, type ButtonProps, buttonVariants } from './ui/button';
 export { CopyButton, type CopyButtonProps } from './ui/copy-button';
 export { DataInspector, type DataInspectorProps } from './ui/data-inspector';
 export { DecryptButton } from './ui/decrypt-button';
+export {
+  Modal,
+  ModalActions,
+  ModalBody,
+  ModalContent,
+  ModalHeader,
+  ModalTitle,
+} from './ui/modal';
 export { Spinner } from './ui/spinner';
 export {
   Tooltip,

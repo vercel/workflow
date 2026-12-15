@@ -1,4 +1,5 @@
 import { VERCEL_403_ERROR_MESSAGE } from '@workflow/errors';
+import { USAGE_READ_FAILED } from '@workflow/world';
 import type { ServerActionError } from '~/lib/types';
 
 const OBSERVABILITY_UPGRADE_REQUIRED_CODE = 'observability-upgrade-required';
@@ -59,6 +60,14 @@ export function isObservabilityUpgradeRequired(error: unknown): boolean {
     error instanceof WorkflowWebAPIError &&
     error.request?.status === 402 &&
     error.request?.code === OBSERVABILITY_UPGRADE_REQUIRED_CODE
+  );
+}
+
+/** A usage read the backend couldn't do this time (`USAGE_READ_FAILED`). */
+export function isUsageReadFailed(error: unknown): boolean {
+  return (
+    error instanceof WorkflowWebAPIError &&
+    error.request?.code === USAGE_READ_FAILED
   );
 }
 

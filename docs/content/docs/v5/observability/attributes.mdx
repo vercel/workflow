@@ -94,15 +94,18 @@ workflow inspect attributes
 ```
 
 Pass one or more `--attribute key=value` pairs to `inspect runs` to list the
-runs carrying them. Repeatable up to 8 times:
+runs carrying them, or to `cancel` to bulk-cancel matching runs. Repeatable up
+to 8 times:
 
 ```bash
 workflow inspect runs --attribute phase=received --status running
+workflow cancel --attribute campaignRunId=cmp_123
 ```
 
-Both require a backend with the analytics read path. `--attribute` is ignored
-with a warning on backends without one, and `inspect attributes` reports that
-it is unavailable.
+These require a backend with the analytics read path. On backends without one,
+`inspect runs` ignores `--attribute` with a warning, `inspect attributes`
+reports that it is unavailable, and `workflow cancel` fails without cancelling
+anything.
 
 ### From the Analytics API
 

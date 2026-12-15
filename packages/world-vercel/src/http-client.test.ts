@@ -51,6 +51,7 @@ import {
   STREAM_CLOSE_RETRY_OPTIONS,
   STREAM_RETRY_OPTIONS,
 } from './http-client.js';
+import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
 import { WORKFLOW_SERVER_URL_OVERRIDE } from './utils.js';
 
 // Everything below this line asserts the undici wiring. `WORKFLOW_NODE_HTTP`
@@ -1102,6 +1103,8 @@ describe('dispatcher recycling accounting', () => {
       'ERR_HTTP2_INVALID_SESSION',
       'ERR_HTTP2_SESSION_ERROR',
       'ERR_HTTP2_STREAM_ERROR',
+      // No response within `responseTimeoutMs`, even with no stream to time out.
+      RESPONSE_DEADLINE_CODE,
     ]) {
       expect(
         isRecyclableTransportError(Object.assign(new Error(code), { code }))

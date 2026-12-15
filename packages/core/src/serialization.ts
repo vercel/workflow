@@ -83,6 +83,7 @@ import {
 } from './serialization/format.js';
 import {
   type GuestCodeStats,
+  getBaseClassPrototype,
   isInstanceOfPrototype,
   readProperty,
 } from './serialization/hardened.js';
@@ -102,7 +103,9 @@ import {
 } from './serialization/reducers/step-function.js';
 import { recoverStateContext } from './serialization/state-recovery.js';
 import {
+  bindReplayInputStateContext,
   bindStateContextData,
+  replayContextCollected,
   STATE_REFS_FIELD,
   StateContext,
   stateContextForData,
@@ -1910,9 +1913,15 @@ import type {
 function getAllBaseReducers(
   global: Record<string, any> = globalThis
 ): Partial<Reducers> {
-  const requestPrototype = once(() => getHostClassPrototype(global, 'Request'));
+  // Base-class prototypes, not the globals' own: a host may replace
+  // `Response` with a subclass (Nitro installs srvx's `FastResponse`), and
+  // the native responses `fetch()` returns don't carry the subclass's
+  // prototype. See getBaseClassPrototype.
+  const requestPrototype = once(() =>
+    getHostClassPrototype(global, 'Request', { base: true })
+  );
   const responsePrototype = once(() =>
-    getHostClassPrototype(global, 'Response')
+    getHostClassPrototype(global, 'Response', { base: true })
   );
   // Class/Instance MUST come before Error so that custom Error subclasses
   // with WORKFLOW_SERIALIZE take precedence (devalue uses first-match-wins).
@@ -2217,7 +2226,7 @@ export function getExternalReducers(
   // the background.
   readbackOps: Promise<void>[] = ops,
   framedAbortStreams = false,
-  // `start({ experimental_hook })`'s arguments: pipe each stream (upload or readback)
+  // `start({ hook })`'s arguments: pipe each stream (upload or readback)
   // only once this resolves `true`, the candidate having been admitted. On
   // `false` the stream is left untouched (never read, locked, or cancelled),
   // so a refused duplicate never drains a one-shot source such as a webhook
@@ -2396,7 +2405,8 @@ export function getExternalReducers(
  */
 function getHostClassPrototype(
   global: Record<string, any>,
-  name: string
+  name: string,
+  options?: { base?: boolean }
 ): object | undefined {
   // Descriptor reads (`readProperty`), not bare gets: an accessor or Proxy
   // planted on the sandbox global (or the constructor) must be recorded in
@@ -2406,6 +2416,7 @@ function getHostClassPrototype(
   // the pass's sink scope, never per value.
   const ctor = readProperty(global, name) ?? readProperty(globalThis, name);
   if (typeof ctor !== 'function') return undefined;
+  if (options?.base) return getBaseClassPrototype(ctor);
   return readProperty(ctor, 'prototype') as object | undefined;
 }
 
@@ -4178,7 +4189,7 @@ export async function dehydrateWorkflowArguments(
   compression: CompressionMode = false,
   readbackOps: Promise<void>[] = ops,
   framedAbortStreams = false,
-  // See getExternalReducers. Only `start({ experimental_hook })` passes one.
+  // See getExternalReducers. Only `start({ hook })` passes one.
   streamStartGate?: Promise<boolean>
 ): Promise<Uint8Array | unknown> {
   if (v1Compat) {
@@ -4374,7 +4385,7 @@ export async function dehydrateStepArguments(
     });
     // An inline step hydrates this input in the same invocation; give it the
     // replay's state context so its references resolve without recovery.
-    bindStateContextData(result, stateContextForGlobal(global));
+    bindReplayInputStateContext(result, stateContextForGlobal(global));
     await recordCompression(compressionStats, 'serialize');
     await recordGuestCodeExecutions(guestCodeStats);
     return result;
@@ -4424,12 +4435,19 @@ export async function hydrateStepArguments(
   stateContext?: StateContext
 ): Promise<any> {
   const compressionStats: CompressionStats = {};
+  const bound = stateContext ?? stateContextForData(value);
+  // A replay's context held weakly may have been collected; a recovery it
+  // causes is counted, so these show up apart from other recoveries.
+  const collected = bound === undefined && replayContextCollected(value);
   const options: CodecOptions = {
     global,
-    stateContext: stateContext ?? stateContextForData(value),
+    stateContext: bound,
     stateInput: true,
-    recoverStateContext: (data: unknown) =>
-      recoverStateContext(runId, key, data),
+    recoverStateContext: async (data: unknown) => {
+      const recovered = await recoverStateContext(runId, key, data);
+      if (recovered && collected) recovered.stats.collectedReplayContexts++;
+      return recovered;
+    },
     extraRevivers: {
       ...getStreamAndRequestRevivers(
         getStepRevivers(

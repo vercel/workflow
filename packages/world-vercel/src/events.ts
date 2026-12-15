@@ -55,6 +55,7 @@ import {
   type GetEventParams,
   getEventDataPayloadField,
   isHookEventRequiringExistence,
+  isLockEventType,
   isRunCreationEvent,
   type ListEventsByCorrelationIdParams,
   type ListEventsParams,
@@ -221,8 +222,8 @@ interface SplitEventData {
     optimizations?: string[];
     /** step_created: the step's execution mode (spec >= 9). */
     inline?: boolean;
-    /** step_created / wait_created / rate_created: the creating
-     *  orchestrator delivery's queue message id (spec >= 9). */
+    /** step_created / wait_created / rate_created / lock_created: the
+     *  creating orchestrator delivery's queue message id (spec >= 9). */
     creatorMessageId?: string;
     /** rate_created: the rate-limited key. */
     rateKey?: string;
@@ -238,6 +239,23 @@ interface SplitEventData {
     /** rate_created: the call opted in to a key in the reserved `$`
      *  namespace. */
     rateAllowReservedKey?: boolean;
+    /** lock_created: the key whose concurrency is limited. */
+    lockKey?: string;
+    /** lock_created: how many calls on the key may hold a slot at once. */
+    lockConcurrency?: number;
+    /** lock_created: how long a held slot lasts, in milliseconds. */
+    lockLeaseTtlMs?: number;
+    /** lock_created, and a lock_acquired claim: the runtime arms the lock
+     *  ticks the World names (`WorldCapabilities.lockTicks`). Sent only as
+     *  `true`. */
+    lockTicks?: boolean;
+    /** lock_acquired after a wait: the log slot of the call's lock_created. */
+    lockCreatedSlot?: number;
+    /** lock_released: the fencing token of the slot given back. */
+    lockFencingToken?: number;
+    /** lock_released: the log slot of the call's lock_acquired, when the
+     *  runtime knows it. */
+    lockAcquiredSlot?: number;
   };
 }
 
@@ -305,7 +323,27 @@ type MetaSourceField =
   // exhaustiveness guard knows they are accounted for; `splitEventDataForV4`
   // never puts them on the wire.
   | 'acquireAt'
-  | 'lateWakes';
+  | 'lateWakes'
+  // Concurrency lock calls (spec >= 11), renamed on the wire like the rate
+  // fields: `key` → `lockKey`, `concurrency` → `lockConcurrency`,
+  // `leaseTtlMs` → `lockLeaseTtlMs`, `createdSlot` → `lockCreatedSlot`,
+  // `fencingToken` → `lockFencingToken`, `acquiredSlot` →
+  // `lockAcquiredSlot` (`key` and `createdSlot` are listed above).
+  | 'concurrency'
+  | 'leaseTtlMs'
+  | 'fencingToken'
+  | 'acquiredSlot'
+  // lock_created: the runtime arms lock ticks (`lockTicks` on the wire too).
+  | 'lockTicks'
+  // World-written on the committed lock event (never sent by the SDK): the
+  // waiter's backstop, the held slot's times, and how a release went. Listed
+  // so the exhaustiveness guard knows they are accounted for;
+  // `splitEventDataForV4` never puts them on the wire.
+  | 'retryAt'
+  | 'heldAt'
+  | 'leaseExpiresAt'
+  | 'released'
+  | 'leaseExpired';
 
 /**
  * Compile-time guard that the v4 `eventData` wire allowlist is exhaustive
@@ -564,6 +602,25 @@ export function splitEventDataForV4(data: AnyEventRequest): SplitEventData {
     typeof eventData.createdSlot === 'number'
   ) {
     meta.rateCreatedSlot = eventData.createdSlot;
+  } else if (data.eventType === 'lock_created') {
+    // Concurrency lock calls (spec >= 11), likewise only on their own event
+    // types. `creatorMessageId` rides as on every create, above.
+    meta.lockKey = eventData.key as string;
+    meta.lockConcurrency = eventData.concurrency as number;
+    meta.lockLeaseTtlMs = eventData.leaseTtlMs as number;
+    if (eventData.lockTicks === true) meta.lockTicks = true;
+  } else if (
+    data.eventType === 'lock_acquired' &&
+    typeof eventData.createdSlot === 'number'
+  ) {
+    meta.lockCreatedSlot = eventData.createdSlot;
+    // A claim marks it too: the World ORs it with the call's lock_created.
+    if (eventData.lockTicks === true) meta.lockTicks = true;
+  } else if (data.eventType === 'lock_released') {
+    meta.lockFencingToken = eventData.fencingToken as number;
+    if (typeof eventData.acquiredSlot === 'number') {
+      meta.lockAcquiredSlot = eventData.acquiredSlot;
+    }
   }
 
   let payload: Uint8Array | undefined;
@@ -735,9 +792,44 @@ export async function createWorkflowRunEventBatch(
       { status: 400 }
     );
   }
-  const inputs = events.map(
-    ({ event, occurredAt, computeInstanceId, stepCreatedAt }) => {
-      const { payload, meta } = splitEventDataForV4(event);
+  // Lock events go one at a time: a batch decides rate events
+  // (`rateEventsInBatch`) but not lock events, and the runtime never batches
+  // them. Refuse one here rather than send a batch that cannot be decided.
+  const lockEvent = events.find(({ event }) =>
+    isLockEventType(event.eventType)
+  );
+  if (lockEvent) {
+    throw new WorkflowWorldError(
+      `world-vercel: ${lockEvent.event.eventType} cannot be batched; ` +
+        'send it through the single-event path',
+      { status: 400 }
+    );
+  }
+  const frames = events.map((request) => ({
+    request,
+    ...splitEventDataForV4(request.event),
+  }));
+  // The backend stores a frame's payload under the run's workflow name, and
+  // for a batch it takes that name from the frames alone, read in order: it
+  // refuses a payload frame (400 `v4-missing-workflow-name`) unless that
+  // frame or one before it names the workflow. A batch is one run's, so a
+  // payload frame that does not name the workflow takes the name of any frame
+  // that does, and the batch is accepted whatever order its events are in.
+  const batchWorkflowName = frames.find(
+    ({ meta }) => meta.workflowName !== undefined
+  )?.meta.workflowName;
+  const inputs = frames.map(
+    ({
+      request: {
+        event,
+        occurredAt,
+        consumedThrough,
+        computeInstanceId,
+        stepCreatedAt,
+      },
+      payload,
+      meta,
+    }) => {
       return {
         runId,
         eventType: event.eventType,
@@ -746,6 +838,9 @@ export async function createWorkflowRunEventBatch(
         // Under slot identity this is the source of the durable createdAt, so
         // the caller's logical time is what every replay observes.
         occurredAt: occurredAt ?? new Date(),
+        // How far the workflow had consumed the log when it consumed this
+        // event ahead of its commit; stored on the event for replay.
+        ...(consumedThrough !== undefined ? { consumedThrough } : {}),
         // Per-event compute attribution (pre-claimed inline starts); rides the
         // frame meta exactly like the single POST's CreateEventParams field.
         ...(computeInstanceId !== undefined ? { computeInstanceId } : {}),
@@ -770,6 +865,11 @@ export async function createWorkflowRunEventBatch(
           : {}),
         payload,
         ...meta,
+        ...(payload !== undefined &&
+        meta.workflowName === undefined &&
+        batchWorkflowName !== undefined
+          ? { workflowName: batchWorkflowName }
+          : {}),
         // The batch is one fenced allocation: the backend requires every frame
         // to carry the same fence. Spread after `meta` so nothing derived from
         // the event data can override it.
@@ -997,7 +1097,7 @@ async function createWorkflowRunEventInner(
   if (data.eventType === 'run_created') {
     const validationError = validateWorkflowRunIdTimestamp(id);
     if (validationError) {
-      // A `start({ experimental_hook })` candidate gets the answer the backend gives it
+      // A `start({ hook })` candidate gets the answer the backend gives it
       // (a permanent admission rejection), so its queued copy stops retrying.
       if ((data.eventData as { startHook?: unknown }).startHook) {
         throw new WorkflowWorldError(validationError, {
@@ -1059,6 +1159,9 @@ async function createWorkflowRunEventInner(
       ? { expectedSeqInBand: params.expectedSeqInBand }
       : {}),
     occurredAt: params?.occurredAt ?? new Date(),
+    ...(params?.consumedThrough !== undefined
+      ? { consumedThrough: params.consumedThrough }
+      : {}),
     // Opt-in inline-delta: forward the cursor the runtime held before
     // this write so the server can return the authoritative event-log
     // delta on the response (events/cursor/hasMore), letting the caller
@@ -1230,7 +1333,7 @@ function reconstructRunFromReplayEvents(events: Event[]) {
       input: runCreated.eventData.input,
       attributes,
       encryptionPublicKey: runCreated.eventData.encryptionPublicKey,
-      // The start Hook echo (`start({ experimental_hook })`): the backend keeps it on
+      // The start Hook echo (`start({ hook })`): the backend keeps it on
       // `run_created`, without its metadata.
       ...(runCreated.eventData.startHook
         ? { startHook: runCreated.eventData.startHook }

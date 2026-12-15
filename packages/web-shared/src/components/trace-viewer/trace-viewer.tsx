@@ -38,6 +38,7 @@ import { formatDurationPrecise, getHighResInMs } from './util/timing';
 import {
   clampViewportToRoot,
   computeRootBounds,
+  computeSpanFocusViewport,
   computeTimeMarkers,
   type ViewportRange,
   wheelDeltaToPixels,
@@ -52,7 +53,7 @@ interface TraceViewerProps {
   initialSelectedSpanId?: string;
 }
 
-const MIN_VIEWPORT_MS = 0.001;
+const MIN_VIEWPORT_MS = 1;
 
 const ZOOM_DEBOUNCE_MS = 150;
 
@@ -66,6 +67,10 @@ function useAnimatedViewport(initial: ViewportRange) {
   } | null>(null);
   const currentRef = useRef(initial);
   currentRef.current = viewport;
+  // Tracks the latest committed target (including an in-flight animation's
+  // destination) so rapid zoom clicks compound cleanly instead of restarting
+  // from a barely-moved intermediate frame.
+  const targetRef = useRef(initial);
   const reducedMotion = useReducedMotion();
 
   const cancel = useCallback(() => {
@@ -78,6 +83,7 @@ function useAnimatedViewport(initial: ViewportRange) {
   const animateTo = useCallback(
     (target: ViewportRange) => {
       cancel();
+      targetRef.current = target;
 
       if (reducedMotion) {
         currentRef.current = target;
@@ -112,10 +118,12 @@ function useAnimatedViewport(initial: ViewportRange) {
         setViewportState((prev) => {
           const next = update(prev);
           currentRef.current = next;
+          targetRef.current = next;
           return next;
         });
       } else {
         currentRef.current = update;
+        targetRef.current = update;
         setViewportState(update);
       }
     },
@@ -124,7 +132,7 @@ function useAnimatedViewport(initial: ViewportRange) {
 
   useEffect(() => cancel, [cancel]);
 
-  return { viewport, setViewport, animateTo };
+  return { viewport, targetRef, setViewport, animateTo };
 }
 
 // ---------------------------------------------------------------------------
@@ -193,7 +201,7 @@ function TraceViewerContent({
     rootRef: scrollContainerRef,
   });
 
-  const { viewport, setViewport, animateTo } = useAnimatedViewport({
+  const { viewport, targetRef, setViewport, animateTo } = useAnimatedViewport({
     start: root.startTime,
     end: root.startTime + root.duration,
   });
@@ -265,7 +273,7 @@ function TraceViewerContent({
 
   const zoomBy = useCallback(
     (factor: number) => {
-      const { start, end } = viewportRef.current;
+      const { start, end } = targetRef.current;
       const center = (start + end) / 2;
       const newDuration = Math.max(MIN_VIEWPORT_MS, (end - start) * factor);
       animateTo(
@@ -275,7 +283,7 @@ function TraceViewerContent({
         })
       );
     },
-    [animateTo, clampToRoot]
+    [animateTo, clampToRoot, targetRef]
   );
 
   const zoomIn = useCallback(() => zoomBy(ZOOM_FACTOR), [zoomBy]);
@@ -290,33 +298,12 @@ function TraceViewerContent({
 
       const spanStart = getHighResInMs(span.startTime);
       const spanEnd = getHighResInMs(span.endTime);
-      const spanDuration = spanEnd - spanStart;
 
-      if (spanDuration > root.duration * 0.8) {
-        animateTo({ start: root.startTime, end: root.endTime });
-        return;
-      }
-
-      const padding = Math.max(spanDuration * 0.2, MIN_VIEWPORT_MS / 2);
-      let newStart = spanStart - padding;
-      let newEnd = spanEnd + padding;
-
-      if (newEnd - newStart < MIN_VIEWPORT_MS) {
-        const center = (spanStart + spanEnd) / 2;
-        newStart = center - MIN_VIEWPORT_MS / 2;
-        newEnd = center + MIN_VIEWPORT_MS / 2;
-      }
-
-      animateTo(clampToRoot({ start: newStart, end: newEnd }));
+      animateTo(
+        computeSpanFocusViewport(spanStart, spanEnd, root, MIN_VIEWPORT_MS)
+      );
     },
-    [
-      animateTo,
-      trace.spans,
-      root.startTime,
-      root.endTime,
-      root.duration,
-      clampToRoot,
-    ]
+    [animateTo, trace.spans, root]
   );
 
   // Bring a row into view when keyboard/button navigation lands on a span that

@@ -1,7 +1,8 @@
+import * as fsPromises from 'node:fs/promises';
 import { WORKFLOW_QUEUE_TRIGGER } from '@workflow/builders';
 import { describe, expect, it, vi } from 'vitest';
 import { LocalBuilder, VercelBuilder } from './builders.js';
-import nitroModule from './index.js';
+import nitroModule, { WITH_FORWARDED_PROTO_SOURCE } from './index.js';
 import { workflow as viteWorkflow } from './vite.js';
 
 type StubOptions = {
@@ -98,6 +99,76 @@ describe('@workflow/nitro virtual handlers', () => {
       'import "/tmp/.nitro/workflow/webhook.mjs";'
     );
     expect(webhookSource).not.toContain('fromWebHandler');
+  });
+
+  it('restores the forwarded https scheme in the webhook handler on Nitro v3 Vercel deploys only', async () => {
+    const vercel = createNitroStub({ routing: true, preset: 'vercel' });
+    await nitroModule.setup(vercel);
+    expect(vercel.options.virtual['#workflow/webhook.mjs']).toContain(
+      'POST(withForwardedProto(req))'
+    );
+    // The flow route is reached by the queue, not by webhook senders.
+    expect(vercel.options.virtual['#workflow/workflows.mjs']).not.toContain(
+      'withForwardedProto'
+    );
+
+    const local = createNitroStub({ routing: true });
+    await nitroModule.setup(local);
+    expect(local.options.virtual['#workflow/webhook.mjs']).not.toContain(
+      'withForwardedProto'
+    );
+  });
+
+  describe('withForwardedProto', () => {
+    const withForwardedProto = new Function(
+      `${WITH_FORWARDED_PROTO_SOURCE}; return withForwardedProto;`
+    )() as (req: any) => any;
+
+    // Shaped like srvx's NodeRequest: `url` reads through a `_url` accessor.
+    class SrvxLikeRequest {
+      #url: URL;
+      headers: Headers;
+      constructor(url: string, headers: Record<string, string>) {
+        this.#url = new URL(url);
+        this.headers = new Headers(headers);
+      }
+      get _url() {
+        return this.#url;
+      }
+      set _url(url: URL) {
+        this.#url = url;
+      }
+      get url() {
+        return this._url.href;
+      }
+    }
+
+    it('rewrites an http:// srvx request URL when Vercel forwarded https', () => {
+      const req = new SrvxLikeRequest(
+        'http://app.vercel.app/.well-known/workflow/v1/webhook/abc?x=1',
+        { 'x-forwarded-proto': 'https' }
+      );
+      expect(withForwardedProto(req)).toBe(req);
+      expect(req.url).toBe(
+        'https://app.vercel.app/.well-known/workflow/v1/webhook/abc?x=1'
+      );
+    });
+
+    it('leaves the request alone without a forwarded https scheme', () => {
+      const req = new SrvxLikeRequest('http://localhost:3000/hook', {
+        'x-forwarded-proto': 'http',
+      });
+      withForwardedProto(req);
+      expect(req.url).toBe('http://localhost:3000/hook');
+    });
+
+    it('returns a native Request unchanged', () => {
+      const req = new Request('http://app.vercel.app/hook', {
+        headers: { 'x-forwarded-proto': 'https' },
+      });
+      expect(withForwardedProto(req)).toBe(req);
+      expect(req.url).toBe('http://app.vercel.app/hook');
+    });
   });
 
   it('preserves the side-effect import alongside POST so step registrations are not tree-shaken', async () => {
@@ -618,5 +689,67 @@ describe('@workflow/nitro published-package bundling', () => {
     await nitroModule.setup(nitro);
 
     expect(nitro.options).not.toHaveProperty('moduleSideEffects');
+  });
+});
+
+describe('@workflow/nitro flow asset loader', () => {
+  /**
+   * The loader `LocalBuilder` generates, with the placeholder rewritten the
+   * way the `workflow:flow-assets` plugin does for a chunk at `chunkDir`, and
+   * `import.meta.url` replaced by `metaUrl`.
+   */
+  function loaderFor(chunkDir: string, metaUrl: string) {
+    const builder = Object.create(LocalBuilder.prototype) as {
+      getFlowAssetLoaderCode(): string;
+    };
+    const code = builder
+      .getFlowAssetLoaderCode()
+      .replaceAll(
+        JSON.stringify('__WORKFLOW_FLOW_ASSETS_DIR__/'),
+        JSON.stringify(chunkDir)
+      )
+      .replaceAll('import.meta.url', JSON.stringify(metaUrl))
+      // A dynamic import can't run in evaluated code under vitest.
+      .replace("import('node:fs/promises')", 'Promise.resolve(fs)');
+    return new Function('fs', `return ${code}`)(fsPromises) as (
+      name: string
+    ) => Promise<Uint8Array>;
+  }
+
+  async function serverOutput() {
+    const { mkdtemp, mkdir, writeFile } = fsPromises;
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { pathToFileURL } = await import('node:url');
+    const root = await mkdtemp(join(tmpdir(), 'wf-nitro-assets-'));
+    await mkdir(join(root, '__workflow_assets'));
+    await mkdir(join(root, 'chunks', 'nitro'), { recursive: true });
+    await writeFile(join(root, '__workflow_assets', 'asset.bin'), 'heap');
+    return {
+      entryUrl: pathToFileURL(join(root, 'index.mjs')).href,
+      chunkUrl: pathToFileURL(join(root, 'chunks', 'nitro', 'nitro.mjs')).href,
+    };
+  }
+
+  it('reads the copy relative to the chunk the route is bundled into (Nitro v3)', async () => {
+    const { chunkUrl } = await serverOutput();
+    const load = loaderFor('../../__workflow_assets/', chunkUrl);
+    expect(Buffer.from(await load('asset.bin')).toString()).toBe('heap');
+  });
+
+  it('falls back to the server root when import.meta.url is the entry (Nitro v2, Nuxt)', async () => {
+    // Nitro v2 rewrites import.meta.url in every chunk to the server entry's
+    // URL, so the chunk-relative path points outside the server output.
+    const { entryUrl } = await serverOutput();
+    const load = loaderFor('../../__workflow_assets/', entryUrl);
+    expect(Buffer.from(await load('asset.bin')).toString()).toBe('heap');
+  });
+
+  it('rejects with the chunk-relative error when neither copy exists', async () => {
+    const { chunkUrl } = await serverOutput();
+    const load = loaderFor('../../__workflow_assets/', chunkUrl);
+    await expect(load('missing.bin')).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
   });
 });

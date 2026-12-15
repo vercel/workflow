@@ -19,6 +19,7 @@ import type {
   RunCreatedEventRequest,
 } from './events.js';
 import type { GetHookParams, Hook, ListHooksParams } from './hooks.js';
+import type { WorldLocks } from './lock-ticks.js';
 import type { Queue } from './queue.js';
 import type {
   BulkCancelWorkflowRunsRequest,
@@ -459,7 +460,10 @@ export interface Storage {
    *   `correlationId` too, so a step's outcome never commits behind its
    *   refused creation. The runtime relies on this to let one batch carry
    *   several writes for one step. A World without `createBatch` meets it
-   *   trivially.
+   *   trivially. A World that also orders an in-band batch at outcomes
+   *   declares `WorldCapabilities.batchOutcomeBarrier`; the runtime sends
+   *   writes of different steps that depend on each other in one batch only
+   *   to a World that does.
    */
   events: {
     /**
@@ -679,23 +683,16 @@ export interface Storage {
   };
 
   /**
-   * Per-run usage (events, retries, data written) for observability
-   * surfaces such as `workflow inspect run --usage`.
+   * Per-run usage, under its old name.
    *
-   * @experimental OPTIONAL, and its shape (`RunUsage`) may change without a
-   * major version bump. Only world-local implements it today; consumers
-   * feature-detect (`world.experimental_usage?.…`) and show nothing when it
-   * is absent.
-   *
-   * Implementations must count the run's whole log, not a page of it, and
-   * must not read every event to do so.
+   * @deprecated Use `world.analytics.usage.getRun()`. The Vercel and Local
+   * Worlds keep this as an alias that calls it, and the CLI and the web UI
+   * still read it from a World that has no `analytics.usage`, such as a
+   * custom World written against the earlier interface. It will be removed
+   * in a future release.
    */
   experimental_usage?: {
-    /**
-     * Usage of one run, read from one consistent view of its log.
-     * Rejects with `WorkflowRunNotFoundError` for a run this World does not
-     * see.
-     */
+    /** @deprecated Use `world.analytics.usage.getRun()`. */
     getRun(runId: string): Promise<RunUsage>;
   };
 }
@@ -727,7 +724,7 @@ export interface WorldCapabilities {
   invoke?: boolean;
 
   /**
-   * Supports `experimental_minRetention` for Hooks. Missing or inactive means
+   * Supports `minRetention` for Hooks. Missing or inactive means
    * the runtime rejects retained Hooks before registration.
    */
   hookRetention?: {
@@ -735,14 +732,14 @@ export interface WorldCapabilities {
   };
 
   /**
-   * Admits `start({ experimental_hook })`: `events.create` creates the start Hook
+   * Admits `start({ hook })`: `events.create` creates the start Hook
    * `startHookId(runId)` for `eventData.startHook.token` atomically with
    * creating the run on `run_created` and on a resilient `run_started`
    * (resumable at once, even while the run is pending), makes one immutable
    * accept-or-reject decision per candidate `runId`, and refuses a duplicate
    * with `HookConflictError` naming the owner. The full contract is in
    * `start-hook.ts`; `test-support/atomic-start-hook-conformance.ts` checks
-   * it. Missing or inactive means `start({ experimental_hook })` fails before it publishes
+   * it. Missing or inactive means `start({ hook })` fails before it publishes
    * anything. A start that also sets a retention requires `hookRetention`.
    *
    * Like every capability, this describes the complete World: a World whose
@@ -826,6 +823,44 @@ export interface WorldCapabilities {
   inBandFence?: boolean;
 
   /**
+   * The World stores `consumedThrough` of an in-band write
+   * (`CreateEventParams.consumedThrough`, and per item of a batch) on the
+   * event and returns it unchanged on every path that returns the event: the
+   * write's answer, its skipped-slot report, a list page, and
+   * `events.subscribe`. It requires {@link inBandFence}.
+   *
+   * With it a run that allows speculative decisions
+   * (`start({ allowSpeculativeDecisions })`, or
+   * `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`) runs ahead while another writer
+   * could still change its path (a payload for an awaited hook, a step in
+   * another invocation), because a replay can then consume that writer's
+   * event where the live run did. Without it such a run waits for its
+   * writes there, like any other.
+   */
+  consumedThrough?: boolean;
+
+  /**
+   * The World's in-band `events.createBatch` is ordered at outcomes: once it
+   * refuses an item that is an outcome
+   * (`IN_BAND_BATCH_OUTCOME_EVENT_TYPES`: `step_completed`, `step_failed`,
+   * `step_retrying`, `wait_completed`, `rate_acquired`), it refuses every
+   * later item of the batch, whatever its `correlationId`, and writes none
+   * of them. A batch that fails as a whole after committing some items must
+   * have committed nothing above an outcome it did not commit. It requires
+   * {@link inBandFence}.
+   *
+   * While it runs ahead of its writes, the runtime decides a step from the
+   * outcome of the one before, with that outcome's write still in flight.
+   * With this capability both go out in one batch. A later step's start
+   * above an outcome the log lacks is a log no replay can consume, so
+   * without the capability the runtime sends each run-ahead write in a
+   * request of its own, behind the answer of the one before. Per-entity
+   * ordering (see `Storage.events`) does not cover it: the two events belong
+   * to different steps.
+   */
+  batchOutcomeBarrier?: boolean;
+
+  /**
    * The World reserves rate limit slots for `experimental_rateLimit()`, and
    * so may mint runs at `SPEC_VERSION_RATE_LIMITS` (pass it to
    * `mintedSpecVersion`, which then creates spec 10 runs by default). It
@@ -876,11 +911,78 @@ export interface WorldCapabilities {
    * `rate-batch-deferred` or `rate-decision-failed` (503) had nothing
    * committed, and the runtime sends it again; a slot the World reserved for
    * it before failing is wasted, never admitted twice. The runtime sends
-   * a rate limit call's write in the same batch as the speculative step
-   * outcomes queued before it, which saves the call a round trip, and the
-   * writes of calls made at once in one batch. Requires {@link rateLimits}.
+   * the writes of calls made at once in one batch. To a World that also
+   * declares {@link batchOutcomeBarrier}, it sends a call's write in the
+   * same batch as the speculative step outcomes queued before it, which
+   * saves the call a round trip. Requires {@link rateLimits}.
    */
   rateEventsInBatch?: boolean;
+
+  /**
+   * The World keeps concurrency locks for `experimental_lock()`, and so may
+   * mint runs at `SPEC_VERSION_LOCKS` (pass `{ locks: true }` to
+   * `mintedSpecVersion` with {@link rateLimits}, which then creates spec 11
+   * runs by default). It requires {@link inBandFence} and {@link rateLimits}.
+   *
+   * What a World that declares this does with the lock events (see
+   * `events.ts`; `decideLockAcquire`, `decideLockRelease` and
+   * `decideLockClose` in `@workflow/world` are the decisions, on one key's
+   * whole state):
+   *
+   * - **`lock_created`** (in-band only, on a run at spec 11 or later): ask
+   *   the key's lock for a slot, scoped to the project, then commit what it
+   *   decided IN PLACE of the request: `lock_acquired` with `fencingToken`,
+   *   `heldAt` and `leaseExpiresAt` when held now, `lock_created` with
+   *   `retryAt` when the call waits, `lock_failed` (`reason`) when the
+   *   waitlist is full (`waitlist_full`), the call asks for more concurrency
+   *   than the World accepts (`concurrency_too_high`, with
+   *   `maxConcurrency`; the SDK sets no maximum, so a World may), or the
+   *   call already ended. Touch no lock for a write
+   *   the fence or the run's state would refuse. A retry of the same call
+   *   converges on its own entry and takes no second slot.
+   * - **`lock_acquired`** (in-band only): `eventData.createdSlot` names the
+   *   call's `lock_created`. Ask again for the call: commit `lock_acquired`
+   *   once it holds, `lock_failed` if its entry ended, or refuse with
+   *   `TooEarlyError` (`retryAfter` in seconds) while it still waits. Refuse
+   *   with `EntityConflictError` a call already acquired.
+   * - **`lock_released`** (in-band only): release by `fencingToken`, and
+   *   commit `released` and `leaseExpired`. Refuse a token the call never
+   *   held. `eventData.acquiredSlot`, when sent, names the call's own
+   *   `lock_acquired` in the log, so a World that no longer tracks the call
+   *   can verify the release against that event.
+   * - **`lock_failed`** is never accepted from a client.
+   * - **Reclaim:** when a run ends, close every lock call it made, freeing
+   *   its slots and its places in queues.
+   *
+   * Every write that hands a slot to a waiting call returns the handoffs
+   * (`EventResult.lockHandoffs`), and the runtime wakes those runs.
+   */
+  locks?: boolean;
+
+  /**
+   * The World runs lock ticks for {@link locks} (see `lock-ticks.ts`), and
+   * implements {@link World.locks}. The runtime then marks each
+   * `lock_created` it writes with `lockTicks: true`, and the World may
+   * answer any lock write with `lockTick` (`EventResult.lockTick`, or
+   * `TooEarlyError.lockTick` on a claim that still waits): the tick that
+   * serves the key's queue, named while the deployment has calls waiting on
+   * it. A waiting call it answers without a `retryAt` has no timer of its
+   * own: the tick and handoff wakes are what wake it. The runtime arms every
+   * tick it is named before its delivery acknowledges, and fails the
+   * delivery when the arm fails, so it is retried. The
+   * runtime arms the tick on its deployment by sending a
+   * `LockTickPayload` to `getLockTickQueueName()` with `Queue.queue`, keyed
+   * by `lockTickMessageKeys` (the idempotency key in the options; a queue
+   * with concurrency keys should give every message of a tick
+   * `lockTickConcurrencyKey(id)`, so one delivery per tick runs at a time).
+   * The flow route runs each tick: it asks the World which waiting calls it
+   * owes a slot, wakes their runs, and re-arms the tick while the World
+   * names a next one.
+   *
+   * A World that never names a tick (or does not declare this) behaves as
+   * without it: every waiter keeps its own backstop timer.
+   */
+  lockTicks?: boolean;
 
   /**
    * The World's `events.create` deduplicates concurrent `hook_received` writes
@@ -1221,6 +1323,12 @@ export interface World extends Queue, Streamer, Storage {
     | Record<string, string | null>
     | null
     | Promise<Record<string, string | null> | null>;
+
+  /**
+   * Lock ticks, for a World that declares
+   * {@link WorldCapabilities.lockTicks}. See {@link WorldLocks}.
+   */
+  locks?: WorldLocks;
 
   /**
    * Optional telemetry write namespace for non-critical observability signals.

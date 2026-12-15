@@ -31,6 +31,15 @@ export type { WorkflowRef } from './workflow-refs.js';
 class VitestBuilder extends BaseBuilder {
   #outDir: string;
 
+  /**
+   * Built at test time, right before use: the runtime computes the flow
+   * assets (the QuickJS baseline heap) in memory on first use instead, and
+   * only for QuickJS runs.
+   */
+  protected override get prebuildsFlowAssets(): boolean {
+    return false;
+  }
+
   constructor(workingDir: string, outDir: string) {
     super({
       ...createBaseBuilderConfig({
@@ -40,6 +49,9 @@ class VitestBuilder extends BaseBuilder {
       // 'next' target produces ESM bundles with Node.js-compatible output,
       // which is what we need for in-process vitest execution.
       buildTarget: 'next',
+      // A test run is an edit loop, not a build ahead of a deploy: `NODE_ENV`
+      // is `test` here, which would otherwise read as production.
+      development: true,
       suppressCreateWorkflowsBundleLogs: true,
       suppressCreateWebhookBundleLogs: true,
       suppressCreateManifestLogs: true,

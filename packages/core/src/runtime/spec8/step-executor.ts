@@ -51,6 +51,7 @@ import { contextStorage } from '../../step/context-storage.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { recordStepExecutionDuration, trace } from '../../telemetry.js';
 import {
+  dehydrateOrPlainCopy,
   getErrorMessage,
   getErrorName,
   getErrorStack,
@@ -59,7 +60,6 @@ import {
   normalizeSyncError,
   normalizeUnknownError,
   promoteAbortErrorToFatal,
-  toPlainError,
 } from '../../types.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import {
@@ -79,7 +79,9 @@ import {
   type StepLatencyTracking,
 } from '../step-latency.js';
 import {
+  excuseHandledStreamFailures,
   isClientDisconnectError,
+  markStepBodyReturned,
   settleReleasedStepStreams,
 } from '../step-streams.js';
 import { isUnserializableStepInputPlaceholder } from '../unserializable-step.js';
@@ -1177,6 +1179,7 @@ export async function executeStep(
         userCodeError = err;
         userCodeFailed = true;
       } finally {
+        markStepBodyReturned(streamStates);
         void recordStepExecutionDuration(
           performance.now() - stepExecutionStartTime,
           stepExecutionStatus
@@ -1251,7 +1254,21 @@ export async function executeStep(
       // drain fails. The drain snapshots only frames produced by this step and
       // does not depend on writer-lock release.
       if (ops.length > 0) {
-        const opsPromise = Promise.all(ops);
+        const stepOps = excuseHandledStreamFailures(
+          ops,
+          streamStates,
+          (error) => {
+            runtimeLogger.warn(
+              'Step body handled a stream write failure; completing the step',
+              {
+                workflowRunId,
+                stepId,
+                error: error instanceof Error ? error.message : String(error),
+              }
+            );
+          }
+        );
+        const opsPromise = Promise.all(stepOps);
         safeWaitUntil(opsPromise, (err) => {
           runtimeLogger.warn('Background flush of step stream ops failed', {
             workflowRunId,
@@ -1370,29 +1387,24 @@ export async function executeStep(
         fallback: NormalizedUnknownError
       ) => {
         const key = await getEncryptionKey();
-        const dehydrate = (error: unknown) =>
-          dehydrateStepError(
-            error,
-            workflowRunId,
-            key,
-            [],
-            globalThis,
-            compression
-          );
-        try {
-          return await dehydrate(value);
-        } catch (error) {
-          const plain = await dehydrate(toPlainError(value, fallback)).catch(
-            () => {
-              throw error;
-            }
-          );
-          stepLogger.warn(
-            'Step error could not be serialized, recording it as plain errors',
-            { workflowRunId, stepName, message: getErrorMessage(error) }
-          );
-          return plain;
-        }
+        return dehydrateOrPlainCopy(
+          value,
+          fallback,
+          (error) =>
+            dehydrateStepError(
+              error,
+              workflowRunId,
+              key,
+              [],
+              globalThis,
+              compression
+            ),
+          (error) =>
+            stepLogger.warn(
+              'Step error could not be serialized, recording it as plain errors',
+              { workflowRunId, stepName, message: getErrorMessage(error) }
+            )
+        );
       };
 
       if (thrown instanceof Error) {

@@ -7,7 +7,11 @@ import type {
 import { mintedSpecVersion, reenqueueActiveRuns } from '@workflow/world';
 import { warnIfRunningInVercelDeployment } from './build-target-mismatch.js';
 import type { Config } from './config.js';
-import { config, resolveRecoverActiveRuns } from './config.js';
+import {
+  config,
+  resolveLocalAnalytics,
+  resolveRecoverActiveRuns,
+} from './config.js';
 import { decode } from './db/codec.js';
 import { databaseFor } from './db/index.js';
 import { initDataDir } from './init.js';
@@ -112,10 +116,11 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
       },
     }),
   });
-  const { clearCache: _clearStorageCache, ...storage } = createStorage(
-    mergedConfig.dataDir,
-    tag
-  );
+  const {
+    clearCache: _clearStorageCache,
+    analytics,
+    ...storage
+  } = createStorage(mergedConfig.dataDir, tag);
   const { clearCache: _clearStreamerCache, ...streamer } = createStreamer(
     mergedConfig.dataDir,
     tag
@@ -123,7 +128,7 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
   const recoverActiveRuns = resolveRecoverActiveRuns(mergedConfig);
   const capabilities = {
     hookRetention: { active: true },
-    // `start({ experimental_hook })`: the start Hook's token, the run, its Hook and its
+    // `start({ hook })`: the start Hook's token, the run, its Hook and its
     // run_created commit in one transaction, or the refusal is recorded.
     atomicStartHook: { active: true },
     // Stored whole on the run record; no upload path, so `start()` always
@@ -143,22 +148,38 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
     // The per-run in-band count is a column of the run's row, checked and
     // advanced in the write's transaction.
     inBandFence: true,
+    // An in-band write's `consumedThrough` is stored on its event, so a
+    // replay consumes the log in the order the live run did.
+    consumedThrough: true,
     // `experimental_rateLimit()`: each key's next free slot is a row of the
     // database, reserved in the `rate_created` write's transaction.
     rateLimits: true,
+    // `experimental_lock()`: each key's holders and queue are a row of the
+    // database, decided on in the lock write's transaction, and a run's
+    // calls are reclaimed in the transaction that ends it.
+    locks: true,
   } satisfies WorldCapabilities;
   return {
-    // Spec 10 runs by default, which need the in-band fence and rate limits
-    // declared above; `WORKFLOW_SPEC_VERSION=8` keeps new runs on spec 8.
+    // Spec 11 runs by default, which need the in-band fence, rate limits and
+    // locks declared above; `WORKFLOW_SPEC_VERSION=8` keeps new runs on spec 8.
     specVersion: mintedSpecVersion(process.env, {
       inBandFence: capabilities.inBandFence,
       rateLimits: capabilities.rateLimits,
+      locks: capabilities.locks,
     }),
     capabilities,
     // The queue, its handlers and `queueAuthMode: 'loopback'`; `close()` is
     // the World's own, below.
     ...queue,
     ...storage,
+    // Off (`WORKFLOW_LOCAL_ANALYTICS=0`), the CLI and the web UI read
+    // listings from storage, as they did before the Local World had it.
+    ...(resolveLocalAnalytics(mergedConfig) && { analytics }),
+    // Deprecated: run usage under its old name, kept even with analytics
+    // off, as before the Local World had analytics.
+    experimental_usage: {
+      getRun: (runId: string) => analytics.usage!.getRun(runId),
+    },
     ...instrumentObject('world.streams', {
       ...streamer,
       ...(mergedConfig.streamFlushIntervalMs !== undefined && {
@@ -261,12 +282,15 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
       return releaseOrphanedSteps(storage, runId);
     },
     async close() {
-      await queue.close();
-      // The key is written behind createWorld(): never leave that write in
-      // flight past close() (a caller may remove the directory next).
-      await queueAuthKey.current().catch(() => {});
-      // Other Worlds on the data directory reopen it on their next use.
-      databaseFor(mergedConfig.dataDir).close();
+      try {
+        await queue.close();
+      } finally {
+        // The key is written behind createWorld(): never leave that write in
+        // flight past close() (a caller may remove the directory next).
+        await queueAuthKey.current().catch(() => {});
+        // Other Worlds on the data directory reopen it on their next use.
+        databaseFor(mergedConfig.dataDir).close();
+      }
     },
     async clear() {
       const db = databaseFor(mergedConfig.dataDir);
@@ -283,6 +307,8 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
             'start_hook_rejections',
             'stream_chunks',
             'snapshots',
+            'lock_calls',
+            'locks',
             'runs',
           ]) {
             db.run(`DELETE FROM ${table}`);
@@ -301,9 +327,12 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
           'hook_disposals',
           'hook_resumes',
           'snapshots',
+          'lock_calls',
         ]) {
           db.run(`DELETE FROM ${table} WHERE run_id IN (${runs})`, tag);
         }
+        // Its lock keys: their holders and waiters were its runs, gone now.
+        db.run('DELETE FROM locks WHERE tag = ?', tag);
         db.run(
           `DELETE FROM hook_tokens WHERE run_id IN (${runs}) OR hook_id IN (SELECT hook_id FROM hooks WHERE tag = ?)`,
           tag,

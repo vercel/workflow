@@ -331,11 +331,13 @@ function EventDetailsBody({
           <DetailMonoKeyValueRow
             label="Created"
             value={createdAt.toLocaleString()}
+            reserveCopySpace
           />
           {occurredAt ? (
             <DetailMonoKeyValueRow
               label="Occurred"
               value={occurredAt.toLocaleString()}
+              reserveCopySpace
             />
           ) : null}
         </div>

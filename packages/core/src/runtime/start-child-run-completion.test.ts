@@ -135,6 +135,36 @@ describe('start() child-run completion stamping', () => {
     });
   });
 
+  it('records the parent on the Run of a child started with a start Hook', async () => {
+    setWorld({
+      specVersion: SPEC_VERSION_CURRENT,
+      getDeploymentId: vi.fn().mockResolvedValue('dpl_caller'),
+      capabilities: { atomicStartHook: { active: true } },
+      events: { create: eventsCreate },
+      queue,
+    } as any);
+    eventsCreate.mockImplementation((runId, event) =>
+      Promise.resolve({
+        run: {
+          runId,
+          status: 'pending',
+          startHook: event.eventData.startHook,
+        },
+      })
+    );
+    const run = await insideRun('wrun_parent', () =>
+      start(workflow, [], { hook: { token: 'child-token' } })
+    );
+
+    expect(stampedContext()).toMatchObject({
+      [CHILD_RUN_COMPLETION_CONTEXT_KEY]: 'wrun_parent',
+    });
+    expect(serialized(run)).toMatchObject({
+      runId: run.runId,
+      parentRunId: 'wrun_parent',
+    });
+  });
+
   it('round-trips the parent through Run serialization', async () => {
     const run = await insideRun('wrun_parent', () => start(workflow, []));
     const revived = (Run as any)[WORKFLOW_DESERIALIZE](serialized(run));

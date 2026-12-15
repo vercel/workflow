@@ -86,6 +86,12 @@ export function TraceDetailPanel({
     if (selectedSpan.resource === 'hook') {
       return (data.token as string | undefined) ?? (data.hookId as string);
     }
+    if (selectedSpan.resource === 'rate') {
+      return (data.key as string | undefined) ?? (data.rateId as string);
+    }
+    if (selectedSpan.resource === 'lock') {
+      return (data.key as string | undefined) ?? (data.lockId as string);
+    }
 
     const stepName = data.stepName as string | undefined;
     const workflowName = data.workflowName as string | undefined;

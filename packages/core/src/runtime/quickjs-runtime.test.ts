@@ -4,6 +4,7 @@ import {
   __clearBaselineSnapshotCacheForTests,
   __peekBaselineEntryForTests,
   BASELINE_BUNDLE_FILENAME,
+  incrementUlidRandom,
   runQuickJSWorkflow,
   startQuickJSWorkflow,
 } from './quickjs-runtime.js';
@@ -99,7 +100,7 @@ describe('runQuickJSWorkflow', () => {
         async function workflow() {
           var hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
             token: "retained",
-            experimental_minRetention: 60000,
+            minRetention: 60000,
           });
           await hook.getConflict();
         }
@@ -122,13 +123,66 @@ describe('runQuickJSWorkflow', () => {
     );
   });
 
+  it('accepts the deprecated experimental_minRetention alias', async () => {
+    const result = await runQuickJSWorkflow({
+      workflowCode: `
+        async function workflow() {
+          var hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
+            token: "retained-alias",
+            experimental_minRetention: 60000,
+          });
+          await hook.getConflict();
+        }
+        workflow.workflowId = "workflow//test//workflow";
+        globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+      `,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: makeRun(),
+      worldCapabilities: { hookRetention: { active: true } },
+      events: [],
+    });
+
+    expect(result.suspended?.pendingOperations).toContainEqual(
+      expect.objectContaining({
+        type: 'hook',
+        token: 'retained-alias',
+        tokenRetentionUntil:
+          new Date('2025-01-01T00:00:00Z').getTime() + 60_000,
+      })
+    );
+  });
+
+  it('rejects both retention names when they disagree', async () => {
+    const result = await runQuickJSWorkflow({
+      workflowCode: `
+        async function workflow() {
+          globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
+            token: "retained-both",
+            minRetention: 60000,
+            experimental_minRetention: 1000,
+          });
+        }
+        workflow.workflowId = "workflow//test//workflow";
+        globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+      `,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: makeRun(),
+      worldCapabilities: { hookRetention: { active: true } },
+      events: [],
+    });
+
+    expect(result.failed?.message).toBe(
+      '`createHook()` was called with both `minRetention` and `experimental_minRetention` set to different values. `experimental_minRetention` is a deprecated alias for `minRetention`; pass only `minRetention`.'
+    );
+  });
+
   it('rejects unsupported Hook retention inside the workflow', async () => {
     const result = await runQuickJSWorkflow({
       workflowCode: `
         async function workflow() {
           try {
             globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
-              experimental_minRetention: 60000,
+              minRetention: 60000,
             });
             return "registered";
           } catch (error) {
@@ -160,7 +214,7 @@ describe('runQuickJSWorkflow', () => {
         async function workflow() {
           var hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
             token: "retained-datelike",
-            experimental_minRetention: { getTime: function() { return 1234567890; } },
+            minRetention: { getTime: function() { return 1234567890; } },
           });
           await hook.getConflict();
         }
@@ -188,7 +242,7 @@ describe('runQuickJSWorkflow', () => {
         async function workflow() {
           globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({
             isWebhook: true,
-            experimental_minRetention: 60000,
+            minRetention: 60000,
           });
         }
         workflow.workflowId = "workflow//test//workflow";
@@ -200,7 +254,7 @@ describe('runQuickJSWorkflow', () => {
     });
 
     expect(result.failed?.message).toBe(
-      'Webhook hooks do not support `experimental_minRetention`. Use a non-webhook `createHook()` with `resumeHook()`.'
+      'Webhook hooks do not support `minRetention`. Use a non-webhook `createHook()` with `resumeHook()`.'
     );
   });
 
@@ -1250,6 +1304,77 @@ describe('hook payload buffering', () => {
     expect(r2.completed).toBeDefined();
     expect(unwrapResult(r2.completed!.result)).toEqual(trickyPayload);
   });
+
+  it('marks a hook created from a payload processed before the hook existed', async () => {
+    // A peer invocation already wrote h1's hook_created and payload while
+    // this VM had not reached createHook. The payload is buffered on the
+    // first scan and skipped as processed on the second, both before h1
+    // exists; only the third scan, after h0's conflict unblocks the
+    // workflow, can mark h1 created. A re-scan must not stop visiting the
+    // payload before then, or the host would record h1's creation again.
+    const code = `
+      var s = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//test//s");
+      var createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+      async function workflow() {
+        await s("x");
+        var h0 = createHook({ token: "t0" });
+        try { await h0; } catch (e) {}
+        var h1 = createHook({ token: "t1" });
+        var v = await h1;
+        await s("end");
+        return v;
+      }
+      workflow.workflowId = "workflow//test//workflow";
+      globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+    `;
+    const run = makeRun();
+    const session = await startQuickJSWorkflow({
+      workflowCode: code,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: run,
+      events: [runCreatedEvent(run)] as never,
+    });
+    try {
+      assert(session.result.suspended);
+      const stepCid =
+        session.result.suspended.pendingOperations[0].correlationId;
+      const h0 = `hook_${incrementUlidRandom(stepCid.slice('step_'.length))}`;
+      const h1 = `hook_${incrementUlidRandom(h0.slice('hook_'.length))}`;
+      let seconds = 0;
+      const event = (
+        eventType: string,
+        correlationId: string,
+        eventData: object
+      ) => ({
+        eventId: `evnt_${++seconds}`,
+        runId: run.runId,
+        eventType,
+        correlationId,
+        eventData,
+        createdAt: new Date(Date.UTC(2025, 0, 1, 0, 0, seconds)),
+      });
+      await session.continueWithEvents([
+        event('step_created', stepCid, { stepName: 'step//test//s' }),
+        event('hook_created', h1, { token: 't1' }),
+      ] as never);
+      const result = await session.continueWithEvents([
+        event('hook_received', h1, { payload: serialize('P') }),
+        event('hook_conflict', h0, { token: 't0' }),
+        event('step_completed', stepCid, { result: serialize('X') }),
+      ] as never);
+      assert(result.suspended);
+      const hook = result.suspended.pendingOperations.find(
+        (op) => op.correlationId === h1
+      );
+      // Created and payload consumed: the hook needs nothing from the host.
+      expect(hook).toBeUndefined();
+      expect(result.suspended.pendingOperations.map((op) => op.type)).toEqual([
+        'step',
+      ]);
+    } finally {
+      session.dispose();
+    }
+  });
 });
 
 describe('hook_conflict on a forced hook', () => {
@@ -1547,6 +1672,188 @@ describe('global surface parity', () => {
     expect(value.compare).toBe('threw');
     expect(typeof value.plain).toBe('string');
     expect(value.plainCompare).toBeLessThan(0);
+  });
+});
+
+describe('QuickJS replay claims', () => {
+  const workflowId = 'workflow//test//workflow';
+  const workflowCode = `
+    var step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//test//add");
+    globalThis.__private_workflows.set("${workflowId}", async function workflow() {
+      return await step(1);
+    });
+  `;
+
+  it.each([
+    'initial',
+    'continuation',
+  ])('rejects the wrong step before delivering its result (%s)', async (mode) => {
+    const run = makeRun();
+    const initial = {
+      workflowCode,
+      workflowId,
+      workflowRun: run,
+      events: [runCreatedEvent(run)],
+    };
+    const session = await startQuickJSWorkflow(initial);
+    try {
+      const correlationId =
+        session.result.suspended!.pendingOperations[0].correlationId;
+      const events = [
+        {
+          eventType: 'step_created',
+          eventId: 'wrong',
+          eventData: { stepName: 'step//test//other' },
+        },
+        {
+          eventType: 'step_completed',
+          eventId: 'outcome',
+          eventData: { result: 999 },
+        },
+      ].map((event) => ({
+        ...event,
+        runId: run.runId,
+        correlationId,
+        createdAt: new Date(),
+      }));
+      const replay =
+        mode === 'initial'
+          ? runQuickJSWorkflow({
+              ...initial,
+              events: [...initial.events, ...events] as never,
+            })
+          : session.continueWithEvents(events as never);
+      await expect(replay).rejects.toMatchObject({
+        name: 'ReplayDivergenceError',
+        eventId: 'wrong',
+      });
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('validates a wait completion against the recorded creation across turns', async () => {
+    const run = makeRun();
+    const session = await startQuickJSWorkflow({
+      workflowCode: `globalThis.__private_workflows.set("${workflowId}", async function workflow() {
+        await globalThis[Symbol.for("WORKFLOW_SLEEP")]("1s");
+      });`,
+      workflowId,
+      workflowRun: run,
+      events: [runCreatedEvent(run)],
+      requireEventClaims: true,
+    });
+    const correlationId =
+      session.result.suspended!.pendingOperations[0].correlationId;
+    const createdAt = new Date('2025-01-01T00:00:01Z');
+    const resumeAt = new Date(+createdAt + 5000);
+    const common = { correlationId, createdAt, runId: run.runId };
+    try {
+      const pending = await session.continueWithEvents([
+        {
+          ...common,
+          eventType: 'wait_created',
+          eventId: 'created',
+          eventData: { resumeAt },
+        },
+      ]);
+      expect(pending.suspended?.pendingOperations[0]).toMatchObject({
+        resumeAt: resumeAt.toISOString(),
+      });
+      await expect(
+        session.continueWithEvents([
+          {
+            ...common,
+            eventType: 'wait_completed',
+            eventId: 'wrong-time',
+            eventData: { resumeAt: createdAt },
+          },
+        ])
+      ).rejects.toMatchObject({
+        name: 'ReplayDivergenceError',
+        eventId: 'wrong-time',
+      });
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('rejects a wait completion targeting a step resolver', async () => {
+    const run = makeRun();
+    const session = await startQuickJSWorkflow({
+      workflowCode,
+      workflowId,
+      workflowRun: run,
+      events: [runCreatedEvent(run)],
+    });
+    try {
+      const correlationId =
+        session.result.suspended!.pendingOperations[0].correlationId;
+      await expect(
+        session.continueWithEvents([
+          {
+            eventType: 'wait_completed',
+            eventId: 'wrong-family',
+            runId: run.runId,
+            correlationId,
+            createdAt: new Date(),
+          },
+        ])
+      ).rejects.toMatchObject({
+        name: 'ReplayDivergenceError',
+        eventId: 'wrong-family',
+      });
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('rejects a tracked event without a correlation id', async () => {
+    const run = makeRun();
+    await expect(
+      runQuickJSWorkflow({
+        workflowCode,
+        workflowId,
+        workflowRun: run,
+        events: [
+          runCreatedEvent(run),
+          {
+            eventId: 'missing',
+            eventType: 'step_started',
+            runId: run.runId,
+            createdAt: new Date(),
+            eventData: { attempt: 1 },
+          },
+        ] as never,
+      })
+    ).rejects.toMatchObject({
+      name: 'ReplayDivergenceError',
+      eventId: 'missing',
+    });
+  });
+
+  it('does not let an orphan mask an already thrown workflow error', async () => {
+    const run = makeRun();
+    const result = await runQuickJSWorkflow({
+      workflowCode: workflowCode.replace(
+        'return await step(1);',
+        'throw new Error("user failure");'
+      ),
+      workflowId,
+      workflowRun: run,
+      events: [
+        runCreatedEvent(run),
+        {
+          eventId: 'orphan',
+          eventType: 'step_created',
+          correlationId: 'step_missing',
+          runId: run.runId,
+          createdAt: new Date(),
+          eventData: { stepName: 'step//test//add' },
+        },
+      ] as never,
+    });
+    expect(result.failed?.message).toBe('user failure');
   });
 });
 
@@ -2271,6 +2578,30 @@ describe('baseline snapshot startup optimization', () => {
     });
     const entry = await __peekBaselineEntryForTests(clockCode);
     expect(entry?.state).toBe('ineligible');
+    __clearBaselineSnapshotCacheForTests();
+  });
+
+  it('gates out bundles that read the local timezone at module scope', async () => {
+    // Local-date operations read the host's timezone without reading the
+    // clock; a baseline built in one timezone (e.g. prebuilt at build time)
+    // would hand another its values.
+    __clearBaselineSnapshotCacheForTests();
+    const timezoneCode = `
+      var moduleScopeHours = new Date(2024, 0, 1).getHours();
+      async function workflow() { return moduleScopeHours; }
+      workflow.workflowId = "workflow//test//workflow";
+      globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+    `;
+    await runQuickJSWorkflow({
+      workflowCode: timezoneCode,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: makeRun(),
+      events: [],
+    });
+    const entry = await __peekBaselineEntryForTests(timezoneCode);
+    expect(entry?.state).toBe('ineligible');
+    assert(entry?.state === 'ineligible');
+    expect(entry.reason).toMatch(/[1-9]\d* timezone lookup/);
     __clearBaselineSnapshotCacheForTests();
   });
 

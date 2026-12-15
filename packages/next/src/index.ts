@@ -2,6 +2,7 @@ import { copyFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { copyFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import {
+  FLOW_ASSETS_DIR,
   generatedWorkflowPathPattern,
   resolveConfiguredProjectRoot,
   resolveProjectRoot,
@@ -83,6 +84,17 @@ function getWorkflowBuilds(): Map<string, Promise<void>> {
     Record<symbol, Map<string, Promise<void>> | undefined>;
   globalWithBuilds[WORKFLOW_BUILDS_SYMBOL] ??= new Map();
   return globalWithBuilds[WORKFLOW_BUILDS_SYMBOL];
+}
+
+// When `next dev` stops, it spawns Next's telemetry helper
+// (`next/dist/telemetry/detached-flush.js`), which evaluates next.config in
+// the development phase with NODE_ENV=development only to read `distDir`.
+// Building there starts the dev watcher in a process that nothing ever stops,
+// so the helper never exits. See https://github.com/vercel/workflow/issues/4470.
+function isNextTelemetryFlushProcess(): boolean {
+  return (process.argv[1] ?? '')
+    .replace(/\\/g, '/')
+    .endsWith('/next/dist/telemetry/detached-flush.js');
 }
 
 // Keep this local: @workflow/next is CommonJS, while @workflow/utils is ESM-only.
@@ -468,6 +480,37 @@ function externalizeWsNativeAccelerators(webpackConfig: {
   }
 }
 
+/**
+ * Add file-tracing includes for a route, preserving any the user configured.
+ * Top-level `outputFileTracingIncludes` since Next.js 15; under
+ * `experimental` before.
+ */
+function addOutputFileTracingIncludes(
+  nextConfig: NextConfig,
+  nextVersion: string,
+  route: string,
+  globs: string[]
+): void {
+  type Includes = Record<string, string[]>;
+  const merge = (existing: Includes | undefined): Includes => ({
+    ...existing,
+    [route]: [...new Set([...(existing?.[route] ?? []), ...globs])],
+  });
+  if (semver.valid(nextVersion) && semver.lt(nextVersion, '15.0.0')) {
+    const experimental = { ...(nextConfig.experimental ?? {}) } as Record<
+      string,
+      unknown
+    >;
+    experimental.outputFileTracingIncludes = merge(
+      experimental.outputFileTracingIncludes as Includes | undefined
+    );
+    nextConfig.experimental = experimental as NextConfig['experimental'];
+    return;
+  }
+  const config = nextConfig as { outputFileTracingIncludes?: Includes };
+  config.outputFileTracingIncludes = merge(config.outputFileTracingIncludes);
+}
+
 export function withWorkflow(
   nextConfigOrFn:
     | NextConfig
@@ -635,6 +678,22 @@ export function withWorkflow(
       : resolveProjectRoot(workingDir);
     const supportsTurboCondition = semver.gte(nextVersion, 'v16.0.0');
 
+    // Ship the files the builder writes next to the flow route (the QuickJS
+    // baseline heap) with the flow function. Next.js only traces what the
+    // route's code statically references, and the generated route reads
+    // them by a computed path, so list them explicitly. Globs are relative
+    // to the project directory; the route may live under `app/` or
+    // `src/app/`.
+    addOutputFileTracingIncludes(
+      nextConfig,
+      nextVersion,
+      '/.well-known/workflow/v1/flow',
+      [
+        `./app/.well-known/workflow/v1/flow/${FLOW_ASSETS_DIR}/**`,
+        `./src/app/.well-known/workflow/v1/flow/${FLOW_ASSETS_DIR}/**`,
+      ]
+    );
+
     const shouldWatch = process.env.NODE_ENV === 'development';
     let workflowBuilderPromise: Promise<any> | undefined;
     const distDir = nextConfig.distDir || '.next';
@@ -761,7 +820,8 @@ export function withWorkflow(
     // as Next.js uses child processes for different builds
     if (
       !process.env.WORKFLOW_NEXT_PRIVATE_BUILT &&
-      phase !== 'phase-production-server'
+      phase !== 'phase-production-server' &&
+      !isNextTelemetryFlushProcess()
     ) {
       const builds = getWorkflowBuilds();
       let build = builds.get(workingDir);

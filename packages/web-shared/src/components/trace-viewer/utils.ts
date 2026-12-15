@@ -90,6 +90,44 @@ export function clampViewportToRoot(
   return { start, end: start + duration };
 }
 
+/**
+ * Compute the target viewport when focusing on a selected span.
+ *
+ * A span covering most of the trace resets to the full root extent. A zero- or
+ * sub-millisecond span (such as an immediate rate-limit acquisition or hook
+ * event) is given a surrounding context window rather than slamming straight
+ * into `minViewportMs`, so both zoom-in and zoom-out controls remain responsive.
+ */
+export function computeSpanFocusViewport(
+  spanStart: number,
+  spanEnd: number,
+  root: RootBounds,
+  minViewportMs: number
+): ViewportRange {
+  const spanDuration = Math.max(0, spanEnd - spanStart);
+
+  if (spanDuration > root.duration * 0.8) {
+    return { start: root.startTime, end: root.endTime };
+  }
+
+  const minFocusDuration = Math.min(
+    root.duration,
+    Math.max(minViewportMs * 10, Math.min(root.duration * 0.05, 10_000))
+  );
+  const paddedDuration = Math.max(spanDuration * 1.4, minFocusDuration);
+  const center = (spanStart + spanEnd) / 2;
+
+  return clampViewportToRoot(
+    {
+      start: center - paddedDuration / 2,
+      end: center + paddedDuration / 2,
+    },
+    root.startTime,
+    root.endTime,
+    minViewportMs
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Wheel gestures: shared between the timeline and the minimap
 // ---------------------------------------------------------------------------
@@ -302,7 +340,8 @@ export type SegmentStatus =
   | 'retrying'
   | 'succeeded'
   | 'waiting'
-  | 'sleeping';
+  | 'sleeping'
+  | 'expired';
 
 export interface Segment {
   startFraction: number;
@@ -458,6 +497,91 @@ function computeSleepSegmentsFromSpan(
   return [{ startFraction: 0, endFraction: 1, status: 'sleeping' }];
 }
 
+function computeRateSegmentsFromSpan(
+  _startMs: number,
+  duration: number,
+  events: SpanEvent[],
+  attributes: Record<string, unknown>
+): Segment[] {
+  if (duration <= 0) return [];
+  const rateData = attributes?.data as { status?: string } | undefined;
+  const isFailed =
+    rateData?.status === 'failed' ||
+    events.some((event) => event.name === 'rate_failed');
+  return [
+    {
+      startFraction: 0,
+      endFraction: 1,
+      status: isFailed ? 'failed' : 'waiting',
+    },
+  ];
+}
+
+/**
+ * A lock call's bar: a lead-in for the wait in the key's queue (like a step's
+ * queue time), then the hold. The hold is striped while the run still holds
+ * the slot, and turns amber from the lease expiry when the run released the
+ * slot only after its lease had run out. A failed call is red throughout.
+ */
+function computeLockSegmentsFromSpan(
+  startMs: number,
+  duration: number,
+  attributes: Record<string, unknown>
+): Segment[] {
+  if (duration <= 0) return [];
+  const lock = attributes?.data as
+    | {
+        status?: string;
+        acquiredAt?: Date | string;
+        leaseExpiresAt?: Date | string;
+        leaseExpired?: boolean;
+      }
+    | undefined;
+  if (lock?.status === 'failed') {
+    return [{ startFraction: 0, endFraction: 1, status: 'failed' }];
+  }
+  const toFraction = (value: Date | string | undefined) => {
+    if (value === undefined) return undefined;
+    const ms = new Date(value).getTime();
+    return Number.isNaN(ms) ? undefined : timeToFraction(ms, startMs, duration);
+  };
+
+  const heldFrac = toFraction(lock?.acquiredAt);
+  if (heldFrac === undefined) {
+    return [{ startFraction: 0, endFraction: 1, status: 'queued' }];
+  }
+
+  const holdStart = Math.min(heldFrac, 0.999);
+  const segments: Segment[] = [];
+  if (holdStart > 0.001) {
+    segments.push({
+      startFraction: 0,
+      endFraction: holdStart,
+      status: 'queued',
+    });
+  }
+
+  const expiredFrac =
+    lock?.status === 'released' && lock.leaseExpired
+      ? toFraction(lock.leaseExpiresAt)
+      : undefined;
+  const heldEnd =
+    expiredFrac !== undefined && expiredFrac > holdStart ? expiredFrac : 1;
+  segments.push({
+    startFraction: holdStart,
+    endFraction: heldEnd,
+    status: lock?.status === 'held' ? 'running' : 'succeeded',
+  });
+  if (heldEnd < 0.999) {
+    segments.push({
+      startFraction: heldEnd,
+      endFraction: 1,
+      status: 'expired',
+    });
+  }
+  return segments;
+}
+
 function runSegmentStatus(runStatus: string | undefined): SegmentStatus {
   if (runStatus === 'failed') return 'failed';
   if (runStatus === 'cancelled') return 'cancelled';
@@ -573,6 +697,15 @@ export function computeSpanSegments(span: Span): Segment[] {
       return computeHookSegmentsFromSpan(startMs, duration, span.events);
     case 'sleep':
       return computeSleepSegmentsFromSpan(startMs, duration, span.events);
+    case 'rate':
+      return computeRateSegmentsFromSpan(
+        startMs,
+        duration,
+        span.events,
+        span.attributes
+      );
+    case 'lock':
+      return computeLockSegmentsFromSpan(startMs, duration, span.attributes);
     case 'run':
       return computeRunSegmentsFromSpan(
         startMs,

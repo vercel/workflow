@@ -1,5 +1,7 @@
 import { types } from 'node:util';
 import { FatalError } from '@workflow/errors';
+import { MAX_TIMER_MS } from '@workflow/utils';
+import { inspectValue } from '@workflow/utils/inspect-value';
 import { envNumber } from '@workflow/world/env-config';
 
 export function getErrorName(v: unknown): string {
@@ -143,8 +145,6 @@ export interface NormalizedUnknownError {
 }
 
 export const THROWN_THENABLE_TIMEOUT_MS = 10_000;
-/** Largest delay Node.js timers accept; larger values fire after 1ms. */
-export const MAX_TIMER_MS = 2_147_483_647;
 /** Rounds a thrown thenable may resolve to another thenable before it is given up on. */
 export const THENABLE_MAX_DEPTH = 8;
 
@@ -195,22 +195,6 @@ function settle(value: unknown, then: Then): Promise<{ value: unknown }> {
   });
 }
 
-function describeValue(v: unknown): string {
-  if (typeof v === 'function') {
-    const name = readProperty(v, 'name');
-    return typeof name === 'string' && name ? `function ${name}` : 'function';
-  }
-  try {
-    return JSON.stringify(v) ?? String(v);
-  } catch {
-    try {
-      return String(v);
-    } catch {
-      return typeof v;
-    }
-  }
-}
-
 /**
  * Describes a thrown value as it is, without settling a thenable: for a
  * thenable, {@link normalizeUnknownError} describes its settled reason instead.
@@ -221,14 +205,14 @@ export function normalizeSyncError(v: unknown): NormalizedUnknownError {
     const message = readProperty(v, 'message');
     return {
       name: typeof name === 'string' ? name : 'Error',
-      message: typeof message === 'string' ? message : describeValue(message),
+      message: typeof message === 'string' ? message : inspectValue(message),
       stack: getErrorStack(v),
     };
   }
 
   return {
     name: 'Error',
-    message: typeof v === 'string' ? v : describeValue(v),
+    message: typeof v === 'string' ? v : inspectValue(v),
     stack: '',
   };
 }
@@ -283,6 +267,35 @@ export function toPlainError(
   path.pop();
   copies.set(value, error);
   return error;
+}
+
+/**
+ * Dehydrates a thrown value for a `step_failed`, `step_retrying` or
+ * `run_failed` event. When the value cannot be dehydrated (an unserializable
+ * `cause`, a class instance among an aggregate's `errors`), it dehydrates the
+ * {@link toPlainError} copy instead and calls `onPlainCopy` with the original
+ * failure, so the event is still written. When the copy fails too, what is
+ * left is not the value's shape (encryption is down, for example): it
+ * rethrows the original failure, and the delivery is retried.
+ */
+export async function dehydrateOrPlainCopy<T>(
+  value: unknown,
+  fallback: NormalizedUnknownError,
+  dehydrate: (value: unknown) => Promise<T>,
+  onPlainCopy: (error: unknown) => void
+): Promise<T> {
+  try {
+    return await dehydrate(value);
+  } catch (error) {
+    let plain: T;
+    try {
+      plain = await dehydrate(toPlainError(value, fallback));
+    } catch {
+      throw error;
+    }
+    onPlainCopy(error);
+    return plain;
+  }
 }
 
 function promiseRejection(message: string): NormalizedUnknownError {

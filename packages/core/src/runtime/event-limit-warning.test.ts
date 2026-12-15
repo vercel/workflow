@@ -1,3 +1,4 @@
+import { QUICKJS_SNAPSHOT_REMEDIATION } from '@workflow/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   _resetEventLimitWarningsForTests,
@@ -81,6 +82,36 @@ describe('maybeWarnApproachingEventLimit', () => {
     expect(warn).toHaveBeenCalledTimes(3);
   });
 
+  it.each([
+    { isQuickJS: false, quickjsHint: 'WORKFLOW_VM=quickjs' },
+    { isQuickJS: true, quickjsHint: 'snapshot threshold' },
+  ])('suggests checking for a loop before QuickJS (isQuickJS: $isQuickJS)', ({
+    isQuickJS,
+    quickjsHint,
+  }) => {
+    maybeWarnApproachingEventLimit({ ...base, eventCount: 50, isQuickJS });
+    const message = String(warn.mock.calls[0][0]);
+    const loopAt = message.indexOf('missing stop condition or deadline');
+    expect(loopAt).toBeGreaterThan(-1);
+    expect(message).toContain(
+      'https://workflow-sdk.dev/err/timeout-in-workflow'
+    );
+    expect(message.indexOf(quickjsHint)).toBeGreaterThan(loopAt);
+  });
+
+  it('keeps the shared QuickJS remediation text unchanged', () => {
+    maybeWarnApproachingEventLimit({
+      ...base,
+      eventCount: 50,
+      isQuickJS: false,
+    });
+    expect(String(warn.mock.calls[0][0])).toContain(
+      QUICKJS_SNAPSHOT_REMEDIATION
+    );
+    // The remediation already scopes itself to long-running runs.
+    expect(String(warn.mock.calls[0][0])).not.toContain('by design');
+  });
+
   it('uses a QuickJS-specific hint for QuickJS runs that still have a limit', () => {
     maybeWarnApproachingEventLimit({
       ...base,
@@ -88,5 +119,9 @@ describe('maybeWarnApproachingEventLimit', () => {
       isQuickJS: true,
     });
     expect(String(warn.mock.calls[0][0])).toContain('snapshot threshold');
+    // The reason this run has a limit comes before the advice for long runs.
+    expect(String(warn.mock.calls[0][0])).not.toContain(
+      'long-running by design: This QuickJS run'
+    );
   });
 });
