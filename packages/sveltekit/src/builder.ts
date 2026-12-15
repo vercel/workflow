@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path';
 import {
   BaseBuilder,
   createBaseBuilderConfig,
+  createChunkRelativeFlowAssetLoaderCode,
+  FLOW_ASSETS_DIR,
   NORMALIZE_REQUEST_CODE,
   removeGeneratedDir,
   resolveProjectRoot,
@@ -26,16 +28,46 @@ export class SvelteKitBuilder extends BaseBuilder {
   #routesDir: string;
 
   /**
-   * SvelteKit re-bundles the flow route (adapter-node bundles it again) and
-   * offers no non-public way to ship a server-only file with it. Ship
-   * nothing: QuickJS runs compute the baseline heap in memory on each cold
-   * instance instead (same result).
+   * SvelteKit re-bundles the flow route into its server build. The
+   * `workflow:flow-assets` Vite plugin emits the assets into that build
+   * outside `appDir` (so SvelteKit keeps them server-only) and points the
+   * loader at them relative to the bundled route.
+   *
+   * Where they ship depends on the adapter. adapter-node 6+ deploys the
+   * whole server output; adapter-vercel traces the files. adapter-node 5
+   * drops non-JS server files, so the plugin selects the inline loader instead.
    */
   protected override getFlowAssetLoaderCode(): string | undefined {
-    return undefined;
+    return createChunkRelativeFlowAssetLoaderCode();
   }
 
-  constructor(config: Partial<SvelteKitConfig> & { routesDir?: string } = {}) {
+  /**
+   * Only for `vite build`. The builder is created while Vite loads its config,
+   * before the command is known to plugins, so this reads it from the CLI
+   * arguments. (`NODE_ENV` can't tell `vite build` from `vite preview`, which
+   * also loads the config and runs this builder.) In `vite dev`,
+   * `vite preview` and `svelte-kit sync`, or a build driven through Vite's
+   * JavaScript API, the runtime computes the assets in memory on first use.
+   */
+  protected override get prebuildsFlowAssets(): boolean {
+    return process.argv[2] === 'build' && super.prebuildsFlowAssets;
+  }
+
+  /** Where this builder writes the flow route's assets. */
+  get flowAssetsDir(): string {
+    return join(
+      this.#routesDir,
+      '.well-known/workflow/v1/flow',
+      FLOW_ASSETS_DIR
+    );
+  }
+
+  constructor(
+    config: Partial<SvelteKitConfig> & {
+      routesDir?: string;
+      inlineFlowAssets?: boolean;
+    } = {}
+  ) {
     const workingDir = resolve(config.workingDir || process.cwd());
     const dirs = config.dirs ?? [
       'workflows',
@@ -66,6 +98,7 @@ export class SvelteKitBuilder extends BaseBuilder {
       externalPackages,
     });
     this.#routesDir = routesDir;
+    this.inlineFlowAssets = config.inlineFlowAssets ?? false;
   }
 
   override async build(): Promise<void> {

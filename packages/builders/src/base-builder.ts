@@ -428,6 +428,9 @@ export abstract class BaseBuilder {
     return process.env.WORKFLOW_VM?.toLowerCase() === 'quickjs';
   }
 
+  /** Embed the baseline in server code when the framework has no private asset output. */
+  protected inlineFlowAssets = false;
+
   /**
    * How the generated flow route reads the files this builder ships with it
    * (see {@link createFlowAssets}): the JS source of a
@@ -451,8 +454,7 @@ export abstract class BaseBuilder {
    * would otherwise compute before its first QuickJS run, and which also
    * serves as the compression dictionary for per-run VM snapshots. Its
    * header goes inline in the route, so a mismatch never costs a file read;
-   * the heap is a file in the `__workflow_assets` directory next to the
-   * route (see `FLOW_ASSETS_DIR`).
+   * the heap is normally a file next to the route (see `FLOW_ASSETS_DIR`).
    *
    * Built when QuickJS or the prebuild override is selected at build
    * time (see {@link prebuildsFlowAssets}). A bundle whose
@@ -527,10 +529,17 @@ export abstract class BaseBuilder {
     ];
     let loadAsset: string | undefined;
     if (asset) {
-      const loaderCode = this.getFlowAssetLoaderCode(flowOutfile);
+      const loaderCode = this.inlineFlowAssets
+        ? `async (name) => {
+            if (name !== ${JSON.stringify(assetName)}) throw new Error('Unknown flow asset: ' + name);
+            return Buffer.from('${Buffer.from(asset).toString('base64')}', 'base64');
+          }`
+        : this.getFlowAssetLoaderCode(flowOutfile);
       if (loaderCode) {
-        await mkdir(assetsDir, { recursive: true });
-        await writeFile(join(assetsDir, assetName), asset);
+        if (!this.inlineFlowAssets) {
+          await mkdir(assetsDir, { recursive: true });
+          await writeFile(join(assetsDir, assetName), asset);
+        }
         declarations.push(`const workflowLoadAsset = ${loaderCode};`);
         loadAsset = 'workflowLoadAsset';
       }

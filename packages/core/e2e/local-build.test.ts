@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, test } from 'vitest';
@@ -97,9 +99,9 @@ const DIAGNOSTICS_MANIFEST_PATHS: Record<string, string> = {
 
 /**
  * Where a local production build puts the QuickJS engine's prebuilt baseline
- * heap, which the flow route reads at runtime. Projects missing here ship
- * none: SvelteKit and Astro have no non-public way to ship it (QuickJS runs
- * compute it in memory there), and Nest builds at application startup.
+ * heap, which the flow route reads at runtime. Nest is missing because it
+ * builds at application startup, where the runtime computes the heap in
+ * memory instead.
  */
 const QUICKJS_BASELINE_ASSET_PATHS: Record<string, string> = {
   example:
@@ -115,6 +117,7 @@ const QUICKJS_BASELINE_ASSET_PATHS: Record<string, string> = {
   express: '.output/server/__workflow_assets/quickjs-baseline.bin',
   fastify: '.output/server/__workflow_assets/quickjs-baseline.bin',
   'tanstack-start': '.output/server/__workflow_assets/quickjs-baseline.bin',
+  sveltekit: 'build/server/__workflow_assets/quickjs-baseline.bin',
 };
 
 /**
@@ -197,6 +200,39 @@ export async function sourceMapWarningFixtureWorkflow() {
       fs.rm(workflowPath, { force: true }),
     ]);
   };
+}
+
+async function hasAstroBaseline(appPath: string) {
+  const dist = path.join(appPath, 'dist');
+  const asset = '__workflow_assets/quickjs-baseline.bin';
+  await expect(
+    fs.access(path.join(dist, 'client', asset))
+  ).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+
+  const server = path.join(dist, 'server');
+  if (existsSync(path.join(server, asset))) return true;
+
+  // Without a private emitter, verify the bytes in the final server chunk
+  // against the baseline header, not just the builder's intermediate route.
+  for (const name of await fs.readdir(server, { recursive: true })) {
+    if (!/\.m?js$/.test(name)) continue;
+    const code = await fs.readFile(path.join(server, name), 'utf8');
+    if (!code.includes('assetDigest')) continue;
+    const inline =
+      /Buffer\.from\(["']([A-Za-z0-9+/=]+)["'],\s*["']base64["']\)/.exec(
+        code
+      )?.[1];
+    if (inline) {
+      const digest = createHash('sha256')
+        .update(inline, 'base64')
+        .digest('hex');
+      expect(code).toContain(digest);
+      return true;
+    }
+  }
+  return false;
 }
 
 describe.each([
@@ -288,6 +324,9 @@ describe.each([
       (override !== '0' &&
         override !== 'false' &&
         process.env.WORKFLOW_VM?.toLowerCase() === 'quickjs');
+    if (project === 'astro' && !process.env.VERCEL) {
+      expect(await hasAstroBaseline(appPath)).toBe(expectBaseline);
+    }
     if (baselineAssetPath && !process.env.VERCEL) {
       const assetPath = path.join(appPath, baselineAssetPath);
       if (expectBaseline) {
