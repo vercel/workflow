@@ -31,6 +31,8 @@ On every Vercel deployment, previews included, the script also copies the workin
 
 The production deployment of a release commit starts while the Release workflow is still publishing it. The working tree's `workflow` version is then newer than npm's `latest`, so the release channel polls npm until that version is published, for up to 20 minutes, and otherwise pins `/docs` to the release that is on npm. No other build waits. The Docs Preview Smoke Checks job waits for that deployment on `main`, so its timeout there covers the wait.
 
+Vercel builds the docs with `turbo run build`, and Turborepo's strict env mode hides undeclared variables from a task. [[docs/turbo.json|`docs/turbo.json`]] therefore declares `VERCEL`, `VERCEL_ENV`, `WORKFLOW_DOCS_CHANNEL` and `WORKFLOW_DOCS_SKIP_VERSION_SYNC` for the docs build, and turns its Turborepo cache off: what the release channel builds depends on what npm has published, which no cache key covers, so a cache hit could replay a build of another channel or an older release.
+
 A docs fix for released behavior reaches `/docs` with the next release. Until then it is visible at `/canary/docs`; to publish it sooner, redeploy production with `WORKFLOW_DOCS_CHANNEL=main`.
 
 `docs/content/canary/` is generated and gitignored. Its pages render through [[docs/lib/geistdocs/canary-docs.ts|`docs/lib/geistdocs/canary-docs.ts`]] on first request (none are prerendered), are `noindex` with the canonical pointing at the released page, and stay out of search, `llms.txt` and the sitemap. The collection uses fumadocs-mdx `async` mode, so the canary tree is still compiled at build time: every Vercel build compiles one more docs tree than a local one.
