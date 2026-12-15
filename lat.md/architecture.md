@@ -58,7 +58,9 @@ Design notes live as markdown next to the code they describe, not in the docs si
 
 [[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromDictionary]] keeps the baseline VM’s linear memory and its serialized zstd dictionary in one read-only allocation. This applies to both locally prepared and prebuilt baselines.
 
-If dictionary preparation throws, [[packages/core/src/runtime/quickjs-snapshot-warnings.ts#warnDictionaryFailure]] logs the cause once per process. Saves fall back to ordinary compression and restores that require the missing dictionary replay the event log.
+[[packages/builders/src/base-builder.ts#BaseBuilder#prebuildsFlowAssets]] defaults to the build-time QuickJS selection. `WORKFLOW_QUICKJS_PREBUILT_BASELINE` overrides that choice for supported production builds. Watch builds skip it. Without a shipped baseline, QuickJS prepares one on demand.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#getBaselineEntry]] logs the source on each cache fill: prebuilt, hydrated or ineligible. If dictionary preparation throws, [[packages/core/src/runtime/quickjs-snapshot-warnings.ts#warnDictionaryFailure]] logs the cause once per process. Saves fall back to ordinary compression and restores that require the missing dictionary replay the event log.
 
 ## Architecture notes
 

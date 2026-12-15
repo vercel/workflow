@@ -2,4 +2,4 @@
 "@workflow/builders": minor
 ---
 
-Prebuild the QuickJS baseline snapshot into the flow route when building with `WORKFLOW_VM=quickjs` (or `WORKFLOW_QUICKJS_PREBUILT_BASELINE=1`).
+Ship the QuickJS baseline next to the flow route when `WORKFLOW_VM=quickjs` is set at build time. Set `WORKFLOW_QUICKJS_PREBUILT_BASELINE=1` to opt in for per-run QuickJS use or `0` to skip prebuilding.

@@ -380,6 +380,7 @@ the runtime reads this setting only for these runs. Runs that use the in-band fe
 | --- | --- | --- |
 | [`WORKFLOW_VM`](#workflow_vm) | `node` | Engine that runs workflow functions: `node` or `quickjs` |
 | [`WORKFLOW_QUICKJS_BASELINE_SNAPSHOT`](#workflow_quickjs_baseline_snapshot) | enabled | Restores a snapshot of the evaluated bundle instead of re-evaluating it |
+| [`WORKFLOW_QUICKJS_PREBUILT_BASELINE`](#workflow_quickjs_prebuilt_baseline) | enabled for `WORKFLOW_VM=quickjs` at build time | Ships the baseline with the flow function |
 | [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold) | `1000` with QuickJS | Events between QuickJS VM-memory snapshots; `0` disables |
 | [`WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED`](#workflow_snapshot_allow_unencrypted) | disabled | Snapshots runs without an encryption key |
 | [`WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES`](#workflow_quickjs_parked_cache_max_bytes) | `67108864` (64 MB) | Memory for suspended QuickJS heaps kept in process; `0` disables |
@@ -409,7 +410,14 @@ See [Startup snapshot](/docs/advanced/quickjs-runtime#startup-snapshot) for what
 
 - Default: enabled when `WORKFLOW_VM=quickjs` is set **at build time**, disabled otherwise.
 
-Read by the workflow builder, not at runtime. Set `1` or `true` to force it on, or `0` or `false` to force it off. Builds the baseline snapshot described in [`WORKFLOW_QUICKJS_BASELINE_SNAPSHOT`](#workflow_quickjs_baseline_snapshot) during the build and embeds it, compressed, in the generated flow route so instances restore it on their first QuickJS run instead of evaluating the bundle to build it. Never applied in watch mode (`next dev` and similar), where the bundle changes on every edit.
+Set `1` or `true` at build time to prebuild the baseline even when you select QuickJS only for individual runs. Set `0` or `false` to skip prebuilding even with `WORKFLOW_VM=quickjs`. This setting does not select the runtime engine.
+
+Prebuilding trades build time and deployment size for faster QuickJS cold starts. Supported production builds ship `__workflow_assets/quickjs-baseline.bin` with the flow function. Only QuickJS reads the file. Without it, the first QuickJS run on each instance builds the baseline in memory.
+
+- Development builds (`next dev` and similar), and builds that run at application startup (NestJS without `workflow-nest build`), skip it: instances build the baseline in memory instead.
+- SvelteKit, and Astro outside Vercel, don't ship the file yet, because they have no way to ship a server-only file with the route. Instances there build the baseline in memory.
+- If prebuilding detects that a bundle can't be snapshotted, it records that result so instances skip the attempt. If module scope throws in QuickJS (for example, a top-level `Intl.NumberFormat`), prebuilding fails the build when `WORKFLOW_VM=quickjs` is set. Otherwise the build logs the error and continues.
+- A baseline built by a different SDK or engine version than the one serving the run is ignored.
 
 ### `WORKFLOW_SNAPSHOT_THRESHOLD`
 

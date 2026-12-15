@@ -463,6 +463,7 @@ async function runDelivery(
     prefetchedRun,
     runSpecVersion,
     quickjsBaseline,
+    loadAsset,
   } = delivery;
   let { resumeTracking } = delivery;
   const {
@@ -2496,7 +2497,8 @@ async function runDelivery(
                         quickjsModule.resolveBaselineDictionary(
                           workflowCode,
                           workflowName,
-                          quickjsBaseline
+                          quickjsBaseline,
+                          loadAsset
                         ),
                     }),
                     writer.exclusive(async () => {
@@ -3064,6 +3066,7 @@ async function runDelivery(
           nextTraceCarrier,
           waitContinuation,
           quickjsBaseline,
+          loadAsset,
           deliveryAttempt: creatorDeliveryCount,
           armsNearDueWaits: mayHoldCoalescedTimer,
           ownerMessageId: creatorMessageId,

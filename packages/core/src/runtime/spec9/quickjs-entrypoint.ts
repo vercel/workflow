@@ -130,6 +130,7 @@ import {
   type QuickJSOpenHook,
   registerPrebuiltQuickJSBaseline,
   startQuickJSWorkflow,
+  type WorkflowAssetLoader,
 } from '../quickjs-runtime.js';
 import {
   checkSnapshotMetadataBounds,
@@ -474,9 +475,10 @@ async function queueStepMessage(params: {
 export async function resolveBaselineDictionary(
   workflowCode: string,
   workflowName: string,
-  quickjsBaseline?: PrebuiltQuickJSBaseline
+  quickjsBaseline?: PrebuiltQuickJSBaseline,
+  loadAsset?: WorkflowAssetLoader
 ) {
-  registerPrebuiltQuickJSBaseline(quickjsBaseline);
+  registerPrebuiltQuickJSBaseline(quickjsBaseline, loadAsset);
   if (!isQuickJSBaselineSnapshotEnabled()) return undefined;
   const workflowCodeForVM = stripInlineSourceMap(workflowCode);
   return getQuickJSBaselineDictionary(workflowCodeForVM, workflowName);
@@ -495,7 +497,7 @@ export async function runWorkflowWithQuickJS(
   // A workflow that finishes while an inline body still runs does not wait
   // for that body before its terminal event, as on node:vm: the body settles
   // after it, before the delivery returns.
-  registerPrebuiltQuickJSBaseline(params.quickjsBaseline);
+  registerPrebuiltQuickJSBaseline(params.quickjsBaseline, params.loadAsset);
   const afterTerminal: InlineBodiesAfterTerminal = {};
   // The delivery notes the lock handoffs of its writes (see
   // `ownLockHandoffs`) by wrapping the writer's callback for its length.
@@ -719,6 +721,8 @@ async function runQuickJSDelivery(
      * this instance restores it instead of evaluating the bundle to build it.
      */
     quickjsBaseline?: PrebuiltQuickJSBaseline;
+    /** Reads the files shipped with the flow route (the baseline heap). */
+    loadAsset?: WorkflowAssetLoader;
   },
   afterTerminal: InlineBodiesAfterTerminal
 ): Promise<{ timeoutSeconds?: number } | void> {
