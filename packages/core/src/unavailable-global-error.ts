@@ -166,10 +166,15 @@ export function annotateUnavailableGlobalError(error: unknown): void {
   if (rewritten === undefined) return;
   try {
     const target = error as { message: string; stack?: unknown };
+    // Read `stack` before mutating `message`: V8 formats `Error.prototype.stack`
+    // lazily on first access from `this.name` and `this.message`, so reading it
+    // afterwards would already include the hint and `replaceStackHeader` would
+    // match line 0 and insert a second copy.
+    const stack = target.stack;
     target.message = rewritten;
-    if (typeof target.stack === 'string') {
+    if (typeof stack === 'string') {
       target.stack = replaceStackHeader(
-        target.stack,
+        stack,
         `${name}: ${message}`,
         `${name}: ${rewritten}`
       );

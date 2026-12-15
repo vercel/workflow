@@ -68,6 +68,14 @@ describe('annotateUnavailableGlobalError', () => {
     );
   });
 
+  it('does not duplicate the hint in stack when stack has not been read yet', () => {
+    const error = new ReferenceError('EventTarget is not defined');
+    annotateUnavailableGlobalError(error);
+    const stack = String(error.stack);
+    expect(stack.startsWith(`ReferenceError: ${error.message}\n`)).toBe(true);
+    expect(stack.split('╰▶ hint:')).toHaveLength(2);
+  });
+
   it('rewrites the header after the source line V8 prepends on script evaluation', () => {
     const header = 'ReferenceError: Buffer is not defined';
     const error = new ReferenceError('Buffer is not defined');
