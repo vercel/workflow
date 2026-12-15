@@ -61,6 +61,10 @@ Design notes live as markdown next to the code they describe, not in the docs si
 
 [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runWorkflowWithQuickJS]] requires its delivery host to provide the in-band writer, log or verified snapshot tail, message identity, resend policy and continuation. Direct engine fixtures construct the host in [[packages/core/src/test-support/quickjs-host.ts]].
 
+## QuickJS delivery clock
+
+[[packages/core/src/runtime/start.ts]] stamps new QuickJS runs with a delivery clock. [[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] preserves read-time advancement for older histories and defers buffered payload timestamps until the guest claims them on new runs.
+
 ## QuickJS guest state
 
 [[packages/core/src/runtime/quickjs-runtime.ts#REPLAY_HELPERS_JS]] compiles state inspection, open-hook enumeration and pending operation projection once per VM. [[packages/core/src/runtime/quickjs-runtime.ts#openReplayHelpers]] replaces tables whose source hash is missing or differs on restore.
