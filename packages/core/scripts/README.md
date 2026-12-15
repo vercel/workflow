@@ -1,3 +1,9 @@
+# Engine latency benchmarks
+
+From `packages/core` after `pnpm build`, run `node scripts/benchmark-engine-cold-start.mjs --runs 7` for fresh-process time to first step. Run `WORKFLOW_ENGINE_BENCH=1 pnpm vitest run src/runtime/spec9/engine-latency.bench.runtime.test.ts` for warm replay, fan-out, idle wakes and resumes. Both use an in-memory World. Set `BENCH_SNAPSHOTS=1 BENCH_RESUME_DELAY_MS=250` to test storage-backed resumes without the parked cache.
+
+For a deployed comparison, run the benchmark workflow on a QuickJS matrix PR. Compare each engine to its own baseline. Process CPU and RSS samples include concurrent work: compare CPU deltas only within a single process, and use the trace IDs to inspect cold starts and snapshot hits. Timer resume includes queue delay; it is not a measurement of deserialization alone.
+
 # Compression benchmarks
 
 These benchmarks measure the gzip payload compression feature

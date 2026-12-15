@@ -23,10 +23,12 @@ const BENCH_WORKFLOW_FILE = 'workflows/97_bench.ts';
 export async function POST(request: NextRequest) {
   let workflowFn: string;
   let args: unknown[];
+  let runtime: 'node' | 'quickjs' | undefined;
   try {
     const body = (await request.json()) as {
       workflowFn?: string;
       args?: unknown[];
+      runtime?: unknown;
     };
     if (!body.workflowFn) {
       return NextResponse.json(
@@ -36,6 +38,17 @@ export async function POST(request: NextRequest) {
     }
     workflowFn = body.workflowFn;
     args = body.args ?? [];
+    if (
+      body.runtime !== undefined &&
+      body.runtime !== 'node' &&
+      body.runtime !== 'quickjs'
+    ) {
+      return NextResponse.json(
+        { error: 'Unknown benchmark runtime' },
+        { status: 400 }
+      );
+    }
+    runtime = body.runtime;
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
@@ -57,7 +70,7 @@ export async function POST(request: NextRequest) {
     // measured window contains none of the CI->ingress request path.
     const clientStart = Date.now();
     // @ts-expect-error - arbitrary call to a dynamically resolved workflow
-    const run = await start(fn, args);
+    const run = await start(fn, args, { runtime });
     // Surface this request's trace id so the runner can log a benchmark run's
     // Datadog trace next to its run id, instead of anyone having to hunt for it
     // by deployment id / time window. The span is the one @vercel/otel opened

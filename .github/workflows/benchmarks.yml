@@ -152,6 +152,7 @@ jobs:
 
       - name: Run benchmarks
         env:
+          BENCH_COMPARE: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'e2e-quickjs-all-apps')) && '1' || '0' }}
           DEPLOYMENT_URL: ${{ steps.deployment.outputs.deployment-url }}
           APP_NAME: ${{ matrix.target.app }}
           VERCEL_DEPLOYMENT_ID: ${{ steps.deployment.outputs.deployment-id }}
@@ -169,7 +170,10 @@ jobs:
           # `permissions: id-token: write` is on the job).
           # See: https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/trusted-sources
         run: |
-          pnpm vitest run packages/core/e2e/benchmark.test.ts
+          BENCH_VM=node pnpm vitest run packages/core/e2e/benchmark.test.ts
+          if [[ "$BENCH_COMPARE" == "1" ]]; then
+            BENCH_VM=quickjs pnpm vitest run packages/core/e2e/benchmark.test.ts
+          fi
 
       - name: Upload benchmark results
         # Partial results are still useful when a scenario failed
