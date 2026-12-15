@@ -110,6 +110,7 @@ import {
   sql,
 } from 'drizzle-orm';
 import { monotonicFactory } from 'ulid';
+import { resolveGraphileSchema } from './config.js';
 import { type Drizzle, type DrizzleHandle, Schema } from './drizzle/index.js';
 import type { SerializedContent } from './drizzle/schema.js';
 import {
@@ -1736,7 +1737,7 @@ export function createEventsStorage(
     purgeTask,
     runEventsFeed,
     rateLimitScope,
-    graphileSchema,
+    graphileSchema = resolveGraphileSchema(),
   } = options;
   const events = createUnfencedEventsStorage(drizzle, {
     jobPrefix,
@@ -2023,8 +2024,8 @@ function createUnfencedEventsStorage(
     /** See `createEventsStorage`. */
     rateLimitScope?: string;
     /** See `createEventsStorage`. */
-    graphileSchema?: string;
-  } = {}
+    graphileSchema: string;
+  }
 ): Storage['events'] {
   const { jobPrefix, appPrefix, purgeTask, graphileSchema } = options;
   const rateLimitScope = options.rateLimitScope ?? '';

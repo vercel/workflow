@@ -354,7 +354,7 @@ export async function addPurgeBackstop(
   tx: DrizzleHandle,
   task: string,
   runId: string,
-  graphileSchema?: string
+  graphileSchema: string
 ): Promise<void> {
   await tx.execute(
     sql`SELECT ${sql.raw(graphileSchemaIdentifier(graphileSchema))}.add_job(

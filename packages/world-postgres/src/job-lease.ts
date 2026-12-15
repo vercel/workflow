@@ -1,5 +1,6 @@
 import { timerDelayMs } from '@workflow/utils';
 import type { Pool } from 'pg';
+import { resolveGraphileSchema } from './config.js';
 import { graphileSchemaIdentifier } from './run-lease.js';
 
 /**
@@ -358,7 +359,7 @@ export function createJobLeases(
   {
     staleSeconds,
     scope = 'all',
-    graphileSchema,
+    graphileSchema = resolveGraphileSchema(),
     now = () => performance.now(),
     random = Math.random,
   }: JobLeaseOptions

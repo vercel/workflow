@@ -13,7 +13,10 @@ import {
   it,
   test,
 } from 'vitest';
-import { UNPINNED_DEPLOYMENT_ID } from '../src/config.js';
+import {
+  resolveGraphileSchema,
+  UNPINNED_DEPLOYMENT_ID,
+} from '../src/config.js';
 import { createClient } from '../src/drizzle/index.js';
 import { createWorld } from '../src/index.js';
 import { retentionSweepTask, sweepRetention } from '../src/retention-sweep.js';
@@ -205,7 +208,7 @@ describe('retention sweep', () => {
 
   async function knownCrontabs(identifier: string): Promise<string[]> {
     const { rows } = await pool.query(
-      `SELECT identifier FROM ${graphileSchemaIdentifier()}._private_known_crontabs WHERE identifier = $1`,
+      `SELECT identifier FROM ${graphileSchemaIdentifier(resolveGraphileSchema())}._private_known_crontabs WHERE identifier = $1`,
       [identifier]
     );
     return rows.map((row) => row.identifier);
@@ -878,7 +881,7 @@ describe('retention sweep', () => {
     it('schedules the sweep on Graphile cron and runs it on its workers', async () => {
       const jobPrefix = 'sweep_';
       const task = retentionSweepTask(jobPrefix);
-      const graphile = graphileSchemaIdentifier();
+      const graphile = graphileSchemaIdentifier(resolveGraphileSchema());
       const old = await seedRun({ finishedAgoMs: 2 * DAY_MS, jobPrefix });
       const world = createWorld({ pool, jobPrefix, metadataRetentionDays: 1 });
       try {

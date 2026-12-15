@@ -1,4 +1,6 @@
 import type { Pool } from 'pg';
+import { resolveGraphileSchema } from './config.js';
+import { graphileSchemaIdentifier } from './run-lease.js';
 
 /**
  * Removes the Graphile named queues that earlier versions created per run.
@@ -118,20 +120,19 @@ export function createLegacyJobQueues(
   pool: Pool,
   {
     jobPrefix,
+    graphileSchema = resolveGraphileSchema(),
     batchSize = DEFAULT_RECLAIM_BATCH_SIZE,
     maxBatches = DEFAULT_RECLAIM_MAX_BATCHES,
   }: {
     /** This World's job prefix without a deployment id (`resolveJobPrefix`). */
     jobPrefix: string;
+    /** The World's effective `graphileSchema` (see `resolveGraphileSchema`). */
+    graphileSchema?: string;
     batchSize?: number;
     maxBatches?: number;
   }
 ): LegacyJobQueues {
-  // The schema Graphile Worker itself resolves when no `schema` option is
-  // passed, which this World never passes.
-  const schema = escapeIdentifier(
-    process.env.GRAPHILE_WORKER_SCHEMA || 'graphile_worker'
-  );
+  const schema = graphileSchemaIdentifier(graphileSchema);
   const removeQuery = removeSql(schema);
   const repairQuery = repairSql(schema);
   // The names earlier versions gave this application's per-run queues and
@@ -163,9 +164,4 @@ export function createLegacyJobQueues(
       return { queues, jobs };
     },
   };
-}
-
-/** Quote an SQL identifier, as `pg`'s `escapeIdentifier` does. */
-function escapeIdentifier(identifier: string): string {
-  return `"${identifier.replace(/"/g, '""')}"`;
 }

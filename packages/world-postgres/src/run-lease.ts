@@ -317,7 +317,7 @@ export function createRunLeases(
   pool: Pool,
   {
     maxDeferred = DEFAULT_MAX_DEFERRED,
-    graphileSchema: schema,
+    graphileSchema: schema = resolveGraphileSchema(),
   }: {
     maxDeferred?: number;
     /** The World's effective `graphileSchema` (see `resolveGraphileSchema`). */
@@ -498,13 +498,11 @@ export function escapeIdentifier(identifier: string): string {
  * The schema Graphile Worker installs into and works in, quoted for SQL.
  * `schema` is the World's effective `graphileSchema` (see
  * `resolveGraphileSchema`), which the World also passes to Graphile Worker as
- * its `schema` option; omitted, it is resolved from `GRAPHILE_WORKER_SCHEMA`
- * the way Graphile Worker resolves it. Every query this World makes against
- * Graphile's tables and functions goes through it, so a custom schema works
- * throughout.
+ * its `schema` option. Every query this World makes against Graphile's tables
+ * and functions goes through it, so a custom schema works throughout. The
+ * argument has no default, so that no query falls back to the environment's
+ * schema in a World given another one.
  */
-export function graphileSchemaIdentifier(
-  schema: string = resolveGraphileSchema()
-): string {
+export function graphileSchemaIdentifier(schema: string): string {
   return escapeIdentifier(schema);
 }

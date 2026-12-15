@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { makeWorkerUtils } from 'graphile-worker';
 import { Client, type ClientConfig, Pool } from 'pg';
+import { resolveGraphileSchema } from './config.js';
 import { migrate } from './migrator.js';
 import { cloneClientConfig } from './util.js';
 
@@ -14,6 +15,12 @@ export interface MigrateDatabaseOptions {
    * into your build output and point this at the copy.
    */
   migrationsFolder?: string;
+  /**
+   * Schema to install Graphile Worker into. Pass the World's own
+   * `graphileSchema` option here when it has one. Defaults to
+   * GRAPHILE_WORKER_SCHEMA, then `graphile_worker`.
+   */
+  graphileSchema?: string;
 }
 
 export interface MigrateDatabaseResult {
@@ -57,20 +64,26 @@ export async function migrateDatabase(
   options: MigrateDatabaseOptions = {}
 ): Promise<MigrateDatabaseResult> {
   const migrationsFolder = options.migrationsFolder ?? shippedMigrations();
+  const graphileSchema = resolveGraphileSchema(options);
   if (typeof poolOrConnectionString === 'string') {
     const pool = new Pool({ connectionString: poolOrConnectionString, max: 1 });
     try {
-      return await migrateWithPool(pool, migrationsFolder);
+      return await migrateWithPool(pool, migrationsFolder, graphileSchema);
     } finally {
       await pool.end();
     }
   }
-  return migrateWithPool(poolOrConnectionString, migrationsFolder);
+  return migrateWithPool(
+    poolOrConnectionString,
+    migrationsFolder,
+    graphileSchema
+  );
 }
 
 async function migrateWithPool(
   pool: Pool,
-  migrationsFolder: string
+  migrationsFolder: string,
+  graphileSchema: string
 ): Promise<MigrateDatabaseResult> {
   // The pool's own client class, so a custom one passed as `new Pool({
   // Client })` (for example for authentication) also makes this connection.
@@ -87,7 +100,10 @@ async function migrateWithPool(
   try {
     await takeSetupLock(lock);
     const result = await migrate(pool, { migrationsFolder });
-    const workerUtils = await makeWorkerUtils({ pgPool: pool });
+    const workerUtils = await makeWorkerUtils({
+      pgPool: pool,
+      schema: graphileSchema,
+    });
     try {
       await workerUtils.migrate();
     } finally {

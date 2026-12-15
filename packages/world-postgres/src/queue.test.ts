@@ -1775,6 +1775,75 @@ describe('postgres queue http execution', () => {
     }
   });
 
+  it('unlocks the jobs of lost workers and failed claims in the graphileSchema option', async () => {
+    process.env.GRAPHILE_WORKER_SCHEMA = 'from_env';
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const queue = buildQueue(
+        { connectionString: 'postgres://test', graphileSchema: 'app_jobs' },
+        pool
+      );
+      await startQueue(queue);
+      const events = vi.mocked(run).mock.calls[0]?.[0]?.events;
+      const error = Object.assign(new Error('terminating connection'), {
+        code: '57P01',
+      });
+
+      events?.emit('worker:fatalError', {
+        worker: {
+          workerId: 'worker-lost',
+          getActiveJob: () => ({ id: '42' }),
+        } as any,
+        error,
+        jobError: null,
+      });
+      events?.emit('worker:getJob:error', {
+        worker: { workerId: 'worker-claim' } as any,
+        error,
+      });
+
+      const unlock = 'SELECT "app_jobs".force_unlock_workers($1::text[])';
+      await vi.waitFor(() => {
+        expect(
+          pool.query.mock.calls.filter(
+            ([sql]: [unknown]) =>
+              typeof sql === 'string' && sql.includes('force_unlock_workers')
+          )
+        ).toEqual([
+          [unlock, [['worker-lost']]],
+          [unlock, [['worker-claim']]],
+        ]);
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('recovers orphaned leases and legacy job queues in the graphileSchema option', async () => {
+    process.env.GRAPHILE_WORKER_SCHEMA = 'from_env';
+    const queue = buildQueue(
+      { connectionString: 'postgres://test', graphileSchema: 'app_jobs' },
+      pool,
+      { orphanedLeaseIntervalMs: 1 }
+    );
+    await startQueue(queue);
+
+    await vi.waitFor(() => {
+      expect(pool.query).toHaveBeenCalledWith(
+        expect.stringContaining('DELETE FROM "app_jobs"._private_job_queues'),
+        expect.anything()
+      );
+      expect(pool.query).toHaveBeenCalledWith(
+        expect.stringContaining('UPDATE "app_jobs"._private_jobs'),
+        expect.anything()
+      );
+    });
+    for (const [sql] of pool.query.mock.calls) {
+      expect(sql).not.toContain('graphile_worker');
+      expect(sql).not.toContain('from_env');
+    }
+  });
+
   it('aborts an in-flight lost-worker unlock on close() without launching another query', async () => {
     vi.useFakeTimers();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});

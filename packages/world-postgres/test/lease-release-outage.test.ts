@@ -54,10 +54,19 @@ const SEPPUKU = 'committing seppuku';
  * `completeJob`, or `force_unlock_workers` a set number of times, then let
  * everything through, as a database that comes back does. Sequences count the
  * refusals, since `nextval` is not rolled back with the refused statement.
+ *
+ * Run against Graphile's default schema, and against a database where only the
+ * schema passed as `graphileSchema` exists: an unlock sent to any other schema
+ * fails there, and leaves the job locked.
  */
-describe.skipIf(process.platform === 'win32')(
-  'run lease release during a database outage (real database, Graphile and runtime)',
-  () => {
+describe.skipIf(process.platform === 'win32').each([
+  ['the default Graphile schema', undefined],
+  ['the graphileSchema option', 'outage_jobs'],
+] as const)(
+  'run lease release during a database outage (real database, Graphile and runtime, %s)',
+  (_label, graphileSchema) => {
+    /** Graphile's schema, as the queries below name it. */
+    const graphile = graphileSchema ?? 'graphile_worker';
     let container: Awaited<ReturnType<PostgreSqlContainer['start']>>;
     let pool: TestPool;
     let world: World & { start(): Promise<void> };
@@ -101,7 +110,7 @@ globalThis.__private_workflows = new Map([
         migrationsTable: 'workflow_migrations',
         migrationsSchema: 'workflow_drizzle',
       });
-      const utils = await makeWorkerUtils({ pgPool: pool });
+      const utils = await makeWorkerUtils({ pgPool: pool, schema: graphile });
       await utils.migrate();
       await utils.release();
 
@@ -152,6 +161,7 @@ globalThis.__private_workflows = new Map([
       }) as typeof process.stderr.write);
       world = createWorld({
         pool,
+        graphileSchema,
         queueConcurrency: 6,
         pollInterval: 50,
         applicationManagedShutdown: true,
@@ -164,10 +174,10 @@ globalThis.__private_workflows = new Map([
     afterEach(async () => {
       await pool.query(`
         DROP TRIGGER IF EXISTS refuse_lease_release ON workflow.workflow_run_delivery_leases;
-        DROP TRIGGER IF EXISTS refuse_fail_job ON graphile_worker._private_jobs;
-        DROP TRIGGER IF EXISTS refuse_complete_job ON graphile_worker._private_jobs;
-        DROP TRIGGER IF EXISTS refuse_unlock_job ON graphile_worker._private_jobs;
-        DROP TRIGGER IF EXISTS stall_claim ON graphile_worker._private_jobs;
+        DROP TRIGGER IF EXISTS refuse_fail_job ON ${graphile}._private_jobs;
+        DROP TRIGGER IF EXISTS refuse_complete_job ON ${graphile}._private_jobs;
+        DROP TRIGGER IF EXISTS refuse_unlock_job ON ${graphile}._private_jobs;
+        DROP TRIGGER IF EXISTS stall_claim ON ${graphile}._private_jobs;
         DROP FUNCTION IF EXISTS refuse_lease_release();
         DROP FUNCTION IF EXISTS refuse_fail_job();
         DROP FUNCTION IF EXISTS refuse_complete_job();
@@ -236,7 +246,7 @@ globalThis.__private_workflows = new Map([
           RETURN NEW;
         END $$;
         CREATE TRIGGER refuse_fail_job
-          BEFORE UPDATE ON graphile_worker._private_jobs
+          BEFORE UPDATE ON ${graphile}._private_jobs
           FOR EACH ROW EXECUTE FUNCTION refuse_fail_job();
       `);
     }
@@ -256,7 +266,7 @@ globalThis.__private_workflows = new Map([
           RETURN NEW;
         END $$;
         CREATE TRIGGER refuse_unlock_job
-          BEFORE UPDATE ON graphile_worker._private_jobs
+          BEFORE UPDATE ON ${graphile}._private_jobs
           FOR EACH ROW EXECUTE FUNCTION refuse_unlock_job();
       `);
     }
@@ -273,7 +283,7 @@ globalThis.__private_workflows = new Map([
           RETURN OLD;
         END $$;
         CREATE TRIGGER refuse_complete_job
-          BEFORE DELETE ON graphile_worker._private_jobs
+          BEFORE DELETE ON ${graphile}._private_jobs
           FOR EACH ROW EXECUTE FUNCTION refuse_complete_job();
       `);
     }
@@ -310,7 +320,7 @@ globalThis.__private_workflows = new Map([
           RETURN NEW;
         END $$;
         CREATE TRIGGER stall_claim
-          BEFORE UPDATE ON graphile_worker._private_jobs
+          BEFORE UPDATE ON ${graphile}._private_jobs
           FOR EACH ROW EXECUTE FUNCTION stall_claim();
       `);
     }
@@ -358,7 +368,7 @@ globalThis.__private_workflows = new Map([
       Number(
         (
           await pool.query<{ n: string }>(
-            'SELECT count(*) AS n FROM graphile_worker._private_jobs WHERE locked_by IS NOT NULL'
+            `SELECT count(*) AS n FROM ${graphile}._private_jobs WHERE locked_by IS NOT NULL`
           )
         ).rows[0]?.n ?? 0
       );

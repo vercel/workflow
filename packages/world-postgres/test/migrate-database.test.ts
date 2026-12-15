@@ -7,7 +7,9 @@ import {
   type StartedPostgreSqlContainer,
 } from '@testcontainers/postgresql';
 import { Client } from 'pg';
+import { ulid } from 'ulid';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { createWorld } from '../src/index.js';
 import { migrateDatabase } from '../src/migrate-database.js';
 import { TestPool } from './pool.js';
 
@@ -154,6 +156,42 @@ if (process.platform === 'win32') {
         await pool.end();
         await PoolerClient.closeKeptOpen();
       }
+    });
+
+    test('installs Graphile Worker in graphileSchema only, where a World with the same option finds it', async () => {
+      const pool = poolOn(await createDatabase(), 4);
+      const graphileSchema = 'migrate_jobs';
+
+      await migrateDatabase(pool, { graphileSchema });
+
+      const schemas = async () =>
+        (
+          await pool.query<{ nspname: string }>(
+            `SELECT nspname FROM pg_namespace
+              WHERE nspname IN ('graphile_worker', $1)`,
+            [graphileSchema]
+          )
+        ).rows.map((row) => row.nspname);
+      expect(await schemas()).toEqual([graphileSchema]);
+
+      const world = createWorld({
+        pool,
+        graphileSchema,
+        applicationManagedShutdown: true,
+      });
+      try {
+        await world.start();
+        const runId = `wrun_${ulid()}`;
+        await world.queue('__wkf_workflow_migrated', { runId });
+        const { rows } = await pool.query(
+          `SELECT task_identifier FROM ${graphileSchema}.jobs
+            WHERE task_identifier = 'workflow_flows'`
+        );
+        expect(rows).toHaveLength(1);
+      } finally {
+        await world.close?.();
+      }
+      expect(await schemas()).toEqual([graphileSchema]);
     });
 
     test('reads migrations from migrationsFolder', async () => {

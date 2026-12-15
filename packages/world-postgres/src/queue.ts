@@ -464,6 +464,7 @@ export function createQueue(
   const graphileSchemaSql = graphileSchemaIdentifier(graphileSchema);
   const legacyJobQueues = createLegacyJobQueues(pool, {
     jobPrefix: resolveJobPrefix({ jobPrefix: config.jobPrefix }),
+    graphileSchema,
   });
   const runLeases = createRunLeases(pool, {
     graphileSchema,
@@ -828,7 +829,7 @@ export function createQueue(
         `[world-postgres] Graphile Worker gave up worker ${worker.workerId} after failing to release job ${jobId ?? '(unknown)'}; unlocking the worker's job for redelivery`
       );
     }
-    const unlockQuery = `SELECT ${graphileSchemaIdentifier()}.force_unlock_workers($1::text[])`;
+    const unlockQuery = `SELECT ${graphileSchemaSql}.force_unlock_workers($1::text[])`;
     const unlock = retryOnConnectionLoss(
       () => pool.query(unlockQuery, [[worker.workerId]]),
       {
@@ -911,7 +912,7 @@ export function createQueue(
           `[world-postgres] Lost the database connection while Graphile worker(s) ${workerIds.join(', ')} claimed a job; unlocking any job the claim locked`
         );
       }
-      const unlockQuery = `SELECT ${graphileSchemaIdentifier()}.force_unlock_workers($1::text[])`;
+      const unlockQuery = `SELECT ${graphileSchemaSql}.force_unlock_workers($1::text[])`;
       try {
         await retryOnConnectionLoss(
           () => pool.query(unlockQuery, [workerIds]),
