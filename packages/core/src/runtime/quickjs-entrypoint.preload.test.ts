@@ -105,7 +105,7 @@ async function runQuickJSScenario(options: {
   });
 
   const { runWorkflowWithQuickJS } = await import(
-    './spec9/quickjs-entrypoint.js'
+    './spec8/quickjs-entrypoint.js'
   );
   await runWorkflowWithQuickJS({
     workflowCode: '// not evaluated: the VM is mocked',

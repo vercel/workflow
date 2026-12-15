@@ -249,7 +249,7 @@ async function runToCompletion(options: {
   const { runWorkflowWithQuickJS } =
     options.spec === 8
       ? await import('./spec8/quickjs-entrypoint.js')
-      : await import('./spec9/quickjs-entrypoint.js');
+      : await import('../test-support/quickjs-host.js');
   let heldFrom: number | undefined;
   for (let invocation = 0; invocation < options.hooks + 5; invocation++) {
     if (invocation === options.holdSaveAt) env.holdNextSave();
@@ -351,7 +351,7 @@ describe('QuickJS snapshots across many generations', () => {
     const workflowCode = hookWorkflow(1000);
     setWorld(world);
     const { runWorkflowWithQuickJS } = await import(
-      './spec9/quickjs-entrypoint.js'
+      '../test-support/quickjs-host.js'
     );
     const maxEventsLimit = 40;
 
