@@ -2198,7 +2198,8 @@ async function runDelivery(
         const parkedMetadataValid =
           parkedSnapshot.metadata.formatVersion === SNAPSHOT_FORMAT_VERSION &&
           parkedSnapshot.metadata.rngDraws !== undefined &&
-          parkedSnapshot.metadata.serdeRootPtr !== undefined &&
+          ('session' in parkedSnapshot.data ||
+            parkedSnapshot.metadata.serdeRootPtr !== undefined) &&
           !checkSnapshotMetadataBounds(parkedSnapshot.metadata) &&
           typeof parkedCursor === 'string' &&
           parkedCursor.length > 0 &&

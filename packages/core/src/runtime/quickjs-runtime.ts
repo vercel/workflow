@@ -2971,6 +2971,12 @@ export interface QuickJSStartupPhases {
  * session (idempotent).
  */
 export interface QuickJSWorkflowSession {
+  /** Only suspended sessions can transfer ownership to the live cache. */
+  parkLive?(): Omit<
+    ReturnType<QuickJSWorkflowSession['snapshot']>,
+    'data' | 'serdeRootPtr'
+  >;
+  resumeLive?(key: DecryptionKey | undefined, events: Event[]): Promise<void>;
   /** Lower bound on the serialized snapshot length, excluding its header. */
   readonly linearMemoryBytes: number;
   result: QuickJSRuntimeResult;
@@ -3210,6 +3216,7 @@ export async function startQuickJSWorkflow(
   // snapshot restore: pre-snapshot writes were validated before the
   // snapshot and are never re-enqueued) and extended by makeLiveSession
   // as events are fed.
+  const runSpecVersion = workflowRun.specVersion;
   const historicalAttributeIds = new Set<string>();
   for (const event of events) {
     if (event.eventType === 'attr_set' && event.correlationId !== undefined) {
@@ -3289,7 +3296,6 @@ export async function startQuickJSWorkflow(
       fn: (vm) => (optionsHandle) => {
         const answer = (value: unknown) =>
           vm.newString(JSON.stringify(value)) as never;
-        const runSpecVersion = options.workflowRun.specVersion;
         if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
           return answer({
             error: {
@@ -3330,7 +3336,6 @@ export async function startQuickJSWorkflow(
       fn: (vm) => (keyHandle, optionsHandle) => {
         const answer = (value: unknown) =>
           vm.newString(JSON.stringify(value)) as never;
-        const runSpecVersion = options.workflowRun.specVersion;
         if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
           return answer({
             error: {
@@ -3481,10 +3486,10 @@ export async function startQuickJSWorkflow(
         () => ({
           rngDraws,
           lastUlid,
-          serdeRootPtr: exportSerdeRoot(vm, serdeRoot),
           clockMs: vmNowMs,
           engineVersion: quickjsWasiVersion,
         }),
+        () => exportSerdeRoot(vm, serdeRoot),
         historicalAttributeIds,
         () => lastUlid,
         () => clockReads,
@@ -3867,10 +3872,10 @@ export async function startQuickJSWorkflow(
       () => ({
         rngDraws,
         lastUlid,
-        serdeRootPtr: exportSerdeRoot(vm, serdeRoot),
         clockMs: vmNowMs,
         engineVersion: quickjsWasiVersion,
       }),
+      () => exportSerdeRoot(vm, serdeRoot),
       historicalAttributeIds,
       () => lastUlid,
       () => clockReads,
@@ -3939,10 +3944,10 @@ function makeLiveSession(
   getSnapshotState: () => {
     rngDraws: number;
     lastUlid: string | undefined;
-    serdeRootPtr: number;
     clockMs: number;
     engineVersion: string;
   },
+  pinSerdeRoot: () => number,
   historicalAttributeIds: Set<string>,
   /** The last correlation-id ULID the VM drew (see isConsumedTerminal). */
   getLastUlid: () => string | undefined,
@@ -3956,6 +3961,20 @@ function makeLiveSession(
   let alive = !!result.suspended;
 
   const session: QuickJSWorkflowSession = {
+    parkLive() {
+      if (!alive) throw new Error('Cannot park a settled QuickJS session');
+      encryptionKey = undefined;
+      return getSnapshotState();
+    },
+    async resumeLive(key, delta) {
+      if (!alive) throw new Error('Cannot resume a settled QuickJS session');
+      interruptBudget.start = Date.now();
+      encryptionKey = key;
+      serde.installProcessEnv(process.env);
+      // The first delivery's startup timings do not describe this delivery.
+      session.phases = undefined;
+      await session.continueWithEvents(delta);
+    },
     get linearMemoryBytes() {
       // Allocator counters can shrink; snapshots include all WASM pages.
       return alive ? vm.getLinearMemorySize() : 0;
@@ -4048,7 +4067,7 @@ function makeLiveSession(
       // Export the serde root BEFORE capturing memory: exporting pins
       // the handle's box in a survival table that must be part of the
       // image for a restore's adoptSerdeRoot to find it.
-      const state = getSnapshotState();
+      const state = { ...getSnapshotState(), serdeRootPtr: pinSerdeRoot() };
       return { data: vm.snapshotBytes(), ...state };
     },
     memoryUsage(): QuickJSMemoryUsage {

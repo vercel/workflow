@@ -110,6 +110,12 @@ For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#Loca
 
 For RAM-only parking, [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runQuickJSDelivery]] skips heap telemetry and checks the WASM memory size before copying. The final serialized size still decides admission. A smaller RAM budget never prevents a scheduled persistent save.
 
+## Experimental live parking
+
+With `WORKFLOW_QUICKJS_LIVE_PARKING=1`, [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runQuickJSDelivery]] can park a suspended session for RAM-only captures with an exact slot position. A lagging cursor requires a tail read before transfer. Storage captures use bytes.
+
+[[packages/core/src/runtime/spec9/quickjs-parked-cache.ts#takeLiveVM]] transfers a validated entry once by object identity. A lost race falls back to full replay. Eviction disposes an unclaimed VM; checkout refreshes the invocation environment and encryption key.
+
 ## Architecture notes
 
 These notes describe shared runtime state, observability data and trace propagation constraints.
