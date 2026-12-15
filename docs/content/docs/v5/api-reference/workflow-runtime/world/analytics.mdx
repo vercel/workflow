@@ -312,4 +312,4 @@ Every paginated response carries `pageInfo` describing the window the query was 
 }
 ```
 
-Requests for a window older than `currentWindowStart` fail with an `observability-upgrade-required` error; windows older than `maxWindowStart` return not-found. Use `pageInfo` to size date pickers and to decide whether to surface an upgrade prompt.
+For `runs.list`, windows starting before `currentWindowStart` are allowed up to 180 days: runs inside `currentWindowStart` include all statuses, while the beyond-plan portion returns only active (`pending` and `running`) runs (windows entirely older than 180 days return not-found). Likewise, `runs.get` returns active runs outside `currentWindowStart` up to 180 days. For other analytics endpoints (such as `attributes.list`) and terminal runs older than `currentWindowStart`, requests fail with `observability-upgrade-required` (or not-found older than `maxWindowStart`). Use `pageInfo` to size date pickers and to decide whether to surface an upgrade prompt.
