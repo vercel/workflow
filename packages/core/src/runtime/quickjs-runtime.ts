@@ -2842,6 +2842,8 @@ export interface QuickJSStartupPhases {
  * session (idempotent).
  */
 export interface QuickJSWorkflowSession {
+  /** Lower bound on the serialized snapshot length, excluding its header. */
+  readonly linearMemoryBytes: number;
   result: QuickJSRuntimeResult;
   /** Startup phase timings for delivery-span telemetry. */
   phases?: QuickJSStartupPhases;
@@ -3745,6 +3747,7 @@ function makeSettledSession(
   result: QuickJSRuntimeResult
 ): QuickJSWorkflowSession {
   return {
+    linearMemoryBytes: 0,
     result,
     continueWithEvents: () => {
       throw new Error(
@@ -3806,6 +3809,10 @@ function makeLiveSession(
   let alive = !!result.suspended;
 
   const session: QuickJSWorkflowSession = {
+    get linearMemoryBytes() {
+      // Allocator counters can shrink; snapshots include all WASM pages.
+      return alive ? vm._getMemory().buffer.byteLength : 0;
+    },
     result,
     ...(phases ? { phases } : {}),
     async continueWithEvents(

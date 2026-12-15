@@ -5350,14 +5350,19 @@ async function runQuickJSDelivery(
       logView.speculativeCount === 0 &&
       // Once oversized, always oversized (linear memory never shrinks):
       // skip BEFORE the capture, which costs two full heap copies.
-      !oversizedSnapshotRuns.has(runId)
+      !oversizedSnapshotRuns.has(runId) &&
+      // A RAM-only capture must also fit its header. Never latch a cache
+      // miss as oversized for storage, which has a separate, larger limit.
+      (shouldSaveToStorage ||
+        session.linearMemoryBytes < getParkedQuickJSCacheMaxEntryBytes())
     ) {
       try {
         capturedSnapshot = {
           ...session.snapshot(),
           eventsCursor: positionCursor,
           eventsThroughCursor: positionCount,
-          heapBytes: liveHeapBytes(session),
+          // Walking the heap only serves storage telemetry.
+          heapBytes: shouldSaveToStorage ? liveHeapBytes(session) : undefined,
           slotTracked: logView.tracking,
           neverMarked: neverAllowsSpeculativeDecisions(
             workflowRun.executionContext as Record<string, unknown> | undefined
