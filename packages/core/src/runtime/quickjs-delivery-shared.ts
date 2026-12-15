@@ -103,12 +103,6 @@ export const runsAtSnapshotThreshold = globalSingleton(
 
 export const RUNS_AT_SNAPSHOT_THRESHOLD_MAX = 4096;
 
-export const snapshotWarnings = globalSingleton(
-  '@workflow/core//quickjsSnapshotWarnings',
-  1,
-  () => new Set<string>()
-);
-
 /** Tiny ms timer using performance.now(), already monotonic on Node. */
 export function tick(): number {
   return performance.now();
@@ -333,9 +327,21 @@ export async function listRunLogFrom(
   return { events, cursor, pages, covered };
 }
 
-/** Log a snapshot-configuration warning once per process per key. */
-export function warnOnce(key: string, log: () => void): void {
-  if (snapshotWarnings.has(key)) return;
-  snapshotWarnings.add(key);
-  log();
+/**
+ * The live QuickJS heap of a session (`memoryUsedSize`), for snapshot size
+ * tracking: unlike the snapshot's length, a high-water mark of the WASM
+ * memory, it falls when the VM frees memory. Undefined when unavailable;
+ * tracking never fails a capture.
+ */
+export function liveHeapBytes(session: {
+  memoryUsage?: () => { memoryUsedSize: number };
+}): number | undefined {
+  try {
+    const bytes = session.memoryUsage?.().memoryUsedSize;
+    return Number.isSafeInteger(bytes) && (bytes as number) >= 0
+      ? bytes
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }

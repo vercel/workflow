@@ -1229,6 +1229,7 @@ jobs:
       - name: Run Build Tests
         run: pnpm vitest run packages/core/e2e/local-build.test.ts
         env:
+          WORKFLOW_VM: ${{ matrix.app.vm || '' }}
           APP_NAME: ${{ matrix.app.name }}
           WORKBENCH_APP_PATH: ${{ steps.prepare-workbench.outputs.workbench_app_path }}
 
@@ -1346,6 +1347,7 @@ jobs:
       - name: Build workbench
         run: pnpm vitest run packages/core/e2e/local-build.test.ts
         env:
+          WORKFLOW_VM: ${{ matrix.vm }}
           WORKBENCH_APP_PATH: ${{ steps.prepare-workbench.outputs.workbench_app_path }}
 
       - name: Run E2E Tests
@@ -1532,6 +1534,7 @@ jobs:
       - name: Run Build Tests
         run: pnpm vitest run packages/core/e2e/local-build.test.ts
         env:
+          WORKFLOW_VM: ${{ matrix.app.vm || '' }}
           APP_NAME: ${{ matrix.app.name }}
           WORKBENCH_APP_PATH: ${{ steps.prepare-workbench.outputs.workbench_app_path }}
 
