@@ -399,3 +399,43 @@ export function createAbortSignalStatics(): {
     },
   };
 }
+
+/**
+ * Creates the workflow-context `AbortSignal` global.
+ *
+ * Like the native `AbortSignal`, it is a function that cannot be constructed
+ * directly (calling it throws `TypeError: Illegal constructor`), carries the
+ * `abort`/`any`/`timeout` statics, and has `WorkflowAbortSignal.prototype` as
+ * its `prototype`. That makes `instanceof AbortSignal` true for every signal
+ * the workflow VM hands out (`new AbortController().signal`, the statics'
+ * return values, and signals revived from serialized arguments) and false for
+ * any other value.
+ *
+ * `TypeErrorCtor` should be the sandbox's `TypeError` so workflow code can
+ * catch the error with `instanceof TypeError`.
+ */
+export function createAbortSignalConstructor(
+  TypeErrorCtor: new (message: string) => Error = TypeError
+): ReturnType<typeof createAbortSignalStatics> & {
+  (): never;
+  readonly prototype: WorkflowAbortSignal;
+} {
+  const statics = createAbortSignalStatics();
+  // biome-ignore lint/complexity/useArrowFunction: must be constructible so `new AbortSignal()` throws "Illegal constructor", not "is not a constructor"
+  const ctor = function (): never {
+    throw new TypeErrorCtor('Illegal constructor');
+  };
+  // `name` is set explicitly: bundlers may rename the function expression.
+  Object.defineProperties(ctor, {
+    name: { value: 'AbortSignal', configurable: true },
+    prototype: {
+      value: WorkflowAbortSignal.prototype,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    },
+  });
+  return Object.assign(ctor, statics) as ReturnType<
+    typeof createAbortSignalConstructor
+  >;
+}

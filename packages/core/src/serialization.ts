@@ -2510,9 +2510,11 @@ export function getWorkflowReducers(
     },
 
     // AbortController/AbortSignal in workflow context: read only symbols (handles).
-    // In the workflow VM, global.AbortController is a class but global.AbortSignal
-    // is a plain object (not a class), so instanceof checks won't work for signals.
-    // Detect instances by the presence of the ABORT_STREAM_NAME symbol instead.
+    // Detect instances by the presence of the ABORT_STREAM_NAME symbol, or by
+    // a prototype-chain walk against the `AbortController`/`AbortSignal`
+    // prototypes (for the sandbox's `AbortSignal`, that is
+    // `WorkflowAbortSignal.prototype`), never by `instanceof`, which would
+    // consult a guest-reachable `Symbol.hasInstance`.
     AbortController: (value) => {
       // `value.signal` was a bare read, so a `signal` getter on any object
       // reaching this reducer executed unreported. Read through descriptors
