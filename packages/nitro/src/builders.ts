@@ -3,6 +3,7 @@ import {
   BaseBuilder,
   createBaseBuilderConfig,
   FLOW_ASSETS_DIR,
+  FLOW_ASSETS_DIR_PLACEHOLDER,
   VercelBuildOutputAPIBuilder,
 } from '@workflow/builders';
 import type { Nitro } from 'nitro/types';
@@ -62,12 +63,6 @@ export class VercelBuilder extends VercelBuildOutputAPIBuilder {
     await writeFile(configPath, JSON.stringify(originalConfig, null, 2));
   }
 }
-
-/**
- * Base directory of the flow assets in the generated route's loader,
- * replaced per chunk by the `workflow:flow-assets` plugin (see index.ts).
- */
-export const FLOW_ASSETS_DIR_PLACEHOLDER = '__WORKFLOW_FLOW_ASSETS_DIR__';
 
 export class LocalBuilder extends BaseBuilder {
   #outDir: string;

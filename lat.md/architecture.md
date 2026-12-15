@@ -54,6 +54,14 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Workflow files must contain `"use workflow"` or `"use step"` directives to be processed
 - Add `.swc` directory to `.gitignore` for SWC plugin cache artifacts
 
+## SvelteKit server assets
+
+[[packages/sveltekit/src/plugin.ts#loadBuilder]] selects inline base64 for the prebuilt QuickJS baseline when the app uses adapter-node 5, which drops non-JavaScript server files. Adapter-node 6 and adapter-vercel use the chunk-relative file loader.
+
+## Astro server assets
+
+For opted-in Astro production builds outside Vercel, [[packages/astro/src/builder.ts#LocalBuilder]] embeds the QuickJS baseline as base64 in the flow route and decodes it on demand to keep it out of the static manifest.
+
 ## QuickJS snapshot dictionaries
 
 [[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromDictionary]] keeps the baseline VM’s linear memory and its serialized zstd dictionary in one read-only allocation. This applies to both locally prepared and prebuilt baselines.
