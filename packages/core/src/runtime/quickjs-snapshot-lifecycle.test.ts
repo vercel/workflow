@@ -247,7 +247,7 @@ async function invoke(options: {
   const { runWorkflowWithQuickJS } =
     options.spec === 'spec8'
       ? await import('./spec8/quickjs-entrypoint.js')
-      : await import('./spec9/quickjs-entrypoint.js');
+      : await import('../test-support/quickjs-host.js');
   const scheduled = vi.spyOn(background, 'safeWaitUntil');
   await runWorkflowWithQuickJS({
     workflowCode: '// not evaluated: the VM is mocked',

@@ -3088,14 +3088,23 @@ async function runDelivery(
           workflowName,
           workflowRun,
           getEncryptionKey: () => encryptionKey.value,
-          ...(preloadedSnapshot
-            ? { preloadedSnapshot }
-            : {
-                preloadedEvents: log.events,
-                preloadedEventsComplete: true,
-                preloadedCursor: log.cursor,
-                ...(snapshotAlreadyProbed ? { snapshotAlreadyProbed } : {}),
-              }),
+          host: {
+            writer,
+            ownerMessageId: creatorMessageId,
+            stepResends,
+            continueInNextDelivery: () => {
+              continuation.exit = 'quickjs-continue';
+              return wakeSelf();
+            },
+            log: preloadedSnapshot
+              ? { preloadedSnapshot }
+              : {
+                  preloadedEvents: log.events,
+                  preloadedEventsComplete: true,
+                  preloadedCursor: log.cursor,
+                  ...(snapshotAlreadyProbed ? { snapshotAlreadyProbed } : {}),
+                },
+          },
           runInput,
           parentSpan: span,
           maxEventsLimit,
@@ -3106,17 +3115,10 @@ async function runDelivery(
           loadAsset,
           deliveryAttempt: creatorDeliveryCount,
           armsNearDueWaits: mayHoldCoalescedTimer,
-          ownerMessageId: creatorMessageId,
-          stepResends,
           onStepResent: noteResent,
           recovery: recoveryDelivery,
           inlineDeadlineMs: invocationStartTime + noInlineReplayAfterMs,
-          continueInNextDelivery: () => {
-            continuation.exit = 'quickjs-continue';
-            return wakeSelf();
-          },
           requestId,
-          writer,
           // Recovery must check the freshly loaded log without speculation.
           runAheadDepth:
             isRunAheadDisabledFor(world) ||
