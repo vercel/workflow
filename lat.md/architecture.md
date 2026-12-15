@@ -54,19 +54,25 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Workflow files must contain `"use workflow"` or `"use step"` directives to be processed
 - Add `.swc` directory to `.gitignore` for SWC plugin cache artifacts
 
+## QuickJS engine files
+
+[[packages/builders/src/base-builder.ts#BaseBuilder#createFlowAssets]] ships the engine and four extensions independently of the optional snapshot. A run can choose QuickJS even on a deployment built with Node as the default.
+
+[[packages/core/scripts/build-quickjs-assets.js]] records version, extension descriptors and digests instead of binary data. [[packages/core/src/runtime/quickjs-assets.ts#readQuickJSAssets]] verifies the files from the route loader or the installed package. [[packages/core/src/runtime/quickjs-runtime.ts#getCompiledAssets]] shares compilation across concurrent runs, retries failed loads and skips reads on hosts with precompiled modules.
+
 ## SvelteKit server assets
 
-[[packages/sveltekit/src/plugin.ts#loadBuilder]] selects inline base64 for the prebuilt QuickJS baseline when the app uses adapter-node 5, which drops non-JavaScript server files. Adapter-node 6 and adapter-vercel use the chunk-relative file loader.
+[[packages/sveltekit/src/plugin.ts#loadBuilder]] selects inline base64 for QuickJS assets when the app uses adapter-node 5, which drops non-JavaScript server files. Adapter-node 6 and adapter-vercel use the chunk-relative file loader.
 
 ## Astro server assets
 
-For opted-in Astro production builds outside Vercel, [[packages/astro/src/builder.ts#LocalBuilder]] embeds the QuickJS baseline as base64 in the flow route and decodes it on demand to keep it out of the static manifest.
+For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#LocalBuilder]] embeds QuickJS assets as base64 in the flow route and decodes them on demand to keep them out of the static manifest.
 
 ## QuickJS snapshot dictionaries
 
 [[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromDictionary]] keeps the baseline VM’s linear memory and its serialized zstd dictionary in one read-only allocation. This applies to both locally prepared and prebuilt baselines.
 
-[[packages/builders/src/base-builder.ts#BaseBuilder#prebuildsFlowAssets]] defaults to the build-time QuickJS selection. `WORKFLOW_QUICKJS_PREBUILT_BASELINE` overrides that choice for supported production builds. Watch builds skip it. Without a shipped baseline, QuickJS prepares one on demand.
+[[packages/builders/src/base-builder.ts#BaseBuilder#shouldPrebuildQuickJSBaseline]] defaults to the build-time QuickJS selection. `WORKFLOW_QUICKJS_PREBUILT_BASELINE` overrides that choice for supported production builds. Watch builds skip it. Without a shipped baseline, QuickJS prepares one on demand.
 
 [[packages/core/src/runtime/quickjs-runtime.ts#getBaselineEntry]] logs the source on each cache fill: prebuilt, hydrated or ineligible. If dictionary preparation throws, [[packages/core/src/runtime/quickjs-snapshot-warnings.ts#warnDictionaryFailure]] logs the cause once per process. Saves fall back to ordinary compression and restores that require the missing dictionary replay the event log.
 
