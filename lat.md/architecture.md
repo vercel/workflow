@@ -54,6 +54,14 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Workflow files must contain `"use workflow"` or `"use step"` directives to be processed
 - Add `.swc` directory to `.gitignore` for SWC plugin cache artifacts
 
+## QuickJS snapshot dictionaries
+
+[[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromDictionary]] keeps the baseline VM’s linear memory and its serialized zstd dictionary in one read-only allocation. This applies to both locally prepared and prebuilt baselines.
+
+[[packages/builders/src/base-builder.ts#BaseBuilder#prebuildsFlowAssets]] defaults to the build-time QuickJS selection. `WORKFLOW_QUICKJS_PREBUILT_BASELINE` overrides that choice for supported production builds. Watch builds skip it. Without a shipped baseline, QuickJS prepares one on demand.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#getBaselineEntry]] logs the source on each cache fill: prebuilt, hydrated or ineligible. If dictionary preparation throws, [[packages/core/src/runtime/quickjs-snapshot-warnings.ts#warnDictionaryFailure]] logs the cause once per process. Saves fall back to ordinary compression and restores that require the missing dictionary replay the event log.
+
 ## Architecture notes
 
 These notes describe shared runtime state, observability data and trace propagation constraints.
