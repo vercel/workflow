@@ -34,7 +34,7 @@ import {
   TableRow,
 } from '~/components/ui/table';
 import { fetchEvents } from '~/lib/rpc-client';
-import type { EnvMap, HookListItem } from '~/lib/types';
+import type { AnalyticsPageInfo, EnvMap, HookListItem } from '~/lib/types';
 import {
   fetchHookToken,
   getErrorMessage,
@@ -51,6 +51,25 @@ interface HooksTableProps {
   runId?: string;
   onHookClick: (hookId: string, runId?: string) => void;
   selectedHookId?: string;
+}
+
+/**
+ * The time window a project-wide hook listing covers, when the backend bounds
+ * it by the plan's lookback window (its `pageInfo`), or null when it doesn't.
+ */
+export function hookListWindowLabel(
+  pageInfo: AnalyticsPageInfo | undefined
+): string | null {
+  if (!pageInfo) return null;
+  const days = pageInfo.currentLookbackDays;
+  return `Last ${days} day${days === 1 ? '' : 's'}`;
+}
+
+/** The empty-state line, naming the window when the listing has one. */
+export function hookListEmptyMessage(windowLabel: string | null): string {
+  return windowLabel
+    ? `No hooks found in the ${windowLabel.toLowerCase()}.`
+    : 'No hooks found.';
 }
 
 interface InvocationData {
@@ -87,6 +106,7 @@ export function HooksTable({
     hasPreviousPage,
     refresh,
     pageInfo,
+    analyticsPageInfo,
   } = useWorkflowHooks(env, {
     runId,
     sortOrder: 'desc',
@@ -107,6 +127,11 @@ export function HooksTable({
 
   const loading = data.isLoading;
   const hooks = data.data ?? [];
+  // Without a run, the backend may bound the listing by the plan's lookback
+  // window; say so, as the runs list does.
+  const windowLabel = hookListWindowLabel(
+    runId === undefined ? analyticsPageInfo : undefined
+  );
 
   // Refresh current page without resetting state (prevents layout shift)
   const onRefresh = () => {
@@ -206,6 +231,10 @@ export function HooksTable({
 
   // Render invocation count for a hook
   const renderInvocationCount = (hook: HookListItem) => {
+    // Counts come from one run's events, so a list across runs has none.
+    if (!runId) {
+      return <span className="text-muted-foreground">-</span>;
+    }
     const data = invocationData.get(hook.hookId);
 
     if (!data || data.loading) {
@@ -281,7 +310,8 @@ export function HooksTable({
         </Alert>
       ) : !loading && (!hooks || hooks.length === 0) ? (
         <div className="text-center py-8 text-muted-foreground">
-          No active hooks found. <br />
+          {hookListEmptyMessage(windowLabel)}
+          <br />
           <DocsLink href="https://workflow-sdk.dev/docs/api-reference/workflow/create-hook">
             Learn how to create a hook
           </DocsLink>
@@ -383,7 +413,9 @@ export function HooksTable({
           </Card>
 
           <div className="flex items-center justify-between mt-4">
-            <div className="text-sm text-muted-foreground">{pageInfo}</div>
+            <div className="text-sm text-muted-foreground">
+              {[pageInfo, windowLabel].filter(Boolean).join(' · ')}
+            </div>
             <div className="flex gap-2 items-center">
               <Button
                 variant="secondary"

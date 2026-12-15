@@ -42,6 +42,7 @@ export default class Inspect extends BaseCommand {
     '$ workflow inspect events --runId=wrun_01K5WAJZ8W367CV2RFKDSDNWB8 --json --all',
     '$ workflow inspect event evnt_00000000000000000000000003 --runId=wrun_01K5WAJZ8W367CV2RFKDSDNWB8',
     '$ workflow inspect hooks',
+    '$ workflow inspect hooks --runId=wrun_01K5WAJZ8W367CV2RFKDSDNWB8',
     '$ workflow inspect hook hook_01K5WAJZ8W367CV2RFKDSDNWB8',
     '$ workflow inspect sleeps --runId=run_01K5WAJZ8W367CV2RFKDSDNWB8',
     '$ workflow inspect run wrun_01K5WAJZ8W367CV2RFKDSDNWB8 --usage',
@@ -103,7 +104,7 @@ export default class Inspect extends BaseCommand {
   static flags = {
     runId: Flags.string({
       description:
-        'Run ID to filter by (required for steps, sleeps, and events. Optional for hooks.)',
+        'Run ID to filter by (required for steps, sleeps, and events, and for hooks on the vercel backend. Optional for hooks elsewhere.)',
       required: false,
       char: 'r',
       aliases: ['run'],

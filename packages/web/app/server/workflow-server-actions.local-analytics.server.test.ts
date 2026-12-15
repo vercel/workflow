@@ -132,4 +132,19 @@ describe('the web UI lists a Local World through world.analytics', () => {
       });
     }
   );
+
+  it(
+    "lists the project's hooks without a run, as storage does, without tokens",
+    { timeout: 20_000 },
+    async () => {
+      const result = await actions.fetchHooks({}, { sortOrder: 'asc' });
+      if (!result.success) throw new Error(result.error.message);
+      // The run-less listing covers the hooks storage lists: the live one.
+      expect(result.data.data).toMatchObject([
+        { runId: hookRunId, hookId: 'hook_live', status: 'created' },
+      ]);
+      expect(result.data.pageInfo).toBeUndefined();
+      expect(JSON.stringify(result.data)).not.toContain('tok-');
+    }
+  );
 });

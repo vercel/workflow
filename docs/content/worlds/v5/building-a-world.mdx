@@ -651,7 +651,8 @@ interface Analytics {
   };
   hooks: {
     get(hookId: string, params?: { runId?: string }): Promise<AnalyticsHook>;
-    list(params: AnalyticsListHooksParams): Promise<PaginatedResponse<AnalyticsHook>>;
+    // `runId` is optional: without it, list the project's hooks.
+    list(params?: AnalyticsListHooksParams): Promise<PaginatedResponse<AnalyticsHook>>;
   };
   waits: {
     get(runId: string, waitId: string): Promise<AnalyticsWait>;

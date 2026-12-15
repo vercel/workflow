@@ -9,7 +9,8 @@
  *
  * Tag scoping follows storage: `runs.get` (and `usage.getRun`) see only this
  * World's tag and untagged runs, while `runs.list` and the run-scoped
- * listings read every tag, as `runs.list`, `steps`, `events` and `hooks` do.
+ * listings read every tag, as `runs.list`, `steps`, `events` and `hooks` do
+ * (so does the run-less `hooks.list`, which pages what storage lists).
  * There is no plan window, so no listing returns `pageInfo` or fails with
  * `observability-upgrade-required`; without `startTime`/`endTime` a listing
  * covers the whole data directory.
@@ -46,6 +47,7 @@ import {
 } from '@workflow/world';
 import type { Database } from '../db/index.js';
 import { assertSafeEntityId } from '../ids.js';
+import { createHooksStorage } from './hooks-storage.js';
 import {
   EVENTS_BY_CORRELATION,
   entityCursor,
@@ -457,6 +459,8 @@ export function createAnalyticsStorage(
   tag: string | undefined,
   usage: UsageStorage
 ): Analytics {
+  // The run-less hook listing pages the hooks storage lists.
+  const projectHooks = createHooksStorage(db, tag);
   const runContext = (runId: string): RunContext | null => {
     // Any tag, as storage's event listing reads the run.
     const row = db.get<{
@@ -773,6 +777,41 @@ export function createAnalyticsStorage(
       }
     }
     return list.slice(0, count);
+  };
+
+  /**
+   * A page of the project's hooks, without a run id: the hooks storage lists
+   * (live hooks, and a finished run's hooks while their token is retained),
+   * across every run and tag, each brought up to date as the run-scoped
+   * listing does. Paged and ordered as the storage listing, by
+   * `(createdAt, hookId)`, so its cursors carry over. There is no plan
+   * window, so no `pageInfo`.
+   */
+  const projectHooksPage = async (
+    pagination: PaginationOptions | undefined,
+    limit: number
+  ): Promise<PaginatedResponse<AnalyticsHook>> => {
+    const result = await projectHooks.list({
+      pagination: { ...pagination, limit },
+      resolveData: 'none',
+    });
+    const data = db.snapshot(() =>
+      result.data.map((hook): AnalyticsHook => {
+        const created = hookCreation(hook.runId, hook.hookId);
+        if (created) return withLatestHookEvent(created);
+        const createdAt = new Date(hook.createdAt);
+        return {
+          runId: hook.runId,
+          hookId: hook.hookId,
+          status: 'created',
+          createdAt,
+          updatedAt: createdAt,
+          isWebhook: hook.isWebhook ?? false,
+          isSystem: hook.isSystem ?? false,
+        };
+      })
+    );
+    return { data, cursor: result.cursor, hasMore: result.hasMore };
   };
 
   /** The run a hook belongs to, found without its run id. */
@@ -1158,14 +1197,18 @@ export function createAnalyticsStorage(
         return hook;
       },
 
-      async list(params) {
+      async list(params = {}) {
         const method = 'analytics.hooks.list';
-        assertSafeEntityId('runId', params.runId);
         const limit = pageLimit(
           method,
           params.pagination,
           ANALYTICS_PAGE_LIMIT
         );
+        const { runId } = params;
+        if (runId === undefined) {
+          return projectHooksPage(params.pagination, limit);
+        }
+        assertSafeEntityId('runId', runId);
         const sortOrder = params.pagination?.sortOrder ?? 'asc';
         if (!ensureHookCreationsIndex()) {
           // No index (a read-only data directory, say): list the run's live
@@ -1173,7 +1216,7 @@ export function createAnalyticsStorage(
           // hooks, conflicts and a finished run's hooks are left out.
           return db.snapshot(() => {
             const page = pageInMemory(
-              liveHookCreations(params.runId),
+              liveHookCreations(runId),
               (hook) => hook.hookId,
               params.pagination,
               limit
@@ -1186,7 +1229,7 @@ export function createAnalyticsStorage(
         // same however long the run's history is.
         return db.snapshot(() => {
           const hooks = hookCreationsPage(
-            params.runId,
+            runId,
             sortOrder,
             params.pagination?.cursor,
             limit + 1

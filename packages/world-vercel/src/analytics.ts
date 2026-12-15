@@ -611,14 +611,17 @@ export function createAnalytics(
         });
       },
       list(params) {
-        assertRunId('analytics.hooks.list', params.runId);
-
+        // Without a runId the backend lists the project's hooks inside the
+        // plan's lookback window; with one it lists that run's hooks.
         const searchParams = new URLSearchParams();
-        searchParams.set('runId', params.runId);
+        if (params?.runId !== undefined) {
+          assertRunId('analytics.hooks.list', params.runId);
+          searchParams.set('runId', params.runId);
+        }
         appendPagination(
           'analytics.hooks.list',
           searchParams,
-          params.pagination,
+          params?.pagination,
           ANALYTICS_PAGE_LIMIT
         );
 

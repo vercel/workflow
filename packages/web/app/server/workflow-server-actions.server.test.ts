@@ -22,6 +22,7 @@ vi.mock('@workflow/world-vercel', () => ({
 
 import { action as rpcAction } from '../routes/api.rpc';
 import {
+  fetchHooks,
   fetchRuns,
   getEncryptionKeyForRun,
   hookToListItem,
@@ -274,5 +275,91 @@ describe('getWorldFromEnv (world-vercel worldEnv handling)', () => {
         teamId: 'team_server',
       },
     });
+  });
+});
+
+describe('fetchHooks', () => {
+  const pageInfo = {
+    currentLookbackDays: 7,
+    maxLookbackDays: 30,
+    currentWindowStart: new Date('2026-06-23T00:00:00.000Z'),
+    maxWindowStart: new Date('2026-06-01T00:00:00.000Z'),
+    upgradeAvailable: true,
+  };
+  const analyticsHook = {
+    runId: 'wrun_1',
+    hookId: 'hook_1',
+    status: 'created',
+    createdAt: new Date('2026-06-30T00:00:00.000Z'),
+    updatedAt: new Date('2026-06-30T00:00:00.000Z'),
+  };
+  const world = mockWorld as unknown as Record<string, unknown>;
+  let analyticsList: ReturnType<typeof vi.fn>;
+  let storageList: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubEnv('WORKFLOW_TARGET_WORLD', 'vercel');
+    vi.stubEnv('WORKFLOW_VERCEL_AUTH_TOKEN', 'server-auth-token');
+    analyticsList = vi.fn().mockResolvedValue({
+      data: [analyticsHook],
+      cursor: 'next',
+      hasMore: true,
+      pageInfo,
+    });
+    storageList = vi.fn();
+    world.analytics = { hooks: { list: analyticsList } };
+    world.hooks = { list: storageList };
+  });
+
+  afterEach(() => {
+    delete world.analytics;
+    delete world.hooks;
+    vi.unstubAllEnvs();
+  });
+
+  it("lists the project's hooks through analytics when no run is given", async () => {
+    const result = await fetchHooks({}, { sortOrder: 'asc', limit: 20 });
+
+    expect(analyticsList).toHaveBeenCalledWith({
+      pagination: { cursor: undefined, limit: 20, sortOrder: 'asc' },
+    });
+    expect(storageList).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        data: [{ hookId: 'hook_1' }],
+        cursor: 'next',
+        hasMore: true,
+        pageInfo,
+      },
+    });
+  });
+
+  it("scopes the analytics listing to a run's hooks when one is given", async () => {
+    await fetchHooks({}, { runId: 'wrun_1', cursor: 'c1' });
+
+    expect(analyticsList).toHaveBeenCalledWith({
+      runId: 'wrun_1',
+      pagination: { cursor: 'c1', limit: 10, sortOrder: 'desc' },
+    });
+    expect(storageList).not.toHaveBeenCalled();
+  });
+
+  it('falls back to storage when the World has no analytics', async () => {
+    delete world.analytics;
+    storageList.mockResolvedValue({
+      data: [{ ...analyticsHook, token: 'secret-token' }],
+      cursor: null,
+      hasMore: false,
+    });
+
+    const result = await fetchHooks({}, {});
+
+    expect(storageList).toHaveBeenCalledWith({
+      pagination: { cursor: undefined, limit: 10, sortOrder: 'desc' },
+      resolveData: 'none',
+    });
+    expect(JSON.stringify(result)).not.toContain('secret-token');
   });
 });

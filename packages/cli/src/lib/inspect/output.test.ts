@@ -17,9 +17,11 @@ import {
 } from './errors.js';
 import {
   formatTableValue,
+  HOOKS_RUN_ID_REQUIRED_MESSAGE,
   hasExpiredData,
   listAttributes,
   listEvents,
+  listHooks,
   listRuns,
   listSleeps,
   listSteps,
@@ -963,6 +965,75 @@ describe('listSleeps analytics degradation', () => {
     expect(world.events.list).not.toHaveBeenCalled();
     expect(process.exitCode).toBe(1);
     process.exitCode = 0;
+  });
+});
+
+describe('listHooks', () => {
+  const RUN_ID = 'wrun_01K5WAJZ8W367CV2RFKDSDNWB8';
+  const worldWith = () => {
+    const list = vi
+      .fn()
+      .mockResolvedValue({ data: [], cursor: null, hasMore: false });
+    return { list, world: { hooks: { list } } as unknown as World };
+  };
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    process.exitCode = 0;
+  });
+
+  it.each([
+    'vercel',
+    '@workflow/world-vercel',
+  ])('asks for a run id on the %s backend instead of listing every hook', async (backend) => {
+    const { list, world } = worldWith();
+    const error = vi.spyOn(logger, 'error').mockImplementation(() => {});
+
+    await listHooks(world, { json: true, backend });
+
+    expect(list).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith(HOOKS_RUN_ID_REQUIRED_MESSAGE);
+    expect(HOOKS_RUN_ID_REQUIRED_MESSAGE).toContain('--runId');
+    expect(HOOKS_RUN_ID_REQUIRED_MESSAGE).toContain('workflow inspect runs');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('reads the backend from WORKFLOW_TARGET_WORLD when no flag is passed', async () => {
+    vi.stubEnv('WORKFLOW_TARGET_WORLD', 'vercel');
+    const { list, world } = worldWith();
+    vi.spyOn(logger, 'error').mockImplementation(() => {});
+
+    await listHooks(world, { json: true });
+
+    expect(list).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("lists a run's hooks on the vercel backend", async () => {
+    const { list, world } = worldWith();
+    vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+
+    await listHooks(world, { json: true, backend: 'vercel', runId: RUN_ID });
+
+    expect(list).toHaveBeenCalledWith(
+      expect.objectContaining({ runId: RUN_ID })
+    );
+    expect(process.exitCode).not.toBe(1);
+  });
+
+  it.each([
+    'local',
+    '@workflow/world-postgres',
+  ])('lists every hook without a run id on the %s backend', async (backend) => {
+    const { list, world } = worldWith();
+    vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+
+    await listHooks(world, { json: true, backend });
+
+    expect(list).toHaveBeenCalledWith(
+      expect.objectContaining({ runId: undefined })
+    );
+    expect(process.exitCode).not.toBe(1);
   });
 });
 

@@ -188,13 +188,16 @@ const events = await world.analytics.events.getMany(runId, eventIds); // [!code 
 ### hooks.list()
 
 ```typescript lineNumbers
-const hooks = await world.analytics.hooks.list({ runId });
+const runHooks = await world.analytics.hooks.list({ runId });
+const projectHooks = await world.analytics.hooks.list();
 ```
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `params.runId` | `string` | Required. The run to list hooks for |
+| `params.runId` | `string` | Optional. The run to list hooks for. Omit it to list the project's hooks with activity inside the [lookback window](#lookback-windows-and-pageinfo), ordered by creation time |
 | `params.pagination` | `PaginationOptions` | Cursor pagination, `limit` up to 100 |
+
+Without `runId` the Vercel World's response carries `pageInfo` for the window it covered, as `runs.list()` does; older Vercel backends require `runId`. The Local World has no window: it lists the hooks its storage lists (live hooks, and a finished run's hooks while their token is retained) across every run.
 
 **Returns:** `PaginatedResponse<AnalyticsHook>`: `hookId`, `status` (`created`, `received`, `disposed`, or `conflict`), `receivedAt`, `disposedAt`, `isWebhook`, `isSystem`.
 

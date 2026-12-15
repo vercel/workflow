@@ -1045,13 +1045,14 @@ export async function fetchHooks(
   try {
     const world = await getWorldFromEnv(worldEnv);
     // Prefer the metadata-only analytics read path when the backend provides
-    // one and the run scope required by analytics is present. The hook list is
-    // metadata only — the secret `token` is fetched on demand per hook via
-    // `fetchHookToken` for the copy-token and resume affordances — so the list
-    // never carries it.
-    if (world.analytics && runId) {
+    // one, with or without a run scope. Without a run it lists the project's
+    // hooks inside the backend's lookback window, and its `pageInfo` carries
+    // that window as for runs. The hook list is metadata only — the secret
+    // `token` is fetched on demand per hook via `fetchHookToken` for the
+    // copy-token and resume affordances — so the list never carries it.
+    if (world.analytics) {
       const result = await world.analytics.hooks.list({
-        runId,
+        ...(runId ? { runId } : {}),
         pagination: { cursor, limit, sortOrder },
       });
       return createResponse({

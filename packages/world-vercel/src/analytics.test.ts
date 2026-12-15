@@ -395,13 +395,59 @@ describe('createAnalytics hooks and waits input guards', () => {
     );
   });
 
-  // hooks.list is run-scoped by contract but sits at the top level, so it
-  // inherits the lower cross-run cap while waits.list gets the run-scoped one.
+  // Without a runId, hooks.list asks the backend for the project's hooks in
+  // the lookback window; the run filter is simply omitted.
+  it('lists hooks without a runId and sends no run filter', async () => {
+    const analytics = createAnalytics();
+    await analytics.hooks.list();
+    await analytics.hooks.list({
+      pagination: { cursor: 'next', limit: 25, sortOrder: 'asc' },
+    });
+
+    expect(state.makeRequest).toHaveBeenCalledTimes(2);
+    expect(state.makeRequest.mock.calls[0][0].endpoint).toBe(
+      '/v2/analytics/hooks'
+    );
+    const url = new URL(
+      state.makeRequest.mock.calls[1][0].endpoint,
+      'https://example.test'
+    );
+    expect(url.pathname).toBe('/v2/analytics/hooks');
+    expect(url.searchParams.has('runId')).toBe(false);
+    expect(url.searchParams.get('cursor')).toBe('next');
+    expect(url.searchParams.get('limit')).toBe('25');
+    expect(url.searchParams.get('sortOrder')).toBe('asc');
+  });
+
+  it('sends the runId when hooks.list is scoped to a run', async () => {
+    const analytics = createAnalytics();
+    await analytics.hooks.list({ runId: RUN_ID });
+    const url = new URL(
+      state.makeRequest.mock.calls[0][0].endpoint,
+      'https://example.test'
+    );
+    expect(url.searchParams.get('runId')).toBe(RUN_ID);
+  });
+
+  // A supplied-but-empty runId must not silently widen to the project list.
+  it('rejects an empty runId on hooks.list rather than unscoping it', () => {
+    const analytics = createAnalytics();
+    expect(() => analytics.hooks.list({ runId: '' })).toThrow(
+      'runId must be a workflow run id'
+    );
+    expect(state.makeRequest).not.toHaveBeenCalled();
+  });
+
+  // hooks.list sits at the top level, with or without a run, so it inherits
+  // the lower cross-run cap while waits.list gets the run-scoped one.
   it('caps hooks.list at 100 and waits.list at 1000', async () => {
     const analytics = createAnalytics();
     expect(() =>
       analytics.hooks.list({ runId: RUN_ID, pagination: { limit: 101 } })
     ).toThrow('pagination.limit must be an integer between 1 and 100');
+    expect(() => analytics.hooks.list({ pagination: { limit: 101 } })).toThrow(
+      'pagination.limit must be an integer between 1 and 100'
+    );
     await analytics.waits.list({ runId: RUN_ID, pagination: { limit: 1000 } });
     expect(state.makeRequest).toHaveBeenCalledTimes(1);
   });

@@ -361,7 +361,13 @@ export const ANALYTICS_PAGE_LIMIT = 100;
 export const ANALYTICS_MAX_ATTRIBUTE_FILTERS = 8;
 
 export interface AnalyticsListHooksParams {
-  runId: string;
+  /**
+   * The run to list hooks for. Optional: without it the listing covers the
+   * project's hooks with activity inside the backend's lookback window (the
+   * window the other cross-run listings use), ordered by creation time and
+   * honouring `pagination.sortOrder`.
+   */
+  runId?: string;
   pagination?: PaginationOptions;
 }
 
@@ -426,8 +432,13 @@ export interface Analytics {
   };
   hooks: {
     get(hookId: string, params?: { runId?: string }): Promise<AnalyticsHook>;
+    /**
+     * List one run's hooks (`runId`), or the project's hooks when `runId` is
+     * omitted. The run-less listing is bounded by the backend's lookback
+     * window, so callers should surface `pageInfo` as for `runs.list`.
+     */
     list(
-      params: AnalyticsListHooksParams
+      params?: AnalyticsListHooksParams
     ): Promise<PaginatedResponse<AnalyticsHook>>;
   };
   waits: {

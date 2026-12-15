@@ -1442,6 +1442,13 @@ export const listEvents = async (
   });
 };
 
+/**
+ * Why `inspect hooks` without `--runId` stops on the Vercel backend, and how to
+ * find a run id to pass.
+ */
+export const HOOKS_RUN_ID_REQUIRED_MESSAGE =
+  'run-id is required for listing hooks on the Vercel backend. Usage: `workflow inspect hooks --runId=<id>`. Find run ids with `workflow inspect runs`.';
+
 export const listHooks = async (world: World, opts: InspectCLIOptions = {}) => {
   const resolveKey = createResolver(world, opts?.decrypt ?? false);
 
@@ -1457,6 +1464,16 @@ export const listHooks = async (world: World, opts: InspectCLIOptions = {}) => {
   }
 
   const runId = opts.runId;
+  // On the Vercel backend this listing is scoped to one run: ask for a run id
+  // up front rather than send an unscoped request.
+  if (
+    !runId &&
+    isVercelWorldTarget(opts.backend ?? process.env.WORKFLOW_TARGET_WORLD ?? '')
+  ) {
+    logger.error(HOOKS_RUN_ID_REQUIRED_MESSAGE);
+    process.exitCode = 1;
+    return;
+  }
   const resolveData = opts.withData ? 'all' : 'none';
   // Hooks always read from the runtime storage API. Unlike runs/steps/events,
   // the analytics read path omits `ownerId` (and the secret hook token used by

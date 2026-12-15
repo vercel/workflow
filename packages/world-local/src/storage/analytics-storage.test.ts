@@ -979,6 +979,62 @@ describe('Local World analytics', () => {
         (await storage.analytics.hooks.list({ runId: 'wrun_missing' })).data
       ).toEqual([]);
     });
+
+    it("lists the project's hooks across runs without a run id", async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      at('2026-01-01T00:00:00.000Z');
+      const first = await newRun(storage);
+      await updateRun(storage, first, 'run_started');
+      const second = await newRun(storage);
+      await updateRun(storage, second, 'run_started');
+      at('2026-01-01T00:00:01.000Z');
+      await createHook(storage, first, { hookId: 'hook_p1', token: 'tok-p1' });
+      at('2026-01-01T00:00:02.000Z');
+      await createHook(storage, second, { hookId: 'hook_p2', token: 'tok-p2' });
+      at('2026-01-01T00:00:03.000Z');
+      await createHook(storage, first, { hookId: 'hook_p3', token: 'tok-p3' });
+      at('2026-01-01T00:00:04.000Z');
+      await storage.events.create(second, {
+        eventType: 'hook_received',
+        specVersion: SPEC_VERSION_CURRENT,
+        correlationId: 'hook_p2',
+        eventData: { payload: SECRET },
+      } as never);
+
+      const all = await storage.analytics.hooks.list();
+      expectMetadataOnly(all);
+      for (const hook of all.data) {
+        expect(AnalyticsHookSchema.parse(hook)).toEqual(hook);
+      }
+      expect(all.data.map((h) => [h.runId, h.hookId, h.status])).toEqual([
+        [first, 'hook_p1', 'created'],
+        [second, 'hook_p2', 'received'],
+        [first, 'hook_p3', 'created'],
+      ]);
+      expect(all.pageInfo).toBeUndefined();
+
+      for (const sortOrder of ['asc', 'desc'] as const) {
+        const pages = await walk((cursor) =>
+          storage.analytics.hooks.list({
+            pagination: { limit: 2, cursor, sortOrder },
+          })
+        );
+        const stored = await storage.hooks.list({
+          pagination: { limit: 10, sortOrder },
+          resolveData: 'none',
+        });
+        expect(pages.map((p) => p.length)).toEqual([2, 1]);
+        expect(pages.flat().map((h) => h.hookId)).toEqual(
+          stored.data.map((h) => h.hookId)
+        );
+      }
+      await rejectsInvalid(
+        storage.analytics.hooks.list({
+          pagination: { limit: ANALYTICS_PAGE_LIMIT + 1 },
+        }),
+        'pagination.limit'
+      );
+    });
     it('matches folding every hook event, for hooks with long delivery histories', async () => {
       vi.useFakeTimers({ toFake: ['Date'] });
       let second = 0;
