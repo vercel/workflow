@@ -76,6 +76,22 @@ export const SnapshotMetadataSchema = z.object({
    */
   clockMs: z.number().optional(),
   /**
+   * SHA-256 (lowercase hex) of the zstd dictionary the snapshot bytes were
+   * compressed against: the deployment's baseline VM heap, which a run's
+   * heap mostly repeats. Absent when the bytes were compressed without one.
+   * Readers that cannot produce a dictionary with this digest MUST treat
+   * the snapshot as a clean miss.
+   */
+  baselineDigest: z.string().optional(),
+  /**
+   * The VM's live heap allocation in bytes when the snapshot was taken
+   * (QuickJS `memoryUsedSize`). Informational only, not sealed. Unlike the
+   * heap image's size, which is the WASM memory's high-water mark and never
+   * shrinks, it falls when the VM frees memory, so it is the signal for heap
+   * growth. world-vercel sends it as `X-Snapshot-Heap-Bytes`.
+   */
+  heapBytes: z.number().int().nonnegative().optional(),
+  /**
    * Size in bytes of the uncompressed heap image the snapshot was taken
    * from (before framing, compression and encryption). Informational only:
    * nothing restores from it, so it is not part of the sealed metadata.
@@ -114,9 +130,16 @@ export const SnapshotMetadataSchema = z.object({
  * does not look for a later write ordered before them, so v4 snapshots are
  * treated as a miss.
  *
+ * v6: the bytes may be compressed against the deployment's baseline heap,
+ * named by `baselineDigest`, which is sealed with the rest of the metadata.
+ * A v5 reader does not know to look for that dictionary, so it must see a
+ * v6 snapshot as a miss rather than try to decode it; in turn a v6 reader
+ * treats a v5 snapshot as a miss, which costs each in-flight run one full
+ * replay after an upgrade.
+ *
  * @experimental See `Storage.experimental_snapshots`.
  */
-export const SNAPSHOT_FORMAT_VERSION = 5;
+export const SNAPSHOT_FORMAT_VERSION = 6;
 
 /** @experimental See `Storage.experimental_snapshots`. */
 export type SnapshotMetadata = z.infer<typeof SnapshotMetadataSchema>;

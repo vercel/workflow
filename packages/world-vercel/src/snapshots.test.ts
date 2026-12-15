@@ -129,7 +129,7 @@ describe('snapshots storage', () => {
       expect(r.bodyBytes).toBe(Number(r.contentLength));
     });
 
-    it('reports the heap size and event count as headers when known', async () => {
+    it('reports both heap sizes, the dictionary and event count as headers', async () => {
       const seen: Record<string, string | string[] | undefined>[] = [];
       server.handle = (req, res) => {
         seen.push(req.headers);
@@ -140,6 +140,8 @@ describe('snapshots storage', () => {
       await storage.save('wrun_test', new Uint8Array(1024), {
         eventsCursor: 'eid:test',
         createdAt: new Date('2024-01-01T00:00:00.000Z'),
+        heapBytes: 2_488_320,
+        baselineDigest: 'a'.repeat(64),
         plaintextBytes: 7_012_564,
         eventCount: 2001,
       });
@@ -148,6 +150,10 @@ describe('snapshots storage', () => {
         createdAt: new Date('2024-01-01T00:00:00.000Z'),
       });
 
+      expect(seen[0]?.['x-snapshot-heap-bytes']).toBe('2488320');
+      expect(seen[0]?.['x-snapshot-dictionary']).toBe('baseline');
+      expect(seen[1]?.['x-snapshot-heap-bytes']).toBeUndefined();
+      expect(seen[1]?.['x-snapshot-dictionary']).toBe('none');
       expect(seen[0]?.['x-snapshot-plaintext-bytes']).toBe('7012564');
       expect(seen[0]?.['x-snapshot-event-count']).toBe('2001');
       // Absent rather than fabricated when the runtime didn't say.

@@ -401,13 +401,23 @@ A run keeps the engine it started on. See [QuickJS runtime](/docs/advanced/quick
 
 Evaluates the workflow bundle once per function instance, snapshots the resulting VM, and restores that snapshot at the start of every invocation instead of re-evaluating the bundle. Only read when `WORKFLOW_VM=quickjs`. Set `0` or `false` to always evaluate the bundle per invocation.
 
+The baseline is built against a fixed clock and fixed entropy, so every instance of a deployment produces the same bytes. That lets it serve as the compression dictionary for per-run snapshots (see [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold)). With it disabled, snapshots are compressed without one, and a snapshot that was compressed against one is replayed in full instead of restored.
+
 See [Startup snapshot](/docs/advanced/quickjs-runtime#startup-snapshot) for what it saves and when the runtime skips it.
+
+### `WORKFLOW_QUICKJS_PREBUILT_BASELINE`
+
+- Default: enabled when `WORKFLOW_VM=quickjs` is set **at build time**, disabled otherwise.
+
+Read by the workflow builder, not at runtime. Set `1` or `true` to force it on, or `0` or `false` to force it off. Builds the baseline snapshot described in [`WORKFLOW_QUICKJS_BASELINE_SNAPSHOT`](#workflow_quickjs_baseline_snapshot) during the build and embeds it, compressed, in the generated flow route so instances restore it on their first QuickJS run instead of evaluating the bundle to build it. Never applied in watch mode (`next dev` and similar), where the bundle changes on every edit.
 
 ### `WORKFLOW_SNAPSHOT_THRESHOLD`
 
 - Default: `1000` when the QuickJS engine is selected
 
 When above `0`, the runtime persists a **VM-memory snapshot** at a suspension once at least this many events have been processed since the last snapshot. A non-negative integer; `0` disables snapshotting, and `1` snapshots at every qualifying suspension.
+
+When a [baseline snapshot](#workflow_quickjs_baseline_snapshot) is available and the Node.js release supports zstd dictionaries, snapshots are compressed against it as a dictionary (recording `baselineDigest` in the sealed metadata; otherwise compressed without a dictionary, or uncompressed under `WORKFLOW_DISABLE_COMPRESSION=1`).
 
 Change it when: you want to opt out and always replay the full event log. Set `0`. To tune the threshold instead, see [Choosing a threshold](/docs/advanced/quickjs-runtime#choosing-a-threshold).
 

@@ -146,13 +146,13 @@ import { observeOutOfBandWriters } from '../out-of-band-observation.js';
 import {
   forgetRunAtSnapshotThreshold,
   tick,
-  warnOnce,
 } from '../quickjs-delivery-shared.js';
 import {
   checkSnapshotMetadataBounds,
   openSnapshot,
   SnapshotRejectedError,
 } from '../quickjs-snapshot-codec.js';
+import { warnOnce } from '../quickjs-snapshot-warnings.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
 import {
@@ -462,6 +462,7 @@ async function runDelivery(
     replayBudget,
     prefetchedRun,
     runSpecVersion,
+    quickjsBaseline,
   } = delivery;
   let { resumeTracking } = delivery;
   const {
@@ -2491,6 +2492,12 @@ async function runDelivery(
                       stored: loaded.data,
                       metadata: loaded.metadata,
                       encryptionKey: resolvedKey,
+                      getDictionary: () =>
+                        quickjsModule.resolveBaselineDictionary(
+                          workflowCode,
+                          workflowName,
+                          quickjsBaseline
+                        ),
                     }),
                     writer.exclusive(async () => {
                       const read = await loadSnapshotTail({
@@ -3056,6 +3063,7 @@ async function runDelivery(
           namespace,
           nextTraceCarrier,
           waitContinuation,
+          quickjsBaseline,
           deliveryAttempt: creatorDeliveryCount,
           armsNearDueWaits: mayHoldCoalescedTimer,
           ownerMessageId: creatorMessageId,

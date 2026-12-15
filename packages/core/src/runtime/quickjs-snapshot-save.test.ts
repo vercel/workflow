@@ -26,6 +26,8 @@ vi.mock('./get-port-lazy.js', () => ({
 const startQuickJSWorkflow = vi.fn();
 vi.mock('./quickjs-runtime.js', () => ({
   startQuickJSWorkflow: (...args: unknown[]) => startQuickJSWorkflow(...args),
+  registerPrebuiltQuickJSBaseline: () => {},
+  getQuickJSBaselineDictionary: async () => undefined,
 }));
 
 const runId = 'wrun_quickjs_snapshot_save';
