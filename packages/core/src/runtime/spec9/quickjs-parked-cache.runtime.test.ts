@@ -55,10 +55,12 @@ import * as background from '../wait-until.js';
 import { getWorld, setWorld } from '../world.js';
 import {
   __resetParkedQuickJSCacheForTests,
+  deleteParkedQuickJSSnapshot,
   getParkedQuickJSCacheMinEvents,
   getParkedQuickJSCacheStats,
   getParkedQuickJSSnapshot,
   setParkedQuickJSSnapshot,
+  takeLiveVM,
 } from './quickjs-parked-cache.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
@@ -163,7 +165,11 @@ describe('spec 9 QuickJS in-process parked snapshot cache', () => {
     expect(await runResult(world)).toEqual(['turn-0:ok']);
   });
 
-  it('resumes a below-threshold multi-turn hook loop from RAM with zero cursorless events.list calls and evicts on completion', async () => {
+  it.each([
+    '0',
+    '1',
+  ])('resumes a multi-turn hook loop without cursorless reads and evicts on completion (live=%s)', async (live) => {
+    vi.stubEnv('WORKFLOW_QUICKJS_LIVE_PARKING', live);
     const heapWalk = vi.spyOn(QuickJS.prototype, 'getMemoryUsage');
     const { world, runId, start } = await setupOrchestratorRun(
       CHAT_HOOK_LOOP_WORKFLOW,
@@ -174,7 +180,9 @@ describe('spec 9 QuickJS in-process parked snapshot cache', () => {
     await world.deliver(start);
 
     const activeWorld = await getWorld();
-    expect(getParkedQuickJSSnapshot(activeWorld, runId)).toBeDefined();
+    const original = getParkedQuickJSSnapshot(activeWorld, runId)!;
+    expect('session' in original.data).toBe(live === '1');
+    const restore = vi.spyOn(QuickJS, 'restore');
     expect(heapWalk).not.toHaveBeenCalled();
 
     for (const [idx, msg] of ['one', 'two', 'three'].entries()) {
@@ -210,6 +218,16 @@ describe('spec 9 QuickJS in-process parked snapshot cache', () => {
       if (idx < 2) {
         // Still suspended after turns 0 and 1: parked snapshot stays updated.
         expect(getParkedQuickJSSnapshot(activeWorld, runId)).toBeDefined();
+        if ('session' in original.data) {
+          const newer = getParkedQuickJSSnapshot(activeWorld, runId)!;
+          expect(
+            'session' in newer.data &&
+              newer.data.session === original.data.session
+          ).toBe(true);
+          expect(takeLiveVM(activeWorld, runId, original.data)).toBeUndefined();
+          deleteParkedQuickJSSnapshot(activeWorld, runId, original.data);
+          expect(getParkedQuickJSSnapshot(activeWorld, runId)).toBe(newer);
+        }
       }
     }
 
@@ -221,7 +239,30 @@ describe('spec 9 QuickJS in-process parked snapshot cache', () => {
     // Terminal run immediately evicts its parked snapshot to free RAM.
     expect(getParkedQuickJSSnapshot(activeWorld, runId)).toBeUndefined();
     expect(getParkedQuickJSCacheStats(activeWorld).entries).toBe(0);
+    expect(restore).toHaveBeenCalledTimes(live === '1' ? 0 : 3);
     __resetParkedQuickJSCacheForTests(activeWorld);
+  });
+
+  it('transfers a session once and disposes an evicted live session', async () => {
+    vi.stubEnv('WORKFLOW_QUICKJS_LIVE_PARKING', '1');
+    const { world, runId, start } = await setupOrchestratorRun(
+      CHAT_HOOK_LOOP_WORKFLOW,
+      [6, 1, 'exclusive'],
+      {},
+      'quickjs'
+    );
+    await world.deliver(start);
+    const active = await getWorld();
+    const parked = getParkedQuickJSSnapshot(active, runId)!;
+    if (!('session' in parked.data)) throw new Error('missing live session');
+    const session = takeLiveVM(active, runId, parked.data)!;
+    expect(session).toBe(parked.data.session);
+    expect(takeLiveVM(active, runId, parked.data)).toBeUndefined();
+    const dispose = vi.spyOn(session, 'dispose');
+    expect(setParkedQuickJSSnapshot(active, runId, parked)).toBe(true);
+    deleteParkedQuickJSSnapshot(active, runId);
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(session.linearMemoryBytes).toBe(0);
   });
 
   it('closes the post-response save window when experimental_snapshots.save has not landed yet', async () => {
@@ -311,6 +352,7 @@ describe('spec 9 QuickJS in-process parked snapshot cache', () => {
   });
 
   it('keeps persisting a snapshot every threshold events while resuming from RAM', async () => {
+    vi.stubEnv('WORKFLOW_QUICKJS_LIVE_PARKING', '1');
     vi.stubEnv('WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED', '1');
     const threshold = 12;
     const turns = 12;
