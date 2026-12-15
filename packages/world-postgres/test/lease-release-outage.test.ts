@@ -23,6 +23,7 @@ import {
   workflowEntrypoint,
 } from '../../core/dist/runtime.js';
 import { dehydrateWorkflowArguments } from '../../core/dist/serialization.js';
+import { handleConnectionErrors } from '../src/connection-errors.js';
 import { createWorld } from '../src/index.js';
 import { TestPool } from './pool.js';
 
@@ -94,6 +95,13 @@ globalThis.__private_workflows = new Map([
         connectionString: container.getConnectionUri(),
         max: 20,
       });
+      // A pool the caller passes in is the caller's to listen on, from its
+      // first connection. Graphile Worker only listens on clients connected
+      // while it runs, so a client the migrations below connect has no
+      // `'error'` listener; when a worker later claims a job on it and the
+      // claim's backend is terminated, its `'error'` would be an uncaught
+      // exception.
+      handleConnectionErrors(pool, () => false);
       await migrate(drizzle(pool), {
         migrationsFolder: fileURLToPath(
           new URL('../src/drizzle/migrations', import.meta.url)
