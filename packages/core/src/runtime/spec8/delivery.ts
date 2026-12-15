@@ -133,6 +133,7 @@ import {
   type OutOfBandObservation,
   observeOutOfBandWriters,
 } from '../out-of-band-observation.js';
+import { QuickJSAssetError } from '../quickjs-asset-error.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
 import {
@@ -331,6 +332,8 @@ async function runDelivery(
     replayBudget,
     prefetchedRun,
     runSpecVersion,
+    quickjsBaseline,
+    loadAsset,
   } = delivery;
   let { resumeTracking } = delivery;
   const {
@@ -2672,16 +2675,14 @@ async function runDelivery(
           );
           eventLog = { ...eventLog, type: 'ready' };
         }
-        // Lazy import: the QuickJS entrypoint's import chain
-        // embeds the base64 WASM binary + extensions
-        // (~1.3 MB decoded at module scope). Loading it here
-        // keeps that out of node-engine deployments entirely,
-        // so only the opt-in path pays, on first dispatch.
         const { runWorkflowWithQuickJS } = await import(
           './quickjs-entrypoint.js'
         );
         const quickjsResult = await runWorkflowWithQuickJS({
           workflowCode: effectiveWorkflowCode,
+          replayRecoveryReporter: replayDivergence
+            ? replayRecoveryReporter
+            : undefined,
           workflowName,
           workflowRun,
           preloadedEvents:
@@ -2702,6 +2703,8 @@ async function runDelivery(
           // that arrives before its wait elapses re-arms
           // under a fresh key instead of losing the timer.
           waitContinuation,
+          quickjsBaseline,
+          loadAsset,
           // Inline-step ownership plumbing: redeliveries of
           // this message drive crash recovery for steps an
           // earlier invocation claimed inline (see the
@@ -4808,6 +4811,9 @@ async function runDelivery(
         }
         eventLog = nextEventLogLoad(eventLog);
       } else {
+        // A missing engine is a host failure, not a workflow outcome.
+        if (QuickJSAssetError.is(err)) throw err;
+
         // Stale-snapshot rejection of a guarded write made
         // directly by the replay loop: the result-bearing
         // `run_completed`, or the `wait_completed` of the wait

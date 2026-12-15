@@ -23,9 +23,11 @@ import {
   applySwcTransform,
   type WorkflowManifest,
 } from './apply-swc-transform.js';
+import { ASSET_LOADERS } from './asset-loaders.js';
 import {
   createWorkflowEntrypointOptionsCode,
   createWorkflowRouteHandlersCode,
+  FLOW_ASSETS_DIR,
 } from './constants.js';
 import { getEsbuildTsconfigOptions } from './esbuild-tsconfig.js';
 import {
@@ -408,6 +410,162 @@ export abstract class BaseBuilder {
         'import.meta.resolve': '__import_meta_resolve',
       },
     };
+  }
+
+  /**
+   * Whether this build produces the flow route's assets (see
+   * {@link createFlowAssets}). Off in watch mode, where the bundle changes on
+   * every edit; builders that run at application startup use the installed
+   * quickjs-wasi package rather than copying its files.
+   */
+  protected get prebuildsFlowAssets(): boolean {
+    return !this.config.watch;
+  }
+
+  private shouldPrebuildQuickJSBaseline(): boolean {
+    const override =
+      process.env.WORKFLOW_QUICKJS_PREBUILT_BASELINE?.toLowerCase();
+    if (override === '1' || override === 'true') return true;
+    if (override === '0' || override === 'false') return false;
+    return process.env.WORKFLOW_VM?.toLowerCase() === 'quickjs';
+  }
+
+  /** Embed files in server code when the framework has no private asset output. */
+  protected inlineFlowAssets = false;
+
+  /**
+   * How the generated flow route reads the files this builder ships with it
+   * (see {@link createFlowAssets}): the JS source of a
+   * `(name: string) => Promise<Uint8Array>` loader, evaluated in the route
+   * module. The default finds them next to the route module itself, which
+   * holds wherever the module runs from the directory it was written to, or
+   * was bundled into a single file there (the Build Output API, standalone,
+   * Nest, vitest). Integrations whose framework re-bundles the route
+   * elsewhere override it.
+   */
+  protected getFlowAssetLoaderCode(_flowOutfile: string): string | undefined {
+    return `(name) => import('node:fs/promises').then((fs) => fs.readFile(new URL(${JSON.stringify(`./${FLOW_ASSETS_DIR}/`)} + name, import.meta.url)))`;
+  }
+
+  /**
+   * A run can select QuickJS even when the build defaults to Node. Always
+   * ship the engine in production, but only prebuild the heap on opt-in.
+   */
+  protected async createFlowAssets(
+    workflowVMCode: string,
+    flowOutfile: string
+  ): Promise<{
+    declarations: string;
+    quickjsBaseline?: string;
+    loadAsset?: string;
+  }> {
+    const assetsDir = join(dirname(flowOutfile), FLOW_ASSETS_DIR);
+    await rm(assetsDir, { recursive: true, force: true });
+    if (!this.prebuildsFlowAssets) return { declarations: '' };
+
+    const { readQuickJSAssets } = await import(
+      '@workflow/core/runtime/quickjs-assets'
+    );
+    const files = await readQuickJSAssets();
+    const header = this.shouldPrebuildQuickJSBaseline()
+      ? await this.prebuildQuickJSBaseline(workflowVMCode, files)
+      : undefined;
+    const declarations: string[] = [];
+    if (header)
+      declarations.push(
+        `const workflowQuickJSBaseline = ${JSON.stringify(header)};`
+      );
+    let loader: string | undefined;
+    if (this.inlineFlowAssets) {
+      const cases = Object.entries(files).map(
+        ([name, bytes]) =>
+          `case ${JSON.stringify(name)}: return Buffer.from('${Buffer.from(bytes).toString('base64')}', 'base64');`
+      );
+      loader = `async (name) => {
+        switch (name) {
+          ${cases.join('\n')}
+          default: throw new Error('Unknown flow asset: ' + name);
+        }
+      }`;
+    } else {
+      loader = this.getFlowAssetLoaderCode(flowOutfile);
+      if (!loader) return { declarations: '' };
+      await mkdir(assetsDir, { recursive: true });
+      await Promise.all(
+        Object.entries(files).map(([name, bytes]) =>
+          writeFile(join(assetsDir, name), bytes)
+        )
+      );
+    }
+    declarations.push(`const workflowLoadAsset = ${loader};`);
+    return {
+      declarations: declarations.join('\n'),
+      quickjsBaseline: header ? 'workflowQuickJSBaseline' : undefined,
+      loadAsset: 'workflowLoadAsset',
+    };
+  }
+
+  private async prebuildQuickJSBaseline(
+    workflowVMCode: string,
+    files: Record<string, Uint8Array>
+  ) {
+    const quickjsSelected =
+      process.env.WORKFLOW_VM?.toLowerCase() === 'quickjs';
+    const startedAt = Date.now();
+    let build:
+      | Awaited<
+          ReturnType<
+            typeof import('@workflow/core/runtime/quickjs-baseline')['createPrebuiltQuickJSBaseline']
+          >
+        >
+      | undefined;
+    let assetName: string;
+    try {
+      const { createPrebuiltQuickJSBaseline, QUICKJS_BASELINE_ASSET } =
+        await import('@workflow/core/runtime/quickjs-baseline');
+      assetName = QUICKJS_BASELINE_ASSET;
+      build = await createPrebuiltQuickJSBaseline(workflowVMCode);
+    } catch (error) {
+      console.warn(
+        chalk.yellow('⚠ Failed to prebuild the QuickJS baseline: ') +
+          (error instanceof Error ? error.message : String(error))
+      );
+      return;
+    }
+    if (!build) return;
+
+    const { header, asset, error } = build;
+    if (error) {
+      // QuickJS stacks hold only frames, not the message line.
+      const detail = `${error.name ?? 'Error'}: ${error.message}${error.stack ? `\n${error.stack}` : ''}`;
+      if (quickjsSelected) {
+        throw new Error(
+          `The workflow bundle threw while evaluating in the QuickJS engine (WORKFLOW_VM=quickjs), so every QuickJS run would fail:\n${detail}`
+        );
+      }
+      this.logBaseBuilderInfo(
+        'QuickJS baseline not prebuilt; the workflow bundle throws in the QuickJS engine',
+        detail
+      );
+    } else if (header.ineligible !== undefined) {
+      const message = `${header.ineligible}. QuickJS runs will evaluate the workflow bundle on every invocation.`;
+      if (quickjsSelected) {
+        console.warn(
+          chalk.yellow('⚠ QuickJS baseline not prebuilt: ') + message
+        );
+      } else {
+        this.logBaseBuilderInfo('QuickJS baseline not prebuilt', message);
+      }
+    }
+
+    if (asset) {
+      files[assetName] = asset;
+      this.logBaseBuilderInfo(
+        'Prebuilt QuickJS baseline',
+        `${Date.now() - startedAt}ms, ${Math.round(asset.byteLength / 1024)} KiB`
+      );
+    }
+    return header;
   }
 
   /**
@@ -1336,6 +1494,7 @@ export const __steps_registered = ${stepsRegistered};
       format,
       platform: 'node',
       conditions: ['node'],
+      loader: ASSET_LOADERS,
       target: 'es2022',
       supported: NODE_ESBUILD_SUPPORTED,
       write: true,
@@ -1451,6 +1610,7 @@ export const __steps_registered = ${stepsRegistered};
     format = 'esm',
     outfile,
     bundleFinalOutput = true,
+    interimOnly = false,
     keepInterimBundleContext = this.config.watch,
     tsconfigPath,
     discoveredEntries,
@@ -1460,6 +1620,8 @@ export const __steps_registered = ${stepsRegistered};
     outfile: string;
     format?: 'cjs' | 'esm';
     bundleFinalOutput?: boolean;
+    /** The combined route supplies its own wrapper and assets. */
+    interimOnly?: boolean;
     keepInterimBundleContext?: boolean;
     discoveredEntries?: DiscoveredEntries;
   }): Promise<{
@@ -1571,6 +1733,7 @@ export const __steps_registered = ${stepsRegistered};
       platform: 'neutral', // The platform is neither node nor browser
       mainFields: ['module', 'main'], // To support npm style imports
       conditions: ['workflow'], // Allow packages to export 'workflow' compliant versions
+      loader: ASSET_LOADERS,
       // No `supported: NODE_ESBUILD_SUPPORTED` here: this bundle runs in the
       // workflow VM, which has no module loader, and it has no `external`, so
       // every JSON import is inlined and no import attribute reaches the output.
@@ -1749,15 +1912,17 @@ export const __steps_registered = ${stepsRegistered};
         }
       }
 
-      const workflowEntrypointOptionsCode = createWorkflowEntrypointOptionsCode(
-        {
-          basePath: this.config.basePath,
-          routeModuleBodyStartedAt: 'workflowRouteModuleBodyStartedAt',
-        }
-      );
-
       const bundleFinal = async (interimBundle: string) => {
         const workflowBundleCode = interimBundle;
+        const flowAssets = outfile
+          ? await this.createFlowAssets(workflowBundleCode, outfile)
+          : { declarations: '' };
+        const entrypointOptionsCode = createWorkflowEntrypointOptionsCode({
+          basePath: this.config.basePath,
+          routeModuleBodyStartedAt: 'workflowRouteModuleBodyStartedAt',
+          quickjsBaseline: flowAssets.quickjsBaseline,
+          loadAsset: flowAssets.loadAsset,
+        });
 
         const workflowFunctionCode = `// biome-ignore-all lint: generated file
 /* eslint-disable */
@@ -1765,8 +1930,8 @@ import { workflowEntrypoint } from 'workflow/runtime';
 
 const workflowRouteModuleBodyStartedAt = Date.now();
 const workflowCode = \`${workflowBundleCode.replace(/[\\`$]/g, '\\$&')}\`;
-
-${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntrypointOptionsCode})`)}`;
+${flowAssets.declarations ? `\n${flowAssets.declarations}\n` : ''}
+${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${entrypointOptionsCode})`)}`;
 
         // we skip the final bundling step for Next.js so it can bundle itself
         if (!bundleFinalOutput) {
@@ -1832,7 +1997,7 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
         );
       };
       const interimBundleText = interimBundle.outputFiles[0].text;
-      await bundleFinal(interimBundleText);
+      if (!interimOnly) await bundleFinal(interimBundleText);
 
       if (keepInterimBundleContext) {
         shouldDisposeInterimBundleCtx = false;
@@ -1948,6 +2113,7 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
       outfile: tempWorkflowOutfile,
       format,
       bundleFinalOutput: false,
+      interimOnly: true,
       tsconfigPath,
       discoveredEntries: effectiveDiscoveredEntries,
     });
@@ -1957,20 +2123,15 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
       throw new Error('createWorkflowsBundle did not return interimBundleText');
     }
 
-    // Clean up the wrapper file
-    try {
-      const { unlink } = await import('node:fs/promises');
-      await unlink(tempWorkflowOutfile);
-    } catch {
-      // Ignore cleanup errors
-    }
-
     // 3. Generate combined route file
     const stepsRelativePath = `./${basename(stepsOutfile).replace(/\\/g, '/')}`;
     const escapedVMCode = workflowVMCode.replace(/[\\`$]/g, '\\$&');
+    const flowAssets = await this.createFlowAssets(workflowVMCode, flowOutfile);
     const workflowEntrypointOptionsCode = createWorkflowEntrypointOptionsCode({
       basePath: this.config.basePath,
       routeModuleBodyStartedAt: 'workflowRouteModuleBodyStartedAt',
+      quickjsBaseline: flowAssets.quickjsBaseline,
+      loadAsset: flowAssets.loadAsset,
     });
 
     const combinedFunctionCode = `// biome-ignore-all lint: generated file
@@ -1984,7 +2145,7 @@ const workflowRouteModuleBodyStartedAt = Date.now();
 void __steps_registered;
 
 const workflowCode = \`${escapedVMCode}\`;
-
+${flowAssets.declarations ? `\n${flowAssets.declarations}\n` : ''}
 ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntrypointOptionsCode})`)}`;
 
     if (!bundleFinalOutput) {
@@ -2192,6 +2353,7 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
       bundle: true,
       format: 'esm',
       platform: 'node',
+      loader: ASSET_LOADERS,
       jsx: 'preserve',
       target: 'es2022',
       supported: NODE_ESBUILD_SUPPORTED,

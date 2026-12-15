@@ -298,25 +298,25 @@ describe('terminal-inert replay', () => {
       const [add] = await correlationIds(engine, STEP_BODY);
       const log = new Log();
       await addCompletes(log, add);
-      const [double] = (
-        await correlationIds(engine, STEP_BODY, log.events)
-      ).filter((id) => id !== add);
       // A wait the body never creates, after `add` closed. It is not under
       // `add`'s correlation id, so closing `add` must not cover it.
       log.add('wait_created', 'wait_01JZZZZZZZZZZZZZZZZZZZZZZZ', {
         resumeAt: new Date(T0 + 3_600_000),
       });
 
-      const outcome = await replay(engine, STEP_BODY, log.events);
+      const outcome = replay(engine, STEP_BODY, log.events);
+      const message = 'Replay could not consume event: eventType=wait_created';
       if (engine === 'node:vm') {
-        expect(outcome).toMatchObject({ type: 'failed' });
-        expect((outcome as { message: string }).message).toContain(
-          'Replay could not consume event: eventType=wait_created'
-        );
+        await expect(outcome).resolves.toMatchObject({
+          type: 'failed',
+          message: expect.stringContaining(message),
+        });
       } else {
-        // The QuickJS engine has no divergence detection and reads past an
-        // event nobody created. Pinned so a change on either side is seen.
-        expect(outcome).toEqual({ type: 'suspended', pending: [double] });
+        await expect(outcome).rejects.toMatchObject({
+          name: 'ReplayDivergenceError',
+          message: expect.stringContaining(message),
+          eventId: log.events.at(-1)?.eventId,
+        });
       }
     });
 

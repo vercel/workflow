@@ -24,6 +24,7 @@ import type {
   WorkflowRun,
   World,
 } from '@workflow/world';
+import { QuickJS } from 'quickjs-wasi';
 import {
   afterAll,
   afterEach,
@@ -137,7 +138,33 @@ afterEach(() => {
 });
 
 describe('spec 9 QuickJS in-process parked snapshot cache', () => {
+  it('skips the RAM-only capture when the raw heap exceeds the cache budget', async () => {
+    vi.stubEnv('WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES', '1024');
+    vi.stubEnv('WORKFLOW_QUICKJS_BASELINE_SNAPSHOT', '0');
+    const capture = vi.spyOn(QuickJS.prototype, 'snapshot');
+    const { world, runId, start } = await setupOrchestratorRun(
+      CHAT_HOOK_LOOP_WORKFLOW,
+      [6, 1, 'budget-token'],
+      {},
+      'quickjs'
+    );
+    await world.deliver(start);
+    expect(eventsOf(world, 'hook_created')).toHaveLength(1);
+    expect(capture).not.toHaveBeenCalled();
+    expect(getParkedQuickJSSnapshot(await getWorld(), runId)).toBeUndefined();
+    const event = await appendHook(world, runId, 'budget-token', 'ok');
+    await world.deliver(
+      world.enqueue(ORCHESTRATOR_QUEUE, {
+        runId,
+        wakeEventId: event.eventId,
+        requestedAt: new Date(),
+      })
+    );
+    expect(await runResult(world)).toEqual(['turn-0:ok']);
+  });
+
   it('resumes a below-threshold multi-turn hook loop from RAM with zero cursorless events.list calls and evicts on completion', async () => {
+    const heapWalk = vi.spyOn(QuickJS.prototype, 'getMemoryUsage');
     const { world, runId, start } = await setupOrchestratorRun(
       CHAT_HOOK_LOOP_WORKFLOW,
       [6, 3, 'chat-token'],
@@ -148,6 +175,7 @@ describe('spec 9 QuickJS in-process parked snapshot cache', () => {
 
     const activeWorld = await getWorld();
     expect(getParkedQuickJSSnapshot(activeWorld, runId)).toBeDefined();
+    expect(heapWalk).not.toHaveBeenCalled();
 
     for (const [idx, msg] of ['one', 'two', 'three'].entries()) {
       const hookEvent = await appendHook(world, runId, 'chat-token', msg);

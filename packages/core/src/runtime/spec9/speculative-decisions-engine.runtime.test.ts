@@ -181,8 +181,7 @@ async function replay(
   await workflowEntrypoint(source)(new Request('https://example.test'));
   await cold.deliver(cold.enqueue(ORCHESTRATOR_QUEUE, { runId }));
   await cold.runUntilIdle();
-  expect(eventsOf(cold, 'run_failed')).toEqual([]);
-  return runResult(cold);
+  return cold;
 }
 
 /**
@@ -200,7 +199,9 @@ it('makes no speculative decisions on a run that records no engine, so either en
   expect(await runResult(world)).toEqual(['late', 'late']);
 
   vi.stubEnv('WORKFLOW_VM', 'quickjs');
-  expect(await replay(world, runId)).toEqual(await runResult(world));
+  const cold = await replay(world, runId);
+  expect(eventsOf(cold, 'run_failed')).toEqual([]);
+  expect(await runResult(cold)).toEqual(await runResult(world));
 });
 
 /**
@@ -211,8 +212,8 @@ it('makes no speculative decisions on a run that records no engine, so either en
  *
  * The same log on QuickJS, which only a changed stamp reaches, reads a
  * later clock at the payload (its clock moves on the creation, node's does
- * not) and chooses the other step, while the log holds the first one's
- * outcome.
+ * not) and chooses the other step. It must reject the mismatched step
+ * instead of returning the first one's outcome as the second one's.
  */
 // @lat: [[testing#Testing#Speculative decisions#Run that records its engine]]
 it('replays a run that records its engine on that engine, whatever engine the process names', async () => {
@@ -221,13 +222,17 @@ it('replays a run that records its engine on that engine, whatever engine the pr
   expect(await runResult(world)).toEqual(['late', 'late']);
 
   vi.stubEnv('WORKFLOW_VM', 'quickjs');
-  expect(await replay(world, runId)).toEqual(await runResult(world));
+  const cold = await replay(world, runId);
+  expect(eventsOf(cold, 'run_failed')).toEqual([]);
+  expect(await runResult(cold)).toEqual(await runResult(world));
 
   const run = await world.asWorld().runs.get(runId);
-  expect(
-    await replay(world, runId, {
-      ...run.executionContext,
-      workflowVm: 'quickjs',
-    })
-  ).toEqual(['early', 'late']);
+  const changed = await replay(world, runId, {
+    ...run.executionContext,
+    workflowVm: 'quickjs',
+  });
+  const failed = eventsOf(changed, 'run_failed');
+  expect(failed).toHaveLength(1);
+  expect(dataOf(failed[0])?.errorCode).toBe('CORRUPTED_EVENT_LOG');
+  expect(eventsOf(changed, 'run_completed')).toHaveLength(0);
 });

@@ -8,10 +8,10 @@ import { globalSingleton } from '@workflow/utils';
  * platform compiles `.wasm` imports at deploy time instead, handing the program
  * ready `WebAssembly.Module`s. A host on such a runtime passes those modules
  * here before the first workflow invocation, and the QuickJS engine uses them
- * instead of compiling its embedded binaries.
+ * instead of reading and compiling the engine files.
  *
  * The modules must be compiled from the same `quickjs-wasi` release that this
- * version of `@workflow/core` embeds.
+ * version of `@workflow/core` depends on.
  */
 export interface PrecompiledQuickJSModules {
   /** The main QuickJS runtime (`quickjs.wasm`). */

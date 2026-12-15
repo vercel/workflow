@@ -29,8 +29,22 @@ const ASTRO_MANIFEST_FILE_NAME = '_manifest.json';
 
 export class LocalBuilder extends BaseBuilder {
   #pagesDir: string;
+  #prebuildFlowAssets: boolean;
 
-  constructor(options: Partial<AstroConfig> = {}) {
+  // Astro can register ordinary emitted files as public static assets.
+  protected override inlineFlowAssets = true;
+
+  /** Only for `astro build`; `astro dev` computes the assets in memory. */
+  protected override get prebuildsFlowAssets(): boolean {
+    return this.#prebuildFlowAssets && super.prebuildsFlowAssets;
+  }
+
+  constructor(
+    options: Partial<AstroConfig> & {
+      /** Prebuild the flow route's assets (production builds only). */
+      prebuildFlowAssets?: boolean;
+    } = {}
+  ) {
     const config = resolveAstroBuilderConfig(options);
     super({
       ...createBaseBuilderConfig({
@@ -48,6 +62,7 @@ export class LocalBuilder extends BaseBuilder {
       debugFilePrefix: '_', // Prefix with underscore so Astro ignores debug files
     });
     this.#pagesDir = config.pagesDir;
+    this.#prebuildFlowAssets = options.prebuildFlowAssets ?? true;
   }
 
   override async build(): Promise<void> {

@@ -1032,12 +1032,13 @@ export const StepDeliveryReason = SemanticConvention<string>(
 
 /**
  * What a background step's delivery read to decide: `none` (a plain first
- * delivery), `step_tail` (the step's latest event, which showed a retry not
- * yet due) or `full_log` (the run's whole log).
+ * delivery) or `full_log` (the run's whole log). Earlier versions also
+ * reported `step_tail`, for a delivery decided from the step's latest event
+ * alone.
  */
-export const StepDeliveryLogRead = SemanticConvention<
-  'none' | 'step_tail' | 'full_log'
->('step.delivery.log_read');
+export const StepDeliveryLogRead = SemanticConvention<'none' | 'full_log'>(
+  'step.delivery.log_read'
+);
 
 /** The delay a `redeliver` delivery asked the queue for, in seconds. */
 export const StepDeliveryTimeoutSeconds = SemanticConvention<number>(

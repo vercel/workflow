@@ -19,7 +19,9 @@
 import type { Span } from '@opentelemetry/api';
 import {
   EntityConflictError,
+  FatalError,
   MaxEventsExceededError,
+  ReplayDivergenceError,
   RunExpiredError,
   ThrottleError,
   TooEarlyError,
@@ -45,6 +47,7 @@ import {
   type SerializedData,
   SNAPSHOT_FORMAT_VERSION,
   type SnapshotMetadata,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT,
@@ -76,6 +79,7 @@ import {
   getMaxInlineSteps,
   getRunAheadWaitWindowEndMs,
   isOptimisticInlineStartExplicitlyDisabled,
+  isQuickJSBaselineSnapshotEnabled,
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
   MAX_IN_BAND_CREATION_BATCH_EVENTS,
@@ -91,7 +95,10 @@ import {
   REPLAY_RESOLVE_DATA,
 } from '../helpers.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import { worldRunsLockTicks } from '../lock-tick.js';
+import { isLockRefusal } from '../lock-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
+import { QuickJSAssetError } from '../quickjs-asset-error.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
   type EventCreator,
@@ -99,13 +106,13 @@ import {
   isFirstInvocation,
   latchOversizedSnapshotRun,
   listRunLogFrom,
+  liveHeapBytes,
   logReadGoesOn,
   noteSnapshotThresholdProgress,
   oversizedSnapshotRuns,
   runsBelowSnapshotThreshold,
   sliceSnapshotDelta,
   tick,
-  warnOnce,
 } from '../quickjs-delivery-shared.js';
 import { QuickJSLogView } from '../quickjs-log-view.js';
 import {
@@ -114,23 +121,34 @@ import {
 } from '../quickjs-pending-ops.js';
 import {
   BASELINE_BUNDLE_FILENAME,
+  getQuickJSBaselineDictionary,
   type PendingHook,
+  type PendingLock,
   type PendingOperation,
   type PendingRate,
   type PendingStep,
   type PendingWait,
+  type PrebuiltQuickJSBaseline,
   type QuickJSOpenHook,
+  registerPrebuiltQuickJSBaseline,
   startQuickJSWorkflow,
+  type WorkflowAssetLoader,
 } from '../quickjs-runtime.js';
 import {
   checkSnapshotMetadataBounds,
+  isSnapshotDictionaryCompressionAvailable,
   MAX_SNAPSHOT_PLAINTEXT_BYTES,
   openSnapshot,
   SnapshotRejectedError,
   sealSnapshot,
 } from '../quickjs-snapshot-codec.js';
+import {
+  warnDictionaryFailure,
+  warnOnce,
+} from '../quickjs-snapshot-warnings.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
+import type { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
 import {
   type ResumeTtrTracking,
   resumeTimingForMessage,
@@ -228,6 +246,7 @@ import type {
   PreloadedQuickJSSnapshot,
   ProbedQuickJSSnapshot,
 } from './snapshot-tail.js';
+import { type LostLockSlot, lockLostAtRetry } from './step-delivery.js';
 
 export { quickjsWasiVersion };
 
@@ -249,6 +268,7 @@ import {
 import { runStepSingleFlight } from './step-single-flight.js';
 import { creationBatchBytes } from './step-wait-creation.js';
 import {
+  lockTimerAtMs,
   nearDueTimerIdempotencyKey,
   rearmsCoalescableTimer,
   sendNearDueTimerOnce,
@@ -275,6 +295,12 @@ function creationBatchItemError(item: {
       ? new RunExpiredError(message)
       : new WorkflowWorldError(message, { status: item.status });
 }
+
+/**
+ * How long a lock claim the World answered with a conflict (another delivery
+ * settled the call) waits before this delivery asks again, at least.
+ */
+const LOCK_CONFLICT_RETRY_MS = 60_000;
 
 /** A QuickJS pending step as the shared step message's spec. */
 function stepMessageSpecOf(
@@ -445,6 +471,27 @@ async function queueStepMessage(params: {
 }
 
 /**
+ * Resolve the deployment's baseline heap dictionary for `openSnapshot` during
+ * `delivery.ts`'s early snapshot tail-load setup. Kept in this module so
+ * `delivery.ts` does not statically import QuickJS on `node:vm` deliveries.
+ */
+export async function resolveBaselineDictionary(
+  workflowCode: string,
+  workflowName: string,
+  quickjsBaseline?: PrebuiltQuickJSBaseline,
+  loadAsset?: WorkflowAssetLoader
+) {
+  registerPrebuiltQuickJSBaseline(quickjsBaseline, loadAsset);
+  if (!isQuickJSBaselineSnapshotEnabled()) return undefined;
+  const workflowCodeForVM = stripInlineSourceMap(workflowCode);
+  return getQuickJSBaselineDictionary(
+    workflowCodeForVM,
+    workflowName,
+    loadAsset
+  );
+}
+
+/**
  * Inline bodies still running when the delivery's run ended (a race's
  * loser), which settle after its terminal event is written. See
  * {@link runWorkflowWithQuickJS}.
@@ -457,16 +504,22 @@ export async function runWorkflowWithQuickJS(
   // A workflow that finishes while an inline body still runs does not wait
   // for that body before its terminal event, as on node:vm: the body settles
   // after it, before the delivery returns.
+  registerPrebuiltQuickJSBaseline(params.quickjsBaseline, params.loadAsset);
   const afterTerminal: InlineBodiesAfterTerminal = {};
+  // The delivery notes the lock handoffs of its writes (see
+  // `ownLockHandoffs`) by wrapping the writer's callback for its length.
+  const onLockHandoffs = params.writer?.onLockHandoffs;
   try {
     return await runQuickJSDelivery(params, afterTerminal);
   } finally {
+    if (params.writer) params.writer.onLockHandoffs = onLockHandoffs;
     await afterTerminal.drain;
   }
 }
 
 async function runQuickJSDelivery(
   params: {
+    replayRecoveryReporter?: ReplayRecoveryReporter;
     workflowCode: string;
     workflowName: string;
     workflowRun: WorkflowRun;
@@ -670,6 +723,14 @@ async function runQuickJSDelivery(
     runStartedReceivedAtMs?: number;
     /** Hook-triggered TTR tracking threaded from `delivery.ts`. */
     resumeTracking?: ResumeTtrTracking;
+    /**
+     * The deployment bundle's baseline heap, prebuilt by the workflow builder
+     * (see `workflowEntrypoint`'s `quickjsBaseline` option). Registered so
+     * this instance restores it instead of evaluating the bundle to build it.
+     */
+    quickjsBaseline?: PrebuiltQuickJSBaseline;
+    /** Reads the files shipped with the flow route (the baseline heap). */
+    loadAsset?: WorkflowAssetLoader;
   },
   afterTerminal: InlineBodiesAfterTerminal
 ): Promise<{ timeoutSeconds?: number } | void> {
@@ -743,8 +804,14 @@ async function runQuickJSDelivery(
     resumeAtMs: number,
     options: { nearDue?: boolean } = {}
   ): Promise<void> => {
+    // A waiting lock call with no retry time has no timer (see `timerOf`).
+    if (!Number.isFinite(resumeAtMs)) return;
     const nowMs = Date.now();
-    const attempt = nextWaitContinuationAttempt(correlationId);
+    // A lock call's timers are keyed by their point on its grid alone,
+    // which a timer delivery never picks again (`lockTimerAtMs`), so that
+    // every sender's timer is one message: no attempt, no near-due key.
+    const lock = correlationId.startsWith('lock_');
+    const attempt = lock ? 0 : nextWaitContinuationAttempt(correlationId);
     const timer = waitTimerMessage({
       correlationId,
       resumeAtMs,
@@ -769,12 +836,13 @@ async function runQuickJSDelivery(
         }
       );
     if (
-      options.nearDue ||
-      rearmsCoalescableTimer({
-        mayHoldCoalescedTimer: armsNearDueWaits,
-        intermediate: timer.waitContinuation.resumeAtMs !== undefined,
-        attempt,
-      })
+      !lock &&
+      (options.nearDue ||
+        rearmsCoalescableTimer({
+          mayHoldCoalescedTimer: armsNearDueWaits,
+          intermediate: timer.waitContinuation.resumeAtMs !== undefined,
+          attempt,
+        }))
     ) {
       const key = nearDueTimerIdempotencyKey({
         correlationId,
@@ -1053,6 +1121,7 @@ async function runQuickJSDelivery(
   if (
     !preloadedSnapshot &&
     !snapshotAlreadyProbed &&
+    !params.replayRecoveryReporter &&
     snapshotsStorage &&
     snapshotThreshold > 0 &&
     !turbo &&
@@ -1100,12 +1169,26 @@ async function runQuickJSDelivery(
             { workflowRunId: runId, message: outOfBounds }
           );
         } else {
+          // A snapshot compressed against the baseline heap needs that
+          // heap to decode. Every instance of the deployment derives the
+          // same one; openSnapshot rejects a digest that doesn't match, and
+          // asks for it only once the bytes decrypted. With baseline
+          // snapshots turned off there is no baseline to build, so such a
+          // snapshot is a miss.
           existingSnapshot = {
             data: await openSnapshot({
               runId,
               stored: loaded.data,
               metadata: loaded.metadata,
               encryptionKey,
+              getDictionary: async () =>
+                isQuickJSBaselineSnapshotEnabled()
+                  ? getQuickJSBaselineDictionary(
+                      workflowCodeForVM,
+                      workflowId,
+                      params.loadAsset
+                    )
+                  : undefined,
             }),
             metadata: loaded.metadata,
           };
@@ -1304,13 +1387,15 @@ async function runQuickJSDelivery(
     preSnapshotEvents.size > 0
       ? [...preSnapshotEvents.values(), ...events]
       : events;
-  // As `openWaits` does: a sleep's first `wait_created`, and a rate limit
-  // call's newest `rate_created` (a call reserved again follows it).
+  // As `openWaits` does: a sleep's first `wait_created`, a rate limit
+  // call's newest `rate_created` (a call reserved again follows it), and a
+  // lock call's `lock_created`.
   waitChainEvent = (correlationId) => {
     let rate: Event | undefined;
     for (const event of waitLogEvents()) {
       if (event.correlationId !== correlationId) continue;
       if (event.eventType === 'wait_created') return event;
+      if (event.eventType === 'lock_created') return event;
       if (event.eventType === 'rate_created') rate = event;
     }
     return rate;
@@ -1349,10 +1434,15 @@ async function runQuickJSDelivery(
       attempt: 1,
     },
   });
-  const writeEvent: EventCreator = (data, eventParams) =>
+  const write: EventCreator = (data, eventParams) =>
     params.writer
       ? params.writer.create(data, eventParams)
       : world.events.create(runId, data, eventParams);
+  const reporter = params.replayRecoveryReporter;
+  const writeEvent: EventCreator = reporter
+    ? (data, eventParams) =>
+        reporter.withEventCreate(eventParams, (p) => write(data, p))
+    : write;
   /**
    * Whether a write's own event is delivered to the VM off its response:
    * `wait_completed` (nothing in it for a VM to resolve), and the run's
@@ -1370,6 +1460,9 @@ async function runQuickJSDelivery(
     // A rate limit call's events carry nothing encrypted: what the World
     // committed for a `rate_created` or `rate_acquired` settles the call.
     eventType.startsWith('rate_') ||
+    // Likewise a lock call's: what the World committed for a `lock_created`
+    // or `lock_acquired` settles the call, and a `lock_released` its release.
+    eventType.startsWith('lock_') ||
     (params.writer !== undefined &&
       (eventType === 'run_started' ||
         eventType.startsWith('step_') ||
@@ -1571,6 +1664,43 @@ async function runQuickJSDelivery(
   const rateSlotKey = (correlationId: string, createdSlot: number) =>
     `${correlationId}@${createdSlot}`;
   /**
+   * Waiting `experimental_lock()` calls this delivery asked for their slot,
+   * and the retry time the World answered with: each is asked once per
+   * delivery, whatever its backstop (a handoff from another run arrives as a
+   * plain wake of this run), then not again before that time. A call whose
+   * `lock_created` this delivery wrote heard its retry time from the write.
+   */
+  const lockNotBeforeMs = new Map<string, number>();
+  /**
+   * Waiting lock calls one of this run's own writes handed a slot to
+   * (`EventResult.lockHandoffs`): asked for at once, in this delivery.
+   */
+  const ownLockHandoffs = new Set<string>();
+  if (params.writer) {
+    const delivered = params.writer.onLockHandoffs;
+    params.writer.onLockHandoffs = (handoffs) => {
+      for (const handoff of handoffs) {
+        if (handoff.runId === runId) ownLockHandoffs.add(handoff.correlationId);
+      }
+      // The delivery's own callback wakes the other runs.
+      delivered?.(handoffs);
+    };
+  }
+  /**
+   * Lock calls whose `lock_acquired` this delivery wrote: settled by what
+   * the log brings back.
+   */
+  const claimedLocks = new Set<string>();
+  /** A lock claim found its call settled elsewhere: list the log again. */
+  let lockReloadDue = false;
+  /** Whether this delivery asks for a waiting lock call's slot now. */
+  const lockDue = (correlationId: string): boolean => {
+    if (claimedLocks.has(correlationId)) return false;
+    if (ownLockHandoffs.has(correlationId)) return true;
+    const notBefore = lockNotBeforeMs.get(correlationId);
+    return notBefore === undefined || notBefore <= Date.now();
+  };
+  /**
    * A pending op's timer, or undefined: an open `sleep()` this invocation
    * has not completed, or a rate limit call waiting for the slot its
    * `rate_created` recorded (see `PendingRate.resumeAt`).
@@ -1579,7 +1709,7 @@ async function runQuickJSDelivery(
     op: PendingOperation
   ):
     | {
-        kind: 'wait' | 'rate';
+        kind: 'wait' | 'rate' | 'lock';
         correlationId: string;
         resumeAtMs: number;
         createdSlot?: number;
@@ -1609,6 +1739,27 @@ async function runQuickJSDelivery(
         createdSlot: rate.createdSlot,
       };
     }
+    if (op.type === 'lock') {
+      // A lock call waiting in its key's queue: its timer is its backstop,
+      // or the retry time the World last answered this delivery with; a
+      // slot this run's own write handed it is due now. A call the World
+      // answered without a retry time has none (`Infinity`): a handoff's
+      // wake, or the World's lock tick, wakes it, and no timer is armed.
+      const lock = op as PendingLock;
+      if (lock.createdSlot === undefined) return undefined;
+      if (claimedLocks.has(lock.correlationId)) return undefined;
+      return {
+        kind: 'lock',
+        correlationId: lock.correlationId,
+        resumeAtMs: ownLockHandoffs.has(lock.correlationId)
+          ? Date.now()
+          : (lockNotBeforeMs.get(lock.correlationId) ??
+            (lock.retryAt !== undefined
+              ? new Date(lock.retryAt).getTime()
+              : Number.POSITIVE_INFINITY)),
+        createdSlot: lock.createdSlot,
+      };
+    }
     return undefined;
   };
   /**
@@ -1617,7 +1768,10 @@ async function runQuickJSDelivery(
    * and waits the rest in this process (`waitTimerDelaySeconds`). Never 0:
    * an elapsed one still gets a continuation.
    */
-  const timerSeconds = (kind: 'wait' | 'rate', resumeAtMs: number): number =>
+  const timerSeconds = (
+    kind: 'wait' | 'rate' | 'lock',
+    resumeAtMs: number
+  ): number =>
     Math.max(
       1,
       waitTimerDelaySeconds({
@@ -1678,6 +1832,82 @@ async function runQuickJSDelivery(
         if (EntityConflictError.is(err)) return;
         throw err;
       }
+    }
+  };
+  /**
+   * Asks the World again for a waiting lock call's slot: `lock_acquired`
+   * naming its `lock_created`. The World commits `lock_acquired` once the
+   * call holds a slot (a handoff gave it one), `lock_failed` if it ended,
+   * or refuses with `TooEarlyError` while it still waits, carrying the next
+   * retry time: the call is not asked again in this delivery before it, and
+   * its timer is armed for it. What the World commits reaches the VM off
+   * the response. No in-process retry: a lock is handed over, not timed.
+   */
+  const acquireLockSlot = async (
+    correlationId: string,
+    createdSlot: number,
+    backstopMs: number,
+    /** The `lock_created`'s logged retry time: its timer grid's anchor. */
+    anchorMs: number
+  ): Promise<void> => {
+    ownLockHandoffs.delete(correlationId);
+    claimedLocks.add(correlationId);
+    try {
+      await createEvent({
+        eventType: 'lock_acquired',
+        specVersion: SPEC_VERSION_LOCKS,
+        correlationId,
+        eventData: {
+          createdSlot,
+          // The runtime arms the lock ticks this World names.
+          ...(worldRunsLockTicks(world) && { lockTicks: true }),
+        },
+      });
+    } catch (err) {
+      if (TooEarlyError.is(err)) {
+        claimedLocks.delete(correlationId);
+        if (err.retryAt === undefined && err.lockTick !== undefined) {
+          // Still waiting, with no retry time: the World's lock tick (armed
+          // from this answer by the writer) or a handoff's wake asks next.
+          // No timer, and not asked again in this delivery.
+          lockNotBeforeMs.set(correlationId, Number.POSITIVE_INFINITY);
+          return;
+        }
+        const retryAtMs =
+          err.retryAt?.getTime() ??
+          Date.now() + Math.max(1, err.retryAfter ?? 1) * 1000;
+        lockNotBeforeMs.set(correlationId, retryAtMs);
+        scheduledWaitContinuations.add(correlationId);
+        // On the call's own timer grid, so every delivery that asks arms
+        // the one timer the call already has (`lockTimerAtMs`).
+        const atMs = lockTimerAtMs({
+          anchorMs,
+          retryAtMs,
+          nowMs: Date.now(),
+        });
+        await queueWaitTimer(correlationId, timerSeconds('lock', atMs), atMs);
+        return;
+      }
+      claimedLocks.delete(correlationId);
+      if (EntityConflictError.is(err)) {
+        // Already claimed by another delivery, or settled: the log has it,
+        // so it is listed again. Not asked again soon, but its timer still
+        // goes out on exit, in case the log brings nothing.
+        lockNotBeforeMs.set(
+          correlationId,
+          Math.max(backstopMs, Date.now() + LOCK_CONFLICT_RETRY_MS)
+        );
+        lockReloadDue = true;
+        return;
+      }
+      if (isLockRefusal(err)) {
+        const fatal = new FatalError(
+          `experimental_lock() claim was refused by the World: ${err instanceof Error ? err.message : String(err)}`
+        );
+        fatal.cause = err;
+        throw fatal;
+      }
+      throw err;
     }
   };
 
@@ -1741,6 +1971,21 @@ async function runQuickJSDelivery(
       acquireRateSlot(wait.correlationId, createdSlot, wait.resumeAtMs)
     );
   }
+  // Waiting lock calls: each is asked for its slot once per delivery (a
+  // handoff from another run wakes this run with a plain message).
+  for (const wait of openWaits(events)) {
+    if (wait.kind !== 'lock' || !lockDue(wait.correlationId)) continue;
+    const createdSlot = eventIdToSlot(wait.event.eventId);
+    if (createdSlot === null) continue;
+    dueRateAcquires.push(
+      acquireLockSlot(
+        wait.correlationId,
+        createdSlot,
+        wait.resumeAtMs,
+        wait.resumeAtMs
+      )
+    );
+  }
   await Promise.all(dueRateAcquires);
   // The VM has not started, so whatever those writes handed back (each
   // wait_completed, plus anything another writer appended that they skipped
@@ -1791,6 +2036,8 @@ async function runQuickJSDelivery(
 
   try {
     session = await startQuickJSWorkflow({
+      requireEventClaims: true,
+      loadAsset: params.loadAsset,
       // Pass the STRIPPED bundle to the VM so the inline source map
       // doesn't end up in the QuickJS heap. The original (unstripped)
       // `workflowCode` is still kept in this host-side scope and is used
@@ -1807,7 +2054,12 @@ async function runQuickJSDelivery(
     });
     vmRestoreAndReplayMs = tick() - vmRestoreStart;
   } catch (err) {
-    if (!existingSnapshot) throw err;
+    if (
+      !existingSnapshot ||
+      QuickJSAssetError.is(err) ||
+      ReplayDivergenceError.is(err)
+    )
+      throw err;
     // Snapshot restore failed (corrupt bytes, incompatible quickjs-wasi
     // build across a redeploy without version-skew protection, ...).
     // Fall back to a fresh boot + full event replay — always correct,
@@ -1838,6 +2090,8 @@ async function runQuickJSDelivery(
     events = read.events;
     logView.resetForFullReplay(events, read.cursor, read.covered);
     session = await startQuickJSWorkflow({
+      requireEventClaims: true,
+      loadAsset: params.loadAsset,
       workflowCode: workflowCodeForVM,
       workflowId,
       workflowRun,
@@ -1849,6 +2103,7 @@ async function runQuickJSDelivery(
     });
   }
   let result = session.result;
+  params.replayRecoveryReporter?.activate();
   lastTurnReplayMs = Date.now() - initialReplayStartMs;
   if (
     resumeTracking &&
@@ -2010,6 +2265,28 @@ async function runQuickJSDelivery(
   const inlineCreatedStepIds = new Set<string>();
   // Steps for which THIS invocation already sent a queue message.
   const queuedStepIds = new Set<string>();
+  // Steps past the inline cap whose creation the World answered 409 while
+  // the log held no creation of them, so their message was not sent (see
+  // the overflow handoff in the loop). Kept until the step is queued or run
+  // by this invocation: the creation may reach the log view later (a write
+  // that landed and whose read lagged), where the step is no longer fresh
+  // and no pass would queue it.
+  const unsentConflictedSteps = new Map<string, PendingStep>();
+  // Where the log view ended when the oldest of those steps was refused. A
+  // later read for them starts here, not at the view's current end: the
+  // feed may since have carried the view past a creation that landed, with
+  // no pass run to send the step's message.
+  let conflictedSince: { cursor: string | null } | undefined;
+  /** The steps of {@link unsentConflictedSteps} still owed a decision. */
+  const openConflictedSteps = (): PendingStep[] => {
+    for (const cid of [...unsentConflictedSteps.keys()]) {
+      if (queuedStepIds.has(cid) || executedStepIds.has(cid)) {
+        unsentConflictedSteps.delete(cid);
+      }
+    }
+    if (unsentConflictedSteps.size === 0) conflictedSince = undefined;
+    return [...unsentConflictedSteps.values()];
+  };
   // Overflow steps currently being created and queued in the background
   // alongside running inline step bodies (`creationsInFlight`). Excluded from
   // subsequent turns' `freshSteps` so they are never double-dispatched.
@@ -2080,6 +2357,8 @@ async function runQuickJSDelivery(
         serdeRootPtr: number;
         clockMs: number;
         engineVersion: string;
+        /** Live QuickJS heap at capture (see `SnapshotMetadata.heapBytes`). */
+        heapBytes?: number;
       } & CapturedLogPosition)
     | undefined;
   let capturedForStorage = false;
@@ -3148,6 +3427,69 @@ async function runQuickJSDelivery(
     }
     await hydratePreSnapshotCorrelations(missing);
   };
+  /**
+   * The creations of `steps` (a `step_created`, or an inline step's
+   * creation-bearing `step_started`) as the log holds them now, by
+   * correlation id: from this invocation's view of the log, and for the steps
+   * it lacks, from ONE forward read of the log from `from` (the view's cursor
+   * by default), whatever the number of steps. A creation this invocation
+   * had not seen when it asked for the step sits above the view's cursor of
+   * that moment: one below it reached the workflow, which would not have
+   * asked for the step. A read made later passes that earlier cursor.
+   *
+   * The read costs what the pass's own listing costs (only the events past
+   * the cursor) and runs under the orchestrator's read deadline. It folds
+   * nothing into the view, so the events it lists still reach the workflow
+   * through the feed. A step absent from the result has no creation in the
+   * log. Rejects when the read fails.
+   */
+  const readStepCreations = async (
+    steps: readonly PendingStep[],
+    from: { cursor: string | null } = { cursor: logView.logCursor }
+  ): Promise<Map<string, Event>> => {
+    const wanted = new Set(steps.map((step) => step.correlationId));
+    const found = new Map<string, Event>();
+    const note = (event: Event): void => {
+      const cid = event.correlationId;
+      if (
+        cid &&
+        wanted.has(cid) &&
+        !found.has(cid) &&
+        stepCreationOf(event) !== undefined
+      ) {
+        found.set(cid, event);
+      }
+    };
+    for (const event of fullLog()) note(event);
+    let cursor: string | null = from.cursor;
+    const requested = new Set<string>();
+    let hasMore = found.size < wanted.size;
+    while (hasMore) {
+      const pageCursor = cursor ?? undefined;
+      if (pageCursor !== undefined) requested.add(pageCursor);
+      const response = await readWithDeadline(
+        (signal) =>
+          world.events.list({
+            runId,
+            pagination: { sortOrder: 'asc', cursor: pageCursor, limit: 1000 },
+            resolveData: 'none',
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            ...(signal ? { signal } : {}),
+          }),
+        {
+          timeoutMs: getOrchestratorReadTimeoutMs(),
+          label: 'Step creation read',
+          runId,
+          onTimeout: (error) => params.writer?.noteWorldError(error),
+        }
+      );
+      for (const event of response.data) note(event);
+      if (response.cursor != null) cursor = response.cursor;
+      hasMore =
+        found.size < wanted.size && logReadGoesOn(runId, response, requested);
+    }
+    return found;
+  };
   // The delivery's log as of its initial load: `events` (already in eventId
   // order, without duplicates), plus a complete preload's earlier events and
   // the hydrated pre-snapshot ones. `events` and the preload are not appended
@@ -3173,6 +3515,14 @@ async function runQuickJSDelivery(
       a.eventId < b.eventId ? -1 : a.eventId > b.eventId ? 1 : 0
     );
     return cachedFullLog;
+  };
+  const lostLockOf = (stepId: string): { lostLock?: LostLockSlot } => {
+    const lostLock = lockLostAtRetry({
+      events: fullLog(),
+      stepId,
+      nowMs: Date.now(),
+    });
+    return lostLock ? { lostLock } : {};
   };
   const logStepStates = (): Map<string, LogStepState> =>
     new Map(analyzeLogSteps(fullLog()).map((s) => [s.correlationId, s]));
@@ -3394,6 +3744,11 @@ async function runQuickJSDelivery(
           encryptionKey,
           runSpecVersion: workflowRun.specVersion,
           attempt: resume ? resume.starts + 1 : 1,
+          // A re-run under a lock slot whose lease passed is not run
+          // (`lockLostAtRetry`).
+          ...(resume && resume.starts > 0
+            ? lostLockOf(resume.correlationId)
+            : {}),
           ...(resume?.firstStartedAt
             ? { firstStartedAt: resume.firstStartedAt }
             : {}),
@@ -3546,7 +3901,7 @@ async function runQuickJSDelivery(
     let dueMs: number | undefined;
     for (const op of pendingOperations) {
       const timer = timerOf(op);
-      if (timer === undefined) continue;
+      if (timer === undefined || !Number.isFinite(timer.resumeAtMs)) continue;
       // A rate limit call's slot a moment later, so a World clock a few
       // milliseconds behind this one does not refuse it as too early.
       const at =
@@ -3632,7 +3987,8 @@ async function runQuickJSDelivery(
     }[] = [];
     for (const op of pendingOperations) {
       const timer = timerOf(op);
-      if (timer === undefined) continue;
+      // A waiting lock call with no retry time has no timer.
+      if (timer === undefined || !Number.isFinite(timer.resumeAtMs)) continue;
       timers.push({
         correlationId: timer.correlationId,
         resumeAtMs: timer.resumeAtMs,
@@ -3812,11 +4168,12 @@ async function runQuickJSDelivery(
         ]);
         clearTimeout(handle);
         stopWaitingForProgress();
-        const waitDue = pendingOperations.some(
-          (op) =>
-            op.type === 'wait' &&
-            !completedWaitIds2.has(op.correlationId) &&
-            new Date((op as PendingWait).resumeAt).getTime() <= Date.now()
+        const waitDue = pendingOperations.some((op) =>
+          op.type === 'lock'
+            ? timerOf(op) !== undefined && lockDue(op.correlationId)
+            : op.type === 'wait' &&
+              !completedWaitIds2.has(op.correlationId) &&
+              new Date((op as PendingWait).resumeAt).getTime() <= Date.now()
         );
         if (fedEventCount > fedBefore || waitDue) {
           wfdiag('linger', {
@@ -3942,6 +4299,35 @@ async function runQuickJSDelivery(
         )
       ) {
         turboOptimistic = false;
+      }
+
+      // A conflicted step whose creation has reached the workflow since
+      // (see `unsentConflictedSteps`): the feed brought it, so its pending
+      // op now reads as created. Its message goes out now, before the pass
+      // classifies it, so that it is not left with a creation and no
+      // message. The step's invocation reads the creation from the log.
+      const conflictedOpen = openConflictedSteps();
+      if (conflictedOpen.length > 0) {
+        const createdNow = new Set(
+          pendingOperations.flatMap((op) =>
+            op.type === 'step' && op.hasCreatedEvent ? [op.correlationId] : []
+          )
+        );
+        await Promise.all(
+          conflictedOpen.map(async (step) => {
+            if (!createdNow.has(step.correlationId)) return;
+            queuedStepIds.add(step.correlationId);
+            await queueStepMessage({
+              world,
+              workflowRun,
+              step,
+              namespace,
+              nextTraceCarrier,
+              onSent: params.onStepMessageSent,
+              wfdiag,
+            });
+          })
+        );
       }
 
       // Select this turn's inline candidates BEFORE dispatch: fresh steps
@@ -4199,6 +4585,99 @@ async function runQuickJSDelivery(
             (op) => !(op.type === 'step' && overflowCids.has(op.correlationId))
           )
         : opsToDispatch;
+      // Settles the overflow steps whose creation the World answered 409. A
+      // 409 does not say the step exists (the World also answers it for a
+      // creation it did not write), so such a step's message goes out only
+      // once its creation is read from the log. A message with no creation
+      // behind it fails in the step's invocation and is redelivered until a
+      // later pass creates the step. One read settles all of them. A read
+      // that fails settles none: they are remembered as uncreated, and the
+      // exit reads again before the delivery hands the run on.
+      // Where the view ends as this pass asks for its steps: a background
+      // creation settles after the feed may have moved the view on.
+      const viewEnd = { cursor: logView.logCursor };
+      const settleConflictedSteps = async (
+        conflictedSteps: readonly PendingStep[]
+      ): Promise<void> => {
+        if (conflictedSteps.length === 0) return;
+        const creations = await readStepCreations(
+          conflictedSteps,
+          viewEnd
+        ).catch((error: unknown) => {
+          params.writer?.noteWorldError(error);
+          runtimeLogger.warn(
+            'QuickJS runtime: could not read the creations of steps the World refused',
+            {
+              workflowRunId: runId,
+              count: conflictedSteps.length,
+              error: error instanceof Error ? error.message : String(error),
+            }
+          );
+          return new Map<string, Event>();
+        });
+        const uncreated: PendingStep[] = [];
+        await Promise.all(
+          conflictedSteps.map(async (step) => {
+            const creation = creations.get(step.correlationId);
+            if (creation === undefined) {
+              uncreated.push(step);
+              return;
+            }
+            await sendOverflowStep(
+              step,
+              creation.eventId,
+              new Date(creation.createdAt),
+              undefined
+            );
+          })
+        );
+        if (uncreated.length === 0) return;
+        // Not created and not queued: the step is fresh again, so this
+        // invocation's next pass creates it, and when no event brings one,
+        // the requeue at the exit brings a delivery that does. Remembered
+        // until then (`unsentConflictedSteps`), in case its creation turns
+        // up in the log after all.
+        conflictedSince ??= viewEnd;
+        for (const step of uncreated) {
+          unsentConflictedSteps.set(step.correlationId, step);
+          backgroundDispatchingCids.delete(step.correlationId);
+        }
+        runtimeLogger.warn(
+          'QuickJS runtime: step creation refused and not in the log; its message was not sent',
+          {
+            workflowRunId: runId,
+            correlationIds: uncreated
+              .slice(0, 10)
+              .map((step) => step.correlationId),
+            count: uncreated.length,
+          }
+        );
+        pendingRequeueSignal = true;
+      };
+      // Sends the messages of the overflow steps a dispatch created outside
+      // a creation batch, and settles the ones it reports as conflicted.
+      const sendDispatchedOverflowSteps = async (
+        outcome: Awaited<ReturnType<typeof dispatchPendingOps>>
+      ): Promise<void> => {
+        const conflictedSteps: PendingStep[] = [];
+        await Promise.all(
+          overflowSteps.map(async (step) => {
+            const cid = step.correlationId;
+            if (outcome.reportedStepCids.has(cid)) return;
+            if (outcome.conflictedStepCids.has(cid)) {
+              conflictedSteps.push(step);
+              return;
+            }
+            await sendOverflowStep(
+              step,
+              outcome.createdStepEventIds.get(cid),
+              outcome.createdStepCreatedAts.get(cid),
+              outcome.createdStepInputs.get(cid)
+            );
+          })
+        );
+        await settleConflictedSteps(conflictedSteps);
+      };
 
       const dispatchOverflowNow = async (): Promise<void> => {
         const overflowDispatched = await dispatchPendingOps({
@@ -4227,24 +4706,7 @@ async function runQuickJSDelivery(
           ...(creationBatches ? { creationBatches } : {}),
           wfdiag,
         });
-        await Promise.all(
-          overflowSteps.flatMap((step) =>
-            overflowDispatched.reportedStepCids.has(step.correlationId)
-              ? []
-              : [
-                  sendOverflowStep(
-                    step,
-                    overflowDispatched.createdStepEventIds.get(
-                      step.correlationId
-                    ),
-                    overflowDispatched.createdStepCreatedAts.get(
-                      step.correlationId
-                    ),
-                    overflowDispatched.createdStepInputs.get(step.correlationId)
-                  ),
-                ]
-          )
-        );
+        await sendDispatchedOverflowSteps(overflowDispatched);
       };
       const dispatched = await dispatchPendingOps({
         eventSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -4286,6 +4748,12 @@ async function runQuickJSDelivery(
       ) {
         pendingRequeueSignal = true;
       }
+      // A lock call that has to wait just heard where it stands from its
+      // own `lock_created`, so it is not asked again before its retry time
+      // (unless a release of this run hands it a slot first).
+      for (const [cid, retryAtMs] of dispatched.waitingLockRetryAtMs) {
+        if (!lockNotBeforeMs.has(cid)) lockNotBeforeMs.set(cid, retryAtMs);
+      }
       // A finalized unserializable step has terminal events durably
       // written but no execution message anywhere: if the feed below
       // doesn't surface them (eventually-consistent listing) and the loop
@@ -4301,22 +4769,9 @@ async function runQuickJSDelivery(
       }
 
       // The overflow steps no creation batch sent: every one written as a
-      // single write, and any whose creation already existed.
+      // single write, and any whose creation the World answered 409.
       if (!deferOverflowSteps) {
-        await Promise.all(
-          overflowSteps.flatMap((step) =>
-            dispatched.reportedStepCids.has(step.correlationId)
-              ? []
-              : [
-                  sendOverflowStep(
-                    step,
-                    dispatched.createdStepEventIds.get(step.correlationId),
-                    dispatched.createdStepCreatedAts.get(step.correlationId),
-                    dispatched.createdStepInputs.get(step.correlationId)
-                  ),
-                ]
-          )
-        );
+        await sendDispatchedOverflowSteps(dispatched);
       }
 
       // Complete elapsed waits so their wait_completed events are picked
@@ -4380,6 +4835,30 @@ async function runQuickJSDelivery(
           )
         );
       }
+      // Waiting lock calls this delivery has not asked for their slot yet,
+      // whose retry time came, or that this run's own write handed a slot.
+      for (const op of pendingOperations) {
+        const timer = timerOf(op);
+        if (
+          timer?.kind !== 'lock' ||
+          timer.createdSlot === undefined ||
+          !lockDue(timer.correlationId)
+        ) {
+          continue;
+        }
+        dueRateAcquires.push(
+          acquireLockSlot(
+            timer.correlationId,
+            timer.createdSlot,
+            timer.resumeAtMs,
+            // No anchor without a logged retry time (`lockTimerAtMs` then
+            // uses the answered one as it is).
+            (op as PendingLock).retryAt !== undefined
+              ? new Date((op as PendingLock).retryAt!).getTime()
+              : Number.NaN
+          )
+        );
+      }
       await Promise.all(dueRateAcquires);
 
       // 2. Cheap progress first: feed newly recorded events into the live
@@ -4397,10 +4876,12 @@ async function runQuickJSDelivery(
         // knows of (see `QuickJSLogView.behind`): a turn that wrote nothing,
         // or whose writes came back on their responses, has nothing to read.
         const queued = takeQueuedEvents();
+        const reloadForLock = queued.length === 0 && lockReloadDue;
+        lockReloadDue = false;
         const newEvents =
           queued.length > 0
             ? queued
-            : logView.behind
+            : logView.behind || reloadForLock
               ? await fetchUnseenEvents()
               : [];
         if (newEvents.length > 0) {
@@ -4793,6 +5274,15 @@ async function runQuickJSDelivery(
           inlineCreations.map(({ step, input }) => [step.correlationId, input])
         );
 
+        // A background member the World answered 409 gets its message only
+        // once its creation is read from the log (`settleConflictedSteps`).
+        const settleBatchConflictedSteps = (
+          conflicted: readonly PendingStep[]
+        ): void => {
+          if (conflicted.length === 0) return;
+          trackCreationInFlight(settleConflictedSteps(conflicted));
+        };
+
         if (canStartOptimistically && chunks.length === 1) {
           const chunk = chunks[0];
           const postSentAtMs = Date.now();
@@ -4809,6 +5299,7 @@ async function runQuickJSDelivery(
                 stepCreatedAt: Date;
                 stepInput?: Uint8Array;
               }[] = [];
+              const bgConflicted: PendingStep[] = [];
               let batchFailure: Error | undefined;
               chunk.items.forEach((member, index) => {
                 const item = written.results[index];
@@ -4841,11 +5332,14 @@ async function runQuickJSDelivery(
                       ? { stepInput: member.input }
                       : {}),
                   });
-                } else if (item && item.status !== 409 && !batchFailure) {
+                } else if (item?.status === 409) {
+                  bgConflicted.push(member.step);
+                } else if (item && !batchFailure) {
                   batchFailure = creationBatchItemError(item);
                 }
               });
               sendBatchBackgroundSteps(bgToSend);
+              settleBatchConflictedSteps(bgConflicted);
               if (batchFailure) throw batchFailure;
               return out;
             }
@@ -4903,6 +5397,7 @@ async function runQuickJSDelivery(
                   stepCreatedAt: Date;
                   stepInput?: Uint8Array;
                 }[] = [];
+                const bgConflicted: PendingStep[] = [];
                 let chunkFailure: Error | undefined;
                 chunk.items.forEach((member, index) => {
                   const item = written.results[index];
@@ -4939,11 +5434,14 @@ async function runQuickJSDelivery(
                         ? { stepInput: member.input }
                         : {}),
                     });
-                  } else if (item && item.status !== 409 && !chunkFailure) {
+                  } else if (item?.status === 409) {
+                    bgConflicted.push(member.step);
+                  } else if (item && !chunkFailure) {
                     chunkFailure = creationBatchItemError(item);
                   }
                 });
                 sendBatchBackgroundSteps(bgToSend);
+                settleBatchConflictedSteps(bgConflicted);
                 if (chunkFailure) throw chunkFailure;
                 if (inlineRemaining === 0 && !firstSettled) {
                   firstSettled = true;
@@ -5074,13 +5572,19 @@ async function runQuickJSDelivery(
       logView.speculativeCount === 0 &&
       // Once oversized, always oversized (linear memory never shrinks):
       // skip BEFORE the capture, which costs two full heap copies.
-      !oversizedSnapshotRuns.has(runId)
+      !oversizedSnapshotRuns.has(runId) &&
+      // A RAM-only capture must also fit its header. Never latch a cache
+      // miss as oversized for storage, which has a separate, larger limit.
+      (shouldSaveToStorage ||
+        session.linearMemoryBytes < getParkedQuickJSCacheMaxEntryBytes())
     ) {
       try {
         capturedSnapshot = {
           ...session.snapshot(),
           eventsCursor: positionCursor,
           eventsThroughCursor: positionCount,
+          // Walking the heap only serves storage telemetry.
+          heapBytes: shouldSaveToStorage ? liveHeapBytes(session) : undefined,
           slotTracked: logView.tracking,
           neverMarked: neverAllowsSpeculativeDecisions(
             workflowRun.executionContext as Record<string, unknown> | undefined
@@ -5149,6 +5653,9 @@ async function runQuickJSDelivery(
     clockMs: snapshot.clockMs,
     engineVersion: snapshot.engineVersion,
     formatVersion: SNAPSHOT_FORMAT_VERSION,
+    ...(snapshot.heapBytes !== undefined
+      ? { heapBytes: snapshot.heapBytes }
+      : {}),
   });
 
   // Park in process memory synchronously whenever the captured cursor already
@@ -5236,11 +5743,29 @@ async function runQuickJSDelivery(
             retryExhaustionScan: parkedRetryExhaustionScan,
           });
         }
+        // Compress against the deployment's baseline heap when there is
+        // one: a run's heap mostly repeats it, so only the run's own state
+        // is stored. Respects WORKFLOW_QUICKJS_BASELINE_SNAPSHOT=0 (no
+        // baseline is prepared for this purpose alone).
+        const dictionary =
+          isQuickJSBaselineSnapshotEnabled() &&
+          isSnapshotDictionaryCompressionAvailable()
+            ? await getQuickJSBaselineDictionary(
+                workflowCodeForVM,
+                workflowId,
+                params.loadAsset
+              ).catch(warnDictionaryFailure)
+            : undefined;
+        if (dictionary) metadata.baselineDigest = dictionary.digest;
+        // Informational (not sealed): lets the World report the heap size
+        // the size ceiling applies to.
+        metadata.plaintextBytes = snapshot.data.byteLength;
         const toStore = await sealSnapshot({
           runId,
           heap: snapshot.data,
           metadata,
           encryptionKey,
+          dictionary,
         });
         await snapshotsStorage.save(runId, toStore, metadata);
         // A concurrent invocation may have finished the run while this
@@ -5474,6 +5999,59 @@ async function runQuickJSDelivery(
       return;
     }
 
+    // A step whose creation the World answered 409 has no message from this
+    // invocation. Before any of the exits below hands the run on, read the
+    // creations once more, from where the view ended when the first of them
+    // was refused (the feed may have passed a creation since, with no pass
+    // after it): a step that exists gets its message now, since
+    // the first delivery of a fresh message never sends one for a step
+    // already created, and one that still has none is created by the next
+    // delivery, which every exit below (or the requeue after them) brings.
+    let conflictedStillUncreated = false;
+    const conflictedAtExit = openConflictedSteps();
+    if (conflictedAtExit.length > 0) {
+      let creations: Map<string, Event>;
+      try {
+        creations = await readStepCreations(conflictedAtExit, conflictedSince);
+      } catch (error) {
+        // Unknown whether the steps exist. A handoff continuation is not its
+        // message's first delivery, so it re-sends every step that has a
+        // creation and no start (`stepsToReenqueue`) and creates the rest.
+        // A fresh message's first delivery would do neither for a step that
+        // exists, so without a handoff the delivery fails here and its
+        // redelivery does.
+        if (
+          !params.continueInNextDelivery ||
+          throttledReplaySeconds !== undefined
+        ) {
+          throw error;
+        }
+        params.writer?.noteWorldError(error);
+        creations = new Map();
+      }
+      await Promise.all(
+        conflictedAtExit.map(async (step) => {
+          const creation = creations.get(step.correlationId);
+          if (creation === undefined) {
+            conflictedStillUncreated = true;
+            return;
+          }
+          queuedStepIds.add(step.correlationId);
+          await queueStepMessage({
+            world,
+            workflowRun,
+            step,
+            namespace,
+            nextTraceCarrier,
+            onSent: params.onStepMessageSent,
+            stepCreatedEventId: creation.eventId,
+            stepCreatedAt: new Date(creation.createdAt),
+            wfdiag,
+          });
+        })
+      );
+    }
+
     if (throttledReplaySeconds !== undefined) {
       // A throttled lazy inline claim: replay after the backoff (a
       // fresh message, for the reasons given below) so the step
@@ -5556,6 +6134,9 @@ async function runQuickJSDelivery(
       seconds: number;
     }[] = [];
     let hasElapsedWait = false;
+    // Whether the run waits on a lock call: no delivery of such a run is a
+    // no-op (see `waitsOnLock` in consumed-position.ts).
+    let waitsOnLock = false;
     for (const op of pendingOperations) {
       if (op.type === 'rate') {
         // A rate limit call waiting for its slot: an elapsed one is
@@ -5569,6 +6150,24 @@ async function runQuickJSDelivery(
             correlationId: timer.correlationId,
             resumeAtMs: timer.resumeAtMs,
             seconds: timerSeconds('rate', timer.resumeAtMs),
+          });
+        }
+        continue;
+      }
+      if (op.type === 'lock') {
+        // A lock call waiting for a slot: one this delivery still owes a
+        // claim (a handoff its own write made, or its retry time came) is
+        // asked for by the next invocation's pass over the log.
+        const timer = timerOf(op);
+        if (timer === undefined) continue;
+        waitsOnLock = true;
+        if (lockDue(timer.correlationId)) {
+          hasElapsedWait = true;
+        } else {
+          exitSweep.push({
+            correlationId: timer.correlationId,
+            resumeAtMs: timer.resumeAtMs,
+            seconds: timerSeconds('lock', timer.resumeAtMs),
           });
         }
         continue;
@@ -5590,6 +6189,13 @@ async function runQuickJSDelivery(
 
     if (hasElapsedWait) {
       wfdiag('exit_suspended', { action: 'wait_elapsed_requeue' });
+      await requeueImmediately();
+      return;
+    }
+
+    if (conflictedStillUncreated) {
+      // A fresh delivery creates the steps the World never wrote.
+      wfdiag('exit_suspended', { action: 'conflicted_step_requeue' });
       await requeueImmediately();
       return;
     }
@@ -5640,6 +6246,8 @@ async function runQuickJSDelivery(
       }
       let nextTimerAtMs: number | undefined;
       for (const wait of exitSweep) {
+        // A waiting lock call with no retry time has no timer (`Infinity`).
+        if (!Number.isFinite(wait.resumeAtMs)) continue;
         if (nextTimerAtMs === undefined || wait.resumeAtMs < nextTimerAtMs) {
           nextTimerAtMs = wait.resumeAtMs;
         }
@@ -5647,6 +6255,7 @@ async function runQuickJSDelivery(
       recordConsumedPosition(world, runId, {
         slot,
         ...(nextTimerAtMs !== undefined ? { nextTimerAtMs } : {}),
+        ...(waitsOnLock && { waitsOnLock: true as const }),
       });
     };
 

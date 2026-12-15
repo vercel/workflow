@@ -4,6 +4,10 @@ import {
   EncryptionKeyLookupError,
   FatalError,
   HookConflictError,
+  LockConcurrencyTooHighError,
+  LockFailedError,
+  LockLostError,
+  LockWaitlistFullError,
   RateLimitMaxWaitError,
   RetryableError,
   RUN_ERROR_CODES,
@@ -4930,6 +4934,57 @@ describe('Workflow error serialization', () => {
     expect(hydrated.stage).toBe('admission');
     expect(hydrated.message).toBe(error.message);
     expect((hydrated.cause as Error).message).toBe('gateway timed out');
+  });
+
+  it('should round-trip the lock errors preserving their fields', async () => {
+    const full = (await roundTrip(
+      new LockWaitlistFullError('stripe:acct')
+    )) as LockWaitlistFullError;
+    expect(full).toBeInstanceOf(LockWaitlistFullError);
+    expect(full).toMatchObject({
+      name: 'LockWaitlistFullError',
+      key: 'stripe:acct',
+    });
+    const leaseExpiresAt = new Date('2026-12-11T10:00:00.000Z');
+    const original = new LockLostError('stripe:acct', 42, leaseExpiresAt);
+    const lost = (await roundTrip(original)) as LockLostError;
+    expect(lost).toBeInstanceOf(LockLostError);
+    expect(lost).toMatchObject({
+      name: 'LockLostError',
+      key: 'stripe:acct',
+      fencingToken: 42,
+      reason: 'lease_expired',
+      message: original.message,
+    });
+    expect(lost.leaseExpiresAt).toBeInstanceOf(Date);
+    expect(+lost.leaseExpiresAt).toBe(+leaseExpiresAt);
+    expect(LockLostError.is(lost)).toBe(true);
+    const high = (await roundTrip(
+      new LockConcurrencyTooHighError('stripe:acct', 300, 256)
+    )) as LockConcurrencyTooHighError;
+    expect(high).toBeInstanceOf(LockConcurrencyTooHighError);
+    expect(high).toMatchObject({
+      name: 'LockConcurrencyTooHighError',
+      key: 'stripe:acct',
+      concurrency: 300,
+      maxConcurrency: 256,
+    });
+    expect(LockConcurrencyTooHighError.is(high)).toBe(true);
+    const highNoMost = (await roundTrip(
+      new LockConcurrencyTooHighError('stripe:acct', 300)
+    )) as LockConcurrencyTooHighError;
+    expect(highNoMost.concurrency).toBe(300);
+    expect(highNoMost.maxConcurrency).toBeUndefined();
+    const failed = (await roundTrip(
+      new LockFailedError('stripe:acct', 'some_future_reason')
+    )) as LockFailedError;
+    expect(failed).toBeInstanceOf(LockFailedError);
+    expect(failed).toMatchObject({
+      name: 'LockFailedError',
+      key: 'stripe:acct',
+      reason: 'some_future_reason',
+    });
+    expect(LockFailedError.is(failed)).toBe(true);
   });
 
   it('should round-trip RateLimitMaxWaitError preserving the key and slot', async () => {

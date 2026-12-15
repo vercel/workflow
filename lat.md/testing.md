@@ -6,6 +6,8 @@ Core package tests and end-to-end suites validate workflows through workbench ap
 
 Core package and end-to-end test commands cover local and deployed workbench applications.
 
+The [[packages/core/src/runtime/quickjs-snapshot-lifecycle.test.ts#invoke|QuickJS snapshot lifecycle harness]] awaits the promises passed to [[packages/core/src/runtime/wait-until.ts#safeWaitUntil]] before checking saves and deletes. The response can finish before compression or storage, so a timer cannot establish that those writes are complete.
+
 ```bash
 # Test core functionality
 cd packages/core && pnpm test
@@ -138,7 +140,7 @@ The run makes no speculative decisions: no event carries a mark, and the replay 
 
 The same workflow on a run that records the node engine: a step's creation is written ahead with a mark below the racing payload, and a replay stays on node when `WORKFLOW_VM` names QuickJS.
 
-The test also replays the log with the stamp changed to QuickJS, which no run reaches: the workflow picks the other step and consumes the first one's recorded outcome. That is the difference the recorded engine guards against ([[packages/core/src/runtime/vm-mode.ts#useQuickJSVm]]).
+The test also replays the log with the stamp changed to QuickJS, which no run reaches. The workflow picks the other step and [[packages/core/src/runtime/quickjs-runtime.ts#checkReplayClaim]] rejects the mismatched name instead of consuming the recorded outcome. The engine stamp prevents this switch ([[packages/core/src/runtime/vm-mode.ts#useQuickJSVm]]).
 
 ### Start of a body that ran ahead
 
@@ -223,4 +225,4 @@ Two pull request labels run an axis on every app instead of a subset, for a chan
 - `e2e-quickjs-all-apps`: every leg of the local lanes and of E2E Vercel Prod also runs the whole suite on QuickJS.
 - `e2e-postgres-all-apps`: E2E Local Postgres runs every app and both Next.js canary legs.
 
-With both, each local lane is the full cross-product of app and engine. The `ci-scope` job in [[.github/workflows/tests.yml]] reads the labels from the API rather than from the event payload, so a label added after the push takes effect on "Re-run all jobs" as well as on the next push. It passes them to the matrix scripts as `E2E_ALL_APPS_QUICKJS` and `E2E_ALL_APPS_POSTGRES`; see [[scripts/create-test-matrix.mjs#buildMatrices]] and [[.github/scripts/vercel-e2e-matrix.js#buildMatrices]].
+With both, each local lane is the full cross-product of app and engine. The `ci-scope` job in [[.github/workflows/tests.yml]] reads the labels from the API rather than from the event payload, so a label added after the push takes effect on "Re-run all jobs" as well as on the next push. It passes them to the matrix scripts as `E2E_ALL_APPS_QUICKJS` and `E2E_ALL_APPS_POSTGRES`; see `buildMatrices` in [[scripts/create-test-matrix.mjs]] and [[.github/scripts/vercel-e2e-matrix.js#buildMatrices]].

@@ -29,9 +29,17 @@ Workflows consist of two types of functions:
 
 The framework uses compiler transformations to split workflow files into separate bundles for client, workflow, and step execution contexts.
 
-New runs default to spec 10 (a single orchestrator per run behind the World's in-band fence, plus `experimental_rateLimit()`) on Worlds that declare both the fence and rate limits (Vercel, Local, Postgres), to spec 9 on Worlds that declare only the fence, and to spec 8 on Worlds without it; `WORKFLOW_SPEC_VERSION=8` opts out. Spec 10 is capability-only on top of spec 9, so it runs on the spec 9 runtime. The spec 9 runtime lives in [[packages/core/src/runtime/spec9/|`packages/core/src/runtime/spec9/`]], and the spec 8 one in [[packages/core/src/runtime/spec8/|`packages/core/src/runtime/spec8/`]].
+New runs default to spec 11 (a single orchestrator per run behind the World's in-band fence, plus `experimental_rateLimit()` and `experimental_lock()`) on Worlds that declare the fence, rate limits and locks (Vercel, Local, Postgres), to spec 10 on Worlds that declare the fence and rate limits only, to spec 9 on Worlds that declare only the fence, and to spec 8 on Worlds without it; `WORKFLOW_SPEC_VERSION=8` opts out. Specs 10 and 11 are capability-only on top of spec 9, so they run on the spec 9 runtime. [[packages/world/src/spec-version.ts#mintedSpecVersion]] decides the version.
+
+Concurrency locks ([[packages/core/src/lock.ts#experimental_lock]]) admit at most `concurrency` calls per key across every run of the project, queue the rest first come first served, and hand freed slots on. The World keeps each key's holders and queue and decides every lock event; [[packages/world/src/locks.ts|`packages/world/src/locks.ts`]] holds the decisions the Local and Postgres Worlds share, and it releases a run's lock calls when the run ends. The SDK sets no maximum `concurrency`: a World with one refuses a call above it with a `lock_failed` of reason `concurrency_too_high`, and the runtime maps each `lock_failed` reason to its error ([[packages/core/src/workflow/lock.ts#lockFailedError]]): `waitlist_full` and `concurrency_too_high` to their own errors, and every other reason (the call never held a slot) to `LockFailedError`. `LockLostError` is never from a World event: the runtime throws it under the lease rule, which is the SDK's on every World. Once the lease of a slot the run still holds has passed on the workflow's deterministic clock, a step already running may finish, but a new step, sleep, hook, rate limit or lock call throws it at its call site without writing anything ([[packages/core/src/workflow/lock-lease.ts#lockLeaseLost]]), and a step's retry that would start after the lease is failed with it instead of run ([[packages/core/src/runtime/spec9/step-delivery.ts#lockLostAtRetry]]); releasing stays allowed. The World returns each slot it hands on, and the writing runtime wakes that run ([[packages/core/src/runtime/lock-wake.ts#publishLockHandoffWakes]]). On a World that declares `lockTicks` (world-vercel), a lock answer may also name a lock tick, which the run sends to its deployment's reserved lock tick queue inside the workflow topics before its delivery acknowledges, failing the delivery if the send fails ([[packages/core/src/runtime/lock-tick.ts#armLockTick]]); the flow route runs it ([[packages/core/src/runtime/lock-tick.ts#handleLockTick]]), waking the runs the World owes a slot and re-arming itself. Ticks and handoff wakes go to the queue namespace of the flow route that sends them, the one its `workflowEntrypoint()` options name at build time, so a process missing `WORKFLOW_QUEUE_NAMESPACE` at runtime still sends them to topics its trigger consumes. A waiting call the World answers without a `retryAt` then has no timer of its own. The spec 9 README's "Concurrency locks (spec 11)" section describes the runtime side. The spec 9 runtime lives in [[packages/core/src/runtime/spec9/|`packages/core/src/runtime/spec9/`]], and the spec 8 one in [[packages/core/src/runtime/spec8/|`packages/core/src/runtime/spec8/`]].
 
 Design notes live as markdown next to the code they describe, not in the docs site, which never links to source files: [[packages/core/src/runtime/spec9/README.md|`packages/core/src/runtime/spec9/README.md`]] (the spec 9 reference), `packages/core/src/runtime/spec8/*.md` (turbo mode, lazy inline step start, inline step message ownership, batched event writes), `packages/core/src/runtime/*.md` (eager processing, resilient start, durable and resilient hook resume) and [[packages/core/src/attributes-mvp.md|`packages/core/src/attributes-mvp.md`]]. Read the relevant note before changing that behaviour, and update it in the same change.
+
+## QuickJS replay divergence
+
+[[packages/core/src/runtime/quickjs-runtime.ts#checkReplayClaim]] validates event identity before pending operations are released. [[packages/core/src/runtime/quickjs-runtime.ts#endTerminalInertBatch]] checks unresolved claims after the VM drains a complete batch. Only the current batch can retain unmatched events.
+
+[[packages/core/src/runtime/spec9/delivery.ts#runDelivery]] retries a diverged replay in the same delivery from a full load, bypassing snapshots. [[packages/core/src/runtime/spec8/delivery.ts#runDelivery]] queues a recovery instead. Both bound retries and report the divergent event ids on exhaustion.
 
 ## Key workflow concepts
 
@@ -43,6 +51,12 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Built-in retry semantics for step functions with [[packages/errors/src/index.ts#FatalError|`FatalError`]]/[[packages/errors/src/index.ts#RetryableError|`RetryableError`]] controls
 - Standard JavaScript async patterns work: `Promise.all()`, `Promise.race()`, etc.
 
+## QuickJS guest state
+
+[[packages/core/src/runtime/quickjs-runtime.ts#REPLAY_HELPERS_JS]] compiles state inspection, open-hook enumeration and pending operation projection once per VM. [[packages/core/src/runtime/quickjs-runtime.ts#openReplayHelpers]] replaces tables whose source hash is missing or differs on restore.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#dumpPendingOps]] reads projected metadata separately from raw values. Suspension and terminal drain share the serialized byte cache so a getter cannot change an already captured input.
+
 ## File structure conventions
 
 **These are only relevant when writing code using the Workflow SDK**
@@ -51,6 +65,32 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Generated API routes appear in `app/.well-known/workflow/v1/` (Next.js integration)
 - Workflow files must contain `"use workflow"` or `"use step"` directives to be processed
 - Add `.swc` directory to `.gitignore` for SWC plugin cache artifacts
+
+## QuickJS engine files
+
+[[packages/builders/src/base-builder.ts#BaseBuilder#createFlowAssets]] ships the engine and four extensions independently of the optional snapshot. A run can choose QuickJS even on a deployment built with Node as the default.
+
+[[packages/core/scripts/build-quickjs-assets.js]] records version, extension descriptors and digests instead of binary data. [[packages/core/src/runtime/quickjs-assets.ts#readQuickJSAssets]] verifies the files from the route loader or the installed package. [[packages/core/src/runtime/quickjs-runtime.ts#getCompiledAssets]] shares compilation across concurrent runs, retries failed loads and skips reads on hosts with precompiled modules.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#loadEngineFiles]] retries an unreadable or mismatched route set against the installed package. Both orchestrators propagate [[packages/core/src/runtime/quickjs-asset-error.ts#QuickJSAssetError]] to the queue for bounded redelivery rather than treating a host startup failure as a workflow outcome. [[packages/core/src/runtime/quickjs-assets.test.ts]] verifies that the same message can complete after repair.
+
+## SvelteKit server assets
+
+[[packages/sveltekit/src/plugin.ts#loadBuilder]] selects inline base64 for QuickJS assets when the app uses adapter-node 5, which drops non-JavaScript server files. Adapter-node 6 and adapter-vercel use the chunk-relative file loader.
+
+## Astro server assets
+
+For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#LocalBuilder]] embeds QuickJS assets as base64 in the flow route and decodes them on demand to keep them out of the static manifest.
+
+## QuickJS snapshot dictionaries
+
+[[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromBytes]] shares serialized storage with the read-only heap view for baselines and run snapshots. [[packages/core/src/serialization/compression.ts#zstdDecompressWithDictionary]] returns a view into the inflated frame. Each restored VM owns its writable memory.
+
+[[packages/builders/src/base-builder.ts#BaseBuilder#shouldPrebuildQuickJSBaseline]] defaults to the build-time QuickJS selection. `WORKFLOW_QUICKJS_PREBUILT_BASELINE` overrides that choice for supported production builds. Watch builds skip it. Without a shipped baseline, QuickJS prepares one on demand.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#getBaselineEntry]] logs the source on each cache fill: prebuilt, hydrated or ineligible. If dictionary preparation throws, [[packages/core/src/runtime/quickjs-snapshot-warnings.ts#warnDictionaryFailure]] logs the cause once per process. Saves fall back to ordinary compression and restores that require the missing dictionary replay the event log.
+
+For RAM-only parking, [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runQuickJSDelivery]] skips heap telemetry and checks the WASM memory size before copying. The final serialized size still decides admission. A smaller RAM budget never prevents a scheduled persistent save.
 
 ## Architecture notes
 
@@ -143,6 +183,12 @@ The contract is [[packages/world/src/analytics.ts#Analytics]]. [[packages/world-
 `@workflow/world-postgres` implements `getEncryptionKeyForRun()` from a root key list or a user callback, chosen once in [[packages/world-postgres/src/index.ts#resolveEncryptionKeyFunction|`resolveEncryptionKeyFunction`]].
 
 The list comes from the `encryptionKeys` option or the `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` JSON. [[packages/world-postgres/src/index.ts#withEnvDefaults|`withEnvDefaults`]] gives every option a caller leaves out its `WORKFLOW_POSTGRES_*` variable, so a module passing only a callback keeps the deployment's job prefix and deployment ID. [[packages/world-postgres/src/encryption.ts#createKeyListResolver|`createKeyListResolver`]] picks the newest entry whose `from` is at or before the ULID time in the run ID and derives the run key with HKDF-SHA256 (zero salt, `workflow-postgres|<runId>` info). That derivation matches the World module the docs described before the option existed, so changing it makes stored runs unreadable. A malformed list, or a callback combined with keys, throws from `createWorld()` before a connection opens. Without either, the World has no `getEncryptionKeyForRun` and stores payloads unencrypted.
+
+### Postgres World migrations
+
+[[packages/world-postgres/src/migrate-database.ts#migrateDatabase|`migrateDatabase`]] applies the World's migrations, then Graphile Worker's, over a caller's pool or a connection string; the `bootstrap` CLI calls it.
+
+The World's migrations go through [[packages/world-postgres/src/migrator.ts#migrate|`migrate`]], which matches applied migrations by journal timestamp under a transaction advisory lock. Graphile Worker's first `installSchema` is not safe against a concurrent caller, so `migrateDatabase` holds a transaction advisory lock, with a different key from the migrator's, on a dedicated connection built from the pool's settings and client class. A pool of size one therefore works. The lock is transaction-scoped because a transaction-mode pooler keeps the backend session open after the client disconnects, so a session lock would outlive the call. Waiters poll `pg_try_advisory_xact_lock` instead of blocking, so behind a pooler they hold no backend between attempts and can't starve the holder's migrations of connections. The default migrations folder is resolved relative to the module and does not exist in a bundle, so bundled callers pass `migrationsFolder`.
 
 ### Trace context propagation (world-vercel HTTP requests)
 

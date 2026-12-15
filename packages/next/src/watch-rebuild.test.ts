@@ -1,6 +1,10 @@
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import {
   classifyRebuild,
+  createSourceSnapshot,
   createSourceSnapshotFromSource,
   extractImportSignature,
   pinBaselinesAcrossFullRebuild,
@@ -445,5 +449,61 @@ export default function Page() {
     const decision = await classifyAddedFile(newPageFile);
 
     expect(decision.kind).toBe('none');
+  });
+});
+
+describe('watch-rebuild text assets', () => {
+  test('an edited Markdown import hot-rebuilds the workflow that imports it', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'workflow-md-hmr-')));
+    try {
+      const workflowFile = join(root, 'workflow.ts').replace(/\\/g, '/');
+      const promptFile = join(root, 'prompt.md').replace(/\\/g, '/');
+      writeFileSync(
+        workflowFile,
+        `import prompt from './prompt.md';
+export async function run() {
+  'use workflow';
+  return prompt;
+}
+`
+      );
+      writeFileSync(promptFile, '# Prompt\n');
+
+      const readSnapshot = (file: string) =>
+        createSourceSnapshot({ file, detectWorkflowPatterns });
+      const sourceSnapshots = new Map<string, SourceSnapshot>([
+        [workflowFile, await readSnapshot(workflowFile)],
+        [promptFile, await readSnapshot(promptFile)],
+      ]);
+
+      // Text that reads like a directive or an import is still only text.
+      writeFileSync(
+        promptFile,
+        "# Prompt\n\nUse `'use workflow'` and `import { x } from './x'`.\n"
+      );
+
+      const decision = await classifyRebuild({
+        discoveredEntries: {
+          discoveredSteps: new Set(),
+          discoveredWorkflows: new Set([workflowFile]),
+          discoveredSerdeFiles: new Set(),
+          discoveredFiles: new Set([workflowFile, promptFile]),
+        },
+        fileChanges: {
+          addedFiles: [],
+          modifiedFiles: [promptFile],
+          removedFiles: [],
+        },
+        inputFiles: [workflowFile],
+        parentHasChild: (parent, child) =>
+          parent === workflowFile && child === promptFile,
+        readSnapshot,
+        sourceSnapshots,
+      });
+
+      expect(decision.kind).toBe('hot');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
