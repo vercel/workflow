@@ -156,13 +156,16 @@ Like runs, steps, and hooks, waits are materialized as entities in storage. Proc
 
 ## When a run ends
 
-A run reaches a terminal state as soon as the workflow function returns or throws. It does not wait for steps, sleeps or hooks that the function started but did not await, and their entities end up in different states depending on how far they got:
+A run reaches a terminal state as soon as the workflow function returns or throws. It does not wait for unfinished work:
 
 - **A step called after the function's last `await`** gets a `step_created` event but never a `step_started`. The run ended before the step could start, so its body never runs.
 - **A step called before a later `await`** starts with the work of that `await`, so it usually runs. If it is still waiting in the queue when the run ends, it never starts.
 - **A step that is still running**, such as the losing side of a `Promise.race()`, runs to the end, and its `step_completed` event can be recorded after the run's terminal event. Nothing reads the result, and a retryable failure is not retried. To stop such a step, pass it an [`AbortSignal`](/docs/foundations/cancellation#abortsignal) and call `abort()` on its controller before returning.
 - **A `sleep()`** gets a `wait_created` event, and the run does not resume when it elapses.
 - **A hook or webhook** is released with the run, so its token becomes available again and resuming it throws [`HookNotFoundError`](/docs/api-reference/workflow-errors/hook-not-found-error). A hook with [`minRetention`](/docs/api-reference/workflow/create-hook#keep-a-token-unavailable-after-the-run-ends) keeps its token unavailable until retention ends.
+- **A concurrency lock** held by the run is released. Any pending `experimental_lock()` calls leave the queue.
+- **A pending [rate limit](/docs/api-reference/workflow/rate-limit#behavior) call** does not resume the run. If `experimental_rateLimit()` already reserved a slot, it still counts against the limit.
+- **An open [output stream](/docs/foundations/streaming)** closes automatically. To signal completion to readers earlier, close the stream in a step.
 
 A step the function did not await never fails the run, whenever it fails. To make sure work finishes, and that its failures fail the run, await it before the function returns:
 
