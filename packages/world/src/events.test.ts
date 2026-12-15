@@ -163,6 +163,84 @@ describe('run_cancelled cancelReason', () => {
   });
 });
 
+describe('lock_created lockTicks', () => {
+  const lockCreated = (eventData: Record<string, unknown>) =>
+    EventSchema.safeParse({
+      eventType: 'lock_created',
+      runId: 'wrun_00000000000000000000000000',
+      eventId: 'evnt_00000000000000000000000000',
+      correlationId: 'lock_00000000000000000000000000',
+      createdAt: new Date().toISOString(),
+      specVersion: 11,
+      eventData: { key: 'k', concurrency: 1, leaseTtlMs: 60_000, ...eventData },
+    });
+
+  it('is optional, and kept when set', () => {
+    expect(lockCreated({}).success).toBe(true);
+    const parsed = lockCreated({ lockTicks: true });
+    expect(parsed.success).toBe(true);
+    expect(
+      (parsed.data as { eventData: { lockTicks?: boolean } }).eventData
+        .lockTicks
+    ).toBe(true);
+    expect(lockCreated({ lockTicks: 'yes' }).success).toBe(false);
+  });
+});
+
+describe('lock_failed reason', () => {
+  const lockFailed = (eventData: Record<string, unknown>) =>
+    EventSchema.safeParse({
+      eventType: 'lock_failed',
+      runId: 'wrun_00000000000000000000000000',
+      eventId: 'evnt_00000000000000000000000000',
+      correlationId: 'lock_00000000000000000000000000',
+      createdAt: new Date().toISOString(),
+      specVersion: 11,
+      eventData: {
+        key: 'k',
+        concurrency: 300,
+        leaseTtlMs: 3_600_000,
+        ...eventData,
+      },
+    });
+
+  it('accepts waitlist_full', () => {
+    const parsed = lockFailed({ reason: 'waitlist_full' });
+    expect(parsed.success).toBe(true);
+    expect(parsed.data).toMatchObject({
+      eventData: { reason: 'waitlist_full' },
+    });
+  });
+
+  it('accepts concurrency_too_high, keeping maxConcurrency', () => {
+    const parsed = lockFailed({
+      reason: 'concurrency_too_high',
+      maxConcurrency: 256,
+    });
+    expect(parsed.success).toBe(true);
+    expect(parsed.data).toMatchObject({
+      eventData: { reason: 'concurrency_too_high', maxConcurrency: 256 },
+    });
+    expect(lockFailed({ reason: 'concurrency_too_high' }).success).toBe(true);
+    expect(
+      lockFailed({ reason: 'concurrency_too_high', maxConcurrency: 0 }).success
+    ).toBe(false);
+  });
+
+  it('accepts a reason this SDK does not know, so the log stays readable', () => {
+    const parsed = lockFailed({ reason: 'some_future_reason' });
+    expect(parsed.success).toBe(true);
+    expect(parsed.data).toMatchObject({
+      eventData: { reason: 'some_future_reason' },
+    });
+  });
+
+  it('still requires a string reason', () => {
+    expect(lockFailed({}).success).toBe(false);
+    expect(lockFailed({ reason: 7 }).success).toBe(false);
+  });
+});
+
 describe('sealed-log noop events', () => {
   it('parses a noop event from the read union', () => {
     // Written only by the World's backend when it seals an abandoned slot

@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { relative } from 'node:path';
+import { extname, relative } from 'node:path';
 import { promisify } from 'node:util';
 import enhancedResolveOrig from 'enhanced-resolve';
 import type { Plugin } from 'esbuild';
@@ -7,6 +7,7 @@ import {
   applySwcTransform,
   type WorkflowManifest,
 } from './apply-swc-transform.js';
+import { ASSET_EXTENSIONS } from './asset-loaders.js';
 import { importParents, jsTsRegex } from './discover-entries-esbuild-plugin.js';
 import { type EntryReachability, entryReachability } from './import-graph.js';
 import {
@@ -280,6 +281,16 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             normalizedResolvedPath
           );
 
+          if (
+            options.entriesToBundle &&
+            ASSET_EXTENSIONS.has(extname(normalizedResolvedPath))
+          ) {
+            // Text assets are inlined by esbuild's loader, wherever they
+            // live. Externalized, they would reach a runtime or downstream
+            // bundler that has no loader for them.
+            return { path: resolvedPath };
+          }
+
           if (options.entriesToBundle) {
             // Reachability is computed once per build and recomputed only
             // when discovery mutates `importParents` (its `version` changes),
@@ -456,15 +467,20 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             relativeFilepath = normalizedPath.split('/').pop() || 'unknown.ts';
           }
 
-          const { code: transformedCode, workflowManifest } =
-            await applySwcTransform(
-              relativeFilepath,
-              normalizedSource,
-              options.mode,
-              args.path, // Pass absolute path for module specifier resolution
-              projectRoot,
-              moduleSpecifierRoot
-            );
+          const {
+            code: transformedCode,
+            map,
+            workflowManifest,
+          } = await applySwcTransform(
+            relativeFilepath,
+            normalizedSource,
+            options.mode,
+            args.path, // Pass absolute path for module specifier resolution
+            projectRoot,
+            moduleSpecifierRoot,
+            // esbuild combines the map with its own only when it emits one.
+            { sourceMaps: Boolean(build.initialOptions.sourcemap) }
+          );
 
           if (!options.workflowManifest) {
             options.workflowManifest = {};
@@ -497,7 +513,9 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           });
 
           return {
-            contents: transformedCode,
+            contents: map
+              ? `${transformedCode}\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(map).toString('base64')}`
+              : transformedCode,
             loader,
           };
         } catch (error) {

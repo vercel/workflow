@@ -40,6 +40,7 @@ import {
 import { __resetSnapshotLatchesForTests } from '../quickjs-delivery-shared.js';
 import * as background from '../wait-until.js';
 import { setWorld } from '../world.js';
+import { __resetConsumedPositionsForTests } from './consumed-position.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
@@ -83,12 +84,16 @@ const SLEEP_AFTER_PREFIX = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_
     return { after, prefixSteps };
   }${registerWorkflow()}`;
 
+/** The earlier of {@link CONCURRENT_SLEEPS_AFTER_PREFIX}'s two sleeps. */
+const SHORT_SLEEP_MS = 150;
+/** The later one, still open when the earlier one's timer is delivered. */
+const LONG_SLEEP_MS = 600;
 const CONCURRENT_SLEEPS_AFTER_PREFIX = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
   const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
   const step = useStep("qjs_tail_step");
   async function workflow(prefixSteps) {
     for (let i = 0; i < prefixSteps; i++) await step("prefix-" + i);
-    await Promise.all([sleep("150ms"), sleep("600ms")]);
+    await Promise.all([sleep("${SHORT_SLEEP_MS}ms"), sleep("${LONG_SLEEP_MS}ms")]);
     const after = await step("after-sleeps");
     return { after, prefixSteps };
   }${registerWorkflow()}`;
@@ -240,7 +245,7 @@ async function appendHookPayload(
   if (!hookCreated?.correlationId) {
     throw new Error('Expected hook_created event');
   }
-  backing.appendOutOfBand({
+  return backing.appendOutOfBand({
     runId,
     eventType: 'hook_received',
     correlationId: hookCreated.correlationId,
@@ -261,12 +266,17 @@ beforeEach(() => {
   stepBodiesRun.length = 0;
   spanExporter.reset();
   __resetSnapshotLatchesForTests();
+  // These tests exercise the persistent `experimental_snapshots` storage
+  // tail-load and fallback paths; disable the in-process parked snapshot
+  // cache so hits/misses go through `experimental_snapshots.load`.
+  vi.stubEnv('WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES', '0');
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
   vi.stubEnv('WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED', '1');
 });
 
 afterEach(() => {
   __resetSnapshotLatchesForTests();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   setWorld(undefined);
@@ -282,7 +292,12 @@ describe('spec 9 QuickJS snapshot tail load', () => {
     expect(snap).not.toBeNull();
     expect(snap?.metadata.eventsCursor).toBeTruthy();
 
-    await appendHookPayload(h.backing, h.runId, 'tail-hook-token', 'hello');
+    const hookEvent = await appendHookPayload(
+      h.backing,
+      h.runId,
+      'tail-hook-token',
+      'hello'
+    );
 
     // Record World calls during the hook-resume delivery.
     h.resetCounters();
@@ -290,6 +305,7 @@ describe('spec 9 QuickJS snapshot tail load', () => {
 
     const wake = h.backing.enqueue(ORCHESTRATOR_QUEUE, {
       runId: h.runId,
+      wakeEventId: hookEvent.eventId,
       requestedAt: new Date(),
     });
     await h.backing.deliver(wake);
@@ -335,8 +351,9 @@ describe('spec 9 QuickJS snapshot tail load', () => {
     const snap = h.getStored();
     expect(snap).not.toBeNull();
 
-    // Simulate a cold process: clear all in-process snapshot latches.
+    // Simulate a cold process: clear all in-process latches and consumed positions.
     __resetSnapshotLatchesForTests();
+    __resetConsumedPositionsForTests(h.world);
     await appendHookPayload(h.backing, h.runId, 'tail-hook-token', 'cold');
     h.resetCounters();
 
@@ -362,6 +379,9 @@ describe('spec 9 QuickJS snapshot tail load', () => {
   });
 
   it('sleep resume with 0 delta events after snapshot makes no cursorless list and no extra list after wait_completed', async () => {
+    // Only `Date` is faked, so the sleep comes due when the test moves the
+    // clock to its resumeAt instead of after a real-time wait.
+    vi.useFakeTimers({ toFake: ['Date'] });
     const h = await setupSnapshottingRun({
       code: SLEEP_AFTER_PREFIX,
       args: [6],
@@ -370,8 +390,13 @@ describe('spec 9 QuickJS snapshot tail load', () => {
     await h.flushWaitUntil();
     expect(h.getStored()).not.toBeNull();
 
-    // Wait for the 120ms sleep to elapse.
-    await new Promise((r) => setTimeout(r, 150));
+    const waitCreated = eventsOf(h.backing, 'wait_created');
+    expect(waitCreated).toHaveLength(1);
+    const resumeAtMs = new Date(
+      (waitCreated[0].eventData as { resumeAt: Date | string }).resumeAt
+    ).getTime();
+    expect(resumeAtMs).toBeGreaterThan(Date.now());
+    vi.setSystemTime(resumeAtMs);
     h.resetCounters();
 
     const timerWake = h.backing.held.find(
@@ -396,6 +421,12 @@ describe('spec 9 QuickJS snapshot tail load', () => {
   });
 
   it('arms the next wait timer in a pre-snapshot chain before committing wait_completed', async () => {
+    // Only `Date` is faked, so the sleeps come due when the test moves the
+    // clock. On real time, a slow first delivery or snapshot save lets the
+    // long sleep come due too before the short sleep's timer is delivered:
+    // that delivery then completes both waits and has no next timer to arm.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const startedAt = Date.now();
     let timersHeldAtFirstWaitComplete: number | undefined;
     let backingRef: AppendOnlyWorld | undefined;
     const h = await setupSnapshottingRun({
@@ -420,8 +451,8 @@ describe('spec 9 QuickJS snapshot tail load', () => {
     await h.flushWaitUntil();
     expect(h.getStored()).not.toBeNull();
 
-    // Wait for the 150ms sleep to elapse (600ms sleep is still pending).
-    await new Promise((r) => setTimeout(r, 180));
+    // The short sleep is due; the long one is still open.
+    vi.setSystemTime(startedAt + (SHORT_SLEEP_MS + LONG_SLEEP_MS) / 2);
     h.resetCounters();
 
     const firstTimer = h.backing.held.find(
@@ -440,8 +471,8 @@ describe('spec 9 QuickJS snapshot tail load', () => {
       h.listCalls.filter((call) => call.pagination?.cursor === undefined)
     ).toEqual([]);
 
-    // Deliver the second timer after the 600ms sleep elapses to finish the run.
-    await new Promise((r) => setTimeout(r, 480));
+    // Deliver the second timer once the long sleep is due to finish the run.
+    vi.setSystemTime(startedAt + 2 * LONG_SLEEP_MS);
     const secondTimer = h.backing.held.find(
       (m) => (m.message as { waitContinuation?: unknown }).waitContinuation
     );
@@ -659,12 +690,18 @@ describe('spec 9 QuickJS snapshot tail load', () => {
     await h.backing.deliver(h.start);
     await h.flushWaitUntil();
 
-    await appendHookPayload(h.backing, h.runId, 'tail-hook-token', 'fence');
+    const hookEvent = await appendHookPayload(
+      h.backing,
+      h.runId,
+      'tail-hook-token',
+      'fence'
+    );
     h.resetCounters();
     refuseFirstStepAfterHook = true;
 
     const wake = h.backing.enqueue(ORCHESTRATOR_QUEUE, {
       runId: h.runId,
+      wakeEventId: hookEvent.eventId,
       requestedAt: new Date(),
     });
     await h.backing.deliver(wake);
@@ -690,11 +727,17 @@ describe('spec 9 QuickJS snapshot tail load', () => {
 
     // Override the ceiling below the run's existing event count (~15 events).
     vi.stubEnv('WORKFLOW_MAX_EVENTS_OVERRIDE', '10');
-    await appendHookPayload(h.backing, h.runId, 'tail-hook-token', 'over');
+    const hookEvent = await appendHookPayload(
+      h.backing,
+      h.runId,
+      'tail-hook-token',
+      'over'
+    );
     h.resetCounters();
 
     const wake = h.backing.enqueue(ORCHESTRATOR_QUEUE, {
       runId: h.runId,
+      wakeEventId: hookEvent.eventId,
       requestedAt: new Date(),
     });
     await h.backing.deliver(wake);

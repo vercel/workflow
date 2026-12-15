@@ -52,19 +52,28 @@ import {
 import {
   type ExtensionDescriptor,
   JSException,
+  type JSValueHandle,
   QuickJS,
   type Snapshot,
   type WasiOptions,
 } from 'quickjs-wasi';
 import seedrandom from 'seedrandom';
 import { monotonicFactory } from 'ulid';
+import type { LockOptions } from '../lock.js';
 import { runtimeLogger } from '../logger.js';
 import type { RateLimitOptions } from '../rate-limit.js';
 import { createSeededNanoid } from '../seeded-nanoid.js';
 import { decompress } from '../serialization/compression.js';
 import type { DecryptionKey } from '../serialization/encryption.js';
 import { decrypt } from '../serialization/encryption.js';
-import { formatSerializationError } from '../serialization/errors.js';
+import {
+  formatSerializationError,
+  LOCK_SLOT_NOT_SERIALIZABLE,
+} from '../serialization/errors.js';
+import {
+  lockSpecVersionMessage,
+  resolveLockCall,
+} from '../workflow/lock-call.js';
 import {
   rateLimitSpecVersionMessage,
   resolveRateLimitCall,
@@ -174,6 +183,46 @@ export interface PendingRate {
   createdSlot?: number;
 }
 
+/** One `experimental_lock()` call (`lock_<ulid>`). */
+export interface PendingLock {
+  type: 'lock';
+  correlationId: string;
+  key: string;
+  concurrency: number;
+  leaseTtlMs: number;
+  /** Whether the call's `lock_created` (or what the World committed in its place) is in the log. */
+  hasCreatedEvent: boolean;
+  /**
+   * ISO string of the call's backstop (`retryAt`), once the VM has read its
+   * waiting `lock_created`, when the World set one. A call the World
+   * answered without one has no timer: a handoff's wake, or the World's lock
+   * tick, wakes it.
+   */
+  retryAt?: string;
+  /**
+   * The log slot of the call's waiting `lock_created`, which its
+   * `lock_acquired` names, once the VM has read it: the call is then an open
+   * wait until its `lock_acquired` or `lock_failed`.
+   */
+  createdSlot?: number;
+}
+
+/**
+ * The release of a held `experimental_lock()` slot: `lock_released` under
+ * the call's correlation id. Keyed apart from the call's own op and resolver
+ * (`lock_release:<id>`, see `__pendingKey`).
+ */
+export interface PendingLockRelease {
+  type: 'lock_release';
+  correlationId: string;
+  key: string;
+  fencingToken: number;
+  /** The log slot of the call's own `lock_acquired`, when known. */
+  acquiredSlot?: number;
+  /** Whether the `lock_released` is in the log. */
+  hasCreatedEvent: boolean;
+}
+
 export interface PendingHook {
   type: 'hook';
   correlationId: string;
@@ -242,6 +291,8 @@ export type PendingOperation =
   | PendingStep
   | PendingWait
   | PendingRate
+  | PendingLock
+  | PendingLockRelease
   | PendingHook
   | PendingAttribute
   | PendingHookDispose;
@@ -377,10 +428,16 @@ globalThis.__pending = new Map();
 // __releasedCids lists released ids until the host drains it at the next
 // collection, so it can evict their cached serialized bytes.
 globalThis.__releasedCids = [];
-// A hook and its hook_dispose op share a correlationId; every other op
-// owns its id.
+// A hook and its hook_dispose op share a correlationId, as do a lock call
+// and the release of its slot; every other op owns its id.
 globalThis.__pendingKey = function(correlationId, type) {
-  return type === "hook_dispose" ? "hook_dispose:" + correlationId : correlationId;
+  return type === "hook_dispose" || type === "lock_release" ? type + ":" + correlationId : correlationId;
+};
+// The key an op's resolver is registered under: its correlation id, but for
+// a lock release, which has its own (the call's resolver is gone by then,
+// and a lock_released must not read as a re-scan of the call's terminal).
+globalThis.__resolverKey = function(correlationId, type) {
+  return type === "lock_release" ? "lock_release:" + correlationId : correlationId;
 };
 globalThis.__pushPending = function(op) {
   globalThis.__pending.set(globalThis.__pendingKey(op.correlationId, op.type), op);
@@ -404,8 +461,8 @@ globalThis.__releasePending = function(op) {
 globalThis.__releaseIfSettled = function(op) {
   if (
     op.hasCreatedEvent &&
-    (op.type === "step" || op.type === "wait" || op.type === "rate" || op.type === "attribute") &&
-    !globalThis.__resolvers[op.correlationId]
+    (op.type === "step" || op.type === "wait" || op.type === "rate" || op.type === "lock" || op.type === "lock_release" || op.type === "attribute") &&
+    !globalThis.__resolvers[globalThis.__resolverKey(op.correlationId, op.type)]
   ) {
     globalThis.__releasePending(op);
   }
@@ -636,8 +693,43 @@ globalThis.module = { exports: globalThis.exports };
   })();
 })();
 
+// ---- experimental_lock() lease rule (see workflow/lock-lease.ts) ----
+// The slots the workflow holds, by lock call id, from the call's resolution
+// with its slot until the workflow calls the slot's release(). Once the lease
+// of one has passed on the workflow's clock, nothing more runs under it: a
+// new step, a sleep, a hook (created or awaited), a rate limit call or
+// another lock call rejects (or, for createHook, throws) LockLostError at its
+// call site, before it draws an id, so it writes no event. The clock is the
+// VM's own Date.now(), captured here before workflow code can replace it;
+// the host moves it to the times of logged events, so every replay decides
+// the same at the same point.
+globalThis.__lockLeases = new Map();
+var __lockLeaseNow = Date.now;
+globalThis.__lockLeaseLost = function() {
+  var leases = globalThis.__lockLeases;
+  if (!leases || leases.size === 0) return undefined;
+  var now = __lockLeaseNow();
+  var found;
+  leases.forEach(function(lease) {
+    if (found === undefined && now >= lease.leaseExpiresAtMs) found = lease;
+  });
+  if (found === undefined) return undefined;
+  var at = new Date(found.leaseExpiresAtMs);
+  var LostCls = globalThis[Symbol.for('@workflow/errors//LockLostError')];
+  if (typeof LostCls === 'function') return new LostCls(found.key, found.fencingToken, at);
+  var err = new Error('Lock ' + JSON.stringify(found.key) + ': its lease expired at ' + at.toISOString() + ' while held. A step that was already running could finish, but nothing more can run under it');
+  err.name = 'LockLostError';
+  err.key = found.key;
+  err.fencingToken = found.fencingToken;
+  err.leaseExpiresAt = at;
+  err.reason = 'lease_expired';
+  return err;
+};
+
 globalThis[Symbol.for("WORKFLOW_USE_STEP")] = function(stepId, closureVarsFn) {
   var fn = function() {
+    var lost = globalThis.__lockLeaseLost();
+    if (lost) return Promise.reject(lost);
     var args = Array.prototype.slice.call(arguments);
     var correlationId = "step_" + globalThis.__generateUlid();
     // Capture 'this' for method invocations (e.g., MyClass.method())
@@ -710,6 +802,8 @@ globalThis.__parseDurationMs = function(str) {
 };
 
 globalThis[Symbol.for("WORKFLOW_SLEEP")] = function(param) {
+  var lost = globalThis.__lockLeaseLost();
+  if (lost) return Promise.reject(lost);
   var correlationId = "wait_" + globalThis.__generateUlid();
   var resumeAt;
   if (typeof param === "number") {
@@ -766,6 +860,8 @@ globalThis[Symbol.for("WORKFLOW_RATE_LIMIT")] = function(options) {
     var Ctor = call.error.name === "TypeError" ? TypeError : call.error.name === "RangeError" ? RangeError : Error;
     return Promise.reject(new Ctor(call.error.message));
   }
+  var lostLease = globalThis.__lockLeaseLost();
+  if (lostLease) return Promise.reject(lostLease);
   var correlationId = "rate_" + globalThis.__generateUlid();
   var op = {
     type: "rate",
@@ -792,6 +888,98 @@ globalThis.__rateDivergence = function(message) {
   var err = new Error("Replay divergence: " + message);
   err.name = "ReplayDivergenceError";
   globalThis.__workflowError = { message: err.message, stack: err.stack || "", name: err.name, value: err };
+};
+
+// experimental_lock(): one call is one lock_<ulid> id. The call is checked on
+// the host (__resolveLockCall) the way the node:vm engine checks it, before
+// an id is drawn. It settles on the event the World committed for it (see
+// processEvents): lock_acquired resolves with the held slot, lock_failed
+// rejects, and a waiting lock_created leaves it pending until the slot is
+// handed to it. The slot's release() writes lock_released under the same id,
+// with its own op and resolver ("lock_release:<id>").
+globalThis.__resolveLockCall = function() {
+  return JSON.stringify({ error: { name: "Error", message: "experimental_lock() cannot be called at module scope." } });
+};
+// Calls holding a slot, from their lock_acquired until their lock_released
+// is consumed: the call's terminal is the lock_released, so its id is not
+// closed while it holds (see reflected() in REPLAY_HELPERS_JS).
+globalThis.__locksHeld = {};
+globalThis.__lockRelease = function(correlationId, key, fencingToken, acquiredSlot) {
+  var op = {
+    type: "lock_release",
+    correlationId: correlationId,
+    key: key,
+    fencingToken: fencingToken,
+    hasCreatedEvent: false,
+  };
+  if (typeof acquiredSlot === "number") op.acquiredSlot = acquiredSlot;
+  globalThis.__pushPending(op);
+  return new Promise(function(resolve, reject) {
+    globalThis.__registerResolver(globalThis.__resolverKey(correlationId, "lock_release"), resolve, reject);
+  });
+};
+globalThis.__lockSlot = function(correlationId, call, held) {
+  var released;
+  var releaseOnce = function() {
+    // Released from here on: the lease rule no longer reads this slot.
+    globalThis.__lockLeases.delete(correlationId);
+    if (!released) released = globalThis.__lockRelease(correlationId, call.key, held.fencingToken, held.acquiredSlot);
+    return released;
+  };
+  // Branded, so a slot that would leave the run fails with an error that
+  // names it (see LOCK_SLOT_BRAND on the host).
+  Object.defineProperty(releaseOnce, Symbol.for("@workflow/core//LockSlot"), { value: "release" });
+  var slot = {
+    key: call.key,
+    concurrency: call.concurrency,
+    fencingToken: held.fencingToken,
+    leaseExpiresAt: new Date(held.leaseExpiresAt),
+    release: releaseOnce,
+  };
+  // await using looks the disposer up on Symbol.asyncDispose, and code
+  // compiled for runtimes without it on Symbol.for("Symbol.asyncDispose").
+  var dispose = function() {
+    return releaseOnce().then(function() {});
+  };
+  var forSymbol = Symbol.for("Symbol.asyncDispose");
+  Object.defineProperty(slot, forSymbol, { value: dispose });
+  if (typeof Symbol.asyncDispose === "symbol" && Symbol.asyncDispose !== forSymbol) {
+    Object.defineProperty(slot, Symbol.asyncDispose, { value: dispose });
+  }
+  return slot;
+};
+globalThis[Symbol.for("WORKFLOW_LOCK")] = function(key, options) {
+  var call = __rateJsonParse(globalThis.__resolveLockCall(key, options));
+  if (call.error) {
+    var Ctor = call.error.name === "TypeError" ? TypeError : call.error.name === "RangeError" ? RangeError : Error;
+    return Promise.reject(new Ctor(call.error.message));
+  }
+  var lostLease = globalThis.__lockLeaseLost();
+  if (lostLease) return Promise.reject(lostLease);
+  var correlationId = "lock_" + globalThis.__generateUlid();
+  globalThis.__pushPending({
+    type: "lock",
+    correlationId: correlationId,
+    key: call.key,
+    concurrency: call.concurrency,
+    leaseTtlMs: call.leaseTtlMs,
+    hasCreatedEvent: false,
+  });
+  return new Promise(function(resolve, reject) {
+    globalThis.__registerResolver(
+      correlationId,
+      function(held) {
+        // Held from the moment the workflow gets the slot.
+        globalThis.__lockLeases.set(correlationId, {
+          key: call.key,
+          fencingToken: held.fencingToken,
+          leaseExpiresAtMs: new Date(held.leaseExpiresAt).getTime(),
+        });
+        resolve(globalThis.__lockSlot(correlationId, call, held));
+      },
+      reject
+    );
+  });
 };
 
 // Response/Request polyfills — .json()/.text()/.arrayBuffer() are useStep
@@ -958,6 +1146,13 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
       throw unsupportedForceError;
     }
   }
+  // The SDK's own hooks (an AbortController's, a child run's completion)
+  // are not the workflow's protected work (see workflow/hook.ts).
+  var systemHook = options.isSystem === true;
+  if (!systemHook) {
+    var lostLease = globalThis.__lockLeaseLost();
+    if (lostLease) throw lostLease;
+  }
   var token = options.token || globalThis.__generateNanoid();
   var correlationId;
   if (bindsStartHook) {
@@ -1119,6 +1314,10 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
   var hook = {
     token: token,
     then: function(onFulfilled, onRejected) {
+      if (!systemHook) {
+        var lost = globalThis.__lockLeaseLost();
+        if (lost) return Promise.reject(lost).then(onFulfilled, onRejected);
+      }
       return createHookPromise().then(onFulfilled, onRejected);
     },
     getConflict: getConflict,
@@ -1141,6 +1340,10 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
       next: function() {
         if (isDisposed) {
           return Promise.resolve({ done: true, value: undefined });
+        }
+        if (!systemHook) {
+          var lost = globalThis.__lockLeaseLost();
+          if (lost) return Promise.reject(lost);
         }
         return createHookPromise().then(function(value) {
           // If disposed while waiting, signal done
@@ -1359,6 +1562,488 @@ globalThis[Symbol.for("WORKFLOW_GET_STREAM_ID")] = function(namespace) {
 };
 `;
 
+/**
+ * Compiled guest helper functions for event replay (`processEvents`,
+ * `beginTerminalInertBatch`, `endTerminalInertBatch`). Installed into
+ * `VM_BOOTSTRAP` (so fresh boots and new baseline/per-run snapshots pay zero
+ * parse/compile cost per delivery) and lazily installed on restored snapshots
+ * that predate this table. Calling these via `vm.callFunction` eliminates
+ * per-event `vm.evalCode` string compilation on the replay hot path.
+ *
+ * `reflected(cid, lastUlid)`: whether the VM's own state already shows that
+ * the entity's terminal event was processed, without a record per entity.
+ * `lastUlid` is the last id this VM drew, or null.
+ *
+ * - Step, wait and attribute ids are drawn from the run's monotonic ULID
+ *   sequence by the call that registers their resolver, and only a
+ *   terminal event removes that resolver. A drawn id with no resolver has
+ *   had its terminal; an undrawn id has had it exactly when it sits in
+ *   `__terminalBuffer` (an undrawn id's terminal is always buffered).
+ * - A hook id is drawn the same way, but the hook object can register a
+ *   new resolver after its disposal, so resolver absence says nothing.
+ *   Instead: a drawn user hook keeps its `__hooks` entry until this run's
+ *   own disposal is matched (`__releaseDisposedHook`), and a disposal by
+ *   another run's takeover sets `forceClaimed` on it. The run's start Hook
+ *   id is derived from the run's id, not drawn: it sorts before every id
+ *   the VM draws, so "drawn and no state" says nothing about it until the
+ *   body has opened it.
+ *
+ * Everything else (an AbortController's system hook, a hook disposed in
+ * the log before this VM reached `dispose()` or created it, an id outside
+ * the ULID scheme) is not reflected, and its terminal is recorded in
+ * `__unreflectedTerminals` until it is (see endTerminalInertBatch).
+ */
+const REPLAY_HELPERS_JS = `
+globalThis.__replayHelpers = (function() {
+  // Captured at install (before any workflow code on a fresh VM), so a
+  // workflow that patches JSON.parse cannot change how replay reads values.
+  var parse = JSON.parse;
+  var reTerminal = /^(step|wait|rate|lock|attr|hook)_([0-9A-HJKMNP-TV-Z]{26})$/;
+  function reflected(cid, lastUlid) {
+    var m = reTerminal.exec(cid);
+    if (!m) return false;
+    var drawn = lastUlid !== null && m[2] <= lastUlid;
+    if (m[1] === "lock") {
+      // A lock call's terminal is its lock_released (or lock_failed): a call
+      // holding a slot is not closed, though its own resolver is gone.
+      if (globalThis.__locksHeld && globalThis.__locksHeld[cid]) return false;
+      if (drawn) {
+        return !globalThis.__resolvers[cid] &&
+          !globalThis.__resolvers["lock_release:" + cid];
+      }
+      var buffered = globalThis.__terminalBuffer[cid];
+      return !!buffered && !buffered.held;
+    }
+    if (m[1] !== "hook") {
+      return drawn ? !globalThis.__resolvers[cid] : !!globalThis.__terminalBuffer[cid];
+    }
+    if (!drawn || (globalThis.__abortSignals && globalThis.__abortSignals[cid])) return false;
+    var startHook = globalThis.__startHook;
+    if (startHook && cid === startHook.hookId && !startHook.bound) return false;
+    var state = globalThis.__hooks && globalThis.__hooks[cid];
+    return !state || !!state.forceClaimed;
+  }
+  return {
+    isSettled: function() {
+      return globalThis.__workflowDone === true || globalThis.__workflowError !== undefined;
+    },
+    hasResolver: function(cid) {
+      return !!globalThis.__resolvers[cid];
+    },
+    markCreated: function(cid, opType) {
+      return globalThis.__markCreated(cid, opType);
+    },
+    resolveAndMark: function(cid, value) {
+      var r = globalThis.__resolvers[cid];
+      if (r) {
+        delete globalThis.__resolvers[cid];
+        r.resolve(value);
+      }
+      return globalThis.__markCreated(cid);
+    },
+    resolveJsonAndMark: function(cid, jsonStr) {
+      var r = globalThis.__resolvers[cid];
+      if (r) {
+        delete globalThis.__resolvers[cid];
+        r.resolve(parse(jsonStr));
+      }
+      return globalThis.__markCreated(cid);
+    },
+    rejectAndMark: function(cid, err) {
+      var r = globalThis.__resolvers[cid];
+      if (r) {
+        delete globalThis.__resolvers[cid];
+        r.reject(err);
+      }
+      return globalThis.__markCreated(cid);
+    },
+    rejectLegacyErrorAndMark: function(cid, msg, stack) {
+      var e = new Error(msg);
+      e.name = "FatalError";
+      e.fatal = true;
+      if (stack) e.stack = stack;
+      var r = globalThis.__resolvers[cid];
+      if (r) {
+        delete globalThis.__resolvers[cid];
+        r.reject(e);
+      }
+      return globalThis.__markCreated(cid);
+    },
+    bufferValueAndMark: function(cid, kind, value) {
+      globalThis.__terminalBuffer[cid] = { kind: kind, value: value };
+      return globalThis.__markCreated(cid);
+    },
+    bufferJsonAndMark: function(cid, jsonStr) {
+      globalThis.__terminalBuffer[cid] = { kind: "resolve_value", value: parse(jsonStr) };
+      return globalThis.__markCreated(cid);
+    },
+    bufferLegacyErrorAndMark: function(cid, msg, stack) {
+      globalThis.__terminalBuffer[cid] = { kind: "reject_error", message: msg, stack: stack };
+      return globalThis.__markCreated(cid);
+    },
+    resolveUndefinedOrBuffer: function(cid, shouldBuffer) {
+      var r = globalThis.__resolvers[cid];
+      if (r) {
+        delete globalThis.__resolvers[cid];
+        r.resolve();
+        return 1 | (globalThis.__markCreated(cid) ? 2 : 0);
+      }
+      if (shouldBuffer) {
+        globalThis.__terminalBuffer[cid] = { kind: "resolve_undefined" };
+      }
+      return globalThis.__markCreated(cid) ? 2 : 0;
+    },
+    // 1 = abort delivery, 2 = has resolver, 3 = no resolver (buffer).
+    // A skipped event returns 4 (already processed) or 5 (duplicate resume
+    // attempt), plus 8 when its op was marked created: until then a re-scan
+    // must still reach it.
+    hookCheckState: function(cid, eventId, resumeId) {
+      var buf = globalThis.__hookPayloadBuffer;
+      if (eventId && buf.__processedEventIds && buf.__processedEventIds[eventId]) {
+        return 4 | (globalThis.__markCreated(cid) ? 8 : 0);
+      }
+      if (resumeId !== undefined) {
+        var seen = (globalThis.__hookSeenResumeIds = globalThis.__hookSeenResumeIds || {});
+        if (seen[resumeId] === true) {
+          if (eventId) {
+            (buf.__processedEventIds = buf.__processedEventIds || {})[eventId] = true;
+          }
+          return 5 | (globalThis.__markCreated(cid) ? 8 : 0);
+        }
+        seen[resumeId] = true;
+      }
+      if (globalThis.__abortSignals && globalThis.__abortSignals[cid]) {
+        return 1;
+      }
+      return globalThis.__resolvers[cid] ? 2 : 3;
+    },
+    deliverAbort: function(cid, eventId, hasPayload, payload) {
+      globalThis.__abortSignals[cid]._setAborted(
+        hasPayload && payload && typeof payload === "object" ? payload.reason : undefined
+      );
+      var p = globalThis.__findPending(cid, "hook");
+      if (p) p.abortRequested = false;
+      if (eventId) {
+        var buf = globalThis.__hookPayloadBuffer;
+        (buf.__processedEventIds = buf.__processedEventIds || {})[eventId] = true;
+      }
+      return globalThis.__markCreated(cid);
+    },
+    deliverHook: function(cid, eventId, hasResolver, mode, payload, errName, errMsg) {
+      var val;
+      var err;
+      if (mode === 0) {
+        val = payload;
+      } else if (mode === 1) {
+        val = parse(payload);
+      } else if (mode === 3) {
+        err = new Error(errMsg);
+        err.name = errName;
+      }
+      var buf = globalThis.__hookPayloadBuffer;
+      if (hasResolver) {
+        var r = globalThis.__resolvers[cid];
+        if (r) {
+          delete globalThis.__resolvers[cid];
+          if (mode === 3) r.reject(err); else r.resolve(val);
+        }
+        if (eventId) {
+          (buf.__processedEventIds = buf.__processedEventIds || {})[eventId] = true;
+        }
+      } else {
+        (buf[cid] = buf[cid] || []).push(
+          mode === 3 ? new globalThis.__HydrationFailure(err) : val
+        );
+        if (eventId) {
+          (buf.__processedEventIds = buf.__processedEventIds || {})[eventId] = true;
+        }
+      }
+      return globalThis.__markCreated(cid);
+    },
+    deliverRate: function(cid, type, key, acquireAtIso, createdSlot, shouldBuffer) {
+      var op = globalThis.__findPending(cid, "rate");
+      if (op && key !== undefined && op.key !== key) {
+        globalThis.__rateDivergence(
+          type + " for " + cid + " is for rate limit key " + JSON.stringify(key) +
+          ", but the current call is for " + JSON.stringify(op.key)
+        );
+        return 1 | (globalThis.__markCreated(cid, "rate") ? 2 : 0);
+      }
+      if (type === "rate_created") {
+        if (op && acquireAtIso !== undefined) {
+          op.resumeAt = acquireAtIso;
+          op.createdSlot = createdSlot;
+        }
+        return globalThis.__markCreated(cid, "rate") ? 2 : 0;
+      }
+      var settle;
+      if (type === "rate_acquired") {
+        settle = { kind: "resolve_undefined" };
+      } else {
+        var ErrCls = globalThis[Symbol.for('@workflow/errors//RateLimitMaxWaitError')];
+        var callKey = key !== undefined ? key : (op ? op.key : "");
+        var err;
+        if (typeof ErrCls === 'function') {
+          err = new ErrCls(callKey, acquireAtIso !== undefined ? new Date(acquireAtIso) : undefined);
+        } else {
+          err = new Error('Rate limit ' + JSON.stringify(callKey) + " has no slot within the call's maxWait");
+          err.name = 'RateLimitMaxWaitError';
+          err.key = callKey;
+          if (acquireAtIso !== undefined) err.wouldAcquireAt = new Date(acquireAtIso);
+        }
+        settle = { kind: "reject_value", value: err };
+      }
+      var resolver = globalThis.__resolvers[cid];
+      if (resolver) {
+        delete globalThis.__resolvers[cid];
+        if (settle.kind === "resolve_undefined") resolver.resolve(); else resolver.reject(settle.value);
+        return 1 | (globalThis.__markCreated(cid, "rate") ? 2 : 0);
+      }
+      if (shouldBuffer) {
+        globalThis.__terminalBuffer[cid] = settle;
+      }
+      return globalThis.__markCreated(cid, "rate") ? 2 : 0;
+    },
+    // experimental_lock(): settles a lock call on its lock_created,
+    // lock_acquired or lock_failed. dataJson is the event's fields as JSON.
+    // 1 = settled or diverged (drain), plus 2 when its op was marked created.
+    deliverLock: function(cid, type, dataJson, shouldBuffer) {
+      var d = parse(dataJson);
+      var key = d.key;
+      var op = globalThis.__findPending(cid, "lock");
+      if (op && key !== null && op.key !== key) {
+        globalThis.__rateDivergence(type + " for " + cid + " is for lock key " + JSON.stringify(key) + ", but the current call is for " + JSON.stringify(op.key));
+        return 1 | (globalThis.__markCreated(cid, "lock") ? 2 : 0);
+      }
+      if (type === "lock_created") {
+        if (op) {
+          if (d.retryAt !== null) op.retryAt = d.retryAt;
+          op.createdSlot = d.createdSlot;
+        }
+        return globalThis.__markCreated(cid, "lock") ? 2 : 0;
+      }
+      var callKey = key !== null ? key : (op ? op.key : "");
+      var settle;
+      if (type === "lock_acquired") {
+        if (d.fencingToken === null || d.leaseExpiresAt === null) {
+          globalThis.__rateDivergence("lock_acquired for " + cid + " carries no fencing token or lease");
+          return 1 | (globalThis.__markCreated(cid, "lock") ? 2 : 0);
+        }
+        settle = { kind: "resolve_value", value: { fencingToken: d.fencingToken, leaseExpiresAt: d.leaseExpiresAt, acquiredSlot: d.acquiredSlot }, held: true };
+      } else {
+        var reason = d.reason;
+        var err;
+        if (reason === "waitlist_full") {
+          var FullCls = globalThis[Symbol.for('@workflow/errors//LockWaitlistFullError')];
+          if (typeof FullCls === 'function') {
+            err = new FullCls(callKey);
+          } else {
+            err = new Error('Lock ' + JSON.stringify(callKey) + ' has too many calls waiting for it already');
+            err.name = 'LockWaitlistFullError';
+            err.key = callKey;
+          }
+        } else if (reason === "concurrency_too_high") {
+          // The concurrency the call asked for, and the World's maximum.
+          var asked = op ? op.concurrency : d.concurrency;
+          var most = d.maxConcurrency;
+          var HighCls = globalThis[Symbol.for('@workflow/errors//LockConcurrencyTooHighError')];
+          if (typeof HighCls === 'function') {
+            err = most === null ? new HighCls(callKey, asked) : new HighCls(callKey, asked, most);
+          } else {
+            err = new Error(most === null
+              ? 'Lock ' + JSON.stringify(callKey) + ' asked for concurrency ' + asked + ', which is more than this World accepts'
+              : 'Lock ' + JSON.stringify(callKey) + ' asked for concurrency ' + asked + ', but this World accepts at most ' + most);
+            err.name = 'LockConcurrencyTooHighError';
+            err.key = callKey;
+            err.concurrency = asked;
+            if (most !== null) err.maxConcurrency = most;
+          }
+        } else {
+          // Every other reason the call ended before it held a slot
+          // (expired, reclaimed, released, withdrawn, or one this SDK does
+          // not know): the World's own, carried on a LockFailedError (see
+          // lockFailedError on the host).
+          var FailedCls = globalThis[Symbol.for('@workflow/errors//LockFailedError')];
+          if (typeof FailedCls === 'function') {
+            err = new FailedCls(callKey, reason);
+          } else {
+            err = new Error('Lock ' + JSON.stringify(callKey) + ' failed before it was held (' + reason + ')');
+            err.name = 'LockFailedError';
+            err.key = callKey;
+            err.reason = reason;
+          }
+        }
+        settle = { kind: "reject_value", value: err };
+      }
+      var resolver = globalThis.__resolvers[cid];
+      if (resolver) {
+        delete globalThis.__resolvers[cid];
+        if (settle.held) globalThis.__locksHeld[cid] = true;
+        if (settle.kind === "resolve_value") resolver.resolve(settle.value); else resolver.reject(settle.value);
+        return 1 | (globalThis.__markCreated(cid, "lock") ? 2 : 0);
+      }
+      if (shouldBuffer) {
+        // No resolver yet, so buffer (see step_completed on the host).
+        if (settle.held) globalThis.__locksHeld[cid] = true;
+        globalThis.__terminalBuffer[cid] = settle;
+      }
+      return globalThis.__markCreated(cid, "lock") ? 2 : 0;
+    },
+    // The release of a held slot, on its own resolver ("lock_release:<id>").
+    // 1 = settled or diverged (drain), plus 2 when its op was marked created.
+    deliverLockReleased: function(cid, token, released, leaseExpired) {
+      var rkey = "lock_release:" + cid;
+      var op = globalThis.__findPending(cid, "lock_release");
+      var bits = 0;
+      if (op && op.fencingToken !== token) {
+        globalThis.__rateDivergence("lock_released for " + cid + " gives back token " + token + ", but the call holds " + op.fencingToken);
+        bits = 1;
+      } else if (globalThis.__resolvers[cid]) {
+        globalThis.__rateDivergence("Unexpected event type for lock call " + cid + ' "lock_released"');
+        bits = 1;
+      } else {
+        var resolver = globalThis.__resolvers[rkey];
+        if (resolver) {
+          delete globalThis.__resolvers[rkey];
+          delete globalThis.__locksHeld[cid];
+          resolver.resolve({ released: released, leaseExpired: leaseExpired });
+          bits = 1;
+        }
+      }
+      return bits | (globalThis.__markCreated(cid, "lock_release") ? 2 : 0);
+    },
+    deliverHookConflict: function(cid, token, conflictingRunId, forceRefused) {
+      var ErrCls = globalThis[Symbol.for('@workflow/errors//HookConflictError')];
+      var err;
+      var hookState = globalThis.__hooks && globalThis.__hooks[cid];
+      var forced = !!(hookState && hookState.force) && !forceRefused;
+      if (forced) {
+        var FatalCls = globalThis[Symbol.for('@workflow/errors//FatalError')];
+        var forcedMessage = 'createHook({ experimental_force: true }) for token "' + token + '" was answered with a hook_conflict: the configured World does not support force-claiming hook tokens' + (conflictingRunId ? ' (run "' + conflictingRunId + '" holds it)' : '') + '.';
+        if (typeof FatalCls === 'function') {
+          err = new FatalCls(forcedMessage);
+        } else {
+          err = new Error(forcedMessage);
+          err.name = 'FatalError';
+          err.fatal = true;
+        }
+      } else if (typeof ErrCls === 'function') {
+        err = new ErrCls(token, conflictingRunId || undefined);
+      } else {
+        err = new Error('Hook token "' + token + '" is already in use by another workflow');
+        err.name = 'HookConflictError';
+        err.token = token;
+        if (conflictingRunId) err.conflictingRunId = conflictingRunId;
+      }
+      var run = null;
+      if (conflictingRunId && !forced) {
+        var reg = globalThis[Symbol.for('workflow-class-registry')];
+        var RunCls = reg && reg.get('class//workflow//Run');
+        var des = RunCls && RunCls[Symbol.for('workflow-deserialize')];
+        if (typeof des === 'function') {
+          run = des.call(RunCls, { runId: conflictingRunId });
+        }
+      }
+      var settled = false;
+      var state = globalThis.__hooks && globalThis.__hooks[cid];
+      if (state && !state.conflict) {
+        state.conflict = { error: err, run: run };
+        var gc = state.getConflictResolvers;
+        state.getConflictResolvers = [];
+        for (var i = 0; i < gc.length; i++) {
+          if (run) { gc[i].resolve(run); } else { gc[i].reject(err); }
+          settled = true;
+        }
+      }
+      if (globalThis.__resolvers[cid]) {
+        globalThis.__resolvers[cid].reject(err);
+        delete globalThis.__resolvers[cid];
+        settled = true;
+      }
+      globalThis.__markCreated(cid);
+      return settled;
+    },
+    deliverHookCreated: function(cid, hasRetention, retentionMs) {
+      var hook = globalThis.__findPending(cid, "hook");
+      if (hook) hook.tokenRetentionUntil = hasRetention ? retentionMs : undefined;
+      var state = globalThis.__hooks && globalThis.__hooks[cid];
+      var settled = false;
+      if (state) {
+        state.created = true;
+        var gc = state.getConflictResolvers;
+        state.getConflictResolvers = [];
+        for (var i = 0; i < gc.length; i++) gc[i].resolve(null);
+        settled = gc.length > 0;
+      }
+      var marked = globalThis.__markCreated(cid);
+      return (settled ? 1 : 0) | (state && marked ? 2 : 0);
+    },
+    deliverHookForceClaimed: function(cid, fallbackToken, claimedByRunId, claimedByHookId) {
+      var state = globalThis.__hooks && globalThis.__hooks[cid];
+      var token = state ? state.token : fallbackToken;
+      var ErrCls = globalThis[Symbol.for('@workflow/errors//HookForceClaimedError')];
+      var err;
+      if (typeof ErrCls === 'function') {
+        err = new ErrCls(token, claimedByRunId, claimedByHookId || undefined);
+      } else {
+        err = new Error('Hook token "' + token + '" was force-claimed by another workflow (run "' + claimedByRunId + '")');
+        err.name = 'HookForceClaimedError';
+        err.token = token;
+        err.claimedByRunId = claimedByRunId;
+        if (claimedByHookId) err.claimedByHookId = claimedByHookId;
+      }
+      var settled = false;
+      if (state) {
+        state.forceClaimed = err;
+        var gc = state.getConflictResolvers;
+        state.getConflictResolvers = [];
+        for (var i = 0; i < gc.length; i++) { gc[i].resolve(null); settled = true; }
+      } else if (
+        globalThis.__startHook &&
+        globalThis.__startHook.hookId === cid &&
+        !globalThis.__startHook.bound
+      ) {
+        globalThis.__startHookForceClaimed = err;
+      }
+      if (globalThis.__resolvers[cid]) {
+        globalThis.__resolvers[cid].reject(err);
+        delete globalThis.__resolvers[cid];
+        settled = true;
+      }
+      globalThis.__markCreated(cid);
+      globalThis.__markCreated(cid, "hook_dispose");
+      return settled;
+    },
+    deliverHookDisposedOwn: function(cid) {
+      if (globalThis.__markCreated(cid, "hook_dispose")) {
+        globalThis.__releaseDisposedHook(cid);
+        return true;
+      }
+      return false;
+    },
+    beginTerminalInert: function(cidsJson, lastUlid) {
+      var cids = parse(cidsJson);
+      var record = globalThis.__unreflectedTerminals;
+      if (record) for (var k in record) if (reflected(k, lastUlid)) delete record[k];
+      var out = [];
+      for (var i = 0; i < cids.length; i++) {
+        if ((record && record[cids[i]]) || reflected(cids[i], lastUlid)) out.push(cids[i]);
+      }
+      return out;
+    },
+    endTerminalInert: function(cidsJson, lastUlid) {
+      var cids = parse(cidsJson);
+      for (var i = 0; i < cids.length; i++) {
+        if (reflected(cids[i], lastUlid)) continue;
+        (globalThis.__unreflectedTerminals = globalThis.__unreflectedTerminals || {})[cids[i]] = true;
+      }
+    }
+  };
+})();
+`;
+
+const debugTextDecoder = new TextDecoder();
+
 // ---- Runtime ----
 
 /**
@@ -1500,6 +2185,7 @@ async function initWorkflowVM(
 
   // Bootstrap workflow primitives
   vm.evalCode(VM_BOOTSTRAP, 'bootstrap.js').dispose();
+  vm.evalCode(REPLAY_HELPERS_JS, 'replay-helpers.js').dispose();
 
   return vm;
 }
@@ -1614,6 +2300,7 @@ async function prepareBaselineSnapshot(
   });
   try {
     vm.evalCode(VM_BOOTSTRAP, 'bootstrap.js').dispose();
+    vm.evalCode(REPLAY_HELPERS_JS, 'replay-helpers.js').dispose();
 
     // Placeholder host fns under the SAME NAMES the per-run phase uses.
     // They exist so module-scope code can execute at hydrate time, and to
@@ -1776,6 +2463,30 @@ async function restoreWorkflowVM(
 }
 
 /**
+ * How a QuickJS VM obtained its bundle-initialized heap: a baseline snapshot
+ * already in this instance's cache (`cached`) or hydrated by this call
+ * (`hydrated`), a fresh boot because no baseline is usable (`ineligible`:
+ * the bundle cannot take one, or hydrating it failed) or baselines are off
+ * (`disabled`), or a restored per-run snapshot (`snapshot`).
+ */
+export type QuickJSBaselineMode =
+  | 'cached'
+  | 'hydrated'
+  | 'ineligible'
+  | 'disabled'
+  | 'snapshot';
+
+/** Startup phase timings captured by {@link startQuickJSWorkflow}. */
+export interface QuickJSStartupPhases {
+  wasmCompileMs: number;
+  baseline: QuickJSBaselineMode;
+  baselineMs: number;
+  vmBootMs: number;
+  replayMs: number;
+  eventsReplayed: number;
+}
+
+/**
  * A live QuickJS workflow invocation. When the initial `result` is
  * `suspended`, the VM is kept alive so the caller can feed newly recorded
  * events (e.g. terminal events of inline-executed steps) into the SAME VM
@@ -1786,6 +2497,8 @@ async function restoreWorkflowVM(
  */
 export interface QuickJSWorkflowSession {
   result: QuickJSRuntimeResult;
+  /** Startup phase timings for delivery-span telemetry. */
+  phases?: QuickJSStartupPhases;
   /**
    * Process newly recorded events in the live VM and re-evaluate the
    * workflow state. Only valid while the last result was `suspended`.
@@ -2127,6 +2840,42 @@ export async function startQuickJSWorkflow(
         vm.setProp(vm.global, '__resolveRateLimitCall', fnHandle);
       },
     },
+    {
+      // experimental_lock(): checks the call exactly as the node:vm engine
+      // does (`resolveLockCall`), and answers with the call as its
+      // `lock_created` carries it, or the error to reject with. Only the
+      // single orchestrator drives lock calls; whether the run is at spec 11
+      // is the World's to say (see `createLock`).
+      name: '__resolveLockCall',
+      fn: (vm) => (keyHandle, optionsHandle) => {
+        const answer = (value: unknown) =>
+          vm.newString(JSON.stringify(value)) as never;
+        const runSpecVersion = options.workflowRun.specVersion;
+        if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+          return answer({
+            error: {
+              name: 'Error',
+              message: lockSpecVersionMessage(runSpecVersion),
+            },
+          });
+        }
+        try {
+          const call = resolveLockCall(
+            vm.dump(keyHandle) as string,
+            vm.dump(optionsHandle) as LockOptions | undefined
+          );
+          return answer(call);
+        } catch (err) {
+          const error = err as Error;
+          return answer({
+            error: { name: error.name, message: error.message },
+          });
+        }
+      },
+      install: (vm, fnHandle) => {
+        vm.setProp(vm.global, '__resolveLockCall', fnHandle);
+      },
+    },
   ];
 
   if (options.existingSnapshot) {
@@ -2148,6 +2897,10 @@ export async function startQuickJSWorkflow(
     if (restoredMeta.clockMs !== undefined) {
       advanceClock(restoredMeta.clockMs);
     }
+    const wasmStart = performance.now();
+    await getCompiledAssets();
+    const wasmCompileMs = Math.round(performance.now() - wasmStart);
+    const vmBootStart = performance.now();
     const vm = await restoreWorkflowVM(
       options.existingSnapshot.data,
       readClock,
@@ -2196,17 +2949,29 @@ export async function startQuickJSWorkflow(
       // invocation started the snapshot chain (rotated secrets, changed
       // config).
       serde.installProcessEnv(process.env);
+      const vmBootMs = Math.round(performance.now() - vmBootStart);
 
       // Process the delta events and drain jobs.
+      const replayStart = performance.now();
       {
-        const inert = beginTerminalInertBatch(vm, events, lastUlid);
+        using helpers = openReplayHelpers(vm);
+        const inert = beginTerminalInertBatch(
+          vm,
+          helpers,
+          events,
+          lastUlid,
+          false
+        );
+        const doneEvents = new Uint8Array(events.length);
         let maxIterations = 100;
         let madeProgress: boolean;
         do {
           madeProgress = await processEvents(
             vm,
             serde,
+            helpers,
             events,
+            doneEvents,
             advanceClock,
             () => lastUlid,
             inert,
@@ -2218,8 +2983,9 @@ export async function startQuickJSWorkflow(
             if (batch > 0) madeProgress = true;
           } while (batch > 0);
         } while (madeProgress && --maxIterations > 0);
-        endTerminalInertBatch(vm, inert, lastUlid);
+        endTerminalInertBatch(vm, helpers, inert, lastUlid);
       }
+      const replayMs = Math.round(performance.now() - replayStart);
 
       return makeLiveSession(
         vm,
@@ -2236,7 +3002,15 @@ export async function startQuickJSWorkflow(
         historicalAttributeIds,
         () => lastUlid,
         () => clockReads,
-        options.encryptionKey
+        options.encryptionKey,
+        {
+          wasmCompileMs,
+          baseline: 'snapshot',
+          baselineMs: 0,
+          vmBootMs,
+          replayMs,
+          eventsReplayed: events.length,
+        }
       );
     } catch (err) {
       // Any throw before the session takes ownership would leak the
@@ -2259,16 +3033,30 @@ export async function startQuickJSWorkflow(
   // booting fresh and re-evaluating the bundle. `ineligible` bundles
   // (module-scope nondeterminism, eval failure) take the fresh path with
   // identical semantics.
+  const wasmStart = performance.now();
+  await getCompiledAssets();
+  const wasmCompileMs = Math.round(performance.now() - wasmStart);
+
   let baselineSnapshot: Snapshot | undefined;
   let baselineSerdeRootPtr: number | undefined;
+  let baselineMode: QuickJSBaselineMode = 'disabled';
+  let baselineMs = 0;
   if (isQuickJSBaselineSnapshotEnabled()) {
+    const hadBaseline = baselines.byKey.has(workflowCode);
+    const baselineStart = performance.now();
     try {
       const entry = await getBaselineEntry(workflowCode, workflowId);
+      baselineMs = Math.round(performance.now() - baselineStart);
       if (entry.state === 'ready') {
         baselineSnapshot = entry.snapshot;
         baselineSerdeRootPtr = entry.serdeRootPtr;
+        baselineMode = hadBaseline ? 'cached' : 'hydrated';
+      } else {
+        baselineMode = 'ineligible';
       }
     } catch (err) {
+      baselineMs = Math.round(performance.now() - baselineStart);
+      baselineMode = 'ineligible';
       // A rejection here is an infrastructure failure during hydrate
       // (e.g. vm.snapshot() under memory pressure, QuickJS.create or
       // getCompiledAssets() failing), NOT bundle eval, which returns
@@ -2282,6 +3070,7 @@ export async function startQuickJSWorkflow(
       );
     }
   }
+  const vmBootStart = performance.now();
   let vm: QuickJS;
   if (baselineSnapshot) {
     const assets = await getCompiledAssets();
@@ -2517,12 +3306,23 @@ export async function startQuickJSWorkflow(
       );
     }
 
+    const vmBootMs = Math.round(performance.now() - vmBootStart);
+
     // Process events and drain jobs in a loop. Events may resolve promises
     // that unblock workflow code, which then creates NEW resolvers for
     // subsequent events. Re-processing events matches these new resolvers
     // against events that were already delivered.
+    const replayStart = performance.now();
     {
-      const inert = beginTerminalInertBatch(vm, events, lastUlid);
+      using helpers = openReplayHelpers(vm);
+      const inert = beginTerminalInertBatch(
+        vm,
+        helpers,
+        events,
+        lastUlid,
+        true
+      );
+      const doneEvents = new Uint8Array(events.length);
       let maxIterations = 100;
       let madeProgress: boolean;
       do {
@@ -2535,7 +3335,9 @@ export async function startQuickJSWorkflow(
         madeProgress = await processEvents(
           vm,
           serde,
+          helpers,
           events,
+          doneEvents,
           advanceClock,
           () => lastUlid,
           inert,
@@ -2546,7 +3348,7 @@ export async function startQuickJSWorkflow(
           if (batch > 0) madeProgress = true;
         } while (batch > 0);
       } while (madeProgress && --maxIterations > 0);
-      endTerminalInertBatch(vm, inert, lastUlid);
+      endTerminalInertBatch(vm, helpers, inert, lastUlid);
       if (madeProgress && maxIterations === 0) {
         // The drain loop hit its bound while still making progress:
         // proceeding as if it converged would present as a mysterious
@@ -2561,6 +3363,7 @@ export async function startQuickJSWorkflow(
         );
       }
     }
+    const replayMs = Math.round(performance.now() - replayStart);
 
     // ---- Check result ----
     return makeLiveSession(
@@ -2578,7 +3381,15 @@ export async function startQuickJSWorkflow(
       historicalAttributeIds,
       () => lastUlid,
       () => clockReads,
-      options.encryptionKey
+      options.encryptionKey,
+      {
+        wasmCompileMs,
+        baseline: baselineMode,
+        baselineMs,
+        vmBootMs,
+        replayMs,
+        eventsReplayed: events.length,
+      }
     );
   }
 }
@@ -2642,13 +3453,15 @@ function makeLiveSession(
   getLastUlid: () => string | undefined,
   /** See {@link QuickJSWorkflowSession.clockReads}. */
   getClockReads: () => number,
-  encryptionKey?: DecryptionKey
+  encryptionKey?: DecryptionKey,
+  phases?: QuickJSStartupPhases
 ): QuickJSWorkflowSession {
   const result = checkWorkflowState(vm, serde, { keepAliveOnSuspend: true });
   let alive = !!result.suspended;
 
   const session: QuickJSWorkflowSession = {
     result,
+    ...(phases ? { phases } : {}),
     async continueWithEvents(
       newEvents: Event[]
     ): Promise<QuickJSRuntimeResult> {
@@ -2669,30 +3482,42 @@ function makeLiveSession(
         }
       }
 
-      const inert = beginTerminalInertBatch(vm, newEvents, getLastUlid());
-      let maxIterations = 100;
-      let madeProgress: boolean;
-      do {
-        // Match initial replay: already-queued jobs precede event delivery.
-        let batch: number;
-        do {
-          batch = vm.executePendingJobs();
-        } while (batch > 0);
-        madeProgress = await processEvents(
+      {
+        using helpers = openReplayHelpers(vm);
+        const inert = beginTerminalInertBatch(
           vm,
-          serde,
+          helpers,
           newEvents,
-          advanceClock,
-          getLastUlid,
-          inert,
-          encryptionKey
+          getLastUlid(),
+          false
         );
+        const doneEvents = new Uint8Array(newEvents.length);
+        let maxIterations = 100;
+        let madeProgress: boolean;
         do {
-          batch = vm.executePendingJobs();
-          if (batch > 0) madeProgress = true;
-        } while (batch > 0);
-      } while (madeProgress && --maxIterations > 0);
-      endTerminalInertBatch(vm, inert, getLastUlid());
+          // Match initial replay: already-queued jobs precede event delivery.
+          let batch: number;
+          do {
+            batch = vm.executePendingJobs();
+          } while (batch > 0);
+          madeProgress = await processEvents(
+            vm,
+            serde,
+            helpers,
+            newEvents,
+            doneEvents,
+            advanceClock,
+            getLastUlid,
+            inert,
+            encryptionKey
+          );
+          do {
+            batch = vm.executePendingJobs();
+            if (batch > 0) madeProgress = true;
+          } while (batch > 0);
+        } while (madeProgress && --maxIterations > 0);
+        endTerminalInertBatch(vm, helpers, inert, getLastUlid());
+      }
 
       const next = checkWorkflowState(vm, serde, {
         keepAliveOnSuspend: true,
@@ -2772,10 +3597,165 @@ function makeLiveSession(
 
 // ---- Event Processing ----
 
+interface ReplayHelpers extends Disposable {
+  isSettled: JSValueHandle;
+  hasResolver: JSValueHandle;
+  markCreated: JSValueHandle;
+  resolveAndMark: JSValueHandle;
+  resolveJsonAndMark: JSValueHandle;
+  rejectAndMark: JSValueHandle;
+  rejectLegacyErrorAndMark: JSValueHandle;
+  bufferValueAndMark: JSValueHandle;
+  bufferJsonAndMark: JSValueHandle;
+  bufferLegacyErrorAndMark: JSValueHandle;
+  resolveUndefinedOrBuffer: JSValueHandle;
+  hookCheckState: JSValueHandle;
+  deliverAbort: JSValueHandle;
+  deliverHook: JSValueHandle;
+  deliverRate: JSValueHandle;
+  deliverLock: JSValueHandle;
+  deliverLockReleased: JSValueHandle;
+  deliverHookConflict: JSValueHandle;
+  deliverHookCreated: JSValueHandle;
+  deliverHookForceClaimed: JSValueHandle;
+  deliverHookDisposedOwn: JSValueHandle;
+  beginTerminalInert: JSValueHandle;
+  endTerminalInert: JSValueHandle;
+  // Reusable constant string handles across the entire batch.
+  /**
+   * `hook` and `hook_dispose` pending ops share a correlationId, so a
+   * `hook_disposed` event passes this type to `markCreated` to mark the
+   * dispose op rather than the hook op.
+   */
+  hookDisposeStr: JSValueHandle;
+  resolveValueStr: JSValueHandle;
+  rejectValueStr: JSValueHandle;
+  modeValueHandle: JSValueHandle;
+  modeJsonHandle: JSValueHandle;
+  modeUndefinedHandle: JSValueHandle;
+  modeErrorHandle: JSValueHandle;
+}
+
+/**
+ * Whether a helper table (one a snapshot from before the lock helpers
+ * installed) has no `deliverLock`, so it is installed again.
+ */
+function lacksLockHelpers(table: JSValueHandle): boolean {
+  using fn = table.getProp('deliverLock');
+  return fn.isUndefined;
+}
+
+/**
+ * Borrow handles to the VM's precompiled `globalThis.__replayHelpers` table
+ * for one event-drain batch. Disposed deterministically via `using` before
+ * `vm.snapshot()` or `vm.dispose()` is ever called. Lazily installs the
+ * helpers when restoring an older snapshot that predates them.
+ */
+function openReplayHelpers(vm: QuickJS): ReplayHelpers {
+  let table = vm.global.getProp('__replayHelpers');
+  if (table.isUndefined || lacksLockHelpers(table)) {
+    table.dispose();
+    vm.evalCode(REPLAY_HELPERS_JS, 'replay-helpers.js').dispose();
+    table = vm.global.getProp('__replayHelpers');
+  }
+  const handles: JSValueHandle[] = [table];
+  const get = (name: string): JSValueHandle => {
+    const h = table.getProp(name);
+    handles.push(h);
+    return h;
+  };
+  const str = (value: string): JSValueHandle => {
+    const h = vm.newString(value);
+    handles.push(h);
+    return h;
+  };
+  const num = (value: number): JSValueHandle => {
+    const h = vm.newNumber(value);
+    handles.push(h);
+    return h;
+  };
+  try {
+    return {
+      isSettled: get('isSettled'),
+      hasResolver: get('hasResolver'),
+      markCreated: get('markCreated'),
+      resolveAndMark: get('resolveAndMark'),
+      resolveJsonAndMark: get('resolveJsonAndMark'),
+      rejectAndMark: get('rejectAndMark'),
+      rejectLegacyErrorAndMark: get('rejectLegacyErrorAndMark'),
+      bufferValueAndMark: get('bufferValueAndMark'),
+      bufferJsonAndMark: get('bufferJsonAndMark'),
+      bufferLegacyErrorAndMark: get('bufferLegacyErrorAndMark'),
+      resolveUndefinedOrBuffer: get('resolveUndefinedOrBuffer'),
+      hookCheckState: get('hookCheckState'),
+      deliverAbort: get('deliverAbort'),
+      deliverHook: get('deliverHook'),
+      deliverRate: get('deliverRate'),
+      deliverLock: get('deliverLock'),
+      deliverLockReleased: get('deliverLockReleased'),
+      deliverHookConflict: get('deliverHookConflict'),
+      deliverHookCreated: get('deliverHookCreated'),
+      deliverHookForceClaimed: get('deliverHookForceClaimed'),
+      deliverHookDisposedOwn: get('deliverHookDisposedOwn'),
+      beginTerminalInert: get('beginTerminalInert'),
+      endTerminalInert: get('endTerminalInert'),
+      hookDisposeStr: str('hook_dispose'),
+      resolveValueStr: str('resolve_value'),
+      rejectValueStr: str('reject_value'),
+      modeValueHandle: num(0),
+      modeJsonHandle: num(1),
+      modeUndefinedHandle: num(2),
+      modeErrorHandle: num(3),
+      [Symbol.dispose]() {
+        for (let i = handles.length - 1; i >= 0; i--) {
+          handles[i].dispose();
+        }
+      },
+    };
+  } catch (err) {
+    for (let i = handles.length - 1; i >= 0; i--) {
+      handles[i].dispose();
+    }
+    throw err;
+  }
+}
+
+function callBool(
+  vm: QuickJS,
+  fn: JSValueHandle,
+  ...args: JSValueHandle[]
+): boolean {
+  using res = vm.callFunction(fn, vm.undefined, ...args);
+  return res.toBoolean();
+}
+
+function callNumber(
+  vm: QuickJS,
+  fn: JSValueHandle,
+  ...args: JSValueHandle[]
+): number {
+  using res = vm.callFunction(fn, vm.undefined, ...args);
+  return vm.dump(res) as number;
+}
+
+/** Whether the workflow function has returned or thrown. */
+function workflowSettled(vm: QuickJS, helpers: ReplayHelpers): boolean {
+  return callBool(vm, helpers.isSettled);
+}
+
+function drainMicrotasks(vm: QuickJS): void {
+  let b: number;
+  do {
+    b = vm.executePendingJobs();
+  } while (b > 0);
+}
+
 async function processEvents(
   vm: QuickJS,
   serde: QuickJSSerde,
+  helpers: ReplayHelpers,
   events: Event[],
+  doneEvents: Uint8Array,
   advanceClock: (ms: number) => void,
   /** The last correlation-id ULID this VM drew (see isConsumedTerminal). */
   getLastUlid: () => string | undefined,
@@ -2794,24 +3774,37 @@ async function processEvents(
   // which the host reads by reference after the pass. Only a delivery can
   // settle the function, so it is checked after each one, and on entry for
   // a pass that scans the batch again.
-  let settled = workflowSettled(vm);
+  let settled = workflowSettled(vm, helpers);
+  const debugOn = Boolean(process.env.DEBUG);
+
   for (let index = 0; index < events.length; index++) {
+    if (doneEvents[index] === 1) continue;
     const event = events[index];
     if (resolved) {
       anyResolved = true;
       resolved = false;
-      settled = workflowSettled(vm);
+      settled = workflowSettled(vm, helpers);
     }
     if (settled) {
       // Inert for the workflow. The pending-op bookkeeping still applies,
       // as for an entity's events after its terminal one below.
       const settledCid = event.correlationId;
       if (settledCid && !isSealedNoopEvent(event)) {
-        const settledCidJs = JSON.stringify(settledCid);
-        markCreated(vm, settledCidJs);
+        using cidHandle = vm.newString(settledCid);
+        const marked = callBool(vm, helpers.markCreated, cidHandle);
         if (event.eventType === 'hook_disposed') {
-          markCreated(vm, settledCidJs, 'hook_dispose');
+          const markedDispose = callBool(
+            vm,
+            helpers.markCreated,
+            cidHandle,
+            helpers.hookDisposeStr
+          );
+          if (marked && markedDispose) doneEvents[index] = 1;
+        } else if (marked) {
+          doneEvents[index] = 1;
         }
+      } else {
+        doneEvents[index] = 1;
       }
       continue;
     }
@@ -2825,7 +3818,10 @@ async function processEvents(
     // filled, and differently from this log on the node:vm engine, whose
     // `EventsConsumer` skips noops without ever delivering them. Same rule,
     // both engines, one predicate.
-    if (isSealedNoopEvent(event)) continue;
+    if (isSealedNoopEvent(event)) {
+      doneEvents[index] = 1;
+      continue;
+    }
 
     // Advance the VM's deterministic clock to this event's creation time
     // BEFORE resolving anything, so workflow code unblocked by this event
@@ -2838,10 +3834,18 @@ async function processEvents(
     // outcome, abort) reaches the workflow, and a non-delivering event such as
     // a `step_created` or an unread `hook_received` moves this engine's clock
     // but not that one's. Aligning the two is a follow-up.
+    //
+    // An event skipped through `doneEvents` was already advanced to on an
+    // earlier scan of this batch, so skipping it cannot move the clock.
     advanceClock(+event.createdAt);
 
     const cid = event.correlationId;
-    if (!cid) continue;
+    if (!cid) {
+      doneEvents[index] = 1;
+      continue;
+    }
+
+    using cidHandle = vm.newString(cid);
 
     // Terminal-inert, the rule `EventsConsumer` applies on the node:vm
     // engine: once an entity's terminal event (step outcome, wait
@@ -2851,7 +3855,8 @@ async function processEvents(
     // loop re-scans the same batch, and the entity's earlier events must
     // still reach `markCreated` on a re-scan (a terminal buffered before the
     // VM called the step leaves the step's pending op to be marked then).
-    const cidJs = JSON.stringify(cid);
+    // That is also why an event joins `doneEvents` only once its op is
+    // marked created.
     const terminalIndex = inert.firstTerminalIndex.get(cid);
     if (
       inert.closedBefore.has(cid) ||
@@ -2860,133 +3865,152 @@ async function processEvents(
       // Inert for the workflow, but the pending-op bookkeeping still
       // applies: an op under this id has its creation in the log either
       // way.
-      markCreated(vm, cidJs);
+      const marked = callBool(vm, helpers.markCreated, cidHandle);
       if (event.eventType === 'hook_disposed') {
-        markCreated(vm, cidJs, 'hook_dispose');
+        const markedDispose = callBool(
+          vm,
+          helpers.markCreated,
+          cidHandle,
+          helpers.hookDisposeStr
+        );
+        if (marked && markedDispose) doneEvents[index] = 1;
+      } else if (marked) {
+        doneEvents[index] = 1;
       }
       continue;
     }
 
-    // JSON.stringify (above) handles quotes, backslashes and control
-    // characters; correlation ids are host-generated ULIDs today, but the
-    // eval-string safety shouldn't depend on that invariant being asserted
-    // nowhere.
     const eventData =
       'eventData' in event
         ? (event.eventData as Record<string, unknown>)
         : undefined;
 
-    // Log the event and whether the resolver exists
     switch (event.eventType) {
       case 'step_completed': {
-        const hasResolver = vm.dump(
-          vm.evalCode(`!!globalThis.__resolvers[${cidJs}]`)
-        );
+        const hasResolver = callBool(vm, helpers.hasResolver, cidHandle);
         const rawOutput = eventData?.result ?? eventData?.output;
         if (hasResolver) {
+          let marked: boolean;
           if (rawOutput instanceof Uint8Array) {
-            // Decrypt if encrypted: the VM only understands 'devl' format
-            runtimeLogger.debug('QuickJS runtime: step result raw', {
-              correlationId: cid,
-              rawPrefix: new TextDecoder().decode(rawOutput.subarray(0, 4)),
-              rawByteLength: rawOutput.byteLength,
-              isBuffer: Buffer.isBuffer(rawOutput),
-            });
+            if (debugOn) {
+              runtimeLogger.debug('QuickJS runtime: step result raw', {
+                correlationId: cid,
+                rawPrefix: debugTextDecoder.decode(rawOutput.subarray(0, 4)),
+                rawByteLength: rawOutput.byteLength,
+                isBuffer: Buffer.isBuffer(rawOutput),
+              });
+            }
             const decryptedOutput = await prepareBytesForVM(
               rawOutput,
               encryptionKey
             );
-            runtimeLogger.debug('QuickJS runtime: step result decrypted', {
-              correlationId: cid,
-              prefix: new TextDecoder().decode(decryptedOutput.subarray(0, 4)),
-              byteLength: decryptedOutput.byteLength,
-            });
-            const valueHandle = serde.deserialize(decryptedOutput);
-            vm.setProp(vm.global, '__tmp_result', valueHandle);
-            valueHandle.dispose();
-            vm.evalCode(
-              `globalThis.__resolvers[${cidJs}].resolve(globalThis.__tmp_result);` +
-                `delete globalThis.__resolvers[${cidJs}];` +
-                `delete globalThis.__tmp_result;`
-            ).dispose();
+            if (debugOn) {
+              runtimeLogger.debug('QuickJS runtime: step result decrypted', {
+                correlationId: cid,
+                prefix: debugTextDecoder.decode(decryptedOutput.subarray(0, 4)),
+                byteLength: decryptedOutput.byteLength,
+              });
+            }
+            using valueHandle = serde.deserialize(decryptedOutput);
+            marked = callBool(
+              vm,
+              helpers.resolveAndMark,
+              cidHandle,
+              valueHandle
+            );
           } else {
-            runtimeLogger.debug('QuickJS runtime: step result non-binary', {
-              correlationId: cid,
-              type: typeof rawOutput,
-              isNull: rawOutput === null,
-              isUndefined: rawOutput === undefined,
-              constructor: rawOutput?.constructor?.name,
-            });
-            const serialized =
-              rawOutput !== undefined ? JSON.stringify(rawOutput) : 'undefined';
-            vm.evalCode(
-              `globalThis.__resolvers[${cidJs}].resolve(${serialized});` +
-                `delete globalThis.__resolvers[${cidJs}];`
-            ).dispose();
+            if (debugOn) {
+              runtimeLogger.debug('QuickJS runtime: step result non-binary', {
+                correlationId: cid,
+                type: typeof rawOutput,
+                isNull: rawOutput === null,
+                isUndefined: rawOutput === undefined,
+                constructor: rawOutput?.constructor?.name,
+              });
+            }
+            if (rawOutput === undefined) {
+              marked = callBool(
+                vm,
+                helpers.resolveAndMark,
+                cidHandle,
+                vm.undefined
+              );
+            } else {
+              using jsonHandle = vm.newString(JSON.stringify(rawOutput));
+              marked = callBool(
+                vm,
+                helpers.resolveJsonAndMark,
+                cidHandle,
+                jsonHandle
+              );
+            }
           }
-          // Drain ALL microtasks after resolve
-          {
-            resolved = true;
-            let b: number;
-            do {
-              b = vm.executePendingJobs();
-            } while (b > 0);
-          }
+          resolved = true;
+          drainMicrotasks(vm);
+          if (marked) doneEvents[index] = 1;
         } else if (!isConsumedTerminal(cid, getLastUlid())) {
           // No resolver yet, so buffer the prepared outcome so the promise
           // settles the moment the VM constructs it (see __terminalBuffer
           // in the bootstrap). Without this, the live-continuation path
           // (which scans each delta exactly once) drops the terminal and
-          // the await never settles.
+          // the await never settles. Bytes are deserialized into a VM value
+          // NOW by the host serde, the same path as the resolver branch.
+          let marked: boolean;
           if (rawOutput instanceof Uint8Array) {
             const decryptedOutput = await prepareBytesForVM(
               rawOutput,
               encryptionKey
             );
-            // Host serde: deserialize into a VM value NOW (same path as
-            // the resolver branch above) and buffer the value itself.
-            const valueHandle = serde.deserialize(decryptedOutput);
-            vm.setProp(vm.global, '__tmp_buf', valueHandle);
-            valueHandle.dispose();
-            vm.evalCode(
-              `globalThis.__terminalBuffer[${cidJs}] = { kind: "resolve_value", value: globalThis.__tmp_buf };` +
-                `delete globalThis.__tmp_buf;`
-            ).dispose();
+            using valueHandle = serde.deserialize(decryptedOutput);
+            marked = callBool(
+              vm,
+              helpers.bufferValueAndMark,
+              cidHandle,
+              helpers.resolveValueStr,
+              valueHandle
+            );
+          } else if (rawOutput === undefined) {
+            marked = callBool(
+              vm,
+              helpers.bufferValueAndMark,
+              cidHandle,
+              helpers.resolveValueStr,
+              vm.undefined
+            );
           } else {
-            const serialized =
-              rawOutput !== undefined ? JSON.stringify(rawOutput) : 'undefined';
-            vm.evalCode(
-              `globalThis.__terminalBuffer[${cidJs}] = { kind: "resolve_value", value: ${serialized} };`
-            ).dispose();
+            using jsonHandle = vm.newString(JSON.stringify(rawOutput));
+            marked = callBool(
+              vm,
+              helpers.bufferJsonAndMark,
+              cidHandle,
+              jsonHandle
+            );
           }
+          if (marked) doneEvents[index] = 1;
+        } else {
+          callBool(vm, helpers.markCreated, cidHandle);
+          doneEvents[index] = 1;
         }
-        markCreated(vm, cidJs);
         break;
       }
       case 'step_failed': {
-        const hasResolver = vm.dump(
-          vm.evalCode(`!!globalThis.__resolvers[${cidJs}]`)
-        );
+        const hasResolver = callBool(vm, helpers.hasResolver, cidHandle);
         if (hasResolver) {
+          let marked: boolean;
           const errorData = eventData?.error;
           if (errorData instanceof Uint8Array) {
             // Modern path (post-#1851): the step handler dehydrated the
-            // thrown value through the first-class error pipeline. Decrypt
-            // (if encrypted) and pass the bytes to the VM-side deserializer
-            // so the workflow catch sees a properly typed Error subclass
-            // (TypeError, FatalError with original cause chain, etc.) with
-            // the original message and stack preserved.
+            // thrown value through the first-class error pipeline, so the
+            // workflow catch sees a properly typed Error subclass with the
+            // original message, stack and cause chain.
             const decrypted = await prepareBytesForVM(errorData, encryptionKey);
-            const errorHandle = serde.deserialize(decrypted);
-            vm.setProp(vm.global, '__tmp_error', errorHandle);
-            errorHandle.dispose();
-            vm.evalCode(
-              `(function(){` +
-                `globalThis.__resolvers[${cidJs}].reject(globalThis.__tmp_error);` +
-                `delete globalThis.__resolvers[${cidJs}];` +
-                `delete globalThis.__tmp_error;` +
-                `})()`
-            ).dispose();
+            using errorHandle = serde.deserialize(decrypted);
+            marked = callBool(
+              vm,
+              helpers.rejectAndMark,
+              cidHandle,
+              errorHandle
+            );
           } else {
             // Legacy path: pre-pipeline events stored error as
             // `{ message, stack, code }`. Reconstruct a FatalError so
@@ -3004,37 +4028,34 @@ async function processEvents(
               (isErrorObject
                 ? (errorData as Record<string, unknown>).stack
                 : undefined) ?? (eventData?.stack as string | undefined);
-            const stackAssignment = errorStack
-              ? `e.stack=${JSON.stringify(errorStack)};`
-              : '';
-            vm.evalCode(
-              `(function(){var e=new Error(${JSON.stringify(msg)});e.name="FatalError";e.fatal=true;${stackAssignment}` +
-                `globalThis.__resolvers[${cidJs}].reject(e);` +
-                `delete globalThis.__resolvers[${cidJs}];})()`
-            ).dispose();
+            using msgHandle = vm.newString(msg);
+            using stackHandle = errorStack
+              ? vm.newString(String(errorStack))
+              : undefined;
+            marked = callBool(
+              vm,
+              helpers.rejectLegacyErrorAndMark,
+              cidHandle,
+              msgHandle,
+              stackHandle ?? vm.undefined
+            );
           }
-          {
-            resolved = true;
-            let b: number;
-            do {
-              b = vm.executePendingJobs();
-            } while (b > 0);
-          }
+          resolved = true;
+          drainMicrotasks(vm);
+          if (marked) doneEvents[index] = 1;
         } else if (!isConsumedTerminal(cid, getLastUlid())) {
-          // No resolver yet, so buffer the prepared rejection (see the
-          // step_completed branch above for the rationale).
+          let marked: boolean;
           const errorData = eventData?.error;
           if (errorData instanceof Uint8Array) {
             const decrypted = await prepareBytesForVM(errorData, encryptionKey);
-            // Host serde: deserialize into the VM error value NOW (same
-            // path as the resolver branch above) and buffer it.
-            const errorHandle = serde.deserialize(decrypted);
-            vm.setProp(vm.global, '__tmp_buf', errorHandle);
-            errorHandle.dispose();
-            vm.evalCode(
-              `globalThis.__terminalBuffer[${cidJs}] = { kind: "reject_value", value: globalThis.__tmp_buf };` +
-                `delete globalThis.__tmp_buf;`
-            ).dispose();
+            using errorHandle = serde.deserialize(decrypted);
+            marked = callBool(
+              vm,
+              helpers.bufferValueAndMark,
+              cidHandle,
+              helpers.rejectValueStr,
+              errorHandle
+            );
           } else {
             const isErrorObject =
               typeof errorData === 'object' && errorData !== null;
@@ -3048,37 +4069,40 @@ async function processEvents(
               (isErrorObject
                 ? (errorData as Record<string, unknown>).stack
                 : undefined) ?? (eventData?.stack as string | undefined);
-            vm.evalCode(
-              `globalThis.__terminalBuffer[${cidJs}] = { kind: "reject_error", message: ${JSON.stringify(msg)}, stack: ${errorStack ? JSON.stringify(errorStack) : 'undefined'} };`
-            ).dispose();
+            using msgHandle = vm.newString(msg);
+            using stackHandle = errorStack
+              ? vm.newString(String(errorStack))
+              : undefined;
+            marked = callBool(
+              vm,
+              helpers.bufferLegacyErrorAndMark,
+              cidHandle,
+              msgHandle,
+              stackHandle ?? vm.undefined
+            );
           }
+          if (marked) doneEvents[index] = 1;
+        } else {
+          callBool(vm, helpers.markCreated, cidHandle);
+          doneEvents[index] = 1;
         }
-        markCreated(vm, cidJs);
         break;
       }
       case 'wait_completed': {
-        const hasResolver = vm.dump(
-          vm.evalCode(`!!globalThis.__resolvers[${cidJs}]`)
+        const consumed = isConsumedTerminal(cid, getLastUlid());
+        const bits = callNumber(
+          vm,
+          helpers.resolveUndefinedOrBuffer,
+          cidHandle,
+          consumed ? vm.false : vm.true
         );
-        if (hasResolver) {
-          vm.evalCode(
-            `globalThis.__resolvers[${cidJs}].resolve();` +
-              `delete globalThis.__resolvers[${cidJs}];`
-          ).dispose();
-          {
-            resolved = true;
-            let b: number;
-            do {
-              b = vm.executePendingJobs();
-            } while (b > 0);
-          }
-        } else if (!isConsumedTerminal(cid, getLastUlid())) {
-          // No resolver yet, so buffer (see step_completed above).
-          vm.evalCode(
-            `globalThis.__terminalBuffer[${cidJs}] = { kind: "resolve_undefined" };`
-          ).dispose();
+        if ((bits & 1) !== 0) {
+          resolved = true;
+          drainMicrotasks(vm);
+          if ((bits & 2) !== 0) doneEvents[index] = 1;
+        } else if ((bits & 2) !== 0 || consumed) {
+          doneEvents[index] = 1;
         }
-        markCreated(vm, cidJs);
         break;
       }
       case 'rate_created':
@@ -3100,77 +4124,121 @@ async function processEvents(
           event.eventType === 'rate_created' && event.eventId
             ? eventIdToSlot(event.eventId)
             : null;
-        const outcome = vm.dump(
-          vm.evalCode(
-            `(function(){
-              var cid = ${cidJs};
-              var type = ${JSON.stringify(event.eventType)};
-              var key = ${JSON.stringify(key ?? null)};
-              var op = globalThis.__findPending(cid, "rate");
-              if (op && key !== null && op.key !== key) {
-                globalThis.__rateDivergence(type + " for " + cid + " is for rate limit key " + JSON.stringify(key) + ", but the current call is for " + JSON.stringify(op.key));
-                return "diverged";
-              }
-              if (type === "rate_created") {
-                var at = ${JSON.stringify(acquireAtIso ?? null)};
-                if (op && at !== null) {
-                  op.resumeAt = at;
-                  op.createdSlot = ${JSON.stringify(createdSlot)};
-                }
-                return "pending";
-              }
-              var settle;
-              if (type === "rate_acquired") {
-                settle = { kind: "resolve_undefined" };
-              } else {
-                var ErrCls = globalThis[Symbol.for('@workflow/errors//RateLimitMaxWaitError')];
-                var callKey = key !== null ? key : (op ? op.key : "");
-                var at2 = ${JSON.stringify(acquireAtIso ?? null)};
-                var err;
-                if (typeof ErrCls === 'function') {
-                  err = new ErrCls(callKey, at2 !== null ? new Date(at2) : undefined);
-                } else {
-                  err = new Error('Rate limit ' + JSON.stringify(callKey) + " has no slot within the call's maxWait");
-                  err.name = 'RateLimitMaxWaitError';
-                  err.key = callKey;
-                  if (at2 !== null) err.wouldAcquireAt = new Date(at2);
-                }
-                settle = { kind: "reject_value", value: err };
-              }
-              var resolver = globalThis.__resolvers[cid];
-              if (resolver) {
-                delete globalThis.__resolvers[cid];
-                if (settle.kind === "resolve_undefined") resolver.resolve(); else resolver.reject(settle.value);
-                return "settled";
-              }
-              return "unsettled";
-            })()`
-          )
-        ) as 'diverged' | 'pending' | 'settled' | 'unsettled';
-        if (outcome === 'settled' || outcome === 'diverged') {
+        const consumed = isConsumedTerminal(cid, getLastUlid());
+        using typeHandle = vm.newString(event.eventType);
+        using keyHandle = key !== undefined ? vm.newString(key) : undefined;
+        using acquireAtHandle =
+          acquireAtIso !== undefined ? vm.newString(acquireAtIso) : undefined;
+        using slotHandle =
+          createdSlot !== null ? vm.newNumber(createdSlot) : undefined;
+        const bits = callNumber(
+          vm,
+          helpers.deliverRate,
+          cidHandle,
+          typeHandle,
+          keyHandle ?? vm.undefined,
+          acquireAtHandle ?? vm.undefined,
+          slotHandle ?? vm.null,
+          consumed ? vm.false : vm.true
+        );
+        if ((bits & 1) !== 0) {
           resolved = true;
-          let b: number;
-          do {
-            b = vm.executePendingJobs();
-          } while (b > 0);
+          drainMicrotasks(vm);
+          if ((bits & 2) !== 0) doneEvents[index] = 1;
         } else if (
-          outcome === 'unsettled' &&
-          !isConsumedTerminal(cid, getLastUlid())
+          event.eventType !== 'rate_created' &&
+          ((bits & 2) !== 0 || consumed)
         ) {
-          // No resolver yet, so buffer (see step_completed above).
-          vm.evalCode(
-            event.eventType === 'rate_acquired'
-              ? `globalThis.__terminalBuffer[${cidJs}] = { kind: "resolve_undefined" };`
-              : `(function(){
-                  var ErrCls = globalThis[Symbol.for('@workflow/errors//RateLimitMaxWaitError')];
-                  var at = ${JSON.stringify(acquireAtIso ?? null)};
-                  var key = ${JSON.stringify(key ?? '')};
-                  var err = typeof ErrCls === 'function' ? new ErrCls(key, at !== null ? new Date(at) : undefined) : Object.assign(new Error('Rate limit ' + JSON.stringify(key) + " has no slot within the call's maxWait"), { name: 'RateLimitMaxWaitError', key: key });
-                  globalThis.__terminalBuffer[${cidJs}] = { kind: "reject_value", value: err };
-                })()`
-          ).dispose();
+          doneEvents[index] = 1;
         }
-        markCreated(vm, cidJs, 'rate');
+        break;
+      }
+      case 'lock_created':
+      case 'lock_acquired':
+      case 'lock_failed': {
+        // experimental_lock(): the call settles on the event the World
+        // committed for it, in log order, as a rate limit call does. A
+        // waiting lock_created records its backstop and slot on the call's
+        // op, so the entrypoint treats it as an open wait; lock_acquired
+        // resolves the call with its slot, lock_failed rejects it (see
+        // `deliverLock` in REPLAY_HELPERS_JS).
+        const retryAt = eventData?.retryAt as Date | string | undefined;
+        const leaseExpiresAt = eventData?.leaseExpiresAt as
+          | Date
+          | string
+          | undefined;
+        const consumed = isConsumedTerminal(cid, getLastUlid());
+        using typeHandle = vm.newString(event.eventType);
+        using dataHandle = vm.newString(
+          JSON.stringify({
+            key: (eventData?.key as string | undefined) ?? null,
+            retryAt:
+              retryAt === undefined ? null : new Date(retryAt).toISOString(),
+            createdSlot:
+              event.eventType === 'lock_created' && event.eventId
+                ? eventIdToSlot(event.eventId)
+                : null,
+            fencingToken: eventData?.fencingToken ?? null,
+            leaseExpiresAt:
+              leaseExpiresAt === undefined
+                ? null
+                : new Date(leaseExpiresAt).toISOString(),
+            // The release of a held slot names its lock_acquired by log slot.
+            acquiredSlot:
+              event.eventType === 'lock_acquired' && event.eventId
+                ? eventIdToSlot(event.eventId)
+                : null,
+            reason: (eventData?.reason as string | undefined) ?? null,
+            concurrency: eventData?.concurrency ?? null,
+            maxConcurrency:
+              (eventData?.maxConcurrency as number | undefined) ?? null,
+          })
+        );
+        const bits = callNumber(
+          vm,
+          helpers.deliverLock,
+          cidHandle,
+          typeHandle,
+          dataHandle,
+          consumed ? vm.false : vm.true
+        );
+        if ((bits & 1) !== 0) {
+          resolved = true;
+          drainMicrotasks(vm);
+          if ((bits & 2) !== 0) doneEvents[index] = 1;
+        } else if (
+          event.eventType !== 'lock_created' &&
+          ((bits & 2) !== 0 || consumed)
+        ) {
+          doneEvents[index] = 1;
+        }
+        break;
+      }
+      case 'lock_released': {
+        // The release of a held slot settles on its own resolver
+        // (`lock_release:<id>`), with what the World recorded (see
+        // `deliverLockReleased` in REPLAY_HELPERS_JS).
+        using tokenHandle =
+          typeof eventData?.fencingToken === 'number'
+            ? vm.newNumber(eventData.fencingToken)
+            : undefined;
+        const bits = callNumber(
+          vm,
+          helpers.deliverLockReleased,
+          cidHandle,
+          tokenHandle ?? vm.null,
+          (eventData?.released as boolean | undefined) === false
+            ? vm.false
+            : vm.true,
+          (eventData?.leaseExpired as boolean | undefined) === true
+            ? vm.true
+            : vm.false
+        );
+        if ((bits & 1) !== 0) {
+          resolved = true;
+          drainMicrotasks(vm);
+        }
+        if ((bits & 2) !== 0) doneEvents[index] = 1;
         break;
       }
       case 'attr_set': {
@@ -3179,272 +4247,213 @@ async function processEvents(
         // correlationIds with VM resolvers, so the guard is defensive.
         const writer = (eventData?.writer as { type?: string } | undefined)
           ?.type;
-        if (writer !== 'workflow') break;
-        const hasResolver = vm.dump(
-          vm.evalCode(`!!globalThis.__resolvers[${cidJs}]`)
+        if (writer !== 'workflow') {
+          doneEvents[index] = 1;
+          break;
+        }
+        const consumed = isConsumedTerminal(cid, getLastUlid());
+        const bits = callNumber(
+          vm,
+          helpers.resolveUndefinedOrBuffer,
+          cidHandle,
+          consumed ? vm.false : vm.true
         );
-        if (!hasResolver && !isConsumedTerminal(cid, getLastUlid())) {
-          // No resolver yet, so buffer (see step_completed above).
-          vm.evalCode(
-            `globalThis.__terminalBuffer[${cidJs}] = { kind: "resolve_undefined" };`
-          ).dispose();
+        if ((bits & 1) !== 0) {
+          resolved = true;
+          drainMicrotasks(vm);
+          if ((bits & 2) !== 0) doneEvents[index] = 1;
+        } else if ((bits & 2) !== 0 || consumed) {
+          doneEvents[index] = 1;
         }
-        if (hasResolver) {
-          vm.evalCode(
-            `globalThis.__resolvers[${cidJs}].resolve();` +
-              `delete globalThis.__resolvers[${cidJs}];`
-          ).dispose();
-          {
-            resolved = true;
-            let b: number;
-            do {
-              b = vm.executePendingJobs();
-            } while (b > 0);
-          }
-        }
-        markCreated(vm, cidJs);
         break;
       }
       case 'hook_received': {
-        // Check if this event was already processed (delivered or
-        // buffered) within this invocation. Prevents double-delivery when
-        // the outer loop re-scans events.
-        const alreadyProcessed = event.eventId
-          ? vm.dump(
-              vm.evalCode(
-                `!!(globalThis.__hookPayloadBuffer.__processedEventIds && globalThis.__hookPayloadBuffer.__processedEventIds[${JSON.stringify(event.eventId)}])`
-              )
-            )
-          : false;
-        if (alreadyProcessed) {
-          runtimeLogger.debug(
-            'QuickJS runtime: hook_received already processed',
-            {
-              correlationId: cid,
-              eventId: event.eventId,
-            }
-          );
-          markCreated(vm, cidJs);
-          break;
-        }
-
-        // Resilient-resume dedup (parity with the node engine's
+        // `hookCheckState` first skips an event already processed (delivered
+        // or buffered) within this invocation, which prevents double
+        // delivery when the outer loop re-scans events.
+        //
+        // Then resilient-resume dedup (parity with the node engine's
         // EventsConsumer in workflow/hook.ts): two hook_received rows for
         // ONE resume attempt share a client-minted `resumeId` (a duplicate
         // can be committed when the materialization fallback races a
-        // delayed direct write, since hook_received has no storage uniqueness
-        // constraint). Deliver only the first-in-log occurrence. The seen
-        // set lives in the VM heap so it is deterministic per replay and
-        // survives event re-scans within the invocation. Events without a
-        // resumeId (older SDKs) are never deduped.
-        {
-          // Top-level event.resumeId is the canonical location (the backend
-          // hoists it to a first-class column); the nested
-          // eventData.resumeId form is a deprecated legacy fallback.
-          // Mirrors the node engine's dedup in workflow/hook.ts.
-          const resumeId =
-            (event as { resumeId?: unknown }).resumeId ??
-            (eventData as { resumeId?: unknown } | undefined)?.resumeId;
-          if (typeof resumeId === 'string') {
-            const resumeIdJs = JSON.stringify(resumeId);
-            const duplicate = vm.dump(
-              vm.evalCode(
-                `(globalThis.__hookSeenResumeIds = globalThis.__hookSeenResumeIds || {})[${resumeIdJs}] === true`
-              )
-            );
-            if (duplicate) {
+        // delayed direct write, since hook_received has no storage
+        // uniqueness constraint). Only the first-in-log occurrence is
+        // delivered. The seen set lives in the VM heap so it is
+        // deterministic per replay and survives event re-scans within the
+        // invocation. Events without a resumeId (older SDKs) are never
+        // deduped. Top-level event.resumeId is the canonical location (the
+        // backend hoists it to a first-class column); the nested
+        // eventData.resumeId form is a deprecated legacy fallback.
+        const resumeId =
+          (event as { resumeId?: unknown }).resumeId ??
+          (eventData as { resumeId?: unknown } | undefined)?.resumeId;
+        using eventIdHandle = event.eventId
+          ? vm.newString(event.eventId)
+          : undefined;
+        using resumeIdHandle =
+          typeof resumeId === 'string' ? vm.newString(resumeId) : undefined;
+        const state = callNumber(
+          vm,
+          helpers.hookCheckState,
+          cidHandle,
+          eventIdHandle ?? vm.undefined,
+          resumeIdHandle ?? vm.undefined
+        );
+        if (state >= 4) {
+          if (debugOn) {
+            if ((state & 7) === 5) {
               runtimeLogger.debug(
                 'QuickJS runtime: duplicate hook_received for the same resume attempt, dropping',
                 { correlationId: cid, eventId: event.eventId, resumeId }
               );
-              if (event.eventId) {
-                vm.evalCode(
-                  `(globalThis.__hookPayloadBuffer.__processedEventIds = globalThis.__hookPayloadBuffer.__processedEventIds || {})[${JSON.stringify(event.eventId)}] = true;`
-                ).dispose();
-              }
-              markCreated(vm, cidJs);
-              break;
+            } else {
+              runtimeLogger.debug(
+                'QuickJS runtime: hook_received already processed',
+                { correlationId: cid, eventId: event.eventId }
+              );
             }
-            vm.evalCode(
-              `globalThis.__hookSeenResumeIds[${resumeIdJs}] = true;`
-            ).dispose();
           }
+          if (event.eventId && (state & 8) !== 0) doneEvents[index] = 1;
+          break;
         }
-
-        // Abort delivery: hook_received for an AbortController's system
-        // hook flips the registered signal instead of resolving a promise.
-        // The payload is the dehydrated `{ aborted: true, reason }` object.
-        const isAbortHook = vm.dump(
-          vm.evalCode(
-            `!!(globalThis.__abortSignals && globalThis.__abortSignals[${cidJs}])`
-          )
-        );
-        if (isAbortHook) {
+        if (state === 1) {
+          // Abort delivery: hook_received for an AbortController's system
+          // hook flips the registered signal instead of resolving a promise.
+          // The payload is the dehydrated `{ aborted: true, reason }` object.
+          // `deliverAbort` also clears the pending op's abortRequested
+          // marker, as the abort is durably recorded (the workflow's own
+          // abort() call can set the flag before this event is processed
+          // when it happens later in replay order, and hook_received events
+          // are not unique per correlationId).
           const rawAbortPayload = eventData?.payload;
+          let marked: boolean;
           if (rawAbortPayload instanceof Uint8Array) {
             const decrypted = await prepareBytesForVM(
               rawAbortPayload,
               encryptionKey
             );
-            const payloadHandle = serde.deserialize(decrypted);
-            vm.setProp(vm.global, '__tmp_abort', payloadHandle);
-            payloadHandle.dispose();
-            vm.evalCode(
-              `(function(){` +
-                `var p=globalThis.__tmp_abort;` +
-                `delete globalThis.__tmp_abort;` +
-                `globalThis.__abortSignals[${cidJs}]._setAborted(p&&typeof p==="object"?p.reason:undefined);` +
-                `})()`
-            ).dispose();
+            using payloadHandle = serde.deserialize(decrypted);
+            marked = callBool(
+              vm,
+              helpers.deliverAbort,
+              cidHandle,
+              eventIdHandle ?? vm.undefined,
+              vm.true,
+              payloadHandle
+            );
           } else {
-            vm.evalCode(
-              `globalThis.__abortSignals[${cidJs}]._setAborted(undefined);`
-            ).dispose();
+            marked = callBool(
+              vm,
+              helpers.deliverAbort,
+              cidHandle,
+              eventIdHandle ?? vm.undefined,
+              vm.false,
+              vm.undefined
+            );
           }
-          // The abort is durably recorded, so clear the pending op's
-          // abortRequested marker so the host doesn't re-record it (the
-          // workflow's own abort() call can set the flag before this
-          // event is processed when it happens later in replay order,
-          // and hook_received events are not unique per correlationId).
-          vm.evalCode(
-            `(function(){` +
-              `var p=globalThis.__findPending(${cidJs},"hook");` +
-              `if(p)p.abortRequested=false;` +
-              `})()`
-          ).dispose();
-          if (event.eventId) {
-            vm.evalCode(
-              `(globalThis.__hookPayloadBuffer.__processedEventIds = globalThis.__hookPayloadBuffer.__processedEventIds || {})[${JSON.stringify(event.eventId)}] = true;`
-            ).dispose();
-          }
-          {
-            resolved = true;
-            let b: number;
-            do {
-              b = vm.executePendingJobs();
-            } while (b > 0);
-          }
-          markCreated(vm, cidJs);
+          resolved = true;
+          drainMicrotasks(vm);
+          if (event.eventId && marked) doneEvents[index] = 1;
           break;
         }
-
-        const hasResolver = vm.dump(
-          vm.evalCode(`!!globalThis.__resolvers[${cidJs}]`)
-        );
+        const hasResolver = state === 2;
         const rawPayload = eventData?.payload ?? eventData?.result;
-        runtimeLogger.debug('QuickJS runtime: processing hook_received', {
-          correlationId: cid,
-          eventId: event.eventId,
-          hasResolver,
-          payloadType: typeof rawPayload,
-          payloadIsUint8Array: rawPayload instanceof Uint8Array,
-          payloadKeys:
-            rawPayload && typeof rawPayload === 'object'
-              ? Object.keys(rawPayload)
-              : undefined,
-        });
-        // A payload that cannot be decrypted or deserialized becomes an
-        // error in the VM (`globalThis.__tmp_err`) for the await that takes
-        // it, never an exception out of replay.
-        const setHydrationError = (error: unknown) => {
-          const name = error instanceof Error ? error.name : 'Error';
-          const message =
-            error instanceof Error ? error.message : String(error);
-          vm.evalCode(
-            `globalThis.__tmp_err = new Error(${JSON.stringify(message)});` +
-              `globalThis.__tmp_err.name = ${JSON.stringify(name)};`
-          ).dispose();
-        };
-        const hydrateIntoTmp = async (bytes: Uint8Array): Promise<boolean> => {
+        if (debugOn) {
+          runtimeLogger.debug('QuickJS runtime: processing hook_received', {
+            correlationId: cid,
+            eventId: event.eventId,
+            hasResolver,
+            payloadType: typeof rawPayload,
+            payloadIsUint8Array: rawPayload instanceof Uint8Array,
+            payloadKeys:
+              rawPayload && typeof rawPayload === 'object'
+                ? Object.keys(rawPayload)
+                : undefined,
+          });
+        }
+        // With a resolver the payload settles the parked await; without one
+        // it is buffered in the VM heap, and createHookPromise() drains the
+        // buffer first (matching the node:vm engine's payloadsQueue). A
+        // payload that cannot be decrypted or deserialized becomes an error
+        // in the VM for the await that takes it, never an exception out of
+        // replay.
+        let marked: boolean;
+        if (rawPayload instanceof Uint8Array) {
+          let payloadHandle: JSValueHandle | undefined;
+          let errName: string | undefined;
+          let errMsg: string | undefined;
           try {
-            // Decrypt if encrypted: the VM only understands 'devl' format
             const decryptedPayload = await prepareBytesForVM(
-              bytes,
+              rawPayload,
               encryptionKey
             );
-            const payloadHandle = serde.deserialize(decryptedPayload);
-            vm.setProp(vm.global, '__tmp_result', payloadHandle);
-            payloadHandle.dispose();
-            return true;
+            payloadHandle = serde.deserialize(decryptedPayload);
           } catch (error) {
-            setHydrationError(error);
-            return false;
+            errName = error instanceof Error ? error.name : 'Error';
+            errMsg = error instanceof Error ? error.message : String(error);
           }
-        };
-        if (hasResolver) {
-          if (rawPayload instanceof Uint8Array) {
-            const hydrated = await hydrateIntoTmp(rawPayload);
-            vm.evalCode(
-              (hydrated
-                ? `globalThis.__resolvers[${cidJs}].resolve(globalThis.__tmp_result);`
-                : `globalThis.__resolvers[${cidJs}].reject(globalThis.__tmp_err);`) +
-                `delete globalThis.__resolvers[${cidJs}];` +
-                `delete globalThis.__tmp_result;` +
-                `delete globalThis.__tmp_err;`
-            ).dispose();
+          if (payloadHandle) {
+            try {
+              marked = callBool(
+                vm,
+                helpers.deliverHook,
+                cidHandle,
+                eventIdHandle ?? vm.undefined,
+                hasResolver ? vm.true : vm.false,
+                helpers.modeValueHandle,
+                payloadHandle,
+                vm.undefined,
+                vm.undefined
+              );
+            } finally {
+              payloadHandle.dispose();
+            }
           } else {
-            const serialized =
-              rawPayload !== undefined
-                ? JSON.stringify(rawPayload)
-                : 'undefined';
-            vm.evalCode(
-              `globalThis.__resolvers[${cidJs}].resolve(${serialized});` +
-                `delete globalThis.__resolvers[${cidJs}];`
-            ).dispose();
+            using nameHandle = vm.newString(errName ?? 'Error');
+            using msgHandle = vm.newString(errMsg ?? 'Hydration error');
+            marked = callBool(
+              vm,
+              helpers.deliverHook,
+              cidHandle,
+              eventIdHandle ?? vm.undefined,
+              hasResolver ? vm.true : vm.false,
+              helpers.modeErrorHandle,
+              vm.undefined,
+              nameHandle,
+              msgHandle
+            );
           }
-          // Mark this event as processed in the VM heap to prevent
-          // double-delivery when the outer loop re-scans events.
-          if (event.eventId) {
-            vm.evalCode(
-              `(globalThis.__hookPayloadBuffer.__processedEventIds = globalThis.__hookPayloadBuffer.__processedEventIds || {})[${JSON.stringify(event.eventId)}] = true;`
-            ).dispose();
-          }
-          {
-            resolved = true;
-            let b: number;
-            do {
-              b = vm.executePendingJobs();
-            } while (b > 0);
-          }
+        } else if (rawPayload === undefined) {
+          marked = callBool(
+            vm,
+            helpers.deliverHook,
+            cidHandle,
+            eventIdHandle ?? vm.undefined,
+            hasResolver ? vm.true : vm.false,
+            helpers.modeUndefinedHandle,
+            vm.undefined,
+            vm.undefined,
+            vm.undefined
+          );
         } else {
-          // No resolver yet, so buffer the payload in the VM heap. When
-          // createHookPromise() is called later, it will drain this buffer
-          // first (matching the node:vm engine's payloadsQueue behavior).
-          const eventIdJs = event.eventId
-            ? JSON.stringify(event.eventId)
-            : 'null';
-          const bufferAndTrack =
-            `(globalThis.__hookPayloadBuffer[${cidJs}] = globalThis.__hookPayloadBuffer[${cidJs}] || [])` +
-            `.push(%PAYLOAD%);` +
-            (event.eventId
-              ? `(globalThis.__hookPayloadBuffer.__processedEventIds = globalThis.__hookPayloadBuffer.__processedEventIds || {})[${eventIdJs}] = true;`
-              : '');
-          if (rawPayload instanceof Uint8Array) {
-            const hydrated = await hydrateIntoTmp(rawPayload);
-            // NOTE: replacement is a function so `$`-sequences in the
-            // substituted JS never get interpreted as String.replace
-            // special replacement patterns.
-            vm.evalCode(
-              bufferAndTrack.replace('%PAYLOAD%', () =>
-                hydrated
-                  ? 'globalThis.__tmp_result'
-                  : 'new globalThis.__HydrationFailure(globalThis.__tmp_err)'
-              ) + 'delete globalThis.__tmp_result;delete globalThis.__tmp_err;'
-            ).dispose();
-          } else {
-            const serialized =
-              rawPayload !== undefined
-                ? JSON.stringify(rawPayload)
-                : 'undefined';
-            // Function replacement: a JSON-serialized payload can contain
-            // `$&`, `$'`, `$\``, ... which String.replace would otherwise
-            // expand, silently corrupting the injected code.
-            vm.evalCode(
-              bufferAndTrack.replace('%PAYLOAD%', () => serialized)
-            ).dispose();
-          }
+          using jsonHandle = vm.newString(JSON.stringify(rawPayload));
+          marked = callBool(
+            vm,
+            helpers.deliverHook,
+            cidHandle,
+            eventIdHandle ?? vm.undefined,
+            hasResolver ? vm.true : vm.false,
+            helpers.modeJsonHandle,
+            jsonHandle,
+            vm.undefined,
+            vm.undefined
+          );
         }
-        markCreated(vm, cidJs);
+        if (hasResolver) {
+          resolved = true;
+          drainMicrotasks(vm);
+        }
+        if (event.eventId && marked) doneEvents[index] = 1;
         break;
       }
       case 'hook_conflict': {
@@ -3466,110 +4475,56 @@ async function processEvents(
         const forceRefusedReason = eventData?.forceRefusedReason as
           | string
           | undefined;
-        const didSettle = vm.dump(
-          vm.evalCode(
-            `(function(){
-              var cid = ${JSON.stringify(cid)};
-              var token = ${JSON.stringify(conflictToken)};
-              var conflictingRunId = ${JSON.stringify(conflictingRunId ?? null)};
-              var forceRefused = ${JSON.stringify(forceRefusedReason !== undefined)};
-              var ErrCls = globalThis[Symbol.for('@workflow/errors//HookConflictError')];
-              var err;
-              var hookState = globalThis.__hooks && globalThis.__hooks[cid];
-              // A forced hook asked for a guarantee the World could not give
-              // (older server, kill switch): a misconfiguration, not the
-              // ordinary conflict the caller opted out of. Mirrors hook.ts.
-              var forced = !!(hookState && hookState.force) && !forceRefused;
-              if (forced) {
-                var FatalCls = globalThis[Symbol.for('@workflow/errors//FatalError')];
-                var forcedMessage = 'createHook({ experimental_force: true }) for token "' + token + '" was answered with a hook_conflict: the configured World does not support force-claiming hook tokens' + (conflictingRunId ? ' (run "' + conflictingRunId + '" holds it)' : '') + '.';
-                if (typeof FatalCls === 'function') {
-                  err = new FatalCls(forcedMessage);
-                } else {
-                  err = new Error(forcedMessage);
-                  err.name = 'FatalError';
-                  err.fatal = true;
-                }
-              } else if (typeof ErrCls === 'function') {
-                err = new ErrCls(token, conflictingRunId || undefined);
-              } else {
-                err = new Error('Hook token "' + token + '" is already in use by another workflow');
-                err.name = 'HookConflictError';
-                err.token = token;
-                if (conflictingRunId) err.conflictingRunId = conflictingRunId;
-              }
-              var run = null;
-              if (conflictingRunId && !forced) {
-                var reg = globalThis[Symbol.for('workflow-class-registry')];
-                var RunCls = reg && reg.get('class//workflow//Run');
-                var des = RunCls && RunCls[Symbol.for('workflow-deserialize')];
-                if (typeof des === 'function') {
-                  run = des.call(RunCls, { runId: conflictingRunId });
-                }
-              }
-              var settled = false;
-              var state = globalThis.__hooks && globalThis.__hooks[cid];
-              if (state && !state.conflict) {
-                state.conflict = { error: err, run: run };
-                var gc = state.getConflictResolvers;
-                state.getConflictResolvers = [];
-                for (var i = 0; i < gc.length; i++) {
-                  if (run) { gc[i].resolve(run); } else { gc[i].reject(err); }
-                  settled = true;
-                }
-              }
-              if (globalThis.__resolvers[cid]) {
-                globalThis.__resolvers[cid].reject(err);
-                delete globalThis.__resolvers[cid];
-                settled = true;
-              }
-              return settled;
-            })()`
-          )
+        using tokenHandle = vm.newString(conflictToken);
+        using conflictRunHandle = conflictingRunId
+          ? vm.newString(conflictingRunId)
+          : undefined;
+        const didSettle = callBool(
+          vm,
+          helpers.deliverHookConflict,
+          cidHandle,
+          tokenHandle,
+          conflictRunHandle ?? vm.null,
+          forceRefusedReason !== undefined ? vm.true : vm.false
         );
         if (didSettle) {
           resolved = true;
-          let b: number;
-          do {
-            b = vm.executePendingJobs();
-          } while (b > 0);
+          drainMicrotasks(vm);
         }
-        markCreated(vm, cidJs);
         break;
       }
       case 'step_created':
       case 'step_started':
       case 'step_retrying':
       case 'wait_created': {
-        markCreated(vm, cidJs);
+        if (callBool(vm, helpers.markCreated, cidHandle)) {
+          doneEvents[index] = 1;
+        }
         break;
       }
       case 'hook_created': {
         // Confirm creation for getConflict() awaiters: resolve them with
         // null (no conflict) once the event log proves the hook exists.
-        const settledGetConflict = vm.dump(
-          vm.evalCode(
-            `(function(){
-              var hook = globalThis.__findPending(${cidJs}, "hook");
-              if (hook) hook.tokenRetentionUntil = ${JSON.stringify(eventData?.tokenRetentionUntil?.valueOf()) ?? 'undefined'};
-              var state = globalThis.__hooks && globalThis.__hooks[${JSON.stringify(cid)}];
-              if (!state) return false;
-              state.created = true;
-              var gc = state.getConflictResolvers;
-              state.getConflictResolvers = [];
-              for (var i = 0; i < gc.length; i++) gc[i].resolve(null);
-              return gc.length > 0;
-            })()`
-          )
+        const retentionRaw = eventData?.tokenRetentionUntil?.valueOf();
+        const hasRetention = retentionRaw !== undefined;
+        using retentionHandle =
+          typeof retentionRaw === 'number'
+            ? vm.newNumber(retentionRaw)
+            : typeof retentionRaw === 'string'
+              ? vm.newString(retentionRaw)
+              : undefined;
+        const bits = callNumber(
+          vm,
+          helpers.deliverHookCreated,
+          cidHandle,
+          hasRetention ? vm.true : vm.false,
+          retentionHandle ?? vm.undefined
         );
-        if (settledGetConflict) {
+        if ((bits & 1) !== 0) {
           resolved = true;
-          let b: number;
-          do {
-            b = vm.executePendingJobs();
-          } while (b > 0);
+          drainMicrotasks(vm);
         }
-        markCreated(vm, cidJs);
+        if ((bits & 2) !== 0) doneEvents[index] = 1;
         break;
       }
       case 'hook_disposed': {
@@ -3581,90 +4536,43 @@ async function processEvents(
           // (experimental_force). Reject the parked awaiter, settle any
           // getConflict awaiters (the hook was registered; it just no longer
           // holds the token), and remember the error so every later await
-          // rejects too — after the buffered payloads, which landed before
-          // the takeover. Mirrors hook.ts.
-          const hookState = vm.dump(
-            vm.evalCode(
-              `(function(){
-                var cid = ${JSON.stringify(cid)};
-                var state = globalThis.__hooks && globalThis.__hooks[cid];
-                var token = state ? state.token : ${JSON.stringify((eventData?.token as string) ?? '')};
-                var claimedByRunId = ${JSON.stringify(claimedBy.runId)};
-                var claimedByHookId = ${JSON.stringify(claimedBy.hookId ?? null)};
-                var ErrCls = globalThis[Symbol.for('@workflow/errors//HookForceClaimedError')];
-                var err;
-                if (typeof ErrCls === 'function') {
-                  err = new ErrCls(token, claimedByRunId, claimedByHookId || undefined);
-                } else {
-                  err = new Error('Hook token "' + token + '" was force-claimed by another workflow (run "' + claimedByRunId + '")');
-                  err.name = 'HookForceClaimedError';
-                  err.token = token;
-                  err.claimedByRunId = claimedByRunId;
-                  if (claimedByHookId) err.claimedByHookId = claimedByHookId;
-                }
-                var settled = false;
-                if (state) {
-                  state.forceClaimed = err;
-                  var gc = state.getConflictResolvers;
-                  state.getConflictResolvers = [];
-                  for (var i = 0; i < gc.length; i++) { gc[i].resolve(null); settled = true; }
-                } else if (
-                  globalThis.__startHook &&
-                  globalThis.__startHook.hookId === cid &&
-                  !globalThis.__startHook.bound
-                ) {
-                  // Another run took the start Hook before the body opened
-                  // it: a later createHook binds to a Hook already taken.
-                  globalThis.__startHookForceClaimed = err;
-                }
-                if (globalThis.__resolvers[cid]) {
-                  globalThis.__resolvers[cid].reject(err);
-                  delete globalThis.__resolvers[cid];
-                  settled = true;
-                }
-                return settled;
-              })()`
-            )
+          // rejects too, after the buffered payloads, which landed before
+          // the takeover. Mirrors hook.ts. The takeover may have beaten a
+          // cross-region creation's journal, so `deliverHookForceClaimed`
+          // marks the `hook` op created too (a re-post would only be refused
+          // by the World), along with the `hook_dispose` op.
+          using fallbackTokenHandle = vm.newString(
+            (eventData?.token as string) ?? ''
           );
-          if (hookState) {
+          using claimedRunHandle = vm.newString(claimedBy.runId);
+          using claimedHookHandle = claimedBy.hookId
+            ? vm.newString(claimedBy.hookId)
+            : undefined;
+          const settledHook = callBool(
+            vm,
+            helpers.deliverHookForceClaimed,
+            cidHandle,
+            fallbackTokenHandle,
+            claimedRunHandle,
+            claimedHookHandle ?? vm.null
+          );
+          if (settledHook) {
             resolved = true;
-            let b: number;
-            do {
-              b = vm.executePendingJobs();
-            } while (b > 0);
+            drainMicrotasks(vm);
           }
-          // The takeover may have beaten a cross-region creation's journal,
-          // so the `hook` op is marked created here too: a re-post would
-          // only be refused by the World (its own marker is set).
-          markCreated(vm, cidJs);
-        }
-        // Disambiguate from the `hook` pending op with the same
-        // correlationId: we want to mark the `hook_dispose` entry.
-        if (claimedBy && typeof claimedBy.runId === 'string') {
-          markCreated(vm, cidJs, 'hook_dispose');
-        } else {
+        } else if (callBool(vm, helpers.deliverHookDisposedOwn, cidHandle)) {
           // This run's own disposal is durable: once the VM's dispose op
           // is matched, nothing can await, create, or conflict the hook
-          // again, so release its ops and lifecycle state (an unmatched
-          // event — the VM has not reached dispose() yet — leaves them for
-          // the re-scan that matches it).
-          vm.evalCode(
-            `if(globalThis.__markCreated(${cidJs},"hook_dispose"))globalThis.__releaseDisposedHook(${cidJs});`
-          ).dispose();
+          // again, so its ops and lifecycle state are released (an unmatched
+          // event, where the VM has not reached dispose() yet, leaves them
+          // for the re-scan that matches it).
+          doneEvents[index] = 1;
         }
         break;
       }
     }
   }
   return anyResolved || resolved;
-}
-
-/** Whether the workflow function has returned or thrown. */
-function workflowSettled(vm: QuickJS): boolean {
-  using settled = vm.evalCode(
-    'globalThis.__workflowDone === true || globalThis.__workflowError !== undefined'
-  );
-  return settled.toBoolean();
 }
 
 /**
@@ -3678,10 +4586,10 @@ function workflowSettled(vm: QuickJS): boolean {
  *   the entity.
  * - `closedBefore`: the correlation ids whose terminal is in an EARLIER
  *   batch, so every event of this batch under them is inert. This is read
- *   from the VM heap when the batch begins (see TERMINAL_STATE_JS), so it
- *   travels with a VM snapshot: a restored VM is fed only the events after
- *   the snapshot, and a straggler among them is recognized against a
- *   terminal it saw before.
+ *   from the VM heap when the batch begins (see `reflected` in
+ *   REPLAY_HELPERS_JS), so it travels with a VM snapshot: a restored VM is
+ *   fed only the events after the snapshot, and a straggler among them is
+ *   recognized against a terminal it saw before.
  *
  * Both are host-side and live for one batch only. Nothing here grows with
  * the run's length.
@@ -3692,64 +4600,36 @@ interface TerminalInertBatch {
 }
 
 /**
- * VM-side predicate `reflected(cid)`: whether the VM's own state already
- * shows that the entity's terminal event was processed, without a record
- * per entity. `lastUlid` (the last id this VM drew, or null) is in scope.
- *
- * - Step, wait and attribute ids are drawn from the run's monotonic ULID
- *   sequence by the call that registers their resolver, and only a
- *   terminal event removes that resolver. A drawn id with no resolver has
- *   had its terminal; an undrawn id has had it exactly when it sits in
- *   `__terminalBuffer` (an undrawn id's terminal is always buffered).
- * - A hook id is drawn the same way, but the hook object can register a
- *   new resolver after its disposal, so resolver absence says nothing.
- *   Instead: a drawn user hook keeps its `__hooks` entry until this run's
- *   own disposal is matched (`__releaseDisposedHook`), and a disposal by
- *   another run's takeover sets `forceClaimed` on it.
- *
- * Everything else (an AbortController's system hook, a hook disposed in
- * the log before this VM reached `dispose()` or created it, an id outside
- * the ULID scheme) is not reflected, and its terminal is recorded in
- * `__unreflectedTerminals` until it is (see endTerminalInertBatch).
+ * Guest expression: the key the resolver of pending op `p` is registered
+ * under (see `__resolverKey` in the bootstrap). Spelled out rather than
+ * calling it, so host code also reads a VM restored from a snapshot whose
+ * bootstrap predates it.
  */
-const TERMINAL_STATE_JS = `
-  var re = /^(step|wait|rate|attr|hook)_([0-9A-HJKMNP-TV-Z]{26})$/;
-  function reflected(cid) {
-    var m = re.exec(cid);
-    if (!m) return false;
-    var drawn = lastUlid !== null && m[2] <= lastUlid;
-    if (m[1] !== "hook") {
-      return drawn ? !globalThis.__resolvers[cid] : !!globalThis.__terminalBuffer[cid];
-    }
-    if (!drawn || (globalThis.__abortSignals && globalThis.__abortSignals[cid])) return false;
-    // The run's start Hook id is derived from the run's id, not drawn: it
-    // sorts before every id the VM draws, so "drawn and no state" says
-    // nothing about it until the body has opened it.
-    var startHook = globalThis.__startHook;
-    if (startHook && cid === startHook.hookId && !startHook.bound) return false;
-    var state = globalThis.__hooks && globalThis.__hooks[cid];
-    return !state || !!state.forceClaimed;
-  }
-`;
+const RESOLVER_KEY_JS =
+  'p.type === "lock_release" ? "lock_release:" + p.correlationId : p.correlationId';
 
 /**
  * Starts a batch: finds each correlation id's first terminal event in it,
  * and asks the VM which ids were already closed by an earlier batch. Also
  * drops record entries the VM state reflects by now, which keeps the record
- * at the handful of entities whose terminal outran this VM.
+ * at the handful of entities whose terminal outran this VM. On a
+ * fresh boot (`isFreshBoot === true`), no earlier batch exists so
+ * `closedBefore` is guaranteed empty without crossing into WASM.
  */
 function beginTerminalInertBatch(
   vm: QuickJS,
+  helpers: ReplayHelpers,
   events: Event[],
-  lastUlid: string | undefined
+  lastUlid: string | undefined,
+  isFreshBoot: boolean
 ): TerminalInertBatch {
   const firstTerminalIndex = new Map<string, number>();
-  const cids = new Set<string>();
+  const cids = isFreshBoot ? undefined : new Set<string>();
   for (let index = 0; index < events.length; index++) {
     const event = events[index];
     const cid = event.correlationId;
     if (!cid || isSealedNoopEvent(event)) continue;
-    cids.add(cid);
+    cids?.add(cid);
     if (firstTerminalIndex.has(cid)) continue;
     const entityClass = classifyEntityEvent(event);
     if (
@@ -3759,19 +4639,17 @@ function beginTerminalInertBatch(
       firstTerminalIndex.set(cid, index);
     }
   }
-  if (cids.size === 0) return { firstTerminalIndex, closedBefore: new Set() };
-  // An object result must be disposed: a leaked handle keeps the array
-  // alive in the VM heap.
-  using closedHandle = vm.evalCode(
-    `(function(cids, lastUlid){${TERMINAL_STATE_JS}
-        var record = globalThis.__unreflectedTerminals;
-        if (record) for (var k in record) if (reflected(k)) delete record[k];
-        var out = [];
-        for (var i = 0; i < cids.length; i++) {
-          if ((record && record[cids[i]]) || reflected(cids[i])) out.push(cids[i]);
-        }
-        return out;
-      })(${JSON.stringify([...cids])}, ${JSON.stringify(lastUlid ?? null)})`
+  if (!cids || cids.size === 0) {
+    return { firstTerminalIndex, closedBefore: new Set() };
+  }
+  using cidsJsonHandle = vm.newString(JSON.stringify([...cids]));
+  using lastUlidHandle =
+    lastUlid !== undefined ? vm.newString(lastUlid) : undefined;
+  using closedHandle = vm.callFunction(
+    helpers.beginTerminalInert,
+    vm.undefined,
+    cidsJsonHandle,
+    lastUlidHandle ?? vm.null
   );
   const closed = vm.dump(closedHandle) as string[];
   return { firstTerminalIndex, closedBefore: new Set(closed) };
@@ -3779,22 +4657,26 @@ function beginTerminalInertBatch(
 
 /**
  * Ends a batch: records each terminal it held that the VM state does not
- * reflect (see TERMINAL_STATE_JS), so the next batch, or a VM restored
- * from a snapshot taken now, still treats its entity as closed.
+ * reflect, so the next batch, or a VM restored from a snapshot taken now,
+ * still treats its entity as closed.
  */
 function endTerminalInertBatch(
   vm: QuickJS,
+  helpers: ReplayHelpers,
   inert: TerminalInertBatch,
   lastUlid: string | undefined
 ): void {
   if (inert.firstTerminalIndex.size === 0) return;
-  vm.evalCode(
-    `(function(cids, lastUlid){${TERMINAL_STATE_JS}
-      for (var i = 0; i < cids.length; i++) {
-        if (reflected(cids[i])) continue;
-        (globalThis.__unreflectedTerminals = globalThis.__unreflectedTerminals || {})[cids[i]] = true;
-      }
-    })(${JSON.stringify([...inert.firstTerminalIndex.keys()])}, ${JSON.stringify(lastUlid ?? null)})`
+  using cidsJsonHandle = vm.newString(
+    JSON.stringify([...inert.firstTerminalIndex.keys()])
+  );
+  using lastUlidHandle =
+    lastUlid !== undefined ? vm.newString(lastUlid) : undefined;
+  vm.callFunction(
+    helpers.endTerminalInert,
+    vm.undefined,
+    cidsJsonHandle,
+    lastUlidHandle ?? vm.null
   ).dispose();
 }
 
@@ -3804,7 +4686,7 @@ function endTerminalInertBatch(
  * synchronous call that draws the id.
  */
 const AWAITED_CORRELATION_ID =
-  /^(?:step|wait|rate|attr)_([0-9A-HJKMNP-TV-Z]{26})$/;
+  /^(?:step|wait|rate|lock|attr)_([0-9A-HJKMNP-TV-Z]{26})$/;
 
 /**
  * Whether the VM already consumed the terminal for this correlation id.
@@ -3828,21 +4710,6 @@ function isConsumedTerminal(
   if (lastUlid === undefined) return false;
   const match = AWAITED_CORRELATION_ID.exec(correlationId);
   return match !== null && match[1] <= lastUlid;
-}
-
-function markCreated(vm: QuickJS, cidJs: string, opType?: string): void {
-  // `cidJs` is the JSON.stringify-quoted correlation id (see processEvents).
-  // `hook` and `hook_dispose` pending ops share the same correlationId,
-  // so when processing `hook_disposed` events we must disambiguate by
-  // type: otherwise `.find()` returns the original `hook` op and the
-  // `hook_dispose` op is never marked, causing the entrypoint to keep
-  // retrying a hook_disposed for an already-deleted entity.
-  // Keyed lookup (see __pendingKey in the bootstrap): a linear scan
-  // here ran once per event over every op the run ever created, making
-  // replay quadratic in the run's length.
-  vm.evalCode(
-    `globalThis.__markCreated(${cidJs}${opType ? `,${JSON.stringify(opType)}` : ''});`
-  ).dispose();
 }
 
 // ---- State Checking ----
@@ -3898,7 +4765,7 @@ function dumpPendingOps(
     var settled = globalThis.__releasedCids;
     globalThis.__releasedCids = [];
     globalThis.__pending.forEach(function(p){
-      if (p.hasCreatedEvent && !globalThis.__resolvers[p.correlationId] && !p.abortRequested) {
+      if (p.hasCreatedEvent && !globalThis.__resolvers[${RESOLVER_KEY_JS}] && !p.abortRequested) {
         settled.push(p.correlationId);
       }
     });
@@ -4026,6 +4893,9 @@ function collectDrainOperations(
       // A finished run has nobody to wait for a slot, so the drain reserves
       // none (as the node:vm engine's terminal drain does).
       if (p.type === "rate") return false;
+      // Likewise no lock slot: the World reclaims a finished run's lock
+      // calls, so the drain asks for none and gives none back.
+      if (p.type === "lock" || p.type === "lock_release") return false;
       // Skip system hooks that were disposed before ever being created.
       if (p.type === "hook" && p.disposed) return false;
       return true;
@@ -4047,7 +4917,20 @@ function checkWorkflowState(
     using done = vm.evalCode('globalThis.__workflowDone === true');
     if (done.toBoolean()) {
       using h = vm.evalCode('globalThis.__workflowResult');
-      const resultBytes = serde.serialize(h);
+      let resultBytes: Uint8Array;
+      try {
+        resultBytes = serde.serialize(h);
+      } catch (err) {
+        // A returned lock slot, framed as the node:vm engine frames it.
+        if (err instanceof Error && err.name === LOCK_SLOT_NOT_SERIALIZABLE) {
+          const { message, hint } = formatSerializationError(
+            'workflow return value',
+            err
+          );
+          throw new SerializationError(message, { hint, cause: err });
+        }
+        throw err;
+      }
       const drainOperations = collectDrainOperations(vm, serde);
       vm.dispose();
       return {
@@ -4135,7 +5018,7 @@ function checkWorkflowState(
       const pendingOps = dumpPendingOps(
         vm,
         serde,
-        `globalThis.__pendingList().filter(function(p){return!!globalThis.__resolvers[p.correlationId] || !p.hasCreatedEvent || p.abortRequested;})`,
+        `globalThis.__pendingList().filter(function(p){return!!globalThis.__resolvers[${RESOLVER_KEY_JS}] || !p.hasCreatedEvent || p.abortRequested;})`,
         ensurePendingByteCache(vm)
       );
       if (!opts.keepAliveOnSuspend) vm.dispose();

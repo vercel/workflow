@@ -35,7 +35,7 @@ import { runtimeLogger } from '../logger.js';
 import { bytesToBase64, deriveRunKeyPair } from '../sealed-box.js';
 import {
   deriveRunPayloadKeys,
-  type PayloadKey,
+  type RunPayloadKeys,
 } from '../serialization/encryption.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { getSpanKind, trace } from '../telemetry.js';
@@ -1634,7 +1634,7 @@ export async function resolveRunEncryptionKey(
   world: World,
   runOrId: WorkflowRun | string,
   context?: Record<string, unknown>
-): Promise<PayloadKey | undefined> {
+): Promise<RunPayloadKeys | undefined> {
   const rawKey =
     typeof runOrId === 'string'
       ? await world.getEncryptionKeyForRun?.(runOrId, context)
@@ -1649,8 +1649,8 @@ export async function resolveRunEncryptionKey(
 export function memoizeEncryptionKey(
   world: World,
   runOrId: WorkflowRun | string
-): () => Promise<PayloadKey | undefined> {
-  let cached: Promise<PayloadKey | undefined> | undefined;
+): () => Promise<RunPayloadKeys | undefined> {
+  let cached: Promise<RunPayloadKeys | undefined> | undefined;
   return () => {
     if (!cached) {
       cached = resolveRunEncryptionKey(world, runOrId);

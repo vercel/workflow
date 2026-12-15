@@ -10,8 +10,10 @@ import {
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_DEFAULT_MINTED,
   SPEC_VERSION_DEFAULT_MINTED_FENCED,
+  SPEC_VERSION_DEFAULT_MINTED_LOCKS,
   SPEC_VERSION_DEFAULT_MINTED_RATE_LIMITS,
   SPEC_VERSION_LEGACY,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_MAX_SUPPORTED,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -28,7 +30,8 @@ describe('spec version classification', () => {
     ([name]) =>
       name.startsWith('SPEC_VERSION_SUPPORTS_') ||
       name === 'SPEC_VERSION_SINGLE_ORCHESTRATOR' ||
-      name === 'SPEC_VERSION_RATE_LIMITS'
+      name === 'SPEC_VERSION_RATE_LIMITS' ||
+      name === 'SPEC_VERSION_LOCKS'
   ) as [string, number][];
 
   it.each(
@@ -163,7 +166,7 @@ describe('spec version constants', () => {
     });
 
     it('stamps any supported version WORKFLOW_SPEC_VERSION names', () => {
-      const fenced = { inBandFence: true, rateLimits: true };
+      const fenced = { inBandFence: true, rateLimits: true, locks: true };
       for (
         let v = SPEC_VERSION_SUPPORTS_SLOT_IDENTITY;
         v <= SPEC_VERSION_MAX_SUPPORTED;
@@ -200,6 +203,45 @@ describe('spec version constants', () => {
           SPEC_VERSION_DEFAULT_MINTED
         );
         expect(warn).toHaveBeenCalledTimes(2);
+      } finally {
+        warn.mockRestore();
+        _resetEnvWarnCacheForTests();
+      }
+    });
+
+    it('stamps spec 11 only for a World that keeps locks and rate limits', () => {
+      _resetEnvWarnCacheForTests();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const all = { inBandFence: true, rateLimits: true, locks: true };
+        // The default for a World with every capability.
+        expect(mintedSpecVersion({}, all)).toBe(SPEC_VERSION_LOCKS);
+        expect(SPEC_VERSION_DEFAULT_MINTED_LOCKS).toBe(SPEC_VERSION_LOCKS);
+        // Without locks the default stays at spec 10.
+        expect(
+          mintedSpecVersion({}, { inBandFence: true, rateLimits: true })
+        ).toBe(SPEC_VERSION_RATE_LIMITS);
+        const env = { WORKFLOW_SPEC_VERSION: String(SPEC_VERSION_LOCKS) };
+        expect(mintedSpecVersion(env, all)).toBe(SPEC_VERSION_LOCKS);
+        // Asked for 11 without locks: the closest it can do is spec 10.
+        expect(
+          mintedSpecVersion(env, { inBandFence: true, rateLimits: true })
+        ).toBe(SPEC_VERSION_RATE_LIMITS);
+        // Locks without rate limits: spec 11 builds on 10, so spec 9.
+        expect(mintedSpecVersion(env, { inBandFence: true, locks: true })).toBe(
+          SPEC_VERSION_SINGLE_ORCHESTRATOR
+        );
+        // Keeping new runs on 10 works on a World with locks.
+        expect(
+          mintedSpecVersion(
+            { WORKFLOW_SPEC_VERSION: String(SPEC_VERSION_RATE_LIMITS) },
+            all
+          )
+        ).toBe(SPEC_VERSION_RATE_LIMITS);
+        expect(warn).toHaveBeenCalledTimes(2);
+        expect(CAPABILITY_ONLY_SPEC_VERSIONS.has(SPEC_VERSION_LOCKS)).toBe(
+          true
+        );
       } finally {
         warn.mockRestore();
         _resetEnvWarnCacheForTests();
@@ -313,7 +355,7 @@ describe('spec version constants', () => {
     // "What do we write?" and "what can we still read?" are separate dials,
     // and the ceiling must never sit below the default: an SDK that stamps a
     // version it cannot read back would reject its own runs.
-    expect(SPEC_VERSION_MAX_SUPPORTED).toBe(SPEC_VERSION_RATE_LIMITS);
+    expect(SPEC_VERSION_MAX_SUPPORTED).toBe(SPEC_VERSION_LOCKS);
     expect(SPEC_VERSION_MAX_SUPPORTED).toBeGreaterThanOrEqual(
       SPEC_VERSION_CURRENT
     );

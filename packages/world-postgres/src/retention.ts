@@ -3,6 +3,7 @@ import { isTerminalWorkflowRunStatus, readRunRetention } from '@workflow/world';
 import { and, eq, sql } from 'drizzle-orm';
 import { type PostgresWorldConfig, resolveJobPrefix } from './config.js';
 import { type DrizzleHandle, Schema } from './drizzle/index.js';
+import { reclaimRunLocks } from './locks.js';
 import { graphileSchemaIdentifier } from './run-lease.js';
 
 /**
@@ -94,6 +95,11 @@ export async function purgeRunUserData(
         dynamicWorkflowCode: NULL,
       })
       .where(eq(runs.runId, runId));
+
+    // A deleted run's lock calls end with it. Its terminal write reclaimed
+    // them already, so this finds any only for a run that ended another way;
+    // a waiter handed a slot here wakes at its own backstop.
+    await reclaimRunLocks(tx, runId);
 
     await tx
       .update(steps)

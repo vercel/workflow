@@ -1068,6 +1068,12 @@ describe('DurableAgent', () => {
             value: {
               toolCalls: [],
               messages: mockMessages,
+              step: {
+                finishReason: 'stop',
+                toolCalls: [],
+                toolResults: [],
+                usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+              } as unknown as StepResult<any>,
             },
           })
           .mockResolvedValueOnce({ done: true, value: [] }),

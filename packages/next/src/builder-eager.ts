@@ -1,17 +1,11 @@
 import { constants, type Dirent } from 'node:fs';
-import {
-  access,
-  mkdir,
-  readdir,
-  readFile,
-  realpath,
-  rm,
-  stat,
-} from 'node:fs/promises';
+import { access, mkdir, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
+  ASSET_EXTENSIONS,
   assertFlowBundleIsSandboxSafe,
   type NextConfig as BuilderNextConfig,
+  removeGeneratedDir,
   type WorkflowManifest,
 } from '@workflow/builders';
 import type { NextConfig as ProjectNextConfig } from 'next';
@@ -167,7 +161,9 @@ export async function getNextBuilderEager(
       // keep answering at its old URL with a frozen workflow list.
       await this.removeStaleGeneratedDirs({
         roots: [outputDir, publicDir],
-        keep: [workflowGeneratedDir, publicManifestDir],
+        keep: this.shouldExposePublicManifest
+          ? [workflowGeneratedDir, publicManifestDir]
+          : [workflowGeneratedDir],
       });
 
       // Ensure output directories exist
@@ -276,6 +272,7 @@ export async function getNextBuilderEager(
           '.cts',
           '.cjs',
           '.mjs',
+          ...ASSET_EXTENSIONS,
         ]);
         const normalizedGeneratedDir = workflowGeneratedDir.replace(/\\/g, '/');
         const normalizedDistDir = normalizePath(this.config.distDir);
@@ -872,11 +869,7 @@ export async function getNextBuilderEager(
       await Promise.all(
         candidates
           .filter((dir) => !kept.has(dir))
-          .map(async (dir) => {
-            if (await this.isGeneratedDir(dir)) {
-              await rm(dir, { recursive: true, force: true });
-            }
-          })
+          .map((dir) => removeGeneratedDir(dir))
       );
     }
 
@@ -914,15 +907,6 @@ export async function getNextBuilderEager(
 
       await visit(root);
       return found;
-    }
-
-    private async isGeneratedDir(dir: string): Promise<boolean> {
-      try {
-        const marker = await readFile(join(dir, '.gitignore'), 'utf-8');
-        return marker.trim() === '*';
-      } catch {
-        return false;
-      }
     }
 
     /**

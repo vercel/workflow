@@ -2728,6 +2728,8 @@ async function runDelivery(
         return;
       }
 
+      span?.setAttributes(Attribute.WorkflowVm('node'));
+
       if (eventLog.type !== 'ready') {
         eventLogFromInlineDelta = false;
         const page = await loadWorkflowRunEvents(

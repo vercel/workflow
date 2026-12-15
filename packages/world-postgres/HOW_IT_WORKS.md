@@ -26,7 +26,7 @@ Real-time data streaming via **PostgreSQL LISTEN/NOTIFY**:
 
 - Stream chunks stored in `workflow_stream_chunks` table
 - `pg_notify` triggers sent on writes to `workflow_event_chunk` topic
-- Subscribers receive notifications and fetch chunk data
+- Subscribers receive notifications and fetch chunk data. A write of several chunks (`writeMulti`) still sends one notification per chunk, so readers on earlier versions see each one, but marks all but the last with `rangeFollows`. The last names the batch's first chunk, and a reader on this version loads the whole batch with one range query and skips the others
 - ULID-based ordering ensures correct sequence
 - One long-lived dedicated `LISTEN` client, with an in-process EventEmitter for distributing events to multiple subscribers
 
@@ -131,6 +131,6 @@ Releasing every job is opt-in because of rolling upgrades: a process on an earli
 
 `world.close()` first stops Graphile Worker from claiming new jobs, then waits for active jobs before closing the streamer and any internally owned pool.
 
-Graphile Worker gives active tasks a grace period, then aborts their task signal. The Postgres world forwards that signal to both the workflow HTTP request and its response body. If the request aborts, Graphile Worker unlocks the same Postgres job row through its normal failure handling. The already-claimed delivery consumes an attempt and is retried only if its Graphile attempt budget remains; the shutdown handler does not insert a successor row.
+Graphile Worker gives active tasks a grace period (`shutdownGraceMs`, passed as its `gracefulShutdownAbortTimeout`; 5 seconds by default), then aborts their task signal. The Postgres world forwards that signal to both the workflow HTTP request and its response body. If the request aborts, Graphile Worker unlocks the same Postgres job row through its normal failure handling. The already-claimed delivery consumes an attempt and is retried only if its Graphile attempt budget remains; the shutdown handler does not insert a successor row.
 
 Applications that manage a broader shutdown sequence should set `WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN=1` for the standard package target or `applicationManagedShutdown: true` for a programmatic World, await `world.close()`, and only then close the workflow HTTP routes and any caller-owned pool. This prevents Graphile Worker's default handler from terminating the process as soon as its queue stops. Because aborting a client request does not prove that its server handler stopped, workflow and step handlers still need to tolerate at-least-once execution.

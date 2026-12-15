@@ -1,6 +1,7 @@
 import { types } from 'node:util';
 import {
   FatalError,
+  LockLostError,
   RetryableError,
   RUN_ERROR_CODES,
   RunExpiredError,
@@ -75,12 +76,15 @@ import {
   type StepLatencyTracking,
 } from '../step-latency.js';
 import {
+  excuseHandledStreamFailures,
   isClientDisconnectError,
+  markStepBodyReturned,
   settleReleasedStepStreams,
 } from '../step-streams.js';
 import { isUnserializableStepInputPlaceholder } from '../unserializable-step.js';
 import { safeWaitUntil } from '../wait-until.js';
 import { isAnsweredRefusal } from './in-band-writer.js';
+import type { LostLockSlot } from './step-delivery.js';
 
 /**
  * Whether a step's body may start before its `step_started` is durable: on
@@ -239,6 +243,12 @@ export interface StepExecutorParams {
   rootRunId?: string;
   stepId: string;
   stepName: string;
+  /**
+   * The run's already-resolved encryption key. The property's presence is
+   * what counts: `encryptionKey: undefined` means the run is unencrypted and
+   * payloads are written in plaintext. Leave the property out to have the
+   * executor resolve the key from the World.
+   */
   encryptionKey?: PayloadKey;
   /**
    * The workflow run's specVersion, used to gate payload compression.
@@ -262,6 +272,12 @@ export interface StepExecutorParams {
    * left no outcome. Reported if this attempt exceeds the retry budget.
    */
   lastStartedAt?: Date;
+  /**
+   * For an attempt above 1: the lock slot whose lease passed while the run
+   * held it since the step's creation (`lockLostAtRetry`). The attempt then
+   * fails with a `LockLostError` without running the body.
+   */
+  lostLock?: LostLockSlot;
   /** The step's serialized input, as written on its creation. */
   input: SerializedData;
   /**
@@ -454,6 +470,65 @@ export async function failStepForExhaustedRetries(params: {
 }
 
 /**
+ * Writes `step_failed` with a `LockLostError` for a step whose next attempt
+ * would start after the lease of a lock slot the run held when the step was
+ * created, and still holds, passed (see `lockLostAtRetry`), without running
+ * the body. The workflow sees the `LockLostError` where it awaits the step.
+ */
+export async function failStepForLostLock(params: {
+  createEvent: StepEventWriter;
+  workflowRunId: string;
+  workflowName: string;
+  stepId: string;
+  stepName: string;
+  attempt: number;
+  lock: LostLockSlot;
+  encryptionKey: PayloadKey | undefined;
+  runSpecVersion?: number;
+}): Promise<StepExecutionResult> {
+  const error = new LockLostError(
+    params.lock.key,
+    params.lock.fencingToken,
+    params.lock.leaseExpiresAt
+  );
+  stepLogger.warn(
+    'Step retry not run: the lease of a lock slot the run holds has passed',
+    {
+      workflowRunId: params.workflowRunId,
+      stepName: params.stepName,
+      stepId: params.stepId,
+      attempt: params.attempt,
+      fencingToken: params.lock.fencingToken,
+      leaseExpiresAt: params.lock.leaseExpiresAt.toISOString(),
+    }
+  );
+  try {
+    const result = await params.createEvent({
+      eventType: 'step_failed',
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+      correlationId: params.stepId,
+      eventData: {
+        stepName: params.stepName,
+        workflowName: params.workflowName,
+        attempt: params.attempt,
+        error: await dehydrateStepError(
+          error,
+          params.workflowRunId,
+          params.encryptionKey,
+          [],
+          globalThis,
+          (params.runSpecVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+        ),
+      },
+    });
+    return { type: 'failed', result };
+  } catch (err) {
+    if (RunExpiredError.is(err)) return { type: 'gone' };
+    throw err;
+  }
+}
+
+/**
  * Writes `step_failed` for a step whose message was delivered past the
  * delivery cap (`WORKFLOW_MAX_QUEUE_DELIVERIES`) without any delivery
  * getting the step started (see `stepDeliveryStalled`), so the workflow sees
@@ -591,8 +666,13 @@ export async function executeStep(
       ...Attribute.StepAttempt(attempt),
     });
 
-    // Memoized accessor for the per-run encryption key.
-    const getEncryptionKey = memoizeEncryptionKey(world, workflowRunId);
+    // The per-run encryption key. A caller that already resolved it (an
+    // inline step) passes it as `encryptionKey`, `undefined` included for an
+    // unencrypted run; otherwise it is resolved once, on first use.
+    const getEncryptionKey: () => Promise<PayloadKey | undefined> =
+      'encryptionKey' in params
+        ? async () => params.encryptionKey
+        : memoizeEncryptionKey(world, workflowRunId);
 
     const stepFn = getStepFunction(stepName);
     if (!stepFn || typeof stepFn !== 'function') {
@@ -647,6 +727,22 @@ export async function executeStep(
       ...Attribute.StepMaxRetries(maxRetries),
     });
 
+    // A re-run of an open inline step (attempt above 1) under a lock slot
+    // whose lease passed fails without running the body (`lockLostAtRetry`).
+    if (attempt > 1 && params.lostLock !== undefined) {
+      return await failStepForLostLock({
+        createEvent,
+        workflowRunId,
+        workflowName,
+        stepId,
+        stepName,
+        attempt,
+        lock: params.lostLock,
+        encryptionKey: params.encryptionKey ?? (await getEncryptionKey()),
+        runSpecVersion: params.runSpecVersion,
+      });
+    }
+
     // An attempt past the retry budget fails without running the body. The
     // step's own message checks this before calling here; an orchestrator
     // that re-runs an open inline step (after a crash, or after an overlap
@@ -664,7 +760,7 @@ export async function executeStep(
         ...(params.lastStartedAt
           ? { lastStartedAt: params.lastStartedAt }
           : {}),
-        encryptionKey: params.encryptionKey ?? (await getEncryptionKey()),
+        encryptionKey: await getEncryptionKey(),
         runSpecVersion: params.runSpecVersion,
       });
     }
@@ -872,7 +968,7 @@ export async function executeStep(
     params.beforeBody?.();
 
     try {
-      const encryptionKey = params.encryptionKey ?? (await getEncryptionKey());
+      const encryptionKey = await getEncryptionKey();
       let stateContext =
         params.stateContext ?? stateContextForData(params.input);
       const hydratedInput = await trace(
@@ -1034,6 +1130,7 @@ export async function executeStep(
         userCodeError = err;
         userCodeFailed = true;
       } finally {
+        markStepBodyReturned(streamStates);
         void recordStepExecutionDuration(
           performance.now() - stepExecutionStartTime,
           stepExecutionStatus
@@ -1096,7 +1193,21 @@ export async function executeStep(
       // Arm the background flush before the durability wait so lock-held
       // streams keep their lifecycle even if a drain fails.
       if (ops.length > 0) {
-        const opsPromise = Promise.all(ops);
+        const stepOps = excuseHandledStreamFailures(
+          ops,
+          streamStates,
+          (error) => {
+            runtimeLogger.warn(
+              'Step body handled a stream write failure; completing the step',
+              {
+                workflowRunId,
+                stepId,
+                error: error instanceof Error ? error.message : String(error),
+              }
+            );
+          }
+        );
+        const opsPromise = Promise.all(stepOps);
         safeWaitUntil(opsPromise, (err) => {
           runtimeLogger.warn('Background flush of step stream ops failed', {
             workflowRunId,

@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { getWaitContinuationMaxDelaySeconds } from '../wait-continuation.js';
 import {
+  LOCK_TIMER_GRID_MS,
+  LOCK_TIMER_MARGIN_MS,
+  lockTimerAtMs,
   nearDueTimerIdempotencyKey,
   rearmsCoalescableTimer,
   SENT_NEAR_DUE_TIMER_KEYS_LIMIT,
@@ -240,5 +243,64 @@ describe('waitTimerDelaySeconds', () => {
     expect(
       waitTimerDelaySeconds({ kind: 'rate', remainingMs: 2_500, windowMs: 0 })
     ).toBe(3);
+  });
+});
+
+describe('lockTimerAtMs', () => {
+  const anchorMs = 1_900_000_065_000;
+  const near = 65_000;
+
+  it('gives every ask within one step the same point, never after the retry time', () => {
+    const points = new Set<number>();
+    // Asks a second apart through one grid step, each answered a near-head
+    // backstop later.
+    for (let t = 1; t < LOCK_TIMER_GRID_MS; t += 1_000) {
+      const nowMs = anchorMs + LOCK_TIMER_GRID_MS + t - 5_000;
+      const at = lockTimerAtMs({ anchorMs, retryAtMs: nowMs + near, nowMs });
+      expect(at).toBeLessThanOrEqual(nowMs + near);
+      expect(at).toBeGreaterThan(nowMs + LOCK_TIMER_MARGIN_MS);
+      points.add(at);
+    }
+    // Two points at most: a step's asks straddle one boundary.
+    expect(points.size).toBeLessThanOrEqual(2);
+  });
+
+  it("re-arms the chain's next link where a later ask already armed it", () => {
+    const link = anchorMs + 3 * LOCK_TIMER_GRID_MS;
+    const fromLink = lockTimerAtMs({
+      anchorMs,
+      retryAtMs: link + 200 + near,
+      nowMs: link + 200,
+    });
+    const fromWake = lockTimerAtMs({
+      anchorMs,
+      retryAtMs: link + 30_000 + near,
+      nowMs: link + 30_000,
+    });
+    expect(fromLink).toBe(link + LOCK_TIMER_GRID_MS);
+    expect(fromWake).toBe(fromLink);
+  });
+
+  it('spaces a far waiter by a coarser step', () => {
+    const nowMs = anchorMs + 10_000;
+    const at = lockTimerAtMs({
+      anchorMs,
+      retryAtMs: nowMs + 60 * 60_000,
+      nowMs,
+    });
+    expect(at - nowMs).toBeGreaterThanOrEqual(30 * 60_000);
+    expect(at).toBeLessThanOrEqual(nowMs + 60 * 60_000);
+    expect((at - anchorMs) % (32 * LOCK_TIMER_GRID_MS)).toBe(0);
+  });
+
+  it('takes a retry time too close for the grid as it is', () => {
+    const nowMs = anchorMs + 5_000;
+    expect(lockTimerAtMs({ anchorMs, retryAtMs: nowMs + 3_000, nowMs })).toBe(
+      nowMs + 3_000
+    );
+    // The logged retry time itself, before it is due: the anchor.
+    expect(
+      lockTimerAtMs({ anchorMs, retryAtMs: anchorMs, nowMs: anchorMs - near })
+    ).toBe(anchorMs);
   });
 });

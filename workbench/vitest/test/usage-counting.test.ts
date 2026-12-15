@@ -187,7 +187,7 @@ async function runAndCheck(options?: { specVersion: number }) {
   });
 
   const world = await getWorld();
-  const usage: RunUsage = await world.experimental_usage!.getRun(run.runId);
+  const usage: RunUsage = await world.analytics!.usage!.getRun(run.runId);
   const events = await listAllEvents(run.runId);
   const stepLog = events.filter((event) => event.eventType.startsWith('step_'));
   const steps = new Set(stepLog.map((event) => event.correlationId)).size;
@@ -268,7 +268,7 @@ describe('run usage from a real run', () => {
     });
 
     const world = await getWorld();
-    const usage = await world.experimental_usage!.getRun(run.runId);
+    const usage = await world.analytics!.usage!.getRun(run.runId);
     const events = await listAllEvents(run.runId);
     const text = formatRunUsageText(usage);
     console.log(`${events.length} events\n${text}`);

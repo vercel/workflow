@@ -10,12 +10,19 @@
 import type {
   Event,
   Hook,
+  LockClosedCall,
+  LockClosedReason,
+  LockKeyState,
   PaginatedResponse,
   Step,
   Wait,
   WorkflowRun,
 } from '@workflow/world';
-import { eventIdToSlot, slotToEventId } from '@workflow/world';
+import {
+  emptyLockKeyState,
+  eventIdToSlot,
+  slotToEventId,
+} from '@workflow/world';
 import { decode, encode } from '../db/codec.js';
 import type { Database } from '../db/index.js';
 
@@ -46,6 +53,48 @@ export function tagClause(column: string, tag: string | undefined): string {
 
 export function tagParams(tag: string | undefined): string[] {
   return tag === undefined ? [] : [tag];
+}
+
+interface LockCallRow {
+  correlation_id: string;
+  key: string;
+  tag: string;
+  concurrency: number;
+  lease_ttl_ms: number;
+  closed_reason: string | null;
+  fencing_token: number | null;
+  closed_at_ms: number | null;
+}
+
+/** A run's lock call as `lock_calls` keeps it. */
+export interface StoredLockCall {
+  correlationId: string;
+  key: string;
+  tag: string;
+  /** What the call asked for. */
+  concurrency: number;
+  leaseTtlMs: number;
+  /** How the call ended, once it did. */
+  closed?: LockClosedCall;
+}
+
+function storedLockCall(runId: string, row: LockCallRow): StoredLockCall {
+  return {
+    correlationId: row.correlation_id,
+    key: row.key,
+    tag: row.tag,
+    concurrency: row.concurrency,
+    leaseTtlMs: row.lease_ttl_ms,
+    ...(row.closed_reason !== null && {
+      closed: {
+        runId,
+        correlationId: row.correlation_id,
+        reason: row.closed_reason as LockClosedReason,
+        ...(row.fencing_token !== null && { fencingToken: row.fencing_token }),
+        closedAtMs: row.closed_at_ms ?? 0,
+      },
+    }),
+  };
 }
 
 export class Store {
@@ -420,6 +469,102 @@ export class Store {
       key,
       tatUs
     );
+  }
+
+  // --------------------------------------------------------------- locks
+
+  /** A lock key's whole state, empty if no call has used it. */
+  getLockState(key: string, tag: string = this.tag ?? ''): LockKeyState {
+    const row = this.db.get<{ state: string }>(
+      'SELECT state FROM locks WHERE tag = ? AND key = ?',
+      tag,
+      key
+    );
+    return row ? decode<LockKeyState>(row.state) : emptyLockKeyState();
+  }
+
+  setLockState(
+    key: string,
+    state: LockKeyState,
+    tag: string = this.tag ?? ''
+  ): void {
+    this.db.run(
+      `INSERT INTO locks (tag, key, state) VALUES (?, ?, ?)
+       ON CONFLICT (tag, key) DO UPDATE SET state = excluded.state`,
+      tag,
+      key,
+      encode(state)
+    );
+  }
+
+  /**
+   * Records that a run's lock call is on `key`, with what it asked for (once:
+   * a call has one key).
+   */
+  recordLockCall(
+    runId: string,
+    correlationId: string,
+    call: { key: string; concurrency: number; leaseTtlMs: number }
+  ): void {
+    this.db.run(
+      `INSERT INTO lock_calls (run_id, correlation_id, tag, key, concurrency, lease_ttl_ms)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (run_id, correlation_id) DO NOTHING`,
+      runId,
+      correlationId,
+      this.tag ?? '',
+      call.key,
+      call.concurrency,
+      call.leaseTtlMs
+    );
+  }
+
+  /**
+   * A run's lock call: the key it is on, the tag it is scoped to, what it
+   * asked for, and how it ended if it did.
+   */
+  getLockCall(
+    runId: string,
+    correlationId: string
+  ): StoredLockCall | undefined {
+    const row = this.db.get<LockCallRow>(
+      `SELECT correlation_id, key, tag, concurrency, lease_ttl_ms, closed_reason,
+              fencing_token, closed_at_ms
+       FROM lock_calls WHERE run_id = ? AND correlation_id = ?`,
+      runId,
+      correlationId
+    );
+    return row ? storedLockCall(runId, row) : undefined;
+  }
+
+  /** Every lock call a run made. */
+  listLockCalls(runId: string): StoredLockCall[] {
+    return this.db
+      .all<LockCallRow>(
+        `SELECT correlation_id, key, tag, concurrency, lease_ttl_ms, closed_reason,
+                fencing_token, closed_at_ms
+         FROM lock_calls WHERE run_id = ? ORDER BY correlation_id`,
+        runId
+      )
+      .map((row) => storedLockCall(runId, row));
+  }
+
+  /**
+   * Keeps how lock calls ended, each with its run. A call whose run is gone
+   * (purged) has no row, and is skipped.
+   */
+  closeLockCalls(closed: readonly LockClosedCall[]): void {
+    for (const call of closed) {
+      this.db.run(
+        `UPDATE lock_calls SET closed_reason = ?, fencing_token = ?, closed_at_ms = ?
+         WHERE run_id = ? AND correlation_id = ?`,
+        call.reason,
+        call.fencingToken ?? null,
+        call.closedAtMs,
+        call.runId,
+        call.correlationId
+      );
+    }
   }
 
   // --------------------------------------------------------------- hooks
