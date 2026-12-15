@@ -15,6 +15,7 @@ import {
   type ToolSet,
   type UIMessageChunk,
 } from 'ai';
+import { warnDeprecated } from '../deprecation.js';
 import { getErrorMessage } from '../get-error-message.js';
 import type {
   ProviderOptions,
@@ -177,6 +178,12 @@ export async function doStreamStep(
   options?: DoStreamStepOptions
 ): Promise<DoStreamStepResult> {
   'use step';
+
+  // `DurableAgent` warns here rather than in its constructor: the constructor
+  // runs inside the workflow sandbox, which re-runs it on every replay in a
+  // fresh global scope. Steps run in the host process, so the warning is
+  // emitted once per process.
+  warnDeprecated('DurableAgent');
 
   let model: CompatibleLanguageModel | undefined;
   if (typeof modelInit === 'string') {

@@ -8,6 +8,7 @@ import {
   type UIMessageChunk,
   uiMessageChunkSchema,
 } from 'ai';
+import { warnDeprecated } from './deprecation.js';
 import { getErrorMessage } from './get-error-message.js';
 import { normalizeUIMessageStreamParts } from './normalize-ui-message-stream.js';
 import { iteratorToStream, streamToIterator } from './stream-iterator.js';
@@ -250,6 +251,7 @@ export class WorkflowChatTransport<UI_MESSAGE extends UIMessage>
    * @param options.prepareReconnectToStreamRequest - Function to prepare reconnect request
    */
   constructor(options: WorkflowChatTransportOptions<UI_MESSAGE> = {}) {
+    warnDeprecated('WorkflowChatTransport');
     this.api = options.api ?? '/api/chat';
     this.fetch = options.fetch ?? fetch.bind(globalThis);
     this.onChatSendMessage = options.onChatSendMessage;
