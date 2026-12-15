@@ -1820,6 +1820,42 @@ describe('QuickJS replay claims', () => {
     }
   });
 
+  it('checks a changed name even after a valid creation in the same batch', async () => {
+    const run = makeRun();
+    const session = await startQuickJSWorkflow({
+      workflowCode,
+      workflowId,
+      workflowRun: run,
+      events: [runCreatedEvent(run)],
+    });
+    try {
+      const correlationId =
+        session.result.suspended!.pendingOperations[0].correlationId;
+      const common = { correlationId, runId: run.runId, createdAt: new Date() };
+      await expect(
+        session.continueWithEvents([
+          {
+            ...common,
+            eventType: 'step_created',
+            eventId: 'valid',
+            eventData: { stepName: 'step//test//add' },
+          },
+          {
+            ...common,
+            eventType: 'step_started',
+            eventId: 'wrong',
+            eventData: { stepName: 'step//test//other', attempt: 1 },
+          },
+        ] as never)
+      ).rejects.toMatchObject({
+        name: 'ReplayDivergenceError',
+        eventId: 'wrong',
+      });
+    } finally {
+      session.dispose();
+    }
+  });
+
   it('rejects a wait completion targeting a step resolver', async () => {
     const run = makeRun();
     const session = await startQuickJSWorkflow({
