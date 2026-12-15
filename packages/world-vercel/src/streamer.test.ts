@@ -1,4 +1,5 @@
 import {
+  FatalError,
   StreamError,
   StreamExpiredError,
   ThrottleError,
@@ -425,6 +426,52 @@ describe('streams.write error diagnostics', () => {
       'message',
       'Stream write failed: HTTP 500 (PUT https://test.example.com/v2/runs/wrun_test/stream/user; x-vercel-id=sfo1::abc; x-vercel-error=FUNCTION_INVOCATION_FAILED): Internal Server Error\nrequest-token'
     );
+  });
+
+  it('marks a 409 write fatal, since the stream takes no more chunks', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          '{"success":false,"error":"conflict","message":"Stream is already completed"}',
+          { status: 409 }
+        )
+    );
+
+    const streamer = await getStreamer();
+    const single = await streamer.streams
+      .write('wrun_test', 'user', 'chunk')
+      .catch((cause: unknown) => cause);
+    const multi = await streamer.streams
+      .writeMulti?.('wrun_test', 'user', ['a', 'b'])
+      .catch((cause: unknown) => cause);
+
+    for (const error of [single, multi]) {
+      expect(StreamError.is(error)).toBe(true);
+      expect(error).toMatchObject({ status: 409, code: 'STREAM_ERROR' });
+      expect(FatalError.is(error)).toBe(true);
+    }
+  });
+
+  it('keeps other failed writes and a 409 close retryable', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async (_input, init) =>
+        new Response('nope', {
+          status: new Headers(init?.headers).get('X-Stream-Done') ? 409 : 500,
+        })
+    );
+
+    const streamer = await getStreamer();
+    const write = await streamer.streams
+      .write('wrun_test', 'user', 'chunk')
+      .catch((cause: unknown) => cause);
+    const close = await streamer.streams
+      .close('wrun_test', 'user')
+      .catch((cause: unknown) => cause);
+
+    expect(write).toMatchObject({ status: 500 });
+    expect(close).toMatchObject({ status: 409 });
+    expect(FatalError.is(write)).toBe(false);
+    expect(FatalError.is(close)).toBe(false);
   });
 });
 

@@ -70,15 +70,47 @@ export class QuickJSLogView {
   /**
    * @param cursorPosition How many events of the log `cursor` covers, when
    *   the caller knows (see {@link eventsThroughCursor}).
+   * @param initialMaxSlot Highest slot already consumed by a restored VM
+   *   snapshot when `fedEvents` is empty, so writes landing directly above the
+   *   snapshot are contiguous with what the VM already holds instead of
+   *   waiting on slot 1.
    */
   constructor(
     fedEvents: readonly Event[],
     cursor: string | null,
-    cursorPosition?: number
+    cursorPosition?: number,
+    initialMaxSlot?: number
   ) {
     this.cursor = cursor;
     this.cursorPosition = cursor === null ? 0 : cursorPosition;
+    if (fedEvents.length === 0 && initialMaxSlot !== undefined) {
+      this.knownMaxSlot = initialMaxSlot;
+      this.fedMaxSlot = initialMaxSlot;
+    }
     this.markFed(fedEvents);
+  }
+
+  /**
+   * Reset position tracking after falling back from a failed snapshot restore
+   * to a full replay of `events`.
+   */
+  resetForFullReplay(
+    events: readonly Event[],
+    cursor: string | null,
+    covered: boolean
+  ): void {
+    this.slotTracking = true;
+    this.knownMaxSlot = undefined;
+    this.fedMaxSlot = undefined;
+    this.unfed.clear();
+    this.speculative.clear();
+    this.markFed(events);
+    if (covered) {
+      this.setPosition(cursor, events.length);
+    } else {
+      this.cursor = cursor;
+      this.cursorPosition = undefined;
+    }
   }
 
   /**

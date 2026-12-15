@@ -1270,7 +1270,8 @@ export function createQueue(
         }
         closeController.abort();
         if (nodeHttpAgents) destroyNodeHttpAgents(nodeHttpAgents);
-        await httpAgent?.close();
+        // Bun's undici Agent is an empty shim with no close()
+        await httpAgent?.close?.();
       })();
       return closing;
     },

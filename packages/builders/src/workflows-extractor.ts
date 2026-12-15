@@ -136,6 +136,11 @@ interface AnalysisContext {
   webhookVariables: Set<string>;
   /** Tracks array variables that have step calls pushed into them (for Promise.all pattern) */
   promiseArrays: Map<string, ManifestNode[]>; // arrayName -> list of nodes
+  /**
+   * Functions on the current analysis path, starting with the workflow itself.
+   * A call to one of them is recursion, so its body is not expanded again.
+   */
+  visitedFunctions: Set<string>;
 }
 
 interface AnalysisResult {
@@ -603,6 +608,7 @@ function analyzeWorkflowFunction(
     inConditional: null,
     webhookVariables: new Set(),
     promiseArrays: new Map(),
+    visitedFunctions: new Set([workflowName]),
   };
 
   let prevExitIds = ['start'];
@@ -1223,8 +1229,7 @@ function analyzeExpression(
   stepDeclarations: Map<string, { stepId: string }>,
   context: AnalysisContext,
   functionMap: Map<string, FunctionInfo>,
-  variableMap: Map<string, any>,
-  visitedFunctions: Set<string> = new Set()
+  variableMap: Map<string, any>
 ): AnalysisResult {
   const nodes: ManifestNode[] = [];
   const edges: ManifestEdge[] = [];
@@ -1258,8 +1263,7 @@ function analyzeExpression(
                       stepDeclarations,
                       context,
                       functionMap,
-                      variableMap,
-                      visitedFunctions
+                      variableMap
                     );
 
                     for (const node of elemResult.nodes) {
@@ -1305,8 +1309,7 @@ function analyzeExpression(
                   stepDeclarations,
                   context,
                   functionMap,
-                  variableMap,
-                  visitedFunctions
+                  variableMap
                 );
 
                 for (const node of argResult.nodes) {
@@ -1391,8 +1394,7 @@ function analyzeExpression(
             stepDeclarations,
             context,
             functionMap,
-            variableMap,
-            visitedFunctions
+            variableMap
           );
           nodes.push(...transitiveResult.nodes);
           edges.push(...transitiveResult.edges);
@@ -1512,8 +1514,7 @@ function analyzeExpression(
           stepDeclarations,
           context,
           functionMap,
-          variableMap,
-          visitedFunctions
+          variableMap
         );
         nodes.push(...transitiveResult.nodes);
         edges.push(...transitiveResult.edges);
@@ -1729,8 +1730,7 @@ function analyzeExpression(
         stepDeclarations,
         context,
         functionMap,
-        variableMap,
-        visitedFunctions
+        variableMap
       );
       nodes.push(...rightResult.nodes);
       edges.push(...rightResult.edges);
@@ -2008,14 +2008,14 @@ function analyzeTransitiveCall(
   stepDeclarations: Map<string, { stepId: string }>,
   context: AnalysisContext,
   functionMap: Map<string, FunctionInfo>,
-  variableMap: Map<string, any>,
-  visitedFunctions: Set<string>
+  variableMap: Map<string, any>
 ): AnalysisResult {
   const nodes: ManifestNode[] = [];
   const edges: ManifestEdge[] = [];
   const entryNodeIds: string[] = [];
   const exitNodeIds: string[] = [];
 
+  const { visitedFunctions } = context;
   if (visitedFunctions.has(funcName)) {
     return { nodes, edges, entryNodeIds, exitNodeIds };
   }
@@ -2047,8 +2047,7 @@ function analyzeTransitiveCall(
           stepDeclarations,
           context,
           functionMap,
-          variableMap,
-          visitedFunctions
+          variableMap
         );
         nodes.push(...exprResult.nodes);
         edges.push(...exprResult.edges);

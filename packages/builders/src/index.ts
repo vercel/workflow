@@ -3,6 +3,7 @@ export {
   applySwcTransform,
   getCachedDecoratorOptions,
 } from './apply-swc-transform.js';
+export { ASSET_EXTENSIONS, ASSET_LOADERS } from './asset-loaders.js';
 export { BaseBuilder } from './base-builder.js';
 export { createBuildQueue } from './build-queue.js';
 export {
@@ -15,10 +16,14 @@ export {
   resolveProjectRoot,
 } from './config-helpers.js';
 export {
+  createChunkRelativeFlowAssetLoaderCode,
   createWorkflowEntrypointOptionsCode,
   createWorkflowQueueTrigger,
+  FLOW_ASSETS_DIR,
+  FLOW_ASSETS_DIR_PLACEHOLDER,
   getWorkflowQueueTrigger,
   isSequentialReplaysEnabled,
+  replaceFlowAssetsPlaceholder,
   WORKFLOW_QUEUE_TRIGGER,
 } from './constants.js';
 export {
@@ -47,6 +52,7 @@ export {
   createPseudoPackagePlugin,
   PSEUDO_PACKAGES,
 } from './pseudo-package-esbuild-plugin.js';
+export { removeGeneratedDir } from './remove-generated-dir.js';
 export { NORMALIZE_REQUEST_CODE } from './request-converter.js';
 export {
   analyzeSerdeCompliance,
