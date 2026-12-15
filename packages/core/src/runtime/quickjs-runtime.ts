@@ -1517,7 +1517,7 @@ globalThis.AbortController.prototype.abort = function(reason) {
   }
 };
 
-globalThis.AbortSignal = {
+var __abortSignalStatics = {
   abort: function(reason) {
     var s = new WorkflowAbortSignal("", "");
     s._setAborted(reason !== undefined ? reason : __makeAbortError());
@@ -1562,6 +1562,22 @@ globalThis.AbortSignal = {
     );
   },
 };
+// Like the native AbortSignal (and the node:vm engine's), the global is a
+// function that throws when called or constructed, whose prototype is the
+// prototype of every signal the VM hands out, so \`instanceof AbortSignal\`
+// works for workflow signals and is false for any other value.
+globalThis.AbortSignal = function AbortSignal() {
+  throw new TypeError("Illegal constructor");
+};
+Object.defineProperty(globalThis.AbortSignal, "prototype", {
+  value: WorkflowAbortSignal.prototype,
+  writable: false,
+  enumerable: false,
+  configurable: false,
+});
+globalThis.AbortSignal.abort = __abortSignalStatics.abort;
+globalThis.AbortSignal.any = __abortSignalStatics.any;
+globalThis.AbortSignal.timeout = __abortSignalStatics.timeout;
 
 // WORKFLOW_GET_STREAM_ID — generates a stream ID for a workflow run.
 // Replicates getWorkflowRunStreamId() from util.ts inside the QuickJS VM.

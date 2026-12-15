@@ -1225,6 +1225,47 @@ describe('AbortController (hook-backed)', () => {
     expect(value.mixed).toBe('live');
     expect(value.timeoutThrew).toBe(true);
   });
+
+  it('supports instanceof AbortSignal for workflow signals', async () => {
+    const result = await runQuickJSWorkflow({
+      workflowCode: `
+        async function workflow() {
+          var local = new AbortController();
+          var ctorError;
+          try { new AbortSignal(); } catch (e) { ctorError = e; }
+          var callError;
+          try { AbortSignal(); } catch (e) { callError = e; }
+          return {
+            local: local.signal instanceof AbortSignal,
+            abort: AbortSignal.abort() instanceof AbortSignal,
+            any: AbortSignal.any([local.signal]) instanceof AbortSignal,
+            plainObject: ({}) instanceof AbortSignal,
+            ctorTypeError: ctorError instanceof TypeError,
+            ctorMessage: ctorError && ctorError.message,
+            callTypeError: callError instanceof TypeError,
+            typeofAbortSignal: typeof AbortSignal,
+          };
+        }
+        workflow.workflowId = "workflow//test//workflow";
+        globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+      `,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: makeRun(),
+      events: [],
+    });
+
+    expect(result.completed).toBeDefined();
+    expect(unwrapResult(result.completed!.result)).toEqual({
+      local: true,
+      abort: true,
+      any: true,
+      plainObject: false,
+      ctorTypeError: true,
+      ctorMessage: 'Illegal constructor',
+      callTypeError: true,
+      typeofAbortSignal: 'function',
+    });
+  });
 });
 
 describe('hook payload buffering', () => {
