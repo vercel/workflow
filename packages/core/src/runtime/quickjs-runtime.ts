@@ -1565,8 +1565,12 @@ globalThis[Symbol.for("WORKFLOW_GET_STREAM_ID")] = function(namespace) {
 };
 `;
 
+const COMPLETED = 1;
+const FAILED = 2;
+const SUSPENDED = 3;
+
 /**
- * Compiled guest helper functions for event replay (`processEvents`,
+ * Compiled guest helper functions for workflow state and event replay (`processEvents`,
  * `beginTerminalInertBatch`, `endTerminalInertBatch`). Installed into
  * `VM_BOOTSTRAP` (so fresh boots and new baseline/per-run snapshots pay zero
  * parse/compile cost per delivery) and lazily installed on restored snapshots
@@ -1601,6 +1605,7 @@ globalThis.__replayHelpers = (function() {
   // Captured at install (before any workflow code on a fresh VM), so a
   // workflow that patches JSON.parse cannot change how replay reads values.
   var parse = JSON.parse;
+  ${pendingHelpersSource()}
   var reTerminal = /^(step|wait|rate|lock|attr|hook)_([0-9A-HJKMNP-TV-Z]{26})$/;
   function reflected(cid, lastUlid) {
     var m = reTerminal.exec(cid);
@@ -1627,6 +1632,33 @@ globalThis.__replayHelpers = (function() {
     return !state || !!state.forceClaimed;
   }
   return {
+    projectPending: projectPending,
+    state: function() {
+      if (globalThis.__workflowDone === true) return ${COMPLETED};
+      if (globalThis.__workflowError !== undefined) return ${FAILED};
+      if (Object.keys(globalThis.__resolvers).length > 0 ||
+          globalThis.__pendingList().some(function(p){ return !p.hasCreatedEvent; })) return ${SUSPENDED};
+      return 0;
+    },
+    errorInfo: function(e) {
+      return {message: e.message, stack: e.stack, name: e.name};
+    },
+    openHooks: function() {
+      var list = globalThis.__pendingList();
+      var disposed = {};
+      list.forEach(function(p){
+        if (p.type === "hook_dispose") disposed[p.correlationId] = true;
+      });
+      return list.filter(function(p){ return p.type === "hook"; }).map(function(p){
+        return {
+          correlationId: p.correlationId,
+          token: String(p.token),
+          isSystem: p.isSystem === true,
+          disposed: disposed[p.correlationId] === true,
+          observed: !!globalThis.__resolvers[p.correlationId]
+        };
+      });
+    },
     isSettled: function() {
       return globalThis.__workflowDone === true || globalThis.__workflowError !== undefined;
     },
@@ -2315,7 +2347,9 @@ export function quickjsBaselineEngineId(): string {
   // version constants would turn `\0` followed by a digit into an octal
   // escape, which is a syntax error in a template literal.
   return sha256Hex(
-    [quickjsWasiVersion, coreVersion, VM_BOOTSTRAP].join('\n')
+    [quickjsWasiVersion, coreVersion, VM_BOOTSTRAP, REPLAY_HELPERS_JS].join(
+      '\n'
+    )
   ).slice(0, 32);
 }
 
@@ -3909,22 +3943,9 @@ function makeLiveSession(
           'QuickJS workflow session is not alive — openHooks is only valid while suspended'
         );
       }
-      using h = vm.evalCode(`(function(){
-        var list = globalThis.__pendingList();
-        var disposed = {};
-        list.forEach(function(p){
-          if (p.type === "hook_dispose") disposed[p.correlationId] = true;
-        });
-        return list.filter(function(p){ return p.type === "hook"; }).map(function(p){
-          return {
-            correlationId: p.correlationId,
-            token: String(p.token),
-            isSystem: p.isSystem === true,
-            disposed: disposed[p.correlationId] === true,
-            observed: !!globalThis.__resolvers[p.correlationId]
-          };
-        });
-      })()`);
+      using table = vm.global.getProp('__replayHelpers');
+      using open = table.getProp('openHooks');
+      using h = vm.callFunction(open, vm.undefined);
       return vm.dump(h) as QuickJSOpenHook[];
     },
     dispose(): void {
@@ -3982,12 +4003,9 @@ interface ReplayHelpers extends Disposable {
   modeErrorHandle: JSValueHandle;
 }
 
-/**
- * Whether a helper table (one a snapshot from before the lock helpers
- * installed) has no `deliverLock`, so it is installed again.
- */
-function lacksLockHelpers(table: JSValueHandle): boolean {
-  using fn = table.getProp('deliverLock');
+/** Older snapshots can have a replay table but no state helpers. */
+function lacksStateHelpers(table: JSValueHandle): boolean {
+  using fn = table.getProp('projectPending');
   return fn.isUndefined;
 }
 
@@ -3999,7 +4017,7 @@ function lacksLockHelpers(table: JSValueHandle): boolean {
  */
 function openReplayHelpers(vm: QuickJS): ReplayHelpers {
   let table = vm.global.getProp('__replayHelpers');
-  if (table.isUndefined || lacksLockHelpers(table)) {
+  if (table.isUndefined || lacksStateHelpers(table)) {
     table.dispose();
     vm.evalCode(REPLAY_HELPERS_JS, 'replay-helpers.js').dispose();
     table = vm.global.getProp('__replayHelpers');
@@ -4946,15 +4964,6 @@ interface TerminalInertBatch {
 }
 
 /**
- * Guest expression: the key the resolver of pending op `p` is registered
- * under (see `__resolverKey` in the bootstrap). Spelled out rather than
- * calling it, so host code also reads a VM restored from a snapshot whose
- * bootstrap predates it.
- */
-const RESOLVER_KEY_JS =
-  'p.type === "lock_release" ? "lock_release:" + p.correlationId : p.correlationId';
-
-/**
  * Starts a batch: finds each correlation id's first terminal event in it,
  * and asks the VM which ids were already closed by an earlier batch. Also
  * drops record entries the VM state reflects by now, which keeps the record
@@ -5087,20 +5096,18 @@ function ensurePendingByteCache(vm: QuickJS): Map<string, Uint8Array> {
  */
 const RAW_PENDING_FIELDS = ['input', 'metadata', 'abortPayload'] as const;
 
-/**
- * Dump a filtered view of `globalThis.__pending` to host PendingOperation
- * objects, serializing the raw-value fields host-side. `filterExpr` is a
- * guest expression that evaluates to the array of ops to collect.
- */
-function dumpPendingOps(
-  vm: QuickJS,
-  serde: QuickJSSerde,
-  filterExpr: string,
-  byteCache?: Map<string, Uint8Array>
-): PendingOperation[] {
-  using projected = vm.evalCode(`(function(){
-    var ops = ${filterExpr};
-    globalThis.__rawFields = [];
+/** Guest code installed with the replay table, including on old snapshots. */
+function pendingHelpersSource(): string {
+  return `
+  function hasResolver(p) {
+    var key = p.type === "lock_release" ? "lock_release:" + p.correlationId : p.correlationId;
+    return !!globalThis.__resolvers[key];
+  }
+  function projectPending(terminal) {
+    var ops = terminal ? drainOperations() : globalThis.__pendingList().filter(function(p){
+      return hasResolver(p) || !p.hasCreatedEvent || p.abortRequested;
+    });
+    var rawFields = [];
     // Ops whose cached bytes are dead weight: released ops (already gone
     // from __pending; their ids come from __releasedCids, drained here),
     // and ops still in __pending that are never collected again by either
@@ -5111,11 +5118,11 @@ function dumpPendingOps(
     var settled = globalThis.__releasedCids;
     globalThis.__releasedCids = [];
     globalThis.__pending.forEach(function(p){
-      if (p.hasCreatedEvent && !globalThis.__resolvers[${RESOLVER_KEY_JS}] && !p.abortRequested) {
+      if (p.hasCreatedEvent && !hasResolver(p) && !p.abortRequested) {
         settled.push(p.correlationId);
       }
     });
-    return { settled: settled, ops: ops.map(function(p){
+    var projected = ops.map(function(p){
       var q = {};
       for (var k in p) {
         if (k === 'input' || k === 'metadata' || k === 'abortPayload') continue;
@@ -5124,14 +5131,34 @@ function dumpPendingOps(
       var raw = {};
       ['input', 'metadata', 'abortPayload'].forEach(function(f){
         if (p[f] !== undefined) {
-          raw[f] = globalThis.__rawFields.length;
-          globalThis.__rawFields.push(p[f]);
+          raw[f] = rawFields.length;
+          rawFields.push(p[f]);
         }
       });
       q.__rawIndices = raw;
       return q;
-    }) };
-  })()`);
+    });
+    return { rawFields: rawFields, metadata: { settled: settled, ops: projected } };
+  }
+  ${drainOperationsSource()}`;
+}
+
+/** Never dump raw guest values. Serialize each via its handle on the host. */
+function dumpPendingOps(
+  vm: QuickJS,
+  serde: QuickJSSerde,
+  table: JSValueHandle,
+  terminal: boolean
+): PendingOperation[] {
+  // Both paths must reuse serialized bytes: a getter may change on a second read.
+  const byteCache = ensurePendingByteCache(vm);
+  using project = table.getProp('projectPending');
+  using result = vm.callFunction(
+    project,
+    vm.undefined,
+    terminal ? vm.true : vm.false
+  );
+  using projected = result.getProp('metadata');
   const dumped = vm.dump(projected) as {
     settled: string[];
     ops: (PendingOperation & {
@@ -5144,14 +5171,14 @@ function dumpPendingOps(
   // bounds the cache by the LIVE pending set instead of growing
   // monotonically for the VM's lifetime, which matters for the inline
   // loop's long-lived sessions and snapshot-restored VMs.
-  if (byteCache && dumped.settled.length > 0) {
+  if (dumped.settled.length > 0) {
     for (const cid of dumped.settled) {
       for (const field of RAW_PENDING_FIELDS) {
         byteCache.delete(`${cid}:${field}`);
       }
     }
   }
-  using rawFields = vm.evalCode('globalThis.__rawFields');
+  using rawFields = result.getProp('rawFields');
   for (const op of plainOps) {
     const rawIndices = op.__rawIndices ?? {};
     delete op.__rawIndices;
@@ -5159,7 +5186,7 @@ function dumpPendingOps(
       const index = rawIndices[field];
       if (index === undefined) continue;
       const cacheKey = `${op.correlationId}:${field}`;
-      let bytes = byteCache?.get(cacheKey);
+      let bytes = byteCache.get(cacheKey);
       if (!bytes) {
         using valueHandle = rawFields.getProp(String(index));
         try {
@@ -5188,12 +5215,11 @@ function dumpPendingOps(
           }
           throw err;
         }
-        byteCache?.set(cacheKey, bytes);
+        byteCache.set(cacheKey, bytes);
       }
       (op as unknown as Record<string, unknown>)[field] = bytes;
     }
   }
-  vm.evalCode('delete globalThis.__rawFields').dispose();
   return plainOps;
 }
 
@@ -5202,18 +5228,8 @@ function dumpPendingOps(
  * operations. Run termination cleans up hooks, so retain disposals only when
  * they release a retained token early or allow a later pending registration.
  */
-function collectDrainOperations(
-  vm: QuickJS,
-  serde: QuickJSSerde
-): PendingOperation[] {
-  // Share the per-VM byte cache with the suspension path: an op that was
-  // serialized during a suspension pass must reuse those exact bytes at
-  // terminal drain, since re-serializing can invoke getters again and produce
-  // a DIFFERENT byte sequence for what the event log treats as one value.
-  return dumpPendingOps(
-    vm,
-    serde,
-    `(function(){
+function drainOperationsSource(): string {
+  return `function drainOperations(){
     var pending = globalThis.__pendingList();
     var lastHookCreation = new Map();
     var retainedHooks = new Set();
@@ -5246,9 +5262,7 @@ function collectDrainOperations(
       if (p.type === "hook" && p.disposed) return false;
       return true;
     });
-  })()`,
-    ensurePendingByteCache(vm)
-  );
+  }`;
 }
 
 function checkWorkflowState(
@@ -5256,125 +5270,112 @@ function checkWorkflowState(
   serde: QuickJSSerde,
   opts: { keepAliveOnSuspend?: boolean } = {}
 ): QuickJSRuntimeResult {
+  using table = vm.global.getProp('__replayHelpers');
+  using stateFn = table.getProp('state');
+  const state = callNumber(vm, stateFn);
   // Check completed: __workflowResult holds the RAW return value (with a
   // separate done flag so `undefined` results are distinguishable); the
   // host serializes it through a handle.
-  {
-    using done = vm.evalCode('globalThis.__workflowDone === true');
-    if (done.toBoolean()) {
-      using h = vm.evalCode('globalThis.__workflowResult');
-      let resultBytes: Uint8Array;
-      try {
-        resultBytes = serde.serialize(h);
-      } catch (err) {
-        // A returned lock slot, framed as the node:vm engine frames it.
-        if (err instanceof Error && err.name === LOCK_SLOT_NOT_SERIALIZABLE) {
-          const { message, hint } = formatSerializationError(
-            'workflow return value',
-            err
-          );
-          throw new SerializationError(message, { hint, cause: err });
-        }
-        throw err;
+  if (state === COMPLETED) {
+    using h = vm.global.getProp('__workflowResult');
+    let resultBytes: Uint8Array;
+    try {
+      resultBytes = serde.serialize(h);
+    } catch (err) {
+      // A returned lock slot, framed as the node:vm engine frames it.
+      if (err instanceof Error && err.name === LOCK_SLOT_NOT_SERIALIZABLE) {
+        const { message, hint } = formatSerializationError(
+          'workflow return value',
+          err
+        );
+        throw new SerializationError(message, { hint, cause: err });
       }
-      const drainOperations = collectDrainOperations(vm, serde);
-      vm.dispose();
-      return {
-        completed: {
-          result: resultBytes,
-          ...(drainOperations.length > 0 ? { drainOperations } : {}),
-        },
-      };
+      throw err;
     }
+    const drainOperations = dumpPendingOps(vm, serde, table, true);
+    vm.dispose();
+    return {
+      completed: {
+        result: resultBytes,
+        ...(drainOperations.length > 0 ? { drainOperations } : {}),
+      },
+    };
   }
 
   // Check failed
-  {
-    using h = vm.evalCode('globalThis.__workflowError');
-    if (!h.isUndefined) {
-      // The display fields are plain strings; the thrown value itself is
-      // RAW and serialized host-side through a handle.
-      const errorObj = h.isString
-        ? (h.toString() as string)
-        : (() => {
-            using plain = vm.evalCode(
-              '(function(e){return {message: e.message, stack: e.stack, name: e.name};})(globalThis.__workflowError)'
-            );
-            return vm.dump(plain) as {
-              message: string;
-              stack?: string;
-              name?: string;
-            };
-          })();
-      let valueBytes: Uint8Array | undefined;
-      if (!h.isString) {
-        using rawValue = h.getProp('value');
-        try {
-          valueBytes = serde.serialize(rawValue);
-        } catch (serializeErr) {
-          // A thrown value the codec cannot serialize must not mask the
-          // workflow failure itself, so fall back to the display fields.
-          runtimeLogger.warn(
-            'QuickJS runtime: failed to serialize thrown workflow error',
-            {
-              message:
-                serializeErr instanceof Error
-                  ? serializeErr.message
-                  : String(serializeErr),
-            }
-          );
-        }
+  if (state === FAILED) {
+    using h = vm.global.getProp('__workflowError');
+    // The display fields are plain strings; the thrown value itself is
+    // RAW and serialized host-side through a handle.
+    const errorObj = h.isString
+      ? (h.toString() as string)
+      : (() => {
+          using info = table.getProp('errorInfo');
+          using plain = vm.callFunction(info, vm.undefined, h);
+          return vm.dump(plain) as {
+            message: string;
+            stack?: string;
+            name?: string;
+          };
+        })();
+    let valueBytes: Uint8Array | undefined;
+    if (!h.isString) {
+      using rawValue = h.getProp('value');
+      try {
+        valueBytes = serde.serialize(rawValue);
+      } catch (serializeErr) {
+        // A thrown value the codec cannot serialize must not mask the
+        // workflow failure itself, so fall back to the display fields.
+        runtimeLogger.warn(
+          'QuickJS runtime: failed to serialize thrown workflow error',
+          {
+            message:
+              serializeErr instanceof Error
+                ? serializeErr.message
+                : String(serializeErr),
+          }
+        );
       }
-      const failed =
-        typeof errorObj === 'string'
-          ? { message: errorObj }
-          : {
-              message: errorObj.message,
-              stack: errorObj.stack || undefined,
-              name: errorObj.name || undefined,
-              valueBytes,
-            };
-      runtimeLogger.error('QuickJS runtime: workflow failed in VM', {
-        errorMessage: failed.message,
-        errorName: failed.name,
-        errorStack: failed.stack,
-      });
-      const drainOperations = collectDrainOperations(vm, serde);
-      vm.dispose();
-      return {
-        failed: {
-          ...failed,
-          ...(drainOperations.length > 0 ? { drainOperations } : {}),
-        },
-      };
     }
+    const failed =
+      typeof errorObj === 'string'
+        ? { message: errorObj }
+        : {
+            message: errorObj.message,
+            stack: errorObj.stack || undefined,
+            name: errorObj.name || undefined,
+            valueBytes,
+          };
+    runtimeLogger.error('QuickJS runtime: workflow failed in VM', {
+      errorMessage: failed.message,
+      errorName: failed.name,
+      errorStack: failed.stack,
+    });
+    const drainOperations = dumpPendingOps(vm, serde, table, true);
+    vm.dispose();
+    return {
+      failed: {
+        ...failed,
+        ...(drainOperations.length > 0 ? { drainOperations } : {}),
+      },
+    };
   }
 
   // Check suspended: the workflow is suspended if there are active resolvers
   // OR pending operations that haven't been created yet (e.g. hooks created
   // upfront but not yet awaited)
-  {
-    using h = vm.evalCode(
-      'Object.keys(globalThis.__resolvers).length > 0 || globalThis.__pendingList().some(function(p){return!p.hasCreatedEvent;})'
-    );
-    if (vm.dump(h)) {
-      // Ops with an active resolver or without a created event are
-      // pending; abort-requested hooks are also surfaced (even when
-      // already created and unawaited) so the host records the abort.
-      const pendingOps = dumpPendingOps(
-        vm,
-        serde,
-        `globalThis.__pendingList().filter(function(p){return!!globalThis.__resolvers[${RESOLVER_KEY_JS}] || !p.hasCreatedEvent || p.abortRequested;})`,
-        ensurePendingByteCache(vm)
-      );
-      if (!opts.keepAliveOnSuspend) vm.dispose();
+  if (state === SUSPENDED) {
+    // Ops with an active resolver or without a created event are
+    // pending; abort-requested hooks are also surfaced (even when
+    // already created and unawaited) so the host records the abort.
+    const pendingOps = dumpPendingOps(vm, serde, table, false);
+    if (!opts.keepAliveOnSuspend) vm.dispose();
 
-      return {
-        suspended: {
-          pendingOperations: pendingOps,
-        },
-      };
-    }
+    return {
+      suspended: {
+        pendingOperations: pendingOps,
+      },
+    };
   }
 
   vm.dispose();
