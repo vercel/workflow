@@ -5601,7 +5601,7 @@ async function runQuickJSDelivery(
       // confirmed it there.
       logView.speculativeCount === 0 &&
       // Once oversized, always oversized (linear memory never shrinks):
-      // skip BEFORE the capture, which costs two full heap copies.
+      // skip BEFORE the capture, which copies the full heap.
       !oversizedSnapshotRuns.has(runId) &&
       // A RAM-only capture must also fit its header. Never latch a cache
       // miss as oversized for storage, which has a separate, larger limit.

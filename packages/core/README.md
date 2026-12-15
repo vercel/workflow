@@ -9,6 +9,10 @@ the installed `quickjs-wasi` package with the same digest checks. If neither
 source works, the queue retries the delivery up to its delivery limit. Hosts
 that supply precompiled modules bypass the file reads.
 
+QuickJS captures suspended runs and baseline heaps directly into serialized
+bytes. The cached baseline and its compression dictionary share the same
+storage. Snapshots from a different engine version fall back to replay.
+
 Pass the Hook returned by `getHookByToken()` to `resumeHook()` to reuse its
 immutable resume context without another token lookup. JSON, object spreads,
 and structured cloning preserve this behavior. Cached capabilities are ignored;

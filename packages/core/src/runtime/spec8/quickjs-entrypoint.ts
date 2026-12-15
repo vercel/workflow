@@ -1711,7 +1711,7 @@ export async function runWorkflowWithQuickJS(params: {
       positionCount !== undefined &&
       logView.bufferedCount === 0 &&
       // Once oversized, always oversized (linear memory never shrinks):
-      // skip BEFORE the capture, which costs two full heap copies.
+      // skip BEFORE the capture, which copies the full heap.
       !oversizedSnapshotRuns.has(runId)
     ) {
       try {
