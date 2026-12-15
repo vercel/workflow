@@ -1,5 +1,24 @@
 # @workflow/ai
 
+## 5.0.9
+
+### Patch Changes
+
+- [#5762](https://github.com/vercel/workflow/pull/5762) [`f63bf73`](https://github.com/vercel/workflow/commit/f63bf73437980bdb859ada441b21cf6c91b64105) Thanks [@div-cowboy](https://github.com/div-cowboy)! - Fix `DurableAgent` `uiMessages` missing tool output when `stopWhen` or `maxSteps` ends the loop on a tool call
+
+## 5.0.8
+
+### Patch Changes
+
+- [#5961](https://github.com/vercel/workflow/pull/5961) [`333d390`](https://github.com/vercel/workflow/commit/333d390f2e4964b78daf46e9b043dc16dd445e4e) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix `DurableAgent` rejecting tools whose input schema has no validator, such as MCP tools
+
+## 5.0.7
+
+### Patch Changes
+
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/utils@5.2.1
+
 ## 5.0.6
 
 ### Patch Changes

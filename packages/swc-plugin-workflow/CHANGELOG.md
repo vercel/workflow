@@ -1,5 +1,11 @@
 # @workflow/swc-plugin
 
+## 5.1.1
+
+### Patch Changes
+
+- [#5921](https://github.com/vercel/workflow/pull/5921) [`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update dependencies to patched versions
+
 ## 5.1.0
 
 ### Minor Changes

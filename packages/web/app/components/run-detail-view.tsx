@@ -337,6 +337,8 @@ export function RunDetailView({
   } = useWorkflowTraceViewerData(env, runId, { live: true });
 
   const run = runData ?? ({} as WorkflowRun);
+  const traceEventsRef = useRef(allEvents);
+  traceEventsRef.current = allEvents;
   const cancelReason = useCancellationReason(env, runId, run.status, allEvents);
 
   // Encryption key persisted for the lifetime of this run page.
@@ -353,8 +355,12 @@ export function RunDetailView({
       fetchSpanDetailResource(env, selection, {
         encryptionKey: encryptionKey ?? undefined,
         stateHydrator,
+        stepTrace: {
+          events: traceEventsRef.current,
+          expiredAt: run.expiredAt,
+        },
       }),
-    [env, encryptionKey, stateHydrator]
+    [env, encryptionKey, run.expiredAt, stateHydrator]
   );
 
   const [isDecrypting, setIsDecrypting] = useState(false);
@@ -412,9 +418,10 @@ export function RunDetailView({
     ]
   );
 
-  // The run's usage, counted by the World over its whole log (world-local
-  // only so far). `null` means the World does not count usage: the header
-  // stays as it was. Read once here, for the header and the Usage page.
+  // The run's usage, counted by the World over its whole log (world-local,
+  // and world-vercel behind its experimental flag). `null` means the World
+  // does not count usage, or its backend has none yet: the header stays as
+  // it was. Read once here, for the header and the Usage page.
   const runIsLive =
     Boolean(run.status) && !isTerminalWorkflowRunStatus(run.status);
   const runUsageState = useRunUsage(env, runId, { live: runIsLive });

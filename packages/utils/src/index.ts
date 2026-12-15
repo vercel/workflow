@@ -29,7 +29,7 @@ export {
   setQueueAuthKeySource,
   verifyQueueAuthKey,
 } from './queue-auth.js';
-export { parseDurationToDate } from './time.js';
+export { MAX_TIMER_MS, parseDurationToDate, timerDelayMs } from './time.js';
 export {
   createAppRouteUrl,
   createWorkflowBaseUrl,

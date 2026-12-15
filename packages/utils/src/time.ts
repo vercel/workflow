@@ -57,3 +57,19 @@ function durationToDate(param: StringValue | Date | number): Date {
     );
   }
 }
+
+/**
+ * The longest delay a timer honors: 2^31 - 1 ms, about 24.8 days. Node runs a
+ * `setTimeout` with a longer delay after 1 ms instead, and emits a
+ * `TimeoutOverflowWarning` each time.
+ */
+export const MAX_TIMER_MS = 2_147_483_647;
+
+/**
+ * `delayMs` as a timer delay: at least 0 and at most {@link MAX_TIMER_MS}. A
+ * timer set with it may fire before the deadline the delay was computed from,
+ * so whoever it wakes compares that deadline with the time again.
+ */
+export function timerDelayMs(delayMs: number): number {
+  return Math.min(Math.max(0, delayMs), MAX_TIMER_MS);
+}

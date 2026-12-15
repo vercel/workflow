@@ -1,5 +1,70 @@
 # @workflow/world-postgres
 
+## 5.7.0
+
+### Minor Changes
+
+- [#5825](https://github.com/vercel/workflow/pull/5825) [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e) Thanks [@elliotdauber](https://github.com/elliotdauber)! - Add support for `experimental_lock()`. Run `bootstrap` when upgrading to apply migration `0037_add_locks`.
+
+### Patch Changes
+
+- [#5126](https://github.com/vercel/workflow/pull/5126) [`9bbfd04`](https://github.com/vercel/workflow/commit/9bbfd04d74ed7fcedb35139a28159a1e47f949e8) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Live stream readers load a `streams.writeMulti()` batch with one range query instead of one query per chunk, while older readers still receive every chunk.
+
+- [#6038](https://github.com/vercel/workflow/pull/6038) [`ab36c6b`](https://github.com/vercel/workflow/commit/ab36c6b5d09a5967e081efc27f39b76839b8743c) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix a run staying pending for hours when the connection drops while a worker claims its job
+
+- [#5645](https://github.com/vercel/workflow/pull/5645) [`c18e262`](https://github.com/vercel/workflow/commit/c18e262c649e78d727b715918c4939936af03d5a) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - `streams.get()` with a positive `startIndex` no longer reads the payloads of the chunks it skips; the skipped rows come back with only their id and EOF flag, so resuming near the tail of a long stream transfers only the unread suffix
+- Updated dependencies [[`fdc6b9b`](https://github.com/vercel/workflow/commit/fdc6b9b662e3d4aba11d2cac192c33c51c2adc11), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2)]:
+  - @workflow/world@5.5.0
+  - @workflow/world-local@5.7.0
+  - @workflow/errors@5.3.0
+
+## 5.6.3
+
+### Patch Changes
+
+- [#5785](https://github.com/vercel/workflow/pull/5785) [`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add new performance opt-in feature: `allowSpeculativeDecisions` option on `start()`. Can also be enabled for the whole deployment using `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`. This option lets a run start steps ahead of its event writes beside awaited hooks, background steps and sleeps.
+- Updated dependencies [[`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d)]:
+  - @workflow/world@5.4.5
+  - @workflow/world-local@5.6.6
+  - @workflow/errors@5.2.5
+
+## 5.6.2
+
+### Patch Changes
+
+- [#5602](https://github.com/vercel/workflow/pull/5602) [`aac33b4`](https://github.com/vercel/workflow/commit/aac33b4d2b8fc2b485f033db7cba9fb64bd9ca92) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Acknowledge a delivery with a delete fenced on its Graphile job lock, so a delivery whose job another process released and redelivered never deletes the redelivery's job, whatever stale window that process uses (fixes [#5272](https://github.com/vercel/workflow/issues/5272)). Remove the empty per-run Graphile job queues that earlier versions left behind, one per spec 9 run, which slowed every job fetch as they accumulated (fixes [#5378](https://github.com/vercel/workflow/issues/5378)).
+- Updated dependencies [[`782df0e`](https://github.com/vercel/workflow/commit/782df0ebaf32d98b3286cdc444212504e43cdade)]:
+  - @workflow/world-local@5.6.5
+
+## 5.6.1
+
+### Patch Changes
+
+- [#5875](https://github.com/vercel/workflow/pull/5875) [`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f) Thanks [@simonechiarlo](https://github.com/simonechiarlo)! - Fix deliveries waking every millisecond while their run holds a `sleep()` more than about 24.8 days away
+
+- [#5818](https://github.com/vercel/workflow/pull/5818) [`20e4f92`](https://github.com/vercel/workflow/commit/20e4f927a608a54d1d8e1439cafd324885ef9c6d) Thanks [@rodrigoehlers](https://github.com/rodrigoehlers)! - Keep a database outage from holding a run's messages until the stale-lock sweep
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/utils@5.2.1
+  - @workflow/world-local@5.6.4
+  - @workflow/errors@5.2.4
+  - @workflow/world@5.4.4
+
+## 5.6.0
+
+### Minor Changes
+
+- [#5867](https://github.com/vercel/workflow/pull/5867) [`e62f620`](https://github.com/vercel/workflow/commit/e62f620cc99c0504677b1ddebd6d98f61bb93d89) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add end-to-end encryption through `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`, the `encryptionKeys` option, or a `getEncryptionKeyForRun` callback, and make `createWorld()` options left out fall back to their environment variables
+
+- [#5865](https://github.com/vercel/workflow/pull/5865) [`c4cec00`](https://github.com/vercel/workflow/commit/c4cec009193085f61dc01f8f68edb1b6bc37ff42) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add opt-in data and metadata retention for finished runs (`WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`, `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`)
+
+### Patch Changes
+
+- [#5869](https://github.com/vercel/workflow/pull/5869) [`1b0ad31`](https://github.com/vercel/workflow/commit/1b0ad31c6eb192b21a6ee6ba664d6a2e59ada553) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix rate limits of pinned Postgres deployments not being shared across deployments
+- Updated dependencies [[`9f804e2`](https://github.com/vercel/workflow/commit/9f804e2658a002334b0b027f4d27744794c63cf7)]:
+  - @workflow/world@5.4.3
+  - @workflow/errors@5.2.3
+  - @workflow/world-local@5.6.3
+
 ## 5.5.3
 
 ### Patch Changes

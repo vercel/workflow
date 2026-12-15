@@ -422,7 +422,15 @@ export class WorkflowModule implements OnModuleInit, OnApplicationShutdown {
       import('./builder.js'),
       import('@workflow/builders'),
     ]);
-    const builder = new NestLocalBuilder({ ...this.options, basePath });
+    // Startup rebuild, re-run on every `nest start --watch` restart, so it
+    // is an edit loop rather than a build ahead of a deploy; skip flow assets
+    // so boot stays fast (QuickJS computes them lazily on first use).
+    const builder = new NestLocalBuilder({
+      ...this.options,
+      basePath,
+      development: true,
+      prebuildFlowAssets: false,
+    });
     await createBuildQueue()(() => builder.build());
   }
 

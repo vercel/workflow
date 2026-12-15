@@ -25,7 +25,8 @@ import {
 } from '../../serialization.js';
 import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import { resumeHook } from '../resume-hook.js';
-import { setWorld } from '../world.js';
+import { getWorld, setWorld } from '../world.js';
+import { __resetParkedQuickJSCacheForTests } from './quickjs-parked-cache.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
@@ -197,6 +198,36 @@ describe.each([
     expect(eventsOf(world, 'hook_created')).toHaveLength(1);
   });
 
+  it('warns about a missing stop condition before recommending QuickJS as the run nears the ceiling', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const maxEvents = 40;
+    const { world } = await setup({ maxEvents });
+    await world.runUntilIdle();
+    const limitWarnings = () =>
+      warn.mock.calls
+        .map((call) => String(call[0]))
+        .filter((message) =>
+          message.includes('approaching the per-run event limit')
+        );
+    for (let i = 0; limitWarnings().length === 0 && i < maxEvents; i++) {
+      await resumeHook(`loop-${i}`, { value: i });
+      await world.runUntilIdle();
+    }
+
+    const [message] = limitWarnings();
+    expect(message).toBeDefined();
+    const loopAt = message.indexOf('missing stop condition or deadline');
+    expect(loopAt).toBeGreaterThan(-1);
+    expect(message).toContain(
+      'https://workflow-sdk.dev/err/timeout-in-workflow'
+    );
+    // A QuickJS run without snapshotting gets the QuickJS-specific hint.
+    const quickjsHint =
+      engine === 'quickjs' ? 'snapshot threshold' : 'WORKFLOW_VM=quickjs';
+    expect(message.indexOf(quickjsHint)).toBeGreaterThan(loopAt);
+    expect(eventsOf(world, 'run_failed')).toHaveLength(0);
+  });
+
   it('does not count sealed noops on a later delivery', async () => {
     const maxEvents = (await firstDeliveryEventCount()) + 10;
     const { world } = await setup({ maxEvents });
@@ -228,7 +259,10 @@ describe.each([
     const resumes = 10;
     const { world, runId } = await longRun(resumes, listPageSize);
 
-    // The ceiling now sits well below the log: two pages hold it.
+    // The ceiling now sits well below the log: two pages hold it. Clear any
+    // in-process parked QuickJS snapshot so this delivery exercises the
+    // cold full-load pagination cutoff from slot 1.
+    __resetParkedQuickJSCacheForTests(await getWorld());
     world.maxEvents = listPageSize * 2;
     const logSize = world.events.length;
     const listsBefore = world.listCalls.length;

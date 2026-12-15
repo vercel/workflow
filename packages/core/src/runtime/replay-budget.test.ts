@@ -10,6 +10,7 @@ import {
 import { runtimeLogger } from '../logger.js';
 import { dehydrateRunError, hydrateRunError } from '../serialization.js';
 import { registerLifecycleHooks } from './lifecycle-hooks.js';
+import { publishLockHandoffWakes } from './lock-wake.js';
 import {
   handleReplayBudgetExhausted,
   ReplayBudget,
@@ -30,6 +31,8 @@ vi.mock(import('../serialization.js'), async (importOriginal) => {
     dehydrateRunError: vi.fn(original.dehydrateRunError),
   };
 });
+
+vi.mock('./lock-wake.js', () => ({ publishLockHandoffWakes: vi.fn() }));
 
 vi.mock('./helpers.js', () => ({
   memoizeEncryptionKey: () => async () => undefined,
@@ -238,6 +241,55 @@ describe('handleReplayBudgetExhausted', () => {
     expect(mockEventsCreate.mock.calls[0][1].eventData.errorCode).toBe(
       'REPLAY_TIMEOUT'
     );
+  });
+
+  it('wakes the runs its run_failed handed lock slots to', async () => {
+    const world = makeMockWorld();
+    vi.mocked(getWorld).mockResolvedValue(world);
+    const lockHandoffs = [
+      {
+        runId: 'wrun_waiter',
+        correlationId: 'lock_1',
+        fencingToken: 2,
+        workflowName: 'waiter',
+      },
+    ];
+    mockEventsCreate.mockResolvedValue({ lockHandoffs });
+
+    await handleReplayBudgetExhausted({
+      runId: 'wrun_test',
+      workflowName: 'wf',
+      requestId: 'req_test',
+      attempt: 4,
+      limitMs: 240_000,
+      namespace: 'app',
+    });
+
+    // On the flow route's own queue namespace.
+    expect(publishLockHandoffWakes).toHaveBeenCalledWith(
+      world,
+      'wrun_test',
+      lockHandoffs,
+      'app'
+    );
+  });
+
+  it("leaves the wakes to the delivery's writer when it writes run_failed", async () => {
+    vi.mocked(getWorld).mockResolvedValue(makeMockWorld());
+    vi.mocked(publishLockHandoffWakes).mockClear();
+    const writeEvent = vi.fn().mockResolvedValue({});
+
+    await handleReplayBudgetExhausted({
+      runId: 'wrun_test',
+      workflowName: 'wf',
+      requestId: 'req_test',
+      attempt: 4,
+      limitMs: 240_000,
+      writeEvent,
+    });
+
+    expect(writeEvent).toHaveBeenCalledOnce();
+    expect(publishLockHandoffWakes).not.toHaveBeenCalled();
   });
 
   it('rejects the terminal delivery when run_failed cannot be written', async () => {

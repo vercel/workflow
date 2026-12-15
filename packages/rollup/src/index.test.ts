@@ -8,7 +8,8 @@ const { transformMock } = vi.hoisted(() => ({
   transformMock: vi.fn(),
 }));
 
-vi.mock('@swc/core', () => ({
+vi.mock('@swc/core', async (importOriginal) => ({
+  version: (await importOriginal<typeof import('@swc/core')>()).version,
   transform: transformMock,
 }));
 

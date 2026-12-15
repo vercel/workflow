@@ -16,6 +16,12 @@ An embedded worker and workflow system backed by PostgreSQL for multi-host self-
 > implementation and adapting it to your persistence, network stack, scale and
 > security requirements.
 
+To deploy it, follow the quickstart and the production walkthrough in the
+[Postgres World docs](https://workflow-sdk.dev/worlds/postgres-production).
+They cover topology, database requirements, migrations, run pinning, route
+restrictions, crash recovery, retention, encryption and observability, in that
+order. This README is the package reference.
+
 ## Security
 
 The Postgres World does **not** automatically authenticate the requests that
@@ -79,15 +85,45 @@ network edge rather than inside the application:
 
 ### Data at rest
 
-This World does not currently implement `getEncryptionKeyForRun()`, so it does
-not participate in Workflow's
-[end-to-end encryption](https://workflow-sdk.dev/docs/how-it-works/encryption):
-workflow and step inputs and return values, hook payloads and metadata, and
-stream chunks are all stored in your database in readable form. A World derived
-from this one can opt in by implementing that single method (see
-[Custom World implementations](https://workflow-sdk.dev/docs/how-it-works/encryption#custom-world-implementations)),
-which is the recommended route if your workflows carry sensitive data. Until
-then, protect the database, its credentials, and its backups accordingly.
+Without encryption keys, workflow and step inputs and return values, hook
+payloads and metadata, and stream chunks are stored in your database in
+readable form, so protect the database, its credentials, and its backups
+accordingly.
+
+To store them encrypted with Workflow's
+[end-to-end encryption](https://workflow-sdk.dev/docs/how-it-works/encryption),
+set `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` (or the `encryptionKeys` option) to a
+JSON list of root keys, each with the run creation time from which it applies
+(an ISO 8601 time with `Z` or a UTC offset):
+
+```bash
+# Generate a root key with: openssl rand -base64 32
+export WORKFLOW_POSTGRES_ENCRYPTION_KEYS='[{ "id": "k1", "from": "2027-01-15T00:00:00Z", "key": "<base64 root key>" }]'
+```
+
+- **Per-run keys.** Each run derives its own AES-256 key from the root key with
+  HKDF-SHA256 and the run ID, so every process derives the same key without I/O.
+- **Cutoffs.** A run uses the newest entry whose `from` is at or before the
+  creation time in its run ID. Runs created before the oldest entry stay
+  unencrypted, and an entry with `"key": null` stores the runs in its window
+  unencrypted. Rotate by adding an entry; remove an entry only when you no
+  longer need to read the runs created in its window.
+- **Rollout.** A process without the list still starts, and fails any
+  encrypted run it picks up, so set each new entry's `from` to a time after
+  every process sharing the database has loaded it, such as a day after the
+  deploy.
+- **Moving off a wrapper module.** A World module that adds
+  `getEncryptionKeyForRun()` with the same HKDF derivation can be replaced by
+  this list without losing access to existing runs. Rename its variable to
+  `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`, and give every `from` a `Z` or UTC
+  offset: a time without one stops the World from starting.
+- **Every process needs the list,** including the
+  [CLI](https://workflow-sdk.dev/docs/observability) and the web UI when they
+  should decrypt. `createWorld()` throws on a malformed list.
+
+For another key scheme, such as a root key unwrapped through a KMS, pass a
+`getEncryptionKeyForRun(runId, context)` function to `createWorld()` instead.
+It returns a run's 32-byte key, or `undefined` to store the run unencrypted.
 
 ### The web UI
 
@@ -143,8 +179,8 @@ export WORKFLOW_POSTGRES_JOB_PREFIX="myapp"
 # Optional: Pin each run to the deployment that started it (an image tag or commit SHA)
 export WORKFLOW_POSTGRES_DEPLOYMENT_ID="v1.2.3"
 
-# Optional: Worker concurrency (default: 10)
-export WORKFLOW_POSTGRES_WORKER_CONCURRENCY="10"
+# Optional: Worker concurrency (default: 50)
+export WORKFLOW_POSTGRES_WORKER_CONCURRENCY="50"
 
 # Optional: Internal pg.Pool max size (default: 10)
 export WORKFLOW_POSTGRES_MAX_POOL_SIZE="10"
@@ -152,8 +188,15 @@ export WORKFLOW_POSTGRES_MAX_POOL_SIZE="10"
 # Optional: Let the application coordinate shutdown (default: false)
 export WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN="1"
 
+# Optional: How long world.close() lets running deliveries finish (default: 5000)
+export WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS="60000"
+
 # Optional: Maximum Hook minimum retention in days (default: 30)
 export WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS="30"
+
+# Optional: Root keys for end-to-end encryption of workflow payloads
+# (default: unset, payloads are stored unencrypted; see "Data at rest")
+export WORKFLOW_POSTGRES_ENCRYPTION_KEYS='[{ "id": "k1", "from": "2027-01-15T00:00:00Z", "key": "<base64 root key>" }]'
 
 # Optional: Seconds a running delivery's job lock may go unrenewed before
 # another process redelivers the job (default: unset, which releases only
@@ -208,7 +251,7 @@ await world.start();
 
 Use this option only when your application or framework has its own shutdown hook. Handle cleanup errors there and await `world.close()` first, then close the workflow HTTP server and any caller-owned `pg.Pool`.
 
-Closing the world stops the queue from accepting new jobs and waits for active jobs. After Graphile Worker's graceful-shutdown timeout (5s by default), it aborts any workflow HTTP request that is still pending. Graphile Worker then unlocks the same row through its normal failure handling. Graphile counts a delivery attempt when it claims the row, so the aborted delivery consumes that attempt and is retried only if its Graphile attempt budget remains. A one-attempt or final-attempt job is unlocked but not retried. The shutdown handler does not create a replacement row.
+Closing the world stops the queue from accepting new jobs and waits for active jobs. After `shutdownGraceMs` (`WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS`, 5000 by default), it aborts any workflow HTTP request that is still pending. Set it a little below the time your platform gives a stopping process, such as a Kubernetes pod's `terminationGracePeriodSeconds`, less what your shutdown hook needs around `world.close()`: a step running past it is aborted and runs again on another process. Graphile Worker then unlocks the same row through its normal failure handling. Graphile counts a delivery attempt when it claims the row, so the aborted delivery consumes that attempt and is retried only if its Graphile attempt budget remains. A one-attempt or final-attempt job is unlocked but not retried. The shutdown handler does not create a replacement row.
 
 An aborted HTTP request does not guarantee that its server-side handler stopped, so workflow and step handlers must continue to tolerate at-least-once execution. Keep the workflow HTTP routes and any caller-owned pool available until `world.close()` resolves.
 
@@ -221,11 +264,16 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | `pool`             | `pg.Pool` | Not applicable                                                                         | Optional. When set, used for Drizzle, Graphile Worker, and stream writes. `world.close()` does not end it, and the World adds no `'error'` listeners to it (see above). |
 | `jobPrefix`        | `string`  | `process.env.WORKFLOW_POSTGRES_JOB_PREFIX` or `'workflow_'`                            | Optional prefix for queue job names. Use a distinct prefix per application sharing a database. |
 | `deploymentId`     | `string`  | `process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID`                                           | Pins each run to the deployment that started it: each deployment claims and recovers only its own runs, and messages for another deployment's runs are routed to it. |
-| `queueConcurrency` | `number`  | `50`                                                                                   | Number of concurrent active step executions per process. A parent workflow awaiting `returnValue` of a child it started suspends on a system hook and holds no slot, but a `returnValue` polled inside a step holds one until the child run terminates, so cover the peak number of those in flight. |
-| `pollInterval`     | `number`  | `500`                                                                                  | Milliseconds between idle job fetches per worker. |
-| `applicationManagedShutdown` | `boolean` | `false`; `WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN=1` enables it for the default package configuration | Whether the application coordinates shutdown and awaits `world.close()` instead of Graphile Worker responding automatically. |
-| `skipWorkers` | `boolean` | `false`; `WORKFLOW_POSTGRES_SKIP_WORKERS=1` enables it for the default package configuration | Run no workers in this process: it can start, resume, cancel and read runs, but claims no jobs and doesn't recover interrupted runs at startup. Its runs execute on processes with workers on the same database, `jobPrefix` and `deploymentId` (when one is set); a run this process created but didn't enqueue is recovered the next time one of them starts. |
+| `queueConcurrency` | `number`  | `process.env.WORKFLOW_POSTGRES_WORKER_CONCURRENCY` or `50`                             | Number of concurrent active step executions per process. A parent workflow awaiting `returnValue` of a child it started suspends on a system hook and holds no slot, but a `returnValue` polled inside a step holds one until the child run terminates, so cover the peak number of those in flight. |
+| `pollInterval`     | `number`  | `process.env.WORKFLOW_POSTGRES_POLL_INTERVAL_MS` or `500`                              | Milliseconds between idle job fetches per worker. |
+| `applicationManagedShutdown` | `boolean` | `WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN=1`, otherwise `false` | Whether the application coordinates shutdown and awaits `world.close()` instead of Graphile Worker responding automatically. |
+| `shutdownGraceMs` | `number` | `process.env.WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS` or `5000` | Milliseconds `world.close()`, or Graphile Worker's own signal handler, lets running deliveries finish before it aborts them. See [Application-managed shutdown](#application-managed-shutdown). |
+| `skipWorkers` | `boolean` | `WORKFLOW_POSTGRES_SKIP_WORKERS=1`, otherwise `false` | Run no workers in this process: it can start, resume, cancel and read runs, but claims no jobs and doesn't recover interrupted runs at startup. Its runs execute on processes with workers on the same database, `jobPrefix` and `deploymentId` (when one is set); a run this process created but didn't enqueue is recovered the next time one of them starts. |
+| `encryptionKeys` | `{ id: string; from: string \| Date \| number; key: string \| Uint8Array \| null }[]` | `process.env.WORKFLOW_POSTGRES_ENCRYPTION_KEYS`, or unset: no encryption | Root keys for end-to-end encryption. Each run uses the newest entry whose `from` is at or before its creation time and derives its own key with HKDF; runs created before the oldest entry, or under a `null` key, are stored unencrypted. See [Data at rest](#data-at-rest). |
+| `getEncryptionKeyForRun` | `(runId: string, context?: { deploymentId?: string }) => Promise<Uint8Array \| undefined>` | Not applicable | Resolves a run's 32-byte key for key schemes `encryptionKeys` doesn't cover. Every process must return the same key for a run. Can't be combined with `encryptionKeys` or `WORKFLOW_POSTGRES_ENCRYPTION_KEYS`. |
 | `jobLockStaleSeconds` | `number` | `process.env.WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`, or unset: renew every delivery and release only spec 9 run-lease jobs of renewing holders after 300 s | Seconds a running delivery's job lock may go unrenewed before another process redelivers any of this World's jobs. `0` turns renewal and the release of stale locks off. `30` is a good value when more than one process shares the database. See [Crash recovery](#crash-recovery). |
+| `dataRetentionDays` | `number` | `process.env.WORKFLOW_POSTGRES_DATA_RETENTION_DAYS`, or unset: kept | Days after a run finishes until its data is deleted. See [Data retention](#data-retention). |
+| `metadataRetentionDays` | `number` | `process.env.WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS`, or unset: kept | Days after a run finishes until the run and all its rows are deleted. See [Data retention](#data-retention). |
 
 ## Environment variables
 
@@ -239,11 +287,15 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | `WORKFLOW_POSTGRES_POLL_INTERVAL_MS`   | Milliseconds between idle job fetches per worker             | `500`                                           |
 | `WORKFLOW_POSTGRES_MAX_POOL_SIZE`      | Internal `pg.Pool` max size                                  | `10`                                            |
 | `WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN` | Set to `1` when the application coordinates shutdown and awaits `world.close()` | unset (`false`) |
+| `WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS` | Milliseconds `world.close()` lets running deliveries finish before it aborts them | `5000` |
 | `WORKFLOW_POSTGRES_SKIP_WORKERS` | Set to `1` to run no workers in this process: it sends work, which processes with workers on the same database, job prefix and deployment ID execute | unset (`false`) |
 | `WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS` | Maximum Hook minimum retention in days | `30` |
+| `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` | JSON list of `{ "id", "from", "key" }` root keys (base64, 32 bytes) for end-to-end encryption; see [Data at rest](#data-at-rest) | unset (no encryption) |
 | `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS` | Seconds a running delivery's job lock may go unrenewed before another process redelivers the job; `0` disables | unset: 300 s, spec 9 run-lease jobs only |
+| `WORKFLOW_POSTGRES_DATA_RETENTION_DAYS` | Days after a run finishes until its data is deleted; the run is kept and reads back as expired | unset (kept) |
+| `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS` | Days after a run finishes until the run and all its rows are deleted | unset (kept) |
 
-When `pool` is omitted, `maxPoolSize` precedence is: `createWorld({ maxPoolSize })`, then `WORKFLOW_POSTGRES_MAX_POOL_SIZE`, then the `pg.Pool` default.
+Every option you leave out of `createWorld()` falls back to its environment variable, and an option you pass wins over it, so a module that passes only `getEncryptionKeyForRun` keeps the deployment's job prefix, deployment ID and `WORKFLOW_POSTGRES_SKIP_WORKERS`. When `pool` is omitted, `maxPoolSize` precedence is: `createWorld({ maxPoolSize })`, then `WORKFLOW_POSTGRES_MAX_POOL_SIZE`, then the `pg.Pool` default.
 
 For higher worker concurrency, Graphile Worker recommends setting `maxPoolSize` to `10` or `queueConcurrency + 2`, whichever is larger.
 
@@ -278,15 +330,35 @@ The CLI and runtime World automatically load the connection string from:
 2. `DATABASE_URL` environment variable
 3. Default: `postgres://world:world@localhost:5432/world`
 
+### Migrating from code
+
+`migrateDatabase` runs the same migrations as `bootstrap` from your own code,
+for example on server startup or over a `pg.Pool` with custom authentication:
+
+```typescript
+import { migrateDatabase } from '@workflow/world-postgres';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await migrateDatabase(pool); // or a connection string
+```
+
+Processes that call it at the same time take turns, so every replica can call
+it before `start()`. Given a pool, it leaves the pool open and takes its lock
+on one extra connection made with the pool's settings and client class. If
+your build bundles `@workflow/world-postgres`, copy the package's
+`src/drizzle/migrations` folder into the build output and pass its path as
+`migrationsFolder`.
+
 ### Database schema
 
-The setup creates the following tables:
+The setup creates two schemas:
 
-- `workflow_runs`: Stores workflow execution runs
-- `workflow_events`: Stores workflow events
-- `workflow_steps`: Stores individual workflow steps
-- `workflow_hooks`: Stores webhook hooks
-- `workflow_stream_chunks`: Stores streaming data chunks
+- `workflow`: the World's tables. Runs, events, steps, hooks, waits and stream
+  chunks hold run state; the rest are bookkeeping for delivery leases, job
+  locks, rate limits, start hooks, invocations, VM snapshots and retention
+  tombstones.
+- `graphile_worker`: Graphile Worker's job queue.
 
 You can also access the schema programmatically:
 
@@ -296,7 +368,9 @@ import { runs, events, steps, hooks, streams } from '@workflow/world-postgres';
 import * as schema from '@workflow/world-postgres/schema';
 ```
 
-Make sure your PostgreSQL database is accessible and the user has sufficient permissions to create tables and manage jobs.
+Make sure your PostgreSQL database (12 or later) is accessible and the user has sufficient permissions to create tables and manage jobs. `start()` also applies Graphile Worker's migrations, so the app's role needs the same access to `graphile_worker` as `bootstrap`.
+
+Connect the World directly or through a session-mode pooler. A transaction-mode pooler drops `LISTEN`/`NOTIFY` without an error, so live stream readers hang and job pickup falls back to polling; without prepared statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) runs don't complete. `bootstrap` and `migrateDatabase` work through either mode.
 
 ### Timestamps and time zones
 
@@ -339,16 +413,39 @@ would read every converted value shifted.
 
 ### Data retention
 
-Postgres World does not yet perform general workflow-run cleanup. After a
-retained Hook's run ends and its deadline passes, reads treat the Hook as absent
-and its token can be reused. If the token is never reused, the expired
-`workflow_hooks` row remains.
+Finished runs are kept until you turn retention on. Each of these is off by
+default and counts from when the run finished:
+
+- `WORKFLOW_POSTGRES_DATA_RETENTION_DAYS` (`dataRetentionDays`): deletes the
+  run's data the way `experimental_retention: 0` does at finish. Payloads are
+  cleared, the VM snapshot is deleted and `expired_at` is set; the rows stay.
+- `WORKFLOW_POSTGRES_METADATA_RETENTION_DAYS` (`metadataRetentionDays`):
+  deletes the run and every row of it. A run with a hook whose token is still
+  retained is kept until that retention ends.
+
+A sweep (`src/retention-sweep.ts`) enforces them every 5 minutes on Graphile
+Worker's cron, which adds one job per tick for every process sharing the
+database. Any process of the app with workers and retention set claims it, so
+set the same values on all of them. Each app sweeps only the runs stamped with
+its job prefix, and runs with no prefix. A deleted run leaves a tombstone in
+`workflow_swept_runs`, so that a start still queued for it cannot create it
+again and a stream producer still open cannot write to it. Tombstones are
+kept: a pinned deployment's queued jobs can arrive whenever its workers come
+back. Each is the run's ID and a timestamp. Earlier versions don't check
+tombstones, so turn metadata retention on only once every process of the app
+runs this version, including the workers kept for older pinned deployments.
+Migration 0035 adds the app stamp, the tombstone
+table and the two partial indexes on `workflow_runs.completed_at` the sweep
+scans; on a large table, build the indexes with `CREATE INDEX CONCURRENTLY`
+first, as the migration describes.
+
+After a retained Hook's run ends and its deadline passes, reads treat the Hook
+as absent and its token can be reused. Without metadata retention, the expired
+`workflow_hooks` row remains until the token is reused.
 
 ## Kubernetes
 
-The package includes a Helm chart for Kubernetes in its `chart` directory, as an optional way for production deployments into Kubernetes clusters. It works by pinning each run to its image tag, and by keeping around older releases' worker pods until their runs finish. It's scale-to-zero and supports pruning.
-
-World postgres comes with optional Kubernetes support. See [`chart/README.md`](./chart/README.md) for more information, including the optional web UI Deployment.
+The package includes an optional Helm chart for Kubernetes in its `chart` directory. It pins each run to its image tag and keeps older releases' worker pods until their runs finish, scales each version's workers to zero, and prunes them. See [`chart/README.md`](./chart/README.md), including the optional web UI Deployment.
 
 ## Features
 
@@ -375,9 +472,11 @@ By default (`jobLockStaleSeconds` unset), the window is 300 seconds and the rele
 
 Set `jobLockStaleSeconds` (or `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`) to release every job of this World, whoever holds it, after that many seconds. When a process dies mid-delivery, another process redelivers its jobs within about one and a half windows: about 45 seconds at 30. `30` is a good value when more than one process shares the database. The redelivery counts the attempt the dead process used. In invoke mode, the release covers the run's executor jobs too.
 
-Use the same value on every process that shares the database. Keep it well above the longest a process can go without running its timers (synchronous work that blocks the event loop) or getting a connection from its pool. A delivery whose renewals stall past the window is redelivered while it still runs, and the original delivery is not acknowledged when it finishes. Workflow and step handlers already tolerate that at-least-once delivery.
+Use the same value on every process that shares the database. Keep it well above the longest a process can go without running its timers (synchronous work that blocks the event loop) or getting a connection from its pool. A delivery whose renewals stall past the window is redelivered while it still runs, and the original delivery is not acknowledged when it finishes, even when the process that released it uses a shorter window than the delivery's own (as while the value is being changed across processes). Workflow and step handlers already tolerate that at-least-once delivery.
 
 Setting it is a choice to make after a rolling upgrade. Processes on an earlier version don't renew their locks, so an upgraded process would redeliver any of their deliveries that run longer than the window, and when the earlier-version process finishes such a delivery, its acknowledgement isn't fenced on the lock holder and can delete the redelivered job's row. So set it only once every process that shares the database runs a version that includes `jobLockStaleSeconds`, and set the same value on all of them. `0` turns renewal and release off entirely.
+
+A database outage (a failover, a restart, a server moving to another host) doesn't leave a run waiting for the stale window. A delivery that loses its connection while it checks for a coalesced wake (when the error proves no wake was cleared) or releases its run's delivery lease retries until the database is back, fenced on the worker holding the job lock. When Graphile Worker gives up a worker because a transient database failure kept it from recording the outcome of the worker's job, the queue unlocks that job, so it's redelivered within a poll interval rather than after Graphile Worker's 4 hours. A worker whose job claim loses its connection may have locked a job it never hears about: the queue unlocks every job still locked under that worker's id, holding the workers' next claims until the unlock lands, so the job is delivered once the database answers again.
 
 ### Experimental synchronous invocation
 
@@ -593,7 +692,7 @@ export WORKFLOW_TARGET_WORLD="@workflow/world-postgres"
 
 ## Spec 9
 
-Spec 9 and 10 runs (spec 10 is the default for new runs, and is spec 9 with rate limits; `WORKFLOW_SPEC_VERSION=8` opts out) run their orchestrator deliveries one at a time under the run's delivery lease (`workflow.workflow_run_delivery_leases`, migration 0031), with or without invocation, and publish their keyed messages with the `unsafe_dedupe` job key mode. A worker killed mid-job keeps the lease, through its locked job, until another process releases the job, by default after 300 seconds unrenewed (see [Crash recovery](#crash-recovery)); the job's redelivery takes the lease back. Earlier versions used a Graphile named queue per run, whose rows Graphile never deletes and locks on every poll, so throughput fell as runs accumulated. See [world-postgres on spec 9 runs](https://github.com/vercel/workflow/blob/main/packages/core/src/runtime/spec9/README.md#first-party-worlds).
+Spec 9 and 10 runs (spec 10 is the default for new runs, and is spec 9 with rate limits; `WORKFLOW_SPEC_VERSION=8` opts out) run their orchestrator deliveries one at a time under the run's delivery lease (`workflow.workflow_run_delivery_leases`, migration 0031), with or without invocation, and publish their keyed messages with the `unsafe_dedupe` job key mode. A worker killed mid-job keeps the lease, through its locked job, until another process releases the job, by default after 300 seconds unrenewed (see [Crash recovery](#crash-recovery)); the job's redelivery takes the lease back. Earlier versions used a Graphile named queue per run, whose rows Graphile never deletes and locks on every poll, so throughput fell as runs accumulated. Every process with workers removes the empty per-run queues those versions left, about once a minute, up to 20,000 at a time. See [world-postgres on spec 9 runs](https://github.com/vercel/workflow/blob/main/packages/core/src/runtime/spec9/README.md#first-party-worlds).
 
 - **Live event feed.** Every committed event write of a spec 9 run sends a `NOTIFY` on `workflow_run_events` after its transaction commits, and `events.subscribe` delivers the run's new events to a running orchestrator from one shared `LISTEN` connection per process, read from the table in slot order. A delivery with nothing left to run then lingers on the feed while it waits on a background step (`WORKFLOW_ORCHESTRATOR_LINGER_MS`) or an open hook (`WORKFLOW_ORCHESTRATOR_HOOK_LINGER_MS`), 5 seconds each by default, or until a sleep due within that window (`WORKFLOW_ORCHESTRATOR_WAIT_LINGER_MS`) ends, so a burst of step outcomes or hook resumes, or a loop of short sleeps, is handled by one warm delivery. The feed does not deliver a `resumeHook()` resume (a `hook_received` with a `resumeId`): it ends there, so a delivery that is only waiting stops lingering, and the resume's wake, which carries its timing, consumes and measures it. A lingering delivery holds a worker slot, so at most half of a process's `queueConcurrency` slots keep a live feed at once (none at `queueConcurrency: 1`); past that, a delivery polls the log instead of lingering. The `LISTEN` connection needs a database connection that supports sessions, as for streams.
 - **Coalescing.** An orchestrator delivery that finds the run's lease held leaves its message on the lease and completes. When the holder finishes, it runs the handler again in the same worker for a wake left there (neither a start message nor a legacy `hookInput` resume, which are re-added as jobs instead), up to 32 times, instead of delivering each one. A re-run reports the next `deliveryCount`, the same `attempt` and the same `invocationStartedAt`, and carries the `hookResumeTiming` of a hook wake it absorbed, so the resume it consumes is measured (`workflow.resume.total_ms`). A handoff (`{ timeoutSeconds: 0 }`) passes the lease to its continuation, in the same transaction that adds it.
