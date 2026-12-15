@@ -239,12 +239,14 @@ export interface ProbeOptions {
  * Probes a port to check if it's serving the workflow HTTP server.
  * Uses HEAD request to minimize overhead.
  *
- * @returns true if the port responds with a 200 status from the health check endpoint
+ * @returns the HTTP status the health check endpoint answered with (200 for
+ * the workflow server), or undefined when no answer came: a timeout, a refused
+ * connection or another network error.
  */
 async function probePort(
   port: number,
   options: ProbeOptions = {}
-): Promise<boolean> {
+): Promise<number | undefined> {
   const { endpoint = PROBE_ENDPOINT, timeout = PROBE_TIMEOUT_MS } = options;
 
   const controller = new AbortController();
@@ -255,12 +257,9 @@ async function probePort(
       method: 'HEAD',
       signal: controller.signal,
     });
-
-    // The workflow health endpoint returns 200 for healthy
-    return response.status === 200;
+    return response.status;
   } catch {
-    // Connection refused, timeout, or other error
-    return false;
+    return undefined;
   } finally {
     clearTimeout(timeoutId);
   }
@@ -299,10 +298,10 @@ const fallbackState = globalSingleton(
  * reports whether it answered the health probe.
  *
  * With several listening ports, each is probed in parallel and the first that
- * answers is returned (`confirmed: true`). When none answers, the first port
- * is returned unconfirmed and a warning listing the ports prints once per
- * process: that is the case where the runtime may address a server without
- * the workflow routes (a devtools listener, an inspector, a second server).
+ * answers 200 is returned (`confirmed: true`). When none does, the first port
+ * is returned unconfirmed. If every port answered with another status, none
+ * serves the workflow routes (a devtools listener, an inspector, a second
+ * server), and a warning naming the ports prints once per process.
  *
  * @param options - Optional configuration for probing
  */
@@ -324,28 +323,35 @@ export async function detectWorkflowPort(
   const probeResults = await Promise.all(
     ports.map(async (port) => ({
       port,
-      isWorkflow: await probePort(port, probeOptions),
+      status: await probePort(port, probeOptions),
     }))
   );
 
   // Return first port that responded as workflow server
-  const workflowPort = probeResults.find((r) => r.isWorkflow);
+  const workflowPort = probeResults.find((r) => r.status === 200);
   if (workflowPort) {
     return { port: workflowPort.port, confirmed: true };
   }
 
-  // A single probed port that did not answer is returned unconfirmed without
-  // a warning: there was no other port to choose, so the warning would name
-  // no alternative.
-  if (ports.length > 1 && !fallbackState.warned) {
+  // Warn only when every port answered, each with something other than the
+  // health check's 200: then none of them serves the workflow routes. A port
+  // that did not answer in time may be the app's, still compiling the route
+  // on its first request as Vite's dev server does, which is an ordinary startup
+  // race, so that case stays a debug line. If the fallback is wrong there,
+  // the local queue's 404 log names the URL it called.
+  const answered = probeResults.every((r) => r.status !== undefined);
+  if (ports.length > 1 && answered && !fallbackState.warned) {
     fallbackState.warned = true;
+    const seen = probeResults
+      .map((r) => `${r.port} (HTTP ${r.status})`)
+      .join(', ');
     console.warn(
-      `[workflow] This process listens on ports ${ports.join(', ')}, and none answered the workflow health check (${probeOptions.endpoint ?? PROBE_ENDPOINT}), so workflow requests go to port ${ports[0]}. If they fail with 404, set the PORT or WORKFLOW_LOCAL_BASE_URL environment variable to your app's port.`
+      `[workflow] This process listens on ports ${seen}, and none answered the workflow health check (${probeOptions.endpoint ?? PROBE_ENDPOINT}) with 200, so workflow requests go to port ${ports[0]}. If they fail with 404, set the PORT or WORKFLOW_LOCAL_BASE_URL environment variable to your app's port.`
     );
   } else {
     debugLog(
-      '[detectWorkflowPort] Probing failed, falling back to first port:',
-      ports[0]
+      '[detectWorkflowPort] No port answered the health check, falling back to the first:',
+      probeResults
     );
   }
   return { port: ports[0], confirmed: false };

@@ -421,7 +421,10 @@ describe('detectWorkflowPort', () => {
 
   afterEach(async () => {
     await Promise.all(
-      servers.map((server) => new Promise((resolve) => server.close(resolve)))
+      servers.map((server) => {
+        server.closeAllConnections();
+        return new Promise((resolve) => server.close(resolve));
+      })
     );
     servers = [];
     resetWorkflowPortWarningForTesting();
@@ -509,14 +512,31 @@ describe('detectWorkflowPort', () => {
     });
     expect(fallbackWarnings(warn)).toHaveLength(1);
     const message = String(fallbackWarnings(warn)[0][0]);
-    expect(message).toContain(String(first));
-    expect(message).toContain(String(second));
+    expect(message).toContain(`${first} (HTTP 404)`);
+    expect(message).toContain(`${second} (HTTP 404)`);
     expect(message).toContain('PORT');
     expect(message).toContain('WORKFLOW_LOCAL_BASE_URL');
 
     // Once per process: the queue resolves the port on every delivery.
     expect(await getWorkflowPort()).toBe(first);
     expect(fallbackWarnings(warn)).toHaveLength(1);
+  });
+
+  it('does not warn when a port did not answer in time, as an app compiling its route on the first request', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const first = await listen(false);
+    const compiling = http.createServer(() => {
+      // Answers after the probe's timeout, like a dev server compiling the
+      // flow route on its first request.
+    });
+    servers.push(compiling);
+    await new Promise<void>((resolve) => compiling.listen(0, resolve));
+
+    expect(await detectWorkflowPort({ timeout: 100 })).toEqual({
+      port: first,
+      confirmed: false,
+    });
+    expect(fallbackWarnings(warn)).toHaveLength(0);
   });
 });
 
