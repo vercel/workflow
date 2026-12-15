@@ -35,6 +35,12 @@ Concurrency locks ([[packages/core/src/lock.ts#experimental_lock]]) admit at mos
 
 Design notes live as markdown next to the code they describe, not in the docs site, which never links to source files: [[packages/core/src/runtime/spec9/README.md|`packages/core/src/runtime/spec9/README.md`]] (the spec 9 reference), `packages/core/src/runtime/spec8/*.md` (turbo mode, lazy inline step start, inline step message ownership, batched event writes), `packages/core/src/runtime/*.md` (eager processing, resilient start, durable and resilient hook resume) and [[packages/core/src/attributes-mvp.md|`packages/core/src/attributes-mvp.md`]]. Read the relevant note before changing that behaviour, and update it in the same change.
 
+## QuickJS replay divergence
+
+[[packages/core/src/runtime/quickjs-runtime.ts#checkReplayClaim]] validates event identity before pending operations are released. [[packages/core/src/runtime/quickjs-runtime.ts#endTerminalInertBatch]] checks unresolved claims after the VM drains a complete batch. Only the current batch can retain unmatched events.
+
+[[packages/core/src/runtime/spec9/delivery.ts#runDelivery]] retries a diverged replay in the same delivery from a full load, bypassing snapshots. [[packages/core/src/runtime/spec8/delivery.ts#runDelivery]] queues a recovery instead. Both bound retries and report the divergent event ids on exhaustion.
+
 ## Key workflow concepts
 
 **These are only relevant when writing code using the Workflow SDK**

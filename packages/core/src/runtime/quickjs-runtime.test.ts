@@ -1675,6 +1675,188 @@ describe('global surface parity', () => {
   });
 });
 
+describe('QuickJS replay claims', () => {
+  const workflowId = 'workflow//test//workflow';
+  const workflowCode = `
+    var step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//test//add");
+    globalThis.__private_workflows.set("${workflowId}", async function workflow() {
+      return await step(1);
+    });
+  `;
+
+  it.each([
+    'initial',
+    'continuation',
+  ])('rejects the wrong step before delivering its result (%s)', async (mode) => {
+    const run = makeRun();
+    const initial = {
+      workflowCode,
+      workflowId,
+      workflowRun: run,
+      events: [runCreatedEvent(run)],
+    };
+    const session = await startQuickJSWorkflow(initial);
+    try {
+      const correlationId =
+        session.result.suspended!.pendingOperations[0].correlationId;
+      const events = [
+        {
+          eventType: 'step_created',
+          eventId: 'wrong',
+          eventData: { stepName: 'step//test//other' },
+        },
+        {
+          eventType: 'step_completed',
+          eventId: 'outcome',
+          eventData: { result: 999 },
+        },
+      ].map((event) => ({
+        ...event,
+        runId: run.runId,
+        correlationId,
+        createdAt: new Date(),
+      }));
+      const replay =
+        mode === 'initial'
+          ? runQuickJSWorkflow({
+              ...initial,
+              events: [...initial.events, ...events] as never,
+            })
+          : session.continueWithEvents(events as never);
+      await expect(replay).rejects.toMatchObject({
+        name: 'ReplayDivergenceError',
+        eventId: 'wrong',
+      });
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('validates a wait completion against the recorded creation across turns', async () => {
+    const run = makeRun();
+    const session = await startQuickJSWorkflow({
+      workflowCode: `globalThis.__private_workflows.set("${workflowId}", async function workflow() {
+        await globalThis[Symbol.for("WORKFLOW_SLEEP")]("1s");
+      });`,
+      workflowId,
+      workflowRun: run,
+      events: [runCreatedEvent(run)],
+      requireEventClaims: true,
+    });
+    const correlationId =
+      session.result.suspended!.pendingOperations[0].correlationId;
+    const createdAt = new Date('2025-01-01T00:00:01Z');
+    const resumeAt = new Date(+createdAt + 5000);
+    const common = { correlationId, createdAt, runId: run.runId };
+    try {
+      const pending = await session.continueWithEvents([
+        {
+          ...common,
+          eventType: 'wait_created',
+          eventId: 'created',
+          eventData: { resumeAt },
+        },
+      ]);
+      expect(pending.suspended?.pendingOperations[0]).toMatchObject({
+        resumeAt: resumeAt.toISOString(),
+      });
+      await expect(
+        session.continueWithEvents([
+          {
+            ...common,
+            eventType: 'wait_completed',
+            eventId: 'wrong-time',
+            eventData: { resumeAt: createdAt },
+          },
+        ])
+      ).rejects.toMatchObject({
+        name: 'ReplayDivergenceError',
+        eventId: 'wrong-time',
+      });
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('rejects a wait completion targeting a step resolver', async () => {
+    const run = makeRun();
+    const session = await startQuickJSWorkflow({
+      workflowCode,
+      workflowId,
+      workflowRun: run,
+      events: [runCreatedEvent(run)],
+    });
+    try {
+      const correlationId =
+        session.result.suspended!.pendingOperations[0].correlationId;
+      await expect(
+        session.continueWithEvents([
+          {
+            eventType: 'wait_completed',
+            eventId: 'wrong-family',
+            runId: run.runId,
+            correlationId,
+            createdAt: new Date(),
+          },
+        ])
+      ).rejects.toMatchObject({
+        name: 'ReplayDivergenceError',
+        eventId: 'wrong-family',
+      });
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('rejects a tracked event without a correlation id', async () => {
+    const run = makeRun();
+    await expect(
+      runQuickJSWorkflow({
+        workflowCode,
+        workflowId,
+        workflowRun: run,
+        events: [
+          runCreatedEvent(run),
+          {
+            eventId: 'missing',
+            eventType: 'step_started',
+            runId: run.runId,
+            createdAt: new Date(),
+            eventData: { attempt: 1 },
+          },
+        ] as never,
+      })
+    ).rejects.toMatchObject({
+      name: 'ReplayDivergenceError',
+      eventId: 'missing',
+    });
+  });
+
+  it('does not let an orphan mask an already thrown workflow error', async () => {
+    const run = makeRun();
+    const result = await runQuickJSWorkflow({
+      workflowCode: workflowCode.replace(
+        'return await step(1);',
+        'throw new Error("user failure");'
+      ),
+      workflowId,
+      workflowRun: run,
+      events: [
+        runCreatedEvent(run),
+        {
+          eventId: 'orphan',
+          eventType: 'step_created',
+          correlationId: 'step_missing',
+          runId: run.runId,
+          createdAt: new Date(),
+          eventData: { stepName: 'step//test//add' },
+        },
+      ] as never,
+    });
+    expect(result.failed?.message).toBe('user failure');
+  });
+});
+
 describe('VM snapshot/restore', () => {
   const twoStepCode = `
     var add = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//test//add");
