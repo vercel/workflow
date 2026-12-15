@@ -1,4 +1,5 @@
-import { assert, describe, expect, it } from 'vitest';
+import { QuickJS } from 'quickjs-wasi';
+import { assert, describe, expect, it, vi } from 'vitest';
 import { deserialize, serialize } from '../serialization/workflow-vm.js';
 import {
   __clearBaselineSnapshotCacheForTests,
@@ -1906,6 +1907,80 @@ describe('VM snapshot/restore', () => {
       },
     ];
   }
+
+  it('inspects hooks, suspends again and drains to completion without compiling guest source', async () => {
+    const run = makeRun();
+    const session = await suspendFresh(run);
+    const evaluate = vi.spyOn(QuickJS.prototype, 'evalCode');
+    try {
+      expect(session.openHooks()).toEqual([]);
+      const first =
+        session.result.suspended!.pendingOperations[0].correlationId;
+      const next = await session.continueWithEvents(
+        stepEvents(run, first, 17, 'first')
+      );
+      const second = next.suspended!.pendingOperations[0].correlationId;
+      const final = await session.continueWithEvents(
+        stepEvents(run, second, 25, 'second')
+      );
+      expect(unwrapResult(final.completed!.result)).toBe(25);
+      expect(evaluate).not.toHaveBeenCalled();
+    } finally {
+      evaluate.mockRestore();
+      session.dispose();
+    }
+  });
+
+  it.each([
+    'claim',
+    'projectPending',
+  ])('upgrades a snapshot missing the %s helper', async (missing) => {
+    const run = makeRun();
+    const session = await suspendFresh(run);
+    const cid = session.result.suspended!.pendingOperations[0].correlationId;
+    const snapshot = QuickJS.prototype.snapshot;
+    const capture = vi
+      .spyOn(QuickJS.prototype, 'snapshot')
+      .mockImplementationOnce(function (this: QuickJS) {
+        // Simulate an older guest table, preserving the other helper set.
+        this.evalCode(`delete globalThis.__replayHelpers.sourceHash;
+        delete globalThis.__replayHelpers.${missing};`).dispose();
+        return snapshot.call(this);
+      });
+    let saved: ReturnType<typeof session.snapshot>;
+    try {
+      saved = session.snapshot();
+    } finally {
+      capture.mockRestore();
+      session.dispose();
+    }
+    const { data, ...metadata } = saved;
+    const restored = await startQuickJSWorkflow({
+      workflowCode: twoStepCode,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: run,
+      events: stepEvents(run, cid, 17, 'first'),
+      requireEventClaims: true,
+      existingSnapshot: {
+        data,
+        metadata: {
+          ...metadata,
+          eventsCursor: 'cursor_1',
+          createdAt: new Date(),
+        },
+      },
+    });
+    try {
+      const second =
+        restored.result.suspended!.pendingOperations[0].correlationId;
+      const final = await restored.continueWithEvents(
+        stepEvents(run, second, 25, 'second')
+      );
+      expect(unwrapResult(final.completed!.result)).toBe(25);
+    } finally {
+      restored.dispose();
+    }
+  });
 
   it('restores a snapshot and resumes at the suspension point', async () => {
     const { startQuickJSWorkflow } = await import('./quickjs-runtime.js');
