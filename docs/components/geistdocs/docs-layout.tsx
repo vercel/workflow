@@ -1,6 +1,6 @@
-import { IconWorkflow } from '@vercel/geistdocs/assets/icons/icon-workflow';
 import { GeistdocsDocsLayout as PackageDocsLayout } from '@vercel/geistdocs/layout';
 import { GeistdocsVersionSelect } from '@vercel/geistdocs/versions';
+import { FlaskConical } from 'lucide-react';
 import type { ComponentProps, ReactNode } from 'react';
 import {
   CANARY_ROUTE_PREFIX,
@@ -135,13 +135,25 @@ const addSidebarBadgesToTree = (tree: DocsTree): DocsTree => ({
   children: addSidebarBadges(withFallbackFolderIndex(tree.children)),
 });
 
+/**
+ * Canary's switcher icon. The version select draws every icon in a 36px
+ * bordered tile it colors itself (blue when selected, gray otherwise); this
+ * covers that tile so Canary is purple in both states and reads as distinct
+ * from the released versions.
+ */
+const CanaryIcon = () => (
+  <span className="-m-px flex size-9 shrink-0 items-center justify-center rounded-md border border-purple-500 bg-purple-100 text-purple-900">
+    <FlaskConical aria-hidden className="size-5" />
+  </span>
+);
+
 type VersionsConfig = NonNullable<typeof config.versions>;
 
 /**
  * The configured versions (latest, maintenance), following the nextjs.org
- * switcher: one entry per major, with the latest naming the exact release it
- * describes, plus Canary for the unreleased docs when `/docs` is pinned to a
- * release. Minors and patches get no entry of their own.
+ * switcher: Canary first (the newest docs) when this build has it, then one
+ * entry per major, with the latest naming the exact release it describes.
+ * Minors and patches get no entry of their own.
  */
 const withReleaseVersions = (
   versions: VersionsConfig,
@@ -154,16 +166,16 @@ const withReleaseVersions = (
   return {
     ...versions,
     items: [
-      docsReleaseVersion
-        ? { ...latest, description: `Workflow ${docsReleaseVersion}` }
-        : latest,
       {
         id: CANARY_VERSION_ID,
         label: 'Canary',
         description: 'Unreleased docs',
         routePrefix: CANARY_ROUTE_PREFIX,
-        icon: <IconWorkflow size={20} />,
+        icon: <CanaryIcon />,
       },
+      docsReleaseVersion
+        ? { ...latest, description: `Workflow ${docsReleaseVersion}` }
+        : latest,
       ...rest,
     ],
   };
