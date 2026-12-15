@@ -316,7 +316,7 @@ export function SupportChat() {
 
 1. **One workflow represents one conversation**: The workflow loops on a hook, keeping `allMessages`, tool history, and state alive across turns.
 2. **`runTurn` is the durability boundary**: Each turn is one step. The model request and all tool calls inside it run as plain inline functions within that step. If anything throws mid-turn, the whole `runTurn` retries. Individual tool calls are not separately durable. See [Pitfalls](#tools-are-not-individually-durable).
-3. **The hook is keyed by the chat ID and created once**: The route starts the run with `start(..., { hook: { token } })`, so the hook exists from the moment the run is admitted and the client only needs the chat ID. In the workflow, `turnHook.create({ token })` with the same token binds to that start Hook. Call it outside the loop: calling it twice with the same token throws `HookConflictError`. A retried first request also gets `HookConflictError` from `start()` and streams the existing run instead of starting a second one.
+3. **The hook is keyed by the chat ID and created once**: The route starts the run with `start(..., { hook: { token } })`, so the hook exists from the moment the run is admitted and the client only needs the chat ID. In the workflow, `turnHook.create({ token })` with the same token binds to that start Hook. Call it outside the loop: calling it twice with the same token throws `HookConflictError`. When a first request is retried, `start()` throws `HookConflictError` too, and the route streams the existing run instead of starting a second one.
 4. **`preventClose: true` keeps the writable open**: Set this option on `pipeTo` so the next turn can write to the durable writable.
 5. **`sliceUntilFinish` closes each HTTP response**: The API reads chunks until `type === "finish"`, then closes the HTTP response. The source reader is released, not canceled, so the workflow stream keeps flowing.
 6. **`startIndex: tailIndex + 1` returns only new chunks**: Each follow-up response avoids replaying previous turns.
@@ -367,11 +367,11 @@ In `sliceUntilFinish`, use `reader.releaseLock()` in the `finally` block rather 
 
 ### Handle ended sessions
 
-The token is released when the session's run ends, for example after `/done`. A later message in the same chat then gets `HookNotFoundError` from `getHookByToken()` or `resume()`, and the route falls through to the first-turn code path, which starts a new run with the full message history.
+The token is released when the session's run ends, for example after `/done`. Later messages in the same chat then get `HookNotFoundError` from `getHookByToken()` or `resume()`, and the route falls through to the first-turn code path, which starts a new run with the full message history.
 
 ### Use the run ID when start Hooks aren't available
 
-`start({ hook })` needs a World that supports atomic start Hooks, and it isn't supported for [dynamic workflows](/docs/advanced/dynamic-workflows). Otherwise, create the hook in the workflow with `getWorkflowMetadata().workflowRunId` as its token, return the run ID in `x-workflow-run-id`, and have the client send it back with each follow-up. A follow-up can then only be sent once the first response has arrived, and a retried first request starts a second run unless you guard it with your own key. See [Idempotency](/docs/foundations/idempotency).
+`start({ hook })` needs a World that supports atomic start Hooks, and it isn't supported for [dynamic workflows](/docs/advanced/dynamic-workflows). Otherwise, create the hook in the workflow with `getWorkflowMetadata().workflowRunId` as its token, return the run ID in `x-workflow-run-id`, and have the client send it back with each follow-up. Follow-ups can then only be sent once the first response has arrived, and retrying the first request starts a second run unless you guard it with your own key. See [Idempotency](/docs/foundations/idempotency).
 
 ## streamText vs WorkflowAgent
 

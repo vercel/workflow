@@ -22,7 +22,7 @@ This is an advanced guide. It dives into workflow internals and is not required 
 Workflow functions run inside a sandboxed VM where every value that crosses a function boundary must be serializable. There are two ways to get a non-serializable object across that boundary, depending on whether you own the class:
 
 - **You own the class**: implement the [`WORKFLOW_SERIALIZE` / `WORKFLOW_DESERIALIZE` protocol](/docs/foundations/serialization#custom-class-serialization). The instance becomes a first-class serializable value: you can pass it as a workflow input, return it from a step, and call `"use step"` instance methods on it directly. This is the right tool when the class is yours to modify.
-- **You don't own the class**: you can't add serialization methods to `new S3Client({...})` from `@aws-sdk/client-s3`. Instead, wrap construction and use in a `"use step"` factory function. That's what this page covers.
+- **You don't own the class**: you can't add serialization methods to `new S3Client({...})` from `@aws-sdk/client-s3`. Instead, wrap construction and use in a `"use step"` factory function.
 
 Some libraries implement the protocol for you. Most AI SDK provider models do, with limits described in [AI SDK provider models](#ai-sdk-provider-models).
 
@@ -48,11 +48,11 @@ export async function brokenUpload(region: string, key: string) {
 
 ## AI SDK provider models
 
-Most first-party AI SDK provider packages, such as `@ai-sdk/openai`, `@ai-sdk/anthropic`, `@ai-sdk/google` and `@ai-sdk/openai-compatible`, implement `WORKFLOW_SERIALIZE` on their model classes. A model such as `openai("gpt-5.6-sol")` can be created in a workflow and passed to `WorkflowAgent` or to a step. Only the model ID and the model's JSON-serializable settings cross the boundary:
+Most first-party AI SDK provider packages, such as `@ai-sdk/openai`, `@ai-sdk/anthropic`, `@ai-sdk/google` and `@ai-sdk/openai-compatible`, implement `WORKFLOW_SERIALIZE` on their model classes. Models such as `openai("gpt-5.6-sol")` can be created in a workflow and passed to `WorkflowAgent` or to a step. Only the model ID and the model's JSON-serializable settings cross the boundary, which has three consequences:
 
-- **Function-valued settings are dropped.** Settings such as a custom `fetch` passed to `createOpenAI({ fetch })` are left out without an error, and the model on the other side uses the global `fetch`.
-- **Models wrapped with `wrapLanguageModel()` can't cross.** A model with middleware, such as logging, caching or guardrails, is a plain object holding functions, with no serializer. Passing it fails with a serialization error.
-- **Providers without a serializer can't cross.** A model from a provider that doesn't implement `WORKFLOW_SERIALIZE`, such as a custom or community provider, fails with a serialization error.
+- Function-valued settings are dropped. Settings such as a custom `fetch` passed to `createOpenAI({ fetch })` are left out without an error, and the model on the other side uses the global `fetch`.
+- Models wrapped with `wrapLanguageModel()` can't cross. Wrapping a model in middleware, such as logging, caching, or guardrails, returns a plain object that holds functions and has no serializer, so passing it fails with a serialization error.
+- Models from providers without a serializer can't cross. Passing a model from a provider that doesn't implement `WORKFLOW_SERIALIZE`, such as a custom or community provider, fails with a serialization error.
 
 In these cases, build the model inside the step with the [step-as-factory pattern](#the-solution-step-as-factory), and call it there with lower-level AI SDK functions such as `generateText()` or `streamText()`. `WorkflowAgent` passes its model to its model-call steps, so it can only use a model that crosses the boundary.
 
@@ -90,7 +90,7 @@ export async function summarize(prompt: string) {
 
 The same structure works with provider packages such as `@ai-sdk/anthropic` and `@ai-sdk/google`: capture serializable configuration in the outer function and keep the provider object inside the step. For durable agent loops, continue to use `WorkflowAgent` with a model that serializes; the factory pattern is for lower-level AI SDK calls and other third-party dependencies.
 
-A model that needs a custom `fetch` or middleware is built the same way. Everything that can't cross the boundary is created inside the step:
+Models that need a custom `fetch` or middleware are built the same way, with everything that can't cross the boundary created inside the step:
 
 ```typescript lineNumbers
 import { createOpenAI } from "@ai-sdk/openai";

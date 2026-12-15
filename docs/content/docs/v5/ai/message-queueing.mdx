@@ -135,11 +135,11 @@ export async function chat(chatId: string, initialMessages: ModelMessage[]) {
 }
 ```
 
-Messages sent via `chatMessageHook.resume()` accumulate until either `prepareStep` or the between-turn branch drains the FIFO. Send `/done` to stop the consumer and let the workflow return. `closeStream()` then ends the durable stream, since a run's streams aren't closed for you when it returns.
+Messages sent via `chatMessageHook.resume()` accumulate until either `prepareStep` or the between-turn branch drains the FIFO. Send `/done` to stop the consumer and let the workflow return. `closeStream()` then ends the durable stream, because the runtime doesn't close a run's streams when the run returns.
 
 ## Sending messages before the run ID is known
 
-Follow-up messages often arrive while the first turn is starting: a quick second message, or a correction typed as soon as the response begins. If the Hook were keyed by the run ID, the client couldn't send them until it received that ID in the response to its first request.
+Follow-up messages often arrive while the first turn is starting, such as a second message sent right after the first, or a correction typed as soon as the response begins. If the Hook were keyed by the run ID, the client couldn't send them until it received that ID in the response to its first request.
 
 Instead, start the run with a [start Hook](/docs/api-reference/workflow-api/start#prevent-duplicate-starts) keyed by an ID the client already has, such as the chat ID. `start()` creates the run and its start Hook together, and `resume()` works from that moment on, even before the workflow starts executing. Payloads that arrive before the workflow opens the Hook are kept and delivered in order. In the workflow, `chatMessageHook.create()` with the same token binds to the start Hook instead of creating a new one.
 

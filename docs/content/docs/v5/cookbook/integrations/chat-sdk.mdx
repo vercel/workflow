@@ -253,7 +253,7 @@ export async function POST(
 
 1. **The thread ID is the session key**: The hook token is derived from the thread ID, so handlers find the session without storing a run ID anywhere.
 2. **Messages call `resumeHook()` first**: The handler serializes the message and resumes the thread's hook. The workflow continues on the next `await hook` iteration.
-3. **No running session starts one**: When `resumeHook()` throws `HookNotFoundError`, the handler serializes `thread` and `message` with `toJSON()` and calls `start(durableChatSession, [payload], { hook: { token } })`. The run and its hook are created together, so a message that arrives right after is delivered even before the workflow starts executing.
+3. **Without a running session, the handler starts one**: When `resumeHook()` throws `HookNotFoundError`, the handler serializes `thread` and `message` with `toJSON()` and calls `start(durableChatSession, [payload], { hook: { token } })`. The run and its hook are created together, so a message that arrives right after is delivered even before the workflow starts executing.
 4. **The workflow posts through steps**: All Chat SDK side effects (`thread.post`, `thread.subscribe`, and `thread.setState`) happen inside `"use step"` helpers that dynamically import the bot. This keeps adapter packages outside the workflow sandbox.
 5. **The session ends in two ways**: The workflow returns normally when the user sends `done` or an approval is granted, or the workflow throws. Either way, the run ends and releases the thread's token. The next inbound message gets `HookNotFoundError` and starts a new session.
 

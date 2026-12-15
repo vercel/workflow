@@ -163,7 +163,7 @@ export async function chatSession(
 }
 ```
 
-Create the Hook once, outside the loop. Recreating the same token on every turn causes a Hook conflict. Because the run is started with this token as its start Hook (below), `create()` binds to that Hook instead of registering a new one. Intermediate turns use `preventClose: true` with `sendFinish: false`, so a turn doesn't end the durable stream. After the loop, `closeStream()` closes it, and `createModelCallToUIChunkTransform()` emits the final UI `finish` when the stream ends. A run's streams aren't closed for you when the run returns; see [End of stream](/docs/foundations/streaming#end-of-stream).
+Create the Hook once, outside the loop. Recreating the same token on every turn causes a Hook conflict. Because the run is started with this token as its start Hook (below), `create()` binds to that Hook instead of registering a new one. Intermediate turns use `preventClose: true` with `sendFinish: false`, so a turn doesn't end the durable stream. After the loop, `closeStream()` closes it, and `createModelCallToUIChunkTransform()` emits the final UI `finish` when the stream ends. The runtime doesn't close a run's streams when the run returns; see [End of stream](/docs/foundations/streaming#end-of-stream).
 
 ### Start and resume the session
 
@@ -209,12 +209,12 @@ export async function POST(
 }
 ```
 
-The client can send a follow-up as soon as the first request has started the run, without waiting for the run ID to come back. `start()` creates the run and its start Hook in one step, so `resume()` works right away, even before the workflow starts executing. Payloads that arrive before the workflow opens the Hook are kept and delivered in order. With a Hook keyed by the run ID, the client would have to hold quick follow-ups until the first response arrives.
+The client can send a follow-up as soon as the first request has started the run, without waiting for the run ID to come back. `start()` creates the run and its start Hook in one step, so `resume()` works right away, even before the workflow starts executing. Payloads that arrive before the workflow opens the Hook are kept and delivered in order. With a Hook keyed by the run ID, the client would have to hold every follow-up until the first response arrives.
 
 Keying the session by the chat ID has two more effects:
 
 - **Duplicate starts are refused.** Exactly one run owns the token, so a retried first request throws [`HookConflictError`](/docs/api-reference/workflow-errors/hook-conflict-error) naming the existing run instead of starting a second session.
-- **An ended session frees the chat ID.** The token is released when the run ends, so `resume()` throws `HookNotFoundError` and the next `start()` with the chat ID begins a new session. A follow-up that reaches the server before the first request has started the run gets the same error. To start or resume in one route, see [Start or route to the owner](/docs/foundations/idempotency#start-or-route-to-the-owner).
+- **An ended session frees the chat ID.** The token is released when the run ends, so `resume()` throws `HookNotFoundError` and the next `start()` with the chat ID begins a new session. Follow-ups that reach the server before the first request has started the run get the same error. To start or resume in one route, see [Start or route to the owner](/docs/foundations/idempotency#start-or-route-to-the-owner).
 
 Authorize the caller for the chat before starting or resuming its session.
 
