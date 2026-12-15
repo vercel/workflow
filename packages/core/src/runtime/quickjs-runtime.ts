@@ -85,6 +85,7 @@ import {
   getReplayTimeoutMs,
   isQuickJSBaselineSnapshotEnabled,
 } from './constants.js';
+import { QuickJSAssetError } from './quickjs-asset-error.js';
 import {
   quickjsExtensions,
   quickjsWasiVersion,
@@ -2111,6 +2112,34 @@ const quickjsAssets = globalSingleton(
   })
 );
 
+/** Test-only: simulate a cold worker on the next delivery. */
+export function __clearCompiledQuickJSAssetsForTests(): void {
+  quickjsAssets.promise = undefined;
+}
+
+async function loadEngineFiles(loadAsset?: WorkflowAssetLoader) {
+  if (!loadAsset) return readQuickJSAssets();
+  try {
+    return await readQuickJSAssets(loadAsset);
+  } catch (routeError) {
+    // Self-hosted deployments may still have the runtime's own dependency.
+    // Verify the entire set against the same digests, never mix sources.
+    try {
+      const files = await readQuickJSAssets();
+      runtimeLogger.warn(
+        'QuickJS route assets unavailable; using verified files from installed quickjs-wasi',
+        { routeError }
+      );
+      return files;
+    } catch (installedError) {
+      throw new AggregateError(
+        [routeError, installedError],
+        `Could not load QuickJS from the flow route (${String(routeError)}) or installed quickjs-wasi (${String(installedError)})`
+      );
+    }
+  }
+}
+
 function getCompiledAssets(loadAsset?: WorkflowAssetLoader) {
   if (!quickjsAssets.promise) {
     const precompiled = getPrecompiledQuickJSModules();
@@ -2132,7 +2161,7 @@ function getCompiledAssets(loadAsset?: WorkflowAssetLoader) {
       return quickjsAssets.promise;
     }
     quickjsAssets.promise = (async () => {
-      const binaries = await readQuickJSAssets(loadAsset);
+      const binaries = await loadEngineFiles(loadAsset);
       const [wasm, ...extensionModules] = await Promise.all([
         WebAssemblyGlobal.compile(binaries['quickjs.wasm']),
         ...quickjsExtensions.map((ext) =>
@@ -2146,11 +2175,11 @@ function getCompiledAssets(loadAsset?: WorkflowAssetLoader) {
           wasm: extensionModules[i] as ExtensionDescriptor['wasm'],
         })),
       };
-    })();
-    // On failure, clear the cache so a later invocation can retry rather
-    // than being stuck with a rejected promise forever.
-    quickjsAssets.promise.catch(() => {
+    })().catch((error) => {
+      // Only host-side file loading and compilation are retryable here.
+      // A VM failure while evaluating a workflow still belongs to the run.
       quickjsAssets.promise = undefined;
+      throw new QuickJSAssetError(error);
     });
   }
   return quickjsAssets.promise;

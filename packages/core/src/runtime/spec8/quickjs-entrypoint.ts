@@ -57,6 +57,7 @@ import {
   stepDispatchIdempotencyKey,
 } from '../helpers.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import { QuickJSAssetError } from '../quickjs-asset-error.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
   type EventCreator,
@@ -806,7 +807,7 @@ export async function runWorkflowWithQuickJS(params: {
     });
     vmRestoreAndReplayMs = tick() - vmRestoreStart;
   } catch (err) {
-    if (!existingSnapshot) throw err;
+    if (!existingSnapshot || QuickJSAssetError.is(err)) throw err;
     // Snapshot restore failed (corrupt bytes, incompatible quickjs-wasi
     // build across a redeploy without version-skew protection, ...).
     // Fall back to a fresh boot + full event replay — always correct,

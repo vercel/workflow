@@ -4,8 +4,10 @@ Core runtime package for [Workflow SDK](https://workflow-sdk.dev).
 
 The first QuickJS run reads the engine and its four extensions through the
 flow route's asset loader, verifies their SHA-256 digests, and compiles them
-once per process. Without a loader, local runs use the installed `quickjs-wasi`
-package. Hosts that supply precompiled modules bypass the file reads.
+once per process. If the route files are missing or stale, the runtime tries
+the installed `quickjs-wasi` package with the same digest checks. If neither
+source works, the queue retries the delivery up to its delivery limit. Hosts
+that supply precompiled modules bypass the file reads.
 
 Pass the Hook returned by `getHookByToken()` to `resumeHook()` to reuse its
 immutable resume context without another token lookup. JSON, object spreads,
