@@ -40,6 +40,7 @@ import { setWorld } from '../world.js';
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
 const TOKEN = 'stray-start-token';
+const MAX_RETRIES = 3;
 
 registerStepFunction('ss_first', async (input: { id: string }) => ({
   ...input,
@@ -140,7 +141,7 @@ const label = (event: Event) => {
 beforeEach(() => {
   // The test resumes the hook only after the first delivery returns.
   vi.stubEnv('WORKFLOW_ORCHESTRATOR_HOOK_LINGER_MS', '0');
-  vi.stubEnv('WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES', '3');
+  vi.stubEnv('WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES', String(MAX_RETRIES));
 });
 
 afterEach(() => {
@@ -257,9 +258,10 @@ describe.each([
       expect(dataOf(failed?.event)?.errorCode).toBe(
         RUN_ERROR_CODES.CORRUPTED_EVENT_LOG
       );
-      expect(failed?.params?.replayDivergenceCount).toBe(4);
+      // The initial replay plus every recovery replay.
+      expect(failed?.params?.replayDivergenceCount).toBe(MAX_RETRIES + 1);
       expect(failed?.params?.replayDivergenceEventIds).toEqual(
-        Array(4).fill(strayEvent.eventId)
+        Array(MAX_RETRIES + 1).fill(strayEvent.eventId)
       );
     }
   );
