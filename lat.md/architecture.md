@@ -82,6 +82,10 @@ Design notes live as markdown next to the code they describe, not in the docs si
 
 For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#LocalBuilder]] embeds QuickJS assets as base64 in the flow route and decodes them on demand to keep them out of the static manifest.
 
+## QuickJS preload reuse
+
+The spec 8 QuickJS engine uses [[packages/core/src/runtime/quickjs-delivery-shared.ts#sliceSnapshotDelta]] on complete setup logs with a cursor. It lists from the snapshot instead when the preload cannot prove the boundary.
+
 ## QuickJS snapshot dictionaries
 
 [[packages/core/src/runtime/quickjs-runtime.ts#prepareBaselineSnapshot]] and [[packages/core/src/runtime/quickjs-runtime.ts#makeLiveSession]] capture serialized bytes directly. [[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromBytes]] shares them with the read-only heap view. Each restored VM owns its writable memory.
