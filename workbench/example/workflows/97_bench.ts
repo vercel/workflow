@@ -17,7 +17,32 @@
 // Streaming delivery performance is measured in durabench. The streaming
 // steps here exercise the runtime's TTFS paths, not write-to-read latency.
 
-import { createHook, getWritable } from 'workflow';
+import { createHook, getWritable, sleep } from 'workflow';
+
+async function sampleProcess() {
+  'use step';
+  const at = Date.now();
+  const { user, system } = process.cpuUsage();
+  return {
+    at,
+    pid: process.pid,
+    uptime: process.uptime(),
+    cpuUs: user + system,
+    rss: process.memoryUsage.rss(),
+  };
+}
+
+/** A long prefix followed by a durable timer, with same-process diagnostics. */
+export async function benchResumeWorkflow(count: number) {
+  'use workflow';
+  const first = await sampleProcess();
+  for (let i = 0; i < count; i++) await timedNoopStep(i);
+  const before = await sampleProcess();
+  const due = Date.now() + 15_000;
+  await sleep(new Date(due));
+  const after = await sampleProcess();
+  return { first, before, due, after };
+}
 
 export interface BenchStepTiming {
   /** Date.now() at step body entry */

@@ -28,6 +28,11 @@ const MAX_HISTORY_ENTRIES = 10;
 const MAX_COMMENT_CHARS = 60_000;
 
 const METRIC_LABELS = {
+  resume: {
+    name: 'Timer resume',
+    description:
+      'sleep deadline to the first step after the wait, including timer and queue delay',
+  },
   ttfs: {
     name: 'TTFS',
     description:
@@ -53,7 +58,14 @@ const METRIC_LABELS = {
       'workflow overhead (whole-run time outside step bodies, in-deployment anchored)',
   },
 };
-const METRIC_ORDER = ['ttfs', 'fanout-ttfs', 'fanout-ttls', 'stso', 'wo'];
+const METRIC_ORDER = [
+  'ttfs',
+  'fanout-ttfs',
+  'fanout-ttls',
+  'stso',
+  'wo',
+  'resume',
+];
 
 // Old artifacts and sticky history can still contain retired stream metrics.
 // Keep the runtime measurements without carrying their old report machinery.
@@ -160,7 +172,7 @@ export function extractHistory(body) {
 function stripRawSamples(entries) {
   return entries.map((entry) => ({
     ...entry,
-    results: (entry.results ?? []).map((result) => ({
+    results: (entry.results ?? []).map(({ diagnostics, ...result }) => ({
       ...result,
       metrics: (result.metrics ?? []).map(
         ({ raw, baselineRaw, ...row }) => row
@@ -243,7 +255,7 @@ export function annotateWithBaseline(results, baseline) {
   if (!baseline || baseline.length === 0) return results;
   const methodology = (result) => result.methodologyVersion ?? 'legacy';
   const keyFor = (result, row) =>
-    `${methodology(result)}/${result.backend}/${result.app}/${row.metric}/${row.scenario}`;
+    `${methodology(result)}/${result.backend}/${result.app}/${result.engine ?? 'node'}/${row.metric}/${row.scenario}`;
   const baselineRows = new Map();
   for (const result of baseline) {
     for (const row of result.metrics ?? []) {
@@ -590,10 +602,14 @@ function renderEntry(entry, { heading }) {
   if (heading) lines.push(heading);
   lines.push(meta, '');
   for (const result of entry.results) {
+    const engine = result.engine ? ` · engine: \`${result.engine}\`` : '';
     if (entry.results.length > 1 || heading) {
-      lines.push(`**\`${result.backend}\` / \`${result.app}\`**`, '');
+      lines.push(`**\`${result.backend}\` / \`${result.app}\`${engine}**`, '');
     } else {
-      lines.push(`Backend: \`${result.backend}\` · app: \`${result.app}\``, '');
+      lines.push(
+        `Backend: \`${result.backend}\` · app: \`${result.app}\`${engine}`,
+        ''
+      );
     }
     const resultTable = renderResultTable(result);
     if (resultTable) lines.push(resultTable, '');
