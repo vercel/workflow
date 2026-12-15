@@ -127,6 +127,9 @@ describe('createLock', () => {
     ['k', { concurrency: true }, /at least 1, got a boolean$/],
     ['k', { concurrency: {} }, /at least 1, got an object$/],
     ['x\ud800y', undefined, /well-formed UTF-16/],
+    // The `$` namespace is reserved for Workflow SDK libraries.
+    ['$sdk.internal', undefined, /reserved prefix "\$"/],
+    ['$sdk.internal', { allowReservedKey: false }, /reserved prefix "\$"/],
     [
       'k',
       { concurrency: 2, priority: 5 },
@@ -168,6 +171,55 @@ describe('createLock', () => {
       expect((error as Error).message).not.toContain(secret);
       expect((error as Error).stack).not.toContain(secret);
     }
+  });
+
+  it('refuses a reserved key before drawing an id or writing anything', async () => {
+    const { lock, ctx, errorReceived } = lockFor([]);
+    const error = await lock('$sdk.internal').catch((e: Error) => e);
+    expect(error).toBeInstanceOf(RangeError);
+    expect((error as Error).message).toBe(
+      'experimental_lock(): lock key "$sdk.internal" starts with the reserved prefix "$": that namespace is reserved for Workflow SDK libraries. Set { allowReservedKey: true } only if your caller is one.'
+    );
+    // Nothing queued, so the suspension has no lock_created to write.
+    expect(ctx.invocationsQueue.size).toBe(0);
+    // The next call draws the run's first id, as if the refused one was
+    // never made.
+    void lock('stripe');
+    expect(await errorReceived.promise).toBeInstanceOf(WorkflowSuspension);
+    expect([...ctx.invocationsQueue.keys()]).toEqual([CID]);
+  });
+
+  it('refuses an allowReservedKey that is not a boolean', async () => {
+    const { lock, ctx } = lockFor([]);
+    const error = await lock('$sdk.internal', {
+      allowReservedKey: 'sk_secret',
+    } as never).catch((e: Error) => e);
+    expect(error).toBeInstanceOf(TypeError);
+    expect((error as Error).message).toMatch(
+      /allowReservedKey must be true or false, got a string$/
+    );
+    expect(ctx.invocationsQueue.size).toBe(0);
+  });
+
+  it('queues a reserved key with allowReservedKey, carrying the opt-in', async () => {
+    const { lock, ctx } = lockFor([]);
+    void lock('$sdk.internal', { allowReservedKey: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(ctx.invocationsQueue.get(CID)).toEqual({
+      type: 'lock',
+      correlationId: CID,
+      key: '$sdk.internal',
+      concurrency: 1,
+      leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
+      allowReservedKey: true,
+    });
+    // A key that only contains `$` needs no opt-in, and sends none.
+    const plain = lockFor([]);
+    void plain.lock('a$b');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(plain.ctx.invocationsQueue.get(CID)).not.toHaveProperty(
+      'allowReservedKey'
+    );
   });
 
   it('queues the call with its defaults, and suspends when the log holds nothing', async () => {

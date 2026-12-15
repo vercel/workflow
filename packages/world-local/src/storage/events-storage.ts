@@ -603,6 +603,7 @@ export function createEventsStorage(
       concurrency: number;
       leaseTtlMs: number;
       creatorMessageId?: string;
+      allowReservedKey?: true;
     },
     handoffs: LockHandoff[]
   ): Event {
@@ -612,7 +613,12 @@ export function createEventsStorage(
       leaseTtlMs: eventData.leaseTtlMs,
     };
     try {
-      validateLockCall(call);
+      // The reserved-key opt-in is checked on the request only: it is not
+      // part of the call, so it never reaches the committed event.
+      validateLockCall({
+        ...call,
+        allowReservedKey: eventData.allowReservedKey,
+      });
     } catch (error) {
       throw new WorkflowWorldError((error as Error).message, { status: 400 });
     }
