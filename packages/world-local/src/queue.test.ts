@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { setWorkflowBasePath } from '@workflow/utils';
 import type { WorkflowInvokePayload } from '@workflow/world';
 import {
+  getQueueTopicPrefix,
   MessageId,
   NODE_HTTP_ENV_VAR,
   QUEUE_MIN_STEP_REDELIVERY_SPAN_MS,
@@ -1744,6 +1745,40 @@ describe('per-prefix delivery routes', () => {
       const settled = requests.length;
       await new Promise((resolve) => globalThis.setTimeout(resolve, 50));
       expect(requests).toHaveLength(settled);
+    } finally {
+      consoleError.mockRestore();
+      await localQueue.close();
+    }
+  });
+
+  it('names the URL of a delivery that got a 404, and points at the port rather than at routes for the SDK prefix', async () => {
+    const { requests, origin } = await startServer(new Set());
+    const consoleError = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    const localQueue = createQueue({ baseUrl: origin });
+    try {
+      await localQueue.queue(
+        `${getQueueTopicPrefix('workflow')}myWorkflow` as ValidQueueName,
+        workflowPayload
+      );
+      await vi.waitFor(() => {
+        expect(requests.length).toBeGreaterThan(0);
+        expect(consoleError).toHaveBeenCalledWith(
+          expect.stringContaining('HTTP 404'),
+          expect.anything()
+        );
+      });
+      const [, details] =
+        consoleError.mock.calls.find((args) =>
+          String(args[0]).includes('HTTP 404')
+        ) ?? [];
+      expect(details).toMatchObject({
+        url: `${origin}${requests[0]?.path}`,
+        hint: expect.stringContaining('WORKFLOW_LOCAL_BASE_URL'),
+      });
+      expect(details.hint).toContain('PORT');
+      expect(details.hint).not.toContain('world.registerRoute');
     } finally {
       consoleError.mockRestore();
       await localQueue.close();

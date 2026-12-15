@@ -1,7 +1,13 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
-import { getAllPorts, getPort, getWorkflowPort } from './get-port';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  detectWorkflowPort,
+  getAllPorts,
+  getPort,
+  getWorkflowPort,
+  resetWorkflowPortWarningForTesting,
+} from './get-port';
 import { parseWindowsNetstatPortsForPid } from './get-port-internals';
 
 describe('getPort', () => {
@@ -232,6 +238,7 @@ describe('getWorkflowPort', () => {
       server.close();
     });
     servers = [];
+    resetWorkflowPortWarningForTesting();
   });
 
   it('should return undefined when no ports are listening', async () => {
@@ -406,6 +413,110 @@ describe('getWorkflowPort', () => {
     const workflowAddr = workflowServer.address() as AddressInfo;
 
     expect(port).toBe(workflowAddr.port);
+  });
+});
+
+describe('detectWorkflowPort', () => {
+  let servers: http.Server[] = [];
+
+  afterEach(async () => {
+    await Promise.all(
+      servers.map((server) => new Promise((resolve) => server.close(resolve)))
+    );
+    servers = [];
+    resetWorkflowPortWarningForTesting();
+    vi.restoreAllMocks();
+  });
+
+  /** Listens on a free port; answers the health probe only when `healthy`. */
+  async function listen(healthy: boolean): Promise<number> {
+    const server = http.createServer((req, res) => {
+      res.writeHead(healthy && req.url?.includes('__health') ? 200 : 404);
+      res.end();
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    return (server.address() as AddressInfo).port;
+  }
+
+  const fallbackWarnings = (warn: { mock: { calls: unknown[][] } }) =>
+    warn.mock.calls.filter((args) =>
+      String(args[0]).includes('none answered the workflow health check')
+    );
+
+  it('reports no port when none listens', async () => {
+    expect(await detectWorkflowPort()).toEqual({
+      port: undefined,
+      confirmed: false,
+    });
+  });
+
+  it('returns the only port unconfirmed without probing it by default', async () => {
+    const probed: string[] = [];
+    const server = http.createServer((req, res) => {
+      probed.push(req.url ?? '');
+      res.writeHead(200);
+      res.end();
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const { port } = server.address() as AddressInfo;
+
+    expect(await detectWorkflowPort()).toEqual({ port, confirmed: false });
+    expect(probed).toEqual([]);
+  });
+
+  it('confirms the only port when asked to probe it and it answers', async () => {
+    const port = await listen(true);
+
+    expect(await detectWorkflowPort({ probeSinglePort: true })).toEqual({
+      port,
+      confirmed: true,
+    });
+  });
+
+  it('leaves a probed single port that does not answer unconfirmed, without warning', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const port = await listen(false);
+
+    expect(await detectWorkflowPort({ probeSinglePort: true })).toEqual({
+      port,
+      confirmed: false,
+    });
+    expect(fallbackWarnings(warn)).toHaveLength(0);
+  });
+
+  it('confirms the port that answers among several, without warning', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await listen(false);
+    const workflowPort = await listen(true);
+
+    expect(await detectWorkflowPort()).toEqual({
+      port: workflowPort,
+      confirmed: true,
+    });
+    expect(fallbackWarnings(warn)).toHaveLength(0);
+  });
+
+  it('falls back to the first port unconfirmed and warns once, naming the ports', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const first = await listen(false);
+    const second = await listen(false);
+
+    expect(await detectWorkflowPort()).toEqual({
+      port: first,
+      confirmed: false,
+    });
+    expect(fallbackWarnings(warn)).toHaveLength(1);
+    const message = String(fallbackWarnings(warn)[0][0]);
+    expect(message).toContain(String(first));
+    expect(message).toContain(String(second));
+    expect(message).toContain('PORT');
+    expect(message).toContain('WORKFLOW_LOCAL_BASE_URL');
+
+    // Once per process: the queue resolves the port on every delivery.
+    expect(await getWorkflowPort()).toBe(first);
+    expect(fallbackWarnings(warn)).toHaveLength(1);
   });
 });
 

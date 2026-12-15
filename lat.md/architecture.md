@@ -181,3 +181,13 @@ The run Usage UI is presentational code in `@workflow/web-shared`, so the local 
 [[packages/web-shared/src/components/run-usage.tsx#RunUsageHeaderStats|`RunUsageHeaderStats`]], [[packages/web-shared/src/components/run-usage.tsx#RunUsagePage|`RunUsagePage`]] and [[packages/web-shared/src/components/run-usage.tsx#RunUsagePageSkeleton|`RunUsagePageSkeleton`]] take a `RunUsage` as props, the hrefs to link to, the host's check for its own `USAGE_READ_FAILED` error, and optionally the host's router link and skeleton. They fetch nothing.
 
 `packages/web` keeps the read ([[packages/web/app/lib/client/hooks/use-run-usage.ts#useRunUsage|`useRunUsage`]]), the `/run/:runId/usage` route and the server action, and binds the shared components to its router in [[packages/web/app/components/run-usage.tsx|`run-usage.tsx`]]. No existing shared component renders usage, so a host shows it only where it renders these components.
+
+### Dev server port detection
+
+Off Vercel, when no `PORT` or base URL is set, the runtime finds the app's port among the ports its process listens on, and trusts only one that answers the workflow health check.
+
+[[packages/utils/src/get-port.ts#detectWorkflowPort|`detectWorkflowPort`]] lists the listening ports and probes them with `HEAD` on the flow route's `?__health` endpoint. It returns the port with `confirmed: true` when one answers. With several ports and none answering, it returns the first unconfirmed and warns once per process, naming the ports. [[packages/utils/src/get-port.ts#getWorkflowPort|`getWorkflowPort`]] wraps it and returns the only listening port without a probe. The Local World calls it on every queue delivery, so a wrong answer is replaced on the next delivery.
+
+Core keeps its answer for the process in [[packages/core/src/runtime/get-port-lazy.ts#getPortLazy|`getPortLazy`]], which feeds webhook URLs and `getWorkflowMetadata().url`. It probes even a single port and pins only a confirmed one. An unconfirmed port is reused for [[packages/core/src/runtime/get-port-lazy.ts#UNCONFIRMED_PORT_TTL_MS|`UNCONFIRMED_PORT_TTL_MS`]] and then rediscovered in the background, so no replay waits on `lsof` and the probes after the first.
+
+The Local World's queue names the URL of every failed delivery. The runtime's queue handler never answers 404, so a 404's hint points at the port (`PORT`, `WORKFLOW_LOCAL_BASE_URL`) rather than at the app's routes.

@@ -1,6 +1,7 @@
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -8,11 +9,17 @@ import {
 import Module from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  createWorkflowHealthEndpoint,
+  setWorkflowBasePath,
+} from '@workflow/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getPortLazy,
+  NO_PORT_TTL_MS,
   resetPortCacheForTesting,
   setPortResolverForTesting,
+  UNCONFIRMED_PORT_TTL_MS,
 } from './get-port-lazy.js';
 
 describe('getPortLazy port caching', () => {
@@ -59,7 +66,7 @@ describe('getPortLazy port caching', () => {
     expect(calls).toBe(1);
   });
 
-  it('reuses a "no port" answer for 5s, then retries and pins the first concrete port', async () => {
+  it('reuses a "no port" answer for NO_PORT_TTL_MS, then retries and pins the first concrete port', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     let calls = 0;
     setPortResolverForTesting(async () => {
@@ -70,7 +77,7 @@ describe('getPortLazy port caching', () => {
 
     expect(await getPortLazy()).toBeUndefined();
     // Within the TTL the answer is reused: no second OS query.
-    vi.advanceTimersByTime(4_999);
+    vi.advanceTimersByTime(NO_PORT_TTL_MS - 1);
     expect(await getPortLazy()).toBeUndefined();
     expect(calls).toBe(1);
 
@@ -93,9 +100,76 @@ describe('getPortLazy port caching', () => {
     for (let i = 0; i < 3; i++) {
       expect(await getPortLazy()).toBeUndefined();
       expect(await getPortLazy()).toBeUndefined();
-      vi.advanceTimersByTime(5_000);
+      vi.advanceTimersByTime(NO_PORT_TTL_MS);
     }
     expect(calls).toBe(3);
+  });
+
+  it('pins a port that answered the health probe', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    let calls = 0;
+    setPortResolverForTesting(async () => {
+      calls++;
+      return { port: 4200, confirmed: true };
+    });
+
+    expect(await getPortLazy()).toBe(4200);
+    vi.advanceTimersByTime(UNCONFIRMED_PORT_TTL_MS * 10);
+    expect(await getPortLazy()).toBe(4200);
+    expect(calls).toBe(1);
+  });
+
+  it('does not pin an unconfirmed port: reuses it for its TTL, then rediscovers in the background and pins the confirmed one', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const devtoolsPort = 4300;
+    const appPort = 4301;
+    const answers = [
+      { port: devtoolsPort, confirmed: false },
+      { port: appPort, confirmed: true },
+    ];
+    let calls = 0;
+    let release: () => void = () => {};
+    setPortResolverForTesting(async () => {
+      const answer = answers[calls++];
+      if (calls > 1) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return answer;
+    });
+
+    expect(await getPortLazy()).toBe(devtoolsPort);
+    vi.advanceTimersByTime(UNCONFIRMED_PORT_TTL_MS - 1);
+    expect(await getPortLazy()).toBe(devtoolsPort);
+    expect(calls).toBe(1);
+
+    // Past the TTL the call that starts rediscovery does not wait for it, and
+    // neither do calls while it runs.
+    vi.advanceTimersByTime(1);
+    expect(await getPortLazy()).toBe(devtoolsPort);
+    expect(await getPortLazy()).toBe(devtoolsPort);
+    expect(calls).toBe(2);
+
+    release();
+    await vi.waitFor(async () => expect(await getPortLazy()).toBe(appPort));
+    vi.advanceTimersByTime(UNCONFIRMED_PORT_TTL_MS * 10);
+    expect(await getPortLazy()).toBe(appPort);
+    expect(calls).toBe(2);
+  });
+
+  it('drops an unconfirmed port once rediscovery finds no port', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const answers = [{ port: 4400, confirmed: false }, undefined];
+    let calls = 0;
+    setPortResolverForTesting(async () => answers[calls++]);
+
+    expect(await getPortLazy()).toBe(4400);
+    vi.advanceTimersByTime(UNCONFIRMED_PORT_TTL_MS);
+    // Starts the background rediscovery and answers with the old port.
+    expect(await getPortLazy()).toBe(4400);
+    await vi.waitFor(async () => expect(await getPortLazy()).toBeUndefined());
+    expect(calls).toBe(2);
   });
 
   it('prefers PORT over a cached "no port" answer', async () => {
@@ -127,6 +201,7 @@ describe('getPortLazy resolution', () => {
 
   afterEach(() => {
     resetPortCacheForTesting();
+    setWorkflowBasePath(undefined);
     vi.unstubAllEnvs();
     reinitModulePaths();
     vi.restoreAllMocks();
@@ -138,7 +213,10 @@ describe('getPortLazy resolution', () => {
    * directory, and `@workflow/utils` is only reachable from that store entry,
    * never from the app root.
    */
-  function createStrictLayout(detectedPort: number): string {
+  function createStrictLayout(
+    detectedPort: number,
+    getPortSource = `exports.getPort = async () => ${detectedPort};`
+  ): string {
     const app = join(root, 'app');
     const store = join(root, 'store');
     const workflowPkg = join(store, 'node_modules', 'workflow');
@@ -159,10 +237,7 @@ describe('getPortLazy resolution', () => {
         exports: { './get-port': './get-port.cjs' },
       })
     );
-    writeFileSync(
-      join(utilsPkg, 'get-port.cjs'),
-      `exports.getPort = async () => ${detectedPort};`
-    );
+    writeFileSync(join(utilsPkg, 'get-port.cjs'), getPortSource);
     symlinkSync(
       workflowPkg,
       join(app, 'node_modules', 'workflow'),
@@ -176,6 +251,30 @@ describe('getPortLazy resolution', () => {
     vi.spyOn(process, 'cwd').mockReturnValue(createStrictLayout(detectedPort));
 
     expect(await getPortLazy()).toBe(detectedPort);
+  });
+
+  it('probes with detectWorkflowPort, including a single port, at the app base path', async () => {
+    const detectedPort = 4565;
+    const calls = join(root, 'calls.json');
+    vi.spyOn(process, 'cwd').mockReturnValue(
+      createStrictLayout(
+        detectedPort,
+        `exports.detectWorkflowPort = async (options) => {
+          require('node:fs').writeFileSync(${JSON.stringify(calls)}, JSON.stringify(options));
+          return { port: ${detectedPort}, confirmed: true };
+        };
+        exports.getPort = async () => 1;`
+      )
+    );
+    setWorkflowBasePath('/base');
+
+    expect(await getPortLazy()).toBe(detectedPort);
+    const options = JSON.parse(readFileSync(calls, 'utf8'));
+    expect(options).toEqual({
+      endpoint: createWorkflowHealthEndpoint(),
+      probeSinglePort: true,
+    });
+    expect(options.endpoint.startsWith('/base/')).toBe(true);
   });
 
   it('prefers the PORT environment variable over detection', async () => {

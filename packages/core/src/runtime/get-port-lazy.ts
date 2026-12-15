@@ -1,6 +1,6 @@
 /**
- * Lazy loader for getPort that prevents bundlers (Turbopack, esbuild)
- * from statically tracing @workflow/utils/get-port and its filesystem
+ * Lazy loader for the port detection in `@workflow/utils/get-port` that
+ * prevents bundlers (Turbopack, esbuild) from statically tracing it and its filesystem
  * operations (readdir, readFile, readlink) into the flow route bundle.
  *
  * Uses createRequire with a dynamically constructed specifier so the
@@ -9,50 +9,72 @@
 
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { globalSingleton } from '@workflow/utils';
+import { createWorkflowHealthEndpoint, globalSingleton } from '@workflow/utils';
 import { runtimeLogger } from '../logger.js';
+
+/**
+ * What a port resolver answers: a detection result, or a bare port from an
+ * older `@workflow/utils` copy (or a test), which is taken as confirmed.
+ */
+type PortResolution =
+  | number
+  | undefined
+  | { port: number | undefined; confirmed: boolean };
+
+type PortResolver = () => Promise<PortResolution>;
 
 // The state lives on `globalThis` (see `globalSingleton`) rather than at module
 // scope. The resolved port is a fact about the process, not about one copy of
 // this module, and per-copy caches would each pay the ~60ms `lsof` discovery
 // and could each pin their own answer.
-const portState = globalSingleton('@workflow/core//devServerPort', 1, () => ({
-  getPort: undefined as (() => Promise<number | undefined>) | undefined,
+const portState = globalSingleton('@workflow/core//devServerPort', 2, () => ({
+  getPort: undefined as PortResolver | undefined,
+  // A port that answered the workflow health probe, pinned for the process.
   cachedPort: undefined as number | undefined,
   inFlight: undefined as Promise<number | undefined> | undefined,
   // Until this time (ms since epoch), discovery is known to find no port.
-  // Optional because a copy from an older release may have created the state.
   noPortUntil: undefined as number | undefined,
+  // A port that did not answer the probe, used until a later discovery finds
+  // one that does. Rediscovered in the background after `fallbackUntil`.
+  fallbackPort: undefined as number | undefined,
+  fallbackUntil: undefined as number | undefined,
 }));
 
 // How long a "no port" answer is reused before the OS is asked again. Long
 // enough that a process without a listening port (a separate worker) does not
 // query the OS on every step, short enough that a server that starts
 // listening later is still found.
-const NO_PORT_TTL_MS = 5_000;
+export const NO_PORT_TTL_MS = 5_000;
+
+// How long an unconfirmed port (one that did not answer the health probe) is
+// reused before discovery runs again. Rediscovery happens in the background,
+// so the call that triggers it does not wait for `lsof` and the probes.
+export const UNCONFIRMED_PORT_TTL_MS = 5_000;
 
 // Per-process cache of the resolved port. The workflow server listens on a
-// stable port for the lifetime of the process, but `getPort()` rediscovers it
-// on every call by querying the OS for the process's listening sockets. On
-// macOS that shells out to `lsof` (~60ms), which the runtime pays on EVERY
-// workflow replay or step invocation. Since the port does not change within a
-// process, resolve it once and reuse it. `portState.inFlight`
-// dedupes concurrent first calls so discovery never runs more than once.
+// stable port for the lifetime of the process, but discovery queries the OS
+// for the process's listening sockets. On macOS that shells out to `lsof`
+// (~60ms), which the runtime would otherwise pay on EVERY workflow replay or
+// step invocation. `portState.inFlight` dedupes concurrent calls so discovery
+// never runs more than once at a time.
 //
-// The first concrete port is pinned for the lifetime of the process: there is
-// no per-call re-resolution. This is safe because the runtime only runs inside
-// the already-listening dev-server process, and `getPort()` -> `getAllPorts()`
-// returns a deterministic order, so repeated calls would resolve the same port
-// anyway.
+// Only a port that answered the workflow health probe is pinned for the
+// lifetime of the process. The process can listen on more than one port (a
+// devtools event bus, an inspector, a second server), and the first listening
+// port is not necessarily the one serving the workflow routes; pinning it
+// would point webhook and workflow URLs at the wrong server until a restart.
+// When no port answers (the routes are not ready yet, or never answer), the
+// first port is used for `UNCONFIRMED_PORT_TTL_MS` and then rediscovered.
 
 export async function getPortLazy(): Promise<number | undefined> {
-  // Fast path: already resolved a concrete port for this process.
+  // Fast path: already confirmed a port for this process.
   if (portState.cachedPort !== undefined) {
     return portState.cachedPort;
   }
-  // A discovery is already running, so share it rather than starting a second.
+  // A discovery is already running: answer with the unconfirmed port while it
+  // refreshes, or share it rather than starting a second.
   if (portState.inFlight) {
-    return portState.inFlight;
+    return portState.fallbackPort ?? portState.inFlight;
   }
 
   // An explicit `PORT` wins over detection, matching the order the local
@@ -62,11 +84,16 @@ export async function getPortLazy(): Promise<number | undefined> {
     return envPort;
   }
 
-  if (
-    portState.noPortUntil !== undefined &&
-    Date.now() < portState.noPortUntil
-  ) {
+  const now = Date.now();
+  if (portState.noPortUntil !== undefined && now < portState.noPortUntil) {
     return undefined;
+  }
+  if (
+    portState.fallbackPort !== undefined &&
+    portState.fallbackUntil !== undefined &&
+    now < portState.fallbackUntil
+  ) {
+    return portState.fallbackPort;
   }
 
   if (!portState.getPort) {
@@ -76,22 +103,50 @@ export async function getPortLazy(): Promise<number | undefined> {
   // `portState.getPort` is always assigned by the block above; the fallback keeps the
   // type non-nullable without a non-null assertion.
   const resolver = portState.getPort ?? (async () => undefined);
-  portState.inFlight = resolver()
-    .then((port) => {
-      // Pin a concrete port. Keep `undefined` (e.g. the server is not
-      // listening yet on the first replay) only for `NO_PORT_TTL_MS`, so a
-      // later call retries discovery.
-      if (typeof port === 'number') {
-        portState.cachedPort = port;
-      } else {
+  const inFlight = resolver()
+    .then((resolution) => {
+      const { port, confirmed } = normalizeResolution(resolution);
+      if (port === undefined) {
+        // Keep `undefined` (e.g. the server is not listening yet on the first
+        // replay) only for `NO_PORT_TTL_MS`, so a later call retries.
+        portState.fallbackPort = undefined;
+        portState.fallbackUntil = undefined;
         portState.noPortUntil = Date.now() + NO_PORT_TTL_MS;
+      } else if (confirmed) {
+        portState.cachedPort = port;
+        portState.fallbackPort = undefined;
+        portState.fallbackUntil = undefined;
+      } else {
+        portState.fallbackPort = port;
+        portState.fallbackUntil = Date.now() + UNCONFIRMED_PORT_TTL_MS;
       }
       return port;
     })
     .finally(() => {
       portState.inFlight = undefined;
     });
-  return portState.inFlight;
+  portState.inFlight = inFlight;
+
+  // A refresh of an unconfirmed port runs in the background: the caller gets
+  // the port it got before, and the next call sees the refreshed answer.
+  if (portState.fallbackPort !== undefined) {
+    inFlight.catch(() => {});
+    return portState.fallbackPort;
+  }
+  return inFlight;
+}
+
+function normalizeResolution(resolution: PortResolution): {
+  port: number | undefined;
+  confirmed: boolean;
+} {
+  if (typeof resolution === 'number') {
+    return { port: resolution, confirmed: true };
+  }
+  if (resolution && typeof resolution.port === 'number') {
+    return { port: resolution.port, confirmed: resolution.confirmed === true };
+  }
+  return { port: undefined, confirmed: false };
 }
 
 function parseEnvPort(value: string | undefined): number | undefined {
@@ -101,7 +156,9 @@ function parseEnvPort(value: string | undefined): number | undefined {
 }
 
 /**
- * Loads `getPort` from `@workflow/utils/get-port`.
+ * Loads the port resolver from `@workflow/utils/get-port`: `detectWorkflowPort`,
+ * which probes the listening ports for the workflow health endpoint, or
+ * `getPort` from an older copy that predates it.
  *
  * The specifier is resolved from a chain of bases rather than only from
  * `process.cwd()`. Under a strict `node_modules` layout (pnpm without
@@ -111,7 +168,7 @@ function parseEnvPort(value: string | undefined): number | undefined {
  * either package finds it. `import.meta.url` is not used as a base because it
  * is unavailable in CJS re-bundled outputs.
  */
-function loadGetPort(): () => Promise<number | undefined> {
+function loadGetPort(): PortResolver {
   // Construct specifiers at runtime to defeat bundler static analysis.
   const spec = ['@workflow/utils', 'get-port'].join('/');
   const errors: string[] = [];
@@ -133,10 +190,22 @@ function loadGetPort(): () => Promise<number | undefined> {
   for (let i = 0; ; i++) {
     try {
       const mod = req(spec);
+      if (typeof mod?.detectWorkflowPort === 'function') {
+        const detect = mod.detectWorkflowPort;
+        // The health endpoint is built per call: it carries the app's base
+        // path, which the runtime may set after this loader first runs. The
+        // only listening port is probed too, since a confirmed port is pinned
+        // for the life of the process.
+        return () =>
+          detect({
+            endpoint: createWorkflowHealthEndpoint(),
+            probeSinglePort: true,
+          });
+      }
       if (typeof mod?.getPort === 'function') {
         return mod.getPort;
       }
-      record(`${spec} has no getPort export`);
+      record(`${spec} has no detectWorkflowPort or getPort export`);
     } catch (error) {
       record(error);
     }
@@ -157,7 +226,7 @@ function loadGetPort(): () => Promise<number | undefined> {
 // Prints once per process: the failed loader is cached in `portState.getPort`,
 // so later calls never reach it again. Only non-Vercel deployments resolve the
 // port (on Vercel the URL comes from `VERCEL_URL`), so this never prints there.
-function failedGetPort(errors: string[]): () => Promise<number | undefined> {
+function failedGetPort(errors: string[]): PortResolver {
   runtimeLogger.warn(
     'Could not detect the port this server listens on, so webhook and workflow URLs fall back to port 3000. Set the PORT environment variable to the port your server listens on.',
     { errors }
@@ -177,6 +246,8 @@ export function resetPortCacheForTesting(): void {
   portState.cachedPort = undefined;
   portState.inFlight = undefined;
   portState.noPortUntil = undefined;
+  portState.fallbackPort = undefined;
+  portState.fallbackUntil = undefined;
 }
 
 /**
@@ -185,11 +256,11 @@ export function resetPortCacheForTesting(): void {
  * hide it from bundlers), which also defeats module mocking, so injection is
  * the only deterministic way to exercise the caching contract.
  */
-export function setPortResolverForTesting(
-  fn: () => Promise<number | undefined>
-): void {
+export function setPortResolverForTesting(fn: PortResolver): void {
   portState.getPort = fn;
   portState.cachedPort = undefined;
   portState.inFlight = undefined;
   portState.noPortUntil = undefined;
+  portState.fallbackPort = undefined;
+  portState.fallbackUntil = undefined;
 }

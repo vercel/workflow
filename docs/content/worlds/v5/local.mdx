@@ -79,7 +79,9 @@ Directory for the workflow database, `world.db` (SQLite). See [Data directory la
 - Default: auto-detected
 - Factory option: `port`
 
-The application dev server port. Used to deliver workflow queue messages to the combined flow route.
+The application dev server port. Used to deliver workflow queue messages to the combined flow route, and for the URLs the runtime builds (webhook URLs, `getWorkflowMetadata().url`).
+
+When unset, the runtime lists the ports the process listens on and uses the one that answers the workflow health check (`HEAD /.well-known/workflow/v1/flow?__health`). If several ports listen and none answers, it uses the first and logs a warning naming them. Set `PORT` when another server in the same process (a devtools listener, an inspector) can be picked instead of the app.
 
 ### `WORKFLOW_LOCAL_BASE_URL`
 
