@@ -63,6 +63,7 @@ import {
   encrypt as encryptSerializedData,
   type RunPayloadKeys,
 } from '../../serialization/encryption.js';
+import { recoverStateContext } from '../../serialization/state-recovery.js';
 import {
   dehydrateRunError,
   hydrateRunError,
@@ -3738,6 +3739,15 @@ async function runQuickJSDelivery(
             ? { lastStartedAt: resume.lastStartedAt }
             : {}),
           input,
+          stateContext:
+            !resume && step.input
+              ? await session.inlineState?.forInput(step.input, async () => {
+                  // A referenced speculative outcome must be durable before
+                  // recovery reads the log for this session's first host copy.
+                  await params.writer?.idle();
+                  return recoverStateContext(runId, encryptionKey, step.input);
+                })
+              : undefined,
           ...(ahead ? { started: ahead.started } : {}),
           ...(latencyTracking ? { latencyTracking } : {}),
           ...(stepResumeTracking ? { resumeTracking: stepResumeTracking } : {}),

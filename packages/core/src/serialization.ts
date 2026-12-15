@@ -4476,8 +4476,8 @@ export async function hydrateStepArguments(
   // `StateContext.forStep`). A step whose input needed none still writes its
   // output into the run's log.
   const outputContext = (options.stateContext ?? new StateContext()).forStep();
-  // Only a workflow that reads state records gets them back: a QuickJS run's
-  // inputs don't carry the field (see `STATE_REFS_FIELD`).
+  // Only a workflow that reads state records gets them back. Older QuickJS
+  // snapshots do not carry the field (see `STATE_REFS_FIELD`).
   if ((result as Record<string, unknown> | null)?.[STATE_REFS_FIELD] !== 1)
     outputContext.writesRecords = false;
   bindStateContextData(result, outputContext);
