@@ -102,6 +102,10 @@ For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#Loca
 
 The spec 8 QuickJS engine uses [[packages/core/src/runtime/quickjs-delivery-shared.ts#sliceSnapshotDelta]] on complete setup logs with a cursor. It lists from the snapshot instead when the preload cannot prove the boundary.
 
+## QuickJS run-ahead restart
+
+After a displaced write, [[packages/core/src/runtime/spec9/delivery.ts]] can reuse a parked prefix with a newly validated tail and fence. The restarted pass runs without speculation. Replay divergence still requires a full load.
+
 ## QuickJS snapshot dictionaries
 
 [[packages/core/src/runtime/quickjs-runtime.ts#prepareBaselineSnapshot]] and [[packages/core/src/runtime/quickjs-runtime.ts#makeLiveSession]] capture serialized bytes directly. [[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromBytes]] shares them with the read-only heap view. Each restored VM owns its writable memory.
