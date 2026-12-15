@@ -66,11 +66,11 @@ import {
   isFirstInvocation,
   latchOversizedSnapshotRun,
   listRunLogFrom,
-  sliceSnapshotDelta,
   liveHeapBytes,
   noteSnapshotThresholdProgress,
   oversizedSnapshotRuns,
   runsBelowSnapshotThreshold,
+  sliceSnapshotDelta,
   tick,
 } from '../quickjs-delivery-shared.js';
 import { QuickJSLogView } from '../quickjs-log-view.js';
