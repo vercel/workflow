@@ -11,7 +11,9 @@ import {
   QueueClient,
 } from '@vercel/queue';
 import {
+  isLockTickPayload,
   isSingleOrchestratorMessage,
+  lockTickConcurrencyKey,
   MessageId,
   orchestratorRunIdOf,
   parseQueueName,
@@ -790,6 +792,8 @@ const FLOW_TOPIC_PATTERN = /^__([a-z][a-z0-9]*_)?wkf_workflow_/;
  * spec stamp, see `isSingleOrchestratorMessage`). VQS keeps one delivery per
  * key active and coalesces the key's other messages into it.
  *
+ * `lock-tick:<id>` for a lock tick message (`lockTickConcurrencyKey`).
+ *
  * `undefined` for everything else: a step message, a health check, and a
  * spec-8 run's message (keying it would serialize it, and turn a wake into a
  * coalesced re-run inside the running invocation).
@@ -799,6 +803,11 @@ function concurrencyKeyOf(
   payload: QueuePayload
 ): string | undefined {
   if (!FLOW_TOPIC_PATTERN.test(queueName)) return undefined;
+  // A lock tick (`WorldCapabilities.lockTicks`) is keyed by its tick, never
+  // by a run: one delivery per tick at a time, and a later tick of the same
+  // id that becomes visible meanwhile is coalesced into it. It carries no
+  // run id, so it is never read as an orchestrator message below either.
+  if (isLockTickPayload(payload)) return lockTickConcurrencyKey(payload.id);
   if (!isSingleOrchestratorMessage(payload)) return undefined;
   return orchestratorRunIdOf(payload);
 }

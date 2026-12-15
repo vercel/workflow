@@ -28,6 +28,9 @@ port: 3000
 resources: {}
 # Keep it above the longest delivery you expect: a delivery still running when
 # the pod is killed is redelivered from the start once its job lock goes stale.
+# Every container gets WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS, how long
+# world.close() lets running deliveries finish, from it: 15s less, and at
+# least 5s, unless `env` sets it.
 terminationGracePeriodSeconds: 400
 nodeSelector: {}
 tolerations: []

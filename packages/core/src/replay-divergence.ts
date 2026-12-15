@@ -5,7 +5,7 @@ import type { QueueItem } from './global.js';
 /**
  * Step, wait, hook, rate limit and attribute correlation ids share one ULID
  * draw per entity, prefixed by kind (`step_<ulid>`, `wait_<ulid>`,
- * `hook_<ulid>`, `rate_<ulid>`, `attr_<ulid>`). A replay that drew the same ordinal for a different kind of
+ * `hook_<ulid>`, `rate_<ulid>`, `lock_<ulid>`, `attr_<ulid>`). A replay that drew the same ordinal for a different kind of
  * entity than the one the log recorded there produces an event nobody can
  * consume, and the decisive fact for diagnosing that is which pending
  * invocation currently holds the ordinal. This looks it up by the shared ULID
@@ -41,6 +41,10 @@ function describeQueueItem(item: QueueItem): string {
       return `wait (${item.correlationId})`;
     case 'rate':
       return `rate limit ${JSON.stringify(item.key)} (${item.correlationId})`;
+    case 'lock':
+      return `lock ${JSON.stringify(item.key)} (${item.correlationId})`;
+    case 'lock_release':
+      return `release of lock ${JSON.stringify(item.key)} (${item.correlationId})`;
     case 'attribute':
       return `attribute (${item.correlationId})`;
   }

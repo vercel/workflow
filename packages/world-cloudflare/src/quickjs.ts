@@ -2,7 +2,7 @@
  * Supply precompiled QuickJS WebAssembly modules to `@workflow/core`.
  *
  * Workers forbid compiling WebAssembly from bytes at runtime, which is what
- * core does by default (`WebAssembly.compile(quickjsWasm)`). Wrangler instead
+ * core does by default (it reads the engine files and compiles them). Wrangler instead
  * compiles `.wasm`/`.so` imports at deploy time and hands the Worker
  * `WebAssembly.Module`s, which core accepts through
  * `setPrecompiledQuickJSModules()`.
@@ -11,7 +11,7 @@ import { setPrecompiledQuickJSModules } from '@workflow/core/runtime';
 
 /**
  * The QuickJS runtime and its native extensions, imported from the
- * `quickjs-wasi` release that `@workflow/core` embeds:
+ * `quickjs-wasi` release that `@workflow/core` depends on:
  *
  * ```ts
  * import quickjs from 'quickjs-wasi/quickjs.wasm';

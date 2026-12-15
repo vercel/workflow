@@ -572,7 +572,7 @@ describe('remembered usage counts', () => {
   it('is what the World uses', async () => {
     const run = await startRun();
     await writeSome(run, 0);
-    expect(await storage.experimental_usage!.getRun(run.runId)).toEqual(
+    expect(await storage.analytics.usage!.getRun(run.runId)).toEqual(
       await recount(run.runId)
     );
   });

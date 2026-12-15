@@ -3,7 +3,10 @@ import { SPEC_VERSION_CURRENT, type World } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Mock version module to avoid missing generated file
-vi.mock('../version.js', () => ({ version: '0.0.0-test' }));
+vi.mock('../version.js', () => ({
+  version: '0.0.0-test',
+  WORKFLOW_CORE_COPY_MARKER: '__WORKFLOW_CORE_COPY__@0.0.0-test__',
+}));
 
 import { dehydrateWorkflowReturnValue } from '../serialization.js';
 import { getReturnValueWaitTimeoutMs, Run } from './run.js';

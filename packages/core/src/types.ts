@@ -1,5 +1,6 @@
 import { types } from 'node:util';
 import { FatalError } from '@workflow/errors';
+import { MAX_TIMER_MS } from '@workflow/utils';
 import { inspectValue } from '@workflow/utils/inspect-value';
 import { envNumber } from '@workflow/world/env-config';
 
@@ -144,8 +145,6 @@ export interface NormalizedUnknownError {
 }
 
 export const THROWN_THENABLE_TIMEOUT_MS = 10_000;
-/** Largest delay Node.js timers accept; larger values fire after 1ms. */
-export const MAX_TIMER_MS = 2_147_483_647;
 /** Rounds a thrown thenable may resolve to another thenable before it is given up on. */
 export const THENABLE_MAX_DEPTH = 8;
 

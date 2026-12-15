@@ -263,11 +263,16 @@ const SYMBOL_NAMES = [
   '@workflow/errors//FatalError',
   '@workflow/errors//HookConflictError',
   '@workflow/errors//HookForceClaimedError',
+  '@workflow/errors//LockConcurrencyTooHighError',
+  '@workflow/errors//LockFailedError',
+  '@workflow/errors//LockLostError',
+  '@workflow/errors//LockWaitlistFullError',
   '@workflow/errors//RateLimitMaxWaitError',
   '@workflow/errors//RetryableError',
   '@workflow/errors//RuntimeDecryptionError',
   '@workflow/errors//StreamError',
   '@workflow/errors//WorkflowStartError',
+  '@workflow/core//LockSlot',
 ] as const;
 type SymbolName = (typeof SYMBOL_NAMES)[number];
 
@@ -796,7 +801,22 @@ export function createQuickJSSerde(
     typeOf: (value) => {
       if (!isHandle(value)) return d.typeOf(value);
       if (value.isNull) return 'null';
-      return value.typeof as ReturnType<StringifyOperations['typeOf']>;
+      const type = value.typeof as ReturnType<StringifyOperations['typeOf']>;
+      // An `experimental_lock()` slot's `release`: named, rather than a bare
+      // "Cannot stringify a function" (see LOCK_SLOT_BRAND).
+      if (
+        type === 'function' &&
+        ownSymbolString(value, '@workflow/core//LockSlot') !== undefined
+      ) {
+        // Named, so `formatSerializationError` frames it; this codec
+        // carries no SDK error classes.
+        const error = new Error(
+          'A lock slot from experimental_lock() cannot leave its workflow run'
+        );
+        error.name = 'LockSlotNotSerializableError';
+        throw error;
+      }
+      return type;
     },
     toPrimitive: (value) => (isHandle(value) ? primitiveOf(value) : value),
     tagOf: (value) => (isHandle(value) ? tagOfHandle(value) : d.tagOf(value)),
@@ -1245,6 +1265,66 @@ export function createQuickJSSerde(
       if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
       return reduced;
     },
+    LockWaitlistFullError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'LockWaitlistFullError')
+        return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        key: own(value, 'key'),
+      };
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
+    LockLostError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'LockLostError') return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        key: own(value, 'key'),
+        fencingToken: own(value, 'fencingToken'),
+        leaseExpiresAt: own(value, 'leaseExpiresAt'),
+      };
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
+    LockConcurrencyTooHighError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'LockConcurrencyTooHighError')
+        return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        key: own(value, 'key'),
+        concurrency: own(value, 'concurrency'),
+      };
+      const maxConcurrency = own(value, 'maxConcurrency');
+      if (maxConcurrency && !maxConcurrency.isUndefined) {
+        reduced.maxConcurrency = maxConcurrency;
+      } else {
+        maxConcurrency?.dispose();
+      }
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
+    LockFailedError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'LockFailedError') return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        key: own(value, 'key'),
+        reason: own(value, 'reason'),
+      };
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
     WorkflowStartError: (value) => {
       if (!isHandle(value) || !value.isError) return false;
       if (chainedString(value, 'name') !== 'WorkflowStartError') return false;
@@ -1685,6 +1765,54 @@ export function createQuickJSSerde(
       return buildError(i.Error, value, { name: subclassName });
     };
 
+  /**
+   * An `experimental_lock()` error: the registered class constructed from
+   * its own fields (`fields`, in constructor order), keeping the original's
+   * message, stack and cause; a named plain Error carrying the fields when
+   * the class is not registered.
+   */
+  const reviveLockError = (
+    value: JSValueHandle,
+    name:
+      | 'LockWaitlistFullError'
+      | 'LockLostError'
+      | 'LockConcurrencyTooHighError'
+      | 'LockFailedError',
+    fields: readonly string[]
+  ): JSValueHandle => {
+    const cls = registeredErrorClass(`@workflow/errors//${name}`);
+    if (!cls) {
+      const error = buildError(i.Error, value, { name });
+      for (const field of fields) {
+        const handle = own(value, field);
+        if (handle && !handle.isUndefined) define(error, field, handle);
+        handle?.dispose();
+      }
+      if (name === 'LockLostError') {
+        // Set by the class's constructor; not on the wire.
+        const reason = vm.newString('lease_expired');
+        define(error, 'reason', reason);
+        reason.dispose();
+      }
+      return error;
+    }
+    const args = fields.map((field) => own(value, field) ?? vm.undefined);
+    const error = vm.construct(cls, ...args);
+    for (const arg of args) if (arg !== vm.undefined) arg.dispose();
+    for (const field of ['message', 'stack']) {
+      const handle = own(value, field);
+      if (handle && !handle.isUndefined) define(error, field, handle);
+      handle?.dispose();
+    }
+    if (guestHasOwn(value, 'cause')) {
+      const cause = own(value, 'cause') ?? vm.undefined;
+      define(error, 'cause', cause);
+      if (cause !== vm.undefined) cause.dispose();
+    }
+    cls.dispose();
+    return error;
+  };
+
   const reviveAbortSignal = (value: JSValueHandle): JSValueHandle => {
     const cls = own(vm.global, '__WorkflowAbortSignal');
     if (!cls || cls.typeof !== 'function') {
@@ -2012,6 +2140,22 @@ export function createQuickJSSerde(
       }
       return error;
     },
+    LockWaitlistFullError: (value: JSValueHandle) =>
+      reviveLockError(value, 'LockWaitlistFullError', ['key']),
+    LockLostError: (value: JSValueHandle) =>
+      reviveLockError(value, 'LockLostError', [
+        'key',
+        'fencingToken',
+        'leaseExpiresAt',
+      ]),
+    LockConcurrencyTooHighError: (value: JSValueHandle) =>
+      reviveLockError(value, 'LockConcurrencyTooHighError', [
+        'key',
+        'concurrency',
+        'maxConcurrency',
+      ]),
+    LockFailedError: (value: JSValueHandle) =>
+      reviveLockError(value, 'LockFailedError', ['key', 'reason']),
     WorkflowStartError: (value: JSValueHandle) => {
       const cls = registeredErrorClass('@workflow/errors//WorkflowStartError');
       let error: JSValueHandle;
