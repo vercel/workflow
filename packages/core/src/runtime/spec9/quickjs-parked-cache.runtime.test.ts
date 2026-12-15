@@ -141,7 +141,7 @@ describe('spec 9 QuickJS in-process parked snapshot cache', () => {
   it('skips the RAM-only capture when the raw heap exceeds the cache budget', async () => {
     vi.stubEnv('WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES', '1024');
     vi.stubEnv('WORKFLOW_QUICKJS_BASELINE_SNAPSHOT', '0');
-    const capture = vi.spyOn(QuickJS.prototype, 'snapshot');
+    const capture = vi.spyOn(QuickJS.prototype, 'snapshotBytes');
     const { world, runId, start } = await setupOrchestratorRun(
       CHAT_HOOK_LOOP_WORKFLOW,
       [6, 1, 'budget-token'],

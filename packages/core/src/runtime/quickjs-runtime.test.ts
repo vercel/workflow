@@ -1938,9 +1938,9 @@ describe('VM snapshot/restore', () => {
     const run = makeRun();
     const session = await suspendFresh(run);
     const cid = session.result.suspended!.pendingOperations[0].correlationId;
-    const snapshot = QuickJS.prototype.snapshot;
+    const snapshot = QuickJS.prototype.snapshotBytes;
     const capture = vi
-      .spyOn(QuickJS.prototype, 'snapshot')
+      .spyOn(QuickJS.prototype, 'snapshotBytes')
       .mockImplementationOnce(function (this: QuickJS) {
         // Simulate an older guest table, preserving the other helper set.
         this.evalCode(`delete globalThis.__replayHelpers.sourceHash;
@@ -1950,6 +1950,7 @@ describe('VM snapshot/restore', () => {
     let saved: ReturnType<typeof session.snapshot>;
     try {
       saved = session.snapshot();
+      expect(capture).toHaveBeenCalledOnce();
     } finally {
       capture.mockRestore();
       session.dispose();

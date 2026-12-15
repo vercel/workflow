@@ -2164,7 +2164,7 @@ type CompiledExtension = Omit<ExtensionDescriptor, 'wasm'> & {
 // process, and module scope would make it once per bundler layer, recompiling
 // the ~600 KB runtime binary for each.
 const quickjsAssets = globalSingleton(
-  '@workflow/core//quickjsCompiledAssets',
+  `@workflow/core//quickjsCompiledAssets@${quickjsWasiVersion}`,
   1,
   () => ({
     promise: undefined as
@@ -2348,6 +2348,8 @@ export const BASELINE_BUNDLE_FILENAME = 'workflow-bundle.js';
 type BaselineEntry =
   | {
       state: 'ready';
+      /** The snapshot's memory is a read-only view into these serialized bytes. */
+      bytes: Uint8Array;
       snapshot: Snapshot;
       /**
        * Raw box pointer of the serde capture root created BEFORE the
@@ -2358,11 +2360,8 @@ type BaselineEntry =
        * identical to the fresh path.
        */
       serdeRootPtr: number;
-      /**
-       * The serialized heap and its SHA-256, computed on first use as a
-       * snapshot dictionary (or carried in from a prebuilt baseline).
-       */
-      dictionary?: { bytes: Uint8Array; digest: string };
+      /** Supplied by the build or computed on first use as a dictionary. */
+      digest?: string;
     }
   | {
       state: 'ineligible';
@@ -2375,8 +2374,8 @@ type BaselineEntry =
 // is keyed by bundle, so per-copy caches would build the same baseline once per
 // bundler layer while each enforcing its own bound.
 const baselines = globalSingleton(
-  '@workflow/core//quickjsBaselines',
-  3,
+  `@workflow/core//quickjsBaselines@${quickjsWasiVersion}`,
+  4,
   () => ({
     byKey: new Map<string, Promise<BaselineEntry>>(),
     /** Prebuilt baselines shipped with the deployment, by code digest. */
@@ -2559,9 +2558,10 @@ async function loadPrebuiltBaseline(prebuilt: {
   });
   return {
     state: 'ready',
+    bytes,
     snapshot: snapshotFromBytes(bytes),
     serdeRootPtr: header.serdeRootPtr,
-    dictionary: { bytes, digest: header.digest },
+    digest: header.digest,
   };
 }
 
@@ -2589,7 +2589,7 @@ export async function createPrebuiltQuickJSBaseline(
       ...(entry.error ? { error: entry.error } : {}),
     };
   }
-  const bytes = QuickJS.serializeSnapshot(entry.snapshot);
+  const { bytes } = entry;
   // Level 9 with zstd's default window: on a 13 MB heap it decompresses
   // about 10 ms faster per cold instance than level 12 with a 128 MB window,
   // and builds about 0.5 s faster, for a file about 7% larger. The checksum
@@ -2625,12 +2625,8 @@ export async function getQuickJSBaselineDictionary(
 ): Promise<{ bytes: Uint8Array; digest: string } | undefined> {
   const entry = await getBaselineEntry(workflowCode, workflowId, loadAsset);
   if (entry.state !== 'ready') return undefined;
-  if (!entry.dictionary) {
-    const bytes = QuickJS.serializeSnapshot(entry.snapshot);
-    entry.snapshot = snapshotFromBytes(bytes);
-    entry.dictionary = { bytes, digest: sha256Hex(bytes) };
-  }
-  return entry.dictionary;
+  entry.digest ??= sha256Hex(entry.bytes);
+  return { bytes: entry.bytes, digest: entry.digest };
 }
 
 /** The name, message and stack of an error thrown out of guest code. */
@@ -2787,15 +2783,17 @@ async function prepareBaselineSnapshot(
       };
     }
 
-    const snapshot = vm.snapshot();
+    const serdeRootPtr = exportSerdeRoot(vm, serdeRoot);
+    const bytes = vm.snapshotBytes();
     runtimeLogger.debug('QuickJS baseline snapshot prepared', {
       workflowId,
       hydrateMs: Date.now() - hydrateStart,
     });
     return {
       state: 'ready',
-      snapshot,
-      serdeRootPtr: exportSerdeRoot(vm, serdeRoot),
+      bytes,
+      snapshot: snapshotFromBytes(bytes),
+      serdeRootPtr,
     };
   } finally {
     vm.dispose();
@@ -2840,7 +2838,7 @@ function getBaselineEntry(
         source:
           baseline.state === 'ineligible'
             ? 'ineligible'
-            : baseline.dictionary
+            : baseline.digest
               ? 'prebuilt'
               : 'hydrated',
       });
@@ -3517,7 +3515,7 @@ export async function startQuickJSWorkflow(
       baselineMs = Math.round(performance.now() - baselineStart);
       baselineMode = 'ineligible';
       // A rejection here is an infrastructure failure during hydrate
-      // (e.g. vm.snapshot() under memory pressure, QuickJS.create or
+      // (e.g. vm.snapshotBytes() under memory pressure, QuickJS.create or
       // getCompiledAssets() failing), NOT bundle eval, which returns
       // an ineligible entry. getBaselineEntry has already evicted the
       // cached promise so a later invocation can retry. This invocation
@@ -3930,7 +3928,7 @@ function makeLiveSession(
   const session: QuickJSWorkflowSession = {
     get linearMemoryBytes() {
       // Allocator counters can shrink; snapshots include all WASM pages.
-      return alive ? vm._getMemory().buffer.byteLength : 0;
+      return alive ? vm.getLinearMemorySize() : 0;
     },
     result,
     ...(phases ? { phases } : {}),
@@ -4021,8 +4019,7 @@ function makeLiveSession(
       // the handle's box in a survival table that must be part of the
       // image for a restore's adoptSerdeRoot to find it.
       const state = getSnapshotState();
-      const snap = vm.snapshot();
-      return { data: QuickJS.serializeSnapshot(snap), ...state };
+      return { data: vm.snapshotBytes(), ...state };
     },
     memoryUsage(): QuickJSMemoryUsage {
       if (!alive) {
@@ -4111,7 +4108,7 @@ function hasCurrentReplayHelpers(table: JSValueHandle): boolean {
 /**
  * Borrow handles to the VM's precompiled `globalThis.__replayHelpers` table
  * for one event-drain batch. Disposed deterministically via `using` before
- * `vm.snapshot()` or `vm.dispose()` is ever called. Lazily installs the
+ * `vm.snapshotBytes()` or `vm.dispose()` is ever called. Lazily installs the
  * helpers when restoring an older snapshot that predates them.
  */
 function openReplayHelpers(vm: QuickJS): ReplayHelpers {

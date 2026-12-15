@@ -53,8 +53,8 @@ catalogs:
       specifier: 3.0.261211-rc
       version: 3.0.261211-rc
     quickjs-wasi:
-      specifier: 3.8.0
-      version: 3.8.0
+      specifier: 3.10.0
+      version: 3.10.0
     semver:
       specifier: 7.8.6
       version: 7.8.6
@@ -574,7 +574,7 @@ importers:
         version: 2.1.3
       quickjs-wasi:
         specifier: 'catalog:'
-        version: 3.8.0
+        version: 3.10.0
       seedrandom:
         specifier: 3.0.5
         version: 3.0.5
@@ -1445,7 +1445,7 @@ importers:
         version: 0.28.2
       quickjs-wasi:
         specifier: 'catalog:'
-        version: 3.8.0
+        version: 3.10.0
       typescript:
         specifier: 'catalog:'
         version: 6.0.3
@@ -15823,8 +15823,8 @@ packages:
     resolution: {integrity: sha512-WuyALRjWPDGtt/wzJiadO5AXY+8hZ80hVpe6MyivgraREW751X3SbhRvG3eLKOYN+8VEvqLcf3wdnt44Z4S4SA==}
     engines: {node: '>=10'}
 
-  quickjs-wasi@3.8.0:
-    resolution: {integrity: sha512-ESjTY9aoBUSmWNVhaS0aAlqPUTMxprVRHvb9AF2DfqU8C686IC9xkEkBj/plxNO/Pr5BNgFoxy8snaYby41Tbg==}
+  quickjs-wasi@3.10.0:
+    resolution: {integrity: sha512-+qCDxjbYcxIuIeIv0M/LTL7tePYFwvEhmuhZzhAzjLUtWQLkNE+UVOC+rBQXUXiK0hl4E8gAYk9UjWYSWk8Vqw==}
     engines: {node: '>=20'}
 
   radix-ui@1.6.4:
@@ -34698,7 +34698,7 @@ snapshots:
 
   quick-lru@5.1.1: {}
 
-  quickjs-wasi@3.8.0: {}
+  quickjs-wasi@3.10.0: {}
 
   radix-ui@1.6.4(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1):
     dependencies:
