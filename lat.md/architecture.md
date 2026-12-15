@@ -78,11 +78,13 @@ For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#Loca
 
 ## QuickJS snapshot dictionaries
 
-[[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromDictionary]] keeps the baseline VM’s linear memory and its serialized zstd dictionary in one read-only allocation. This applies to both locally prepared and prebuilt baselines.
+[[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromBytes]] shares serialized storage with the read-only heap view for baselines and run snapshots. [[packages/core/src/serialization/compression.ts#zstdDecompressWithDictionary]] returns a view into the inflated frame. Each restored VM owns its writable memory.
 
 [[packages/builders/src/base-builder.ts#BaseBuilder#shouldPrebuildQuickJSBaseline]] defaults to the build-time QuickJS selection. `WORKFLOW_QUICKJS_PREBUILT_BASELINE` overrides that choice for supported production builds. Watch builds skip it. Without a shipped baseline, QuickJS prepares one on demand.
 
 [[packages/core/src/runtime/quickjs-runtime.ts#getBaselineEntry]] logs the source on each cache fill: prebuilt, hydrated or ineligible. If dictionary preparation throws, [[packages/core/src/runtime/quickjs-snapshot-warnings.ts#warnDictionaryFailure]] logs the cause once per process. Saves fall back to ordinary compression and restores that require the missing dictionary replay the event log.
+
+For RAM-only parking, [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runQuickJSDelivery]] skips heap telemetry and checks the WASM memory size before copying. The final serialized size still decides admission. A smaller RAM budget never prevents a scheduled persistent save.
 
 ## Architecture notes
 

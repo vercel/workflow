@@ -221,6 +221,7 @@ async function invoke(options: {
   };
   const heap = options.suspendWithHeap;
   const suspended = heap && {
+    linearMemoryBytes: heap.byteLength,
     result: { suspended: { pendingOperations: [] } },
     continueWithEvents: vi.fn(),
     snapshot: vi.fn(() => ({
@@ -277,6 +278,7 @@ describe('QuickJS snapshot lifecycle', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     delete process.env.WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED;
     setWorld(undefined);
     vi.clearAllMocks();
@@ -431,6 +433,8 @@ describe('QuickJS snapshot lifecycle', () => {
       });
 
       it('saves a snapshot compressed against the baseline heap', async () => {
+        // The RAM cache's smaller budget must not suppress a storage save.
+        vi.stubEnv('WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES', '1024');
         const dictionary = makeDictionary(3);
         const heap = dictionary.bytes.slice();
         heap.fill(7, 100, 300);

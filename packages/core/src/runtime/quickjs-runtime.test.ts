@@ -1927,13 +1927,17 @@ describe('VM snapshot/restore', () => {
     expect(captured.engineVersion).toMatch(/^\d+\.\d+\.\d+/);
 
     // Restore in a "fresh process": only the delta events are supplied.
+    // Persisted snapshots are views inside a frame, not standalone buffers.
+    const frame = new Uint8Array(captured.data.byteLength + 31).fill(0xff);
+    frame.set(captured.data, 17);
+    const view = frame.subarray(17, 17 + captured.data.byteLength);
     const s2 = await startQuickJSWorkflow({
       workflowCode: twoStepCode,
       workflowId: 'workflow//test//workflow',
       workflowRun: run,
       events: stepEvents(run, step1Cid, 17, 'evnt_s1'),
       existingSnapshot: {
-        data: captured.data,
+        data: view,
         metadata: {
           eventsCursor: 'cursor_1',
           createdAt: new Date(),
@@ -1956,6 +1960,7 @@ describe('VM snapshot/restore', () => {
     );
     expect(unwrapResult(final.completed!.result)).toBe(25);
     s2.dispose();
+    expect(Buffer.compare(view, captured.data)).toBe(0);
   });
 
   it('produces identical post-restore correlationIds for concurrent resumes from the same snapshot', async () => {

@@ -2457,10 +2457,10 @@ export function registerPrebuiltQuickJSBaseline(
 
 /**
  * quickjs-wasi extracts linear memory with slice(). Give it a Buffer view
- * so that slice shares the dictionary's storage instead of retaining a
- * second heap. Both the snapshot and its serialized bytes are read-only.
+ * so that slice shares the serialized bytes rather than copying a full
+ * heap. QuickJS.restore copies the view into the VM's own linear memory.
  */
-function snapshotFromDictionary(bytes: Uint8Array): Snapshot {
+function snapshotFromBytes(bytes: Uint8Array): Snapshot {
   return QuickJS.deserializeSnapshot(
     Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   );
@@ -2519,7 +2519,7 @@ async function loadPrebuiltBaseline(prebuilt: {
   });
   return {
     state: 'ready',
-    snapshot: snapshotFromDictionary(bytes),
+    snapshot: snapshotFromBytes(bytes),
     serdeRootPtr: header.serdeRootPtr,
     dictionary: { bytes, digest: header.digest },
   };
@@ -2587,7 +2587,7 @@ export async function getQuickJSBaselineDictionary(
   if (entry.state !== 'ready') return undefined;
   if (!entry.dictionary) {
     const bytes = QuickJS.serializeSnapshot(entry.snapshot);
-    entry.snapshot = snapshotFromDictionary(bytes);
+    entry.snapshot = snapshotFromBytes(bytes);
     entry.dictionary = { bytes, digest: sha256Hex(bytes) };
   }
   return entry.dictionary;
@@ -2859,7 +2859,7 @@ async function restoreWorkflowVM(
   interruptBudget: InterruptBudget
 ): Promise<QuickJS> {
   const assets = await getCompiledAssets();
-  const snapshot = QuickJS.deserializeSnapshot(data);
+  const snapshot = snapshotFromBytes(data);
   return QuickJS.restore(snapshot, {
     wasm: assets.wasm as never,
     memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
@@ -2903,6 +2903,8 @@ export interface QuickJSStartupPhases {
  * session (idempotent).
  */
 export interface QuickJSWorkflowSession {
+  /** Lower bound on the serialized snapshot length, excluding its header. */
+  readonly linearMemoryBytes: number;
   result: QuickJSRuntimeResult;
   /** Startup phase timings for delivery-span telemetry. */
   phases?: QuickJSStartupPhases;
@@ -3823,6 +3825,7 @@ function makeSettledSession(
   result: QuickJSRuntimeResult
 ): QuickJSWorkflowSession {
   return {
+    linearMemoryBytes: 0,
     result,
     continueWithEvents: () => {
       throw new Error(
@@ -3885,6 +3888,10 @@ function makeLiveSession(
   let alive = !!result.suspended;
 
   const session: QuickJSWorkflowSession = {
+    get linearMemoryBytes() {
+      // Allocator counters can shrink; snapshots include all WASM pages.
+      return alive ? vm._getMemory().buffer.byteLength : 0;
+    },
     result,
     ...(phases ? { phases } : {}),
     async continueWithEvents(

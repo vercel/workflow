@@ -400,14 +400,14 @@ export function zstdDecompressWithDictionary(
     throw new Error('zstd dictionary decompression is not available');
   }
   try {
-    return new Uint8Array(
-      z.zstdDecompressSync(data, {
-        dictionary,
-        ...(maxOutputBytes !== undefined
-          ? { maxOutputLength: maxOutputBytes }
-          : {}),
-      } as { maxOutputLength?: number })
-    );
+    const frame = z.zstdDecompressSync(data, {
+      dictionary,
+      ...(maxOutputBytes !== undefined
+        ? { maxOutputLength: maxOutputBytes }
+        : {}),
+    });
+    // Keep Uint8Array.slice semantics without copying the inflated heap.
+    return new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength);
   } catch (err) {
     if (
       maxOutputBytes !== undefined &&

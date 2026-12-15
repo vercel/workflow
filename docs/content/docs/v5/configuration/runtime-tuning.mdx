@@ -157,7 +157,7 @@ The Vercel World receives its event limit from the service; this environment var
 
 Recovery replays before replay divergence is recorded as corruption.
 
-On the Node.js VM engine, a recovery replay reloads the event log and replays from scratch in a fresh VM in the same delivery. Once the budget is spent, the run fails with [`CORRUPTED_EVENT_LOG`](/docs/errors/corrupted-event-log). A redelivery starts the count again, and `WORKFLOW_MAX_QUEUE_DELIVERIES` bounds it.
+On both the Node.js VM and QuickJS engines, a recovery replay reloads the event log and replays from scratch in a fresh VM in the same delivery. Once the budget is spent, the run fails with [`CORRUPTED_EVENT_LOG`](/docs/errors/corrupted-event-log). A redelivery starts the count again, and `WORKFLOW_MAX_QUEUE_DELIVERIES` bounds it.
 
 <Spec8Note>
 each recovery replay is queued as a new delivery of the run.
