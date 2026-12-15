@@ -227,6 +227,14 @@ export async function dispatchPendingOps(params: {
    * to {@link CreationBatches.onStepsCreated}.
    */
   reportedStepCids: Set<string>;
+  /**
+   * Steps whose `step_created` the World answered 409, as a single write or
+   * as a batch item. A 409 does not say the step exists: the World also
+   * answers it for a creation it did not write (a batch position sealed
+   * before the event committed, an item behind a refused one). The caller
+   * sends such a step's message only once it has read the step's creation.
+   */
+  conflictedStepCids: Set<string>;
 }> {
   const {
     world,
@@ -240,6 +248,7 @@ export async function dispatchPendingOps(params: {
   const createdStepEventIds = new Map<string, string>();
   const createdStepCreatedAts = new Map<string, Date>();
   const createdStepInputs = new Map<string, Uint8Array>();
+  const conflictedStepCids = new Set<string>();
   const creatorMessageId = params.creatorMessageId;
   const wfdiag = params.wfdiag;
   // Step cids finalized as step_created + step_failed because their input
@@ -740,7 +749,10 @@ export async function dispatchPendingOps(params: {
               createdStepInputs.set(step.correlationId, encryptedInput);
             }
           } catch (err) {
-            if (EntityConflictError.is(err)) return;
+            if (EntityConflictError.is(err)) {
+              conflictedStepCids.add(step.correlationId);
+              return;
+            }
             throw err;
           }
 
@@ -976,6 +988,9 @@ export async function dispatchPendingOps(params: {
             }
             reportedStepCids.add(step.correlationId);
           },
+          onStepConflict: (step) => {
+            conflictedStepCids.add(step.correlationId);
+          },
         });
       })()
     );
@@ -995,6 +1010,7 @@ export async function dispatchPendingOps(params: {
     createdStepCreatedAts,
     createdStepInputs,
     reportedStepCids,
+    conflictedStepCids,
   };
 }
 
@@ -1042,9 +1058,12 @@ interface BatchedCreation {
  * another, in order. Each batch's steps are reported as soon as it
  * committed, while the next batch goes out.
  *
- * A batch item answered 409 already exists, as a single write's
- * `EntityConflictError` says: it is skipped, and its step is not reported,
- * so the caller handles it as it handles a conflicted single write's.
+ * A batch item answered 409 is skipped, and its step is reported as
+ * conflicted (`onStepConflict`), as a single write's `EntityConflictError`
+ * is. A 409 does not say the step exists: world-vercel also answers it for
+ * an item it did not write (`position-lost`, a position a reader sealed
+ * while the put was in flight, and the items refused behind a refused one).
+ * The caller reads the step's creation before it sends the step's message.
  * Any other item refusal fails the pass with the error a single write of
  * that status throws (429 a `ThrottleError`, 410 a `RunExpiredError`, else a
  * `WorkflowWorldError`), and the batches behind it are not sent.
@@ -1076,6 +1095,8 @@ async function commitCreationBatches(params: {
     createdAt: Date,
     input: unknown
   ) => void;
+  /** Called for each step whose `step_created` item was answered 409. */
+  onStepConflict: (step: PendingStep) => void;
 }): Promise<void> {
   const { batches, creations } = params;
   const reports: Promise<void>[] = [];
@@ -1114,7 +1135,11 @@ async function commitCreationBatches(params: {
         }
         return;
       }
-      if (item.status === 409 || failure) return;
+      if (item.status === 409) {
+        if (member.step) params.onStepConflict(member.step);
+        return;
+      }
+      if (failure) return;
       runtimeLogger.warn('QuickJS runtime: creation batch item refused', {
         workflowRunId: params.runId,
         eventType: member.event.eventType,

@@ -157,7 +157,7 @@ The Vercel World receives its event limit from the service; this environment var
 
 Recovery replays before replay divergence is recorded as corruption.
 
-On the Node.js VM engine, a recovery replay reloads the event log and replays from scratch in a fresh VM in the same delivery. Once the budget is spent, the run fails with [`CORRUPTED_EVENT_LOG`](/docs/errors/corrupted-event-log). A redelivery starts the count again, and `WORKFLOW_MAX_QUEUE_DELIVERIES` bounds it.
+On both the Node.js VM and QuickJS engines, a recovery replay reloads the event log and replays from scratch in a fresh VM in the same delivery. Once the budget is spent, the run fails with [`CORRUPTED_EVENT_LOG`](/docs/errors/corrupted-event-log). A redelivery starts the count again, and `WORKFLOW_MAX_QUEUE_DELIVERIES` bounds it.
 
 <Spec8Note>
 each recovery replay is queued as a new delivery of the run.
@@ -412,10 +412,10 @@ See [Startup snapshot](/docs/advanced/quickjs-runtime#startup-snapshot) for what
 
 Set `1` or `true` at build time to prebuild the baseline even when you select QuickJS only for individual runs. Set `0` or `false` to skip prebuilding even with `WORKFLOW_VM=quickjs`. This setting does not select the runtime engine.
 
-Prebuilding trades build time and deployment size for faster QuickJS cold starts. Supported production builds ship `__workflow_assets/quickjs-baseline.bin` with the flow function. Only QuickJS reads the file. Without it, the first QuickJS run on each instance builds the baseline in memory.
+Prebuilding trades build time and deployment size for faster QuickJS cold starts. Most integrations ship `__workflow_assets/quickjs-baseline.bin` with the flow function. Only QuickJS reads the file. Without a prebuilt baseline, the first QuickJS run on each instance builds one in memory.
 
 - Development builds (`next dev` and similar), and builds that run at application startup (NestJS without `workflow-nest build`), skip it: instances build the baseline in memory instead.
-- SvelteKit, and Astro outside Vercel, don't ship the file yet, because they have no way to ship a server-only file with the route. Instances there build the baseline in memory.
+- SvelteKit with `@sveltejs/adapter-node` 5 and Astro outside Vercel embed the baseline as base64 in server JavaScript when prebuilding is enabled.
 - If prebuilding detects that a bundle can't be snapshotted, it records that result so instances skip the attempt. If module scope throws in QuickJS (for example, a top-level `Intl.NumberFormat`), prebuilding fails the build when `WORKFLOW_VM=quickjs` is set. Otherwise the build logs the error and continues.
 - A baseline built by a different SDK or engine version than the one serving the run is ignored.
 

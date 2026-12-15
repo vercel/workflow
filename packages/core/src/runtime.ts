@@ -319,8 +319,8 @@ export function workflowEntrypoint(
     /**
      * Reads a file the workflow builder shipped with this route, by name.
      * Generated per framework integration, which knows where its
-     * deployment output puts the files. Only called by QuickJS runs, and a
-     * failed read falls back to computing the data in memory.
+     * deployment output puts the files. QuickJS requires its engine binaries
+     * but can recompute a missing baseline. Node runs never call this loader.
      */
     loadAsset?: WorkflowAssetLoader;
   }

@@ -17,6 +17,7 @@ import type { Span } from '@opentelemetry/api';
 import {
   EntityConflictError,
   MaxEventsExceededError,
+  ReplayDivergenceError,
   RunExpiredError,
   WorkflowNotRegisteredError,
 } from '@workflow/errors';
@@ -57,6 +58,7 @@ import {
   stepDispatchIdempotencyKey,
 } from '../helpers.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import { QuickJSAssetError } from '../quickjs-asset-error.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
   type EventCreator,
@@ -98,6 +100,7 @@ import {
 } from '../quickjs-snapshot-warnings.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
+import type { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
 import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import {
   getSnapshotThresholdForHandler,
@@ -196,6 +199,7 @@ async function queueStepMessage(params: {
 }
 
 export async function runWorkflowWithQuickJS(params: {
+  replayRecoveryReporter?: ReplayRecoveryReporter;
   workflowCode: string;
   workflowName: string;
   workflowRun: WorkflowRun;
@@ -463,6 +467,7 @@ export async function runWorkflowWithQuickJS(params: {
     preloadedEvents.length < snapshotThreshold;
   if (
     snapshotsStorage &&
+    !params.replayRecoveryReporter &&
     snapshotThreshold > 0 &&
     !isFirstInvocation(preloadedEvents) &&
     !preloadBelowThreshold &&
@@ -522,7 +527,11 @@ export async function runWorkflowWithQuickJS(params: {
               encryptionKey,
               getDictionary: async () =>
                 isQuickJSBaselineSnapshotEnabled()
-                  ? getQuickJSBaselineDictionary(workflowCodeForVM, workflowId)
+                  ? getQuickJSBaselineDictionary(
+                      workflowCodeForVM,
+                      workflowId,
+                      params.loadAsset
+                    )
                   : undefined,
             }),
             metadata: loaded.metadata,
@@ -612,8 +621,14 @@ export async function runWorkflowWithQuickJS(params: {
       ? events.length
       : (existingSnapshot?.metadata.eventCount ?? 0) + events.length;
   const logView = new QuickJSLogView(events, loadedCursor, loadedPosition);
+  const writeEvent: EventCreator = (data, eventParams) =>
+    params.replayRecoveryReporter
+      ? params.replayRecoveryReporter.withEventCreate(eventParams, (p) =>
+          world.events.create(runId, data, p)
+        )
+      : world.events.create(runId, data, eventParams);
   const createEvent: EventCreator = async (data, eventParams) => {
-    const result = await world.events.create(runId, data, {
+    const result = await writeEvent(data, {
       // Returned replay events only feed the log; read them the way replay
       // reads the log.
       resolveData: REPLAY_RESOLVE_DATA,
@@ -667,8 +682,7 @@ export async function runWorkflowWithQuickJS(params: {
    * asked for, because nothing replays a finished run's log. The node
    * engine's `deltaRequestCursor` makes the same exclusion for `sinceCursor`.
    */
-  const terminalCreateEvent: EventCreator = (data, eventParams) =>
-    world.events.create(runId, data, eventParams);
+  const terminalCreateEvent: EventCreator = writeEvent;
 
   // Event-limit guard: fail a runaway run once its log reaches the
   // server-supplied ceiling. With a restored snapshot `events` is only
@@ -785,6 +799,8 @@ export async function runWorkflowWithQuickJS(params: {
   const vmRestoreStart = tick();
   try {
     session = await startQuickJSWorkflow({
+      requireEventClaims: true,
+      loadAsset: params.loadAsset,
       // Pass the STRIPPED bundle to the VM so the inline source map
       // doesn't end up in the QuickJS heap. The original (unstripped)
       // `workflowCode` is still kept in this host-side scope and is used
@@ -801,7 +817,12 @@ export async function runWorkflowWithQuickJS(params: {
     });
     vmRestoreAndReplayMs = tick() - vmRestoreStart;
   } catch (err) {
-    if (!existingSnapshot) throw err;
+    if (
+      !existingSnapshot ||
+      QuickJSAssetError.is(err) ||
+      ReplayDivergenceError.is(err)
+    )
+      throw err;
     // Snapshot restore failed (corrupt bytes, incompatible quickjs-wasi
     // build across a redeploy without version-skew protection, ...).
     // Fall back to a fresh boot + full event replay — always correct,
@@ -827,6 +848,8 @@ export async function runWorkflowWithQuickJS(params: {
     if (read.covered) logView.setPosition(read.cursor, events.length);
     else logView.advanceCursor(read.cursor);
     session = await startQuickJSWorkflow({
+      requireEventClaims: true,
+      loadAsset: params.loadAsset,
       workflowCode: workflowCodeForVM,
       workflowId,
       workflowRun,
@@ -838,6 +861,7 @@ export async function runWorkflowWithQuickJS(params: {
     });
   }
   let result = session.result;
+  params.replayRecoveryReporter?.activate();
   const snapshotRestoreMs = Math.round(snapshotLoadMs + vmRestoreAndReplayMs);
 
   if (existingSnapshot) {
@@ -1765,7 +1789,8 @@ export async function runWorkflowWithQuickJS(params: {
           isSnapshotDictionaryCompressionAvailable()
             ? await getQuickJSBaselineDictionary(
                 workflowCodeForVM,
-                workflowId
+                workflowId,
+                params.loadAsset
               ).catch(warnDictionaryFailure)
             : undefined;
         if (dictionary) metadata.baselineDigest = dictionary.digest;

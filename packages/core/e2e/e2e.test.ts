@@ -54,11 +54,11 @@ import {
   cliInspectJsonUntil,
   createPerTestState,
   dumpTrackedRunDiagnostics,
+  expectStepFrame,
   fetchManifest,
   getCollectedRunIds,
   getWorkflowMetadata,
   hasNestedStepStackFrames,
-  hasStepSourceMaps,
   hasWorkflowSourceMaps,
   isJsApp,
   isLocalDeployment,
@@ -2310,25 +2310,19 @@ describe.concurrent('e2e', () => {
           async () => {
             const run = await start(await e2e('errorStepBasic'), []);
             const result = await run.returnValue;
+            const expectThrowFrame = (stack: string) =>
+              expectStepFrame(
+                stack,
+                'errorStepFn',
+                '99_e2e.ts',
+                "throw new Error('Step error message')"
+              );
 
             // Workflow catches the error and returns it
             expect(result.caught).toBe(true);
             expect(result.message).toContain('Step error message');
-            // Stack trace should contain the original step function name
-            expect(result.stack).toContain('errorStepFn');
+            expectThrowFrame(result.stack);
             expect(result.stack).not.toContain('evalmachine');
-
-            // Source maps are not supported everywhere — see
-            // hasStepSourceMaps() for the matrix. Only the positive direction
-            // is asserted: where maps are unsupported they still apply
-            // nondeterministically on some lanes (nuxt, nextjs-webpack), so
-            // asserting their absence pinned that nondeterminism as a flake.
-            // A stack resolving to source where none was promised is an
-            // improvement, not a failure — hasStepSourceMaps() is the record
-            // to update when a lane starts mapping reliably.
-            if (hasStepSourceMaps()) {
-              expect(result.stack).toContain('99_e2e.ts');
-            }
 
             // Verify step failed via CLI (--withData needed to resolve errorRef).
             // Polled: on world-vercel a single-orchestrator run's step list
@@ -2355,15 +2349,8 @@ describe.concurrent('e2e', () => {
             const errorData = failedStep.error.data ?? failedStep.error;
             expect(errorData.message).toContain('Step error message');
 
-            // Step error stack should contain the original step function name
-            expect(errorData.stack).toContain('errorStepFn');
+            expectThrowFrame(errorData.stack);
             expect(errorData.stack).not.toContain('evalmachine');
-
-            // Positive direction only — see the note on the first source-map
-            // assertion above.
-            if (hasStepSourceMaps()) {
-              expect(errorData.stack).toContain('99_e2e.ts');
-            }
 
             // Workflow completed (error was caught)
             const { json: runData } = await cliInspectJson(`runs ${run.runId}`);
@@ -2377,25 +2364,30 @@ describe.concurrent('e2e', () => {
           async () => {
             const run = await start(await e2e('errorStepCrossFile'), []);
             const result = await run.returnValue;
+            const expectHelperFrames = (stack: string) => {
+              if (hasNestedStepStackFrames()) {
+                expectStepFrame(
+                  stack,
+                  'throwErrorFromStep',
+                  'helpers.ts',
+                  "throw new Error('Step error from imported helper module')"
+                );
+              }
+              expectStepFrame(
+                stack,
+                'stepThatThrowsFromHelper',
+                'helpers.ts',
+                'stepErrorHelpers.throwErrorFromStep()'
+              );
+            };
 
             // Workflow catches the error and returns message + stack
             expect(result.caught).toBe(true);
             expect(result.message).toContain(
               'Step error from imported helper module'
             );
-            // Stack trace propagates to caught error with function names and source file.
-            // Some production bundlers collapse non-exported helper frames.
-            if (hasNestedStepStackFrames()) {
-              expect(result.stack).toContain('throwErrorFromStep');
-            }
-            expect(result.stack).toContain('stepThatThrowsFromHelper');
+            expectHelperFrames(result.stack);
             expect(result.stack).not.toContain('evalmachine');
-
-            // Positive direction only — see the note on the first source-map
-            // assertion above.
-            if (hasStepSourceMaps()) {
-              expect(result.stack).toContain('helpers.ts');
-            }
 
             // Verify step failed via CLI - same stack info available there too (--withData needed to resolve errorRef).
             // Polled for the reason given in the previous test.
@@ -2416,16 +2408,8 @@ describe.concurrent('e2e', () => {
             // See note above: serialized step errors arrive as Instance refs
             // when the FatalError class isn't registered in this process.
             const errorData = failedStep.error.data ?? failedStep.error;
-            if (hasNestedStepStackFrames()) {
-              expect(errorData.stack).toContain('throwErrorFromStep');
-            }
-            expect(errorData.stack).toContain('stepThatThrowsFromHelper');
+            expectHelperFrames(errorData.stack);
             expect(errorData.stack).not.toContain('evalmachine');
-            // Positive direction only — see the note on the first source-map
-            // assertion above.
-            if (hasStepSourceMaps()) {
-              expect(errorData.stack).toContain('helpers.ts');
-            }
 
             // Workflow completed (error was caught)
             const { json: runData } = await cliInspectJson(`runs ${run.runId}`);

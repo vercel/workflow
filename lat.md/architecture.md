@@ -35,6 +35,12 @@ Concurrency locks ([[packages/core/src/lock.ts#experimental_lock]]) admit at mos
 
 Design notes live as markdown next to the code they describe, not in the docs site, which never links to source files: [[packages/core/src/runtime/spec9/README.md|`packages/core/src/runtime/spec9/README.md`]] (the spec 9 reference), `packages/core/src/runtime/spec8/*.md` (turbo mode, lazy inline step start, inline step message ownership, batched event writes), `packages/core/src/runtime/*.md` (eager processing, resilient start, durable and resilient hook resume) and [[packages/core/src/attributes-mvp.md|`packages/core/src/attributes-mvp.md`]]. Read the relevant note before changing that behaviour, and update it in the same change.
 
+## QuickJS replay divergence
+
+[[packages/core/src/runtime/quickjs-runtime.ts#checkReplayClaim]] validates event identity before pending operations are released. [[packages/core/src/runtime/quickjs-runtime.ts#endTerminalInertBatch]] checks unresolved claims after the VM drains a complete batch. Only the current batch can retain unmatched events.
+
+[[packages/core/src/runtime/spec9/delivery.ts#runDelivery]] retries a diverged replay in the same delivery from a full load, bypassing snapshots. [[packages/core/src/runtime/spec8/delivery.ts#runDelivery]] queues a recovery instead. Both bound retries and report the divergent event ids on exhaustion.
+
 ## Key workflow concepts
 
 **These are only relevant when writing code using the Workflow SDK**
@@ -47,7 +53,7 @@ Design notes live as markdown next to the code they describe, not in the docs si
 
 ## QuickJS guest state
 
-[[packages/core/src/runtime/quickjs-runtime.ts#REPLAY_HELPERS_JS]] compiles state inspection, open-hook enumeration and pending operation projection once per VM. [[packages/core/src/runtime/quickjs-runtime.ts#openReplayHelpers]] replaces older tables on restore.
+[[packages/core/src/runtime/quickjs-runtime.ts#REPLAY_HELPERS_JS]] compiles state inspection, open-hook enumeration and pending operation projection once per VM. [[packages/core/src/runtime/quickjs-runtime.ts#openReplayHelpers]] replaces tables whose source hash is missing or differs on restore.
 
 [[packages/core/src/runtime/quickjs-runtime.ts#dumpPendingOps]] reads projected metadata separately from raw values. Suspension and terminal drain share the serialized byte cache so a getter cannot change an already captured input.
 
@@ -60,13 +66,31 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Workflow files must contain `"use workflow"` or `"use step"` directives to be processed
 - Add `.swc` directory to `.gitignore` for SWC plugin cache artifacts
 
+## QuickJS engine files
+
+[[packages/builders/src/base-builder.ts#BaseBuilder#createFlowAssets]] ships the engine and four extensions independently of the optional snapshot. A run can choose QuickJS even on a deployment built with Node as the default.
+
+[[packages/core/scripts/build-quickjs-assets.js]] records version, extension descriptors and digests instead of binary data. [[packages/core/src/runtime/quickjs-assets.ts#readQuickJSAssets]] verifies the files from the route loader or the installed package. [[packages/core/src/runtime/quickjs-runtime.ts#getCompiledAssets]] shares compilation across concurrent runs, retries failed loads and skips reads on hosts with precompiled modules.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#loadEngineFiles]] retries an unreadable or mismatched route set against the installed package. Both orchestrators propagate [[packages/core/src/runtime/quickjs-asset-error.ts#QuickJSAssetError]] to the queue for bounded redelivery rather than treating a host startup failure as a workflow outcome. [[packages/core/src/runtime/quickjs-assets.test.ts]] verifies that the same message can complete after repair.
+
+## SvelteKit server assets
+
+[[packages/sveltekit/src/plugin.ts#loadBuilder]] selects inline base64 for QuickJS assets when the app uses adapter-node 5, which drops non-JavaScript server files. Adapter-node 6 and adapter-vercel use the chunk-relative file loader.
+
+## Astro server assets
+
+For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#LocalBuilder]] embeds QuickJS assets as base64 in the flow route and decodes them on demand to keep them out of the static manifest.
+
 ## QuickJS snapshot dictionaries
 
-[[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromDictionary]] keeps the baseline VM’s linear memory and its serialized zstd dictionary in one read-only allocation. This applies to both locally prepared and prebuilt baselines.
+[[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromBytes]] shares serialized storage with the read-only heap view for baselines and run snapshots. [[packages/core/src/serialization/compression.ts#zstdDecompressWithDictionary]] returns a view into the inflated frame. Each restored VM owns its writable memory.
 
-[[packages/builders/src/base-builder.ts#BaseBuilder#prebuildsFlowAssets]] defaults to the build-time QuickJS selection. `WORKFLOW_QUICKJS_PREBUILT_BASELINE` overrides that choice for supported production builds. Watch builds skip it. Without a shipped baseline, QuickJS prepares one on demand.
+[[packages/builders/src/base-builder.ts#BaseBuilder#shouldPrebuildQuickJSBaseline]] defaults to the build-time QuickJS selection. `WORKFLOW_QUICKJS_PREBUILT_BASELINE` overrides that choice for supported production builds. Watch builds skip it. Without a shipped baseline, QuickJS prepares one on demand.
 
 [[packages/core/src/runtime/quickjs-runtime.ts#getBaselineEntry]] logs the source on each cache fill: prebuilt, hydrated or ineligible. If dictionary preparation throws, [[packages/core/src/runtime/quickjs-snapshot-warnings.ts#warnDictionaryFailure]] logs the cause once per process. Saves fall back to ordinary compression and restores that require the missing dictionary replay the event log.
+
+For RAM-only parking, [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runQuickJSDelivery]] skips heap telemetry and checks the WASM memory size before copying. The final serialized size still decides admission. A smaller RAM budget never prevents a scheduled persistent save.
 
 ## Architecture notes
 

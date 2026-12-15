@@ -143,6 +143,7 @@ import {
 import { armLockTick, worldRunsLockTicks } from '../lock-tick.js';
 import { isLockRefusal, publishLockHandoffWakes } from '../lock-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
+import { QuickJSAssetError } from '../quickjs-asset-error.js';
 import {
   forgetRunAtSnapshotThreshold,
   tick,
@@ -1691,6 +1692,12 @@ async function runDelivery(
   while (true) {
     try {
       const result = await orchestrate();
+      if (result === 'retry-divergence') {
+        forgetConsumedPosition(world, runId);
+        deleteParkedQuickJSSnapshot(world, runId);
+        restartInPlace();
+        continue;
+      }
       // A failed turbo `run_started` decides the delivery even when the pass
       // returned normally: a handler that reads a conflict as "the run
       // already finished" (a terminal write's, say) may have swallowed the
@@ -2085,7 +2092,7 @@ async function runDelivery(
   }
 
   async function orchestrate(): Promise<
-    { timeoutSeconds: number } | undefined
+    { timeoutSeconds: number } | 'retry-divergence' | undefined
   > {
     let run: WorkflowRun | undefined;
     let preloadedSnapshot: PreloadedQuickJSSnapshot | undefined;
@@ -2125,6 +2132,7 @@ async function runDelivery(
       }
     } else {
       const parkedSnapshot =
+        divergences.length === 0 &&
         !runInput &&
         hookInput === undefined &&
         !recoveryDelivery &&
@@ -2340,6 +2348,7 @@ async function runDelivery(
           }
         }
       } else if (
+        divergences.length === 0 &&
         shouldProbeSnapshotBeforeFullLoad({
           world,
           runId,
@@ -3048,6 +3057,9 @@ async function runDelivery(
       try {
         const quickjsResult = await runWorkflowWithQuickJS({
           workflowCode: effectiveWorkflowCode,
+          replayRecoveryReporter: divergences.length
+            ? replayRecoveryReporter
+            : undefined,
           workflowName,
           workflowRun,
           getEncryptionKey: () => encryptionKey.value,
@@ -3080,10 +3092,11 @@ async function runDelivery(
           },
           requestId,
           writer,
-          // Off for the rest of a delivery that run-ahead stopped once, as
-          // on the node engine below.
+          // Recovery must check the freshly loaded log without speculation.
           runAheadDepth:
-            isRunAheadDisabledFor(world) || runAheadRestarts > 0
+            isRunAheadDisabledFor(world) ||
+            runAheadRestarts > 0 ||
+            divergences.length > 0
               ? 0
               : getRunAheadDepth(),
           // As on the node engine below.
@@ -3121,6 +3134,7 @@ async function runDelivery(
         if (
           OrchestratorSupersededError.is(err) ||
           turboStartFailure ||
+          QuickJSAssetError.is(err) ||
           isRetryableWorldError(err) ||
           isQueueSendFailure(err) ||
           // Run-ahead stopped the pass: the delivery restarts in place.
@@ -3128,6 +3142,24 @@ async function runDelivery(
           RunAheadStopError.is(writer.stopCause)
         ) {
           throw err;
+        }
+        if (ReplayDivergenceError.is(err)) {
+          // A speculative write can still invalidate this pass. Settle
+          // it before deciding whether the log itself diverged.
+          await awaitRunReady();
+          await writer.idle();
+          if (writer.stopCause) throw writer.stopCause;
+          const recovery = recordDivergence(err);
+          if (recovery.type === 'recover') return 'retry-divergence';
+          return await failRun(
+            recovery.error,
+            effectiveWorkflowCode,
+            {
+              count: recovery.divergenceCount,
+              eventIds: recovery.divergenceEventIds,
+            },
+            recovery.logFields
+          );
         }
         return await failRun(err, effectiveWorkflowCode);
       }
