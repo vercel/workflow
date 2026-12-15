@@ -210,6 +210,10 @@ A marked event of another delivery that is ordered before an event the VM alread
 
 ## Engine benchmarks
 
+The integration trial on `nate/combined-engine-trial` uses [[packages/core/e2e/benchmark.test.ts#trial]] to compare Node, QuickJS and QuickJS with live parking on one deployment. Six lanes rotate all arm orders across 30 independent runs per arm per scenario.
+
+[[workbench/example/workflows/97_bench.ts#benchHistoryTrial]] probes the first and repeat timer at roughly 100, 1,000 and 10,000 events. The runner checks committed wait positions and records actual session checkout paths. [[workbench/example/workflows/97_bench.ts#benchHookTrial]] measures eight separate wake-ups and [[workbench/example/workflows/97_bench.ts#benchFrozenTrial]] applies 64 updates to a 256 KiB value. Process samples include other concurrent work. The Actions summary reports run-level quantiles and the artifact contains individual observations and failures.
+
 [[.github/workflows/benchmarks.yml]] runs the deployed [[packages/core/e2e/benchmark.test.ts]] on Node and adds QuickJS on main, manual dispatches and QuickJS matrix PRs. The deployment selects the engine per run and the preflight verifies the persisted stamp.
 
 [[.github/scripts/render-benchmark-comment.mjs]] matches results by engine. The timer scenario measures deadline to step entry, including queue delay, rather than isolated VM restore. Process CPU and RSS readings are diagnostic samples, not per-workflow accounting.

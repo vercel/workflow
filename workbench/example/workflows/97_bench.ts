@@ -17,7 +17,72 @@
 // Streaming delivery performance is measured in durabench. The streaming
 // steps here exercise the runtime's TTFS paths, not write-to-read latency.
 
-import { createHook, getWritable, sleep } from 'workflow';
+import { createHook, getWorkflowMetadata, getWritable, sleep } from 'workflow';
+
+async function trialSample(runId: string) {
+  'use step';
+  const at = Date.now();
+  const usage = process.cpuUsage();
+  const host = globalThis as typeof globalThis & {
+    __trialSessions?: Map<string, unknown>;
+  };
+  return {
+    at,
+    cpuUs: usage.user + usage.system,
+    rss: process.memoryUsage.rss(),
+    processStart: performance.timeOrigin,
+    session: host.__trialSessions?.get(runId),
+  };
+}
+
+export async function benchHistoryTrial() {
+  'use workflow';
+  const id = getWorkflowMetadata().workflowRunId;
+  const probes = [];
+  let steps = 0;
+  for (const target of [100, 1000, 10000]) {
+    // Two events per inline noop. Include the probes from earlier rounds.
+    while (steps * 2 + probes.length * 6 < target) await timedNoopStep(steps++);
+    // Keep the first probe even when persistence is due. The second can
+    // exercise RAM-only parking without modifying the checkpoint policy.
+    for (let turn = 0; turn < 2; turn++) {
+      const before = await trialSample(id);
+      const due = before.at + 15000;
+      await sleep(new Date(due));
+      probes.push({ target, turn, before, due, after: await trialSample(id) });
+    }
+  }
+  return probes;
+}
+
+export async function benchHookTrial(token: string) {
+  'use workflow';
+  const hook = createHook<number>({ token });
+  const id = getWorkflowMetadata().workflowRunId;
+  const probes = [];
+  for (let i = 0; i < 8; i++) {
+    const due = await hook;
+    probes.push({ due, after: await trialSample(id) });
+  }
+  return probes;
+}
+
+async function trialAppend(state: readonly string[], i: number) {
+  'use step';
+  if (!Object.isFrozen(state)) throw new Error('state thawed');
+  return Object.freeze([...state, `turn-${i}`]);
+}
+
+export async function benchFrozenTrial() {
+  'use workflow';
+  const id = getWorkflowMetadata().workflowRunId;
+  const before = await trialSample(id);
+  let state: readonly string[] = Object.freeze(['x'.repeat(256 * 1024)]);
+  for (let i = 0; i < 64; i++) state = await trialAppend(state, i);
+  if (!Object.isFrozen(state) || state.length !== 65 || state[64] !== 'turn-63')
+    throw new Error('state diverged');
+  return { before, after: await trialSample(id) };
+}
 
 async function sampleProcess() {
   'use step';

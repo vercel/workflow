@@ -1,7 +1,7 @@
 import { trace } from '@opentelemetry/api';
 import type { NextRequest } from 'next/server';
 import { NextResponse } from 'next/server';
-import { start } from 'workflow/api';
+import { resumeHook, start } from 'workflow/api';
 import { allWorkflows } from '@/_workflows';
 
 // In-deployment trigger for the benchmark runner
@@ -24,12 +24,19 @@ export async function POST(request: NextRequest) {
   let workflowFn: string;
   let args: unknown[];
   let runtime: 'node' | 'quickjs' | undefined;
+  let benchmarkArm: 'node' | 'quickjs' | 'live' | undefined;
   try {
     const body = (await request.json()) as {
       workflowFn?: string;
       args?: unknown[];
       runtime?: unknown;
+      arm?: unknown;
+      hook?: string;
     };
+    if (typeof body.hook === 'string' && body.hook.startsWith('trial-')) {
+      await resumeHook(body.hook, Date.now());
+      return NextResponse.json({ ok: true });
+    }
     if (!body.workflowFn) {
       return NextResponse.json(
         { error: '`workflowFn` is required' },
@@ -49,6 +56,10 @@ export async function POST(request: NextRequest) {
       );
     }
     runtime = body.runtime;
+    if (body.arm === 'live' || body.arm === 'node' || body.arm === 'quickjs') {
+      benchmarkArm = body.arm;
+      runtime = benchmarkArm === 'node' ? 'node' : 'quickjs';
+    }
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
@@ -70,7 +81,7 @@ export async function POST(request: NextRequest) {
     // measured window contains none of the CI->ingress request path.
     const clientStart = Date.now();
     // @ts-expect-error - arbitrary call to a dynamically resolved workflow
-    const run = await start(fn, args, { runtime });
+    const run = await start(fn, args, { runtime, benchmarkArm });
     // Surface this request's trace id so the runner can log a benchmark run's
     // Datadog trace next to its run id, instead of anyone having to hunt for it
     // by deployment id / time window. The span is the one @vercel/otel opened

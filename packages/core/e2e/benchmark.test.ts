@@ -82,6 +82,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { eventIdToSlot } from '@workflow/world';
 import { afterAll, beforeAll, describe, test } from 'vitest';
 import { fetchWithTrustedSources } from '../../../scripts/trusted-sources-headers.mjs';
 import { getRun, getWorld } from '../src/runtime';
@@ -233,12 +234,13 @@ function withTimeout<T>(
  */
 async function triggerBenchRun(
   workflowFn: string,
-  args: unknown[] = []
+  args: unknown[] = [],
+  arm?: string
 ): Promise<BenchTriggerResponse> {
   const response = await fetchWithTrustedSources(`${deploymentUrl}/api/bench`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ workflowFn, args, runtime: engine }),
+    body: JSON.stringify({ workflowFn, args, runtime: engine, arm }),
   });
   if (!response.ok) {
     const body = await response.text().catch(() => '');
@@ -553,6 +555,260 @@ function getBackend(): string {
 
 // Short scenario labels for the results table; the descriptions are rendered
 // as a legend at the bottom of the PR comment.
+type Arm = 'node' | 'quickjs' | 'live';
+type Probe = {
+  at: number;
+  rss: number;
+  cpuUs: number;
+  processStart: number;
+  session?: { path: string; heap: number; delivery: string; restoreMs: number };
+};
+type TrialSample = {
+  arm: Arm;
+  runId: string;
+  metrics: Record<string, number>;
+  probes: Probe[];
+  historySlots: number[];
+};
+const orders: Arm[][] = [
+  ['node', 'quickjs', 'live'],
+  ['live', 'quickjs', 'node'],
+  ['quickjs', 'live', 'node'],
+  ['node', 'live', 'quickjs'],
+  ['live', 'node', 'quickjs'],
+  ['quickjs', 'node', 'live'],
+];
+const trials: Record<string, unknown[]> = {
+  benchStepWorkflow: [],
+  benchStreamWorkflow: [],
+  benchHookStreamWorkflow: [],
+  benchFanOutStepsWorkflow: [100],
+  benchFrozenTrial: [],
+  benchSequentialStepsWorkflow: [1020],
+  benchResumeWorkflow: [510],
+  benchHookTrial: [],
+  benchHistoryTrial: [],
+};
+
+async function trial(fn: string, arm: Arm): Promise<TrialSample> {
+  const token = `trial-${crypto.randomUUID()}`;
+  const { runId, clientStart } = await triggerBenchRun(
+    fn,
+    fn === 'benchHookTrial' ? [token] : trials[fn],
+    arm
+  );
+  console.log(`start ${fn} ${arm} ${runId}`);
+  if (fn === 'benchHookTrial') {
+    for (let i = 0; i < 8; i++) {
+      // Exceed the default 5s hook linger; timestamp in the trigger route.
+      await new Promise((resolve) => setTimeout(resolve, 9000));
+      const response = await fetchWithTrustedSources(
+        `${deploymentUrl}/api/bench`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ hook: token }),
+        }
+      );
+      if (!response.ok)
+        throw new Error(`hook ${runId} turn ${i}: ${response.status}`);
+    }
+  }
+  const value = await withTimeout(
+    getReturnValue(runId),
+    900000,
+    `${fn} ${runId}`
+  );
+  const row = await (await getWorld()).runs.get(runId);
+  if (
+    row.executionContext?.workflowVm !==
+      (arm === 'node' ? 'node' : 'quickjs') ||
+    row.executionContext?.benchmarkArm !== arm
+  )
+    throw new Error(`Unexpected runtime stamp: ${runId} ${arm}`);
+  const metrics: Record<string, number> = {};
+  const probes: Probe[] = [];
+  const historySlots: number[] = [];
+  if (fn === 'benchHistoryTrial' || fn === 'benchHookTrial') {
+    const turns = value as {
+      target?: number;
+      turn?: number;
+      due: number;
+      before?: Probe;
+      after: Probe;
+    }[];
+    if (turns.length !== (fn === 'benchHistoryTrial' ? 6 : 8))
+      throw new Error(`Incomplete turns ${runId}`);
+    const delays = [];
+    for (const { target, turn, before, due, after } of turns) {
+      if (before) probes.push(before);
+      probes.push(after);
+      const delay = Math.max(0, after.at - due);
+      if (target)
+        metrics[`~${target} events ${turn ? 'repeat' : 'first'} ms`] = delay;
+      else delays.push(delay);
+    }
+    if (delays.length) metrics['hook p75 ms'] = computeStats(delays).p75;
+    if (fn === 'benchHistoryTrial') {
+      // Verify history after the measured run. No payloads or step inputs.
+      let cursor: string | undefined;
+      const world = await getWorld();
+      for (let page = 0; page < 100 && historySlots.length < 6; page++) {
+        const read = await world.events.list({
+          runId,
+          resolveData: 'none',
+          pagination: { sortOrder: 'asc', limit: 1000, cursor },
+        });
+        for (const event of read.data) {
+          if (event.eventType === 'wait_completed')
+            historySlots.push(eventIdToSlot(event.eventId) ?? 0);
+        }
+        if (!read.hasMore || !read.cursor || read.cursor === cursor) break;
+        cursor = read.cursor;
+      }
+      if (
+        historySlots.length !== 6 ||
+        historySlots.some((slot, i) => slot < (turns[i].target ?? 0))
+      )
+        throw new Error(`Unexpected resume slots ${historySlots} for ${runId}`);
+    }
+  } else if (fn === 'benchFrozenTrial' || fn === 'benchResumeWorkflow') {
+    const { first, before, after, due } = value as {
+      first?: Probe;
+      before: Probe;
+      after: Probe;
+      due?: number;
+    };
+    if (first) probes.push(first);
+    probes.push(before, after);
+    if (due) metrics['timer ms'] = Math.max(0, after.at - due);
+    else metrics['64 frozen updates ms'] = after.at - before.at;
+  } else {
+    const steps = timingsFromReturnValue(value, runId);
+    if (steps.length !== (trials[fn][0] ?? 1))
+      throw new Error(`Incomplete steps ${runId}`);
+    if (fn === 'benchSequentialStepsWorkflow') {
+      const gaps = steps
+        .slice(1)
+        .flatMap((s, i) =>
+          s.kind === 'inline' ? [s.start - steps[i].end] : []
+        );
+      metrics['inline p75 ms'] = computeStats(gaps).p75;
+      metrics['overhead ms'] = workflowOverheadMs(clientStart, steps);
+    } else if (fn === 'benchFanOutStepsWorkflow') {
+      metrics['first ms'] = Math.min(...steps.map((s) => s.end)) - clientStart;
+      metrics['last ms'] = Math.max(...steps.map((s) => s.end)) - clientStart;
+    } else metrics['first ms'] = steps[0].start - clientStart;
+  }
+  if (probes.length)
+    metrics['sampled peak RSS MiB'] =
+      Math.max(...probes.map((s) => s.rss)) / 1048576;
+  if (Object.values(metrics).some((n) => !Number.isFinite(n)))
+    throw new Error(`Invalid timing ${runId}`);
+  if (arm !== 'live' && probes.some((p) => p.session?.path === 'live'))
+    throw new Error(`Wrong parking policy ${runId}`);
+  return { arm, runId, metrics, probes, historySlots };
+}
+
+test.runIf(process.env.BENCH_TRIAL === '1')(
+  'balanced engine trial',
+  { retry: 0, timeout: 315 * 60_000 },
+  async () => {
+    const blocks = envInt('TRIAL_BLOCKS', 30);
+    const summary = (line: string) => {
+      console.log(line);
+      if (process.env.GITHUB_STEP_SUMMARY)
+        fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${line}\n`);
+    };
+    const file = `trial-${process.env.GITHUB_SHA ?? 'local'}.jsonl`;
+    const record = (result: unknown) =>
+      fs.appendFileSync(file, `${JSON.stringify(result)}\n`);
+    summary(
+      'Six concurrent lanes, all six arm orders. One value per independent workflow run. RSS and cumulative CPU are process diagnostics, not per-run usage. Timer delay includes queue delivery.'
+    );
+    for (const arm of orders[0]) await trial('benchStepWorkflow', arm);
+    let incomplete = false;
+    for (const fn of Object.keys(trials)) {
+      if (
+        process.env.TRIAL_ONLY &&
+        !process.env.TRIAL_ONLY.split(',').includes(fn)
+      )
+        continue;
+      const samples: TrialSample[] = [];
+      // One sequential lane per permutation. Rotate the order within each
+      // lane on the next round; each arm occupies each position 10 times.
+      await Promise.all(
+        orders.slice(0, blocks).map(async (_, lane) => {
+          for (let block = lane; block < blocks; block += 6) {
+            for (const arm of orders[(lane + Math.floor(block / 6)) % 6]) {
+              for (let attempt = 0; attempt < 3; attempt++) {
+                try {
+                  const sample = await trial(fn, arm);
+                  samples.push(sample);
+                  record({ fn, block, attempt, ...sample });
+                  break;
+                } catch (error) {
+                  console.error(fn, block, arm, attempt, String(error));
+                  record({ fn, block, arm, attempt, error: String(error) });
+                }
+              }
+            }
+          }
+        })
+      );
+      summary(
+        `\n### ${fn}\n\n|Arm|Independent runs|Metric|p50|p75|p90|\n|---|---:|---|---:|---:|---:|`
+      );
+      for (const arm of orders[0]) {
+        const runs = samples.filter((s) => s.arm === arm);
+        if (runs.length !== blocks) incomplete = true;
+        if (fn === 'benchHistoryTrial' && runs.length) {
+          const ranges = runs[0].historySlots.map((_, i) => {
+            const slots = runs.map((r) => r.historySlots[i]);
+            return `${Math.min(...slots)}–${Math.max(...slots)}`;
+          });
+          summary(
+            `|${arm}|${runs.length}|Wait completion slots: ${ranges.join(', ')}|—|—|—|`
+          );
+        }
+        for (const name of Object.keys(runs[0]?.metrics ?? {})) {
+          const values = runs.map((s) => s.metrics[name]).sort((a, b) => a - b);
+          const p = (q: number) =>
+            values[Math.ceil(values.length * q) - 1].toFixed(1);
+          summary(
+            `|${arm}|${runs.length}|${name}|${p(0.5)}|${p(0.75)}|${p(0.9)}|`
+          );
+        }
+        if (
+          arm !== 'node' &&
+          (fn === 'benchHistoryTrial' || fn === 'benchHookTrial')
+        ) {
+          const paths: Record<string, number> = {};
+          for (const run of runs) {
+            const seen = new Set<string>();
+            for (const [i, probe] of run.probes.entries()) {
+              const session = probe.session;
+              const path = !session
+                ? 'unknown'
+                : seen.has(session.delivery)
+                  ? 'same delivery'
+                  : session.path;
+              if (session) seen.add(session.delivery);
+              if (fn === 'benchHistoryTrial' && i % 2 === 0) continue;
+              paths[path] = (paths[path] ?? 0) + 1;
+            }
+          }
+          summary(
+            `|${arm}|${runs.length}|Resume paths: ${JSON.stringify(paths)}|—|—|—|`
+          );
+        }
+      }
+    }
+    if (incomplete)
+      throw new Error('Incomplete sample count; inspect trial artifact');
+  }
+);
+
 const SCENARIO_STEP = 'step';
 const SCENARIO_TURBO_STREAM = 'stream';
 const SCENARIO_HOOK_STREAM = 'hook + stream';
@@ -610,276 +866,286 @@ function datadogRunSearchUrl(runId: string): string {
 // A benchmark failure is a measurement, not a flake — opt out of the CI-wide
 // e2e retry (vitest.config.ts) so a regression isn't papered over by a
 // second, luckier sample (and scenario runtime isn't doubled).
-describe('workflow benchmarks', { retry: 0 }, () => {
-  // Preflight: prove the deployment executes workflows (and the trigger route
-  // works) before any scenario spends its attempt budget. Without this, a
-  // target that accepts run creation but never executes runs (e.g. queue not
-  // delivering to the deployment) makes every iteration of every scenario wait
-  // out RUN_TIMEOUT_MS, and the job dies at its time limit without a useful
-  // error.
-  beforeAll(async () => {
-    const { runId } = await triggerBenchRun(
-      'benchSequentialStepsWorkflow',
-      [1]
-    );
-    try {
-      const returnValue = await withTimeout(
-        getReturnValue(runId),
-        PREFLIGHT_TIMEOUT_MS,
-        `preflight run (run ${runId})`
+describe.skipIf(process.env.BENCH_TRIAL === '1')(
+  'workflow benchmarks',
+  { retry: 0 },
+  () => {
+    // Preflight: prove the deployment executes workflows (and the trigger route
+    // works) before any scenario spends its attempt budget. Without this, a
+    // target that accepts run creation but never executes runs (e.g. queue not
+    // delivering to the deployment) makes every iteration of every scenario wait
+    // out RUN_TIMEOUT_MS, and the job dies at its time limit without a useful
+    // error.
+    beforeAll(async () => {
+      const { runId } = await triggerBenchRun(
+        'benchSequentialStepsWorkflow',
+        [1]
       );
-      timingsFromReturnValue(returnValue, runId);
-      if (engine) {
-        const row = await (await getWorld()).runs.get(runId);
-        if (row.executionContext?.workflowVm !== engine) {
-          throw new Error(`Deployment did not record ${engine} for ${runId}`);
+      try {
+        const returnValue = await withTimeout(
+          getReturnValue(runId),
+          PREFLIGHT_TIMEOUT_MS,
+          `preflight run (run ${runId})`
+        );
+        timingsFromReturnValue(returnValue, runId);
+        if (engine) {
+          const row = await (await getWorld()).runs.get(runId);
+          if (row.executionContext?.workflowVm !== engine) {
+            throw new Error(`Deployment did not record ${engine} for ${runId}`);
+          }
         }
+        console.log(`[bench] preflight ok (run ${runId})`);
+      } catch (error) {
+        throw new Error(
+          `Benchmark preflight failed — the deployment accepted the run but did not execute it to completion; aborting all scenarios. ${(error as Error).message}`
+        );
       }
-      console.log(`[bench] preflight ok (run ${runId})`);
-    } catch (error) {
-      throw new Error(
-        `Benchmark preflight failed — the deployment accepted the run but did not execute it to completion; aborting all scenarios. ${(error as Error).message}`
-      );
-    }
-  }, PREFLIGHT_TIMEOUT_MS + 60_000);
+    }, PREFLIGHT_TIMEOUT_MS + 60_000);
 
-  test('scenario: 1 no-op step (turbo)', { timeout: 30 * 60_000 }, async () => {
-    const results = await runScenario(SCENARIO_STEP, STREAM_ITERATIONS, () =>
-      runStreamIteration('benchStepWorkflow')
+    test(
+      'scenario: 1 no-op step (turbo)',
+      { timeout: 30 * 60_000 },
+      async () => {
+        const results = await runScenario(
+          SCENARIO_STEP,
+          STREAM_ITERATIONS,
+          () => runStreamIteration('benchStepWorkflow')
+        );
+        recordMetric(
+          'ttfs',
+          SCENARIO_STEP,
+          results.map((r) => r.ttfsMs),
+          TTFS_TARGETS
+        );
+      }
     );
-    recordMetric(
-      'ttfs',
-      SCENARIO_STEP,
-      results.map((r) => r.ttfsMs),
-      TTFS_TARGETS
-    );
-  });
 
-  test(
-    'scenario: 1 streaming step (turbo)',
-    { timeout: 30 * 60_000 },
-    async () => {
+    test(
+      'scenario: 1 streaming step (turbo)',
+      { timeout: 30 * 60_000 },
+      async () => {
+        const results = await runScenario(
+          SCENARIO_TURBO_STREAM,
+          STREAM_ITERATIONS,
+          () => runStreamIteration('benchStreamWorkflow')
+        );
+        recordMetric(
+          'ttfs',
+          SCENARIO_TURBO_STREAM,
+          results.map((r) => r.ttfsMs),
+          TTFS_TARGETS
+        );
+      }
+    );
+
+    test(
+      'scenario: hook + 1 step (non-turbo)',
+      { timeout: 30 * 60_000 },
+      async () => {
+        const results = await runScenario(
+          SCENARIO_HOOK_STREAM,
+          STREAM_ITERATIONS,
+          () => runStreamIteration('benchHookStreamWorkflow')
+        );
+        recordMetric(
+          'ttfs',
+          SCENARIO_HOOK_STREAM,
+          results.map((r) => r.ttfsMs),
+          TTFS_TARGETS
+        );
+      }
+    );
+
+    test('scenario: fan-out steps', { timeout: 60 * 60_000 }, async () => {
       const results = await runScenario(
-        SCENARIO_TURBO_STREAM,
-        STREAM_ITERATIONS,
-        () => runStreamIteration('benchStreamWorkflow')
+        SCENARIO_FANOUT,
+        FANOUT_ITERATIONS,
+        () => runFanOutIteration(FANOUT_STEP_COUNT),
+        {
+          // No warmup: a warmup iteration costs a whole fan-out run, the earlier
+          // scenarios already warmed the client and the world, and cold starts
+          // are kept in these numbers on purpose (see the file header).
+          warmupIterations: 0,
+        }
+      );
+      // Same reason the sequential scenario logs its runs: when a percentile
+      // moves, the investigation starts in APM, and the run ids behind these
+      // samples are only available here.
+      for (const { runId, traceId } of results) {
+        console.log(
+          `[bench] ${SCENARIO_FANOUT} run ${runId}` +
+            (traceId ? ` — trace ${DATADOG_TRACE_URL}${traceId}` : '') +
+            ` — spans ${datadogRunSearchUrl(runId)}`
+        );
+      }
+      // No targets: fan-out latency under contention is a new population, and the
+      // single-step TTFS targets describe a different shape of run.
+      recordMetric(
+        'fanout-ttfs',
+        SCENARIO_FANOUT,
+        results.map((r) => r.fanOutTtfsMs)
       );
       recordMetric(
-        'ttfs',
-        SCENARIO_TURBO_STREAM,
-        results.map((r) => r.ttfsMs),
-        TTFS_TARGETS
+        'fanout-ttls',
+        SCENARIO_FANOUT,
+        results.map((r) => r.fanOutTtlsMs)
       );
-    }
-  );
+    });
 
-  test(
-    'scenario: hook + 1 step (non-turbo)',
-    { timeout: 30 * 60_000 },
-    async () => {
+    test('scenario: sequential steps', { timeout: 60 * 60_000 }, async () => {
       const results = await runScenario(
-        SCENARIO_HOOK_STREAM,
-        STREAM_ITERATIONS,
-        () => runStreamIteration('benchHookStreamWorkflow')
+        SCENARIO_SEQUENTIAL,
+        SEQUENTIAL_ITERATIONS,
+        () => runSequentialIteration(SEQUENTIAL_STEP_COUNT),
+        {
+          // No warmup: STSO gaps are measured entirely on the deployment (the
+          // other scenarios already warmed the client + world), and a warmup
+          // run of this scenario would cost as much as a recorded one.
+          warmupIterations: 0,
+          // A long run occasionally fails outright (e.g. replay divergence
+          // under a large event log); give the default single iteration two
+          // spare attempts instead of failing the whole scenario.
+          extraAttempts: Math.max(2, Math.ceil(SEQUENTIAL_ITERATIONS * 0.5)),
+        }
+      );
+      // Name the runs behind the STSO histograms in this job's own log, right
+      // where they were produced. When a bucket looks wrong the investigation
+      // starts in APM, and this saves the usual hunt by deployment id + time
+      // window. Logged rather than rendered into the PR comment so it is also
+      // there for a local `pnpm bench` and for a run whose comment step never
+      // gets to execute.
+      for (const { runId, traceId } of results) {
+        console.log(
+          `[bench] ${SCENARIO_SEQUENTIAL} run ${runId}` +
+            (traceId ? ` — trace ${DATADOG_TRACE_URL}${traceId}` : '') +
+            ` — spans ${datadogRunSearchUrl(runId)}`
+        );
+      }
+      // Report STSO split by whether the step that ends the gap was 'inline'
+      // (same warm process as the step before it — pure framework overhead) or
+      // a 'queue-hop' (first step of a fresh process — dispatch + reinit cost).
+      // Ground truth from the workflow itself (see workflows/97_bench.ts), not
+      // inferred from step index or trace timestamps. No targets yet: the two
+      // populations are new, and the old per-index-window targets described a
+      // different (index-bucketed) grouping.
+      recordMetric(
+        'stso',
+        `${SCENARIO_SEQUENTIAL} (inline)`,
+        results.flatMap((r) => r.stsoInlineMs)
       );
       recordMetric(
-        'ttfs',
-        SCENARIO_HOOK_STREAM,
-        results.map((r) => r.ttfsMs),
-        TTFS_TARGETS
+        'stso',
+        `${SCENARIO_SEQUENTIAL} (queue-hop)`,
+        results.flatMap((r) => r.stsoQueueHopMs)
       );
-    }
-  );
-
-  test('scenario: fan-out steps', { timeout: 60 * 60_000 }, async () => {
-    const results = await runScenario(
-      SCENARIO_FANOUT,
-      FANOUT_ITERATIONS,
-      () => runFanOutIteration(FANOUT_STEP_COUNT),
-      {
-        // No warmup: a warmup iteration costs a whole fan-out run, the earlier
-        // scenarios already warmed the client and the world, and cold starts
-        // are kept in these numbers on purpose (see the file header).
-        warmupIterations: 0,
-      }
-    );
-    // Same reason the sequential scenario logs its runs: when a percentile
-    // moves, the investigation starts in APM, and the run ids behind these
-    // samples are only available here.
-    for (const { runId, traceId } of results) {
-      console.log(
-        `[bench] ${SCENARIO_FANOUT} run ${runId}` +
-          (traceId ? ` — trace ${DATADOG_TRACE_URL}${traceId}` : '') +
-          ` — spans ${datadogRunSearchUrl(runId)}`
+      // WO: whole-run overhead outside step bodies, anchored on the in-deployment
+      // clientStart. Measured here rather than on the stream scenarios, where a
+      // single step makes WO algebraically identical to TTFS.
+      recordMetric(
+        'wo',
+        SCENARIO_SEQUENTIAL,
+        results.map((r) => r.woMs)
       );
-    }
-    // No targets: fan-out latency under contention is a new population, and the
-    // single-step TTFS targets describe a different shape of run.
-    recordMetric(
-      'fanout-ttfs',
-      SCENARIO_FANOUT,
-      results.map((r) => r.fanOutTtfsMs)
-    );
-    recordMetric(
-      'fanout-ttls',
-      SCENARIO_FANOUT,
-      results.map((r) => r.fanOutTtlsMs)
-    );
-  });
+    });
 
-  test('scenario: sequential steps', { timeout: 60 * 60_000 }, async () => {
-    const results = await runScenario(
-      SCENARIO_SEQUENTIAL,
-      SEQUENTIAL_ITERATIONS,
-      () => runSequentialIteration(SEQUENTIAL_STEP_COUNT),
-      {
-        // No warmup: STSO gaps are measured entirely on the deployment (the
-        // other scenarios already warmed the client + world), and a warmup
-        // run of this scenario would cost as much as a recorded one.
-        warmupIterations: 0,
-        // A long run occasionally fails outright (e.g. replay divergence
-        // under a large event log); give the default single iteration two
-        // spare attempts instead of failing the whole scenario.
-        extraAttempts: Math.max(2, Math.ceil(SEQUENTIAL_ITERATIONS * 0.5)),
-      }
-    );
-    // Name the runs behind the STSO histograms in this job's own log, right
-    // where they were produced. When a bucket looks wrong the investigation
-    // starts in APM, and this saves the usual hunt by deployment id + time
-    // window. Logged rather than rendered into the PR comment so it is also
-    // there for a local `pnpm bench` and for a run whose comment step never
-    // gets to execute.
-    for (const { runId, traceId } of results) {
-      console.log(
-        `[bench] ${SCENARIO_SEQUENTIAL} run ${runId}` +
-          (traceId ? ` — trace ${DATADOG_TRACE_URL}${traceId}` : '') +
-          ` — spans ${datadogRunSearchUrl(runId)}`
-      );
-    }
-    // Report STSO split by whether the step that ends the gap was 'inline'
-    // (same warm process as the step before it — pure framework overhead) or
-    // a 'queue-hop' (first step of a fresh process — dispatch + reinit cost).
-    // Ground truth from the workflow itself (see workflows/97_bench.ts), not
-    // inferred from step index or trace timestamps. No targets yet: the two
-    // populations are new, and the old per-index-window targets described a
-    // different (index-bucketed) grouping.
-    recordMetric(
-      'stso',
-      `${SCENARIO_SEQUENTIAL} (inline)`,
-      results.flatMap((r) => r.stsoInlineMs)
-    );
-    recordMetric(
-      'stso',
-      `${SCENARIO_SEQUENTIAL} (queue-hop)`,
-      results.flatMap((r) => r.stsoQueueHopMs)
-    );
-    // WO: whole-run overhead outside step bodies, anchored on the in-deployment
-    // clientStart. Measured here rather than on the stream scenarios, where a
-    // single step makes WO algebraically identical to TTFS.
-    recordMetric(
-      'wo',
-      SCENARIO_SEQUENTIAL,
-      results.map((r) => r.woMs)
-    );
-  });
-
-  test.runIf(process.env.BENCH_COMPARE === '1')(
-    'resume after a long prefix',
-    { timeout: 600_000 },
-    async () => {
-      const count = envInt('BENCH_RESUME_STEPS', 510);
-      const samples = await runScenario(
-        'resume',
-        envInt('BENCH_RESUME_ITERATIONS', 3),
-        async () => {
-          const { runId, traceId } = await triggerBenchRun(
-            'benchResumeWorkflow',
-            [count]
-          );
-          const result = (await withTimeout(
-            getReturnValue(runId),
-            RUN_TIMEOUT_MS,
-            `resume (${runId})`
-          )) as {
-            first: { at: number; cpuUs: number; pid: number; uptime: number };
-            before: {
-              at: number;
-              cpuUs: number;
-              pid: number;
-              uptime: number;
-              rss: number;
+    test.runIf(process.env.BENCH_COMPARE === '1')(
+      'resume after a long prefix',
+      { timeout: 600_000 },
+      async () => {
+        const count = envInt('BENCH_RESUME_STEPS', 510);
+        const samples = await runScenario(
+          'resume',
+          envInt('BENCH_RESUME_ITERATIONS', 3),
+          async () => {
+            const { runId, traceId } = await triggerBenchRun(
+              'benchResumeWorkflow',
+              [count]
+            );
+            const result = (await withTimeout(
+              getReturnValue(runId),
+              RUN_TIMEOUT_MS,
+              `resume (${runId})`
+            )) as {
+              first: { at: number; cpuUs: number; pid: number; uptime: number };
+              before: {
+                at: number;
+                cpuUs: number;
+                pid: number;
+                uptime: number;
+                rss: number;
+              };
+              due: number;
+              after: { at: number; rss: number };
             };
-            due: number;
-            after: { at: number; rss: number };
-          };
-          const { first, before, due, after } = result;
-          const delay = after.at - due;
-          if (!Number.isFinite(delay))
-            throw new Error(`Invalid resume timing (${runId})`);
-          diagnostics.push({ runId, traceId, ...result });
-          console.log('[bench] process samples', {
-            runId,
-            first,
-            before,
-            after,
-          });
-          return Math.max(0, delay);
-        },
-        { warmupIterations: 0 }
-      );
-      recordMetric('resume', `${count} steps + sleep`, samples);
-    }
-  );
+            const { first, before, due, after } = result;
+            const delay = after.at - due;
+            if (!Number.isFinite(delay))
+              throw new Error(`Invalid resume timing (${runId})`);
+            diagnostics.push({ runId, traceId, ...result });
+            console.log('[bench] process samples', {
+              runId,
+              first,
+              before,
+              after,
+            });
+            return Math.max(0, delay);
+          },
+          { warmupIterations: 0 }
+        );
+        recordMetric('resume', `${count} steps + sleep`, samples);
+      }
+    );
 
-  afterAll(() => {
-    if (metricRows.length === 0) {
-      console.warn('[bench] No metrics collected; skipping results file');
-      return;
-    }
-    const appName = process.env.APP_NAME || 'unknown';
-    const backend = getBackend();
-    const outputPath = path.resolve(
-      process.cwd(),
-      process.env.BENCH_OUTPUT_FILE ??
-        `bench-results-${appName}-${backend}${engine ? `-${engine}` : ''}.json`
-    );
-    const results = {
-      version: 1,
-      // Measurement-methodology version; baseline deltas only compare runs
-      // with the same value (see annotateWithBaseline in the renderer).
-      methodologyVersion: BENCH_METHODOLOGY_VERSION,
-      app: appName,
-      backend,
-      engine,
-      diagnostics,
-      generatedAt: new Date().toISOString(),
-      commit: process.env.GITHUB_SHA || undefined,
-      config: {
-        streamIterations: STREAM_ITERATIONS,
-        sequentialIterations: SEQUENTIAL_ITERATIONS,
-        sequentialStepCount: SEQUENTIAL_STEP_COUNT,
-        fanoutIterations: FANOUT_ITERATIONS,
-        fanoutStepCount: FANOUT_STEP_COUNT,
-        warmupIterations: WARMUP_ITERATIONS,
-      },
-      scenarios: SCENARIO_DESCRIPTIONS,
-      metrics: metricRows,
-    };
-    fs.writeFileSync(outputPath, JSON.stringify(results, null, 2));
-    console.log(`[bench] Results written to ${outputPath}`);
-    console.table(
-      metricRows.map(
-        ({ metric, scenario, best, avg, p75, p90, p99, samples }) => ({
-          metric,
-          scenario,
-          best,
-          avg,
-          p75,
-          p90,
-          p99,
-          samples,
-        })
-      )
-    );
-  });
-});
+    afterAll(() => {
+      if (metricRows.length === 0) {
+        console.warn('[bench] No metrics collected; skipping results file');
+        return;
+      }
+      const appName = process.env.APP_NAME || 'unknown';
+      const backend = getBackend();
+      const outputPath = path.resolve(
+        process.cwd(),
+        process.env.BENCH_OUTPUT_FILE ??
+          `bench-results-${appName}-${backend}${engine ? `-${engine}` : ''}.json`
+      );
+      const results = {
+        version: 1,
+        // Measurement-methodology version; baseline deltas only compare runs
+        // with the same value (see annotateWithBaseline in the renderer).
+        methodologyVersion: BENCH_METHODOLOGY_VERSION,
+        app: appName,
+        backend,
+        engine,
+        diagnostics,
+        generatedAt: new Date().toISOString(),
+        commit: process.env.GITHUB_SHA || undefined,
+        config: {
+          streamIterations: STREAM_ITERATIONS,
+          sequentialIterations: SEQUENTIAL_ITERATIONS,
+          sequentialStepCount: SEQUENTIAL_STEP_COUNT,
+          fanoutIterations: FANOUT_ITERATIONS,
+          fanoutStepCount: FANOUT_STEP_COUNT,
+          warmupIterations: WARMUP_ITERATIONS,
+        },
+        scenarios: SCENARIO_DESCRIPTIONS,
+        metrics: metricRows,
+      };
+      fs.writeFileSync(outputPath, JSON.stringify(results, null, 2));
+      console.log(`[bench] Results written to ${outputPath}`);
+      console.table(
+        metricRows.map(
+          ({ metric, scenario, best, avg, p75, p90, p99, samples }) => ({
+            metric,
+            scenario,
+            best,
+            avg,
+            p75,
+            p90,
+            p99,
+            samples,
+          })
+        )
+      );
+    });
+  }
+);

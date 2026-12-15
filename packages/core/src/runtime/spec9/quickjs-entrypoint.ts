@@ -1973,6 +1973,8 @@ async function runQuickJSDelivery(
   // (`checkFedOrder`).
   let session: Awaited<ReturnType<typeof startQuickJSWorkflow>>;
   let vmRestoreAndReplayMs = 0;
+  const arm = workflowRun.executionContext?.benchmarkArm;
+  const allowLive = arm ? arm === 'live' : liveParkingEnabled();
   const vmRestoreStart = tick();
   // Record the replay start boundary for hook-resume TTR and step-latency
   // telemetry (TTFS/STSO/RSFS), mirroring `node:vm` in `delivery.ts`.
@@ -1996,7 +1998,7 @@ async function runQuickJSDelivery(
     if (existingSnapshot && 'session' in existingSnapshot.data) {
       const candidate = existingSnapshot.data;
       if (
-        !liveParkingEnabled() ||
+        !allowLive ||
         candidate.workflowCode !== workflowCodeForVM ||
         candidate.deploymentId !== workflowRun.deploymentId
       ) {
@@ -2084,6 +2086,28 @@ async function runQuickJSDelivery(
       encryptionKey,
       port,
       runInput,
+    });
+  }
+  // Trial only: report actual checkout, not just eligibility. A step
+  // dispatched to another process cannot observe this delivery's marker.
+  if (arm) {
+    const host = globalThis as typeof globalThis & {
+      __trialSessions?: Map<string, unknown>;
+    };
+    host.__trialSessions ??= new Map();
+    const sessions = host.__trialSessions;
+    if (sessions.size >= 256) sessions.delete(sessions.keys().next().value!);
+    sessions.set(runId, {
+      path: !existingSnapshot
+        ? 'replay'
+        : 'session' in existingSnapshot.data
+          ? 'live'
+          : preloadedSnapshot?.source === 'parked'
+            ? 'bytes'
+            : 'storage',
+      restoreMs: tick() - vmRestoreStart,
+      heap: session.linearMemoryBytes,
+      delivery: crypto.randomUUID(),
     });
   }
   let result = session.result;
@@ -5559,7 +5583,7 @@ async function runQuickJSDelivery(
         // the RAM optimization, including the save's post-response work.
         if (
           !shouldSaveToStorage &&
-          liveParkingEnabled() &&
+          allowLive &&
           session.parkLive &&
           session.resumeLive &&
           logView.tracking &&

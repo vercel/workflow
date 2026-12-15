@@ -813,6 +813,8 @@ export interface StartOptionsBase {
    * inherit the option: each `start()` call chooses its own engine.
    */
   runtime?: WorkflowVmMode;
+  /** Integration trial branch only: keep the policy fixed across deliveries. */
+  benchmarkArm?: 'node' | 'quickjs' | 'live';
 }
 
 export interface StartOptionsWithDeploymentId extends StartOptionsBase {
@@ -1530,6 +1532,7 @@ export async function start<TArgs extends unknown[], TResult>(
           ? { hookResumeInputVersion: targetHookResumeInputVersion }
           : {}),
         ...(stampedVm ? { workflowVm: stampedVm } : {}),
+        ...(opts.benchmarkArm ? { benchmarkArm: opts.benchmarkArm } : {}),
         // Never reinterpret the clock of a run created by an older SDK.
         ...(stampedVm === 'quickjs' ? { quickjsClock: 'delivery' } : {}),
         ...(speculativeDecisions !== undefined
