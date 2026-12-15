@@ -335,11 +335,17 @@ A key names one thing whose concurrency you limit. Calls with the same key share
 
 A key is 1 character to 512 bytes (UTF-8).
 
-## Use one setting per key
+## Use one concurrency per key
 
-Use the same `concurrency` everywhere you use a key. A key doesn't record a concurrency of its own: each call is admitted against the one it asks for, counting every call that holds the key. A call that asks for less waits, and holds up the calls queued behind it, until fewer calls hold the key than it allows. A call that asks for more can go ahead while the key is already fuller than the others allow.
+Use the same `concurrency` everywhere you use a key. A key doesn't record a concurrency of its own, so each call is admitted against the one it asks for, counting every call that holds the key:
 
-To change a key's concurrency, set it in one place, and expect calls at the old and new settings to share the key until runs on the old deployment finish. See [One key with different settings](/docs/api-reference/workflow/lock#one-key-with-different-settings).
+- **A call that asks for less** waits until fewer calls hold the key than it allows, and every call queued behind it waits too, even calls that ask for more. A key shared by `concurrency: 8` and `concurrency: 32` calls runs at about 8.
+- **A call that asks for more** can go ahead while the key is already as full as the other calls allow, so those calls see more holders than they asked for.
+- **A concurrency changed in a new deployment** applies only to runs on the new deployment. Runs still on the old deployment keep the setting they were deployed with, so the key sees both until those runs finish.
+
+Different leases on the same key are fine. A lease belongs to the call that sets it and only decides when that call's slot frees itself, so a short job and a long one can share a key with leases that fit each.
+
+To change a key's concurrency, set it in one place. See [One key with different settings](/docs/api-reference/workflow/lock#one-key-with-different-settings) for the details.
 
 ## Locks and rate limits
 
