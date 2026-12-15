@@ -22,6 +22,17 @@ export interface LockOptions {
    * rate limit call) throws `LockLostError` instead; releasing still works.
    */
   lease?: StringValue | number;
+  /**
+   * Allow a `key` that starts with `$`.
+   *
+   * **Do not set this in application code.** The `$` namespace is reserved
+   * for Workflow SDK utilities and libraries, which rely on owning those keys
+   * (and the slots behind them). A workflow that locks a reserved key can
+   * starve those libraries' calls, or be starved by them, and may break when
+   * a future SDK release starts using that key. Without this option, a `$`
+   * key throws a `RangeError` before anything is recorded.
+   */
+  allowReservedKey?: boolean;
 }
 
 /** A held slot under a lock, from `experimental_lock()`. */
@@ -112,7 +123,9 @@ export interface LockSlot {
  * ```
  *
  * @param key - What is limited. From 1 character to 512 bytes (UTF-8). Keys
- * are stored as-is in the run's events, so don't put personal data in them.
+ * that start with `$` are reserved for Workflow SDK libraries and are refused
+ * unless `allowReservedKey` is set. Keys are stored as-is in the run's events,
+ * so don't put personal data in them.
  * @param options - The key's `concurrency` and the slot's `lease`. See
  * {@link LockOptions}.
  */

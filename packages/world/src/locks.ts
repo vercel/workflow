@@ -38,11 +38,20 @@
  * waiters' runs.
  */
 
+import { RESERVED_RATE_LIMIT_KEY_PREFIX } from './rate-limits.js';
 import { describeRefusedValue } from './refused-value.js';
 import { hasLoneSurrogate } from './well-formed.js';
 
 /** The longest key a call may use, in UTF-8 bytes. */
 export const MAX_LOCK_KEY_BYTES = 512;
+
+/**
+ * Keys that start with this are reserved for the Workflow SDK's own utilities
+ * and libraries: the same namespace as rate limit keys
+ * ({@link RESERVED_RATE_LIMIT_KEY_PREFIX}). A call may use one only with
+ * `allowReservedKey: true` ({@link validateLockCall}).
+ */
+export const RESERVED_LOCK_KEY_PREFIX = RESERVED_RATE_LIMIT_KEY_PREFIX;
 
 /** Lease bounds and default. */
 export const MIN_LOCK_LEASE_MS = 60_000;
@@ -74,11 +83,18 @@ export const LOCK_BACKSTOP_MS = 5 * 60_000;
 export const LOCK_BACKSTOP_SPREAD = 1_000;
 export const LOCK_MAX_BACKSTOP_MS = 60 * 60_000;
 
-/** Throws a `RangeError` unless the call is one a World accepts. */
+/**
+ * Throws a `RangeError` unless the call is one a World accepts. Checked on the
+ * call's `lock_created` request, by the runtime and by the World. A key in the
+ * reserved namespace ({@link RESERVED_LOCK_KEY_PREFIX}) is refused unless the
+ * request sets `allowReservedKey: true`; a call asking again for its slot was
+ * checked when it was made.
+ */
 export function validateLockCall(call: {
   key: string;
   concurrency: number;
   leaseTtlMs: number;
+  allowReservedKey?: boolean;
 }): void {
   if (typeof call.key !== 'string' || call.key.length === 0) {
     throw new RangeError('lock key must be a non-empty string');
@@ -92,6 +108,14 @@ export function validateLockCall(call: {
   if (keyBytes > MAX_LOCK_KEY_BYTES) {
     throw new RangeError(
       `lock key is ${keyBytes} bytes, over the limit of ${MAX_LOCK_KEY_BYTES}`
+    );
+  }
+  if (
+    call.allowReservedKey !== true &&
+    call.key.startsWith(RESERVED_LOCK_KEY_PREFIX)
+  ) {
+    throw new RangeError(
+      `lock key ${JSON.stringify(call.key.slice(0, 64))} starts with the reserved prefix "${RESERVED_LOCK_KEY_PREFIX}": that namespace is reserved for Workflow SDK libraries. Set { allowReservedKey: true } only if your caller is one.`
     );
   }
   // No upper bound here: a World that has a maximum refuses a call

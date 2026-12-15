@@ -194,6 +194,8 @@ export interface PendingLock {
   key: string;
   concurrency: number;
   leaseTtlMs: number;
+  /** The call opted in to a key in the reserved `$` namespace. */
+  allowReservedKey?: true;
   /** Whether the call's `lock_created` (or what the World committed in its place) is in the log. */
   hasCreatedEvent: boolean;
   /**
@@ -969,14 +971,16 @@ globalThis[Symbol.for("WORKFLOW_LOCK")] = function(key, options) {
   var lostLease = globalThis.__lockLeaseLost();
   if (lostLease) return Promise.reject(lostLease);
   var correlationId = "lock_" + globalThis.__generateUlid();
-  globalThis.__pushPending({
+  var op = {
     type: "lock",
     correlationId: correlationId,
     key: call.key,
     concurrency: call.concurrency,
     leaseTtlMs: call.leaseTtlMs,
     hasCreatedEvent: false,
-  });
+  };
+  if (call.allowReservedKey === true) op.allowReservedKey = true;
+  globalThis.__pushPending(op);
   return new Promise(function(resolve, reject) {
     globalThis.__registerResolver(
       correlationId,

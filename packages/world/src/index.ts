@@ -145,6 +145,7 @@ export {
   MAX_LOCK_LEASE_MS,
   MAX_LOCK_WAITERS,
   MIN_LOCK_LEASE_MS,
+  RESERVED_LOCK_KEY_PREFIX,
   validateLockCall,
 } from './locks.js';
 // The client this flag selects lives in `./node-http.js`, which is reachable
