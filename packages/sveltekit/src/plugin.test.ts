@@ -24,6 +24,10 @@ vi.mock('@workflow/rollup', () => ({
 
 vi.mock('@workflow/vite', () => ({
   workflowHotUpdatePlugin: () => ({ name: 'workflow:hot-update' }),
+  workflowFlowAssetsPlugin: (options: { assetsDir: string }) => ({
+    name: 'workflow:flow-assets',
+    assetsDir: options.assetsDir,
+  }),
 }));
 
 vi.mock('./builder.js', () => ({
@@ -33,6 +37,10 @@ vi.mock('./builder.js', () => ({
     }
 
     build = mocks.build;
+
+    get flowAssetsDir() {
+      return 'flow-assets-dir';
+    }
   },
 }));
 
@@ -73,6 +81,20 @@ afterEach(async () => {
 });
 
 describe('workflowPlugin', () => {
+  it.each([
+    ['@sveltejs/adapter-node', '5.5.8', true],
+    ['@sveltejs/adapter-node', '6.0.6', false],
+    ['@sveltejs/adapter-vercel', '5.5.8', false],
+  ] as const)('selects the baseline loader for %s with adapter-node %s installed', async (name, version, inline) => {
+    const dir = join(workingDir, 'node_modules/@sveltejs/adapter-node');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ version }));
+    await resolvePlugins(workflowPlugin(), [
+      kitPlugin({ kit: { adapter: { name } } }),
+    ]);
+    expect(mocks.builderConfigs[0].inlineFlowAssets ?? false).toBe(inline);
+  });
+
   it('reads SvelteKit 3 routes from the SvelteKit plugin without loading the config', async () => {
     const routesDir = join(workingDir, 'app/routes');
     mocks.loadConfig.mockReturnValue(new Promise(() => {}));

@@ -30,7 +30,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { SerializationError } from '@workflow/errors';
+import { ReplayDivergenceError, SerializationError } from '@workflow/errors';
 import { globalSingleton } from '@workflow/utils';
 import {
   classifyEntityEvent,
@@ -85,11 +85,12 @@ import {
   getReplayTimeoutMs,
   isQuickJSBaselineSnapshotEnabled,
 } from './constants.js';
+import { QuickJSAssetError } from './quickjs-asset-error.js';
 import {
   quickjsExtensions,
   quickjsWasiVersion,
-  quickjsWasm,
 } from './quickjs-assets.generated.js';
+import { readQuickJSAssets } from './quickjs-assets.js';
 import { getPrecompiledQuickJSModules } from './quickjs-precompiled.js';
 import {
   adoptSerdeRoot,
@@ -339,6 +340,14 @@ export interface QuickJSRuntimeResult {
 }
 
 export interface QuickJSRuntimeOptions {
+  /**
+   * Orchestrators feed complete replay batches. A low-level session can
+   * instead be handed an arbitrary prefix, including an outcome before
+   * the event that lets workflow code draw its id.
+   */
+  requireEventClaims?: boolean;
+  /** Deployment-specific loader for the engine and its extensions. */
+  loadAsset?: WorkflowAssetLoader;
   /** The compiled workflow bundle code (workflow mode output from SWC) */
   workflowCode: string;
   /** The workflow ID (e.g. "workflow//./workflows/1_simple//simple") */
@@ -1581,8 +1590,12 @@ globalThis[Symbol.for("WORKFLOW_GET_STREAM_ID")] = function(namespace) {
 };
 `;
 
+const COMPLETED = 1;
+const FAILED = 2;
+const SUSPENDED = 3;
+
 /**
- * Compiled guest helper functions for event replay (`processEvents`,
+ * Compiled guest helper functions for workflow state and event replay (`processEvents`,
  * `beginTerminalInertBatch`, `endTerminalInertBatch`). Installed into
  * `VM_BOOTSTRAP` (so fresh boots and new baseline/per-run snapshots pay zero
  * parse/compile cost per delivery) and lazily installed on restored snapshots
@@ -1612,11 +1625,12 @@ globalThis[Symbol.for("WORKFLOW_GET_STREAM_ID")] = function(namespace) {
  * the ULID scheme) is not reflected, and its terminal is recorded in
  * `__unreflectedTerminals` until it is (see endTerminalInertBatch).
  */
-const REPLAY_HELPERS_JS = `
+const REPLAY_HELPERS_SOURCE = `
 globalThis.__replayHelpers = (function() {
   // Captured at install (before any workflow code on a fresh VM), so a
   // workflow that patches JSON.parse cannot change how replay reads values.
   var parse = JSON.parse;
+  ${pendingHelpersSource()}
   var reTerminal = /^(step|wait|rate|lock|attr|hook)_([0-9A-HJKMNP-TV-Z]{26})$/;
   function reflected(cid, lastUlid) {
     var m = reTerminal.exec(cid);
@@ -1643,11 +1657,58 @@ globalThis.__replayHelpers = (function() {
     return !state || !!state.forceClaimed;
   }
   return {
+    projectPending: projectPending,
+    state: function() {
+      if (globalThis.__workflowDone === true) return ${COMPLETED};
+      if (globalThis.__workflowError !== undefined) return ${FAILED};
+      if (Object.keys(globalThis.__resolvers).length > 0 ||
+          globalThis.__pendingList().some(function(p){ return !p.hasCreatedEvent; })) return ${SUSPENDED};
+      return 0;
+    },
+    errorInfo: function(e) {
+      return {message: e.message, stack: e.stack, name: e.name};
+    },
+    openHooks: function() {
+      var list = globalThis.__pendingList();
+      var disposed = {};
+      list.forEach(function(p){
+        if (p.type === "hook_dispose") disposed[p.correlationId] = true;
+      });
+      return list.filter(function(p){ return p.type === "hook"; }).map(function(p){
+        return {
+          correlationId: p.correlationId,
+          token: String(p.token),
+          isSystem: p.isSystem === true,
+          disposed: disposed[p.correlationId] === true,
+          observed: !!globalThis.__resolvers[p.correlationId]
+        };
+      });
+    },
     isSettled: function() {
       return globalThis.__workflowDone === true || globalThis.__workflowError !== undefined;
     },
     hasResolver: function(cid) {
       return !!globalThis.__resolvers[cid];
+    },
+    // Check while the op still exists: a terminal can release it as soon
+    // as it resolves. A missing op can still be drawn later in this batch.
+    claim: function(cid, family, identity, creation) {
+      var op = globalThis.__findPending(cid);
+      if (!op && family === "hook" && globalThis.__startHook && globalThis.__startHook.hookId === cid) {
+        op = { type: "hook", token: globalThis.__startHook.token };
+      }
+      if (!op) return false;
+      if (op.type !== family) return "operation is a " + op.type;
+      if (identity !== undefined) {
+        if (family === "step" && op.stepId !== identity) return "stepName mismatch";
+        if (family === "hook" && op.token !== identity) return "hook token mismatch";
+        if (family === "wait") {
+          // The recorded wait wins over a duration recomputed on replay.
+          if (creation) op.resumeAt = identity;
+          else if (op.resumeAt !== identity) return "resumeAt mismatch";
+        }
+      }
+      return true;
     },
     markCreated: function(cid, opType) {
       return globalThis.__markCreated(cid, opType);
@@ -2061,6 +2122,12 @@ globalThis.__replayHelpers = (function() {
 })();
 `;
 
+// Per-run snapshots can cross SDK upgrades. Stamp the whole table so
+// independently added helpers cannot accidentally stand in for each other.
+const REPLAY_HELPERS_HASH = sha256Hex(REPLAY_HELPERS_SOURCE);
+const REPLAY_HELPERS_JS = `${REPLAY_HELPERS_SOURCE}
+globalThis.__replayHelpers.sourceHash = "${REPLAY_HELPERS_HASH}";`;
+
 const debugTextDecoder = new TextDecoder();
 
 // ---- Runtime ----
@@ -2125,7 +2192,35 @@ const quickjsAssets = globalSingleton(
   })
 );
 
-function getCompiledAssets() {
+/** Test-only: simulate a cold worker on the next delivery. */
+export function __clearCompiledQuickJSAssetsForTests(): void {
+  quickjsAssets.promise = undefined;
+}
+
+async function loadEngineFiles(loadAsset?: WorkflowAssetLoader) {
+  if (!loadAsset) return readQuickJSAssets();
+  try {
+    return await readQuickJSAssets(loadAsset);
+  } catch (routeError) {
+    // Self-hosted deployments may still have the runtime's own dependency.
+    // Verify the entire set against the same digests, never mix sources.
+    try {
+      const files = await readQuickJSAssets();
+      runtimeLogger.warn(
+        'QuickJS route assets unavailable; using verified files from installed quickjs-wasi',
+        { routeError }
+      );
+      return files;
+    } catch (installedError) {
+      throw new AggregateError(
+        [routeError, installedError],
+        `Could not load QuickJS from the flow route (${String(routeError)}) or installed quickjs-wasi (${String(installedError)})`
+      );
+    }
+  }
+}
+
+function getCompiledAssets(loadAsset?: WorkflowAssetLoader) {
   if (!quickjsAssets.promise) {
     const precompiled = getPrecompiledQuickJSModules();
     if (precompiled) {
@@ -2146,10 +2241,11 @@ function getCompiledAssets() {
       return quickjsAssets.promise;
     }
     quickjsAssets.promise = (async () => {
+      const binaries = await loadEngineFiles(loadAsset);
       const [wasm, ...extensionModules] = await Promise.all([
-        WebAssemblyGlobal.compile(quickjsWasm),
+        WebAssemblyGlobal.compile(binaries['quickjs.wasm']),
         ...quickjsExtensions.map((ext) =>
-          WebAssemblyGlobal.compile(ext.wasm as Uint8Array)
+          WebAssemblyGlobal.compile(binaries[`${ext.name}.so`])
         ),
       ]);
       return {
@@ -2159,11 +2255,11 @@ function getCompiledAssets() {
           wasm: extensionModules[i] as ExtensionDescriptor['wasm'],
         })),
       };
-    })();
-    // On failure, clear the cache so a later invocation can retry rather
-    // than being stuck with a rejected promise forever.
-    quickjsAssets.promise.catch(() => {
+    })().catch((error) => {
+      // Only host-side file loading and compilation are retryable here.
+      // A VM failure while evaluating a workflow still belongs to the run.
       quickjsAssets.promise = undefined;
+      throw new QuickJSAssetError(error);
     });
   }
   return quickjsAssets.promise;
@@ -2331,7 +2427,9 @@ export function quickjsBaselineEngineId(): string {
   // version constants would turn `\0` followed by a digit into an octal
   // escape, which is a syntax error in a template literal.
   return sha256Hex(
-    [quickjsWasiVersion, coreVersion, VM_BOOTSTRAP].join('\n')
+    [quickjsWasiVersion, coreVersion, VM_BOOTSTRAP, REPLAY_HELPERS_JS].join(
+      '\n'
+    )
   ).slice(0, 32);
 }
 
@@ -2415,10 +2513,10 @@ export function registerPrebuiltQuickJSBaseline(
 
 /**
  * quickjs-wasi extracts linear memory with slice(). Give it a Buffer view
- * so that slice shares the dictionary's storage instead of retaining a
- * second heap. Both the snapshot and its serialized bytes are read-only.
+ * so that slice shares the serialized bytes rather than copying a full
+ * heap. QuickJS.restore copies the view into the VM's own linear memory.
  */
-function snapshotFromDictionary(bytes: Uint8Array): Snapshot {
+function snapshotFromBytes(bytes: Uint8Array): Snapshot {
   return QuickJS.deserializeSnapshot(
     Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   );
@@ -2477,7 +2575,7 @@ async function loadPrebuiltBaseline(prebuilt: {
   });
   return {
     state: 'ready',
-    snapshot: snapshotFromDictionary(bytes),
+    snapshot: snapshotFromBytes(bytes),
     serdeRootPtr: header.serdeRootPtr,
     dictionary: { bytes, digest: header.digest },
   };
@@ -2538,13 +2636,14 @@ export async function createPrebuiltQuickJSBaseline(
  */
 export async function getQuickJSBaselineDictionary(
   workflowCode: string,
-  workflowId: string
+  workflowId: string,
+  loadAsset?: WorkflowAssetLoader
 ): Promise<{ bytes: Uint8Array; digest: string } | undefined> {
-  const entry = await getBaselineEntry(workflowCode, workflowId);
+  const entry = await getBaselineEntry(workflowCode, workflowId, loadAsset);
   if (entry.state !== 'ready') return undefined;
   if (!entry.dictionary) {
     const bytes = QuickJS.serializeSnapshot(entry.snapshot);
-    entry.snapshot = snapshotFromDictionary(bytes);
+    entry.snapshot = snapshotFromBytes(bytes);
     entry.dictionary = { bytes, digest: sha256Hex(bytes) };
   }
   return entry.dictionary;
@@ -2591,13 +2690,14 @@ export async function __peekBaselineEntryForTests(
  */
 async function prepareBaselineSnapshot(
   workflowCode: string,
-  workflowId: string
+  workflowId: string,
+  loadAsset?: WorkflowAssetLoader
 ): Promise<BaselineEntry> {
   const hydrateStart = Date.now();
   let clockReads = 0;
   let timezoneReads = 0;
   const budget: InterruptBudget = { start: Date.now() };
-  const assets = await getCompiledAssets();
+  const assets = await getCompiledAssets(loadAsset);
   const vm = await QuickJS.create({
     wasm: assets.wasm as never,
     memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
@@ -2726,7 +2826,8 @@ async function prepareBaselineSnapshot(
  */
 function getBaselineEntry(
   workflowCode: string,
-  workflowId: string
+  workflowId: string,
+  loadAsset?: WorkflowAssetLoader
 ): Promise<BaselineEntry> {
   let entry = baselines.byKey.get(workflowCode);
   if (!entry) {
@@ -2749,7 +2850,7 @@ function getBaselineEntry(
           }
         }
       }
-      return prepareBaselineSnapshot(workflowCode, workflowId);
+      return prepareBaselineSnapshot(workflowCode, workflowId, loadAsset);
     })().then((baseline) => {
       runtimeLogger.info('QuickJS baseline source', {
         source:
@@ -2814,7 +2915,7 @@ async function restoreWorkflowVM(
   interruptBudget: InterruptBudget
 ): Promise<QuickJS> {
   const assets = await getCompiledAssets();
-  const snapshot = QuickJS.deserializeSnapshot(data);
+  const snapshot = snapshotFromBytes(data);
   return QuickJS.restore(snapshot, {
     wasm: assets.wasm as never,
     memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
@@ -2858,6 +2959,8 @@ export interface QuickJSStartupPhases {
  * session (idempotent).
  */
 export interface QuickJSWorkflowSession {
+  /** Lower bound on the serialized snapshot length, excluding its header. */
+  readonly linearMemoryBytes: number;
   result: QuickJSRuntimeResult;
   /** Startup phase timings for delivery-span telemetry. */
   phases?: QuickJSStartupPhases;
@@ -2946,7 +3049,10 @@ export interface QuickJSOpenHook {
 export async function runQuickJSWorkflow(
   options: QuickJSRuntimeOptions
 ): Promise<QuickJSRuntimeResult> {
-  const session = await startQuickJSWorkflow(options);
+  const session = await startQuickJSWorkflow({
+    requireEventClaims: true,
+    ...options,
+  });
   session.dispose();
   return session.result;
 }
@@ -3260,7 +3366,7 @@ export async function startQuickJSWorkflow(
       advanceClock(restoredMeta.clockMs);
     }
     const wasmStart = performance.now();
-    await getCompiledAssets();
+    await getCompiledAssets(options.loadAsset);
     const wasmCompileMs = Math.round(performance.now() - wasmStart);
     const vmBootStart = performance.now();
     const vm = await restoreWorkflowVM(
@@ -3345,7 +3451,13 @@ export async function startQuickJSWorkflow(
             if (batch > 0) madeProgress = true;
           } while (batch > 0);
         } while (madeProgress && --maxIterations > 0);
-        endTerminalInertBatch(vm, helpers, inert, lastUlid);
+        endTerminalInertBatch(
+          vm,
+          helpers,
+          inert,
+          lastUlid,
+          options.requireEventClaims
+        );
       }
       const replayMs = Math.round(performance.now() - replayStart);
 
@@ -3364,6 +3476,7 @@ export async function startQuickJSWorkflow(
         historicalAttributeIds,
         () => lastUlid,
         () => clockReads,
+        options.requireEventClaims,
         options.encryptionKey,
         {
           wasmCompileMs,
@@ -3396,7 +3509,7 @@ export async function startQuickJSWorkflow(
   // (module-scope nondeterminism, eval failure) take the fresh path with
   // identical semantics.
   const wasmStart = performance.now();
-  await getCompiledAssets();
+  await getCompiledAssets(options.loadAsset);
   const wasmCompileMs = Math.round(performance.now() - wasmStart);
 
   let baselineSnapshot: Snapshot | undefined;
@@ -3710,7 +3823,13 @@ export async function startQuickJSWorkflow(
           if (batch > 0) madeProgress = true;
         } while (batch > 0);
       } while (madeProgress && --maxIterations > 0);
-      endTerminalInertBatch(vm, helpers, inert, lastUlid);
+      endTerminalInertBatch(
+        vm,
+        helpers,
+        inert,
+        lastUlid,
+        options.requireEventClaims
+      );
       if (madeProgress && maxIterations === 0) {
         // The drain loop hit its bound while still making progress:
         // proceeding as if it converged would present as a mysterious
@@ -3743,6 +3862,7 @@ export async function startQuickJSWorkflow(
       historicalAttributeIds,
       () => lastUlid,
       () => clockReads,
+      options.requireEventClaims,
       options.encryptionKey,
       {
         wasmCompileMs,
@@ -3761,6 +3881,7 @@ function makeSettledSession(
   result: QuickJSRuntimeResult
 ): QuickJSWorkflowSession {
   return {
+    linearMemoryBytes: 0,
     result,
     continueWithEvents: () => {
       throw new Error(
@@ -3815,6 +3936,7 @@ function makeLiveSession(
   getLastUlid: () => string | undefined,
   /** See {@link QuickJSWorkflowSession.clockReads}. */
   getClockReads: () => number,
+  requireEventClaims?: boolean,
   encryptionKey?: DecryptionKey,
   phases?: QuickJSStartupPhases
 ): QuickJSWorkflowSession {
@@ -3822,6 +3944,10 @@ function makeLiveSession(
   let alive = !!result.suspended;
 
   const session: QuickJSWorkflowSession = {
+    get linearMemoryBytes() {
+      // Allocator counters can shrink; snapshots include all WASM pages.
+      return alive ? vm._getMemory().buffer.byteLength : 0;
+    },
     result,
     ...(phases ? { phases } : {}),
     async continueWithEvents(
@@ -3878,7 +4004,13 @@ function makeLiveSession(
             if (batch > 0) madeProgress = true;
           } while (batch > 0);
         } while (madeProgress && --maxIterations > 0);
-        endTerminalInertBatch(vm, helpers, inert, getLastUlid());
+        endTerminalInertBatch(
+          vm,
+          helpers,
+          inert,
+          getLastUlid(),
+          requireEventClaims
+        );
       }
 
       const next = checkWorkflowState(vm, serde, {
@@ -3925,22 +4057,9 @@ function makeLiveSession(
           'QuickJS workflow session is not alive — openHooks is only valid while suspended'
         );
       }
-      using h = vm.evalCode(`(function(){
-        var list = globalThis.__pendingList();
-        var disposed = {};
-        list.forEach(function(p){
-          if (p.type === "hook_dispose") disposed[p.correlationId] = true;
-        });
-        return list.filter(function(p){ return p.type === "hook"; }).map(function(p){
-          return {
-            correlationId: p.correlationId,
-            token: String(p.token),
-            isSystem: p.isSystem === true,
-            disposed: disposed[p.correlationId] === true,
-            observed: !!globalThis.__resolvers[p.correlationId]
-          };
-        });
-      })()`);
+      using table = vm.global.getProp('__replayHelpers');
+      using open = table.getProp('openHooks');
+      using h = vm.callFunction(open, vm.undefined);
       return vm.dump(h) as QuickJSOpenHook[];
     },
     dispose(): void {
@@ -3960,6 +4079,7 @@ function makeLiveSession(
 // ---- Event Processing ----
 
 interface ReplayHelpers extends Disposable {
+  claim: JSValueHandle;
   isSettled: JSValueHandle;
   hasResolver: JSValueHandle;
   markCreated: JSValueHandle;
@@ -3998,13 +4118,10 @@ interface ReplayHelpers extends Disposable {
   modeErrorHandle: JSValueHandle;
 }
 
-/**
- * Whether a helper table (one a snapshot from before the lock helpers
- * installed) has no `deliverLock`, so it is installed again.
- */
-function lacksLockHelpers(table: JSValueHandle): boolean {
-  using fn = table.getProp('deliverLock');
-  return fn.isUndefined;
+function hasCurrentReplayHelpers(table: JSValueHandle): boolean {
+  if (table.isUndefined) return false;
+  using hash = table.getProp('sourceHash');
+  return hash.isString && hash.toString() === REPLAY_HELPERS_HASH;
 }
 
 /**
@@ -4015,7 +4132,7 @@ function lacksLockHelpers(table: JSValueHandle): boolean {
  */
 function openReplayHelpers(vm: QuickJS): ReplayHelpers {
   let table = vm.global.getProp('__replayHelpers');
-  if (table.isUndefined || lacksLockHelpers(table)) {
+  if (!hasCurrentReplayHelpers(table)) {
     table.dispose();
     vm.evalCode(REPLAY_HELPERS_JS, 'replay-helpers.js').dispose();
     table = vm.global.getProp('__replayHelpers');
@@ -4038,6 +4155,7 @@ function openReplayHelpers(vm: QuickJS): ReplayHelpers {
   };
   try {
     return {
+      claim: get('claim'),
       isSettled: get('isSettled'),
       hasResolver: get('hasResolver'),
       markCreated: get('markCreated'),
@@ -4138,6 +4256,8 @@ async function processEvents(
   // a pass that scans the batch again.
   let settled = workflowSettled(vm, helpers);
   const debugOn = Boolean(process.env.DEBUG);
+  const firstPass = !inert.scanned;
+  inert.scanned = true;
 
   for (let index = 0; index < events.length; index++) {
     if (doneEvents[index] === 1) continue;
@@ -4147,12 +4267,20 @@ async function processEvents(
       resolved = false;
       settled = workflowSettled(vm, helpers);
     }
+    const cid = event.correlationId;
+    using cidHandle = cid ? vm.newString(cid) : undefined;
+    // A rescan may release an op as soon as it marks its creation. Check
+    // all early events for that id first, while its identity is still live.
+    if (cid && inert.unclaimed) {
+      const early = inert.unclaimed.get(cid);
+      if (early?.every((e) => checkReplayClaim(vm, helpers, e, cidHandle))) {
+        inert.unclaimed.delete(cid);
+      }
+    }
     if (settled) {
       // Inert for the workflow. The pending-op bookkeeping still applies,
       // as for an entity's events after its terminal one below.
-      const settledCid = event.correlationId;
-      if (settledCid && !isSealedNoopEvent(event)) {
-        using cidHandle = vm.newString(settledCid);
+      if (cidHandle && !isSealedNoopEvent(event)) {
         const marked = callBool(vm, helpers.markCreated, cidHandle);
         if (event.eventType === 'hook_disposed') {
           const markedDispose = callBool(
@@ -4201,13 +4329,13 @@ async function processEvents(
     // earlier scan of this batch, so skipping it cannot move the clock.
     advanceClock(+event.createdAt);
 
-    const cid = event.correlationId;
-    if (!cid) {
+    if (!cid || !cidHandle) {
+      if (!checkReplayClaim(vm, helpers, event, undefined)) {
+        throw unclaimedEvent(event);
+      }
       doneEvents[index] = 1;
       continue;
     }
-
-    using cidHandle = vm.newString(cid);
 
     // Terminal-inert, the rule `EventsConsumer` applies on the node:vm
     // engine: once an entity's terminal event (step outcome, wait
@@ -4242,6 +4370,12 @@ async function processEvents(
       continue;
     }
 
+    if (firstPass && !checkReplayClaim(vm, helpers, event, cidHandle)) {
+      inert.unclaimed ??= new Map();
+      const group = inert.unclaimed.get(cid);
+      if (group) group.push(event);
+      else inert.unclaimed.set(cid, [event]);
+    }
     const eventData =
       'eventData' in event
         ? (event.eventData as Record<string, unknown>)
@@ -4953,22 +5087,79 @@ async function processEvents(
  *   fed only the events after the snapshot, and a straggler among them is
  *   recognized against a terminal it saw before.
  *
- * Both are host-side and live for one batch only. Nothing here grows with
+ * - `unclaimed`: events for operations the workflow has not reached yet.
+ *   A later event can unblock the code that draws their id.
+ *
+ * These are host-side and live for one batch only. Nothing here grows with
  * the run's length.
  */
 interface TerminalInertBatch {
   firstTerminalIndex: Map<string, number>;
   closedBefore: Set<string>;
+  scanned?: boolean;
+  unclaimed?: Map<string, Event[]>;
 }
 
-/**
- * Guest expression: the key the resolver of pending op `p` is registered
- * under (see `__resolverKey` in the bootstrap). Spelled out rather than
- * calling it, so host code also reads a VM restored from a snapshot whose
- * bootstrap predates it.
- */
-const RESOLVER_KEY_JS =
-  'p.type === "lock_release" ? "lock_release:" + p.correlationId : p.correlationId';
+function unclaimedEvent(event: Event): ReplayDivergenceError {
+  return new ReplayDivergenceError(
+    `Replay could not consume event: eventType=${event.eventType}, correlationId=${event.correlationId}, eventId=${event.eventId}.`,
+    { eventId: event.eventId }
+  );
+}
+
+/** False means not drawn yet; a known but incompatible op cannot recover in this VM. */
+function checkReplayClaim(
+  vm: QuickJS,
+  helpers: ReplayHelpers,
+  event: Event,
+  id: JSValueHandle | undefined
+): boolean {
+  const cid = event.correlationId;
+  const type = event.eventType;
+  const data =
+    'eventData' in event
+      ? (event.eventData as Record<string, unknown>)
+      : undefined;
+  let family: string;
+  let identity: unknown;
+  if (type.startsWith('step_')) {
+    family = 'step';
+    identity = data?.stepName;
+  } else if (type.startsWith('hook_')) {
+    family = 'hook';
+    identity = data?.token;
+  } else if (type.startsWith('wait_')) {
+    family = 'wait';
+    if (data?.resumeAt !== undefined) {
+      const date = new Date(data.resumeAt as string);
+      identity = Number.isFinite(+date) ? date.toISOString() : 'invalid date';
+    }
+  } else if (
+    type === 'attr_set' &&
+    event.eventData?.writer?.type === 'workflow'
+  ) {
+    family = 'attribute';
+  } else return true;
+  if (!id) return false;
+  using kind = vm.newString(family);
+  using expected =
+    typeof identity === 'string' ? vm.newString(identity) : undefined;
+  using result = vm.callFunction(
+    helpers.claim,
+    vm.undefined,
+    id,
+    kind,
+    expected ?? vm.undefined,
+    type === 'wait_created' ? vm.true : vm.false
+  );
+  if (result.isString) {
+    throw new ReplayDivergenceError(
+      `Replay divergence: ${type} for ${cid}: ${result.toString()}`,
+      { eventId: event.eventId }
+    );
+  }
+  return result.toBoolean();
+}
 
 /**
  * Starts a batch: finds each correlation id's first terminal event in it,
@@ -5026,8 +5217,21 @@ function endTerminalInertBatch(
   vm: QuickJS,
   helpers: ReplayHelpers,
   inert: TerminalInertBatch,
-  lastUlid: string | undefined
+  lastUlid: string | undefined,
+  requireEventClaims?: boolean
 ): void {
+  if (requireEventClaims && inert.unclaimed?.size) {
+    using failure = vm.global.getProp('__workflowError');
+    if (failure.isUndefined) {
+      for (const [cid, group] of inert.unclaimed) {
+        using id = vm.newString(cid);
+        for (const event of group) {
+          if (!checkReplayClaim(vm, helpers, event, id))
+            throw unclaimedEvent(event);
+        }
+      }
+    }
+  }
   if (inert.firstTerminalIndex.size === 0) return;
   using cidsJsonHandle = vm.newString(
     JSON.stringify([...inert.firstTerminalIndex.keys()])
@@ -5103,20 +5307,18 @@ function ensurePendingByteCache(vm: QuickJS): Map<string, Uint8Array> {
  */
 const RAW_PENDING_FIELDS = ['input', 'metadata', 'abortPayload'] as const;
 
-/**
- * Dump a filtered view of `globalThis.__pending` to host PendingOperation
- * objects, serializing the raw-value fields host-side. `filterExpr` is a
- * guest expression that evaluates to the array of ops to collect.
- */
-function dumpPendingOps(
-  vm: QuickJS,
-  serde: QuickJSSerde,
-  filterExpr: string,
-  byteCache?: Map<string, Uint8Array>
-): PendingOperation[] {
-  using projected = vm.evalCode(`(function(){
-    var ops = ${filterExpr};
-    globalThis.__rawFields = [];
+/** Guest code installed with the replay table, including on old snapshots. */
+function pendingHelpersSource(): string {
+  return `
+  function hasResolver(p) {
+    var key = p.type === "lock_release" ? "lock_release:" + p.correlationId : p.correlationId;
+    return !!globalThis.__resolvers[key];
+  }
+  function projectPending(terminal) {
+    var ops = terminal ? drainOperations() : globalThis.__pendingList().filter(function(p){
+      return hasResolver(p) || !p.hasCreatedEvent || p.abortRequested;
+    });
+    var rawFields = [];
     // Ops whose cached bytes are dead weight: released ops (already gone
     // from __pending; their ids come from __releasedCids, drained here),
     // and ops still in __pending that are never collected again by either
@@ -5127,11 +5329,11 @@ function dumpPendingOps(
     var settled = globalThis.__releasedCids;
     globalThis.__releasedCids = [];
     globalThis.__pending.forEach(function(p){
-      if (p.hasCreatedEvent && !globalThis.__resolvers[${RESOLVER_KEY_JS}] && !p.abortRequested) {
+      if (p.hasCreatedEvent && !hasResolver(p) && !p.abortRequested) {
         settled.push(p.correlationId);
       }
     });
-    return { settled: settled, ops: ops.map(function(p){
+    var projected = ops.map(function(p){
       var q = {};
       for (var k in p) {
         if (k === 'input' || k === 'metadata' || k === 'abortPayload') continue;
@@ -5140,14 +5342,34 @@ function dumpPendingOps(
       var raw = {};
       ['input', 'metadata', 'abortPayload'].forEach(function(f){
         if (p[f] !== undefined) {
-          raw[f] = globalThis.__rawFields.length;
-          globalThis.__rawFields.push(p[f]);
+          raw[f] = rawFields.length;
+          rawFields.push(p[f]);
         }
       });
       q.__rawIndices = raw;
       return q;
-    }) };
-  })()`);
+    });
+    return { rawFields: rawFields, metadata: { settled: settled, ops: projected } };
+  }
+  ${drainOperationsSource()}`;
+}
+
+/** Never dump raw guest values. Serialize each via its handle on the host. */
+function dumpPendingOps(
+  vm: QuickJS,
+  serde: QuickJSSerde,
+  table: JSValueHandle,
+  terminal: boolean
+): PendingOperation[] {
+  // Both paths must reuse serialized bytes: a getter may change on a second read.
+  const byteCache = ensurePendingByteCache(vm);
+  using project = table.getProp('projectPending');
+  using result = vm.callFunction(
+    project,
+    vm.undefined,
+    terminal ? vm.true : vm.false
+  );
+  using projected = result.getProp('metadata');
   const dumped = vm.dump(projected) as {
     settled: string[];
     ops: (PendingOperation & {
@@ -5160,14 +5382,14 @@ function dumpPendingOps(
   // bounds the cache by the LIVE pending set instead of growing
   // monotonically for the VM's lifetime, which matters for the inline
   // loop's long-lived sessions and snapshot-restored VMs.
-  if (byteCache && dumped.settled.length > 0) {
+  if (dumped.settled.length > 0) {
     for (const cid of dumped.settled) {
       for (const field of RAW_PENDING_FIELDS) {
         byteCache.delete(`${cid}:${field}`);
       }
     }
   }
-  using rawFields = vm.evalCode('globalThis.__rawFields');
+  using rawFields = result.getProp('rawFields');
   for (const op of plainOps) {
     const rawIndices = op.__rawIndices ?? {};
     delete op.__rawIndices;
@@ -5175,7 +5397,7 @@ function dumpPendingOps(
       const index = rawIndices[field];
       if (index === undefined) continue;
       const cacheKey = `${op.correlationId}:${field}`;
-      let bytes = byteCache?.get(cacheKey);
+      let bytes = byteCache.get(cacheKey);
       if (!bytes) {
         using valueHandle = rawFields.getProp(String(index));
         try {
@@ -5204,12 +5426,11 @@ function dumpPendingOps(
           }
           throw err;
         }
-        byteCache?.set(cacheKey, bytes);
+        byteCache.set(cacheKey, bytes);
       }
       (op as unknown as Record<string, unknown>)[field] = bytes;
     }
   }
-  vm.evalCode('delete globalThis.__rawFields').dispose();
   return plainOps;
 }
 
@@ -5218,18 +5439,8 @@ function dumpPendingOps(
  * operations. Run termination cleans up hooks, so retain disposals only when
  * they release a retained token early or allow a later pending registration.
  */
-function collectDrainOperations(
-  vm: QuickJS,
-  serde: QuickJSSerde
-): PendingOperation[] {
-  // Share the per-VM byte cache with the suspension path: an op that was
-  // serialized during a suspension pass must reuse those exact bytes at
-  // terminal drain, since re-serializing can invoke getters again and produce
-  // a DIFFERENT byte sequence for what the event log treats as one value.
-  return dumpPendingOps(
-    vm,
-    serde,
-    `(function(){
+function drainOperationsSource(): string {
+  return `function drainOperations(){
     var pending = globalThis.__pendingList();
     var lastHookCreation = new Map();
     var retainedHooks = new Set();
@@ -5262,9 +5473,7 @@ function collectDrainOperations(
       if (p.type === "hook" && p.disposed) return false;
       return true;
     });
-  })()`,
-    ensurePendingByteCache(vm)
-  );
+  }`;
 }
 
 function checkWorkflowState(
@@ -5272,125 +5481,112 @@ function checkWorkflowState(
   serde: QuickJSSerde,
   opts: { keepAliveOnSuspend?: boolean } = {}
 ): QuickJSRuntimeResult {
+  using table = vm.global.getProp('__replayHelpers');
+  using stateFn = table.getProp('state');
+  const state = callNumber(vm, stateFn);
   // Check completed: __workflowResult holds the RAW return value (with a
   // separate done flag so `undefined` results are distinguishable); the
   // host serializes it through a handle.
-  {
-    using done = vm.evalCode('globalThis.__workflowDone === true');
-    if (done.toBoolean()) {
-      using h = vm.evalCode('globalThis.__workflowResult');
-      let resultBytes: Uint8Array;
-      try {
-        resultBytes = serde.serialize(h);
-      } catch (err) {
-        // A returned lock slot, framed as the node:vm engine frames it.
-        if (err instanceof Error && err.name === LOCK_SLOT_NOT_SERIALIZABLE) {
-          const { message, hint } = formatSerializationError(
-            'workflow return value',
-            err
-          );
-          throw new SerializationError(message, { hint, cause: err });
-        }
-        throw err;
+  if (state === COMPLETED) {
+    using h = vm.global.getProp('__workflowResult');
+    let resultBytes: Uint8Array;
+    try {
+      resultBytes = serde.serialize(h);
+    } catch (err) {
+      // A returned lock slot, framed as the node:vm engine frames it.
+      if (err instanceof Error && err.name === LOCK_SLOT_NOT_SERIALIZABLE) {
+        const { message, hint } = formatSerializationError(
+          'workflow return value',
+          err
+        );
+        throw new SerializationError(message, { hint, cause: err });
       }
-      const drainOperations = collectDrainOperations(vm, serde);
-      vm.dispose();
-      return {
-        completed: {
-          result: resultBytes,
-          ...(drainOperations.length > 0 ? { drainOperations } : {}),
-        },
-      };
+      throw err;
     }
+    const drainOperations = dumpPendingOps(vm, serde, table, true);
+    vm.dispose();
+    return {
+      completed: {
+        result: resultBytes,
+        ...(drainOperations.length > 0 ? { drainOperations } : {}),
+      },
+    };
   }
 
   // Check failed
-  {
-    using h = vm.evalCode('globalThis.__workflowError');
-    if (!h.isUndefined) {
-      // The display fields are plain strings; the thrown value itself is
-      // RAW and serialized host-side through a handle.
-      const errorObj = h.isString
-        ? (h.toString() as string)
-        : (() => {
-            using plain = vm.evalCode(
-              '(function(e){return {message: e.message, stack: e.stack, name: e.name};})(globalThis.__workflowError)'
-            );
-            return vm.dump(plain) as {
-              message: string;
-              stack?: string;
-              name?: string;
-            };
-          })();
-      let valueBytes: Uint8Array | undefined;
-      if (!h.isString) {
-        using rawValue = h.getProp('value');
-        try {
-          valueBytes = serde.serialize(rawValue);
-        } catch (serializeErr) {
-          // A thrown value the codec cannot serialize must not mask the
-          // workflow failure itself, so fall back to the display fields.
-          runtimeLogger.warn(
-            'QuickJS runtime: failed to serialize thrown workflow error',
-            {
-              message:
-                serializeErr instanceof Error
-                  ? serializeErr.message
-                  : String(serializeErr),
-            }
-          );
-        }
+  if (state === FAILED) {
+    using h = vm.global.getProp('__workflowError');
+    // The display fields are plain strings; the thrown value itself is
+    // RAW and serialized host-side through a handle.
+    const errorObj = h.isString
+      ? (h.toString() as string)
+      : (() => {
+          using info = table.getProp('errorInfo');
+          using plain = vm.callFunction(info, vm.undefined, h);
+          return vm.dump(plain) as {
+            message: string;
+            stack?: string;
+            name?: string;
+          };
+        })();
+    let valueBytes: Uint8Array | undefined;
+    if (!h.isString) {
+      using rawValue = h.getProp('value');
+      try {
+        valueBytes = serde.serialize(rawValue);
+      } catch (serializeErr) {
+        // A thrown value the codec cannot serialize must not mask the
+        // workflow failure itself, so fall back to the display fields.
+        runtimeLogger.warn(
+          'QuickJS runtime: failed to serialize thrown workflow error',
+          {
+            message:
+              serializeErr instanceof Error
+                ? serializeErr.message
+                : String(serializeErr),
+          }
+        );
       }
-      const failed =
-        typeof errorObj === 'string'
-          ? { message: errorObj }
-          : {
-              message: errorObj.message,
-              stack: errorObj.stack || undefined,
-              name: errorObj.name || undefined,
-              valueBytes,
-            };
-      runtimeLogger.error('QuickJS runtime: workflow failed in VM', {
-        errorMessage: failed.message,
-        errorName: failed.name,
-        errorStack: failed.stack,
-      });
-      const drainOperations = collectDrainOperations(vm, serde);
-      vm.dispose();
-      return {
-        failed: {
-          ...failed,
-          ...(drainOperations.length > 0 ? { drainOperations } : {}),
-        },
-      };
     }
+    const failed =
+      typeof errorObj === 'string'
+        ? { message: errorObj }
+        : {
+            message: errorObj.message,
+            stack: errorObj.stack || undefined,
+            name: errorObj.name || undefined,
+            valueBytes,
+          };
+    runtimeLogger.error('QuickJS runtime: workflow failed in VM', {
+      errorMessage: failed.message,
+      errorName: failed.name,
+      errorStack: failed.stack,
+    });
+    const drainOperations = dumpPendingOps(vm, serde, table, true);
+    vm.dispose();
+    return {
+      failed: {
+        ...failed,
+        ...(drainOperations.length > 0 ? { drainOperations } : {}),
+      },
+    };
   }
 
   // Check suspended: the workflow is suspended if there are active resolvers
   // OR pending operations that haven't been created yet (e.g. hooks created
   // upfront but not yet awaited)
-  {
-    using h = vm.evalCode(
-      'Object.keys(globalThis.__resolvers).length > 0 || globalThis.__pendingList().some(function(p){return!p.hasCreatedEvent;})'
-    );
-    if (vm.dump(h)) {
-      // Ops with an active resolver or without a created event are
-      // pending; abort-requested hooks are also surfaced (even when
-      // already created and unawaited) so the host records the abort.
-      const pendingOps = dumpPendingOps(
-        vm,
-        serde,
-        `globalThis.__pendingList().filter(function(p){return!!globalThis.__resolvers[${RESOLVER_KEY_JS}] || !p.hasCreatedEvent || p.abortRequested;})`,
-        ensurePendingByteCache(vm)
-      );
-      if (!opts.keepAliveOnSuspend) vm.dispose();
+  if (state === SUSPENDED) {
+    // Ops with an active resolver or without a created event are
+    // pending; abort-requested hooks are also surfaced (even when
+    // already created and unawaited) so the host records the abort.
+    const pendingOps = dumpPendingOps(vm, serde, table, false);
+    if (!opts.keepAliveOnSuspend) vm.dispose();
 
-      return {
-        suspended: {
-          pendingOperations: pendingOps,
-        },
-      };
-    }
+    return {
+      suspended: {
+        pendingOperations: pendingOps,
+      },
+    };
   }
 
   vm.dispose();

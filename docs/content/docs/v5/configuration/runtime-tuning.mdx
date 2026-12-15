@@ -157,7 +157,7 @@ The Vercel World receives its event limit from the service; this environment var
 
 Recovery replays before replay divergence is recorded as corruption.
 
-On the Node.js VM engine, a recovery replay reloads the event log and replays from scratch in a fresh VM in the same delivery. Once the budget is spent, the run fails with [`CORRUPTED_EVENT_LOG`](/docs/errors/corrupted-event-log). A redelivery starts the count again, and `WORKFLOW_MAX_QUEUE_DELIVERIES` bounds it.
+On both the Node.js VM and QuickJS engines, a recovery replay reloads the event log and replays from scratch in a fresh VM in the same delivery. Once the budget is spent, the run fails with [`CORRUPTED_EVENT_LOG`](/docs/errors/corrupted-event-log). A redelivery starts the count again, and `WORKFLOW_MAX_QUEUE_DELIVERIES` bounds it.
 
 <Spec8Note>
 each recovery replay is queued as a new delivery of the run.
@@ -412,10 +412,10 @@ See [Startup snapshot](/docs/advanced/quickjs-runtime#startup-snapshot) for what
 
 Set `1` or `true` at build time to prebuild the baseline even when you select QuickJS only for individual runs. Set `0` or `false` to skip prebuilding even with `WORKFLOW_VM=quickjs`. This setting does not select the runtime engine.
 
-Prebuilding trades build time and deployment size for faster QuickJS cold starts. Supported production builds ship `__workflow_assets/quickjs-baseline.bin` with the flow function. Only QuickJS reads the file. Without it, the first QuickJS run on each instance builds the baseline in memory.
+Prebuilding trades build time and deployment size for faster QuickJS cold starts. Most integrations ship `__workflow_assets/quickjs-baseline.bin` with the flow function. Only QuickJS reads the file. Without a prebuilt baseline, the first QuickJS run on each instance builds one in memory.
 
 - Development builds (`next dev` and similar), and builds that run at application startup (NestJS without `workflow-nest build`), skip it: instances build the baseline in memory instead.
-- SvelteKit, and Astro outside Vercel, don't ship the file yet, because they have no way to ship a server-only file with the route. Instances there build the baseline in memory.
+- SvelteKit with `@sveltejs/adapter-node` 5 and Astro outside Vercel embed the baseline as base64 in server JavaScript when prebuilding is enabled.
 - If prebuilding detects that a bundle can't be snapshotted, it records that result so instances skip the attempt. If module scope throws in QuickJS (for example, a top-level `Intl.NumberFormat`), prebuilding fails the build when `WORKFLOW_VM=quickjs` is set. Otherwise the build logs the error and continues.
 - A baseline built by a different SDK or engine version than the one serving the run is ignored.
 
@@ -787,16 +787,16 @@ Deadline, in milliseconds, for one incremental read of the event log before the 
 
 ### `WORKFLOW_SPEC_VERSION`
 
-- Default: unset. New runs use the newest spec version the World supports: 10 on the Vercel, Local and Postgres Worlds.
+- Default: unset. New runs use the newest spec version the World supports: 11 on the Vercel, Local and Postgres Worlds.
 
 Spec version of runs created by this process. `8` opts out: new runs use the earlier execution model, where every queue delivery replays the run and writes its own decisions. Pages that describe a difference for such runs say so in a note.
 
-A third-party World creates spec 9 runs if it implements the [in-band fence](/worlds/building-a-world#optional-the-in-band-writer-fence) but not [rate limits](/docs/api-reference/workflow/rate-limit), and spec 8 runs if it implements neither (see [Supporting spec 9 runs](/worlds/building-a-world#supporting-spec-9-runs)).
+A third-party World creates spec 10 runs if it implements the [in-band fence](/worlds/building-a-world#optional-the-in-band-writer-fence) and [rate limits](/docs/api-reference/workflow/rate-limit) but not [locks](/docs/api-reference/workflow/lock), spec 9 runs if it implements only the fence, and spec 8 runs if it implements none of them (see [Supporting spec 9 runs](/worlds/building-a-world#supporting-spec-9-runs)).
 
-`6` to `10` select that version, but never one above what the World supports: `9` or `10` on a World without the fence creates spec 8 runs, and `10` on a World without rate limits creates spec 9 runs. Any other value is ignored with a one-time warning and creates spec 8 runs, so a typo in an opt-out never opts in.
+`6` to `11` select that version, but never one above what the World supports: `9` to `11` on a World without the fence creates spec 8 runs, `10` or `11` on a World without rate limits creates spec 9 runs, and `11` on a World without locks creates spec 10 runs. A run below spec 11 can't call `experimental_lock()`, and one below spec 10 can't call `experimental_rateLimit()`. Any other value is ignored with a one-time warning and creates spec 8 runs, so a typo in an opt-out never opts in.
 
 `6` creates new runs on the scheme from before the [sealed log](/docs/how-it-works/event-sourcing), where each event position is allocated by the write that occupies it. Use it in an environment shared with a runtime that cannot read sealed logs yet, such as one that pins its own accepted spec range (the Python runtime). Runs below `8` cannot have their hook tokens taken over with [`experimental_force`](/docs/api-reference/workflow/create-hook#take-over-a-token-another-run-holds): a forced hook in another run gets `HookConflictError` instead.
 
 A run keeps the version it was created with.
 
-Upgrade every deployment and process that shares the World together, setting `8` on the upgraded ones until all of them run v5.8.0 or later. Do not roll back below v5.8.0 once runs at spec 9 or later exist: an older release fails writes to them.
+Upgrade every deployment and process that shares the World together, setting `8` on the upgraded ones until all of them run v5.8.0 or later. Do not roll back below v5.8.0 once runs at spec 9 or later exist: an older release fails writes to them. Spec 11 runs need v5.11.0 or later in the same way: when upgrading from an earlier release, set `10` on the upgraded ones until all of them run v5.11.0 or later, and do not roll back below v5.11.0 once spec 11 runs exist.

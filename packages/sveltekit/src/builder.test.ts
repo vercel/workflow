@@ -1,10 +1,13 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SvelteKitBuilder } from './builder.js';
 
 class TestBuilder extends SvelteKitBuilder {
+  get prebuilds() {
+    return this.prebuildsFlowAssets;
+  }
   get externalPackages() {
     return this.config.externalPackages;
   }
@@ -37,10 +40,27 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await rm(workingDir, { force: true, recursive: true });
 });
 
 describe('SvelteKitBuilder', () => {
+  it.each([
+    'build',
+    'preview',
+    'dev',
+  ])('checks the Vite command, not --outDir, for %s', (command) => {
+    vi.stubEnv('WORKFLOW_QUICKJS_PREBUILT_BASELINE', '1');
+    const argv = process.argv;
+    try {
+      process.argv = ['node', 'vite', command, '--outDir', 'build'];
+      expect(new TestBuilder({ workingDir }).prebuilds).toBe(
+        command === 'build'
+      );
+    } finally {
+      process.argv = argv;
+    }
+  });
   it('leaves $lib, $app and $env to Vite', () => {
     const builder = new TestBuilder({ workingDir });
 
