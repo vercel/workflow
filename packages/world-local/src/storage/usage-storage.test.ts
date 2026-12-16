@@ -359,7 +359,7 @@ describe('analytics.usage.getRun (world-local)', () => {
       });
     }
     expect(usage.events).toBe(2 + 2 * HOOKS);
-  }, 60_000);
+  }, 180_000);
 
   it('keeps a hook’s token through a zero-retention purge', async () => {
     const run = await createRun(storage, {

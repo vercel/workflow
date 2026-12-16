@@ -1,5 +1,16 @@
 # @workflow/vite
 
+## 5.1.0
+
+### Minor Changes
+
+- [#4974](https://github.com/vercel/workflow/pull/4974) [`1c31007`](https://github.com/vercel/workflow/commit/1c3100704c9a30c7699687d742d49d8d0a907b52) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add `workflowFlowAssetsPlugin()`, which ships the files the workflow builder writes next to the flow route with a framework's Vite server build.
+
+### Patch Changes
+
+- Updated dependencies [[`f56d8fa`](https://github.com/vercel/workflow/commit/f56d8fa770b1fe8ffc288ad87c99cdc0d473451e), [`f182dde`](https://github.com/vercel/workflow/commit/f182dde5dab6c6162efc46f4215aa4f46d679017), [`1c31007`](https://github.com/vercel/workflow/commit/1c3100704c9a30c7699687d742d49d8d0a907b52), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`77c1ade`](https://github.com/vercel/workflow/commit/77c1aded436fb5e23ac3818cfd86ee1ba57e08b0)]:
+  - @workflow/builders@5.3.0
+
 ## 5.0.24
 
 ### Patch Changes

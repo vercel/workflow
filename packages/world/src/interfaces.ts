@@ -939,7 +939,10 @@ export interface WorldCapabilities {
    *   `maxConcurrency`; the SDK sets no maximum, so a World may), or the
    *   call already ended. Touch no lock for a write
    *   the fence or the run's state would refuse. A retry of the same call
-   *   converges on its own entry and takes no second slot.
+   *   converges on its own entry and takes no second slot. Refuse with a 400
+   *   a call `validateLockCall` refuses, which includes a key that starts
+   *   with `$` unless the request sets `allowReservedKey: true`; the opt-in
+   *   is not kept on the committed event.
    * - **`lock_acquired`** (in-band only): `eventData.createdSlot` names the
    *   call's `lock_created`. Ask again for the call: commit `lock_acquired`
    *   once it holds, `lock_failed` if its entry ended, or refuse with

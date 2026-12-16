@@ -43,8 +43,8 @@ import type { getWorld } from './world.js';
  * Runs whose heap exceeded {@link MAX_SNAPSHOT_PLAINTEXT_BYTES} at some
  * suspension. WASM linear memory never shrinks, so a run that crossed
  * the ceiling once will exceed it at EVERY later suspension — without
- * this latch each of those would re-pay `session.snapshot()` (two full
- * copies of the heap) just to discard the result. Process-local by
+ * this latch each of those would re-pay `session.snapshot()` (a full
+ * heap copy) just to discard the result. Process-local by
  * design: the warm instance replaying the same run repeatedly is where
  * the repeated cost lives; a cold instance pays one probe and re-latches.
  * Bounded defensively (a process rarely sees many distinct oversized

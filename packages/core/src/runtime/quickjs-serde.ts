@@ -739,25 +739,9 @@ export function createQuickJSSerde(
     return collected;
   };
 
-  /** Copy a typed array / DataView's viewed bytes to the host. */
-  const viewBytes = (handle: JSValueHandle): Uint8Array => {
-    const isDataView = handle.isDataView;
-    const buffer = call(isDataView ? i.dataViewBuffer : i.viewBuffer, handle);
-    try {
-      const byteOffset = call(
-        isDataView ? i.dataViewByteOffset : i.viewByteOffset,
-        handle
-      ).consume((h) => h.toNumber());
-      const byteLength = call(
-        isDataView ? i.dataViewByteLength : i.viewByteLength,
-        handle
-      ).consume((h) => h.toNumber());
-      const bytes = new Uint8Array(buffer.toArrayBuffer());
-      return bytes.subarray(byteOffset, byteOffset + byteLength);
-    } finally {
-      buffer.dispose();
-    }
-  };
+  // quickjs-wasi copies only the visible range, even for a DataView
+  // backed by a much larger buffer.
+  const viewBytes = (handle: JSValueHandle) => handle.toUint8Array();
 
   const tagOfHandle = (handle: JSValueHandle): string => {
     if (handle.isProxy) return 'Object';
@@ -904,9 +888,8 @@ export function createQuickJSSerde(
       // (serialization/hardened.ts). The guest buffer is claimed by the
       // `ArrayBuffer` reducer like any other and swept with the pass's
       // handle scope.
-      const viewed = viewBytes(value).slice();
       return {
-        buffer: vm.newArrayBuffer(viewed.buffer as ArrayBuffer),
+        buffer: vm.newArrayBuffer(value.toArrayBuffer()),
         byteOffset: 0,
         byteLength: info.byteLength,
         bufferByteLength: info.byteLength,
@@ -1147,7 +1130,7 @@ export function createQuickJSSerde(
       if (!isHandle(value) || tagOfHandle(value) !== 'ArrayBuffer') {
         return false;
       }
-      return bytesToBase64(new Uint8Array(value.toArrayBuffer()));
+      return bytesToBase64(value.toUint8Array());
     },
     BigInt: (value) => {
       if (!isHandle(value) || !value.isBigInt) return false;
