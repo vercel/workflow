@@ -346,7 +346,7 @@ export async function detectWorkflowPort(
       .map((r) => `${r.port} (HTTP ${r.status})`)
       .join(', ');
     console.warn(
-      `[workflow] This process listens on ports ${seen}, and none answered the workflow health check (${probeOptions.endpoint ?? PROBE_ENDPOINT}) with 200, so workflow requests go to port ${ports[0]}. If they fail with 404, set the PORT or WORKFLOW_LOCAL_BASE_URL environment variable to your app's port.`
+      `[workflow] This process listens on ports ${seen}, and none answered the workflow health check (${probeOptions.endpoint ?? PROBE_ENDPOINT}) with 200, so workflow requests go to port ${ports[0]}. If that is not your app's port (queue deliveries fail with 404, or webhook URLs point elsewhere), set the PORT environment variable to it: PORT sets the port of both queue deliveries and webhook URLs. WORKFLOW_LOCAL_BASE_URL sets only where queue deliveries go.`
     );
   } else {
     debugLog(

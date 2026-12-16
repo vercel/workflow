@@ -500,21 +500,28 @@ function failedDeliveryHint(
     };
   }
   if (delivery.direct) return undefined;
+  // A prefix of a queue consumer of its own (not the SDK's) that has no route
+  // registered goes to the SDK's flow route, so the consumer may have meant
+  // to register one. The SDK's own prefix belongs at the flow route.
+  const unroutedConsumer =
+    !delivery.routed && delivery.prefix !== getQueueTopicPrefix('workflow');
   const registerRoute =
     'A queue consumer of its own registers one with world.registerRoute(prefix, path) or world.registerHandler(prefix, handler).';
   if (status === 404) {
-    const consumer =
-      !delivery.routed && delivery.prefix !== getQueueTopicPrefix('workflow')
-        ? ` If "${delivery.prefix}" belongs to a queue consumer of its own, no route or handler is registered for it, so its messages go to the Workflow SDK's flow route (${WORKFLOW_FLOW_ROUTE}). ${registerRoute}`
-        : '';
+    const consumer = unroutedConsumer
+      ? ` If "${delivery.prefix}" belongs to a queue consumer of its own, no route or handler is registered for it, so its messages go to the Workflow SDK's flow route (${WORKFLOW_FLOW_ROUTE}). ${registerRoute}`
+      : '';
+    // `getPortLazy` in core, which builds webhook URLs and
+    // `getWorkflowMetadata().url`, reads `PORT` but not the base URL.
     return {
       hint:
         'The Workflow runtime does not answer deliveries with 404, so the server at this URL has no route to it. ' +
-        'If the port is not your app’s (another server in the process can listen first), set the PORT or ' +
-        `WORKFLOW_LOCAL_BASE_URL environment variable to the app’s port or base URL.${consumer}`,
+        'If the port is not your app’s (another server in the process can listen first), set the PORT ' +
+        'environment variable to the app’s port: PORT fixes both queue deliveries and webhook URLs. ' +
+        `WORKFLOW_LOCAL_BASE_URL (the app’s base URL) fixes only queue deliveries.${consumer}`,
     };
   }
-  if (status === 400 && !delivery.routed) {
+  if (status === 400 && unroutedConsumer) {
     return {
       hint:
         `No route or handler is registered for queue prefix "${delivery.prefix}", ` +
@@ -522,6 +529,25 @@ function failedDeliveryHint(
     };
   }
   return undefined;
+}
+
+/**
+ * A delivery URL as it may be logged: without the userinfo a base URL
+ * (`baseUrl`, `WORKFLOW_LOCAL_BASE_URL`) can carry, so a password in it never
+ * reaches the logs.
+ */
+function urlForLog(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (!parsed.username && !parsed.password) return url;
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString();
+  } catch {
+    // Not a URL `fetch` could send to either; drop anything that looks like
+    // userinfo rather than log it.
+    return url.replace(/\/\/[^/?#]*@/, '//');
+  }
 }
 
 export function createQueue(
@@ -950,8 +976,11 @@ export function createQueue(
                 messageId,
                 ...(runId && { runId }),
                 ...(stepId && { stepId }),
-                ...(url && { url }),
-                error: String(err),
+                ...(url && { url: urlForLog(url) }),
+                // undici's error for a URL with userinfo quotes the URL.
+                error: url
+                  ? String(err).split(url).join(urlForLog(url))
+                  : String(err),
               }
             );
             await setTimeout(5000, undefined, { signal: closeSignal });
@@ -1092,7 +1121,7 @@ export function createQueue(
               messageId,
               ...(runId && { runId }),
               ...(stepId && { stepId }),
-              url,
+              ...(url && { url: urlForLog(url) }),
               handlerError: text,
               ...(failedDeliveryHint(response.status, {
                 direct: directHandler !== undefined,

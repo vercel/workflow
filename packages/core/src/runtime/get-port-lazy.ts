@@ -38,6 +38,9 @@ const portState = globalSingleton('@workflow/core//devServerPort', 2, () => ({
   // one that does. Rediscovered in the background after `fallbackUntil`.
   fallbackPort: undefined as number | undefined,
   fallbackUntil: undefined as number | undefined,
+  // How long `fallbackPort` was last kept for. Doubles while rediscovery keeps
+  // returning the same unconfirmed port (see `UNCONFIRMED_PORT_MAX_TTL_MS`).
+  fallbackTtlMs: undefined as number | undefined,
 }));
 
 // How long a "no port" answer is reused before the OS is asked again. Long
@@ -50,6 +53,16 @@ export const NO_PORT_TTL_MS = 5_000;
 // reused before discovery runs again. Rediscovery happens in the background,
 // so the call that triggers it does not wait for `lsof` and the probes.
 export const UNCONFIRMED_PORT_TTL_MS = 5_000;
+
+// The longest an unconfirmed port is reused. Each rediscovery that returns
+// the same unconfirmed port doubles its TTL, starting at
+// `UNCONFIRMED_PORT_TTL_MS`, up to this cap. A port that never confirms (an
+// HTTPS dev server, a server bound to one non-loopback interface, a health
+// check that does not answer 200) would otherwise be looked up every
+// `UNCONFIRMED_PORT_TTL_MS` for the life of the process, and each lookup
+// spawns `lsof` (macOS) or `netstat` (Windows). The TTL resets when the
+// answer changes.
+export const UNCONFIRMED_PORT_MAX_TTL_MS = 60_000;
 
 // Per-process cache of the resolved port. The workflow server listens on a
 // stable port for the lifetime of the process, but discovery queries the OS
@@ -64,7 +77,8 @@ export const UNCONFIRMED_PORT_TTL_MS = 5_000;
 // port is not necessarily the one serving the workflow routes; pinning it
 // would point webhook and workflow URLs at the wrong server until a restart.
 // When no port answers (the routes are not ready yet, or never answer), the
-// first port is used for `UNCONFIRMED_PORT_TTL_MS` and then rediscovered.
+// first port is used for `UNCONFIRMED_PORT_TTL_MS` and then rediscovered,
+// backing off to `UNCONFIRMED_PORT_MAX_TTL_MS` while the answer stays the same.
 
 export async function getPortLazy(): Promise<number | undefined> {
   // Fast path: already confirmed a port for this process.
@@ -109,16 +123,20 @@ export async function getPortLazy(): Promise<number | undefined> {
       if (port === undefined) {
         // Keep `undefined` (e.g. the server is not listening yet on the first
         // replay) only for `NO_PORT_TTL_MS`, so a later call retries.
-        portState.fallbackPort = undefined;
-        portState.fallbackUntil = undefined;
+        clearFallback();
         portState.noPortUntil = Date.now() + NO_PORT_TTL_MS;
       } else if (confirmed) {
         portState.cachedPort = port;
-        portState.fallbackPort = undefined;
-        portState.fallbackUntil = undefined;
+        clearFallback();
       } else {
+        const ttlMs =
+          port === portState.fallbackPort &&
+          portState.fallbackTtlMs !== undefined
+            ? Math.min(portState.fallbackTtlMs * 2, UNCONFIRMED_PORT_MAX_TTL_MS)
+            : UNCONFIRMED_PORT_TTL_MS;
         portState.fallbackPort = port;
-        portState.fallbackUntil = Date.now() + UNCONFIRMED_PORT_TTL_MS;
+        portState.fallbackTtlMs = ttlMs;
+        portState.fallbackUntil = Date.now() + ttlMs;
       }
       return port;
     })
@@ -134,6 +152,12 @@ export async function getPortLazy(): Promise<number | undefined> {
     return portState.fallbackPort;
   }
   return inFlight;
+}
+
+function clearFallback(): void {
+  portState.fallbackPort = undefined;
+  portState.fallbackUntil = undefined;
+  portState.fallbackTtlMs = undefined;
 }
 
 function normalizeResolution(resolution: PortResolution): {
@@ -246,8 +270,7 @@ export function resetPortCacheForTesting(): void {
   portState.cachedPort = undefined;
   portState.inFlight = undefined;
   portState.noPortUntil = undefined;
-  portState.fallbackPort = undefined;
-  portState.fallbackUntil = undefined;
+  clearFallback();
 }
 
 /**
@@ -261,6 +284,5 @@ export function setPortResolverForTesting(fn: PortResolver): void {
   portState.cachedPort = undefined;
   portState.inFlight = undefined;
   portState.noPortUntil = undefined;
-  portState.fallbackPort = undefined;
-  portState.fallbackUntil = undefined;
+  clearFallback();
 }

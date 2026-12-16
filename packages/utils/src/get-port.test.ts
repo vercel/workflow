@@ -514,8 +514,9 @@ describe('detectWorkflowPort', () => {
     const message = String(fallbackWarnings(warn)[0][0]);
     expect(message).toContain(`${first} (HTTP 404)`);
     expect(message).toContain(`${second} (HTTP 404)`);
-    expect(message).toContain('PORT');
-    expect(message).toContain('WORKFLOW_LOCAL_BASE_URL');
+    // PORT fixes webhook URLs too; the base URL only reaches the queue.
+    expect(message).toMatch(/PORT[^.]*webhook URLs/);
+    expect(message).toMatch(/WORKFLOW_LOCAL_BASE_URL[^.]*only[^.]*queue/);
 
     // Once per process: the queue resolves the port on every delivery.
     expect(await getWorkflowPort()).toBe(first);

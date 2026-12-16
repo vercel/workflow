@@ -19,6 +19,7 @@ import {
   NO_PORT_TTL_MS,
   resetPortCacheForTesting,
   setPortResolverForTesting,
+  UNCONFIRMED_PORT_MAX_TTL_MS,
   UNCONFIRMED_PORT_TTL_MS,
 } from './get-port-lazy.js';
 
@@ -170,6 +171,132 @@ describe('getPortLazy port caching', () => {
     expect(await getPortLazy()).toBe(4400);
     await vi.waitFor(async () => expect(await getPortLazy()).toBeUndefined());
     expect(calls).toBe(2);
+  });
+
+  /**
+   * Lets a background rediscovery settle. Only `Date` is faked in these
+   * tests, so a macrotask still runs the resolver's pending `.then`.
+   */
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  /**
+   * Checks that the unconfirmed port is reused for exactly `ttlMs`: no lookup
+   * just before it expires, and one background lookup once it has.
+   */
+  async function expectUnconfirmedReusedFor(
+    ttlMs: number,
+    port: number,
+    calls: () => number
+  ) {
+    const before = calls();
+    vi.advanceTimersByTime(ttlMs - 1);
+    expect(await getPortLazy()).toBe(port);
+    expect(calls()).toBe(before);
+    vi.advanceTimersByTime(1);
+    expect(await getPortLazy()).toBe(port);
+    expect(calls()).toBe(before + 1);
+    await settle();
+  }
+
+  it('backs off rediscovery of a port that never confirms, doubling its TTL up to the cap', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const port = 4500;
+    let calls = 0;
+    setPortResolverForTesting(async () => {
+      calls++;
+      return { port, confirmed: false };
+    });
+
+    expect(await getPortLazy()).toBe(port);
+    expect(calls).toBe(1);
+
+    let ttlMs = UNCONFIRMED_PORT_TTL_MS;
+    let rounds = 0;
+    while (ttlMs < UNCONFIRMED_PORT_MAX_TTL_MS) {
+      await expectUnconfirmedReusedFor(ttlMs, port, () => calls);
+      ttlMs = Math.min(ttlMs * 2, UNCONFIRMED_PORT_MAX_TTL_MS);
+      rounds++;
+    }
+    expect(rounds).toBeGreaterThan(0);
+    // Once at the cap, it stays there.
+    await expectUnconfirmedReusedFor(
+      UNCONFIRMED_PORT_MAX_TTL_MS,
+      port,
+      () => calls
+    );
+    await expectUnconfirmedReusedFor(
+      UNCONFIRMED_PORT_MAX_TTL_MS,
+      port,
+      () => calls
+    );
+  });
+
+  it('resets the unconfirmed TTL when rediscovery returns a different port', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const first = 4600;
+    const second = 4601;
+    // Two identical answers grow the TTL, then the port changes.
+    const answers = [first, first, first, second].map((port) => ({
+      port,
+      confirmed: false,
+    }));
+    let calls = 0;
+    setPortResolverForTesting(async () => answers[calls++]);
+
+    expect(await getPortLazy()).toBe(first);
+    await expectUnconfirmedReusedFor(
+      UNCONFIRMED_PORT_TTL_MS,
+      first,
+      () => calls
+    );
+    const grownTtlMs = Math.min(
+      UNCONFIRMED_PORT_TTL_MS * 2,
+      UNCONFIRMED_PORT_MAX_TTL_MS
+    );
+    await expectUnconfirmedReusedFor(grownTtlMs, first, () => calls);
+    // The lookup past the grown TTL returns the second port.
+    vi.advanceTimersByTime(
+      Math.min(grownTtlMs * 2, UNCONFIRMED_PORT_MAX_TTL_MS)
+    );
+    expect(await getPortLazy()).toBe(first);
+    await settle();
+    expect(calls).toBe(answers.length);
+    expect(await getPortLazy()).toBe(second);
+
+    // A new answer starts again from the base TTL.
+    vi.advanceTimersByTime(UNCONFIRMED_PORT_TTL_MS - 1);
+    expect(await getPortLazy()).toBe(second);
+    expect(calls).toBe(answers.length);
+    vi.advanceTimersByTime(1);
+    await getPortLazy();
+    expect(calls).toBe(answers.length + 1);
+  });
+
+  it('pins a port that confirms after unconfirmed answers backed off', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const devtoolsPort = 4700;
+    const appPort = 4701;
+    const answers = [
+      { port: devtoolsPort, confirmed: false },
+      { port: devtoolsPort, confirmed: false },
+      { port: appPort, confirmed: true },
+    ];
+    let calls = 0;
+    setPortResolverForTesting(async () => answers[calls++]);
+
+    expect(await getPortLazy()).toBe(devtoolsPort);
+    await expectUnconfirmedReusedFor(
+      UNCONFIRMED_PORT_TTL_MS,
+      devtoolsPort,
+      () => calls
+    );
+    vi.advanceTimersByTime(UNCONFIRMED_PORT_MAX_TTL_MS);
+    expect(await getPortLazy()).toBe(devtoolsPort);
+    await settle();
+    expect(await getPortLazy()).toBe(appPort);
+    vi.advanceTimersByTime(UNCONFIRMED_PORT_MAX_TTL_MS * 10);
+    expect(await getPortLazy()).toBe(appPort);
+    expect(calls).toBe(answers.length);
   });
 
   it('prefers PORT over a cached "no port" answer', async () => {
