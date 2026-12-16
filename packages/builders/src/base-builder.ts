@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import {
   mkdir,
   readFile,
@@ -267,6 +268,28 @@ async function discoverInstrumentationSideEffects({
     }
     return (await nearestPackage(dirname(path))) === ownerRealpath;
   };
+  // An explicitly external instrumentation module is refused below. esbuild
+  // compares `external` file paths as strings, so on Windows a path given in
+  // its 8.3 short form (as `os.tmpdir()` can return) never matches the long
+  // path esbuild resolves. Compare canonical paths as well: the native
+  // realpath expands short names, and Windows paths are case-insensitive.
+  const canonical = (path: string) => {
+    try {
+      return realpathSync.native(resolve(path));
+    } catch {
+      return resolve(path);
+    }
+  };
+  const isListedExternal = (path: string) => {
+    const target = canonical(path);
+    return (stepsBuildOptions.external ?? []).some((pattern) => {
+      if (!isAbsolute(pattern)) return false;
+      const listed = canonical(pattern);
+      return process.platform === 'win32'
+        ? listed.toLowerCase() === target.toLowerCase()
+        : listed === target;
+    });
+  };
   const result = await esbuild.build({
     ...stepsBuildOptions,
     stdin: {
@@ -292,7 +315,10 @@ async function discoverInstrumentationSideEffects({
               with: args.with,
               pluginData: { skipSwcPlugin: true },
             });
-            if (resolved.external) {
+            if (
+              resolved.external ||
+              (resolved.namespace === 'file' && isListedExternal(resolved.path))
+            ) {
               return {
                 errors: [
                   {
