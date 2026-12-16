@@ -17,9 +17,9 @@ For the Postgres World and its Helm chart, see [Postgres World and Kubernetes](#
 
 ## Who can reach it
 
-Without configuration, the UI serves **loopback clients only**. The client's socket address must be loopback, and the `Host` header must name `localhost`, a `*.localhost` name, `127.0.0.1` or `[::1]`. A browser on the same machine and port forwarding into it (an SSH tunnel, `kubectl port-forward`) work; any other client gets a `403`.
+Without configuration, the UI serves **loopback clients only**. The client's socket address must be loopback, and the `Host` header must name `localhost`, a `*.localhost` name, `127.0.0.1` or `[::1]`. A browser on the same machine and port forwarding into it (an SSH tunnel, `kubectl port-forward`) work. The standalone server listens on `127.0.0.1` only in this mode, so other machines can't connect, and a client that reaches it some other way gets a `403`.
 
-In a container, a published port reaches the server from the container network's gateway address, not from loopback, so `docker run -p 3456:3456` answers `403` too; forward a port into the container, or configure authentication.
+In a container, a published port reaches the server from the container network's gateway address, not from loopback, so `docker run -p 3456:3456` can't reach it either; forward a port into the container, or configure authentication.
 
 When embedded via `createWorkflowWebHandler()` in a host server that does not expose the client's socket address on the `Request` (srvx-based hosts such as Nitro v3 do; Nitro v2's `fromWebHandler` does not), the default loopback check falls back to the `Host` header alone. Configure `WORKFLOW_WEB_AUTH` (or `auth`) for any embedded UI reachable from other machines.
 
@@ -56,6 +56,7 @@ These settings apply to the server whichever way it is reached:
 | `WORKFLOW_WEB_ALLOWED_HOSTS` | none | Host names the UI is reached by, comma-separated, besides loopback names and IP addresses. `.example.com` matches the domain and its subdomains. Cross-origin `POST`s are refused unless their origin is listed. |
 | `WORKFLOW_WEB_BASENAME` | `/` | Path to serve the UI under, such as `/workflows` |
 | `PORT` | `3000` | Port to listen on |
+| `HOST` | `127.0.0.1` while `WORKFLOW_WEB_AUTH` is unset, all interfaces once it is set | Address to listen on |
 
 In your own server, `createWorkflowWebHandler()` from `@workflow/web/handler` serves the same UI as a `Request` to `Response` handler under a `basename`. It takes `allowedHosts`, `readOnly`, `auth` and `world`. `auth` takes every setting below in camelCase (`issuer`, `jwksUrl`, `allowedEmails`, ...) and replaces the variables. `world` is your application's World instance, or a function returning one, for a World that environment variables can't configure, such as one whose credentials rotate; every dashboard in a process shares it.
 

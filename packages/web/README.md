@@ -22,6 +22,8 @@ By default the UI serves **loopback clients only**: the client's socket address 
 - `oidc`: users sign in with your OpenID Connect provider (authorization code flow with PKCE), and get an encrypted session cookie.
 - `none`: no authentication. Only for a deployment that sits behind access control of its own, such as a VPN or an authenticating proxy.
 
+While `WORKFLOW_WEB_AUTH` is unset, the production server (`node server.js`, including when started by the CLI) also listens on `127.0.0.1` only, so other machines can't connect at all. Once it is set, the server listens on all interfaces. `HOST` overrides the listening address in either case, and `PORT` sets the standalone server's port (default: `3000`).
+
 A misconfiguration (an auth variable without `WORKFLOW_WEB_AUTH`, a missing required setting, a malformed value, an OIDC discovery document that can't be read or names another issuer) stops the server from starting.
 
 When the UI is embedded in a server that does not expose the client's socket address on the `Request` (srvx-based servers such as Nitro v3 do), the default falls back to the `Host` header alone, which a client that reaches the server directly can set. Configure `WORKFLOW_WEB_AUTH` for any embedded UI reachable from other machines.
