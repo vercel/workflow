@@ -1,5 +1,14 @@
 # @workflow/sveltekit
 
+## 5.0.26
+
+### Patch Changes
+
+- Updated dependencies [[`926d0e2`](https://github.com/vercel/workflow/commit/926d0e2800b6a25249fbdada888873c5671f10ed), [`25e2e27`](https://github.com/vercel/workflow/commit/25e2e27d1203636f388f2364816ee1da84398c3d)]:
+  - @workflow/builders@5.3.1
+  - @workflow/rollup@5.0.26
+  - @workflow/vite@5.1.1
+
 ## 5.0.25
 
 ### Patch Changes
