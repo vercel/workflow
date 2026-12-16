@@ -1,6 +1,6 @@
 {
-  "lastUpdated": "2026-12-15T22:45:33.317Z",
-  "commit": "1a97bbeaf2fa7af5b4e77f8203d5f630c12d8a37",
+  "lastUpdated": "2026-12-16T00:25:48.163Z",
+  "commit": "bca999bec6cf86eca7d63c4a745d84f5a216c025",
   "branch": "main",
   "type": "e2e",
   "worlds": {
@@ -23,10 +23,10 @@
       "progress": 81
     },
     "vercel": {
-      "status": "passing",
+      "status": "partial",
       "total": 5187,
-      "passed": 4347,
-      "failed": 0,
+      "passed": 4342,
+      "failed": 5,
       "skipped": 840,
       "frameworks": {},
       "progress": 84
