@@ -1694,6 +1694,16 @@ globalThis.__replayHelpers = (function() {
     hasResolver: function(cid) {
       return !!globalThis.__resolvers[cid];
     },
+    // A step's creation, attempts and outcome all claim one resolver.
+    // Only a live resolver can take this path: otherwise marking the op
+    // created could release it before an early event is checked.
+    claimLiveStep: function(cid, stepName) {
+      var op = globalThis.__findPending(cid, "step");
+      if (!op || !globalThis.__resolvers[cid]) return false;
+      if (stepName !== undefined && op.stepId !== stepName) return false;
+      op.hasCreatedEvent = true;
+      return true;
+    },
     // Check while the op still exists: a terminal can release it as soon
     // as it resolves. A missing op can still be drawn later in this batch.
     claim: function(cid, family, identity, creation) {
@@ -4098,6 +4108,7 @@ function makeLiveSession(
 // ---- Event Processing ----
 
 interface ReplayHelpers extends Disposable {
+  claimLiveStep: JSValueHandle;
   claim: JSValueHandle;
   isSettled: JSValueHandle;
   hasResolver: JSValueHandle;
@@ -4175,6 +4186,7 @@ function openReplayHelpers(vm: QuickJS): ReplayHelpers {
   try {
     return {
       claim: get('claim'),
+      claimLiveStep: get('claimLiveStep'),
       isSettled: get('isSettled'),
       hasResolver: get('hasResolver'),
       markCreated: get('markCreated'),
@@ -4277,6 +4289,8 @@ async function processEvents(
   const debugOn = Boolean(process.env.DEBUG);
   const firstPass = !inert.scanned;
   inert.scanned = true;
+  let liveStep: string | undefined;
+  let stepName: string | undefined;
 
   for (let index = 0; index < events.length; index++) {
     if (doneEvents[index] === 1) continue;
@@ -4389,20 +4403,52 @@ async function processEvents(
       continue;
     }
 
-    if (firstPass && !checkReplayClaim(vm, helpers, event, cidHandle)) {
+    const eventData =
+      'eventData' in event
+        ? (event.eventData as Record<string, unknown>)
+        : undefined;
+    // Adjacent records for one live step need one guest call. Do not
+    // coalesce across a delivery, a name change, or a buffered claim.
+    const step = firstPass && event.eventType.startsWith('step_');
+    const name =
+      typeof eventData?.stepName === 'string' ? eventData.stepName : undefined;
+    if (
+      !step ||
+      cid !== liveStep ||
+      (name !== undefined && name !== stepName)
+    ) {
+      liveStep = undefined;
+      if (step && !inert.unclaimed?.has(cid)) {
+        using expected = name !== undefined ? vm.newString(name) : undefined;
+        if (
+          callBool(
+            vm,
+            helpers.claimLiveStep,
+            cidHandle,
+            expected ?? vm.undefined
+          )
+        ) {
+          liveStep = cid;
+          stepName = name;
+        }
+      }
+    }
+    if (
+      firstPass &&
+      liveStep === undefined &&
+      !checkReplayClaim(vm, helpers, event, cidHandle)
+    ) {
       inert.unclaimed ??= new Map();
       const group = inert.unclaimed.get(cid);
       if (group) group.push(event);
       else inert.unclaimed.set(cid, [event]);
     }
-    const eventData =
-      'eventData' in event
-        ? (event.eventData as Record<string, unknown>)
-        : undefined;
-
     switch (event.eventType) {
       case 'step_completed': {
-        const hasResolver = callBool(vm, helpers.hasResolver, cidHandle);
+        const hasResolver =
+          liveStep !== undefined ||
+          callBool(vm, helpers.hasResolver, cidHandle);
+        liveStep = undefined;
         const rawOutput = eventData?.result ?? eventData?.output;
         if (hasResolver) {
           let marked: boolean;
@@ -4509,7 +4555,10 @@ async function processEvents(
         break;
       }
       case 'step_failed': {
-        const hasResolver = callBool(vm, helpers.hasResolver, cidHandle);
+        const hasResolver =
+          liveStep !== undefined ||
+          callBool(vm, helpers.hasResolver, cidHandle);
+        liveStep = undefined;
         if (hasResolver) {
           let marked: boolean;
           const errorData = eventData?.error;
@@ -5012,7 +5061,10 @@ async function processEvents(
       case 'step_started':
       case 'step_retrying':
       case 'wait_created': {
-        if (callBool(vm, helpers.markCreated, cidHandle)) {
+        if (
+          liveStep !== undefined ||
+          callBool(vm, helpers.markCreated, cidHandle)
+        ) {
           doneEvents[index] = 1;
         }
         break;
