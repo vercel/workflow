@@ -169,11 +169,14 @@ jobs:
           # ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN env vars (auto-set when
           # `permissions: id-token: write` is on the job).
           # See: https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/trusted-sources
+        # A failed engine still lets the other one run and upload its results.
         run: |
-          BENCH_VM=node pnpm vitest run packages/core/e2e/benchmark.test.ts
+          status=0
+          BENCH_VM=node pnpm vitest run packages/core/e2e/benchmark.test.ts || status=$?
           if [[ "$BENCH_COMPARE" == "1" ]]; then
-            BENCH_VM=quickjs pnpm vitest run packages/core/e2e/benchmark.test.ts
+            BENCH_VM=quickjs pnpm vitest run packages/core/e2e/benchmark.test.ts || status=$?
           fi
+          exit "$status"
 
       - name: Upload benchmark results
         # Partial results are still useful when a scenario failed
