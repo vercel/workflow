@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, relative } from 'node:path';
 import { promisify } from 'node:util';
 import enhancedResolveOrig from 'enhanced-resolve';
-import type { Plugin } from 'esbuild';
+import type { BuildOptions, OnResolveArgs, Plugin } from 'esbuild';
 import {
   applySwcTransform,
   type WorkflowManifest,
@@ -117,6 +117,43 @@ const NODE_ESM_RESOLVE_OPTIONS = {
   conditionNames: ['node', 'import'],
 };
 
+// esbuild's default `resolveExtensions`.
+const ESBUILD_DEFAULT_RESOLVE_EXTENSIONS = [
+  '.tsx',
+  '.ts',
+  '.jsx',
+  '.js',
+  '.css',
+  '.json',
+];
+
+/**
+ * enhanced-resolve options for a `#` subpath import that esbuild could not
+ * resolve: the Node options plus the extension and `index` lookup, with the
+ * conditions esbuild applies for this build (the configured ones, or `module`
+ * by default on browser/node; the platform's; `import`/`require` by kind) and
+ * the build's `resolveExtensions`.
+ */
+function subpathImportResolveOptions(
+  initialOptions: BuildOptions,
+  kind: 'import' | 'require'
+) {
+  const { conditions, platform = 'browser' } = initialOptions;
+  const platformConditions = platform === 'neutral' ? [] : [platform];
+  const defaultConditions = platform === 'neutral' ? [] : ['module'];
+  return {
+    ...(kind === 'import' ? NODE_ESM_RESOLVE_OPTIONS : NODE_RESOLVE_OPTIONS),
+    conditionNames: [
+      ...(conditions ?? defaultConditions),
+      ...platformConditions,
+      kind,
+      'default',
+    ],
+    extensions:
+      initialOptions.resolveExtensions ?? ESBUILD_DEFAULT_RESOLVE_EXTENSIONS,
+  };
+}
+
 function normalizePath(path: string): string {
   return path.replace(/\\/g, '/');
 }
@@ -170,8 +207,70 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
         options.instrumentationSideEffectEntries?.map(sideEffectPathKey)
       );
 
+      // Resolvers for `resolveSubpathImportFallback`, one per import kind,
+      // created on first use with this build's conditions and extensions.
+      const subpathImportResolvers = new Map<
+        'import' | 'require',
+        (context: string, path: string) => Promise<string | false | undefined>
+      >();
+
+      // Resolves a `#` subpath import that esbuild itself cannot resolve,
+      // adding the extension and `index` lookup Node and esbuild skip.
+      // Returns undefined when esbuild resolves the import, so esbuild's own
+      // result (conditions, `sideEffects`, ...) stays in charge, and for
+      // importers under node_modules, which must already be valid for Node.
+      const resolveSubpathImportFallback = async (
+        args: OnResolveArgs
+      ): Promise<string | undefined> => {
+        const esbuildResult = await build.resolve(args.path, {
+          resolveDir: args.resolveDir,
+          importer: args.importer,
+          kind: args.kind,
+          pluginData: { skipSwcPlugin: true },
+        });
+        if (esbuildResult.path && !esbuildResult.errors.length) return;
+        if (normalizePath(args.importer).includes('/node_modules/')) return;
+
+        const kind =
+          args.kind === 'require-call' || args.kind === 'require-resolve'
+            ? 'require'
+            : 'import';
+        let resolver = subpathImportResolvers.get(kind);
+        if (!resolver) {
+          resolver = promisify(
+            enhancedResolveOrig.create(
+              subpathImportResolveOptions(build.initialOptions, kind)
+            )
+          );
+          subpathImportResolvers.set(kind, resolver);
+        }
+        return (
+          (await resolver(args.resolveDir, args.path).catch(() => undefined)) ||
+          undefined
+        );
+      };
+
       build.onResolve({ filter: /.*/ }, async (args) => {
         if (args.pluginData?.skipSwcPlugin) return null;
+
+        // esbuild applies Node's rule to package.json subpath imports
+        // (`#lib/server/emails`): their targets get no extension or `index`
+        // lookup. Vite does both, and SvelteKit 3 apps use `#lib` the way
+        // they used `$lib`. When esbuild cannot resolve such an import from a
+        // project file, retry it with that lookup, against the importer's own
+        // package.json. Step bundles (`entriesToBundle`) keep the handling
+        // below, which leaves them to the framework when they are external.
+        if (!options.entriesToBundle && args.path.startsWith('#')) {
+          const resolvedPath = await resolveSubpathImportFallback(args);
+          if (resolvedPath) {
+            return {
+              path: resolvedPath,
+              sideEffects:
+                normalizedSideEffectEntries.has(normalizePath(resolvedPath)) ||
+                undefined,
+            };
+          }
+        }
 
         if (
           !options.entriesToBundle &&

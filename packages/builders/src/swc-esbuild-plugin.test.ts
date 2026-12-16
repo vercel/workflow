@@ -1288,6 +1288,251 @@ describe('createSwcPlugin sideEffectEntries', () => {
     expect(output).toContain('__registered');
   });
 
+  it.each([
+    ['without', []],
+    ['with', ['side-effect-entry']],
+  ])('resolves extensionless package.json subpath imports in workflow mode %s sideEffectEntries', async (_, sideEffectEntries) => {
+    // Node, and so esbuild, give subpath-import targets no extension or
+    // index lookup. Vite does both, and SvelteKit 3 apps rely on it for
+    // `#lib`.
+    writeFile(
+      join(testRoot, 'package.json'),
+      JSON.stringify({ imports: { '#lib/*': './src/lib/*' } })
+    );
+    writeFile(
+      join(testRoot, 'src', 'lib', 'server', 'emails', 'index.ts'),
+      'export const sender = "from-emails";'
+    );
+    applySwcTransformMock.mockImplementation(
+      async (_filename: string, source: string) => ({
+        code: source,
+        workflowManifest: {},
+      })
+    );
+
+    const result = await esbuild.build({
+      stdin: {
+        contents: `import { sender } from '#lib/server/emails';\nglobalThis.sender = sender;`,
+        resolveDir: testRoot,
+        sourcefile: 'workflow.ts',
+        loader: 'ts',
+      },
+      absWorkingDir: testRoot,
+      bundle: true,
+      format: 'cjs',
+      platform: 'node',
+      write: false,
+      logLevel: 'silent',
+      plugins: [
+        createSwcPlugin({
+          mode: 'workflow',
+          sideEffectEntries: sideEffectEntries.map((entry) =>
+            join(testRoot, entry)
+          ),
+        }),
+      ],
+    });
+
+    expect(result.errors).toHaveLength(0);
+    expect(result.outputFiles[0].text).toContain('from-emails');
+  });
+
+  describe('package.json subpath imports with the workflow bundle options', () => {
+    beforeEach(() => {
+      applySwcTransformMock.mockImplementation(
+        async (_filename: string, source: string) => ({
+          code: source,
+          workflowManifest: {},
+        })
+      );
+    });
+
+    // Mirrors the esbuild options of the workflow bundle in base-builder.ts.
+    function buildWorkflowBundle(
+      contents: string,
+      sideEffectEntries: string[]
+    ) {
+      return esbuild.build({
+        stdin: {
+          contents,
+          resolveDir: testRoot,
+          sourcefile: 'workflow.ts',
+          loader: 'ts',
+        },
+        absWorkingDir: testRoot,
+        bundle: true,
+        format: 'cjs',
+        platform: 'neutral',
+        mainFields: ['module', 'main'],
+        conditions: ['workflow'],
+        resolveExtensions: [
+          '.ts',
+          '.tsx',
+          '.mts',
+          '.cts',
+          '.js',
+          '.jsx',
+          '.mjs',
+          '.cjs',
+        ],
+        write: false,
+        logLevel: 'silent',
+        plugins: [
+          createSwcPlugin({
+            mode: 'workflow',
+            sideEffectEntries: sideEffectEntries.map((entry) =>
+              join(testRoot, entry)
+            ),
+          }),
+        ],
+      });
+    }
+
+    it.each([
+      ['without', []],
+      ['with', ['side-effect-entry']],
+    ])('keeps esbuild conditions for a dependency conditional import %s sideEffectEntries', async (_, sideEffectEntries) => {
+      const pkgDir = join(testRoot, 'node_modules', 'cond-pkg');
+      writeFile(
+        join(pkgDir, 'package.json'),
+        JSON.stringify({
+          name: 'cond-pkg',
+          type: 'module',
+          exports: './index.js',
+          imports: {
+            '#impl': { node: './node.js', default: './default.js' },
+          },
+        })
+      );
+      writeFile(join(pkgDir, 'index.js'), "export { impl } from '#impl';");
+      writeFile(join(pkgDir, 'node.js'), 'export const impl = "node-impl";');
+      writeFile(
+        join(pkgDir, 'default.js'),
+        'export const impl = "default-impl";'
+      );
+
+      const result = await buildWorkflowBundle(
+        "import { impl } from 'cond-pkg';\nglobalThis.impl = impl;",
+        sideEffectEntries
+      );
+
+      expect(result.errors).toHaveLength(0);
+      expect(result.outputFiles[0].text).toContain('default-impl');
+      expect(result.outputFiles[0].text).not.toContain('node-impl');
+    });
+
+    it.each([
+      ['without', []],
+      ['with', ['side-effect-entry']],
+    ])('keeps the workflow condition for a local conditional import %s sideEffectEntries', async (_, sideEffectEntries) => {
+      writeFile(
+        join(testRoot, 'package.json'),
+        JSON.stringify({
+          imports: {
+            '#impl': {
+              workflow: './src/workflow.js',
+              node: './src/node.js',
+              default: './src/default.js',
+            },
+          },
+        })
+      );
+      writeFile(
+        join(testRoot, 'src', 'workflow.js'),
+        'export const impl = "workflow-impl";'
+      );
+      writeFile(
+        join(testRoot, 'src', 'node.js'),
+        'export const impl = "node-impl";'
+      );
+      writeFile(
+        join(testRoot, 'src', 'default.js'),
+        'export const impl = "default-impl";'
+      );
+
+      const result = await buildWorkflowBundle(
+        "import { impl } from '#impl';\nglobalThis.impl = impl;",
+        sideEffectEntries
+      );
+
+      expect(result.errors).toHaveLength(0);
+      expect(result.outputFiles[0].text).toContain('workflow-impl');
+      expect(result.outputFiles[0].text).not.toContain('node-impl');
+    });
+
+    it('adds the extension lookup to an extensionless local subpath import', async () => {
+      writeFile(
+        join(testRoot, 'package.json'),
+        JSON.stringify({ imports: { '#lib/*': './src/lib/*' } })
+      );
+      writeFile(
+        join(testRoot, 'src', 'lib', 'foo.ts'),
+        'export const foo = "from-foo-ts";'
+      );
+
+      const result = await buildWorkflowBundle(
+        "import { foo } from '#lib/foo';\nglobalThis.foo = foo;",
+        []
+      );
+
+      expect(result.errors).toHaveLength(0);
+      expect(result.outputFiles[0].text).toContain('from-foo-ts');
+    });
+
+    it('applies the workflow condition in the extension lookup', async () => {
+      writeFile(
+        join(testRoot, 'package.json'),
+        JSON.stringify({
+          imports: {
+            '#lib/*': {
+              workflow: './src/workflow/*',
+              default: './src/default/*',
+            },
+          },
+        })
+      );
+      writeFile(
+        join(testRoot, 'src', 'workflow', 'foo.ts'),
+        'export const foo = "workflow-foo";'
+      );
+      writeFile(
+        join(testRoot, 'src', 'default', 'foo.ts'),
+        'export const foo = "default-foo";'
+      );
+
+      const result = await buildWorkflowBundle(
+        "import { foo } from '#lib/foo';\nglobalThis.foo = foo;",
+        []
+      );
+
+      expect(result.errors).toHaveLength(0);
+      expect(result.outputFiles[0].text).toContain('workflow-foo');
+      expect(result.outputFiles[0].text).not.toContain('default-foo');
+    });
+
+    it('leaves extensionless subpath imports inside node_modules to esbuild', async () => {
+      const pkgDir = join(testRoot, 'node_modules', 'loose-pkg');
+      writeFile(
+        join(pkgDir, 'package.json'),
+        JSON.stringify({
+          name: 'loose-pkg',
+          type: 'module',
+          exports: './index.js',
+          imports: { '#lib/*': './lib/*' },
+        })
+      );
+      writeFile(join(pkgDir, 'index.js'), "export { foo } from '#lib/foo';");
+      writeFile(join(pkgDir, 'lib', 'foo.js'), 'export const foo = 1;');
+
+      await expect(
+        buildWorkflowBundle(
+          "import { foo } from 'loose-pkg';\nglobalThis.foo = foo;",
+          []
+        )
+      ).rejects.toThrow(/Could not resolve "#lib\/foo"/);
+    });
+  });
+
   it('drops bare imports when sideEffectEntries is NOT provided for sideEffects:false packages', async () => {
     const sideEffectCode =
       'globalThis.__registered = globalThis.__registered || [];\nglobalThis.__registered.push("my-pkg");';
