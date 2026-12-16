@@ -454,6 +454,8 @@ See [In-process snapshot cache](/docs/advanced/quickjs-runtime#in-process-snapsh
 
 ### `WORKFLOW_QUICKJS_LIVE_PARKING`
 
+- Default: disabled
+
 Set `1` to experimentally keep a suspended VM alive instead of copying its heap for RAM-only parking. The next delivery on that instance must validate the log position and take exclusive ownership. Persistent snapshots still use serialized bytes. The parked-cache budget counts linear memory, not the extra host objects a live session retains.
 
 ### `WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS`
