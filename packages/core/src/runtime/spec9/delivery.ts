@@ -2136,8 +2136,7 @@ async function runDelivery(
         divergences.length === 0 &&
         !runInput &&
         hookInput === undefined &&
-        !recoveryDelivery &&
-        runAheadRestarts === 0
+        !recoveryDelivery
           ? getParkedQuickJSSnapshot(world, runId)
           : undefined;
       if (startHookFirstDelivery && runInput) {
