@@ -2050,8 +2050,10 @@ async function runQuickJSDelivery(
         );
       }
       const live = takeLiveVM(world, runId, candidate);
-      if (!live)
+      if (!live) {
+        snapshotFallbackReason = 'live_checkout_miss';
         throw new Error('Parked QuickJS session was already taken or evicted');
+      }
       try {
         await live.resumeLive!(encryptionKey, consumptionOrder(events));
         session = live;
@@ -2093,12 +2095,20 @@ async function runQuickJSDelivery(
     // build across a redeploy without version-skew protection, ...).
     // Fall back to a fresh boot + full event replay — always correct,
     // since the event log is the source of truth.
-    runtimeLogger.warn(
-      'QuickJS runtime: snapshot restore failed, falling back to full replay',
-      { workflowRunId: runId, message: (err as Error)?.message }
-    );
-    wfdiag('snapshot_restore_failed', { message: (err as Error)?.message });
-    snapshotFallbackReason = 'restore_failed';
+    if (snapshotFallbackReason === 'live_checkout_miss') {
+      runtimeLogger.debug(
+        'QuickJS runtime: live checkout missed, falling back to full replay',
+        { workflowRunId: runId }
+      );
+      wfdiag('live_checkout_miss', {});
+    } else {
+      runtimeLogger.warn(
+        'QuickJS runtime: snapshot restore failed, falling back to full replay',
+        { workflowRunId: runId, message: (err as Error)?.message }
+      );
+      wfdiag('snapshot_restore_failed', { message: (err as Error)?.message });
+      snapshotFallbackReason = 'restore_failed';
+    }
     // `snapshotStored` stays set: the unusable snapshot is still in
     // storage, and the terminal paths must delete it. Evict the parked copy
     // these bytes came from, if any, so the next delivery doesn't retry it.
@@ -2164,7 +2174,7 @@ async function runQuickJSDelivery(
   }
   const restoredFromParked =
     existingSnapshot !== null && preloadedSnapshot?.source === 'parked';
-  if (snapshotThreshold > 0 || restoredFromParked) {
+  if (snapshotThreshold > 0 || preloadedSnapshot?.source === 'parked') {
     parentSpan?.setAttributes({
       ...Attribute.QuickJSSnapshotRestored(!!existingSnapshot),
       ...(existingSnapshot

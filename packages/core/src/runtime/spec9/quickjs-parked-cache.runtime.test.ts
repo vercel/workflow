@@ -53,6 +53,7 @@ import {
 import { __resetSnapshotLatchesForTests } from '../quickjs-delivery-shared.js';
 import * as background from '../wait-until.js';
 import { getWorld, setWorld } from '../world.js';
+import * as parking from './quickjs-parked-cache.js';
 import {
   __resetParkedQuickJSCacheForTests,
   deleteParkedQuickJSSnapshot,
@@ -241,6 +242,34 @@ describe('spec 9 QuickJS in-process parked snapshot cache', () => {
     expect(getParkedQuickJSCacheStats(activeWorld).entries).toBe(0);
     expect(restore).toHaveBeenCalledTimes(live === '1' ? 0 : 3);
     __resetParkedQuickJSCacheForTests(activeWorld);
+  });
+
+  it('replays a lost checkout as a cache miss rather than a corrupt snapshot', async () => {
+    vi.stubEnv('WORKFLOW_QUICKJS_LIVE_PARKING', '1');
+    const { world, runId, start } = await setupOrchestratorRun(
+      CHAT_HOOK_LOOP_WORKFLOW,
+      [6, 1, 'race'],
+      {},
+      'quickjs'
+    );
+    await world.deliver(start);
+    const hook = await appendHook(world, runId, 'race', 'ok');
+    const checkout = vi
+      .spyOn(parking, 'takeLiveVM')
+      .mockReturnValueOnce(undefined);
+    spanExporter.reset();
+    await world.deliver(
+      world.enqueue(ORCHESTRATOR_QUEUE, {
+        runId,
+        wakeEventId: hook.eventId,
+        requestedAt: new Date(),
+      })
+    );
+    expect(checkout).toHaveBeenCalledOnce();
+    expect(await runResult(world)).toEqual(['turn-0:ok']);
+    expect(executeSpans()[0].attributes).toMatchObject(
+      Attribute.QuickJSSnapshotFallbackReason('live_checkout_miss')
+    );
   });
 
   it('transfers a session once and disposes an evicted live session', async () => {
