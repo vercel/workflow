@@ -1918,6 +1918,69 @@ async function workflow() {
     });
   });
 
+  describe('AbortSignal global', () => {
+    it('supports instanceof AbortSignal for workflow signals, including revived ones', async () => {
+      const ops: Promise<any>[] = [];
+      const workflowRun: WorkflowRun = {
+        runId: 'wrun_123',
+        workflowName: 'workflow',
+        status: 'running',
+        input: await dehydrateWorkflowArguments(
+          [new AbortController()],
+          'wrun_123',
+          noEncryptionKey,
+          ops
+        ),
+        createdAt: new Date('2024-01-01T00:00:00.000Z'),
+        updatedAt: new Date('2024-01-01T00:00:00.000Z'),
+        startedAt: new Date('2024-01-01T00:00:00.000Z'),
+        deploymentId: 'test-deployment',
+      };
+
+      const result = await runWorkflow(
+        `async function workflow(external) {
+          var local = new AbortController();
+          var ctorError;
+          try { new AbortSignal(); } catch (e) { ctorError = e; }
+          var callError;
+          try { AbortSignal(); } catch (e) { callError = e; }
+          return {
+            local: local.signal instanceof AbortSignal,
+            revived: external.signal instanceof AbortSignal,
+            abort: AbortSignal.abort() instanceof AbortSignal,
+            any: AbortSignal.any([local.signal]) instanceof AbortSignal,
+            plainObject: ({}) instanceof AbortSignal,
+            ctorTypeError: ctorError instanceof TypeError,
+            ctorMessage: ctorError && ctorError.message,
+            callTypeError: callError instanceof TypeError,
+            typeofAbortSignal: typeof AbortSignal,
+          };
+        }${getWorkflowTransformCode('workflow')}`,
+        workflowRun,
+        [],
+        noEncryptionKey
+      );
+      expect(
+        await hydrateWorkflowReturnValue(
+          result as any,
+          'wrun_123',
+          noEncryptionKey,
+          ops
+        )
+      ).toEqual({
+        local: true,
+        revived: true,
+        abort: true,
+        any: true,
+        plainObject: false,
+        ctorTypeError: true,
+        ctorMessage: 'Illegal constructor',
+        callTypeError: true,
+        typeofAbortSignal: 'function',
+      });
+    });
+  });
+
   describe('timeout functions', () => {
     it('should throw an error when calling setTimeout', async () => {
       const ops: Promise<any>[] = [];
