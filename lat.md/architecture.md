@@ -53,7 +53,7 @@ Design notes live as markdown next to the code they describe, not in the docs si
 
 ## QuickJS delivery clock
 
-[[packages/core/src/runtime/start.ts]] stamps new QuickJS runs with a delivery clock. [[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] preserves read-time advancement for older histories and defers buffered payload timestamps until the guest claims them on new runs.
+[[packages/core/src/runtime/start.ts]] stamps a delivery clock only when the run records QuickJS as its engine. [[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] defers buffered payload timestamps until claimed for those runs. Older histories and unstamped runs still advance on read.
 
 ## QuickJS guest state
 
