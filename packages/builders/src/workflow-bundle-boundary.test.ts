@@ -105,4 +105,23 @@ describe('workflow bundle boundary', () => {
 
     expectNoZodInputs(inputs);
   });
+
+  it('does not bundle world schemas for a workflow that calls start', async () => {
+    const inputs = await getWorkflowBundleInputs(`
+      import { start } from '@workflow/core/runtime/start';
+
+      export async function child(name: string) {
+        "use workflow";
+        return name;
+      }
+
+      export async function parent(name: string) {
+        "use workflow";
+        const run = await start(child, [name]);
+        return run.runId;
+      }
+    `);
+
+    expectNoZodInputs(inputs);
+  });
 });
