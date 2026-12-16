@@ -684,6 +684,12 @@ function renderFooter(entries) {
   );
 
   const smallprint = [
+    ...(results.some((result) => result.engine === 'quickjs')
+      ? [
+          '<sub>QuickJS runs on the same deployment as Node. The benchmark selects the engine at runtime, so cold starts can include preparing the baseline on demand. Builds with `WORKFLOW_QUICKJS_PREBUILT_BASELINE=1` can avoid that work.</sub>',
+          '',
+        ]
+      : []),
     ...(hasStsoDistribution
       ? [
           '<sub>The collapsed **STSO distribution** section above buckets every step gap, split **inline** (same warm process — pure framework overhead) vs **queue-hop** (fresh process — dispatch, reinit, replay). `█` = `main`, `┃` = this run, `░` = fill.</sub>',

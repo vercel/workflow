@@ -212,7 +212,9 @@ A marked event of another delivery that is ordered before an event the VM alread
 
 [[.github/workflows/benchmarks.yml]] runs the deployed [[packages/core/e2e/benchmark.test.ts]] on Node and adds QuickJS on main, manual dispatches and QuickJS matrix PRs. The deployment selects the engine per run and the preflight verifies the persisted stamp.
 
-[[.github/scripts/render-benchmark-comment.mjs]] matches results by engine. The timer scenario measures deadline to step entry, including queue delay, rather than isolated VM restore. Process CPU and RSS readings are diagnostic samples, not per-workflow accounting.
+[[.github/scripts/render-benchmark-comment.mjs]] matches results by engine. The shared deployment selects QuickJS at runtime without requesting a prebuilt baseline, so cold starts can include preparing it on demand. A build with `WORKFLOW_QUICKJS_PREBUILT_BASELINE=1` can avoid this cost.
+
+The 510-step timer scenario runs on both engines on main and manual dispatches, not on PRs. It measures deadline to step entry, including queue delay, rather than isolated VM restore. Process CPU and RSS readings are diagnostic samples, not per-workflow accounting.
 
 ## E2E matrix coverage
 

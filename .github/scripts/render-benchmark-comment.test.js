@@ -82,6 +82,20 @@ function sampleResult(overrides = {}) {
   };
 }
 
+test('explains the baseline cost only when reporting QuickJS results', async () => {
+  const { renderComment } = await loadModule();
+  const render = (engine) =>
+    renderComment({
+      status: 'completed',
+      results: [sampleResult({ engine })],
+      history: [],
+      commit: 'abcdef1234567890',
+      runUrl: 'https://github.com/vercel/workflow/actions/runs/1',
+    });
+  assert.match(render('quickjs'), /WORKFLOW_QUICKJS_PREBUILT_BASELINE/);
+  assert.doesNotMatch(render('node'), /WORKFLOW_QUICKJS_PREBUILT_BASELINE/);
+});
+
 test('renders a completed run with a table and embedded history', async () => {
   const { renderComment, extractHistory } = await loadModule();
   const body = renderComment({

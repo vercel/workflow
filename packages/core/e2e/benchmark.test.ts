@@ -783,7 +783,7 @@ describe('workflow benchmarks', { retry: 0 }, () => {
     );
   });
 
-  test.runIf(process.env.BENCH_COMPARE === '1')(
+  test.runIf((process.env.BENCH_RESUME ?? process.env.BENCH_COMPARE) === '1')(
     'resume after a long prefix',
     { timeout: 600_000 },
     async () => {

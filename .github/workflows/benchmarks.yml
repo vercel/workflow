@@ -153,6 +153,8 @@ jobs:
       - name: Run benchmarks
         env:
           BENCH_COMPARE: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'e2e-quickjs-all-apps')) && '1' || '0' }}
+          # Keep both timer baselines, but skip the 510-step waits on PRs.
+          BENCH_RESUME: ${{ github.event_name != 'pull_request' && '1' || '0' }}
           DEPLOYMENT_URL: ${{ steps.deployment.outputs.deployment-url }}
           APP_NAME: ${{ matrix.target.app }}
           VERCEL_DEPLOYMENT_ID: ${{ steps.deployment.outputs.deployment-id }}
