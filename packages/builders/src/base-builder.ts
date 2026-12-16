@@ -866,13 +866,33 @@ export abstract class BaseBuilder {
     // `inputs` array reference is preserved for WeakMap caching: callers
     // like createWorkflowsBundle and createStepsBundle can share the same
     // cache entry when they pass the same inputFiles array.
+    //
+    // The app's `workflow` package is seeded too, for the steps it defines
+    // (like `fetch`), which are otherwise only found by following imports into
+    // node_modules. Apps usually depend on `workflow` and not on
+    // `@workflow/core`, so with pnpm `@workflow/core` only resolves from the
+    // `workflow` package.
+    const resolvedWorkflowPackage = await enhancedResolve(
+      outdir,
+      'workflow'
+    ).catch(() => undefined);
     const resolvedWorkflowRuntime = await enhancedResolve(
       outdir,
       '@workflow/core/runtime/run'
-    ).catch(() => undefined);
-    const entryPoints = resolvedWorkflowRuntime
-      ? [...inputs, resolvedWorkflowRuntime]
-      : inputs;
+    ).catch(() =>
+      resolvedWorkflowPackage
+        ? enhancedResolve(
+            dirname(resolvedWorkflowPackage),
+            '@workflow/core/runtime/run'
+          ).catch(() => undefined)
+        : undefined
+    );
+    const entryPoints = [...inputs];
+    for (const seeded of [resolvedWorkflowRuntime, resolvedWorkflowPackage]) {
+      if (seeded && !entryPoints.includes(seeded)) {
+        entryPoints.push(seeded);
+      }
+    }
 
     const effectiveTsconfigPath =
       tsconfigPath ?? (await this.findTsConfigPath());
