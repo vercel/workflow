@@ -99,7 +99,12 @@ describe('VercelBuildOutputAPIBuilder ESM output', () => {
   let workingDir: string;
 
   beforeEach(() => {
-    workingDir = mkdtempSync(join(realpathSync(tmpdir()), 'workflow-vercel-'));
+    // The native realpath expands Windows 8.3 short names (os.tmpdir() can
+    // return C:\Users\RUNNER~1\...), so paths here match the long paths the
+    // builder and esbuild resolve.
+    workingDir = mkdtempSync(
+      join(realpathSync.native(tmpdir()), 'workflow-vercel-')
+    );
   });
 
   afterEach(() => {
@@ -538,7 +543,7 @@ export async function instrumentationState() {
 
     expect(
       await resolveMetafileInput(project, 'src/group#1/setup.ts?mode=active#v1')
-    ).toBe(realpathSync(setup));
+    ).toBe(realpathSync.native(setup));
   });
 
   it(
