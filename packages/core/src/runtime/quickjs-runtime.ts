@@ -195,6 +195,8 @@ export interface PendingLock {
   key: string;
   concurrency: number;
   leaseTtlMs: number;
+  /** The call opted in to a key in the reserved `$` namespace. */
+  allowReservedKey?: true;
   /** Whether the call's `lock_created` (or what the World committed in its place) is in the log. */
   hasCreatedEvent: boolean;
   /**
@@ -971,14 +973,16 @@ globalThis[Symbol.for("WORKFLOW_LOCK")] = function(key, options) {
   var lostLease = globalThis.__lockLeaseLost();
   if (lostLease) return Promise.reject(lostLease);
   var correlationId = "lock_" + globalThis.__generateUlid();
-  globalThis.__pushPending({
+  var op = {
     type: "lock",
     correlationId: correlationId,
     key: call.key,
     concurrency: call.concurrency,
     leaseTtlMs: call.leaseTtlMs,
     hasCreatedEvent: false,
-  });
+  };
+  if (call.allowReservedKey === true) op.allowReservedKey = true;
+  globalThis.__pushPending(op);
   return new Promise(function(resolve, reject) {
     globalThis.__registerResolver(
       correlationId,
@@ -1515,7 +1519,7 @@ globalThis.AbortController.prototype.abort = function(reason) {
   }
 };
 
-globalThis.AbortSignal = {
+var __abortSignalStatics = {
   abort: function(reason) {
     var s = new WorkflowAbortSignal("", "");
     s._setAborted(reason !== undefined ? reason : __makeAbortError());
@@ -1560,6 +1564,22 @@ globalThis.AbortSignal = {
     );
   },
 };
+// Like the native AbortSignal (and the node:vm engine's), the global is a
+// function that throws when called or constructed, whose prototype is the
+// prototype of every signal the VM hands out, so \`instanceof AbortSignal\`
+// works for workflow signals and is false for any other value.
+globalThis.AbortSignal = function AbortSignal() {
+  throw new TypeError("Illegal constructor");
+};
+Object.defineProperty(globalThis.AbortSignal, "prototype", {
+  value: WorkflowAbortSignal.prototype,
+  writable: false,
+  enumerable: false,
+  configurable: false,
+});
+globalThis.AbortSignal.abort = __abortSignalStatics.abort;
+globalThis.AbortSignal.any = __abortSignalStatics.any;
+globalThis.AbortSignal.timeout = __abortSignalStatics.timeout;
 
 // WORKFLOW_GET_STREAM_ID — generates a stream ID for a workflow run.
 // Replicates getWorkflowRunStreamId() from util.ts inside the QuickJS VM.
@@ -1675,6 +1695,16 @@ globalThis.__replayHelpers = (function() {
     },
     hasResolver: function(cid) {
       return !!globalThis.__resolvers[cid];
+    },
+    // A step's creation, attempts and outcome all claim one resolver.
+    // Only a live resolver can take this path: otherwise marking the op
+    // created could release it before an early event is checked.
+    claimLiveStep: function(cid, stepName) {
+      var op = globalThis.__findPending(cid, "step");
+      if (!op || !globalThis.__resolvers[cid]) return false;
+      if (stepName !== undefined && op.stepId !== stepName) return false;
+      op.hasCreatedEvent = true;
+      return true;
     },
     // Check while the op still exists: a terminal can release it as soon
     // as it resolves. A missing op can still be drawn later in this batch.
@@ -2944,6 +2974,12 @@ export interface QuickJSStartupPhases {
  */
 export interface QuickJSWorkflowSession {
   readonly inlineState?: QuickJSSerde['inlineState'];
+  /** Only suspended sessions can transfer ownership to the live cache. */
+  parkLive?(): Omit<
+    ReturnType<QuickJSWorkflowSession['snapshot']>,
+    'data' | 'serdeRootPtr'
+  >;
+  resumeLive?(key: DecryptionKey | undefined, events: Event[]): Promise<void>;
   /** Lower bound on the serialized snapshot length, excluding its header. */
   readonly linearMemoryBytes: number;
   result: QuickJSRuntimeResult;
@@ -3121,7 +3157,10 @@ export async function startQuickJSWorkflow(
   const interruptBudget: InterruptBudget = { start: Date.now() };
 
   // The run's start Hook (start(workflow, args, { hook })), or undefined.
-  const runStartHook = (): RunStartHook | undefined =>
+  // Keep delivery inputs out of the lexical environment shared with the
+  // long-lived clock, PRNG and snapshot callbacks. A nested initializer
+  // closing over `options` or `events` pins the log and restore bytes.
+  const runStartHook: RunStartHook | undefined =
     options.startHook === undefined
       ? resolveRunStartHook({
           events,
@@ -3183,6 +3222,7 @@ export async function startQuickJSWorkflow(
   // snapshot restore: pre-snapshot writes were validated before the
   // snapshot and are never re-enqueued) and extended by makeLiveSession
   // as events are fed.
+  const runSpecVersion = workflowRun.specVersion;
   const historicalAttributeIds = new Set<string>();
   for (const event of events) {
     if (event.eventType === 'attr_set' && event.correlationId !== undefined) {
@@ -3262,7 +3302,6 @@ export async function startQuickJSWorkflow(
       fn: (vm) => (optionsHandle) => {
         const answer = (value: unknown) =>
           vm.newString(JSON.stringify(value)) as never;
-        const runSpecVersion = options.workflowRun.specVersion;
         if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
           return answer({
             error: {
@@ -3303,7 +3342,6 @@ export async function startQuickJSWorkflow(
       fn: (vm) => (keyHandle, optionsHandle) => {
         const answer = (value: unknown) =>
           vm.newString(JSON.stringify(value)) as never;
-        const runSpecVersion = options.workflowRun.specVersion;
         if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
           return answer({
             error: {
@@ -3387,7 +3425,7 @@ export async function startQuickJSWorkflow(
       // here and the entrypoint falls back to a full replay. Checked only for
       // such runs: every other snapshot restores exactly as before.
       if (
-        runStartHook() &&
+        runStartHook &&
         !vm.dump(
           vm.evalCode(
             'typeof globalThis.__mintHookCorrelationId === "function" && !!globalThis.__startHook'
@@ -3458,10 +3496,10 @@ export async function startQuickJSWorkflow(
         () => ({
           rngDraws,
           lastUlid,
-          serdeRootPtr: exportSerdeRoot(vm, serdeRoot),
           clockMs: vmNowMs,
           engineVersion: quickjsWasiVersion,
         }),
+        () => exportSerdeRoot(vm, serdeRoot),
         historicalAttributeIds,
         () => lastUlid,
         () => clockReads,
@@ -3572,19 +3610,8 @@ export async function startQuickJSWorkflow(
   // a live QuickJS instance and its WASM linear memory for the lifetime
   // of the compute instance, which is reused. Dispose on the way out of
   // an exceptional exit and rethrow.
-  try {
-    return await runWorkflowInVM();
-  } catch (err) {
-    try {
-      vm.dispose();
-    } catch {
-      // Already disposed by a terminal path, so ignore.
-    }
-    throw err;
-  }
-
   // ---- Phase 2: per-run initialization ----
-  async function runWorkflowInVM(): Promise<QuickJSWorkflowSession> {
+  try {
     vm.evalCode(
       `globalThis.__worldCapabilities = ${JSON.stringify(options.worldCapabilities)};`
     ).dispose();
@@ -3592,7 +3619,7 @@ export async function startQuickJSWorkflow(
     // The run's start Hook (start(workflow, args, { hook })), for the guest's
     // createHook binding. Not set at all for a run without one, which boots
     // exactly as before.
-    const startHook = runStartHook();
+    const startHook = runStartHook;
     if (startHook) {
       vm.evalCode(
         `globalThis.__startHook = ${JSON.stringify({
@@ -3844,10 +3871,10 @@ export async function startQuickJSWorkflow(
       () => ({
         rngDraws,
         lastUlid,
-        serdeRootPtr: exportSerdeRoot(vm, serdeRoot),
         clockMs: vmNowMs,
         engineVersion: quickjsWasiVersion,
       }),
+      () => exportSerdeRoot(vm, serdeRoot),
       historicalAttributeIds,
       () => lastUlid,
       () => clockReads,
@@ -3862,6 +3889,13 @@ export async function startQuickJSWorkflow(
         eventsReplayed: events.length,
       }
     );
+  } catch (err) {
+    try {
+      vm.dispose();
+    } catch {
+      // Already disposed by a terminal path, so ignore.
+    }
+    throw err;
   }
 }
 
@@ -3916,10 +3950,10 @@ function makeLiveSession(
   getSnapshotState: () => {
     rngDraws: number;
     lastUlid: string | undefined;
-    serdeRootPtr: number;
     clockMs: number;
     engineVersion: string;
   },
+  pinSerdeRoot: () => number,
   historicalAttributeIds: Set<string>,
   /** The last correlation-id ULID the VM drew (see isConsumedTerminal). */
   getLastUlid: () => string | undefined,
@@ -3934,6 +3968,20 @@ function makeLiveSession(
 
   const session: QuickJSWorkflowSession = {
     inlineState: serde.inlineState,
+    parkLive() {
+      if (!alive) throw new Error('Cannot park a settled QuickJS session');
+      encryptionKey = undefined;
+      return getSnapshotState();
+    },
+    async resumeLive(key, delta) {
+      if (!alive) throw new Error('Cannot resume a settled QuickJS session');
+      interruptBudget.start = Date.now();
+      encryptionKey = key;
+      serde.installProcessEnv(process.env);
+      // The first delivery's startup timings do not describe this delivery.
+      session.phases = undefined;
+      await session.continueWithEvents(delta);
+    },
     get linearMemoryBytes() {
       // Allocator counters can shrink; snapshots include all WASM pages.
       return alive ? vm.getLinearMemorySize() : 0;
@@ -4026,7 +4074,7 @@ function makeLiveSession(
       // Export the serde root BEFORE capturing memory: exporting pins
       // the handle's box in a survival table that must be part of the
       // image for a restore's adoptSerdeRoot to find it.
-      const state = getSnapshotState();
+      const state = { ...getSnapshotState(), serdeRootPtr: pinSerdeRoot() };
       return { data: vm.snapshotBytes(), ...state };
     },
     memoryUsage(): QuickJSMemoryUsage {
@@ -4068,6 +4116,7 @@ function makeLiveSession(
 // ---- Event Processing ----
 
 interface ReplayHelpers extends Disposable {
+  claimLiveStep: JSValueHandle;
   claim: JSValueHandle;
   isSettled: JSValueHandle;
   hasResolver: JSValueHandle;
@@ -4145,6 +4194,7 @@ function openReplayHelpers(vm: QuickJS): ReplayHelpers {
   try {
     return {
       claim: get('claim'),
+      claimLiveStep: get('claimLiveStep'),
       isSettled: get('isSettled'),
       hasResolver: get('hasResolver'),
       markCreated: get('markCreated'),
@@ -4247,6 +4297,8 @@ async function processEvents(
   const debugOn = Boolean(process.env.DEBUG);
   const firstPass = !inert.scanned;
   inert.scanned = true;
+  let liveStep: string | undefined;
+  let stepName: string | undefined;
 
   for (let index = 0; index < events.length; index++) {
     if (doneEvents[index] === 1) continue;
@@ -4359,20 +4411,52 @@ async function processEvents(
       continue;
     }
 
-    if (firstPass && !checkReplayClaim(vm, helpers, event, cidHandle)) {
+    const eventData =
+      'eventData' in event
+        ? (event.eventData as Record<string, unknown>)
+        : undefined;
+    // Adjacent records for one live step need one guest call. Do not
+    // coalesce across a delivery, a name change, or a buffered claim.
+    const step = firstPass && event.eventType.startsWith('step_');
+    const name =
+      typeof eventData?.stepName === 'string' ? eventData.stepName : undefined;
+    if (
+      !step ||
+      cid !== liveStep ||
+      (name !== undefined && name !== stepName)
+    ) {
+      liveStep = undefined;
+      if (step && !inert.unclaimed?.has(cid)) {
+        using expected = name !== undefined ? vm.newString(name) : undefined;
+        if (
+          callBool(
+            vm,
+            helpers.claimLiveStep,
+            cidHandle,
+            expected ?? vm.undefined
+          )
+        ) {
+          liveStep = cid;
+          stepName = name;
+        }
+      }
+    }
+    if (
+      firstPass &&
+      liveStep === undefined &&
+      !checkReplayClaim(vm, helpers, event, cidHandle)
+    ) {
       inert.unclaimed ??= new Map();
       const group = inert.unclaimed.get(cid);
       if (group) group.push(event);
       else inert.unclaimed.set(cid, [event]);
     }
-    const eventData =
-      'eventData' in event
-        ? (event.eventData as Record<string, unknown>)
-        : undefined;
-
     switch (event.eventType) {
       case 'step_completed': {
-        const hasResolver = callBool(vm, helpers.hasResolver, cidHandle);
+        const hasResolver =
+          liveStep !== undefined ||
+          callBool(vm, helpers.hasResolver, cidHandle);
+        liveStep = undefined;
         const rawOutput = eventData?.result ?? eventData?.output;
         if (hasResolver) {
           let marked: boolean;
@@ -4479,7 +4563,10 @@ async function processEvents(
         break;
       }
       case 'step_failed': {
-        const hasResolver = callBool(vm, helpers.hasResolver, cidHandle);
+        const hasResolver =
+          liveStep !== undefined ||
+          callBool(vm, helpers.hasResolver, cidHandle);
+        liveStep = undefined;
         if (hasResolver) {
           let marked: boolean;
           const errorData = eventData?.error;
@@ -4985,7 +5072,10 @@ async function processEvents(
       case 'step_started':
       case 'step_retrying':
       case 'wait_created': {
-        if (callBool(vm, helpers.markCreated, cidHandle)) {
+        if (
+          liveStep !== undefined ||
+          callBool(vm, helpers.markCreated, cidHandle)
+        ) {
           doneEvents[index] = 1;
         }
         break;

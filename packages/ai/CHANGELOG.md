@@ -1,5 +1,11 @@
 # @workflow/ai
 
+## 5.0.10
+
+### Patch Changes
+
+- [#6122](https://github.com/vercel/workflow/pull/6122) [`f0b360b`](https://github.com/vercel/workflow/commit/f0b360b0e70fd1735e4097e0edcb3ac2a476ee19) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Warn once per process that `DurableAgent` and `WorkflowChatTransport` are deprecated in favor of `@ai-sdk/workflow`
+
 ## 5.0.9
 
 ### Patch Changes

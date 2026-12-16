@@ -80,6 +80,7 @@ it.each([
       getParkedQuickJSSnapshot(active, runId)
     );
     if (mode === 'cold-mirror') {
+      if ('session' in parked.data) throw new Error('Expected parked bytes');
       expect(takeParkedInlineState(active, runId, parked.data)).toBeDefined();
       expect(takeParkedInlineState(active, runId, parked.data)).toBeUndefined();
     }

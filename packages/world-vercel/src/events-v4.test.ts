@@ -2403,6 +2403,35 @@ describe('v4 POST frame meta forwards every field the splitter produces', () => 
     expect(plain.wireMeta).not.toHaveProperty('lockTicks');
   });
 
+  it('carries the reserved-key opt-in on lock_created as lockAllowReservedKey, and nothing without it', async () => {
+    const request = (extra: Record<string, unknown>) =>
+      ({
+        eventType: 'lock_created',
+        specVersion: 11,
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: {
+          key: '$sdk.internal',
+          concurrency: 1,
+          leaseTtlMs: 3_600_000,
+          ...extra,
+        },
+      }) as unknown as Parameters<typeof splitEventDataForV4>[0];
+    const allowed = await postAndCaptureMeta(
+      request({ allowReservedKey: true })
+    );
+    expect(allowed.meta).toMatchObject({ lockAllowReservedKey: true });
+    expect(allowed.wireMeta).toMatchObject({
+      lockKey: '$sdk.internal',
+      lockAllowReservedKey: true,
+    });
+    // Under the lock name only, not the rate one.
+    expect(allowed.wireMeta).not.toHaveProperty('rateAllowReservedKey');
+    expect(allowed.wireMeta).not.toHaveProperty('allowReservedKey');
+    const plain = await postAndCaptureMeta(request({}));
+    expect(plain.meta).not.toHaveProperty('lockAllowReservedKey');
+    expect(plain.wireMeta).not.toHaveProperty('lockAllowReservedKey');
+  });
+
   it('carries lockTicks on a lock_acquired claim when the runtime sets it', async () => {
     const request = (extra: Record<string, unknown>) =>
       ({

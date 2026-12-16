@@ -143,7 +143,7 @@ import {
 import * as Attr from './telemetry/semantic-conventions.js';
 import { getActiveSpan, getSpanKind, recordElapsedSpan } from './telemetry.js';
 import { getAbortStreamId } from './util.js';
-import { WorkflowAbortSignal } from './workflow/abort-controller.js';
+import { getWorkflowAbortSignalClass } from './workflow/abort-controller.js';
 
 // Re-export types and utilities from the modular serialization modules
 // so existing consumers of `@workflow/core/serialization` keep working.
@@ -2510,9 +2510,11 @@ export function getWorkflowReducers(
     },
 
     // AbortController/AbortSignal in workflow context: read only symbols (handles).
-    // In the workflow VM, global.AbortController is a class but global.AbortSignal
-    // is a plain object (not a class), so instanceof checks won't work for signals.
-    // Detect instances by the presence of the ABORT_STREAM_NAME symbol instead.
+    // Detect instances by the presence of the ABORT_STREAM_NAME symbol, or by
+    // a prototype-chain walk against the `AbortController`/`AbortSignal`
+    // prototypes (for the sandbox's `AbortSignal`, that is
+    // `WorkflowAbortSignal.prototype`), never by `instanceof`, which would
+    // consult a guest-reachable `Symbol.hasInstance`.
     AbortController: (value) => {
       // `value.signal` was a bare read, so a `signal` getter on any object
       // reaching this reducer executed unreported. Read through descriptors
@@ -3670,7 +3672,8 @@ export function getWorkflowRevivers(
     // signal). The signal does not own a hook subscription here; abort state
     // is delivered via the existing replay machinery on the source side.
     AbortController: (value) => {
-      const signal = new WorkflowAbortSignal(value.streamName, value.hookToken);
+      const SignalClass = getWorkflowAbortSignalClass(global);
+      const signal = new SignalClass(value.streamName, value.hookToken);
       if (value.aborted) signal._setAborted(value.reason);
       return {
         [ABORT_STREAM_NAME]: value.streamName,
@@ -3680,7 +3683,8 @@ export function getWorkflowRevivers(
       };
     },
     AbortSignal: (value) => {
-      const signal = new WorkflowAbortSignal(value.streamName, value.hookToken);
+      const SignalClass = getWorkflowAbortSignalClass(global);
+      const signal = new SignalClass(value.streamName, value.hookToken);
       if (value.aborted) signal._setAborted(value.reason);
       return signal;
     },

@@ -41,6 +41,7 @@ import {
   useQuickJSVm,
 } from '../vm-mode.js';
 import { markReachesBelowFirst } from './consumption-order.js';
+import type { ParkedQuickJSSnapshot } from './quickjs-parked-cache.js';
 
 /**
  * A persisted VM snapshot and its validated tail delta, loaded during spec 9
@@ -48,8 +49,8 @@ import { markReachesBelowFirst } from './consumption-order.js';
  * snapshot storage or re-listing the event log.
  */
 export interface PreloadedQuickJSSnapshot {
-  /** Decrypted, decompressed VM heap bytes (already authenticated by `openSnapshot`). */
-  data: Uint8Array;
+  /** Verified heap bytes, or an in-process VM pending exclusive checkout. */
+  data: ParkedQuickJSSnapshot['data'];
   /** World-supplied snapshot metadata matching the sealed metadata frame. */
   metadata: SnapshotMetadata;
   /** Contiguous delta events after `metadata.eventsCursor`. */
