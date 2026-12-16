@@ -57,6 +57,10 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Built-in retry semantics for step functions with [[packages/errors/src/index.ts#FatalError|`FatalError`]]/[[packages/errors/src/index.ts#RetryableError|`RetryableError`]] controls
 - Standard JavaScript async patterns work: `Promise.all()`, `Promise.race()`, etc.
 
+## QuickJS delivery clock
+
+[[packages/core/src/runtime/start.ts]] stamps a delivery clock only when the run records QuickJS as its engine. [[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] defers buffered payload timestamps until claimed for those runs. Older histories and unstamped runs still advance on read.
+
 ## QuickJS host contract
 
 [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runWorkflowWithQuickJS]] requires its delivery host to provide the in-band writer, log or verified snapshot tail, message identity, resend policy and continuation. Direct engine fixtures construct the host in [[packages/core/src/test-support/quickjs-host.ts]].

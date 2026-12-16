@@ -235,4 +235,12 @@ it('replays a run that records its engine on that engine, whatever engine the pr
   expect(failed).toHaveLength(1);
   expect(dataOf(failed[0])?.errorCode).toBe('CORRUPTED_EVENT_LOG');
   expect(eventsOf(changed, 'run_completed')).toHaveLength(0);
+
+  const aligned = await replay(world, runId, {
+    ...run.executionContext,
+    workflowVm: 'quickjs',
+    quickjsClock: 'delivery',
+  });
+  expect(eventsOf(aligned, 'run_failed')).toEqual([]);
+  expect(await runResult(aligned)).toEqual(await runResult(world));
 });

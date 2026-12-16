@@ -547,6 +547,7 @@ globalThis.__registerResolver = function(correlationId, resolve, reject) {
   var buffered = globalThis.__terminalBuffer[correlationId];
   if (buffered) {
     delete globalThis.__terminalBuffer[correlationId];
+    if (buffered.at !== undefined) globalThis.__deliveryTime(buffered.at);
     if (buffered.kind === "resolve_value") {
       resolve(buffered.value);
     } else if (buffered.kind === "reject_value") {
@@ -1267,6 +1268,10 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
     var buf = globalThis.__hookPayloadBuffer[correlationId];
     if (buf && buf.length > 0) {
       var next = buf.shift();
+      if (globalThis.__deliveryTime) {
+        globalThis.__deliveryTime(next.at);
+        next = next.value;
+      }
       return next instanceof globalThis.__HydrationFailure
         ? Promise.reject(next.error)
         : Promise.resolve(next);
@@ -1766,18 +1771,18 @@ globalThis.__replayHelpers = (function() {
       return globalThis.__markCreated(cid);
     },
     bufferValueAndMark: function(cid, kind, value) {
-      globalThis.__terminalBuffer[cid] = { kind: kind, value: value };
+      globalThis.__terminalBuffer[cid] = { kind: kind, value: value, at: globalThis.__deliveryTime?.() };
       return globalThis.__markCreated(cid);
     },
     bufferJsonAndMark: function(cid, jsonStr) {
-      globalThis.__terminalBuffer[cid] = { kind: "resolve_value", value: parse(jsonStr) };
+      globalThis.__terminalBuffer[cid] = { kind: "resolve_value", value: parse(jsonStr), at: globalThis.__deliveryTime?.() };
       return globalThis.__markCreated(cid);
     },
     bufferLegacyErrorAndMark: function(cid, msg, stack) {
-      globalThis.__terminalBuffer[cid] = { kind: "reject_error", message: msg, stack: stack };
+      globalThis.__terminalBuffer[cid] = { kind: "reject_error", message: msg, stack: stack, at: globalThis.__deliveryTime?.() };
       return globalThis.__markCreated(cid);
     },
-    resolveUndefinedOrBuffer: function(cid, shouldBuffer) {
+    resolveUndefinedOrBuffer: function(cid, shouldBuffer, timed) {
       var r = globalThis.__resolvers[cid];
       if (r) {
         delete globalThis.__resolvers[cid];
@@ -1785,7 +1790,7 @@ globalThis.__replayHelpers = (function() {
         return 1 | (globalThis.__markCreated(cid) ? 2 : 0);
       }
       if (shouldBuffer) {
-        globalThis.__terminalBuffer[cid] = { kind: "resolve_undefined" };
+        globalThis.__terminalBuffer[cid] = { kind: "resolve_undefined", at: timed ? globalThis.__deliveryTime?.() : undefined };
       }
       return globalThis.__markCreated(cid) ? 2 : 0;
     },
@@ -1847,9 +1852,9 @@ globalThis.__replayHelpers = (function() {
           (buf.__processedEventIds = buf.__processedEventIds || {})[eventId] = true;
         }
       } else {
-        (buf[cid] = buf[cid] || []).push(
-          mode === 3 ? new globalThis.__HydrationFailure(err) : val
-        );
+        var value = mode === 3 ? new globalThis.__HydrationFailure(err) : val;
+        (buf[cid] = buf[cid] || []).push(globalThis.__deliveryTime
+          ? { at: globalThis.__deliveryTime(), value: value } : value);
         if (eventId) {
           (buf.__processedEventIds = buf.__processedEventIds || {})[eventId] = true;
         }
@@ -1896,6 +1901,7 @@ globalThis.__replayHelpers = (function() {
         return 1 | (globalThis.__markCreated(cid, "rate") ? 2 : 0);
       }
       if (shouldBuffer) {
+        settle.at = globalThis.__deliveryTime?.();
         globalThis.__terminalBuffer[cid] = settle;
       }
       return globalThis.__markCreated(cid, "rate") ? 2 : 0;
@@ -1981,6 +1987,7 @@ globalThis.__replayHelpers = (function() {
       if (shouldBuffer) {
         // No resolver yet, so buffer (see step_completed on the host).
         if (settle.held) globalThis.__locksHeld[cid] = true;
+        settle.at = globalThis.__deliveryTime?.();
         globalThis.__terminalBuffer[cid] = settle;
       }
       return globalThis.__markCreated(cid, "lock") ? 2 : 0;
@@ -3142,7 +3149,14 @@ export async function startQuickJSWorkflow(
   // loop can't move the clock backwards mid-execution.
   let vmNowMs =
     runIdCreatedAt(workflowRun.runId) ?? (+workflowRun.createdAt || startedAt);
-  const advanceClock = (ms: number) => {
+  const deliveryClock =
+    workflowRun.executionContext?.quickjsClock === 'delivery';
+  let eventTime = vmNowMs;
+  const advanceClock = (ms: number, phase?: 'read' | 'deliver') => {
+    if (phase === 'read') {
+      eventTime = ms;
+      if (deliveryClock) return;
+    }
     if (Number.isFinite(ms)) vmNowMs = Math.max(vmNowMs, ms);
   };
   // Every read of the clock by code in the VM (`Date.now()`, `new Date()`,
@@ -3369,6 +3383,19 @@ export async function startQuickJSWorkflow(
     },
   ];
 
+  if (deliveryClock) {
+    // Keep timestamps with buffered values in the guest heap so they
+    // survive snapshots. Only a consumer taking a value advances time.
+    hostCallbacks.push({
+      name: '__deliveryTime',
+      fn: (vm) => (at) => {
+        if (!at) return vm.newNumber(eventTime);
+        advanceClock(vm.dump(at) as number);
+        return vm.undefined;
+      },
+      install: (vm, fn) => vm.setProp(vm.global, '__deliveryTime', fn),
+    });
+  }
   if (options.existingSnapshot) {
     // ---- RESTORE from a persisted per-run VM snapshot ----
     const restoredMeta = options.existingSnapshot.metadata;
@@ -3940,7 +3967,7 @@ function makeLiveSession(
   vm: QuickJS,
   serde: QuickJSSerde,
   interruptBudget: InterruptBudget,
-  advanceClock: (ms: number) => void,
+  advanceClock: (ms: number, phase?: 'read' | 'deliver') => void,
   /**
    * Deterministic-state accessor for snapshot saves: the PRNG draw
    * count, the monotonic ULID factory's last output, and the serde
@@ -4275,7 +4302,7 @@ async function processEvents(
   helpers: ReplayHelpers,
   events: Event[],
   doneEvents: Uint8Array,
-  advanceClock: (ms: number) => void,
+  advanceClock: (ms: number, phase?: 'read' | 'deliver') => void,
   /** The last correlation-id ULID this VM drew (see isConsumedTerminal). */
   getLastUlid: () => string | undefined,
   /** This batch's terminal-inert facts (see beginTerminalInertBatch). */
@@ -4354,21 +4381,9 @@ async function processEvents(
       continue;
     }
 
-    // Advance the VM's deterministic clock to this event's creation time
-    // BEFORE resolving anything, so workflow code unblocked by this event
-    // observes Date.now() at (or after, since the clock is monotonic) the time
-    // the event was recorded. This engine processes events strictly in log
-    // order and drains the VM to quiescence after each one, so advancing per
-    // event is prefix-stable here. It is not the node:vm rule: that engine's
-    // consumer walks ahead of delivery, so it advances the clock only when a
-    // delivery (step result, hook payload, wait completion, registration
-    // outcome, abort) reaches the workflow, and a non-delivering event such as
-    // a `step_created` or an unread `hook_received` moves this engine's clock
-    // but not that one's. Aligning the two is a follow-up.
-    //
-    // An event skipped through `doneEvents` was already advanced to on an
-    // earlier scan of this batch, so skipping it cannot move the clock.
-    advanceClock(+event.createdAt);
+    // Legacy runs advance on read. Delivery-clock runs only remember the
+    // timestamp here, for a possible buffered outcome.
+    advanceClock(+event.createdAt, 'read');
 
     if (!cid || !cidHandle) {
       if (!checkReplayClaim(vm, helpers, event, undefined)) {
@@ -4459,6 +4474,7 @@ async function processEvents(
         liveStep = undefined;
         const rawOutput = eventData?.result ?? eventData?.output;
         if (hasResolver) {
+          advanceClock(+event.createdAt, 'deliver');
           let marked: boolean;
           if (rawOutput instanceof Uint8Array) {
             if (debugOn) {
@@ -4568,6 +4584,7 @@ async function processEvents(
           callBool(vm, helpers.hasResolver, cidHandle);
         liveStep = undefined;
         if (hasResolver) {
+          advanceClock(+event.createdAt, 'deliver');
           let marked: boolean;
           const errorData = eventData?.error;
           if (errorData instanceof Uint8Array) {
@@ -4666,9 +4683,11 @@ async function processEvents(
           vm,
           helpers.resolveUndefinedOrBuffer,
           cidHandle,
-          consumed ? vm.false : vm.true
+          consumed ? vm.false : vm.true,
+          vm.true
         );
         if ((bits & 1) !== 0) {
+          advanceClock(+event.createdAt, 'deliver');
           resolved = true;
           drainMicrotasks(vm);
           if ((bits & 2) !== 0) doneEvents[index] = 1;
@@ -4714,6 +4733,7 @@ async function processEvents(
           consumed ? vm.false : vm.true
         );
         if ((bits & 1) !== 0) {
+          advanceClock(+event.createdAt, 'deliver');
           resolved = true;
           drainMicrotasks(vm);
           if ((bits & 2) !== 0) doneEvents[index] = 1;
@@ -4775,6 +4795,7 @@ async function processEvents(
           consumed ? vm.false : vm.true
         );
         if ((bits & 1) !== 0) {
+          advanceClock(+event.createdAt, 'deliver');
           resolved = true;
           drainMicrotasks(vm);
           if ((bits & 2) !== 0) doneEvents[index] = 1;
@@ -4807,6 +4828,7 @@ async function processEvents(
             : vm.false
         );
         if ((bits & 1) !== 0) {
+          advanceClock(+event.createdAt, 'deliver');
           resolved = true;
           drainMicrotasks(vm);
         }
@@ -4888,6 +4910,8 @@ async function processEvents(
           if (event.eventId && (state & 8) !== 0) doneEvents[index] = 1;
           break;
         }
+        if (state === 1 || state === 2)
+          advanceClock(+event.createdAt, 'deliver');
         if (state === 1) {
           // Abort delivery: hook_received for an AbortController's system
           // hook flips the registered signal instead of resolving a promise.
@@ -5032,6 +5056,7 @@ async function processEvents(
         break;
       }
       case 'hook_conflict': {
+        advanceClock(+event.createdAt, 'deliver');
         // Another workflow owns this hook token. Payload awaiters reject
         // with HookConflictError; getConflict() awaiters resolve with a
         // Run handle for the conflicting run (revived through the VM's
@@ -5081,6 +5106,7 @@ async function processEvents(
         break;
       }
       case 'hook_created': {
+        advanceClock(+event.createdAt, 'deliver');
         // Confirm creation for getConflict() awaiters: resolve them with
         // null (no conflict) once the event log proves the hook exists.
         const retentionRaw = eventData?.tokenRetentionUntil?.valueOf();
