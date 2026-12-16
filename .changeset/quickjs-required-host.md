@@ -2,4 +2,4 @@
 "@workflow/core": patch
 ---
 
-Require the spec 9 QuickJS orchestrator to use the delivery's fenced writer and continuation policy.
+Improve internal type checks for QuickJS workflow deliveries without changing World requirements.
