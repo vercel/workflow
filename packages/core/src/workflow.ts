@@ -62,12 +62,15 @@ import {
   startTraceSpan,
   trace,
 } from './telemetry.js';
+import { annotateUnavailableGlobalError } from './unavailable-global-error.js';
 import { getWorkflowRunStreamId } from './util.js';
 import { createContext } from './vm/index.js';
 import { getCachedWorkflowScript } from './vm/script-cache.js';
 import {
-  createAbortSignalStatics,
+  createAbortSignalConstructor,
   createCreateAbortController,
+  createWorkflowAbortSignalClass,
+  registerWorkflowAbortSignalClass,
 } from './workflow/abort-controller.js';
 import { createSetAttributes } from './workflow/attribute-dispatcher.js';
 import type { WorkflowMetadata } from './workflow/get-workflow-metadata.js';
@@ -850,14 +853,16 @@ async function createWorkflowSessionInner(
   // `AbortController` and `AbortSignal` in the workflow VM are hook-backed
   // for deterministic replay. The controller's abort() queues a hook resumption,
   // and signal.aborted is updated when the hook event is processed during replay.
-  (vmGlobalThis as any).AbortController =
-    createCreateAbortController(workflowContext);
-  const abortSignalStatics = createAbortSignalStatics();
-  (vmGlobalThis as any).AbortSignal = {
-    abort: abortSignalStatics.abort,
-    any: abortSignalStatics.any,
-    timeout: abortSignalStatics.timeout,
-  };
+  const WorkflowAbortSignal = createWorkflowAbortSignalClass();
+  registerWorkflowAbortSignalClass(vmGlobalThis, WorkflowAbortSignal);
+  (vmGlobalThis as any).AbortController = createCreateAbortController(
+    workflowContext,
+    WorkflowAbortSignal
+  );
+  (vmGlobalThis as any).AbortSignal = createAbortSignalConstructor(
+    vmGlobalThis.TypeError,
+    WorkflowAbortSignal
+  );
 
   // `Request` and `Response` are special built-in classes that invoke steps
   // for the `json()`, `text()` and `arrayBuffer()` instance methods
@@ -1296,7 +1301,14 @@ async function createWorkflowSessionInner(
     compiledWorkflowScripts ??
     (await compileWorkflowBundle(workflowCode, workflowRun.workflowName));
   const workflowFn = await trace('workflow.bundle.evaluate', async () => {
-    bundleScript.runInContext(context);
+    try {
+      bundleScript.runInContext(context);
+    } catch (error) {
+      // Module-scope code of a dependency can need a Node.js global the
+      // sandbox lacks (`class extends EventTarget`).
+      annotateUnavailableGlobalError(error);
+      throw error;
+    }
     return workflowLookupScript.runInContext(context);
   });
 
@@ -1342,6 +1354,7 @@ async function createWorkflowSessionInner(
       throw error;
     }
     state = { type: 'completed' };
+    annotateUnavailableGlobalError(error);
 
     await drainPendingQueueItems(
       workflowRun.runId,

@@ -15,12 +15,12 @@ import {
   maybeDecrypt,
   SerializationFormat,
 } from '../serialization.js';
+import { runWorkflowWithQuickJS } from '../test-support/quickjs-host.js';
 import {
   dispatchRunCompletedHooks,
   dispatchRunFailedHooks,
 } from './lifecycle-hooks.js';
 import { startQuickJSWorkflow } from './quickjs-runtime.js';
-import { runWorkflowWithQuickJS } from './spec9/quickjs-entrypoint.js';
 import { setWorld } from './world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));

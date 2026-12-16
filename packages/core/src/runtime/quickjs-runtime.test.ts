@@ -1,4 +1,5 @@
-import { assert, describe, expect, it } from 'vitest';
+import { QuickJS } from 'quickjs-wasi';
+import { assert, describe, expect, it, vi } from 'vitest';
 import { deserialize, serialize } from '../serialization/workflow-vm.js';
 import {
   __clearBaselineSnapshotCacheForTests,
@@ -847,6 +848,72 @@ describe('correlationId determinism', () => {
 });
 
 describe('deterministic replay clock', () => {
+  it('moves to a buffered hook timestamp only when claimed, including across restore', async () => {
+    const run = makeRun({ executionContext: { quickjsClock: 'delivery' } });
+    const options = {
+      workflowRun: run,
+      workflowId: 'workflow//test//workflow',
+      workflowCode: `
+        async function workflow() {
+          const hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({token:"clock"});
+          await globalThis[Symbol.for("WORKFLOW_SLEEP")]("1s");
+          const before = Date.now();
+          await hook;
+          return [before, Date.now()];
+        }
+        workflow.workflowId = "workflow//test//workflow";
+        globalThis.__private_workflows.set(workflow.workflowId, workflow);`,
+    };
+    const session = await startQuickJSWorkflow({
+      ...options,
+      events: [runCreatedEvent(run)],
+    });
+    const [hook, wait] = session.result.suspended!.pendingOperations;
+    const payloadAt = +run.createdAt + 9000;
+    const wakeAt = +run.createdAt + 1000;
+    const wake = {
+      eventType: 'wait_completed' as const,
+      correlationId: wait.correlationId,
+      eventId: 'wake',
+      runId: run.runId,
+      createdAt: new Date(wakeAt),
+    };
+    try {
+      await session.continueWithEvents([
+        {
+          eventType: 'hook_received',
+          correlationId: hook.correlationId,
+          eventId: 'payload',
+          runId: run.runId,
+          createdAt: new Date(payloadAt),
+          eventData: { token: 'clock', payload: 1 },
+        },
+      ]);
+      const { data, ...metadata } = session.snapshot();
+      expect(metadata.clockMs).toBe(+run.createdAt);
+      const restored = await runQuickJSWorkflow({
+        ...options,
+        events: [wake],
+        existingSnapshot: {
+          data,
+          metadata: {
+            ...metadata,
+            eventsCursor: 'payload',
+            createdAt: new Date(),
+          },
+        },
+      });
+      expect(unwrapResult(restored.completed!.result)).toEqual([
+        wakeAt,
+        payloadAt,
+      ]);
+      const live = await session.continueWithEvents([wake]);
+      expect(unwrapResult(live.completed!.result)).toEqual([wakeAt, payloadAt]);
+    } finally {
+      session.dispose();
+    }
+  });
+
   // Date.now() inside the VM is a host-controlled clock that starts at
   // the run's creation time and advances to each processed event's
   // createdAt — mirroring the node:vm engine. Replay re-executes the
@@ -1223,6 +1290,47 @@ describe('AbortController (hook-backed)', () => {
     expect(value.composite).toBe('pre');
     expect(value.mixed).toBe('live');
     expect(value.timeoutThrew).toBe(true);
+  });
+
+  it('supports instanceof AbortSignal for workflow signals', async () => {
+    const result = await runQuickJSWorkflow({
+      workflowCode: `
+        async function workflow() {
+          var local = new AbortController();
+          var ctorError;
+          try { new AbortSignal(); } catch (e) { ctorError = e; }
+          var callError;
+          try { AbortSignal(); } catch (e) { callError = e; }
+          return {
+            local: local.signal instanceof AbortSignal,
+            abort: AbortSignal.abort() instanceof AbortSignal,
+            any: AbortSignal.any([local.signal]) instanceof AbortSignal,
+            plainObject: ({}) instanceof AbortSignal,
+            ctorTypeError: ctorError instanceof TypeError,
+            ctorMessage: ctorError && ctorError.message,
+            callTypeError: callError instanceof TypeError,
+            typeofAbortSignal: typeof AbortSignal,
+          };
+        }
+        workflow.workflowId = "workflow//test//workflow";
+        globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+      `,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: makeRun(),
+      events: [],
+    });
+
+    expect(result.completed).toBeDefined();
+    expect(unwrapResult(result.completed!.result)).toEqual({
+      local: true,
+      abort: true,
+      any: true,
+      plainObject: false,
+      ctorTypeError: true,
+      ctorMessage: 'Illegal constructor',
+      callTypeError: true,
+      typeofAbortSignal: 'function',
+    });
   });
 });
 
@@ -1675,6 +1783,224 @@ describe('global surface parity', () => {
   });
 });
 
+describe('QuickJS replay claims', () => {
+  const workflowId = 'workflow//test//workflow';
+  const workflowCode = `
+    var step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//test//add");
+    globalThis.__private_workflows.set("${workflowId}", async function workflow() {
+      return await step(1);
+    });
+  `;
+
+  it.each([
+    'initial',
+    'continuation',
+  ])('rejects the wrong step before delivering its result (%s)', async (mode) => {
+    const run = makeRun();
+    const initial = {
+      workflowCode,
+      workflowId,
+      workflowRun: run,
+      events: [runCreatedEvent(run)],
+    };
+    const session = await startQuickJSWorkflow(initial);
+    try {
+      const correlationId =
+        session.result.suspended!.pendingOperations[0].correlationId;
+      const events = [
+        {
+          eventType: 'step_created',
+          eventId: 'wrong',
+          eventData: { stepName: 'step//test//other' },
+        },
+        {
+          eventType: 'step_completed',
+          eventId: 'outcome',
+          eventData: { result: 999 },
+        },
+      ].map((event) => ({
+        ...event,
+        runId: run.runId,
+        correlationId,
+        createdAt: new Date(),
+      }));
+      const replay =
+        mode === 'initial'
+          ? runQuickJSWorkflow({
+              ...initial,
+              events: [...initial.events, ...events] as never,
+            })
+          : session.continueWithEvents(events as never);
+      await expect(replay).rejects.toMatchObject({
+        name: 'ReplayDivergenceError',
+        eventId: 'wrong',
+      });
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('validates a wait completion against the recorded creation across turns', async () => {
+    const run = makeRun();
+    const session = await startQuickJSWorkflow({
+      workflowCode: `globalThis.__private_workflows.set("${workflowId}", async function workflow() {
+        await globalThis[Symbol.for("WORKFLOW_SLEEP")]("1s");
+      });`,
+      workflowId,
+      workflowRun: run,
+      events: [runCreatedEvent(run)],
+      requireEventClaims: true,
+    });
+    const correlationId =
+      session.result.suspended!.pendingOperations[0].correlationId;
+    const createdAt = new Date('2025-01-01T00:00:01Z');
+    const resumeAt = new Date(+createdAt + 5000);
+    const common = { correlationId, createdAt, runId: run.runId };
+    try {
+      const pending = await session.continueWithEvents([
+        {
+          ...common,
+          eventType: 'wait_created',
+          eventId: 'created',
+          eventData: { resumeAt },
+        },
+      ]);
+      expect(pending.suspended?.pendingOperations[0]).toMatchObject({
+        resumeAt: resumeAt.toISOString(),
+      });
+      await expect(
+        session.continueWithEvents([
+          {
+            ...common,
+            eventType: 'wait_completed',
+            eventId: 'wrong-time',
+            eventData: { resumeAt: createdAt },
+          },
+        ])
+      ).rejects.toMatchObject({
+        name: 'ReplayDivergenceError',
+        eventId: 'wrong-time',
+      });
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('checks a changed name even after a valid creation in the same batch', async () => {
+    const run = makeRun();
+    const session = await startQuickJSWorkflow({
+      workflowCode,
+      workflowId,
+      workflowRun: run,
+      events: [runCreatedEvent(run)],
+    });
+    try {
+      const correlationId =
+        session.result.suspended!.pendingOperations[0].correlationId;
+      const common = { correlationId, runId: run.runId, createdAt: new Date() };
+      await expect(
+        session.continueWithEvents([
+          {
+            ...common,
+            eventType: 'step_created',
+            eventId: 'valid',
+            eventData: { stepName: 'step//test//add' },
+          },
+          {
+            ...common,
+            eventType: 'step_started',
+            eventId: 'wrong',
+            eventData: { stepName: 'step//test//other', attempt: 1 },
+          },
+        ] as never)
+      ).rejects.toMatchObject({
+        name: 'ReplayDivergenceError',
+        eventId: 'wrong',
+      });
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('rejects a wait completion targeting a step resolver', async () => {
+    const run = makeRun();
+    const session = await startQuickJSWorkflow({
+      workflowCode,
+      workflowId,
+      workflowRun: run,
+      events: [runCreatedEvent(run)],
+    });
+    try {
+      const correlationId =
+        session.result.suspended!.pendingOperations[0].correlationId;
+      await expect(
+        session.continueWithEvents([
+          {
+            eventType: 'wait_completed',
+            eventId: 'wrong-family',
+            runId: run.runId,
+            correlationId,
+            createdAt: new Date(),
+          },
+        ])
+      ).rejects.toMatchObject({
+        name: 'ReplayDivergenceError',
+        eventId: 'wrong-family',
+      });
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('rejects a tracked event without a correlation id', async () => {
+    const run = makeRun();
+    await expect(
+      runQuickJSWorkflow({
+        workflowCode,
+        workflowId,
+        workflowRun: run,
+        events: [
+          runCreatedEvent(run),
+          {
+            eventId: 'missing',
+            eventType: 'step_started',
+            runId: run.runId,
+            createdAt: new Date(),
+            eventData: { attempt: 1 },
+          },
+        ] as never,
+      })
+    ).rejects.toMatchObject({
+      name: 'ReplayDivergenceError',
+      eventId: 'missing',
+    });
+  });
+
+  it('does not let an orphan mask an already thrown workflow error', async () => {
+    const run = makeRun();
+    const result = await runQuickJSWorkflow({
+      workflowCode: workflowCode.replace(
+        'return await step(1);',
+        'throw new Error("user failure");'
+      ),
+      workflowId,
+      workflowRun: run,
+      events: [
+        runCreatedEvent(run),
+        {
+          eventId: 'orphan',
+          eventType: 'step_created',
+          correlationId: 'step_missing',
+          runId: run.runId,
+          createdAt: new Date(),
+          eventData: { stepName: 'step//test//add' },
+        },
+      ] as never,
+    });
+    expect(result.failed?.message).toBe('user failure');
+  });
+});
+
 describe('VM snapshot/restore', () => {
   const twoStepCode = `
     var add = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//test//add");
@@ -1725,6 +2051,81 @@ describe('VM snapshot/restore', () => {
     ];
   }
 
+  it('inspects hooks, suspends again and drains to completion without compiling guest source', async () => {
+    const run = makeRun();
+    const session = await suspendFresh(run);
+    const evaluate = vi.spyOn(QuickJS.prototype, 'evalCode');
+    try {
+      expect(session.openHooks()).toEqual([]);
+      const first =
+        session.result.suspended!.pendingOperations[0].correlationId;
+      const next = await session.continueWithEvents(
+        stepEvents(run, first, 17, 'first')
+      );
+      const second = next.suspended!.pendingOperations[0].correlationId;
+      const final = await session.continueWithEvents(
+        stepEvents(run, second, 25, 'second')
+      );
+      expect(unwrapResult(final.completed!.result)).toBe(25);
+      expect(evaluate).not.toHaveBeenCalled();
+    } finally {
+      evaluate.mockRestore();
+      session.dispose();
+    }
+  });
+
+  it.each([
+    'claim',
+    'projectPending',
+  ])('upgrades a snapshot missing the %s helper', async (missing) => {
+    const run = makeRun();
+    const session = await suspendFresh(run);
+    const cid = session.result.suspended!.pendingOperations[0].correlationId;
+    const snapshot = QuickJS.prototype.snapshotBytes;
+    const capture = vi
+      .spyOn(QuickJS.prototype, 'snapshotBytes')
+      .mockImplementationOnce(function (this: QuickJS) {
+        // Simulate an older guest table, preserving the other helper set.
+        this.evalCode(`delete globalThis.__replayHelpers.sourceHash;
+        delete globalThis.__replayHelpers.${missing};`).dispose();
+        return snapshot.call(this);
+      });
+    let saved: ReturnType<typeof session.snapshot>;
+    try {
+      saved = session.snapshot();
+      expect(capture).toHaveBeenCalledOnce();
+    } finally {
+      capture.mockRestore();
+      session.dispose();
+    }
+    const { data, ...metadata } = saved;
+    const restored = await startQuickJSWorkflow({
+      workflowCode: twoStepCode,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: run,
+      events: stepEvents(run, cid, 17, 'first'),
+      requireEventClaims: true,
+      existingSnapshot: {
+        data,
+        metadata: {
+          ...metadata,
+          eventsCursor: 'cursor_1',
+          createdAt: new Date(),
+        },
+      },
+    });
+    try {
+      const second =
+        restored.result.suspended!.pendingOperations[0].correlationId;
+      const final = await restored.continueWithEvents(
+        stepEvents(run, second, 25, 'second')
+      );
+      expect(unwrapResult(final.completed!.result)).toBe(25);
+    } finally {
+      restored.dispose();
+    }
+  });
+
   it('restores a snapshot and resumes at the suspension point', async () => {
     const { startQuickJSWorkflow } = await import('./quickjs-runtime.js');
     const run = makeRun();
@@ -1745,13 +2146,17 @@ describe('VM snapshot/restore', () => {
     expect(captured.engineVersion).toMatch(/^\d+\.\d+\.\d+/);
 
     // Restore in a "fresh process": only the delta events are supplied.
+    // Persisted snapshots are views inside a frame, not standalone buffers.
+    const frame = new Uint8Array(captured.data.byteLength + 31).fill(0xff);
+    frame.set(captured.data, 17);
+    const view = frame.subarray(17, 17 + captured.data.byteLength);
     const s2 = await startQuickJSWorkflow({
       workflowCode: twoStepCode,
       workflowId: 'workflow//test//workflow',
       workflowRun: run,
       events: stepEvents(run, step1Cid, 17, 'evnt_s1'),
       existingSnapshot: {
-        data: captured.data,
+        data: view,
         metadata: {
           eventsCursor: 'cursor_1',
           createdAt: new Date(),
@@ -1774,6 +2179,7 @@ describe('VM snapshot/restore', () => {
     );
     expect(unwrapResult(final.completed!.result)).toBe(25);
     s2.dispose();
+    expect(Buffer.compare(view, captured.data)).toBe(0);
   });
 
   it('produces identical post-restore correlationIds for concurrent resumes from the same snapshot', async () => {

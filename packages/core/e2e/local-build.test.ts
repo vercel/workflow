@@ -221,7 +221,7 @@ async function hasAstroBaseline(appPath: string) {
     const code = await fs.readFile(path.join(server, name), 'utf8');
     if (!code.includes('assetDigest')) continue;
     const inline =
-      /Buffer\.from\(["']([A-Za-z0-9+/=]+)["'],\s*["']base64["']\)/.exec(
+      /case ["']quickjs-baseline\.bin["']:\s*return Buffer\.from\(["']([A-Za-z0-9+/=]+)["'],\s*["']base64["']\)/.exec(
         code
       )?.[1];
     if (inline) {
@@ -329,6 +329,19 @@ describe.each([
     }
     if (baselineAssetPath && !process.env.VERCEL) {
       const assetPath = path.join(appPath, baselineAssetPath);
+      const engineFiles = [
+        'quickjs.wasm',
+        'encoding.so',
+        'headers.so',
+        'url.so',
+        'structured-clone.so',
+      ];
+      for (const name of engineFiles) {
+        const bytes = await fs.readFile(
+          path.join(path.dirname(assetPath), name)
+        );
+        expect(bytes.subarray(0, 4).toString()).toBe('\0asm');
+      }
       if (expectBaseline) {
         await fs.access(assetPath);
       } else {
@@ -340,6 +353,13 @@ describe.each([
         const trace = JSON.parse(
           await fs.readFile(path.join(appPath, NEXT_FLOW_ROUTE_TRACE), 'utf8')
         ) as { files: string[] };
+        for (const name of engineFiles) {
+          expect(
+            trace.files.some((file) =>
+              file.endsWith(`/__workflow_assets/${name}`)
+            )
+          ).toBe(true);
+        }
         expect(
           trace.files.some((file) =>
             file.endsWith(`/${path.basename(baselineAssetPath)}`)

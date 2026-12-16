@@ -3,7 +3,7 @@ name: migrating-to-workflow-sdk
 description: Migrates Temporal, Inngest, Trigger.dev, and AWS Step Functions workflows to the Workflow SDK. Use when porting Activities, Workers, Signals, step.run(), step.waitForEvent(), Trigger.dev tasks / wait.forToken / triggerAndWait, ASL JSON state machines, Task/Choice/Wait/Parallel states, task tokens, or child workflows. For Inngest, runs the `workflow migrate inngest` codemod first and finishes what it leaves as TODOs.
 metadata:
   author: Vercel Inc.
-  version: '0.4.0'
+  version: '0.4.1'
 ---
 
 # Migrating to the Workflow SDK

@@ -15,7 +15,14 @@ import type { LockOptions } from '../lock.js';
 export const LOCK_OPTION_NAMES = [
   'concurrency',
   'lease',
+  'allowReservedKey',
 ] as const satisfies readonly (keyof LockOptions)[];
+
+/**
+ * The options an unknown-option error names: `allowReservedKey` is accepted
+ * but not advertised, since application code must not set it.
+ */
+const LOCK_OPTION_NAMES_SHOWN = ['concurrency', 'lease'] as const;
 
 /**
  * The call as its `lock_created` carries it, checked the way the World checks
@@ -24,7 +31,12 @@ export const LOCK_OPTION_NAMES = [
 export function resolveLockCall(
   key: string,
   options: LockOptions | undefined
-): { key: string; concurrency: number; leaseTtlMs: number } {
+): {
+  key: string;
+  concurrency: number;
+  leaseTtlMs: number;
+  allowReservedKey?: true;
+} {
   if (
     options !== undefined &&
     (options === null || typeof options !== 'object')
@@ -39,7 +51,7 @@ export function resolveLockCall(
         // The option's name is not shown: it is the caller's data too, and
         // may come from the workflow's encrypted input.
         throw new RangeError(
-          `experimental_lock(): unknown option. The options are ${LOCK_OPTION_NAMES.join(' and ')}.`
+          `experimental_lock(): unknown option. The options are ${LOCK_OPTION_NAMES_SHOWN.join(' and ')}.`
         );
       }
     }
@@ -66,13 +78,25 @@ export function resolveLockCall(
     }
     leaseTtlMs = Math.round(parsed);
   }
+  if (
+    options?.allowReservedKey !== undefined &&
+    typeof options.allowReservedKey !== 'boolean'
+  ) {
+    throw new TypeError(
+      `experimental_lock(): allowReservedKey must be true or false, got ${describeRefusedValue(options.allowReservedKey)}`
+    );
+  }
   const call = { key, concurrency, leaseTtlMs };
   try {
-    validateLockCall(call);
+    validateLockCall({ ...call, allowReservedKey: options?.allowReservedKey });
   } catch (error) {
     throw new RangeError(`experimental_lock(): ${(error as Error).message}`);
   }
-  return call;
+  return {
+    ...call,
+    // Sent, so the World checks the key the same way.
+    ...(options?.allowReservedKey === true && { allowReservedKey: true }),
+  };
 }
 
 /** Why a run below spec 11 can't call `experimental_lock()`. */

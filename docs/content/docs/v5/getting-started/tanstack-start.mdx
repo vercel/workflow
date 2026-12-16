@@ -234,6 +234,19 @@ Workflow SDK apps currently work best when deployed to [Vercel](https://vercel.c
 
 <FluidComputeCallout />
 
+Deploying to Vercel with Nitro v3 requires `nitro` 3.0.260415-beta or newer, the first release whose `vercel` preset supports per-route function configuration.
+
+### Prebuilt deployments
+
+`vercel build` followed by `vercel deploy --prebuilt` builds your app outside of Vercel's build infrastructure, for example in GitHub Actions. Nitro picks its deployment preset from the environment and may pick `node-server` instead of `vercel` there. Set `NITRO_PRESET=vercel` when building:
+
+```bash
+NITRO_PRESET=vercel vercel build
+vercel deploy --prebuilt
+```
+
+The `vercel` preset is the one that deploys the workflow routes with their queue trigger. If a build on Vercel resolves any other preset, the Workflow SDK fails the build instead of deploying workflows that never start. Set `WORKFLOW_NITRO_ALLOW_NON_VERCEL_PRESET=1` to skip this check when a build in a Vercel environment deliberately targets another platform.
+
 Check the [Deploying](/docs/deploying) section to learn how your workflows can be deployed elsewhere.
 
 ## Next steps
