@@ -754,9 +754,9 @@ export async function fetchRuns(
      * Optional listing window (ISO timestamps, both required together).
      * Honored by the analytics read path, where it bounds the backend scan;
      * the runtime storage APIs have no time filter, so the fallback path
-     * ignores it. Windows extending past the plan's observability lookback
-     * (up to 180 days) return only non-terminal (`pending`/`running`) runs for
-     * the portion outside the plan window.
+     * ignores it. Any window up to 30 days wide within the last 180 days is
+     * supported for listing all run statuses; single-run trace details still
+     * follow plan retention for terminal runs.
      */
     startTime?: string;
     endTime?: string;

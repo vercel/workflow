@@ -4,4 +4,4 @@
 '@workflow/cli': patch
 ---
 
-Allow selecting runs list time windows up to 180 days beyond the plan lookback to inspect active (`pending` and `running`) runs
+Unlock time-window presets up to 30 days in `@workflow/web` runs listing regardless of plan lookback, and document 180-day runs-list lookback (max 30-day span, all statuses) with plan-gated terminal run details.

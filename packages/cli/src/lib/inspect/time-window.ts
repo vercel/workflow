@@ -30,9 +30,9 @@ export function parseTimeInput(value: string, flagName: string): Date {
 /**
  * Resolve `--since`/`--until` flags into an explicit listing window for the
  * analytics runs API, or undefined when neither flag was given (the backend
- * then applies its default window). For windows extending past the plan's
- * observability lookback (up to 180 days), the backend returns only
- * non-terminal (`pending`/`running`) runs for the beyond-plan portion.
+ * then applies its default window). Any window up to 30 days wide within the
+ * last 180 days is supported for listing all run statuses; single-run detail
+ * lookups still follow plan retention for terminal runs.
  */
 export function resolveTimeWindow(opts: {
   since?: string;

@@ -275,13 +275,11 @@ export interface AnalyticsListRunsParams {
    * Bound the listing to runs active between `startTime` and `endTime`
    * (ISO 8601 timestamps). Both must be provided together. Exact window
    * membership semantics are backend-specific (for example, `world-local` uses
-   * inclusive lifetime overlap, while the Vercel backend matches runs inside
-   * the plan window using its configured membership mode—event or lifecycle—and
-   * uses `[startTime, endTime)` for active runs beyond it).
-   * On the Vercel backend, a bounded window lets the scan prune faster, and
-   * windows starting before the plan's observability lookback are allowed up
-   * to 180 days: for the portion outside the plan window, only non-terminal
-   * (`pending` / `running`) runs are returned.
+   * inclusive lifetime overlap, while the Vercel backend matches runs using
+   * its configured membership mode—event or lifecycle). On the Vercel backend,
+   * any window up to 30 days wide within the last 180 days is allowed and
+   * returns runs across all statuses, while single-run trace lookups still
+   * follow plan retention for terminal runs.
    */
   startTime?: string;
   endTime?: string;
