@@ -1736,6 +1736,13 @@ describe('per-prefix delivery routes', () => {
           })
         );
       });
+      // A 404 on a prefix that is not the SDK's also points at the port.
+      expect(consoleError).toHaveBeenCalledWith(
+        expect.stringContaining('HTTP 404'),
+        expect.objectContaining({
+          hint: expect.stringContaining('WORKFLOW_LOCAL_BASE_URL'),
+        })
+      );
       expect(requests[0]?.path).toBe('/.well-known/workflow/v1/flow');
 
       localQueue.registerRoute('__agent_wkf_workflow_', '/api/agent/queue');
