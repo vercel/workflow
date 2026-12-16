@@ -109,7 +109,11 @@ async function setupRun() {
   return {
     world,
     workflowRun,
-    preload: { events: loaded.data, cursor: loaded.cursor },
+    preload: {
+      events: loaded.data,
+      cursor: loaded.cursor,
+      fence: loaded.snapshot,
+    },
     writes,
     sequence,
     listSpy,
@@ -120,12 +124,13 @@ async function setupRun() {
 
 async function runEngine(setup: Awaited<ReturnType<typeof setupRun>>) {
   const { runWorkflowWithQuickJS } = await import(
-    './spec9/quickjs-entrypoint.js'
+    '../test-support/quickjs-host.js'
   );
   await runWorkflowWithQuickJS({
     workflowCode: '// not evaluated: the VM is mocked',
     workflowName: 'workflow',
     workflowRun: setup.workflowRun,
+    fence: setup.preload.fence,
     preloadedEvents: setup.preload.events,
     preloadedEventsComplete: true,
     preloadedCursor: setup.preload.cursor,
@@ -186,12 +191,17 @@ describe('QuickJS engine: log position on writes', () => {
       setup.sequence.indexOf('write:wait_created')
     );
 
-    // The run-terminal write names nothing: nothing replays the log after it.
+    // The engine asks for no terminal delta. The in-band writer still
+    // supplies its known slot and the fence from the preceding write.
     const runCompleted = setup.writes.find(
       (w) => w.request.eventType === 'run_completed'
     );
     expect(runCompleted).toBeDefined();
-    expect(runCompleted?.params?.eventCount).toBeUndefined();
+    expect(runCompleted?.params?.eventCount).toBe(3);
+    expect(runCompleted?.params?.inBand).toBe(true);
+    expect(runCompleted?.params?.expectedSeqInBand).toBe(
+      setup.preload.fence!.seqInBand + 1
+    );
     expect(runCompleted?.params?.sinceCursor).toBeUndefined();
   });
 

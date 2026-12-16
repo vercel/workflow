@@ -851,7 +851,10 @@ export class AppendOnlyWorld {
         concurrency: eventData.concurrency as number,
         leaseTtlMs: eventData.leaseTtlMs as number,
       };
-      validateLockCall(call);
+      validateLockCall({
+        ...call,
+        allowReservedKey: eventData.allowReservedKey === true,
+      });
       const refusal = this.options.refuseLock?.(call);
       if (refusal) {
         return {

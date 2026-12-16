@@ -384,6 +384,7 @@ the runtime reads this setting only for these runs. Runs that use the in-band fe
 | [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold) | `1000` with QuickJS | Events between QuickJS VM-memory snapshots; `0` disables |
 | [`WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED`](#workflow_snapshot_allow_unencrypted) | disabled | Snapshots runs without an encryption key |
 | [`WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES`](#workflow_quickjs_parked_cache_max_bytes) | `67108864` (64 MB) | Memory for suspended QuickJS heaps kept in process; `0` disables |
+| [`WORKFLOW_QUICKJS_LIVE_PARKING`](#workflow_quickjs_live_parking) | disabled | Experimentally retain suspended QuickJS VMs between deliveries |
 | [`WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS`](#workflow_quickjs_parked_cache_min_events) | `8` | Events a run needs before its heap is kept in process |
 
 ### `WORKFLOW_VM`
@@ -450,6 +451,12 @@ Memory each function instance spends keeping suspended QuickJS heaps, so the nex
 Change it when: function instances run close to their memory limit. Lower it, or set `0`.
 
 See [In-process snapshot cache](/docs/advanced/quickjs-runtime#in-process-snapshot-cache).
+
+### `WORKFLOW_QUICKJS_LIVE_PARKING`
+
+- Default: disabled
+
+Set `1` to experimentally keep a suspended VM alive instead of copying its heap for RAM-only parking. The next delivery on that instance must validate the log position and take exclusive ownership. Persistent snapshots still use serialized bytes. The parked-cache budget counts linear memory, not the extra host objects a live session retains.
 
 ### `WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS`
 

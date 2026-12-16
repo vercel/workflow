@@ -874,6 +874,9 @@ export async function dispatchPendingOps(params: {
                 key: lock.key,
                 concurrency: lock.concurrency,
                 leaseTtlMs: lock.leaseTtlMs,
+                ...(lock.allowReservedKey === true && {
+                  allowReservedKey: true as const,
+                }),
                 ...(creatorMessageId ? { creatorMessageId } : {}),
                 // The runtime arms the lock ticks this World names.
                 ...(worldRunsLockTicks(params.world) && { lockTicks: true }),

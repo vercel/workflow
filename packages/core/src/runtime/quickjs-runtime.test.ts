@@ -1225,6 +1225,47 @@ describe('AbortController (hook-backed)', () => {
     expect(value.mixed).toBe('live');
     expect(value.timeoutThrew).toBe(true);
   });
+
+  it('supports instanceof AbortSignal for workflow signals', async () => {
+    const result = await runQuickJSWorkflow({
+      workflowCode: `
+        async function workflow() {
+          var local = new AbortController();
+          var ctorError;
+          try { new AbortSignal(); } catch (e) { ctorError = e; }
+          var callError;
+          try { AbortSignal(); } catch (e) { callError = e; }
+          return {
+            local: local.signal instanceof AbortSignal,
+            abort: AbortSignal.abort() instanceof AbortSignal,
+            any: AbortSignal.any([local.signal]) instanceof AbortSignal,
+            plainObject: ({}) instanceof AbortSignal,
+            ctorTypeError: ctorError instanceof TypeError,
+            ctorMessage: ctorError && ctorError.message,
+            callTypeError: callError instanceof TypeError,
+            typeofAbortSignal: typeof AbortSignal,
+          };
+        }
+        workflow.workflowId = "workflow//test//workflow";
+        globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+      `,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: makeRun(),
+      events: [],
+    });
+
+    expect(result.completed).toBeDefined();
+    expect(unwrapResult(result.completed!.result)).toEqual({
+      local: true,
+      abort: true,
+      any: true,
+      plainObject: false,
+      ctorTypeError: true,
+      ctorMessage: 'Illegal constructor',
+      callTypeError: true,
+      typeofAbortSignal: 'function',
+    });
+  });
 });
 
 describe('hook payload buffering', () => {
@@ -1773,6 +1814,42 @@ describe('QuickJS replay claims', () => {
       ).rejects.toMatchObject({
         name: 'ReplayDivergenceError',
         eventId: 'wrong-time',
+      });
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('checks a changed name even after a valid creation in the same batch', async () => {
+    const run = makeRun();
+    const session = await startQuickJSWorkflow({
+      workflowCode,
+      workflowId,
+      workflowRun: run,
+      events: [runCreatedEvent(run)],
+    });
+    try {
+      const correlationId =
+        session.result.suspended!.pendingOperations[0].correlationId;
+      const common = { correlationId, runId: run.runId, createdAt: new Date() };
+      await expect(
+        session.continueWithEvents([
+          {
+            ...common,
+            eventType: 'step_created',
+            eventId: 'valid',
+            eventData: { stepName: 'step//test//add' },
+          },
+          {
+            ...common,
+            eventType: 'step_started',
+            eventId: 'wrong',
+            eventData: { stepName: 'step//test//other', attempt: 1 },
+          },
+        ] as never)
+      ).rejects.toMatchObject({
+        name: 'ReplayDivergenceError',
+        eventId: 'wrong',
       });
     } finally {
       session.dispose();
