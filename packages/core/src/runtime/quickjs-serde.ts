@@ -5,9 +5,8 @@
  * `codec-devalue-vm.ts` / the node:vm engine's workflow-mode codec) as
  * host code operating on `JSValueHandle`s, using devalue 5.9's pluggable
  * operations (quickjs-wasi's host-side introspection primitives underneath).
- * The serde bundle previously evaluated inside the VM is gone: guest values
- * are read and built through handles, so no serializer code lives in (or
- * can be tampered with from) the guest realm.
+ * The host handles the wire format. The private capture root keeps the
+ * state record context in the guest so its identity maps survive snapshots.
  *
  * Side-effect discipline mirrors the node:vm engine's hardened codec
  * (serialization/hardened.ts):
@@ -46,7 +45,10 @@ import {
   stringify,
 } from 'devalue';
 import { JSValueHandle, type QuickJS } from 'quickjs-wasi';
+import { SOURCE_STRING_MIN } from '../serialization/state-refs.js';
 import { SerializationFormat } from '../serialization/types.js';
+import { QuickJSInlineState } from './quickjs-inline-state.js';
+import { stateGuestSource } from './quickjs-state.generated.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -291,6 +293,7 @@ type SymbolName = (typeof SYMBOL_NAMES)[number];
  * by) a post-eval capture, diverging fresh and restored replays.
  */
 const CAPTURE_ROOT = `(() => ({
+  state: ${stateGuestSource}.createGuestState(),
   intrinsics: ${CAPTURE_INTRINSICS},
   samples: ${BRANDED_SAMPLES},
   symbols: {
@@ -335,10 +338,11 @@ export function exportSerdeRoot(vm: QuickJS, root: JSValueHandle): number {
 }
 
 export interface QuickJSSerde {
+  inlineState: QuickJSInlineState;
   /** Serialize a guest value handle to format-prefixed wire bytes. */
-  serialize(value: JSValueHandle): Uint8Array;
+  serialize(value: JSValueHandle, stepInput?: boolean): Uint8Array;
   /** Build a guest value in the VM from format-prefixed wire bytes. */
-  deserialize(data: Uint8Array): JSValueHandle;
+  deserialize(data: Uint8Array, sourceId?: string): JSValueHandle;
   /**
    * The reducer names this codec applies, in registration order. Exposed
    * so tests can assert exhaustiveness against the shared value-space
@@ -377,7 +381,8 @@ export function createQuickJSSerde(
    * reads and C-level classId reads on the container: NO guest code
    * executes here, so nothing user-patchable can observe or perturb it.
    */
-  capturedRoot?: JSValueHandle
+  capturedRoot?: JSValueHandle,
+  inlineState = new QuickJSInlineState(false)
 ): QuickJSSerde {
   const disposables: JSValueHandle[] = [];
   const keep = (handle: JSValueHandle): JSValueHandle => {
@@ -2521,9 +2526,41 @@ export function createQuickJSSerde(
     }
   }
 
+  // A pre-upgrade snapshot has no state context. Its steps must keep
+  // writing standalone values until the next full replay.
+  const state = keep(own(root, 'state') ?? vm.undefined.dup());
+  const method = (name: string) =>
+    state.isUndefined ? vm.undefined : keep(state.getProp(name));
+  const begin = method('begin');
+  const reduce = method('reduce');
+  const reduceSource = method('reduceSource');
+  const revive = method('revive');
+  const fullReader = state.isUndefined
+    ? vm.undefined
+    : keep(own(state, 'fullReader') ?? vm.undefined.dup());
+  const sourceRef = method('sourceRef');
+  const source = method('source');
+  const stateReducer = (fn: JSValueHandle) => (value: unknown) => {
+    if (
+      !isHandle(value) ||
+      value.typeof !== 'object' ||
+      value.isNull ||
+      value.isProxy
+    )
+      return false;
+    const record = invoke(fn, value);
+    return record.typeof === 'boolean' ? false : record;
+  };
+  const inputReducers = {
+    ...reducers,
+    StateRefV1: stateReducer(reduce),
+    StateSrcV1: stateReducer(reduceSource),
+  };
+
   // --- public API ---
 
   return {
+    inlineState,
     reducerKeys: Object.keys(reducers),
     reviverKeys: Object.keys(revivers),
     installProcessEnv(env: Record<string, string | undefined>): void {
@@ -2537,7 +2574,7 @@ export function createQuickJSSerde(
       define(processHandle, 'env', envHandle);
       vm.setProp(vm.global, 'process', processHandle);
     },
-    serialize(value: JSValueHandle): Uint8Array {
+    serialize(value: JSValueHandle, stepInput = false): Uint8Array {
       // Handle scope: reducers and the hybrid operations mint one handle
       // per visited value node (descriptor reads, dup()s, intrinsic call
       // results) and nothing disposes them individually. Without the
@@ -2558,11 +2595,19 @@ export function createQuickJSSerde(
       // dedup/cycle detection. Identity only needs stability within one
       // stringify pass.
       try {
-        const payload = vm.withScope(() =>
-          encoder.encode(
-            stringify(value, reducers, { operations: stringifyOperations })
-          )
-        );
+        const payload = vm.withScope(() => {
+          const tracked = stepInput && !state.isUndefined;
+          if (tracked) {
+            invoke(begin);
+            if (!guestHasOwn(value, 'stateRefs'))
+              define(value, 'stateRefs', vm.newNumber(1));
+          }
+          return encoder.encode(
+            stringify(value, tracked ? inputReducers : reducers, {
+              operations: stringifyOperations,
+            })
+          );
+        });
         const prefix = encoder.encode(SerializationFormat.DEVALUE_V1);
         const result = new Uint8Array(prefix.length + payload.length);
         result.set(prefix, 0);
@@ -2572,7 +2617,7 @@ export function createQuickJSSerde(
         identities.clear();
       }
     },
-    deserialize(data: Uint8Array): JSValueHandle {
+    deserialize(data: Uint8Array, sourceId?: string): JSValueHandle {
       if (data.length < FORMAT_PREFIX_LENGTH) {
         throw new Error('Data too short to contain format prefix');
       }
@@ -2581,18 +2626,52 @@ export function createQuickJSSerde(
         throw new Error(`Unsupported serialization format: ${prefix}`);
       }
       const payload = decoder.decode(data.subarray(FORMAT_PREFIX_LENGTH));
+      // Devalue flattens strings into their own slots. Do not walk large
+      // guest graphs of small values that can't supply a source reference.
+      if (sourceId) {
+        const flat: unknown =
+          payload.length >= SOURCE_STRING_MIN && JSON.parse(payload);
+        if (
+          !Array.isArray(flat) ||
+          !flat.some(
+            (v) => typeof v === 'string' && v.length >= SOURCE_STRING_MIN
+          )
+        )
+          sourceId = undefined;
+      }
+      if (sourceId || payload.includes('"StateRefV1"'))
+        inlineState.ingest(data, sourceId);
       // Handle scope, mirroring serialize(): revivers mint intermediate
       // handles (children already attached to their parents, intrinsic
       // call results) that are safe to free once the graph is built:
       // guest values are refcounted, so parents keep their children
       // alive. Only the root escapes to the caller.
-      return vm.withScope((scope) =>
-        scope.escape(
-          parse(payload, revivers, {
-            operations: parseOperations,
-          }) as JSValueHandle
-        )
-      );
+      return vm.withScope((scope) => {
+        let readFull: JSValueHandle | undefined;
+        const readers =
+          state.isUndefined || !payload.includes('"StateRefV1"')
+            ? revivers
+            : {
+                ...revivers,
+                StateRefV1: (record: JSValueHandle) => {
+                  const full = own(record, 'kind')?.toString() === 'full';
+                  if (!full) return invoke(revive, record);
+                  // Snapshots made before the per-payload reader.
+                  if (fullReader.isUndefined)
+                    return invoke(revive, record, vm.newString(payload));
+                  readFull ??= invoke(fullReader, vm.newString(payload));
+                  return invoke(readFull, record);
+                },
+                StateSrcV1: (record: JSValueHandle) =>
+                  invoke(sourceRef, record),
+              };
+        const value = parse(payload, readers, {
+          operations: parseOperations,
+        }) as JSValueHandle;
+        if (sourceId && !state.isUndefined)
+          invoke(source, vm.newString(sourceId), value);
+        return scope.escape(value);
+      });
     },
     dispose() {
       for (const handle of disposables.reverse()) handle.dispose();

@@ -63,6 +63,7 @@ import {
   encrypt as encryptSerializedData,
   type RunPayloadKeys,
 } from '../../serialization/encryption.js';
+import { recoverStateContext } from '../../serialization/state-recovery.js';
 import {
   dehydrateRunError,
   hydrateRunError,
@@ -227,6 +228,7 @@ import {
   type ParkedQuickJSSnapshot,
   setParkedQuickJSSnapshot,
   takeLiveVM,
+  takeParkedInlineState,
 } from './quickjs-parked-cache.js';
 import {
   getOrchestratorReadTimeoutMs,
@@ -2087,6 +2089,14 @@ async function runQuickJSDelivery(
         existingSnapshot: existingSnapshot && {
           metadata: existingSnapshot.metadata,
           data: existingSnapshot.data as Uint8Array,
+          inlineState:
+            preloadedSnapshot?.source === 'parked'
+              ? takeParkedInlineState(
+                  world,
+                  runId,
+                  existingSnapshot.data as Uint8Array
+                )
+              : undefined,
         },
         worldCapabilities: world.capabilities,
         encryptionKey,
@@ -3805,6 +3815,15 @@ async function runQuickJSDelivery(
             ? { lastStartedAt: resume.lastStartedAt }
             : {}),
           input,
+          stateContext:
+            !resume && step.input
+              ? await session.inlineState?.forInput(step.input, async () => {
+                  // A referenced speculative outcome must be durable before
+                  // recovery reads the log for this session's first host copy.
+                  await writer.idle();
+                  return recoverStateContext(runId, encryptionKey, step.input);
+                })
+              : undefined,
           ...(ahead ? { started: ahead.started } : {}),
           ...(latencyTracking ? { latencyTracking } : {}),
           ...(stepResumeTracking ? { resumeTracking: stepResumeTracking } : {}),
@@ -5768,6 +5787,7 @@ async function runQuickJSDelivery(
   // cursor lags the heap on a speculative-decisions run, prove the cursor off
   // the response path via `positionCoveringHeap` before parking.
   let parkedSynchronously = false;
+  const parkedInlineState = session.inlineState;
   // A heap this delivery also hands to persistent storage starts the count
   // over; otherwise the next restore from RAM keeps counting from here.
   const parkedEventsSincePersisted =
@@ -5792,6 +5812,7 @@ async function runQuickJSDelivery(
         new Date()
       );
       setParkedQuickJSSnapshot(world, runId, {
+        inlineState: parkedInlineState,
         data: capturedSnapshot.data,
         metadata,
         cachedAtMs: Date.now(),
@@ -5840,6 +5861,7 @@ async function runQuickJSDelivery(
         );
         if (alsoPark) {
           setParkedQuickJSSnapshot(world, runId, {
+            inlineState: parkedInlineState,
             data: snapshot.data,
             metadata,
             cachedAtMs: Date.now(),
@@ -5936,6 +5958,7 @@ async function runQuickJSDelivery(
           createdAt
         );
         setParkedQuickJSSnapshot(world, runId, {
+          inlineState: parkedInlineState,
           data: snapshot.data,
           metadata,
           cachedAtMs: Date.now(),
