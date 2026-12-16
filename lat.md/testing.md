@@ -78,6 +78,14 @@ VERCEL_OIDC_TOKEN="$(grep VERCEL_OIDC_TOKEN workbench/nextjs-turbopack/.env.loca
 pnpm run test:e2e
 ```
 
+## Deferred cancellation jobs
+
+[[packages/core/src/runtime/cancellation-job.test.ts]] exercises the Vercel adapter against mocked HTTP responses, including split UTF-8, partial records, early EOF, replay, terminal cursors and aborts. No cancellation service is required.
+
+[[packages/world/src/cancellation-jobs.test.ts]] covers strict selection and size bounds. [[packages/cli/src/commands/cancel.test.ts]] checks confirmation, rejection of incompatible filters before backend setup, progress output and reattachment without resubmission.
+
+[[packages/web/app/server/workflow-server-actions.server.test.ts]] exercises RPC permissions, target binding and the read-only progress route with a fake Vercel World. [[packages/web/app/components/cancellation-job.test.tsx]] checks explicit confirmation, retry identity, progress state and disconnect behavior.
+
 ## Stray inline step start
 
 [[packages/core/src/runtime/spec9/stray-inline-start.runtime.test.ts]] copies a real post-hook step start into an unresumed run. Both engines must report the stray event on all four replay attempts and fail the run in one delivery. Healthy controls exercise coalescing and live feeds.

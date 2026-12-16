@@ -20,6 +20,7 @@ import {
 } from '@workflow/core/runtime/resume-hook';
 
 import { WorkflowRunNotFoundError, WorkflowWorldError } from '@workflow/errors';
+import { isVercelWorldTarget } from '@workflow/utils';
 import { findWorkflowDataDir } from '@workflow/utils/check-data-dir';
 import type {
   BulkCancelWorkflowRunsResult,
@@ -32,6 +33,7 @@ import type {
   World,
 } from '@workflow/world';
 import {
+  CancellationJobRequestSchema,
   USAGE_READ_FAILED,
   USAGE_READ_FAILED_MESSAGE,
   USAGE_UNAVAILABLE,
@@ -340,6 +342,33 @@ function collectAllowedEnv(allowedKeys: string[]): {
 }
 
 /**
+ * Only advertise a destructive name-wide action for a known Vercel target.
+ * Proxy requests use the server's team/project/environment. Direct requests
+ * authenticate as the deployment: its target (including a custom environment)
+ * is authoritative, not WORKFLOW_VERCEL_ENV or a guessed production default.
+ * An injected World can point somewhere else entirely.
+ */
+function cancellationTarget() {
+  if (hasProvidedWorld() || !isVercelWorldTarget(getEffectiveBackendId())) {
+    return;
+  }
+  const { WORKFLOW_VERCEL_TEAM: team, WORKFLOW_VERCEL_PROJECT: project } =
+    process.env;
+  if (team && project) {
+    const environment = process.env.WORKFLOW_VERCEL_ENV || 'production';
+    return { environment, label: `${environment} (${team}/${project})` };
+  }
+  if (
+    process.env.WORKFLOW_VERCEL_AUTH_TOKEN ||
+    !process.env.VERCEL_DEPLOYMENT_ID
+  ) {
+    return;
+  }
+  const environment = process.env.VERCEL_TARGET_ENV || process.env.VERCEL_ENV;
+  if (environment) return { environment, label: environment };
+}
+
+/**
  * Get public configuration info that is safe to send to the client.
  *
  * This is the ONLY server action that intentionally exposes env-derived data,
@@ -363,6 +392,11 @@ export async function getPublicServerConfig(): Promise<PublicServerConfig> {
     collectAllowedEnv(allowedKeys);
 
   const displayInfo: Record<string, string> = { ...derivedDisplayInfo };
+  const target = cancellationTarget();
+  if (target) {
+    publicEnv.WORKFLOW_VERCEL_ENV = target.environment;
+    displayInfo['vercel.cancellationTarget'] = target.label;
+  }
   if (backendId === 'local' || backendId === '@workflow/world-local') {
     Object.assign(displayInfo, await getLocalDisplayInfo());
   }
@@ -1166,6 +1200,66 @@ export async function bulkCancelRuns(
       { runIdCount: runIds.length }
     );
   }
+}
+
+/**
+ * The target is an assertion about the confirmation shown, never a routing
+ * instruction. Do not accept worldEnv or drop a narrower selection here.
+ */
+export async function startCancellationJob(
+  params: Record<string, unknown>
+): Promise<ServerActionResult<string>> {
+  const { target, ...request } = params;
+  const scope = cancellationTarget();
+  if (!scope || target !== scope.label) {
+    return {
+      success: false,
+      error: {
+        layer: 'server',
+        message:
+          'Cancellation target unavailable or changed. Reload and check the environment.',
+      },
+    };
+  }
+  const parsed = CancellationJobRequestSchema.safeParse(request);
+  if (
+    !parsed.success ||
+    !('workflowName' in parsed.data) ||
+    'limit' in parsed.data ||
+    'cancelReason' in parsed.data
+  ) {
+    return {
+      success: false,
+      error: {
+        layer: 'server',
+        message: 'Provide only an exact workflow name and a submission key.',
+      },
+    };
+  }
+  try {
+    const job = await workflowRunHelpers.startCancellationJob(
+      await getWorldFromEnv({}),
+      {
+        ...parsed.data,
+        cancelReason: 'Cancelled via Workflow Web UI',
+      }
+    );
+    return createResponse(job.jobId);
+  } catch (error) {
+    return createServerActionError<string>(
+      error,
+      'world.cancellationJobs.start'
+    );
+  }
+}
+
+/** The read-only progress route uses the same server-side target as submission. */
+export async function getCancellationJob(jobId: string) {
+  if (!cancellationTarget()) return;
+  return workflowRunHelpers.getCancellationJob(
+    await getWorldFromEnv({}),
+    jobId
+  );
 }
 
 /**

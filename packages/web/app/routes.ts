@@ -9,5 +9,9 @@ export default [
     route('usage', './routes/run-usage.tsx'),
   ]),
   route('api/rpc', './routes/api.rpc.tsx'),
+  route(
+    'api/cancellation-jobs/:jobId/stream',
+    './routes/api.cancellation-jobs.$jobId.stream.tsx'
+  ),
   route('api/stream/:streamId', './routes/api.stream.$streamId.tsx'),
 ] satisfies RouteConfig;

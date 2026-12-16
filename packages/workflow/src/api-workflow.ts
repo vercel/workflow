@@ -1,8 +1,12 @@
 export type {
+  CancellationJob,
+  CancellationJobSnapshot,
+  CancellationJobStreamOptions,
   CancelRunOptions,
   DeleteRunDataResult,
   DeleteRunsDataResult,
   Event,
+  StartCancellationJobRequest,
   StartOptions,
   StopSleepOptions,
   StopSleepResult,
@@ -21,6 +25,8 @@ const workflowStub = (item: string) => {
 };
 
 export const getRun = () => workflowStub('getRun');
+export const startCancellationJob = () => workflowStub('startCancellationJob');
+export const getCancellationJob = () => workflowStub('getCancellationJob');
 export const deleteRuns = () => workflowStub('deleteRuns');
 export const getHookByToken = () => workflowStub('getHookByToken');
 export const resumeHook = () => workflowStub('resumeHook');

@@ -83,20 +83,21 @@ The `Run` keeps this behavior when it travels within the parent: a step of the p
 ### Cancellations that bypass the SDK
 
 <Callout type="warn">
-A parent is notified **immediately** only when the child's own runtime records its outcome, or when the child is canceled through the SDK. A cancellation written to the World without going through the SDK is not delivered to the parent, which keeps waiting until its next safety-net check.
+A parent is notified **immediately** only when the child's own runtime records its outcome, or when the child is canceled synchronously through the SDK. A cancellation written to the World without going through the SDK is not delivered to the parent, which keeps waiting until its next safety-net check.
 </Callout>
 
 | How the child finished | Parent resumes |
 | --- | --- |
 | The child completed or failed | Immediately |
 | Canceled with `run.cancel()`, `cancelRun()`, or `cancelRuns()` | Immediately |
-| Canceled with `workflow cancel` or from `workflow web` | Immediately (both call `cancelRun()`) |
+| Canceled with synchronous `workflow cancel` or from `workflow web` | Immediately |
+| Canceled by a [deferred cancellation job](/docs/foundations/cancellation#deferred-cancellation-jobs) | May wait until the next safety-net check |
 | Canceled by any other tool that writes the cancellation to the World or its backend directly, without the SDK | At the next safety-net check |
 | The child's invocation crashed after recording its outcome but before resuming the parent | At the next safety-net check |
 
 The safety net: while a parent waits on children, it keeps one sleep open and, when it fires, reads every child it is still waiting on. The first check runs 5 minutes after the parent starts waiting, then the interval doubles up to every 6 hours. A missed notification therefore delays the parent but never strands it. Each check costs the parent one sleep and one step, so a child that runs for a day adds about a dozen of each.
 
-If a parent must react to a cancellation faster than that, cancel children through the SDK.
+If a parent must react to a cancellation faster than that, cancel children synchronously through the SDK.
 
 ### When `returnValue` polls instead
 
@@ -248,7 +249,7 @@ export async function reviewDocument(documentId: string) {
 - **Use chunked spawning for large batches**: Starting 500 children at once can create a large burst of work. Break the work into chunks of 10–50.
 - **Watch the parent's log too**: The parent records events for spawning and collecting every child (the spawn step, the child's notification on the parent's completion hook, and the step that reads its result). On the default runtime, count those events against the parent's [event limit](/worlds/vercel#per-run-limits) and consider another layer of intermediate runs if needed. QuickJS with snapshotting reduces replay overhead and exempts eligible parent runs from the default event cap, but does not reduce their event count or remove payload and storage limits.
 - **Account for each child's retry semantics**: Steps inside child workflows retry independently. The parent only sees the child's final result or error.
-- **Cancel children through the SDK**: [`run.cancel()`](/docs/api-reference/workflow-api/get-run), `cancelRun()`, `cancelRuns()`, `workflow cancel`, and `workflow web` resume a waiting parent immediately. Any other cancellation reaches the parent only at its next safety-net check; see [Cancellations that bypass the SDK](#cancellations-that-bypass-the-sdk).
+- **Cancel children through the SDK**: [`run.cancel()`](/docs/api-reference/workflow-api/get-run), `cancelRun()`, `cancelRuns()`, synchronous `workflow cancel`, and `workflow web` resume a waiting parent immediately. Any other cancellation reaches the parent only at its next safety-net check; see [Cancellations that bypass the SDK](#cancellations-that-bypass-the-sdk).
 - **Use `deploymentId: "latest"` when children should run on the most recent deployment**: See [Versioning](/docs/foundations/versioning) for the full model and the [`start()` API reference](/docs/api-reference/workflow-api/start#using-deploymentid-latest) for compatibility considerations.
 
 ## Key APIs

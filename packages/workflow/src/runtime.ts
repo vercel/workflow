@@ -3,12 +3,18 @@
 import '@workflow/core/runtime/world-init';
 
 export {
+  type CancellationJob,
+  type CancellationJobSnapshot,
+  type CancellationJobStreamOptions,
   createWorld,
+  getCancellationJob,
   getWorld,
   getWorldHandlers,
   type HealthCheckOptions,
   type HealthCheckResult,
   healthCheck,
+  type StartCancellationJobRequest,
   setWorld,
+  startCancellationJob,
   workflowEntrypoint,
 } from '@workflow/core/runtime';

@@ -22,7 +22,13 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
 import { Alert, AlertDescription, AlertTitle } from '~/components/ui/alert';
@@ -68,6 +74,7 @@ import {
   useWorkflowRunsInfinite,
 } from '~/lib/workflow-api-client';
 import { useServerConfig } from '~/lib/world-config-context';
+import { CancellationJobControl } from './cancellation-job';
 import { CopyableText } from './display-utils/copyable-text';
 import { RelativeTime } from './display-utils/relative-time';
 import { SelectionBar } from './display-utils/selection-bar';
@@ -280,6 +287,7 @@ function usePeriodFilter() {
 
 // Filter controls component
 interface FilterControlsProps {
+  children?: ReactNode;
   workflowNameFilter: string | 'all';
   status: WorkflowRunStatus | 'all' | undefined;
   seenWorkflowNames: Set<string>;
@@ -300,6 +308,7 @@ interface FilterControlsProps {
 }
 
 function FilterControls({
+  children,
   workflowNameFilter,
   status,
   seenWorkflowNames,
@@ -317,7 +326,7 @@ function FilterControls({
   lastRefreshTime,
 }: FilterControlsProps) {
   return (
-    <div className="flex items-center justify-between">
+    <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex items-end gap-2">
         <p className="text-sm text-muted-foreground">Last refreshed</p>
         {lastRefreshTime && (
@@ -328,7 +337,7 @@ function FilterControls({
           />
         )}
       </div>
-      <div className="flex items-center gap-4">
+      <div className="flex flex-wrap items-center gap-4">
         {showPeriodPicker && (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -455,6 +464,7 @@ function FilterControls({
           </TooltipTrigger>
           <TooltipContent>Note that this resets pages</TooltipContent>
         </Tooltip>
+        {children}
       </div>
     </div>
   );
@@ -792,7 +802,14 @@ export function RunsTable({ onRunClick }: RunsTableProps) {
         onSortToggle={toggleSortOrder}
         onRefresh={onReload}
         lastRefreshTime={lastRefreshTime}
-      />
+      >
+        {isVercelBackend && (
+          <CancellationJobControl
+            hasSelection={selection.selectionCount > 0}
+            onFinished={onRefresh}
+          />
+        )}
+      </FilterControls>
 
       <Card className="overflow-hidden mt-4 bg-background">
         <CardContent

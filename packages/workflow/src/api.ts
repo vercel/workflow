@@ -16,6 +16,14 @@ export type {
   StopSleepResult,
   WorkflowRun,
 } from '@workflow/core/runtime';
+export {
+  type CancellationJob,
+  type CancellationJobSnapshot,
+  type CancellationJobStreamOptions,
+  getCancellationJob,
+  type StartCancellationJobRequest,
+  startCancellationJob,
+} from '@workflow/core/runtime/cancellation-job';
 export { deleteRuns } from '@workflow/core/runtime/delete-runs';
 export {
   type RunCompletedHookParams,

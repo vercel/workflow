@@ -6,6 +6,13 @@ This package defines the `World` interface that abstracts workflow storage, queu
 
 Used internally by `@workflow/core` and world implementations. Should not be used directly in application code.
 
+## Deferred cancellation
+
+Implement `World.cancellationJobs` only when the backend can submit an
+idempotent job, read its status, and stream cumulative progress after a sequence
+number. The SDK reconnects after a dropped session. Omitting the namespace
+rejects deferred operations without falling back to `runs.cancelMany`.
+
 ## Resolved hook delivery
 
 An adapter may declare `WorldCapabilities.resolvedHookResume` when it enforces

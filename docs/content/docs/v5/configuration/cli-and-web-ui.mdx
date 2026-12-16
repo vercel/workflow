@@ -237,14 +237,35 @@ per flag.
 ### `--limit` (cancel)
 
 - Command: `workflow cancel`
-- Default: `50`
-- Maximum runs to cancel in one batch (1–100), the largest page the run listing serves. Only one batch is canceled per invocation; run the command again to cancel the next batch.
+- Default: `50` for synchronous cancellation, `100000` with `--deferred`.
+- Synchronous cancellation processes one batch of 1–100 runs. Run the command again to cancel the next batch.
+- With `--deferred`, set a limit of 1–100,000 runs. The job reports `truncated: true` if more runs matched.
 
 ### `--confirm` / `-y`
 
 - Command: `workflow cancel`, `workflow delete`
 - Default: disabled
 - Skips the interactive confirmation prompt.
+
+### Start or watch a deferred cancellation job
+
+Use `--deferred` with the exact `workflowName` from `workflow inspect runs --json`. The backend selects pending and running runs created in the target environment during the 30 days up to submission. You can't combine this mode with a run ID, `--status`, or `--attribute`.
+
+```bash
+workflow cancel --backend vercel --deferred -n 'workflow//./orders//submit' --limit 50000
+```
+
+After you confirm, the command prints the job ID and returns. Use `-y` to submit without a terminal. To retry the same submission across invocations, supply the same UUID with `--idempotency-key` each time.
+
+Use `--job` in the same project and environment to check progress without submitting another job:
+
+```bash
+workflow cancel --backend vercel --job <job-id> --watch
+```
+
+Add `--watch` to either command to follow live progress. Ctrl+C stops watching but leaves the job running. `--json` prints one cumulative snapshot per line. The command exits with code `1` if the job or any individual cancellation failed. Backends without [deferred cancellation jobs](/docs/foundations/cancellation#deferred-cancellation-jobs) reject the request instead of switching to synchronous cancellation.
+
+For the standalone Web UI on Vercel, run `workflow web --backend vercel --localUi`. On the **Runs** tab, clear any checked rows, choose **Cancel by name**, and confirm the exact workflow name and environment. This job uses the 30-day scope, regardless of table filters. Save the progress panel’s URL to reconnect later. To cancel only checked rows, use the selection bar instead.
 
 ## Delete
 

@@ -34,6 +34,7 @@ import {
   reenqueueRun,
   resumeHook,
   runHealthCheck,
+  startCancellationJob,
   wakeUpRun,
 } from '~/server/workflow-server-actions.server';
 import type { Route } from './+types/api.rpc';
@@ -62,6 +63,7 @@ const handlers = {
   fetchHook: (p: any) => fetchHook(p.worldEnv ?? {}, p.hookId, p.resolveData),
   cancelRun: (p: any) => cancelRun(p.worldEnv ?? {}, p.runId),
   bulkCancelRuns: (p: any) => bulkCancelRuns(p.worldEnv ?? {}, p.runIds ?? []),
+  startCancellationJob: (p: Record<string, unknown>) => startCancellationJob(p),
   recreateRun: (p: any) =>
     recreateRun(p.worldEnv ?? {}, p.runId, p.deploymentId),
   reenqueueRun: (p: any) => reenqueueRun(p.worldEnv ?? {}, p.runId),

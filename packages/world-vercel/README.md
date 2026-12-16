@@ -19,6 +19,12 @@ Integrates with Vercel's infrastructure for storage, queuing, and authentication
 
 Used by default for deployments on Vercel. Authentication and API endpoints are configured automatically in Vercel deployments.
 
+## Deferred cancellation
+
+`world.cancellationJobs` submits to `/v4/runs/cancel/jobs` and reads status and
+NDJSON progress under the returned job ID. The backend runs the job. Readers
+can reconnect after the last complete snapshot without resubmitting it.
+
 ## Concurrent hook registrations
 
 Concurrent independent hook registrations use the existing single-event

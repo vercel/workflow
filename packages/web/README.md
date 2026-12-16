@@ -14,6 +14,12 @@ There are three approaches:
 
 All options require the environment to be configured with the right environment variables for the World you're using. Anyone the UI lets in can read every run, and, unless it is read-only, cancel, recreate, re-enqueue and wake runs and resume hooks. Every user shares the backend credentials the server is configured with.
 
+### Cancel runs by name on Vercel
+
+On the Runs tab, clear any row selection and choose **Cancel by name**. Paste the exact workflow name from the Workflow column and confirm the environment. This submits a server-side job for up to 100,000 pending and running runs created in the last 30 days, regardless of table filters. To cancel only selected runs, use the selection bar instead.
+
+The progress panel shows the job ID and outcome counts. Save its page URL to resume tracking. Closing the panel stops reading progress, not the job. The action requires write access and a known Vercel target. Local and injected Worlds retain synchronous cancellation.
+
 ### Who can reach it
 
 By default the UI serves **loopback clients only**: the client's socket address must be loopback (when the server knows it), and the `Host` header must name `localhost`, a `*.localhost` name, `127.0.0.1` or `[::1]`. `kubectl port-forward` and a browser on the same machine work; a request from any other machine gets a `403`. A port published from a container (`docker run -p`) arrives from the container network's gateway, not loopback, and gets a `403` as well. To serve other clients, set `WORKFLOW_WEB_AUTH`:
@@ -70,7 +76,7 @@ const handler = await createWorkflowWebHandler({
 
 By default the handler builds its own World from `WORKFLOW_TARGET_WORLD` and that World's variables. Pass `world` (an instance, or a function returning one) to use your application's World instead, for example one whose Postgres pool authenticates with rotating credentials. A process has one: every dashboard in it shares it.
 
-The UI's browser code calls `<basename>/api/rpc` and `<basename>/api/stream/:id` on the origin it was loaded from, so a proxy in front of it must forward every path under the basename, and attach its token to each request.
+The UI's browser code calls `<basename>/api/rpc`, `<basename>/api/stream/:id` and `<basename>/api/cancellation-jobs/:jobId/stream` on the origin it was loaded from. A proxy must forward every path under the basename, attach its token to each request and stream server-sent events without buffering.
 
 ### Authentication settings
 
@@ -110,7 +116,7 @@ Without any allowlist, every token or account the issuer signs for the audience 
 
 In `oidc` mode the UI serves `<basename>/_auth/login`, `<basename>/_auth/callback` and `<basename>/_auth/logout`. A page load without a session redirects to the login and comes back to the same page; an API call gets a `401`. Changing the allowlists or the session secrets signs everyone out.
 
-Read-only access refuses changes on the server with a `403`; the buttons stay visible and show the error when used.
+Read-only access refuses changes on the server with a `403`, including actions whose buttons remain visible.
 
 See [Self-hosting the web UI](https://workflow-sdk.dev/worlds/self-hosted-web-ui) for every setting, a reverse-proxy example, and the Postgres World's Kubernetes setup.
 

@@ -13,6 +13,8 @@ import type { Hook } from '@workflow/world';
  * - The only env-derived data we expose is from a strict per-world allowlist.
  */
 export interface PublicServerConfig {
+  /** Display hint only. RPC permissions are enforced for each request. */
+  readOnly?: boolean;
   /** Human-readable backend name for display (e.g., "PostgreSQL", "Local", "Vercel") */
   backendDisplayName: string;
   /** The raw backend identifier (e.g., "@workflow/world-postgres", "local", "vercel") */
