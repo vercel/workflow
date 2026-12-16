@@ -96,6 +96,8 @@ export function spanDetailMatchesSelection(
       return hasField(detail, 'waitId') && detail.waitId === resourceId;
     case 'rate':
       return hasField(detail, 'rateId') && detail.rateId === resourceId;
+    case 'lock':
+      return hasField(detail, 'lockId') && detail.lockId === resourceId;
     case 'run':
       return (
         hasField(detail, 'runId') &&
@@ -103,6 +105,7 @@ export function spanDetailMatchesSelection(
         !('hookId' in detail) &&
         !('waitId' in detail) &&
         !('rateId' in detail) &&
+        !('lockId' in detail) &&
         detail.runId === resourceId
       );
     default:

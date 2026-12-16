@@ -15,6 +15,8 @@ import type {
   EventBatchResult,
   EventLogSnapshot,
   EventResult,
+  LockHandoff,
+  LockTickRef,
   World,
 } from '@workflow/world';
 import { eventIdToSlot, IN_BAND_SEQ_AT_RUN_CREATION } from '@workflow/world';
@@ -79,9 +81,10 @@ const REFUSAL_ERROR_NAMES = new Set([
 /**
  * A refusal that answers the write rather than reporting trouble with the
  * World: a 409 conflict (an entity or hook already in another state) or a 425
- * (a rate call's slot is later). It makes no drain due: rate-limited runs
- * meet a 425 routinely, and a drain would turn optimistic starts off and can
- * cost a cold replay for no World pressure.
+ * (a rate call's slot is later, or a lock call still waits for its slot). It
+ * makes no drain due: rate-limited and lock-waiting runs meet a 425
+ * routinely, and a drain would turn optimistic starts off and can cost a cold
+ * replay for no World pressure.
  */
 function isWorldAnswer(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
@@ -319,6 +322,21 @@ export class InBandWriter {
    * background step's message, a wait's timer) until it sends it.
    */
   onAccepted: ((event: Event) => void) | undefined;
+
+  /**
+   * Called with the waiting lock calls a write handed slots to
+   * (`EventResult.lockHandoffs`, or a refused claim's `TooEarlyError`): any
+   * in-band write can hand one on, a release, another call's claim or a
+   * terminal write the World reclaims on. The delivery wakes their runs.
+   */
+  onLockHandoffs: ((handoffs: LockHandoff[]) => void) | undefined;
+
+  /**
+   * Called with the lock tick a World that runs them named in a waiting
+   * lock call's answer (`EventResult.lockTick` on a committed `lock_created`,
+   * or a refused claim's `TooEarlyError.lockTick`). The delivery arms it.
+   */
+  onLockTick: ((tick: LockTickRef, correlationId: string) => void) | undefined;
 
   private readonly commitListeners = new Set<() => void>();
 
@@ -932,9 +950,23 @@ export class InBandWriter {
           : written;
       } catch (error) {
         this.answerSend();
+        // A claim the World refused because its call still waits may still
+        // have handed a slot to another call in its housekeeping.
+        if (TooEarlyError.is(error) && error.lockHandoffs !== undefined) {
+          this.onLockHandoffs?.(error.lockHandoffs);
+        }
+        if (TooEarlyError.is(error) && error.lockTick !== undefined) {
+          this.onLockTick?.(error.lockTick, correlationIdOf(data));
+        }
         throw this.stop(error, required);
       }
       this.accepted(result.event);
+      if (result.lockHandoffs !== undefined && result.lockHandoffs.length > 0) {
+        this.onLockHandoffs?.(result.lockHandoffs);
+      }
+      if (result.lockTick !== undefined) {
+        this.onLockTick?.(result.lockTick, correlationIdOf(data));
+      }
       if (verify) {
         try {
           verify(result);
@@ -1686,4 +1718,10 @@ function refusalOf(
   if (item.status === 409) return new EntityConflictError(message);
   if (item.status === 425) return new TooEarlyError(message, { retryAfter: 1 });
   return new WorkflowWorldError(message, { status: item.status });
+}
+
+/** A write's correlation id, for log lines; `''` for one without. */
+function correlationIdOf(data: CreateEventRequest): string {
+  const { correlationId } = data as { correlationId?: unknown };
+  return typeof correlationId === 'string' ? correlationId : '';
 }

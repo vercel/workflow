@@ -36,6 +36,12 @@ export async function POST(request: Request) {
 
 The run is tied to the deployment that handled this request. If you deploy a new version while the workflow is [sleeping](/docs/api-reference/workflow/sleep), [waiting on a hook](/docs/foundations/hooks), [retrying a step](/docs/foundations/errors-and-retries), or processing later queue messages, that existing run still resumes on the original deployment.
 
+<Callout type="info">
+  On the [Postgres World](/worlds/postgres), runs are pinned this way only when
+  [`WORKFLOW_POSTGRES_DEPLOYMENT_ID`](/worlds/postgres-configuration#workflow_postgres_deployment_id)
+  is set. Without it, a deploy continues existing runs on the new code.
+</Callout>
+
 ```typescript title="workflows/fulfill-order.ts" lineNumbers
 import { sleep } from "workflow";
 

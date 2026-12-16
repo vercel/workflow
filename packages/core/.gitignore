@@ -1,6 +1,6 @@
 # Auto-generated version file
 src/version.ts
 
-# Auto-generated quickjs-wasi binary assets (base64-encoded WASM + .so files)
+# Generated QuickJS asset digests and guest state helpers
 src/runtime/quickjs-assets.generated.ts
-
+src/runtime/quickjs-state.generated.ts

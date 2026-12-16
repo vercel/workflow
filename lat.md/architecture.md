@@ -20,6 +20,10 @@ These packages provide the runtime, integrations, backends and example applicati
 - **workbench/example**: Basic workflow examples using the CLI (aka "standalone mode")
 - **workbench/nextjs-turbopack**: Workflow examples using the Next.js integration
 
+## Wait timer delivery
+
+Both spec 9 engines use [[packages/core/src/runtime/spec9/wait-timer.ts#createWaitTimerSender]] to claim, key and queue timers. Failed sends release their claim. Untimed locks rely on World wakes and timed locks use their grid key even during near-due sweeps.
+
 ## Workflow execution model
 
 Workflows consist of two types of functions:
@@ -29,9 +33,19 @@ Workflows consist of two types of functions:
 
 The framework uses compiler transformations to split workflow files into separate bundles for client, workflow, and step execution contexts.
 
-New runs default to spec 10 (a single orchestrator per run behind the World's in-band fence, plus `experimental_rateLimit()`) on Worlds that declare both the fence and rate limits (Vercel, Local, Postgres), to spec 9 on Worlds that declare only the fence, and to spec 8 on Worlds without it; `WORKFLOW_SPEC_VERSION=8` opts out. Spec 10 is capability-only on top of spec 9, so it runs on the spec 9 runtime. The spec 9 runtime lives in [[packages/core/src/runtime/spec9/|`packages/core/src/runtime/spec9/`]], and the spec 8 one in [[packages/core/src/runtime/spec8/|`packages/core/src/runtime/spec8/`]].
+New runs default to spec 11 (a single orchestrator per run behind the World's in-band fence, plus `experimental_rateLimit()` and `experimental_lock()`) on Worlds that declare the fence, rate limits and locks (Vercel, Local, Postgres), to spec 10 on Worlds that declare the fence and rate limits only, to spec 9 on Worlds that declare only the fence, and to spec 8 on Worlds without it; `WORKFLOW_SPEC_VERSION=8` opts out. Specs 10 and 11 are capability-only on top of spec 9, so they run on the spec 9 runtime. [[packages/world/src/spec-version.ts#mintedSpecVersion]] decides the version.
+
+Concurrency locks ([[packages/core/src/lock.ts#experimental_lock]]) admit at most `concurrency` calls per key across every run of the project, queue the rest first come first served, and hand freed slots on. The World keeps each key's holders and queue and decides every lock event; [[packages/world/src/locks.ts|`packages/world/src/locks.ts`]] holds the decisions the Local and Postgres Worlds share, and it releases a run's lock calls when the run ends. The SDK sets no maximum `concurrency`: a World with one refuses a call above it with a `lock_failed` of reason `concurrency_too_high`, and the runtime maps each `lock_failed` reason to its error ([[packages/core/src/workflow/lock.ts#lockFailedError]]): `waitlist_full` and `concurrency_too_high` to their own errors, and every other reason (the call never held a slot) to `LockFailedError`. `LockLostError` is never from a World event: the runtime throws it under the lease rule, which is the SDK's on every World. Once the lease of a slot the run still holds has passed on the workflow's deterministic clock, a step already running may finish, but a new step, sleep, hook, rate limit or lock call throws it at its call site without writing anything ([[packages/core/src/workflow/lock-lease.ts#lockLeaseLost]]), and a step's retry that would start after the lease is failed with it instead of run ([[packages/core/src/runtime/spec9/step-delivery.ts#lockLostAtRetry]]); releasing stays allowed. The World returns each slot it hands on, and the writing runtime wakes that run ([[packages/core/src/runtime/lock-wake.ts#publishLockHandoffWakes]]). On a World that declares `lockTicks` (world-vercel), a lock answer may also name a lock tick, which the run sends to its deployment's reserved lock tick queue inside the workflow topics before its delivery acknowledges, failing the delivery if the send fails ([[packages/core/src/runtime/lock-tick.ts#armLockTick]]); the flow route runs it ([[packages/core/src/runtime/lock-tick.ts#handleLockTick]]), waking the runs the World owes a slot and re-arming itself. Ticks and handoff wakes go to the queue namespace of the flow route that sends them, the one its `workflowEntrypoint()` options name at build time, so a process missing `WORKFLOW_QUEUE_NAMESPACE` at runtime still sends them to topics its trigger consumes. A waiting call the World answers without a `retryAt` then has no timer of its own. The spec 9 README's "Concurrency locks (spec 11)" section describes the runtime side. The spec 9 runtime lives in [[packages/core/src/runtime/spec9/|`packages/core/src/runtime/spec9/`]], and the spec 8 one in [[packages/core/src/runtime/spec8/|`packages/core/src/runtime/spec8/`]].
 
 Design notes live as markdown next to the code they describe, not in the docs site, which never links to source files: [[packages/core/src/runtime/spec9/README.md|`packages/core/src/runtime/spec9/README.md`]] (the spec 9 reference), `packages/core/src/runtime/spec8/*.md` (turbo mode, lazy inline step start, inline step message ownership, batched event writes), `packages/core/src/runtime/*.md` (eager processing, resilient start, durable and resilient hook resume) and [[packages/core/src/attributes-mvp.md|`packages/core/src/attributes-mvp.md`]]. Read the relevant note before changing that behaviour, and update it in the same change.
+
+## QuickJS replay divergence
+
+[[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] shares a single guest claim across adjacent records of one live step. A mismatched name, unresolved claim, or rescan goes through individual validation. Outcome delivery ends the group.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#checkReplayClaim]] validates event identity before pending operations are released. [[packages/core/src/runtime/quickjs-runtime.ts#endTerminalInertBatch]] checks unresolved claims after the VM drains a complete batch. Only the current batch can retain unmatched events.
+
+[[packages/core/src/runtime/spec9/delivery.ts#runDelivery]] retries a diverged replay in the same delivery from a full load, bypassing snapshots. [[packages/core/src/runtime/spec8/delivery.ts#runDelivery]] queues a recovery instead. Both bound retries and report the divergent event ids on exhaustion.
 
 ## Key workflow concepts
 
@@ -43,6 +57,26 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Built-in retry semantics for step functions with [[packages/errors/src/index.ts#FatalError|`FatalError`]]/[[packages/errors/src/index.ts#RetryableError|`RetryableError`]] controls
 - Standard JavaScript async patterns work: `Promise.all()`, `Promise.race()`, etc.
 
+## QuickJS delivery clock
+
+[[packages/core/src/runtime/start.ts]] stamps a delivery clock only when the run records QuickJS as its engine. [[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] defers buffered payload timestamps until claimed for those runs. Older histories and unstamped runs still advance on read.
+
+## QuickJS host contract
+
+[[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runWorkflowWithQuickJS]] requires its delivery host to provide the in-band writer, log or verified snapshot tail, message identity, resend policy and continuation. Direct engine fixtures construct the host in [[packages/core/src/test-support/quickjs-host.ts]].
+
+## QuickJS guest state
+
+[[packages/core/src/runtime/quickjs-runtime.ts#REPLAY_HELPERS_JS]] compiles state inspection, open-hook enumeration and pending operation projection once per VM. [[packages/core/src/runtime/quickjs-runtime.ts#openReplayHelpers]] replaces tables whose source hash is missing or differs on restore.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#dumpPendingOps]] reads projected metadata separately from raw values. Suspension and terminal drain share the serialized byte cache so a getter cannot change an already captured input.
+
+[[packages/core/scripts/build-quickjs-assets.js]] bundles [[packages/core/src/runtime/quickjs-state-guest.ts]] into the private serde root. The guest uses [[packages/core/src/serialization/state-refs.ts#StateContext]] so frozen identity, source strings and patches survive snapshots. Only step inputs opt into record writes; standalone outputs stay self-contained.
+
+[[packages/core/src/runtime/quickjs-inline-state.ts#QuickJSInlineState]] mirrors delivered records for both spec 8 and spec 9 inline steps. [[packages/core/src/runtime/spec9/quickjs-parked-cache.ts#takeParkedInlineState]] transfers the host mirror once with matching parked bytes. Storage restores and racing readers rebuild on first dependency.
+
+[[packages/core/src/runtime/quickjs-state-guest.ts#createGuestState]] shares one alias index across all whole records in a payload. [[packages/core/src/runtime/quickjs-serde.ts#createQuickJSSerde]] skips indexing sources without a long string. Older heaps without the state helper keep sending unmarked step inputs.
+
 ## File structure conventions
 
 **These are only relevant when writing code using the Workflow SDK**
@@ -51,6 +85,56 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Generated API routes appear in `app/.well-known/workflow/v1/` (Next.js integration)
 - Workflow files must contain `"use workflow"` or `"use step"` directives to be processed
 - Add `.swc` directory to `.gitignore` for SWC plugin cache artifacts
+
+## Workflow abort signal isolation
+
+Each Node workflow session has its own abort signal class and prototype, so a prototype patch cannot affect another session.
+
+[[packages/core/src/workflow/abort-controller.ts#createWorkflowAbortSignalClass]] creates the class used by the session's controllers, statics, and revived signals. The host associates it with the VM global through a weak map; reviving a signal does not trust the guest's mutable `AbortSignal` binding. QuickJS creates its signal class inside its VM bootstrap.
+
+## QuickJS engine files
+
+[[packages/builders/src/base-builder.ts#BaseBuilder#createFlowAssets]] ships the engine and four extensions independently of the optional snapshot. A run can choose QuickJS even on a deployment built with Node as the default.
+
+[[packages/core/scripts/build-quickjs-assets.js]] records version, extension descriptors and digests instead of binary data. [[packages/core/src/runtime/quickjs-assets.ts#readQuickJSAssets]] verifies the files from the route loader or the installed package. [[packages/core/src/runtime/quickjs-runtime.ts#getCompiledAssets]] shares compilation across concurrent runs, retries failed loads and skips reads on hosts with precompiled modules.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#loadEngineFiles]] retries an unreadable or mismatched route set against the installed package. Both orchestrators propagate [[packages/core/src/runtime/quickjs-asset-error.ts#QuickJSAssetError]] to the queue for bounded redelivery rather than treating a host startup failure as a workflow outcome. [[packages/core/src/runtime/quickjs-assets.test.ts]] verifies that the same message can complete after repair.
+
+## SvelteKit server assets
+
+[[packages/sveltekit/src/plugin.ts#loadBuilder]] selects inline base64 for QuickJS assets when the app uses adapter-node 5, which drops non-JavaScript server files. Adapter-node 6 and adapter-vercel use the chunk-relative file loader.
+
+## Astro server assets
+
+For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#LocalBuilder]] embeds QuickJS assets as base64 in the flow route and decodes them on demand to keep them out of the static manifest.
+
+## QuickJS run-ahead restart
+
+After a displaced write, [[packages/core/src/runtime/spec9/delivery.ts]] can reuse a parked prefix with a newly validated tail and fence. The restarted pass runs without speculation. Replay divergence still requires a full load.
+
+## QuickJS preload reuse
+
+The spec 8 QuickJS engine uses [[packages/core/src/runtime/quickjs-delivery-shared.ts#sliceSnapshotDelta]] on complete setup logs with a cursor. It lists from the snapshot instead when the preload cannot prove the boundary.
+
+## QuickJS snapshot dictionaries
+
+[[packages/core/src/runtime/quickjs-runtime.ts#prepareBaselineSnapshot]] and [[packages/core/src/runtime/quickjs-runtime.ts#makeLiveSession]] capture serialized bytes directly. [[packages/core/src/runtime/quickjs-runtime.ts#snapshotFromBytes]] shares them with the read-only heap view. Each restored VM owns its writable memory.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#getQuickJSBaselineDictionary]] reuses those bytes and hashes them only on demand for a locally hydrated baseline. Compiled modules and baseline caches are keyed by engine version. [[packages/core/src/serialization/compression.ts#zstdDecompressWithDictionary]] returns a view into the inflated frame.
+
+[[packages/builders/src/base-builder.ts#BaseBuilder#shouldPrebuildQuickJSBaseline]] defaults to the build-time QuickJS selection. `WORKFLOW_QUICKJS_PREBUILT_BASELINE` overrides that choice for supported production builds. Watch builds skip it. Without a shipped baseline, QuickJS prepares one on demand.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#getBaselineEntry]] logs the source on each cache fill: prebuilt, hydrated or ineligible. If dictionary preparation throws, [[packages/core/src/runtime/quickjs-snapshot-warnings.ts#warnDictionaryFailure]] logs the cause once per process. Saves fall back to ordinary compression and restores that require the missing dictionary replay the event log.
+
+For RAM-only parking, [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runQuickJSDelivery]] skips heap telemetry and checks the WASM memory size before copying. The final serialized size still decides admission. A smaller RAM budget never prevents a scheduled persistent save.
+
+## Experimental live parking
+
+With `WORKFLOW_QUICKJS_LIVE_PARKING=1`, [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runQuickJSDelivery]] can park a suspended session for RAM-only captures with an exact slot position. A lagging cursor requires a tail read before transfer. Storage captures use bytes.
+
+[[packages/core/src/runtime/spec9/quickjs-parked-cache.ts#takeLiveVM]] transfers a validated entry once by object identity. A lost race triggers full replay with a debug-level `live_checkout_miss`. Eviction disposes an unclaimed VM; checkout refreshes the invocation environment and encryption key.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#startQuickJSWorkflow]] keeps initial event arrays and snapshot bytes outside the scope captured by surviving callbacks, so live parking does not pin the original delivery inputs.
 
 ## Architecture notes
 
@@ -63,6 +147,8 @@ The `executionContext` field on workflow runs is a flexible JSONB/CBOR object th
 ### Observability data hydration
 
 [[packages/core/src/serialization-format.ts|`packages/core/src/serialization-format.ts`]] contains [[packages/core/src/serialization-format.ts#hydrateResourceIO|`hydrateResourceIO`]] which strips certain fields (like `executionContext`) before UI display. If you need to display data from stripped fields, extract it before the stripping occurs.
+
+In the standalone web app, [[packages/web/app/lib/client/hooks/use-resource-data.ts#fetchSpanDetailResource|span details]] read eligible finished steps by the creation and terminal event IDs already in the trace. Older specs, retries, expired data, incomplete traces, and unavailable event payloads use the normal step lookup. Both paths use the same run hydrator for encrypted and by-reference data.
 
 ### World packages must not hold mutable module state
 
@@ -128,11 +214,31 @@ The generated module and the user's step files sit under the app's `package.json
 
 [[packages/core/e2e/side-effects-false-build.test.ts]] builds minimal Next.js (both bundlers) and SvelteKit apps with a root `"sideEffects": false` and checks the flow route registers their step.
 
+### Workflow instrumentation side effects
+
+The Vercel Build Output workflow function preserves the instrumentation entry and its side-effect-only setup imports in the same package, even when it declares `"sideEffects": false`.
+
+[[packages/builders/src/base-builder.ts#discoverInstrumentationSideEffects]] discovers the entry's resolved module graph before the steps bundle. The workflow transform retains bare imports and effectful module initializers throughout that graph, while unused named imports can still be removed. The builder overrides package side-effect metadata only for files owned by the entry's package; other packages and unrelated steps retain their tree-shaking rules.
+
+### World analytics read namespace
+
+`World.analytics` is an optional, metadata-only read API for the CLI and the web UI; the Vercel and Local Worlds implement it, and run usage lives under it as `analytics.usage`.
+
+The contract is [[packages/world/src/analytics.ts#Analytics]]. [[packages/world-vercel/src/analytics.ts#createAnalytics]] serves it from the observability backend and adds `usage` only with `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`. [[packages/world-local/src/storage/analytics-storage.ts#createAnalyticsStorage]] serves it from the data directory's SQLite database: rows are projected with `json_extract`, so payloads and hook tokens are never decoded, and hooks and waits are rebuilt from the run's `hook_*` and `wait_*` events because their tables drop rows when a hook is disposed or its run ends. A page of hooks reads only its own creation events through the partial index `events_hook_creations` ([[packages/world-local/src/storage/analytics-storage.ts#HOOK_CREATIONS_INDEX]]), created on first use outside the migrations so `user_version` is unchanged, then each hook's newest delivery or disposal; without the index (it can't be created) it lists only the run's live hooks, from the `hooks` table, rather than scan the run's history. Each hook is one row, its first creation, even where a retried conflicting create wrote several. Its tag scoping follows storage: `runs.get` and `usage.getRun` see only the World's tag and untagged runs, `runs.list` and the run-scoped listings read every tag. It has no plan window, so it never returns `pageInfo` or `observability-upgrade-required`.
+
+`@workflow/world-postgres`, `@workflow/world-cloudflare`, `@workflow/world-sim` and `@workflow/world-testing` have no `analytics`, so the CLI ([[packages/cli/src/lib/inspect/output.ts#listRuns]], [[packages/cli/src/lib/bulk-cancel.ts#performBulkCancel]], [[packages/cli/src/lib/inspect/workflow-name.ts#resolveWorkflowNameFilter]]) and the web server actions keep their storage fallbacks. Removing them would need `analytics` to become a required World member, which breaks third-party Worlds.
+
 ### Postgres World encryption keys
 
 `@workflow/world-postgres` implements `getEncryptionKeyForRun()` from a root key list or a user callback, chosen once in [[packages/world-postgres/src/index.ts#resolveEncryptionKeyFunction|`resolveEncryptionKeyFunction`]].
 
 The list comes from the `encryptionKeys` option or the `WORKFLOW_POSTGRES_ENCRYPTION_KEYS` JSON. [[packages/world-postgres/src/index.ts#withEnvDefaults|`withEnvDefaults`]] gives every option a caller leaves out its `WORKFLOW_POSTGRES_*` variable, so a module passing only a callback keeps the deployment's job prefix and deployment ID. [[packages/world-postgres/src/encryption.ts#createKeyListResolver|`createKeyListResolver`]] picks the newest entry whose `from` is at or before the ULID time in the run ID and derives the run key with HKDF-SHA256 (zero salt, `workflow-postgres|<runId>` info). That derivation matches the World module the docs described before the option existed, so changing it makes stored runs unreadable. A malformed list, or a callback combined with keys, throws from `createWorld()` before a connection opens. Without either, the World has no `getEncryptionKeyForRun` and stores payloads unencrypted.
+
+### Postgres World migrations
+
+[[packages/world-postgres/src/migrate-database.ts#migrateDatabase|`migrateDatabase`]] applies the World's migrations, then Graphile Worker's, over a caller's pool or a connection string; the `bootstrap` CLI calls it.
+
+The World's migrations go through [[packages/world-postgres/src/migrator.ts#migrate|`migrate`]], which matches applied migrations by journal timestamp under a transaction advisory lock. Graphile Worker's first `installSchema` is not safe against a concurrent caller, so `migrateDatabase` holds a transaction advisory lock, with a different key from the migrator's, on a dedicated connection built from the pool's settings and client class. A pool of size one therefore works. The lock is transaction-scoped because a transaction-mode pooler keeps the backend session open after the client disconnects, so a session lock would outlive the call. Waiters poll `pg_try_advisory_xact_lock` instead of blocking, so behind a pooler they hold no backend between attempts and can't starve the holder's migrations of connections. The default migrations folder is resolved relative to the module and does not exist in a bundle, so bundled callers pass `migrationsFolder`.
 
 ### Trace context propagation (world-vercel HTTP requests)
 
@@ -153,3 +259,13 @@ Both entry points, the standalone server ([[packages/web/server.js#startServer|`
 The decision travels to the React Router app as `auth` in the load context ([[packages/web/server/app.ts#createFetchHandler|`createFetchHandler`]]'s second argument). The RPC route refuses the methods in [[packages/web/app/lib/rpc-access.ts#WRITE_RPC_METHODS|`WRITE_RPC_METHODS`]] to read access. The route accepts only a string that is an own key of its handler map ([[packages/web/app/lib/rpc-access.ts#isRpcMethod|`isRpcMethod`]]), so the check and the dispatch see the same name, and strips every `token` property from responses to read access ([[packages/web/app/lib/rpc-access.ts#redactForAccess|`redactForAccess`]]): hooks and `hook_created` event data carry the token, which resumes the hook. It also withholds `hook_received` payloads from read access: a webhook delivery's payload is the serialized `Request`, whose URL carries the token (as the `/.well-known/workflow/v1/webhook/{token}` path segment or a query parameter on a custom route) inside opaque, often encrypted bytes the server cannot scrub. The event log keeps the full request; only the read-access response drops it. A new RPC method that changes a run or a hook, or hands out such a capability, belongs in that set. The UI does not hide its buttons for read access; the server's `403` is the enforcement.
 
 An embedding application can hand the dashboard its own World (`createWorkflowWebHandler({ world })`). [[packages/web/handler.js|`handler.js`]] registers it under `Symbol.for('@workflow/web//world')`, and the server build's data access reads it before building a World from env vars; the server build keeps that access in module scope, so a process has one provided World.
+
+For the Vercel backend, [[packages/web/app/server/workflow-server-actions.server.ts#getWorldFromEnv|`getWorldFromEnv`]] applies caller-supplied `worldEnv` project, team, and environment overrides only when the caller also supplies `WORKFLOW_VERCEL_AUTH_TOKEN`; otherwise `worldEnv` is ignored and the server's environment configuration is used exclusively.
+
+### Run usage UI
+
+The run Usage UI is presentational code in `@workflow/web-shared`, so the local UI and the Vercel dashboard can render the same views; each host keeps its own data, routes and errors.
+
+[[packages/web-shared/src/components/run-usage.tsx#RunUsageHeaderStats|`RunUsageHeaderStats`]], [[packages/web-shared/src/components/run-usage.tsx#RunUsagePage|`RunUsagePage`]] and [[packages/web-shared/src/components/run-usage.tsx#RunUsagePageSkeleton|`RunUsagePageSkeleton`]] take a `RunUsage` as props, the hrefs to link to, the host's check for its own `USAGE_READ_FAILED` error, and optionally the host's router link and skeleton. They fetch nothing.
+
+`packages/web` keeps the read ([[packages/web/app/lib/client/hooks/use-run-usage.ts#useRunUsage|`useRunUsage`]]), the `/run/:runId/usage` route and the server action, and binds the shared components to its router in [[packages/web/app/components/run-usage.tsx|`run-usage.tsx`]]. No existing shared component renders usage, so a host shows it only where it renders these components.

@@ -322,6 +322,10 @@ const checks = [
     run: () => assertNoSetupLines('/docs/foundations/rate-limits'),
   },
   {
+    name: 'No @setup lines - foundations concurrency',
+    run: () => assertNoSetupLines('/docs/foundations/concurrency'),
+  },
+  {
     name: 'No @setup lines - cookbook rate limiting',
     run: () => assertNoSetupLines('/cookbook/common-patterns/rate-limiting'),
   },
@@ -460,7 +464,31 @@ const checks = [
     name: 'Sitemap',
     run: () => assertXmlResponse('/sitemap.xml'),
   },
+  // Every Vercel deployment serves the working tree's docs at /canary/docs
+  // (see sync-release-docs.mjs); a local build only does with `--canary`.
+  ...(USE_REMOTE
+    ? [{ name: 'Canary docs page', run: assertCanaryDocsPage }]
+    : []),
 ];
+
+async function assertCanaryDocsPage() {
+  const path = '/canary/docs/foundations/workflows-and-steps';
+  const res = await fetchWithTrustedSources(`${BASE_URL}${path}`);
+  if (!res.ok) {
+    throw new Error(`${path} returned ${res.status}`);
+  }
+  const html = await res.text();
+  if (!html.includes('Viewing unreleased docs')) {
+    throw new Error(`${path} is missing the unreleased-docs banner`);
+  }
+  if (!/<meta[^>]+name=["']robots["'][^>]+noindex/i.test(html)) {
+    throw new Error(`${path} is not marked noindex`);
+  }
+  // Content and sidebar links must stay inside canary.
+  if (!html.includes('href="/canary/docs/')) {
+    throw new Error(`${path} has no links into /canary/docs`);
+  }
+}
 
 const assertXmlResponse = async (path) => {
   const res = await fetchWithTrustedSources(`${BASE_URL}${path}`);

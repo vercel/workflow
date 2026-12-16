@@ -84,7 +84,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, test } from 'vitest';
 import { fetchWithTrustedSources } from '../../../scripts/trusted-sources-headers.mjs';
-import { getRun } from '../src/runtime';
+import { getRun, getWorld } from '../src/runtime';
 import { setupWorld } from './utils';
 
 const deploymentUrl = process.env.DEPLOYMENT_URL;
@@ -93,6 +93,11 @@ if (!deploymentUrl) {
 }
 
 setupWorld(deploymentUrl);
+
+const engine = process.env.BENCH_VM;
+if (engine !== undefined && engine !== 'node' && engine !== 'quickjs') {
+  throw new Error('BENCH_VM must be node or quickjs');
+}
 
 const envInt = (name: string, fallback: number, min = 1): number => {
   const raw = process.env[name];
@@ -233,7 +238,7 @@ async function triggerBenchRun(
   const response = await fetchWithTrustedSources(`${deploymentUrl}/api/bench`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ workflowFn, args }),
+    body: JSON.stringify({ workflowFn, args, runtime: engine }),
   });
   if (!response.ok) {
     const body = await response.text().catch(() => '');
@@ -517,6 +522,7 @@ interface MetricRow extends MetricStats {
 }
 
 const metricRows: MetricRow[] = [];
+const diagnostics: unknown[] = [];
 
 function recordMetric(
   metric: string,
@@ -623,6 +629,12 @@ describe('workflow benchmarks', { retry: 0 }, () => {
         `preflight run (run ${runId})`
       );
       timingsFromReturnValue(returnValue, runId);
+      if (engine) {
+        const row = await (await getWorld()).runs.get(runId);
+        if (row.executionContext?.workflowVm !== engine) {
+          throw new Error(`Deployment did not record ${engine} for ${runId}`);
+        }
+      }
       console.log(`[bench] preflight ok (run ${runId})`);
     } catch (error) {
       throw new Error(
@@ -771,6 +783,54 @@ describe('workflow benchmarks', { retry: 0 }, () => {
     );
   });
 
+  test.runIf((process.env.BENCH_RESUME ?? process.env.BENCH_COMPARE) === '1')(
+    'resume after a long prefix',
+    { timeout: 600_000 },
+    async () => {
+      const count = envInt('BENCH_RESUME_STEPS', 510);
+      const samples = await runScenario(
+        'resume',
+        envInt('BENCH_RESUME_ITERATIONS', 3),
+        async () => {
+          const { runId, traceId } = await triggerBenchRun(
+            'benchResumeWorkflow',
+            [count]
+          );
+          const result = (await withTimeout(
+            getReturnValue(runId),
+            RUN_TIMEOUT_MS,
+            `resume (${runId})`
+          )) as {
+            first: { at: number; cpuUs: number; pid: number; uptime: number };
+            before: {
+              at: number;
+              cpuUs: number;
+              pid: number;
+              uptime: number;
+              rss: number;
+            };
+            due: number;
+            after: { at: number; rss: number };
+          };
+          const { first, before, due, after } = result;
+          const delay = after.at - due;
+          if (!Number.isFinite(delay))
+            throw new Error(`Invalid resume timing (${runId})`);
+          diagnostics.push({ runId, traceId, ...result });
+          console.log('[bench] process samples', {
+            runId,
+            first,
+            before,
+            after,
+          });
+          return Math.max(0, delay);
+        },
+        { warmupIterations: 0 }
+      );
+      recordMetric('resume', `${count} steps + sleep`, samples);
+    }
+  );
+
   afterAll(() => {
     if (metricRows.length === 0) {
       console.warn('[bench] No metrics collected; skipping results file');
@@ -781,7 +841,7 @@ describe('workflow benchmarks', { retry: 0 }, () => {
     const outputPath = path.resolve(
       process.cwd(),
       process.env.BENCH_OUTPUT_FILE ??
-        `bench-results-${appName}-${backend}.json`
+        `bench-results-${appName}-${backend}${engine ? `-${engine}` : ''}.json`
     );
     const results = {
       version: 1,
@@ -790,6 +850,8 @@ describe('workflow benchmarks', { retry: 0 }, () => {
       methodologyVersion: BENCH_METHODOLOGY_VERSION,
       app: appName,
       backend,
+      engine,
+      diagnostics,
       generatedAt: new Date().toISOString(),
       commit: process.env.GITHUB_SHA || undefined,
       config: {

@@ -27,6 +27,19 @@ export type SourcemapMode = boolean | 'inline' | 'linked' | 'external' | 'both';
  */
 interface BaseWorkflowConfig {
   watch?: boolean;
+  /**
+   * Treat this build as a development build even though it neither watches nor
+   * runs under `NODE_ENV=development`.
+   *
+   * For builders that run inside an edit or test loop rather than ahead of a
+   * deploy: `@workflow/nest` rebuilds at application startup, so every
+   * `nest start --watch` restart is one of these, and `@workflow/vitest`
+   * rebuilds per test run under `NODE_ENV=test`. Both would otherwise be
+   * classified as production and get diagnostics meant for a deploy — a
+   * half-written import warned about on every restart, and a manifest failure
+   * taken as fatal.
+   */
+  development?: boolean;
   dirs: string[];
   workingDir: string;
   /**
@@ -92,6 +105,17 @@ interface BaseWorkflowConfig {
 
   // Node.js runtime version for Vercel Functions (e.g., "nodejs22.x", "nodejs24.x")
   runtime?: string;
+
+  /**
+   * Module to run first in the Vercel Build Output workflow function
+   * (`flow.func`), before the workflow runtime and any step module. Use it to
+   * set up OpenTelemetry or error reporting in a function that never
+   * loads the app's own startup code. Relative paths
+   * resolve against `workingDir`. The module is bundled into the function and
+   * runs once per function instance. Only the `vercel-build-output-api`
+   * target reads it.
+   */
+  instrumentation?: string;
 
   /**
    * Controls how source maps are emitted for workflow bundles. Accepts the

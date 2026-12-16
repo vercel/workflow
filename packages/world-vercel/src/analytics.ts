@@ -1,4 +1,4 @@
-import { WorkflowWorldError } from '@workflow/errors';
+import { WorkflowRunNotFoundError, WorkflowWorldError } from '@workflow/errors';
 import {
   ANALYTICS_EVENTS_GET_MANY_LIMIT,
   ANALYTICS_MAX_ATTRIBUTE_FILTERS,
@@ -10,15 +10,25 @@ import {
   AnalyticsHookSchema,
   type AnalyticsListAttributesParams,
   AnalyticsRunSchema,
+  AnalyticsRunWithUsageSchema,
   AnalyticsStepSchema,
   AnalyticsWaitSchema,
   ATTRIBUTE_KEY_MAX_LENGTH,
   ATTRIBUTE_VALUE_MAX_BYTES,
   AttributeKeySchema,
   AttributeValueSchema,
+  buildRunUsage,
   PaginatedResponseSchema,
   type PaginationOptions,
+  type RunUsage,
+  USAGE_READ_FAILED,
+  USAGE_READ_FAILED_MESSAGE,
+  USAGE_UNAVAILABLE,
 } from '@workflow/world';
+
+export { USAGE_READ_FAILED, USAGE_UNAVAILABLE };
+
+import { instrumentObject } from './instrumentObject.js';
 import type { APIConfig } from './utils.js';
 import { makeRequest } from './utils.js';
 
@@ -319,8 +329,95 @@ function appendAttributeListParams(
   );
 }
 
-export function createAnalytics(config?: APIConfig): Analytics {
+/**
+ * A run's usage (`world.analytics.usage.getRun`), built from the per-run
+ * aggregates `GET /v2/analytics/runs/:runId?include=usage` returns, with the
+ * same `buildRunUsage` world-local uses. One request; the run's log is never
+ * paged through. Rejects with `WorkflowRunNotFoundError` on a `404`, and with
+ * a `USAGE_UNAVAILABLE` error when the backend sends the run without usage
+ * (no support), and with a retryable `USAGE_READ_FAILED` error when it sends
+ * `usage: null` (it supports usage but couldn't read it this time).
+ */
+export async function getRunUsage(
+  runId: string,
+  config?: APIConfig
+): Promise<RunUsage> {
+  assertRunId('analytics.usage.getRun', runId);
+  let run: Awaited<ReturnType<typeof AnalyticsRunWithUsageSchema.parse>>;
+  try {
+    run = await makeRequest({
+      endpoint: `/v2/analytics/runs/${encodeURIComponent(runId)}?include=usage`,
+      config,
+      schema: AnalyticsRunWithUsageSchema,
+    });
+  } catch (error) {
+    if (error instanceof WorkflowWorldError && error.status === 404) {
+      throw new WorkflowRunNotFoundError(runId);
+    }
+    throw error;
+  }
+  // A wrong run first: an answer for another run is wrong whether or not it
+  // carries usage.
+  if (run.runId !== runId) {
+    throw new WorkflowWorldError(
+      `analytics.usage.getRun: the backend answered for run ${JSON.stringify(run.runId)}, not ${JSON.stringify(runId)}.`
+    );
+  }
+  if (run.usage === null) {
+    throw new WorkflowWorldError(USAGE_READ_FAILED_MESSAGE, {
+      code: USAGE_READ_FAILED,
+    });
+  }
+  if (!run.usage) {
+    throw new WorkflowWorldError(
+      "Run usage isn't available from this backend yet.",
+      { code: USAGE_UNAVAILABLE }
+    );
+  }
+  const {
+    asOf,
+    eventGroups,
+    stepGroups,
+    hookGroups,
+    dataWritten,
+    dataRetained,
+  } = run.usage;
+  return buildRunUsage({
+    runId,
+    status: run.status,
+    workflowName: run.workflowName,
+    // Bytes come as totals per entity (`dataWritten`), not per group.
+    eventGroups: eventGroups.map((group) => ({ ...group, bytes: 0 })),
+    stepGroups: stepGroups.map((group) => ({ ...group, bytes: 0 })),
+    streamBytes: 0,
+    dataWritten,
+    dataRetained,
+    // Analytics carries no hook tokens, so a hook is named by its id.
+    hookGroups: hookGroups?.map((group) => ({ ...group, token: null })),
+    billed: true,
+    asOf: asOf.toISOString(),
+  });
+}
+
+/**
+ * The Vercel World's `analytics`. `usage` is present only with
+ * `options.usage`, which `createWorld` sets from
+ * `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`: the web UI and the CLI show usage
+ * whenever it exists, and the backend half (`include=usage`) is not
+ * available everywhere yet.
+ */
+export function createAnalytics(
+  config?: APIConfig,
+  options: { usage?: boolean } = {}
+): Analytics {
   return {
+    ...(options.usage
+      ? {
+          usage: instrumentObject('world.analytics.usage', {
+            getRun: (runId: string) => getRunUsage(runId, config),
+          }),
+        }
+      : {}),
     runs: {
       get(runId) {
         assertRunId('analytics.runs.get', runId);

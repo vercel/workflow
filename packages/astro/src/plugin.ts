@@ -28,6 +28,7 @@ export function workflowPlugin(
     name: 'workflow:astro',
     hooks: {
       'astro:config:setup': async ({
+        command,
         config,
         updateConfig,
       }: HookParameters<'astro:config:setup'>) => {
@@ -41,7 +42,10 @@ export function workflowPlugin(
 
         // Use local builder
         if (!process.env.VERCEL_DEPLOYMENT_ID) {
-          const builder = new LocalBuilder(builderOptions);
+          const builder = new LocalBuilder({
+            ...builderOptions,
+            prebuildFlowAssets: command === 'build',
+          });
           try {
             await builder.build();
           } catch (buildError) {

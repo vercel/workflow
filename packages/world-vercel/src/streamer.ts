@@ -29,6 +29,7 @@ import {
   encodeMultiChunks,
   MAX_CHUNKS_PER_STREAM_WRITE,
 } from './stream-chunks.js';
+import { markStreamUnwritable } from './stream-errors.js';
 import {
   WorkflowRunId,
   WorkflowStreamName,
@@ -161,10 +162,13 @@ function createStreamRequestError(
     ...getVercelDiagnostics(response.headers),
   ];
 
-  return new StreamError(
+  const error = new StreamError(
     `Stream ${operation} failed: HTTP ${response.status} (${context.join('; ')}): ${text}`,
     { url: url.toString(), status: response.status }
   );
+  return operation === 'write' && response.status === 409
+    ? markStreamUnwritable(error)
+    : error;
 }
 
 export { encodeMultiChunks } from './stream-chunks.js';

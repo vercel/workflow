@@ -117,6 +117,35 @@ export interface SerializableSpecial {
     key: string;
     wouldAcquireAt?: Date;
   };
+  LockWaitlistFullError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    key: string;
+  };
+  LockLostError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    key: string;
+    fencingToken: number;
+    leaseExpiresAt: Date;
+  };
+  LockConcurrencyTooHighError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    key: string;
+    concurrency: number;
+    maxConcurrency?: number;
+  };
+  LockFailedError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    key: string;
+    reason: string;
+  };
   WorkflowStartError: {
     message: string;
     stack?: string;

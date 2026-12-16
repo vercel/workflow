@@ -23,10 +23,10 @@ import {
 /**
  * Frozen state stored by reference, end to end on the local World
  * (real VM, real queue). Each run is checked for its result and for how its
- * state was stored. QuickJS doesn't write references yet, so there every
- * payload must be stored whole, with the same results.
+ * state was stored. Both engines write references, so both legs expect the
+ * same storage.
  */
-const refs = process.env.WORKFLOW_VM !== 'quickjs';
+const quickjs = process.env.WORKFLOW_VM === 'quickjs';
 
 type Stored = { type: string; step: string; bytes: number; text: string };
 
@@ -81,12 +81,8 @@ const inputs = (log: Stored[]) =>
 const outputs = (log: Stored[]) =>
   log.filter((e) => e.type === 'step_completed');
 
-/** With references on, state inputs are refs and outputs patches; off, nothing is a record. */
+/** State inputs are refs and outputs patches. */
 function expectStorage(log: Stored[], { patches = true } = {}) {
-  if (!refs) {
-    for (const e of log) expect(e.text).not.toContain('StateRefV1');
-    return;
-  }
   const stateInputs = inputs(log).filter((e) => kinds(e).length > 0);
   expect(stateInputs.length).toBeGreaterThan(0);
   for (const e of stateInputs) expect(kinds(e)).not.toContain('patch');
@@ -95,7 +91,7 @@ function expectStorage(log: Stored[], { patches = true } = {}) {
     expect(outputs(log).some((e) => kinds(e).includes('patch'))).toBe(true);
 }
 
-describe(`frozen state stored by reference (${refs ? 'node' : 'quickjs: stored whole'})`, () => {
+describe(`frozen state stored by reference (${quickjs ? 'quickjs' : 'node'})`, () => {
   it('a hook-driven chat, with a retry in a new invocation and a replay', async () => {
     const token = `state-refs-chat-${Math.random().toString(36).slice(2)}`;
     const turns = 6;
@@ -120,17 +116,13 @@ describe(`frozen state stored by reference (${refs ? 'node' : 'quickjs: stored w
 
     const log = await stored(run.runId);
     expectStorage(log);
-    if (refs) {
-      // Long hook strings are stored once, in the hook payload.
-      expect(outputs(log).some((e) => e.text.includes('StateSrcV1'))).toBe(
-        true
-      );
-      // Inputs don't grow with the history.
-      const sizes = inputs(log)
-        .slice(1)
-        .map((e) => e.bytes);
-      expect(Math.max(...sizes)).toBeLessThan(1500);
-    }
+    // Long hook strings are stored once, in the hook payload.
+    expect(outputs(log).some((e) => e.text.includes('StateSrcV1'))).toBe(true);
+    // Inputs don't grow with the history.
+    const sizes = inputs(log)
+      .slice(1)
+      .map((e) => e.bytes);
+    expect(Math.max(...sizes)).toBeLessThan(1500);
   }, 90_000);
 
   it('a fan-out wider than the inline limit (queued steps rebuild cold)', async () => {
@@ -146,12 +138,10 @@ describe(`frozen state stored by reference (${refs ? 'node' : 'quickjs: stored w
     await expect(run.returnValue).resolves.toEqual({ turns: 41, length: 81 });
     const log = await stored(run.runId);
     expectStorage(log);
-    if (refs) {
-      const sizes = inputs(log)
-        .slice(1)
-        .map((e) => e.bytes);
-      expect(Math.max(...sizes) - Math.min(...sizes)).toBeLessThan(64);
-    }
+    const sizes = inputs(log)
+      .slice(1)
+      .map((e) => e.bytes);
+    expect(Math.max(...sizes) - Math.min(...sizes)).toBeLessThan(64);
   }, 90_000);
 
   it('dates, bytes, null-prototype dictionaries, holes, key order, bigint, -0 and NaN', async () => {
@@ -166,10 +156,8 @@ describe(`frozen state stored by reference (${refs ? 'node' : 'quickjs: stored w
       big: '4',
       negZero: true,
       nan: true,
-      // Values rebuilt from records arrive deep-frozen; QuickJS stores state
-      // whole, so its steps get ordinary mutable copies. (Review on #5215:
-      // step input mutability differs between the VMs.)
-      frozen: refs,
+      // Values rebuilt from records arrive deep-frozen on both engines.
+      frozen: true,
     };
     await expect(run.returnValue).resolves.toEqual(
       [0, 1, 2, 3, 4].map((i) => ({ i, ...expected }))
@@ -204,11 +192,9 @@ describe(`frozen state stored by reference (${refs ? 'node' : 'quickjs: stored w
     });
     const log = await stored(run.runId);
     expectStorage(log);
-    if (refs) {
-      const outs = outputs(log).slice(1).flatMap(kinds);
-      expect(outs).toContain('full');
-      expect(outs).toContain('patch');
-    }
+    const outs = outputs(log).slice(1).flatMap(kinds);
+    expect(outs).toContain('full');
+    expect(outs).toContain('patch');
   }, 90_000);
 
   it('produce() in the workflow body, passed to queued steps', async () => {
@@ -236,11 +222,11 @@ describe(`frozen state stored by reference (${refs ? 'node' : 'quickjs: stored w
   }, 60_000);
 
   // The engine is chosen per run (`start()` stamps the client's WORKFLOW_VM
-  // into the run), while a step's process may run without it. A Node VM
-  // workflow marks its step inputs, so a step of a QuickJS run writes no
-  // records its workflow can't read.
+  // into the run), while a step's process may run without it. A step writes
+  // records only when its input says the run's engine reads them, whatever
+  // its own process's WORKFLOW_VM is.
   // Only meaningful where steps run without WORKFLOW_VM (the node leg).
-  (refs ? it : it.skip)(
+  (quickjs ? it.skip : it)(
     'a run started on QuickJS while steps run without WORKFLOW_VM',
     async () => {
       const previous = process.env.WORKFLOW_VM;
@@ -297,7 +283,6 @@ describe(`frozen state stored by reference (${refs ? 'node' : 'quickjs: stored w
       turns: 4,
       length: 11,
     });
-    if (!refs) return;
     const log = await stored(run.runId);
     const fanInputs = inputs(log).filter((e) => e.step.endsWith('summarize'));
     expect(fanInputs).toHaveLength(5);
