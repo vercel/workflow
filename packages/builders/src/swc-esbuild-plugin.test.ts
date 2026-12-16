@@ -1469,6 +1469,100 @@ describe('createSwcPlugin sideEffectEntries', () => {
     expect(output).toContain('__sharedRegistered');
   });
 
+  it('keeps legacy entry resolution when instrumentation is not configured', async () => {
+    const entryPath = createSideEffectsFalsePackage(
+      'entry-pkg',
+      'globalThis.__originalRegistration = true;'
+    );
+    writeFile(join(testRoot, 'aliased.js'), 'globalThis.__aliasLoaded = true;');
+    applySwcTransformMock.mockImplementation(
+      async (_filename: string, source: string) => ({
+        code: source,
+        workflowManifest: {},
+      })
+    );
+
+    const result = await esbuild.build({
+      stdin: { contents: `import 'entry-pkg';`, resolveDir: testRoot },
+      absWorkingDir: testRoot,
+      alias: { 'entry-pkg': './aliased.js' },
+      bundle: true,
+      write: false,
+      logLevel: 'silent',
+      plugins: [
+        createSwcPlugin({ mode: 'step', sideEffectEntries: [entryPath] }),
+      ],
+    });
+
+    expect(result.outputFiles[0].text).toContain('__originalRegistration');
+    expect(result.outputFiles[0].text).not.toContain('__aliasLoaded');
+  });
+
+  it('preserves aliased side-effect entries and their suffixes', async () => {
+    const entryPath = join(testRoot, 'setup.ts');
+    writeFile(
+      join(testRoot, 'package.json'),
+      JSON.stringify({ sideEffects: false })
+    );
+    writeFile(entryPath, 'globalThis.__aliasSetup = true;');
+    applySwcTransformMock.mockImplementation(
+      async (_filename: string, source: string) => ({
+        code: source,
+        workflowManifest: {},
+      })
+    );
+    const result = await esbuild.build({
+      stdin: { contents: `import '@setup?version=1';`, resolveDir: testRoot },
+      absWorkingDir: testRoot,
+      tsconfigRaw: {
+        compilerOptions: { baseUrl: '.', paths: { '@setup': ['./setup.ts'] } },
+      },
+      bundle: true,
+      write: false,
+      metafile: true,
+      logLevel: 'silent',
+      plugins: [
+        createSwcPlugin({
+          mode: 'step',
+          instrumentationSideEffectEntries: [entryPath],
+        }),
+      ],
+    });
+    expect(result.outputFiles[0].text).toContain('__aliasSetup');
+    expect(Object.keys(result.metafile.inputs)).toContain('setup.ts?version=1');
+  });
+
+  it('honors an explicitly external alias even when its target is a side-effect entry', async () => {
+    const entryPath = join(testRoot, 'setup.ts');
+    writeFile(entryPath, 'globalThis.__shouldStayExternal = true;');
+    applySwcTransformMock.mockImplementation(
+      async (_filename: string, source: string) => ({
+        code: source,
+        workflowManifest: {},
+      })
+    );
+    const result = await esbuild.build({
+      stdin: { contents: `import '@setup';`, resolveDir: testRoot },
+      absWorkingDir: testRoot,
+      tsconfigRaw: {
+        compilerOptions: { baseUrl: '.', paths: { '@setup': ['./setup.ts'] } },
+      },
+      external: ['@setup'],
+      bundle: true,
+      format: 'esm',
+      write: false,
+      logLevel: 'silent',
+      plugins: [
+        createSwcPlugin({
+          mode: 'step',
+          instrumentationSideEffectEntries: [entryPath],
+        }),
+      ],
+    });
+    expect(result.outputFiles[0].text).toContain('import "@setup"');
+    expect(result.outputFiles[0].text).not.toContain('__shouldStayExternal');
+  });
+
   it('does not override sideEffects for non-entry modules', async () => {
     // Create two packages - one is a side-effect entry, one is not
     const sideEffectCode = 'globalThis.__entryRegistered = true;';
@@ -1593,7 +1687,11 @@ describe('createSwcPlugin projectRoot', () => {
       fixture.workflowFile,
       fixture.appRoot,
       fixture.appRoot,
-      { sourceMaps: false }
+      {
+        sourceMaps: false,
+        preserveSideEffectImports: false,
+        preserveModuleSideEffects: false,
+      }
     );
   });
 
@@ -1625,7 +1723,11 @@ describe('createSwcPlugin projectRoot', () => {
       fixture.workflowFile,
       fixture.appRoot,
       fixture.appRoot,
-      { sourceMaps: true }
+      {
+        sourceMaps: true,
+        preserveSideEffectImports: false,
+        preserveModuleSideEffects: false,
+      }
     );
   });
 
@@ -1658,7 +1760,11 @@ describe('createSwcPlugin projectRoot', () => {
       fixture.workflowFile,
       tracingRoot,
       fixture.appRoot,
-      { sourceMaps: false }
+      {
+        sourceMaps: false,
+        preserveSideEffectImports: false,
+        preserveModuleSideEffects: false,
+      }
     );
   });
 
@@ -1688,7 +1794,11 @@ describe('createSwcPlugin projectRoot', () => {
       fixture.workflowFile,
       fixture.packageRoot,
       fixture.packageRoot,
-      { sourceMaps: false }
+      {
+        sourceMaps: false,
+        preserveSideEffectImports: false,
+        preserveModuleSideEffects: false,
+      }
     );
   });
 });
