@@ -17,7 +17,9 @@ export async function register() {
     // in a different module copy from the one the workflow routes load. That
     // is the shape that hid a silent WS-to-HTTP events transport fallback
     // (#3730): the deployed WS-transport lane only catches it when one app in
-    // its matrix starts this way.
+    // its matrix starts this way. This only resolves the World: no
+    // `world.start?.()`, which the docs pair with it for worlds with background
+    // workers. It runs at boot in every lane that uses this app, not just WS.
     const { getWorld } = await import('workflow/runtime');
     await getWorld();
   }

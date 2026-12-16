@@ -1732,7 +1732,7 @@ describe('transport selection', () => {
         .filter((m) => m.includes('no ws events channel'));
       expect(misses).toHaveLength(1);
       expect(misses[0]).toContain('/websockets/v1/runs/wrun_missing');
-      expect(misses[0]).toContain('(1 open in this process)');
+      expect(misses[0]).toMatch(/\(1 open for @workflow\/world-vercel@[^)]+\)/);
     });
 
     it('says nothing about a miss without DEBUG', () => {
