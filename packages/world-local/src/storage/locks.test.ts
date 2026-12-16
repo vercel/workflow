@@ -682,6 +682,30 @@ describe('locks on the Local World', () => {
     );
   });
 
+  it('refuses a reserved $ key unless the call opts in', async () => {
+    const runId = await createRun();
+    const error = await refusal(
+      inBand(runId, lockCreated({ key: '$sdk.internal' }))
+    );
+    expect(error.status).toBe(400);
+    expect(error.message).toMatch(/reserved prefix "\$"/);
+    // The refused call took no slot and recorded nothing.
+    expect(lockState('$sdk.internal').entries).toEqual({});
+    const allowed = committed(
+      await inBand(
+        runId,
+        lockCreated({ key: '$sdk.internal', allowReservedKey: true })
+      )
+    );
+    expect(allowed.eventType).toBe('lock_acquired');
+    // The opt-in is the request's, not part of the committed call.
+    expect(allowed.eventData).not.toHaveProperty('allowReservedKey');
+    // Only a leading `$` is reserved.
+    expect(
+      committed(await inBand(runId, lockCreated({ key: 'a$b' }))).eventType
+    ).toBe('lock_acquired');
+  });
+
   it('keeps two keys independent', async () => {
     const runId = await createRun();
     expect(committed(await inBand(runId, lockCreated())).eventType).toBe(

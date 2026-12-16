@@ -23,6 +23,7 @@
 import { globalSingleton } from '@workflow/utils';
 import type { SnapshotMetadata, World } from '@workflow/world';
 import { version } from '../../version.js';
+import type { QuickJSWorkflowSession } from '../quickjs-runtime.js';
 import type { RetryExhaustionScan } from '../retry-exhaustion-warning.js';
 
 export const DEFAULT_PARKED_CACHE_MAX_BYTES = 64 * 1024 * 1024;
@@ -30,9 +31,20 @@ export const DEFAULT_PARKED_CACHE_MAX_ENTRY_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_PARKED_CACHE_MAX_ENTRIES = 16;
 export const DEFAULT_PARKED_CACHE_MIN_EVENTS = 8;
 
+export interface ParkedLiveVM {
+  session: QuickJSWorkflowSession;
+  byteLength: number;
+  workflowCode: string;
+  deploymentId: string;
+}
+
+export function liveParkingEnabled(): boolean {
+  return process.env.WORKFLOW_QUICKJS_LIVE_PARKING === '1';
+}
+
 export interface ParkedQuickJSSnapshot {
-  /** Uncompressed, unencrypted QuickJS VM heap bytes (process-local only). */
-  data: Uint8Array;
+  /** Never persisted. Only a successful checkout may touch a live VM. */
+  data: Uint8Array | ParkedLiveVM;
   /** Verified log position and deterministic runtime metadata at capture. */
   metadata: SnapshotMetadata;
   /** Wall-clock ms when this entry was parked. */
@@ -63,7 +75,7 @@ interface WorldParkedCache {
 // bootstrap code inside the heap).
 const parkedCachesByWorld = globalSingleton(
   `@workflow/core//quickjsParkedSnapshotCaches@${version}`,
-  1,
+  2,
   () => new WeakMap<object, WorldParkedCache>()
 );
 
@@ -141,8 +153,8 @@ export function setParkedQuickJSSnapshot(
     return false;
   }
   if (existing) {
-    cache.entries.delete(runId);
-    cache.totalBytes -= existing.data.byteLength;
+    if (existing.data === entry.data) return true;
+    deleteParkedQuickJSSnapshot(world, runId);
   }
   while (
     cache.entries.size > 0 &&
@@ -151,8 +163,7 @@ export function setParkedQuickJSSnapshot(
   ) {
     const oldest = cache.entries.entries().next().value;
     if (!oldest) break;
-    cache.entries.delete(oldest[0]);
-    cache.totalBytes -= oldest[1].data.byteLength;
+    deleteParkedQuickJSSnapshot(world, oldest[0]);
   }
   cache.entries.set(runId, entry);
   cache.totalBytes += size;
@@ -182,7 +193,7 @@ export function getParkedQuickJSSnapshot(
 export function deleteParkedQuickJSSnapshot(
   world: World,
   runId: string,
-  onlyData?: Uint8Array
+  onlyData?: ParkedQuickJSSnapshot['data']
 ): void {
   const cache = parkedCachesByWorld.get(world);
   if (!cache) return;
@@ -191,6 +202,21 @@ export function deleteParkedQuickJSSnapshot(
   if (onlyData !== undefined && existing.data !== onlyData) return;
   cache.entries.delete(runId);
   cache.totalBytes -= existing.data.byteLength;
+  if ('session' in existing.data) existing.data.session.dispose();
+}
+
+/** Validate the cache identity after the asynchronous tail read. No await
+ * between comparing and taking: racing deliveries cannot share a VM. */
+export function takeLiveVM(
+  world: World,
+  runId: string,
+  candidate: ParkedLiveVM
+): QuickJSWorkflowSession | undefined {
+  const cache = parkedCachesByWorld.get(world);
+  if (!cache || cache.entries.get(runId)?.data !== candidate) return;
+  cache.entries.delete(runId);
+  cache.totalBytes -= candidate.byteLength;
+  return candidate.session;
 }
 
 export function getParkedQuickJSCacheStats(world: World): {
@@ -207,6 +233,6 @@ export function getParkedQuickJSCacheStats(world: World): {
 export function __resetParkedQuickJSCacheForTests(world: World): void {
   const cache = parkedCachesByWorld.get(world);
   if (!cache) return;
-  cache.entries.clear();
-  cache.totalBytes = 0;
+  for (const key of cache.entries.keys())
+    deleteParkedQuickJSSnapshot(world, key);
 }

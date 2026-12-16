@@ -721,6 +721,31 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
     expect(await keyState('db')).toBeUndefined();
   });
 
+  it('refuses a reserved $ key unless the call opts in', async () => {
+    const runId = await createRun();
+    await expect(
+      inBand(runId, lockCreated({ key: '$sdk.internal' }))
+    ).rejects.toMatchObject({
+      status: 400,
+      message: expect.stringContaining('reserved prefix "$"'),
+    });
+    // The refused call touched no key.
+    expect(await keyState('$sdk.internal')).toBeUndefined();
+    const allowed = committed(
+      await inBand(
+        runId,
+        lockCreated({ key: '$sdk.internal', allowReservedKey: true })
+      )
+    );
+    expect(allowed.eventType).toBe('lock_acquired');
+    // The opt-in is the request's, not part of the committed call.
+    expect(allowed.eventData).not.toHaveProperty('allowReservedKey');
+    // Only a leading `$` is reserved.
+    expect(
+      committed(await inBand(runId, lockCreated({ key: 'a$b' }))).eventType
+    ).toBe('lock_acquired');
+  });
+
   it('never admits more calls on one key than its concurrency, however they race', async () => {
     const runs = await Promise.all(
       Array.from({ length: 12 }, () => createRun())

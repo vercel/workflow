@@ -242,6 +242,7 @@ async function runToCompletion(options: {
   encrypted?: boolean;
   /** Which runtime's QuickJS entrypoint to drive. Default: spec 9. */
   spec?: 8 | 9;
+  preload?: boolean;
 }) {
   const encrypted = options.encrypted ?? true;
   const env = makeWorld(options.threshold, encrypted);
@@ -249,15 +250,32 @@ async function runToCompletion(options: {
   const { runWorkflowWithQuickJS } =
     options.spec === 8
       ? await import('./spec8/quickjs-entrypoint.js')
-      : await import('./spec9/quickjs-entrypoint.js');
+      : await import('../test-support/quickjs-host.js');
   let heldFrom: number | undefined;
   for (let invocation = 0; invocation < options.hooks + 5; invocation++) {
     if (invocation === options.holdSaveAt) env.holdNextSave();
+    const through = env.log.length;
+    const calls = vi.mocked(env.world.events.list).mock.calls;
+    const before = calls.length;
     await runWorkflowWithQuickJS({
       workflowCode: hookWorkflow(options.hooks),
       workflowName,
       workflowRun: env.run,
+      ...(options.preload && {
+        preloadedEvents: env.log.slice(),
+        preloadedEventsComplete: true,
+        preloadedCursor: env.log.at(-1)?.eventId,
+      }),
     });
+    if (options.preload) {
+      // Post-write reads may follow the setup cursor, but no read should
+      // start at the older checkpoint and fetch the hook payload again.
+      for (const [params] of calls.slice(before)) {
+        expect(
+          eventIdToSlot(params.pagination?.cursor ?? '')
+        ).toBeGreaterThanOrEqual(through);
+      }
+    }
     if (invocation === options.holdSaveAt) {
       // This invocation's save is now blocked; later ones go through.
       await env.control.held;
@@ -351,7 +369,7 @@ describe('QuickJS snapshots across many generations', () => {
     const workflowCode = hookWorkflow(1000);
     setWorld(world);
     const { runWorkflowWithQuickJS } = await import(
-      './spec9/quickjs-entrypoint.js'
+      '../test-support/quickjs-host.js'
     );
     const maxEventsLimit = 40;
 
@@ -394,6 +412,20 @@ describe('QuickJS snapshots across many generations', () => {
       expect(eventIdToSlot(saved.eventsCursor as string)).toBe(
         saved.eventCount
       );
+    }
+  });
+
+  it('resumes spec 8 from the complete setup log without relisting the snapshot tail', async () => {
+    const run = await runToCompletion({
+      spec: 8,
+      hooks: 6,
+      threshold: 1,
+      preload: true,
+    });
+    expect(run.result).toBe(12);
+    expect(run.restores).toBeGreaterThan(3);
+    for (const saved of run.saves) {
+      expect(eventIdToSlot(saved.eventsCursor!)).toBe(saved.eventCount);
     }
   });
 

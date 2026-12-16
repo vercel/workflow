@@ -207,7 +207,12 @@ function toLockCall(data: Record<string, unknown>): LockCall {
     leaseTtlMs: data.leaseTtlMs as number,
   };
   try {
-    validateLockCall(call);
+    // The reserved-key opt-in is checked on the request only: it is not part
+    // of the call, so it never reaches the committed event.
+    validateLockCall({
+      ...call,
+      allowReservedKey: data.allowReservedKey === true,
+    });
   } catch (error) {
     throw new WorkflowWorldError((error as Error).message, { status: 400 });
   }

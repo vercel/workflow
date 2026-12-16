@@ -1,5 +1,21 @@
 # @workflow/world-postgres
 
+## 5.8.0
+
+### Minor Changes
+
+- [#5912](https://github.com/vercel/workflow/pull/5912) [`266272c`](https://github.com/vercel/workflow/commit/266272c255fcb1952bc3f5d87d42fda100cec431) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add `migrateDatabase` to run the database migrations from code
+
+### Patch Changes
+
+- [#6145](https://github.com/vercel/workflow/pull/6145) [`c45df9c`](https://github.com/vercel/workflow/commit/c45df9c8f1b26459be5f24ee7005e019ab2b512c) Thanks [@elliotdauber](https://github.com/elliotdauber)! - `experimental_lock()` refuses a key that starts with `$`, which is reserved for Workflow SDK libraries as for `experimental_rateLimit()`, unless the call sets `allowReservedKey: true`. The opt-in is sent on `lock_created`, so the World checks it too.
+
+- [#5959](https://github.com/vercel/workflow/pull/5959) [`3702e1a`](https://github.com/vercel/workflow/commit/3702e1a7ad2710e06eead8cbe31fdd85a5a7cc82) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add `shutdownGraceMs` (`WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS`) to set how long `world.close()` lets running deliveries finish
+- Updated dependencies [[`c45df9c`](https://github.com/vercel/workflow/commit/c45df9c8f1b26459be5f24ee7005e019ab2b512c), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`68a9f49`](https://github.com/vercel/workflow/commit/68a9f4947d26373a7330fa31744bc88ac657c2a1), [`59caa10`](https://github.com/vercel/workflow/commit/59caa10236301c6c4cd266faa156a400ad4c60d5)]:
+  - @workflow/world@5.5.1
+  - @workflow/world-local@5.7.1
+  - @workflow/errors@5.3.1
+
 ## 5.7.0
 
 ### Minor Changes
