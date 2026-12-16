@@ -10,6 +10,19 @@ const SCRIPT = path.join(__dirname, 'render-benchmark-comment.mjs');
 // The script is ESM; load it lazily from the CJS test file.
 const loadModule = () => import('./render-benchmark-comment.mjs');
 
+test('benchmarks compare only the same runtime, treating legacy results as Node', async () => {
+  const { annotateWithBaseline } = await loadModule();
+  const node = sampleResult({ engine: 'node' });
+  const quickjs = sampleResult({ engine: 'quickjs' });
+  const [a, b] = annotateWithBaseline([node, quickjs], [sampleResult()]);
+  assert.equal(a.metrics[0].baselineP75, node.metrics[0].p75);
+  assert.equal(b.metrics[0].baselineP75, undefined);
+  quickjs.metrics[0].p75 = 777;
+  const [c, d] = annotateWithBaseline([node, quickjs], [quickjs, node]);
+  assert.equal(c.metrics[0].baselineP75, node.metrics[0].p75);
+  assert.equal(d.metrics[0].baselineP75, 777);
+});
+
 function sampleResult(overrides = {}) {
   return {
     version: 1,
@@ -68,6 +81,20 @@ function sampleResult(overrides = {}) {
     ...overrides,
   };
 }
+
+test('explains the baseline cost only when reporting QuickJS results', async () => {
+  const { renderComment } = await loadModule();
+  const render = (engine) =>
+    renderComment({
+      status: 'completed',
+      results: [sampleResult({ engine })],
+      history: [],
+      commit: 'abcdef1234567890',
+      runUrl: 'https://github.com/vercel/workflow/actions/runs/1',
+    });
+  assert.match(render('quickjs'), /WORKFLOW_QUICKJS_PREBUILT_BASELINE/);
+  assert.doesNotMatch(render('node'), /WORKFLOW_QUICKJS_PREBUILT_BASELINE/);
+});
 
 test('renders a completed run with a table and embedded history', async () => {
   const { renderComment, extractHistory } = await loadModule();
