@@ -15,17 +15,26 @@ import {
   maybeDecrypt,
   SerializationFormat,
 } from '../serialization.js';
+import { runWorkflowWithQuickJS } from '../test-support/quickjs-host.js';
 import {
   dispatchRunCompletedHooks,
   dispatchRunFailedHooks,
 } from './lifecycle-hooks.js';
 import { startQuickJSWorkflow } from './quickjs-runtime.js';
-import { runWorkflowWithQuickJS } from './spec9/quickjs-entrypoint.js';
 import { setWorld } from './world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 vi.mock('./get-port-lazy.js', () => ({ getPortLazy: async () => 3000 }));
-vi.mock('./quickjs-runtime.js', () => ({ startQuickJSWorkflow: vi.fn() }));
+const quickjsBaselineStubs = vi.hoisted(() => ({
+  // The VM is mocked, so there is no baseline heap: snapshots are
+  // compressed without a dictionary.
+  registerPrebuiltQuickJSBaseline: () => {},
+  getQuickJSBaselineDictionary: async () => undefined,
+}));
+vi.mock('./quickjs-runtime.js', () => ({
+  startQuickJSWorkflow: vi.fn(),
+  ...quickjsBaselineStubs,
+}));
 vi.mock('./lifecycle-hooks.js', () => ({
   dispatchRunFailedHooks: vi.fn(),
   dispatchRunCompletedHooks: vi.fn(),

@@ -1,5 +1,48 @@
 # @workflow/world-testing
 
+## 5.1.16
+
+### Patch Changes
+
+- Updated dependencies [[`7b05ee4`](https://github.com/vercel/workflow/commit/7b05ee433d71f2e8f4cdd1c12d236d73cb37a68c), [`76806ab`](https://github.com/vercel/workflow/commit/76806ab76716881f2428b0318a312809d72832ce), [`ccfa2d2`](https://github.com/vercel/workflow/commit/ccfa2d208daf0e95a2a4f43a74ffa51f2ca1b0f3), [`c45df9c`](https://github.com/vercel/workflow/commit/c45df9c8f1b26459be5f24ee7005e019ab2b512c), [`329879b`](https://github.com/vercel/workflow/commit/329879baba3cfbda70732a09a1e74c6298fca934), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`9f10c30`](https://github.com/vercel/workflow/commit/9f10c30b4c442ca0ea3c6cad272375655512d4c3), [`409e894`](https://github.com/vercel/workflow/commit/409e894b2a094abed53bc25d3696b5937eda4277), [`d17bc9b`](https://github.com/vercel/workflow/commit/d17bc9b93634070d2e5a785bb139afc8b091b34a), [`9cef062`](https://github.com/vercel/workflow/commit/9cef0627ed639cc7168546014072d7caad0c9bbe), [`4e09f30`](https://github.com/vercel/workflow/commit/4e09f30557eb0584aadfee7b9f8f7ea75e157863), [`92639b2`](https://github.com/vercel/workflow/commit/92639b2006f55199b176425f82c3abc3ad98a96b), [`c111c04`](https://github.com/vercel/workflow/commit/c111c0447af5c128468d77680117cf14a6e15bac), [`77c1ade`](https://github.com/vercel/workflow/commit/77c1aded436fb5e23ac3818cfd86ee1ba57e08b0), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`68a9f49`](https://github.com/vercel/workflow/commit/68a9f4947d26373a7330fa31744bc88ac657c2a1), [`68a9f49`](https://github.com/vercel/workflow/commit/68a9f4947d26373a7330fa31744bc88ac657c2a1), [`921c88c`](https://github.com/vercel/workflow/commit/921c88cac69398ee9f583400126ebe95497e69fb), [`59caa10`](https://github.com/vercel/workflow/commit/59caa10236301c6c4cd266faa156a400ad4c60d5)]:
+  - @workflow/core@5.12.0
+  - workflow@5.12.0
+  - @workflow/world@5.5.1
+  - @workflow/world-local@5.7.1
+  - @workflow/cli@5.4.6
+
+## 5.1.15
+
+### Patch Changes
+
+- Updated dependencies [[`fdc6b9b`](https://github.com/vercel/workflow/commit/fdc6b9b662e3d4aba11d2cac192c33c51c2adc11), [`e6e647d`](https://github.com/vercel/workflow/commit/e6e647d9a99f31cb7ab6cbe34372b2954f1714cf), [`fa040d4`](https://github.com/vercel/workflow/commit/fa040d4973604cb3db3ca60b8ad3d9238e29668d), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`b3443bb`](https://github.com/vercel/workflow/commit/b3443bbd38a2c7de5b40baded0a4361e6a7a1097), [`cf2c22a`](https://github.com/vercel/workflow/commit/cf2c22a85430e1abf55a9fa59653a1e0a5a4e8dc), [`c37f9e8`](https://github.com/vercel/workflow/commit/c37f9e881f3482ba03f34814eb25f459132c31c9), [`aaf9621`](https://github.com/vercel/workflow/commit/aaf9621999bc515d2ea7cd6c54f681b4eb4c50d2), [`6b05783`](https://github.com/vercel/workflow/commit/6b05783baac9c801752546cd26ece45f87fb95e0), [`9a9209e`](https://github.com/vercel/workflow/commit/9a9209e28f6a08e3105c0462ab307dcec9200eeb), [`cac567e`](https://github.com/vercel/workflow/commit/cac567e825e3699b6d0d85344dd1f2cd21c19e83), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`996057d`](https://github.com/vercel/workflow/commit/996057d1c2ecab012f33b40702edeba42e5690ba), [`911f052`](https://github.com/vercel/workflow/commit/911f0526548d2d4bcd0f0154a7bcc98ca82ffd72), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2)]:
+  - @workflow/world@5.5.0
+  - @workflow/world-local@5.7.0
+  - @workflow/cli@5.4.5
+  - @workflow/core@5.11.0
+  - workflow@5.11.0
+
+## 5.1.14
+
+### Patch Changes
+
+- Updated dependencies [[`6d320ca`](https://github.com/vercel/workflow/commit/6d320ca9bc90affc4ec0770c528e60ab230bae83)]:
+  - @workflow/core@5.10.1
+  - @workflow/cli@5.4.4
+  - workflow@5.10.1
+
+## 5.1.13
+
+### Patch Changes
+
+- [#5972](https://github.com/vercel/workflow/pull/5972) [`e32ffad`](https://github.com/vercel/workflow/commit/e32ffad30080ba531fc44ae1bfe69808063433b4) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update `@hono/node-server` to 2.x
+- Updated dependencies [[`e5afd16`](https://github.com/vercel/workflow/commit/e5afd166b2278e3168c54bed60e01a92b390739d), [`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d)]:
+  - @workflow/core@5.10.0
+  - @workflow/world@5.4.5
+  - @workflow/world-local@5.6.6
+  - @workflow/cli@5.4.3
+  - workflow@5.10.0
+
 ## 5.1.12
 
 ### Patch Changes

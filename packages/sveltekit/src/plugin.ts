@@ -1,10 +1,14 @@
 import { existsSync } from 'node:fs';
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { loadConfig } from '@sveltejs/load-config';
 import { createBuildQueue } from '@workflow/builders';
 import { workflowTransformPlugin } from '@workflow/rollup';
-import { workflowHotUpdatePlugin } from '@workflow/vite';
+import {
+  workflowFlowAssetsPlugin,
+  workflowHotUpdatePlugin,
+} from '@workflow/vite';
 import type { Plugin, PluginOption } from 'vite';
 import { SvelteKitBuilder } from './builder.js';
 
@@ -25,7 +29,7 @@ const builders = new Map<string, Promise<SvelteKitBuilder>>();
 // to avoid loading the config and rebuilding routes again.
 const BUILD_CACHE_PATH = 'node_modules/.cache/workflow/sveltekit-build.json';
 
-type KitOptions = { files?: { routes?: unknown } };
+type KitOptions = { files?: { routes?: unknown }; adapter?: { name?: string } };
 type SvelteConfig = KitOptions & { kit?: KitOptions };
 
 export function workflowPlugin(
@@ -127,6 +131,9 @@ function createWorkflowPlugins(
       builder,
       enqueue,
     }),
+    // Emitted outside SvelteKit's `appDir`, which SvelteKit never copies to
+    // its public client output.
+    workflowFlowAssetsPlugin({ assetsDir: () => builder()?.flowAssetsDir }),
   ];
 }
 
@@ -164,7 +171,8 @@ async function loadBuilder(
 
   const config =
     (await findKitOptions(plugins)) ?? (await loadSvelteConfig(workingDir));
-  const routesDir = (config.kit ?? config).files?.routes;
+  const kit = config.kit ?? config;
+  const routesDir = kit.files?.routes;
   if (routesDir !== undefined && typeof routesDir !== 'string') {
     throw new Error('Expected kit.files.routes to be a string.');
   }
@@ -173,11 +181,24 @@ async function loadBuilder(
   const builder = new SvelteKitBuilder({
     routesDir: resolvedRoutesDir,
     workingDir,
+    ...(isAdapterNode5(kit, workingDir) && { inlineFlowAssets: true }),
     ...options,
   });
   await builder.build();
   await writeBuildCache(workingDir, resolvedRoutesDir);
   return builder;
+}
+
+function isAdapterNode5(kit: KitOptions, workingDir: string): boolean {
+  if (kit.adapter?.name !== '@sveltejs/adapter-node') return false;
+  try {
+    const require = createRequire(join(workingDir, 'package.json'));
+    const { version } = require('@sveltejs/adapter-node/package.json');
+    return version.startsWith('5.');
+  } catch {
+    // A shared config can provide an adapter the app cannot resolve directly.
+    return false;
+  }
 }
 
 async function findKitOptions(

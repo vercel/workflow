@@ -107,12 +107,12 @@ A step that started and whose invocation then fails is retried as usual, so its 
 
 ## Upgrading and rolling back
 
-A run that used the option can only be replayed by v5.9.1 or later. An older version hands the run's events to the workflow in the order they were stored, and can replay a different branch than the run took.
+A run that used the option can only be replayed by v5.10.0 or later. An older version hands the run's events to the workflow in the order they were stored, and can replay a different branch than the run took.
 
 On Vercel, a run only executes on the deployment that started it, so there is nothing to sequence.
 
 Where processes of several versions take runs from one queue, such as a rolling deployment on the Postgres World:
 
-1. Deploy v5.9.1 or later to every process that can receive the app's runs, with the option off.
+1. Deploy v5.10.0 or later to every process that can receive the app's runs, with the option off.
 2. Turn the option on once no older process is left.
-3. Keep every process on v5.9.1 or later until the runs that used the option have finished. Turning the option off stops runs from using it from then on. It does not change what those runs already wrote.
+3. Keep every process on v5.10.0 or later until the runs that used the option have finished. Turning the option off stops runs from using it from then on. It does not change what those runs already wrote.

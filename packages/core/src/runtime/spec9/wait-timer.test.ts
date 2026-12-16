@@ -1,6 +1,10 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getWaitContinuationMaxDelaySeconds } from '../wait-continuation.js';
 import {
+  createWaitTimerSender,
+  LOCK_TIMER_GRID_MS,
+  LOCK_TIMER_MARGIN_MS,
+  lockTimerAtMs,
   nearDueTimerIdempotencyKey,
   rearmsCoalescableTimer,
   SENT_NEAR_DUE_TIMER_KEYS_LIMIT,
@@ -240,5 +244,203 @@ describe('waitTimerDelaySeconds', () => {
     expect(
       waitTimerDelaySeconds({ kind: 'rate', remainingMs: 2_500, windowMs: 0 })
     ).toBe(3);
+  });
+});
+
+describe('lockTimerAtMs', () => {
+  const anchorMs = 1_900_000_065_000;
+  const near = 65_000;
+
+  it('gives every ask within one step the same point, never after the retry time', () => {
+    const points = new Set<number>();
+    // Asks a second apart through one grid step, each answered a near-head
+    // backstop later.
+    for (let t = 1; t < LOCK_TIMER_GRID_MS; t += 1_000) {
+      const nowMs = anchorMs + LOCK_TIMER_GRID_MS + t - 5_000;
+      const at = lockTimerAtMs({ anchorMs, retryAtMs: nowMs + near, nowMs });
+      expect(at).toBeLessThanOrEqual(nowMs + near);
+      expect(at).toBeGreaterThan(nowMs + LOCK_TIMER_MARGIN_MS);
+      points.add(at);
+    }
+    // Two points at most: a step's asks straddle one boundary.
+    expect(points.size).toBeLessThanOrEqual(2);
+  });
+
+  it("re-arms the chain's next link where a later ask already armed it", () => {
+    const link = anchorMs + 3 * LOCK_TIMER_GRID_MS;
+    const fromLink = lockTimerAtMs({
+      anchorMs,
+      retryAtMs: link + 200 + near,
+      nowMs: link + 200,
+    });
+    const fromWake = lockTimerAtMs({
+      anchorMs,
+      retryAtMs: link + 30_000 + near,
+      nowMs: link + 30_000,
+    });
+    expect(fromLink).toBe(link + LOCK_TIMER_GRID_MS);
+    expect(fromWake).toBe(fromLink);
+  });
+
+  it('spaces a far waiter by a coarser step', () => {
+    const nowMs = anchorMs + 10_000;
+    const at = lockTimerAtMs({
+      anchorMs,
+      retryAtMs: nowMs + 60 * 60_000,
+      nowMs,
+    });
+    expect(at - nowMs).toBeGreaterThanOrEqual(30 * 60_000);
+    expect(at).toBeLessThanOrEqual(nowMs + 60 * 60_000);
+    expect((at - anchorMs) % (32 * LOCK_TIMER_GRID_MS)).toBe(0);
+  });
+
+  it('takes a retry time too close for the grid as it is', () => {
+    const nowMs = anchorMs + 5_000;
+    expect(lockTimerAtMs({ anchorMs, retryAtMs: nowMs + 3_000, nowMs })).toBe(
+      nowMs + 3_000
+    );
+    // The logged retry time itself, before it is due: the anchor.
+    expect(
+      lockTimerAtMs({ anchorMs, retryAtMs: anchorMs, nowMs: anchorMs - near })
+    ).toBe(anchorMs);
+  });
+});
+
+describe('createWaitTimerSender', () => {
+  const NOW_MS = 1_000 * HOP_MS;
+  type Wait = { correlationId: string; resumeAtMs: number; seconds: number };
+  const wait = (correlationId: string, seconds = 5): Wait => ({
+    correlationId: `${correlationId}:${Math.random()}`,
+    resumeAtMs: NOW_MS + seconds * 1000,
+    seconds,
+  });
+  const sender = (
+    overrides: Partial<Parameters<typeof createWaitTimerSender<Wait>>[0]> = {}
+  ) => {
+    const queued: { correlationId: string; attempt: number; key: string }[] =
+      [];
+    const timers = createWaitTimerSender<Wait>({
+      waitContinuation: undefined,
+      mayHoldCoalescedTimer: false,
+      secondsFor: (w) => w.seconds,
+      queue: async (timer, _delaySeconds, key) => {
+        queued.push({
+          correlationId: timer.correlationId,
+          attempt: timer.attempt,
+          key,
+        });
+      },
+      ...overrides,
+    });
+    return { timers, queued };
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW_MS);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('skips untimed locks and keeps a single grid key on a near-due lock retry', async () => {
+    const w = wait('lock_key');
+    const { timers, queued } = sender({
+      waitContinuation: { correlationId: w.correlationId, attempt: 2 },
+      mayHoldCoalescedTimer: true,
+    });
+    await timers.send({ ...w, resumeAtMs: Infinity });
+    expect(queued).toHaveLength(0);
+    await timers.send(w, { nearDue: true });
+    expect(queued).toEqual([
+      {
+        correlationId: w.correlationId,
+        attempt: 0,
+        key: waitTimerMessage({ ...w, nowMs: NOW_MS, attempt: 0 })
+          .idempotencyKey,
+      },
+    ]);
+  });
+
+  it('sends each wait once, keyed by its hop, and skips waits already claimed', async () => {
+    const [a, b, c] = [wait('a'), wait('b'), wait('c')];
+    const claimed = new Set([c.correlationId]);
+    const { timers, queued } = sender({ claimed });
+    await timers.sendAll([a, b, a, c]);
+    expect(queued).toEqual(
+      [a, b].map((w) => ({
+        correlationId: w.correlationId,
+        attempt: 0,
+        key: waitTimerMessage({ ...w, nowMs: NOW_MS }).idempotencyKey,
+      }))
+    );
+    expect([a, b, c].every((w) => claimed.has(w.correlationId))).toBe(true);
+    await timers.sendAll([a, b]);
+    expect(queued).toHaveLength(2);
+  });
+
+  it('claims every wait before the first send starts', async () => {
+    const waits = [wait('a'), wait('b')];
+    const seen: boolean[] = [];
+    const { timers } = sender({
+      queue: async () => {
+        seen.push(waits.every((w) => timers.claimed(w.correlationId)));
+      },
+    });
+    await timers.sendAll(waits);
+    expect(seen).toEqual([true, true]);
+  });
+
+  it('releases the claim of a failed send and throws', async () => {
+    const [ok, failing] = [wait('ok'), wait('failing')];
+    const onSent = vi.fn();
+    const { timers } = sender({
+      onSent,
+      queue: async (timer) => {
+        if (timer.correlationId === failing.correlationId) {
+          throw new Error('queue unavailable');
+        }
+      },
+    });
+    await expect(timers.sendAll([ok, failing])).rejects.toThrow(
+      'queue unavailable'
+    );
+    expect(timers.claimed(ok.correlationId)).toBe(true);
+    expect(timers.claimed(failing.correlationId)).toBe(false);
+    expect(onSent).toHaveBeenCalledTimes(1);
+    expect(onSent).toHaveBeenCalledWith(ok, {
+      delaySeconds: ok.seconds,
+      nearDue: false,
+    });
+  });
+
+  it("re-arms the timer delivery's own wait under the next attempt's key", async () => {
+    const own = wait('own');
+    const other = wait('other');
+    const { timers, queued } = sender({
+      waitContinuation: { correlationId: own.correlationId, attempt: 2 },
+    });
+    await timers.sendAll([own, other]);
+    expect(queued.map((q) => q.attempt)).toEqual([3, 0]);
+    expect(queued[0].key).toBe(
+      waitTimerMessage({ ...own, nowMs: NOW_MS, attempt: 3 }).idempotencyKey
+    );
+  });
+
+  it('keys a near-due re-arm by the second, so a repeat within it is one message', async () => {
+    const w = wait('near-due');
+    const first = sender();
+    const second = sender();
+    await first.timers.send(w, { nearDue: true });
+    await second.timers.send(w, { nearDue: true });
+    expect(first.queued).toEqual([
+      {
+        correlationId: w.correlationId,
+        attempt: 0,
+        key: nearDueTimerIdempotencyKey({ ...w, nowMs: NOW_MS }),
+      },
+    ]);
+    expect(second.queued).toEqual([]);
+    expect(second.timers.claimed(w.correlationId)).toBe(true);
   });
 });

@@ -17,6 +17,7 @@ import type { Span } from '@opentelemetry/api';
 import {
   EntityConflictError,
   MaxEventsExceededError,
+  ReplayDivergenceError,
   RunExpiredError,
   WorkflowNotRegisteredError,
 } from '@workflow/errors';
@@ -37,6 +38,7 @@ import {
   deriveRunPayloadKeys,
   encrypt as encryptSerializedData,
 } from '../../serialization/encryption.js';
+import { recoverStateContext } from '../../serialization/state-recovery.js';
 import {
   dehydrateRunError,
   hydrateRunError,
@@ -46,6 +48,7 @@ import { remapErrorStack, stripInlineSourceMap } from '../../source-map.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { serializeTraceCarrier, trace } from '../../telemetry.js';
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
+import { isQuickJSBaselineSnapshotEnabled } from '../constants.js';
 import { maybeWarnApproachingEventLimit } from '../event-limit-warning.js';
 import { getPortLazy } from '../get-port-lazy.js';
 import {
@@ -56,37 +59,50 @@ import {
   stepDispatchIdempotencyKey,
 } from '../helpers.js';
 import { republishOwedForceClaimVictimWakes } from '../hook-wake.js';
+import { QuickJSAssetError } from '../quickjs-asset-error.js';
 import { quickjsWasiVersion } from '../quickjs-assets.generated.js';
 import {
   type EventCreator,
+  forgetRunAtSnapshotThreshold,
   isFirstInvocation,
   latchOversizedSnapshotRun,
   listRunLogFrom,
+  liveHeapBytes,
   noteSnapshotThresholdProgress,
   oversizedSnapshotRuns,
   runsBelowSnapshotThreshold,
+  sliceSnapshotDelta,
   tick,
-  warnOnce,
 } from '../quickjs-delivery-shared.js';
 import { QuickJSLogView } from '../quickjs-log-view.js';
 import { dispatchPendingOps } from '../quickjs-pending-ops.js';
 import {
   BASELINE_BUNDLE_FILENAME,
+  getQuickJSBaselineDictionary,
   type PendingHook,
   type PendingOperation,
   type PendingStep,
   type PendingWait,
+  type PrebuiltQuickJSBaseline,
+  registerPrebuiltQuickJSBaseline,
   startQuickJSWorkflow,
+  type WorkflowAssetLoader,
 } from '../quickjs-runtime.js';
 import {
   checkSnapshotMetadataBounds,
+  isSnapshotDictionaryCompressionAvailable,
   MAX_SNAPSHOT_PLAINTEXT_BYTES,
   openSnapshot,
   SnapshotRejectedError,
   sealSnapshot,
 } from '../quickjs-snapshot-codec.js';
+import {
+  warnDictionaryFailure,
+  warnOnce,
+} from '../quickjs-snapshot-warnings.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
+import type { ReplayRecoveryReporter } from '../replay-recovery-reporter.js';
 import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import {
   getSnapshotThresholdForHandler,
@@ -185,6 +201,7 @@ async function queueStepMessage(params: {
 }
 
 export async function runWorkflowWithQuickJS(params: {
+  replayRecoveryReporter?: ReplayRecoveryReporter;
   workflowCode: string;
   workflowName: string;
   workflowRun: WorkflowRun;
@@ -271,7 +288,17 @@ export async function runWorkflowWithQuickJS(params: {
    * or the world's dedupe window drops it and the wait loses its only timer.
    */
   waitContinuation?: { correlationId: string; attempt: number };
+  /**
+   * The header of the deployment bundle's baseline heap, prebuilt by the
+   * workflow builder (see `workflowEntrypoint`'s `quickjsBaseline` option).
+   * Registered so this instance restores it instead of evaluating the
+   * bundle to build it.
+   */
+  quickjsBaseline?: PrebuiltQuickJSBaseline;
+  /** Reads the files shipped with the flow route (the baseline heap). */
+  loadAsset?: WorkflowAssetLoader;
 }): Promise<{ timeoutSeconds?: number } | void> {
+  registerPrebuiltQuickJSBaseline(params.quickjsBaseline, params.loadAsset);
   const {
     workflowCode,
     workflowName,
@@ -442,6 +469,7 @@ export async function runWorkflowWithQuickJS(params: {
     preloadedEvents.length < snapshotThreshold;
   if (
     snapshotsStorage &&
+    !params.replayRecoveryReporter &&
     snapshotThreshold > 0 &&
     !isFirstInvocation(preloadedEvents) &&
     !preloadBelowThreshold &&
@@ -487,12 +515,26 @@ export async function runWorkflowWithQuickJS(params: {
             { workflowRunId: runId, message: outOfBounds }
           );
         } else {
+          // A snapshot compressed against the baseline heap needs that
+          // heap to decode. Every instance of the deployment derives the
+          // same one; openSnapshot rejects a digest that doesn't match, and
+          // asks for it only once the bytes decrypted. With baseline
+          // snapshots turned off there is no baseline to build, so such a
+          // snapshot is a miss.
           existingSnapshot = {
             data: await openSnapshot({
               runId,
               stored: loaded.data,
               metadata: loaded.metadata,
               encryptionKey,
+              getDictionary: async () =>
+                isQuickJSBaselineSnapshotEnabled()
+                  ? getQuickJSBaselineDictionary(
+                      workflowCodeForVM,
+                      workflowId,
+                      params.loadAsset
+                    )
+                  : undefined,
             }),
             metadata: loaded.metadata,
           };
@@ -514,7 +556,6 @@ export async function runWorkflowWithQuickJS(params: {
       );
     }
   }
-  const snapshotRestoreMs = Math.round(tick() - snapshotLoadStart);
   wfdiag('snapshot_load', {
     threshold: snapshotThreshold,
     restored: !!existingSnapshot,
@@ -522,9 +563,9 @@ export async function runWorkflowWithQuickJS(params: {
   });
 
   // Load the event log. With a restored snapshot only the delta after
-  // its cursor is needed — preloads (which are full logs without a
-  // cursor) are ignored on that path. Otherwise load the FULL log — on
-  // first invocation the preloaded events from the run_started response
+  // its cursor is needed. A complete, slot-verified preload with a
+  // continuation cursor can supply that delta. Otherwise load the FULL log.
+  // On first invocation the preloaded events from the run_started response
   // are the complete log and save the events.list round-trips; a
   // caller-attested complete preload (lazy hook fast path) is trusted
   // the same way. Preload is used even with snapshotting enabled: without
@@ -543,14 +584,25 @@ export async function runWorkflowWithQuickJS(params: {
   // one the caller read the preload to. Seeds the incremental reads and the
   // inline-delta requests that follow.
   let loadedCursor: string | null = null;
+  const delta =
+    existingSnapshot &&
+    preloadedEventsComplete &&
+    preloadedEvents &&
+    preloadedCursor
+      ? sliceSnapshotDelta(
+          preloadedEvents,
+          existingSnapshot.metadata.eventCount
+        )
+      : undefined;
   const usePreloaded =
-    !existingSnapshot &&
-    ((preloadedEventsComplete === true &&
-      Array.isArray(preloadedEvents) &&
-      preloadedEvents.length > 0) ||
-      isFirstInvocation(preloadedEvents));
+    delta !== undefined ||
+    (!existingSnapshot &&
+      ((preloadedEventsComplete === true &&
+        Array.isArray(preloadedEvents) &&
+        preloadedEvents.length > 0) ||
+        isFirstInvocation(preloadedEvents)));
   if (usePreloaded && preloadedEvents) {
-    events = preloadedEvents;
+    events = delta ?? preloadedEvents;
     loadedCursor = preloadedCursor ?? null;
   } else {
     const read = await listRunLogFrom(world, runId, snapshotCursor);
@@ -559,6 +611,7 @@ export async function runWorkflowWithQuickJS(params: {
     loadedCursor = read.cursor;
     loadedCovered = read.covered;
   }
+  const snapshotLoadMs = Math.round(tick() - snapshotLoadStart);
 
   // This invocation's view of the log, and the queue of events a World has
   // handed back on a write that the VM has not been given yet. Every write
@@ -577,12 +630,18 @@ export async function runWorkflowWithQuickJS(params: {
   // the top of the log).
   const loadedPosition = !loadedCovered
     ? undefined
-    : usePreloaded
-      ? events.length
+    : usePreloaded && preloadedEvents
+      ? preloadedEvents.length
       : (existingSnapshot?.metadata.eventCount ?? 0) + events.length;
   const logView = new QuickJSLogView(events, loadedCursor, loadedPosition);
+  const writeEvent: EventCreator = (data, eventParams) =>
+    params.replayRecoveryReporter
+      ? params.replayRecoveryReporter.withEventCreate(eventParams, (p) =>
+          world.events.create(runId, data, p)
+        )
+      : world.events.create(runId, data, eventParams);
   const createEvent: EventCreator = async (data, eventParams) => {
-    const result = await world.events.create(runId, data, {
+    const result = await writeEvent(data, {
       // Returned replay events only feed the log; read them the way replay
       // reads the log.
       resolveData: REPLAY_RESOLVE_DATA,
@@ -636,8 +695,7 @@ export async function runWorkflowWithQuickJS(params: {
    * asked for, because nothing replays a finished run's log. The node
    * engine's `deltaRequestCursor` makes the same exclusion for `sinceCursor`.
    */
-  const terminalCreateEvent: EventCreator = (data, eventParams) =>
-    world.events.create(runId, data, eventParams);
+  const terminalCreateEvent: EventCreator = writeEvent;
 
   // Event-limit guard: fail a runaway run once its log reaches the
   // server-supplied ceiling. With a restored snapshot `events` is only
@@ -750,8 +808,12 @@ export async function runWorkflowWithQuickJS(params: {
   });
 
   let session: Awaited<ReturnType<typeof startQuickJSWorkflow>>;
+  let vmRestoreAndReplayMs = 0;
+  const vmRestoreStart = tick();
   try {
     session = await startQuickJSWorkflow({
+      requireEventClaims: true,
+      loadAsset: params.loadAsset,
       // Pass the STRIPPED bundle to the VM so the inline source map
       // doesn't end up in the QuickJS heap. The original (unstripped)
       // `workflowCode` is still kept in this host-side scope and is used
@@ -766,8 +828,14 @@ export async function runWorkflowWithQuickJS(params: {
       port,
       runInput,
     });
+    vmRestoreAndReplayMs = tick() - vmRestoreStart;
   } catch (err) {
-    if (!existingSnapshot) throw err;
+    if (
+      !existingSnapshot ||
+      QuickJSAssetError.is(err) ||
+      ReplayDivergenceError.is(err)
+    )
+      throw err;
     // Snapshot restore failed (corrupt bytes, incompatible quickjs-wasi
     // build across a redeploy without version-skew protection, ...).
     // Fall back to a fresh boot + full event replay — always correct,
@@ -793,6 +861,8 @@ export async function runWorkflowWithQuickJS(params: {
     if (read.covered) logView.setPosition(read.cursor, events.length);
     else logView.advanceCursor(read.cursor);
     session = await startQuickJSWorkflow({
+      requireEventClaims: true,
+      loadAsset: params.loadAsset,
       workflowCode: workflowCodeForVM,
       workflowId,
       workflowRun,
@@ -804,12 +874,25 @@ export async function runWorkflowWithQuickJS(params: {
     });
   }
   let result = session.result;
+  params.replayRecoveryReporter?.activate();
+  const snapshotRestoreMs = Math.round(snapshotLoadMs + vmRestoreAndReplayMs);
 
   if (existingSnapshot) {
     runtimeLogger.info('QuickJS runtime: restored VM snapshot', {
       workflowRunId: runId,
       deltaEvents: events.length,
+      loadMs: snapshotLoadMs,
       restoreMs: snapshotRestoreMs,
+    });
+  }
+  if (session.phases) {
+    parentSpan?.setAttributes({
+      ...Attribute.QuickJSWasmCompileMs(session.phases.wasmCompileMs),
+      ...Attribute.QuickJSBaseline(session.phases.baseline),
+      ...Attribute.QuickJSBaselineMs(session.phases.baselineMs),
+      ...Attribute.QuickJSVmBootMs(session.phases.vmBootMs),
+      ...Attribute.QuickJSReplayMs(session.phases.replayMs),
+      ...Attribute.QuickJSEventsReplayed(session.phases.eventsReplayed),
     });
   }
   if (snapshotThreshold > 0) {
@@ -818,6 +901,7 @@ export async function runWorkflowWithQuickJS(params: {
       ...(existingSnapshot
         ? {
             ...Attribute.QuickJSSnapshotDeltaEvents(events.length),
+            ...Attribute.QuickJSSnapshotLoadMs(snapshotLoadMs),
             ...Attribute.QuickJSSnapshotRestoreMs(snapshotRestoreMs),
           }
         : {}),
@@ -973,6 +1057,8 @@ export async function runWorkflowWithQuickJS(params: {
         /** The log position the heap has consumed through. */
         eventsCursor: string;
         eventsThroughCursor: number;
+        /** Live QuickJS heap at capture (see `SnapshotMetadata.heapBytes`). */
+        heapBytes?: number;
       }
     | undefined;
   // Set when an inline step's lazy claim came back `throttled`: the exit
@@ -1482,6 +1568,11 @@ export async function runWorkflowWithQuickJS(params: {
                       step.input,
                       encryptionKey
                     ),
+                    stateContext: step.input
+                      ? await session.inlineState?.forInput(step.input, () =>
+                          recoverStateContext(runId, encryptionKey, step.input)
+                        )
+                      : undefined,
                     // Ownership stamp: wake replays see the body as in
                     // flight in this invocation and arm a delayed backstop
                     // instead of immediately requeueing the step.
@@ -1638,7 +1729,7 @@ export async function runWorkflowWithQuickJS(params: {
       positionCount !== undefined &&
       logView.bufferedCount === 0 &&
       // Once oversized, always oversized (linear memory never shrinks):
-      // skip BEFORE the capture, which costs two full heap copies.
+      // skip BEFORE the capture, which copies the full heap.
       !oversizedSnapshotRuns.has(runId)
     ) {
       try {
@@ -1646,6 +1737,7 @@ export async function runWorkflowWithQuickJS(params: {
           ...session.snapshot(),
           eventsCursor: positionCursor,
           eventsThroughCursor: positionCount,
+          heapBytes: liveHeapBytes(session),
         };
         if (capturedSnapshot.data.byteLength > MAX_SNAPSHOT_PLAINTEXT_BYTES) {
           // A heap this large costs more to store/decompress than the
@@ -1694,6 +1786,7 @@ export async function runWorkflowWithQuickJS(params: {
       clockMs: snapshot.clockMs,
       engineVersion: snapshot.engineVersion,
       formatVersion: SNAPSHOT_FORMAT_VERSION,
+      heapBytes: snapshot.heapBytes,
     };
     snapshotStored = true;
     safeWaitUntil(
@@ -1705,11 +1798,29 @@ export async function runWorkflowWithQuickJS(params: {
         // doesn't block the event loop either.)
         await new Promise((resolve) => setImmediate(resolve));
         const t0 = tick();
+        // Compress against the deployment's baseline heap when there is
+        // one: a run's heap mostly repeats it, so only the run's own state
+        // is stored. Respects WORKFLOW_QUICKJS_BASELINE_SNAPSHOT=0 (no
+        // baseline is prepared for this purpose alone).
+        const dictionary =
+          isQuickJSBaselineSnapshotEnabled() &&
+          isSnapshotDictionaryCompressionAvailable()
+            ? await getQuickJSBaselineDictionary(
+                workflowCodeForVM,
+                workflowId,
+                params.loadAsset
+              ).catch(warnDictionaryFailure)
+            : undefined;
+        if (dictionary) metadata.baselineDigest = dictionary.digest;
+        // Informational (not sealed): lets the World report the heap size
+        // the size ceiling applies to.
+        metadata.plaintextBytes = snapshot.data.byteLength;
         const toStore = await sealSnapshot({
           runId,
           heap: snapshot.data,
           metadata,
           encryptionKey,
+          dictionary,
         });
         await snapshotsStorage.save(runId, toStore, metadata);
         // A concurrent invocation may have finished the run while this
@@ -1768,6 +1879,8 @@ export async function runWorkflowWithQuickJS(params: {
   // Runs that end with no invocation observing it (cancelled externally)
   // are left to the World: storage-side retention is the backstop there.
   const scheduleSnapshotDelete = (): void => {
+    forgetRunAtSnapshotThreshold(runId);
+    runsBelowSnapshotThreshold.delete(runId);
     if (!snapshotsStorage) return;
     const mayExist =
       snapshotStored ||

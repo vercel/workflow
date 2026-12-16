@@ -40,14 +40,16 @@ import {
   isTerminalWorkflowRunStatus,
   type RunInput,
   type SerializedData,
+  SNAPSHOT_FORMAT_VERSION,
+  SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_COMPRESSION,
   slotToEventId,
   type WorkflowInvokePayload,
   type WorkflowRun,
+  type WorkflowRunStatus,
 } from '@workflow/world';
-
 import { decodeTime } from 'ulid';
 import {
   classifyRunError,
@@ -99,7 +101,6 @@ import {
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
   MAX_RUN_AHEAD_RESTARTS,
-  WAIT_TIMER_SEND_CONCURRENCY,
 } from '../constants.js';
 import {
   clampMaxEvents,
@@ -136,9 +137,23 @@ import {
   rootRunIdFrom,
   type SlotSnapshotParams,
   settleEventSlotGap,
+  shouldRetryWithoutEventCursor,
   slotSnapshotParams,
 } from '../helpers.js';
+import { armLockTick, worldRunsLockTicks } from '../lock-tick.js';
+import { isLockRefusal, publishLockHandoffWakes } from '../lock-wake.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
+import { QuickJSAssetError } from '../quickjs-asset-error.js';
+import {
+  forgetRunAtSnapshotThreshold,
+  tick,
+} from '../quickjs-delivery-shared.js';
+import {
+  checkSnapshotMetadataBounds,
+  openSnapshot,
+  SnapshotRejectedError,
+} from '../quickjs-snapshot-codec.js';
+import { warnOnce } from '../quickjs-snapshot-warnings.js';
 import { maybeWarnRepeatedSteps } from '../repeated-step-warning.js';
 import { handleReplayBudgetExhausted } from '../replay-budget.js';
 import {
@@ -148,7 +163,6 @@ import {
 import { resumeTimingForMessage } from '../resume-latency.js';
 import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
-import { runBounded } from '../settle-all.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
 import {
   ackRefusedStartHookCandidate,
@@ -156,16 +170,22 @@ import {
   recordAcceptedStartHookCandidate,
 } from '../start-hook-delivery.js';
 import { computeStepLatencyTracking } from '../step-latency.js';
-import { useQuickJSVm } from '../vm-mode.js';
+import {
+  getSnapshotThresholdForHandler,
+  isSnapshotThresholdConfigured,
+  isUnencryptedSnapshottingAllowed,
+  useQuickJSVm,
+} from '../vm-mode.js';
 import { getNearDueWaitWindowSeconds } from '../wait-continuation.js';
+import { waitUntil } from '../wait-until.js';
 import { consumeOwnResolvingWrite } from './consume-after-commit.js';
 import {
   forgetConsumedPosition,
-  hasConsumedPosition,
   isAboveConsumedPosition,
   isCompletedWaitTimer,
   isNoopDelivery,
   isTerminalRun,
+  mayBeNoopDelivery,
   recordCompletedWait,
   recordConsumedPosition,
   recordTerminalRun,
@@ -224,6 +244,10 @@ import {
   stepCreationOf,
 } from './log-state.js';
 import {
+  deleteParkedQuickJSSnapshot,
+  getParkedQuickJSSnapshot,
+} from './quickjs-parked-cache.js';
+import {
   getOrchestratorReadTimeoutMs,
   readWithDeadline,
 } from './read-deadline.js';
@@ -239,12 +263,20 @@ import {
   runAheadHazard,
 } from './run-ahead.js';
 import {
+  loadSnapshotTail,
+  type PreloadedQuickJSSnapshot,
+  type ProbedQuickJSSnapshot,
+  shouldProbeSnapshotBeforeFullLoad,
+  validateSnapshotTail,
+} from './snapshot-tail.js';
+import {
   committedBelowPrediction,
   displacesSpeculation,
   foldReadEvents,
   settledOutcomeFold,
   speculativeSlotFor,
 } from './speculative-placement.js';
+import { lockLostAtRetry } from './step-delivery.js';
 import {
   BatchStartReports,
   executeStep,
@@ -268,9 +300,8 @@ import {
 } from './step-wait-creation.js';
 import { handleSuspension, pendingQueueDrain } from './suspension-handler.js';
 import {
-  nearDueTimerIdempotencyKey,
-  rearmsCoalescableTimer,
-  sendNearDueTimerOnce,
+  createWaitTimerSender,
+  lockTimerAtMs,
   waitTimerDelaySeconds,
   waitTimerMessage,
 } from './wait-timer.js';
@@ -346,8 +377,17 @@ function startedFromBatch(
 export async function runSpec9Delivery(
   delivery: WorkflowDelivery
 ): Promise<DeliveryResult> {
-  const continuation: { handoff: boolean; exit?: string } = { handoff: false };
+  const continuation: DeliveryContinuation = {
+    handoff: false,
+    lockTickArms: [],
+  };
   const result = await runDelivery(delivery, continuation);
+  // The lock ticks this delivery's lock answers named are armed before it
+  // acknowledges, whichever way it ended: a waiting call the World answered
+  // without a retry time has no timer of its own, so the tick is what wakes
+  // it. A failed arm fails the delivery; its redelivery asks the World again
+  // and arms the tick again (one message per tick and grid point).
+  await awaitLockTickArms(continuation.lockTickArms);
   // Why the delivery ended early, if it did. The reason's prefix goes on the
   // span (bounded values); the full reason, which can carry an error message,
   // only reaches the debug log.
@@ -381,9 +421,31 @@ function countWorkflowEvents(events: readonly Event[]): number {
   return events.reduce((n, e) => (isSealedNoopEvent(e) ? n : n + 1), 0);
 }
 
+/** How a delivery ended, beside its result (see {@link runSpec9Delivery}). */
+interface DeliveryContinuation {
+  handoff: boolean;
+  exit?: string;
+  /** The arms of the lock ticks the delivery's lock answers named. */
+  lockTickArms: Promise<void>[];
+}
+
+/**
+ * Waits for every lock tick arm of a delivery, and throws the first failure
+ * (`armLockTick` logged it), so the queue delivers the message again.
+ */
+async function awaitLockTickArms(
+  arms: readonly Promise<void>[]
+): Promise<void> {
+  if (arms.length === 0) return;
+  const settled = await Promise.allSettled(arms);
+  for (const outcome of settled) {
+    if (outcome.status === 'rejected') throw outcome.reason;
+  }
+}
+
 async function runDelivery(
   delivery: WorkflowDelivery,
-  continuation: { handoff: boolean; exit?: string }
+  continuation: DeliveryContinuation
 ): Promise<DeliveryResult> {
   const {
     workflowCode,
@@ -398,6 +460,8 @@ async function runDelivery(
     replayBudget,
     prefetchedRun,
     runSpecVersion,
+    quickjsBaseline,
+    loadAsset,
   } = delivery;
   let { resumeTracking } = delivery;
   const {
@@ -422,6 +486,30 @@ async function runDelivery(
   // Waits a `run.wakeUp()` asked this delivery to complete now, whatever
   // their `resumeAt`. Spent on the first pass that sees them.
   const wakeUpWaits = new Set(completeWaits ?? []);
+  // Waiting lock calls this delivery asked for their slot already, and the
+  // retry time the World answered with: each is asked once per delivery,
+  // whatever its backstop (a handoff from another run arrives as a plain
+  // wake of this run), then not again before that time. A slot one of this
+  // run's own writes handed to it is asked for at once.
+  const lockNotBeforeMs = new Map<string, number>();
+  const ownLockHandoffs = new Set<string>();
+  const lockDue = (wait: OpenWait): boolean => {
+    if (ownLockHandoffs.has(wait.correlationId)) return true;
+    const notBefore = lockNotBeforeMs.get(wait.correlationId);
+    return notBefore === undefined || notBefore <= Date.now();
+  };
+  // When this delivery next acts on an open wait: a waiting lock call at
+  // the retry time the World last answered with (which can be past its
+  // `lock_created`'s logged one), or now for a slot one of this run's own
+  // writes handed it; any other wait at its logged deadline.
+  const waitDueAtMs = (wait: OpenWait): number =>
+    wait.kind !== 'lock'
+      ? wait.resumeAtMs
+      : ownLockHandoffs.has(wait.correlationId)
+        ? Date.now()
+        : (lockNotBeforeMs.get(wait.correlationId) ?? wait.resumeAtMs);
+  // Wakes owed to the runs this delivery's writes handed lock slots to.
+  const pendingLockWakes = new Set<Promise<unknown>>();
   // The creator identity this delivery holds: its message's id, and that
   // message's delivery count in attempts, which leave out handed-off
   // deliveries. A delivery after a handoff continues the run the way a new
@@ -701,14 +789,31 @@ async function runDelivery(
         event.eventData.acquireAt !== undefined)
     ) {
       ownOpenWaits.set(id, event);
+    } else if (event.eventType === 'lock_created') {
+      // A lock call that has to wait: open like a wait until its
+      // `lock_acquired` (see `openWaits`). This delivery just heard where
+      // it stands, so it doesn't ask again before its retry time, nor at
+      // all when the World named none (a handoff's wake, or the World's
+      // lock tick, wakes it).
+      ownOpenWaits.set(id, event);
+      lockNotBeforeMs.set(
+        id,
+        event.eventData.retryAt !== undefined
+          ? new Date(event.eventData.retryAt).getTime()
+          : Number.POSITIVE_INFINITY
+      );
     } else if (
       event.eventType === 'wait_completed' ||
-      event.eventType === 'rate_acquired'
+      event.eventType === 'rate_acquired' ||
+      event.eventType === 'lock_acquired'
     ) {
       ownOpenWaits.delete(id);
       completedWaits.add(id);
       recordCompletedWait(world, runId, id);
-    } else if (event.eventType === 'rate_failed') {
+    } else if (
+      event.eventType === 'rate_failed' ||
+      event.eventType === 'lock_failed'
+    ) {
       ownOpenWaits.delete(id);
     }
   };
@@ -736,6 +841,38 @@ async function runDelivery(
       stats: worldErrorStats,
     });
     created.onAccepted = noteCommitted;
+    created.onLockHandoffs = (handoffs) => {
+      const wake = publishLockHandoffWakes(
+        world,
+        runId,
+        handoffs,
+        namespace
+      ).then((own) => {
+        for (const correlationId of own) ownLockHandoffs.add(correlationId);
+      });
+      pendingLockWakes.add(wake);
+      waitUntil(wake);
+      void wake.finally(() => pendingLockWakes.delete(wake));
+    };
+    // A lock answer named a tick of the World's: arm it on this deployment
+    // before the delivery acknowledges (with the handoff wakes). A waiting
+    // call the World answered without a `retryAt` has no timer of its own,
+    // so the arm is not best effort: a failed one fails the delivery
+    // (`awaitLockTickArms` throws it), and the queue delivers it again, which
+    // asks the World again and arms again.
+    created.onLockTick = (tick, correlationId) => {
+      const armed = armLockTick(
+        world,
+        tick,
+        { workflowRunId: runId, correlationId },
+        namespace
+      );
+      // Thrown where the delivery awaits it (`awaitLockTickArms`), never
+      // unhandled here.
+      armed.catch(() => {});
+      continuation.lockTickArms.push(armed);
+      waitUntil(armed.catch(() => {}));
+    };
     return created;
   };
   let writer = newWriter();
@@ -1268,6 +1405,7 @@ async function runDelivery(
       err,
       errorCode,
       logMessage: 'Fatal runtime error during workflow setup',
+      namespace,
     });
     return true;
   };
@@ -1308,6 +1446,34 @@ async function runDelivery(
     );
   };
 
+  /**
+   * The sender of this delivery's wait timers, shared with the QuickJS
+   * engine (`createWaitTimerSender`). Its claims are `timedWaits`, which the
+   * QuickJS engine's sends fill too (`onWaitTimerSent`). A sleep's delay
+   * rounds up, a rate call's may wake early (`waitTimerDelaySeconds`).
+   */
+  const timerSender = createWaitTimerSender<{
+    correlationId: string;
+    resumeAtMs: number;
+    kind?: 'wait' | 'rate' | 'lock';
+  }>({
+    waitContinuation,
+    mayHoldCoalescedTimer,
+    claimed: timedWaits,
+    secondsFor: (wait, nowMs) =>
+      waitTimerDelaySeconds({
+        kind: wait.kind,
+        remainingMs: wait.resumeAtMs - nowMs,
+        windowMs: getOrchestratorRateWaitMs(),
+      }),
+    queue: (timerContinuation, delaySeconds, idempotencyKey) =>
+      wakeSelf(
+        { waitContinuation: timerContinuation },
+        delaySeconds,
+        idempotencyKey
+      ),
+  });
+
   // Deployment-affinity guard, shared by the two paths that
   // execute a run: queued step executions and flow replays.
   const guardDeployment = async (
@@ -1324,6 +1490,7 @@ async function runDelivery(
       retryCount: deploymentMismatchRetryCount,
       beforeStop,
       writeEvent,
+      namespace,
       isDeploymentUnavailableError: world.isDeploymentUnavailableError,
       reenqueue: async ({
         deploymentId,
@@ -1462,6 +1629,7 @@ async function runDelivery(
         err,
         errorCode,
         logMessage: 'Fatal error while preparing background workflow step',
+        namespace,
       });
       return;
     }
@@ -1514,7 +1682,7 @@ async function runDelivery(
     (!waitContinuation ||
       isCompletedWaitTimer(world, runId, waitContinuation)) &&
     wakeUpWaits.size === 0 &&
-    hasConsumedPosition(world, runId) &&
+    mayBeNoopDelivery(world, runId) &&
     !wakesForNewEvent()
   ) {
     const tail = await world.events.list({
@@ -1549,6 +1717,12 @@ async function runDelivery(
   while (true) {
     try {
       const result = await orchestrate();
+      if (result === 'retry-divergence') {
+        forgetConsumedPosition(world, runId);
+        deleteParkedQuickJSSnapshot(world, runId);
+        restartInPlace();
+        continue;
+      }
       // A failed turbo `run_started` decides the delivery even when the pass
       // returned normally: a handler that reads a conflict as "the run
       // already finished" (a terminal write's, say) may have swallowed the
@@ -1943,9 +2117,11 @@ async function runDelivery(
   }
 
   async function orchestrate(): Promise<
-    { timeoutSeconds: number } | undefined
+    { timeoutSeconds: number } | 'retry-divergence' | undefined
   > {
     let run: WorkflowRun | undefined;
+    let preloadedSnapshot: PreloadedQuickJSSnapshot | undefined;
+    let snapshotAlreadyProbed: ProbedQuickJSSnapshot | undefined;
     if (turbo && runInput) {
       run = startTurbo(runInput);
       try {
@@ -1980,6 +2156,13 @@ async function runDelivery(
         return undefined;
       }
     } else {
+      const parkedSnapshot =
+        divergences.length === 0 &&
+        !runInput &&
+        hookInput === undefined &&
+        !recoveryDelivery
+          ? getParkedQuickJSSnapshot(world, runId)
+          : undefined;
       if (startHookFirstDelivery && runInput) {
         // --- Run setup: a start-hook candidate's first delivery ---
         // Its `run_started` decides admission (and creates the run if
@@ -2001,6 +2184,504 @@ async function runDelivery(
           cursor: null,
         };
         run = synthesizedRun(runInput);
+      } else if (parkedSnapshot !== undefined) {
+        // --- Run setup: in-process parked QuickJS snapshot + tail load ---
+        // The heap and its cursor are already in RAM, so `runs.get` and the
+        // tail `events.list(cursor)` run in parallel in ONE round trip — no
+        // storage read, decompression, or decryption. Any mismatch, rejected
+        // cursor, gap, or mark below the cursor evicts the entry and falls
+        // back cleanly to `fullLoad()`.
+        const snapshotLoadStart = tick();
+        const parkedCursor = parkedSnapshot.metadata.eventsCursor;
+        const parkedEventCount = parkedSnapshot.metadata.eventCount;
+        const parkedMetadataValid =
+          parkedSnapshot.metadata.formatVersion === SNAPSHOT_FORMAT_VERSION &&
+          parkedSnapshot.metadata.rngDraws !== undefined &&
+          ('session' in parkedSnapshot.data ||
+            parkedSnapshot.metadata.serdeRootPtr !== undefined) &&
+          !checkSnapshotMetadataBounds(parkedSnapshot.metadata) &&
+          typeof parkedCursor === 'string' &&
+          parkedCursor.length > 0 &&
+          parkedEventCount !== undefined &&
+          parkedEventCount >= 2;
+        const [runOutcome, tailOutcome, keyOutcome, quickjsModule] =
+          await Promise.allSettled([
+            prefetchedRun ?? world.runs.get(runId, { resolveData: 'none' }),
+            parkedMetadataValid
+              ? writer.exclusive(async () => {
+                  const read = await loadSnapshotTail({
+                    world,
+                    runId,
+                    afterCursor: parkedCursor,
+                    snapshotEventCount: parkedEventCount,
+                    eventLimit: clampMaxEvents,
+                  });
+                  if (read.snapshot) {
+                    writer.adoptSnapshot(read.snapshot);
+                  }
+                  return read;
+                })
+              : Promise.resolve(undefined),
+            encryptionKey.value,
+            import('./quickjs-entrypoint.js'),
+          ]);
+        run =
+          runOutcome.status === 'fulfilled'
+            ? (runOutcome.value as WorkflowRun)
+            : undefined;
+        if (!run) {
+          deleteParkedQuickJSSnapshot(world, runId);
+          throw runOutcome.status === 'rejected'
+            ? runOutcome.reason
+            : new WorkflowRuntimeError(`Workflow run "${runId}" not found`);
+        }
+        if (isTerminalWorkflowRunStatus(run.status)) {
+          deleteParkedQuickJSSnapshot(world, runId);
+          forgetRunAtSnapshotThreshold(runId);
+          runtimeLogger.info('Workflow already completed or failed, skipping', {
+            workflowRunId: runId,
+            status: run.status,
+          });
+          return undefined;
+        }
+        if (
+          await handOffToRunOrchestrator({
+            world,
+            message: delivery.message,
+            metadata,
+            run,
+            singleOrchestrator: true,
+          })
+        ) {
+          return undefined;
+        }
+        let isQuickJS = false;
+        try {
+          isQuickJS = useQuickJSVm(run);
+        } catch {
+          isQuickJS = false;
+        }
+        let parkedMissReason: string | undefined;
+        if (
+          parkedMetadataValid &&
+          isQuickJS &&
+          run.status === 'running' &&
+          tailOutcome.status === 'fulfilled' &&
+          tailOutcome.value?.snapshot !== undefined &&
+          quickjsModule.status === 'fulfilled' &&
+          keyOutcome.status === 'fulfilled' &&
+          parkedSnapshot.metadata.engineVersion ===
+            quickjsModule.value.quickjsWasiVersion
+        ) {
+          const tail = tailOutcome.value;
+          const fenceSnapshot = tail.snapshot;
+          const validation = fenceSnapshot
+            ? validateSnapshotTail({
+                snapshotEventCount: parkedEventCount,
+                events: tail.events,
+                fenceSnapshot,
+                stoppedAtEventLimit: tail.stoppedAtEventLimit !== undefined,
+              })
+            : { ok: false as const, reason: 'missing_fence_snapshot' };
+          if (!validation.ok) parkedMissReason = validation.reason;
+          if (validation.ok) {
+            if (tail.maxEvents !== undefined) {
+              maxEventsLimit = clampMaxEvents(tail.maxEvents);
+            }
+            logStoppedAtEventLimit = tail.stoppedAtEventLimit !== undefined;
+            logBehind = false;
+            log = { events: tail.events, cursor: tail.cursor };
+            writer.observeSlot(
+              Math.max(
+                indexOf(log.events).maxSlot() ?? 0,
+                validation.tailPosition
+              )
+            );
+            preloadedSnapshot = {
+              data: parkedSnapshot.data,
+              metadata: parkedSnapshot.metadata,
+              deltaEvents: tail.events,
+              deltaCursor: tail.cursor,
+              deltaCovered: tail.covered,
+              deltaPages: tail.pages,
+              tailPosition: validation.tailPosition,
+              effectiveRestoredEventCount:
+                validation.effectiveRestoredEventCount,
+              loadMs: Math.round(tick() - snapshotLoadStart),
+              encryptionKey: keyOutcome.value,
+              source: 'parked',
+              eventsSincePersisted: parkedSnapshot.eventsSincePersisted,
+              retryExhaustionScan: parkedSnapshot.retryExhaustionScan,
+            };
+          }
+        } else if (
+          tailOutcome.status === 'rejected' &&
+          !shouldRetryWithoutEventCursor(
+            tailOutcome.reason,
+            parkedCursor ?? '',
+            false
+          )
+        ) {
+          deleteParkedQuickJSSnapshot(world, runId, parkedSnapshot.data);
+          workflowRun ??= run;
+          if (await recordWorkflowSetupFailure(tailOutcome.reason)) {
+            return undefined;
+          }
+          throw tailOutcome.reason;
+        }
+        if (!preloadedSnapshot) {
+          parkedMissReason ??= !parkedMetadataValid
+            ? 'invalid_metadata'
+            : !isQuickJS || run.status !== 'running'
+              ? 'not_applicable'
+              : tailOutcome.status === 'rejected'
+                ? 'cursor_rejected'
+                : tailOutcome.value?.snapshot === undefined
+                  ? 'missing_fence_snapshot'
+                  : quickjsModule.status === 'fulfilled' &&
+                      parkedSnapshot.metadata.engineVersion !==
+                        quickjsModule.value.quickjsWasiVersion
+                    ? 'format_mismatch'
+                    : 'load_failed';
+          span?.addEvent('workflow.quickjs.snapshot.parked_miss', {
+            reason: parkedMissReason,
+          });
+          runtimeLogger.debug(
+            'QuickJS runtime: parked snapshot not usable, falling back to a full load',
+            { workflowRunId: runId, reason: parkedMissReason }
+          );
+          deleteParkedQuickJSSnapshot(world, runId, parkedSnapshot.data);
+          try {
+            await fullLoad();
+          } catch (error) {
+            try {
+              if (
+                !WorkflowRunNotFoundError.is(error) &&
+                !(WorkflowWorldError.is(error) && error.status === 404)
+              ) {
+                throw error;
+              }
+              span?.addEvent('workflow.replay.load.not_found_retry');
+              await fullLoad();
+            } catch (retryError) {
+              workflowRun ??= run;
+              if (await recordWorkflowSetupFailure(retryError)) {
+                return undefined;
+              }
+              throw retryError;
+            }
+          }
+        }
+      } else if (
+        divergences.length === 0 &&
+        shouldProbeSnapshotBeforeFullLoad({
+          world,
+          runId,
+          prefetchedRun,
+          hasRunInput: runInput !== undefined,
+          hasHookInput: hookInput !== undefined,
+          recoveryDelivery,
+          runAheadRestarts,
+        })
+      ) {
+        // --- Run setup: QuickJS snapshot probe + tail load ---
+        // When a usable VM snapshot exists, read only the events recorded
+        // after its cursor (carrying the in-band fence snapshot on the first
+        // page) instead of streaming the entire event log. Any miss, mismatch,
+        // gap, or consumption-order mark crossing the cursor falls back to
+        // `fullLoad()` below.
+        const snapshotsStorage = world.experimental_snapshots!;
+        const snapshotLoadStart = tick();
+        const [runOutcome, snapshotOutcome] = await Promise.allSettled([
+          prefetchedRun ?? world.runs.get(runId, { resolveData: 'none' }),
+          snapshotsStorage.load(runId),
+        ]);
+        run =
+          runOutcome.status === 'fulfilled'
+            ? (runOutcome.value as WorkflowRun)
+            : undefined;
+        if (!run) {
+          if (!runInput) {
+            throw runOutcome.status === 'rejected'
+              ? runOutcome.reason
+              : new WorkflowRuntimeError(`Workflow run "${runId}" not found`);
+          }
+          log = { events: [], cursor: null };
+          if (!writer.hasSnapshot) {
+            writer.adoptSnapshot(RESILIENT_START_SNAPSHOT);
+          }
+        } else {
+          if (isTerminalWorkflowRunStatus(run.status)) {
+            forgetRunAtSnapshotThreshold(runId);
+            runtimeLogger.info(
+              'Workflow already completed or failed, skipping',
+              {
+                workflowRunId: runId,
+                status: run.status,
+              }
+            );
+            return undefined;
+          }
+          if (
+            await handOffToRunOrchestrator({
+              world,
+              message: delivery.message,
+              metadata,
+              run,
+              singleOrchestrator: true,
+            })
+          ) {
+            return undefined;
+          }
+          let isQuickJS = false;
+          try {
+            isQuickJS = useQuickJSVm(run);
+          } catch {
+            // Invalid `executionContext.workflowVm` surfaces on the normal
+            // setup path below after `fullLoad()`.
+            isQuickJS = false;
+          }
+          const snapshotThreshold = isQuickJS
+            ? getSnapshotThresholdForHandler(run, (message) =>
+                warnOnce(`snapshot-threshold:${message}`, () =>
+                  runtimeLogger.warn(
+                    'QuickJS runtime: invalid snapshot threshold, snapshotting disabled',
+                    { workflowRunId: runId, message }
+                  )
+                )
+              )
+            : 0;
+          if (isQuickJS && snapshotThreshold > 0 && run.status === 'running') {
+            if (snapshotOutcome.status === 'rejected') {
+              snapshotAlreadyProbed = {
+                stored: false,
+                fallbackReason: 'load_failed',
+              };
+              runtimeLogger.warn(
+                'QuickJS runtime: snapshot load failed, falling back to full replay',
+                {
+                  workflowRunId: runId,
+                  reason: 'load_failed',
+                  message: (snapshotOutcome.reason as Error)?.message,
+                }
+              );
+            } else if (snapshotOutcome.value !== null) {
+              const loaded = snapshotOutcome.value;
+              let fallbackReason: string | undefined;
+              const [resolvedKey, quickjsModule] = await Promise.all([
+                encryptionKey.value,
+                import('./quickjs-entrypoint.js'),
+              ]);
+              if (!resolvedKey && !isUnencryptedSnapshottingAllowed()) {
+                if (isSnapshotThresholdConfigured(run)) {
+                  warnOnce('snapshot-unencrypted', () =>
+                    runtimeLogger.warn(
+                      'QuickJS runtime: VM snapshotting is configured but this run has no encryption key; ' +
+                        'snapshots are disabled. Set WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED=1 to store them unencrypted.',
+                      { workflowRunId: runId }
+                    )
+                  );
+                }
+              } else {
+                const version = loaded.metadata.formatVersion;
+                const outOfBounds = checkSnapshotMetadataBounds(
+                  loaded.metadata
+                );
+                if (
+                  version !== SNAPSHOT_FORMAT_VERSION ||
+                  loaded.metadata.rngDraws === undefined ||
+                  loaded.metadata.serdeRootPtr === undefined ||
+                  loaded.metadata.engineVersion !==
+                    quickjsModule.quickjsWasiVersion
+                ) {
+                  fallbackReason = 'format_mismatch';
+                  runtimeLogger.warn(
+                    'QuickJS runtime: snapshot format/engine mismatch, falling back to full replay',
+                    {
+                      workflowRunId: runId,
+                      snapshotVersion: version,
+                      expectedVersion: SNAPSHOT_FORMAT_VERSION,
+                      snapshotEngine: loaded.metadata.engineVersion,
+                      expectedEngine: quickjsModule.quickjsWasiVersion,
+                    }
+                  );
+                } else if (outOfBounds) {
+                  fallbackReason = 'out_of_bounds';
+                  runtimeLogger.warn(
+                    'QuickJS runtime: snapshot metadata out of bounds, falling back to full replay',
+                    { workflowRunId: runId, message: outOfBounds }
+                  );
+                } else if (
+                  typeof loaded.metadata.eventsCursor !== 'string' ||
+                  loaded.metadata.eventsCursor.length === 0 ||
+                  loaded.metadata.eventCount === undefined ||
+                  loaded.metadata.eventCount < 2
+                ) {
+                  fallbackReason = 'invalid_count';
+                } else {
+                  const snapshotCursor = loaded.metadata.eventsCursor;
+                  const snapshotEventCount = loaded.metadata.eventCount;
+                  const [openOutcome, tailOutcome] = await Promise.allSettled([
+                    openSnapshot({
+                      runId,
+                      stored: loaded.data,
+                      metadata: loaded.metadata,
+                      encryptionKey: resolvedKey,
+                      getDictionary: () =>
+                        quickjsModule.resolveBaselineDictionary(
+                          workflowCode,
+                          workflowName,
+                          quickjsBaseline,
+                          loadAsset
+                        ),
+                    }),
+                    writer.exclusive(async () => {
+                      const read = await loadSnapshotTail({
+                        world,
+                        runId,
+                        afterCursor: snapshotCursor,
+                        snapshotEventCount,
+                        eventLimit: clampMaxEvents,
+                      });
+                      if (read.snapshot) {
+                        writer.adoptSnapshot(read.snapshot);
+                      }
+                      return read;
+                    }),
+                  ]);
+                  if (openOutcome.status === 'rejected') {
+                    const err = openOutcome.reason;
+                    fallbackReason =
+                      err instanceof SnapshotRejectedError
+                        ? err.reason
+                        : 'load_failed';
+                    runtimeLogger.warn(
+                      'QuickJS runtime: snapshot load failed, falling back to full replay',
+                      {
+                        workflowRunId: runId,
+                        reason: fallbackReason,
+                        message: (err as Error)?.message,
+                      }
+                    );
+                  } else if (tailOutcome.status === 'rejected') {
+                    const err = tailOutcome.reason;
+                    if (
+                      shouldRetryWithoutEventCursor(err, snapshotCursor, false)
+                    ) {
+                      fallbackReason = 'cursor_rejected';
+                      runtimeLogger.warn(
+                        'QuickJS runtime: snapshot cursor rejected, falling back to full replay',
+                        {
+                          workflowRunId: runId,
+                          eventsCursor: snapshotCursor,
+                          message: (err as Error)?.message,
+                        }
+                      );
+                    } else {
+                      workflowRun ??= run;
+                      if (await recordWorkflowSetupFailure(err)) {
+                        return undefined;
+                      }
+                      throw err;
+                    }
+                  } else {
+                    const tail = tailOutcome.value;
+                    if (!tail.snapshot) {
+                      fallbackReason = 'missing_fence_snapshot';
+                    } else {
+                      const validation = validateSnapshotTail({
+                        snapshotEventCount,
+                        events: tail.events,
+                        fenceSnapshot: tail.snapshot,
+                        stoppedAtEventLimit:
+                          tail.stoppedAtEventLimit !== undefined,
+                      });
+                      if (!validation.ok) {
+                        fallbackReason = validation.reason;
+                        if (validation.reason === 'mark_below_cursor') {
+                          runtimeLogger.info(
+                            'QuickJS runtime: a later write is ordered before the snapshot cursor, falling back to full replay',
+                            {
+                              workflowRunId: runId,
+                              eventsCursor: snapshotCursor,
+                            }
+                          );
+                        } else {
+                          runtimeLogger.warn(
+                            'QuickJS runtime: snapshot tail failed integrity check, falling back to full replay',
+                            {
+                              workflowRunId: runId,
+                              reason: validation.reason,
+                              eventsCursor: snapshotCursor,
+                            }
+                          );
+                        }
+                      } else {
+                        if (tail.maxEvents !== undefined) {
+                          maxEventsLimit = clampMaxEvents(tail.maxEvents);
+                        }
+                        logStoppedAtEventLimit =
+                          tail.stoppedAtEventLimit !== undefined;
+                        logBehind = false;
+                        log = { events: tail.events, cursor: tail.cursor };
+                        writer.observeSlot(
+                          Math.max(
+                            indexOf(log.events).maxSlot() ?? 0,
+                            validation.tailPosition
+                          )
+                        );
+                        preloadedSnapshot = {
+                          data: openOutcome.value,
+                          metadata: loaded.metadata,
+                          deltaEvents: tail.events,
+                          deltaCursor: tail.cursor,
+                          deltaCovered: tail.covered,
+                          deltaPages: tail.pages,
+                          tailPosition: validation.tailPosition,
+                          effectiveRestoredEventCount:
+                            validation.effectiveRestoredEventCount,
+                          loadMs: Math.round(tick() - snapshotLoadStart),
+                          encryptionKey: resolvedKey,
+                          source: 'storage',
+                        };
+                      }
+                    }
+                  }
+                }
+              }
+              if (!preloadedSnapshot) {
+                snapshotAlreadyProbed = {
+                  stored: true,
+                  ...(fallbackReason ? { fallbackReason } : {}),
+                };
+              }
+            } else {
+              snapshotAlreadyProbed = { stored: false };
+            }
+          }
+          if (!preloadedSnapshot) {
+            try {
+              await fullLoad();
+            } catch (error) {
+              try {
+                if (
+                  !WorkflowRunNotFoundError.is(error) &&
+                  !(WorkflowWorldError.is(error) && error.status === 404)
+                ) {
+                  throw error;
+                }
+                span?.addEvent('workflow.replay.load.not_found_retry');
+                await fullLoad();
+              } catch (retryError) {
+                workflowRun ??= run;
+                if (await recordWorkflowSetupFailure(retryError)) {
+                  return undefined;
+                }
+                throw retryError;
+              }
+            }
+          }
+        }
       } else {
         // --- Run setup: full load (with the fence snapshot) ---
         const [loadOutcome, runOutcome] = await Promise.allSettled([
@@ -2052,6 +2733,7 @@ async function runDelivery(
         }
       }
       if (run && isTerminalWorkflowRunStatus(run.status)) {
+        forgetRunAtSnapshotThreshold(runId);
         runtimeLogger.info('Workflow already completed or failed, skipping', {
           workflowRunId: runId,
           status: run.status,
@@ -2091,11 +2773,17 @@ async function runDelivery(
       // missing the events after it.
       if (logStoppedAtEventLimit) {
         workflowRun ??= run;
-        return await failRun(eventLimitError(log.events), '');
+        return await failRun(
+          eventLimitError(
+            log.events,
+            preloadedSnapshot?.effectiveRestoredEventCount ?? 0
+          ),
+          ''
+        );
       }
-      const hasRunStarted = log.events.some(
-        (event) => event.eventType === 'run_started'
-      );
+      const hasRunStarted =
+        preloadedSnapshot !== undefined ||
+        log.events.some((event) => event.eventType === 'run_started');
       if (!hasRunStarted) {
         try {
           startWorkflowCompile(runInput);
@@ -2241,13 +2929,15 @@ async function runDelivery(
     }
     assert(run, 'Workflow run must be loaded before replay');
     assert(log, 'The event log is loaded before replay');
-    invocationStartedClean = log.events.every(
-      (e) =>
-        e.eventType === 'run_created' ||
-        e.eventType === 'run_started' ||
-        e.eventType === 'attr_set' ||
-        isSealedNoopEvent(e)
-    );
+    invocationStartedClean =
+      preloadedSnapshot === undefined &&
+      log.events.every(
+        (e) =>
+          e.eventType === 'run_created' ||
+          e.eventType === 'run_started' ||
+          e.eventType === 'attr_set' ||
+          isSealedNoopEvent(e)
+      );
     // The run's creation: its `run_created`, or the `run_started`
     // that created it at the first slot (`isRunCreationEvent`).
     const runCreated = log.events.find(isRunCreationEvent);
@@ -2257,19 +2947,25 @@ async function runDelivery(
         : undefined;
     // A log without its creation (a legacy run, or a World
     // whose log starts later), or whose creation was listed
-    // without its input, takes the input from the run.
+    // without its input, takes the input from the run. When
+    // restoring a QuickJS VM snapshot from a tail load, the
+    // workflow arguments are already in the snapshot heap (and a
+    // restore failure refetches the full log including
+    // `run_created`), so skip the extra `runs.get(resolveData: 'all')`.
     let runInputValue: unknown;
     try {
       runInputValue =
         createdInput !== undefined
           ? createdInput
-          : turbo && runInput
-            ? runInput.input
-            : (
-                await world.runs.get(runId, {
-                  resolveData: 'all',
-                })
-              ).input;
+          : preloadedSnapshot !== undefined
+            ? run.input
+            : turbo && runInput
+              ? runInput.input
+              : (
+                  await world.runs.get(runId, {
+                    resolveData: 'all',
+                  })
+                ).input;
     } catch (err) {
       if (!(await recordWorkflowSetupFailure(err))) throw err;
       return undefined;
@@ -2386,34 +3082,48 @@ async function runDelivery(
       try {
         const quickjsResult = await runWorkflowWithQuickJS({
           workflowCode: effectiveWorkflowCode,
+          replayRecoveryReporter: divergences.length
+            ? replayRecoveryReporter
+            : undefined,
           workflowName,
           workflowRun,
-          preloadedEvents: log.events,
-          preloadedEventsComplete: true,
-          preloadedCursor: log.cursor,
+          getEncryptionKey: () => encryptionKey.value,
+          host: {
+            writer,
+            ownerMessageId: creatorMessageId,
+            stepResends,
+            continueInNextDelivery: () => {
+              continuation.exit = 'quickjs-continue';
+              return wakeSelf();
+            },
+            log: preloadedSnapshot
+              ? { preloadedSnapshot }
+              : {
+                  preloadedEvents: log.events,
+                  preloadedEventsComplete: true,
+                  preloadedCursor: log.cursor,
+                  ...(snapshotAlreadyProbed ? { snapshotAlreadyProbed } : {}),
+                },
+          },
           runInput,
           parentSpan: span,
           maxEventsLimit,
           namespace,
           nextTraceCarrier,
           waitContinuation,
+          quickjsBaseline,
+          loadAsset,
           deliveryAttempt: creatorDeliveryCount,
           armsNearDueWaits: mayHoldCoalescedTimer,
-          ownerMessageId: creatorMessageId,
-          stepResends,
           onStepResent: noteResent,
           recovery: recoveryDelivery,
           inlineDeadlineMs: invocationStartTime + noInlineReplayAfterMs,
-          continueInNextDelivery: () => {
-            continuation.exit = 'quickjs-continue';
-            return wakeSelf();
-          },
           requestId,
-          writer,
-          // Off for the rest of a delivery that run-ahead stopped once, as
-          // on the node engine below.
+          // Recovery must check the freshly loaded log without speculation.
           runAheadDepth:
-            isRunAheadDisabledFor(world) || runAheadRestarts > 0
+            isRunAheadDisabledFor(world) ||
+            runAheadRestarts > 0 ||
+            divergences.length > 0
               ? 0
               : getRunAheadDepth(),
           // As on the node engine below.
@@ -2428,6 +3138,9 @@ async function runDelivery(
           onStepMessageSent: noteStepMessageSent,
           onWaitTimerSent: (correlationId) => timedWaits.add(correlationId),
           completedWaits,
+          invocationStartedClean: invocationStartedClean === true,
+          runStartedReceivedAtMs,
+          ...(resumeTracking ? { resumeTracking } : {}),
           ...(wakeUpWaits.size > 0 ? { wakeUpWaits } : {}),
           ...(turboRunStarted && runReadyBarrier
             ? {
@@ -2442,11 +3155,13 @@ async function runDelivery(
         if (quickjsResult?.timeoutSeconds !== undefined) {
           await wakeSelf(undefined, quickjsResult.timeoutSeconds);
         }
+        resumeTracking = undefined;
         return undefined;
       } catch (err) {
         if (
           OrchestratorSupersededError.is(err) ||
           turboStartFailure ||
+          QuickJSAssetError.is(err) ||
           isRetryableWorldError(err) ||
           isQueueSendFailure(err) ||
           // Run-ahead stopped the pass: the delivery restarts in place.
@@ -2455,9 +3170,30 @@ async function runDelivery(
         ) {
           throw err;
         }
+        if (await runEndedUnderReplay(err)) return undefined;
+        if (ReplayDivergenceError.is(err)) {
+          // A speculative write can still invalidate this pass. Settle
+          // it before deciding whether the log itself diverged.
+          await awaitRunReady();
+          await writer.idle();
+          if (writer.stopCause) throw writer.stopCause;
+          const recovery = recordDivergence(err);
+          if (recovery.type === 'recover') return 'retry-divergence';
+          return await failRun(
+            recovery.error,
+            effectiveWorkflowCode,
+            {
+              count: recovery.divergenceCount,
+              eventIds: recovery.divergenceEventIds,
+            },
+            recovery.logFields
+          );
+        }
         return await failRun(err, effectiveWorkflowCode);
       }
     }
+
+    span?.setAttributes(Attribute.WorkflowVm('node'));
 
     let session: WorkflowSession | null = null;
     const continuedHookIds = new Set<string>();
@@ -2664,7 +3400,7 @@ async function runDelivery(
         progressDirty = false;
         return;
       }
-      const timer = log ? nextTimerAt(log.events) : {};
+      const timer = log ? nextTimerAt(log.events, waitDueAtMs) : {};
       const delayMs =
         timer.nextTimerAtMs === undefined
           ? undefined
@@ -3660,7 +4396,7 @@ async function runDelivery(
       const work = externalWorkOf(log.events, observedHookIds);
       const linger = orchestratorLingerUntil({
         work,
-        nextWaitAtMs: nextTimerAt(log.events).nextTimerAtMs,
+        nextWaitAtMs: nextTimerAt(log.events, waitDueAtMs).nextTimerAtMs,
         nowMs: Date.now(),
         capMs: inlineDeadlineMs - inlineMarginMs,
       });
@@ -3701,7 +4437,7 @@ async function runDelivery(
           stopWaitingForProgress();
           if (
             pendingFeedEvents.some((event) => !isOwnEvent(event)) ||
-            dueWaits(log.events, Date.now(), wakeUpWaits).length > 0
+            dueWaits(log.events, Date.now(), wakeUpWaits, lockDue).length > 0
           ) {
             runtimeLogger.debug('Lingering delivery resumed', {
               workflowRunId: runId,
@@ -3793,7 +4529,7 @@ async function runDelivery(
           const nowMs = Date.now();
           if (
             pendingFeedEvents.some((event) => !isOwnEvent(event)) ||
-            dueWaits(log.events, nowMs, wakeUpWaits).some(
+            dueWaits(log.events, nowMs, wakeUpWaits, lockDue).some(
               (wait) => wait.kind !== 'rate'
             )
           ) {
@@ -3842,6 +4578,7 @@ async function runDelivery(
             slotSnapshot: slotSnapshot(),
             runSpecVersion: run.specVersion,
             writeEvent: (data, params) => writeInBand(data, params),
+            namespace,
           });
           return undefined;
         }
@@ -3890,7 +4627,7 @@ async function runDelivery(
           // Complete elapsed waits. `wait_completed` resolves a
           // promise, so it is consumed only after it commits,
           // behind whatever its report says landed below it.
-          let due = dueWaits(log.events, Date.now(), wakeUpWaits);
+          let due = dueWaits(log.events, Date.now(), wakeUpWaits, lockDue);
           // A run that allows speculative decisions runs ahead
           // past a wait about to come due. Once one is due, its
           // completion is decided from a confirmed log: the
@@ -3916,7 +4653,7 @@ async function runDelivery(
               recordTerminalRun(world, runId);
               return undefined;
             }
-            due = dueWaits(log.events, Date.now(), wakeUpWaits);
+            due = dueWaits(log.events, Date.now(), wakeUpWaits, lockDue);
           }
           // Each completed wait's chain gets its next timer before the
           // completion commits (`chainTimersBeforeCompletion`): a
@@ -3932,17 +4669,24 @@ async function runDelivery(
           }
           // Consecutive due rate calls write their `rate_acquired` at once,
           // so the writer sends them in one batch (see
-          // `InBandWriter.create`); each is still consumed in order.
+          // `InBandWriter.create`); consecutive waiting lock calls are asked
+          // at once too, so each claim goes out as soon as the one before it
+          // settles (lock writes are never batched). Each is still consumed
+          // in order.
           const acquiring = new Map<
             OpenWait,
             Promise<EventResult | undefined>
           >();
           for (const [index, wait] of due.entries()) {
-            if (wait.kind === 'rate' && !acquiring.has(wait)) {
+            if (
+              (wait.kind === 'rate' || wait.kind === 'lock') &&
+              !acquiring.has(wait)
+            ) {
               for (const next of due.slice(index)) {
-                if (next.kind !== 'rate') break;
+                if (next.kind !== wait.kind) break;
                 wakeUpWaits.delete(next.correlationId);
-                const acquired = acquireRate(next);
+                const acquired =
+                  next.kind === 'rate' ? acquireRate(next) : acquireLock(next);
                 // Awaited in order below; a later one may settle first.
                 acquired.catch(() => {});
                 acquiring.set(next, acquired);
@@ -3950,7 +4694,7 @@ async function runDelivery(
             }
             wakeUpWaits.delete(wait.correlationId);
             const completed =
-              wait.kind === 'rate'
+              wait.kind === 'rate' || wait.kind === 'lock'
                 ? await acquiring.get(wait)
                 : await createEvent(
                     {
@@ -4276,6 +5020,7 @@ async function runDelivery(
             await fullLoad();
             continue;
           }
+          if (await runEndedUnderReplay(err)) return undefined;
           if (replayStart > 0) {
             replayRecoveryReporter.activate();
           }
@@ -4516,6 +5261,18 @@ async function runDelivery(
       // that has to wait is a timer, armed at suspend.
       if (hookResult && hookResult.resolvedRateCorrelationIds.length > 0) {
         const fresh = hookResult.resolvedRateCorrelationIds.filter(
+          (id) => !continuedHookIds.has(id)
+        );
+        if (fresh.length > 0) {
+          for (const id of fresh) continuedHookIds.add(id);
+          return { type: 'continue', retainSession: true };
+        }
+      }
+      // Likewise a lock call the World settled at once (held now, or failed)
+      // and a slot given back: the workflow goes on over the committed
+      // event. A call that has to wait is a timer, armed at suspend.
+      if (hookResult && hookResult.resolvedLockCorrelationIds.length > 0) {
+        const fresh = hookResult.resolvedLockCorrelationIds.filter(
           (id) => !continuedHookIds.has(id)
         );
         if (fresh.length > 0) {
@@ -4975,6 +5732,18 @@ async function runDelivery(
               ? { lastStartedAt: step.lastStartedAt }
               : {}),
           });
+          // A re-run under a lock slot whose lease passed is not run
+          // (`lockLostAtRetry`).
+          if (step.starts > 0) {
+            const lostLock = lockLostAtRetry({
+              events: replayedEvents,
+              stepId: step.correlationId,
+              nowMs: Date.now(),
+            });
+            if (lostLock !== undefined) {
+              inlineToRun[inlineToRun.length - 1]!.lostLock = lostLock;
+            }
+          }
         }
       }
 
@@ -5092,6 +5861,9 @@ async function runDelivery(
       recordConsumedPosition(world, runId, {
         slot: indexOf(log.events).maxSlot() ?? 0,
         ...nextTimerAt(log.events),
+        ...(openWaits(log.events).some((wait) => wait.kind === 'lock') && {
+          waitsOnLock: true as const,
+        }),
       });
       return { type: 'return', result: undefined };
     }
@@ -5225,6 +5997,7 @@ async function runDelivery(
                 encryptionKey: stepEncryptionKey,
                 runSpecVersion: run.specVersion,
                 attempt: step.attempt,
+                ...(step.lostLock ? { lostLock: step.lostLock } : {}),
                 ...(step.firstStartedAt
                   ? { firstStartedAt: step.firstStartedAt }
                   : {}),
@@ -5322,7 +6095,10 @@ async function runDelivery(
           if (pendingFeedEvents.some((e) => !isOwnEvent(e))) {
             break;
           }
-          if (log && dueWaits(log.events, Date.now()).length > 0) {
+          if (
+            log &&
+            dueWaits(log.events, Date.now(), undefined, lockDue).length > 0
+          ) {
             break;
           }
           if (inFlight.size === 0) break;
@@ -5679,31 +6455,16 @@ async function runDelivery(
     }
 
     /**
-     * Sends the timers of `waits` at once rather than one after another, at
-     * most {@link WAIT_TIMER_SEND_CONCURRENCY} in flight: a run with many open
-     * waits (rate limit calls made at once each have one) otherwise held the
-     * delivery a queue round trip per wait before it could wait in process or
-     * hand off. Every wait is marked timed before any send starts, so no
-     * other arming path sends a second timer for one still queued here.
-     * Resolves once every send has settled, so each timer is out before the
-     * caller goes on, and throws the first failure in list order.
+     * Sends the timers of `waits` at once (see `WaitTimerSender.sendAll`): a
+     * run with many open waits (rate limit calls made at once each have one)
+     * otherwise held the delivery a queue round trip per wait before it could
+     * wait in process or hand off.
      */
     async function sendWaitTimers(
       waits: readonly Parameters<typeof sendWaitTimer>[0][],
       options?: Parameters<typeof sendWaitTimer>[1]
     ): Promise<void> {
-      // The first of a repeated wait, as the loops kept it.
-      const unique = new Map<string, (typeof waits)[number]>();
-      for (const wait of waits) {
-        if (!unique.has(wait.correlationId)) {
-          unique.set(wait.correlationId, wait);
-        }
-      }
-      for (const id of unique.keys()) timedWaits.add(id);
-      await runBounded(
-        [...unique.values()].map((wait) => () => sendWaitTimer(wait, options)),
-        WAIT_TIMER_SEND_CONCURRENCY
-      );
+      await timerSender.sendAll(waits, options);
     }
 
     /**
@@ -5763,6 +6524,76 @@ async function runDelivery(
       }
     }
 
+    /**
+     * Ask the World again for a waiting lock call's slot: `lock_acquired`
+     * naming its `lock_created`. The World commits `lock_acquired` once the
+     * call holds a slot (a handoff gave it one), `lock_failed` if it ended,
+     * or refuses with `TooEarlyError` while it still waits, carrying the next
+     * retry time: the call is not asked again in this delivery before it,
+     * and its timer is armed for it.
+     */
+    async function acquireLock(
+      wait: OpenWait
+    ): Promise<EventResult | undefined> {
+      const createdSlot = eventIdToSlot(wait.event.eventId);
+      assert(createdSlot !== null, 'A lock_created has a slot id');
+      ownLockHandoffs.delete(wait.correlationId);
+      try {
+        return await createEvent(
+          {
+            eventType: 'lock_acquired' as const,
+            specVersion: SPEC_VERSION_LOCKS,
+            correlationId: wait.correlationId,
+            eventData: {
+              createdSlot,
+              // The runtime arms the lock ticks this World names.
+              ...(worldRunsLockTicks(world) && { lockTicks: true }),
+            },
+          },
+          { requestId }
+        );
+      } catch (error) {
+        if (TooEarlyError.is(error)) {
+          if (error.retryAt === undefined && error.lockTick !== undefined) {
+            // Still waiting, with no retry time: the World's lock tick (armed
+            // from this answer by the writer) or a handoff's wake asks next.
+            // No timer, and not asked again in this delivery.
+            lockNotBeforeMs.set(wait.correlationId, Number.POSITIVE_INFINITY);
+            return undefined;
+          }
+          const retryAtMs =
+            error.retryAt?.getTime() ??
+            Date.now() + Math.max(1, error.retryAfter ?? 1) * 1000;
+          lockNotBeforeMs.set(wait.correlationId, retryAtMs);
+          // On the call's own timer grid, so every delivery that asks
+          // arms the one timer the call already has (`lockTimerAtMs`).
+          await sendWaitTimer({
+            correlationId: wait.correlationId,
+            resumeAtMs: lockTimerAtMs({
+              anchorMs: wait.resumeAtMs,
+              retryAtMs,
+              nowMs: Date.now(),
+            }),
+            kind: 'lock',
+          });
+          return undefined;
+        }
+        if (EntityConflictError.is(error)) {
+          session = null;
+          await fullLoad();
+          return undefined;
+        }
+        if (isLockRefusal(error)) {
+          const fatal = new FatalError(
+            `experimental_lock() claim was refused by the World: ${error instanceof Error ? error.message : String(error)}`
+          );
+          fatal.cause = error;
+          throw fatal;
+        }
+        throw error;
+      }
+    }
+
     /** What {@link acquireRate} does for a refused `rate_acquired`. */
     async function settleRateRefusal(
       wait: OpenWait,
@@ -5784,63 +6615,16 @@ async function runDelivery(
       throw error;
     }
 
-    /** Sends the timer message of one wait (see `waitTimerMessage`). */
+    /** Sends the timer message of one wait (see `WaitTimerSender.send`). */
     async function sendWaitTimer(
       wait: {
         correlationId: string;
         resumeAtMs: number;
-        kind?: 'wait' | 'rate';
+        kind?: 'wait' | 'rate' | 'lock';
       },
       options: { nearDue?: boolean } = {}
     ): Promise<void> {
-      timedWaits.add(wait.correlationId);
-      const now = Date.now();
-      // The wait this timer delivery is for is still open: its timer came
-      // before the wait was due and spent its key, so the re-arm takes the
-      // next attempt's.
-      const attempt =
-        waitContinuation?.correlationId === wait.correlationId
-          ? waitContinuation.attempt + 1
-          : 0;
-      const timer = waitTimerMessage({
-        correlationId: wait.correlationId,
-        resumeAtMs: wait.resumeAtMs,
-        seconds: waitTimerDelaySeconds({
-          kind: wait.kind,
-          remainingMs: wait.resumeAtMs - now,
-          windowMs: getOrchestratorRateWaitMs(),
-        }),
-        nowMs: now,
-        attempt,
-      });
-      try {
-        const send = (idempotencyKey: string) =>
-          wakeSelf(
-            { waitContinuation: timer.waitContinuation },
-            timer.delaySeconds,
-            idempotencyKey
-          );
-        if (
-          options.nearDue ||
-          rearmsCoalescableTimer({
-            mayHoldCoalescedTimer,
-            intermediate: timer.waitContinuation.resumeAtMs !== undefined,
-            attempt,
-          })
-        ) {
-          const key = nearDueTimerIdempotencyKey({
-            correlationId: wait.correlationId,
-            resumeAtMs: wait.resumeAtMs,
-            nowMs: now,
-          });
-          await sendNearDueTimerOnce(key, () => send(key));
-        } else {
-          await send(timer.idempotencyKey);
-        }
-      } catch (error) {
-        timedWaits.delete(wait.correlationId);
-        throw error;
-      }
+      await timerSender.send(wait, options);
     }
 
     /**
@@ -5853,6 +6637,9 @@ async function runDelivery(
      * already sent is deduped.
      */
     async function sendOwedMessages(run: WorkflowRun): Promise<void> {
+      // Wakes of the runs this delivery handed lock slots to go out before
+      // it acks, like its other sends.
+      await Promise.all(pendingLockWakes);
       const owed = new Map(unsentStepMessages);
       if (log) {
         const reenqueue = stepResends(log.events);
@@ -5971,13 +6758,86 @@ async function runDelivery(
    * The error for a log at the run's ceiling. Its count is a lower bound
    * when the log is a prefix a load stopped at the ceiling.
    */
-  function eventLimitError(events: readonly Event[]): MaxEventsExceededError {
+  function eventLimitError(
+    events: readonly Event[],
+    baseEventCount = 0
+  ): MaxEventsExceededError {
     assert(maxEventsLimit !== undefined, 'The ceiling is known');
     return new MaxEventsExceededError(
-      countWorkflowEvents(events),
+      baseEventCount + countWorkflowEvents(events),
       maxEventsLimit,
       { eventCountIsLowerBound: logStoppedAtEventLimit }
     );
+  }
+
+  /**
+   * Whether `err`, which ended a replay, is the World refusing a write
+   * because the run finished under this delivery: a `run_cancelled` (or
+   * another writer's `run_failed`) landed after the pass's terminal check,
+   * so the write that followed, such as the next step's creation, was
+   * refused. The delivery then acknowledges, as a refused `run_completed`
+   * does, instead of logging an error and failing a finished run.
+   *
+   * Neither error alone says the run finished: a conflict can be an entity
+   * that already exists, and a World may answer a 410 for something else
+   * (one refuses a write ahead of `run_started` with it). So the run is read
+   * again, and a run that has not finished still fails. A read the World
+   * answers with an expiry counts as finished whichever error ended the
+   * replay: a 410 on the run itself means it ended and passed its retention,
+   * and failing it would only log an error before the World refused its
+   * `run_failed` as well. A not-found read does not: world-vercel answers
+   * any 404 with one, including a route it does not serve, so it fails the
+   * run like any other failed read. A transient failure of the read is
+   * thrown, so the queue redelivers and the next delivery reads the run
+   * again.
+   */
+  async function runEndedUnderReplay(err: unknown): Promise<boolean> {
+    if (!EntityConflictError.is(err) && !RunExpiredError.is(err)) return false;
+    const read = await readRunAgain();
+    if (read.type === 'unreadable') return false;
+    if (read.type === 'read' && !isTerminalWorkflowRunStatus(read.status)) {
+      return false;
+    }
+    recordTerminalRun(world, runId);
+    runtimeLogger.info('Run already finished during replay, skipping', {
+      workflowRunId: runId,
+      ...(read.type === 'read'
+        ? { status: read.status }
+        : { runExpired: true }),
+      message: err.message,
+    });
+    return true;
+  }
+
+  /**
+   * The run as {@link runEndedUnderReplay} reads it again: its status,
+   * expired (the World answers the read with `RunExpiredError`), or
+   * unreadable (any other failure that will not pass, a not-found
+   * included). A transient failure is thrown, as the replay's own catch
+   * throws one, so the queue redelivers instead of the run failing.
+   */
+  async function readRunAgain(): Promise<
+    | { type: 'read'; status: WorkflowRunStatus }
+    | { type: 'expired' }
+    | { type: 'unreadable' }
+  > {
+    try {
+      const run = await world.runs.get(runId, { resolveData: 'none' });
+      return { type: 'read', status: run.status };
+    } catch (readErr) {
+      if (RunExpiredError.is(readErr)) return { type: 'expired' };
+      if (!isRetryableWorldError(readErr)) return { type: 'unreadable' };
+      runLogger.warn(
+        'Transient world error during replay; redelivering via queue instead of failing the run',
+        {
+          errorName: readErr instanceof Error ? readErr.name : 'UnknownError',
+          errorMessage:
+            readErr instanceof Error ? readErr.message : String(readErr),
+          deliveryAttempt: metadata.attempt,
+        }
+      );
+      throw readErr;
+    }
   }
 
   /** Records `run_failed` for an error the run cannot survive. */
@@ -6117,7 +6977,13 @@ export const spec9Orchestrator: Orchestrator = {
   // when no delivery got it started for a long while
   // (`handleStepMessage`).
   countsTowardMaxDeliveries: (message) => message.stepId === undefined,
-  async writeMaxDeliveriesFailure(world, runId, eventData, requestId) {
+  async writeMaxDeliveriesFailure(
+    world,
+    runId,
+    eventData,
+    requestId,
+    namespace
+  ) {
     // The orchestrator's own terminal write, so in-band: load the log for the
     // fence count first. A step message never reaches here (it is exempt
     // from the cap).
@@ -6134,6 +7000,14 @@ export const spec9Orchestrator: Orchestrator = {
           eventData,
         },
         { requestId, ...slotSnapshotParams(loaded.events) }
+      );
+      // A writer of its own, with no delivery to wake the runs the World
+      // handed this run's lock slots to on the write: woken here.
+      await publishLockHandoffWakes(
+        world,
+        runId,
+        written?.lockHandoffs,
+        namespace
       );
       return { run: written?.run };
     } catch (err) {

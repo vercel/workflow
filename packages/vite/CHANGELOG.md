@@ -1,5 +1,38 @@
 # @workflow/vite
 
+## 5.1.0
+
+### Minor Changes
+
+- [#4974](https://github.com/vercel/workflow/pull/4974) [`1c31007`](https://github.com/vercel/workflow/commit/1c3100704c9a30c7699687d742d49d8d0a907b52) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add `workflowFlowAssetsPlugin()`, which ships the files the workflow builder writes next to the flow route with a framework's Vite server build.
+
+### Patch Changes
+
+- Updated dependencies [[`f56d8fa`](https://github.com/vercel/workflow/commit/f56d8fa770b1fe8ffc288ad87c99cdc0d473451e), [`f182dde`](https://github.com/vercel/workflow/commit/f182dde5dab6c6162efc46f4215aa4f46d679017), [`1c31007`](https://github.com/vercel/workflow/commit/1c3100704c9a30c7699687d742d49d8d0a907b52), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`77c1ade`](https://github.com/vercel/workflow/commit/77c1aded436fb5e23ac3818cfd86ee1ba57e08b0)]:
+  - @workflow/builders@5.3.0
+
+## 5.0.24
+
+### Patch Changes
+
+- [#5125](https://github.com/vercel/workflow/pull/5125) [`fc2ce1a`](https://github.com/vercel/workflow/commit/fc2ce1af0a625965cc80491f8349c2004cc65c36) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Stop `vite dev` from running one full workflow build per deleted file. Deleting a file now rebuilds only when the file was in the workflow import graph the last discovery walked, and builds requested while another build runs are merged into one follow up build.
+- Updated dependencies [[`2800528`](https://github.com/vercel/workflow/commit/2800528a9fa0462126491fdcf441533ef01b9812), [`7bbb99b`](https://github.com/vercel/workflow/commit/7bbb99bd4821649eb87d6020738cfaae2f9d5f0a), [`e295de3`](https://github.com/vercel/workflow/commit/e295de3db9cff61d5445ceb2662790dcbeb726e1), [`88c137d`](https://github.com/vercel/workflow/commit/88c137d047506f908f9dfc51c14659c6372d5d52), [`49cf016`](https://github.com/vercel/workflow/commit/49cf0166a587cf4fc44ffa0e7bbd5b0d8b2a807b), [`fc2ce1a`](https://github.com/vercel/workflow/commit/fc2ce1af0a625965cc80491f8349c2004cc65c36)]:
+  - @workflow/builders@5.2.3
+
+## 5.0.23
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.2.2
+
+## 5.0.22
+
+### Patch Changes
+
+- Updated dependencies [[`8f0d2ae`](https://github.com/vercel/workflow/commit/8f0d2ae230d906f7b08cd04525d90bb1287eb990), [`08c541c`](https://github.com/vercel/workflow/commit/08c541c05a81c6d35c7c4e1258f71cbd22fcfaf1)]:
+  - @workflow/builders@5.2.1
+
 ## 5.0.21
 
 ### Patch Changes

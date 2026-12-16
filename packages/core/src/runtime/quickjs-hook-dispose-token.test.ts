@@ -26,8 +26,15 @@ vi.mock('./get-port-lazy.js', () => ({
 }));
 
 const startQuickJSWorkflow = vi.fn();
+const quickjsBaselineStubs = vi.hoisted(() => ({
+  // The VM is mocked, so there is no baseline heap: snapshots are
+  // compressed without a dictionary.
+  registerPrebuiltQuickJSBaseline: () => {},
+  getQuickJSBaselineDictionary: async () => undefined,
+}));
 vi.mock('./quickjs-runtime.js', () => ({
   startQuickJSWorkflow: (...args: unknown[]) => startQuickJSWorkflow(...args),
+  ...quickjsBaselineStubs,
 }));
 
 /** Drive the entrypoint over a single `hook_dispose` pending operation. */
@@ -69,7 +76,7 @@ async function disposeWith(op: Record<string, unknown>) {
   });
 
   const { runWorkflowWithQuickJS } = await import(
-    './spec9/quickjs-entrypoint.js'
+    '../test-support/quickjs-host.js'
   );
   await runWorkflowWithQuickJS({
     workflowCode: '// not evaluated: the VM is mocked',

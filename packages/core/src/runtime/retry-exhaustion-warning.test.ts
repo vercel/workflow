@@ -1,4 +1,4 @@
-import type { Event } from '@workflow/world';
+import { type Event, slotToEventId } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   _resetRetryExhaustionWarningsForTests,
@@ -6,6 +6,7 @@ import {
   DEFAULT_RETRY_EXHAUSTION_WARNING_THRESHOLD,
   getRetryExhaustionWarningThreshold,
   maybeWarnRepeatedRetryExhaustion,
+  scanRetryExhaustions,
 } from './retry-exhaustion-warning.js';
 
 const RUN = 'wrun_retry_exhaustion';
@@ -222,6 +223,64 @@ describe('countRetryExhaustionsByStep', () => {
   });
 });
 
+describe('scanRetryExhaustions', () => {
+  /** The same events with slot-numbered ids, as a spec 9 log carries. */
+  const slotted = (events: Event[]): Event[] =>
+    events.map((e, i) => ({ ...e, eventId: slotToEventId(i + 1) }) as Event);
+
+  it('continues across any split of the log, a step mid-retry included', () => {
+    const log = slotted(exhaustedSteps(4));
+    const whole = countRetryExhaustionsByStep(log).get(STEP);
+    expect(whole).toBe(4);
+    for (let cut = 0; cut <= log.length; cut++) {
+      const head = scanRetryExhaustions(log.slice(0, cut));
+      expect(
+        scanRetryExhaustions(log.slice(cut), head).counts.get(STEP) ?? 0
+      ).toBe(whole);
+    }
+  });
+
+  it('skips tail events the scan it continues already covered', () => {
+    const log = slotted(exhaustedSteps(3));
+    const cut = Math.floor(log.length / 2);
+    const head = scanRetryExhaustions(log.slice(0, cut));
+    // A tail read from a cursor that lags the heap starts below the cut.
+    const overlapping = scanRetryExhaustions(log.slice(cut - 5), head);
+    expect(overlapping.counts.get(STEP)).toBe(
+      countRetryExhaustionsByStep(log).get(STEP)
+    );
+  });
+
+  it('leaves the scan it continues unchanged', () => {
+    const log = slotted(exhaustedSteps(2));
+    const head = scanRetryExhaustions(log.slice(0, 3));
+    const before = JSON.stringify([...head.starts], (_k, v) =>
+      v instanceof Map ? [...v] : v
+    );
+    scanRetryExhaustions(log.slice(3), head);
+    scanRetryExhaustions(log.slice(3), head);
+    expect(head.counts.size).toBe(0);
+    expect(
+      JSON.stringify([...head.starts], (_k, v) =>
+        v instanceof Map ? [...v] : v
+      )
+    ).toBe(before);
+  });
+
+  it('forgets completed steps', () => {
+    const log = slotted([
+      event('step_created', 'done', { stepName: STEP, input: undefined }),
+      event('step_started', 'done', { stepName: STEP }),
+      event('step_retrying', 'done', { stepName: STEP, error: undefined }),
+      event('step_started', 'done', { stepName: STEP }),
+      event('step_completed', 'done', { result: undefined }),
+    ]);
+    const scan = scanRetryExhaustions(log);
+    expect(scan.starts.size).toBe(0);
+    expect(scan.retried.size).toBe(0);
+  });
+});
+
 describe('maybeWarnRepeatedRetryExhaustion', () => {
   let warn: ReturnType<typeof vi.spyOn>;
   const env = process.env.WORKFLOW_RETRY_EXHAUSTION_WARNING_THRESHOLD;
@@ -329,6 +388,25 @@ describe('maybeWarnRepeatedRetryExhaustion', () => {
     expect(() =>
       check([null as unknown as Event, ...exhaustedSteps(10)])
     ).not.toThrow();
+  });
+
+  it('clears per-step bookkeeping on caught first-attempt FatalErrors and delivery-cap failures', () => {
+    const events = [
+      ...Array.from({ length: 5 }, (_, i) => fatalStep(`fatal_${i}`)).flat(),
+      ...Array.from({ length: 5 }, (_, i) =>
+        deliveryCapStep(`cap_${i}`)
+      ).flat(),
+    ];
+    const scan = maybeWarnRepeatedRetryExhaustion({
+      runId: 'wrun_cleanup',
+      workflowName: 'workflow//./wf//run',
+      events,
+    });
+    expect(scan).toBeDefined();
+    expect(scan?.starts.size).toBe(0);
+    expect(scan?.retried.size).toBe(0);
+    expect(scan?.lastStepEvent.size).toBe(0);
+    expect(warnings()).toHaveLength(0);
   });
 
   it('bounds remembered keys: clears them when the cap is hit', () => {

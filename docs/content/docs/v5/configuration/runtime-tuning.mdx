@@ -123,7 +123,7 @@ On the [Local World](/worlds/local) and any World that declares `queueAuthMode: 
 
 A World that declares nothing is not checked; the runtime logs a warning when its flow route starts (once, then at most once a minute when routes restart). Worlds that declare `queueAuthMode: 'skip'` are not checked and are not affected. A queue consumer's own route (built with `world.createQueueHandler()` and registered with `registerRoute()`) is not checked; it must authenticate deliveries itself, or sit behind the network edge.
 
-The [Vercel World](/worlds/vercel) delivers to a route only Vercel Queues can trigger (see its [security section](/worlds/vercel#security)). The [Postgres World](/worlds/postgres) relies on its database credentials to control who can enqueue, and its flow route accepts any well-formed request, so protect that route at the network edge, as its [security section](/worlds/postgres#protect-the-queue-route) describes.
+The [Vercel World](/worlds/vercel) delivers to a route only Vercel Queues can trigger (see its [security section](/worlds/vercel#security)). The [Postgres World](/worlds/postgres) relies on its database credentials to control who can enqueue, and its flow route accepts any well-formed request, so protect that route at the network edge, as its [security section](/worlds/postgres-production#protect-the-queue-route) describes.
 
 Change it when: a process that cannot read the app's data directory has to send deliveries. If the sender is the CLI or the web UI, point it at the app's data directory (`WORKFLOW_LOCAL_DATA_DIR`) instead. Set `off` on the app only when that isn't possible. `off` accepts unauthenticated deliveries, so use it only for local development or on a trusted network. The runtime logs a warning when a route starts with `off`.
 
@@ -157,7 +157,7 @@ The Vercel World receives its event limit from the service; this environment var
 
 Recovery replays before replay divergence is recorded as corruption.
 
-On the Node.js VM engine, a recovery replay reloads the event log and replays from scratch in a fresh VM in the same delivery. Once the budget is spent, the run fails with [`CORRUPTED_EVENT_LOG`](/docs/errors/corrupted-event-log). A redelivery starts the count again, and `WORKFLOW_MAX_QUEUE_DELIVERIES` bounds it.
+On both the Node.js VM and QuickJS engines, a recovery replay reloads the event log and replays from scratch in a fresh VM in the same delivery. Once the budget is spent, the run fails with [`CORRUPTED_EVENT_LOG`](/docs/errors/corrupted-event-log). A redelivery starts the count again, and `WORKFLOW_MAX_QUEUE_DELIVERIES` bounds it.
 
 <Spec8Note>
 each recovery replay is queued as a new delivery of the run.
@@ -316,7 +316,7 @@ the runtime ignores this setting.
 
 - Default: `10`
 
-Maximum number of inline step outcomes that may be unconfirmed at once while the orchestrator runs ahead of its writes. Clamped to `0`-`16`; `0` disables run-ahead. Node.js VM engine only.
+Maximum number of inline step outcomes that may be unconfirmed at once while the orchestrator runs ahead of its writes. Clamped to `0`-`16`; `0` disables run-ahead. Applies to both the `node` and `quickjs` engines.
 
 When no other writer could change what the workflow does next (no awaited hook, no `AbortController`, no step running elsewhere, no wait due), an inline step's outcome reaches the workflow when its body returns, before its write commits. Writes still land in order. A run that [allows speculative decisions](#workflow_allow_speculative_decisions) does this in those situations too.
 
@@ -337,10 +337,12 @@ Whether runs start steps ahead of their event writes while something else could 
 A run started with it on keeps one engine for its whole life: the `runtime` option of `start()`, else [`WORKFLOW_VM`](#workflow_vm) in the process that starts the run, else `node`. `WORKFLOW_VM` in the process that runs the workflow does not change it.
 
 <Callout type="info">
-A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.9.1. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.
+A workflow that keeps a hook or an `AbortController` open otherwise waits for two event writes on every step. The [published benchmarks](/docs/performance) run with it on from v5.10.0. Read the [downsides to using speculative decisions](/docs/advanced/speculative-decisions#downsides-to-using-speculative-decisions) first: a step can run without being recorded when its invocation fails.
 </Callout>
 
 Takes effect on the Local, Postgres and Vercel Worlds.
+
+If another writer takes the position a speculative write was placed at, the `node` engine repairs the delivery in place. The `quickjs` engine restarts the delivery from a fresh load of the event log, with run-ahead off for the rest of that delivery. On `quickjs`, a workflow that reads the clock (`Date.now()`, `new Date()`) while a step outcome is still unconfirmed waits for that outcome's write to commit before its next steps start.
 
 <Spec8Note>
 the orchestrator never runs ahead of its writes, and the runtime ignores this setting.
@@ -378,8 +380,12 @@ the runtime reads this setting only for these runs. Runs that use the in-band fe
 | --- | --- | --- |
 | [`WORKFLOW_VM`](#workflow_vm) | `node` | Engine that runs workflow functions: `node` or `quickjs` |
 | [`WORKFLOW_QUICKJS_BASELINE_SNAPSHOT`](#workflow_quickjs_baseline_snapshot) | enabled | Restores a snapshot of the evaluated bundle instead of re-evaluating it |
+| [`WORKFLOW_QUICKJS_PREBUILT_BASELINE`](#workflow_quickjs_prebuilt_baseline) | enabled for `WORKFLOW_VM=quickjs` at build time | Ships the baseline with the flow function |
 | [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold) | `1000` with QuickJS | Events between QuickJS VM-memory snapshots; `0` disables |
 | [`WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED`](#workflow_snapshot_allow_unencrypted) | disabled | Snapshots runs without an encryption key |
+| [`WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES`](#workflow_quickjs_parked_cache_max_bytes) | `67108864` (64 MB) | Memory for suspended QuickJS heaps kept in process; `0` disables |
+| [`WORKFLOW_QUICKJS_LIVE_PARKING`](#workflow_quickjs_live_parking) | disabled | Experimentally retain suspended QuickJS VMs between deliveries |
+| [`WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS`](#workflow_quickjs_parked_cache_min_events) | `8` | Events a run needs before its heap is kept in process |
 
 ### `WORKFLOW_VM`
 
@@ -397,13 +403,30 @@ A run keeps the engine it started on. See [QuickJS runtime](/docs/advanced/quick
 
 Evaluates the workflow bundle once per function instance, snapshots the resulting VM, and restores that snapshot at the start of every invocation instead of re-evaluating the bundle. Only read when `WORKFLOW_VM=quickjs`. Set `0` or `false` to always evaluate the bundle per invocation.
 
+The baseline is built against a fixed clock and fixed entropy, so every instance of a deployment produces the same bytes. That lets it serve as the compression dictionary for per-run snapshots (see [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold)). With it disabled, snapshots are compressed without one, and a snapshot that was compressed against one is replayed in full instead of restored.
+
 See [Startup snapshot](/docs/advanced/quickjs-runtime#startup-snapshot) for what it saves and when the runtime skips it.
+
+### `WORKFLOW_QUICKJS_PREBUILT_BASELINE`
+
+- Default: enabled when `WORKFLOW_VM=quickjs` is set **at build time**, disabled otherwise.
+
+Set `1` or `true` at build time to prebuild the baseline even when you select QuickJS only for individual runs. Set `0` or `false` to skip prebuilding even with `WORKFLOW_VM=quickjs`. This setting does not select the runtime engine.
+
+Prebuilding trades build time and deployment size for faster QuickJS cold starts. Most integrations ship `__workflow_assets/quickjs-baseline.bin` with the flow function. Only QuickJS reads the file. Without a prebuilt baseline, the first QuickJS run on each instance builds one in memory.
+
+- Development builds (`next dev` and similar), and builds that run at application startup (NestJS without `workflow-nest build`), skip it: instances build the baseline in memory instead.
+- SvelteKit with `@sveltejs/adapter-node` 5 and Astro outside Vercel embed the baseline as base64 in server JavaScript when prebuilding is enabled.
+- If prebuilding detects that a bundle can't be snapshotted, it records that result so instances skip the attempt. If module scope throws in QuickJS (for example, a top-level `Intl.NumberFormat`), prebuilding fails the build when `WORKFLOW_VM=quickjs` is set. Otherwise the build logs the error and continues.
+- A baseline built by a different SDK or engine version than the one serving the run is ignored.
 
 ### `WORKFLOW_SNAPSHOT_THRESHOLD`
 
 - Default: `1000` when the QuickJS engine is selected
 
 When above `0`, the runtime persists a **VM-memory snapshot** at a suspension once at least this many events have been processed since the last snapshot. A non-negative integer; `0` disables snapshotting, and `1` snapshots at every qualifying suspension.
+
+When a [baseline snapshot](#workflow_quickjs_baseline_snapshot) is available and the Node.js release supports zstd dictionaries, snapshots are compressed against it as a dictionary (recording `baselineDigest` in the sealed metadata; otherwise compressed without a dictionary, or uncompressed under `WORKFLOW_DISABLE_COMPRESSION=1`).
 
 Change it when: you want to opt out and always replay the full event log. Set `0`. To tune the threshold instead, see [Choosing a threshold](/docs/advanced/quickjs-runtime#choosing-a-threshold).
 
@@ -418,6 +441,28 @@ See [QuickJS runtime](/docs/advanced/quickjs-runtime#tuning) for how a run keeps
 Whether the QuickJS engine persists VM snapshots for runs without an encryption key. Set `1` or `true` on the workflow handler to allow it. Those snapshots include the handler's environment variables in plaintext.
 
 See [What a snapshot contains](/docs/advanced/quickjs-runtime#what-a-snapshot-contains) for what that stores.
+
+### `WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES`
+
+- Default: `67108864` (64 MB)
+
+Memory each function instance spends keeping suspended QuickJS heaps, so the next invocation for a run on the same instance restores from memory instead of snapshot storage or a full replay. At most 16 runs are kept, and a heap over 16 MB is never kept. The least recently used run is dropped first. A non-negative integer in bytes; `0` disables the cache. An invalid value uses the default. The cache is also off for runs whose [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold) is `0`.
+
+Change it when: function instances run close to their memory limit. Lower it, or set `0`.
+
+See [In-process snapshot cache](/docs/advanced/quickjs-runtime#in-process-snapshot-cache).
+
+### `WORKFLOW_QUICKJS_LIVE_PARKING`
+
+- Default: disabled
+
+Set `1` to experimentally keep a suspended VM alive instead of copying its heap for RAM-only parking. The next delivery on that instance must validate the log position and take exclusive ownership. Persistent snapshots still use serialized bytes. The parked-cache budget counts linear memory, not the extra host objects a live session retains.
+
+### `WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS`
+
+- Default: `8`
+
+Events a run's log needs before a suspension keeps its heap in process. Runs shorter than this replay quickly, so caching them mostly costs a heap copy per suspension. A non-negative integer; an invalid value uses the default.
 
 ## Dynamic workflows
 
@@ -434,6 +479,14 @@ Whether this deployment may start [dynamic workflows](/docs/advanced/dynamic-wor
 Dynamic source runs with the full privileges of the deployment's functions. Enable it only on deployments whose dynamic source you trust as much as your own code.
 
 When disabled, `start()` with source throws before writing anything, and a delivered dynamic run fails instead of executing.
+
+## Run usage
+
+### `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE`
+
+- Default: disabled
+- Set `1` or `true` (case-insensitive) to read a run's [usage](/docs/observability/usage) from the Vercel backend, for `workflow inspect run <id> --usage --backend vercel`. Any other value leaves it disabled. Experimental: it needs backend support, and its output may change.
+- With `workflow web --backend vercel --localUi`, it also turns on the local web UI's Usage page for Vercel runs, which shows the same counts and the pricing link, without the time they were taken. Without `--localUi`, `workflow web` opens the Vercel dashboard.
 
 ## Compression and tracing
 
@@ -741,16 +794,16 @@ Deadline, in milliseconds, for one incremental read of the event log before the 
 
 ### `WORKFLOW_SPEC_VERSION`
 
-- Default: unset. New runs use the newest spec version the World supports: 10 on the Vercel, Local and Postgres Worlds.
+- Default: unset. New runs use the newest spec version the World supports: 11 on the Vercel, Local and Postgres Worlds.
 
 Spec version of runs created by this process. `8` opts out: new runs use the earlier execution model, where every queue delivery replays the run and writes its own decisions. Pages that describe a difference for such runs say so in a note.
 
-A third-party World creates spec 9 runs if it implements the [in-band fence](/worlds/building-a-world#optional-the-in-band-writer-fence) but not [rate limits](/docs/api-reference/workflow/rate-limit), and spec 8 runs if it implements neither (see [Supporting spec 9 runs](/worlds/building-a-world#supporting-spec-9-runs)).
+A third-party World creates spec 10 runs if it implements the [in-band fence](/worlds/building-a-world#optional-the-in-band-writer-fence) and [rate limits](/docs/api-reference/workflow/rate-limit) but not [locks](/docs/api-reference/workflow/lock), spec 9 runs if it implements only the fence, and spec 8 runs if it implements none of them (see [Supporting spec 9 runs](/worlds/building-a-world#supporting-spec-9-runs)).
 
-`6` to `10` select that version, but never one above what the World supports: `9` or `10` on a World without the fence creates spec 8 runs, and `10` on a World without rate limits creates spec 9 runs. Any other value is ignored with a one-time warning and creates spec 8 runs, so a typo in an opt-out never opts in.
+`6` to `11` select that version, but never one above what the World supports: `9` to `11` on a World without the fence creates spec 8 runs, `10` or `11` on a World without rate limits creates spec 9 runs, and `11` on a World without locks creates spec 10 runs. A run below spec 11 can't call `experimental_lock()`, and one below spec 10 can't call `experimental_rateLimit()`. Any other value is ignored with a one-time warning and creates spec 8 runs, so a typo in an opt-out never opts in.
 
 `6` creates new runs on the scheme from before the [sealed log](/docs/how-it-works/event-sourcing), where each event position is allocated by the write that occupies it. Use it in an environment shared with a runtime that cannot read sealed logs yet, such as one that pins its own accepted spec range (the Python runtime). Runs below `8` cannot have their hook tokens taken over with [`experimental_force`](/docs/api-reference/workflow/create-hook#take-over-a-token-another-run-holds): a forced hook in another run gets `HookConflictError` instead.
 
 A run keeps the version it was created with.
 
-Upgrade every deployment and process that shares the World together, setting `8` on the upgraded ones until all of them run v5.8.0 or later. Do not roll back below v5.8.0 once runs at spec 9 or later exist: an older release fails writes to them.
+Upgrade every deployment and process that shares the World together, setting `8` on the upgraded ones until all of them run v5.8.0 or later. Do not roll back below v5.8.0 once runs at spec 9 or later exist: an older release fails writes to them. Spec 11 runs need v5.11.0 or later in the same way: when upgrading from an earlier release, set `10` on the upgraded ones until all of them run v5.11.0 or later, and do not roll back below v5.11.0 once spec 11 runs exist.

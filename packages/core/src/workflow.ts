@@ -49,6 +49,7 @@ import {
   STABLE_ULID,
   WORKFLOW_CREATE_HOOK,
   WORKFLOW_GET_STREAM_ID,
+  WORKFLOW_LOCK,
   WORKFLOW_RATE_LIMIT,
   WORKFLOW_SET_ATTRIBUTES,
   WORKFLOW_SLEEP,
@@ -66,13 +67,16 @@ import { getWorkflowRunStreamId } from './util.js';
 import { createContext } from './vm/index.js';
 import { getCachedWorkflowScript } from './vm/script-cache.js';
 import {
-  createAbortSignalStatics,
+  createAbortSignalConstructor,
   createCreateAbortController,
+  createWorkflowAbortSignalClass,
+  registerWorkflowAbortSignalClass,
 } from './workflow/abort-controller.js';
 import { createSetAttributes } from './workflow/attribute-dispatcher.js';
 import type { WorkflowMetadata } from './workflow/get-workflow-metadata.js';
 import { WORKFLOW_CONTEXT_SYMBOL } from './workflow/get-workflow-metadata.js';
 import { createCreateHook } from './workflow/hook.js';
+import { createLock } from './workflow/lock.js';
 import { createRateLimit } from './workflow/rate-limit.js';
 import { createSleep } from './workflow/sleep.js';
 
@@ -713,6 +717,7 @@ async function createWorkflowSessionInner(
     pendingDeliveryBarriers: new Map(),
     hookPayloadAwaiters: new Map(),
     advanceClock,
+    now: () => clock,
     replayPayloadCache,
   };
 
@@ -762,6 +767,7 @@ async function createWorkflowSessionInner(
   const createHook = createCreateHook(workflowContext);
   const sleep = createSleep(workflowContext);
   const rateLimit = createRateLimit(workflowContext, workflowRun.specVersion);
+  const lock = createLock(workflowContext, workflowRun.specVersion);
   const setAttributes = createSetAttributes(workflowContext);
 
   // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
@@ -774,6 +780,8 @@ async function createWorkflowSessionInner(
   vmGlobalThis[WORKFLOW_SLEEP] = sleep;
   // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
   vmGlobalThis[WORKFLOW_RATE_LIMIT] = rateLimit;
+  // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
+  vmGlobalThis[WORKFLOW_LOCK] = lock;
   // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
   vmGlobalThis[WORKFLOW_GET_STREAM_ID] = (namespace?: string) =>
     getWorkflowRunStreamId(workflowRun.runId, namespace);
@@ -845,14 +853,16 @@ async function createWorkflowSessionInner(
   // `AbortController` and `AbortSignal` in the workflow VM are hook-backed
   // for deterministic replay. The controller's abort() queues a hook resumption,
   // and signal.aborted is updated when the hook event is processed during replay.
-  (vmGlobalThis as any).AbortController =
-    createCreateAbortController(workflowContext);
-  const abortSignalStatics = createAbortSignalStatics();
-  (vmGlobalThis as any).AbortSignal = {
-    abort: abortSignalStatics.abort,
-    any: abortSignalStatics.any,
-    timeout: abortSignalStatics.timeout,
-  };
+  const WorkflowAbortSignal = createWorkflowAbortSignalClass();
+  registerWorkflowAbortSignalClass(vmGlobalThis, WorkflowAbortSignal);
+  (vmGlobalThis as any).AbortController = createCreateAbortController(
+    workflowContext,
+    WorkflowAbortSignal
+  );
+  (vmGlobalThis as any).AbortSignal = createAbortSignalConstructor(
+    vmGlobalThis.TypeError,
+    WorkflowAbortSignal
+  );
 
   // `Request` and `Response` are special built-in classes that invoke steps
   // for the `json()`, `text()` and `arrayBuffer()` instance methods

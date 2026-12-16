@@ -86,13 +86,16 @@ describe('frozen values stored by reference', () => {
     expect(read(second, cold(first)).state.value).toBe('after');
   });
 
-  it('stores values in full for the QuickJS VM, and still reads references', () => {
+  it('uses the input capability rather than the process VM default', () => {
     const { body, output1 } = session();
     const v1 = read(output1, body).session;
     const vm = process.env.WORKFLOW_VM;
     process.env.WORKFLOW_VM = 'quickjs';
     try {
-      const plain = write({ session: v1 }, body);
+      expect(text(write({ session: v1 }, body))).toContain('"ref"');
+      const legacy = body.forStep();
+      legacy.writesRecords = false;
+      const plain = write({ session: v1 }, legacy);
       expect(text(plain)).not.toContain('StateRefV1');
       expect(read(plain, new StateContext()).session).toStrictEqual(v1);
       expect(read(output1, new StateContext()).session).toStrictEqual(v1);
