@@ -51,11 +51,12 @@ const ORIGIN_CARRIER = {
 };
 
 const exporter = new InMemorySpanExporter();
-const provider = new BasicTracerProvider();
+const provider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(exporter)],
+});
 const contextManager = new AsyncLocalStorageContextManager();
 
 beforeAll(() => {
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
   contextManager.enable();
   context.setGlobalContextManager(contextManager);
   propagation.setGlobalPropagator(new W3CTraceContextPropagator());
@@ -363,7 +364,8 @@ describe('workflowEntrypoint trace modes', () => {
     expect(compileSpans.length).toBeGreaterThan(0);
     expect(
       compileSpans.every(
-        (span) => span.parentSpanId === workflowSpan?.spanContext().spanId
+        (span) =>
+          span.parentSpanContext?.spanId === workflowSpan?.spanContext().spanId
       )
     ).toBe(true);
     expect(
@@ -482,7 +484,9 @@ describe('workflowEntrypoint trace modes', () => {
     });
 
     expect(routeSpan).toBeDefined();
-    expect(routeSpan?.parentSpanId).toBe(deliverySpan.spanContext().spanId);
+    expect(routeSpan?.parentSpanContext?.spanId).toBe(
+      deliverySpan.spanContext().spanId
+    );
     expect(routeSpan?.attributes['workflow.route.type']).toBe('flow');
     expect(routeSpan?.attributes['workflow.route.handler_cached']).toBe(false);
     expect(routeSpan?.attributes['workflow.route.invocation_count']).toBe(1);
@@ -499,17 +503,23 @@ describe('workflowEntrypoint trace modes', () => {
     expect(routeSpan?.attributes['http.response.status_code']).toBe(204);
 
     expect(routeInitSpan).toBeDefined();
-    expect(routeInitSpan?.parentSpanId).toBe(routeSpan?.spanContext().spanId);
+    expect(routeInitSpan?.parentSpanContext?.spanId).toBe(
+      routeSpan?.spanContext().spanId
+    );
     expect(getWorldHandlersSpan).toBeDefined();
-    expect(getWorldHandlersSpan?.parentSpanId).toBe(
+    expect(getWorldHandlersSpan?.parentSpanContext?.spanId).toBe(
       routeInitSpan?.spanContext().spanId
     );
     expect(getWorldSpan).toBeDefined();
-    expect(getWorldSpan?.parentSpanId).toBe(routeSpan?.spanContext().spanId);
+    expect(getWorldSpan?.parentSpanContext?.spanId).toBe(
+      routeSpan?.spanContext().spanId
+    );
     expect(workflowSpan).toBeDefined();
     // Child of the local /flow route span — same trace, so one
     // invocation is a single bounded trace rather than a new root.
-    expect(workflowSpan?.parentSpanId).toBe(routeSpan?.spanContext().spanId);
+    expect(workflowSpan?.parentSpanContext?.spanId).toBe(
+      routeSpan?.spanContext().spanId
+    );
     expect(workflowSpan?.spanContext().traceId).toBe(
       deliverySpan.spanContext().traceId
     );
@@ -537,7 +547,7 @@ describe('workflowEntrypoint trace modes', () => {
     const replayLoadSpan = exporter
       .getFinishedSpans()
       .find((finished) => finished.name === 'workflow.replay.load');
-    expect(replayLoadSpan?.parentSpanId).toBe(
+    expect(replayLoadSpan?.parentSpanContext?.spanId).toBe(
       workflowSpan?.spanContext().spanId
     );
 
@@ -555,7 +565,9 @@ describe('workflowEntrypoint trace modes', () => {
 
     expect(workflowSpan).toBeDefined();
     // Still nested under the local /flow route context...
-    expect(workflowSpan?.parentSpanId).toBe(routeSpan?.spanContext().spanId);
+    expect(workflowSpan?.parentSpanContext?.spanId).toBe(
+      routeSpan?.spanContext().spanId
+    );
     // ...but no run-origin link is derived from `{}`.
     expect(workflowSpan?.links ?? []).toHaveLength(0);
     // An empty carrier does not count as propagated trace context.
@@ -570,7 +582,9 @@ describe('workflowEntrypoint trace modes', () => {
     });
 
     expect(workflowSpan).toBeDefined();
-    expect(workflowSpan?.parentSpanId).toBe(routeSpan?.spanContext().spanId);
+    expect(workflowSpan?.parentSpanContext?.spanId).toBe(
+      routeSpan?.spanContext().spanId
+    );
     expect(workflowSpan?.links ?? []).toHaveLength(0);
     expect(workflowSpan?.attributes['workflow.trace.propagated']).toBe(false);
   });
@@ -681,7 +695,7 @@ describe('workflowEntrypoint trace modes', () => {
     expect(workflowSpan).toBeDefined();
     // Same trace as the run origin, parented to the carrier's span.
     expect(workflowSpan?.spanContext().traceId).toBe(ORIGIN_TRACE_ID);
-    expect(workflowSpan?.parentSpanId).toBe(ORIGIN_SPAN_ID);
+    expect(workflowSpan?.parentSpanContext?.spanId).toBe(ORIGIN_SPAN_ID);
 
     // Only the delivery link (no self-link to the origin).
     expect(workflowSpan?.links).toHaveLength(1);

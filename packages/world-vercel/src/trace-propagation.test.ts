@@ -63,11 +63,12 @@ vi.mock('ws', () => ({
 }));
 
 const exporter = new InMemorySpanExporter();
-const provider = new BasicTracerProvider();
+const provider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(exporter)],
+});
 const contextManager = new AsyncLocalStorageContextManager();
 
 beforeAll(() => {
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
   contextManager.enable();
   context.setGlobalContextManager(contextManager);
   propagation.setGlobalPropagator(new W3CTraceContextPropagator());
@@ -211,7 +212,7 @@ describe('v4 event requests (fetchV4) trace propagation', () => {
       .find((s) => s.name === 'http GET');
     expect(clientSpan).toBeDefined();
     expect(clientSpan?.spanContext().traceId).toBe(traceId);
-    expect(clientSpan?.parentSpanId).toBe(spanId);
+    expect(clientSpan?.parentSpanContext?.spanId).toBe(spanId);
     expect(traceparent).toBe(
       `00-${traceId}-${clientSpan?.spanContext().spanId}-01`
     );
@@ -321,7 +322,7 @@ describe('streamer write trace propagation', () => {
     expect(clientSpan?.attributes['workflow.stream.name']).toBe('user');
     expect(clientSpan?.attributes['workflow.run.id']).toBe('wrun_1');
     expect(clientSpan?.spanContext().traceId).toBe(traceId);
-    expect(clientSpan?.parentSpanId).toBe(spanId);
+    expect(clientSpan?.parentSpanContext?.spanId).toBe(spanId);
     expect(traceparent).toBe(
       `00-${traceId}-${clientSpan?.spanContext().spanId}-01`
     );
@@ -578,7 +579,7 @@ describe.skipIf(WORKFLOW_SERVER_URL_OVERRIDE !== '')(
         .getFinishedSpans()
         .find((s) => s.name === 'http GET');
       expect(clientSpan?.spanContext().traceId).toBe(traceId);
-      expect(clientSpan?.parentSpanId).toBe(spanId);
+      expect(clientSpan?.parentSpanContext?.spanId).toBe(spanId);
       expect(sentTraceparent).toBe(
         `00-${traceId}-${clientSpan?.spanContext().spanId}-01`
       );
