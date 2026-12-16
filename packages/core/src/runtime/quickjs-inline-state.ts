@@ -9,7 +9,8 @@ import {
  * The guest owns workflow identities. Inline step bodies need a host copy
  * of committed versions, like a step worker rebuilding from the log. Feed
  * it the already decrypted records instead of fetching the log per step.
- * A restored heap has no host copy: rebuild once on the first dependency.
+ * A parked heap transfers its mirror once. A storage restore or another
+ * reader of the same bytes rebuilds on the first dependency.
  */
 export class QuickJSInlineState {
   private context?: StateContext;

@@ -45,6 +45,7 @@ import {
   stringify,
 } from 'devalue';
 import { JSValueHandle, type QuickJS } from 'quickjs-wasi';
+import { SOURCE_STRING_MIN } from '../serialization/state-refs.js';
 import { SerializationFormat } from '../serialization/types.js';
 import { QuickJSInlineState } from './quickjs-inline-state.js';
 import { stateGuestSource } from './quickjs-state.generated.js';
@@ -381,7 +382,7 @@ export function createQuickJSSerde(
    * executes here, so nothing user-patchable can observe or perturb it.
    */
   capturedRoot?: JSValueHandle,
-  restored = false
+  inlineState = new QuickJSInlineState(false)
 ): QuickJSSerde {
   const disposables: JSValueHandle[] = [];
   const keep = (handle: JSValueHandle): JSValueHandle => {
@@ -2534,6 +2535,9 @@ export function createQuickJSSerde(
   const reduce = method('reduce');
   const reduceSource = method('reduceSource');
   const revive = method('revive');
+  const fullReader = state.isUndefined
+    ? vm.undefined
+    : keep(own(state, 'fullReader') ?? vm.undefined.dup());
   const sourceRef = method('sourceRef');
   const source = method('source');
   const stateReducer = (fn: JSValueHandle) => (value: unknown) => {
@@ -2552,7 +2556,6 @@ export function createQuickJSSerde(
     StateRefV1: stateReducer(reduce),
     StateSrcV1: stateReducer(reduceSource),
   };
-  const inlineState = new QuickJSInlineState(restored);
 
   // --- public API ---
 
@@ -2623,6 +2626,19 @@ export function createQuickJSSerde(
         throw new Error(`Unsupported serialization format: ${prefix}`);
       }
       const payload = decoder.decode(data.subarray(FORMAT_PREFIX_LENGTH));
+      // Devalue flattens strings into their own slots. Do not walk large
+      // guest graphs of small values that can't supply a source reference.
+      if (sourceId) {
+        const flat: unknown =
+          payload.length >= SOURCE_STRING_MIN && JSON.parse(payload);
+        if (
+          !Array.isArray(flat) ||
+          !flat.some(
+            (v) => typeof v === 'string' && v.length >= SOURCE_STRING_MIN
+          )
+        )
+          sourceId = undefined;
+      }
       if (sourceId || payload.includes('"StateRefV1"'))
         inlineState.ingest(data, sourceId);
       // Handle scope, mirroring serialize(): revivers mint intermediate
@@ -2631,6 +2647,7 @@ export function createQuickJSSerde(
       // guest values are refcounted, so parents keep their children
       // alive. Only the root escapes to the caller.
       return vm.withScope((scope) => {
+        let readFull: JSValueHandle | undefined;
         const readers =
           state.isUndefined || !payload.includes('"StateRefV1"')
             ? revivers
@@ -2638,11 +2655,12 @@ export function createQuickJSSerde(
                 ...revivers,
                 StateRefV1: (record: JSValueHandle) => {
                   const full = own(record, 'kind')?.toString() === 'full';
-                  return invoke(
-                    revive,
-                    record,
-                    full ? vm.newString(payload) : vm.undefined
-                  );
+                  if (!full) return invoke(revive, record);
+                  // Snapshots made before the per-payload reader.
+                  if (fullReader.isUndefined)
+                    return invoke(revive, record, vm.newString(payload));
+                  readFull ??= invoke(fullReader, vm.newString(payload));
+                  return invoke(readFull, record);
                 },
                 StateSrcV1: (record: JSValueHandle) =>
                   invoke(sourceRef, record),

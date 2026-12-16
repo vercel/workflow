@@ -1,9 +1,15 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createWorld } from '@workflow/world-local';
 import { afterEach, expect, it, vi } from 'vitest';
 import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
 import * as recovery from '../../serialization/state-recovery.js';
 import {
   dehydrateStepReturnValue,
+  dehydrateWorkflowArguments,
+  hydrateWorkflowReturnValue,
   prepareReplayPayload,
 } from '../../serialization.js';
 import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
@@ -15,8 +21,12 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
+import { runWorkflowWithQuickJS as runSpec8 } from '../spec8/quickjs-entrypoint.js';
 import { getWorld, setWorld } from '../world.js';
-import { getParkedQuickJSSnapshot } from './quickjs-parked-cache.js';
+import {
+  getParkedQuickJSSnapshot,
+  takeParkedInlineState,
+} from './quickjs-parked-cache.js';
 
 registerStepFunction(
   'frozen_append',
@@ -48,8 +58,10 @@ afterEach(() => {
 
 it.each([
   'quickjs',
+  'cold-mirror',
   'node',
-] as const)('shares frozen versions written by %s across engines and step workers', async (engine) => {
+] as const)('shares frozen versions written by %s across engines and step workers', async (mode) => {
+  const engine = mode === 'cold-mirror' ? 'quickjs' : mode;
   const other = engine === 'quickjs' ? 'node' : 'quickjs';
   vi.stubEnv('WORKFLOW_VM', other);
   vi.stubEnv('WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS', '1');
@@ -63,8 +75,16 @@ it.each([
   );
   await world.deliver(start);
   const active = await getWorld();
-  if (engine === 'quickjs')
-    await vi.waitUntil(() => getParkedQuickJSSnapshot(active, runId));
+  if (engine === 'quickjs') {
+    const parked = await vi.waitUntil(() =>
+      getParkedQuickJSSnapshot(active, runId)
+    );
+    if (mode === 'cold-mirror') {
+      expect(takeParkedInlineState(active, runId, parked.data)).toBeDefined();
+      expect(takeParkedInlineState(active, runId, parked.data)).toBeUndefined();
+    }
+  }
+  const before = world.listCalls.length;
   const text = 'b'.repeat(1024);
   const hook = eventsOf(world, 'hook_created')[0];
   const event = world.appendOutOfBand({
@@ -84,7 +104,20 @@ it.each([
     })
   );
   expect(await runResult(world)).toEqual([true, true, true, text, 5]);
-  if (engine === 'quickjs') expect(rebuild).toHaveBeenCalledTimes(1);
+  if (engine === 'quickjs') {
+    expect(rebuild).toHaveBeenCalledTimes(mode === 'cold-mirror' ? 1 : 0);
+    if (mode === 'quickjs') {
+      const forward = world.listCalls
+        .slice(before)
+        .filter(
+          (call) =>
+            (call.pagination as { sortOrder?: string })?.sortOrder !== 'desc'
+        );
+      expect(forward.length).toBeGreaterThan(0);
+      for (const call of forward)
+        expect(call.pagination).toMatchObject({ cursor: expect.any(String) });
+    }
+  }
   const outputs = await Promise.all(
     eventsOf(world, 'step_completed').map(async (row) => {
       const prepared = await prepareReplayPayload(
@@ -120,4 +153,48 @@ it.each([
   await workflowEntrypoint(code)(new Request('https://example.test'));
   await cold.deliver(cold.enqueue(ORCHESTRATOR_QUEUE, { runId }));
   expect(await runResult(cold)).toEqual(await runResult(world));
+});
+
+it('uses the spec 8 inline mirror for dependent steps', async () => {
+  const rebuild = vi.spyOn(recovery, 'recoverStateContext');
+  const source = code.replace(
+    'await createHook({token:"state"})',
+    '"from workflow"'
+  );
+  const dir = await mkdtemp(join(tmpdir(), 'quickjs-state-'));
+  const world = createWorld({ dataDir: dir });
+  setWorld(world);
+  try {
+    const input = await dehydrateWorkflowArguments([], 'run', undefined);
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      specVersion: 8,
+      eventData: { deploymentId: 'dpl_test', workflowName: 'workflow', input },
+    });
+    if (!run) throw new Error('Missing run');
+    await world.events.create(run.runId, {
+      eventType: 'run_started',
+      specVersion: 8,
+      eventData: {},
+    });
+    await runSpec8({
+      workflowName: 'workflow',
+      workflowRun: await world.runs.get(run.runId),
+      workflowCode: source,
+    });
+    const completed = await world.runs.get(run.runId, { resolveData: 'all' });
+    expect(completed.status).toBe('completed');
+    expect(
+      await hydrateWorkflowReturnValue(completed.output, run.runId, undefined)
+    ).toEqual([true, true, true, 'from workflow', 5]);
+    expect(rebuild).not.toHaveBeenCalled();
+  } finally {
+    await world.close?.();
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    });
+  }
 });

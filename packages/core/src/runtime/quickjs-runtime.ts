@@ -91,6 +91,7 @@ import {
   quickjsWasiVersion,
 } from './quickjs-assets.generated.js';
 import { readQuickJSAssets } from './quickjs-assets.js';
+import { QuickJSInlineState } from './quickjs-inline-state.js';
 import { getPrecompiledQuickJSModules } from './quickjs-precompiled.js';
 import {
   adoptSerdeRoot,
@@ -376,6 +377,7 @@ export interface QuickJSRuntimeOptions {
   existingSnapshot?: {
     data: Uint8Array;
     metadata: SnapshotMetadata;
+    inlineState?: QuickJSInlineState;
   } | null;
   /** Encryption key for decrypting event payloads (undefined if unencrypted) */
   encryptionKey?: DecryptionKey;
@@ -3366,7 +3368,11 @@ export async function startQuickJSWorkflow(
       // so a follow-up save can export it again (see makeLiveSession's
       // snapshot()).
       const serdeRoot = adoptSerdeRoot(vm, restoredMeta.serdeRootPtr);
-      const serde = createQuickJSSerde(vm, serdeRoot, true);
+      const serde = createQuickJSSerde(
+        vm,
+        serdeRoot,
+        options.existingSnapshot.inlineState ?? new QuickJSInlineState(true)
+      );
 
       // Re-register every host callback from the shared list — host
       // functions are referenced from the WASM heap by name and the

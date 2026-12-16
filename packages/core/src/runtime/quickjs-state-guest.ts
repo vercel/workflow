@@ -1,4 +1,8 @@
-import { StateContext } from '../serialization/state-refs.js';
+import { PayloadAliases } from '../serialization/payload-aliases.js';
+import {
+  STATE_REF_REDUCER,
+  StateContext,
+} from '../serialization/state-refs.js';
 
 // This module runs in the guest, inside the private serde root. Its weak
 // maps must key the actual guest objects and travel with them in snapshots.
@@ -13,10 +17,14 @@ export function createGuestState() {
     reduce: state.reduceInput,
     reduceSource: state.reduceSourceRef,
     sourceRef: state.reviveSourceRef,
-    revive: (record: Record<string, unknown>, payload?: string) =>
-      payload
-        ? state.readFlattened(parse(payload), () => state.revive(record))
-        : state.revive(record),
+    revive: state.revive,
+    // The host holds this closure only for one parse. All whole records
+    // share its decoded payload, reference counts and record index.
+    fullReader: (payload: string) => {
+      const aliases = new PayloadAliases(parse(payload), STATE_REF_REDUCER);
+      return (record: Record<string, unknown>) =>
+        state.readFlattened(aliases, () => state.revive(record));
+    },
     source: (id: string, value: unknown) => state.addSource(id, value),
   };
 }

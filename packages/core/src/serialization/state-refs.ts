@@ -44,7 +44,7 @@ export const STATE_SOURCE_REDUCER = 'StateSrcV1';
 const SNAPSHOT_MIN_BYTES = 64 * 1024;
 const SNAPSHOT_MAX_RECORDS = 1_000;
 /** Shorter strings are not worth a reference. */
-const SOURCE_STRING_MIN = 128;
+export const SOURCE_STRING_MIN = 128;
 /**
  * How many source strings one context indexes for writing references. Later
  * strings are written as they are; reading references is not limited.
@@ -523,9 +523,12 @@ export class StateContext {
    */
   readFlattened<T>(flat: unknown, read: () => T): T {
     const outer = this.reading;
-    this.reading = Array.isArray(flat)
-      ? new PayloadAliases(flat, STATE_REF_REDUCER)
-      : undefined;
+    this.reading =
+      flat instanceof PayloadAliases
+        ? flat
+        : Array.isArray(flat)
+          ? new PayloadAliases(flat, STATE_REF_REDUCER)
+          : undefined;
     try {
       return read();
     } finally {

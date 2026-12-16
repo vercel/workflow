@@ -23,6 +23,7 @@
 import { globalSingleton } from '@workflow/utils';
 import type { SnapshotMetadata, World } from '@workflow/world';
 import { version } from '../../version.js';
+import type { QuickJSInlineState } from '../quickjs-inline-state.js';
 import type { RetryExhaustionScan } from '../retry-exhaustion-warning.js';
 
 export const DEFAULT_PARKED_CACHE_MAX_BYTES = 64 * 1024 * 1024;
@@ -31,6 +32,8 @@ export const DEFAULT_PARKED_CACHE_MAX_ENTRIES = 16;
 export const DEFAULT_PARKED_CACHE_MIN_EVENTS = 8;
 
 export interface ParkedQuickJSSnapshot {
+  /** Process-local mirror, never included in persisted snapshot data. */
+  inlineState?: QuickJSInlineState;
   /** Uncompressed, unencrypted QuickJS VM heap bytes (process-local only). */
   data: Uint8Array;
   /** Verified log position and deterministic runtime metadata at capture. */
@@ -112,6 +115,20 @@ function cacheFor(world: object): WorldParkedCache {
     parkedCachesByWorld.set(world, cache);
   }
   return cache;
+}
+
+/** Multiple deliveries can restore the bytes, but only one can extend the
+ * mutable host mirror. A racing restore rebuilds on its first dependency. */
+export function takeParkedInlineState(
+  world: World,
+  runId: string,
+  data: Uint8Array
+) {
+  const entry = parkedCachesByWorld.get(world)?.entries.get(runId);
+  if (!entry || entry.data !== data) return;
+  const state = entry.inlineState;
+  entry.inlineState = undefined;
+  return state;
 }
 
 export function setParkedQuickJSSnapshot(

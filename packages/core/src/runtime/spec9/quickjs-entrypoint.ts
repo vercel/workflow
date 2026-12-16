@@ -226,6 +226,7 @@ import {
   getParkedQuickJSCacheMinEvents,
   isParkedQuickJSCacheEnabled,
   setParkedQuickJSSnapshot,
+  takeParkedInlineState,
 } from './quickjs-parked-cache.js';
 import {
   getOrchestratorReadTimeoutMs,
@@ -2047,7 +2048,13 @@ async function runQuickJSDelivery(
       workflowId,
       workflowRun,
       events: consumptionOrder(events),
-      existingSnapshot,
+      existingSnapshot: existingSnapshot && {
+        ...existingSnapshot,
+        inlineState:
+          preloadedSnapshot?.source === 'parked'
+            ? takeParkedInlineState(world, runId, existingSnapshot.data)
+            : undefined,
+      },
       worldCapabilities: world.capabilities,
       encryptionKey,
       port,
@@ -5674,6 +5681,7 @@ async function runQuickJSDelivery(
   // cursor lags the heap on a speculative-decisions run, prove the cursor off
   // the response path via `positionCoveringHeap` before parking.
   let parkedSynchronously = false;
+  const parkedInlineState = session.inlineState;
   // A heap this delivery also hands to persistent storage starts the count
   // over; otherwise the next restore from RAM keeps counting from here.
   const parkedEventsSincePersisted =
@@ -5698,6 +5706,7 @@ async function runQuickJSDelivery(
         new Date()
       );
       setParkedQuickJSSnapshot(world, runId, {
+        inlineState: parkedInlineState,
         data: capturedSnapshot.data,
         metadata,
         cachedAtMs: Date.now(),
@@ -5746,6 +5755,7 @@ async function runQuickJSDelivery(
         );
         if (alsoPark) {
           setParkedQuickJSSnapshot(world, runId, {
+            inlineState: parkedInlineState,
             data: snapshot.data,
             metadata,
             cachedAtMs: Date.now(),
@@ -5842,6 +5852,7 @@ async function runQuickJSDelivery(
           createdAt
         );
         setParkedQuickJSSnapshot(world, runId, {
+          inlineState: parkedInlineState,
           data: snapshot.data,
           metadata,
           cachedAtMs: Date.now(),

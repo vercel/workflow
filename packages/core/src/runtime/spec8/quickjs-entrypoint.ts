@@ -38,6 +38,7 @@ import {
   deriveRunPayloadKeys,
   encrypt as encryptSerializedData,
 } from '../../serialization/encryption.js';
+import { recoverStateContext } from '../../serialization/state-recovery.js';
 import {
   dehydrateRunError,
   hydrateRunError,
@@ -1555,6 +1556,11 @@ export async function runWorkflowWithQuickJS(params: {
                       step.input,
                       encryptionKey
                     ),
+                    stateContext: step.input
+                      ? await session.inlineState?.forInput(step.input, () =>
+                          recoverStateContext(runId, encryptionKey, step.input)
+                        )
+                      : undefined,
                     // Ownership stamp: wake replays see the body as in
                     // flight in this invocation and arm a delayed backstop
                     // instead of immediately requeueing the step.
