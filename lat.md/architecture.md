@@ -20,6 +20,10 @@ These packages provide the runtime, integrations, backends and example applicati
 - **workbench/example**: Basic workflow examples using the CLI (aka "standalone mode")
 - **workbench/nextjs-turbopack**: Workflow examples using the Next.js integration
 
+## Wait timer delivery
+
+Both spec 9 engines use [[packages/core/src/runtime/spec9/wait-timer.ts#createWaitTimerSender]] to claim, key and queue timers. Failed sends release their claim. Untimed locks rely on World wakes and timed locks use their grid key even during near-due sweeps.
+
 ## Workflow execution model
 
 Workflows consist of two types of functions:

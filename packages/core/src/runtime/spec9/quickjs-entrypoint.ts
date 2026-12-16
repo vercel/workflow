@@ -85,7 +85,6 @@ import {
   MAX_IN_BAND_CREATION_BATCH_BYTES,
   MAX_IN_BAND_CREATION_BATCH_EVENTS,
   neverAllowsSpeculativeDecisions,
-  WAIT_TIMER_SEND_CONCURRENCY,
 } from '../constants.js';
 import { maybeWarnApproachingEventLimit } from '../event-limit-warning.js';
 import { getPortLazy } from '../get-port-lazy.js';
@@ -159,7 +158,6 @@ import {
   scanRetryExhaustions,
 } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
-import { runBounded } from '../settle-all.js';
 import {
   computeStepLatencyTracking,
   type StepLatencyTracking,
@@ -272,12 +270,9 @@ import {
 import { runStepSingleFlight } from './step-single-flight.js';
 import { creationBatchBytes } from './step-wait-creation.js';
 import {
+  createWaitTimerSender,
   lockTimerAtMs,
-  nearDueTimerIdempotencyKey,
-  rearmsCoalescableTimer,
-  sendNearDueTimerOnce,
   waitTimerDelaySeconds,
-  waitTimerMessage,
 } from './wait-timer.js';
 
 /**
@@ -787,18 +782,6 @@ async function runQuickJSDelivery(
   const { stepResends, writer } = params;
 
   /**
-   * Attempt number for the continuation this invocation is about to arm for
-   * `correlationId`. One higher than the incoming continuation's when this
-   * invocation IS that continuation and the wait is still pending — the only
-   * situation in which the previous key is spent. Every other caller, and
-   * every other wait, starts at 0 and keys exactly as it did before attempts
-   * existed.
-   */
-  const nextWaitContinuationAttempt = (correlationId: string): number =>
-    waitContinuation?.correlationId === correlationId
-      ? waitContinuation.attempt + 1
-      : 0;
-  /**
    * Whether this delivery may arm the timer of the wait `correlationId`: it
    * is in a wait chain this delivery owns, this delivery is about to write
    * it, or this is the wait's own timer delivery (see `ownedWaitChains` and
@@ -815,66 +798,48 @@ async function runQuickJSDelivery(
   /** Waits whose timer this invocation sent. */
   const scheduledWaitContinuations = new Set<string>();
   /**
-   * A timer wake: delayed, and keyed by its hop (`waitTimerMessage`), or, a
-   * near-due re-arm, by the sender's second (`nearDueTimerIdempotencyKey`).
+   * This invocation's wait timer sends (`createWaitTimerSender`, shared with
+   * the node engine): delayed, and keyed by their hop, or, a near-due re-arm,
+   * by the sender's second. Each wait's delay is computed by its caller, at
+   * least a second.
    */
-  const queueWaitTimer = async (
-    correlationId: string,
-    seconds: number,
-    resumeAtMs: number,
-    options: { nearDue?: boolean } = {}
-  ): Promise<void> => {
-    // A waiting lock call with no retry time has no timer (see `timerOf`).
-    if (!Number.isFinite(resumeAtMs)) return;
-    const nowMs = Date.now();
-    // A lock call's timers are keyed by their point on its grid alone,
-    // which a timer delivery never picks again (`lockTimerAtMs`), so that
-    // every sender's timer is one message: no attempt, no near-due key.
-    const lock = correlationId.startsWith('lock_');
-    const attempt = lock ? 0 : nextWaitContinuationAttempt(correlationId);
-    const timer = waitTimerMessage({
-      correlationId,
-      resumeAtMs,
-      seconds,
-      nowMs,
-      attempt,
-    });
-    const send = async (idempotencyKey: string) =>
-      queueMessage(
+  const timerSender = createWaitTimerSender<{
+    correlationId: string;
+    resumeAtMs: number;
+    seconds: number;
+    beforeCompletion?: boolean;
+  }>({
+    waitContinuation,
+    mayHoldCoalescedTimer: armsNearDueWaits,
+    claimed: scheduledWaitContinuations,
+    secondsFor: (wait) => wait.seconds,
+    queue: async (timerContinuation, delaySeconds, idempotencyKey) => {
+      await queueMessage(
         world,
         getWorkflowQueueName(workflowRun.workflowName, namespace),
         {
           runId,
           traceCarrier: await nextTraceCarrier(),
           requestedAt: new Date(),
-          waitContinuation: timer.waitContinuation,
+          waitContinuation: timerContinuation,
         },
         {
           specVersion: workflowRun.specVersion,
-          delaySeconds: timer.delaySeconds,
+          delaySeconds,
           idempotencyKey,
         }
       );
-    if (
-      !lock &&
-      (options.nearDue ||
-        rearmsCoalescableTimer({
-          mayHoldCoalescedTimer: armsNearDueWaits,
-          intermediate: timer.waitContinuation.resumeAtMs !== undefined,
-          attempt,
-        }))
-    ) {
-      const key = nearDueTimerIdempotencyKey({
-        correlationId,
-        resumeAtMs,
-        nowMs,
+    },
+    onSent: (wait, { nearDue }) => {
+      params.onWaitTimerSent?.(wait.correlationId);
+      wfdiag('wait_continuation_scheduled', {
+        correlationId: wait.correlationId,
+        delaySeconds: wait.seconds,
+        ...(nearDue ? { nearDue: true } : {}),
+        ...(wait.beforeCompletion ? { beforeCompletion: true } : {}),
       });
-      await sendNearDueTimerOnce(key, () => send(key));
-    } else {
-      await send(timer.idempotencyKey);
-    }
-    params.onWaitTimerSent?.(correlationId);
-  };
+    },
+  });
   /**
    * Arms the timer of each candidate `waitTimersToArm` picks (the earliest
    * open wait of each chain, and the wait a timer delivery is for) that
@@ -897,24 +862,9 @@ async function runQuickJSDelivery(
           armsWaitTimer(wait.correlationId)
       )
       .map((wait) => ({ ...wait, event: waitChainEvent(wait.correlationId) }));
-    // Each wait is claimed above, before its send is queued.
-    const sends: (() => Promise<void>)[] = [];
-    for (const wait of waitTimersToArm(
-      owned,
-      ownerMessageId,
-      waitContinuation?.correlationId
-    )) {
-      if (scheduledWaitContinuations.has(wait.correlationId)) continue;
-      scheduledWaitContinuations.add(wait.correlationId);
-      sends.push(async () => {
-        await queueWaitTimer(wait.correlationId, wait.seconds, wait.resumeAtMs);
-        wfdiag('wait_continuation_scheduled', {
-          correlationId: wait.correlationId,
-          delaySeconds: wait.seconds,
-        });
-      });
-    }
-    await runBounded(sends, WAIT_TIMER_SEND_CONCURRENCY);
+    await timerSender.sendAll(
+      waitTimersToArm(owned, ownerMessageId, waitContinuation?.correlationId)
+    );
   };
   /**
    * Arms the next timer of each wait chain of another message whose wait
@@ -959,30 +909,17 @@ async function runQuickJSDelivery(
   ): Promise<void> => {
     if (completing.length === 0) return;
     const now = Date.now();
-    // Each wait is claimed above, before its send is queued.
-    const sends: (() => Promise<void>)[] = [];
-    for (const wait of chainTimersBeforeCompletion({
-      openWaits: openWaits(log),
-      completing,
-    })) {
-      if (scheduledWaitContinuations.has(wait.correlationId)) continue;
-      scheduledWaitContinuations.add(wait.correlationId);
-      const seconds = Math.max(1, Math.ceil((wait.resumeAtMs - now) / 1000));
-      sends.push(async () => {
-        try {
-          await queueWaitTimer(wait.correlationId, seconds, wait.resumeAtMs);
-        } catch (err) {
-          scheduledWaitContinuations.delete(wait.correlationId);
-          throw err;
-        }
-        wfdiag('wait_continuation_scheduled', {
-          correlationId: wait.correlationId,
-          delaySeconds: seconds,
-          beforeCompletion: true,
-        });
-      });
-    }
-    await runBounded(sends, WAIT_TIMER_SEND_CONCURRENCY);
+    await timerSender.sendAll(
+      chainTimersBeforeCompletion({
+        openWaits: openWaits(log),
+        completing,
+      }).map((wait) => ({
+        correlationId: wait.correlationId,
+        resumeAtMs: wait.resumeAtMs,
+        seconds: Math.max(1, Math.ceil((wait.resumeAtMs - now) / 1000)),
+        beforeCompletion: true,
+      }))
+    );
   };
   // Standalone-caller fallback (tests): without a runtime.ts carrier
   // accessor, fall back to the current invocation context.
@@ -1837,12 +1774,11 @@ async function runQuickJSDelivery(
         if (TooEarlyError.is(err)) {
           const retryAfterMs = Math.max(1, err.retryAfter ?? 1) * 1000;
           const atMs = Math.max(resumeAtMs, Date.now() + retryAfterMs);
-          scheduledWaitContinuations.add(correlationId);
-          await queueWaitTimer(
+          await timerSender.send({
             correlationId,
-            Math.max(1, Math.ceil((atMs - Date.now()) / 1000)),
-            atMs
-          );
+            resumeAtMs: atMs,
+            seconds: Math.max(1, Math.ceil((atMs - Date.now()) / 1000)),
+          });
           return;
         }
         if (EntityConflictError.is(err)) return;
@@ -1893,7 +1829,6 @@ async function runQuickJSDelivery(
           err.retryAt?.getTime() ??
           Date.now() + Math.max(1, err.retryAfter ?? 1) * 1000;
         lockNotBeforeMs.set(correlationId, retryAtMs);
-        scheduledWaitContinuations.add(correlationId);
         // On the call's own timer grid, so every delivery that asks arms
         // the one timer the call already has (`lockTimerAtMs`).
         const atMs = lockTimerAtMs({
@@ -1901,7 +1836,11 @@ async function runQuickJSDelivery(
           retryAtMs,
           nowMs: Date.now(),
         });
-        await queueWaitTimer(correlationId, timerSeconds('lock', atMs), atMs);
+        await timerSender.send({
+          correlationId,
+          seconds: timerSeconds('lock', atMs),
+          resumeAtMs: atMs,
+        });
         return;
       }
       claimedLocks.delete(correlationId);
@@ -4085,27 +4024,10 @@ async function runQuickJSDelivery(
   ): Promise<void> => {
     if (!armsNearDueWaits) return;
     const nearDueHorizonMs = Date.now() + getNearDueWaitWindowSeconds() * 1000;
-    // Each wait is claimed above, before its send is queued.
-    const sends: (() => Promise<void>)[] = [];
-    for (const wait of waits) {
-      if (wait.resumeAtMs > nearDueHorizonMs) continue;
-      if (scheduledWaitContinuations.has(wait.correlationId)) continue;
-      scheduledWaitContinuations.add(wait.correlationId);
-      sends.push(async () => {
-        await queueWaitTimer(
-          wait.correlationId,
-          wait.seconds,
-          wait.resumeAtMs,
-          { nearDue: true }
-        );
-        wfdiag('wait_continuation_scheduled', {
-          correlationId: wait.correlationId,
-          delaySeconds: wait.seconds,
-          nearDue: true,
-        });
-      });
-    }
-    await runBounded(sends, WAIT_TIMER_SEND_CONCURRENCY);
+    await timerSender.sendAll(
+      waits.filter((wait) => wait.resumeAtMs <= nearDueHorizonMs),
+      { nearDue: true }
+    );
   };
 
   /**
