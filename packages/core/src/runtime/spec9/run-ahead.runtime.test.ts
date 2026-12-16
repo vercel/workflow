@@ -1282,6 +1282,81 @@ describe.each([
     }
   );
 
+  it.runIf(vm === 'quickjs')(
+    'revalidates the parked prefix after a displaced write without relisting history',
+    async () => {
+      vi.stubEnv('WORKFLOW_ORCHESTRATOR_HOOK_LINGER_MS', '0');
+      vi.stubEnv('WORKFLOW_RUN_AHEAD_DEPTH', '2');
+      vi.stubEnv('WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS', '1');
+      const code = hookBetweenLoops.replace(
+        'let n = 0;',
+        `createHook({token: "other"}); let n = 0;`
+      );
+      let outcomes = 0;
+      const { world, runId, start } = await run(code, [STEPS], {
+        async beforeCreate(data) {
+          await slowOutcomes.beforeCreate(data);
+          if (data.eventType === 'step_completed' && ++outcomes === STEPS + 2) {
+            await receive(1, 'other');
+          }
+        },
+      });
+      async function receive(index: number, token: string) {
+        world.appendOutOfBand({
+          eventType: 'hook_received',
+          runId,
+          correlationId: eventsOf(world, 'hook_created')[index]?.correlationId,
+          eventData: {
+            token,
+            payload: await dehydrateStepReturnValue(
+              { add: 100 },
+              runId,
+              undefined
+            ),
+          },
+        } as unknown as Partial<Event>);
+      }
+      await world.deliver(start);
+      const { getParkedQuickJSSnapshot } = await import(
+        './quickjs-parked-cache.js'
+      );
+      const { getWorld } = await import('../world.js');
+      const active = await getWorld();
+      const parked = await vi.waitUntil(() =>
+        getParkedQuickJSSnapshot(active, runId)
+      );
+      await receive(0, 'ra-snapshot');
+      const before = world.listCalls.length;
+      const info = vi.spyOn(runtimeLogger, 'info');
+      world.enqueue(ORCHESTRATOR_QUEUE, { runId, requestedAt: new Date() });
+      await world.runUntilIdle();
+      const restarts = info.mock.calls.filter(([message]) =>
+        String(message).includes('continuing in place')
+      );
+      info.mockRestore();
+      expect(restarts).toHaveLength(1);
+      expect(await runResult(world)).toBe(2 * STEPS + 100);
+      expect(bodiesStarted).toBe(2 * STEPS);
+      const reads = world.listCalls
+        .slice(before)
+        .filter(
+          (read) =>
+            (read.pagination as { sortOrder?: string })?.sortOrder !== 'desc'
+        );
+      expect(reads.length).toBeGreaterThanOrEqual(2);
+      expect(
+        reads.filter(
+          (read) =>
+            (read.pagination as { cursor?: string }).cursor ===
+            parked.metadata.eventsCursor
+        )
+      ).toHaveLength(2);
+      for (const read of reads)
+        expect(read.pagination).toMatchObject({ cursor: expect.any(String) });
+      expect((await coldReplay(world, code)).result).toBe(2 * STEPS + 100);
+    }
+  );
+
   // The QuickJS clock advances on every event the VM reads, an unread hook
   // payload included. A payload another writer lands below a speculative
   // outcome is then not inert there: replay reads a later `Date.now()` after
@@ -1326,8 +1401,32 @@ describe.each([
     expect(cold.result).toEqual(live);
   });
 
+  // An open `AbortController` hook, or a hook the workflow waits on, makes a
+  // boundary path-changing, unless the app allows speculative decisions on a
+  // World that stores `consumedThrough`: a replay then consumes a hook event
+  // where the live run did, and both engines run ahead.
+
   it('drains with an AbortController open', async () => {
     const { world } = await run(withAbortSignal, [STEPS]);
+    await world.runUntilIdle();
+    expect(await runResult(world)).toBe(STEPS);
+    expect(unconfirmedAtStart.every((n) => n === 0)).toBe(true);
+  });
+
+  it('runs ahead with an AbortController open where the app allows speculative decisions', async () => {
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+    const { world } = await run(withAbortSignal, [STEPS]);
+    await world.runUntilIdle();
+    expect(await runResult(world)).toBe(STEPS);
+    expect(Math.max(...unconfirmedAtStart)).toBeGreaterThan(0);
+  });
+
+  it('drains with an AbortController open on a World without consumedThrough, whatever the app allows', async () => {
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+    const { world } = await run(withAbortSignal, [STEPS], {
+      ...slowOutcomes,
+      consumedThrough: false,
+    });
     await world.runUntilIdle();
     expect(await runResult(world)).toBe(STEPS);
     expect(unconfirmedAtStart.every((n) => n === 0)).toBe(true);
@@ -1348,6 +1447,14 @@ describe.each([
     await world.runUntilIdle();
     expect(await runResult(world)).toBe(STEPS);
     expect(unconfirmedAtStart.every((n) => n === 0)).toBe(true);
+  });
+
+  it('runs ahead while something waits on the child-run completion hook where the app allows speculative decisions', async () => {
+    vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', '1');
+    const { world } = await run(withCompletionHook(true), [STEPS]);
+    await world.runUntilIdle();
+    expect(await runResult(world)).toBe(STEPS);
+    expect(Math.max(...unconfirmedAtStart)).toBeGreaterThan(0);
   });
 
   it('treats an inline step retried on its own message as another writer, so the run replays to its own result', async () => {

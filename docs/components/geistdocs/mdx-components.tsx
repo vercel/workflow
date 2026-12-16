@@ -4,6 +4,7 @@ import { createMdxComponents } from '@vercel/geistdocs/mdx';
 import type { MDXComponents } from 'mdx/types';
 import { AgentTraces } from '@/components/custom/agent-traces';
 import { FluidComputeCallout } from '@/components/custom/fluid-compute-callout';
+import { LockExplainer } from '@/components/custom/lock-explainer';
 import { PerformanceExplainer } from '@/components/custom/performance/explainer';
 import { MetricVideo } from '@/components/custom/performance/metric-video';
 import { RateLimitExplainer } from '@/components/custom/rate-limit-explainer';
@@ -55,6 +56,7 @@ export const getMDXComponents = (components?: MDXComponents): MDXComponents =>
     FluidComputeCallout,
     Badge,
     Details,
+    LockExplainer,
     MetricVideo,
     PerformanceExplainer,
     RateLimitExplainer,

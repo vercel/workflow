@@ -18,7 +18,10 @@ DAG, width above the inline step limit so waves mix inline and dispatched
 steps, whose worker nodes bind a hook and await `hook.getConflict()` mid-fan-out;
 it needs no racing driver, only worker callbacks, and is the shape of a
 production runner whose single-writer logs failed to replay), plus a
-`hook-sleep` control that provides the calibration baseline. Any outcome
+`hook-sleep` control that provides the calibration baseline. Every other run
+is started with `allowSpeculativeDecisions`, so each scenario races both the
+default orchestrator and the one that runs ahead of its writes beside awaited
+hooks, background steps and sleeps and orders replay by `consumedThrough`. Any outcome
 other than `completed` fails the run, except `infra`, which means the harness
 could not reach the deployment.
 
@@ -50,9 +53,9 @@ them with an exclusive `link(2)` against a directory that two processes (the app
 and the harness) both write to. A slot race a transaction closes is not
 automatically closed by a filesystem.
 
-Both worlds race the single orchestrator (spec 10) by default; export
+Both worlds race the single orchestrator (spec 11) by default; export
 `WORKFLOW_SPEC_VERSION=8` to race the spec 8 one. CI runs both worlds at the
-default spec and at spec 8. Read the world-local default (spec 10) cell with
+default spec and at spec 8. Read the world-local default (spec 11) cell with
 one difference in mind: its run gate is in-process, and the harness calls
 `start()` and `resumeHook()` from its own process, so those messages reach the
 app through the harness' queue and overlap the app's own deliveries of the run.

@@ -24,6 +24,12 @@ struct WasmConfig {
     /// where the same package specifier may resolve to different files depending on
     /// the condition (e.g., "workflow" vs "default").
     module_specifier: Option<String>,
+    /// Preserve side-effect-only imports during step/workflow DCE when enabled.
+    #[serde(default)]
+    preserve_side_effect_imports: bool,
+    /// Preserve potentially effectful module variable initialization during DCE.
+    #[serde(default)]
+    preserve_module_side_effects: bool,
 }
 
 #[plugin_transform]
@@ -86,6 +92,31 @@ pub fn process_transform(
         normalized_filename,
         plugin_config.module_specifier,
     );
+    visitor.set_preserve_side_effect_imports(plugin_config.preserve_side_effect_imports);
+    visitor.set_preserve_module_side_effects(plugin_config.preserve_module_side_effects);
     program.visit_mut_with(&mut visitor);
     program
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WasmConfig;
+
+    #[test]
+    fn preserve_side_effect_imports_defaults_to_false_and_rejects_unknown_fields() {
+        let default: WasmConfig = serde_json::from_str(r#"{"mode":"step"}"#).unwrap();
+        assert!(!default.preserve_side_effect_imports);
+        assert!(!default.preserve_module_side_effects);
+        let enabled: WasmConfig = serde_json::from_str(
+            r#"{"mode":"step","preserveSideEffectImports":true,"preserveModuleSideEffects":true}"#,
+        )
+        .unwrap();
+        assert!(enabled.preserve_side_effect_imports);
+        assert!(enabled.preserve_module_side_effects);
+        let module_only: WasmConfig =
+            serde_json::from_str(r#"{"mode":"step","preserveModuleSideEffects":true}"#).unwrap();
+        assert!(module_only.preserve_module_side_effects);
+        assert!(!module_only.preserve_side_effect_imports);
+        assert!(serde_json::from_str::<WasmConfig>(r#"{"mode":"step","unknown":true}"#).is_err());
+    }
 }

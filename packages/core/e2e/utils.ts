@@ -6,10 +6,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createWorkflowUrl } from '@workflow/utils';
 import { createWorld as createVercelTestWorld } from '@workflow/world-vercel';
-import { onTestFailed, TestRunner } from 'vitest';
+import { expect, onTestFailed, TestRunner } from 'vitest';
 import { fetchWithTrustedSources } from '../../../scripts/trusted-sources-headers.mjs';
 import type { Run } from '../src/runtime';
 import { getWorld, start as runtimeStart, setWorld } from '../src/runtime';
+import type { WorkflowVmMode } from '../src/runtime/vm-mode';
 import { hydrateRunError } from '../src/serialization';
 import { getWorkbenchAppPath } from './workbench-path';
 
@@ -386,6 +387,37 @@ export function hasNestedStepStackFrames(): boolean {
   // Turbopack production-style builds can collapse the non-exported helper
   // frame while preserving the exported step frame and error message.
   return appName !== 'nextjs-turbopack' || Boolean(process.env.DEV_TEST_CONFIG);
+}
+
+export function expectStepFrame(
+  stack: string,
+  name: string,
+  file: string,
+  statement: string
+): void {
+  if (!hasStepSourceMaps()) {
+    expect(stack).toContain(name);
+    return;
+  }
+
+  const source = fs.readFileSync(
+    path.join(__dirname, '../../../workbench/example/workflows', file),
+    'utf8'
+  );
+  const lines = source
+    .split('\n')
+    .flatMap((line, index) => (line.includes(statement) ? [index + 1] : []));
+  expect(lines, `"${statement}" in ${file}`).toHaveLength(1);
+
+  // node can name a mapped frame from another module's caller site (#6082), so its line also counts
+  const position = `${file}:${lines[0]}:`;
+  const frames = stack
+    .split('\n')
+    .filter((frame) => frame.includes(`${file}:`));
+  expect(
+    frames.some((frame) => frame.includes(name) || frame.includes(position)),
+    `a ${file} frame named ${name} or at ${position}\n${stack}`
+  ).toBe(true);
 }
 
 /**
@@ -1168,6 +1200,49 @@ export async function waitForRunPickup(
   }
 }
 
+type StartArgs<T> = Parameters<typeof runtimeStart<T>>;
+
+/**
+ * `start()` arguments with `extra` merged into the options, whichever of the
+ * `start(workflow, options)` and `start(workflow, args, options)` forms the
+ * call used. Options the call already set win.
+ */
+function withStartOptions<T>(
+  args: StartArgs<T>,
+  extra: Record<string, unknown>
+): StartArgs<T> {
+  const [workflow, argsOrOptions, maybeOptions] = args as unknown as [
+    StartArgs<T>[0],
+    unknown,
+    Record<string, unknown> | undefined,
+  ];
+  const optionsFirst =
+    argsOrOptions !== undefined && !Array.isArray(argsOrOptions);
+  const options = {
+    ...extra,
+    ...((optionsFirst ? argsOrOptions : maybeOptions) as
+      | Record<string, unknown>
+      | undefined),
+  };
+  return (optionsFirst
+    ? [workflow, options]
+    : [workflow, argsOrOptions ?? [], options]) as unknown as StartArgs<T>;
+}
+
+/** The options object of a `start()` call, in either argument form. */
+function startOptionsOf<T>(
+  args: StartArgs<T>
+): Record<string, unknown> | undefined {
+  const [, argsOrOptions, maybeOptions] = args as unknown as [
+    unknown,
+    unknown,
+    Record<string, unknown> | undefined,
+  ];
+  return argsOrOptions !== undefined && !Array.isArray(argsOrOptions)
+    ? (argsOrOptions as Record<string, unknown>)
+    : maybeOptions;
+}
+
 /**
  * `start()` stamped with the highest spec version the app's runtime accepts
  * when that is lower than this process's (see
@@ -1175,36 +1250,47 @@ export async function waitForRunPickup(
  * wins. Use it wherever the suite would call `start()` directly.
  */
 export async function startAtTargetSpecVersion<T>(
-  ...args: Parameters<typeof runtimeStart<T>>
+  ...args: StartArgs<T>
 ): Promise<Run<T>> {
   const target = getConformanceConfig()?.maxSpecVersion;
   if (target === undefined) return runtimeStart<T>(...args);
-  const [workflow, argsOrOptions, maybeOptions] = args as unknown as [
-    Parameters<typeof runtimeStart<T>>[0],
-    unknown,
-    Record<string, unknown> | undefined,
-  ];
-  const optionsFirst =
-    argsOrOptions !== undefined && !Array.isArray(argsOrOptions);
-  const options = (optionsFirst ? argsOrOptions : maybeOptions) as
-    | Record<string, unknown>
-    | undefined;
+  const options = startOptionsOf(args);
   if (options?.specVersion !== undefined) return runtimeStart<T>(...args);
   const world =
     (options?.world as { specVersion?: number } | undefined) ??
     (await getWorld());
   const local = world.specVersion;
   if (local === undefined || target >= local) return runtimeStart<T>(...args);
-  const stamped = { ...options, specVersion: target };
-  return (
-    optionsFirst
-      ? runtimeStart<T>(workflow, stamped as never)
-      : runtimeStart<T>(
-          workflow,
-          (argsOrOptions ?? []) as never,
-          stamped as never
-        )
-  ) as Promise<Run<T>>;
+  return runtimeStart<T>(...withStartOptions(args, { specVersion: target }));
+}
+
+/**
+ * The engine {@link startTracked} asks for when the call names none, and the
+ * runs it started that way. Bound per test by {@link runOnEngine}.
+ */
+interface EngineOverride {
+  runtime: WorkflowVmMode;
+  runs: Run<unknown>[];
+}
+
+const engineOverrideStorage = new AsyncLocalStorage<EngineOverride>();
+
+/**
+ * Run `fn` with every {@link startTracked} call inside it defaulting to
+ * `start({ runtime })`, which takes precedence over the `WORKFLOW_VM` the lane
+ * sets. Resolves with the runs started that way, so the caller can check the
+ * engine they ran on. A `start()` that names its own `runtime` keeps it, and
+ * runs the app starts itself (child runs, API routes) are not affected.
+ */
+export async function runOnEngine(
+  runtime: WorkflowVmMode,
+  fn: () => unknown
+): Promise<Run<unknown>[]> {
+  const override: EngineOverride = { runtime, runs: [] };
+  await engineOverrideStorage.run(override, async () => {
+    await fn();
+  });
+  return override.runs;
 }
 
 /**
@@ -1220,16 +1306,22 @@ export async function startAtTargetSpecVersion<T>(
  * CI-level retry remains the backstop.
  */
 export async function startTracked<T>(
-  ...args: Parameters<typeof runtimeStart<T>>
+  ...callArgs: Parameters<typeof runtimeStart<T>>
 ): Promise<Run<T>> {
+  const engineOverride = engineOverrideStorage.getStore();
+  const args = engineOverride
+    ? withStartOptions(callArgs, { runtime: engineOverride.runtime })
+    : callArgs;
   const run = await startAtTargetSpecVersion<T>(...args);
   trackRun(run);
   if (await waitForRunPickup(run)) {
+    engineOverride?.runs.push(run);
     return run;
   }
 
   const replacement = await startAtTargetSpecVersion<T>(...args);
   trackRun(replacement);
+  engineOverride?.runs.push(replacement);
   recordInfraEvent({
     kind: 'run-pickup-stall',
     runId: run.runId,

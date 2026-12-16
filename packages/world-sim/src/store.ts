@@ -852,6 +852,11 @@ export function createSimStore(options: SimStoreOptions): SimStore {
       runId,
       ...position,
       specVersion,
+      // How far the workflow had consumed the log when it consumed this
+      // event ahead of its commit (`capabilities.consumedThrough`).
+      ...(params?.inBand === true && params.consumedThrough !== undefined
+        ? { consumedThrough: params.consumedThrough }
+        : {}),
     } as Event;
 
     // `run_started`'s eventData is a bootstrap payload for the resilient path

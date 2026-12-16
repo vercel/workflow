@@ -1,6 +1,8 @@
 import {
   type Event,
   type Hook,
+  type LockClosedReason,
+  type LockKeyState,
   type SerializedData,
   type StartHook,
   type Step,
@@ -238,6 +240,12 @@ export const events = schema.table(
     specVersion: integer('spec_version'),
     resumeId: varchar('resume_id'),
     resumePayloadDigest: varchar('resume_payload_digest'),
+    /**
+     * An in-band write's `consumedThrough` (`CreateEventParams`), returned
+     * with the event on every read: a replay orders the log by it. NULL on
+     * every other event.
+     */
+    consumedThrough: integer('consumed_through'),
   } satisfies DrizzlishOfType<
     Cborized<
       Omit<Event, 'occurredAt'> & {
@@ -314,6 +322,51 @@ export const rateLimits = schema.table(
     tatUs: bigint('tat_us', { mode: 'number' }),
   },
   (tb) => [primaryKey({ columns: [tb.scope, tb.key] })]
+);
+
+/**
+ * `experimental_lock()`: each key's `LockKeyState` (its open calls, queue
+ * place counter and last fencing token), per app (`scope`, as for {@link rateLimits}). Decided
+ * in the lock write's transaction, under this row's lock (see `lockKeyRow`
+ * in locks.ts). Never deleted, by retention or purge, even once the key has
+ * no open calls: its `lastToken` is the key's fencing-token high-water mark,
+ * and a new row would start the key's tokens again from 1, below a token a
+ * resource may already have accepted. So the table grows by one small row
+ * per distinct key.
+ */
+export const lockKeys = schema.table(
+  'workflow_lock_keys',
+  {
+    scope: varchar('scope').notNull(),
+    key: varchar('key').notNull(),
+    state: jsonb('state').$type<LockKeyState>().notNull(),
+  },
+  (tb) => [primaryKey({ columns: [tb.scope, tb.key] })]
+);
+
+/**
+ * Which key each `experimental_lock()` call of a run is on and what it asked
+ * for, written with the call's `lock_created`, so the run's end closes every
+ * one of them (reclaim) and a later lock write of the call finds its key.
+ * Once the call ended, how (`closedReason`, `fencingToken`, `closedAtMs`):
+ * kept here, with the call, rather than in the key's state, so a retry or a
+ * late release still finds it however busy the key has been since.
+ */
+export const lockCalls = schema.table(
+  'workflow_lock_calls',
+  {
+    runId: varchar('run_id').notNull(),
+    correlationId: varchar('correlation_id').notNull(),
+    scope: varchar('scope').notNull(),
+    key: varchar('key').notNull(),
+    // bigint: the SDK sets no maximum concurrency, so any safe integer fits.
+    concurrency: bigint('concurrency', { mode: 'number' }).notNull(),
+    leaseTtlMs: bigint('lease_ttl_ms', { mode: 'number' }).notNull(),
+    closedReason: varchar('closed_reason').$type<LockClosedReason>(),
+    fencingToken: bigint('fencing_token', { mode: 'number' }),
+    closedAtMs: bigint('closed_at_ms', { mode: 'number' }),
+  },
+  (tb) => [primaryKey({ columns: [tb.runId, tb.correlationId] })]
 );
 
 /**

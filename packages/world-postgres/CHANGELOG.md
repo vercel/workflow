@@ -1,5 +1,49 @@
 # @workflow/world-postgres
 
+## 5.8.0
+
+### Minor Changes
+
+- [#5912](https://github.com/vercel/workflow/pull/5912) [`266272c`](https://github.com/vercel/workflow/commit/266272c255fcb1952bc3f5d87d42fda100cec431) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add `migrateDatabase` to run the database migrations from code
+
+### Patch Changes
+
+- [#6145](https://github.com/vercel/workflow/pull/6145) [`c45df9c`](https://github.com/vercel/workflow/commit/c45df9c8f1b26459be5f24ee7005e019ab2b512c) Thanks [@elliotdauber](https://github.com/elliotdauber)! - `experimental_lock()` refuses a key that starts with `$`, which is reserved for Workflow SDK libraries as for `experimental_rateLimit()`, unless the call sets `allowReservedKey: true`. The opt-in is sent on `lock_created`, so the World checks it too.
+
+- [#5959](https://github.com/vercel/workflow/pull/5959) [`3702e1a`](https://github.com/vercel/workflow/commit/3702e1a7ad2710e06eead8cbe31fdd85a5a7cc82) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add `shutdownGraceMs` (`WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS`) to set how long `world.close()` lets running deliveries finish
+- Updated dependencies [[`c45df9c`](https://github.com/vercel/workflow/commit/c45df9c8f1b26459be5f24ee7005e019ab2b512c), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`68a9f49`](https://github.com/vercel/workflow/commit/68a9f4947d26373a7330fa31744bc88ac657c2a1), [`59caa10`](https://github.com/vercel/workflow/commit/59caa10236301c6c4cd266faa156a400ad4c60d5)]:
+  - @workflow/world@5.5.1
+  - @workflow/world-local@5.7.1
+  - @workflow/errors@5.3.1
+
+## 5.7.0
+
+### Minor Changes
+
+- [#5825](https://github.com/vercel/workflow/pull/5825) [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e) Thanks [@elliotdauber](https://github.com/elliotdauber)! - Add support for `experimental_lock()`. Run `bootstrap` when upgrading to apply migration `0037_add_locks`.
+
+### Patch Changes
+
+- [#5126](https://github.com/vercel/workflow/pull/5126) [`9bbfd04`](https://github.com/vercel/workflow/commit/9bbfd04d74ed7fcedb35139a28159a1e47f949e8) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Live stream readers load a `streams.writeMulti()` batch with one range query instead of one query per chunk, while older readers still receive every chunk.
+
+- [#6038](https://github.com/vercel/workflow/pull/6038) [`ab36c6b`](https://github.com/vercel/workflow/commit/ab36c6b5d09a5967e081efc27f39b76839b8743c) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix a run staying pending for hours when the connection drops while a worker claims its job
+
+- [#5645](https://github.com/vercel/workflow/pull/5645) [`c18e262`](https://github.com/vercel/workflow/commit/c18e262c649e78d727b715918c4939936af03d5a) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - `streams.get()` with a positive `startIndex` no longer reads the payloads of the chunks it skips; the skipped rows come back with only their id and EOF flag, so resuming near the tail of a long stream transfers only the unread suffix
+- Updated dependencies [[`fdc6b9b`](https://github.com/vercel/workflow/commit/fdc6b9b662e3d4aba11d2cac192c33c51c2adc11), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`eb2b8bb`](https://github.com/vercel/workflow/commit/eb2b8bb0108e344491eaa62040fc2de1e0f6102e), [`2778247`](https://github.com/vercel/workflow/commit/2778247c80934a0ba80a843cc446a520dbe0f1a2)]:
+  - @workflow/world@5.5.0
+  - @workflow/world-local@5.7.0
+  - @workflow/errors@5.3.0
+
+## 5.6.3
+
+### Patch Changes
+
+- [#5785](https://github.com/vercel/workflow/pull/5785) [`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add new performance opt-in feature: `allowSpeculativeDecisions` option on `start()`. Can also be enabled for the whole deployment using `WORKFLOW_ALLOW_SPECULATIVE_DECISIONS`. This option lets a run start steps ahead of its event writes beside awaited hooks, background steps and sleeps.
+- Updated dependencies [[`98b378c`](https://github.com/vercel/workflow/commit/98b378c3a87ed92ca735e6eaa21cf790f859634d)]:
+  - @workflow/world@5.4.5
+  - @workflow/world-local@5.6.6
+  - @workflow/errors@5.2.5
+
 ## 5.6.2
 
 ### Patch Changes

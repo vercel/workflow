@@ -1,4 +1,4 @@
-import { Circle, CircleGauge } from 'lucide-react';
+import { Circle, CircleGauge, Lock } from 'lucide-react';
 import { useRef } from 'react';
 import { cn } from '../../../lib/cn';
 import { getSpanColors } from '../../../lib/palette';
@@ -30,6 +30,7 @@ const RESOURCE_ICONS: Record<
   hook: { icon: WebhookIcon, label: 'Hook' },
   sleep: { icon: SleepIcon, label: 'Sleep' },
   rate: { icon: CircleGauge, label: 'Rate Limit' },
+  lock: { icon: Lock, label: 'Lock' },
 };
 
 const DEFAULT_ICON = { icon: Circle, label: 'Event' };
