@@ -563,8 +563,8 @@ export async function runWorkflowWithQuickJS(params: {
 
   // Load the event log. With a restored snapshot only the delta after
   // its cursor is needed. A complete, slot-verified preload with a
-  // continuation cursor can supply that delta. Otherwise load the FULL log on
-  // first invocation the preloaded events from the run_started response
+  // continuation cursor can supply that delta. Otherwise load the FULL log.
+  // On first invocation the preloaded events from the run_started response
   // are the complete log and save the events.list round-trips; a
   // caller-attested complete preload (lazy hook fast path) is trusted
   // the same way. Preload is used even with snapshotting enabled: without
