@@ -1543,7 +1543,7 @@ async function runQuickJSDelivery(
    * Sends one creation batch of a pass (see `CreationBatches`) through the
    * in-band writer and folds it into the log view as {@link createEvent}
    * folds a single write: the batch's skipped-slot report, then each
-   * committed creation. Absent without a writer or a World `createBatch`.
+   * committed creation. Absent when the World has no `createBatch`.
    */
   const writeCreationBatch = writer.supportsBatch
     ? async (events: CreateEventRequest[]) => {
