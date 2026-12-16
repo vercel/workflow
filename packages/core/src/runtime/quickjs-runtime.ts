@@ -2961,6 +2961,12 @@ export interface QuickJSStartupPhases {
  * session (idempotent).
  */
 export interface QuickJSWorkflowSession {
+  /** Only suspended sessions can transfer ownership to the live cache. */
+  parkLive?(): Omit<
+    ReturnType<QuickJSWorkflowSession['snapshot']>,
+    'data' | 'serdeRootPtr'
+  >;
+  resumeLive?(key: DecryptionKey | undefined, events: Event[]): Promise<void>;
   /** Lower bound on the serialized snapshot length, excluding its header. */
   readonly linearMemoryBytes: number;
   result: QuickJSRuntimeResult;
@@ -3138,7 +3144,10 @@ export async function startQuickJSWorkflow(
   const interruptBudget: InterruptBudget = { start: Date.now() };
 
   // The run's start Hook (start(workflow, args, { hook })), or undefined.
-  const runStartHook = (): RunStartHook | undefined =>
+  // Keep delivery inputs out of the lexical environment shared with the
+  // long-lived clock, PRNG and snapshot callbacks. A nested initializer
+  // closing over `options` or `events` pins the log and restore bytes.
+  const runStartHook: RunStartHook | undefined =
     options.startHook === undefined
       ? resolveRunStartHook({
           events,
@@ -3200,6 +3209,7 @@ export async function startQuickJSWorkflow(
   // snapshot restore: pre-snapshot writes were validated before the
   // snapshot and are never re-enqueued) and extended by makeLiveSession
   // as events are fed.
+  const runSpecVersion = workflowRun.specVersion;
   const historicalAttributeIds = new Set<string>();
   for (const event of events) {
     if (event.eventType === 'attr_set' && event.correlationId !== undefined) {
@@ -3279,7 +3289,6 @@ export async function startQuickJSWorkflow(
       fn: (vm) => (optionsHandle) => {
         const answer = (value: unknown) =>
           vm.newString(JSON.stringify(value)) as never;
-        const runSpecVersion = options.workflowRun.specVersion;
         if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
           return answer({
             error: {
@@ -3320,7 +3329,6 @@ export async function startQuickJSWorkflow(
       fn: (vm) => (keyHandle, optionsHandle) => {
         const answer = (value: unknown) =>
           vm.newString(JSON.stringify(value)) as never;
-        const runSpecVersion = options.workflowRun.specVersion;
         if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
           return answer({
             error: {
@@ -3400,7 +3408,7 @@ export async function startQuickJSWorkflow(
       // here and the entrypoint falls back to a full replay. Checked only for
       // such runs: every other snapshot restores exactly as before.
       if (
-        runStartHook() &&
+        runStartHook &&
         !vm.dump(
           vm.evalCode(
             'typeof globalThis.__mintHookCorrelationId === "function" && !!globalThis.__startHook'
@@ -3471,10 +3479,10 @@ export async function startQuickJSWorkflow(
         () => ({
           rngDraws,
           lastUlid,
-          serdeRootPtr: exportSerdeRoot(vm, serdeRoot),
           clockMs: vmNowMs,
           engineVersion: quickjsWasiVersion,
         }),
+        () => exportSerdeRoot(vm, serdeRoot),
         historicalAttributeIds,
         () => lastUlid,
         () => clockReads,
@@ -3585,19 +3593,8 @@ export async function startQuickJSWorkflow(
   // a live QuickJS instance and its WASM linear memory for the lifetime
   // of the compute instance, which is reused. Dispose on the way out of
   // an exceptional exit and rethrow.
-  try {
-    return await runWorkflowInVM();
-  } catch (err) {
-    try {
-      vm.dispose();
-    } catch {
-      // Already disposed by a terminal path, so ignore.
-    }
-    throw err;
-  }
-
   // ---- Phase 2: per-run initialization ----
-  async function runWorkflowInVM(): Promise<QuickJSWorkflowSession> {
+  try {
     vm.evalCode(
       `globalThis.__worldCapabilities = ${JSON.stringify(options.worldCapabilities)};`
     ).dispose();
@@ -3605,7 +3602,7 @@ export async function startQuickJSWorkflow(
     // The run's start Hook (start(workflow, args, { hook })), for the guest's
     // createHook binding. Not set at all for a run without one, which boots
     // exactly as before.
-    const startHook = runStartHook();
+    const startHook = runStartHook;
     if (startHook) {
       vm.evalCode(
         `globalThis.__startHook = ${JSON.stringify({
@@ -3857,10 +3854,10 @@ export async function startQuickJSWorkflow(
       () => ({
         rngDraws,
         lastUlid,
-        serdeRootPtr: exportSerdeRoot(vm, serdeRoot),
         clockMs: vmNowMs,
         engineVersion: quickjsWasiVersion,
       }),
+      () => exportSerdeRoot(vm, serdeRoot),
       historicalAttributeIds,
       () => lastUlid,
       () => clockReads,
@@ -3875,6 +3872,13 @@ export async function startQuickJSWorkflow(
         eventsReplayed: events.length,
       }
     );
+  } catch (err) {
+    try {
+      vm.dispose();
+    } catch {
+      // Already disposed by a terminal path, so ignore.
+    }
+    throw err;
   }
 }
 
@@ -3929,10 +3933,10 @@ function makeLiveSession(
   getSnapshotState: () => {
     rngDraws: number;
     lastUlid: string | undefined;
-    serdeRootPtr: number;
     clockMs: number;
     engineVersion: string;
   },
+  pinSerdeRoot: () => number,
   historicalAttributeIds: Set<string>,
   /** The last correlation-id ULID the VM drew (see isConsumedTerminal). */
   getLastUlid: () => string | undefined,
@@ -3946,6 +3950,20 @@ function makeLiveSession(
   let alive = !!result.suspended;
 
   const session: QuickJSWorkflowSession = {
+    parkLive() {
+      if (!alive) throw new Error('Cannot park a settled QuickJS session');
+      encryptionKey = undefined;
+      return getSnapshotState();
+    },
+    async resumeLive(key, delta) {
+      if (!alive) throw new Error('Cannot resume a settled QuickJS session');
+      interruptBudget.start = Date.now();
+      encryptionKey = key;
+      serde.installProcessEnv(process.env);
+      // The first delivery's startup timings do not describe this delivery.
+      session.phases = undefined;
+      await session.continueWithEvents(delta);
+    },
     get linearMemoryBytes() {
       // Allocator counters can shrink; snapshots include all WASM pages.
       return alive ? vm.getLinearMemorySize() : 0;
@@ -4038,7 +4056,7 @@ function makeLiveSession(
       // Export the serde root BEFORE capturing memory: exporting pins
       // the handle's box in a survival table that must be part of the
       // image for a restore's adoptSerdeRoot to find it.
-      const state = getSnapshotState();
+      const state = { ...getSnapshotState(), serdeRootPtr: pinSerdeRoot() };
       return { data: vm.snapshotBytes(), ...state };
     },
     memoryUsage(): QuickJSMemoryUsage {

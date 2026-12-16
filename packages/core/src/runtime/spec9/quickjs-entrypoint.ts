@@ -223,7 +223,10 @@ import {
   getParkedQuickJSCacheMaxEntryBytes,
   getParkedQuickJSCacheMinEvents,
   isParkedQuickJSCacheEnabled,
+  liveParkingEnabled,
+  type ParkedQuickJSSnapshot,
   setParkedQuickJSSnapshot,
+  takeLiveVM,
 } from './quickjs-parked-cache.js';
 import {
   getOrchestratorReadTimeoutMs,
@@ -1109,7 +1112,7 @@ async function runQuickJSDelivery(
   // the fresh-boot full replay below is always a correct fallback (the
   // event log remains the source of truth; snapshots are an optimization).
   let existingSnapshot: {
-    data: Uint8Array;
+    data: ParkedQuickJSSnapshot['data'];
     metadata: SnapshotMetadata;
   } | null = preloadedSnapshot
     ? { data: preloadedSnapshot.data, metadata: preloadedSnapshot.metadata }
@@ -2046,23 +2049,51 @@ async function runQuickJSDelivery(
   const batchOverflowCreations = new Set<string>();
 
   try {
-    session = await startQuickJSWorkflow({
-      requireEventClaims: true,
-      loadAsset: params.loadAsset,
-      // Pass the STRIPPED bundle to the VM so the inline source map
-      // doesn't end up in the QuickJS heap. The original (unstripped)
-      // `workflowCode` is still kept in this host-side scope and is used
-      // by `remapErrorStack` on workflow failures below.
-      workflowCode: workflowCodeForVM,
-      workflowId,
-      workflowRun,
-      events: consumptionOrder(events),
-      existingSnapshot,
-      worldCapabilities: world.capabilities,
-      encryptionKey,
-      port,
-      runInput,
-    });
+    if (existingSnapshot && 'session' in existingSnapshot.data) {
+      const candidate = existingSnapshot.data;
+      if (
+        !liveParkingEnabled() ||
+        candidate.workflowCode !== workflowCodeForVM ||
+        candidate.deploymentId !== workflowRun.deploymentId
+      ) {
+        throw new Error(
+          'Parked QuickJS session no longer matches the deployment'
+        );
+      }
+      const live = takeLiveVM(world, runId, candidate);
+      if (!live) {
+        snapshotFallbackReason = 'live_checkout_miss';
+        throw new Error('Parked QuickJS session was already taken or evicted');
+      }
+      try {
+        await live.resumeLive!(encryptionKey, consumptionOrder(events));
+        session = live;
+      } catch (error) {
+        live.dispose();
+        throw error;
+      }
+    } else {
+      session = await startQuickJSWorkflow({
+        requireEventClaims: true,
+        loadAsset: params.loadAsset,
+        // Pass the STRIPPED bundle to the VM so the inline source map
+        // doesn't end up in the QuickJS heap. The original (unstripped)
+        // `workflowCode` is still kept in this host-side scope and is used
+        // by `remapErrorStack` on workflow failures below.
+        workflowCode: workflowCodeForVM,
+        workflowId,
+        workflowRun,
+        events: consumptionOrder(events),
+        existingSnapshot: existingSnapshot && {
+          metadata: existingSnapshot.metadata,
+          data: existingSnapshot.data as Uint8Array,
+        },
+        worldCapabilities: world.capabilities,
+        encryptionKey,
+        port,
+        runInput,
+      });
+    }
     vmRestoreAndReplayMs = tick() - vmRestoreStart;
   } catch (err) {
     if (
@@ -2075,12 +2106,20 @@ async function runQuickJSDelivery(
     // build across a redeploy without version-skew protection, ...).
     // Fall back to a fresh boot + full event replay — always correct,
     // since the event log is the source of truth.
-    runtimeLogger.warn(
-      'QuickJS runtime: snapshot restore failed, falling back to full replay',
-      { workflowRunId: runId, message: (err as Error)?.message }
-    );
-    wfdiag('snapshot_restore_failed', { message: (err as Error)?.message });
-    snapshotFallbackReason = 'restore_failed';
+    if (snapshotFallbackReason === 'live_checkout_miss') {
+      runtimeLogger.debug(
+        'QuickJS runtime: live checkout missed, falling back to full replay',
+        { workflowRunId: runId }
+      );
+      wfdiag('live_checkout_miss', {});
+    } else {
+      runtimeLogger.warn(
+        'QuickJS runtime: snapshot restore failed, falling back to full replay',
+        { workflowRunId: runId, message: (err as Error)?.message }
+      );
+      wfdiag('snapshot_restore_failed', { message: (err as Error)?.message });
+      snapshotFallbackReason = 'restore_failed';
+    }
     // `snapshotStored` stays set: the unusable snapshot is still in
     // storage, and the terminal paths must delete it. Evict the parked copy
     // these bytes came from, if any, so the next delivery doesn't retry it.
@@ -2146,7 +2185,7 @@ async function runQuickJSDelivery(
   }
   const restoredFromParked =
     existingSnapshot !== null && preloadedSnapshot?.source === 'parked';
-  if (snapshotThreshold > 0 || restoredFromParked) {
+  if (snapshotThreshold > 0 || preloadedSnapshot?.source === 'parked') {
     parentSpan?.setAttributes({
       ...Attribute.QuickJSSnapshotRestored(!!existingSnapshot),
       ...(existingSnapshot
@@ -2372,6 +2411,7 @@ async function runQuickJSDelivery(
         heapBytes?: number;
       } & CapturedLogPosition)
     | undefined;
+  let liveCandidate: ParkedQuickJSSnapshot | undefined;
   let capturedForStorage = false;
   let capturedForParkedCache = false;
   // Set when an inline step's lazy claim came back `throttled`: the exit
@@ -5587,41 +5627,91 @@ async function runQuickJSDelivery(
         session.linearMemoryBytes < getParkedQuickJSCacheMaxEntryBytes())
     ) {
       try {
-        capturedSnapshot = {
-          ...session.snapshot(),
-          eventsCursor: positionCursor,
-          eventsThroughCursor: positionCount,
-          // Walking the heap only serves storage telemetry.
-          heapBytes: shouldSaveToStorage ? liveHeapBytes(session) : undefined,
-          slotTracked: logView.tracking,
-          neverMarked: neverAllowsSpeculativeDecisions(
-            workflowRun.executionContext as Record<string, unknown> | undefined
-          ),
-          fedThroughSlot: logView.fedThroughSlot,
-        };
-        capturedForStorage = shouldSaveToStorage;
-        capturedForParkedCache =
-          shouldParkInProcess &&
-          capturedSnapshot.data.byteLength <=
-            getParkedQuickJSCacheMaxEntryBytes();
-        if (capturedSnapshot.data.byteLength > MAX_SNAPSHOT_PLAINTEXT_BYTES) {
-          // A heap this large costs more to store/decompress than the
-          // replay it saves — skip the save (full replay remains correct)
-          // and make the skip visible. Latch so later suspensions of
-          // this run skip the capture itself.
-          latchOversizedSnapshotRun(runId);
-          if (!existingSnapshot) forgetRunAtSnapshotThreshold(runId);
-          runtimeLogger.warn(
-            'QuickJS runtime: snapshot exceeds the size ceiling, skipping persist for the rest of this run',
-            {
-              workflowRunId: runId,
-              plaintextBytes: capturedSnapshot.data.byteLength,
-              maxBytes: MAX_SNAPSHOT_PLAINTEXT_BYTES,
-            }
-          );
-          capturedSnapshot = undefined;
-          capturedForStorage = false;
-          capturedForParkedCache = false;
+        // Prove a lagging cursor before transferring ownership. A failed
+        // proof leaves the VM with this delivery for disposal.
+        // Keep the normal capture whenever storage is due, independently of
+        // the RAM optimization, including the save's post-response work.
+        if (
+          !shouldSaveToStorage &&
+          liveParkingEnabled() &&
+          session.parkLive &&
+          session.resumeLive &&
+          logView.tracking &&
+          logView.fedThroughSlot !== undefined
+        ) {
+          const position =
+            positionCount === logView.fedThroughSlot - FIRST_EVENT_SLOT + 1
+              ? { eventsCursor: positionCursor, eventCount: positionCount }
+              : await positionCoveringHeap(world, runId, {
+                  eventsCursor: positionCursor,
+                  eventsThroughCursor: positionCount,
+                  slotTracked: true,
+                  neverMarked: false,
+                  fedThroughSlot: logView.fedThroughSlot,
+                });
+          if (
+            position &&
+            position.eventCount ===
+              logView.fedThroughSlot - FIRST_EVENT_SLOT + 1
+          )
+            liveCandidate = {
+              data: {
+                session,
+                byteLength: session.linearMemoryBytes,
+                workflowCode: workflowCodeForVM,
+                deploymentId: workflowRun.deploymentId,
+              },
+              metadata: {
+                ...session.parkLive(),
+                ...position,
+                createdAt: new Date(),
+                formatVersion: SNAPSHOT_FORMAT_VERSION,
+              },
+              cachedAtMs: Date.now(),
+              eventsSincePersisted: eventsProcessedSinceSnapshot,
+              retryExhaustionScan: retryExhaustionScan
+                ? scanRetryExhaustions(fedEvents, retryExhaustionScan)
+                : undefined,
+            };
+        } else {
+          capturedSnapshot = {
+            ...session.snapshot(),
+            eventsCursor: positionCursor,
+            eventsThroughCursor: positionCount,
+            // Walking the heap only serves storage telemetry.
+            heapBytes: shouldSaveToStorage ? liveHeapBytes(session) : undefined,
+            slotTracked: logView.tracking,
+            neverMarked: neverAllowsSpeculativeDecisions(
+              workflowRun.executionContext as
+                | Record<string, unknown>
+                | undefined
+            ),
+            fedThroughSlot: logView.fedThroughSlot,
+          };
+          capturedForStorage = shouldSaveToStorage;
+          capturedForParkedCache =
+            shouldParkInProcess &&
+            capturedSnapshot.data.byteLength <=
+              getParkedQuickJSCacheMaxEntryBytes();
+          if (capturedSnapshot.data.byteLength > MAX_SNAPSHOT_PLAINTEXT_BYTES) {
+            // A heap this large costs more to store/decompress than the
+            // replay it saves — skip the save (full replay remains correct)
+            // and make the skip visible. Latch so later suspensions of
+            // this run skip the capture itself.
+            latchOversizedSnapshotRun(runId);
+            if (!existingSnapshot) forgetRunAtSnapshotThreshold(runId);
+            runtimeLogger.warn(
+              'QuickJS runtime: snapshot exceeds the size ceiling, skipping persist for the rest of this run',
+              {
+                workflowRunId: runId,
+                plaintextBytes: capturedSnapshot.data.byteLength,
+                maxBytes: MAX_SNAPSHOT_PLAINTEXT_BYTES,
+              }
+            );
+            capturedSnapshot = undefined;
+            capturedForStorage = false;
+            capturedForParkedCache = false;
+          }
         }
       } catch (err) {
         runtimeLogger.warn('QuickJS runtime: snapshot capture failed', {
@@ -5640,8 +5730,14 @@ async function runQuickJSDelivery(
       const vm = session;
       afterTerminal.drain = drainInline().finally(() => vm.dispose());
     } else {
-      await drainInline();
-      session.dispose();
+      let transferred = false;
+      try {
+        await drainInline();
+        if (liveCandidate)
+          transferred = setParkedQuickJSSnapshot(world, runId, liveCandidate);
+      } finally {
+        if (!transferred) session.dispose();
+      }
     }
     if (runAheadDepth > 0) writer.onAccepted = previousOnAccepted;
   }
