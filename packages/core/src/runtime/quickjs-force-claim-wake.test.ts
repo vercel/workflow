@@ -28,8 +28,15 @@ vi.mock('./get-port-lazy.js', () => ({
 }));
 
 const startQuickJSWorkflow = vi.fn();
+const quickjsBaselineStubs = vi.hoisted(() => ({
+  // The VM is mocked, so there is no baseline heap: snapshots are
+  // compressed without a dictionary.
+  registerPrebuiltQuickJSBaseline: () => {},
+  getQuickJSBaselineDictionary: async () => undefined,
+}));
 vi.mock('./quickjs-runtime.js', () => ({
   startQuickJSWorkflow: (...args: unknown[]) => startQuickJSWorkflow(...args),
+  ...quickjsBaselineStubs,
 }));
 
 const runId = 'wrun_claimer_qjs';
@@ -104,7 +111,7 @@ async function replayWith(events: Event[]) {
   });
 
   const { runWorkflowWithQuickJS } = await import(
-    './spec9/quickjs-entrypoint.js'
+    '../test-support/quickjs-host.js'
   );
   await runWorkflowWithQuickJS({
     workflowCode: '// not evaluated: the VM is mocked',
@@ -197,7 +204,7 @@ describe('QuickJS force-claim victim wake on replay', () => {
     expect(queue).not.toHaveBeenCalled();
   });
 
-  it('creates forced hooks on different tokens concurrently', async () => {
+  it('creates forced hooks on different tokens concurrently on spec 8', async () => {
     // The first forced create is held until the second has been issued, so
     // creating one token at a time would deadlock here.
     let releaseFirst!: () => void;
@@ -265,8 +272,9 @@ describe('QuickJS force-claim victim wake on replay', () => {
       dispose: vi.fn(),
     });
 
+    // Spec 9 serializes event writes through its in-band writer.
     const { runWorkflowWithQuickJS } = await import(
-      './spec9/quickjs-entrypoint.js'
+      './spec8/quickjs-entrypoint.js'
     );
     await runWorkflowWithQuickJS({
       workflowCode: '// not evaluated: the VM is mocked',
@@ -354,7 +362,7 @@ describe('QuickJS force-claim victim wake on replay', () => {
     });
 
     const { runWorkflowWithQuickJS } = await import(
-      './spec9/quickjs-entrypoint.js'
+      '../test-support/quickjs-host.js'
     );
     await runWorkflowWithQuickJS({
       workflowCode: '// not evaluated: the VM is mocked',

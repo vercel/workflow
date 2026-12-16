@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { relative } from 'node:path';
+import { extname, relative } from 'node:path';
 import { promisify } from 'node:util';
 import enhancedResolveOrig from 'enhanced-resolve';
 import type { Plugin } from 'esbuild';
@@ -7,6 +7,7 @@ import {
   applySwcTransform,
   type WorkflowManifest,
 } from './apply-swc-transform.js';
+import { ASSET_EXTENSIONS } from './asset-loaders.js';
 import { importParents, jsTsRegex } from './discover-entries-esbuild-plugin.js';
 import { type EntryReachability, entryReachability } from './import-graph.js';
 import {
@@ -232,11 +233,19 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           if (specifierIsPath) {
             resolvedPath = await enhancedResolve(args.resolveDir, specifier);
           } else {
-            // Resolve from project root so nested deps aren't externalized
-            resolvedPath = await enhancedResolve(
-              build.initialOptions.absWorkingDir || process.cwd(),
-              specifier
-            ).catch(() => undefined); // swallow so esbuild fallback below can try
+            // Resolve from the importer first, as Node does, so a dependency
+            // gets the copy it declares. Fall back to the project root for
+            // importers that can't see the package themselves, e.g. a
+            // workspace package outside the project whose dependency is only
+            // installed in the app.
+            resolvedPath =
+              (await enhancedResolve(args.resolveDir, specifier).catch(
+                () => undefined
+              )) ||
+              (await enhancedResolve(
+                build.initialOptions.absWorkingDir || process.cwd(),
+                specifier
+              ).catch(() => undefined)); // swallow so esbuild fallback below can try
 
             // Fall back to esbuild for aliases/tsconfig paths.
             //
@@ -314,6 +323,16 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             sideEffectPathKey(resolvedPath)
           );
 
+          if (
+            options.entriesToBundle &&
+            ASSET_EXTENSIONS.has(extname(normalizedResolvedPath))
+          ) {
+            // Text assets are inlined by esbuild's loader, wherever they
+            // live. Externalized, they would reach a runtime or downstream
+            // bundler that has no loader for them.
+            return { path: resolvedPath };
+          }
+
           if (options.entriesToBundle) {
             // Reachability is computed once per build and recomputed only
             // when discovery mutates `importParents` (its `version` changes),
@@ -381,6 +400,13 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
                   .replace(/\.cts$/, '.cjs');
               }
             } else {
+              const runtimePath = await enhancedResolve(
+                workingDir,
+                specifier
+              ).catch(() => undefined);
+              if (runtimePath !== resolvedPath) {
+                return null;
+              }
               externalPath = specifier;
             }
 
@@ -485,19 +511,24 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
 
           const preserveInstrumentationSideEffects =
             (await options.preserveSideEffectImports?.(args.path)) ?? false;
-          const { code: transformedCode, workflowManifest } =
-            await applySwcTransform(
-              relativeFilepath,
-              normalizedSource,
-              options.mode,
-              args.path, // Pass absolute path for module specifier resolution
-              projectRoot,
-              moduleSpecifierRoot,
-              {
-                preserveSideEffectImports: preserveInstrumentationSideEffects,
-                preserveModuleSideEffects: preserveInstrumentationSideEffects,
-              }
-            );
+          const {
+            code: transformedCode,
+            map,
+            workflowManifest,
+          } = await applySwcTransform(
+            relativeFilepath,
+            normalizedSource,
+            options.mode,
+            args.path, // Pass absolute path for module specifier resolution
+            projectRoot,
+            moduleSpecifierRoot,
+            {
+              // esbuild combines the map with its own only when it emits one.
+              sourceMaps: Boolean(build.initialOptions.sourcemap),
+              preserveSideEffectImports: preserveInstrumentationSideEffects,
+              preserveModuleSideEffects: preserveInstrumentationSideEffects,
+            }
+          );
 
           if (!options.skipManifestCollection) {
             if (!options.workflowManifest) {
@@ -529,7 +560,9 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           });
 
           return {
-            contents: transformedCode,
+            contents: map
+              ? `${transformedCode}\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(map).toString('base64')}`
+              : transformedCode,
             loader,
           };
         } catch (error) {

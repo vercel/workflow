@@ -620,6 +620,58 @@ export const HealthCheckPayloadSchema = z.object({
 });
 
 /**
+ * The suffix of the lock tick queue (`getLockTickQueueName`), after the
+ * workflow queue prefix. It can be no workflow's queue: `$` is not a
+ * character a workflow name may contain (the runtime refuses to build a
+ * workflow queue name that has one), so `__wkf_workflow_$lock-ticks` is
+ * never `__wkf_workflow_<workflowName>`.
+ */
+export const LOCK_TICK_QUEUE_ID = '$lock-ticks';
+
+/**
+ * The queue lock tick messages ({@link LockTickPayloadSchema}) go to:
+ * `__wkf_workflow_$lock-ticks`, or `__<namespace>_wkf_workflow_$lock-ticks`
+ * under a queue namespace (the argument, or `WORKFLOW_QUEUE_NAMESPACE`). It
+ * is inside the workflow topics, so the flow route consumes it with the
+ * Workflow SDK's existing queue trigger, and needs no route or trigger of its
+ * own.
+ */
+export function getLockTickQueueName(namespace?: string): ValidQueueName {
+  return `${getQueueTopicPrefix('workflow', resolveQueueNamespace(namespace))}${LOCK_TICK_QUEUE_ID}` as ValidQueueName;
+}
+
+/** Whether `queueName` is a lock tick queue, under any namespace. */
+export function isLockTickQueueName(queueName: string): boolean {
+  const match = /^__(?:[a-z][a-z0-9]*_)?wkf_workflow_(.+)$/.exec(queueName);
+  return match?.[1] === LOCK_TICK_QUEUE_ID;
+}
+
+/**
+ * A lock tick message (`WorldCapabilities.lockTicks`): run the tick `id` on
+ * the deployment `deploymentId`. It is not a message of any run: it carries
+ * no `runId`, so no World treats it as an orchestrator message, and the
+ * flow route hands it to the lock tick handler before anything that reads
+ * a run.
+ */
+export const LockTickPayloadSchema = z.object({
+  __lockTick: z.literal(true),
+  id: z.string().regex(/^[A-Za-z0-9:_-]{1,256}$/),
+  deploymentId: z.string().min(1),
+});
+export type LockTickPayload = z.infer<typeof LockTickPayloadSchema>;
+
+/** Whether a queue payload is a lock tick message. */
+export function isLockTickPayload(
+  payload: unknown
+): payload is LockTickPayload {
+  return (
+    typeof payload === 'object' &&
+    payload !== null &&
+    (payload as { __lockTick?: unknown }).__lockTick === true
+  );
+}
+
+/**
  * Health check MUST come first.
  *
  * Zod unions return the first matching member's output, and `z.object` strips
@@ -631,10 +683,14 @@ export const HealthCheckPayloadSchema = z.object({
  * the invoke schema) reinterprets the probe as "replay this run".
  *
  * Ordering health check first is safe in the other direction: it requires
- * `__healthCheck: true`, which an invoke payload never carries.
+ * `__healthCheck: true`, which an invoke payload never carries. A lock tick
+ * requires `__lockTick: true` and carries no `runId`, so its place does not
+ * matter.
  */
 export const QueuePayloadSchema = z.union([
   HealthCheckPayloadSchema,
+  // Carries no `runId`, so it matches neither neighbour, nor they it.
+  LockTickPayloadSchema,
   WorkflowInvokePayloadSchema,
 ]);
 export type QueuePayload = z.infer<typeof QueuePayloadSchema>;

@@ -4,6 +4,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -101,6 +102,120 @@ describe('fast workflow discovery', () => {
     expect(discovered.discoveredSteps).toEqual(new Set([normalize(stepFile)]));
     expect(parentHasChild(normalize(entryFile), normalize(stepFile))).toBe(
       true
+    );
+  });
+
+  it('records imported Markdown files in the graph without scanning them', async () => {
+    const entryFile = join(testRoot, 'src', 'entry.ts');
+    const promptFile = join(testRoot, 'src', 'prompt.md');
+
+    // The Markdown quotes a directive and an import. Neither must register an
+    // entry or extend the graph: the file is inlined as text.
+    writeFile(
+      promptFile,
+      "Write `'use step'` and `import { x } from './missing'`.\n"
+    );
+    writeFile(
+      entryFile,
+      `import prompt from './prompt.md';
+export async function run() {
+  'use workflow';
+  return prompt;
+}
+`
+    );
+
+    const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+      [entryFile],
+      join(testRoot, 'out')
+    );
+
+    expect(discovered.discoveredFiles?.has(normalize(promptFile))).toBe(true);
+    expect(discovered.discoveredSteps.size).toBe(0);
+    expect(discovered.unresolvedImportCandidates?.size ?? 0).toBe(0);
+    expect(parentHasChild(normalize(entryFile), normalize(promptFile))).toBe(
+      true
+    );
+  });
+
+  it('records Markdown from a workspace package with no workflow dependency', async () => {
+    const entryFile = join(testRoot, 'src', 'entry.ts');
+    const promptsPackageDir = join(testRoot, 'packages', 'prompts');
+    const promptFile = join(promptsPackageDir, 'system.md');
+
+    writeFile(
+      join(promptsPackageDir, 'package.json'),
+      JSON.stringify({ name: '@acme/prompts', version: '0.0.0' })
+    );
+    writeFile(promptFile, '# System prompt\n');
+    // Linked into node_modules the way a package manager links a workspace.
+    mkdirSync(join(testRoot, 'node_modules', '@acme'), { recursive: true });
+    symlinkSync(
+      promptsPackageDir,
+      join(testRoot, 'node_modules', '@acme', 'prompts'),
+      'junction'
+    );
+    writeFile(
+      entryFile,
+      `import prompt from '@acme/prompts/system.md';
+export async function run() {
+  'use workflow';
+  return prompt;
+}
+`
+    );
+
+    const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+      [entryFile],
+      join(testRoot, 'out')
+    );
+
+    expect(discovered.discoveredFiles?.has(normalize(promptFile))).toBe(true);
+    expect(parentHasChild(normalize(entryFile), normalize(promptFile))).toBe(
+      true
+    );
+  });
+
+  it('watches the exact path of a Markdown import that does not exist yet', async () => {
+    const entryFile = join(testRoot, 'src', 'entry.ts');
+    writeFile(
+      entryFile,
+      `import prompt from './missing.md';
+export async function run() {
+  'use workflow';
+  return prompt;
+}
+`
+    );
+
+    const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+      [entryFile],
+      join(testRoot, 'out')
+    );
+
+    expect([...(discovered.unresolvedImportCandidates ?? [])]).toEqual([
+      normalize(join(testRoot, 'src', 'missing.md')),
+    ]);
+  });
+
+  it('exposes the result of the last finished discovery', async () => {
+    const workflowFile = join(testRoot, 'src', 'workflow.ts');
+    writeFile(
+      workflowFile,
+      `export async function run() {\n  'use workflow';\n}\n`
+    );
+    const builder = createBuilder(testRoot);
+
+    expect(builder.getSettledDiscoveredEntries()).toBeUndefined();
+
+    const discovered = await builder.discoverEntriesPublic(
+      [workflowFile],
+      join(testRoot, 'out')
+    );
+
+    expect(builder.getSettledDiscoveredEntries()).toBe(discovered);
+    expect(discovered.discoveredWorkflows).toEqual(
+      new Set([normalize(workflowFile)])
     );
   });
 
@@ -691,6 +806,350 @@ export const allWorkflows = { workflow };
 
       expect([...candidates]).toEqual([]);
     });
+
+    it('records the TypeScript counterparts of a missing .js import', async () => {
+      const candidates = await discover(`import './billing/workflow.js';\n`);
+
+      expect([...candidates]).toEqual([
+        src('billing', 'workflow.js'),
+        src('billing', 'workflow.ts'),
+        src('billing', 'workflow.tsx'),
+      ]);
+    });
+  });
+
+  describe('TypeScript .js import rewriting', () => {
+    const workflowSource = `export async function run() {
+  'use workflow';
+  return 'ok';
+}
+`;
+
+    it.each([
+      ['.js', '.ts'],
+      ['.js', '.tsx'],
+      ['.jsx', '.tsx'],
+      ['.mjs', '.mts'],
+      ['.cjs', '.cts'],
+    ])('follows a relative "%s" import to the sibling "%s" file', async (written, onDisk) => {
+      const entryFile = join(testRoot, 'src', 'entry.ts');
+      const workflowFile = join(testRoot, 'src', `workflow${onDisk}`);
+
+      writeFile(entryFile, `import './workflow${written}';\n`);
+      writeFile(workflowFile, workflowSource);
+
+      const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+        [entryFile],
+        join(testRoot, 'out')
+      );
+
+      expect(discovered.discoveredWorkflows).toEqual(
+        new Set([normalize(workflowFile)])
+      );
+    });
+
+    it('follows the NodeNext `export * from "./x.js"` re-export shape', async () => {
+      const entryFile = join(testRoot, 'src', 'entry.ts');
+      const indexFile = join(testRoot, 'src', 'workflows', 'index.ts');
+      const workflowFile = join(testRoot, 'src', 'workflows', 'order.ts');
+
+      writeFile(entryFile, `import './workflows';\n`);
+      writeFile(indexFile, `export * from './order.js';\n`);
+      writeFile(workflowFile, workflowSource);
+
+      const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+        [entryFile],
+        join(testRoot, 'out')
+      );
+
+      expect(discovered.discoveredWorkflows).toEqual(
+        new Set([normalize(workflowFile)])
+      );
+      expect(
+        parentHasChild(normalize(indexFile), normalize(workflowFile))
+      ).toBe(true);
+    });
+
+    it('follows a deep package import written with a .js extension', async () => {
+      const entryFile = join(testRoot, 'src', 'entry.ts');
+      const packageRoot = join(testRoot, 'node_modules', 'workflow-pkg');
+      const workflowFile = join(packageRoot, 'order.ts');
+
+      writeFile(entryFile, `import 'workflow-pkg/order.js';\n`);
+      writeFile(
+        join(packageRoot, 'package.json'),
+        JSON.stringify({
+          name: 'workflow-pkg',
+          version: '1.0.0',
+          dependencies: { workflow: '*' },
+        })
+      );
+      writeFile(workflowFile, workflowSource);
+
+      const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+        [entryFile],
+        join(testRoot, 'out')
+      );
+
+      expect(discovered.discoveredWorkflows).toEqual(
+        new Set([normalize(workflowFile)])
+      );
+    });
+
+    it('keeps resolving to the real .js file when both extensions exist', async () => {
+      const entryFile = join(testRoot, 'src', 'entry.ts');
+      const jsFile = join(testRoot, 'src', 'workflow.js');
+      const tsFile = join(testRoot, 'src', 'workflow.ts');
+
+      writeFile(entryFile, `import './workflow.js';\n`);
+      writeFile(jsFile, workflowSource);
+      // A stale compiled copy next to the source: the alias is a fallback, so
+      // the file the specifier actually names still wins.
+      writeFile(tsFile, workflowSource);
+
+      const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+        [entryFile],
+        join(testRoot, 'out')
+      );
+
+      expect(discovered.discoveredWorkflows).toEqual(
+        new Set([normalize(jsFile)])
+      );
+    });
+  });
+
+  describe('unresolved imports out of files declaring workflow code', () => {
+    const discover = async (files: Record<string, string>) => {
+      const entryFile = join(testRoot, 'src', 'entry.ts');
+      const tsconfigFile = join(testRoot, 'tsconfig.json');
+      writeFile(
+        tsconfigFile,
+        JSON.stringify({ compilerOptions: { paths: { '@/*': ['./src/*'] } } })
+      );
+      for (const [relativePath, contents] of Object.entries(files)) {
+        writeFile(join(testRoot, relativePath), contents);
+      }
+      const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+        [entryFile],
+        join(testRoot, 'out'),
+        tsconfigFile
+      );
+      return (discovered.unresolvedDirectiveImports ?? []).map(
+        ({ importer, specifier }) => ({
+          importer: normalize(importer),
+          specifier,
+        })
+      );
+    };
+
+    const src = (...segments: string[]) =>
+      normalize(join(testRoot, 'src', ...segments));
+
+    it('reports a missing relative import out of a "use workflow" file', async () => {
+      const unresolved = await discover({
+        'src/entry.ts': `import './workflows/order';\n`,
+        'src/workflows/order.ts': `import { charge } from './charge';
+
+export async function order() {
+  'use workflow';
+  return charge();
+}
+`,
+      });
+
+      expect(unresolved).toEqual([
+        { importer: src('workflows', 'order.ts'), specifier: './charge' },
+      ]);
+    });
+
+    it('reports a missing tsconfig alias import out of a "use step" file', async () => {
+      const unresolved = await discover({
+        'src/entry.ts': `import './steps/charge';\n`,
+        'src/steps/charge.ts': `import { gateway } from '@/lib/gateway';
+
+export async function charge() {
+  'use step';
+  return gateway();
+}
+`,
+      });
+
+      expect(unresolved).toEqual([
+        { importer: src('steps', 'charge.ts'), specifier: '@/lib/gateway' },
+      ]);
+    });
+
+    it('reports nothing when the importer declares no workflow code', async () => {
+      const unresolved = await discover({
+        'src/entry.ts': `import './page';\n`,
+        'src/page.ts': `import './missing';\n`,
+      });
+
+      expect(unresolved).toEqual([]);
+    });
+
+    it('reports nothing for an import that resolves through the .js alias', async () => {
+      const unresolved = await discover({
+        'src/entry.ts': `import './workflows/order';\n`,
+        'src/workflows/order.ts': `import { charge } from './charge.js';
+
+export async function order() {
+  'use workflow';
+  return charge();
+}
+`,
+        'src/workflows/charge.ts': `export async function charge() {
+  'use step';
+  return 1;
+}
+`,
+      });
+
+      expect(unresolved).toEqual([]);
+    });
+
+    // `import type { Env } from './env.js'` with only `env.d.ts` on disk is
+    // the NodeNext spelling of a type-only import, and `./types` resolves to
+    // `types.d.ts` the same way. TypeScript erases both, so nothing else ever
+    // objects — and a declaration file cannot hold a `"use workflow"`
+    // function, so there is no registration behind it to lose.
+    it('reports nothing for a type-only import backed by a declaration file', async () => {
+      const unresolved = await discover({
+        'src/entry.ts': `import './workflows/order';\n`,
+        'src/workflows/order.ts': `import type { Env } from './env.js';
+import type { Db } from './lib/db';
+
+export async function order(_env: Env, _db: Db) {
+  'use workflow';
+  return 1;
+}
+`,
+        'src/workflows/env.d.ts': `export type Env = { url: string };\n`,
+        'src/workflows/lib/db.d.ts': `export type Db = { query(): void };\n`,
+      });
+
+      expect(unresolved).toEqual([]);
+    });
+
+    it.each([
+      '.d.mts',
+      '.d.cts',
+    ])('reports nothing for a declaration file written as %s', async (extension) => {
+      const unresolved = await discover({
+        'src/entry.ts': `import './workflows/order';\n`,
+        'src/workflows/order.ts': `import type { Env } from './env.js';
+
+export async function order(_env: Env) {
+  'use workflow';
+  return 1;
+}
+`,
+        [`src/workflows/env${extension}`]: `export type Env = string;\n`,
+      });
+
+      expect(unresolved).toEqual([]);
+    });
+
+    // An agent workflow whose prompt shows a code sample is the ordinary case,
+    // and template text is not code.
+    it('reports nothing for import-looking text inside a template literal', async () => {
+      const unresolved = await discover({
+        'src/entry.ts': `import './workflows/agent';\n`,
+        'src/workflows/agent.ts': `const SYSTEM = \`Answer with snippets such as:
+import { db } from './lib/db'
+require('./lib/other')
+\`;
+
+export async function agent() {
+  'use workflow';
+  return SYSTEM;
+}
+`,
+      });
+
+      expect(unresolved).toEqual([]);
+    });
+
+    // A catch-all alias matches package names too, and TypeScript falls back
+    // to normal package resolution when the substitution misses. The import
+    // has no `type` modifier (TypeScript elides it because `Handler` is only
+    // used as a type), so discovery still follows it.
+    it('reports nothing for a package that only matched a catch-all alias', async () => {
+      const entryFile = join(testRoot, 'src', 'entry.ts');
+      const tsconfigFile = join(testRoot, 'tsconfig.json');
+      writeFile(
+        tsconfigFile,
+        JSON.stringify({ compilerOptions: { paths: { '*': ['./src/*'] } } })
+      );
+      writeFile(entryFile, `import './workflows/order';\n`);
+      writeFile(
+        join(testRoot, 'src', 'workflows', 'order.ts'),
+        `import { Handler } from 'aws-lambda';
+
+export async function order(_handler: Handler) {
+  'use workflow';
+  return 1;
+}
+`
+      );
+
+      const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+        [entryFile],
+        join(testRoot, 'out'),
+        tsconfigFile
+      );
+
+      expect(discovered.unresolvedDirectiveImports).toEqual([]);
+      // The watcher still learns where it would land, so creating the file
+      // later rebuilds.
+      expect(discovered.unresolvedImportCandidates).toContain(
+        normalize(join(testRoot, 'src', 'aws-lambda.ts'))
+      );
+    });
+
+    it('reports nothing for assets and uninstalled packages', async () => {
+      const unresolved = await discover({
+        'src/entry.ts': `import './workflows/order';\n`,
+        'src/workflows/order.ts': `import './order.css';
+import 'not-installed-package';
+
+export async function order() {
+  'use workflow';
+  return 1;
+}
+`,
+        'src/workflows/order.css': `.order {}\n`,
+      });
+
+      expect(unresolved).toEqual([]);
+    });
+
+    it('reports each missing import once, sorted', async () => {
+      const unresolved = await discover({
+        'src/entry.ts': `import './workflows/order';\nimport './workflows/mail';\n`,
+        'src/workflows/order.ts': `import './b';
+import './a';
+
+export async function order() {
+  'use workflow';
+  return 1;
+}
+`,
+        'src/workflows/mail.ts': `import './a';
+
+export async function mail() {
+  'use workflow';
+  return 1;
+}
+`,
+      });
+
+      expect(unresolved).toEqual([
+        { importer: src('workflows', 'mail.ts'), specifier: './a' },
+        { importer: src('workflows', 'order.ts'), specifier: './a' },
+        { importer: src('workflows', 'order.ts'), specifier: './b' },
+      ]);
+    });
   });
 
   it('discovers dotted files reached through tsconfig path aliases', async () => {
@@ -1132,6 +1591,194 @@ export const templateHint = \`static [WS](value) for \${WORKFLOW_SERIALIZE.toStr
     );
 
     expect(discovered.discoveredSerdeFiles).toEqual(new Set());
+  });
+
+  describe('TypeScript type-only imports', () => {
+    const STEP_SOURCE = `export async function doStep() {
+  'use step';
+  return 1;
+}
+export interface StepResult {
+  value: number;
+}
+`;
+
+    const typeOnlyCases: Array<[string, string]> = [
+      [
+        'typeof import() in a type alias',
+        `export type StepModule = typeof import('./step');\n`,
+      ],
+      [
+        'import() in a type annotation',
+        `export let result: import('./step').StepResult | undefined;\n`,
+      ],
+      [
+        'import type with named specifiers',
+        `import type { StepResult } from './step';\nexport let result: StepResult | undefined;\n`,
+      ],
+      [
+        'import type with a namespace',
+        `import type * as step from './step';\nexport let mod: typeof step | undefined;\n`,
+      ],
+      [
+        'import with only inline type specifiers',
+        `import { type StepResult, type doStep } from './step';\nexport let result: StepResult | undefined;\nexport let fn: typeof doStep | undefined;\n`,
+      ],
+      ['export type re-export', `export type { StepResult } from './step';\n`],
+      [
+        'export with only inline type specifiers',
+        `export { type StepResult } from './step';\n`,
+      ],
+      ['export type star re-export', `export type * from './step';\n`],
+    ];
+
+    const runtimeCases: Array<[string, string]> = [
+      [
+        'a named value import',
+        `import { doStep } from './step';\nvoid doStep;\n`,
+      ],
+      [
+        'an import mixing type and value specifiers',
+        `import { type StepResult, doStep } from './step';\nexport let result: StepResult | undefined;\nvoid doStep;\n`,
+      ],
+      ['a side-effect import', `import './step';\n`],
+      [
+        'a dynamic import',
+        `export async function load() {\n  return await import('./step');\n}\n`,
+      ],
+      ['a require call', `const step = require('./step');\nvoid step;\n`],
+      [
+        'a module.require call next to type-only syntax',
+        `export type StepModule = typeof import('./step');\nconst step = module.require('./step');\nvoid step;\n`,
+      ],
+      ['a named re-export', `export { doStep } from './step';\n`],
+      ['a star re-export', `export * from './step';\n`],
+      [
+        'a type-only and a runtime import of the same module',
+        `export type StepModule = typeof import('./step');\nimport { doStep } from './step';\nvoid doStep;\n`,
+      ],
+    ];
+
+    const extensions = ['.ts', '.tsx', '.mts', '.cts'];
+
+    async function discoverStepsFrom(
+      extension: string,
+      importerSource: string
+    ): Promise<Set<string>> {
+      const entryFile = join(testRoot, 'src', `entry${extension}`);
+      const stepFile = join(testRoot, 'src', 'step.ts');
+      const jsxLine =
+        extension === '.tsx' ? `export const view = <div>{1}</div>;\n` : '';
+
+      writeFile(entryFile, `${importerSource}${jsxLine}`);
+      writeFile(stepFile, STEP_SOURCE);
+
+      const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+        [entryFile],
+        join(testRoot, 'out')
+      );
+      return discovered.discoveredSteps;
+    }
+
+    for (const extension of extensions) {
+      describe(`in ${extension} files`, () => {
+        it.each(typeOnlyCases)('does not follow %s', async (_, source) => {
+          expect(await discoverStepsFrom(extension, source)).toEqual(new Set());
+        });
+
+        it.each(runtimeCases)('follows %s', async (_, source) => {
+          expect(await discoverStepsFrom(extension, source)).toEqual(
+            new Set([normalize(join(testRoot, 'src', 'step.ts'))])
+          );
+        });
+      });
+    }
+
+    it('does not discover steps from a typeof import() next to a workflow', async () => {
+      const workflowFile = join(testRoot, 'src', 'workflow.ts');
+      const stepFile = join(testRoot, 'src', 'unused-step.ts');
+
+      writeFile(
+        workflowFile,
+        `export type StepModule = typeof import('./unused-step');
+export async function example() {
+  'use workflow';
+  return 'ok';
+}
+`
+      );
+      writeFile(stepFile, STEP_SOURCE);
+
+      const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+        [workflowFile],
+        join(testRoot, 'out')
+      );
+
+      expect(discovered.discoveredWorkflows).toEqual(
+        new Set([normalize(workflowFile)])
+      );
+      expect(discovered.discoveredSteps).toEqual(new Set());
+    });
+
+    it('does not follow type-only imports in files with decorators', async () => {
+      const source = `import type { StepResult } from './step';
+function tracked() {
+  return (target: unknown) => target;
+}
+@tracked()
+export class Service {
+  result: StepResult | undefined;
+}
+`;
+      expect(await discoverStepsFrom('.ts', source)).toEqual(new Set());
+    });
+
+    it('follows an import added after a type-only import was discovered', async () => {
+      const typeOnlySource = `import type { StepResult } from './step';\nexport let result: StepResult | undefined;\n`;
+      expect(await discoverStepsFrom('.ts', typeOnlySource)).toEqual(new Set());
+
+      const runtimeSource = `import type { StepResult } from './step';\nimport { doStep } from './step';\nexport let result: StepResult | undefined;\nvoid doStep;\n`;
+      expect(await discoverStepsFrom('.ts', runtimeSource)).toEqual(
+        new Set([normalize(join(testRoot, 'src', 'step.ts'))])
+      );
+    });
+
+    it('still follows imports in .js files', async () => {
+      const entryFile = join(testRoot, 'src', 'entry.js');
+      const stepFile = join(testRoot, 'src', 'step.ts');
+
+      writeFile(
+        entryFile,
+        `export async function load() {\n  return await import('./step');\n}\n`
+      );
+      writeFile(stepFile, STEP_SOURCE);
+
+      const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+        [entryFile],
+        join(testRoot, 'out')
+      );
+
+      expect(discovered.discoveredSteps).toEqual(
+        new Set([normalize(stepFile)])
+      );
+    });
+
+    it('still follows imports in TypeScript files that fail to parse', async () => {
+      const entryFile = join(testRoot, 'src', 'entry.ts');
+      const stepFile = join(testRoot, 'src', 'step.ts');
+
+      writeFile(entryFile, `import { doStep } from './step';\nconst = ;\n`);
+      writeFile(stepFile, STEP_SOURCE);
+
+      const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+        [entryFile],
+        join(testRoot, 'out')
+      );
+
+      expect(discovered.discoveredSteps).toEqual(
+        new Set([normalize(stepFile)])
+      );
+    });
   });
 
   it('relativizes nested package step registration imports', () => {

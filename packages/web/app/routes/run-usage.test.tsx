@@ -232,10 +232,10 @@ describe('the Usage route', { timeout: 20_000 }, () => {
     expect(fetchRunUsage).toHaveBeenCalledTimes(1);
   });
 
-  it('opens from Storage (local) too', async () => {
+  it('opens from Workflow Storage Writes (local) too', async () => {
     const router = renderAt('/run/wrun_1');
     const data = await screen.findByRole('link', {
-      name: /storage \(local\), open usage$/,
+      name: /workflow storage writes \(local\), open usage$/,
     });
     await act(async () => {
       fireEvent.click(data);
@@ -252,7 +252,7 @@ describe('the Usage route', { timeout: 20_000 }, () => {
         .getAttribute('aria-current')
     ).toBe('page');
     expect(screen.getByTestId('run-usage-data-label').textContent).toBe(
-      'Storage (local)'
+      'Workflow Storage Writes (local)'
     );
   });
 

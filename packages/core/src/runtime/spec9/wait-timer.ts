@@ -1,5 +1,7 @@
 import { globalSingleton } from '@workflow/utils';
 import type { WorkflowInvokePayload } from '@workflow/world';
+import { WAIT_TIMER_SEND_CONCURRENCY } from '../constants.js';
+import { runBounded } from '../settle-all.js';
 import { getWaitContinuationMaxDelaySeconds } from '../wait-continuation.js';
 
 type WaitContinuation = NonNullable<WorkflowInvokePayload['waitContinuation']>;
@@ -56,7 +58,8 @@ export function waitTimerHopAtMs(params: {
  * that dies in the wait still has the run woken.
  */
 export function waitTimerDelaySeconds(params: {
-  kind?: 'wait' | 'rate';
+  /** A lock call's backstop (`'lock'`) rounds up like a sleep. */
+  kind?: 'wait' | 'rate' | 'lock';
   remainingMs: number;
   windowMs: number;
 }): number {
@@ -253,4 +256,213 @@ export async function sendNearDueTimerOnce(
     keys.delete(oldest);
   }
   return true;
+}
+
+/** The finest step of a lock call's timer grid ({@link lockTimerAtMs}). */
+export const LOCK_TIMER_GRID_MS = 60_000;
+/** The coarsest step: the finest doubled this many times (64 minutes). */
+export const LOCK_TIMER_MAX_GRID_LEVEL = 6;
+/**
+ * How far past the sender's clock a lock timer must be: a timer delivered
+ * a little early (the queue's clock ahead of the host's) does not pick its
+ * own point again, whose key it has spent.
+ */
+export const LOCK_TIMER_MARGIN_MS = 2_000;
+
+/**
+ * When to send a waiting lock call's backstop timer, given the retry time
+ * the World just answered (`retryAtMs`), so that the call has one timer
+ * chain however many deliveries ask for it.
+ *
+ * Every delivery of a run asks the World for each of its waiting lock calls
+ * (a handoff's wake names no call), and every refusal carries a fresh retry
+ * time, about one backstop after the ask. A timer sent for each answer would
+ * start a new chain on every unrelated delivery. Instead the timer goes on a
+ * grid of the call's own, anchored at its `lock_created`'s logged retry time
+ * (`anchorMs`), whose step is the largest power-of-two multiple of
+ * {@link LOCK_TIMER_GRID_MS} no longer than the time until `retryAtMs`: the
+ * last point at or before `retryAtMs` and after the sender's clock. Every
+ * delivery that asks within one step picks the same point, and a timer is
+ * keyed by its point alone (`waitTimerIdempotencyKey` with no attempt), so
+ * the queue keeps one message for all of them, and the chain's own timer,
+ * which asks a step later, re-arms at the point the others already armed.
+ * A coarser step's points are points of every finer one, so asks whose
+ * answers fall into different steps converge within a few links.
+ *
+ * Never after `retryAtMs`: the World keeps a slot it handed to the call
+ * until a little past the retry time it last answered, or a little over a
+ * near-head backstop after the grant if that is sooner
+ * (`lockGraceRanOut` in `@workflow/world`). A retry time too close for any
+ * point (a lease about to run out) is used as it is.
+ */
+export function lockTimerAtMs(params: {
+  anchorMs: number;
+  retryAtMs: number;
+  nowMs: number;
+}): number {
+  const { anchorMs, retryAtMs, nowMs } = params;
+  const earliestMs = nowMs + LOCK_TIMER_MARGIN_MS;
+  const remainingMs = retryAtMs - nowMs;
+  if (
+    !Number.isFinite(anchorMs) ||
+    !Number.isFinite(retryAtMs) ||
+    remainingMs < LOCK_TIMER_GRID_MS
+  ) {
+    return retryAtMs;
+  }
+  let level = Math.min(
+    LOCK_TIMER_MAX_GRID_LEVEL,
+    Math.floor(Math.log2(remainingMs / LOCK_TIMER_GRID_MS))
+  );
+  for (; level >= 0; level--) {
+    const stepMs = LOCK_TIMER_GRID_MS * 2 ** level;
+    const atMs =
+      anchorMs + Math.floor((retryAtMs - anchorMs) / stepMs) * stepMs;
+    if (atMs > earliestMs) return atMs;
+  }
+  return retryAtMs;
+}
+
+/** A wait whose timer a delivery sends. */
+export interface WaitTimerTarget {
+  correlationId: string;
+  /** The wait's deadline (epoch ms). */
+  resumeAtMs: number;
+}
+
+/** What {@link createWaitTimerSender} sends and how. */
+export interface WaitTimerSender<W extends WaitTimerTarget> {
+  /**
+   * Sends the timer of `wait`, claimed or not: a re-arm (a rate call the
+   * World refused as early) sends again a timer this delivery sent. Claims
+   * the wait first; a failed send releases the claim and throws.
+   */
+  send(wait: W, options?: { nearDue?: boolean }): Promise<void>;
+  /**
+   * Sends the timers of `waits` that no send of this delivery claimed yet,
+   * the first of a repeated wait, at most {@link WAIT_TIMER_SEND_CONCURRENCY}
+   * in flight. Every one is claimed before any send starts, so no other
+   * arming path sends a second timer for one still queued here. Resolves
+   * once every send has settled, so each timer is out before the caller goes
+   * on, and throws the first failure in list order.
+   */
+  sendAll(waits: readonly W[], options?: { nearDue?: boolean }): Promise<void>;
+  /** Whether a send of this delivery claimed the timer of `correlationId`. */
+  claimed(correlationId: string): boolean;
+}
+
+/**
+ * The timer sends of one spec 9 delivery, as both engines (the node
+ * orchestrator in `delivery.ts` and the QuickJS one in
+ * `quickjs-entrypoint.ts`) make them: the attempt a timer delivery's re-arm
+ * of its own wait carries, the hop's message and key
+ * ({@link waitTimerMessage}), the near-due key on a delivery that may hold a
+ * coalesced timer ({@link rearmsCoalescableTimer},
+ * {@link sendNearDueTimerOnce}), and the set of waits this delivery sent a
+ * timer for (`claimed`), with its rollback on a failed send.
+ *
+ * Which waits get a timer, and when (owned chains, before a creation or a
+ * completion commits, near-due sweeps), stays at each engine's call sites:
+ * a timer's order against the delivery's commits is what makes it safe.
+ */
+export function createWaitTimerSender<W extends WaitTimerTarget>(params: {
+  /** The wait timer this delivery is, when it is one. */
+  waitContinuation:
+    | Pick<WaitContinuation, 'correlationId' | 'attempt'>
+    | undefined;
+  /**
+   * Whether this delivery may hold an orchestrator message the queue
+   * coalesced into it (any delivery but its message's first).
+   */
+  mayHoldCoalescedTimer: boolean;
+  /** The last hop's delay of `wait`'s timer sent at `nowMs`, in seconds. */
+  secondsFor: (wait: W, nowMs: number) => number;
+  /** Queues one timer message under `idempotencyKey`. */
+  queue: (
+    waitContinuation: WaitContinuation,
+    delaySeconds: number,
+    idempotencyKey: string
+  ) => Promise<void>;
+  /**
+   * The waits this delivery sent a timer for, when the engine shares the set
+   * with another sender. Default: a set of its own.
+   */
+  claimed?: Set<string>;
+  /** Called once a timer went out, or a near-due one was already out. */
+  onSent?: (wait: W, sent: { delaySeconds: number; nearDue: boolean }) => void;
+}): WaitTimerSender<W> {
+  const claimed = params.claimed ?? new Set<string>();
+
+  const send = async (
+    wait: W,
+    options: { nearDue?: boolean } = {}
+  ): Promise<void> => {
+    claimed.add(wait.correlationId);
+    // Untimed lock waits are woken by the World. A timed lock uses
+    // one key per grid point, even on a re-arm or near-due sweep.
+    if (!Number.isFinite(wait.resumeAtMs)) return;
+    const lock = wait.correlationId.startsWith('lock_');
+    const nowMs = Date.now();
+    // The wait this timer delivery is for is still open: its timer came
+    // before the wait was due and spent its key, so the re-arm takes the
+    // next attempt's.
+    const attempt =
+      !lock && params.waitContinuation?.correlationId === wait.correlationId
+        ? params.waitContinuation.attempt + 1
+        : 0;
+    const timer = waitTimerMessage({
+      correlationId: wait.correlationId,
+      resumeAtMs: wait.resumeAtMs,
+      seconds: params.secondsFor(wait, nowMs),
+      nowMs,
+      attempt,
+    });
+    const nearDue =
+      !lock &&
+      (options.nearDue === true ||
+        rearmsCoalescableTimer({
+          mayHoldCoalescedTimer: params.mayHoldCoalescedTimer,
+          intermediate: timer.waitContinuation.resumeAtMs !== undefined,
+          attempt,
+        }));
+    try {
+      if (nearDue) {
+        const key = nearDueTimerIdempotencyKey({
+          correlationId: wait.correlationId,
+          resumeAtMs: wait.resumeAtMs,
+          nowMs,
+        });
+        await sendNearDueTimerOnce(key, () =>
+          params.queue(timer.waitContinuation, timer.delaySeconds, key)
+        );
+      } else {
+        await params.queue(
+          timer.waitContinuation,
+          timer.delaySeconds,
+          timer.idempotencyKey
+        );
+      }
+    } catch (error) {
+      claimed.delete(wait.correlationId);
+      throw error;
+    }
+    params.onSent?.(wait, { delaySeconds: timer.delaySeconds, nearDue });
+  };
+
+  return {
+    send,
+    async sendAll(waits, options) {
+      const unclaimed = new Map<string, W>();
+      for (const wait of waits) {
+        const id = wait.correlationId;
+        if (!claimed.has(id) && !unclaimed.has(id)) unclaimed.set(id, wait);
+      }
+      for (const id of unclaimed.keys()) claimed.add(id);
+      await runBounded(
+        [...unclaimed.values()].map((wait) => () => send(wait, options)),
+        WAIT_TIMER_SEND_CONCURRENCY
+      );
+    },
+    claimed: (correlationId) => claimed.has(correlationId),
+  };
 }
