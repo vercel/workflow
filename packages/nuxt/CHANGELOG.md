@@ -1,5 +1,12 @@
 # @workflow/nuxt
 
+## 5.0.26
+
+### Patch Changes
+
+- Updated dependencies [[`5223519`](https://github.com/vercel/workflow/commit/5223519d15ee0a4dda95f6b72b6e8512b3e5962b)]:
+  - @workflow/nitro@5.0.26
+
 ## 5.0.25
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @workflow/swc-plugin
 
+## 5.1.2
+
+### Patch Changes
+
+- [#6009](https://github.com/vercel/workflow/pull/6009) [`25e2e27`](https://github.com/vercel/workflow/commit/25e2e27d1203636f388f2364816ee1da84398c3d) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - `workflow-nest build --vercel --instrumentation <path>` runs that module first in the Vercel workflow function, before any step module, so apps can set up OpenTelemetry or error reporting there. Its initialization and in-package setup imports are preserved during bundling.
+
 ## 5.1.1
 
 ### Patch Changes
