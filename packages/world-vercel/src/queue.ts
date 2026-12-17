@@ -10,10 +10,17 @@ import {
   ConsumerDiscoveryError,
   QueueClient,
 } from '@vercel/queue';
+import { DeliveryStalledError } from '@workflow/errors';
 import {
+  DEFAULT_DELIVERY_WATCHDOG_MS,
+  DELIVERY_WATCHDOG_ENV,
+  DeliveryWatch,
+  ensureDeliveryWatchStorage,
+  envNumber,
   isLockTickPayload,
   isSingleOrchestratorMessage,
   lockTickConcurrencyKey,
+  MAX_DELIVERY_WATCH_TIMER_MS,
   MessageId,
   orchestratorRunIdOf,
   parseQueueName,
@@ -33,6 +40,7 @@ import {
 import { decode as cborDecode, encode as cborEncode } from 'cbor-x';
 import { z } from 'zod/v4';
 import { missingDeploymentIdMessage } from './deployment-id.js';
+import { getDeadline } from './get-deadline.js';
 import { getQueueDispatcher } from './http-client.js';
 import { getTransientTransportCode } from './http-core.js';
 import { withQueueSendRetry } from './queue-send-retry.js';
@@ -174,6 +182,293 @@ interface QueueInvocationContext {
   stepIds: Set<string>;
   /** When the request began, epoch ms; shared by its coalesced re-runs. */
   startedAt: number;
+  /** The lease of each message this request is delivering, by message id. */
+  leases: Map<string, DeliveryLease>;
+}
+
+/**
+ * What the settlement guard knows of one delivery's lease on its message.
+ *
+ * `@vercel/queue` renews the lease (a full visibility timeout, every minute)
+ * until the handler's promise settles, whatever the handler is doing, and
+ * failing the HTTP response releases nothing: only a `changeVisibility` does.
+ * So a delivery that is given up on has to stop its own renewals and release
+ * the lease itself. The library exposes neither, so both go through the API
+ * client it does expose (see {@link observeApiClient}).
+ */
+interface DeliveryLease {
+  /**
+   * The delivery was given up on (its watchdog or settlement guard expired,
+   * or the last-gasp release fired): its renewals are refused from here.
+   */
+  released: boolean;
+  /**
+   * The library is settling the message (it called the `retry` hook, so its
+   * own renewals stopped): every `changeVisibility` from here is the retry
+   * directive, and is let through.
+   */
+  settling: boolean;
+  /**
+   * How to change this lease, captured from the library's own renewals (the
+   * receipt handle is not otherwise visible here). Undefined until the first
+   * renewal, up to a minute into the delivery.
+   */
+  handle?: {
+    change: (options: LeaseChange) => Promise<unknown>;
+    options: LeaseChange;
+  };
+}
+
+/** The `changeVisibility` options of `@vercel/queue`'s API client. */
+interface LeaseChange {
+  messageId: string;
+  queueName?: string;
+  consumerGroup?: string;
+  receiptHandle?: string;
+  visibilityTimeoutSeconds?: number;
+  experimental_handoff?: boolean;
+}
+
+function leaseOf(
+  invocation: QueueInvocationContext | undefined,
+  messageId: string
+): DeliveryLease | undefined {
+  if (!invocation) return undefined;
+  let lease = invocation.leases.get(messageId);
+  if (!lease) {
+    lease = { released: false, settling: false };
+    invocation.leases.set(messageId, lease);
+  }
+  return lease;
+}
+
+/**
+ * How much longer than the runtime's delivery watchdog the settlement guard
+ * waits. The watchdog rejects the delivery first; the guard is for a
+ * rejection that itself does not get through. Exported for unit tests.
+ */
+export const SETTLEMENT_GUARD_MARGIN_MS = 30_000;
+
+/**
+ * The redelivery delay asked for a delivery that stalled: VQS's minimum. A
+ * stall says nothing about load, and the watchdog's budget already spaced the
+ * attempts, so the delivery-count backoff does not apply. Exported for unit
+ * tests.
+ */
+export const STALLED_DELIVERY_REDELIVERY_SECONDS = 5;
+
+/**
+ * How long before the function's deadline a delivery that is still running
+ * releases its lease (the last-gasp release). Exported for unit tests.
+ */
+export const LAST_GASP_BEFORE_DEADLINE_MS = 20_000;
+
+/**
+ * How long past the function's deadline the last-gasp release keeps the
+ * message invisible: the redelivery starts once the platform has ended this
+ * invocation, never beside it. Exported for unit tests.
+ */
+export const LAST_GASP_AFTER_DEADLINE_SECONDS = 5;
+
+/** Bound on one lease change of a delivery that was given up on. */
+const LEASE_RELEASE_TIMEOUT_MS = 10_000;
+
+/** How long an abandoned delivery waits for its events channel to close. */
+const ABANDONED_CLOSE_WAIT_MS = 2_000;
+
+/**
+ * Closes the events channel of a delivery that was abandoned. The abandoned
+ * handler may still hold the channel, and what stalled it may stall the
+ * close, so the release of the message does not wait on it for long.
+ */
+async function closeWithoutWaitingLong(
+  close: () => Promise<void>
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    close().catch(() => {}),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ABANDONED_CLOSE_WAIT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
+/**
+ * Rejects with a `TypeError` (what `@vercel/queue` retries a directive call
+ * on) when `promise` has not settled within `ms`.
+ */
+function withLeaseReleaseTimeout<T>(
+  promise: Promise<T>,
+  ms: number
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new TypeError(`Queue lease change timed out after ${ms}ms`)),
+      ms
+    );
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
+/** The invocation's deadline in epoch ms, or `undefined` when unknowable. */
+async function functionDeadlineMs(): Promise<number | undefined> {
+  try {
+    const ms = (await getDeadline())?.getTime();
+    return ms !== undefined && Number.isFinite(ms) ? ms : undefined;
+  } catch {
+    // Outside a Vercel request context the deadline is unknowable.
+    return undefined;
+  }
+}
+
+/**
+ * The last-gasp release: shortly before the function's deadline, releases the
+ * lease of a delivery that is still running, whatever it is doing (a step
+ * body that legitimately runs to the limit included). The platform is about
+ * to end the invocation, and the library would have renewed the lease for a
+ * full visibility timeout moments earlier, so the message would otherwise
+ * stay invisible for that long after the invocation died.
+ *
+ * The message stays invisible until just past the deadline. A delivery that
+ * finishes in its last seconds still acknowledges or redirects its message:
+ * the lease is shortened, not dropped.
+ *
+ * Returns the function that disarms it, for when the delivery settles.
+ */
+function armLastGaspRelease(
+  lease: DeliveryLease | undefined,
+  messageId: string
+): () => void {
+  if (!lease) return () => {};
+  let disarmed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  void functionDeadlineMs().then((deadlineMs) => {
+    if (disarmed || deadlineMs === undefined) return;
+    const delayMs = deadlineMs - LAST_GASP_BEFORE_DEADLINE_MS - Date.now();
+    if (delayMs <= 0) return;
+    // A deadline further off than a timer can wait is not one this
+    // invocation reaches.
+    if (delayMs > MAX_DELIVERY_WATCH_TIMER_MS) return;
+    timer = setTimeout(() => {
+      void releaseBeforeDeadline(lease, messageId, deadlineMs);
+    }, delayMs);
+    (timer as { unref?: () => void }).unref?.();
+  });
+  return () => {
+    disarmed = true;
+    if (timer !== undefined) clearTimeout(timer);
+  };
+}
+
+async function releaseBeforeDeadline(
+  lease: DeliveryLease,
+  messageId: string,
+  deadlineMs: number
+): Promise<void> {
+  // Already being settled or released: that change stands.
+  if (lease.settling || lease.released) return;
+  const { handle } = lease;
+  // No renewal was seen, so the lease is still the one the delivery began
+  // with and there is no handle to change it by.
+  if (!handle) return;
+  lease.released = true;
+  const visibilityTimeoutSeconds =
+    Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000)) +
+    LAST_GASP_AFTER_DEADLINE_SECONDS;
+  console.warn(
+    `[workflow] Delivery of message "${messageId}" is still running ${LAST_GASP_BEFORE_DEADLINE_MS / 1000}s before the function deadline; releasing its lease so the queue redelivers it in ${visibilityTimeoutSeconds}s instead of after a full visibility timeout`
+  );
+  try {
+    await withLeaseReleaseTimeout(
+      handle.change({ ...handle.options, visibilityTimeoutSeconds }),
+      LEASE_RELEASE_TIMEOUT_MS
+    );
+  } catch (error) {
+    console.warn(
+      `[workflow] Failed to release the lease of message "${messageId}" before the function deadline:`,
+      error
+    );
+  }
+}
+
+/**
+ * The settlement guard: runs one delivery (the handler and what the callback
+ * does with its result) under a {@link DeliveryWatch} that outlasts the
+ * runtime's delivery watchdog by {@link SETTLEMENT_GUARD_MARGIN_MS}. The
+ * watchdog normally rejects a stalled delivery itself; if that rejection does
+ * not get through either, the guard rejects the callback, so the route never
+ * sits until the platform ends it, and `@vercel/queue` stops renewing the
+ * lease and applies the `retry` directive.
+ *
+ * It measures the same thing as the watchdog, SDK time since the delivery
+ * last made progress (the runtime's watch pauses it over step bodies and
+ * other intentional waits, and resets it with every operation that
+ * succeeds), and counts nothing until the runtime's watch starts under it.
+ * Disabled with the watchdog (`WORKFLOW_DELIVERY_WATCHDOG_MS=0`).
+ */
+function runUnderSettlementGuard<T>(
+  delivery: {
+    messageId: string;
+    runId: string | undefined;
+    lease: DeliveryLease | undefined;
+  },
+  run: () => Promise<T>
+): Promise<T> {
+  const watchdogMs = envNumber(
+    DELIVERY_WATCHDOG_ENV,
+    DEFAULT_DELIVERY_WATCHDOG_MS,
+    // A timer waits no longer (and the watch clamps what it arms, so the
+    // margin added below cannot overflow one either).
+    { min: 0, max: MAX_DELIVERY_WATCH_TIMER_MS }
+  );
+  if (watchdogMs <= 0) return run();
+  ensureDeliveryWatchStorage(() => new AsyncLocalStorage<DeliveryWatch>());
+  return new Promise<T>((resolve, reject) => {
+    const watch = new DeliveryWatch({
+      limitMs: watchdogMs + SETTLEMENT_GUARD_MARGIN_MS,
+      marginOverInnerMs: SETTLEMENT_GUARD_MARGIN_MS,
+      onExpire: (expired) => {
+        const error = new DeliveryStalledError({
+          runId: delivery.runId,
+          deliveryKind: 'settlement-guard',
+          elapsedMs: expired.elapsed(),
+          limitMs: expired.limitMs,
+          pendingOperation: expired.lastPendingOperation()?.label,
+        });
+        // Abandons the runtime's delivery under it too: its handler is
+        // refused every write from here.
+        expired.abort(error);
+        if (delivery.lease) delivery.lease.released = true;
+        reject(error);
+      },
+    });
+    let outcome: Promise<T>;
+    try {
+      outcome = watch.run(run);
+    } catch (error) {
+      outcome = Promise.reject(error);
+    }
+    outcome.then(
+      (value) => {
+        watch.stop();
+        resolve(value);
+      },
+      (error) => {
+        watch.stop();
+        reject(error);
+      }
+    );
+  });
 }
 
 // per-copy-ok: the route wrapper and the World hook exported from this module
@@ -405,35 +700,80 @@ export function orchestratorMessageRotation(
 }
 
 /**
- * Logs what the queue did with each handoff `client` asks for: `accepted`,
- * `not_immediate` (applied as an ordinary reschedule), or `limit_reached`
- * (past the per-message bound, so counted as an attempt). `@vercel/queue`
- * reads the outcome from the lease change but does not hand it to the
- * `retry` hook, so the client's API object is wrapped where it exposes one.
+ * Wraps the API client `@vercel/queue` exposes on `client`, where every lease
+ * change of a delivery goes through (`changeVisibility`), to do what the
+ * library offers no option for:
+ *
+ * - log what the queue did with each handoff: `accepted`, `not_immediate`
+ *   (applied as an ordinary reschedule), or `limit_reached` (past the
+ *   per-message bound, so counted as an attempt). The library reads the
+ *   outcome from the lease change but does not hand it to the `retry` hook;
+ * - refuse the renewals of a delivery that was given up on, capture the
+ *   handle the last-gasp release changes the lease by, and bound the retry
+ *   directive of an abandoned delivery (see {@link DeliveryLease}).
+ *
+ * A callback that names a region gets a client derived with `withRegion`,
+ * which is wrapped the same way.
  */
-function observeHandoffOutcomes(client: QueueClient): void {
+function observeApiClient(client: QueueClient): void {
   const api = (client as unknown as Record<symbol, unknown>)[
     Symbol.for('@vercel/queue.apiClient')
-  ] as
-    | {
-        changeVisibility?: (options: {
-          messageId: string;
-          experimental_handoff?: boolean;
-        }) => Promise<{ experimental_handoff?: string } | undefined>;
-      }
-    | undefined;
-  const changeVisibility = api?.changeVisibility;
-  if (!api || typeof changeVisibility !== 'function') {
+  ] as ObservableApiClient | undefined;
+  if (!api || typeof api.changeVisibility !== 'function') {
     warnHandoffOutcomesUnobserved();
     return;
   }
+  observeApi(api);
+}
+
+interface ObservableApiClient {
+  changeVisibility?: (
+    options: LeaseChange
+  ) => Promise<{ experimental_handoff?: string } | undefined>;
+  withRegion?: (region: string) => ObservableApiClient;
+  [API_OBSERVED]?: true;
+}
+
+const API_OBSERVED = Symbol.for('@workflow/world-vercel//apiClientObserved');
+
+function observeApi(api: ObservableApiClient): void {
+  const changeVisibility = api.changeVisibility;
+  // Once per API client: a client is reused across sends and handlers.
+  if (typeof changeVisibility !== 'function' || api[API_OBSERVED]) return;
+  api[API_OBSERVED] = true;
   api.changeVisibility = async (options) => {
-    const result = await changeVisibility.call(api, options);
+    const lease = invocationStorage.getStore()?.leases.get(options.messageId);
+    if (lease && !lease.settling) {
+      // A renewal. Refused once the delivery was given up on: the renewal
+      // would lease the message for another full visibility timeout.
+      if (lease.released) return undefined;
+      if (options.receiptHandle !== undefined) {
+        const { visibilityTimeoutSeconds: _, ...handleOptions } = options;
+        lease.handle = {
+          change: (change) => changeVisibility.call(api, change),
+          options: handleOptions,
+        };
+      }
+    }
+    const change = changeVisibility.call(api, options);
+    // The retry directive of an abandoned delivery rides the transport that
+    // may be what stalled it, so it is bounded; the library retries it.
+    const result = await (lease?.settling && lease.released
+      ? withLeaseReleaseTimeout(change, LEASE_RELEASE_TIMEOUT_MS)
+      : change);
     if (options.experimental_handoff) {
       logHandoffOutcome(options.messageId, result?.experimental_handoff);
     }
     return result;
   };
+  const withRegion = api.withRegion;
+  if (typeof withRegion === 'function') {
+    api.withRegion = (region) => {
+      const regional = withRegion.call(api, region);
+      observeApi(regional);
+      return regional;
+    };
+  }
 }
 
 // per-copy-ok: one warning per module copy is enough, and a copy that
@@ -442,7 +782,7 @@ let handoffOutcomesWarned = false;
 
 /**
  * Warns, once, that this `@vercel/queue` exposes no API client to observe
- * (see {@link observeHandoffOutcomes}): handoffs still work, but their
+ * (see {@link observeApiClient}): handoffs still work, but their
  * outcomes go unlogged. `queue-api-client.test.ts` pins the hook against the
  * installed version.
  */
@@ -1048,7 +1388,7 @@ export function createQueue(config?: APIConfig): Queue {
       prepared.deploymentId !== process.env.VERCEL_DEPLOYMENT_ID;
     const hold = pinnedElsewhere ? undefined : resolvedHold;
     // A held run's handoffs go through this client's API client.
-    if (hold) observeHandoffOutcomes(client);
+    if (hold) observeApiClient(client);
     // A repeated `idempotencyKey` is accepted rather than rejected: the send
     // returns a fresh message ID and only one of the messages is delivered, so
     // there is no conflict for the caller to handle here.
@@ -1083,6 +1423,7 @@ export function createQueue(config?: APIConfig): Queue {
               requestId: undefined,
               stepIds: new Set(),
               startedAt: Date.now(),
+              leases: new Map(),
             },
             () =>
               experimental_held.consume(
@@ -1202,6 +1543,163 @@ export function createQueue(config?: APIConfig): Queue {
   };
 
   /**
+   * Runs `handler` on one delivery and settles its result: nothing more for
+   * an acknowledgment, a new message for a spec 8 continuation, a
+   * {@link RedeliverSameMessage} for a single-orchestrator redelivery or
+   * handoff. The whole of it runs under the settlement guard.
+   */
+  const settleDelivery = async (
+    handler: QueueHandler,
+    delivery: {
+      payload: z.infer<typeof MessageWrapper>['payload'];
+      queueName: z.infer<typeof MessageWrapper>['queueName'];
+      deploymentId: z.infer<typeof MessageWrapper>['deploymentId'];
+      metadata: Parameters<MessageHandler<unknown>>[1];
+      invocation: QueueInvocationContext | undefined;
+      requestId: string | undefined;
+      collectStepIds: boolean;
+    }
+  ): Promise<void> => {
+    const {
+      payload,
+      queueName,
+      deploymentId,
+      metadata,
+      invocation,
+      requestId,
+      collectStepIds,
+    } = delivery;
+    const runHandler = () =>
+      handler(payload, {
+        queueName,
+        // Stable across redeliveries of one message, including the
+        // ones a `{ timeoutSeconds }` result asks for below.
+        messageId: MessageId.parse(metadata.messageId),
+        // A handed-off delivery is not an attempt (see
+        // `RedeliverSameMessage`), and neither is a coalesced re-run.
+        attempt: Math.max(
+          1,
+          metadata.deliveryCount - (metadata.experimental_handoffCount ?? 0)
+        ),
+        // A coalesced re-run reports the next count: it must read the
+        // log, as a redelivery does (`Queue.createQueueHandler`).
+        deliveryCount:
+          metadata.deliveryCount +
+          (metadata.experimental_coalesced?.rerun ?? 0),
+        createdAt: metadata.createdAt,
+        requestId,
+        ...(invocation && {
+          invocationStartedAt: invocation.startedAt,
+        }),
+      });
+    const result = await (invocation
+      ? invocationStorage.run({ ...invocation, collectStepIds }, runHandler)
+      : runHandler());
+
+    /**
+     * Continues a spec 9 orchestrator message close to its expiry, or
+     * to its handoff bound (`orchestratorMessageRotation`), on a new
+     * message, and returns `true` once it was sent; `false` when the
+     * message is not due or is not an orchestrator message. A step
+     * message keeps its own (its idempotency key would drop a copy).
+     *
+     * The new message is a continuation (spec stamp, run context, so
+     * the same concurrency key, and what the message is a wake for),
+     * never a copy: the run's start message carries `runInput`, which
+     * on a first delivery selects the runtime's fresh-start path. It is
+     * delayed past this delivery's acknowledgment. Callers rotate only
+     * once the runtime sent every message its committed writes owe, so
+     * this message's id owes nothing more.
+     */
+    const rotateIfDue = async (): Promise<boolean> => {
+      if ('invoke' in payload && payload.invoke === true) return false;
+      const rotation = orchestratorMessageRotation(metadata);
+      const continuation =
+        rotation === undefined
+          ? undefined
+          : singleOrchestratorContinuationPayload(payload);
+      if (rotation === undefined || continuation === undefined) {
+        return false;
+      }
+      await queue(queueName, continuation, {
+        deploymentId,
+        delaySeconds: ORCHESTRATOR_ROTATION_DELAY_SECONDS,
+        specVersion: continuation.runSpecVersion,
+      });
+      console.info(
+        `[workflow] Continuing run "${getRunIdFromPayload(payload)}" on a new message instead of handing off message "${metadata.messageId}" (${rotation}; handoffs: ${metadata.experimental_handoffCount ?? 0})`
+      );
+      return true;
+    };
+
+    // The last coalesced re-run of a delivery that acknowledges. If
+    // more messages were coalesced into it meanwhile, `@vercel/queue`
+    // refuses the acknowledgment and hands the message off itself
+    // (`ConcurrencyCoalescedPendingError` in `retry` below), which
+    // keeps the message's expiry and handoff count and cannot send.
+    // So a message due for rotation is continued on a new one here,
+    // before that acknowledgment. If the acknowledgment then succeeds,
+    // the continuation is one extra wake, which replays from the log.
+    if (
+      isLastCoalescedRerun(metadata) &&
+      !(
+        typeof result === 'object' &&
+        result !== null &&
+        'timeoutSeconds' in result &&
+        typeof result.timeoutSeconds === 'number'
+      ) &&
+      (await rotateIfDue())
+    ) {
+      return;
+    }
+
+    if (
+      !('invoke' in payload && payload.invoke === true) &&
+      typeof result === 'object' &&
+      result !== null &&
+      'timeoutSeconds' in result &&
+      typeof result.timeoutSeconds === 'number'
+    ) {
+      if (!isSingleOrchestratorMessage(payload)) {
+        // A spec-8 run continues on a NEW message. When timeoutSeconds
+        // is 0, skip delaySeconds entirely for immediate re-enqueue.
+        // Otherwise, clamp to one continuation hop (23h by default).
+        // Longer sleeps chain delayed messages until the full duration
+        // has elapsed. A new message starts with a fresh retention and
+        // delivery count, so a long sleep or retry chain is bounded by
+        // neither VQS's 900s redelivery delay nor the delivery cap.
+        const delaySeconds =
+          result.timeoutSeconds > 0
+            ? Math.min(result.timeoutSeconds, MAX_DELAY_SECONDS)
+            : undefined;
+
+        // Send new message BEFORE acknowledging current message.
+        // This ensures crash safety: if process dies after send but before ack,
+        // we may get a duplicate invocation but won't lose the scheduled wakeup.
+        await queue(queueName, payload, { deploymentId, delaySeconds });
+        return;
+      }
+      // A single-orchestrator run: leave this message unacknowledged
+      // and have VQS deliver it again after the delay (a step retried
+      // in place, an orchestrator delivery deferred for load). The same
+      // message keeps its id, so a redelivery of the delivery that
+      // created a step still recognizes itself. `0` (or less) is a
+      // handoff. A non-finite delay is no handoff: a handoff is not an
+      // attempt, so a handler that kept answering one would be
+      // redelivered at once forever. It is the longest redelivery
+      // instead, which the delivery cap counts.
+      const afterSeconds = Number.isFinite(result.timeoutSeconds)
+        ? Math.max(0, Math.ceil(result.timeoutSeconds))
+        : MAX_REDELIVERY_DELAY_SECONDS;
+      // A handoff of a message close to its expiry, or to exhausting
+      // its handoffs, continues on a new message instead, and this one
+      // is acknowledged.
+      if (afterSeconds === 0 && (await rotateIfDue())) return;
+      throw new RedeliverSameMessage(afterSeconds);
+    }
+  };
+
+  /**
    * The `@vercel/queue` callback that runs `handler` on one delivery: a
    * pushed one (`createQueueHandler`) or a message the queue held for its
    * sender (`experimental_hold.consume`), which runs the same way.
@@ -1234,138 +1732,38 @@ export function createQueue(config?: APIConfig): Queue {
       );
       wsEvents.open();
 
+      const lease = leaseOf(invocation, metadata.messageId);
+      const disarmLastGasp = armLastGaspRelease(lease, metadata.messageId);
+      let abandoned = false;
       try {
-        const runHandler = () =>
-          handler(payload, {
-            queueName,
-            // Stable across redeliveries of one message, including the
-            // ones a `{ timeoutSeconds }` result asks for below.
-            messageId: MessageId.parse(metadata.messageId),
-            // A handed-off delivery is not an attempt (see
-            // `RedeliverSameMessage`), and neither is a coalesced re-run.
-            attempt: Math.max(
-              1,
-              metadata.deliveryCount - (metadata.experimental_handoffCount ?? 0)
-            ),
-            // A coalesced re-run reports the next count: it must read the
-            // log, as a redelivery does (`Queue.createQueueHandler`).
-            deliveryCount:
-              metadata.deliveryCount +
-              (metadata.experimental_coalesced?.rerun ?? 0),
-            createdAt: metadata.createdAt,
-            requestId,
-            ...(invocation && { invocationStartedAt: invocation.startedAt }),
-          });
-        const result = await (invocation
-          ? invocationStorage.run({ ...invocation, collectStepIds }, runHandler)
-          : runHandler());
-
-        /**
-         * Continues a spec 9 orchestrator message close to its expiry, or
-         * to its handoff bound (`orchestratorMessageRotation`), on a new
-         * message, and returns `true` once it was sent; `false` when the
-         * message is not due or is not an orchestrator message. A step
-         * message keeps its own (its idempotency key would drop a copy).
-         *
-         * The new message is a continuation (spec stamp, run context, so
-         * the same concurrency key, and what the message is a wake for),
-         * never a copy: the run's start message carries `runInput`, which
-         * on a first delivery selects the runtime's fresh-start path. It is
-         * delayed past this delivery's acknowledgment. Callers rotate only
-         * once the runtime sent every message its committed writes owe, so
-         * this message's id owes nothing more.
-         */
-        const rotateIfDue = async (): Promise<boolean> => {
-          if ('invoke' in payload && payload.invoke === true) return false;
-          const rotation = orchestratorMessageRotation(metadata);
-          const continuation =
-            rotation === undefined
-              ? undefined
-              : singleOrchestratorContinuationPayload(payload);
-          if (rotation === undefined || continuation === undefined) {
-            return false;
-          }
-          await queue(queueName, continuation, {
-            deploymentId,
-            delaySeconds: ORCHESTRATOR_ROTATION_DELAY_SECONDS,
-            specVersion: continuation.runSpecVersion,
-          });
-          console.info(
-            `[workflow] Continuing run "${getRunIdFromPayload(payload)}" on a new message instead of handing off message "${metadata.messageId}" (${rotation}; handoffs: ${metadata.experimental_handoffCount ?? 0})`
-          );
-          return true;
-        };
-
-        // The last coalesced re-run of a delivery that acknowledges. If
-        // more messages were coalesced into it meanwhile, `@vercel/queue`
-        // refuses the acknowledgment and hands the message off itself
-        // (`ConcurrencyCoalescedPendingError` in `retry` below), which
-        // keeps the message's expiry and handoff count and cannot send.
-        // So a message due for rotation is continued on a new one here,
-        // before that acknowledgment. If the acknowledgment then succeeds,
-        // the continuation is one extra wake, which replays from the log.
-        if (
-          isLastCoalescedRerun(metadata) &&
-          !(
-            typeof result === 'object' &&
-            result !== null &&
-            'timeoutSeconds' in result &&
-            typeof result.timeoutSeconds === 'number'
-          ) &&
-          (await rotateIfDue())
-        ) {
-          return;
-        }
-
-        if (
-          !('invoke' in payload && payload.invoke === true) &&
-          typeof result === 'object' &&
-          result !== null &&
-          'timeoutSeconds' in result &&
-          typeof result.timeoutSeconds === 'number'
-        ) {
-          if (!isSingleOrchestratorMessage(payload)) {
-            // A spec-8 run continues on a NEW message. When timeoutSeconds
-            // is 0, skip delaySeconds entirely for immediate re-enqueue.
-            // Otherwise, clamp to one continuation hop (23h by default).
-            // Longer sleeps chain delayed messages until the full duration
-            // has elapsed. A new message starts with a fresh retention and
-            // delivery count, so a long sleep or retry chain is bounded by
-            // neither VQS's 900s redelivery delay nor the delivery cap.
-            const delaySeconds =
-              result.timeoutSeconds > 0
-                ? Math.min(result.timeoutSeconds, MAX_DELAY_SECONDS)
-                : undefined;
-
-            // Send new message BEFORE acknowledging current message.
-            // This ensures crash safety: if process dies after send but before ack,
-            // we may get a duplicate invocation but won't lose the scheduled wakeup.
-            await queue(queueName, payload, { deploymentId, delaySeconds });
-            return;
-          }
-          // A single-orchestrator run: leave this message unacknowledged
-          // and have VQS deliver it again after the delay (a step retried
-          // in place, an orchestrator delivery deferred for load). The same
-          // message keeps its id, so a redelivery of the delivery that
-          // created a step still recognizes itself. `0` (or less) is a
-          // handoff. A non-finite delay is no handoff: a handoff is not an
-          // attempt, so a handler that kept answering one would be
-          // redelivered at once forever. It is the longest redelivery
-          // instead, which the delivery cap counts.
-          const afterSeconds = Number.isFinite(result.timeoutSeconds)
-            ? Math.max(0, Math.ceil(result.timeoutSeconds))
-            : MAX_REDELIVERY_DELAY_SECONDS;
-          // A handoff of a message close to its expiry, or to exhausting
-          // its handoffs, continues on a new message instead, and this one
-          // is acknowledged.
-          if (afterSeconds === 0 && (await rotateIfDue())) return;
-          throw new RedeliverSameMessage(afterSeconds);
-        }
+        await runUnderSettlementGuard(
+          {
+            messageId: metadata.messageId,
+            runId: getRunIdFromPayload(payload),
+            lease,
+          },
+          () =>
+            settleDelivery(handler, {
+              payload,
+              queueName,
+              deploymentId,
+              metadata,
+              invocation,
+              requestId,
+              collectStepIds,
+            })
+        );
+      } catch (error) {
+        abandoned = DeliveryStalledError.is(error);
+        throw error;
       } finally {
+        disarmLastGasp();
         // The only point in the SDK that knows an invocation has no writes
         // left. In a `finally` so a failed handler closes too, since the
         // retry arrives as a new invocation and opens its own channel.
-        await wsEvents.close();
+        await (abandoned
+          ? closeWithoutWaitingLong(() => wsEvents.close())
+          : wsEvents.close());
       }
     };
 
@@ -1382,6 +1780,22 @@ export function createQueue(config?: APIConfig): Queue {
     // remain idempotent because queue retries can happen close together.
     experimental_maxCoalescedReruns: MAX_COALESCED_RERUNS,
     retry: (error, { messageId, deliveryCount }) => {
+      // The library stopped renewing the lease before it called this: every
+      // lease change from here is the directive returned below.
+      const lease = invocationStorage.getStore()?.leases.get(messageId);
+      if (lease) lease.settling = true;
+      if (DeliveryStalledError.is(error)) {
+        // The delivery was abandoned by the runtime's delivery watchdog or by
+        // the settlement guard: an await never settled. Release the message
+        // now. It is an attempt (the delivery cap ends a stall that
+        // repeats), but not a failure to back off from.
+        if (lease) lease.released = true;
+        console.error(
+          `[workflow] Queue delivery of message "${messageId}" stalled on delivery attempt ${deliveryCount}; releasing it for redelivery in ${STALLED_DELIVERY_REDELIVERY_SECONDS}s:`,
+          error
+        );
+        return { afterSeconds: STALLED_DELIVERY_REDELIVERY_SECONDS };
+      }
       if (error instanceof RedeliverSameMessage) {
         // A requested redelivery, not a failure: no backoff, no log line.
         return error.handoff
@@ -1418,7 +1832,7 @@ export function createQueue(config?: APIConfig): Queue {
     handler
   ) => {
     const client = new QueueClient(clientOptions);
-    observeHandoffOutcomes(client);
+    observeApiClient(client);
     const vqsHandler = client.handleCallback(
       deliveryCallback(handler),
       deliveryOptions
@@ -1432,6 +1846,7 @@ export function createQueue(config?: APIConfig): Queue {
         requestId,
         stepIds: new Set(),
         startedAt: Date.now(),
+        leases: new Map(),
       };
       const response = await invocationStorage.run(invocation, () =>
         vqsHandler(req)

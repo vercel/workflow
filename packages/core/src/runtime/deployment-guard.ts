@@ -14,6 +14,7 @@ import { dehydrateRunError } from '../serialization.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { afterRunFailed } from './after-terminal-write.js';
 import { getDeploymentMismatchMaxRetries } from './constants.js';
+import { liveDelivery } from './delivery-watchdog.js';
 import type { EventCreator } from './helpers.js';
 import { publishLockHandoffWakes } from './lock-wake.js';
 import { specVersionForRunWrite } from './run-spec-version.js';
@@ -228,10 +229,14 @@ export async function guardDeploymentAffinity({
         // The delivery's writer wakes the runs a write hands lock slots to.
         await writeEvent(runFailed, { requestId });
       } else {
-        const written = await world.events.create(run.runId, runFailed, {
-          requestId,
-          inBand: false,
-        });
+        const written = await liveDelivery(world).events.create(
+          run.runId,
+          runFailed,
+          {
+            requestId,
+            inBand: false,
+          }
+        );
         // The World reclaimed the run's lock slots on this write: wake the
         // runs it handed them to.
         await publishLockHandoffWakes(

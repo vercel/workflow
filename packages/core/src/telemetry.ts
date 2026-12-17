@@ -1,6 +1,7 @@
 import type * as api from '@opentelemetry/api';
 import type { Span, SpanKind, SpanOptions } from '@opentelemetry/api';
 import { globalSingleton, once } from '@workflow/utils';
+import { trackDeliveryOperation } from '@workflow/world';
 import { WorkflowSuspension } from './global.js';
 import { runtimeLogger } from './logger.js';
 import * as Attr from './telemetry/semantic-conventions.js';
@@ -291,13 +292,29 @@ export async function trace<T>(
       : { fn: args[1], opts: args[0] };
   if (!fn) throw new Error('Function to trace must be provided');
 
+  // Every traced operation is also noted on the delivery's watch, tracing on
+  // or off: when the delivery watchdog fires, the operation that started last
+  // and has not settled is the await that hung.
+  // An operation that fulfilled is the delivery's progress (it resets the
+  // watchdog's inactivity clock); one that threw (a failed write, a
+  // suspension) is not.
+  const settleOperation = trackDeliveryOperation(spanName);
   if (!tracer || !otel) {
-    return await fn();
+    let succeeded = false;
+    try {
+      const result = await fn();
+      succeeded = true;
+      return result;
+    } finally {
+      settleOperation(succeeded);
+    }
   }
 
   return tracer.startActiveSpan(spanName, opts, async (span) => {
+    let succeeded = false;
     try {
       const result = await fn(span);
+      succeeded = true;
       span.setStatus({ code: otel.SpanStatusCode.OK });
       return result;
     } catch (e) {
@@ -312,6 +329,7 @@ export async function trace<T>(
       }
       throw e;
     } finally {
+      settleOperation(succeeded);
       span.end();
     }
   });

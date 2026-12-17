@@ -26,6 +26,8 @@ vi.mock('./telemetry.js', () => ({
   StepId: (value: string) => ({ 'step.id': value }),
 }));
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { DeliveryWatch, ensureDeliveryWatchStorage } from '@workflow/world';
 import { instrumentObject } from './instrumentObject.js';
 
 describe('instrumentObject', () => {
@@ -83,5 +85,32 @@ describe('instrumentObject', () => {
     expect(mocks.span.setAttributes).toHaveBeenCalledWith({
       'workflow.run.id': 'wrun_test',
     });
+  });
+
+  // The delivery watchdog abandons a delivery that made no progress for its
+  // limit; a World call that succeeded is that progress.
+  it('reports a call that succeeded as the progress of its delivery, and not one that failed', async () => {
+    vi.useFakeTimers();
+    try {
+      ensureDeliveryWatchStorage(() => new AsyncLocalStorage<DeliveryWatch>());
+      const events = instrumentObject('world.events', {
+        create: vi.fn(async () => ({ ok: true })),
+        list: vi.fn(async () => {
+          throw new Error('backend is down');
+        }),
+      });
+      const watch = new DeliveryWatch({ limitMs: 1_000, onExpire: () => {} });
+      await watch.run(async () => {
+        await vi.advanceTimersByTimeAsync(400);
+        await events.list().catch(() => {});
+        expect(watch.elapsed()).toBe(400);
+        expect(watch.pendingOperations()).toEqual([]);
+        await events.create();
+        expect(watch.elapsed()).toBe(0);
+      });
+      watch.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

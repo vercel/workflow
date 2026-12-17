@@ -17,6 +17,7 @@ import {
   getMaxQueueDeliveries,
   isOptimisticBackgroundStartEnabled,
 } from '../constants.js';
+import { liveDelivery } from '../delivery-watchdog.js';
 import {
   getWorkflowQueueName,
   loadWorkflowRunEvents,
@@ -180,7 +181,7 @@ export async function handleStepMessage(
     data: T,
     params?: CreateEventParams
   ) =>
-    world.events.create(runId, data, {
+    liveDelivery(world).events.create(runId, data, {
       ...params,
       inBand: false,
       ...(ctx.requestId ? { requestId: ctx.requestId } : {}),
@@ -394,7 +395,7 @@ async function failPastDeliveryCap(params: {
   });
   const failed = await failStepForExhaustedDeliveries({
     createEvent: (data, eventParams) =>
-      world.events.create(runId, data, {
+      liveDelivery(world).events.create(runId, data, {
         ...eventParams,
         inBand: false,
         ...(ctx.requestId ? { requestId: ctx.requestId } : {}),

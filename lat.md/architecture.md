@@ -24,6 +24,22 @@ These packages provide the runtime, integrations, backends and example applicati
 
 Both spec 9 engines use [[packages/core/src/runtime/spec9/wait-timer.ts#createWaitTimerSender]] to claim, key and queue timers. Failed sends release their claim. Untimed locks rely on World wakes and timed locks use their grid key even during near-due sweeps.
 
+## Delivery watchdog
+
+A queue delivery that stops making progress is abandoned on a timer and redelivered, instead of holding its message until the platform ends the function.
+
+[[packages/core/src/runtime/delivery-watchdog.ts#runWithDeliveryWatchdog]] races every delivery of the flow route against an inactivity limit, [[packages/core/src/runtime/delivery-watchdog.ts#getDeliveryWatchdogMs]], measured in SDK time: wall time less user step bodies ([[packages/core/src/runtime/delivery-watchdog.ts#enterStepBody]], called by both step executors), timer-backed lingers, a World's intentional waits ([[packages/world/src/delivery-watch.ts#pauseDeliveryWatch]]) and waits on another delivery's execution in the same process.
+
+Progress resets the count. Progress is a tracked operation ([[packages/world/src/delivery-watch.ts#trackDeliveryOperation]]: every `trace()` span, and on world-vercel every World call) that settled successfully. A delivery that runs thousands of steps inline is therefore never abandoned, an operation that never settles is abandoned one limit after the last success, and a retry loop whose every attempt fails is abandoned too, because a failure is not progress. A hang beside operations of the same delivery that keep succeeding would not be caught; the runtime has no such background loop.
+
+On expiry the delivery rejects with [[packages/errors/src/index.ts#DeliveryStalledError]], which names the last operation still pending. The abandoned handler keeps running in the process, so it is refused its event writes and queue sends, single and batched ([[packages/core/src/runtime/delivery-watchdog.ts#liveDelivery]]), and its step bodies. It also gives up what it shared with other deliveries of the process ([[packages/core/src/runtime/delivery-watchdog.ts#untilDeliveryAbandoned]]): its step single-flight slot ([[packages/core/src/runtime/step-single-flight.ts#runSingleFlight]]) and its run's active execution and input admission ([[packages/core/src/runtime/invocations.ts#withRunInputs]]). Otherwise the redelivery, which usually lands on the same warm instance, would join the execution that hung.
+
+world-vercel releases a stalled message within seconds. Only world-vercel singles the error out: world-local answers the delivery with a 500 and redelivers on its usual backoff, as does any World that treats it as an ordinary failed delivery. A stall is a delivery attempt: it counts toward max deliveries, and because the replay-timeout retry cap compares against the same attempt number, earlier stalls leave a later replay timeout fewer retries.
+
+[[packages/world/src/delivery-watch.ts#DeliveryWatch]] is the shared clock. A step body pauses every watch of its run in the process, so a delivery waiting on another delivery's execution of the same step is held too. A watch never nests under one it merely inherited through the async context, because a World that delivers in-process starts one delivery inside another. Timers are clamped to [[packages/world/src/delivery-watch.ts#MAX_DELIVERY_WATCH_TIMER_MS]].
+
+world-vercel adds a settlement guard in [[packages/world-vercel/src/queue.ts#createQueue]], because `@vercel/queue` renews a message's lease until the handler promise settles and only a `changeVisibility` releases it. The guard rejects the callback once it outlasts the runtime's watch by [[packages/world-vercel/src/queue.ts#SETTLEMENT_GUARD_MARGIN_MS]], a stalled delivery is redelivered after [[packages/world-vercel/src/queue.ts#STALLED_DELIVERY_REDELIVERY_SECONDS]] regardless of its attempt, renewals of a delivery that was given up on are refused, and a last-gasp release shortens the lease [[packages/world-vercel/src/queue.ts#LAST_GASP_BEFORE_DEADLINE_MS]] before the function deadline whatever the delivery is doing. The guard counts nothing until the runtime's watch starts under it, and is reset by the same progress. The default visibility timeout is unchanged.
+
 ## Workflow execution model
 
 Workflows consist of two types of functions:

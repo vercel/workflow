@@ -10,6 +10,7 @@ import { runtimeLogger } from '../logger.js';
 import { dehydrateRunError } from '../serialization.js';
 import { afterRunFailed } from './after-terminal-write.js';
 import { getReplayTimeoutMaxRetries, getReplayTimeoutMs } from './constants.js';
+import { liveDelivery } from './delivery-watchdog.js';
 import {
   type EventCreator,
   memoizeEncryptionKey,
@@ -209,7 +210,7 @@ export async function handleReplayBudgetExhausted(args: {
   const failed = await (args.writeEvent
     ? // The delivery's writer wakes the runs a write hands lock slots to.
       args.writeEvent(runFailed, params)
-    : world.events.create(runId, runFailed, params));
+    : liveDelivery(world).events.create(runId, runFailed, params));
   if (!args.writeEvent) {
     // The World reclaimed the run's lock slots on this write: wake the runs
     // it handed them to.

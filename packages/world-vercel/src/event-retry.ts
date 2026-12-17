@@ -86,6 +86,7 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import type { EventTypeSchema } from '@workflow/world';
+import { pauseDeliveryWatch } from '@workflow/world';
 import type { z } from 'zod';
 import { getDeadline } from './get-deadline.js';
 
@@ -638,7 +639,15 @@ export function createThrottleWaiter(
       `[workflow] Throttled (429) ${target}; retrying in-process in ${waitMs / 1000}s`
     );
     await beforeWait?.();
-    await sleep(waitMs, signal);
+    // Long on purpose (up to the invocation's remaining time for a step's
+    // outcome write): not time the delivery watchdog counts. Abandoning the
+    // delivery here would run a finished step body again on redelivery.
+    const resumeDeliveryWatch = pauseDeliveryWatch('throttle-wait');
+    try {
+      await sleep(waitMs, signal);
+    } finally {
+      resumeDeliveryWatch();
+    }
   };
 }
 

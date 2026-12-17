@@ -1,3 +1,4 @@
+import { DeliveryStalledError } from '@workflow/errors';
 import { withResolvers } from '@workflow/utils';
 import type { Event } from '@workflow/world';
 import {
@@ -18,6 +19,7 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
+import { getDeliveryWatchdogMs } from '../delivery-watchdog.js';
 import { setWorld } from '../world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
@@ -190,5 +192,136 @@ describe.each([
     await world.runUntilIdle();
     expect(eventsOf(world, 'run_completed')).toHaveLength(1);
     expect(await runResult(world)).toBe('slow+after');
+  });
+});
+
+// The delivery watchdog (runtime/delivery-watchdog.ts) bounds a delivery's
+// SDK time, which a step body is not part of: a body may run for as long as
+// the platform lets the invocation live. The writes around it are SDK time.
+
+/** How long the long step's body runs, in (faked) ms. */
+const LONG_BODY_MS = 10 * 60_000;
+let longBodyMs = LONG_BODY_MS;
+let longBodies = 0;
+let longBodyEntered = withResolvers<void>();
+
+registerStepFunction('idl_ten_minutes', async () => {
+  longBodies++;
+  longBodyEntered.resolve();
+  if (longBodyMs > 0) {
+    await new Promise<void>((resolve) => setTimeout(resolve, longBodyMs));
+  }
+  return 'long';
+});
+
+const longStepWorkflow = `const long = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("idl_ten_minutes");
+  async function workflow() {
+    return await long();
+  }${registerWorkflow()}`;
+
+/** One turn of the real event loop, which the faked clock does not drive. */
+const realTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/** Advances the faked clock by `ms`, letting real I/O settle on the way. */
+async function advance(ms: number): Promise<void> {
+  for (let left = ms; left > 0; left -= 5_000) {
+    await vi.advanceTimersByTimeAsync(Math.min(left, 5_000));
+    await realTurn();
+  }
+}
+
+describe.each([
+  'node',
+  'quickjs',
+] as const)('the delivery watchdog and a long inline step (%s engine)', (engine) => {
+  beforeEach(() => {
+    longBodyMs = LONG_BODY_MS;
+    longBodies = 0;
+    longBodyEntered = withResolvers<void>();
+    // The step is started inline and the delivery waits on it.
+    vi.stubEnv('WORKFLOW_V2_TIMEOUT_MS', String(LONG_BODY_MS * 3));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Delivers the run and runs the long body to its end on the faked clock. */
+  async function deliverThroughBody(
+    options: Parameters<typeof setupOrchestratorRun>[2] = {}
+  ) {
+    const run = await setupOrchestratorRun(
+      longStepWorkflow,
+      [],
+      options,
+      engine
+    );
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const outcome: { done: boolean; value?: unknown; error?: unknown } = {
+      done: false,
+    };
+    run.world.deliver(run.start).then(
+      (value) => Object.assign(outcome, { done: true, value }),
+      (error) => Object.assign(outcome, { done: true, error })
+    );
+    while (longBodies === 0) {
+      if (outcome.done) throw new Error('The step was not started inline');
+      await vi.advanceTimersByTimeAsync(1);
+      await realTurn();
+    }
+    // Ten minutes in user code: more than twice the watchdog's budget.
+    expect(LONG_BODY_MS).toBeGreaterThan(getDeliveryWatchdogMs() * 2);
+    await advance(LONG_BODY_MS);
+    return { ...run, outcome };
+  }
+
+  it('lets a step body run for ten minutes', async () => {
+    const { world, outcome } = await deliverThroughBody();
+    for (let i = 0; i < 100 && !outcome.done; i++) await advance(100);
+
+    expect(outcome.done).toBe(true);
+    expect(outcome.error).toBeUndefined();
+    vi.useRealTimers();
+    await world.runUntilIdle();
+    expect(await runResult(world)).toBe('long');
+    expect(longBodies).toBe(1);
+  });
+
+  it('rejects the delivery when the step_completed write after the body is held', async () => {
+    let holding = true;
+    const { world, runId, start, outcome } = await deliverThroughBody({
+      beforeCreate: (data) =>
+        holding && data.eventType === 'step_completed'
+          ? new Promise<void>(() => {})
+          : undefined,
+    });
+    const watchdogMs = getDeliveryWatchdogMs();
+
+    // The body's ten minutes were not counted: the outcome write gets (most
+    // of) the whole budget.
+    await advance(watchdogMs - 30_000);
+    expect(outcome.done).toBe(false);
+    await advance(30_000);
+
+    expect(DeliveryStalledError.is(outcome.error)).toBe(true);
+    const stalled = outcome.error as DeliveryStalledError;
+    expect(stalled).toMatchObject({ runId, deliveryKind: 'workflow' });
+    expect(stalled.elapsedMs).toBeGreaterThanOrEqual(watchdogMs);
+    expect(stalled.elapsedMs).toBeLessThan(watchdogMs + 5_000);
+    expect(eventsOf(world, 'step_completed')).toHaveLength(0);
+    expect(eventsOf(world, 'run_failed')).toHaveLength(0);
+
+    // The redelivery runs the step again (its outcome never committed) and
+    // finishes the run.
+    vi.useRealTimers();
+    holding = false;
+    longBodyMs = 0;
+    expect(
+      world.held.find((held) => held.messageId === start.messageId)
+        ?.deliveryCount
+    ).toBe(2);
+    await world.runUntilIdle();
+    expect(await runResult(world)).toBe('long');
+    expect(longBodies).toBe(2);
   });
 });

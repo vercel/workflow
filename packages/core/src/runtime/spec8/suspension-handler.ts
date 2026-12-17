@@ -20,7 +20,6 @@ import {
   type WorkflowRun,
   type World,
 } from '@workflow/world';
-
 import type {
   AttributeInvocationQueueItem,
   HookInvocationQueueItem,
@@ -29,16 +28,15 @@ import type {
   WorkflowSuspension,
 } from '../../global.js';
 import { runtimeLogger } from '../../logger.js';
-
 import {
   dehydrateStepArguments,
   dehydrateStepError,
 } from '../../serialization.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
-
 import type { PendingQueueDrain } from '../../workflow.js';
 import { getComputeInstanceId } from '../compute-instance.js';
 import type { SuspensionSerializationBlocker } from '../delivery.js';
+import { liveDelivery } from '../delivery-watchdog.js';
 import {
   absorbSkippedSlotReport,
   type EventCreator,
@@ -446,7 +444,7 @@ export async function handleSuspension({
   const reporter = replayRecoveryReporter ?? ReplayRecoveryReporter.inert();
   const createEvent = (data: CreateEventRequest, params?: CreateEventParams) =>
     reporter.withEventCreate(params, (p) =>
-      world.events.create(runId, data, p)
+      liveDelivery(world).events.create(runId, data, p)
     );
   // Adds the optimistic-concurrency guard when the caller supplied a loaded
   // event log; without one it creates directly (callers with no replay
@@ -1312,7 +1310,7 @@ export async function handleSuspension({
           const batchPostSentAtMs = Date.now();
           eventWrites++;
           // biome-ignore lint/style/noNonNullAssertion: batchFanoutEligible implies presence
-          const { results } = await world.events.createBatch!(
+          const { results } = await liveDelivery(world).events.createBatch!(
             runId,
             chunk.map((entry) => ({
               event: entry.event,

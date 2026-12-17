@@ -6,6 +6,7 @@
  * lifecycles, edge cases and the decisions behind them. Read it before
  * changing spec 9 behaviour, and update it in the same change.
  */
+
 import assert from 'node:assert/strict';
 import { types } from 'node:util';
 import {
@@ -117,6 +118,7 @@ import {
   serializationBlockerLogMetadata,
   type WorkflowDelivery,
 } from '../delivery.js';
+import { pauseDeliveryWatchdog } from '../delivery-watchdog.js';
 import {
   type DeploymentAffinityOutcome,
   guardDeploymentAffinity,
@@ -4421,6 +4423,7 @@ async function runDelivery(
         return ms;
       };
       // Waiting is not replay work.
+      const resumeWatchdog = pauseDeliveryWatchdog('linger');
       replayBudget.pause();
       try {
         while (true) {
@@ -4459,6 +4462,7 @@ async function runDelivery(
           }
         }
       } finally {
+        resumeWatchdog();
         replayBudget.resume();
       }
       runtimeLogger.debug('Lingering delivery found no new work', {
@@ -4511,6 +4515,7 @@ async function runDelivery(
         waitMs: untilMs - now,
       });
       // Waiting is not replay work.
+      const resumeWatchdog = pauseDeliveryWatchdog('rate-slot-wait');
       replayBudget.pause();
       try {
         while (true) {
@@ -4541,6 +4546,7 @@ async function runDelivery(
           }
         }
       } finally {
+        resumeWatchdog();
         replayBudget.resume();
       }
       return true;

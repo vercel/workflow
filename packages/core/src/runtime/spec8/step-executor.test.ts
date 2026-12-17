@@ -31,6 +31,7 @@ import {
 } from '../../symbols.js';
 import { THENABLE_MAX_DEPTH } from '../../types.js';
 import { getComputeInstanceId } from '../compute-instance.js';
+import { runWithDeliveryWatchdog } from '../delivery-watchdog.js';
 import {
   UNSERIALIZABLE_STEP_INPUT_MARKER,
   unserializableStepInputPlaceholder,
@@ -929,6 +930,107 @@ describe('executeStep — retry ceiling (authoritativeAttempt)', () => {
       'step_failed'
     );
     expect(ceilingFailures).toHaveLength(0);
+  });
+});
+
+// The delivery watchdog (../delivery-watchdog.ts) counts a delivery's SDK
+// time, which the step body is not part of. These run a step under a budget
+// several times shorter than its body.
+describe('executeStep — delivery watchdog', () => {
+  const WATCHDOG_MS = 600;
+  const BODY_MS = WATCHDOG_MS * 3;
+
+  afterEach(() => {
+    counter += 1;
+    vi.unstubAllEnvs();
+  });
+
+  async function setupSlowStep(world: World) {
+    const stepName = uniqueStepName();
+    let bodyRuns = 0;
+    const ids = await setupRunningStep({
+      world,
+      stepName,
+      onBody: () => {},
+      register: false,
+    });
+    registerStepFunction(
+      stepName,
+      Object.assign(
+        async () => {
+          bodyRuns += 1;
+          await new Promise((resolve) => setTimeout(resolve, BODY_MS));
+          return 'ok';
+        },
+        { maxRetries: MAX_RETRIES }
+      )
+    );
+    const run = () =>
+      runWithDeliveryWatchdog({ kind: 'step', runId: ids.runId }, () =>
+        executeStep({
+          world,
+          workflowRunId: ids.runId,
+          workflowName: 'wf',
+          workflowStartedAt: Date.now(),
+          stepId: ids.stepId,
+          stepName,
+        })
+      );
+    return { ...ids, run, bodyRuns: () => bodyRuns };
+  }
+
+  it('does not fire while the step body runs past the budget', async () => {
+    vi.stubEnv('WORKFLOW_DELIVERY_WATCHDOG_MS', String(WATCHDOG_MS));
+    const world = makeWorld();
+    const { runId, stepId, run, bodyRuns } = await setupSlowStep(world);
+
+    const result = await run();
+
+    expect(result.type).not.toBe('failed');
+    expect(bodyRuns()).toBe(1);
+    expect(
+      await eventsFor(world, runId, stepId, 'step_completed')
+    ).toHaveLength(1);
+  });
+
+  it('fires when the step_completed write after the body is never answered', async () => {
+    vi.stubEnv('WORKFLOW_DELIVERY_WATCHDOG_MS', String(WATCHDOG_MS));
+    const logged = vi
+      .spyOn(runtimeLogger, 'error')
+      .mockImplementation(() => {});
+    const world = makeWorld();
+    const { runId, stepId, run, bodyRuns } = await setupSlowStep(world);
+    const create = world.events.create;
+    world.events.create = ((...args: Parameters<typeof create>) =>
+      (args[1] as { eventType: string }).eventType === 'step_completed'
+        ? new Promise(() => {})
+        : create(...args)) as typeof create;
+
+    const startedAt = Date.now();
+    const failure = await run().then(
+      () => undefined,
+      (error: unknown) => error
+    );
+    const tookMs = Date.now() - startedAt;
+    logged.mockRestore();
+
+    expect(failure).toMatchObject({
+      name: 'DeliveryStalledError',
+      runId,
+      deliveryKind: 'step',
+      limitMs: WATCHDOG_MS,
+    });
+    // The body ran to its end first, and its time was not counted.
+    expect(bodyRuns()).toBe(1);
+    expect(tookMs).toBeGreaterThanOrEqual(BODY_MS);
+    expect((failure as { elapsedMs: number }).elapsedMs).toBeLessThan(BODY_MS);
+    expect(
+      await eventsFor(world, runId, stepId, 'step_completed')
+    ).toHaveLength(0);
+    // Not a failure of the step: nothing recorded one.
+    expect(await eventsFor(world, runId, stepId, 'step_failed')).toHaveLength(
+      0
+    );
   });
 });
 

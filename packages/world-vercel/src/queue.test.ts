@@ -7,6 +7,7 @@ import {
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
 import {
+  DeliveryStalledError,
   ThrottleError,
   TooEarlyError,
   WorkflowWorldError,
@@ -22,6 +23,11 @@ import {
   it,
   vi,
 } from 'vitest';
+
+const { mockGetDeadline } = vi.hoisted(() => ({
+  mockGetDeadline: vi.fn<() => Promise<Date | undefined>>(),
+}));
+vi.mock('./get-deadline.js', () => ({ getDeadline: mockGetDeadline }));
 
 const {
   mockSend,
@@ -82,6 +88,10 @@ vi.mock('./utils.js', () => ({
 }));
 
 import {
+  DEFAULT_DELIVERY_WATCHDOG_MS,
+  DeliveryWatch,
+  enclosingDeliveryGuard,
+  MAX_DELIVERY_WATCH_TIMER_MS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
 } from '@workflow/world';
@@ -90,6 +100,8 @@ import {
   createQueue,
   DEFAULT_MESSAGE_RETENTION_SECONDS,
   isLastCoalescedRerun,
+  LAST_GASP_AFTER_DEADLINE_SECONDS,
+  LAST_GASP_BEFORE_DEADLINE_MS,
   logHandoffOutcome,
   MAX_COALESCED_RERUNS,
   MAX_REDELIVERY_DELAY_SECONDS,
@@ -100,6 +112,8 @@ import {
   QUEUE_MAX_HANDOFFS_PER_MESSAGE,
   recordStepExecution,
   resolveMessageLifetime,
+  SETTLEMENT_GUARD_MARGIN_MS,
+  STALLED_DELIVERY_REDELIVERY_SECONDS,
 } from './queue.js';
 import { getHttpUrl } from './utils.js';
 
@@ -2285,6 +2299,408 @@ describe('createQueue', () => {
         region?: string;
       };
       expect(sendTimeCall.region).toBe('iad1');
+    });
+  });
+});
+
+// A delivery that stalls keeps its message leased until the invocation dies
+// unless something gives the lease up: `@vercel/queue` renews it for as long
+// as the handler's promise is pending. These drive the route the way the
+// library does (renewals, then the `retry` hook and its directive) against a
+// fake API client, on a faked clock.
+describe('createQueueHandler() settlement guard', () => {
+  const LEASE = {
+    messageId: 'msg-1',
+    queueName: 'topic',
+    consumerGroup: 'cg',
+    receiptHandle: 'rh-1',
+  };
+  const VISIBILITY_SECONDS = 300;
+  const stalled = () =>
+    new DeliveryStalledError({
+      runId: 'run-1',
+      deliveryKind: 'workflow',
+      elapsedMs: DEFAULT_DELIVERY_WATCHDOG_MS,
+      limitMs: DEFAULT_DELIVERY_WATCHDOG_MS,
+      pendingOperation: 'world.events.list',
+    });
+
+  let changeVisibility: ReturnType<
+    typeof vi.fn<(options: Record<string, unknown>) => Promise<unknown>>
+  >;
+  let consoleError: ReturnType<typeof vi.spyOn>;
+  let consoleWarn: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    mockGetDeadline.mockResolvedValue(undefined);
+    changeVisibility = vi.fn(async () => ({ success: true }));
+    consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    consoleError.mockRestore();
+    consoleWarn.mockRestore();
+  });
+
+  /**
+   * A route over `handler` whose `@vercel/queue` side is played here: the
+   * returned `renew` is the library's lease renewal, and a rejected callback
+   * gets the `retry` hook and the directive it returns, as `processMessage`
+   * does. `beforeRetry` runs where the library has stopped its renewals but
+   * not yet asked for the directive.
+   */
+  function route(
+    handler: (renew: () => Promise<unknown>) => Promise<unknown>,
+    beforeRetry?: (renew: () => Promise<unknown>) => Promise<void>
+  ) {
+    const api = {
+      changeVisibility,
+      // A callback that names a region gets a derived client.
+      withRegion: () => ({ changeVisibility }),
+    } as {
+      changeVisibility: (options: Record<string, unknown>) => Promise<unknown>;
+      withRegion: (region: string) => {
+        changeVisibility: (
+          options: Record<string, unknown>
+        ) => Promise<unknown>;
+      };
+    };
+    // biome-ignore lint/complexity/useArrowFunction: needs to be newable
+    MockQueueClient.mockImplementationOnce(function () {
+      return {
+        send: mockSend,
+        sendBatch: mockSendBatch,
+        handleCallback: mockHandleCallback,
+        [Symbol.for('@vercel/queue.apiClient')]: api,
+      };
+    });
+    const outcome: { failure?: unknown; directive?: unknown } = {};
+    mockHandleCallback.mockImplementation((callback, options) => async () => {
+      const regional = api.withRegion('iad1');
+      const renew = () =>
+        regional.changeVisibility({
+          ...LEASE,
+          visibilityTimeoutSeconds: VISIBILITY_SECONDS,
+        });
+      outcome.renew = renew;
+      const metadata = { messageId: LEASE.messageId, deliveryCount: 3 };
+      try {
+        await callback(
+          { payload: { runId: 'run-1' }, queueName: '__wkf_workflow_test' },
+          metadata
+        );
+      } catch (error) {
+        outcome.failure = error;
+        await beforeRetry?.(renew);
+        const directive = options.retry(error, metadata);
+        outcome.directive = directive;
+        await regional.changeVisibility({
+          ...LEASE,
+          visibilityTimeoutSeconds: directive.afterSeconds,
+        });
+      }
+      return new Response('ok');
+    });
+    const handle = createQueue().createQueueHandler(
+      '__wkf_workflow_',
+      async () => {
+        await handler(() =>
+          (outcome as { renew: () => Promise<unknown> }).renew()
+        );
+        return undefined;
+      }
+    );
+    const response = handle(new Request('https://example.test'));
+    response.catch(() => {});
+    return {
+      response,
+      outcome: outcome as typeof outcome & { renew?: unknown },
+    };
+  }
+
+  /** The runtime's delivery watch, started under the guard, that never rejects. */
+  const startRuntimeWatch = (limitMs = DEFAULT_DELIVERY_WATCHDOG_MS) =>
+    new DeliveryWatch({
+      limitMs,
+      parent: enclosingDeliveryGuard(),
+      onExpire: () => {},
+    });
+
+  it('asks for a short redelivery of a stalled delivery, whatever its attempt', () => {
+    mockHandleCallback.mockReturnValue(async () => new Response('ok'));
+    createQueue().createQueueHandler('__wkf_workflow_', async () => undefined);
+    const options = mockHandleCallback.mock.calls[0][1];
+
+    for (const deliveryCount of [1, 4, 30]) {
+      expect(
+        options.retry(stalled(), { messageId: 'msg-1', deliveryCount })
+      ).toEqual({ afterSeconds: STALLED_DELIVERY_REDELIVERY_SECONDS });
+    }
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining('"msg-1" stalled on delivery attempt 30'),
+      expect.objectContaining({ pendingOperation: 'world.events.list' })
+    );
+  });
+
+  it("releases the message when the runtime's watchdog rejects the delivery", async () => {
+    const { response, outcome } = route(async (renew) => {
+      await renew();
+      throw stalled();
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await response;
+
+    expect(DeliveryStalledError.is(outcome.failure)).toBe(true);
+    expect(outcome.directive).toEqual({
+      afterSeconds: STALLED_DELIVERY_REDELIVERY_SECONDS,
+    });
+    // The renewal, then the release: a short visibility, not the lease's.
+    expect(changeVisibility.mock.calls.map(([options]) => options)).toEqual([
+      { ...LEASE, visibilityTimeoutSeconds: VISIBILITY_SECONDS },
+      {
+        ...LEASE,
+        visibilityTimeoutSeconds: STALLED_DELIVERY_REDELIVERY_SECONDS,
+      },
+    ]);
+  });
+
+  it('rejects a handler that never settles once the guard outlasts the runtime watchdog, refuses its renewals and releases the message', async () => {
+    const guardMs = DEFAULT_DELIVERY_WATCHDOG_MS + SETTLEMENT_GUARD_MARGIN_MS;
+    let renewedAfterAbandon: unknown = 'not called';
+    let runtimeWatch: DeliveryWatch | undefined;
+    const { response, outcome } = route(
+      async (renew) => {
+        // The runtime's watchdog expires but its rejection never arrives.
+        runtimeWatch = startRuntimeWatch();
+        await renew();
+        await new Promise(() => {});
+      },
+      async (renew) => {
+        // A renewal that fires after the delivery was given up on.
+        renewedAfterAbandon = await renew();
+      }
+    );
+
+    await vi.advanceTimersByTimeAsync(guardMs - 1);
+    expect(outcome.failure).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    await response;
+
+    expect(outcome.failure).toMatchObject({
+      name: 'DeliveryStalledError',
+      runId: 'run-1',
+      deliveryKind: 'settlement-guard',
+      limitMs: guardMs,
+    });
+    // The runtime's delivery is abandoned with it: its writes are refused.
+    expect(runtimeWatch?.signal.aborted).toBe(true);
+    expect(runtimeWatch?.signal.reason).toBe(outcome.failure);
+    // The late renewal never reached the queue.
+    expect(renewedAfterAbandon).toBeUndefined();
+    expect(changeVisibility.mock.calls.map(([options]) => options)).toEqual([
+      { ...LEASE, visibilityTimeoutSeconds: VISIBILITY_SECONDS },
+      {
+        ...LEASE,
+        visibilityTimeoutSeconds: STALLED_DELIVERY_REDELIVERY_SECONDS,
+      },
+    ]);
+  });
+
+  it('does not count the time the runtime paused its watch (a step body)', async () => {
+    const guardMs = DEFAULT_DELIVERY_WATCHDOG_MS + SETTLEMENT_GUARD_MARGIN_MS;
+    const { response, outcome } = route(async () => {
+      const watch = startRuntimeWatch();
+      const resume = watch.pause('step-body');
+      await new Promise((resolve) => setTimeout(resolve, 700_000));
+      resume();
+      await new Promise(() => {});
+    });
+
+    await vi.advanceTimersByTimeAsync(700_000 + guardMs - 1);
+    expect(outcome.failure).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    await response;
+    expect(DeliveryStalledError.is(outcome.failure)).toBe(true);
+  });
+
+  it('outlasts a runtime watchdog with a longer budget', async () => {
+    const runtimeMs = 780_000 + 30_000;
+    const { response, outcome } = route(async () => {
+      startRuntimeWatch(runtimeMs);
+      await new Promise(() => {});
+    });
+    await vi.advanceTimersByTimeAsync(
+      runtimeMs + SETTLEMENT_GUARD_MARGIN_MS - 1
+    );
+    expect(outcome.failure).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    await response;
+    expect(outcome.failure).toMatchObject({
+      limitMs: runtimeMs + SETTLEMENT_GUARD_MARGIN_MS,
+    });
+  });
+
+  it('never fires over a runtime that starts no watch, or when the watchdog is disabled', async () => {
+    // No watch means no pauses are reported: the guard cannot tell a step
+    // body from a stall, so it stays out of it.
+    const unwatched = route(async () => {
+      await new Promise(() => {});
+    });
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(unwatched.outcome.failure).toBeUndefined();
+
+    vi.stubEnv('WORKFLOW_DELIVERY_WATCHDOG_MS', '0');
+    const disabled = route(async () => {
+      startRuntimeWatch();
+      await new Promise(() => {});
+    });
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(disabled.outcome.failure).toBeUndefined();
+    expect(changeVisibility).not.toHaveBeenCalled();
+  });
+
+  it('does not reject a delivery that keeps making progress, however long it runs', async () => {
+    const { outcome } = route(async () => {
+      const runtimeWatch = startRuntimeWatch();
+      // An inline run of many steps: an hour of writes, none of them slow.
+      for (let elapsed = 0; elapsed < 3_600_000; elapsed += 200_000) {
+        const settle = runtimeWatch.track('world.events.create');
+        await new Promise((resolve) => setTimeout(resolve, 200_000));
+        settle();
+      }
+      runtimeWatch.stop();
+    });
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(outcome.failure).toBeUndefined();
+    expect(outcome.directive).toBeUndefined();
+  });
+
+  it('never arms a timer longer than a timer can wait, whatever the configured limit', async () => {
+    vi.stubEnv('WORKFLOW_DELIVERY_WATCHDOG_MS', '9999999999');
+    const armed = vi.spyOn(globalThis, 'setTimeout');
+    const { outcome } = route(async () => {
+      startRuntimeWatch(9_999_999_999);
+      await new Promise(() => {});
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    // `setTimeout` runs a delay past its maximum after 1ms: a guard armed
+    // with one re-arms in a tight loop for as long as the delivery runs.
+    expect(armed.mock.calls.length).toBeGreaterThan(0);
+    expect(armed.mock.calls.length).toBeLessThan(10);
+    for (const [, delay] of armed.mock.calls) {
+      expect(delay).toBeLessThanOrEqual(MAX_DELIVERY_WATCH_TIMER_MS);
+    }
+    expect(outcome.failure).toBeUndefined();
+    armed.mockRestore();
+  });
+
+  describe('last-gasp release', () => {
+    const MAX_DURATION_MS = 800_000;
+
+    it('releases the lease shortly before the function deadline, whatever the delivery is doing, and refuses renewals from then on', async () => {
+      mockGetDeadline.mockResolvedValue(new Date(Date.now() + MAX_DURATION_MS));
+      const renewals: unknown[] = [];
+      const { response, outcome } = route(async (renew) => {
+        // A step body that legitimately runs to the limit: the runtime's
+        // watch is paused, and the library renews the lease every minute.
+        const resume = startRuntimeWatch().pause('step-body');
+        for (
+          let elapsed = 0;
+          elapsed < MAX_DURATION_MS - 5_000;
+          elapsed += 60_000
+        ) {
+          renewals.push(await renew());
+          await new Promise((resolve) =>
+            setTimeout(
+              resolve,
+              Math.min(60_000, MAX_DURATION_MS - 5_000 - elapsed)
+            )
+          );
+        }
+        resume();
+      });
+
+      await vi.advanceTimersByTimeAsync(
+        MAX_DURATION_MS - LAST_GASP_BEFORE_DEADLINE_MS - 1
+      );
+      expect(changeVisibility).toHaveBeenCalledTimes(13);
+      expect(
+        changeVisibility.mock.calls.every(
+          ([options]) => options.visibilityTimeoutSeconds === VISIBILITY_SECONDS
+        )
+      ).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1);
+      // Invisible until just past the deadline: the redelivery starts once
+      // the platform has ended this invocation, ~805s in, not ~1,080s.
+      expect(changeVisibility).toHaveBeenCalledTimes(14);
+      expect(changeVisibility).toHaveBeenLastCalledWith({
+        ...LEASE,
+        visibilityTimeoutSeconds:
+          LAST_GASP_BEFORE_DEADLINE_MS / 1000 +
+          LAST_GASP_AFTER_DEADLINE_SECONDS,
+      });
+      expect(consoleWarn).toHaveBeenCalledWith(
+        expect.stringContaining('releasing its lease')
+      );
+
+      // The step finishes inside its last seconds: the delivery still
+      // settles normally, and nothing renewed the lease again.
+      await vi.advanceTimersByTimeAsync(LAST_GASP_BEFORE_DEADLINE_MS - 5_000);
+      await response;
+      expect(outcome.failure).toBeUndefined();
+      expect(changeVisibility).toHaveBeenCalledTimes(14);
+    });
+
+    it('refuses a renewal after the release, and still applies a retry directive', async () => {
+      mockGetDeadline.mockResolvedValue(new Date(Date.now() + MAX_DURATION_MS));
+      let renewedAfterRelease: unknown = 'not called';
+      const failure = new Error('step failed at the limit');
+      const { response, outcome } = route(async (renew) => {
+        await renew();
+        await new Promise((resolve) =>
+          setTimeout(resolve, MAX_DURATION_MS - 10_000)
+        );
+        renewedAfterRelease = await renew();
+        throw failure;
+      });
+      await vi.advanceTimersByTimeAsync(MAX_DURATION_MS - 10_000);
+      await response;
+
+      expect(renewedAfterRelease).toBeUndefined();
+      expect(outcome.failure).toBe(failure);
+      expect(
+        changeVisibility.mock.calls.map(([o]) => o.visibilityTimeoutSeconds)
+      ).toEqual([
+        VISIBILITY_SECONDS,
+        LAST_GASP_BEFORE_DEADLINE_MS / 1000 + LAST_GASP_AFTER_DEADLINE_SECONDS,
+        (outcome.directive as { afterSeconds: number }).afterSeconds,
+      ]);
+    });
+
+    it('does nothing when the delivery settled first, or when no deadline is known', async () => {
+      mockGetDeadline.mockResolvedValue(new Date(Date.now() + MAX_DURATION_MS));
+      const settled = route(async (renew) => {
+        await renew();
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      await settled.response;
+      await vi.advanceTimersByTimeAsync(MAX_DURATION_MS);
+      expect(changeVisibility).toHaveBeenCalledTimes(1);
+
+      mockGetDeadline.mockRejectedValue(new Error('no request context'));
+      const unknown = route(async (renew) => {
+        await renew();
+        await new Promise((resolve) => setTimeout(resolve, MAX_DURATION_MS));
+      });
+      await vi.advanceTimersByTimeAsync(MAX_DURATION_MS);
+      await unknown.response;
+      expect(changeVisibility).toHaveBeenCalledTimes(2);
     });
   });
 });

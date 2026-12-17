@@ -1,4 +1,5 @@
 import {
+  DeliveryStalledError,
   EntityConflictError,
   InBandSupersededError,
   RUN_ERROR_CODES,
@@ -11,13 +12,14 @@ import {
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   type WorkflowRun,
 } from '@workflow/world';
-import { assert, describe, expect, it } from 'vitest';
+import { assert, describe, expect, it, vi } from 'vitest';
 import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import { loadWorkflowRunEventsFrom } from '../../test-support/load-events.js';
 import {
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
 } from '../constants.js';
+import { runWithDeliveryWatchdog } from '../delivery-watchdog.js';
 import {
   InBandWriter,
   isAnsweredRefusal,
@@ -1331,3 +1333,76 @@ function withGate() {
   });
   return { wait, open };
 }
+
+// The delivery watchdog abandons a delivery whose handler is still pending in
+// the process. Whatever that handler writes afterwards is refused before it
+// reaches the World, batches included, so it cannot write underneath the
+// redelivery.
+describe('InBandWriter of a delivery the watchdog abandoned', () => {
+  it('refuses single, batched and run-ahead writes without sending or re-sending them', async () => {
+    vi.stubEnv('WORKFLOW_DELIVERY_WATCHDOG_MS', '50');
+    try {
+      const world = seeded({});
+      const writer = new InBandWriter(world.asWorld(), RUN, {
+        resend: { windowMs: 60_000 },
+      });
+      writer.adoptSnapshot(
+        requireLoadSnapshot(
+          RUN,
+          await loadWorkflowRunEventsFrom(world.asWorld(), RUN)
+        )
+      );
+      const late: unknown[] = [];
+      let release = (): void => {};
+      const delivery = runWithDeliveryWatchdog(
+        { kind: 'workflow', runId: RUN },
+        async () => {
+          // Live: a batch goes through.
+          await writer.createBatch([
+            { event: waitCreated('wait_a') },
+            { event: waitCreated('wait_b') },
+          ]);
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          for (const write of [
+            () => writer.create(waitCreated('wait_c')),
+            () =>
+              writer.createBatch([
+                { event: waitCreated('wait_d') },
+                { event: waitCreated('wait_e') },
+              ]),
+            () =>
+              Promise.all([
+                writer.createAhead(waitCreated('wait_f'), {}, () => {}),
+                writer.createBatchAhead(
+                  [{ event: waitCreated('wait_g') }],
+                  {},
+                  () => {}
+                ),
+              ]),
+          ]) {
+            late.push(await write().catch((error: unknown) => error));
+          }
+        }
+      );
+      await expect(delivery).rejects.toSatisfy(DeliveryStalledError.is);
+      const committed = world.events.length;
+      const startedAt = Date.now();
+      release();
+      await vi.waitFor(() => expect(late).toHaveLength(3));
+
+      expect(late.map((error) => DeliveryStalledError.is(error))).toEqual([
+        true,
+        true,
+        true,
+      ]);
+      expect(world.events).toHaveLength(committed);
+      expect(world.batches).toHaveLength(1);
+      // Refused at once: a resend would wait out a backoff first.
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});

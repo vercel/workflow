@@ -15,6 +15,7 @@
  * Read the relevant one before changing that behaviour, and update it in the
  * same change.
  */
+
 import assert from 'node:assert/strict';
 import { types } from 'node:util';
 import {
@@ -44,14 +45,12 @@ import {
   type WorkflowInvokePayload,
   type WorkflowRun,
 } from '@workflow/world';
-
 import { decodeTime } from 'ulid';
 import {
   classifyRunError,
   isRetryableWorldError,
   isWorldContractError,
 } from '../../classify-error.js';
-
 import {
   type StepInvocationQueueItem,
   WorkflowSuspension,
@@ -104,6 +103,7 @@ import {
   serializationBlockerLogMetadata,
   type WorkflowDelivery,
 } from '../delivery.js';
+import { liveDelivery } from '../delivery-watchdog.js';
 import {
   type DeploymentAffinityOutcome,
   guardDeploymentAffinity,
@@ -472,7 +472,7 @@ async function runDelivery(
       sinceCursor === undefined
         ? withSnapshot
         : { ...withSnapshot, sinceCursor },
-      (p) => world.events.create(runId, data, p)
+      (p) => liveDelivery(world).events.create(runId, data, p)
     );
     if (sinceCursor !== undefined) {
       absorbCreateDelta(sinceCursor, result);
@@ -2153,7 +2153,7 @@ async function runDelivery(
       }
       let ensuredEvent: Event | undefined;
       try {
-        const ensured = await world.events.create(
+        const ensured = await liveDelivery(world).events.create(
           runId,
           {
             eventType: 'hook_received',
@@ -5141,7 +5141,7 @@ async function runDelivery(
 export const spec8Orchestrator: Orchestrator = {
   countsTowardMaxDeliveries: () => true,
   async writeMaxDeliveriesFailure(world, runId, eventData, requestId) {
-    const written = await world.events.create(
+    const written = await liveDelivery(world).events.create(
       runId,
       {
         eventType: 'run_failed',

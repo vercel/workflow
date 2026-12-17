@@ -1,5 +1,7 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { runInNewContext } from 'node:vm';
 import {
+  DeliveryStalledError,
   EntityConflictError,
   FatalError,
   PreconditionFailedError,
@@ -8,6 +10,8 @@ import {
 } from '@workflow/errors';
 import type { Event } from '@workflow/world';
 import {
+  DeliveryWatch,
+  ensureDeliveryWatchStorage,
   slotToEventId,
   type ValidQueueName,
   type WorkflowRun,
@@ -2130,6 +2134,38 @@ describe('handleSuspension batched fan-out', () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it('sends no batch for a delivery the watchdog abandoned', async () => {
+    ensureDeliveryWatchStorage(() => new AsyncLocalStorage<DeliveryWatch>());
+    const eventsCreate = vi.fn();
+    const createBatch = successfulCreateBatch();
+    const world = createBatchWorld(eventsCreate, createBatch);
+    const stalled = new DeliveryStalledError({
+      runId: slotRun.runId,
+      deliveryKind: 'workflow',
+      elapsedMs: 1_000,
+      limitMs: 1_000,
+    });
+    const watch = new DeliveryWatch({ limitMs: 1_000, onExpire: () => {} });
+    watch.abort(stalled);
+
+    // The handler is still running in the process, after its delivery was
+    // given up on and redelivered.
+    await expect(
+      watch.run(() =>
+        handleSuspension({
+          suspension: new WorkflowSuspension(
+            stepsAndWait(['s1', 's2', 's3'], 'wait_1'),
+            globalThis
+          ),
+          world,
+          run: slotRun,
+        })
+      )
+    ).rejects.toBe(stalled);
+    expect(createBatch).not.toHaveBeenCalled();
+    expect(eventsCreate).not.toHaveBeenCalled();
   });
 
   it('folds eager step and wait creates into one createBatch, in order', async () => {

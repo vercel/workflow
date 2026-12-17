@@ -9,6 +9,7 @@ import {
   type World,
 } from '@workflow/world';
 import { runtimeLogger } from '../logger.js';
+import { liveDelivery } from './delivery-watchdog.js';
 
 import { getWorkflowQueueName } from './helpers.js';
 
@@ -134,7 +135,7 @@ export async function publishForceClaimVictimWake(
   try {
     await publishHookWakeWithRetry(
       () =>
-        world.queue(
+        liveDelivery(world).queue(
           getWorkflowQueueName(from.workflowName as string),
           {
             runId: from.runId,

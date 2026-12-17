@@ -17,4 +17,24 @@ describe('@vercel/queue API client hook', () => {
     ] as { changeVisibility?: unknown } | undefined;
     expect(typeof api?.changeVisibility).toBe('function');
   });
+
+  // The settlement guard refuses the renewals of an abandoned delivery and
+  // releases its lease through the same wrapped method. A callback that
+  // names a region runs on a client derived with `withRegion`, which is
+  // wrapped as it is derived, so both must be there, and a derived client
+  // must expose the same `changeVisibility`.
+  it('derives a regional client with the same changeVisibility to wrap', () => {
+    const client = new QueueClient({
+      region: 'iad1',
+      token: 'test-token',
+      deploymentId: 'dpl_test',
+    });
+    const api = (client as unknown as Record<symbol, unknown>)[
+      Symbol.for('@vercel/queue.apiClient')
+    ] as
+      | { withRegion?: (region: string) => { changeVisibility?: unknown } }
+      | undefined;
+    expect(typeof api?.withRegion).toBe('function');
+    expect(typeof api?.withRegion?.('sfo1').changeVisibility).toBe('function');
+  });
 });

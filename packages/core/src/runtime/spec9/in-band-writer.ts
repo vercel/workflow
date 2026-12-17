@@ -1,4 +1,5 @@
 import {
+  DeliveryStalledError,
   EntityConflictError,
   InBandSupersededError,
   RUN_ERROR_CODES,
@@ -28,6 +29,7 @@ import {
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
 } from '../constants.js';
+import { liveDelivery } from '../delivery-watchdog.js';
 import { assertWorldSupportsInBandFence } from '../world-compatibility.js';
 import { creationBatchBytes } from './step-wait-creation.js';
 
@@ -501,6 +503,9 @@ export class InBandWriter {
   ): number | undefined {
     const policy = this.options.resend;
     if (!policy || this.stopped) return undefined;
+    // Refused in this process because its delivery was abandoned (see
+    // `liveDelivery`): nothing was sent, and nothing will be let through.
+    if (DeliveryStalledError.is(error)) return undefined;
     // Only a write whose outcome is unknown: a definite refusal (a 429
     // included, which world-vercel has already waited out) committed
     // nothing, and its caller handles it.
@@ -930,7 +935,7 @@ export class InBandWriter {
         this.beginSend([data]);
         const request = { ...params, ...position, ...fence };
         const call = (): Promise<EventResult<T['eventType']>> =>
-          this.world.events.create(this.runId, data, request);
+          liveDelivery(this.world).events.create(this.runId, data, request);
         let written: EventResult<T['eventType']>;
         try {
           written = await call();
@@ -1155,7 +1160,7 @@ export class InBandWriter {
           ...this.fenceParams(),
         };
         const call = () =>
-          this.world.events.createBatch!.call(
+          liveDelivery(this.world).events.createBatch!.call(
             this.world.events,
             this.runId,
             events,
@@ -1402,7 +1407,12 @@ export class InBandWriter {
         this.beginSend(events.map(({ event }) => event));
         const request = { ...params, ...position, ...this.fenceParams() };
         const call = () =>
-          createBatch.call(this.world.events, this.runId, events, request);
+          createBatch.call(
+            liveDelivery(this.world).events,
+            this.runId,
+            events,
+            request
+          );
         let result: EventBatchResult;
         try {
           result = await call();

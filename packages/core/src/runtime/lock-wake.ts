@@ -7,6 +7,7 @@ import {
   type World,
 } from '@workflow/world';
 import { runtimeLogger } from '../logger.js';
+import { liveDelivery } from './delivery-watchdog.js';
 import { getWorkflowQueueName } from './helpers.js';
 import { publishHookWakeWithRetry } from './hook-wake.js';
 
@@ -106,7 +107,7 @@ export async function publishLockHandoffWakes(
       try {
         await publishHookWakeWithRetry(
           () =>
-            world.queue(
+            liveDelivery(world).queue(
               getWorkflowQueueName(handoff.workflowName as string, namespace),
               {
                 runId: handoff.runId,

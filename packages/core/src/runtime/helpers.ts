@@ -42,6 +42,7 @@ import { getSpanKind, trace } from '../telemetry.js';
 import { CHILD_RUN_COMPLETION_VERSION } from './child-run-completion.js';
 import { isDynamicWorkflowsEnabled } from './constants.js';
 import { workflowCoreVersion } from './core-copy.js';
+import { assertDeliveryLive, liveDelivery } from './delivery-watchdog.js';
 import { getWorldLazy } from './get-world-lazy.js';
 import { withRunSpecVersion } from './run-spec-routing.js';
 
@@ -452,7 +453,7 @@ export async function healthCheck(
   const startTime = Date.now();
 
   try {
-    await world.queue(
+    await liveDelivery(world).queue(
       queueName,
       {
         __healthCheck: true,
@@ -1505,7 +1506,7 @@ async function queueMessageTraced(
       kind: await getSpanKind('PRODUCER'),
     },
     async (span) => {
-      const { messageId } = await world.queue(...args);
+      const { messageId } = await liveDelivery(world).queue(...args);
       if (messageId) {
         span?.setAttributes(Attribute.MessagingMessageId(messageId));
       }
@@ -1573,6 +1574,8 @@ async function queueMessagesTraced(
       kind: await getSpanKind('PRODUCER'),
     },
     async () => {
+      // Refused, like a single send, once the delivery was abandoned.
+      assertDeliveryLive();
       const results = await batch(queueName, messages);
       // A World that answers with the wrong number of results has told us
       // nothing about the messages it left out. Treated as a failure of the

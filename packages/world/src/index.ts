@@ -43,6 +43,23 @@ export {
   WorldCapabilitiesSchema,
 } from './capabilities.js';
 export {
+  currentDeliveryWatch,
+  DEFAULT_DELIVERY_WATCHDOG_MS,
+  DELIVERY_WATCHDOG_ENV,
+  DeliveryWatch,
+  type DeliveryWatchOptions,
+  type DeliveryWatchStorage,
+  deliveryAbandonedSignal,
+  enclosingDeliveryGuard,
+  ensureDeliveryWatchStorage,
+  MAX_DELIVERY_WATCH_TIMER_MS,
+  type PendingDeliveryOperation,
+  pauseDeliveryWatch,
+  type SettleDeliveryOperation,
+  throwIfDeliveryAbandoned,
+  trackDeliveryOperation,
+} from './delivery-watch.js';
+export {
   _resetEnvWarnCacheForTests,
   type EnvNumberOptions,
   envFlag,

@@ -1,5 +1,10 @@
 import { globalSingleton } from '@workflow/utils';
 import { runtimeLogger } from '../logger.js';
+import {
+  JOINED_EXECUTION,
+  pauseDeliveryWatchdog,
+  untilDeliveryAbandoned,
+} from './delivery-watchdog.js';
 
 /**
  * In-process single-flight for step body execution, keyed by
@@ -12,6 +17,12 @@ import { runtimeLogger } from '../logger.js';
  * The loser must not return early (before the winner settles): its caller
  * would act on its message while the winner's outcome is still unknown.
  * Cross-instance duplicates (two processes racing one step) are not covered.
+ *
+ * A winner whose delivery the delivery watchdog abandons gives the slot up at
+ * once (its execution is treated as failed, and what it does later is refused
+ * its writes), so the redelivery executes afresh instead of joining an
+ * execution that hung. A loser's own watchdog is held while it waits: the
+ * winner's covers that time.
  */
 // On `globalThis` (see `globalSingleton`), not module scope: a per-copy map is
 // not single-flight. Two invocations reaching this module through different
@@ -75,14 +86,19 @@ export async function runSingleFlight<R, S = undefined>(
       { workflowRunId: runId, stepId: correlationId }
     );
     let winner: SingleFlightWinner<R, S> | undefined;
+    // The winner's watchdog covers this wait, pauses included.
+    const resumeWatchdog = pauseDeliveryWatchdog(JOINED_EXECUTION);
     try {
       winner = {
         settled: (await existing.settlement) as R,
         state: existing.state as S,
       };
     } catch {
-      // The winner failed (typically a transient world error). A failure
-      // never makes the loser rerun: the winner's own message redelivers.
+      // The winner failed (typically a transient world error) or its
+      // delivery was abandoned. A failure never makes the loser rerun: the
+      // winner's own message redelivers.
+    } finally {
+      resumeWatchdog();
     }
     if (winner && rerunAfter?.(winner.settled)) {
       // Re-enter rather than call `execute` directly: another caller may
@@ -100,15 +116,21 @@ export async function runSingleFlight<R, S = undefined>(
     return loserResult(winner);
   }
 
-  const promise = execute();
-  singleFlight.inFlight.set(key, {
-    settlement: promise,
+  const entry: InFlightExecution = {
+    // Settles early, as a failure, if this delivery is abandoned: the slot
+    // is then freed below while `execute` may still be pending.
+    settlement: untilDeliveryAbandoned(execute()),
     state: winnerState,
     quiet: logLevel === 'debug',
-  });
+  };
+  singleFlight.inFlight.set(key, entry);
   try {
-    return await promise;
+    return (await entry.settlement) as R;
   } finally {
-    singleFlight.inFlight.delete(key);
+    // Only its own entry: after an abandonment the slot may already belong
+    // to the redelivery by the time a late `execute` gets here.
+    if (singleFlight.inFlight.get(key) === entry) {
+      singleFlight.inFlight.delete(key);
+    }
   }
 }

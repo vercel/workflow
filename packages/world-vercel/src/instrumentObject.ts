@@ -2,6 +2,7 @@
  * Utility to instrument object methods with tracing.
  * This is a minimal version for world-vercel to avoid circular dependencies with @workflow/core.
  */
+import { trackDeliveryOperation } from '@workflow/world';
 import {
   getSpanKind,
   PeerService,
@@ -181,12 +182,23 @@ export function instrumentObject<T extends object>(prefix: string, o: T): T {
               ...extractWorkflowAttributes(prefix, methodName, args),
               ...batchAttributes,
             });
-            const result = await f(...args);
-            const resultRunId = getRunIdFromResult(result);
-            if (resultRunId) {
-              span?.setAttributes(WorkflowRunId(resultRunId));
+            // Noted on the delivery's watch: when the delivery watchdog
+            // fires, the call that has not settled is the one that hung.
+            // A call that succeeded is the delivery's progress; one that
+            // failed is not.
+            const settleOperation = trackDeliveryOperation(spanName);
+            let succeeded = false;
+            try {
+              const result = await f(...args);
+              succeeded = true;
+              const resultRunId = getRunIdFromResult(result);
+              if (resultRunId) {
+                span?.setAttributes(WorkflowRunId(resultRunId));
+              }
+              return result;
+            } finally {
+              settleOperation(succeeded);
             }
-            return result;
           }
         );
       };

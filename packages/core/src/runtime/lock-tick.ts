@@ -10,6 +10,7 @@ import {
   type World,
 } from '@workflow/world';
 import { runtimeLogger } from '../logger.js';
+import { liveDelivery } from './delivery-watchdog.js';
 import { publishLockHandoffWakes } from './lock-wake.js';
 
 /**
@@ -75,7 +76,7 @@ export async function sendLockTick(
     deploymentId,
   };
   const delayMs = gridTime - now();
-  await world.queue(getLockTickQueueName(namespace), payload, {
+  await liveDelivery(world).queue(getLockTickQueueName(namespace), payload, {
     deploymentId,
     idempotencyKey: lockTickMessageKeys(tick.id, gridTime).idempotencyKey,
     ...(delayMs > 0 && { delaySeconds: Math.ceil(delayMs / 1000) }),

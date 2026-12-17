@@ -31,6 +31,7 @@ import { afterRunFailed } from './runtime/after-terminal-write.js';
 import { getComputeInstanceId } from './runtime/compute-instance.js';
 import { getMaxQueueDeliveries } from './runtime/constants.js';
 import type { Orchestrator } from './runtime/delivery.js';
+import { withDeliveryWatchdog } from './runtime/delivery-watchdog.js';
 import {
   getQueueOverhead,
   handleHealthCheckMessage,
@@ -97,6 +98,18 @@ async function orchestratorForSpecVersion(
   );
   return spec9OrchestratorModule;
 }
+
+/**
+ * `withRunInputs`, with every delivery it admits under the delivery watchdog
+ * (see `runtime/delivery-watchdog.ts`): an orchestrator message, a step
+ * message, an invocation, a lock tick and a health check alike. The watchdog
+ * is outermost, so a delivery that joins another delivery's execution of the
+ * same run is watched too.
+ */
+const watchedRunInputs =
+  (world: World) =>
+  (handler: Parameters<ReturnType<typeof withRunInputs>>[0]) =>
+    withDeliveryWatchdog(withRunInputs(world)(handler));
 
 export { WorkflowSuspension } from './global.js';
 export {
@@ -337,7 +350,7 @@ export function workflowEntrypoint(
   const handler = (worldHandlers: World) =>
     worldHandlers.createQueueHandler(
       workflowPrefix,
-      withRunInputs(worldHandlers)(async (message_, metadata, activity) => {
+      watchedRunInputs(worldHandlers)(async (message_, metadata, activity) => {
         // T2 of the hook-resume TTR window (see runtime/resume-latency.ts):
         // the instant this consumer began, before message parsing. Only used
         // when the message turns out to carry resume timing; taking it
