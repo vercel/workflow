@@ -72,7 +72,7 @@ catalogs:
       version: 4.6.7
 
 overrides:
-  quickjs-wasi: file:./vendor/quickjs-wasi.tgz
+  quickjs-wasi: workspace:*
   '@vercel/queue>@vercel/oidc': 3.2.0
   '@opentelemetry/api': 1.9.1
   rfc6902: 5.1.2
@@ -571,8 +571,8 @@ importers:
         specifier: 2.1.3
         version: 2.1.3
       quickjs-wasi:
-        specifier: file:../../vendor/quickjs-wasi.tgz
-        version: file:vendor/quickjs-wasi.tgz
+        specifier: workspace:*
+        version: link:../../vendor/quickjs-wasi
       seedrandom:
         specifier: 3.0.5
         version: 3.0.5
@@ -1445,8 +1445,8 @@ importers:
         specifier: 'catalog:'
         version: 0.28.2
       quickjs-wasi:
-        specifier: file:../../vendor/quickjs-wasi.tgz
-        version: file:vendor/quickjs-wasi.tgz
+        specifier: workspace:*
+        version: link:../../vendor/quickjs-wasi
       typescript:
         specifier: 'catalog:'
         version: 6.0.3
@@ -1825,6 +1825,8 @@ importers:
       vite:
         specifier: ^7.3.8
         version: 7.3.8(@types/node@22.19.21)(jiti@2.7.0)(lightningcss@1.33.0)(terser@5.51.4)(tsx@4.23.15)(yaml@2.9.1)
+
+  vendor/quickjs-wasi: {}
 
   workbench/astro:
     dependencies:
@@ -15826,10 +15828,6 @@ packages:
   quick-lru@5.1.1:
     resolution: {integrity: sha512-WuyALRjWPDGtt/wzJiadO5AXY+8hZ80hVpe6MyivgraREW751X3SbhRvG3eLKOYN+8VEvqLcf3wdnt44Z4S4SA==}
     engines: {node: '>=10'}
-
-  quickjs-wasi@file:vendor/quickjs-wasi.tgz:
-    resolution: {integrity: sha512-GR4EyW5YOEX/fh4TZDPJn2L0LaRy7GZSBHtSR1BHK0DpIs9hJGE6nDEze1jDQW62J8DxBZKnpxeKBNYN20iYSA==, tarball: file:vendor/quickjs-wasi.tgz}
-    version: 3.8.0-compact.1
 
   radix-ui@1.6.4:
     resolution: {integrity: sha512-Kpgb9sx08toOydBK42//0N3MqIPlqjHcY39CYuGG8+7DrF6+NTfAnc3o+f1kvoKzG6cI56ri7Z45XEBQqG1QqQ==}
@@ -34701,8 +34699,6 @@ snapshots:
   quick-format-unescaped@4.0.4: {}
 
   quick-lru@5.1.1: {}
-
-  quickjs-wasi@file:vendor/quickjs-wasi.tgz: {}
 
   radix-ui@1.6.4(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1):
     dependencies:

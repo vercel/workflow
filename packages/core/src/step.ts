@@ -14,8 +14,8 @@ import type { Serializable } from './schemas.js';
 import { markUseStepClosureFn } from './serialization/hardened.js';
 import { serializeInstanceAtCallSite } from './serialization/reducers/class.js';
 import { hydrateStepError, hydrateStepReturnValue } from './serialization.js';
-import { lockLeaseLost } from './workflow/lock-lease.js';
 import { WORKFLOW_TRACKED_PROMISE } from './symbols.js';
+import { lockLeaseLost } from './workflow/lock-lease.js';
 
 export type TrackedPromiseMeta =
   | {
@@ -90,7 +90,8 @@ export function decorateTrackedPromise<T>(
       const childMeta: TrackedPromiseMeta = {
         kind: 'derived',
         parent: this,
-        onFulfilled: typeof onFulfilled === 'function' ? onFulfilled : undefined,
+        onFulfilled:
+          typeof onFulfilled === 'function' ? onFulfilled : undefined,
         onRejected: typeof onRejected === 'function' ? onRejected : undefined,
         settled: false,
         ok: false,
@@ -128,7 +129,9 @@ export function decorateTrackedPromise<T>(
       };
       const child = Promise.prototype.then.call(
         this,
-        typeof onFulfilled === 'function' ? wrapHandler(onFulfilled) : undefined,
+        typeof onFulfilled === 'function'
+          ? wrapHandler(onFulfilled)
+          : undefined,
         typeof onRejected === 'function' ? wrapHandler(onRejected) : undefined
       );
       return decorateTrackedPromise(child, childMeta);
@@ -142,7 +145,10 @@ export function decorateTrackedPromise<T>(
       this: Promise<unknown>,
       onFinally?: (() => any) | null
     ) {
-      const child = Promise.prototype.finally.call(this, onFinally ?? undefined);
+      const child = Promise.prototype.finally.call(
+        this,
+        onFinally ?? undefined
+      );
       const childMeta: TrackedPromiseMeta = {
         kind: 'derived-finally',
         parent: this,
@@ -151,6 +157,19 @@ export function decorateTrackedPromise<T>(
         ok: false,
         value: undefined,
       };
+      Promise.prototype.then.call(
+        child,
+        (v: unknown) => {
+          childMeta.settled = true;
+          childMeta.ok = true;
+          childMeta.value = v;
+        },
+        (e: unknown) => {
+          childMeta.settled = true;
+          childMeta.ok = false;
+          childMeta.value = e;
+        }
+      );
       return decorateTrackedPromise(child, childMeta);
     },
     enumerable: false,
@@ -213,9 +232,7 @@ export function subscribeStepEvents<Result>(
     });
 
     const eventStepName =
-      'eventData' in event &&
-      event.eventData &&
-      'stepName' in event.eventData
+      'eventData' in event && event.eventData && 'stepName' in event.eventData
         ? event.eventData.stepName
         : undefined;
 
@@ -332,9 +349,7 @@ export function subscribeStepEvents<Result>(
       const barrier = registerDeliveryBarrier(ctx, eventIndex, 'step', {
         deliveredAt: +event.createdAt,
       });
-      let outcome:
-        | { ok: true; value: Result }
-        | { ok: false; error: unknown };
+      let outcome: { ok: true; value: Result } | { ok: false; error: unknown };
       const earlierDelivered = awaitEarlierDeliveries(ctx, eventIndex, 'step');
       ctx.pendingDeliveries++;
       ctx.promiseQueue = ctx.promiseQueue.then(async () => {
@@ -342,12 +357,11 @@ export function subscribeStepEvents<Result>(
           const hydratedResult = await ctx.replayPayloadCache.getStepResult(
             completedEventKey,
             async () => {
-              const prepared =
-                await ctx.replayPayloadCache.prepareEventPayload(
-                  completedEventKey,
-                  'result',
-                  serializedResult
-                );
+              const prepared = await ctx.replayPayloadCache.prepareEventPayload(
+                completedEventKey,
+                'result',
+                serializedResult
+              );
               return await hydrateStepReturnValue(
                 serializedResult,
                 ctx.runId,

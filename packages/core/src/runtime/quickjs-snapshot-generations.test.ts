@@ -615,7 +615,7 @@ it.each(
   );
   const { setCompactQuickJSEngine } = await import('./quickjs-precompiled.js');
   const { runWorkflowWithQuickJS } = await import(
-    './spec9/quickjs-entrypoint.js'
+    '../test-support/quickjs-host.js'
   );
   const { __resetSnapshotLatchesForTests } = await import(
     './quickjs-delivery-shared.js'
@@ -647,6 +647,7 @@ it.each(
         workflowCode,
         workflowName,
         workflowRun: env.run,
+        continueInNextDelivery: async () => {},
       });
     await invoke();
     await flushWaitUntil();
@@ -717,7 +718,7 @@ it('keeps an actual webhook Request through a later persisted sleep', async () =
   );
   const { setCompactQuickJSEngine } = await import('./quickjs-precompiled.js');
   const { runWorkflowWithQuickJS } = await import(
-    './spec9/quickjs-entrypoint.js'
+    '../test-support/quickjs-host.js'
   );
   const { __resetSnapshotLatchesForTests } = await import(
     './quickjs-delivery-shared.js'
@@ -850,7 +851,7 @@ it('publishes the same terminal error and cause stacks after a cold compact rest
   );
   const { setCompactQuickJSEngine } = await import('./quickjs-precompiled.js');
   const { runWorkflowWithQuickJS } = await import(
-    './spec9/quickjs-entrypoint.js'
+    '../test-support/quickjs-host.js'
   );
   const { __resetSnapshotLatchesForTests } = await import(
     './quickjs-delivery-shared.js'
@@ -952,7 +953,7 @@ it.skipIf(!deliveryBenchmark)(
       './quickjs-precompiled.js'
     );
     const { runWorkflowWithQuickJS } = await import(
-      './spec9/quickjs-entrypoint.js'
+      '../test-support/quickjs-host.js'
     );
     const { __resetSnapshotLatchesForTests } = await import(
       './quickjs-delivery-shared.js'
@@ -1255,7 +1256,7 @@ it
       './quickjs-precompiled.js'
     );
     const { runWorkflowWithQuickJS } = await import(
-      './spec9/quickjs-entrypoint.js'
+      '../test-support/quickjs-host.js'
     );
     const { __resetSnapshotLatchesForTests } = await import(
       './quickjs-delivery-shared.js'

@@ -19,8 +19,8 @@ import {
 } from '@workflow/errors';
 import {
   type Event,
-  type SnapshotMetadata,
   IN_BAND_SEQ_AT_RUN_CREATION,
+  type SnapshotMetadata,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   slotToEventId,
   startHookId,

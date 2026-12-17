@@ -1,0 +1,40 @@
+{
+  "name": "quickjs-wasi",
+  "version": "3.8.0-compact.1",
+  "description": "Snapshotable JavaScript runtime via WebAssembly. QuickJS-NG compiled to WASM with snapshot/restore support.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./quickjs.wasm": "./quickjs.wasm",
+    "./url.so": "./extensions/url/url.so",
+    "./encoding.so": "./extensions/encoding/encoding.so",
+    "./headers.so": "./extensions/headers/headers.so",
+    "./crypto.so": "./extensions/crypto/crypto.so",
+    "./structured-clone.so": "./extensions/structured-clone/structured-clone.so",
+    "./compact/quickjs.wasm": "./quickjs.wasm",
+    "./compact/url.so": "./extensions/url/url.so",
+    "./compact/encoding.so": "./extensions/encoding/encoding.so",
+    "./compact/headers.so": "./extensions/headers/headers.so",
+    "./compact/crypto.so": "./extensions/crypto/crypto.so",
+    "./compact/structured-clone.so": "./extensions/structured-clone/structured-clone.so",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "quickjs.wasm",
+    "extensions/*/*.so"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git://github.com/vercel-labs/quickjs-wasi.git"
+  }
+}

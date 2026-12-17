@@ -19,6 +19,10 @@ import type { Event, World } from '@workflow/world';
 import { getSerializationClass } from '../class-serialization.js';
 import { WorkflowSuspension } from '../global.js';
 import {
+  isRunPayloadKeys,
+  type PayloadKey,
+} from '../serialization/encryption.js';
+import {
   arrayBufferByteLength,
   dateGetTime,
   headersToEntries,
@@ -30,10 +34,7 @@ import {
   urlSearchParamsToString,
   viewInfo,
 } from '../serialization/hardened.js';
-import {
-  isRunPayloadKeys,
-  type PayloadKey,
-} from '../serialization/encryption.js';
+import { decorateTrackedPromise, type TrackedPromiseMeta } from '../step.js';
 import {
   ABORT_CORRELATION_ID,
   ABORT_HOOK_TOKEN,
@@ -49,21 +50,25 @@ import {
   WORKFLOW_USE_STEP,
   WORKFLOW_ZOD_FROM_JSON_SCHEMA,
 } from '../symbols.js';
-import {
-  decorateTrackedPromise,
-  type TrackedPromiseMeta,
-} from '../step.js';
 import { WorkflowAbortSignal } from '../workflow/abort-controller.js';
-import type { RunStartHook } from './start-hook-binding.js';
-import type {
-  BufferedHookPayload,
-  TrackedHookMeta,
-} from '../workflow/hook.js';
+
+function isWorkflowAbortSignal(value: unknown): value is WorkflowAbortSignal {
+  if (typeof value !== 'object' || value === null) return false;
+  if (value instanceof WorkflowAbortSignal) return true;
+  return (
+    ABORT_STREAM_NAME in value &&
+    ABORT_HOOK_TOKEN in value &&
+    typeof (value as { _getListeners?: unknown })._getListeners === 'function'
+  );
+}
+
+import type { BufferedHookPayload, TrackedHookMeta } from '../workflow/hook.js';
 import {
   MAX_SNAPSHOT_PLAINTEXT_BYTES,
   openSnapshot,
   sealSnapshot,
 } from './quickjs-snapshot-codec.js';
+import type { RunStartHook } from './start-hook-binding.js';
 
 export const NODE_CONTINUATION = Symbol.for(
   'workflow.experimental.nodeContinuation'
@@ -581,7 +586,11 @@ function advanceCallStack(
       // 1. Cross-module compiled async function / method
       const targetProg =
         typeof callee === 'function' ? callee[NODE_CONTINUATION] : undefined;
-      if (targetProg && targetProg.id && getProgramRegistry(realm)?.has(targetProg.id)) {
+      if (
+        targetProg &&
+        targetProg.id &&
+        getProgramRegistry(realm)?.has(targetProg.id)
+      ) {
         activation.callers.push({
           helper: activation.helper,
           pc: state.pc,
@@ -728,7 +737,8 @@ function advanceCallStack(
       if (
         state.kind === 'completed' &&
         state.value !== null &&
-        (typeof state.value === 'object' || typeof state.value === 'function') &&
+        (typeof state.value === 'object' ||
+          typeof state.value === 'function') &&
         typeof (state.value as PromiseLike<unknown>).then === 'function'
       ) {
         return {
@@ -1538,7 +1548,10 @@ function checkpointData(
     seen.add(value);
     const array = Array.isArray(value);
     const viewKind = array ? undefined : getViewKind(value);
-    if (viewKind && types.isSharedArrayBuffer(viewInfo(value as ArrayBufferView).buffer)) {
+    if (
+      viewKind &&
+      types.isSharedArrayBuffer(viewInfo(value as ArrayBufferView).buffer)
+    ) {
       return undefined;
     }
     const isBuffer = !array && !viewKind && types.isArrayBuffer(value);
@@ -1568,10 +1581,9 @@ function checkpointData(
       else guestObjects.set(expected, [value]);
     }
     if (viewKind) {
-      const info = viewInfo(value as ArrayBufferView);
-      if (info.buffer instanceof ArrayBuffer || types.isArrayBuffer(info.buffer)) {
-        pending.push(info.buffer);
-      }
+      // TypedArray/DataView views need the rich graph codec so backing
+      // ArrayBuffer identity, shared overlaps, and byte offsets survive restore.
+      return NEEDS_RICH;
     }
     if (expected === 'Map') {
       for (const [key, entry] of Map.prototype.entries.call(value)) {
@@ -1843,7 +1855,12 @@ type RichNode =
   | {
       kind: 'tracked-promise';
       correlationId: string;
-      opKind: 'step' | 'wait' | 'hook-next' | 'hook-iter-next' | 'hook-conflict';
+      opKind:
+        | 'step'
+        | 'wait'
+        | 'hook-next'
+        | 'hook-iter-next'
+        | 'hook-conflict';
       stepName?: string;
       resumeAtMs?: number;
       settled: boolean;
@@ -1949,7 +1966,10 @@ const SDK_ERROR_CTORS: Record<string, { sym: symbol; fallback: Function }> = {
   },
 };
 
-function readDataProp(obj: object, key: string | symbol): PropertyDescriptor | undefined {
+function readDataProp(
+  obj: object,
+  key: string | symbol
+): PropertyDescriptor | undefined {
   const desc = Object.getOwnPropertyDescriptor(obj, key);
   if (desc && Object.hasOwn(desc, 'value')) return desc;
   return undefined;
@@ -1998,7 +2018,10 @@ function resolveClassCtor(
   return getGlobalClasses(realm)?.get(name);
 }
 
-function isDOMExceptionInstance(value: object, realm: typeof globalThis): boolean {
+function isDOMExceptionInstance(
+  value: object,
+  realm: typeof globalThis
+): boolean {
   const proto = Object.getPrototypeOf(value);
   if (!proto) return false;
   if (
@@ -2043,9 +2066,9 @@ function classifyErrorKind(
     }
   }
   for (const [name, entry] of Object.entries(SDK_ERROR_CTORS)) {
-    const guestCtor = (realm as unknown as Record<symbol, unknown>)[entry.sym] as
-      | Function
-      | undefined;
+    const guestCtor = (realm as unknown as Record<symbol, unknown>)[
+      entry.sym
+    ] as Function | undefined;
     if (guestCtor && proto === guestCtor.prototype) {
       return { errorKind: name as RichErrorKind, guest: true };
     }
@@ -2105,7 +2128,11 @@ function encodeRichGraph(
     const keys = Reflect.ownKeys(obj);
     for (const key of keys) {
       if (skipKeys?.has(key)) continue;
-      if (typeof key === 'string' && typedLen > 0 && isTypedArrayIndexKey(key, typedLen)) {
+      if (
+        typeof key === 'string' &&
+        typedLen > 0 &&
+        isTypedArrayIndexKey(key, typedLen)
+      ) {
         continue;
       }
       const desc = Object.getOwnPropertyDescriptor(obj, key);
@@ -2117,7 +2144,8 @@ function encodeRichGraph(
         }
         return undefined;
       }
-      if (debugRejects) debugPath.push(typeof key === 'symbol' ? String(key) : key);
+      if (debugRejects)
+        debugPath.push(typeof key === 'symbol' ? String(key) : key);
       const encoded = encodeVal(desc.value);
       if (debugRejects) debugPath.pop();
       if (encoded === INVALID) return undefined;
@@ -2172,7 +2200,12 @@ function encodeRichGraph(
           // Reserve slot before encoding env/props so cycles work.
           nodes.push(null as unknown as RichNode);
           const envRef = encodeVal(meta.env);
-          if (envRef === INVALID || typeof envRef !== 'object' || envRef === null || !('$r' in envRef)) {
+          if (
+            envRef === INVALID ||
+            typeof envRef !== 'object' ||
+            envRef === null ||
+            !('$r' in envRef)
+          ) {
             return INVALID;
           }
           const skip = new Set<string | symbol>([
@@ -2195,11 +2228,7 @@ function encodeRichGraph(
       }
       // Bound lifted closure (`fn.bind(thisArg, ...args)`)
       const boundDesc = readDataProp(fn, NODE_CONTINUATION_BOUND);
-      if (
-        boundDesc &&
-        boundDesc.value &&
-        typeof boundDesc.value === 'object'
-      ) {
+      if (boundDesc && boundDesc.value && typeof boundDesc.value === 'object') {
         const meta = boundDesc.value as {
           target: Function;
           thisArg: unknown;
@@ -2291,7 +2320,11 @@ function encodeRichGraph(
     const proto = Object.getPrototypeOf(obj);
 
     // 1. WORKFLOW_SERIALIZE custom classes (takes precedence, matching workflow serde)
-    if (proto !== null && proto !== Object.prototype && proto !== realm.Object.prototype) {
+    if (
+      proto !== null &&
+      proto !== Object.prototype &&
+      proto !== realm.Object.prototype
+    ) {
       const ctorDesc = readDataProp(proto, 'constructor');
       const ctor = ctorDesc?.value as
         | (Function & {
@@ -2310,7 +2343,9 @@ function encodeRichGraph(
         const id = nodes.length;
         nodeIds.set(obj, id);
         nodes.push(null as unknown as RichNode);
-        const rawPayload = (ctor[WORKFLOW_SERIALIZE] as (v: unknown) => unknown)(obj);
+        const rawPayload = (
+          ctor[WORKFLOW_SERIALIZE] as (v: unknown) => unknown
+        )(obj);
         const payload = encodeVal(rawPayload);
         if (payload === INVALID) return INVALID;
         nodes[id] = {
@@ -2387,7 +2422,12 @@ function encodeRichGraph(
       nodeIds.set(obj, id);
       nodes.push(null as unknown as RichNode);
       const bufRef = encodeVal(info.buffer);
-      if (bufRef === INVALID || typeof bufRef !== 'object' || bufRef === null || !('$r' in bufRef)) {
+      if (
+        bufRef === INVALID ||
+        typeof bufRef !== 'object' ||
+        bufRef === null ||
+        !('$r' in bufRef)
+      ) {
         return INVALID;
       }
       const typedLen =
@@ -2648,7 +2688,9 @@ function encodeRichGraph(
       nodeIds.set(obj, id);
       nodes.push(null as unknown as RichNode);
       const rwDesc = readDataProp(obj, 'respondWith');
-      const hasRespondWith = Boolean(rwDesc && typeof rwDesc.value === 'function');
+      const hasRespondWith = Boolean(
+        rwDesc && typeof rwDesc.value === 'function'
+      );
       const skip = hasRespondWith
         ? new Set<string | symbol>(['respondWith'])
         : undefined;
@@ -2728,7 +2770,10 @@ function encodeRichGraph(
             nodes[id] = { kind: 'settled-promise', ok: meta.ok, value: encVal };
             return { $r: id };
           }
-          const parentDesc = readDataProp(meta.parent, WORKFLOW_TRACKED_PROMISE);
+          const parentDesc = readDataProp(
+            meta.parent,
+            WORKFLOW_TRACKED_PROMISE
+          );
           const parentMeta = parentDesc?.value as
             | TrackedPromiseMeta
             | undefined;
@@ -2768,6 +2813,12 @@ function encodeRichGraph(
           return { $r: id };
         }
         if (meta.kind === 'derived-finally') {
+          if (meta.settled) {
+            const encVal = encodeVal(meta.value);
+            if (encVal === INVALID) return INVALID;
+            nodes[id] = { kind: 'settled-promise', ok: meta.ok, value: encVal };
+            return { $r: id };
+          }
           const encParent = encodeVal(meta.parent);
           const encFinally = encodeVal(meta.onFinally);
           if (
@@ -2876,8 +2927,8 @@ function encodeRichGraph(
 
     // Live WorkflowAbortController
     if (
-      typeof (realm as unknown as { AbortController?: unknown }).AbortController ===
-        'function' &&
+      typeof (realm as unknown as { AbortController?: unknown })
+        .AbortController === 'function' &&
       proto ===
         (realm as unknown as { AbortController: { prototype: object } })
           .AbortController.prototype
@@ -2888,7 +2939,7 @@ function encodeRichGraph(
         corrDesc &&
         typeof corrDesc.value === 'string' &&
         sigDesc &&
-        sigDesc.value instanceof WorkflowAbortSignal
+        isWorkflowAbortSignal(sigDesc.value)
       ) {
         const sig = sigDesc.value;
         const id = nodes.length;
@@ -2917,7 +2968,7 @@ function encodeRichGraph(
       }
     }
 
-    if (obj instanceof WorkflowAbortSignal) {
+    if (isWorkflowAbortSignal(obj)) {
       const corrId = obj[ABORT_CORRELATION_ID];
       if (typeof corrId === 'string') {
         const id = nodes.length;
@@ -3089,7 +3140,8 @@ function restoreRichGraph(
     deferFreeze = false
   ) {
     for (const prop of props) {
-      const key = typeof prop.key === 'string' ? prop.key : decodeSymbol(prop.key);
+      const key =
+        typeof prop.key === 'string' ? prop.key : decodeSymbol(prop.key);
       Object.defineProperty(target, key, {
         value: decodeVal(prop.value),
         writable: prop.writable,
@@ -3157,17 +3209,17 @@ function restoreRichGraph(
           node.guest
             ? (realm as Record<string, unknown>)[node.viewKind]
             : (globalThis as Record<string, unknown>)[node.viewKind]
-        ) as new (buffer: ArrayBuffer, byteOffset: number, length: number) => ArrayBufferView;
+        ) as new (
+          buffer: ArrayBuffer,
+          byteOffset: number,
+          length: number
+        ) => ArrayBufferView;
         if (node.viewKind === 'DataView') {
           instances[id] = new Ctor(buf, node.byteOffset, node.byteLength);
         } else {
           const bpe = (Ctor as unknown as { BYTES_PER_ELEMENT: number })
             .BYTES_PER_ELEMENT;
-          instances[id] = new Ctor(
-            buf,
-            node.byteOffset,
-            node.byteLength / bpe
-          );
+          instances[id] = new Ctor(buf, node.byteOffset, node.byteLength / bpe);
         }
         break;
       }
@@ -3221,7 +3273,9 @@ function restoreRichGraph(
             node.guest
               ? (realm as Record<string, unknown>)[node.errorKind]
               : (globalThis as Record<string, unknown>)[node.errorKind]
-          ) as new (...args: unknown[]) => Error;
+          ) as new (
+            ...args: unknown[]
+          ) => Error;
           instances[id] =
             node.errorKind === 'AggregateError'
               ? new Ctor([], node.message)
@@ -3299,7 +3353,10 @@ function restoreRichGraph(
         break;
       }
       case 'aborted-signal': {
-        instances[id] = new WorkflowAbortSignal(node.streamName, node.hookToken);
+        instances[id] = new WorkflowAbortSignal(
+          node.streamName,
+          node.hookToken
+        );
         break;
       }
       case 'live-abort-controller':
@@ -3687,7 +3744,10 @@ function restoreRichGraph(
           set.add(decodeVal(v));
         }
       } else if (node.kind === 'error') {
-        const err = instances[i] as Error & { cause?: unknown; errors?: unknown };
+        const err = instances[i] as Error & {
+          cause?: unknown;
+          errors?: unknown;
+        };
         if (node.hasCause) {
           Object.defineProperty(err, 'cause', {
             value: decodeVal(node.cause),
@@ -3793,8 +3853,18 @@ export function decodeContinuationFrame(
   reattach?: ContinuationReattachCallbacks
 ): ContinuationFrame {
   const decoded = deserialize(encoded) as SavedGraph | SavedRichGraph;
-  if (decoded && typeof decoded === 'object' && '__rich' in decoded && decoded.__rich) {
-    return restoreRichGraph(decoded, realm, program, reattach) as ContinuationFrame;
+  if (
+    decoded &&
+    typeof decoded === 'object' &&
+    '__rich' in decoded &&
+    decoded.__rich
+  ) {
+    return restoreRichGraph(
+      decoded,
+      realm,
+      program,
+      reattach
+    ) as ContinuationFrame;
   }
   return restoreData(decoded as SavedGraph, realm) as ContinuationFrame;
 }

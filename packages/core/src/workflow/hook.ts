@@ -34,12 +34,12 @@ import {
   stateSourceId,
 } from '../serialization/state-refs.js';
 import { hydrateStepReturnValue } from '../serialization.js';
-import { lockLeaseLost } from './lock-lease.js';
 import { decorateTrackedPromise, type TrackedPromiseMeta } from '../step.js';
 import {
   WORKFLOW_TRACKED_HOOK,
   WORKFLOW_TRACKED_HOOK_ITER,
 } from '../symbols.js';
+import { lockLeaseLost } from './lock-lease.js';
 
 /**
  * Constructs a `Run` handle for the run that owns a conflicting hook
@@ -411,8 +411,7 @@ export function createCreateHook(
     // was created with the run (`run_created`, the log's first event), so its
     // registration outcome is settled before any other delivery: `getConflict()`
     // resolves null without a write or a suspension.
-    let hasCreated =
-      bindsStartHook || (!!reattach && !reattach.conflicted);
+    let hasCreated = bindsStartHook || (!!reattach && !reattach.conflicted);
 
     // Track if the event log confirms disposal happened (replay no-op)
     let hasDisposedEvent = Boolean(reattach?.disposed);
@@ -501,328 +500,331 @@ export function createCreateHook(
     webhookLogger.debug('Hook consumer setup', { correlationId, token });
     if (!reattach?.disposed && !reattach?.conflicted) {
       ctx.eventsConsumer.subscribe((event) => {
-      // If there are no events and an await is pending,
-      // it means the hook has been awaited, but an incoming payload has not yet been received.
-      // In this case, the workflow should be suspended until the hook is resumed.
-      if (!event) {
-        eventLogEmpty = true;
+        // If there are no events and an await is pending,
+        // it means the hook has been awaited, but an incoming payload has not yet been received.
+        // In this case, the workflow should be suspended until the hook is resumed.
+        if (!event) {
+          eventLogEmpty = true;
 
-        if (
-          (pending !== undefined && payloadsQueue.length === 0) ||
-          (getConflictPromises.length > 0 && !hasCreated && !hasConflict)
-        ) {
-          scheduleWorkflowSuspension(ctx);
+          if (
+            (pending !== undefined && payloadsQueue.length === 0) ||
+            (getConflictPromises.length > 0 && !hasCreated && !hasConflict)
+          ) {
+            scheduleWorkflowSuspension(ctx);
+          }
+          return EventConsumerResult.NotConsumed;
         }
-        return EventConsumerResult.NotConsumed;
-      }
 
-      if (event.correlationId !== correlationId) {
-        // We're not interested in this event - the correlationId belongs to a different entity
-        return EventConsumerResult.NotConsumed;
-      }
+        if (event.correlationId !== correlationId) {
+          // We're not interested in this event - the correlationId belongs to a different entity
+          return EventConsumerResult.NotConsumed;
+        }
 
-      const eventToken =
-        'eventData' in event && event.eventData && 'token' in event.eventData
-          ? event.eventData.token
-          : undefined;
+        const eventToken =
+          'eventData' in event && event.eventData && 'token' in event.eventData
+            ? event.eventData.token
+            : undefined;
 
-      if (typeof eventToken === 'string' && eventToken !== token) {
+        if (typeof eventToken === 'string' && eventToken !== token) {
+          ctx.promiseQueue = ctx.promiseQueue.then(() => {
+            ctx.onWorkflowError(
+              new ReplayDivergenceError(
+                `Replay divergence: hook event ${event.eventType} for ${correlationId} belongs to token "${eventToken}", but the current hook consumer expects "${token}"`,
+                { eventId: event.eventId }
+              )
+            );
+          });
+          return EventConsumerResult.Finished;
+        }
+
+        // Check for hook_created event to mark this hook as already created
+        if (event.eventType === 'hook_created') {
+          const queueItem = ctx.invocationsQueue.get(correlationId);
+          if (queueItem && queueItem.type === 'hook') {
+            queueItem.hasCreatedEvent = true;
+            queueItem.tokenRetentionUntil = event.eventData.tokenRetentionUntil;
+          }
+          hasCreated = true;
+
+          const pendingGetConflictPromises = getConflictPromises.slice();
+          getConflictPromises.length = 0;
+          deliverRegistration(+event.createdAt, () => {
+            for (const resolver of pendingGetConflictPromises) {
+              resolver.resolve(null);
+            }
+          });
+
+          return EventConsumerResult.Consumed;
+        }
+
+        // Handle hook_conflict event - another workflow is using this token
+        if (event.eventType === 'hook_conflict') {
+          // Remove this hook from the invocations queue
+          ctx.invocationsQueue.delete(correlationId);
+          ctx.hookPayloadAwaiters?.delete(correlationId);
+
+          // Store the conflict event so we can reject any awaited promises.
+          const conflictEvent = event as HookConflictEvent;
+          // A forced hook asked for a guarantee — this run owns the token — that
+          // a `hook_conflict` says the World could not give. Two very different
+          // reasons: the World declined on purpose because the run holding the
+          // token predates involuntary disposal (`forceRefusedReason`), which is
+          // the ordinary conflict the caller can handle like any other; or the
+          // World does not implement forcing at all (an older server, or its
+          // kill switch), which is a misconfiguration worth failing loudly on.
+          const forced =
+            options.experimental_force === true &&
+            conflictEvent.eventData.forceRefusedReason === undefined;
+          const conflictError: Error = forced
+            ? new FatalError(
+                `createHook({ experimental_force: true }) for token "${conflictEvent.eventData.token}" was answered with a hook_conflict: the configured World does not support force-claiming hook tokens${conflictEvent.eventData.conflictingRunId ? ` (run "${conflictEvent.eventData.conflictingRunId}" holds it)` : ''}.`
+              )
+            : new HookConflictError(
+                conflictEvent.eventData.token,
+                conflictEvent.eventData.conflictingRunId
+              );
+
+          // Mark that we have a conflict so future awaits also reject
+          hasConflict = true;
+          conflictErrorRef = conflictError;
+          conflictRunRef = forced
+            ? null
+            : createConflictingRun(
+                ctx,
+                conflictEvent.eventData.conflictingRunId
+              );
+
+          // Capture and drain pending promises synchronously so the null event
+          // handler won't see them and trigger a spurious WorkflowSuspension.
+          // The actual settlements use the registration delivery barrier.
+          // Payload awaiters reject with HookConflictError, while
+          // `getConflict` awaiters resolve with the conflicting run so the
+          // workflow can branch on the conflict without throwing. When no
+          // real `Run` can be constructed (see `createConflictingRun`),
+          // `getConflict` awaiters reject with the HookConflictError instead
+          // of resolving with a value that doesn't honor the `Run` contract.
+          const pendingPayload = pending;
+          pending = undefined;
+          const pendingGetConflictPromises = getConflictPromises.slice();
+          getConflictPromises.length = 0;
+
+          deliverRegistration(+event.createdAt, () => {
+            pendingPayload?.reject(conflictError);
+            for (const resolver of pendingGetConflictPromises) {
+              if (conflictRunRef) {
+                resolver.resolve(conflictRunRef);
+              } else {
+                resolver.reject(conflictError);
+              }
+            }
+          });
+
+          return EventConsumerResult.Consumed;
+        }
+
+        if (event.eventType === 'hook_received') {
+          // Drop duplicate deliveries of the same resume attempt (same
+          // `resumeId`; see `seenResumeIds` above). Events without a
+          // `resumeId` (older SDKs, legacy spec versions) are never deduped.
+          //
+          // Dedup off the top-level `resumeId` the backend hoists onto the event
+          // as a first-class column. An earlier unreleased build additionally
+          // wrote it nested under `eventData`, but that form never shipped and is
+          // stripped by `EventSchema` parsing (the `hook_received` eventData
+          // schema does not declare it), so there is no persisted nested form to
+          // fall back to.
+          const resumeId = event.resumeId;
+          if (typeof resumeId === 'string') {
+            if (seenResumeIds.has(resumeId)) {
+              return EventConsumerResult.Consumed;
+            }
+            seenResumeIds.add(resumeId);
+          }
+
+          // Register a 'hook' delivery barrier at this event's log index so a
+          // later-in-log `wait_completed` or step result is delivered only after
+          // this hook, and so this hook is delivered only after every
+          // earlier-in-log `wait_completed` and step result, keeping any
+          // `Promise.race` (or concurrent-branch ULID allocation) deterministic
+          // and aligned with the committed event log, regardless of
+          // microtask-hop count, hydration time, or race-argument order.
+          // See `ctx.pendingDeliveryBarriers`.
+          //
+          // The barrier is registered ARMED only when a consumer is already
+          // awaiting, so this payload is committed to reaching the workflow. A
+          // buffered payload is registered unarmed and armed by `claim()`: until
+          // a consumer takes it, a later step result must not be ordered behind
+          // it (see `awaitEarlierDeliveries`).
+          const eventIndex = ctx.eventsConsumer.eventIndex;
+          const hasWaitingConsumer = pending !== undefined;
+          const barrier = registerDeliveryBarrier(ctx, eventIndex, 'hook', {
+            armed: hasWaitingConsumer,
+            deliveredAt: +event.createdAt,
+          });
+
+          if (hasWaitingConsumer) {
+            // A consumer is already awaiting, so this payload's delivery is
+            // pinned to this log position: capture the deferral HERE, while
+            // consuming the event, not at the end of the hydration slot below:
+            // same reasoning as step.ts. An earlier step or hook whose slot runs
+            // first on this serial queue has usually delivered, and so
+            // deregistered its barrier, before this slot ends. Read then, it
+            // would be invisible and this payload would skip both the gate AND
+            // `awaitEarlierDeliveries`' macrotask yield, letting it overtake the
+            // branch that earlier delivery just woke. Every event in one drain
+            // window is consumed before any slot runs, so capturing at
+            // consumption time sees all of them.
+            //
+            // The BUFFERED branch below deliberately does NOT do this; see the
+            // comment on `claim()`.
+            const earlierDelivered = awaitEarlierDeliveries(
+              ctx,
+              eventIndex,
+              'hook'
+            );
+            const next = pending;
+            pending = undefined;
+            if (next) {
+              inFlight = next;
+              // Hydrate through a promiseQueue slot (so async deserialization
+              // stays in event-log order), then defer behind earlier waits and
+              // steps before resolving. The deferral runs OFF the serial queue
+              // (it may wait on an earlier wait or step delivery and blocking a
+              // queue slot on that would deadlock the queue).
+              ctx.pendingDeliveries++;
+              let hydrateOutcome:
+                | { ok: true; value: T }
+                | { ok: false; error: unknown };
+              ctx.promiseQueue = ctx.promiseQueue.then(async () => {
+                try {
+                  const prepared =
+                    await ctx.replayPayloadCache.prepareEventPayload(
+                      replayPayloadEventKey(event),
+                      'payload',
+                      event.eventData.payload
+                    );
+                  const payload = await hydrateStepReturnValue(
+                    event.eventData.payload,
+                    ctx.runId,
+                    ctx.encryptionKey,
+                    ctx.globalThis,
+                    {},
+                    prepared
+                  );
+                  // Later state changes may refer to this payload's strings.
+                  registerStateSource(
+                    ctx.globalThis,
+                    stateSourceId(event),
+                    payload
+                  );
+                  hydrateOutcome = { ok: true, value: payload as T };
+                } catch (error) {
+                  hydrateOutcome = { ok: false, error };
+                } finally {
+                  ctx.pendingDeliveries--;
+                }
+                void earlierDelivered.then(() => {
+                  barrier.markDelivered();
+                  deliveredCount++;
+                  if (inFlight === next) {
+                    inFlight = undefined;
+                  }
+                  if (hydrateOutcome.ok) {
+                    next.resolve(hydrateOutcome.value);
+                  } else {
+                    next.reject(hydrateOutcome.error);
+                  }
+                });
+              });
+            }
+          } else {
+            bufferPayload({ event, eventIndex }, barrier);
+          }
+
+          return EventConsumerResult.Consumed;
+        }
+
+        if (event.eventType === 'hook_disposed') {
+          // Terminal state - remove from queue (like step_completed/wait_completed)
+          ctx.invocationsQueue.delete(correlationId);
+          ctx.hookPayloadAwaiters?.delete(correlationId);
+          // Mark that the event log confirms disposal happened
+          hasDisposedEvent = true;
+
+          const claimedBy = event.eventData?.forceClaimedBy;
+          if (claimedBy) {
+            // Not this run's disposal: another run took the token
+            // (`experimental_force`). Deliveries that landed before this row are
+            // already buffered or delivered and stay valid — the takeover is
+            // ordered after them — so only the awaiters that would otherwise
+            // wait for a payload that now goes elsewhere are rejected, here and
+            // for every later `await`. `hook_created` may be missing from the
+            // log when the takeover beat a cross-region creation's journal, so
+            // `getConflict` awaiters are settled too: the hook was registered,
+            // it just no longer holds the token.
+            const error = new HookForceClaimedError(
+              token,
+              claimedBy.runId,
+              claimedBy.hookId
+            );
+            forceClaimedErrorRef = error;
+            const pendingPayload = pending;
+            pending = undefined;
+            const pendingGetConflictPromises = getConflictPromises.slice();
+            getConflictPromises.length = 0;
+            // The rejection decides branches (a race against a step, a
+            // try/catch around the await), so order it by log position like a
+            // payload delivery: behind every earlier step/wait/hook delivery.
+            // Without this, an earlier step_completed whose resolve is deferred
+            // off the queue can be overtaken on a cold replay, and the replay
+            // takes a different branch than the run that wrote the log.
+            //
+            // `deliveredAt: null`: a takeover has never moved the workflow
+            // clock, and recorded histories may branch on `Date.now()`.
+            const eventIndex = ctx.eventsConsumer.eventIndex;
+            const barrier = registerDeliveryBarrier(ctx, eventIndex, 'hook', {
+              armed:
+                pendingPayload !== undefined ||
+                pendingGetConflictPromises.length > 0,
+              deliveredAt: null,
+            });
+            forceClaimBarrier = barrier;
+            const earlierDelivered = awaitEarlierDeliveries(
+              ctx,
+              eventIndex,
+              'hook'
+            );
+            // Never await the gate inside promiseQueue: earlier deliveries need
+            // that queue to drain in order to finish (see deliverRegistration).
+            forceClaimDelivered = ctx.promiseQueue
+              .then(() => earlierDelivered)
+              .then(() => {
+                barrier.markDelivered();
+                pendingPayload?.reject(error);
+                for (const resolver of pendingGetConflictPromises) {
+                  resolver.resolve(null);
+                }
+              });
+            webhookLogger.debug('Hook force-claimed by another run', {
+              correlationId,
+              token,
+              claimedByRunId: claimedBy.runId,
+            });
+          }
+          // We're done processing any more events for this hook
+          return EventConsumerResult.Finished;
+        }
+
+        // This replay installed a different consumer than the stored event needs.
         ctx.promiseQueue = ctx.promiseQueue.then(() => {
           ctx.onWorkflowError(
             new ReplayDivergenceError(
-              `Replay divergence: hook event ${event.eventType} for ${correlationId} belongs to token "${eventToken}", but the current hook consumer expects "${token}"`,
+              `Replay divergence: Unexpected event type for hook ${correlationId} (token: ${token}) "${event.eventType}"`,
               { eventId: event.eventId }
             )
           );
         });
         return EventConsumerResult.Finished;
-      }
-
-      // Check for hook_created event to mark this hook as already created
-      if (event.eventType === 'hook_created') {
-        const queueItem = ctx.invocationsQueue.get(correlationId);
-        if (queueItem && queueItem.type === 'hook') {
-          queueItem.hasCreatedEvent = true;
-          queueItem.tokenRetentionUntil = event.eventData.tokenRetentionUntil;
-        }
-        hasCreated = true;
-
-        const pendingGetConflictPromises = getConflictPromises.slice();
-        getConflictPromises.length = 0;
-        deliverRegistration(+event.createdAt, () => {
-          for (const resolver of pendingGetConflictPromises) {
-            resolver.resolve(null);
-          }
-        });
-
-        return EventConsumerResult.Consumed;
-      }
-
-      // Handle hook_conflict event - another workflow is using this token
-      if (event.eventType === 'hook_conflict') {
-        // Remove this hook from the invocations queue
-        ctx.invocationsQueue.delete(correlationId);
-        ctx.hookPayloadAwaiters?.delete(correlationId);
-
-        // Store the conflict event so we can reject any awaited promises.
-        const conflictEvent = event as HookConflictEvent;
-        // A forced hook asked for a guarantee — this run owns the token — that
-        // a `hook_conflict` says the World could not give. Two very different
-        // reasons: the World declined on purpose because the run holding the
-        // token predates involuntary disposal (`forceRefusedReason`), which is
-        // the ordinary conflict the caller can handle like any other; or the
-        // World does not implement forcing at all (an older server, or its
-        // kill switch), which is a misconfiguration worth failing loudly on.
-        const forced =
-          options.experimental_force === true &&
-          conflictEvent.eventData.forceRefusedReason === undefined;
-        const conflictError: Error = forced
-          ? new FatalError(
-              `createHook({ experimental_force: true }) for token "${conflictEvent.eventData.token}" was answered with a hook_conflict: the configured World does not support force-claiming hook tokens${conflictEvent.eventData.conflictingRunId ? ` (run "${conflictEvent.eventData.conflictingRunId}" holds it)` : ''}.`
-            )
-          : new HookConflictError(
-              conflictEvent.eventData.token,
-              conflictEvent.eventData.conflictingRunId
-            );
-
-        // Mark that we have a conflict so future awaits also reject
-        hasConflict = true;
-        conflictErrorRef = conflictError;
-        conflictRunRef = forced
-          ? null
-          : createConflictingRun(ctx, conflictEvent.eventData.conflictingRunId);
-
-        // Capture and drain pending promises synchronously so the null event
-        // handler won't see them and trigger a spurious WorkflowSuspension.
-        // The actual settlements use the registration delivery barrier.
-        // Payload awaiters reject with HookConflictError, while
-        // `getConflict` awaiters resolve with the conflicting run so the
-        // workflow can branch on the conflict without throwing. When no
-        // real `Run` can be constructed (see `createConflictingRun`),
-        // `getConflict` awaiters reject with the HookConflictError instead
-        // of resolving with a value that doesn't honor the `Run` contract.
-        const pendingPayload = pending;
-        pending = undefined;
-        const pendingGetConflictPromises = getConflictPromises.slice();
-        getConflictPromises.length = 0;
-
-        deliverRegistration(+event.createdAt, () => {
-          pendingPayload?.reject(conflictError);
-          for (const resolver of pendingGetConflictPromises) {
-            if (conflictRunRef) {
-              resolver.resolve(conflictRunRef);
-            } else {
-              resolver.reject(conflictError);
-            }
-          }
-        });
-
-        return EventConsumerResult.Consumed;
-      }
-
-      if (event.eventType === 'hook_received') {
-        // Drop duplicate deliveries of the same resume attempt (same
-        // `resumeId`; see `seenResumeIds` above). Events without a
-        // `resumeId` (older SDKs, legacy spec versions) are never deduped.
-        //
-        // Dedup off the top-level `resumeId` the backend hoists onto the event
-        // as a first-class column. An earlier unreleased build additionally
-        // wrote it nested under `eventData`, but that form never shipped and is
-        // stripped by `EventSchema` parsing (the `hook_received` eventData
-        // schema does not declare it), so there is no persisted nested form to
-        // fall back to.
-        const resumeId = event.resumeId;
-        if (typeof resumeId === 'string') {
-          if (seenResumeIds.has(resumeId)) {
-            return EventConsumerResult.Consumed;
-          }
-          seenResumeIds.add(resumeId);
-        }
-
-        // Register a 'hook' delivery barrier at this event's log index so a
-        // later-in-log `wait_completed` or step result is delivered only after
-        // this hook, and so this hook is delivered only after every
-        // earlier-in-log `wait_completed` and step result, keeping any
-        // `Promise.race` (or concurrent-branch ULID allocation) deterministic
-        // and aligned with the committed event log, regardless of
-        // microtask-hop count, hydration time, or race-argument order.
-        // See `ctx.pendingDeliveryBarriers`.
-        //
-        // The barrier is registered ARMED only when a consumer is already
-        // awaiting, so this payload is committed to reaching the workflow. A
-        // buffered payload is registered unarmed and armed by `claim()`: until
-        // a consumer takes it, a later step result must not be ordered behind
-        // it (see `awaitEarlierDeliveries`).
-        const eventIndex = ctx.eventsConsumer.eventIndex;
-        const hasWaitingConsumer = pending !== undefined;
-        const barrier = registerDeliveryBarrier(ctx, eventIndex, 'hook', {
-          armed: hasWaitingConsumer,
-          deliveredAt: +event.createdAt,
-        });
-
-        if (hasWaitingConsumer) {
-          // A consumer is already awaiting, so this payload's delivery is
-          // pinned to this log position: capture the deferral HERE, while
-          // consuming the event, not at the end of the hydration slot below:
-          // same reasoning as step.ts. An earlier step or hook whose slot runs
-          // first on this serial queue has usually delivered, and so
-          // deregistered its barrier, before this slot ends. Read then, it
-          // would be invisible and this payload would skip both the gate AND
-          // `awaitEarlierDeliveries`' macrotask yield, letting it overtake the
-          // branch that earlier delivery just woke. Every event in one drain
-          // window is consumed before any slot runs, so capturing at
-          // consumption time sees all of them.
-          //
-          // The BUFFERED branch below deliberately does NOT do this; see the
-          // comment on `claim()`.
-          const earlierDelivered = awaitEarlierDeliveries(
-            ctx,
-            eventIndex,
-            'hook'
-          );
-          const next = pending;
-          pending = undefined;
-          if (next) {
-            inFlight = next;
-            // Hydrate through a promiseQueue slot (so async deserialization
-            // stays in event-log order), then defer behind earlier waits and
-            // steps before resolving. The deferral runs OFF the serial queue
-            // (it may wait on an earlier wait or step delivery and blocking a
-            // queue slot on that would deadlock the queue).
-            ctx.pendingDeliveries++;
-            let hydrateOutcome:
-              | { ok: true; value: T }
-              | { ok: false; error: unknown };
-            ctx.promiseQueue = ctx.promiseQueue.then(async () => {
-              try {
-                const prepared =
-                  await ctx.replayPayloadCache.prepareEventPayload(
-                    replayPayloadEventKey(event),
-                    'payload',
-                    event.eventData.payload
-                  );
-                const payload = await hydrateStepReturnValue(
-                  event.eventData.payload,
-                  ctx.runId,
-                  ctx.encryptionKey,
-                  ctx.globalThis,
-                  {},
-                  prepared
-                );
-                // Later state changes may refer to this payload's strings.
-                registerStateSource(
-                  ctx.globalThis,
-                  stateSourceId(event),
-                  payload
-                );
-                hydrateOutcome = { ok: true, value: payload as T };
-              } catch (error) {
-                hydrateOutcome = { ok: false, error };
-              } finally {
-                ctx.pendingDeliveries--;
-              }
-              void earlierDelivered.then(() => {
-                barrier.markDelivered();
-                deliveredCount++;
-                if (inFlight === next) {
-                  inFlight = undefined;
-                }
-                if (hydrateOutcome.ok) {
-                  next.resolve(hydrateOutcome.value);
-                } else {
-                  next.reject(hydrateOutcome.error);
-                }
-              });
-            });
-          }
-        } else {
-          bufferPayload({ event, eventIndex }, barrier);
-        }
-
-        return EventConsumerResult.Consumed;
-      }
-
-      if (event.eventType === 'hook_disposed') {
-        // Terminal state - remove from queue (like step_completed/wait_completed)
-        ctx.invocationsQueue.delete(correlationId);
-        ctx.hookPayloadAwaiters?.delete(correlationId);
-        // Mark that the event log confirms disposal happened
-        hasDisposedEvent = true;
-
-        const claimedBy = event.eventData?.forceClaimedBy;
-        if (claimedBy) {
-          // Not this run's disposal: another run took the token
-          // (`experimental_force`). Deliveries that landed before this row are
-          // already buffered or delivered and stay valid — the takeover is
-          // ordered after them — so only the awaiters that would otherwise
-          // wait for a payload that now goes elsewhere are rejected, here and
-          // for every later `await`. `hook_created` may be missing from the
-          // log when the takeover beat a cross-region creation's journal, so
-          // `getConflict` awaiters are settled too: the hook was registered,
-          // it just no longer holds the token.
-          const error = new HookForceClaimedError(
-            token,
-            claimedBy.runId,
-            claimedBy.hookId
-          );
-          forceClaimedErrorRef = error;
-          const pendingPayload = pending;
-          pending = undefined;
-          const pendingGetConflictPromises = getConflictPromises.slice();
-          getConflictPromises.length = 0;
-          // The rejection decides branches (a race against a step, a
-          // try/catch around the await), so order it by log position like a
-          // payload delivery: behind every earlier step/wait/hook delivery.
-          // Without this, an earlier step_completed whose resolve is deferred
-          // off the queue can be overtaken on a cold replay, and the replay
-          // takes a different branch than the run that wrote the log.
-          //
-          // `deliveredAt: null`: a takeover has never moved the workflow
-          // clock, and recorded histories may branch on `Date.now()`.
-          const eventIndex = ctx.eventsConsumer.eventIndex;
-          const barrier = registerDeliveryBarrier(ctx, eventIndex, 'hook', {
-            armed:
-              pendingPayload !== undefined ||
-              pendingGetConflictPromises.length > 0,
-            deliveredAt: null,
-          });
-          forceClaimBarrier = barrier;
-          const earlierDelivered = awaitEarlierDeliveries(
-            ctx,
-            eventIndex,
-            'hook'
-          );
-          // Never await the gate inside promiseQueue: earlier deliveries need
-          // that queue to drain in order to finish (see deliverRegistration).
-          forceClaimDelivered = ctx.promiseQueue
-            .then(() => earlierDelivered)
-            .then(() => {
-              barrier.markDelivered();
-              pendingPayload?.reject(error);
-              for (const resolver of pendingGetConflictPromises) {
-                resolver.resolve(null);
-              }
-            });
-          webhookLogger.debug('Hook force-claimed by another run', {
-            correlationId,
-            token,
-            claimedByRunId: claimedBy.runId,
-          });
-        }
-        // We're done processing any more events for this hook
-        return EventConsumerResult.Finished;
-      }
-
-      // This replay installed a different consumer than the stored event needs.
-      ctx.promiseQueue = ctx.promiseQueue.then(() => {
-        ctx.onWorkflowError(
-          new ReplayDivergenceError(
-            `Replay divergence: Unexpected event type for hook ${correlationId} (token: ${token}) "${event.eventType}"`,
-            { eventId: event.eventId }
-          )
-        );
-      });
-      return EventConsumerResult.Finished;
       });
     }
 
@@ -1038,7 +1040,10 @@ export function createCreateHook(
 
       // Support `for await (const payload of hook) { … }` syntax and tracked
       // `const it = hook[Symbol.asyncIterator](); await it.next()` patterns.
+      // Queue concurrent `.next()` calls sequentially, matching JS `async function*`
+      // iterator semantics so overlapping `.next()` calls receive payloads in order.
       [Symbol.asyncIterator]() {
+        let nextQueue: Promise<unknown> = Promise.resolve();
         const iter: AsyncIterableIterator<T> = {
           next(): Promise<IteratorResult<T>> {
             if (isDisposed) {
@@ -1064,22 +1069,36 @@ export function createCreateHook(
               value: undefined,
             };
             decorateTrackedPromise(raw.promise, iterMeta);
-            Promise.prototype.then.call(
-              createHookPromise(),
-              (value: T) => {
-                const res: IteratorResult<T> = { value, done: false };
+            const runNext = () => {
+              if (isDisposed) {
+                const doneRes: IteratorResult<T> = {
+                  value: undefined as unknown as T,
+                  done: true,
+                };
                 iterMeta.settled = true;
                 iterMeta.ok = true;
-                iterMeta.value = res;
-                raw.resolve(res);
-              },
-              (err: unknown) => {
-                iterMeta.settled = true;
-                iterMeta.ok = false;
-                iterMeta.value = err;
-                raw.reject(err);
+                iterMeta.value = doneRes;
+                raw.resolve(doneRes);
+                return Promise.resolve();
               }
-            );
+              return Promise.prototype.then.call(
+                createHookPromise(),
+                (value: T) => {
+                  const res: IteratorResult<T> = { value, done: false };
+                  iterMeta.settled = true;
+                  iterMeta.ok = true;
+                  iterMeta.value = res;
+                  raw.resolve(res);
+                },
+                (err: unknown) => {
+                  iterMeta.settled = true;
+                  iterMeta.ok = false;
+                  iterMeta.value = err;
+                  raw.reject(err);
+                }
+              );
+            };
+            nextQueue = nextQueue.then(runNext, runNext);
             return raw.promise;
           },
           return(): Promise<IteratorResult<T>> {

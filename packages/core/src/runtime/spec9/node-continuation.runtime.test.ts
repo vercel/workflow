@@ -1,20 +1,20 @@
 import { readFile } from 'node:fs/promises';
 import { runInContext } from 'node:vm';
 import {
-  SPEC_VERSION_RATE_LIMITS,
   type SnapshotMetadata,
+  SPEC_VERSION_RATE_LIMITS,
   type World,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
 import { afterEach, expect, it, vi } from 'vitest';
 import { registerStepFunction } from '../../private.js';
 import { ReplayPayloadCache } from '../../replay-payload-cache.js';
+import * as compression from '../../serialization/compression.js';
+import { deriveRunPayloadKeys } from '../../serialization/encryption.js';
 import {
   dehydrateStepReturnValue,
   hydrateWorkflowReturnValue,
 } from '../../serialization.js';
-import * as compression from '../../serialization/compression.js';
-import { deriveRunPayloadKeys } from '../../serialization/encryption.js';
 import {
   creationsOf,
   eventsOf,
@@ -1128,7 +1128,8 @@ it.skipIf(!storytimeBundle)(
     const modules: Record<string, Record<string, string>> = {};
     for (const [binding, id] of Object.entries(ids)) {
       const [module, name] = binding.split('#');
-      (modules[module] ??= {})[name] = id as string;
+      if (!modules[module]) modules[module] = {};
+      modules[module][name] = id as string;
       registerStepFunction(id as string, async (...args: unknown[]) => {
         calls.push([name, args]);
         if (name === 'postSlackMessage')
@@ -1841,7 +1842,9 @@ it('round-trips rich workflow types, symbols, classes, and closures into the VM 
 });
 
 it('round-trips VM Request, Response, ReadableStream, WritableStream, WorkflowFunction, and aborted AbortSignal', async () => {
-  const { WorkflowAbortSignal } = await import('../../workflow/abort-controller.js');
+  const { WorkflowAbortSignal } = await import(
+    '../../workflow/abort-controller.js'
+  );
   const { context, globalThis: realm } = createContext({
     seed: 'web-objects-checkpoint',
     fixedTimestamp: 0,
@@ -1917,7 +1920,9 @@ it('round-trips VM Request, Response, ReadableStream, WritableStream, WorkflowFu
   expect(locals.req.method).toBe('POST');
   expect(locals.req.headers.get('x-hook')).toBe('yes');
   expect(locals.req.body).toBe(locals.readable);
-  expect(locals.req[Symbol.for('WEBHOOK_RESPONSE_WRITABLE')]).toBe(locals.writable);
+  expect(locals.req[Symbol.for('WEBHOOK_RESPONSE_WRITABLE')]).toBe(
+    locals.writable
+  );
   expect(() => locals.req.respondWith()).toThrow(/respondWith/);
 
   expect(locals.res).toBeInstanceOf(realm.Response);
@@ -1940,10 +1945,10 @@ it('round-trips VM Request, Response, ReadableStream, WritableStream, WorkflowFu
 
 it('checkpoints and restores live AbortController with compiled listener across cold wakes', async () => {
   const { compileNodeContinuation, loadModule } = await import(
-    '../../../../builders/dist/node-continuation-compiler.js'
+    '../../../../builders/src/node-continuation-compiler.js'
   );
   const wasmUrl = new URL(
-    '../../../../builders/dist/continuation-compiler.wasm',
+    '../../../../builders/continuation-compiler/workflow_continuation_compiler.wasm',
     import.meta.url
   );
   const compilerMod = await loadModule(wasmUrl);
@@ -2007,10 +2012,10 @@ it('checkpoints and restores live AbortController with compiled listener across 
 
 it('checkpoints and restores live pending Promises in a Map across dynamic Promise.race', async () => {
   const { compileNodeContinuation, loadModule } = await import(
-    '../../../../builders/dist/node-continuation-compiler.js'
+    '../../../../builders/src/node-continuation-compiler.js'
   );
   const wasmUrl = new URL(
-    '../../../../builders/dist/continuation-compiler.wasm',
+    '../../../../builders/continuation-compiler/workflow_continuation_compiler.wasm',
     import.meta.url
   );
   const compilerMod = await loadModule(wasmUrl);
@@ -2092,9 +2097,9 @@ it('checkpoints and restores live pending Promises in a Map across dynamic Promi
 
 it('checkpoints and restores mid-loop inside an external library async class method and async generator', async () => {
   const { compileNodeContinuation, compileNodeContinuationModule, loadModule } =
-    await import('../../../../builders/dist/node-continuation-compiler.js');
+    await import('../../../../builders/src/node-continuation-compiler.js');
   const wasmUrl = new URL(
-    '../../../../builders/dist/continuation-compiler.wasm',
+    '../../../../builders/continuation-compiler/workflow_continuation_compiler.wasm',
     import.meta.url
   );
   const compilerMod = await loadModule(wasmUrl);
@@ -2196,10 +2201,10 @@ it('checkpoints and restores mid-loop inside an external library async class met
 
 it('checkpoints and restores derived .then() Promises in a Map across dynamic Promise.race', async () => {
   const { compileNodeContinuation, loadModule } = await import(
-    '../../../../builders/dist/node-continuation-compiler.js'
+    '../../../../builders/src/node-continuation-compiler.js'
   );
   const wasmUrl = new URL(
-    '../../../../builders/dist/continuation-compiler.wasm',
+    '../../../../builders/continuation-compiler/workflow_continuation_compiler.wasm',
     import.meta.url
   );
   const compilerMod = await loadModule(wasmUrl);
@@ -2270,10 +2275,10 @@ it('checkpoints and restores derived .then() Promises in a Map across dynamic Pr
 
 it('checkpoints and restores live raw Hook objects (hook.token, hook.dispose) and post-dispose steps across cold wakes', async () => {
   const { compileNodeContinuation, loadModule } = await import(
-    '../../../../builders/dist/node-continuation-compiler.js'
+    '../../../../builders/src/node-continuation-compiler.js'
   );
   const wasmUrl = new URL(
-    '../../../../builders/dist/continuation-compiler.wasm',
+    '../../../../builders/continuation-compiler/workflow_continuation_compiler.wasm',
     import.meta.url
   );
   const compilerMod = await loadModule(wasmUrl);
@@ -2337,9 +2342,9 @@ it('checkpoints and restores live raw Hook objects (hook.token, hook.dispose) an
 
 it('checkpoints and restores general for-await loops over resumable async generators', async () => {
   const { compileNodeContinuation, compileNodeContinuationModule, loadModule } =
-    await import('../../../../builders/dist/node-continuation-compiler.js');
+    await import('../../../../builders/src/node-continuation-compiler.js');
   const wasmUrl = new URL(
-    '../../../../builders/dist/continuation-compiler.wasm',
+    '../../../../builders/continuation-compiler/workflow_continuation_compiler.wasm',
     import.meta.url
   );
   const compilerMod = await loadModule(wasmUrl);
@@ -2423,10 +2428,10 @@ it('checkpoints and restores general for-await loops over resumable async genera
 
 it('reports compiled and skipped functions from compileNodeContinuationModule', async () => {
   const { compileNodeContinuationModule, loadModule } = await import(
-    '../../../../builders/dist/node-continuation-compiler.js'
+    '../../../../builders/src/node-continuation-compiler.js'
   );
   const wasmUrl = new URL(
-    '../../../../builders/dist/continuation-compiler.wasm',
+    '../../../../builders/continuation-compiler/workflow_continuation_compiler.wasm',
     import.meta.url
   );
   const compilerMod = await loadModule(wasmUrl);
@@ -2453,10 +2458,10 @@ it('reports compiled and skipped functions from compileNodeContinuationModule', 
 
 it('restores compiled Saga closures, local classes, and async map across cold wakes', async () => {
   const { compileNodeContinuation, loadModule } = await import(
-    '../../../../builders/dist/node-continuation-compiler.js'
+    '../../../../builders/src/node-continuation-compiler.js'
   );
   const wasmUrl = new URL(
-    '../../../../builders/dist/continuation-compiler.wasm',
+    '../../../../builders/continuation-compiler/workflow_continuation_compiler.wasm',
     import.meta.url
   );
   const compilerMod = await loadModule(wasmUrl);
@@ -2588,7 +2593,10 @@ it('restores compiled Saga closures, local classes, and async map across cold wa
   const decode1 = vi.spyOn(continuationRuntime, 'decodeContinuationFrame');
   const run1 = await setupOrchestratorRun(bundle, ['acct_1', 4, true]);
   const store1 = storage();
-  setWorld({ ...run1.world.asWorld(), experimental_snapshots: store1.snapshots });
+  setWorld({
+    ...run1.world.asWorld(),
+    experimental_snapshots: store1.snapshots,
+  });
   await run1.world.deliver(run1.start);
   await run1.world.runUntilIdle(200);
   expect(await runResult(run1.world)).toEqual({
@@ -2609,7 +2617,10 @@ it('restores compiled Saga closures, local classes, and async map across cold wa
   const decode2 = vi.spyOn(continuationRuntime, 'decodeContinuationFrame');
   const run2 = await setupOrchestratorRun(bundle, ['acct_2', 2, false]);
   const store2 = storage();
-  setWorld({ ...run2.world.asWorld(), experimental_snapshots: store2.snapshots });
+  setWorld({
+    ...run2.world.asWorld(),
+    experimental_snapshots: store2.snapshots,
+  });
   await run2.world.deliver(run2.start);
   await run2.world.runUntilIdle(200);
   expect(await runResult(run2.world)).toEqual({
@@ -2620,4 +2631,98 @@ it('restores compiled Saga closures, local classes, and async map across cold wa
   });
   expect(store2.sizes.length).toBeGreaterThan(0);
   expect(decode2).toHaveBeenCalled();
+});
+
+it('preserves TypedArray backing-buffer identity, overlap, and byte offsets across checkpoint restore', () => {
+  const { context, globalThis: realm } = createContext({
+    seed: 'typed-view-overlap',
+    fixedTimestamp: 1_700_000_000_000,
+  });
+  const locals = runInContext(
+    `(() => {
+      const buf = new ArrayBuffer(12);
+      const full = new Uint8Array(buf);
+      for (let i = 0; i < 12; i++) full[i] = i + 1;
+      const head = new Uint8Array(buf, 2, 4);
+      const overlap = new Uint8Array(buf, 4, 4);
+      const dv = new DataView(buf, 4, 4);
+      return { buf, head, overlap, dv };
+    })()`,
+    context
+  ) as {
+    buf: ArrayBuffer;
+    head: Uint8Array;
+    overlap: Uint8Array;
+    dv: DataView;
+  };
+
+  const encoded = encodeContinuationFrame(
+    { pc: 1, locals: { ...locals } },
+    realm
+  );
+  expect(encoded).toBeDefined();
+
+  const fresh = createContext({
+    seed: 'typed-view-overlap-restore',
+    fixedTimestamp: 1_700_000_000_000,
+  });
+  const decoded = decodeContinuationFrame(encoded!, fresh.globalThis)
+    .locals as {
+    buf: ArrayBuffer;
+    head: Uint8Array;
+    overlap: Uint8Array;
+    dv: DataView;
+  };
+
+  expect(decoded.head.buffer).toBe(decoded.buf);
+  expect(decoded.overlap.buffer).toBe(decoded.buf);
+  expect(decoded.dv.buffer).toBe(decoded.buf);
+  expect(decoded.head.byteOffset).toBe(2);
+  expect(decoded.overlap.byteOffset).toBe(4);
+  expect(decoded.dv.byteOffset).toBe(4);
+  expect([...decoded.head]).toEqual([3, 4, 5, 6]);
+  expect([...decoded.overlap]).toEqual([5, 6, 7, 8]);
+  // Writing through head mutates the shared backing buffer observed by overlap & dv
+  decoded.head[2] = 99;
+  expect(decoded.overlap[0]).toBe(99);
+  expect(decoded.dv.getUint8(0)).toBe(99);
+});
+
+it('does not re-run an already-completed .finally() callback when restoring a checkpoint', async () => {
+  const { decorateTrackedPromise } = await import('../../step.js');
+  const { globalThis: realm } = createContext({
+    seed: 'finally-settled',
+    fixedTimestamp: 1_700_000_000_000,
+  });
+
+  let finallyRuns = 0;
+  const onFinally = () => {
+    finallyRuns += 1;
+  };
+  const base = decorateTrackedPromise(Promise.resolve('ok'), {
+    kind: 'step',
+    correlationId: 'step_finally_done',
+    stepName: 'probe',
+    settled: true,
+    ok: true,
+    value: 'ok',
+  });
+  const derived = base.finally(onFinally);
+  expect(await derived).toBe('ok');
+  expect(finallyRuns).toBe(1);
+
+  const encoded = encodeContinuationFrame(
+    { pc: 1, locals: { derived } },
+    realm
+  );
+  expect(encoded).toBeDefined();
+
+  const fresh = createContext({
+    seed: 'finally-settled-restore',
+    fixedTimestamp: 1_700_000_000_000,
+  });
+  const restored = decodeContinuationFrame(encoded!, fresh.globalThis)
+    .locals as { derived: Promise<unknown> };
+  expect(await restored.derived).toBe('ok');
+  expect(finallyRuns).toBe(1);
 });

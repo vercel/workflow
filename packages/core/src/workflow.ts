@@ -54,9 +54,9 @@ import {
   NodeContinuationRejected,
   RATE_LIMIT_EFFECT,
   runContinuationProgram,
-  serializeAttachedHooks,
   SET_ATTRIBUTES_EFFECT,
   SLEEP_EFFECT,
+  serializeAttachedHooks,
   validateDeltaSuffix,
   validFrame,
   WEBHOOK_EFFECT,
@@ -1061,7 +1061,9 @@ async function createWorkflowSessionInner(
   // Preserve serializability when `.bind()` is called on a lifted closure
   // inside the workflow VM (e.g. AI SDK telemetry callback binding).
   const vmFnBind = vmGlobalThis.Function.prototype.bind;
-  const CLOSURE_SYM = Symbol.for('workflow.experimental.nodeContinuationClosure');
+  const CLOSURE_SYM = Symbol.for(
+    'workflow.experimental.nodeContinuationClosure'
+  );
   vmGlobalThis.Function.prototype.bind = function continuationBind(
     this: Function,
     thisArg: unknown,
@@ -1070,8 +1072,8 @@ async function createWorkflowSessionInner(
     const bound = vmFnBind.apply(this, [thisArg, ...boundArgs]);
     if (
       typeof this === 'function' &&
-      (Object.prototype.hasOwnProperty.call(this, CLOSURE_SYM) ||
-        Object.prototype.hasOwnProperty.call(this, NODE_CONTINUATION_BOUND))
+      (Object.hasOwn(this, CLOSURE_SYM) ||
+        Object.hasOwn(this, NODE_CONTINUATION_BOUND))
     ) {
       Object.defineProperty(bound, NODE_CONTINUATION_BOUND, {
         value: { target: this, thisArg, args: boundArgs },
@@ -1949,11 +1951,14 @@ async function createWorkflowSessionInner(
           checkpoint.encoded ??
           encodeContinuationFrame(frame, vmGlobalThis, undefined, continuation);
         if (!encoded && debugCapture) {
-          console.error('[node-cont:capture-skip] encodeContinuationFrame=undefined', {
-            step: frame.step,
-            helper: frame.activation?.helper,
-            pc: frame.pc,
-          });
+          console.error(
+            '[node-cont:capture-skip] encodeContinuationFrame=undefined',
+            {
+              step: frame.step,
+              helper: frame.activation?.helper,
+              pc: frame.pc,
+            }
+          );
         }
         if (encoded)
           return {

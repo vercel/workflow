@@ -4,7 +4,10 @@ import type { NextConfig } from 'next';
 import { withWorkflow } from 'workflow/next';
 
 const repoRoot = path.resolve(process.cwd(), '../..');
-const parentQuickjsWasi = path.resolve(repoRoot, '../quickjs-wasi/package.json');
+const parentQuickjsWasi = path.resolve(
+  repoRoot,
+  '../quickjs-wasi/package.json'
+);
 const turbopackRoot = fs.existsSync(parentQuickjsWasi)
   ? path.resolve(repoRoot, '..')
   : repoRoot;

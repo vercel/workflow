@@ -9,12 +9,12 @@ import {
   scheduleWorkflowSuspension,
   type WorkflowOrchestratorContext,
 } from '../private.js';
-import { lockLeaseLost } from './lock-lease.js';
 import {
   decorateTrackedPromise,
   type StepOpTracker,
   type TrackedPromiseMeta,
 } from '../step.js';
+import { lockLeaseLost } from './lock-lease.js';
 
 function subscribeSleepEvents(
   ctx: WorkflowOrchestratorContext,
@@ -135,9 +135,7 @@ export function createSleep(
   ctx: WorkflowOrchestratorContext,
   tracker?: StepOpTracker
 ) {
-  return function sleepImpl(
-    param: StringValue | Date | number
-  ): Promise<void> {
+  return function sleepImpl(param: StringValue | Date | number): Promise<void> {
     // A sleep is protected work: refused once the lease of a lock slot the
     // run still holds has passed (see `lock-lease.ts`).
     const lost = lockLeaseLost(ctx);

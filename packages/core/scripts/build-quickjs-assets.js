@@ -35,7 +35,10 @@ const extensions = [
 ];
 const files = ['quickjs.wasm', ...extensions.map(({ name }) => `${name}.so`)];
 const fileBytes = Object.fromEntries(
-  files.map((file) => [file, readFileSync(require.resolve(`quickjs-wasi/${file}`))])
+  files.map((file) => [
+    file,
+    readFileSync(require.resolve(`quickjs-wasi/${file}`)),
+  ])
 );
 const digests = Object.fromEntries(
   files.map((file) => [
@@ -104,6 +107,9 @@ export function loadCompactAssets(): CompactAssets {
 }
 `;
 writeFileSync(
-  new URL('../src/runtime/quickjs-compact-assets.generated.ts', import.meta.url),
+  new URL(
+    '../src/runtime/quickjs-compact-assets.generated.ts',
+    import.meta.url
+  ),
   compactOutput
 );

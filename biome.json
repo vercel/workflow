@@ -25,6 +25,7 @@
       "!**/.next",
       "!**/.env",
       "!target",
+      "!vendor",
       "!**/tests/fixture",
       "!**/tests/errors",
       "!**/.workflow-data",

@@ -2,6 +2,7 @@ packages:
   - workbench/*
   - "!workbench/nitro"
   - packages/*
+  - vendor/quickjs-wasi
   - docs
   - tarballs
 
@@ -18,7 +19,7 @@ catalog:
   enhanced-resolve: 5.26.2
   esbuild: ^0.28.2
   nitro: 3.0.261211-rc
-  quickjs-wasi: 3.8.0-compact.1
+  quickjs-wasi: workspace:*
   semver: 7.8.6
   typescript: ^6.0.3
   ulid: ~3.0.2
@@ -34,8 +35,8 @@ catalogs:
     ai: 7.0.163
 
 overrides:
-  # Local tarball of unified quickjs-wasi@3.8.0-compact.1 (until published to npm).
-  quickjs-wasi: file:./vendor/quickjs-wasi.tgz
+  # Local workspace copy of unified quickjs-wasi@3.8.0-compact.1 (until published to npm).
+  quickjs-wasi: workspace:*
   # `@vercel/queue` accepts any `@vercel/oidc` in the 3.x line, and 3.3+ pulls in
   # `@vercel/cli-config`, whose `xdg-app-paths` dependency instantiates itself at
   # module scope and throws `The "path" argument must be of type string` once a
