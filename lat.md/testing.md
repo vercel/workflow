@@ -222,6 +222,12 @@ A marked event of another delivery that is ordered before an event the VM alread
 
 [[packages/core/src/runtime/spec9/retained-vm.runtime.test.ts]] checks that both engines reject a second payload await with the original conflict error, even after an intervening step. The rejected hook cannot receive a payload to wake a fresh awaiter.
 
+## Simulator CI gate
+
+[[.github/workflows/tests.yml]] requires [[.github/workflows/world-sim.yml]] on every runtime change. The docs and UI fast path skips it. The server-test label does not bypass this gate.
+
+[[workbench/sim-world/run.ts]] runs the [[workbench/sim-world/scenarios/index.ts#scenarios|scenario book]] in a separate process per engine and checks the recorded VM. CI attempts both even if one fails, publishes both reports, and propagates failure to `E2E Required Check`. Only the PR comment is best effort.
+
 ## Engine benchmarks
 
 [[packages/core/src/runtime/spec9/quickjs-parking-pressure.runtime.test.ts]] exercises bounded VM churn in waves of eight suspensions, races three readers per VM, and checks eviction disposal and resumed results. Set `QUICKJS_PRESSURE_WAVES=32` for 256 runs and process RSS samples.
