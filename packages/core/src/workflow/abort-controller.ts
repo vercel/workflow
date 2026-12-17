@@ -21,7 +21,13 @@ export interface WorkflowAbortSignal {
   reason: unknown;
   readonly [ABORT_STREAM_NAME]: string;
   readonly [ABORT_HOOK_TOKEN]: string;
+  [ABORT_CORRELATION_ID]?: string;
   onabort: ((this: WorkflowAbortSignal) => void) | null;
+  _getListeners(): ReadonlyArray<() => void>;
+  _restoreListeners(
+    listeners: Array<() => void>,
+    onabort: ((this: WorkflowAbortSignal) => void) | null
+  ): void;
   _setAborted(reason?: unknown): void;
   addEventListener(type: string, listener: () => void): void;
   removeEventListener(type: string, listener: () => void): void;
@@ -224,12 +230,11 @@ function subscribeAbortHook(
         try {
           if (rawPayload !== undefined) {
             try {
-              const prepared =
-                await ctx.replayPayloadCache.prepareEventPayload(
-                  replayPayloadEventKey(event),
-                  'payload',
-                  rawPayload
-                );
+              const prepared = await ctx.replayPayloadCache.prepareEventPayload(
+                replayPayloadEventKey(event),
+                'payload',
+                rawPayload
+              );
               const hydrated = (await hydrateStepReturnValue(
                 rawPayload,
                 ctx.runId,

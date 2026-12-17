@@ -575,17 +575,6 @@ async function runQuickJSDelivery(
      */
     preloadedCursor?: string | null;
     /**
-     * Snapshot already loaded by `delivery.ts` so the QuickJS entrypoint does
-     * not fetch it a second time.
-     */
-    preloadedSnapshot?: { data: Uint8Array; metadata: SnapshotMetadata } | null;
-    /**
-     * Delta events already fetched after `preloadedSnapshot.metadata.eventsCursor`
-     * by `delivery.ts` (avoiding both a full load and a duplicate delta read).
-     */
-    preloadedDeltaEvents?: Event[];
-    preloadedDeltaCursor?: string | null;
-    /**
      * Run input carried through the queue message on first delivery. Used
      * as a last-resort fallback for `run_created.eventData.input` when
      * the event log is incomplete.

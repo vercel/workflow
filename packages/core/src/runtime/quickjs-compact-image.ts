@@ -11,8 +11,19 @@
 import { QuickJS, type Snapshot } from 'quickjs-wasi';
 import { compress, decompress } from '../serialization/compression.js';
 import { version as coreVersion } from '../version.js';
-import { decodeBase64 } from './quickjs-assets.generated.js';
 import type { CompactRealmHandles } from './quickjs-compact-checkpoint.js';
+
+function decodeBase64(b64: string): Uint8Array {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(b64, 'base64');
+  }
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
 
 /**
  * Bump when the host code that prepares an image changes in a way that neither

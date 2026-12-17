@@ -2468,48 +2468,6 @@ const compiledGuestFunctions = new WeakMap<
  * host runs a few of these on every delivery, so a compact realm keeps them
  * compiled. Elsewhere the source is evaluated per call.
  */
-function callGuest(
-  vm: QuickJS,
-  source: string,
-  ...args: (string | null | string[])[]
-): JSValueHandle {
-  const token = compiledGuestFunctions.get(vm)?.get(source);
-  if (token === undefined) {
-    return vm.evalCode(
-      `${source}(${args.map((arg) => JSON.stringify(arg)).join(', ')})`
-    );
-  }
-  using fn = vm.importHandle(token);
-  const handles = args.map((arg) => vm.hostToHandle(arg));
-  try {
-    return vm.callFunction(fn, vm.undefined, ...handles);
-  } finally {
-    // The VM owns its null handle.
-    for (const handle of handles) if (handle !== vm.null) handle.dispose();
-  }
-}
-
-const IS_SUSPENDED = `(function(){
-  return Object.keys(globalThis.__resolvers).length > 0 ||
-    globalThis.__pendingList().some(function(p){return!p.hasCreatedEvent;});
-})`;
-
-const OPEN_HOOKS = `(function(){
-        var list = globalThis.__pendingList();
-        var disposed = {};
-        list.forEach(function(p){
-          if (p.type === "hook_dispose") disposed[p.correlationId] = true;
-        });
-        return list.filter(function(p){ return p.type === "hook"; }).map(function(p){
-          return {
-            correlationId: p.correlationId,
-            token: String(p.token),
-            isSystem: p.isSystem === true,
-            disposed: disposed[p.correlationId] === true,
-            observed: !!globalThis.__resolvers[p.correlationId]
-          };
-        });
-      })`;
 
 function compactVMOptions(
   engine: CompactQuickJSEngine,
@@ -2638,6 +2596,8 @@ const HOST_BINDINGS = {
   __generateUlid: installGlobal('__generateUlid'),
   __validateAttributeWrite: installGlobal('__validateAttributeWrite'),
   __resolveRateLimitCall: installGlobal('__resolveRateLimitCall'),
+  __resolveLockCall: installGlobal('__resolveLockCall'),
+  __deliveryTime: installGlobal('__deliveryTime'),
   /** Compact only. The stock engine has its own `performance`. */
   __performanceTimeOrigin: (vm, fnHandle) => {
     using install = vm.global.getProp('__installPerformance');
@@ -3534,7 +3494,12 @@ async function prepareBaselineSnapshot(
     }
 
     const serdeRootPtr = exportSerdeRoot(vm, serdeRoot);
-    const bytes = vm.snapshotBytes();
+    const snapFn = (vm as unknown as { snapshotBytes?: () => Uint8Array })
+      .snapshotBytes;
+    const bytes =
+      typeof snapFn === 'function'
+        ? snapFn.call(vm)
+        : QuickJS.serializeSnapshot(vm.snapshot());
     runtimeLogger.debug('QuickJS baseline snapshot prepared', {
       workflowId,
       hydrateMs: Date.now() - hydrateStart,
@@ -4064,9 +4029,6 @@ export async function startQuickJSWorkflow(
           });
         }
       },
-      install: (vm, fnHandle) => {
-        vm.setProp(vm.global, '__resolveLockCall', fnHandle);
-      },
     },
   ];
   if (options.compactEngine) {
@@ -4087,7 +4049,6 @@ export async function startQuickJSWorkflow(
         advanceClock(vm.dump(at) as number);
         return vm.undefined;
       },
-      install: (vm, fn) => vm.setProp(vm.global, '__deliveryTime', fn),
     });
   }
   if (options.existingSnapshot) {
@@ -4755,7 +4716,9 @@ function makeLiveSession(
     },
     get linearMemoryBytes() {
       // Allocator counters can shrink; snapshots include all WASM pages.
-      return alive ? vm.getLinearMemorySize() : 0;
+      const getSize = (vm as unknown as { getLinearMemorySize?: () => number })
+        .getLinearMemorySize;
+      return alive && typeof getSize === 'function' ? getSize.call(vm) : 0;
     },
     result,
     ...(phases ? { phases } : {}),
@@ -4849,9 +4812,13 @@ function makeLiveSession(
         ...getSnapshotState(),
         serdeRootPtr: writeCompactCheckpoint ? 0 : pinSerdeRoot(),
       };
+      const snapFn = (vm as unknown as { snapshotBytes?: () => Uint8Array })
+        .snapshotBytes;
       const data = writeCompactCheckpoint
         ? writeCompactCheckpoint()
-        : vm.snapshotBytes();
+        : typeof snapFn === 'function'
+          ? snapFn.call(vm)
+          : QuickJS.serializeSnapshot(vm.snapshot());
       return { data, ...state };
     },
     memoryUsage(): QuickJSMemoryUsage {
@@ -6018,23 +5985,6 @@ function checkReplayClaim(
   }
   return result.toBoolean();
 }
-
-const BEGIN_TERMINAL_BATCH = `(function(cids, lastUlid){${TERMINAL_STATE_JS}
-        var record = globalThis.__unreflectedTerminals;
-        if (record) for (var k in record) if (reflected(k)) delete record[k];
-        var out = [];
-        for (var i = 0; i < cids.length; i++) {
-          if ((record && record[cids[i]]) || reflected(cids[i])) out.push(cids[i]);
-        }
-        return out;
-      })`;
-
-const END_TERMINAL_BATCH = `(function(cids, lastUlid){${TERMINAL_STATE_JS}
-      for (var i = 0; i < cids.length; i++) {
-        if (reflected(cids[i])) continue;
-        (globalThis.__unreflectedTerminals = globalThis.__unreflectedTerminals || {})[cids[i]] = true;
-      }
-    })`;
 
 /**
  * Starts a batch: finds each correlation id's first terminal event in it,

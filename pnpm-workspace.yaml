@@ -34,9 +34,8 @@ catalogs:
     ai: 7.0.163
 
 overrides:
-  # The QuickJS build this repository carries. It adds the compact engine, and is
-  # not on npm. Build it first (see the repository's README).
-  quickjs-wasi: link:../quickjs-wasi
+  # Local tarball of unified quickjs-wasi@3.8.0-compact.1 (until published to npm).
+  quickjs-wasi: file:./vendor/quickjs-wasi.tgz
   # `@vercel/queue` accepts any `@vercel/oidc` in the 3.x line, and 3.3+ pulls in
   # `@vercel/cli-config`, whose `xdg-app-paths` dependency instantiates itself at
   # module scope and throws `The "path" argument must be of type string` once a
