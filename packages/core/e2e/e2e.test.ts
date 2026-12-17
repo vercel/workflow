@@ -1502,6 +1502,7 @@ describe.concurrent('e2e', () => {
   // both steps inline in one invocation.
   test.skipIf(
     process.env.WORKFLOW_VM === 'quickjs' ||
+      process.env.WORKFLOW_VM === 'quickjs-compact' ||
       Number(process.env.WORKFLOW_MAX_INLINE_STEPS ?? 3) < 2
   )(
     'parallelBranchesAdvanceIndependentlyWorkflow',

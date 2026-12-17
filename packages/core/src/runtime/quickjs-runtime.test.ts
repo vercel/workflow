@@ -1,5 +1,6 @@
 import { assert, describe, expect, it } from 'vitest';
 import { deserialize, serialize } from '../serialization/workflow-vm.js';
+import { loadCompactTestEngine } from './quickjs-compact-test-engine.js';
 import {
   __clearBaselineSnapshotCacheForTests,
   __peekBaselineEntryForTests,
@@ -2467,5 +2468,229 @@ describe('baseline snapshot startup optimization', () => {
     const entry = await __peekBaselineEntryForTests(throwingCode);
     expect(entry?.state).toBe('ineligible');
     __clearBaselineSnapshotCacheForTests();
+  });
+});
+
+function stackLocations(value: unknown) {
+  const traces = value as Record<string, string | undefined>;
+  return Object.fromEntries(
+    Object.entries(traces).map(([key, stack]) => [
+      key,
+      stack?.replace(
+        /\(([^()]+):(\d+):(\d+)\)/g,
+        (_, file: string, line: string) =>
+          `(${file === BASELINE_BUNDLE_FILENAME ? 'workflow//test//workflow' : file}:${line})`
+      ),
+    ])
+  );
+}
+
+describe('stack traces after QuickJS WASI snapshot restore', () => {
+  const cases = [
+    [
+      'step',
+      'await globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//test//probe")()',
+    ],
+    ['wait', 'await globalThis[Symbol.for("WORKFLOW_SLEEP")]("1s")'],
+    [
+      'hook',
+      'await globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({ token: "probe" })',
+    ],
+    [
+      'hook registration',
+      'await globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({ token: "probe" }).getConflict()',
+    ],
+    [
+      'webhook',
+      'await globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({ token: "probe", isWebhook: true })',
+    ],
+    [
+      'hook iterator',
+      'for await (const value of globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({ token: "probe" })) { if (value) break; }',
+    ],
+    [
+      'scoped webhook',
+      '{ using hook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({ token: "probe", isWebhook: true }); await hook; }',
+    ],
+    [
+      'rate',
+      'await globalThis[Symbol.for("WORKFLOW_RATE_LIMIT")]({ key: "probe", limit: 1, period: "1s" })',
+    ],
+    [
+      'rate rejection',
+      'try { await globalThis[Symbol.for("WORKFLOW_RATE_LIMIT")]({ key: "probe", limit: 1, period: "1s" }) } catch (error) { rejection = error.stack }',
+    ],
+    [
+      'attribute',
+      'await globalThis[Symbol.for("WORKFLOW_SET_ATTRIBUTES")]([{ key: "probe", value: "ok" }])',
+    ],
+  ] as const;
+
+  it.each(
+    (['heap', 'compact'] as const).flatMap((snapshots) =>
+      cases.map(([kind, pause]) => [kind, snapshots, pause] as const)
+    )
+  )('%s matches full replay (%s)', async (kind, snapshots, pause) => {
+    const run = makeRun({ specVersion: 10 });
+    const input = runCreatedEvent(run);
+    const options = {
+      compactEngine:
+        snapshots === 'compact' ? await loadCompactTestEngine() : undefined,
+      workflowId: 'workflow//test//workflow',
+      workflowRun: run,
+      workflowCode: `
+        function capture() { return new Error('before'); }
+        async function inner() {
+          const before = capture();
+          let rejection;
+          ${pause};
+          try { throw new Error('after'); }
+          catch (error) { return { before: before.stack, after: error.stack, rejection }; }
+        }
+        async function workflow() { return await inner(); }
+        globalThis.__private_workflows.set("workflow//test//workflow", workflow);
+      `,
+    };
+    const parked = await startQuickJSWorkflow({ ...options, events: [input] });
+    const operation = parked.result.suspended?.pendingOperations[0];
+    assert(operation);
+    const { correlationId } = operation;
+    const createdAt = new Date('2025-01-01T00:00:02Z');
+    const base = { runId: run.runId, correlationId, createdAt };
+    const acquired = { key: 'probe', acquireAt: createdAt };
+    const stepCreated = {
+      ...base,
+      eventId: 'evnt_created',
+      eventType: 'step_created' as const,
+      eventData: { stepName: 'step//test//probe' },
+    };
+    const hookCreated = {
+      ...base,
+      eventId: 'evnt_created',
+      eventType: 'hook_created' as const,
+      eventData: {
+        token: 'probe',
+        isWebhook: kind === 'webhook' || kind === 'scoped webhook',
+      },
+    };
+    const delta = (() => {
+      switch (kind) {
+        case 'step':
+          return [
+            stepCreated,
+            {
+              ...base,
+              eventId: 'evnt_terminal',
+              eventType: 'step_completed' as const,
+              eventData: { result: serialize(1) },
+            },
+          ];
+        case 'wait':
+          return [
+            {
+              ...base,
+              eventId: 'evnt_created',
+              eventType: 'wait_created' as const,
+              eventData: { resumeAt: createdAt },
+            },
+            {
+              ...base,
+              eventId: 'evnt_terminal',
+              eventType: 'wait_completed' as const,
+            },
+          ];
+        case 'hook registration':
+          return [hookCreated];
+        case 'hook':
+        case 'hook iterator':
+        case 'scoped webhook':
+        case 'webhook':
+          return [
+            hookCreated,
+            {
+              ...base,
+              eventId: 'evnt_terminal',
+              eventType: 'hook_received' as const,
+              eventData: { payload: serialize('payload') },
+            },
+          ];
+        case 'rate':
+          return [
+            {
+              ...base,
+              eventId: 'evnt_created',
+              eventType: 'rate_created' as const,
+              eventData: acquired,
+            },
+            {
+              ...base,
+              eventId: 'evnt_terminal',
+              eventType: 'rate_acquired' as const,
+              eventData: acquired,
+            },
+          ];
+        case 'rate rejection':
+          return [
+            {
+              ...base,
+              eventId: 'evnt_terminal',
+              eventType: 'rate_failed' as const,
+              eventData: acquired,
+            },
+          ];
+        case 'attribute':
+          return [
+            {
+              ...base,
+              eventId: 'evnt_terminal',
+              eventType: 'attr_set' as const,
+              eventData: {
+                changes: [{ key: 'probe', value: 'ok' }],
+                writer: { type: 'workflow' as const },
+              },
+            },
+          ];
+      }
+    })();
+    const { data, ...metadata } = parked.snapshot();
+    parked.dispose();
+    const replay = await runQuickJSWorkflow({
+      ...options,
+      events: [input, ...delta],
+    });
+    const restored = await startQuickJSWorkflow({
+      ...options,
+      events: delta,
+      existingSnapshot: {
+        data,
+        metadata: { ...metadata, eventsCursor: input.eventId, createdAt },
+      },
+    });
+    try {
+      assert(replay.completed);
+      assert(restored.result.completed);
+      const expected = unwrapResult(replay.completed.result);
+      expect(expected).toMatchObject({
+        before: expect.stringContaining('capture'),
+        after: expect.stringContaining('inner'),
+      });
+      expect(unwrapResult(restored.result.completed.result)).toEqual(expected);
+      if (options.compactEngine) {
+        const stock = await runQuickJSWorkflow({
+          ...options,
+          compactEngine: undefined,
+          events: [input, ...delta],
+        });
+        assert(stock.completed);
+        // The engines point at different columns within the same expression.
+        // Compare every frame, retaining its function, source and line. Within
+        // one engine the earlier assertion still requires exact stack strings.
+        expect(
+          stackLocations(unwrapResult(restored.result.completed.result))
+        ).toEqual(stackLocations(unwrapResult(stock.completed.result)));
+      }
+    } finally {
+      restored.dispose();
+    }
   });
 });

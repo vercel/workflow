@@ -10,6 +10,7 @@ export interface CreateContextOptions {
   seed: string;
   // Fixed timestamp for deterministic Date operations
   fixedTimestamp: number;
+  trackRandomDraws?: boolean;
 }
 
 // WebCrypto digest algorithm names → node:crypto (OpenSSL) names.
@@ -52,7 +53,14 @@ function toDigestInput(
 export function createContext(options: CreateContextOptions) {
   let { fixedTimestamp } = options;
   const { seed } = options;
-  const rng = seedrandom(seed);
+  const random = seedrandom(seed);
+  let randomDraws = 0;
+  const rng = options.trackRandomDraws
+    ? () => {
+        randomDraws++;
+        return random();
+      }
+    : random;
   const context = vmCreateContext();
 
   const g: typeof globalThis = runInContext('globalThis', context);
@@ -205,6 +213,7 @@ export function createContext(options: CreateContextOptions) {
   return {
     context,
     globalThis: g,
+    randomDraws: () => randomDraws,
     updateTimestamp: (timestamp: number) => {
       fixedTimestamp = timestamp;
     },

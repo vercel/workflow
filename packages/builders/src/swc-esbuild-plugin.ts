@@ -17,6 +17,11 @@ import {
   mergeWorkflowManifest,
 } from './manifest-ids.js';
 import { resolveModuleSpecifier } from './module-specifier.js';
+import {
+  compileNodeContinuation,
+  compileNodeContinuationModule,
+  type NodeContinuationReport,
+} from './node-continuation-compiler.js';
 import { resolveWorkflowAliasRelativePath } from './workflow-alias.js';
 
 export interface WorkflowTransformResult {
@@ -77,6 +82,12 @@ export interface SwcPluginOptions {
    * `package.json` and silently drops bare imports of these modules.
    */
   sideEffectEntries?: string[];
+  /**
+   * Set for workflow-mode builds with `WORKFLOW_NODE_CONTINUATIONS=1`. Each
+   * workflow in a project file is compiled with the Node continuation compiler
+   * before SWC, and the outcome is recorded here, keyed by file and workflow.
+   */
+  nodeContinuations?: NodeContinuationReport;
 }
 
 const NODE_RESOLVE_OPTIONS = {
@@ -447,7 +458,7 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             relativeFilepath = normalizedPath.split('/').pop() || 'unknown.ts';
           }
 
-          const { code: transformedCode, workflowManifest } =
+          let { code: transformedCode, workflowManifest } =
             await applySwcTransform(
               relativeFilepath,
               normalizedSource,
@@ -456,6 +467,43 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
               projectRoot,
               moduleSpecifierRoot
             );
+
+          if (
+            options.mode === 'workflow' &&
+            options.nodeContinuations &&
+            shouldCompileNodeContinuations(
+              args.path,
+              projectRoot,
+              relativeFilepath,
+              workflowManifest,
+              normalizedSource
+            )
+          ) {
+            const companionSource = await attachNodeContinuations(
+              relativeFilepath,
+              normalizedSource,
+              workflowManifest,
+              options.nodeContinuations
+            );
+            if (companionSource !== normalizedSource) {
+              ({ code: transformedCode } = await applySwcTransform(
+                relativeFilepath,
+                companionSource,
+                options.mode,
+                args.path,
+                projectRoot,
+                moduleSpecifierRoot
+              ));
+            }
+          }
+
+          if (
+            options.mode === 'workflow' &&
+            options.nodeContinuations &&
+            normalizePath(args.path).endsWith('/zod/v4/classic/external.js')
+          ) {
+            transformedCode += `\nimport { fromJSONSchema as __wfZodFromJSONSchema } from "./from-json-schema.js";\nif (typeof __wfZodFromJSONSchema === "function") globalThis[Symbol.for("workflow.experimental.zodFromJSONSchema")] = __wfZodFromJSONSchema;\n`;
+          }
 
           if (!options.workflowManifest) {
             options.workflowManifest = {};
@@ -510,6 +558,117 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
       });
     },
   };
+}
+
+/**
+ * Run the Node continuation compiler on each workflow of one file, chaining
+ * the output so every supported workflow carries its companion. Steps of the
+ * same file are passed by SWC step ID. Steps imported from other files are not
+ * resolved: the compiler leaves calls to them as ordinary code, which the
+ * runtime runs as a native region.
+ */
+async function attachNodeContinuations(
+  filename: string,
+  source: string,
+  manifest: WorkflowManifest,
+  report: NodeContinuationReport
+): Promise<string> {
+  const workflows = Object.keys(manifest.workflows?.[filename] ?? {});
+  const stepIds = Object.fromEntries(
+    Object.entries(manifest.steps?.[filename] ?? {}).map(([name, step]) => [
+      name,
+      step.stepId,
+    ])
+  );
+  let current = source;
+  for (const workflow of workflows) {
+    const result = await compileNodeContinuation({
+      source: current,
+      filename,
+      workflow,
+      stepIds,
+    });
+    if (result.ok) {
+      current = result.code;
+      report.set(`${filename}#${workflow}`, { filename, workflow });
+    } else {
+      report.set(`${filename}#${workflow}`, {
+        filename,
+        workflow,
+        reason: result.reason,
+      });
+    }
+  }
+  // Also compile reusable async helpers, async class methods, async generators,
+  // and class registrations in workflow-aware helper/library modules (including
+  // external packages like `@ai-sdk/workflow` and published workflow libraries).
+  if (workflows.length === 0) {
+    const modResult = await compileNodeContinuationModule({
+      source: current,
+      filename,
+      stepIds,
+    });
+    if (modResult.ok) {
+      current = modResult.code;
+      if (
+        process.env.WORKFLOW_NODE_CONTINUATIONS_VERBOSE === '1' &&
+        modResult.skipped.length > 0
+      ) {
+        for (const item of modResult.skipped) {
+          console.warn(
+            `⚠ Node continuations (module): "${item.name}" in ${filename} skipped: ${item.reason}`
+          );
+        }
+      }
+    } else if (process.env.WORKFLOW_NODE_CONTINUATIONS_VERBOSE === '1') {
+      console.warn(
+        `⚠ Node continuations (module): ${filename} failed: ${modResult.reason}`
+      );
+    }
+  }
+  return current;
+}
+
+function shouldCompileNodeContinuations(
+  filePath: string,
+  projectRoot: string,
+  relativeFilepath: string,
+  manifest: WorkflowManifest,
+  source: string
+): boolean {
+  const normalized = normalizePath(filePath);
+  // Never transform internal @workflow/* or workflow runtime packages.
+  if (
+    normalized.includes('/node_modules/@workflow/') ||
+    normalized.includes('/node_modules/workflow/') ||
+    normalized.includes('/packages/core/') ||
+    normalized.includes('/packages/workflow/')
+  ) {
+    return false;
+  }
+  if (isProjectLocalFile(filePath, projectRoot)) {
+    return true;
+  }
+  // External library files (e.g. `@ai-sdk/workflow`, published workflow libs):
+  // compile if they declare workflows/steps, or if they live in a workflow
+  // library package (`@ai-sdk/workflow`) or reference `'workflow'`.
+  const hasWorkflows =
+    Object.keys(manifest.workflows?.[relativeFilepath] ?? {}).length > 0;
+  const hasSteps =
+    Object.keys(manifest.steps?.[relativeFilepath] ?? {}).length > 0;
+  if (hasWorkflows || hasSteps) return true;
+  if (
+    normalized.includes('/@ai-sdk/workflow/') ||
+    normalized.includes('/node_modules/ai/dist/internal/')
+  ) {
+    return true;
+  }
+  if (
+    /from\s+['"]workflow['"]|require\(\s*['"]workflow['"]\s*\)/.test(source)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function isProjectLocalFile(filePath: string, projectRoot: string): boolean {

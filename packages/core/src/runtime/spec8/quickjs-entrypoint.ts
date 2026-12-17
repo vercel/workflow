@@ -70,6 +70,7 @@ import {
 } from '../quickjs-delivery-shared.js';
 import { QuickJSLogView } from '../quickjs-log-view.js';
 import { dispatchPendingOps } from '../quickjs-pending-ops.js';
+import { getCompactQuickJSEngine } from '../quickjs-precompiled.js';
 import {
   BASELINE_BUNDLE_FILENAME,
   type PendingHook,
@@ -419,6 +420,8 @@ export async function runWorkflowWithQuickJS(params: {
   // (nothing can have been saved yet) and on any load/decode failure —
   // the fresh-boot full replay below is always a correct fallback (the
   // event log remains the source of truth; snapshots are an optimization).
+  const compactEngine = await getCompactQuickJSEngine();
+  const expectedEngineVersion = compactEngine?.version ?? quickjsWasiVersion;
   let existingSnapshot: {
     data: Uint8Array;
     metadata: SnapshotMetadata;
@@ -453,8 +456,8 @@ export async function runWorkflowWithQuickJS(params: {
         if (
           version !== SNAPSHOT_FORMAT_VERSION ||
           loaded.metadata.rngDraws === undefined ||
-          loaded.metadata.serdeRootPtr === undefined ||
-          loaded.metadata.engineVersion !== quickjsWasiVersion
+          (!compactEngine && loaded.metadata.serdeRootPtr === undefined) ||
+          loaded.metadata.engineVersion !== expectedEngineVersion
         ) {
           // Unknown/older format (v1 predates the host-side serde and
           // ULID engine, v2 predates the sealed metadata frame), a
@@ -475,7 +478,7 @@ export async function runWorkflowWithQuickJS(params: {
               snapshotVersion: version,
               expectedVersion: SNAPSHOT_FORMAT_VERSION,
               snapshotEngine: loaded.metadata.engineVersion,
-              expectedEngine: quickjsWasiVersion,
+              expectedEngine: expectedEngineVersion,
             }
           );
         } else if (outOfBounds) {
@@ -747,6 +750,7 @@ export async function runWorkflowWithQuickJS(params: {
       // `workflowCode` is still kept in this host-side scope and is used
       // by `remapErrorStack` on workflow failures below.
       workflowCode: workflowCodeForVM,
+      compactEngine,
       workflowId,
       workflowRun,
       events,
@@ -784,6 +788,7 @@ export async function runWorkflowWithQuickJS(params: {
     else logView.advanceCursor(read.cursor);
     session = await startQuickJSWorkflow({
       workflowCode: workflowCodeForVM,
+      compactEngine,
       workflowId,
       workflowRun,
       events,

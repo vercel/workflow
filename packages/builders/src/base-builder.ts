@@ -43,6 +43,7 @@ import {
   resolveModuleSpecifier,
   stripPackageVersion,
 } from './module-specifier.js';
+import type { NodeContinuationReport } from './node-continuation-compiler.js';
 import { createNodeModuleErrorPlugin } from './node-module-esbuild-plugin.js';
 import { createPseudoPackagePlugin } from './pseudo-package-esbuild-plugin.js';
 import { createSwcPlugin } from './swc-esbuild-plugin.js';
@@ -274,6 +275,30 @@ export abstract class BaseBuilder {
   private logCreateWorkflowsBundleInfo(...args: unknown[]): void {
     if (!this.config.suppressCreateWorkflowsBundleLogs) {
       this.logBaseBuilderInfo(...args);
+    }
+  }
+
+  /**
+   * Say which workflows got a Node continuation companion. A workflow without
+   * one replays its log on every delivery, as without the setting, so each is
+   * named with the compiler's reason.
+   */
+  private logNodeContinuations(report: NodeContinuationReport): void {
+    const entries = [...report.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([, entry]) => entry);
+    const compiled = entries.filter((entry) => !entry.reason).length;
+    console.log(
+      `Node continuations: ${compiled} of ${entries.length} ${pluralize('workflow', 'workflows', entries.length)} compiled`
+    );
+    for (const { filename, workflow, reason } of entries) {
+      if (reason) {
+        console.warn(
+          chalk.yellow(
+            `⚠ Node continuations: "${workflow}" in ${filename} will replay instead: ${reason}`
+          )
+        );
+      }
     }
   }
 
@@ -1382,6 +1407,8 @@ export const __steps_registered = ${stepsRegistered};
 
     const bundleStartTime = Date.now();
     const workflowManifest: WorkflowManifest = {};
+    const nodeContinuations: NodeContinuationReport | undefined =
+      process.env.WORKFLOW_NODE_CONTINUATIONS === '1' ? new Map() : undefined;
     const esbuildTsconfigOptions =
       await getEsbuildTsconfigOptions(tsconfigPath);
     const normalizedWorkflowSideEffectEntries = await withRealpaths([
@@ -1455,6 +1482,7 @@ export const __steps_registered = ${stepsRegistered};
           workflowManifest,
           onAfterTransform: this.config.onAfterTransform,
           sideEffectEntries: normalizedWorkflowSideEffectEntries,
+          nodeContinuations,
         }),
         // This plugin must run after the swc plugin to ensure dead code elimination
         // happens first, preventing false positives on Node.js imports in unused code paths
@@ -1485,6 +1513,7 @@ export const __steps_registered = ${stepsRegistered};
         'Created intermediate workflow bundle',
         `${Date.now() - bundleStartTime}ms`
       );
+      if (nodeContinuations) this.logNodeContinuations(nodeContinuations);
 
       if (this.config.workflowManifestPath) {
         const resolvedPath = resolve(
@@ -1785,9 +1814,11 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
     // 3. Generate combined route file
     const stepsRelativePath = `./${basename(stepsOutfile).replace(/\\/g, '/')}`;
     const escapedVMCode = workflowVMCode.replace(/[\\`$]/g, '\\$&');
+    const compactCode = await this.createCompactQuickJSCode(workflowVMCode);
     const workflowEntrypointOptionsCode = createWorkflowEntrypointOptionsCode({
       basePath: this.config.basePath,
       routeModuleBodyStartedAt: 'workflowRouteModuleBodyStartedAt',
+      compact: compactCode && 'workflowCompactQuickJS',
     });
 
     const combinedFunctionCode = `// biome-ignore-all lint: generated file
@@ -1801,7 +1832,7 @@ const workflowRouteModuleBodyStartedAt = Date.now();
 void __steps_registered;
 
 const workflowCode = \`${escapedVMCode}\`;
-
+${compactCode}
 ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntrypointOptionsCode})`)}`;
 
     if (!bundleFinalOutput) {
@@ -1864,10 +1895,13 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
     // Create a custom bundleFinal for watch mode that uses workflowEntrypoint
     const combinedBundleFinal = async (interimBundleText: string) => {
       const escaped = interimBundleText.replace(/[\\`$]/g, '\\$&');
+      const compactCode =
+        await this.createCompactQuickJSCode(interimBundleText);
       const workflowEntrypointOptionsCode = createWorkflowEntrypointOptionsCode(
         {
           basePath: this.config.basePath,
           routeModuleBodyStartedAt: 'workflowRouteModuleBodyStartedAt',
+          compact: compactCode && 'workflowCompactQuickJS',
         }
       );
       const code = `// biome-ignore-all lint: generated file
@@ -1880,7 +1914,7 @@ const workflowRouteModuleBodyStartedAt = Date.now();
 void __steps_registered;
 
 const workflowCode = \`${escaped}\`;
-
+${compactCode}
 ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntrypointOptionsCode})`)}`;
 
       const outputDir = dirname(flowOutfile);
@@ -2307,6 +2341,52 @@ export const OPTIONS = handler;`;
    */
   protected get isDevelopmentBuild(): boolean {
     return this.config.watch === true || process.env.NODE_ENV === 'development';
+  }
+
+  /**
+   * Route code declaring `workflowCompactQuickJS`, or an empty string unless
+   * this is a build with `WORKFLOW_VM=quickjs-compact`. It embeds the compact
+   * QuickJS engine, which no other deployment carries, and the workflow bundle
+   * compiled for it, so that a new process does not compile the bundle on its
+   * first delivery. Development builds leave the compiled bundle out: they
+   * rebuild often and start rarely.
+   */
+  private async createCompactQuickJSCode(
+    workflowCode: string
+  ): Promise<string> {
+    if (process.env.WORKFLOW_VM !== 'quickjs-compact') return '';
+    const image = this.isDevelopmentBuild
+      ? undefined
+      : await this.createCompactImage(workflowCode);
+    return `
+const workflowCompactQuickJS = {
+  loadEngine: async () =>
+    (await import('workflow/runtime/compact-quickjs')).loadCompactQuickJSEngine(),${image ? `\n  image: '${image}',` : ''}
+};
+`;
+  }
+
+  private async createCompactImage(workflowCode: string): Promise<string> {
+    const startedAt = Date.now();
+    try {
+      const { createCompactWorkflowImage } = await import(
+        '@workflow/core/runtime/compact-quickjs'
+      );
+      const image = await createCompactWorkflowImage(workflowCode);
+      this.logBaseBuilderInfo(
+        `Compiled workflow bundle for compact QuickJS (${Math.round(image.length / 1024)} KB)`,
+        `${Date.now() - startedAt}ms`
+      );
+      return image;
+    } catch (err) {
+      throw new WorkflowBuildError(
+        `Failed to compile the workflow bundle for compact QuickJS.\n\nCaused by: ${String(err)}`,
+        {
+          hint: 'Build with WORKFLOW_VM=quickjs to use QuickJS with heap snapshots instead.',
+          cause: err,
+        }
+      );
+    }
   }
 
   /**

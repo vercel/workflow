@@ -42,6 +42,11 @@ import {
   createQueueAuthRefusalLogger,
   logQueueAuthSetting,
 } from './runtime/queue-auth.js';
+import {
+  type CompactQuickJSBuild,
+  setCompactQuickJSBuild,
+  warnIfCompactQuickJSIsUnused,
+} from './runtime/quickjs-precompiled.js';
 import { ReplayBudget } from './runtime/replay-budget.js';
 import { resumeTrackingFromMessage } from './runtime/resume-latency.js';
 import { resolveRunSpec } from './runtime/run-spec-routing.js';
@@ -51,6 +56,7 @@ import { getWorld } from './runtime/world.js';
 
 import { dehydrateRunError, type PayloadKey } from './serialization.js';
 
+import { stripInlineSourceMap } from './source-map.js';
 import * as Attribute from './telemetry/semantic-conventions.js';
 import {
   buildInvocationSpanLinks,
@@ -98,7 +104,10 @@ export {
   healthCheck,
 } from './runtime/helpers.js';
 export {
+  type CompactQuickJSBuild,
+  type CompactQuickJSEngine,
   type PrecompiledQuickJSModules,
+  setCompactQuickJSEngine,
   setPrecompiledQuickJSModules,
 } from './runtime/quickjs-precompiled.js';
 export {
@@ -294,6 +303,8 @@ async function warnOnDeploymentPinningMismatch({
  * The design is described in `./runtime/eager-processing.md`.
  *
  * @param workflowCode - The workflow bundle code containing all workflow functions
+ * @param options.compact - The compact QuickJS engine and the bundle compiled for
+ *   it, from a build with `WORKFLOW_VM=quickjs-compact`.
  * @returns A function that can be used as a Vercel API route
  */
 export function workflowEntrypoint(
@@ -302,9 +313,14 @@ export function workflowEntrypoint(
     namespace?: string;
     routeModuleBodyStartedAt?: number;
     basePath?: string;
+    compact?: CompactQuickJSBuild;
   }
 ): (req: Request) => Promise<Response> {
   setWorkflowBasePath(options?.basePath);
+  if (options?.compact) {
+    setCompactQuickJSBuild(stripInlineSourceMap(workflowCode), options.compact);
+    warnIfCompactQuickJSIsUnused((message) => runtimeLogger.warn(message));
+  }
   // The route this handler is mounted at, base path included (Next.js'
   // `basePath`, `workflows.experimentalRoutePrefix`, NestJS' global prefix).
   // It is fixed for the deployment, so it stays a bounded route template.

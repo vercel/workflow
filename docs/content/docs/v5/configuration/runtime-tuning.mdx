@@ -351,7 +351,7 @@ the runtime reads this setting only for these runs. Runs that use the in-band fe
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| [`WORKFLOW_VM`](#workflow_vm) | `node` | Engine that runs workflow functions: `node` or `quickjs` |
+| [`WORKFLOW_VM`](#workflow_vm) | `node` | Engine that runs workflow functions: `node`, `quickjs` or `quickjs-compact` |
 | [`WORKFLOW_QUICKJS_BASELINE_SNAPSHOT`](#workflow_quickjs_baseline_snapshot) | enabled | Restores a snapshot of the evaluated bundle instead of re-evaluating it |
 | [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold) | `1000` with QuickJS | Events between QuickJS VM-memory snapshots; `0` disables |
 | [`WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED`](#workflow_snapshot_allow_unencrypted) | disabled | Snapshots runs without an encryption key |
@@ -363,6 +363,8 @@ the runtime reads this setting only for these runs. Runs that use the in-band fe
 Selects the sandboxed VM engine that executes workflow functions (`"use workflow"`): `node` or `quickjs`. An unknown value throws when `start()` creates a run, or when the workflow handler picks the engine for a run that has none stamped. Step functions are unaffected and always run with full Node.js access.
 
 Change it when: you run long-running workflows. Use `quickjs` for agents, chat sessions, and loops that wait on hooks or sleeps, or any run with many steps. To switch, set `WORKFLOW_VM=quickjs` in the environment that starts runs, and runs started after that use QuickJS. To use QuickJS for only some runs, pass [`runtime`](/docs/advanced/quickjs-runtime#choose-the-engine-per-run) to `start()`, which takes precedence over this variable.
+
+`quickjs-compact` is QuickJS with [compact snapshots](/docs/advanced/quickjs-runtime#compact-snapshots). Set it when building as well as at run time.
 
 A run keeps the engine it started on. See [QuickJS runtime](/docs/advanced/quickjs-runtime) for how the two engines differ and which globals workflow functions don't get under `quickjs`.
 

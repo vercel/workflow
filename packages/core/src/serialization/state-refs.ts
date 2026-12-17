@@ -1097,7 +1097,8 @@ export class StateContext {
 export function stateRefsEnabled(): boolean {
   // The QuickJS workflow VM decodes payloads with its own codec, which does not
   // read state records yet, so references are not written for it.
-  return process.env.WORKFLOW_VM !== 'quickjs';
+  const vm = process.env.WORKFLOW_VM;
+  return vm !== 'quickjs' && vm !== 'quickjs-compact';
 }
 
 const bindings = globalSingleton(

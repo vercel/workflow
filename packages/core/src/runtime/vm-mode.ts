@@ -27,6 +27,20 @@ export const WORKFLOW_VMS = ['node', 'quickjs'] as const;
 export type WorkflowVmMode = (typeof WORKFLOW_VMS)[number];
 
 /**
+ * The `WORKFLOW_VM` value for QuickJS with compact snapshots. It is a setting
+ * of the deployment, read when it is built and when it runs, and not an engine
+ * of its own: its runs are stamped `quickjs`, like any other QuickJS run.
+ */
+export const COMPACT_QUICKJS = 'quickjs-compact';
+
+/** Whether `WORKFLOW_VM` asks for QuickJS with compact snapshots. */
+export function isCompactQuickJSEnabled(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  return env.WORKFLOW_VM === COMPACT_QUICKJS;
+}
+
+/**
  * Read and validate the `WORKFLOW_VM` env var.
  *
  * Returns the configured engine, or `undefined` if unset/empty.
@@ -39,12 +53,13 @@ export function getWorkflowVmFromEnv(
 ): WorkflowVmMode | undefined {
   const raw = env.WORKFLOW_VM;
   if (raw === undefined || raw === '') return undefined;
+  if (raw === COMPACT_QUICKJS) return 'quickjs';
   if ((WORKFLOW_VMS as readonly string[]).includes(raw)) {
     return raw as WorkflowVmMode;
   }
   throw new WorkflowRuntimeError(
     `Invalid WORKFLOW_VM value: "${raw}". ` +
-      `Expected one of: ${WORKFLOW_VMS.join(', ')}.`
+      `Expected one of: ${[...WORKFLOW_VMS, COMPACT_QUICKJS].join(', ')}.`
   );
 }
 

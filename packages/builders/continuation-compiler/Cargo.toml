@@ -1,0 +1,26 @@
+[package]
+name = "workflow-continuation-compiler"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+oxc_allocator = "=0.159.0"
+oxc_ast = "=0.159.0"
+oxc_ast_visit = "=0.159.0"
+oxc_parser = "=0.159.0"
+oxc_semantic = "=0.159.0"
+oxc_span = "=0.159.0"
+oxc_syntax = "=0.159.0"
+serde_json = "1"
+sha2 = "0.10"
+oxc_codegen = "=0.159.0"
+oxc_transformer = "=0.159.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

@@ -33,6 +33,32 @@ New runs default to spec 10 (a single orchestrator per run behind the World's in
 
 Design notes live as markdown next to the code they describe, not in the docs site, which never links to source files: [[packages/core/src/runtime/spec9/README.md|`packages/core/src/runtime/spec9/README.md`]] (the spec 9 reference), `packages/core/src/runtime/spec8/*.md` (turbo mode, lazy inline step start, inline step message ownership, batched event writes), `packages/core/src/runtime/*.md` (eager processing, resilient start, durable and resilient hook resume) and [[packages/core/src/attributes-mvp.md|`packages/core/src/attributes-mvp.md`]]. Read the relevant note before changing that behaviour, and update it in the same change.
 
+### Experimental Node continuations
+
+The spec 9/10 Node handler can load and store an optional continuation using
+the World's snapshot storage. Only bundles with a compiled companion participate.
+
+With `WORKFLOW_NODE_CONTINUATIONS=1` at build time, the workflow-mode
+[[packages/builders/src/swc-esbuild-plugin.ts#createSwcPlugin]] runs
+[[packages/builders/src/node-continuation-compiler.ts#compileNodeContinuation]]
+on each project workflow before SWC, and the builder reports which workflows
+got a companion.
+
+The normal orchestrator owns step requests, retries, and the event log.
+On cold resume the runtime verifies the bundle and event prefix, then lets the
+existing event consumer deliver pending outcomes to the saved state. Unread
+hook payloads in the verified prefix refill the runtime's hook buffer. The
+checkpoint also records the seeded random stream position and which live
+objects came from the host or guest realm. Node checkpoints store the V8
+frame as binary after validating the live object graph with an explicit
+worklist. On cold restore the handler prewarms the event suffix and
+loads skipped payloads on demand when needed. A suspending native region
+can checkpoint its entry state and replay only the event suffix on a cold
+wake. The companion handles all five Node suspension queue item types.
+It can retain an earlier boundary across hook registration and opaque
+handles. A companion can request stock replay for an unsupported branch.
+See [[packages/core/src/runtime/spec9/README.md]] for scope and settings.
+
 ## Key workflow concepts
 
 **These are only relevant when writing code using the Workflow SDK**

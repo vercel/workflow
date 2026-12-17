@@ -57,6 +57,8 @@ export function createWorkflowEntrypointOptionsCode(options?: {
   basePath?: string;
   /** Raw code identifier/expression emitted into generated route files, not data. */
   routeModuleBodyStartedAt?: string;
+  /** Raw code identifier of the compact QuickJS engine and compiled bundle. */
+  compact?: string;
 }) {
   const namespace = resolveQueueNamespace(options?.namespace);
   const fields: string[] = [];
@@ -75,6 +77,10 @@ export function createWorkflowEntrypointOptionsCode(options?: {
     fields.push(
       `routeModuleBodyStartedAt: ${options.routeModuleBodyStartedAt}`
     );
+  }
+
+  if (options?.compact) {
+    fields.push(`compact: ${options.compact}`);
   }
 
   if (fields.length === 0) {

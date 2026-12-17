@@ -55,6 +55,7 @@
     "./nest/builder": "./dist/nest-builder.js",
     "./nest/vercel-builder": "./dist/nest-vercel-builder.js",
     "./runtime": "./dist/runtime.js",
+    "./runtime/compact-quickjs": "./dist/runtime/compact-quickjs.js",
     "./observability": {
       "types": "./dist/observability.d.ts",
       "default": "./dist/observability.js"
