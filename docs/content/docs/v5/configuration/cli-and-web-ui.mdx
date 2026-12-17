@@ -87,7 +87,7 @@ Whichever way they are resolved, the CLI ends up building a Vercel World from an
 
 - Environment variables: `WORKFLOW_WEB_AUTH`, `WORKFLOW_WEB_AUTH_*`, `WORKFLOW_WEB_READ_ONLY`
 - Default: loopback clients only
-- The local web UI server serves clients on the same machine only, unless `WORKFLOW_WEB_AUTH` is `jwt`, `oidc` or `none`. See [Self-hosting the web UI](/worlds/self-hosted-web-ui) for every setting.
+- The local web UI server serves clients on the same machine only, and listens on `127.0.0.1` only, unless `WORKFLOW_WEB_AUTH` is `jwt`, `oidc` or `none`. `HOST` overrides the listening address. See [Self-hosting the web UI](/worlds/self-hosted-web-ui) for every setting.
 
 ### `--noBrowser`
 
