@@ -9,7 +9,11 @@ import {
 import { replayPayloadEventKey } from '../replay-payload-cache.js';
 import { mintHookCorrelationId } from '../runtime/start-hook-binding.js';
 import { hydrateStepReturnValue } from '../serialization.js';
-import { ABORT_HOOK_TOKEN, ABORT_STREAM_NAME } from '../symbols.js';
+import {
+  ABORT_CORRELATION_ID,
+  ABORT_HOOK_TOKEN,
+  ABORT_STREAM_NAME,
+} from '../symbols.js';
 import { getAbortStreamId } from '../util.js';
 
 export interface WorkflowAbortSignal {
@@ -48,9 +52,24 @@ export function createWorkflowAbortSignalClass(): WorkflowAbortSignalClass {
 
     readonly [ABORT_STREAM_NAME]: string;
     readonly [ABORT_HOOK_TOKEN]: string;
+    [ABORT_CORRELATION_ID]?: string;
 
     #listeners: Array<() => void> = [];
     #onabort: ((this: WorkflowAbortSignalInstance) => void) | null = null;
+
+    /** @internal */
+    _getListeners(): ReadonlyArray<() => void> {
+      return this.#listeners;
+    }
+
+    /** @internal */
+    _restoreListeners(
+      listeners: Array<() => void>,
+      onabort: ((this: WorkflowAbortSignalInstance) => void) | null
+    ): void {
+      this.#listeners = [...listeners];
+      this.#onabort = onabort;
+    }
 
     get onabort(): ((this: WorkflowAbortSignalInstance) => void) | null {
       return this.#onabort;
@@ -152,30 +171,189 @@ export function getWorkflowAbortSignalClass(
  * - On replay, the events consumer calls `_setAborted` when hook_received
  *   is processed, and `abort()` in the workflow code becomes a no-op
  */
+function subscribeAbortHook(
+  ctx: WorkflowOrchestratorContext,
+  correlationId: string,
+  hookToken: string,
+  signal: WorkflowAbortSignalInstance
+): void {
+  ctx.eventsConsumer.subscribe((event) => {
+    if (!event) {
+      return EventConsumerResult.NotConsumed;
+    }
+
+    if (event.correlationId !== correlationId) {
+      return EventConsumerResult.NotConsumed;
+    }
+
+    const eventToken =
+      'eventData' in event && event.eventData && 'token' in event.eventData
+        ? event.eventData.token
+        : undefined;
+
+    if (typeof eventToken === 'string' && eventToken !== hookToken) {
+      ctx.promiseQueue = ctx.promiseQueue.then(() => {
+        ctx.onWorkflowError(
+          new ReplayDivergenceError(
+            `Replay divergence: abort hook event ${event.eventType} for ${correlationId} belongs to token "${eventToken}", but the current abort hook expects "${hookToken}"`,
+            { eventId: event.eventId }
+          )
+        );
+      });
+      return EventConsumerResult.Finished;
+    }
+
+    if (event.eventType === 'hook_created') {
+      const queueItem = ctx.invocationsQueue.get(correlationId);
+      if (queueItem && queueItem.type === 'hook') {
+        queueItem.hasCreatedEvent = true;
+      }
+      return EventConsumerResult.Consumed;
+    }
+
+    if (event.eventType === 'hook_received') {
+      const rawPayload = event.eventData?.payload;
+      const eventIndex = ctx.eventsConsumer.eventIndex;
+      const barrier = registerDeliveryBarrier(ctx, eventIndex, 'hook', {
+        deliveredAt: +event.createdAt,
+      });
+      const earlierDelivered = awaitEarlierDeliveries(ctx, eventIndex, 'hook');
+      ctx.pendingDeliveries++;
+      ctx.promiseQueue = ctx.promiseQueue.then(async () => {
+        let reason: unknown;
+        try {
+          if (rawPayload !== undefined) {
+            try {
+              const prepared =
+                await ctx.replayPayloadCache.prepareEventPayload(
+                  replayPayloadEventKey(event),
+                  'payload',
+                  rawPayload
+                );
+              const hydrated = (await hydrateStepReturnValue(
+                rawPayload,
+                ctx.runId,
+                ctx.encryptionKey,
+                ctx.globalThis,
+                {},
+                prepared
+              )) as { reason?: unknown } | undefined;
+              if (
+                hydrated &&
+                typeof hydrated === 'object' &&
+                'reason' in hydrated
+              ) {
+                reason = hydrated.reason;
+              }
+            } catch {
+              // Best-effort: fall back to undefined reason.
+            }
+          }
+        } finally {
+          ctx.pendingDeliveries--;
+        }
+        void earlierDelivered.then(() => {
+          barrier.markDelivered();
+          signal._setAborted(reason);
+        });
+      });
+
+      ctx.invocationsQueue.delete(correlationId);
+      return EventConsumerResult.Consumed;
+    }
+
+    if (event.eventType === 'hook_disposed') {
+      ctx.invocationsQueue.delete(correlationId);
+      return EventConsumerResult.Finished;
+    }
+
+    return EventConsumerResult.NotConsumed;
+  });
+}
+
+export interface LiveAbortControllerInfo {
+  correlationId: string;
+  token: string;
+  signal: WorkflowAbortSignalInstance;
+}
+
 export function createCreateAbortController(
   ctx: WorkflowOrchestratorContext,
-  SignalClass: WorkflowAbortSignalClass = WorkflowAbortSignal
+  SignalClass: WorkflowAbortSignalClass = WorkflowAbortSignal,
+  onCreated?: (info: LiveAbortControllerInfo) => void
 ) {
   return class WorkflowAbortController {
     readonly signal: WorkflowAbortSignal;
     readonly [ABORT_STREAM_NAME]: string;
     readonly [ABORT_HOOK_TOKEN]: string;
+    readonly [ABORT_CORRELATION_ID]: string;
 
-    constructor() {
+    constructor(reattach?: {
+      correlationId: string;
+      streamName: string;
+      hookToken: string;
+      aborted: boolean;
+      reason?: unknown;
+      hasCreatedEvent?: boolean;
+      listeners?: Array<() => void>;
+      onabort?: ((this: WorkflowAbortSignal) => void) | null;
+    }) {
+      if (reattach) {
+        this[ABORT_STREAM_NAME] = reattach.streamName;
+        this[ABORT_HOOK_TOKEN] = reattach.hookToken;
+        this[ABORT_CORRELATION_ID] = reattach.correlationId;
+        const signal = new WorkflowAbortSignal(
+          reattach.streamName,
+          reattach.hookToken
+        );
+        signal[ABORT_CORRELATION_ID] = reattach.correlationId;
+        if (reattach.aborted) {
+          signal._setAborted(reattach.reason);
+        } else {
+          signal._restoreListeners(
+            reattach.listeners ?? [],
+            reattach.onabort ?? null
+          );
+          ctx.invocationsQueue.set(reattach.correlationId, {
+            type: 'hook',
+            correlationId: reattach.correlationId,
+            token: reattach.hookToken,
+            isWebhook: false,
+            isSystem: true,
+            hasCreatedEvent: reattach.hasCreatedEvent ?? true,
+          });
+          subscribeAbortHook(
+            ctx,
+            reattach.correlationId,
+            reattach.hookToken,
+            signal
+          );
+        }
+        this.signal = signal;
+        onCreated?.({
+          correlationId: reattach.correlationId,
+          token: reattach.hookToken,
+          signal,
+        });
+        return;
+      }
+
       const id = ctx.generateUlid();
       const streamName = getAbortStreamId(id);
       const hookToken = `abrt_${id}`;
 
       this[ABORT_STREAM_NAME] = streamName;
       this[ABORT_HOOK_TOKEN] = hookToken;
-      this.signal = new SignalClass(streamName, hookToken);
-
       // Register an internal system hook in the invocations queue. Its token
       // is unique by construction. Never the run's start Hook id (see `mintHookCorrelationId`).
       const correlationId = mintHookCorrelationId(
         ctx.generateUlid,
         ctx.startHook
       );
+      this[ABORT_CORRELATION_ID] = correlationId;
+      this.signal = new SignalClass(streamName, hookToken);
+      this.signal[ABORT_CORRELATION_ID] = correlationId;
+
       ctx.invocationsQueue.set(correlationId, {
         type: 'hook',
         correlationId,
@@ -184,163 +362,8 @@ export function createCreateAbortController(
         isSystem: true,
       });
 
-      // Subscribe to events for this hook's lifecycle
-      ctx.eventsConsumer.subscribe((event) => {
-        if (!event) {
-          return EventConsumerResult.NotConsumed;
-        }
-
-        if (event.correlationId !== correlationId) {
-          return EventConsumerResult.NotConsumed;
-        }
-
-        const eventToken =
-          'eventData' in event && event.eventData && 'token' in event.eventData
-            ? event.eventData.token
-            : undefined;
-
-        if (
-          typeof eventToken === 'string' &&
-          eventToken !== this[ABORT_HOOK_TOKEN]
-        ) {
-          ctx.promiseQueue = ctx.promiseQueue.then(() => {
-            ctx.onWorkflowError(
-              new ReplayDivergenceError(
-                `Replay divergence: abort hook event ${event.eventType} for ${correlationId} belongs to token "${eventToken}", but the current abort hook expects "${this[ABORT_HOOK_TOKEN]}"`,
-                { eventId: event.eventId }
-              )
-            );
-          });
-          return EventConsumerResult.Finished;
-        }
-
-        if (event.eventType === 'hook_created') {
-          const queueItem = ctx.invocationsQueue.get(correlationId);
-          if (queueItem && queueItem.type === 'hook') {
-            queueItem.hasCreatedEvent = true;
-          }
-          return EventConsumerResult.Consumed;
-        }
-
-        if (event.eventType === 'hook_received') {
-          // The abort was recorded in the event log (from a previous run's
-          // abort() call, or from a step/external abort). Update signal
-          // state and fire listeners at this deterministic point in the
-          // promiseQueue, the same ordering as hook payload delivery.
-          //
-          // The payload is the dehydrated form written by the suspension
-          // handler (a Uint8Array, possibly encrypted). Hydrate it via the
-          // same machinery as regular hook payloads (workflow/hook.ts:117)
-          // so the reason round-trips with full type fidelity. Reading the
-          // raw payload here is a bug: it's not a plain object after
-          // dehydration, so `'reason' in payload` is false and reason
-          // ends up undefined on replay.
-          const rawPayload = event.eventData?.payload;
-          // An abort is a branch-deciding delivery: `_setAborted` fires the
-          // signal's listeners, and a listener is free to invoke a step and
-          // draw a ULID. So it registers in the delivery-barrier registry as a
-          // 'hook' (which is exactly what the event is) so that wait, hook
-          // and step deliveries order against it by event-log position rather
-          // than by whose hydration finished first. It is always ARMED: unlike
-          // a buffered user hook payload, nothing about its delivery waits on
-          // workflow code asking for it.
-          //
-          // Resolving straight off the queue slot was sufficient only while
-          // every other delivery also resolved from its slot. Step results no
-          // longer do (see step.ts), so an abort whose slot ran while a
-          // log-earlier step sat behind a barrier would overtake it; see
-          // `delivery-barrier-coverage.test.ts`.
-          //
-          // The deferral is captured HERE, at event-consumption time, for the
-          // same two reasons spelled out in step.ts: the set of earlier
-          // deliveries stays a function of log position alone, and barriers
-          // that retire before this slot runs are still seen.
-          const eventIndex = ctx.eventsConsumer.eventIndex;
-          const barrier = registerDeliveryBarrier(ctx, eventIndex, 'hook', {
-            deliveredAt: +event.createdAt,
-          });
-          const earlierDelivered = awaitEarlierDeliveries(
-            ctx,
-            eventIndex,
-            'hook'
-          );
-          // Account this abort as a pending delivery, exactly like step
-          // results (step.ts) and hook payloads (workflow/hook.ts) do. The
-          // suspension handler dehydrates queued step arguments only once
-          // `scheduleWhenIdle` observes `pendingDeliveries === 0`. Without
-          // this counter, a step dispatched right after the abort (e.g. one
-          // that receives `controller.signal`) can have its arguments
-          // serialized while the abort is still in flight behind
-          // `await hydrateStepReturnValue`, capturing `signal.aborted === false`
-          // (and a missing reason). Bumping the counter holds the suspension
-          // until `_setAborted` has landed, so downstream serialization is
-          // deterministic regardless of reason-hydration (decryption) latency.
-          //
-          // It is released inside the slot, before the detached deferral, so
-          // `scheduleWhenIdle` can still reach idle and retire the barriers
-          // that deferral may be waiting on, the same shape as the hook and
-          // step paths.
-          ctx.pendingDeliveries++;
-          ctx.promiseQueue = ctx.promiseQueue.then(async () => {
-            let reason: unknown;
-            try {
-              if (rawPayload !== undefined) {
-                try {
-                  const prepared =
-                    await ctx.replayPayloadCache.prepareEventPayload(
-                      replayPayloadEventKey(event),
-                      'payload',
-                      rawPayload
-                    );
-                  const hydrated = (await hydrateStepReturnValue(
-                    rawPayload,
-                    ctx.runId,
-                    ctx.encryptionKey,
-                    ctx.globalThis,
-                    {},
-                    prepared
-                  )) as { reason?: unknown } | undefined;
-                  if (
-                    hydrated &&
-                    typeof hydrated === 'object' &&
-                    'reason' in hydrated
-                  ) {
-                    reason = hydrated.reason;
-                  }
-                } catch {
-                  // Best-effort: if hydration fails, fall back to undefined
-                  // reason. The signal still aborts; the user won't see
-                  // the original reason. Matches WorkflowAbortSignal's spec
-                  // fallback (DOMException AbortError).
-                }
-              }
-            } finally {
-              ctx.pendingDeliveries--;
-            }
-            // Detached, like the other deliveries: `awaitEarlierDeliveries`
-            // may be waiting on a delivery this queue itself drives, and
-            // blocking a slot on that would deadlock the queue.
-            void earlierDelivered.then(() => {
-              barrier.markDelivered();
-              this.signal._setAborted(reason);
-            });
-          });
-
-          ctx.invocationsQueue.delete(correlationId);
-          // Multiple handlers can observe the same pending abort request and
-          // durably record it before replay removes the queue item. Abort is
-          // idempotent, so consume later matching receipts as no-ops instead
-          // of surfacing a corrupted event log after the first receipt.
-          return EventConsumerResult.Consumed;
-        }
-
-        if (event.eventType === 'hook_disposed') {
-          ctx.invocationsQueue.delete(correlationId);
-          return EventConsumerResult.Finished;
-        }
-
-        return EventConsumerResult.NotConsumed;
-      });
+      subscribeAbortHook(ctx, correlationId, hookToken, this.signal);
+      onCreated?.({ correlationId, token: hookToken, signal: this.signal });
     }
 
     abort(reason?: unknown): void {

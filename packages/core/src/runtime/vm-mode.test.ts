@@ -8,6 +8,7 @@ import {
   getSnapshotThresholdForStart,
   getSnapshotThresholdFromEnv,
   getWorkflowVmFromEnv,
+  isCompactQuickJSEnabled,
   isSnapshotThresholdConfigured,
   isUnencryptedSnapshottingAllowed,
   resolveWorkflowVmForStart,
@@ -30,6 +31,17 @@ describe('getWorkflowVmFromEnv', () => {
 
   it('returns "quickjs" when WORKFLOW_VM=quickjs', () => {
     expect(getWorkflowVmFromEnv({ WORKFLOW_VM: 'quickjs' })).toBe('quickjs');
+  });
+
+  // The World and older deployments know `quickjs`, so that is what runs are
+  // stamped with.
+  it('returns "quickjs" when WORKFLOW_VM=quickjs-compact', () => {
+    const env = { WORKFLOW_VM: 'quickjs-compact' };
+    expect(getWorkflowVmFromEnv(env)).toBe('quickjs');
+    expect(resolveWorkflowVmForStart(undefined, env)).toBe('quickjs');
+    expect(resolveWorkflowVmForStart('node', env)).toBe('node');
+    expect(isCompactQuickJSEnabled(env)).toBe(true);
+    expect(isCompactQuickJSEnabled({ WORKFLOW_VM: 'quickjs' })).toBe(false);
   });
 
   it('throws WorkflowRuntimeError on unknown values', () => {

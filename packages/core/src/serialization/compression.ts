@@ -228,15 +228,17 @@ export class DecompressedSizeLimitError extends Error {
   }
 }
 
-function zstdOpts(z: NodeZlib | undefined): unknown {
+function zstdOpts(z: NodeZlib | undefined, compressionLevel: number): unknown {
   const level = z?.constants?.ZSTD_c_compressionLevel;
-  return level !== undefined ? { params: { [level]: ZSTD_LEVEL } } : undefined;
+  return level !== undefined
+    ? { params: { [level]: compressionLevel } }
+    : undefined;
 }
 
-function zstdBytes(data: Uint8Array): Uint8Array {
+function zstdBytes(data: Uint8Array, level: number): Uint8Array {
   const z = getNodeZlib();
   // biome-ignore lint/style/noNonNullAssertion: guarded by isZstdAvailable()
-  return new Uint8Array(z!.zstdCompressSync!(data, zstdOpts(z)));
+  return new Uint8Array(z!.zstdCompressSync!(data, zstdOpts(z, level)));
 }
 
 /**
@@ -247,14 +249,14 @@ function zstdBytes(data: Uint8Array): Uint8Array {
  * omits the content-size field the one-shot sync call writes. Falls back
  * to the sync path where the callback API is unavailable.
  */
-function zstdBytesAsync(data: Uint8Array): Promise<Uint8Array> {
+function zstdBytesAsync(data: Uint8Array, level: number): Promise<Uint8Array> {
   const z = getNodeZlib();
   if (typeof z?.zstdCompress !== 'function') {
-    return Promise.resolve(zstdBytes(data));
+    return Promise.resolve(zstdBytes(data, level));
   }
   return new Promise((resolve, reject) => {
     // biome-ignore lint/style/noNonNullAssertion: checked above
-    z.zstdCompress!(data, zstdOpts(z), (err, result) => {
+    z.zstdCompress!(data, zstdOpts(z, level), (err, result) => {
       if (err) reject(err);
       else resolve(new Uint8Array(result));
     });
@@ -505,6 +507,7 @@ export async function compress(
      * call blocks. The result decodes identically either way.
      */
     preferAsync?: boolean;
+    zstdLevel?: number;
   }
 ): Promise<Uint8Array | unknown> {
   if (!(data instanceof Uint8Array)) return data;
@@ -524,11 +527,12 @@ export async function compress(
     return data;
   }
 
+  const level = opts?.zstdLevel ?? ZSTD_LEVEL;
   const compressed =
     codec === 'zstd'
       ? opts?.preferAsync && data.length >= COMPRESSION_ASYNC_MIN_BYTES
-        ? await zstdBytesAsync(data)
-        : zstdBytes(data)
+        ? await zstdBytesAsync(data, level)
+        : zstdBytes(data, level)
       : await gzipBytes(data);
   const format =
     codec === 'zstd' ? SerializationFormat.ZSTD : SerializationFormat.GZIP;

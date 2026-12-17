@@ -119,6 +119,7 @@ import {
   type CreationBatches,
   dispatchPendingOps,
 } from '../quickjs-pending-ops.js';
+import { getCompactQuickJSEngine } from '../quickjs-precompiled.js';
 import {
   BASELINE_BUNDLE_FILENAME,
   getQuickJSBaselineDictionary,
@@ -573,6 +574,17 @@ async function runQuickJSDelivery(
      * it the first read after the preload starts from the top of the log.
      */
     preloadedCursor?: string | null;
+    /**
+     * Snapshot already loaded by `delivery.ts` so the QuickJS entrypoint does
+     * not fetch it a second time.
+     */
+    preloadedSnapshot?: { data: Uint8Array; metadata: SnapshotMetadata } | null;
+    /**
+     * Delta events already fetched after `preloadedSnapshot.metadata.eventsCursor`
+     * by `delivery.ts` (avoiding both a full load and a duplicate delta read).
+     */
+    preloadedDeltaEvents?: Event[];
+    preloadedDeltaCursor?: string | null;
     /**
      * Run input carried through the queue message on first delivery. Used
      * as a last-resort fallback for `run_created.eventData.input` when
@@ -1050,6 +1062,8 @@ async function runQuickJSDelivery(
   // (nothing can have been saved yet) and on any load/decode failure —
   // the fresh-boot full replay below is always a correct fallback (the
   // event log remains the source of truth; snapshots are an optimization).
+  const compactEngine = await getCompactQuickJSEngine();
+  const expectedEngineVersion = compactEngine?.version ?? quickjsWasiVersion;
   let existingSnapshot: {
     data: ParkedQuickJSSnapshot['data'];
     metadata: SnapshotMetadata;
@@ -1087,15 +1101,18 @@ async function runQuickJSDelivery(
     !runsBelowSnapshotThreshold.has(runId)
   ) {
     try {
-      const loaded = await snapshotsStorage.load(runId);
+      const loaded =
+        preloadedSnapshot !== undefined
+          ? preloadedSnapshot
+          : await snapshotsStorage.load(runId);
       if (loaded) {
         const version = loaded.metadata.formatVersion;
         const outOfBounds = checkSnapshotMetadataBounds(loaded.metadata);
         if (
           version !== SNAPSHOT_FORMAT_VERSION ||
           loaded.metadata.rngDraws === undefined ||
-          loaded.metadata.serdeRootPtr === undefined ||
-          loaded.metadata.engineVersion !== quickjsWasiVersion
+          (!compactEngine && loaded.metadata.serdeRootPtr === undefined) ||
+          loaded.metadata.engineVersion !== expectedEngineVersion
         ) {
           // Unknown/older format (v1 predates the host-side serde and
           // ULID engine, v2 predates the sealed metadata frame), a
@@ -1116,7 +1133,7 @@ async function runQuickJSDelivery(
               snapshotVersion: version,
               expectedVersion: SNAPSHOT_FORMAT_VERSION,
               snapshotEngine: loaded.metadata.engineVersion,
-              expectedEngine: quickjsWasiVersion,
+              expectedEngine: expectedEngineVersion,
             }
           );
         } else if (outOfBounds) {
@@ -2022,6 +2039,7 @@ async function runQuickJSDelivery(
         // `workflowCode` is still kept in this host-side scope and is used
         // by `remapErrorStack` on workflow failures below.
         workflowCode: workflowCodeForVM,
+        compactEngine,
         workflowId,
         workflowRun,
         events: consumptionOrder(events),
@@ -2092,6 +2110,7 @@ async function runQuickJSDelivery(
       requireEventClaims: true,
       loadAsset: params.loadAsset,
       workflowCode: workflowCodeForVM,
+      compactEngine,
       workflowId,
       workflowRun,
       events: consumptionOrder(events),

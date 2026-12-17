@@ -103,6 +103,15 @@ describe('createWorkflowEntrypointOptionsCode', () => {
     );
   });
 
+  it('refers to the compact engine by name', () => {
+    expect(
+      createWorkflowEntrypointOptionsCode({ compact: 'workflowCompactQuickJS' })
+    ).toBe(', { compact: workflowCompactQuickJS }');
+    expect(createWorkflowEntrypointOptionsCode({ compact: undefined })).toBe(
+      ''
+    );
+  });
+
   it('inlines route module timing with namespace options', () => {
     expect(
       createWorkflowEntrypointOptionsCode({

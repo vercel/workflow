@@ -292,7 +292,7 @@ type SymbolName = (typeof SYMBOL_NAMES)[number];
  * around e.g. `Object.getOwnPropertyDescriptor` observe (and be mutated
  * by) a post-eval capture, diverging fresh and restored replays.
  */
-const CAPTURE_ROOT = `(() => ({
+export const CAPTURE_ROOT = `(() => ({
   state: ${stateGuestSource}.createGuestState(),
   intrinsics: ${CAPTURE_INTRINSICS},
   samples: ${BRANDED_SAMPLES},

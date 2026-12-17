@@ -14,6 +14,7 @@ export interface CreateContextOptions {
   seed: string;
   // Fixed timestamp for deterministic Date operations
   fixedTimestamp: number;
+  trackRandomDraws?: boolean;
 }
 
 // WebCrypto digest algorithm names → node:crypto (OpenSSL) names.
@@ -145,7 +146,14 @@ interface TemporalNamespace {
 export function createContext(options: CreateContextOptions) {
   let { fixedTimestamp } = options;
   const { seed } = options;
-  const rng = seedrandom(seed);
+  const random = seedrandom(seed);
+  let randomDraws = 0;
+  const rng = options.trackRandomDraws
+    ? () => {
+        randomDraws++;
+        return random();
+      }
+    : random;
   // `DONT_CONTEXTIFY` (Node >= 22.8) makes the context's global an ordinary
   // object instead of a contextified host object. Workflow bundles are classic
   // scripts, so every module-level name and every builtin (`Math`, `JSON`, ...)
@@ -308,6 +316,7 @@ export function createContext(options: CreateContextOptions) {
   return {
     context,
     globalThis: g,
+    randomDraws: () => randomDraws,
     updateTimestamp: (timestamp: number) => {
       fixedTimestamp = timestamp;
     },

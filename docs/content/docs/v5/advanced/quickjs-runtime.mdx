@@ -110,6 +110,27 @@ By default ([`WORKFLOW_QUICKJS_BASELINE_SNAPSHOT`](/docs/configuration/runtime-t
 
 A bundle whose module scope consumes randomness or reads the clock cannot be snapshotted safely. The runtime detects these cases when preparing the snapshot and falls back to per-invocation evaluation. Patching a built-in at module scope, such as a polyfill for `Date.prototype.toISOString`, does not prevent the snapshot.
 
+## Compact snapshots
+
+By default a snapshot is a copy of the VM's whole memory, which includes the engine's built-ins and your compiled workflow code. Both are the same for every run. With compact snapshots, a run stores only its own state and refers to the code by position:
+
+```bash
+WORKFLOW_VM=quickjs-compact
+```
+
+Set it when you build and when you run. On Vercel, a project environment variable covers both. No code changes are needed, and everything else on this page applies.
+
+Compact snapshots are much smaller and faster to save, and resuming is as fast or faster. For a 1.8 MB workflow bundle, a snapshot went from 3.1 MB to 160 KB. The first resume in a new function instance is slower than with a memory snapshot (176 ms instead of 123 ms for that bundle, including loading the function).
+
+- **Size.** The build adds the compact engine (1.6 MB) and your workflow bundle, already compiled (about 0.5 MB plus 1.7 MB per MB of bundle), to the workflow function. Builds without the setting contain neither.
+- **Turning it off.** Set `WORKFLOW_VM=quickjs`. On Vercel, redeploy: runs in progress stay on their deployment and keep compact snapshots. A server of your own only needs a restart, and runs in progress replay once.
+- **Missing at build time.** If the variable is set at run time only, the workflow handler throws an error that says so. Runs wait for a deployment that has it.
+- **New code.** A compact snapshot only fits the workflow bundle it was made with. On Vercel, a run stays on its deployment. If your deployment serves in-flight runs from new code, every run replays once after a change to the workflows.
+- **Environment variables.** A compact snapshot leaves out `process.env` unless your workflow keeps the object in a variable of its own. Values it read from there are stored with the rest of its state.
+- **Platforms.** It is not available on Cloudflare Workers.
+
+`runtime: 'quickjs'` in [`start()`](/docs/api-reference/workflow-api/start) uses the kind of snapshot the deployment is set to.
+
 ## What a snapshot contains
 
 - A snapshot is the workflow VM's memory: the workflow's code and in-memory state, including step results and hook payloads it holds, and the copy of `process.env` the VM exposes. It is executable state, so write access to snapshot storage is equivalent to running code in the workflow VM.

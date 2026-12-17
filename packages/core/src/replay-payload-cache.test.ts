@@ -112,6 +112,30 @@ describe('ReplayPayloadCache', () => {
     expect(preparer).toHaveBeenCalledTimes(2);
   });
 
+  it('prepares a skipped checkpoint-prefix payload when replay requests it', async () => {
+    const [prefix, suffix] = [new Uint8Array([1]), new Uint8Array([2])];
+    const run = makeRun(null);
+    const events = makeEvents([prefix, suffix]);
+    const preparer = vi.fn<ReplayPayloadPreparer>((value) => ({ data: value }));
+    const cache = new ReplayPayloadCache(undefined, preparer);
+
+    await cache.prewarm(run, events, 1);
+    await cache.prewarm(run, events);
+    expect(preparer.mock.calls.map(([value]) => value)).toEqual([suffix]);
+
+    await expect(
+      cache.prepareEventPayload(
+        replayPayloadEventKey(events[0]),
+        'result',
+        prefix
+      )
+    ).resolves.toEqual({ data: prefix });
+    expect(preparer.mock.calls.map(([value]) => value)).toEqual([
+      suffix,
+      prefix,
+    ]);
+  });
+
   it('prewarms workflow, step, error, and hook payloads concurrently', async () => {
     const payloads = [0, 1, 2, 3].map((value) => new Uint8Array([value]));
     const resolvers: Array<() => void> = [];

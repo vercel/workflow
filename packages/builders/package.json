@@ -34,7 +34,7 @@
     "directory": "packages/builders"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/build-continuation-compiler.js",
     "clean": "tsc --build --clean && rm -r dist ||:",
     "dev": "tsc --watch",
     "test": "vitest run src",

@@ -47,6 +47,32 @@ Design notes live as markdown next to the code they describe, not in the docs si
 
 [[packages/core/src/runtime/spec9/delivery.ts#runDelivery]] retries a diverged replay in the same delivery from a full load, bypassing snapshots. [[packages/core/src/runtime/spec8/delivery.ts#runDelivery]] queues a recovery instead. Both bound retries and report the divergent event ids on exhaustion.
 
+### Experimental Node continuations
+
+The spec 9/10 Node handler can load and store an optional continuation using
+the World's snapshot storage. Only bundles with a compiled companion participate.
+
+With `WORKFLOW_NODE_CONTINUATIONS=1` at build time, the workflow-mode
+[[packages/builders/src/swc-esbuild-plugin.ts#createSwcPlugin]] runs
+[[packages/builders/src/node-continuation-compiler.ts#compileNodeContinuation]]
+on each project workflow before SWC, and the builder reports which workflows
+got a companion.
+
+The normal orchestrator owns step requests, retries, and the event log.
+On cold resume the runtime verifies the bundle and event prefix, then lets the
+existing event consumer deliver pending outcomes to the saved state. Unread
+hook payloads in the verified prefix refill the runtime's hook buffer. The
+checkpoint also records the seeded random stream position and which live
+objects came from the host or guest realm. Node checkpoints store the V8
+frame as binary after validating the live object graph with an explicit
+worklist. On cold restore the handler prewarms the event suffix and
+loads skipped payloads on demand when needed. A suspending native region
+can checkpoint its entry state and replay only the event suffix on a cold
+wake. The companion handles all five Node suspension queue item types.
+It can retain an earlier boundary across hook registration and opaque
+handles. A companion can request stock replay for an unsupported branch.
+See [[packages/core/src/runtime/spec9/README.md]] for scope and settings.
+
 ## Key workflow concepts
 
 **These are only relevant when writing code using the Workflow SDK**

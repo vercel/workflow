@@ -14,6 +14,7 @@ import type {
 import { Run } from '../runtime/run.js';
 import { WORKFLOW_CREATE_HOOK } from '../symbols.js';
 import { getWorkflowMetadata } from './get-workflow-metadata.js';
+import { webhookHookOptions } from './webhook-hook-options.js';
 
 // Alias this bundle's `Run` class in the serialization class registry
 // under the stable id, so the host-side hook event consumer can construct
@@ -56,22 +57,7 @@ export function createWebhook(options?: WebhookOptions): Webhook<Request>;
 export function createWebhook(
   options?: WebhookOptions
 ): Webhook<Request> | Webhook<RequestWithResponse> {
-  const { respondWith, token, ...rest } = (options ?? {}) as WebhookOptions & {
-    token?: string;
-  };
-
-  if (token !== undefined) {
-    throw new Error(
-      '`createWebhook()` does not accept a `token` option. Webhook tokens are always generated for you. Use `createHook()` with `resumeHook()` for deterministic token patterns.'
-    );
-  }
-
-  let metadata: Pick<WebhookOptions, 'respondWith'> | undefined;
-  if (typeof respondWith !== 'undefined') {
-    metadata = { respondWith };
-  }
-
-  const hook = createHook({ ...rest, metadata, isWebhook: true }) as
+  const hook = createHook(webhookHookOptions(options)) as
     | Webhook<Request>
     | Webhook<RequestWithResponse>;
 

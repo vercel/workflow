@@ -142,12 +142,18 @@ import {
 } from '../helpers.js';
 import { armLockTick, worldRunsLockTicks } from '../lock-tick.js';
 import { isLockRefusal, publishLockHandoffWakes } from '../lock-wake.js';
+import {
+  type NodeContinuation,
+  NodeContinuationRejected,
+  nodeContinuationStore,
+} from '../node-continuation.js';
 import { observeOutOfBandWriters } from '../out-of-band-observation.js';
 import { QuickJSAssetError } from '../quickjs-asset-error.js';
 import {
   forgetRunAtSnapshotThreshold,
   tick,
 } from '../quickjs-delivery-shared.js';
+import { getCompactQuickJSEngine } from '../quickjs-precompiled.js';
 import {
   checkSnapshotMetadataBounds,
   openSnapshot,
@@ -673,6 +679,18 @@ async function runDelivery(
     void result.catch(() => {});
     return result;
   });
+  // A cold checkpoint can skip hydrating the prefix altogether. On these
+  // deliveries, wait for the checkpoint probe before speculatively preparing
+  // payloads from the initial log. Replay can still demand any payload if
+  // validation rejects a checkpoint or an unread hook needs a prefix payload.
+  let deferReplayPreparation =
+    process.env.WORKFLOW_NODE_CONTINUATIONS === '1' &&
+    world.experimental_snapshots !== undefined;
+  const getContinuationStore = once(async () =>
+    process.env.WORKFLOW_NODE_CONTINUATIONS === '1'
+      ? nodeContinuationStore(world, runId, await encryptionKey.value)
+      : undefined
+  );
   let replayPayloadCache: ReplayPayloadCache | undefined;
   const startReplayPayloadCache = (
     workflow?: Pick<WorkflowRun, 'executionContext'>
@@ -692,7 +710,7 @@ async function runDelivery(
       startReplayPayloadCache(creation);
       startWorkflowCompile(creation);
     }
-    replayPayloadCache?.prepareEvent(event);
+    if (!deferReplayPreparation) replayPayloadCache?.prepareEvent(event);
   };
   /**
    * What this delivery's own committed writes owe the queue and it has not
@@ -1245,6 +1263,17 @@ async function runDelivery(
       (p) => writeInBand(data, p)
     );
   /**
+   * Number of historical events skipped ahead of `log.events` when this
+   * delivery booted from a snapshot/continuation cursor instead of `fullLoad`.
+   */
+  let deltaBaseCount = 0;
+  /**
+   * Global event count covered by `log.cursor` (updated on `fullLoad`,
+   * `deltaLoad`, and `loadAfter`; local writes via `absorbWrite` do not move
+   * it). Used to attach an exact `eventsCursor` to saved Node continuations.
+   */
+  let cursorEventIndex = 0;
+  /**
    * Full load: replaces the log and adopts its fence snapshot. The read and
    * the adoption run in the writer's queue (`exclusive`): an inline body's
    * write in flight beside the read would otherwise be counted by the
@@ -1278,6 +1307,7 @@ async function runDelivery(
       writer.adoptSnapshot(snapshot, { keepFence: fenceMoved });
       return read;
     });
+    deltaBaseCount = 0;
     if (loaded.maxEvents !== undefined) {
       maxEventsLimit = clampMaxEvents(loaded.maxEvents);
     }
@@ -1314,10 +1344,42 @@ async function runDelivery(
       log = { events: fold, cursor: complete ? loaded.cursor : null };
       indexOf(log.events).merge(unconfirmed);
     }
+    cursorEventIndex = log.cursor !== null ? log.events.length : 0;
     // The load can hold events above the snapshot its first
     // page carried. Every slot it read is allocated, the ones
     // left out of the log too.
     writer.observeSlot(maxEventSlot(loaded.events) ?? 0);
+    return log;
+  };
+  /**
+   * Delta load from a saved snapshot/continuation cursor: adopts the fence
+   * snapshot from the first page without reading the historical prefix.
+   */
+  const deltaLoad = async (
+    cursor: string,
+    baseEventCount: number
+  ): Promise<LoadedEventLog> => {
+    const loaded = await writer.exclusive(async () => {
+      const read = await loadWorkflowRunEvents(runId, cursor, {
+        specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        captureSnapshot: true,
+      });
+      writer.adoptSnapshot(requireLoadSnapshot(runId, read));
+      return read;
+    });
+    deltaBaseCount = loaded.fullReloaded ? 0 : baseEventCount;
+    if (loaded.maxEvents !== undefined) {
+      maxEventsLimit = clampMaxEvents(loaded.maxEvents);
+    }
+    logStoppedAtEventLimit = false;
+    for (const event of loaded.events) {
+      prepareReplayEvent(event);
+    }
+    logBehind = false;
+    log = { events: loaded.events, cursor: loaded.cursor };
+    cursorEventIndex =
+      loaded.cursor !== null ? deltaBaseCount + loaded.events.length : 0;
+    writer.observeSlot(indexOf(log.events).maxSlot() ?? 0);
     return log;
   };
   /**
@@ -1366,7 +1428,13 @@ async function runDelivery(
     // it. Reading the page again is harmless: the log
     // keeps one event per id.
     if (foldReadIntoLog(page.events, 'read')) {
+      if (page.fullReloaded) {
+        deltaBaseCount = 0;
+      }
       log.cursor = page.cursor ?? log.cursor;
+      if (log.cursor !== null) {
+        cursorEventIndex = deltaBaseCount + log.events.length;
+      }
     }
     return log;
   };
@@ -2122,6 +2190,8 @@ async function runDelivery(
     let run: WorkflowRun | undefined;
     let preloadedSnapshot: PreloadedQuickJSSnapshot | undefined;
     let snapshotAlreadyProbed: ProbedQuickJSSnapshot | undefined;
+    let preloadedNodeContinuation: NodeContinuation | undefined;
+    let preloadedNodeContinuationLoaded = false;
     if (turbo && runInput) {
       run = startTurbo(runInput);
       try {
@@ -2261,6 +2331,14 @@ async function runDelivery(
         } catch {
           isQuickJS = false;
         }
+        const compactEngine = isQuickJS
+          ? await getCompactQuickJSEngine().catch(() => undefined)
+          : undefined;
+        const expectedQuickJSEngineVersion =
+          compactEngine?.version ??
+          (quickjsModule.status === 'fulfilled'
+            ? quickjsModule.value.quickjsWasiVersion
+            : undefined);
         let parkedMissReason: string | undefined;
         if (
           parkedMetadataValid &&
@@ -2270,8 +2348,7 @@ async function runDelivery(
           tailOutcome.value?.snapshot !== undefined &&
           quickjsModule.status === 'fulfilled' &&
           keyOutcome.status === 'fulfilled' &&
-          parkedSnapshot.metadata.engineVersion ===
-            quickjsModule.value.quickjsWasiVersion
+          parkedSnapshot.metadata.engineVersion === expectedQuickJSEngineVersion
         ) {
           const tail = tailOutcome.value;
           const fenceSnapshot = tail.snapshot;
@@ -2340,7 +2417,7 @@ async function runDelivery(
                   ? 'missing_fence_snapshot'
                   : quickjsModule.status === 'fulfilled' &&
                       parkedSnapshot.metadata.engineVersion !==
-                        quickjsModule.value.quickjsWasiVersion
+                        expectedQuickJSEngineVersion
                     ? 'format_mismatch'
                     : 'load_failed';
           span?.addEvent('workflow.quickjs.snapshot.parked_miss', {
@@ -2468,10 +2545,14 @@ async function runDelivery(
             } else if (snapshotOutcome.value !== null) {
               const loaded = snapshotOutcome.value;
               let fallbackReason: string | undefined;
-              const [resolvedKey, quickjsModule] = await Promise.all([
-                encryptionKey.value,
-                import('./quickjs-entrypoint.js'),
-              ]);
+              const [resolvedKey, quickjsModule, compactEngine] =
+                await Promise.all([
+                  encryptionKey.value,
+                  import('./quickjs-entrypoint.js'),
+                  getCompactQuickJSEngine().catch(() => undefined),
+                ]);
+              const expectedEngine =
+                compactEngine?.version ?? quickjsModule.quickjsWasiVersion;
               if (!resolvedKey && !isUnencryptedSnapshottingAllowed()) {
                 if (isSnapshotThresholdConfigured(run)) {
                   warnOnce('snapshot-unencrypted', () =>
@@ -2491,8 +2572,7 @@ async function runDelivery(
                   version !== SNAPSHOT_FORMAT_VERSION ||
                   loaded.metadata.rngDraws === undefined ||
                   loaded.metadata.serdeRootPtr === undefined ||
-                  loaded.metadata.engineVersion !==
-                    quickjsModule.quickjsWasiVersion
+                  loaded.metadata.engineVersion !== expectedEngine
                 ) {
                   fallbackReason = 'format_mismatch';
                   runtimeLogger.warn(
@@ -2502,7 +2582,7 @@ async function runDelivery(
                       snapshotVersion: version,
                       expectedVersion: SNAPSHOT_FORMAT_VERSION,
                       snapshotEngine: loaded.metadata.engineVersion,
-                      expectedEngine: quickjsModule.quickjsWasiVersion,
+                      expectedEngine,
                     }
                   );
                 } else if (outOfBounds) {
@@ -2660,24 +2740,47 @@ async function runDelivery(
             }
           }
           if (!preloadedSnapshot) {
-            try {
-              await fullLoad();
-            } catch (error) {
+            let usedNodeDelta = false;
+            if (
+              !isQuickJS &&
+              run.status === 'running' &&
+              process.env.WORKFLOW_NODE_CONTINUATIONS === '1'
+            ) {
+              preloadedNodeContinuation = await getContinuationStore.value
+                .then((store) => store?.load().catch(() => undefined))
+                .catch(() => undefined);
+              preloadedNodeContinuationLoaded = true;
+              if (
+                preloadedNodeContinuation?.eventsCursor &&
+                preloadedNodeContinuation.attachedHooks !== undefined
+              ) {
+                await deltaLoad(
+                  preloadedNodeContinuation.eventsCursor,
+                  preloadedNodeContinuation.prefixLength
+                );
+                usedNodeDelta = true;
+              }
+            }
+            if (!usedNodeDelta) {
               try {
-                if (
-                  !WorkflowRunNotFoundError.is(error) &&
-                  !(WorkflowWorldError.is(error) && error.status === 404)
-                ) {
-                  throw error;
-                }
-                span?.addEvent('workflow.replay.load.not_found_retry');
                 await fullLoad();
-              } catch (retryError) {
-                workflowRun ??= run;
-                if (await recordWorkflowSetupFailure(retryError)) {
-                  return undefined;
+              } catch (error) {
+                try {
+                  if (
+                    !WorkflowRunNotFoundError.is(error) &&
+                    !(WorkflowWorldError.is(error) && error.status === 404)
+                  ) {
+                    throw error;
+                  }
+                  span?.addEvent('workflow.replay.load.not_found_retry');
+                  await fullLoad();
+                } catch (retryError) {
+                  workflowRun ??= run;
+                  if (await recordWorkflowSetupFailure(retryError)) {
+                    return undefined;
+                  }
+                  throw retryError;
                 }
-                throw retryError;
               }
             }
           }
@@ -2783,6 +2886,7 @@ async function runDelivery(
       }
       const hasRunStarted =
         preloadedSnapshot !== undefined ||
+        deltaBaseCount > 0 ||
         log.events.some((event) => event.eventType === 'run_started');
       if (!hasRunStarted) {
         try {
@@ -2931,6 +3035,7 @@ async function runDelivery(
     assert(log, 'The event log is loaded before replay');
     invocationStartedClean =
       preloadedSnapshot === undefined &&
+      deltaBaseCount === 0 &&
       log.events.every(
         (e) =>
           e.eventType === 'run_created' ||
@@ -3079,6 +3184,9 @@ async function runDelivery(
       const { runWorkflowWithQuickJS } = await import(
         './quickjs-entrypoint.js'
       );
+      // Out here, because an error below fails the run. A deployment that lacks
+      // the engine, or cannot compile it, leaves the delivery to be retried.
+      await getCompactQuickJSEngine();
       try {
         const quickjsResult = await runWorkflowWithQuickJS({
           workflowCode: effectiveWorkflowCode,
@@ -3196,6 +3304,12 @@ async function runDelivery(
     span?.setAttributes(Attribute.WorkflowVm('node'));
 
     let session: WorkflowSession | null = null;
+    const continuationStore = await getContinuationStore.value;
+    // Restoration is useful on a cold delivery. Retained sessions still
+    // take the normal in-memory path inside the invocation.
+    let continuationProbe = preloadedNodeContinuationLoaded
+      ? Promise.resolve(preloadedNodeContinuation)
+      : continuationStore?.load().catch(() => undefined);
     const continuedHookIds = new Set<string>();
 
     // Inline steps run as background work of this delivery,
@@ -4549,7 +4663,7 @@ async function runDelivery(
     /** Throws `MaxEventsExceededError` for a log at the run's ceiling. */
     const enforceEventLimit = (events: readonly Event[]): void => {
       if (maxEventsLimit === undefined) return;
-      const workflowEventCount = countWorkflowEvents(events);
+      const workflowEventCount = deltaBaseCount + countWorkflowEvents(events);
       if (workflowEventCount >= maxEventsLimit) {
         throw eventLimitError(events);
       }
@@ -4743,7 +4857,8 @@ async function runDelivery(
           if (
             speculationsBySlot.size > 0 &&
             (awaitedOutcomeWrites > 0 ||
-              indexOf(log.events).slotGap() !== undefined)
+              (deltaBaseCount === 0 &&
+                indexOf(log.events).slotGap() !== undefined))
           ) {
             if ((await drainRunAhead()) === 'repair') {
               await repairRunAhead();
@@ -4753,8 +4868,13 @@ async function runDelivery(
             await repairRunAheadIfDue();
           }
           // A dense log, which the index answers without a pass, has
-          // nothing to settle.
-          if (indexOf(log.events).slotGap() !== undefined) {
+          // nothing to settle. When booted from a continuation cursor
+          // (`deltaBaseCount > 0`), slots `1..deltaBaseCount` live in the
+          // skipped prefix and are not a hole.
+          if (
+            deltaBaseCount === 0 &&
+            indexOf(log.events).slotGap() !== undefined
+          ) {
             const settled = await settleEventSlotGap(
               runId,
               { events: log.events, cursor: log.cursor },
@@ -4823,10 +4943,9 @@ async function runDelivery(
             replayPayloadCache,
             'Node workflow replay requires payload preparation'
           );
-          const payloadPrewarm = replayPayloadCache.prewarm(
-            workflowRun,
-            log.events
-          );
+          let payloadPrewarm = deferReplayPreparation
+            ? undefined
+            : replayPayloadCache.prewarm(workflowRun, log.events);
           passConsumedSlot = indexOf(log.events).maxSlot() ?? 0;
           const rebase = pendingRebase;
           pendingRebase = undefined;
@@ -4850,31 +4969,96 @@ async function runDelivery(
               compiled || dynamicWorkflowScripts,
               'Node workflow replay requires compiled scripts'
             );
-            workflowResult = await replayWorkflow({
-              workflowCode: effectiveWorkflowCode,
+            const restore = await continuationProbe;
+            continuationProbe = undefined;
+            const useDeltaRestore = deltaBaseCount > 0 && Boolean(restore);
+            const count = useDeltaRestore ? 0 : (restore?.prefixLength ?? 0);
+            payloadPrewarm ??= replayPayloadCache.prewarm(
               workflowRun,
-              events: consumed,
-              encryptionKey: await encryptionKey.value,
-              replayPayloadCache,
-              ...((compiled ?? dynamicWorkflowScripts)
-                ? {
-                    compiledWorkflowScripts: await (compiled ??
-                      dynamicWorkflowScripts),
+              log.events,
+              Number.isSafeInteger(count) &&
+                count >= 0 &&
+                count <= log.events.length
+                ? count
+                : 0
+            );
+            deferReplayPreparation = false;
+            const currentRun = workflowRun;
+            const runNodeReplay = async (
+              currentEvents: Event[],
+              nodeContinuationsOpt:
+                | { restore?: NodeContinuation; deltaOnly?: boolean }
+                | undefined
+            ) =>
+              replayWorkflow({
+                ...(nodeContinuationsOpt
+                  ? { nodeContinuations: nodeContinuationsOpt }
+                  : {}),
+                workflowCode: effectiveWorkflowCode,
+                workflowRun: currentRun,
+                events: currentEvents,
+                encryptionKey: await encryptionKey.value,
+                replayPayloadCache,
+                ...((compiled ?? dynamicWorkflowScripts)
+                  ? {
+                      compiledWorkflowScripts: await (compiled ??
+                        dynamicWorkflowScripts),
+                    }
+                  : {}),
+                worldCapabilities: world.capabilities,
+                drainPendingQueue: pendingQueueDrain(world, (data, params) =>
+                  writeInBand(data, params)
+                ),
+                // `start({ hook })` runs: the body's createHook with the start
+                // token binds to the Hook the admission created. Undefined for
+                // every other run.
+                startHook: resolveRunStartHook({
+                  events: currentEvents,
+                  workflowRun: currentRun,
+                  runInput,
+                }),
+              });
+            if (useDeltaRestore) {
+              try {
+                workflowResult = await runNodeReplay(
+                  consumed,
+                  continuationStore && !dynamicWorkflowScripts
+                    ? { restore, deltaOnly: true }
+                    : undefined
+                );
+              } catch (deltaErr) {
+                if (!(deltaErr instanceof NodeContinuationRejected)) {
+                  throw deltaErr;
+                }
+                runtimeLogger.info(
+                  'Node runtime: rejected delta workflow continuation, falling back to full load',
+                  {
+                    workflowRunId: runId,
+                    reason: String(
+                      (deltaErr.cause as Error | undefined)?.message ??
+                        deltaErr.message
+                    ),
                   }
-                : {}),
-              worldCapabilities: world.capabilities,
-              drainPendingQueue: pendingQueueDrain(world, (data, params) =>
-                writeInBand(data, params)
-              ),
-              // `start({ hook })` runs: the body's createHook with the start
-              // token binds to the Hook the admission created. Undefined for
-              // every other run.
-              startHook: resolveRunStartHook({
-                events: log.events,
-                workflowRun,
-                runInput,
-              }),
-            });
+                );
+                const reloaded = await fullLoad();
+                payloadPrewarm = replayPayloadCache.prewarm(
+                  currentRun,
+                  reloaded.events,
+                  0
+                );
+                workflowResult = await runNodeReplay(
+                  orderConsumed(reloaded.events),
+                  continuationStore && !dynamicWorkflowScripts ? {} : undefined
+                );
+              }
+            } else {
+              workflowResult = await runNodeReplay(
+                consumed,
+                continuationStore && !dynamicWorkflowScripts
+                  ? { restore }
+                  : undefined
+              );
+            }
           }
           await payloadPrewarm;
 
@@ -4901,6 +5085,7 @@ async function runDelivery(
               throw err;
             }
             recordTerminalRun(world, runId);
+            await continuationStore?.delete().catch(() => undefined);
             // An out-of-band terminal event (a `run_cancelled`,
             // or a `run_failed` from a step's invocation) can
             // land below this one; the first terminal event by
@@ -4960,6 +5145,45 @@ async function runDelivery(
             servedByRetained
           );
           if (outcome.type === 'return') {
+            if (workflowResult.nodeContinuation && continuationStore) {
+              const nc = workflowResult.nodeContinuation;
+              if (log.cursor !== null && cursorEventIndex < nc.prefixLength) {
+                await loadAfter().catch(() => undefined);
+              }
+              if (nc.attachedHooks !== undefined && log.cursor !== null) {
+                if (cursorEventIndex === nc.prefixLength) {
+                  nc.eventsCursor = log.cursor;
+                } else if (
+                  nc.prefixLength > deltaBaseCount &&
+                  (log.cursor.startsWith('eid:') ||
+                    log.cursor.startsWith('evnt_'))
+                ) {
+                  const boundaryEvent =
+                    log.events[nc.prefixLength - deltaBaseCount - 1];
+                  if (boundaryEvent?.eventId) {
+                    nc.eventsCursor = log.cursor.startsWith('eid:')
+                      ? `eid:${boundaryEvent.eventId}`
+                      : boundaryEvent.eventId;
+                  }
+                } else if (
+                  nc.prefixLength === deltaBaseCount &&
+                  preloadedNodeContinuation?.eventsCursor
+                ) {
+                  nc.eventsCursor = preloadedNodeContinuation.eventsCursor;
+                }
+              }
+              const storedBytes = await continuationStore
+                .save(nc)
+                .catch(() => undefined);
+              if (storedBytes !== undefined) {
+                runtimeLogger.debug('Stored Node workflow continuation', {
+                  workflowRunId: runId,
+                  storedBytes,
+                  hasCursor: Boolean(nc.eventsCursor),
+                });
+              }
+            }
+
             return outcome.result;
           }
           if (outcome.type === 'reload-full') {
@@ -6943,6 +7167,10 @@ async function runDelivery(
       throw failErr;
     }
     recordTerminalRun(world, runId);
+    const continuationStore = await getContinuationStore.value.catch(
+      () => undefined
+    );
+    await continuationStore?.delete().catch(() => undefined);
     // As for completion: an out-of-band terminal event at a
     // lower position decided the run instead.
     const recordedStatus = failedResult?.run?.status;

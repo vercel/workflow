@@ -29,6 +29,38 @@ import { isDeliveryIdle } from './private.js';
 import { describeDivergenceContext } from './replay-divergence.js';
 import { ReplayPayloadCache } from './replay-payload-cache.js';
 import { getPortLazy } from './runtime/get-port-lazy.js';
+import {
+  type AttachedHookMap,
+  bundleHash,
+  type ContinuationFrame,
+  type ContinuationProgram,
+  canCapturePending,
+  continuationPrefix,
+  continuationSuffix,
+  decodeContinuationFrame,
+  dispatchContinuationEffects,
+  dispatchPlannedEffects,
+  encodeContinuationFrame,
+  HOOK_CONFLICT_EFFECT,
+  HOOK_EFFECT,
+  HOOK_NEXT_EFFECT,
+  HOOK_OPEN_EFFECT,
+  hydrateAttachedHooks,
+  type IteratorCheckpoint,
+  MAX_CONTINUATION_DRAWS,
+  NODE_CONTINUATION,
+  type NodeContinuation,
+  NodeContinuationNeedsReplay,
+  NodeContinuationRejected,
+  RATE_LIMIT_EFFECT,
+  runContinuationProgram,
+  serializeAttachedHooks,
+  SET_ATTRIBUTES_EFFECT,
+  SLEEP_EFFECT,
+  validateDeltaSuffix,
+  validFrame,
+  WEBHOOK_EFFECT,
+} from './runtime/node-continuation.js';
 import { runIdCreatedAt } from './runtime/run-id-time.js';
 import type { RunStartHook } from './runtime/start-hook-binding.js';
 import { createSeededNanoid } from './seeded-nanoid.js';
@@ -43,9 +75,13 @@ import {
   dehydrateWorkflowReturnValue,
   hydrateWorkflowArguments,
 } from './serialization.js';
-import { createUseStep } from './step.js';
+import { createUseStep, reattachStepPromise } from './step.js';
 import {
   BODY_INIT_SYMBOL,
+  NODE_CONTINUATION_BOUND,
+  NODE_CONTINUATION_CLASSES,
+  NODE_CONTINUATION_CLOSURES,
+  NODE_CONTINUATION_PROGRAMS,
   STABLE_ULID,
   WORKFLOW_CREATE_HOOK,
   WORKFLOW_GET_STREAM_ID,
@@ -70,15 +106,22 @@ import {
   createAbortSignalConstructor,
   createCreateAbortController,
   createWorkflowAbortSignalClass,
+  type LiveAbortControllerInfo,
   registerWorkflowAbortSignalClass,
 } from './workflow/abort-controller.js';
 import { createSetAttributes } from './workflow/attribute-dispatcher.js';
 import type { WorkflowMetadata } from './workflow/get-workflow-metadata.js';
 import { WORKFLOW_CONTEXT_SYMBOL } from './workflow/get-workflow-metadata.js';
-import { createCreateHook } from './workflow/hook.js';
+import {
+  createCreateHook,
+  type HookReattachment,
+  type TrackedHookMeta,
+} from './workflow/hook.js';
 import { createLock } from './workflow/lock.js';
 import { createRateLimit } from './workflow/rate-limit.js';
-import { createSleep } from './workflow/sleep.js';
+import { dispatchWorkflowAttributes } from './workflow/set-attributes.js';
+import { createSleep, reattachSleepPromise } from './workflow/sleep.js';
+import { webhookHookOptions } from './workflow/webhook-hook-options.js';
 
 /**
  * Drain pending queue items at workflow completion (success or failure).
@@ -136,6 +179,11 @@ interface WorkflowSessionOptions {
   readonly encryptionKey: PayloadKey | undefined;
   readonly replayPayloadCache: ReplayPayloadCache;
   readonly compiledWorkflowScripts?: CompiledWorkflowScripts;
+  readonly nodeContinuations?: {
+    restore?: NodeContinuation;
+    /** True when `events` holds only the delta suffix after `restore.eventsCursor`. */
+    deltaOnly?: boolean;
+  };
   /** Records the end-of-run drain. */
   readonly drainPendingQueue?: PendingQueueDrain;
   readonly worldCapabilities?: WorldCapabilities;
@@ -259,6 +307,7 @@ export type WorkflowResult =
       readonly type: 'suspended';
       readonly suspension: WorkflowSuspension;
       readonly session: WorkflowSession;
+      readonly nodeContinuation?: NodeContinuation;
       /**
        * Events the replay walked past unclaimed and is still holding, if any.
        * Ordinary on a suspension, and only actionable across a run's
@@ -292,11 +341,49 @@ export function replayWorkflow(
     options.workflowRun,
     options.events,
     async (span) => {
-      const { session, execution } = await createWorkflowSession(options);
-      span?.setAttributes({
-        ...Attribute.WorkflowArgumentsCount(session.argumentCount),
-      });
-      return recordResult(await execution, span);
+      const run = async (sessionOptions: WorkflowSessionOptions) => {
+        const { session, execution } =
+          await createWorkflowSession(sessionOptions);
+        span?.setAttributes({
+          ...Attribute.WorkflowArgumentsCount(session.argumentCount),
+        });
+        return recordResult(await execution, span);
+      };
+      try {
+        return await run(options);
+      } catch (error) {
+        if (options.nodeContinuations?.deltaOnly) {
+          // Caller loaded only delta events; propagate so it can do a full load
+          // and replay from event 0.
+          throw error;
+        }
+        if (error instanceof NodeContinuationNeedsReplay) {
+          return run({ ...options, nodeContinuations: undefined });
+        }
+        if (
+          !(error instanceof NodeContinuationRejected) ||
+          !options.nodeContinuations?.restore
+        ) {
+          throw error;
+        }
+        runtimeLogger.info(
+          'Node runtime: rejected workflow continuation, replaying',
+          {
+            workflowRunId: options.workflowRun.runId,
+            reason: String(
+              (error.cause as Error | undefined)?.message ?? error.message
+            ),
+          }
+        );
+        try {
+          return await run({ ...options, nodeContinuations: {} });
+        } catch (retryError) {
+          if (retryError instanceof NodeContinuationNeedsReplay) {
+            return run({ ...options, nodeContinuations: undefined });
+          }
+          throw retryError;
+        }
+      }
     }
   );
 }
@@ -315,7 +402,14 @@ export function resumeWorkflow(
       span?.setAttributes({
         ...Attribute.WorkflowArgumentsCount(session.argumentCount),
       });
-      const result = await session.resume(events, rebase);
+      let result: WorkflowResumeResult;
+      try {
+        result = await session.resume(events, rebase);
+      } catch (error) {
+        if (error instanceof NodeContinuationRejected)
+          return { type: 'replay' };
+        throw error;
+      }
       return result.type === 'replay' ? result : recordResult(result, span);
     }
   );
@@ -452,6 +546,7 @@ async function createWorkflowSessionInner(
     encryptionKey,
     replayPayloadCache,
     compiledWorkflowScripts,
+    nodeContinuations,
     drainPendingQueue,
     worldCapabilities,
     startHook,
@@ -497,10 +592,14 @@ async function createWorkflowSessionInner(
     context,
     globalThis: vmGlobalThis,
     updateTimestamp,
+    randomDraws,
   } = createContext({
     seed: `${workflowRun.runId}:${workflowRun.workflowName}:${workflowRun.deploymentId}`,
     fixedTimestamp,
+    trackRandomDraws: Boolean(nodeContinuations),
   });
+
+  const codeHash = nodeContinuations ? bundleHash(workflowCode) : undefined;
 
   // Each replay rebuilds frozen state versions from the log it reads, and
   // inline steps resolve their inputs against the same context.
@@ -550,6 +649,7 @@ async function createWorkflowSessionInner(
     state satisfies never;
   };
 
+  const originalRandom = vmGlobalThis.Math.random;
   const ulid = monotonicFactory(() => vmGlobalThis.Math.random());
   // Correlation IDs must be replay-stable. `startedAt` differs between a turbo
   // delivery and a later server-backed replay, so use fixedTimestamp.
@@ -561,8 +661,10 @@ async function createWorkflowSessionInner(
   // wait out serialization-driven draws, and counting extra draws only extends
   // the wait (see the termination note on `quiesceEarlierCascades`).
   let mintCount = 0;
+  let firstMintDraw = 0;
   const generateUlid = () => {
-    mintCount += 1;
+    if (codeHash && mintCount === 0) firstMintDraw = randomDraws();
+    mintCount++;
     return ulid(fixedTimestamp);
   };
   const generateNanoid = createSeededNanoid(() => vmGlobalThis.Math.random());
@@ -594,7 +696,76 @@ async function createWorkflowSessionInner(
     }
   };
 
-  const eventsConsumer = new EventsConsumer(events, {
+  const proposed = nodeContinuations?.restore;
+  const deltaOnly = nodeContinuations?.deltaOnly === true;
+  const deltaAttached: AttachedHookMap | undefined =
+    deltaOnly &&
+    codeHash &&
+    proposed?.bundleHash === codeHash &&
+    validateDeltaSuffix(events)
+      ? hydrateAttachedHooks(proposed.attachedHooks, proposed.liveHooks)
+      : undefined;
+  const prefix = deltaOnly
+    ? deltaAttached && proposed
+      ? {
+          hash: proposed.prefixHash,
+          completedOperations: proposed.minted,
+          attached: deltaAttached,
+        }
+      : undefined
+    : codeHash && proposed?.bundleHash === codeHash
+      ? continuationPrefix(
+          events,
+          proposed.prefixLength,
+          proposed.liveHooks,
+          startHook,
+          proposed.liveOps
+        )
+      : undefined;
+  const restored =
+    prefix &&
+    proposed &&
+    prefix.hash === proposed.prefixHash &&
+    prefix.completedOperations === proposed.minted &&
+    Number.isSafeInteger(proposed.firstMintDraw) &&
+    Number.isSafeInteger(proposed.randomDraws) &&
+    proposed.firstMintDraw >= 0 &&
+    proposed.firstMintDraw <= proposed.randomDraws &&
+    proposed.randomDraws <= MAX_CONTINUATION_DRAWS &&
+    proposed.minted <= 100_000 &&
+    Number.isFinite(proposed.clock) &&
+    proposed.frame instanceof Uint8Array
+      ? proposed
+      : undefined;
+  if (deltaOnly && !restored) {
+    throw new NodeContinuationRejected(
+      'Delta Node workflow continuation could not be validated'
+    );
+  }
+  const skipped = restored?.prefixLength ?? 0;
+  const originalPrefix = deltaOnly ? [] : events.slice(0, skipped);
+  type Boundary = {
+    index: number;
+    clock: number;
+    minted: number;
+    firstMintDraw: number;
+    randomDraws: number;
+    liveHooks: IteratorCheckpoint[];
+    liveOps: string[];
+  };
+  type Candidate = {
+    frame: ContinuationFrame;
+    encoded?: Uint8Array;
+  } & Boundary;
+  let candidate: Candidate | undefined;
+  let replayBoundary: Candidate | undefined;
+
+  const replayEvents = deltaOnly
+    ? events
+    : skipped
+      ? events.slice(skipped)
+      : events;
+  const eventsConsumer = new EventsConsumer(replayEvents, {
     onUnconsumedEvent: (event) => {
       // `workflowContext` is assigned below, before any event can be offered,
       // so it is always populated by the time this fires. The appended detail
@@ -763,12 +934,152 @@ async function createWorkflowSessionInner(
     return EventConsumerResult.NotConsumed;
   });
 
-  const useStep = createUseStep(workflowContext);
-  const createHook = createCreateHook(workflowContext);
-  const sleep = createSleep(workflowContext);
+  const liveTrackedOps = new Set<string>();
+  const opTracker = {
+    onCreated: (correlationId: string) => {
+      liveTrackedOps.add(correlationId);
+    },
+    onSettled: (correlationId: string) => {
+      liveTrackedOps.delete(correlationId);
+    },
+  };
+  const liveAbortControllers = new Map<string, LiveAbortControllerInfo>();
+  const liveRawHooks = new Map<string, TrackedHookMeta>();
+
+  const useStep = createUseStep(workflowContext, opTracker);
+  const createHook = createCreateHook(workflowContext, (meta) => {
+    liveRawHooks.set(meta.correlationId, meta);
+  });
+  const iteratorHooks = new Map<
+    string,
+    {
+      checkpoint: IteratorCheckpoint;
+      hook: ReturnType<typeof createHook>;
+      stream: AsyncIterator<unknown>;
+    }
+  >();
+  function openIteratorHook(
+    options: Parameters<typeof createHook>[0],
+    saved?: IteratorCheckpoint,
+    reattach?: HookReattachment
+  ) {
+    let correlationId: string | undefined;
+    const hook = createHook(options, reattach, (id) => {
+      correlationId = id;
+    });
+    if (!correlationId)
+      throw new NodeContinuationRejected('Hook did not report its identity');
+    const entry = {
+      checkpoint: saved
+        ? { ...saved }
+        : { correlationId, token: hook.token, deliveries: 0 },
+      hook,
+      stream: hook[Symbol.asyncIterator](),
+    };
+    iteratorHooks.set(correlationId, entry);
+    return entry;
+  }
+  const restoredAbortHooks = new Map<
+    string,
+    { hasCreatedEvent: boolean; aborted: boolean }
+  >();
+  if (restored?.liveHooks && prefix) {
+    for (const hook of restored.liveHooks) {
+      const attached = prefix.attached.get(hook.correlationId);
+      if (!attached) {
+        throw new NodeContinuationRejected('Hook is missing from the prefix');
+      }
+      if (hook.isAbort) {
+        restoredAbortHooks.set(hook.correlationId, {
+          hasCreatedEvent: true,
+          aborted: hook.deliveries > 0,
+        });
+        continue;
+      }
+      if (hook.isRaw) {
+        createHook(
+          { token: hook.token },
+          {
+            correlationId: hook.correlationId,
+            creation: attached.creation,
+            resumeIds: [...attached.resumeIds],
+            buffered: attached.buffered,
+            delivered: hook.deliveries,
+            disposed: attached.disposed,
+            conflicted: attached.conflicted,
+            conflictingRunId: attached.conflictingRunId,
+          }
+        );
+        continue;
+      }
+      openIteratorHook({ token: hook.token }, hook, {
+        correlationId: hook.correlationId,
+        creation: attached.creation,
+        resumeIds: [...attached.resumeIds],
+        buffered: attached.buffered,
+      });
+    }
+  }
+
+  async function nextIteratorHook(
+    handle: unknown,
+    options: Parameters<typeof createHook>[0]
+  ) {
+    const entry =
+      typeof handle === 'string'
+        ? iteratorHooks.get(handle)
+        : openIteratorHook(options);
+    if (!entry)
+      throw new NodeContinuationRejected(
+        'Checkpoint is missing an active iterator hook'
+      );
+    const item = await entry.stream.next();
+    if (!item.done) entry.checkpoint.deliveries++;
+    return {
+      done: !!item.done,
+      value: item.value,
+      handle: entry.checkpoint.correlationId,
+    };
+  }
+
+  const sleep = createSleep(workflowContext, opTracker);
   const rateLimit = createRateLimit(workflowContext, workflowRun.specVersion);
   const lock = createLock(workflowContext, workflowRun.specVersion);
   const setAttributes = createSetAttributes(workflowContext);
+
+  // Global cross-module continuation registries inside the workflow VM.
+  (vmGlobalThis as unknown as Record<symbol, unknown>)[
+    NODE_CONTINUATION_PROGRAMS
+  ] = new Map();
+  (vmGlobalThis as unknown as Record<symbol, unknown>)[
+    NODE_CONTINUATION_CLOSURES
+  ] = new Map();
+  (vmGlobalThis as unknown as Record<symbol, unknown>)[
+    NODE_CONTINUATION_CLASSES
+  ] = new Map();
+
+  // Preserve serializability when `.bind()` is called on a lifted closure
+  // inside the workflow VM (e.g. AI SDK telemetry callback binding).
+  const vmFnBind = vmGlobalThis.Function.prototype.bind;
+  const CLOSURE_SYM = Symbol.for('workflow.experimental.nodeContinuationClosure');
+  vmGlobalThis.Function.prototype.bind = function continuationBind(
+    this: Function,
+    thisArg: unknown,
+    ...boundArgs: unknown[]
+  ) {
+    const bound = vmFnBind.apply(this, [thisArg, ...boundArgs]);
+    if (
+      typeof this === 'function' &&
+      (Object.prototype.hasOwnProperty.call(this, CLOSURE_SYM) ||
+        Object.prototype.hasOwnProperty.call(this, NODE_CONTINUATION_BOUND))
+    ) {
+      Object.defineProperty(bound, NODE_CONTINUATION_BOUND, {
+        value: { target: this, thisArg, args: boundArgs },
+        enumerable: false,
+      });
+    }
+    return bound;
+  };
 
   // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
   vmGlobalThis[WORKFLOW_USE_STEP] = useStep;
@@ -855,10 +1166,14 @@ async function createWorkflowSessionInner(
   // and signal.aborted is updated when the hook event is processed during replay.
   const WorkflowAbortSignal = createWorkflowAbortSignalClass();
   registerWorkflowAbortSignalClass(vmGlobalThis, WorkflowAbortSignal);
-  (vmGlobalThis as any).AbortController = createCreateAbortController(
+  const WorkflowAbortControllerClass = createCreateAbortController(
     workflowContext,
-    WorkflowAbortSignal
+    WorkflowAbortSignal,
+    (info) => {
+      liveAbortControllers.set(info.correlationId, info);
+    }
   );
+  (vmGlobalThis as any).AbortController = WorkflowAbortControllerClass;
   (vmGlobalThis as any).AbortSignal = createAbortSignalConstructor(
     vmGlobalThis.TypeError,
     WorkflowAbortSignal
@@ -1316,6 +1631,350 @@ async function createWorkflowSessionInner(
     throw new WorkflowNotRegisteredError(workflowRun.workflowName);
   }
 
+  const continuation = codeHash
+    ? (workflowFn as { [NODE_CONTINUATION]?: ContinuationProgram })[
+        NODE_CONTINUATION
+      ]
+    : undefined;
+
+  let savedFrame: ContinuationFrame | undefined;
+  if (restored) {
+    try {
+      // Evaluate the module against its original seed first. The fixed-time
+      // monotonic ULID factory seeds itself on the first mint; subsequent
+      // mints advance that factory without drawing from Math.random.
+      const seedBoundary = restored.minted
+        ? restored.firstMintDraw
+        : restored.randomDraws;
+      if (
+        vmGlobalThis.Math.random !== originalRandom ||
+        mintCount !== 0 ||
+        randomDraws() > seedBoundary
+      ) {
+        throw new Error('Module initialization diverged from the checkpoint');
+      }
+      for (let draw = randomDraws(); draw < seedBoundary; draw++)
+        originalRandom();
+      for (let i = 0; i < restored.minted; i++) generateUlid();
+      if (randomDraws() > restored.randomDraws) {
+        throw new Error('Invalid random position in continuation');
+      }
+      for (let draw = randomDraws(); draw < restored.randomDraws; draw++) {
+        originalRandom();
+      }
+      advanceClock(restored.clock);
+      const frame = decodeContinuationFrame(
+        restored.frame,
+        vmGlobalThis,
+        continuation,
+        {
+          reattachAbort(info) {
+            const meta = restoredAbortHooks.get(info.correlationId);
+            const controller = new WorkflowAbortControllerClass({
+              correlationId: info.correlationId,
+              streamName: info.streamName,
+              hookToken: info.hookToken,
+              aborted: info.aborted || Boolean(meta?.aborted),
+              reason: info.reason,
+              hasCreatedEvent: meta?.hasCreatedEvent ?? true,
+              listeners: info.listeners,
+              onabort: info.onabort,
+            });
+            return { controller, signal: controller.signal };
+          },
+          reattachHook(correlationId) {
+            const meta = liveRawHooks.get(correlationId);
+            if (!meta) {
+              throw new Error(`Missing reattached hook for ${correlationId}`);
+            }
+            return meta.hook;
+          },
+          reattachPromise(info) {
+            if (info.opKind === 'step') {
+              if (!info.stepName) {
+                throw new Error(
+                  `Missing stepName for tracked step ${info.correlationId}`
+                );
+              }
+              return reattachStepPromise(
+                workflowContext,
+                info.correlationId,
+                info.stepName,
+                opTracker
+              );
+            }
+            if (info.opKind === 'wait') {
+              return reattachSleepPromise(
+                workflowContext,
+                info.correlationId,
+                info.resumeAtMs ?? clock,
+                opTracker
+              );
+            }
+            const hookMeta = liveRawHooks.get(info.correlationId);
+            if (!hookMeta) {
+              throw new Error(
+                `Missing reattached hook for ${info.opKind}:${info.correlationId}`
+              );
+            }
+            if (info.opKind === 'hook-next') {
+              return hookMeta.hook.then(undefined, undefined);
+            }
+            if (info.opKind === 'hook-iter-next') {
+              return hookMeta.hook[Symbol.asyncIterator]().next();
+            }
+            return hookMeta.hook.getConflict();
+          },
+        }
+      );
+      if (!continuation || !validFrame(continuation, frame, vmGlobalThis)) {
+        throw new Error('Invalid continuation state');
+      }
+      savedFrame = frame;
+      runtimeLogger.info('Node runtime: restored workflow continuation', {
+        workflowRunId: workflowRun.runId,
+        skippedEvents: skipped,
+        deltaEvents: deltaOnly ? events.length : events.length - skipped,
+        deltaOnly,
+      });
+    } catch (error) {
+      throw new NodeContinuationRejected('Invalid Node workflow checkpoint', {
+        cause: error,
+      });
+    }
+  }
+
+  function continuationBoundary(): Boundary | undefined {
+    if (
+      randomDraws() > MAX_CONTINUATION_DRAWS ||
+      vmGlobalThis.Math.random !== originalRandom
+    )
+      return;
+    const liveHooks: IteratorCheckpoint[] = [
+      ...[...iteratorHooks.values()].map((hook) => ({
+        ...hook.checkpoint,
+      })),
+      ...[...liveAbortControllers.values()].map((ac) => ({
+        correlationId: ac.correlationId,
+        token: ac.token,
+        deliveries: ac.signal.aborted ? 1 : 0,
+        isAbort: true as const,
+      })),
+      ...[...liveRawHooks.values()]
+        .filter((h) => !iteratorHooks.has(h.correlationId))
+        .map((h) => ({
+          correlationId: h.correlationId,
+          token: h.token,
+          deliveries: h.getDeliveries(),
+          isRaw: true as const,
+          ...(h.isDisposed() ? { disposed: true as const } : {}),
+          ...(h.hasConflict() ? { conflicted: true as const } : {}),
+        })),
+    ];
+    return {
+      index: skipped + eventsConsumer.describe().index,
+      clock,
+      minted: mintCount,
+      firstMintDraw,
+      randomDraws: randomDraws(),
+      liveHooks,
+      liveOps: [...liveTrackedOps],
+    };
+  }
+
+  function invokeContinuationEffect(
+    stepId: string,
+    stepArgs: unknown[]
+  ): Promise<unknown> {
+    if (stepId === RATE_LIMIT_EFFECT)
+      return rateLimit(stepArgs[0] as Parameters<typeof rateLimit>[0]);
+    if (stepId === SET_ATTRIBUTES_EFFECT)
+      return dispatchWorkflowAttributes(
+        setAttributes,
+        stepArgs[0] as Parameters<typeof dispatchWorkflowAttributes>[1],
+        stepArgs[1] as Parameters<typeof dispatchWorkflowAttributes>[2]
+      );
+    if (stepId === SLEEP_EFFECT)
+      return sleep(stepArgs[0] as Parameters<typeof sleep>[0]);
+    if (stepId === WEBHOOK_EFFECT)
+      return nextIteratorHook(
+        undefined,
+        webhookHookOptions(
+          stepArgs[0] as Parameters<typeof webhookHookOptions>[0]
+        )
+      ).then(({ value }) => value);
+    if (stepId === HOOK_OPEN_EFFECT)
+      return vmGlobalThis.Promise.resolve(
+        openIteratorHook(stepArgs[0] as Parameters<typeof createHook>[0])
+          .checkpoint.correlationId
+      );
+    if (stepId === HOOK_CONFLICT_EFFECT) {
+      const hook = iteratorHooks.get(stepArgs[0] as string)?.hook;
+      if (!hook)
+        throw new NodeContinuationRejected(
+          'Checkpoint is missing a hook registration'
+        );
+      return hook.getConflict();
+    }
+    if (stepId === HOOK_NEXT_EFFECT)
+      return nextIteratorHook(
+        stepArgs[0],
+        stepArgs[1] as Parameters<typeof createHook>[0]
+      );
+    if (stepId === HOOK_EFFECT)
+      return nextIteratorHook(
+        undefined,
+        stepArgs[0] as Parameters<typeof createHook>[0]
+      ).then(({ value }) => value);
+    return useStep(stepId)(
+      ...(stepArgs as Parameters<ReturnType<typeof useStep>>)
+    );
+  }
+
+  function freezeCandidate(frame: ContinuationFrame): Candidate | undefined {
+    const boundary = continuationBoundary();
+    if (!boundary) return;
+    try {
+      const encoded = encodeContinuationFrame(
+        frame,
+        vmGlobalThis,
+        undefined,
+        continuation
+      );
+      if (encoded) return { ...boundary, frame, encoded };
+    } catch {
+      // Some values are only supported by the replay engine.
+    }
+  }
+
+  function resolveBoundaryPrefix(
+    index: number,
+    liveHooks: IteratorCheckpoint[],
+    liveOps: string[]
+  ) {
+    if (deltaOnly && restored && deltaAttached) {
+      const consumeCount = index - skipped;
+      const suffix = continuationSuffix(
+        eventsConsumer.events,
+        consumeCount,
+        restored.prefixHash,
+        deltaAttached,
+        liveHooks,
+        restored.liveOps ?? [],
+        liveOps
+      );
+      if (!suffix) return;
+      return {
+        hash: suffix.hash,
+        completedOperations: restored.minted + suffix.deltaCompletedOperations,
+        attached: suffix.attached,
+      };
+    }
+    return continuationPrefix(
+      [...originalPrefix, ...eventsConsumer.events],
+      index,
+      liveHooks,
+      startHook,
+      liveOps
+    );
+  }
+
+  function rememberReplayBoundary(entry: Candidate | undefined) {
+    if (!entry) return;
+    // Preserve an earlier valid entry while an opaque value is live or a
+    // native region has registered operations the frame can't reattach.
+    const nextPrefix = resolveBoundaryPrefix(
+      entry.index,
+      entry.liveHooks,
+      entry.liveOps
+    );
+    if (nextPrefix?.completedOperations === entry.minted) {
+      replayBoundary = entry;
+    }
+  }
+
+  function captureContinuation(suspension: WorkflowSuspension) {
+    if (!codeHash) return;
+    const checkpoints =
+      candidate === replayBoundary ? [candidate] : [candidate, replayBoundary];
+    const debugCapture = process.env.WORKFLOW_NODE_CONTINUATIONS_DEBUG === '1';
+    for (const checkpoint of checkpoints) {
+      if (!checkpoint) continue;
+      const {
+        frame,
+        index,
+        clock,
+        minted,
+        firstMintDraw,
+        randomDraws,
+        liveHooks,
+        liveOps,
+      } = checkpoint;
+      if (
+        !canCapturePending(
+          frame,
+          suspension.items,
+          new Set(liveHooks.map((hook) => hook.correlationId)),
+          new Set(liveOps)
+        )
+      ) {
+        if (debugCapture) {
+          console.error('[node-cont:capture-skip] canCapturePending=false', {
+            step: frame.step,
+            helper: frame.activation?.helper,
+            items: suspension.items.map((i) => i.type),
+          });
+        }
+        continue;
+      }
+      try {
+        const nextPrefix = resolveBoundaryPrefix(index, liveHooks, liveOps);
+        if (nextPrefix?.completedOperations !== minted) {
+          if (debugCapture) {
+            console.error('[node-cont:capture-skip] prefix mismatch', {
+              completedOperations: nextPrefix?.completedOperations,
+              minted,
+              index,
+              liveHooks: liveHooks.length,
+              liveOps: liveOps.length,
+            });
+          }
+          continue;
+        }
+        const attachedHooks = serializeAttachedHooks(
+          nextPrefix.attached,
+          liveHooks
+        );
+        const encoded =
+          checkpoint.encoded ??
+          encodeContinuationFrame(frame, vmGlobalThis, undefined, continuation);
+        if (!encoded && debugCapture) {
+          console.error('[node-cont:capture-skip] encodeContinuationFrame=undefined', {
+            step: frame.step,
+            helper: frame.activation?.helper,
+            pc: frame.pc,
+          });
+        }
+        if (encoded)
+          return {
+            bundleHash: codeHash,
+            prefixLength: index,
+            prefixHash: nextPrefix.hash,
+            clock,
+            minted,
+            firstMintDraw,
+            randomDraws,
+            frame: encoded,
+            ...(liveHooks.length ? { liveHooks } : {}),
+            ...(attachedHooks ? { attachedHooks } : {}),
+            ...(liveOps.length ? { liveOps } : {}),
+          };
+      } catch {
+        // Try the entry checkpoint when the latest frame can't be encoded.
+      }
+    }
+  }
+
   // Chain workflow argument hydration onto the promiseQueue so that the
   // unconsumed event check (which waits for the queue to drain) doesn't
   // fire during the async gap between run_started consumption and the
@@ -1349,7 +2008,11 @@ async function createWorkflowSessionInner(
     // promise's direct rejection (bypassing `onWorkflowError`); demote so
     // every control-flow path converges on `replay` and a later resume falls
     // back instead of throwing.
-    if (WorkflowSuspension.is(error) || ReplayDivergenceError.is(error)) {
+    if (
+      error instanceof NodeContinuationRejected ||
+      WorkflowSuspension.is(error) ||
+      ReplayDivergenceError.is(error)
+    ) {
       if (state.type === 'running') state = { type: 'replay' };
       throw error;
     }
@@ -1381,6 +2044,7 @@ async function createWorkflowSessionInner(
           type: 'suspended',
           suspension: state.suspension,
           session,
+          nodeContinuation: captureContinuation(state.suspension),
           // A suspension is not a settling point: the consumer for something
           // held may well be registered by the replay that follows this one.
           // So it is carried out for the span instead of being judged here.
@@ -1435,7 +2099,61 @@ async function createWorkflowSessionInner(
   const workflowTraceContext = await createRefreshableTraceContext();
   const replayTrace = await startTraceSpan('workflow.replay.execute');
   const workflowBody = workflowTraceContext.run(async () =>
-    workflowFn(...args)
+    continuation
+      ? runContinuationProgram(
+          continuation,
+          args,
+          savedFrame,
+          async (frame) => {
+            const boundary = continuationBoundary();
+            candidate = boundary && { ...boundary, frame };
+            try {
+              return await dispatchContinuationEffects(
+                continuation,
+                frame,
+                invokeContinuationEffect,
+                vmGlobalThis.Promise,
+                vmGlobalThis
+              );
+            } finally {
+              candidate = undefined;
+            }
+          },
+          (options, frame) => {
+            // A hook variable can exist before the World acknowledges its
+            // registration. This boundary restores by opening it again with
+            // the same identity and consuming the original registration.
+            rememberReplayBoundary(freezeCandidate(frame));
+            return openIteratorHook(options as Parameters<typeof createHook>[0])
+              .checkpoint.correlationId;
+          },
+          (plan) => {
+            const boundary = continuationBoundary();
+            const { frame, wait } = dispatchPlannedEffects(
+              continuation,
+              plan,
+              invokeContinuationEffect,
+              vmGlobalThis
+            );
+            candidate = boundary && frame && { ...boundary, frame };
+            return wait.finally(() => {
+              candidate = undefined;
+            });
+          },
+          async (frame, execute) => {
+            // The native region can mutate its input graph. Save the
+            // entry frame before running it so retry starts from that graph.
+            candidate = freezeCandidate(frame);
+            rememberReplayBoundary(candidate);
+            try {
+              return await execute();
+            } finally {
+              candidate = undefined;
+            }
+          },
+          vmGlobalThis
+        )
+      : workflowFn(...args)
   );
 
   /**
@@ -1508,6 +2226,22 @@ async function createWorkflowSessionInner(
     async resume(nextEvents, rebase) {
       switch (state.type) {
         case 'suspended': {
+          if (restored) {
+            if (deltaOnly) {
+              if (rebase) return { type: 'replay' };
+            } else {
+              const nextPrefix = continuationPrefix(
+                nextEvents,
+                skipped,
+                restored.liveHooks,
+                startHook,
+                restored.liveOps
+              );
+              if (nextPrefix?.hash !== restored.prefixHash || rebase)
+                return { type: 'replay' };
+              nextEvents = nextEvents.slice(skipped);
+            }
+          }
           if (rebase || rebased) {
             rebased = true;
             const fresh = rebasedExtension(nextEvents, rebase);
