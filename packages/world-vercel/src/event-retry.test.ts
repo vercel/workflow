@@ -1,4 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
+  DeliveryStalledError,
   EntityConflictError,
   RunExpiredError,
   StreamError,
@@ -6,7 +8,11 @@ import {
   TooEarlyError,
   WorkflowWorldError,
 } from '@workflow/errors';
-import { EventTypeSchema } from '@workflow/world';
+import {
+  DeliveryWatch,
+  EventTypeSchema,
+  ensureDeliveryWatchStorage,
+} from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AfterCommitError,
@@ -651,5 +657,109 @@ describe('withEventPostRetry', () => {
       ).rejects.toThrow();
       expect(fn).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+// The delivery watchdog abandons a delivery whose handler is still pending in
+// the process, and the queue redelivers its message. The runtime refuses the
+// abandoned handler's writes at the call; a write already on the wire then
+// must not be sent again from in here.
+describe('withEventPostRetry in a delivery the watchdog abandoned', () => {
+  const stalled = new DeliveryStalledError({
+    runId: 'wrun_1',
+    deliveryKind: 'workflow',
+    elapsedMs: 1_000,
+    limitMs: 1_000,
+  });
+  const delivery = () => {
+    ensureDeliveryWatchStorage(() => new AsyncLocalStorage<DeliveryWatch>());
+    return new DeliveryWatch({ limitMs: 60_000, onExpire: () => {} });
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ['a transient transport failure', () => transportErr('ECONNRESET')],
+    ['a throttle', () => new ThrottleError('429', { retryAfter: 1 })],
+  ])('does not re-send a write whose attempt in flight ends in %s after the abandonment', async (_name, failure) => {
+    const watch = delivery();
+    const inFlight = Promise.withResolvers<string>();
+    const post = vi.fn(() => inFlight.promise);
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // Started by the delivery, while it was live.
+    const outcome = watch
+      .run(() => withEventPostRetry(post, 'step_completed'))
+      .catch((error: unknown) => error);
+
+    watch.abort(stalled);
+    // Settled from a context that belongs to no delivery: the check is
+    // about the delivery that started the write.
+    inFlight.reject(failure());
+    await vi.runAllTimersAsync();
+
+    expect(await outcome).toBe(stalled);
+    expect(post).toHaveBeenCalledTimes(1);
+    // Not even waited out.
+    expect(warned).not.toHaveBeenCalled();
+    warned.mockRestore();
+  });
+
+  it('does not re-send after a backoff the delivery was abandoned during', async () => {
+    const watch = delivery();
+    const post = vi.fn(async (): Promise<string> => {
+      throw transportErr('ECONNRESET');
+    });
+    const outcome = watch
+      .run(() => withEventPostRetry(post, 'step_completed'))
+      .catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(post).toHaveBeenCalledTimes(1);
+
+    watch.abort(stalled);
+    await vi.runAllTimersAsync();
+    expect(await outcome).toBe(stalled);
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets the attempt in flight finish, and reports a commit as one', async () => {
+    const watch = delivery();
+    const inFlight = Promise.withResolvers<string>();
+    const sent = watch.run(() =>
+      withEventPostRetry(() => inFlight.promise, 'step_completed')
+    );
+    watch.abort(stalled);
+    inFlight.resolve('committed');
+    await expect(sent).resolves.toBe('committed');
+  });
+
+  it('starts no write at all once its delivery was abandoned', async () => {
+    const watch = delivery();
+    watch.abort(stalled);
+    const post = vi.fn(async () => 'ok');
+    await expect(
+      watch.run(() => withEventPostRetry(post, 'step_completed'))
+    ).rejects.toBe(stalled);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('still re-sends for a live delivery while an abandoned one is the current context', async () => {
+    const abandoned = delivery();
+    abandoned.abort(stalled);
+    const live = delivery();
+    let calls = 0;
+    const post = vi.fn(async () => {
+      if (++calls === 1) throw transportErr('ECONNRESET');
+      return 'ok';
+    });
+    const sent = live.run(() => withEventPostRetry(post, 'step_completed'));
+    await abandoned.run(() => vi.runAllTimersAsync());
+    await expect(sent).resolves.toBe('ok');
+    expect(post).toHaveBeenCalledTimes(2);
+    live.stop();
   });
 });

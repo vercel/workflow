@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   DeliveryStalledError,
   EntityConflictError,
@@ -8,18 +9,20 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import {
+  DeliveryWatch,
+  ensureDeliveryWatchStorage,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   type WorkflowRun,
 } from '@workflow/world';
 import { assert, describe, expect, it, vi } from 'vitest';
+import { runtimeLogger } from '../../logger.js';
 import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import { loadWorkflowRunEventsFrom } from '../../test-support/load-events.js';
 import {
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
 } from '../constants.js';
-import { runWithDeliveryWatchdog } from '../delivery-watchdog.js';
 import {
   InBandWriter,
   isAnsweredRefusal,
@@ -1337,72 +1340,170 @@ function withGate() {
 // The delivery watchdog abandons a delivery whose handler is still pending in
 // the process. Whatever that handler writes afterwards is refused before it
 // reaches the World, batches included, so it cannot write underneath the
-// redelivery.
+// redelivery. These abandon a delivery by hand rather than on a clock.
 describe('InBandWriter of a delivery the watchdog abandoned', () => {
-  it('refuses single, batched and run-ahead writes without sending or re-sending them', async () => {
-    vi.stubEnv('WORKFLOW_DELIVERY_WATCHDOG_MS', '50');
-    try {
-      const world = seeded({});
-      const writer = new InBandWriter(world.asWorld(), RUN, {
-        resend: { windowMs: 60_000 },
-      });
-      writer.adoptSnapshot(
-        requireLoadSnapshot(
-          RUN,
-          await loadWorkflowRunEventsFrom(world.asWorld(), RUN)
-        )
-      );
-      const late: unknown[] = [];
-      let release = (): void => {};
-      const delivery = runWithDeliveryWatchdog(
-        { kind: 'workflow', runId: RUN },
-        async () => {
-          // Live: a batch goes through.
-          await writer.createBatch([
-            { event: waitCreated('wait_a') },
-            { event: waitCreated('wait_b') },
-          ]);
-          await new Promise<void>((resolve) => {
-            release = resolve;
-          });
-          for (const write of [
-            () => writer.create(waitCreated('wait_c')),
-            () =>
-              writer.createBatch([
-                { event: waitCreated('wait_d') },
-                { event: waitCreated('wait_e') },
-              ]),
-            () =>
-              Promise.all([
-                writer.createAhead(waitCreated('wait_f'), {}, () => {}),
-                writer.createBatchAhead(
-                  [{ event: waitCreated('wait_g') }],
-                  {},
-                  () => {}
-                ),
-              ]),
-          ]) {
-            late.push(await write().catch((error: unknown) => error));
-          }
-        }
-      );
-      await expect(delivery).rejects.toSatisfy(DeliveryStalledError.is);
-      const committed = world.events.length;
-      const startedAt = Date.now();
-      release();
-      await vi.waitFor(() => expect(late).toHaveLength(3));
+  const stalled = new DeliveryStalledError({
+    runId: RUN,
+    deliveryKind: 'workflow',
+    elapsedMs: 1_000,
+    limitMs: 1_000,
+  });
+  const delivery = () => {
+    ensureDeliveryWatchStorage(() => new AsyncLocalStorage<DeliveryWatch>());
+    return new DeliveryWatch({ limitMs: 60_000, onExpire: () => {} });
+  };
+  const unavailable = () =>
+    new WorkflowWorldError('unavailable', { status: 503 });
 
-      expect(late.map((error) => DeliveryStalledError.is(error))).toEqual([
-        true,
-        true,
-        true,
-      ]);
+  /** A writer whose World runs `create` through `send`. */
+  async function writerOver(
+    send: (write: () => Promise<unknown>) => Promise<unknown>
+  ) {
+    const world = seeded({});
+    const base = world.asWorld();
+    const wrapped = {
+      capabilities: base.capabilities,
+      events: {
+        ...base.events,
+        create: (...args: Parameters<typeof base.events.create>) =>
+          send(() => base.events.create(...args)),
+      },
+    } as typeof base;
+    const writer = new InBandWriter(wrapped, RUN, {
+      resend: { windowMs: 60_000 },
+    });
+    writer.adoptSnapshot(
+      requireLoadSnapshot(RUN, await loadWorkflowRunEventsFrom(base, RUN))
+    );
+    return { world, writer };
+  }
+
+  it('refuses single, batched and run-ahead writes without sending or re-sending them', async () => {
+    const resent = vi.spyOn(runtimeLogger, 'warn').mockImplementation(() => {});
+    const world = seeded({});
+    const writer = new InBandWriter(world.asWorld(), RUN, {
+      resend: { windowMs: 60_000 },
+    });
+    writer.adoptSnapshot(
+      requireLoadSnapshot(
+        RUN,
+        await loadWorkflowRunEventsFrom(world.asWorld(), RUN)
+      )
+    );
+    const watch = delivery();
+    // Live: a batch goes through.
+    await watch.run(() =>
+      writer.createBatch([
+        { event: waitCreated('wait_a') },
+        { event: waitCreated('wait_b') },
+      ])
+    );
+    const committed = world.events.length;
+
+    watch.abort(stalled);
+    const late: unknown[] = [];
+    for (const write of [
+      () => writer.create(waitCreated('wait_c')),
+      () =>
+        writer.createBatch([
+          { event: waitCreated('wait_d') },
+          { event: waitCreated('wait_e') },
+        ]),
+      () =>
+        Promise.all([
+          writer.createAhead(waitCreated('wait_f'), {}, () => {}),
+          writer.createBatchAhead(
+            [{ event: waitCreated('wait_g') }],
+            {},
+            () => {}
+          ),
+        ]),
+    ]) {
+      late.push(
+        await watch.run(() => write().catch((error: unknown) => error))
+      );
+    }
+
+    expect(late).toEqual([stalled, stalled, stalled]);
+    expect(world.events).toHaveLength(committed);
+    expect(world.batches).toHaveLength(1);
+    // Refused once each: a refusal is not a failure to send again.
+    expect(resent).not.toHaveBeenCalled();
+    resent.mockRestore();
+  });
+
+  it('does not re-send a write whose attempt in flight fails after the abandonment', async () => {
+    const inFlight = Promise.withResolvers<never>();
+    let attempts = 0;
+    const { world, writer } = await writerOver((write) =>
+      ++attempts === 1 ? inFlight.promise : write()
+    );
+    const committed = world.events.length;
+    const watch = delivery();
+    // Sent by the delivery while it was live.
+    const outcome = watch
+      .run(() => writer.create(waitCreated('wait_a')))
+      .catch((error: unknown) => error);
+    await vi.waitFor(() => expect(attempts).toBe(1));
+
+    watch.abort(stalled);
+    const failure = unavailable();
+    inFlight.reject(failure);
+
+    // The attempt's own failure: its outcome is unknown, and no other
+    // attempt went out to find it out.
+    expect(await outcome).toBe(failure);
+    expect(attempts).toBe(1);
+    expect(world.events).toHaveLength(committed);
+  });
+
+  it('does not re-send after a backoff its delivery was abandoned during', async () => {
+    let attempts = 0;
+    const failure = unavailable();
+    const { world, writer } = await writerOver(async (write) => {
+      if (++attempts === 1) throw failure;
+      return write();
+    });
+    const committed = world.events.length;
+    const watch = delivery();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const outcome = watch
+        .run(() => writer.create(waitCreated('wait_a')))
+        .catch((error: unknown) => error);
+      // The first attempt failed, and the writer is waiting to send again.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempts).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+
+      watch.abort(stalled);
+      await vi.runAllTimersAsync();
+      expect(await outcome).toBe(failure);
+      expect(attempts).toBe(1);
       expect(world.events).toHaveLength(committed);
-      expect(world.batches).toHaveLength(1);
-      // Refused at once: a resend would wait out a backoff first.
-      expect(Date.now() - startedAt).toBeLessThan(1_000);
     } finally {
-      vi.unstubAllEnvs();
+      vi.useRealTimers();
+    }
+  });
+
+  it('still re-sends for a delivery that is live', async () => {
+    let attempts = 0;
+    const { world, writer } = await writerOver(async (write) => {
+      if (++attempts === 1) throw unavailable();
+      return write();
+    });
+    const committed = world.events.length;
+    const watch = delivery();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const written = watch.run(() => writer.create(waitCreated('wait_a')));
+      await vi.runAllTimersAsync();
+      await written;
+      expect(attempts).toBe(2);
+      expect(world.events).toHaveLength(committed + 1);
+    } finally {
+      vi.useRealTimers();
+      watch.stop();
     }
   });
 });

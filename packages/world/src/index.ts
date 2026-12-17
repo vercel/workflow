@@ -43,6 +43,7 @@ export {
   WorldCapabilitiesSchema,
 } from './capabilities.js';
 export {
+  abandonedDeliveryCheck,
   currentDeliveryWatch,
   DEFAULT_DELIVERY_WATCHDOG_MS,
   DELIVERY_WATCHDOG_ENV,

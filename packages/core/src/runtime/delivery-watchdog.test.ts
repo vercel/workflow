@@ -710,29 +710,32 @@ describe('delivery watchdog', () => {
             metadata
           )
         );
-      // Admission hashes the payload off the event loop: on the real clock.
+      // Admission hashes the payload on the thread pool, which only real
+      // turns of the event loop complete, however long that takes on the
+      // machine. So only the watchdog's clock is faked here: nothing can
+      // expire while the test waits for a hash, and the waits below poll on
+      // the real loop without a deadline of their own.
       vi.useRealTimers();
-      vi.stubEnv('WORKFLOW_DELIVERY_WATCHDOG_MS', '100');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const until = async (reached: () => boolean): Promise<void> => {
+        while (!reached()) await new Promise((turn) => setImmediate(turn));
+      };
+
       const hung = invoke('one');
-      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+      await until(() => create.mock.calls.length === 1);
       // Waits behind the first, whose write never returns.
       const queued = invoke('two');
-      await vi.waitFor(() =>
-        expect(DeliveryStalledError.is(hung.error)).toBe(true)
-      );
-      await vi.waitFor(() =>
-        expect(queued).toMatchObject({
-          done: true,
-          value: { status: 'accepted' },
-        })
-      );
+      await vi.advanceTimersByTimeAsync(LIMIT_MS - 1);
+      expect(hung.done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(DeliveryStalledError.is(hung.error)).toBe(true);
+
+      await until(() => queued.done);
+      expect(queued.value).toEqual({ status: 'accepted' });
       const later = invoke('three');
-      await vi.waitFor(() =>
-        expect(later).toMatchObject({
-          done: true,
-          value: { status: 'accepted' },
-        })
-      );
+      await until(() => later.done);
+      expect(later.value).toEqual({ status: 'accepted' });
+      expect(create).toHaveBeenCalledTimes(3);
       expect(logged).toHaveBeenCalledTimes(1);
     });
   });

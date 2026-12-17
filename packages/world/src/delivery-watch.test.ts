@@ -1,6 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  abandonedDeliveryCheck,
   DeliveryWatch,
+  ensureDeliveryWatchStorage,
   MAX_DELIVERY_WATCH_TIMER_MS,
 } from './delivery-watch.js';
 
@@ -137,6 +140,30 @@ describe('DeliveryWatch', () => {
       expect(onExpire).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(LIMIT_MS);
       expect(onExpire).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('abandonedDeliveryCheck', () => {
+    it('is about the delivery it was taken in, wherever it is called from', () => {
+      ensureDeliveryWatchStorage(() => new AsyncLocalStorage<DeliveryWatch>());
+      const abandoned = watchOf({}).watch;
+      const live = watchOf({}).watch;
+      const ofAbandoned = abandoned.run(() => abandonedDeliveryCheck());
+      const ofLive = live.run(() => abandonedDeliveryCheck());
+      const ofNone = abandonedDeliveryCheck();
+
+      expect(() => ofAbandoned()).not.toThrow();
+      abandoned.abort('stalled');
+
+      // Called from the live delivery's context, and from none.
+      expect(() => live.run(() => ofAbandoned())).toThrow('stalled');
+      expect(() => ofAbandoned()).toThrow('stalled');
+      // Called from the abandoned delivery's context.
+      expect(() => abandoned.run(() => ofLive())).not.toThrow();
+      expect(() => abandoned.run(() => ofNone())).not.toThrow();
+      // A delivery that settled is not one that was abandoned.
+      live.stop();
+      expect(() => ofLive()).not.toThrow();
     });
   });
 });

@@ -325,6 +325,14 @@ export function assertDeliveryLive(): void {
  * batched: throws first when the delivery was abandoned (see
  * {@link assertDeliveryLive}). Written
  * `liveDelivery(world).events.create(...)` at the call.
+ *
+ * This checks once, as the call is made. A call that is in flight at the
+ * abandonment finishes; what could start a request for it afterwards is a
+ * retry below this line, and those make the same check themselves before
+ * each attempt: the spec 9 writer's resend (`InBandWriter`), and
+ * world-vercel's event write and queue send retries (`abandonedDeliveryCheck`
+ * in `@workflow/world`). A World that re-sends writes in process must do the
+ * same.
  */
 export function liveDelivery<W>(world: W): W {
   throwIfDeliveryAbandoned();

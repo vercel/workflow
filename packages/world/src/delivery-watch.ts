@@ -146,6 +146,25 @@ export function throwIfDeliveryAbandoned(): void {
   if (signal?.aborted) throw signal.reason;
 }
 
+/**
+ * Captures the delivery this code runs in, and returns a function that throws
+ * the error that delivery was abandoned with, once it was. For an operation
+ * that may start another request later (a retry after a failed attempt, the
+ * next chunk of a batch): call this as the operation starts and the returned
+ * function before each request, so an abandoned delivery may finish a request
+ * already on the wire but never starts a new one. The delivery is captured
+ * here, not read when the check runs, so the check is about the delivery that
+ * started the operation wherever its continuation runs. Outside a delivery
+ * the returned function does nothing.
+ */
+export function abandonedDeliveryCheck(): () => void {
+  const signal = currentDeliveryWatch()?.signal;
+  if (!signal) return NOOP;
+  return () => {
+    if (signal.aborted) throw signal.reason;
+  };
+}
+
 /** An operation a watch saw start and not settle. */
 export interface PendingDeliveryOperation {
   label: string;

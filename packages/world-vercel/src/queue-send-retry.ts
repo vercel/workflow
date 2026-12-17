@@ -31,6 +31,7 @@
  * the current request carries, so a re-send would present the same token.
  */
 
+import { abandonedDeliveryCheck } from '@workflow/world';
 import { getTransientTransportCode } from './http-core.js';
 
 /** Attempts per send, the first included. */
@@ -106,6 +107,13 @@ const sleep = (ms: number) =>
  * The budget gates starting a retry, not the send itself: a send that runs
  * into the 30s deadline, is retried and runs into it again holds its caller
  * for about a minute.
+ *
+ * No attempt starts once the queue delivery that began this send was
+ * abandoned by the delivery watchdog: the send fails with the delivery's
+ * `DeliveryStalledError` instead. That covers a first attempt (the settling
+ * of a delivery sends from this World, outside the runtime's own check, and a
+ * batch is sent in chunks) and a re-send after an attempt that was in flight
+ * at the abandonment failed.
  */
 export async function withQueueSendRetry<T>(
   send: () => Promise<T>,
@@ -116,10 +124,16 @@ export async function withQueueSendRetry<T>(
   } = {}
 ): Promise<T> {
   const startedAt = Date.now();
+  // The delivery this send belongs to, captured now.
+  const assertDeliveryLive = abandonedDeliveryCheck();
   for (let attempt = 1; ; attempt++) {
+    // Before every attempt, so also after the backoff below.
+    assertDeliveryLive();
     try {
       return await send();
     } catch (error) {
+      // Abandoned while the attempt was in flight: no backoff, no re-send.
+      assertDeliveryLive();
       const delayMs =
         attempt < QUEUE_SEND_MAX_ATTEMPTS
           ? queueSendRetryDelayMs(error, attempt - 1)
