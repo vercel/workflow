@@ -5638,7 +5638,8 @@ async function runQuickJSDelivery(
       // A RAM-only capture must also fit its header. Never latch a cache
       // miss as oversized for storage, which has a separate, larger limit.
       (shouldSaveToStorage ||
-        session.linearMemoryBytes < getParkedQuickJSCacheMaxEntryBytes())
+        session.linearMemoryBytes + (session.inlineState?.estimatedBytes ?? 0) <
+          getParkedQuickJSCacheMaxEntryBytes())
     ) {
       try {
         // Prove a lagging cursor before transferring ownership. A failed

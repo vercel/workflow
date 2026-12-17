@@ -212,6 +212,8 @@ A marked event of another delivery that is ordered before an event the VM alread
 
 ## Engine benchmarks
 
+[[packages/core/src/runtime/spec9/quickjs-parking-pressure.runtime.test.ts]] exercises bounded VM churn in waves of eight suspensions, races three readers per VM, and checks eviction disposal and resumed results. Set `QUICKJS_PRESSURE_WAVES=32` for 256 runs and process RSS samples.
+
 [[.github/workflows/benchmarks.yml]] runs the deployed [[packages/core/e2e/benchmark.test.ts]] on Node and adds QuickJS on main, manual dispatches and QuickJS matrix PRs. The deployment selects the engine per run and the preflight verifies the persisted stamp.
 
 [[.github/scripts/render-benchmark-comment.mjs]] matches results by engine. The shared deployment selects QuickJS at runtime without requesting a prebuilt baseline, so cold starts can include preparing it on demand. A build with `WORKFLOW_QUICKJS_PREBUILT_BASELINE=1` can avoid this cost.

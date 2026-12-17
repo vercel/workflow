@@ -142,6 +142,8 @@ With `WORKFLOW_QUICKJS_LIVE_PARKING=1`, [[packages/core/src/runtime/spec9/quickj
 
 [[packages/core/src/runtime/spec9/quickjs-parked-cache.ts#takeLiveVM]] transfers a validated entry once by object identity. A lost race triggers full replay with a debug-level `live_checkout_miss`. Eviction disposes an unclaimed VM; checkout refreshes the invocation environment and encryption key.
 
+[[packages/core/src/runtime/spec9/quickjs-parked-cache.ts#setParkedQuickJSSnapshot]] charges both kinds of entry for the heap and estimated host mirror size. Decrypted state and source payload bytes approximate mirror cost. Exclusive checkout releases the corresponding charge.
+
 [[packages/core/src/runtime/quickjs-runtime.ts#startQuickJSWorkflow]] keeps initial event arrays and snapshot bytes outside the scope captured by surviving callbacks, so live parking does not pin the original delivery inputs.
 
 ## Architecture notes
