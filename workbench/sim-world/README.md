@@ -159,9 +159,9 @@ with `sim.check`.
 ## In CI
 
 [`.github/workflows/world-sim.yml`](../../.github/workflows/world-sim.yml)
-plays the full book on Node and QuickJS in separate processes for runtime
-changes. The runner checks the VM recorded on each run. Both summaries appear
-in one sticky comment, with separate traces in the artifact:
+plays the full book in parallel Node and QuickJS jobs for runtime changes.
+The runner checks the VM recorded on each run. Each job has its own summary
+and trace artifact. One sticky comment collects both summaries:
 
 ```text
 ## Sim World

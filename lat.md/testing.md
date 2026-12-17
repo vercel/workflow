@@ -226,7 +226,7 @@ A marked event of another delivery that is ordered before an event the VM alread
 
 [[.github/workflows/tests.yml]] requires [[.github/workflows/world-sim.yml]] on every runtime change. The docs and UI fast path skips it. The server-test label does not bypass this gate.
 
-[[workbench/sim-world/run.ts]] runs the [[workbench/sim-world/scenarios/index.ts#scenarios|scenario book]] in a separate process per engine and checks the recorded VM. CI attempts both even if one fails, publishes both reports, and propagates failure to `E2E Required Check`. Only the PR comment is best effort.
+[[workbench/sim-world/run.ts]] runs the [[workbench/sim-world/scenarios/index.ts#scenarios|scenario book]] in parallel Node and QuickJS jobs and checks the recorded VM. Fail-fast is disabled so both jobs report independently. Each uploads its own trace and summary, which one follow-up job combines for the PR comment. Either engine's failure propagates to `E2E Required Check`.
 
 ## Engine benchmarks
 
