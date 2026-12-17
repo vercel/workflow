@@ -3622,44 +3622,14 @@ async function runQuickJSDelivery(
     // paused while any body runs.
     if (inFlightInline.size === 0) budget.pause();
     ensureInlineFeed();
-    const run = runStepSingleFlight(
-      runId,
-      step.correlationId,
-      async () => {
-        let input: SerializedData;
-        let startAfter: Promise<unknown> | undefined;
-        if (resume) {
-          // Created inline by an earlier delivery: its `step_created` (and
-          // the input on it) is already in the log. This attempt's start is
-          // the executor's own write (see `createEvent` below).
-          input = await stepInputFromLog(resume);
-        } else if (ahead) {
-          // Run-ahead or a committed inline creation batch already wrote the
-          // start; the body starts now.
-          inlineCreatedStepIds.add(step.correlationId);
-          input = ahead.input;
-        } else if (batched) {
-          // Inline creation batch is in flight (turbo optimistic) or returned
-          // a per-item refusal; `startAfter` carries the commit or refusal.
-          inlineCreatedStepIds.add(step.correlationId);
-          input = batched.input;
-          startAfter = batched.startAfter;
-          startAfter.catch(() => {});
-        } else {
-          input = await encryptSerializedData(step.input, encryptionKey);
-          // The step's execution mode is fixed here: inline, run by this
-          // orchestrator. `step_created` commits before the body starts,
-          // except under turbo's optimistic start, where the body starts
-          // now and its `step_started` follows this commit.
-          inlineCreatedStepIds.add(step.correlationId);
-          // The executor waits for it before the start (and, unless
-          // optimistic, before the body), and reads a refusal as its start's.
-          startAfter = createInlineStep(step, input).then((start) => {
-            committedStarts.add(step.correlationId);
-            return start;
-          });
-          startAfter.catch(() => {});
-        }
+    const runInline = async () => {
+      const singleFlight = (body: () => Promise<StepExecutionResult>) =>
+        runStepSingleFlight(runId, step.correlationId, body, 'debug');
+      const execute = async (
+        input: SerializedData,
+        startAfter?: Promise<CallerStart>,
+        startOptimistically = false
+      ) => {
         return executeStep({
           world,
           createEvent: async (data, eventParams) => {
@@ -3767,11 +3737,9 @@ async function runQuickJSDelivery(
           ...(latencyTracking ? { latencyTracking } : {}),
           ...(stepResumeTracking ? { resumeTracking: stepResumeTracking } : {}),
           // Not while a drain is due (see the node engine's).
-          forceOptimisticStart: optimistic && !resume && !writer.drainDue,
+          forceOptimisticStart: startOptimistically && !writer.drainDue,
           ...(turbo ? { runReadyBarrier: turbo.runReadyBarrier } : {}),
-          ...(startAfter
-            ? { startAfter: startAfter as Promise<CallerStart | undefined> }
-            : {}),
+          ...(startAfter ? { startAfter } : {}),
           beforeBody: () => writer.assertActive(),
           onBodyEntered: () => {
             startReports.bodyEntered(step.correlationId);
@@ -3790,9 +3758,49 @@ async function runQuickJSDelivery(
               retryAtMs,
             }),
         });
-      },
-      'debug'
-    )
+      };
+
+      if (resume) {
+        // A prior delivery created this step. Join an existing body before
+        // reading its input or attempting another start.
+        return singleFlight(async () =>
+          execute(await stepInputFromLog(resume))
+        );
+      }
+      inlineCreatedStepIds.add(step.correlationId);
+      if (ahead) return singleFlight(() => execute(ahead.input));
+      if (batched) {
+        return singleFlight(() =>
+          execute(batched.input, batched.startAfter, optimistic)
+        );
+      }
+
+      const input = await encryptSerializedData(step.input, encryptionKey);
+      const start = () =>
+        createInlineStep(step, input).then((result) => {
+          committedStarts.add(step.correlationId);
+          return result;
+        });
+      if (optimistic && !writer.drainDue && mayRunBeforeItsStart(step.stepId)) {
+        return singleFlight(() => {
+          const startAfter = start();
+          startAfter.catch(() => {});
+          return execute(input, startAfter, true);
+        });
+      }
+
+      // As for an awaited batch, don't reserve the body until its start
+      // commits. A stalled write must let a redelivery win the fence.
+      const startAfter = start();
+      try {
+        await startAfter;
+      } catch {
+        // Let the executor map the refusal without joining another body.
+        return execute(input, startAfter);
+      }
+      return singleFlight(() => execute(input, startAfter));
+    };
+    const run = runInline()
       .then(
         (value) => {
           settledInline.push({ step, outcome: { status: 'fulfilled', value } });
