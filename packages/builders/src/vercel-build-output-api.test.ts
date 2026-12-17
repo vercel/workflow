@@ -883,12 +883,13 @@ export async function greetWorkflow(): Promise<string> {
         );
       const script = `
         import { createRequire } from 'node:module';
+        import { pathToFileURL } from 'node:url';
         await import(${JSON.stringify(pathToFileURL(join(getFlowFuncDir(workingDir), 'index.mjs')).href)});
         const { workflowCode, options } = globalThis.__route;
         const { workflowEntrypoint } = await import(${core('./runtime.js')});
         const { getCompactQuickJSEngine } = await import(${core('./runtime/quickjs-precompiled.js')});
         const { startQuickJSWorkflow } = await import(${core('./runtime/quickjs-runtime.js')});
-        const { QuickJS } = await import(createRequire(${core('./runtime.js')}).resolve('quickjs-wasi'));
+        const { QuickJS } = await import(pathToFileURL(createRequire(${core('./runtime.js')}).resolve('quickjs-wasi')).href);
         const { serialize } = await import(${core('./serialization/workflow-vm.js')});
         workflowEntrypoint(workflowCode, options);
         const workflowId = workflowCode.match(/workflow[/]{2}[^"']*greetWorkflow/)[0];
