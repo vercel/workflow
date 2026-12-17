@@ -1535,6 +1535,8 @@ The end-of-run drain skips `hook_disposed` for non-retained hooks, since the ter
 
 On spec 9 the orchestrator writes both events of a sleep in-band: `wait_created` when the workflow reaches `sleep()`, and `wait_completed` at the top of a pass once the wait is due. Between the two, a timer message wakes the run. A timer is a delayed orchestrator message carrying `waitContinuation`, the wait it is for, and every timer carries an idempotency key ([Timer keys](#timer-keys)).
 
+QuickJS remembers a `wait_completed` it committed before starting the VM even when the write did not return every event below it. The live loop reads the missing events before delivering the completion, without writing it again.
+
 #### Who arms a timer
 
 Each `wait_created` records `creatorMessageId`, the queue message of the delivery that wrote it. All waits written by one message form a chain. A delivery owns, and arms the earliest open wait of: its own message's chain, including waits it is about to write; the chain of every wait whose `wait_completed` it commits; on a redelivery of a timer message, that timer's chain; and the wait of a timer delivered before its wait is due, which re-arms what is left.

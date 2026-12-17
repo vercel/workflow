@@ -1669,7 +1669,7 @@ async function runQuickJSDelivery(
       }
     | undefined => {
     if (op.type === 'wait') {
-      if (completedWaitIds2.has(op.correlationId)) return undefined;
+      if (completedWaitIds.has(op.correlationId)) return undefined;
       return {
         kind: 'wait',
         correlationId: op.correlationId,
@@ -1866,7 +1866,9 @@ async function runQuickJSDelivery(
     }
   };
 
-  // Check for elapsed waits
+  // Share the completion guard with the live loop. A gap in the write's
+  // skipped-slot report can leave a committed completion queued behind an
+  // unseen event, so the first VM suspension still shows that wait as open.
   const now = Date.now();
   const completedWaitIds = new Set(
     events
@@ -1903,6 +1905,7 @@ async function runQuickJSDelivery(
         correlationId,
         eventData: { resumeAt: new Date(event.eventData.resumeAt) },
       });
+      completedWaitIds.add(correlationId);
       completedWaits.add(correlationId);
       if (!logView.tracking && result.event) {
         // No positions to order by (see QuickJSLogView), so the event
@@ -2314,8 +2317,6 @@ async function runQuickJSDelivery(
   // Guards against re-recording when the VM-side flag has not been
   // cleared yet within the same iteration.
   const recordedAbortIds = new Set<string>();
-  // Waits for which THIS invocation already completed/scheduled work.
-  const completedWaitIds2 = new Set<string>();
   const maxInlineSteps = getMaxInlineSteps();
   const inlineMarginMs = getInlineStepDeadlineMarginMs();
   /** Whether an inline step may still start (see `inlineDeadlineMs`). */
@@ -3280,7 +3281,7 @@ async function runQuickJSDelivery(
         });
       } else if (op.type === 'wait') {
         // A wait this delivery completed is its own write.
-        if (completedWaitIds2.has(op.correlationId)) continue;
+        if (completedWaitIds.has(op.correlationId)) continue;
         const resumeAtMs = new Date((op as PendingWait).resumeAt).getTime();
         if (
           resumeAtMs <= waitWindowEndMs ||
@@ -3405,7 +3406,7 @@ async function runQuickJSDelivery(
       (op): op is PendingWait =>
         op.type === 'wait' &&
         op.hasCreatedEvent &&
-        !completedWaitIds2.has(op.correlationId) &&
+        !completedWaitIds.has(op.correlationId) &&
         !elapsedIds.has(op.correlationId)
     );
     // Only needed when another open wait could share a chain with a wait
@@ -4161,7 +4162,7 @@ async function runQuickJSDelivery(
           op.type === 'lock'
             ? timerOf(op) !== undefined && lockDue(op.correlationId)
             : op.type === 'wait' &&
-              !completedWaitIds2.has(op.correlationId) &&
+              !completedWaitIds.has(op.correlationId) &&
               new Date((op as PendingWait).resumeAt).getTime() <= Date.now()
         );
         if (fedEventCount > fedBefore || waitDue) {
@@ -4541,7 +4542,7 @@ async function runQuickJSDelivery(
         await armWaitTimers(
           opsToDispatch.flatMap((op) => {
             if (op.type !== 'wait') return [];
-            if (completedWaitIds2.has(op.correlationId)) return [];
+            if (completedWaitIds.has(op.correlationId)) return [];
             const resumeAtMs = new Date((op as PendingWait).resumeAt).getTime();
             if (resumeAtMs <= now) return [];
             return [
@@ -4769,7 +4770,7 @@ async function runQuickJSDelivery(
       const elapsedWaits = pendingOperations.filter(
         (op): op is PendingWait =>
           op.type === 'wait' &&
-          !completedWaitIds2.has(op.correlationId) &&
+          !completedWaitIds.has(op.correlationId) &&
           (new Date((op as PendingWait).resumeAt).getTime() - Date.now() <= 0 ||
             params.wakeUpWaits?.has(op.correlationId) === true)
       );
@@ -4781,7 +4782,7 @@ async function runQuickJSDelivery(
         );
       }
       for (const wait of elapsedWaits) {
-        completedWaitIds2.add(wait.correlationId);
+        completedWaitIds.add(wait.correlationId);
         waitCompletePromises.push(
           (async () => {
             try {
