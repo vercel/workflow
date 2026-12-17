@@ -212,10 +212,18 @@ export function createLock(
     });
   };
 
-  /** A call refused before it was made: disposing it does nothing. */
+  /**
+   * A call refused before it was made: disposing it does nothing, except
+   * handle the rejection. A block that ends without awaiting the call (as
+   * `await using acquiring = experimental_lock(badKey)` followed by a
+   * `return`) leaves nothing else to observe it; a caller that awaits the
+   * call still gets the error.
+   */
   const refusedCall = (error: unknown): LockCall => {
     const refused = Promise.reject(error) as LockCall;
-    defineAsyncDispose(refused, async () => {});
+    defineAsyncDispose(refused, async () => {
+      refused.catch(() => {});
+    });
     return refused;
   };
 
@@ -340,16 +348,18 @@ export function createLock(
 
     const lockCall = promise as LockCall;
     defineAsyncDispose(lockCall, async () => {
+      // Once disposed, nothing may be left to observe a rejection (the call
+      // still waits, or it rejected and the block never awaited it), so it
+      // is handled here. A caller that awaits the call still gets the error.
+      promise.catch(() => {});
       // Held: give the slot back, as disposing the slot does.
       if (seen.slot !== undefined) {
         await seen.slot.release();
         return;
       }
       if (seen.rejected || seen.abandoned) return;
-      // Still waiting: the slot is released when it comes. Nothing is left
-      // to observe a later rejection, so it is handled here.
+      // Still waiting: the slot is released when it comes.
       seen.abandoned = true;
-      promise.catch(() => {});
     });
     return lockCall;
   };

@@ -82,9 +82,12 @@ export interface LockSlot {
  *   call keeps its place in the queue, and when its slot comes, the slot is
  *   given back straight away: the run never holds it, so its lease can never
  *   make the run throw `LockLostError`;
- * - once it has rejected, does nothing.
+ * - once it has rejected, or when it was refused before it was made (such
+ *   as for a bad key), does nothing.
  *
- * Disposing it again does nothing more.
+ * Disposing it again does nothing more. Once disposed, a rejection is
+ * handled even if nothing awaited the call, so it never surfaces as an
+ * unhandled rejection; awaiting the call still throws it.
  *
  * @example
  * ```ts
@@ -184,10 +187,15 @@ export function experimental_lock(
   return lockFn(key, options);
 }
 
-/** A call that rejected before it was made: disposing it does nothing. */
+/**
+ * A call that rejected before it was made: disposing it does nothing, except
+ * handle the rejection a block that never awaited the call leaves behind.
+ */
 function rejectedLockCall(error: unknown): LockCall {
   const call = Promise.reject(error) as LockCall;
-  const dispose = async () => {};
+  const dispose = async () => {
+    call.catch(() => {});
+  };
   if (typeof Symbol.asyncDispose === 'symbol') {
     Object.defineProperty(call, Symbol.asyncDispose, { value: dispose });
   }

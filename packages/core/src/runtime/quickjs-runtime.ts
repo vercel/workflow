@@ -969,9 +969,13 @@ globalThis.__lockDisposable = function(target, dispose) {
   }
   return target;
 };
-// A call refused before it was made: disposing it does nothing.
+// A call refused before it was made: disposing it does nothing, except
+// handle the rejection, which a block that ends without awaiting the call
+// leaves nothing else to observe. A caller that awaits it still gets the error.
 var __lockRefused = function(error) {
-  return globalThis.__lockDisposable(Promise.reject(error), function() {
+  var refused = Promise.reject(error);
+  return globalThis.__lockDisposable(refused, function() {
+    refused.catch(function() {});
     return Promise.resolve();
   });
 };
@@ -1027,14 +1031,16 @@ globalThis[Symbol.for("WORKFLOW_LOCK")] = function(key, options) {
     );
   });
   return globalThis.__lockDisposable(promise, function() {
+    // Once disposed, nothing may be left to observe a rejection (the call
+    // still waits, or it rejected and the block never awaited it), so it is
+    // handled here. A caller that awaits the call still gets the error.
+    promise.catch(function() {});
     if (seen.slot !== undefined) {
       return seen.slot.release().then(function() {});
     }
     if (!seen.rejected && !seen.abandoned) {
-      // Still waiting: the slot is released when it comes. Nothing is left
-      // to observe a later rejection, so it is handled here.
+      // Still waiting: the slot is released when it comes.
       seen.abandoned = true;
-      promise.catch(function() {});
     }
     return Promise.resolve();
   });

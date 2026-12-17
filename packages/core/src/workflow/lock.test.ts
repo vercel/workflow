@@ -526,6 +526,28 @@ describe('createLock', () => {
       await expect(disposeOf(call)()).resolves.toBeUndefined();
       expect(ctx.invocationsQueue.size).toBe(0);
     });
+
+    it('handles the rejection of a refused call disposed of without being awaited', async () => {
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      try {
+        const { lock, ctx } = lockFor([]);
+        // `await using acquiring = experimental_lock('$sdk.internal')` in a
+        // block that ends without awaiting `acquiring`.
+        const call = lock('$sdk.internal');
+        expect(ctx.invocationsQueue.size).toBe(0);
+        await expect(disposeOf(call)()).resolves.toBeUndefined();
+        await expect(disposeOf(call)()).resolves.toBeUndefined();
+        // Past the point where Node reports a rejection nothing handled.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(unhandled).not.toHaveBeenCalled();
+        expect(ctx.invocationsQueue.size).toBe(0);
+        // A caller that awaits the call still gets the error.
+        await expect(call).rejects.toBeInstanceOf(RangeError);
+      } finally {
+        process.off('unhandledRejection', unhandled);
+      }
+    });
   });
 
   it('suspends to write the release when the log has no lock_released yet', async () => {

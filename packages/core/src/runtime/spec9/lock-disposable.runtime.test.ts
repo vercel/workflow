@@ -38,6 +38,46 @@ import { setWorld } from '../world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
+/**
+ * Promise rejections the QuickJS guest left without a handler, less those
+ * that got one later. The runtime does not ask QuickJS for this, so the VMs
+ * these tests create and restore are given a tracker that counts them.
+ */
+const guestRejections = vi.hoisted(() => ({ unhandled: 0 }));
+vi.mock('quickjs-wasi', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('quickjs-wasi')>();
+  const tracked = (options: unknown) =>
+    options !== null &&
+    typeof options === 'object' &&
+    !ArrayBuffer.isView(options) &&
+    !(options instanceof ArrayBuffer) &&
+    !(options instanceof WebAssembly.Module)
+      ? {
+          ...options,
+          onUnhandledRejection: (
+            _promise: unknown,
+            _reason: unknown,
+            isHandled: boolean
+          ) => {
+            guestRejections.unhandled += isHandled ? -1 : 1;
+          },
+        }
+      : options;
+  const QuickJS = new Proxy(actual.QuickJS, {
+    get(target, property, receiver) {
+      if (property === 'create') {
+        return (options?: unknown) => target.create(tracked(options) as never);
+      }
+      if (property === 'restore') {
+        return (snapshot: unknown, options?: unknown) =>
+          target.restore(snapshot as never, tracked(options) as never);
+      }
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  return { ...actual, QuickJS };
+});
+
 const ENGINES = ['node', 'quickjs'] as const;
 
 const T0 = 1_900_000_000_000;
@@ -159,6 +199,22 @@ const disposedAfterRejection = `${header}
     const refusedName = await refused.then(() => "held", (error) => error.name);
     await dispose(refused);
     return { caught, refused: refusedName };
+  }${registerWorkflow()}`;
+
+/**
+ * `await using acquiring = experimental_lock(badKey)` in a block that ends
+ * without awaiting `acquiring`: the call is refused (a reserved key) before
+ * anything is queued, and disposing it leaves no unhandled rejection.
+ */
+const refusedUnawaited = `${header}
+  async function workflow(key) {
+    const acquiring = lock("$" + key);
+    try {
+      return "left";
+    } finally {
+      await dispose(acquiring);
+      await dispose(acquiring);
+    }
   }${registerWorkflow()}`;
 
 /** `await using slot = await experimental_lock(key)`, as compiled. */
@@ -457,6 +513,33 @@ describe.each(ENGINES)('the disposable lock call (%s)', (engine) => {
     expect(eventsOf(world, 'lock_released')).toHaveLength(0);
 
     await coldReplay(world, runId, disposedAfterRejection);
+  }, 60_000);
+
+  it('leaves no unhandled rejection when a refused call is disposed of without being awaited', async () => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    guestRejections.unhandled = 0;
+    try {
+      const { world, runId } = await setupOrchestratorRun(
+        refusedUnawaited,
+        ['reserved'],
+        { runSpecVersion: SPEC_VERSION_LOCKS },
+        engine
+      );
+      await world.runOnClock();
+      expect(await runResult(world)).toBe('left');
+      // Refused before anything was queued: no lock event at all.
+      expect(
+        eventTypes(world).filter((type) => type.startsWith('lock_'))
+      ).toEqual([]);
+      await coldReplay(world, runId, refusedUnawaited);
+      // Past the point where Node reports a rejection nothing handled.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).not.toHaveBeenCalled();
+      expect(guestRejections.unhandled).toBe(0);
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
   }, 60_000);
 
   it('still releases a slot held with `await using slot = await experimental_lock()`', async () => {
