@@ -273,11 +273,13 @@ export interface AnalyticsListRunsParams {
   status?: AnalyticsRun['status'];
   /**
    * Bound the listing to runs active between `startTime` and `endTime`
-   * (ISO 8601 timestamps). Both must be provided together. A bounded window
-   * lets the backend prune its scan, so the ClickHouse-backed Vercel
-   * implementation is faster with one. Requesting a window
-   * older than the plan's observability lookback fails with
-   * `observability-upgrade-required`.
+   * (ISO 8601 timestamps). Both must be provided together. Exact window
+   * membership semantics are backend-specific (for example, `world-local` uses
+   * inclusive lifetime overlap, while the Vercel backend matches runs using
+   * its configured membership mode—event or lifecycle). On the Vercel backend,
+   * any window up to 30 days wide within the last 180 days is allowed and
+   * returns runs across all statuses, while single-run trace lookups still
+   * follow plan retention for terminal runs.
    */
   startTime?: string;
   endTime?: string;
