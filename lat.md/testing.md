@@ -208,6 +208,10 @@ The marked outcome commits after a delivery restored the snapshot, ahead of that
 
 A marked event of another delivery that is ordered before an event the VM already consumed restarts the delivery from a fresh load.
 
+## Hook conflict across turns
+
+[[packages/core/src/runtime/spec9/retained-vm.runtime.test.ts]] checks that both engines reject a second payload await with the original conflict error, even after an intervening step. The rejected hook cannot receive a payload to wake a fresh awaiter.
+
 ## Engine benchmarks
 
 [[.github/workflows/benchmarks.yml]] runs the deployed [[packages/core/e2e/benchmark.test.ts]] on Node and adds QuickJS on main, manual dispatches and QuickJS matrix PRs. The deployment selects the engine per run and the preflight verifies the persisted stamp.

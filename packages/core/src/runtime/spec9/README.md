@@ -1515,7 +1515,7 @@ The orchestrator runs ahead only at an inert boundary. A run that allows specula
 
 #### Hook conflicts
 
-A `hook_created` for a token another run holds is answered with a `hook_conflict` event in the creator's log. The workflow observes it on its next pass: an awaited payload rejects, and `hook.getConflict()` resolves with the conflicting run. While a suspension has a hook creation with a conflict awaiter, no inline step starts. Each conflicting hook id gets one in-place continuation per delivery; after that the delivery hands off, and a fresh delivery of the same message consumes it.
+A `hook_created` for a token another run holds is answered with a `hook_conflict` event in the creator's log. The workflow observes it on its next pass: pending and future payload awaits reject with the same error, and `hook.getConflict()` resolves with the conflicting run. While a suspension has a hook creation with a conflict awaiter, no inline step starts. Each conflicting hook id gets one in-place continuation per delivery; after that the delivery hands off, and a fresh delivery of the same message consumes it.
 
 #### Force-claim
 
