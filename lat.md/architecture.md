@@ -24,6 +24,12 @@ These packages provide the runtime, integrations, backends and example applicati
 
 Both spec 9 engines use [[packages/core/src/runtime/spec9/wait-timer.ts#createWaitTimerSender]] to claim, key and queue timers. Failed sends release their claim. Untimed locks rely on World wakes and timed locks use their grid key even during near-due sweeps.
 
+## Child-run completion
+
+A parent awaiting `run.returnValue` of a run it started suspends on one system hook its children resume when they finish. A safety-net sleep re-reads pending children and wakes stalled ones.
+
+The dispatcher in [[packages/core/src/runtime/child-run-completion.ts#awaitChildRunCompletion]] runs in the workflow VM. Its checks are spaced by [[packages/core/src/runtime/child-run-completion.ts#safetyCheckDelayMs]]. Only the status read that follows a safety wake passes `kickStalled` to [[packages/core/src/runtime/run.ts#Run#readFinishedRunIds]], so the step input is replay-deterministic. Inside that step, [[packages/core/src/runtime/runs.ts#rekickRunIfStalled]] reads the tail of each unfinished child's log and, once the child has been idle for [[packages/core/src/runtime/runs.ts#getChildKickIdleMs]], sends it a plain wake through [[packages/core/src/runtime/runs.ts#sendRunWake]]. This is the only backstop for a child whose single wake message (a sleep's or a queued rate limit call's timer) was lost. A child whose newest event opened a timed wait is not idle until that wait is overdue.
+
 ## Workflow execution model
 
 Workflows consist of two types of functions:

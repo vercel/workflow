@@ -30,16 +30,23 @@ import {
   hydrateWorkflowReturnValue,
   tagForwardedWritableTarget,
 } from '../serialization.js';
+import * as Attribute from '../telemetry/semantic-conventions.js';
+import { getActiveSpan } from '../telemetry.js';
 import { getWorkflowRunStreamId } from '../util.js';
 import { afterRunCancelled } from './after-terminal-write.js';
-import { awaitChildRunCompletion } from './child-run-completion.js';
+import {
+  awaitChildRunCompletion,
+  type ReadFinishedOptions,
+} from './child-run-completion.js';
 import { getWorldLazy } from './get-world-lazy.js';
 import { publishLockHandoffWakes } from './lock-wake.js';
 import { specVersionForRunWrite } from './run-spec-version.js';
 import {
   type CancelRunOptions,
   deleteRuns,
+  getChildKickIdleMs,
   isSingleOrchestratorRun,
+  rekickRunIfStalled,
   type StopSleepOptions,
   type StopSleepResult,
   wakeRunAfterOutOfBandWrite,
@@ -55,6 +62,19 @@ const PAYLOAD_TERMINAL_RUN_STATUSES = new Set<WorkflowRunStatus>([
   'completed',
   'failed',
 ]);
+
+/**
+ * Records on the active span (the status read's step) how many stalled child
+ * runs it re-kicked. Telemetry only: never fails the read.
+ */
+async function recordRekickedChildRuns(count: number): Promise<void> {
+  try {
+    const span = await getActiveSpan();
+    span?.setAttributes(Attribute.WorkflowChildRunsRekicked(count));
+  } catch {
+    // ignore telemetry failures
+  }
+}
 
 // Give resilient starts up to 10 seconds to create the run.
 const NOT_FOUND_RETRY_DELAYS = [1_000, 3_000, 6_000];
@@ -482,7 +502,9 @@ export class Run<TResult> {
         this.runId,
         this.#parentRunId,
         () => this.readReturnValue(),
-        (runIds) => Run.readFinishedRunIds(runIds)
+        // The arguments as given: an ordinary read's step input stays the
+        // run ids alone.
+        (...args) => Run.readFinishedRunIds(...args)
       ) ?? this.readReturnValue()
     );
   }
@@ -502,12 +524,24 @@ export class Run<TResult> {
    * step: the batched status read behind the child-run completion hook. A run
    * that cannot be found is reported as finished, so the caller's
    * `returnValue` read surfaces the not-found (or retries a resilient start).
+   *
+   * With `kickStalled` (the read that follows the parent's safety-net wake),
+   * each run that is not finished and has shown no activity for
+   * `WORKFLOW_CHILD_KICK_IDLE_MS` is also sent a wake (`rekickRunIfStalled`),
+   * so a child whose only wake message was lost resumes instead of holding
+   * its parent open. Only unfinished runs pay the extra tail read, and a
+   * failed kick never fails the read.
    * @internal
    */
-  static async readFinishedRunIds(runIds: string[]): Promise<string[]> {
+  static async readFinishedRunIds(
+    runIds: string[],
+    options?: ReadFinishedOptions
+  ): Promise<string[]> {
     'use step';
     const world = await getWorldLazy();
+    const kickIdleMs = options?.kickStalled ? getChildKickIdleMs() : 0;
     const finished = new Set<string>();
+    let kicked = 0;
     let next = 0;
     const worker = async () => {
       for (
@@ -517,7 +551,14 @@ export class Run<TResult> {
       ) {
         try {
           const run = await world.runs.get(runId, { resolveData: 'none' });
-          if (isTerminalWorkflowRunStatus(run.status)) finished.add(runId);
+          if (isTerminalWorkflowRunStatus(run.status)) {
+            finished.add(runId);
+          } else if (
+            kickIdleMs > 0 &&
+            (await rekickRunIfStalled(world, run, kickIdleMs))
+          ) {
+            kicked++;
+          }
         } catch (error) {
           if (!WorkflowRunNotFoundError.is(error)) throw error;
           finished.add(runId);
@@ -530,6 +571,7 @@ export class Run<TResult> {
         worker
       )
     );
+    if (kicked > 0) await recordRekickedChildRuns(kicked);
     // Input order, so the result does not depend on read timing.
     return runIds.filter((runId) => finished.has(runId));
   }

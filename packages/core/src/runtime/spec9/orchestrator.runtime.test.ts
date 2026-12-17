@@ -31,6 +31,7 @@ import {
   STEP_DISPATCH_QUEUE_BATCH_SIZE,
 } from '../constants.js';
 import { ReplayBudget } from '../replay-budget.js';
+import { reenqueueRun } from '../runs.js';
 import { setWorld } from '../world.js';
 import { exceededMaxRetriesMessage } from './step-executor.js';
 import {
@@ -1696,6 +1697,43 @@ describe.each([
       world.enqueue(QUEUE, { runId: world.events[0]?.runId })
     );
     expect(world.queueCalls.length).toBe(before);
+  });
+
+  // What the parent's safety-net re-kick relies on (`rekickRunIfStalled`):
+  // nothing else re-drives a run whose only timer was lost, and the wake it
+  // sends carries no state, so the delivery has to find the due wait itself.
+  // Sent from the process that suspended the run, the wake also has to get
+  // past the no-op check, which knows the run's next timer.
+  it('completes an overdue sleep on a plain wake when its timer was lost', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { world, runId } = await setup(
+        `const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
+         async function workflow() { await sleep("1h"); return "done"; }${transform('workflow')}`,
+        []
+      );
+      await world.deliver(world.held[0]!);
+      expect(eventsOf(world, 'wait_created')).toHaveLength(1);
+      // The sleep's only timer is lost, and the sleep falls due.
+      expect(world.held).toHaveLength(1);
+      world.held.length = 0;
+      vi.setSystemTime(Date.now() + 2 * 3_600_000);
+      expect(eventsOf(world, 'wait_completed')).toHaveLength(0);
+
+      await reenqueueRun(world.asWorld(), runId);
+      expect(world.held).toHaveLength(1);
+      expect(world.held[0]?.message).toEqual({
+        runId,
+        requestedAt: expect.any(Date),
+        runSpecVersion: expect.any(Number),
+      });
+      await world.runOnClock();
+
+      expect(eventsOf(world, 'wait_completed')).toHaveLength(1);
+      expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // The delivery that created several waits arms only the earliest. Each

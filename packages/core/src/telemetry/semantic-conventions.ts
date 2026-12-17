@@ -398,6 +398,14 @@ export const WorkflowStartHookFirstDeliveryFallback = SemanticConvention<
 export const WorkflowStartHookFirstDeliveryRunEnded =
   SemanticConvention<boolean>('workflow.start_hook.first_delivery.run_ended');
 
+/**
+ * How many stalled child runs a parent's safety-net status read sent a wake
+ * to (`rekickRunIfStalled`). Set only when at least one was.
+ */
+export const WorkflowChildRunsRekicked = SemanticConvention<number>(
+  'workflow.child_runs.rekicked'
+);
+
 /** The delivery found nothing new since the last consumed position. */
 export const WorkflowNoopDelivery = SemanticConvention<boolean>(
   'workflow.noop_delivery'

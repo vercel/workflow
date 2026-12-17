@@ -53,7 +53,7 @@ const readFinished = globalThis[Symbol.for("WORKFLOW_USE_STEP")](${JSON.stringif
 
 /** `run.returnValue` for a child handle whose recorded parent is `parentRunId`. */
 const awaitChild = (childRunId: string, parentRunId = PARENT_RUN_ID) =>
-  `(__completion.awaitChildRunCompletion(${JSON.stringify(childRunId)}, ${JSON.stringify(parentRunId)}, () => readReturnValue(${JSON.stringify(childRunId)}), (ids) => readFinished(ids)) ?? readReturnValue(${JSON.stringify(childRunId)}))`;
+  `(__completion.awaitChildRunCompletion(${JSON.stringify(childRunId)}, ${JSON.stringify(parentRunId)}, () => readReturnValue(${JSON.stringify(childRunId)}), (...args) => readFinished(...args)) ?? readReturnValue(${JSON.stringify(childRunId)}))`;
 
 function workflowCode(body: string): string {
   return `${helperSource}
@@ -385,7 +385,7 @@ describe('awaitChildRunCompletion', () => {
     log.waitCompleted(firstWait);
     s = await log.suspend();
     expect(stepsNamed(s, READ_FINISHED).map((step) => step.args)).toEqual([
-      [['wrun_a']],
+      [['wrun_a'], { kickStalled: true }],
     ]);
     await log.stepCompleted(s.steps[0], []);
 
@@ -410,6 +410,81 @@ describe('awaitChildRunCompletion', () => {
     expect(s.steps.map((step) => step.stepName)).toEqual([READ_VALUE]);
     await log.stepCompleted(s.steps[0], 'late');
     expect(await log.replay()).toEqual({ done: true, value: 'late' });
+  });
+
+  it('asks the read to re-kick stalled children only after a safety-net wake', async () => {
+    const log = new Log(
+      workflowCode(`
+        const a = ${awaitChild('wrun_a')};
+        const b = ${awaitChild('wrun_b')};
+        const first = await Promise.race([a, b]);
+        // Awaited only now: a first read, though a safety check has fired.
+        const c = await ${awaitChild('wrun_c')};
+        return [first, c, await a];
+      `)
+    );
+    const readArgs = (outcome: { steps: StepInvocationQueueItem[] }) =>
+      stepsNamed(outcome, READ_FINISHED).map((step) => step.args);
+
+    let s = await log.suspend();
+    const [hook] = s.hooks;
+    log.hookCreated(hook);
+
+    // The first read of newly awaited children: the run ids alone.
+    s = await log.suspend();
+    expect(readArgs(s)).toEqual([[['wrun_a', 'wrun_b']]]);
+    await log.stepCompleted(s.steps[0], []);
+    s = await log.suspend();
+    const [firstWait] = s.waits;
+    log.waitCreated(firstWait);
+
+    // The safety-net sleep fires: this read, and only this one, kicks.
+    log.waitCompleted(firstWait);
+    s = await log.suspend();
+    expect(readArgs(s)).toEqual([
+      [['wrun_a', 'wrun_b'], { kickStalled: true }],
+    ]);
+    // Every replay asks the same way.
+    expect(readArgs(await log.suspend())).toEqual([
+      [['wrun_a', 'wrun_b'], { kickStalled: true }],
+    ]);
+    await log.stepCompleted(s.steps[0], []);
+    s = await log.suspend();
+    const secondWait = s.waits.find(
+      (wait) => wait.correlationId !== firstWait.correlationId
+    );
+    assert(secondWait);
+    log.waitCreated(secondWait);
+
+    // A notification ends the race: `b` is read, then `c` is awaited. Its
+    // read follows a notification, not a safety wake, so it does not kick.
+    await log.childFinished(hook, 'wrun_b');
+    s = await log.suspend();
+    expect(s.steps.map((step) => step.args)).toEqual([['wrun_b']]);
+    await log.stepCompleted(s.steps[0], 'B');
+    s = await log.suspend();
+    expect(readArgs(s)).toEqual([[['wrun_c']]]);
+    await log.stepCompleted(s.steps[0], ['wrun_c']);
+    s = await log.suspend();
+    expect(s.steps.map((step) => step.args)).toEqual([['wrun_c']]);
+    await log.stepCompleted(s.steps[0], 'C');
+
+    // The next safety wake kicks again, for the child still pending.
+    s = await log.suspend();
+    expect(s.steps).toHaveLength(0);
+    log.waitCompleted(secondWait);
+    s = await log.suspend();
+    expect(readArgs(s)).toEqual([[['wrun_a'], { kickStalled: true }]]);
+    await log.stepCompleted(s.steps[0], ['wrun_a']);
+    s = await log.suspend();
+    await log.stepCompleted(s.steps[0], 'A');
+    expect(await log.replay()).toEqual({ done: true, value: ['B', 'C', 'A'] });
+  });
+
+  it('checks 5 minutes in, then doubling, at most an hour apart', () => {
+    expect([0, 1, 2, 3, 4, 5, 20].map(safetyCheckDelayMs)).toEqual(
+      [5, 10, 20, 40, 60, 60, 60].map((minutes) => minutes * 60_000)
+    );
   });
 
   it('stops listening on the hook once a wait ends, so the open hook is inert', async () => {

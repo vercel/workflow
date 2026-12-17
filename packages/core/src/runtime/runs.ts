@@ -18,6 +18,7 @@ import {
   type DeleteRunDataResult,
   type DeleteRunsDataResult,
   type Event,
+  getRunQueueNamespace,
   isLegacySpecVersion,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_LEGACY,
@@ -25,11 +26,13 @@ import {
   type WorkflowRun,
   type World,
 } from '@workflow/world';
+import { envNumber } from '@workflow/world/env-config';
 import { runtimeLogger } from '../logger.js';
 import { deriveRunPayloadKeys } from '../serialization/encryption.js';
 import { hydrateWorkflowArguments } from '../serialization.js';
 import { contextStorage } from '../step/context-storage.js';
 import { afterRunCancelled } from './after-terminal-write.js';
+import { CHILD_RUN_COMPLETION_CONTEXT_KEY } from './child-run-completion.js';
 import { readDynamicWorkflowMetadata } from './dynamic-workflow.js';
 import { getWorkflowQueueName } from './helpers.js';
 import { publishLockHandoffWakes } from './lock-wake.js';
@@ -622,6 +625,38 @@ async function forEachConcurrently<T>(
 }
 
 /**
+ * Sends `run` a plain orchestrator wake: an unkeyed message with no state of
+ * its own, to the run's workflow queue on the run's own deployment. The
+ * delivery replays the run from its log, so it completes whatever is due (an
+ * overdue sleep, a rate limit slot that has come) and is a no-op for a run
+ * that is up to date.
+ *
+ * `namespace` is the queue namespace the run's deployment consumes; without
+ * it, `WORKFLOW_QUEUE_NAMESPACE` of the calling process applies.
+ */
+export async function sendRunWake(
+  world: World,
+  run: Pick<
+    WorkflowRun,
+    'runId' | 'workflowName' | 'deploymentId' | 'specVersion'
+  >,
+  options?: { namespace?: string }
+): Promise<void> {
+  await world.queue(
+    getWorkflowQueueName(run.workflowName, options?.namespace),
+    {
+      runId: run.runId,
+      requestedAt: new Date(),
+      runSpecVersion: run.specVersion ?? SPEC_VERSION_LEGACY,
+    },
+    {
+      deploymentId: run.deploymentId,
+      specVersion: specVersionForRunWrite(run.specVersion, SPEC_VERSION_LEGACY),
+    }
+  );
+}
+
+/**
  * Re-enqueue a workflow run.
  */
 export async function reenqueueRun(
@@ -631,25 +666,146 @@ export async function reenqueueRun(
 ): Promise<void> {
   try {
     const run = await world.runs.get(runId, { resolveData: 'none' });
-    await world.queue(
-      getWorkflowQueueName(run.workflowName, options?.namespace),
-      {
-        runId,
-        runSpecVersion: run.specVersion ?? SPEC_VERSION_LEGACY,
-      },
-      {
-        deploymentId: run.deploymentId,
-        specVersion: specVersionForRunWrite(
-          run.specVersion,
-          SPEC_VERSION_LEGACY
-        ),
-      }
-    );
+    await sendRunWake(world, run, { namespace: options?.namespace });
   } catch (err) {
     throw new Error(
       `Failed to re-enqueue run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
       { cause: err }
     );
+  }
+}
+
+const CHILD_KICK_IDLE_MS = 5 * 60_000;
+
+/**
+ * How long a child run must have shown no activity before its parent's
+ * safety-net check sends it a wake (`WORKFLOW_CHILD_KICK_IDLE_MS`, default 5
+ * minutes). `0` turns the re-kick off.
+ *
+ * @internal
+ */
+export function getChildKickIdleMs(): number {
+  return envNumber('WORKFLOW_CHILD_KICK_IDLE_MS', CHILD_KICK_IDLE_MS, {
+    integer: true,
+    min: 0,
+  });
+}
+
+/** How many of a run's newest events are read to find open timed waits. */
+const TAIL_WAIT_SCAN_LIMIT = 20;
+
+/**
+ * When the wait a run's newest event opened is due, for the waits whose
+ * deadline that event carries: a `sleep()` (`wait_created.resumeAt`) and a
+ * queued `experimental_rateLimit()` call (`rate_created.acquireAt`).
+ */
+function tailWaitDueAtMs(event: Event | undefined): number | undefined {
+  const data = (event as { eventData?: Record<string, unknown> } | undefined)
+    ?.eventData;
+  const dueAt =
+    event?.eventType === 'wait_created'
+      ? data?.resumeAt
+      : event?.eventType === 'rate_created'
+        ? data?.acquireAt
+        : undefined;
+  if (dueAt === undefined || dueAt === null) return undefined;
+  const dueAtMs = new Date(dueAt as string | number | Date).getTime();
+  return Number.isFinite(dueAtMs) ? dueAtMs : undefined;
+}
+
+/**
+ * Sends a non-terminal run a wake ({@link sendRunWake}) when it has shown no
+ * activity for `idleThresholdMs`, and reports whether it did. The backstop
+ * for a run whose only wake message was lost (the timer of a sleep or of a
+ * queued rate limit call): nothing else re-drives it, so it would stay
+ * `running` for good.
+ *
+ * Activity is the run's newest event, read from the tail of its log (one
+ * small read of the newest few events). The run entity's `updatedAt` only moves on lifecycle events,
+ * so it says nothing about a run that is busy writing step events.
+ *
+ * A run that is idle by design costs one wake per call: the wake replays the
+ * run, which finds nothing to do. The one case told apart cheaply is a run
+ * whose newest event opened a timed wait: it is not stalled until that wait
+ * has been due for the threshold, so a child in `sleep('2h')` is left alone
+ * until its timer is overdue. A run waiting on a hook, a lock or a
+ * background step looks the same from its tail whether or not it is stuck,
+ * and is woken; that is one redundant replay per safety check, at most one
+ * an hour.
+ *
+ * Never throws: a failed tail read or queue send is logged, and the caller's
+ * status read is unaffected.
+ */
+export async function rekickRunIfStalled(
+  world: World,
+  run: Pick<
+    WorkflowRun,
+    | 'runId'
+    | 'workflowName'
+    | 'deploymentId'
+    | 'specVersion'
+    | 'status'
+    | 'createdAt'
+    | 'executionContext'
+  >,
+  idleThresholdMs: number
+): Promise<boolean> {
+  // The parent that awaits the run through the completion hook, for the logs.
+  const stamped = run.executionContext?.[CHILD_RUN_COMPLETION_CONTEXT_KEY];
+  const parentRunId =
+    typeof stamped === 'string' && stamped !== '' ? stamped : undefined;
+  try {
+    const tail = await world.events.list({
+      runId: run.runId,
+      pagination: { sortOrder: 'desc', limit: TAIL_WAIT_SCAN_LIMIT },
+      resolveData: 'none',
+    });
+    const last = tail.data[0];
+    const lastEventAtMs = new Date(last?.createdAt ?? run.createdAt).getTime();
+    const nowMs = Date.now();
+    // An unreadable timestamp counts as stalled: a redundant wake is safe.
+    const idleMs = Number.isFinite(lastEventAtMs)
+      ? nowMs - lastEventAtMs
+      : Number.POSITIVE_INFINITY;
+    // A timed wait is only overdue from its deadline on. Waits opened
+    // together (a sleep raced against a rate limit call, say) sit at the tail
+    // as a group, and the earliest deadline among them is the one that can
+    // already be lost; the newest alone would hide it behind a later one.
+    let earliestDueAtMs: number | undefined;
+    for (const event of tail.data) {
+      const dueAtMs = tailWaitDueAtMs(event);
+      if (dueAtMs === undefined) break;
+      earliestDueAtMs = Math.min(earliestDueAtMs ?? dueAtMs, dueAtMs);
+    }
+    const stalledMs = Math.min(
+      idleMs,
+      nowMs - (earliestDueAtMs ?? Number.NEGATIVE_INFINITY)
+    );
+    if (stalledMs < idleThresholdMs) return false;
+
+    // The run's own queue namespace and deployment, so a child started on
+    // another deployment is woken where it runs.
+    await sendRunWake(world, run, {
+      namespace: getRunQueueNamespace(run.executionContext),
+    });
+    runtimeLogger.warn('Re-kicked stalled child run', {
+      workflowRunId: run.runId,
+      ...(parentRunId ? { parentRunId } : {}),
+      lastEventType: last?.eventType,
+      lastEventAt: Number.isFinite(lastEventAtMs)
+        ? new Date(lastEventAtMs).toISOString()
+        : undefined,
+      idleMs,
+      status: run.status,
+    });
+    return true;
+  } catch (err) {
+    runtimeLogger.warn('Failed to re-kick a stalled child run', {
+      workflowRunId: run.runId,
+      ...(parentRunId ? { parentRunId } : {}),
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return false;
   }
 }
 
