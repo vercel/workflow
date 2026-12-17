@@ -17,6 +17,13 @@
  */
 
 import '../../test-utils/vercel-request-context.js';
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { serialize as writeFixture } from 'node:v8';
 import { waitUntil } from '@vercel/functions';
 import { MaxEventsExceededError } from '@workflow/errors';
 import {
@@ -26,6 +33,7 @@ import {
   eventIdToSlot,
   type SnapshotMetadata,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_RATE_LIMITS,
   slotToEventId,
   type WorkflowRun,
   type World,
@@ -47,22 +55,33 @@ const rawKey = new Uint8Array(32).fill(5);
 // One hook per iteration: each invocation creates a hook (its
 // `hook_created` comes back as an inline delta on the write) and suspends
 // until the test delivers that hook's payload.
-const hookWorkflow = (hooks: number) => `
+const hookWorkflow = (hooks: number, auditStacks = false) => `
   async function workflow() {
     var createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
     var total = 0;
+    ${auditStacks ? 'var traces = [];' : ''}
     for (var i = 0; i < ${hooks}; i++) {
       var hook = createHook({ token: "tok-" + i });
+      ${auditStacks ? 'const before = new Error("before");' : ''}
       var payload = await hook;
+      ${auditStacks ? 'traces.push({ before: before.stack, after: new Error("after").stack });' : ''}
       total += payload.n;
     }
-    return total;
+    return ${auditStacks ? '{ total, traces }' : 'total'};
   }
   workflow.workflowId = "${workflowName}";
   globalThis.__private_workflows.set("${workflowName}", workflow);
 `;
 
-function makeWorld(snapshotThreshold = 1, encrypted = true) {
+function makeWorld(
+  snapshotThreshold = 1,
+  encrypted = true,
+  options: { withhold?: string; deferredRate?: boolean } = {}
+) {
+  let withheld = true;
+  const specVersion = options.deferredRate
+    ? SPEC_VERSION_RATE_LIMITS
+    : SPEC_VERSION_CURRENT;
   const startedAt = new Date('2025-01-01T00:00:00Z');
   const run: WorkflowRun = {
     runId,
@@ -70,7 +89,7 @@ function makeWorld(snapshotThreshold = 1, encrypted = true) {
     status: 'running',
     input: [],
     deploymentId: 'dpl_generations',
-    specVersion: SPEC_VERSION_CURRENT,
+    specVersion,
     executionContext: { workflowVm: 'quickjs', snapshotThreshold },
     startedAt,
     createdAt: startedAt,
@@ -81,7 +100,7 @@ function makeWorld(snapshotThreshold = 1, encrypted = true) {
   const append = (data: Record<string, unknown>): Event => {
     clock += 1000;
     const event = {
-      specVersion: SPEC_VERSION_CURRENT,
+      specVersion,
       ...data,
       runId,
       eventId: slotToEventId(log.length + 1),
@@ -90,8 +109,14 @@ function makeWorld(snapshotThreshold = 1, encrypted = true) {
     log.push(event);
     return event;
   };
-  const after = (cursor: string | null | undefined) =>
-    cursor ? log.slice(eventIdToSlot(cursor) ?? 0) : log.slice();
+  const after = (cursor: string | null | undefined) => {
+    const hidden =
+      withheld && options.withhold
+        ? log.findIndex((event) => event.eventType === options.withhold)
+        : -1;
+    const end = hidden < 0 ? log.length : hidden;
+    return log.slice(cursor ? (eventIdToSlot(cursor) ?? 0) : 0, end);
+  };
 
   append({
     eventType: 'run_created',
@@ -108,6 +133,8 @@ function makeWorld(snapshotThreshold = 1, encrypted = true) {
     { data: Uint8Array; metadata: SnapshotMetadata }
   >();
   const saves: SnapshotMetadata[] = [];
+  const storedBytes: number[] = [];
+  const pageRows: number[] = [];
   const loads: (SnapshotMetadata | null)[] = [];
   // `holdNext`: the next save to start waits for `release()` before
   // landing; `held` resolves once it has started waiting.
@@ -130,12 +157,13 @@ function makeWorld(snapshotThreshold = 1, encrypted = true) {
   let pendingHold: ReturnType<typeof holdNextSave> | undefined;
 
   const world = {
-    specVersion: SPEC_VERSION_CURRENT,
+    specVersion,
     capabilities: {},
     events: {
       list: vi.fn(
         async (params: { pagination?: { cursor?: string | null } }) => {
           const data = after(params.pagination?.cursor);
+          pageRows.push(data.length);
           return {
             data,
             cursor: data.length > 0 ? data[data.length - 1].eventId : null,
@@ -149,7 +177,18 @@ function makeWorld(snapshotThreshold = 1, encrypted = true) {
           request: CreateEventRequest,
           params?: CreateEventParams
         ) => {
-          const event = append(request as unknown as Record<string, unknown>);
+          const data = request as unknown as Record<string, unknown>;
+          const event =
+            options.deferredRate && request.eventType === 'rate_created'
+              ? append({
+                  ...data,
+                  eventData: {
+                    ...(data.eventData as object),
+                    acquireAt: new Date('2099-01-01T00:00:00Z'),
+                  },
+                })
+              : append(data);
+          if (withheld && event.eventType === options.withhold) return {};
           if (typeof params?.sinceCursor === 'string') {
             const delta = after(params.sinceCursor);
             return {
@@ -180,6 +219,7 @@ function makeWorld(snapshotThreshold = 1, encrypted = true) {
           }
           snapshots.set(id, { data, metadata });
           saves.push(metadata);
+          storedBytes.push(data.byteLength);
         }
       ),
       load: vi.fn(async (id: string) => {
@@ -197,8 +237,13 @@ function makeWorld(snapshotThreshold = 1, encrypted = true) {
     run,
     log,
     append,
+    reveal: () => {
+      withheld = false;
+    },
     saves,
     loads,
+    storedBytes,
+    pageRows,
     snapshots,
     control,
     holdNextSave: () => {
@@ -238,6 +283,7 @@ async function runToCompletion(options: {
   threshold: number;
   hooks: number;
   holdSaveAt?: number;
+  auditStacks?: boolean;
   /** Whether the World provides a run encryption key. Default: true. */
   encrypted?: boolean;
   /** Which runtime's QuickJS entrypoint to drive. Default: spec 9. */
@@ -258,7 +304,7 @@ async function runToCompletion(options: {
     const calls = vi.mocked(env.world.events.list).mock.calls;
     const before = calls.length;
     await runWorkflowWithQuickJS({
-      workflowCode: hookWorkflow(options.hooks),
+      workflowCode: hookWorkflow(options.hooks, options.auditStacks),
       workflowName,
       workflowRun: env.run,
       ...(options.preload && {
@@ -473,3 +519,826 @@ describe('QuickJS snapshots across many generations', () => {
     expect(outcome.snapshotsLeft).toBe(0);
   });
 });
+
+it.each([
+  8, 9,
+] as const)('saves and cold-restores authenticated compact checkpoints on spec %i', async (spec) => {
+  const { loadCompactTestEngine } = await import(
+    './quickjs-compact-test-engine.js'
+  );
+  const { setCompactQuickJSEngine } = await import('./quickjs-precompiled.js');
+  const { runtimeLogger } = await import('../logger.js');
+  const warn = vi.spyOn(runtimeLogger, 'warn');
+  const engine = await loadCompactTestEngine();
+  setCompactQuickJSEngine(engine);
+  try {
+    const run = await runToCompletion({
+      threshold: 1,
+      hooks: 4,
+      auditStacks: true,
+      spec,
+    });
+    const replay = await runToCompletion({
+      threshold: 0,
+      hooks: 4,
+      auditStacks: true,
+      spec,
+    });
+    expect(run.result).toEqual(replay.result);
+    expect(run.shape).toEqual(replay.shape);
+    expect(run.result).toMatchObject({
+      total: 8,
+      traces: expect.arrayContaining([
+        {
+          before: expect.stringContaining('workflow'),
+          after: expect.stringContaining('workflow'),
+        },
+      ]),
+    });
+    expect(run.saves.length).toBeGreaterThan(0);
+    expect(run.restores).toBeGreaterThan(0);
+    expect(run.snapshotsLeft).toBe(0);
+    expect(
+      run.saves.every((saved) => saved.engineVersion === engine?.version)
+    ).toBe(true);
+    expect(
+      warn.mock.calls.filter(
+        ([message]) =>
+          typeof message === 'string' &&
+          /snapshot.*falling back|snapshot.*failed/i.test(message)
+      )
+    ).toEqual([]);
+  } finally {
+    setCompactQuickJSEngine(undefined);
+    warn.mockRestore();
+    setWorld(undefined);
+  }
+});
+
+const compactPauseCases = [
+  {
+    kind: 'step',
+    expression:
+      'await globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//compact//probe")()',
+    creation: 'step_created',
+    wake: 'step_completed',
+    wakeData: { result: serialize('step result') },
+  },
+  {
+    kind: 'sleep',
+    expression: 'await globalThis[Symbol.for("WORKFLOW_SLEEP")]("2000d")',
+    creation: 'wait_created',
+    wake: 'wait_completed',
+  },
+  {
+    kind: 'queued rate limit',
+    expression:
+      'await globalThis[Symbol.for("WORKFLOW_RATE_LIMIT")]({ key: "probe", limit: 1, period: "1s" })',
+    creation: 'rate_created',
+    wake: 'rate_acquired',
+    wakeData: { key: 'probe', acquireAt: new Date('2099-01-01T00:00:00Z') },
+  },
+  {
+    kind: 'attribute acknowledgement',
+    expression:
+      'await globalThis[Symbol.for("WORKFLOW_SET_ATTRIBUTES")]([{ key: "probe", value: "ok" }])',
+    creation: 'attr_set',
+    withhold: 'attr_set',
+  },
+] as const;
+
+it.each(
+  compactPauseCases
+)('uses a persisted compact checkpoint across a $kind delivery', async (pause) => {
+  const { loadCompactTestEngine } = await import(
+    './quickjs-compact-test-engine.js'
+  );
+  const { setCompactQuickJSEngine } = await import('./quickjs-precompiled.js');
+  const { runWorkflowWithQuickJS } = await import(
+    '../test-support/quickjs-host.js'
+  );
+  const { __resetSnapshotLatchesForTests } = await import(
+    './quickjs-delivery-shared.js'
+  );
+  const { runtimeLogger } = await import('../logger.js');
+  const warn = vi.spyOn(runtimeLogger, 'warn');
+  const engine = await loadCompactTestEngine();
+  setCompactQuickJSEngine(engine);
+  vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', '0');
+  vi.stubEnv('WORKFLOW_OPTIMISTIC_INLINE_START', '0');
+  const workflowCode = `
+      async function workflow() {
+        const before = new Error("before");
+        ${pause.expression};
+        return { before: before.stack, after: new Error("after").stack };
+      }
+      globalThis.__private_workflows.set(${JSON.stringify(workflowName)}, workflow);
+    `;
+
+  async function run(threshold: number) {
+    __resetSnapshotLatchesForTests();
+    const env = makeWorld(threshold, true, {
+      withhold: 'withhold' in pause ? pause.withhold : undefined,
+      deferredRate: pause.creation === 'rate_created',
+    });
+    setWorld(env.world);
+    const invoke = () =>
+      runWorkflowWithQuickJS({
+        workflowCode,
+        workflowName,
+        workflowRun: env.run,
+        continueInNextDelivery: async () => {},
+      });
+    await invoke();
+    await flushWaitUntil();
+    const created = env.log.find((event) => event.eventType === pause.creation);
+    expect(created).toBeDefined();
+    expect(env.log.some((event) => event.eventType === 'run_completed')).toBe(
+      false
+    );
+    if (threshold > 0) {
+      expect(env.saves.at(-1)?.engineVersion).toBe(engine?.version);
+      expect(env.snapshots.size).toBe(1);
+    }
+    env.reveal();
+    if ('wake' in pause) {
+      env.append({
+        eventType: pause.wake,
+        correlationId: created?.correlationId,
+        ...('wakeData' in pause ? { eventData: pause.wakeData } : {}),
+      });
+    }
+    await invoke();
+    await flushWaitUntil();
+    if (threshold > 0)
+      expect(
+        env.loads.some(
+          (metadata) => metadata?.engineVersion === engine?.version
+        )
+      ).toBe(true);
+    const completed = env.log.find(
+      (event) => event.eventType === 'run_completed'
+    );
+    expect(completed).toBeDefined();
+    const output = (completed as { eventData: { output: Uint8Array } })
+      .eventData.output;
+    const plain = await decrypt(output, await deriveRunPayloadKeys(rawKey));
+    return {
+      result: deserialize(plain as Uint8Array),
+      log: env.log.map((event) => event.eventType),
+    };
+  }
+
+  try {
+    const restored = await run(1);
+    const replay = await run(0);
+    expect(restored).toEqual(replay);
+    expect(restored.result).toMatchObject({
+      before: expect.stringContaining('workflow'),
+      after: expect.stringContaining('workflow'),
+    });
+    expect(
+      warn.mock.calls.filter(
+        ([message]) =>
+          typeof message === 'string' &&
+          /snapshot.*falling back|snapshot.*failed/i.test(message)
+      )
+    ).toEqual([]);
+  } finally {
+    vi.unstubAllEnvs();
+    setCompactQuickJSEngine(undefined);
+    warn.mockRestore();
+    setWorld(undefined);
+  }
+});
+
+it('keeps an actual webhook Request through a later persisted sleep', async () => {
+  const { loadCompactTestEngine } = await import(
+    './quickjs-compact-test-engine.js'
+  );
+  const { setCompactQuickJSEngine } = await import('./quickjs-precompiled.js');
+  const { runWorkflowWithQuickJS } = await import(
+    '../test-support/quickjs-host.js'
+  );
+  const { __resetSnapshotLatchesForTests } = await import(
+    './quickjs-delivery-shared.js'
+  );
+  const { dehydrateStepReturnValue } = await import('../serialization.js');
+  const { runtimeLogger } = await import('../logger.js');
+  const warn = vi.spyOn(runtimeLogger, 'warn');
+  const engine = await loadCompactTestEngine();
+  const key = await deriveRunPayloadKeys(rawKey);
+  const request = new Request('https://example.test/events?source=webhook', {
+    method: 'POST',
+    headers: [['x-request-id', 'network-delivery']],
+  });
+  // Use the same wire serialization as the production webhook receiver.
+  const payload = await dehydrateStepReturnValue(request, runId, key, []);
+  const workflowCode = `
+      async function workflow() {
+        const open = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+        const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
+        const beforeHook = new Error("before webhook");
+        const origin = performance.timeOrigin;
+        const request = await open({ isWebhook: true, token: "compact-webhook" });
+        request.headers.owner = request;
+        const beforeSleep = new Error("before sleep");
+        const startOfSleep = performance.now();
+        await sleep("2000d");
+        let cryptoError;
+        try { await crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", false, ["encrypt"]); }
+        catch (error) { cryptoError = { name: error.name, stack: error.stack }; }
+        return {
+          beforeHook: beforeHook.stack, beforeSleep: beforeSleep.stack,
+          afterSleep: new Error("after sleep").stack,
+          url: request.url, method: request.method, id: request.headers.get("x-request-id"),
+          alias: request.headers.owner === request, requestJson: typeof request.json,
+          cryptoError, origin, sameOrigin: origin === performance.timeOrigin,
+          sleepElapsed: performance.now() - startOfSleep,
+        };
+      }
+      globalThis.__private_workflows.set(${JSON.stringify(workflowName)}, workflow);
+    `;
+
+  async function run(threshold: number) {
+    __resetSnapshotLatchesForTests();
+    const env = makeWorld(threshold, true);
+    setWorld(env.world);
+    const invoke = async () => {
+      await runWorkflowWithQuickJS({
+        workflowCode,
+        workflowName,
+        workflowRun: env.run,
+      });
+      await flushWaitUntil();
+    };
+    await invoke();
+    const hook = env.log.find((event) => event.eventType === 'hook_created');
+    expect(hook).toBeDefined();
+    if (threshold) expect(env.saves).toHaveLength(1);
+    env.append({
+      eventType: 'hook_received',
+      correlationId: hook?.correlationId,
+      eventData: { payload },
+    });
+    await invoke();
+    const wait = env.log.find((event) => event.eventType === 'wait_created');
+    expect(wait).toBeDefined();
+    if (threshold) {
+      expect(env.saves).toHaveLength(2);
+      expect(
+        env.saves.every((saved) => saved.engineVersion === engine?.version)
+      ).toBe(true);
+    }
+    env.append({
+      eventType: 'wait_completed',
+      correlationId: wait?.correlationId,
+    });
+    await invoke();
+    if (threshold) {
+      expect(env.loads.filter(Boolean)).toHaveLength(2);
+      expect(env.snapshots.size).toBe(0);
+    }
+    const completed = env.log.find(
+      (event) => event.eventType === 'run_completed'
+    );
+    expect(completed).toBeDefined();
+    const output = (completed as { eventData: { output: Uint8Array } })
+      .eventData.output;
+    const plaintext = await decrypt(output, key);
+    return {
+      result: deserialize(plaintext as Uint8Array),
+      events: env.log.map((event) => event.eventType),
+    };
+  }
+
+  setCompactQuickJSEngine(engine);
+  try {
+    const restored = await run(1);
+    expect(restored).toEqual(await run(0));
+    expect(restored.result).toMatchObject({
+      beforeHook: expect.stringContaining('workflow'),
+      beforeSleep: expect.stringContaining('workflow'),
+      afterSleep: expect.stringContaining('workflow'),
+      url: request.url,
+      method: 'POST',
+      id: 'network-delivery',
+      alias: true,
+      requestJson: 'function',
+      sameOrigin: true,
+      cryptoError: {
+        name: 'WorkflowRuntimeError',
+        stack: expect.stringContaining('workflow'),
+      },
+    });
+    expect(
+      warn.mock.calls.filter(
+        ([message]) =>
+          typeof message === 'string' &&
+          /snapshot.*falling back|snapshot.*failed/i.test(message)
+      )
+    ).toEqual([]);
+  } finally {
+    setCompactQuickJSEngine(undefined);
+    warn.mockRestore();
+    setWorld(undefined);
+  }
+});
+
+it('publishes the same terminal error and cause stacks after a cold compact restore', async () => {
+  const { loadCompactTestEngine } = await import(
+    './quickjs-compact-test-engine.js'
+  );
+  const { setCompactQuickJSEngine } = await import('./quickjs-precompiled.js');
+  const { runWorkflowWithQuickJS } = await import(
+    '../test-support/quickjs-host.js'
+  );
+  const { __resetSnapshotLatchesForTests } = await import(
+    './quickjs-delivery-shared.js'
+  );
+  const { hydrateRunError } = await import('../serialization.js');
+  const { runtimeLogger } = await import('../logger.js');
+  const warn = vi.spyOn(runtimeLogger, 'warn');
+  const engine = await loadCompactTestEngine();
+  const key = await deriveRunPayloadKeys(rawKey);
+  const workflowCode = `
+      async function workflow() {
+        const cause = new TypeError("before the pause");
+        await globalThis[Symbol.for("WORKFLOW_SLEEP")]("2000d");
+        throw new Error("after the pause", { cause });
+      }
+      globalThis.__private_workflows.set(${JSON.stringify(workflowName)}, workflow);
+    `;
+
+  async function run(threshold: number) {
+    __resetSnapshotLatchesForTests();
+    const env = makeWorld(threshold, true);
+    setWorld(env.world);
+    const deliver = async () => {
+      await runWorkflowWithQuickJS({
+        workflowCode,
+        workflowName,
+        workflowRun: env.run,
+      });
+      await flushWaitUntil();
+    };
+    await deliver();
+    const wait = env.log.find((event) => event.eventType === 'wait_created');
+    expect(wait).toBeDefined();
+    if (threshold)
+      expect(env.saves.at(-1)?.engineVersion).toBe(engine?.version);
+    env.append({
+      eventType: 'wait_completed',
+      correlationId: wait?.correlationId,
+    });
+    await deliver();
+    if (threshold) {
+      expect(env.loads.filter(Boolean)).toHaveLength(1);
+      expect(env.snapshots.size).toBe(0);
+    }
+    const failed = env.log.find((event) => event.eventType === 'run_failed');
+    expect(failed).toBeDefined();
+    const data = (
+      failed as { eventData: { error: Uint8Array; errorCode: string } }
+    ).eventData;
+    const error = (await hydrateRunError(data.error, runId, key)) as Error;
+    expect(error).toBeInstanceOf(Error);
+    expect(error.cause).toBeInstanceOf(TypeError);
+    const cause = error.cause as TypeError;
+    return {
+      errorCode: data.errorCode,
+      name: error.name,
+      message: error.message,
+      stack: error.stack,
+      cause: { name: cause.name, message: cause.message, stack: cause.stack },
+    };
+  }
+
+  setCompactQuickJSEngine(engine);
+  try {
+    const restored = await run(1);
+    expect(restored).toEqual(await run(0));
+    expect(restored).toMatchObject({
+      name: 'Error',
+      message: 'after the pause',
+      stack: expect.stringContaining('workflow'),
+      cause: {
+        name: 'TypeError',
+        message: 'before the pause',
+        stack: expect.stringContaining('workflow'),
+      },
+    });
+    expect(
+      warn.mock.calls.filter(
+        ([message]) =>
+          typeof message === 'string' &&
+          /snapshot.*falling back|snapshot.*failed/i.test(message)
+      )
+    ).toEqual([]);
+  } finally {
+    setCompactQuickJSEngine(undefined);
+    warn.mockRestore();
+    setWorld(undefined);
+  }
+});
+
+const deliveryBenchmark = process.env.WORKFLOW_QUICKJS_DELIVERY_BENCHMARK;
+it.skipIf(!deliveryBenchmark)(
+  'measures QuickJS delivery tradeoffs',
+  async () => {
+    const { loadCompactTestEngine } = await import(
+      './quickjs-compact-test-engine.js'
+    );
+    const { setCompactQuickJSEngine } = await import(
+      './quickjs-precompiled.js'
+    );
+    const { runWorkflowWithQuickJS } = await import(
+      '../test-support/quickjs-host.js'
+    );
+    const { __resetSnapshotLatchesForTests } = await import(
+      './quickjs-delivery-shared.js'
+    );
+    const codec = await import('./quickjs-snapshot-codec.js');
+    const vmRuntime = await import('./quickjs-runtime.js');
+    const compactCodec = await import('./quickjs-compact-checkpoint.js');
+    const { openSnapshot, sealSnapshot } = codec;
+    const { startQuickJSWorkflow } = vmRuntime;
+    const { prepareCompactCheckpoint } = compactCodec;
+    let phase: Record<string, number> | undefined;
+    function add(name: string, start: number) {
+      if (phase) phase[name] = (phase[name] ?? 0) + performance.now() - start;
+    }
+    const openSpy = vi
+      .spyOn(codec, 'openSnapshot')
+      .mockImplementation(async (...args) => {
+        const start = performance.now();
+        try {
+          return await openSnapshot(...args);
+        } finally {
+          add('openMs', start);
+        }
+      });
+    const sealSpy = vi
+      .spyOn(codec, 'sealSnapshot')
+      .mockImplementation(async (...args) => {
+        const start = performance.now();
+        try {
+          return await sealSnapshot(...args);
+        } finally {
+          add('sealMs', start);
+        }
+      });
+    const runtimeSpy = vi
+      .spyOn(vmRuntime, 'startQuickJSWorkflow')
+      .mockImplementation(async (...args) => {
+        const start = performance.now();
+        const session = await startQuickJSWorkflow(...args);
+        add('vmAndEventsMs', start);
+        const snapshot = session.snapshot;
+        session.snapshot = () => {
+          const at = performance.now();
+          try {
+            return snapshot.call(session);
+          } finally {
+            add('captureMs', at);
+          }
+        };
+        return session;
+      });
+    const compactSpy = vi
+      .spyOn(compactCodec, 'prepareCompactCheckpoint')
+      .mockImplementation((...args) => {
+        const start = performance.now();
+        const codec = prepareCompactCheckpoint(...args);
+        add('prepareCompactMs', start);
+        return {
+          ...codec,
+          seal() {
+            const at = performance.now();
+            try {
+              codec.seal();
+            } finally {
+              add('sealRealmMs', at);
+            }
+          },
+          restore(...args) {
+            const at = performance.now();
+            try {
+              codec.restore(...args);
+            } finally {
+              add('restoreGraphMs', at);
+            }
+          },
+        };
+      });
+    const { runtimeLogger } = await import('../logger.js');
+    const engine = await loadCompactTestEngine();
+    expect(engine).toBeDefined();
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const key = await deriveRunPayloadKeys(rawKey);
+    const modes = ['replay', 'heap', 'compact'] as const;
+    type Mode = (typeof modes)[number];
+    const scenarios = [
+      { name: 'short', hooks: 6, work: 0, bytes: 0 },
+      { name: 'long-idle', hooks: 48, work: 0, bytes: 0 },
+      { name: 'compute', hooks: 48, work: 20_000, bytes: 0 },
+      { name: 'retained', hooks: 24, work: 0, bytes: 128 * 1024 },
+      { name: 'corrupt', hooks: 12, work: 0, bytes: 0 },
+    ];
+    const rows = [];
+    const coldWorker = process.env.WORKFLOW_QUICKJS_COLD_BENCHMARK
+      ? fileURLToPath(
+          new URL(
+            '../../../../../scripts/quickjs-cold-wake.mjs',
+            import.meta.url
+          )
+        )
+      : undefined;
+    const scratch = coldWorker
+      ? await mkdtemp(join(tmpdir(), 'workflow-cold-wake-'))
+      : undefined;
+    const exec = promisify(execFile);
+    try {
+      for (const scenario of scenarios) {
+        let control: unknown;
+        for (let repetition = 0; repetition < 3; repetition++) {
+          for (const mode of modes
+            .slice(repetition)
+            .concat(modes.slice(0, repetition))) {
+            const compact = mode === 'compact';
+            setCompactQuickJSEngine(compact ? engine : undefined);
+            __resetSnapshotLatchesForTests();
+            const env = makeWorld(mode === 'replay' ? 0 : 1, true);
+            setWorld(env.world);
+            const workflowCode = `
+              async function workflow() {
+                const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+                const payload = new Uint8Array(${scenario.bytes});
+                let state = 1;
+                for (let i = 0; i < payload.length; i++) {
+                  state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+                  payload[i] = state >>> 24;
+                }
+                let checksum = 0;
+                for (let i = 0; i < ${scenario.hooks}; i++) {
+                  const reply = await createHook({ token: "bench-" + i });
+                  for (let j = 0; j < ${scenario.work}; j++)
+                    checksum = (Math.imul(checksum ^ j, 31) + reply.n) >>> 0;
+                  checksum += reply.n + (payload[i] || 0);
+                }
+                return { checksum, length: payload.length };
+              }
+              globalThis.__private_workflows.set(${JSON.stringify(workflowName)}, workflow);
+            `;
+            const samples = [];
+            let coldFixture: Uint8Array | undefined;
+            for (let wake = 0; wake <= scenario.hooks; wake++) {
+              const waits = vi.mocked(waitUntil).mock.calls.length;
+              const priorWarnings = warn.mock.calls.length;
+              const priorSaves = env.saves.length;
+              const priorLoads = env.loads.length;
+              const priorRows = env.pageRows.length;
+              const previous = env.snapshots.get(runId);
+              if (coldWorker && wake === scenario.hooks)
+                coldFixture = writeFixture({
+                  mode,
+                  log: env.log,
+                  run: env.run,
+                  workflowCode,
+                  rawKey,
+                  snapshot: previous,
+                });
+              if (scenario.name === 'corrupt' && wake === 4 && previous) {
+                const damaged = previous.data.slice();
+                damaged[damaged.length - 1] ^= 1;
+                env.snapshots.set(runId, { ...previous, data: damaged });
+              }
+
+              phase = {};
+              const start = performance.now();
+              await runWorkflowWithQuickJS({
+                workflowCode,
+                workflowName,
+                workflowRun: env.run,
+              });
+              const handlerMs = performance.now() - start;
+              // The runtime registers waitUntil via a dynamic import.
+              await flushWaitUntil(waits);
+              const settledMs = performance.now() - start;
+              const phases = phase;
+              phase = undefined;
+              const fallback = warn.mock.calls
+                .slice(priorWarnings)
+                .some(
+                  ([message]) =>
+                    typeof message === 'string' &&
+                    /snapshot.*falling back|snapshot.*failed/i.test(message)
+                );
+              const loaded = env.loads.slice(priorLoads).some(Boolean);
+              const saved = env.snapshots.get(runId);
+              const rawBytes =
+                env.saves.length > priorSaves && saved
+                  ? (
+                      await openSnapshot({
+                        runId,
+                        stored: saved.data,
+                        metadata: saved.metadata,
+                        encryptionKey: key,
+                      })
+                    ).byteLength
+                  : 0;
+              samples.push({
+                wake,
+                handlerMs,
+                settledMs,
+                phases,
+                loaded,
+                fallback,
+                rawBytes,
+                rowsRead: env.pageRows
+                  .slice(priorRows)
+                  .reduce((sum, value) => sum + value, 0),
+                storedBytes: env.storedBytes
+                  .slice(priorSaves)
+                  .reduce((sum, value) => sum + value, 0),
+              });
+              if (wake < scenario.hooks) {
+                const hook = env.log.findLast(
+                  (event) => event.eventType === 'hook_created'
+                );
+                expect(hook).toBeDefined();
+                env.append({
+                  eventType: 'hook_received',
+                  correlationId: hook?.correlationId,
+                  eventData: { payload: { n: wake + 1 } },
+                });
+              }
+            }
+            const completed = env.log.find(
+              (event) => event.eventType === 'run_completed'
+            );
+            expect(completed).toBeDefined();
+            const output = (completed as { eventData: { output: Uint8Array } })
+              .eventData.output;
+            const result = deserialize(
+              (await decrypt(output, key)) as Uint8Array
+            );
+            const shape = env.log.map((event) => [
+              event.eventType,
+              event.correlationId,
+            ]);
+            const comparison = { result, shape };
+            if (!control) control = comparison;
+            else expect(comparison).toEqual(control);
+            expect(env.snapshots.size).toBe(0);
+            if (mode !== 'replay') {
+              expect(
+                samples.filter((sample) => sample.loaded && !sample.fallback)
+                  .length
+              ).toBeGreaterThan(0);
+              expect(samples.filter((sample) => sample.fallback)).toHaveLength(
+                scenario.name === 'corrupt' ? 1 : 0
+              );
+            }
+            let cold: Record<string, unknown> | undefined;
+            if (coldWorker && coldFixture && scratch) {
+              const path = join(scratch, 'delivery.v8');
+              await writeFile(path, coldFixture);
+              const start = performance.now();
+              const child = await exec(process.execPath, [coldWorker, path]);
+              const parentMs = performance.now() - start;
+              const row = child.stdout
+                .split('\n')
+                .find((line) => line.startsWith('COLD_WAKE '));
+              if (!row) throw new Error('Cold worker emitted no measurement');
+              cold = {
+                ...JSON.parse(row.slice('COLD_WAKE '.length)),
+                parentMs,
+              };
+              expect(cold.result).toEqual(result);
+              if (mode !== 'replay')
+                expect(cold.loadedBytes).toBeGreaterThan(0);
+            }
+            rows.push({
+              scenario,
+              repetition,
+              mode: mode as Mode,
+              samples,
+              cold,
+            });
+            await writeFile(deliveryBenchmark!, JSON.stringify(rows, null, 2));
+          }
+        }
+      }
+    } finally {
+      setCompactQuickJSEngine(undefined);
+      warn.mockRestore();
+      setWorld(undefined);
+      openSpy.mockRestore();
+      sealSpy.mockRestore();
+      runtimeSpy.mockRestore();
+      compactSpy.mockRestore();
+      if (scratch) await rm(scratch, { recursive: true, force: true });
+    }
+  },
+  240_000
+);
+
+it
+  .skipIf(process.env.WORKFLOW_QUICKJS_RECOVERY_BENCHMARK !== '1')
+  .each(['heap', 'compact'] as const)(
+  'measures QuickJS delivery tradeoffs after a duplicate wake and failed snapshot write (%s)',
+  async (mode) => {
+    const { loadCompactTestEngine } = await import(
+      './quickjs-compact-test-engine.js'
+    );
+    const { setCompactQuickJSEngine } = await import(
+      './quickjs-precompiled.js'
+    );
+    const { runWorkflowWithQuickJS } = await import(
+      '../test-support/quickjs-host.js'
+    );
+    const { __resetSnapshotLatchesForTests } = await import(
+      './quickjs-delivery-shared.js'
+    );
+    const { runtimeLogger } = await import('../logger.js');
+    const engine = await loadCompactTestEngine();
+    const warn = vi.spyOn(runtimeLogger, 'warn');
+    const key = await deriveRunPayloadKeys(rawKey);
+    __resetSnapshotLatchesForTests();
+    const env = makeWorld(1, true);
+    const workflowCode = hookWorkflow(3);
+    const snapshots = env.world.experimental_snapshots!;
+    const save = snapshots.save;
+    let failNext = false;
+    let failed = 0;
+    snapshots.save = async (...args) => {
+      if (failNext) {
+        failNext = false;
+        failed++;
+        throw new Error('fixture snapshot store unavailable');
+      }
+      return save(...args);
+    };
+    setCompactQuickJSEngine(mode === 'compact' ? engine : undefined);
+    setWorld(env.world);
+    const samples = [];
+    async function deliver(kind: string) {
+      const waits = vi.mocked(waitUntil).mock.calls.length;
+      const at = performance.now();
+      await runWorkflowWithQuickJS({
+        workflowCode,
+        workflowName,
+        workflowRun: env.run,
+      });
+      const handlerMs = performance.now() - at;
+      await flushWaitUntil(waits);
+      samples.push({ kind, handlerMs });
+    }
+    function receive(value: number) {
+      const hook = env.log.findLast(
+        (event) => event.eventType === 'hook_created'
+      );
+      expect(hook).toBeDefined();
+      env.append({
+        eventType: 'hook_received',
+        correlationId: hook?.correlationId,
+        eventData: { payload: { n: value } },
+      });
+    }
+    try {
+      await deliver('initial');
+      expect(env.snapshots.size).toBe(1);
+      const beforeDuplicate = env.log.map((event) => event.eventId);
+      await deliver('duplicate');
+      expect(env.log.map((event) => event.eventId)).toEqual(beforeDuplicate);
+      receive(1);
+      failNext = true;
+      await deliver('write-failed');
+      expect(failed).toBe(1);
+      receive(2);
+      await deliver('recover-older');
+      receive(3);
+      await deliver('finish');
+      expect(
+        env.log.filter((event) => event.eventType === 'hook_created')
+      ).toHaveLength(3);
+      const completed = env.log.find(
+        (event) => event.eventType === 'run_completed'
+      );
+      expect(completed).toBeDefined();
+      const output = (completed as { eventData: { output: Uint8Array } })
+        .eventData.output;
+      expect(deserialize((await decrypt(output, key)) as Uint8Array)).toBe(6);
+      expect(env.snapshots.size).toBe(0);
+      console.log(
+        'QUICKJS_RECOVERY ' + JSON.stringify({ mode, failed, samples })
+      );
+    } finally {
+      setCompactQuickJSEngine(undefined);
+      warn.mockRestore();
+      setWorld(undefined);
+    }
+  },
+  40_000
+);

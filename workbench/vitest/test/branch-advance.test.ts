@@ -25,7 +25,9 @@ const SLOW_MS = 2000;
  * The QuickJS engine has its own inline loop, which still waits for the
  * whole batch, so the early-advance timing assertions only hold on node:vm.
  */
-const lockstepEngine = process.env.WORKFLOW_VM === 'quickjs';
+const lockstepEngine =
+  process.env.WORKFLOW_VM === 'quickjs' ||
+  process.env.WORKFLOW_VM === 'quickjs-compact';
 
 /**
  * Runs pinned to spec 8. New runs are spec 10 by default; the precondition

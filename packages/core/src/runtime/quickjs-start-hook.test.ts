@@ -6,10 +6,10 @@
  *
  * The node:vm engine's counterpart is start-hook-binding.test.ts.
  */
-import type { Event } from '@workflow/world';
-import { startHookId } from '@workflow/world';
+import { type Event, startHookId } from '@workflow/world';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { deserialize, serialize } from '../serialization/workflow-vm.js';
+import { loadCompactTestEngine } from './quickjs-compact-test-engine.js';
 import {
   type PendingHook,
   type PendingOperation,
@@ -21,6 +21,7 @@ import {
 // The lowest id of its millisecond: every id the VM draws (seeded from the
 // run's time) sorts after the start Hook id derived from it, the order that
 // once made an unopened start Hook look closed.
+
 const RUN_ID = 'wrun_01ARZ3NDEK0000000000000000';
 const START_ID = startHookId(RUN_ID);
 const TOKEN = 'order:1';
@@ -504,6 +505,54 @@ describe('a start Hook run restored from a snapshot (QuickJS)', () => {
       },
     };
   }
+
+  it.each([
+    'heap',
+    'compact',
+  ])('preserves stacks when resumed from the start Hook payload (%s)', async (snapshots) => {
+    const options = {
+      compactEngine:
+        snapshots === 'compact' ? await loadCompactTestEngine() : undefined,
+      workflowCode: code(`
+        const before = new Error("before");
+        const hook = createHook({ token: ${JSON.stringify(TOKEN)} });
+        await hook;
+        return { before: before.stack, after: new Error("after").stack };
+      `),
+      workflowId: WORKFLOW_ID,
+      workflowRun: { ...run, startHook: { token: TOKEN } },
+    };
+    const prefix = [runCreated(), runStarted()];
+    const delivery = received('payload');
+    const parked = await startQuickJSWorkflow({ ...options, events: prefix });
+    const { data, ...metadata } = parked.snapshot();
+    parked.dispose();
+    const expected = await runQuickJSWorkflow({
+      ...options,
+      events: [...prefix, delivery],
+    });
+    const restored = await startQuickJSWorkflow({
+      ...options,
+      events: [delivery],
+      existingSnapshot: {
+        data,
+        metadata: {
+          ...metadata,
+          eventsCursor: prefix[1].eventId,
+          createdAt: at(0),
+        },
+      },
+    });
+    try {
+      expect(output(expected)).toMatchObject({
+        before: expect.stringContaining('workflow'),
+        after: expect.stringContaining('workflow'),
+      });
+      expect(output(restored.result)).toEqual(output(expected));
+    } finally {
+      restored.dispose();
+    }
+  });
 
   it('keeps the binding it booted with, from a delta without run_created', async () => {
     const { waitCid, existingSnapshot } = await snapshotAtSleep([

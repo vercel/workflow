@@ -74,29 +74,38 @@ export interface SetAttributesOptions {
  * );
  * ```
  */
-export async function setAttributes(
+export function setAttributes(
+  attrs: Record<string, string | undefined>,
+  options: SetAttributesOptions = {}
+): Promise<void> {
+  const dispatch = (globalThis as Record<symbol, unknown>)[
+    WORKFLOW_SET_ATTRIBUTES
+  ] as AttributeDispatch | undefined;
+  return dispatchWorkflowAttributes(dispatch, attrs, options);
+}
+
+type AttributeDispatch = (
+  changes: AttributeChange[],
+  options?: SetAttributesOptions
+) => Promise<void>;
+
+export async function dispatchWorkflowAttributes(
+  dispatch: AttributeDispatch | undefined,
   attrs: Record<string, string | undefined>,
   options: SetAttributesOptions = {}
 ): Promise<void> {
   const changes = normalizeAttributeChanges(attrs, options);
   if (changes.length === 0) return;
-  const allowReservedAttributes = options.allowReservedAttributes === true;
-  const dispatchSetAttributes = (globalThis as Record<symbol, unknown>)[
-    WORKFLOW_SET_ATTRIBUTES
-  ] as
-    | ((
-        changes: AttributeChange[],
-        options?: { allowReservedAttributes?: boolean }
-      ) => Promise<void>)
-    | undefined;
-  if (!dispatchSetAttributes) {
+  if (!dispatch) {
     throw new FatalError(
       'setAttributes() called outside a workflow runtime context. ' +
         'It must be called from within a workflow body (`use workflow`).'
     );
   }
-  await dispatchSetAttributes(
+  await dispatch(
     changes,
-    allowReservedAttributes ? { allowReservedAttributes: true } : {}
+    options.allowReservedAttributes === true
+      ? { allowReservedAttributes: true }
+      : {}
   );
 }

@@ -74,7 +74,11 @@ export class ReplayPayloadCache {
    * are intentionally retained: the ordered event consumer must observe the
    * original rejection before that entry becomes retryable.
    */
-  async prewarm(workflowRun: WorkflowRun, events: Event[]): Promise<void> {
+  async prewarm(
+    workflowRun: WorkflowRun,
+    events: Event[],
+    skippedPrefix = 0
+  ): Promise<void> {
     const preparations: Promise<PreparedReplayPayload>[] = [];
     const workflowInput = this.startPreparation(
       this.workflowInputKey(workflowRun.runId),
@@ -82,7 +86,7 @@ export class ReplayPayloadCache {
     );
     if (workflowInput) preparations.push(workflowInput);
     for (
-      let index = this.nextUnscannedEventIndex;
+      let index = Math.max(this.nextUnscannedEventIndex, skippedPrefix);
       index < events.length;
       index++
     ) {

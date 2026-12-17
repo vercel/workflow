@@ -97,6 +97,69 @@ The public documentation describes spec 9 runs as the default, and marks what di
 
 Both orchestrators treat a failure to load or compile the QuickJS engine as a host failure. If the route files cannot be verified, the runtime tries the installed `quickjs-wasi` package against the same digests. An unrecovered failure rejects the delivery for queue redelivery under the normal delivery cap. It does not invalidate a stored snapshot or record a workflow failure. Errors evaluating the workflow itself still follow the run failure path.
 
+### Experimental Node continuation fast path
+
+Set `WORKFLOW_NODE_CONTINUATIONS=1` for the build and on the handler. The
+build runs the Rust/Oxc compiler, shipped in `@workflow/builders` as WASI
+WebAssembly, on each workflow in a project file before SWC. It attaches a
+compiled companion to each supported workflow function at
+`Symbol.for('workflow.experimental.nodeContinuation')`, and prints which
+workflows got one and why the others did not. A companion can also be
+attached by hand. The companion contains state functions and a mapping to
+the step IDs produced by SWC. Steps imported from other files are not
+resolved by the build: the compiler leaves those calls as native regions.
+Workflows with no companion continue to use the normal Node replay path.
+A restore logs `Node runtime: restored workflow continuation`, and a
+rejected checkpoint logs why before the delivery replays. The Rust/Oxc compiler
+emits states for supported direct step calls, fixed and mapped parallel
+groups, durable sleeps, rate-limit waits, attribute acknowledgements, and
+hook registration, webhook waits, and payload iteration. The option uses
+the existing Node runtime and run spec.
+
+The runtime restores a companion only on cold replay, after verifying its
+bundle hash and immutable event prefix. It restores the deterministic
+clock, random stream position, and operation ID sequence, then registers
+the pending effects with the
+normal event consumer. Scheduling, step execution, retry decisions, fencing,
+and event writes still use the existing paths. Within a delivery, the
+retained VM remains the fast path. The current implementation reads the
+full event log to validate the prefix, then prewarms and consumes the
+suffix. Skipped payloads remain available on demand. It saves a
+persistent checkpoint only when the handler hands execution back.
+
+The companion checkpoint holds live locals and any suspended helper
+frames in binary V8 serialization. Restore patches guest prototypes and
+unusual data descriptors through object references in the frame, without
+walking the whole decoded graph. The serializer preserves aliases and
+cycles among records,
+arrays, maps, sets, dates, and regular expressions. Checkpoint metadata
+preserves host and guest prototypes, data descriptors, and frozen objects.
+Hooks with explicit or generated tokens can reattach when their creation
+and delivered payloads are in the verified prefix. The saved delivery count
+refills each hook's unread queue and the prefix carries forward resume IDs.
+An admitted start hook uses its admission identity in place of a
+`hook_created` event. A pending registration can use the frame immediately
+before opening the hook, reusing the same correlation ID on restore.
+
+Typed hooks created by the workflow SDK through an unmodified
+`defineHook().create()` binding use the same hook path. Eligible
+`for...of` loops, native awaits, and tails with `using` declarations save
+their entry frame. On a cold wake the runtime replays that local region
+against the event suffix and returns to compiled states. An earlier valid
+entry can bridge a later pause that holds an opaque SDK handle. Iterator
+and promise internals are outside the checkpoint.
+
+Unsupported control flow can require stock replay. The validator does not
+skip a prefix containing hook conflicts, hook disposal, or outstanding
+operations from an earlier parallel group. Frame serialization also
+requires supported live values. An earlier valid entry may still resume
+these runs with local replay.
+Worlds must support the existing snapshots interface. By default a run key
+is required, and snapshots reuse the compression and authenticated
+envelope used by the QuickJS snapshot runtime.
+`WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED=1` opts local runs into writing
+unencrypted snapshots.
+
 ### Runtime settings
 
 Settings that apply to every run, read differently on spec 9 runs:
@@ -2297,3 +2360,80 @@ Verified on an earlier build that signalled the handoff with a `handoff: true` r
 - **Deadline handoff.** A run of 100-second inline steps reached the 5-minute inline deadline (`elapsedMs: 300421`) and handed off. The same message was redelivered 1.2 seconds later with `deliveryCount: 2` and `attempt: 1`: the handoff counts as a delivery but not as an attempt.
 - **Stream-flush handoffs.** All 28 stream-flush handoffs on the e2e deployments were redelivered once, on the same message, about 2 seconds after the first invocation started.
 - **Queue outcome.** The queue's answer to a handoff was not logged at the time; a redelivery within about a second implies `accepted`. world-vercel logs the outcome (see [Handoff outcomes rely on a `@vercel/queue` internal](#handoff-outcomes-rely-on-a-vercelqueue-internal)).
+### Compact QuickJS checkpoints
+
+`WORKFLOW_VM=quickjs-compact` runs workflows on QuickJS with compact snapshots,
+in both QuickJS delivery entrypoints (Spec 8 and Spec 9). It is a setting of the
+deployment, read in two places:
+
+- **The build** (`createCompactQuickJSCode` in `@workflow/builders`) puts the
+  compact engine into the generated workflow route, and the bundle compiled for
+  it, as the `compact` option of `workflowEntrypoint`. Other builds contain
+  neither.
+- **The process** uses the engine if the setting is on at run time as well
+  (`getCompactQuickJSEngine`).
+
+Runs are stamped `workflowVm: "quickjs"`. The World, the event limit and older
+deployments know that engine, and which kind of snapshot a deployment writes is
+its own business.
+
+| Built with | `WORKFLOW_VM` at run time | Result |
+| --- | --- | --- |
+| `quickjs-compact` | `quickjs-compact` | Compact snapshots |
+| `quickjs-compact` | `quickjs` | Heap snapshots, and one warning. Turns compact off without a build |
+| anything else | `quickjs-compact` | Each delivery throws an error that says so. The queue retries it and the run is not failed |
+
+A host that compiles its own WebAssembly modules calls
+`setCompactQuickJSEngine({ modules, version })` from the core runtime instead,
+with a unique `compact:<build-id>` version, which turns compact snapshots on for
+the process. Cloudflare Workers would need this, and `@workflow/world-cloudflare`
+does not do it: the setting is refused there.
+
+The engine's identity is a digest of its artifacts. The existing snapshot
+threshold, authenticated envelope, encryption policy, and event-log cursor apply.
+
+A process keeps up to two memory images per workflow bundle, for at most four
+bundles. Every run and every restore starts from a private copy of one.
+
+- The **compiled** image holds the workflow runtime and the compiled bundle,
+  which has not run. A checkpoint restore starts here, applies the saved state
+  and feeds that VM the committed delta.
+- The **evaluated** image has also run the bundle's module scope. New runs and
+  full replays start here. It is not used when module scope reads the clock,
+  draws randomness, calls any other host function or throws. Those bundles
+  start from the compiled image and run module scope every time. A change to
+  `process.env` rebuilds it. `WORKFLOW_QUICKJS_BASELINE_SNAPSHOT=0` turns it off.
+
+The build makes the compiled image, so a new process loads it. Without one, the
+first delivery in a process compiles the bundle, even when it restores a
+checkpoint, and that cost grows with the bundle.
+
+- The image is base64 of compressed memory: about 0.5 MB, plus roughly 1.7 MB per
+  MB of bundle. The engine adds 1.6 MB to the route.
+- It fits one engine build, one `@workflow/core` version and one bundle. If any
+  differs at run time, the process logs a warning and compiles the bundle.
+- The build fails if the bundle does not compile.
+- It holds the compiled bundle and the workflow runtime. Module scope has not
+  run, and it contains no environment variables.
+- Development builds have none.
+- Reading it needs Zstd in the runtime (Node.js 22.15 or later). Build with
+  `WORKFLOW_COMPRESSION_CODEC=gzip` for runtimes without it.
+
+A checkpoint does not contain the bundle's code. It names functions and template
+objects by their position in the bundle, and is accepted only with the same
+bundle source and engine build. If a deployment changes the bundle under a run
+in progress, that run's checkpoint is refused and the run replays from the event
+log. Vercel keeps a run on the deployment that started it. A self-hosted
+deployment that replaces the bundle in place takes one full replay per run.
+
+The compact checkpoint carries changes to native realm properties, along
+with their descriptors, prototype, extensibility, and enumeration order.
+Runtime functions are stored as references too, and a fingerprint of their
+bytecode rejects a checkpoint from a different realm. Code refers to globals by
+name, so it sees later changes to `globalThis`. The `process` binding is not
+stored: a restore installs the current environment. An environment object that
+the workflow holds in its own variable is stored with it.
+If the codec cannot encode a reachable value or the destination realm
+cannot reconstruct a property order, recovery uses the event log. The version check prevents a
+heap image from being decoded as a compact checkpoint or a compact checkpoint
+from being sent to a mismatched engine build.

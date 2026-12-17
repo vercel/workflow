@@ -707,11 +707,14 @@ export async function loadWorkflowRunEvents(
     signal?: AbortSignal;
     specVersion?: number;
     eventLimit?: (maxEvents: number | undefined) => number | undefined;
+    /** Capture `response.snapshot` even when reading from `afterCursor`. */
+    captureSnapshot?: boolean;
   }
 ): Promise<LoadedEventLog> {
   const signal = options?.signal;
   const specVersion = options?.specVersion;
   const eventLimit = options?.eventLimit;
+  const captureSnapshot = options?.captureSnapshot === true;
   const incremental = afterCursor !== undefined;
   return trace('workflow.replay.load', async (span) => {
     span?.setAttributes({
@@ -784,7 +787,7 @@ export async function loadWorkflowRunEvents(
         throw error;
       }
 
-      if (!snapshotTaken && !incremental) {
+      if (!snapshotTaken && (!incremental || captureSnapshot)) {
         snapshotTaken = true;
         snapshot = response.snapshot;
       }
@@ -866,6 +869,7 @@ export async function loadWorkflowRunEvents(
       ...(stoppedAtLimit !== undefined
         ? { stoppedAtEventLimit: stoppedAtLimit }
         : {}),
+      ...(retriedWithoutCursor ? { fullReloaded: true } : {}),
     };
   });
 }
@@ -894,6 +898,11 @@ export interface LoadedEventLog {
    * events, and more after the returned cursor.
    */
   stoppedAtEventLimit?: number;
+  /**
+   * True when an incremental load fell back to a full reload because the
+   * World rejected `afterCursor`.
+   */
+  fullReloaded?: boolean;
 }
 
 /**

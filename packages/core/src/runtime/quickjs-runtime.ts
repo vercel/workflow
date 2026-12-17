@@ -52,6 +52,7 @@ import {
 } from '@workflow/world/attributes-validation';
 import {
   type ExtensionDescriptor,
+  Intrinsics,
   JSException,
   type JSValueHandle,
   QuickJS,
@@ -92,10 +93,26 @@ import {
   quickjsWasiVersion,
 } from './quickjs-assets.generated.js';
 import { readQuickJSAssets } from './quickjs-assets.js';
+import {
+  type CompactRealmHandles,
+  type ContinuationVM,
+  GLOBAL_CHECKPOINT,
+  prepareCompactCheckpoint,
+} from './quickjs-compact-checkpoint.js';
+import {
+  type CompactImageOrigin,
+  decodeCompactImage,
+  encodeCompactImage,
+} from './quickjs-compact-image.js';
 import { QuickJSInlineState } from './quickjs-inline-state.js';
-import { getPrecompiledQuickJSModules } from './quickjs-precompiled.js';
+import {
+  type CompactQuickJSEngine,
+  getCompactWorkflowImage,
+  getPrecompiledQuickJSModules,
+} from './quickjs-precompiled.js';
 import {
   adoptSerdeRoot,
+  CAPTURE_ROOT,
   captureSerdeRoot,
   createQuickJSSerde,
   exportSerdeRoot,
@@ -352,6 +369,7 @@ export interface QuickJSRuntimeOptions {
   requireEventClaims?: boolean;
   /** Deployment-specific loader for the engine and its extensions. */
   loadAsset?: WorkflowAssetLoader;
+  compactEngine?: CompactQuickJSEngine;
   /** The compiled workflow bundle code (workflow mode output from SWC) */
   workflowCode: string;
   /** The workflow ID (e.g. "workflow//./workflows/1_simple//simple") */
@@ -424,6 +442,129 @@ if (typeof Symbol.dispose === "undefined") {
 }
 if (typeof Symbol.asyncDispose === "undefined") {
   Symbol.asyncDispose = Symbol.for("Symbol.asyncDispose");
+}
+
+// QuickJS-NG supplies these Web APIs. The compact engine supplies the
+// byte-array primitives, so build the binary-string adapters at boot.
+if (typeof DOMException === "undefined") {
+  const names = [
+    "IndexSizeError", null, "HierarchyRequestError", "WrongDocumentError",
+    "InvalidCharacterError", null, "NoModificationAllowedError", "NotFoundError",
+    "NotSupportedError", "InUseAttributeError", "InvalidStateError", "SyntaxError",
+    "InvalidModificationError", "NamespaceError", "InvalidAccessError", null,
+    "TypeMismatchError", "SecurityError", "NetworkError", "AbortError",
+    "URLMismatchError", "QuotaExceededError", "TimeoutError", "InvalidNodeTypeError",
+    "DataCloneError",
+  ];
+  const constants = [
+    "INDEX_SIZE_ERR", "DOMSTRING_SIZE_ERR", "HIERARCHY_REQUEST_ERR",
+    "WRONG_DOCUMENT_ERR", "INVALID_CHARACTER_ERR", "NO_DATA_ALLOWED_ERR",
+    "NO_MODIFICATION_ALLOWED_ERR", "NOT_FOUND_ERR", "NOT_SUPPORTED_ERR",
+    "INUSE_ATTRIBUTE_ERR", "INVALID_STATE_ERR", "SYNTAX_ERR",
+    "INVALID_MODIFICATION_ERR", "NAMESPACE_ERR", "INVALID_ACCESS_ERR",
+    "VALIDATION_ERR", "TYPE_MISMATCH_ERR", "SECURITY_ERR", "NETWORK_ERR",
+    "ABORT_ERR", "URL_MISMATCH_ERR", "QUOTA_EXCEEDED_ERR", "TIMEOUT_ERR",
+    "INVALID_NODE_TYPE_ERR", "DATA_CLONE_ERR",
+  ];
+  const codes = Object.create(null);
+  const text = String;
+  class DOMException extends Error {
+    #name;
+    #message;
+    constructor(message = "", name = "Error") {
+      if (typeof message === "symbol" || typeof name === "symbol")
+        throw new TypeError("Cannot convert a Symbol value to a string");
+      const convertedMessage = text(message);
+      const convertedName = text(name);
+      super();
+      this.#message = convertedMessage;
+      this.#name = convertedName;
+    }
+    get name() { return this.#name; }
+    get message() { return this.#message; }
+    get code() { return codes[this.#name] || 0; }
+  }
+  for (let i = 0; i < constants.length; i++) {
+    if (names[i]) codes[names[i]] = i + 1;
+    const descriptor = { value: i + 1, enumerable: true };
+    Object.defineProperty(DOMException, constants[i], descriptor);
+    Object.defineProperty(DOMException.prototype, constants[i], descriptor);
+  }
+  Object.defineProperty(DOMException.prototype, Symbol.toStringTag,
+    { value: "DOMException", configurable: true });
+  Object.defineProperty(globalThis, "DOMException",
+    { value: DOMException, writable: true, configurable: true });
+}
+
+if (typeof btoa !== "function" || typeof atob !== "function") {
+  const { apply } = Reflect;
+  const text = String;
+  const codeAt = String.prototype.charCodeAt;
+  const fromCharCode = String.fromCharCode;
+  const Bytes = Uint8Array;
+  const toBase64 = Bytes.prototype.toBase64;
+  const fromBase64 = Bytes.fromBase64;
+  const DOMError = DOMException;
+  const Syntax = SyntaxError;
+
+  function asString(value) {
+    if (typeof value === "symbol")
+      throw new TypeError("Cannot convert a Symbol value to a string");
+    return text(value);
+  }
+  if (typeof btoa !== "function") {
+    Object.defineProperty(globalThis, "btoa", {
+      value: function btoa(value) {
+        const input = asString(value);
+        const bytes = new Bytes(input.length);
+        for (let i = 0; i < input.length; i++) {
+          const byte = apply(codeAt, input, [i]);
+          if (byte > 255) throw new DOMError(
+            "String contains an invalid character", "InvalidCharacterError");
+          bytes[i] = byte;
+        }
+        return apply(toBase64, bytes, []);
+      },
+      writable: true, configurable: true,
+    });
+  }
+  if (typeof atob !== "function") {
+    Object.defineProperty(globalThis, "atob", {
+      value: function atob(value) {
+        const input = asString(value);
+        let bytes;
+        try {
+          bytes = apply(fromBase64, Bytes, [input]);
+        } catch (error) {
+          if (!(error instanceof Syntax)) throw error;
+          throw new DOMError(
+            "The string to be decoded is not correctly encoded", "InvalidCharacterError");
+        }
+        let result = "";
+        for (let i = 0; i < bytes.length; i++) result += fromCharCode(bytes[i]);
+        return result;
+      },
+      writable: true, configurable: true,
+    });
+  }
+}
+
+// Both WASI clocks observe the run's event clock. The origin comes from the
+// host, so an image of this realm can be shared by many runs. The host calls
+// this once, before any workflow code.
+if (typeof performance === "undefined") {
+  globalThis.__installPerformance = function(timeOrigin) {
+    const clock = Date.now;
+    const timing = {};
+    Object.defineProperties(timing, {
+      now: { value: function now() { return clock() - timeOrigin(); }, enumerable: true },
+      timeOrigin: { get: function() { return timeOrigin(); }, enumerable: true },
+    });
+    Object.defineProperty(globalThis, "performance", {
+      value: timing, writable: true, enumerable: true, configurable: true,
+    });
+    delete globalThis.__installPerformance;
+  };
 }
 
 globalThis.__private_workflows = new Map();
@@ -2312,6 +2453,535 @@ function makeDeterministicClockWasi(getNowMs: () => number): WasiOptions {
   });
 }
 
+/**
+ * Guest functions, by source, that a VM's memory image already holds compiled
+ * (as `exportHandle` tokens). Only compact realms have them.
+ */
+// per-copy-ok: keyed on the VM instance, which one copy creates and drives.
+const compiledGuestFunctions = new WeakMap<
+  QuickJS,
+  ReadonlyMap<string, number>
+>();
+
+/**
+ * Call a guest function given as a parenthesized function expression. The
+ * host runs a few of these on every delivery, so a compact realm keeps them
+ * compiled. Elsewhere the source is evaluated per call.
+ */
+
+function compactVMOptions(
+  engine: CompactQuickJSEngine,
+  getNowMs: () => number,
+  interruptBudget: InterruptBudget
+) {
+  return {
+    wasm: engine.modules.quickjs as never,
+    memoryLimit: 256 * 1024 * 1024,
+    interruptHandler: createInterruptHandler(interruptBudget),
+    extensions: quickjsExtensions.map((ext) => {
+      const wasm = engine.modules.extensions[ext.name];
+      if (!wasm)
+        throw new Error(`Missing compact QuickJS extension ${ext.name}`);
+      return { ...ext, wasm: wasm as ExtensionDescriptor['wasm'] };
+    }),
+    wasi: makeDeterministicClockWasi(getNowMs),
+  };
+}
+
+async function initCompactWorkflowVM(
+  engine: CompactQuickJSEngine,
+  getNowMs: () => number,
+  interruptBudget: InterruptBudget
+) {
+  const options = compactVMOptions(engine, getNowMs, interruptBudget);
+  const vm = await QuickJS.create({
+    ...options,
+    // Omit quickjs-ng's static-timeOrigin `performance` so VM_BOOTSTRAP +
+    // HOST_BINDINGS.__performanceTimeOrigin install a per-run `performance`
+    // whose origin tracks each run's event clock across shared realm images.
+    intrinsics: Intrinsics.ALL & ~Intrinsics.PERFORMANCE,
+    wasi: ((memory) => ({
+      ...options.wasi(memory),
+      // libc draws a few bytes when it starts. Guest code cannot reach them,
+      // and an image made at build time must not depend on them.
+      random_get(bufPtr: number, bufLen: number) {
+        new Uint8Array(memory.buffer, bufPtr, bufLen).fill(0x42);
+        return 0;
+      },
+    })) satisfies WasiOptions,
+  });
+  try {
+    const checkpoint = prepareCompactCheckpoint(vm);
+    vm.evalCode(VM_BOOTSTRAP, 'bootstrap.js').dispose();
+    return { vm, checkpoint };
+  } catch (error) {
+    vm.dispose();
+    throw error;
+  }
+}
+
+/** A memory image of a compact VM, taken before any state of a run. */
+interface CompactRealmImage {
+  guestFunctions: ReadonlyMap<string, number>;
+  handles: CompactRealmHandles;
+  serdeRootPtr: number;
+  snapshot: Snapshot;
+  /**
+   * How far the workflow bundle got in this image. `none` also covers a bundle
+   * that does not compile: the caller evaluates the source and reports the
+   * error.
+   */
+  bundle: 'none' | 'compiled' | 'evaluated';
+}
+
+/** The images of one workflow bundle. */
+interface CompactBundleImages {
+  /**
+   * The bundle compiled and not run. Checkpoint restores start here: the
+   * checkpoint carries the state and refers to this code. So does a run whose
+   * bundle cannot be shared once evaluated.
+   */
+  compiled: Promise<CompactRealmImage>;
+  /**
+   * The bundle run to the end of its module scope, where new runs and full
+   * replays start. Undefined when module scope depends on the run. Module
+   * scope can read the environment, so the image belongs to one environment.
+   */
+  evaluated?: {
+    environment: string;
+    image: Promise<CompactRealmImage | undefined>;
+  };
+}
+
+interface CompactEngineImages {
+  /** Built when a bundle has to be compiled in this process. */
+  realm?: Promise<CompactRealmImage>;
+  byBundle: Map<string, CompactBundleImages>;
+}
+
+// per-copy-ok: keyed on the engine object the caller loaded, which this copy
+// was handed. Another copy that loads its own engine needs its own images.
+const compactImages = new WeakMap<CompactQuickJSEngine, CompactEngineImages>();
+
+/** Test-only: whether runs of a bundle start from its evaluated image. */
+export async function __peekCompactBundleForTests(
+  engine: CompactQuickJSEngine,
+  workflowCode: string
+): Promise<CompactRealmImage['bundle'] | undefined> {
+  const images = compactImages.get(engine)?.byBundle.get(workflowCode);
+  if (!images) return undefined;
+  return ((await images.evaluated?.image) ?? (await images.compiled)).bundle;
+}
+
+type InstallHostCallback = (
+  vm: QuickJS,
+  fnHandle: ReturnType<QuickJS['newFunction']>
+) => void;
+
+function installGlobal(name: string): InstallHostCallback {
+  return (vm, fnHandle) => vm.setProp(vm.global, name, fnHandle);
+}
+
+/**
+ * The guest binding of every host callback, in installation order. They read
+ * no state of a run, so an image can hold them. The functions behind them
+ * belong to a run (see `hostCallbacks` in `startQuickJSWorkflow`).
+ */
+const HOST_BINDINGS = {
+  random: (vm, fnHandle) => {
+    using math = vm.global.getProp('Math');
+    math.setProp('random', fnHandle);
+  },
+  __generateNanoid: installGlobal('__generateNanoid'),
+  __generateUlid: installGlobal('__generateUlid'),
+  __validateAttributeWrite: installGlobal('__validateAttributeWrite'),
+  __resolveRateLimitCall: installGlobal('__resolveRateLimitCall'),
+  __resolveLockCall: installGlobal('__resolveLockCall'),
+  __deliveryTime: installGlobal('__deliveryTime'),
+  /** Compact only. The stock engine has its own `performance`. */
+  __performanceTimeOrigin: (vm, fnHandle) => {
+    using install = vm.global.getProp('__installPerformance');
+    vm.callFunction(install, vm.undefined, fnHandle).dispose();
+  },
+} satisfies Record<string, InstallHostCallback>;
+
+interface HostCallback {
+  name: keyof typeof HOST_BINDINGS;
+  fn: (vm: QuickJS) => Parameters<QuickJS['newFunction']>[1];
+}
+
+function installHostCallbacks(vm: QuickJS, callbacks: HostCallback[]): void {
+  for (const { name, fn } of callbacks) {
+    using fnHandle = vm.newFunction(name, fn(vm));
+    HOST_BINDINGS[name](vm, fnHandle);
+  }
+}
+
+/** Guest functions every compact realm keeps compiled (see `callGuest`). */
+const compactGuestFunctions = (): string[] => [];
+
+/** Compile the bundle where checkpoints can refer to it. */
+function compileCompactBundle(vm: QuickJS, workflowCode: string): void {
+  // The images are shared by every workflow in the bundle. See
+  // BASELINE_BUNDLE_FILENAME.
+  (vm as ContinuationVM).loadContinuationCode(
+    workflowCode,
+    BASELINE_BUNDLE_FILENAME
+  );
+}
+
+function loadCompactBundle(
+  vm: QuickJS,
+  workflowCode: string
+): 'none' | 'compiled' {
+  try {
+    compileCompactBundle(vm, workflowCode);
+    return 'compiled';
+  } catch (error) {
+    if (!(error instanceof JSException)) throw error;
+    return 'none';
+  }
+}
+
+/** The environment as `installProcessEnv` would show it to the workflow. */
+function environmentKey(env: Record<string, string | undefined>): string {
+  return JSON.stringify(Object.entries(env));
+}
+
+/**
+ * Clone an image into a VM of its own. The caller owns the VM and binds the
+ * host callbacks, which live outside the image.
+ */
+async function cloneCompactImage(
+  engine: CompactQuickJSEngine,
+  image: CompactRealmImage,
+  getNowMs: () => number,
+  interruptBudget: InterruptBudget,
+  bindCallbacks: (vm: QuickJS) => void
+): Promise<QuickJS> {
+  const vm = await QuickJS.restore(
+    image.snapshot,
+    compactVMOptions(engine, getNowMs, interruptBudget)
+  );
+  try {
+    bindCallbacks(vm);
+    compiledGuestFunctions.set(vm, image.guestFunctions);
+    return vm;
+  } catch (error) {
+    vm.dispose();
+    throw error;
+  }
+}
+
+/** The bootstrap, host callbacks, serde captures and checkpoint baseline. */
+async function buildCompactRealm(
+  engine: CompactQuickJSEngine
+): Promise<CompactRealmImage> {
+  const { vm, checkpoint } = await initCompactWorkflowVM(engine, () => 0, {
+    start: Date.now(),
+  });
+  try {
+    using serdeRoot = captureSerdeRoot(vm);
+    for (const [name, install] of Object.entries(HOST_BINDINGS)) {
+      using handle = vm.newFunction(name, () => {
+        throw new Error('Compact realm callback has not been bound');
+      });
+      install(vm, handle);
+    }
+    checkpoint.seal();
+    const guestFunctions = new Map<string, number>();
+    for (const source of compactGuestFunctions()) {
+      guestFunctions.set(source, vm.exportHandle(vm.evalCode(source)));
+    }
+    return {
+      guestFunctions,
+      handles: checkpoint.exportBaseline(),
+      serdeRootPtr: exportSerdeRoot(vm, serdeRoot),
+      snapshot: vm.snapshot(),
+      bundle: 'none',
+    };
+  } finally {
+    vm.dispose();
+  }
+}
+
+async function buildCompiledBundle(
+  engine: CompactQuickJSEngine,
+  realm: CompactRealmImage,
+  workflowCode: string
+): Promise<CompactRealmImage> {
+  const vm = await cloneCompactImage(
+    engine,
+    realm,
+    () => 0,
+    { start: Date.now() },
+    () => {}
+  );
+  try {
+    if (loadCompactBundle(vm, workflowCode) === 'none') return realm;
+    return { ...realm, snapshot: vm.snapshot(), bundle: 'compiled' };
+  } finally {
+    vm.dispose();
+  }
+}
+
+/** Everything an image's memory and tokens depend on. */
+function compactImageOrigin(
+  engine: CompactQuickJSEngine,
+  workflowCode: string
+): CompactImageOrigin {
+  return {
+    runtimeSources: [
+      engine.version,
+      VM_BOOTSTRAP,
+      GLOBAL_CHECKPOINT,
+      CAPTURE_ROOT,
+      ...compactGuestFunctions(),
+      ...Object.keys(HOST_BINDINGS),
+      BASELINE_BUNDLE_FILENAME,
+    ],
+    workflowCode,
+  };
+}
+
+/**
+ * The compiled image of a bundle, encoded for a build to ship with it (see
+ * quickjs-compact-image.ts). It holds no state of the building process.
+ * Throws if the bundle does not compile.
+ */
+export async function createCompactImage(
+  engine: CompactQuickJSEngine,
+  workflowCode: string
+): Promise<string> {
+  const realm = await buildCompactRealm(engine);
+  const vm = await cloneCompactImage(
+    engine,
+    realm,
+    () => 0,
+    { start: Date.now() },
+    () => {}
+  );
+  try {
+    compileCompactBundle(vm, workflowCode);
+    return await encodeCompactImage(
+      compactImageOrigin(engine, workflowCode),
+      {
+        handles: realm.handles,
+        serdeRootPtr: realm.serdeRootPtr,
+        guestFunctions: [...realm.guestFunctions.values()],
+      },
+      vm.snapshot()
+    );
+  } finally {
+    vm.dispose();
+  }
+}
+
+/** The compiled image from the build if it fits, and otherwise made here. */
+async function openCompiledBundle(
+  engine: CompactQuickJSEngine,
+  images: CompactEngineImages,
+  workflowCode: string
+): Promise<CompactRealmImage> {
+  const built = getCompactWorkflowImage(workflowCode);
+  if (built !== undefined) {
+    try {
+      const { state, snapshot } = await decodeCompactImage(
+        compactImageOrigin(engine, workflowCode),
+        built
+      );
+      return {
+        guestFunctions: new Map(
+          compactGuestFunctions().map((source, i) => [
+            source,
+            state.guestFunctions[i],
+          ])
+        ),
+        handles: state.handles,
+        serdeRootPtr: state.serdeRootPtr,
+        snapshot,
+        bundle: 'compiled',
+      };
+    } catch (error) {
+      runtimeLogger.warn(
+        'QuickJS compact image from the build cannot be used; compiling the workflow bundle in this process',
+        { message: (error as Error)?.message }
+      );
+    }
+  }
+  images.realm ??= buildCompactRealm(engine);
+  return buildCompiledBundle(engine, await images.realm, workflowCode);
+}
+
+/**
+ * Run module scope once for every run. That is only sound when it consumed
+ * nothing a run provides. See the baseline snapshot section below, which
+ * applies the same rule to the stock engine.
+ */
+async function buildEvaluatedBundle(
+  engine: CompactQuickJSEngine,
+  compiled: CompactRealmImage,
+  env: Record<string, string | undefined>,
+  workflowId: string
+): Promise<CompactRealmImage | undefined> {
+  if (compiled.bundle !== 'compiled') return undefined;
+  const buildStart = Date.now();
+  const used = new Set<string>();
+  const vm = await cloneCompactImage(
+    engine,
+    compiled,
+    () => {
+      used.add('clock');
+      return buildStart;
+    },
+    { start: buildStart },
+    (clone) => {
+      for (const name of Object.keys(HOST_BINDINGS)) {
+        clone.registerHostCallback(name, () => {
+          used.add(name);
+          throw new Error(`${name} is not available outside a run`);
+        });
+      }
+    }
+  );
+  try {
+    const serde = createQuickJSSerde(
+      vm,
+      adoptSerdeRoot(vm, compiled.serdeRootPtr)
+    );
+    serde.installProcessEnv(env);
+    serde.dispose();
+    used.clear();
+    try {
+      (vm as ContinuationVM).runContinuationCode().dispose();
+    } catch (error) {
+      if (!(error instanceof JSException)) throw error;
+      used.add('exception');
+    }
+    if (used.size > 0) {
+      runtimeLogger.info(
+        'QuickJS bundle image disabled: module scope depends on the run, so every run will evaluate the bundle',
+        { workflowId, used: [...used] }
+      );
+      return undefined;
+    }
+    return { ...compiled, snapshot: vm.snapshot(), bundle: 'evaluated' };
+  } finally {
+    vm.dispose();
+  }
+}
+
+interface CompactRealmOptions {
+  engine: CompactQuickJSEngine;
+  getNowMs: () => number;
+  interruptBudget: InterruptBudget;
+  hostCallbacks: HostCallback[];
+  workflowCode: string;
+  workflowId: string;
+  /** Start after module scope in this environment, if the bundle allows it. */
+  evaluatedIn?: Record<string, string | undefined>;
+}
+
+/** The furthest image a run can start from, building what is missing. */
+async function getCompactImage({
+  engine,
+  workflowCode,
+  workflowId,
+  evaluatedIn,
+}: CompactRealmOptions): Promise<CompactRealmImage> {
+  let images = compactImages.get(engine);
+  if (!images) {
+    images = { byBundle: new Map() };
+    compactImages.set(engine, images);
+  }
+  let bundle = images.byBundle.get(workflowCode);
+  if (!bundle) {
+    const oldest = images.byBundle.keys().next().value;
+    if (
+      oldest !== undefined &&
+      images.byBundle.size >= BASELINE_CACHE_MAX_ENTRIES
+    ) {
+      images.byBundle.delete(oldest);
+    }
+    bundle = { compiled: openCompiledBundle(engine, images, workflowCode) };
+    images.byBundle.set(workflowCode, bundle);
+  }
+  if (evaluatedIn) {
+    const environment = environmentKey(evaluatedIn);
+    if (bundle.evaluated?.environment !== environment) {
+      bundle.evaluated = {
+        environment,
+        image: bundle.compiled.then((compiled) =>
+          buildEvaluatedBundle(engine, compiled, evaluatedIn, workflowId)
+        ),
+      };
+    }
+    const evaluated = await bundle.evaluated.image;
+    if (evaluated) return evaluated;
+  }
+  return bundle.compiled;
+}
+
+/**
+ * A compact VM ready for a run: the bootstrap, this run's host callbacks and
+ * clock, the serde captures, the sealed checkpoint baseline, and the workflow
+ * bundle as far as `bundle` says. Every run and every checkpoint restore
+ * starts from one.
+ *
+ * The images are built on first use in a process. Each call clones one.
+ */
+async function openCompactRealm(options: CompactRealmOptions) {
+  const { engine, getNowMs, interruptBudget, hostCallbacks } = options;
+  try {
+    const image = await getCompactImage(options);
+    const vm = await cloneCompactImage(
+      engine,
+      image,
+      getNowMs,
+      interruptBudget,
+      (clone) => {
+        for (const callback of hostCallbacks) {
+          clone.registerHostCallback(callback.name, callback.fn(clone));
+        }
+      }
+    );
+    try {
+      return {
+        vm,
+        checkpoint: prepareCompactCheckpoint(vm, image.handles),
+        serdeRoot: adoptSerdeRoot(vm, image.serdeRootPtr),
+        bundle: image.bundle,
+      };
+    } catch (error) {
+      vm.dispose();
+      throw error;
+    }
+  } catch (error) {
+    // Building or cloning failed, which says nothing about the workflow: an
+    // error in the bundle is an image without it. Let a later call retry.
+    compactImages.delete(engine);
+    runtimeLogger.warn('QuickJS compact realm hydrate failed; booting fresh', {
+      error,
+    });
+  }
+
+  const { vm, checkpoint } = await initCompactWorkflowVM(
+    engine,
+    getNowMs,
+    interruptBudget
+  );
+  try {
+    const serdeRoot = captureSerdeRoot(vm);
+    installHostCallbacks(vm, hostCallbacks);
+    checkpoint.seal();
+    const bundle = loadCompactBundle(vm, options.workflowCode);
+    return { vm, checkpoint, serdeRoot, bundle };
+  } catch (error) {
+    vm.dispose();
+    throw error;
+  }
+}
+
 async function initWorkflowVM(
   getNowMs: () => number,
   interruptBudget: InterruptBudget
@@ -2824,7 +3494,12 @@ async function prepareBaselineSnapshot(
     }
 
     const serdeRootPtr = exportSerdeRoot(vm, serdeRoot);
-    const bytes = vm.snapshotBytes();
+    const snapFn = (vm as unknown as { snapshotBytes?: () => Uint8Array })
+      .snapshotBytes;
+    const bytes =
+      typeof snapFn === 'function'
+        ? snapFn.call(vm)
+        : QuickJS.serializeSnapshot(vm.snapshot());
     runtimeLogger.debug('QuickJS baseline snapshot prepared', {
       workflowId,
       hydrateMs: Date.now() - hydrateStart,
@@ -3252,36 +3927,18 @@ export async function startQuickJSWorkflow(
   // empty in a fresh process, so a callback added to the boot path but
   // not re-registered on restore resolves to nothing after a restore.
   // Add new host callbacks HERE, never inline at either site.
-  const hostCallbacks: {
-    name: string;
-    fn: (vm: QuickJS) => Parameters<QuickJS['newFunction']>[1];
-    /** How the fresh-boot path exposes the function to guest code. */
-    install: (
-      vm: QuickJS,
-      fnHandle: ReturnType<QuickJS['newFunction']>
-    ) => void;
-  }[] = [
+  const hostCallbacks: HostCallback[] = [
     {
       name: 'random',
       fn: (vm) => () => vm.newNumber(rng()),
-      install: (vm, fnHandle) => {
-        using math = vm.global.getProp('Math');
-        math.setProp('random', fnHandle);
-      },
     },
     {
       name: '__generateNanoid',
       fn: (vm) => () => vm.newString(generateNanoid()) as never,
-      install: (vm, fnHandle) => {
-        vm.setProp(vm.global, '__generateNanoid', fnHandle);
-      },
     },
     {
       name: '__generateUlid',
       fn: (vm) => () => vm.newString(generateUlid()) as never,
-      install: (vm, fnHandle) => {
-        vm.setProp(vm.global, '__generateUlid', fnHandle);
-      },
     },
     {
       name: '__validateAttributeWrite',
@@ -3302,9 +3959,6 @@ export async function startQuickJSWorkflow(
           return vm.newString(err.message);
         }
         return vm.undefined;
-      },
-      install: (vm, fnHandle) => {
-        vm.setProp(vm.global, '__validateAttributeWrite', fnHandle);
       },
     },
     {
@@ -3343,9 +3997,6 @@ export async function startQuickJSWorkflow(
           });
         }
       },
-      install: (vm, fnHandle) => {
-        vm.setProp(vm.global, '__resolveRateLimitCall', fnHandle);
-      },
     },
     {
       // experimental_lock(): checks the call exactly as the node:vm engine
@@ -3378,11 +4029,15 @@ export async function startQuickJSWorkflow(
           });
         }
       },
-      install: (vm, fnHandle) => {
-        vm.setProp(vm.global, '__resolveLockCall', fnHandle);
-      },
     },
   ];
+  if (options.compactEngine) {
+    const timeOrigin = vmNowMs;
+    hostCallbacks.push({
+      name: '__performanceTimeOrigin',
+      fn: (vm) => () => vm.newNumber(timeOrigin),
+    });
+  }
 
   if (deliveryClock) {
     // Keep timestamps with buffered values in the guest heap so they
@@ -3394,7 +4049,6 @@ export async function startQuickJSWorkflow(
         advanceClock(vm.dump(at) as number);
         return vm.undefined;
       },
-      install: (vm, fn) => vm.setProp(vm.global, '__deliveryTime', fn),
     });
   }
   if (options.existingSnapshot) {
@@ -3403,7 +4057,7 @@ export async function startQuickJSWorkflow(
     // The entrypoint's format gate guarantees this; guard anyway so a
     // caller skipping the gate gets a loud failure it can fall back on
     // rather than a serde built from post-user-code captures.
-    if (restoredMeta.serdeRootPtr === undefined) {
+    if (!options.compactEngine && restoredMeta.serdeRootPtr === undefined) {
       throw new Error(
         'QuickJS snapshot restore requires metadata.serdeRootPtr (snapshot predates host-side serde)'
       );
@@ -3416,15 +4070,33 @@ export async function startQuickJSWorkflow(
     if (restoredMeta.clockMs !== undefined) {
       advanceClock(restoredMeta.clockMs);
     }
+    const compact = options.compactEngine;
+    if (compact && restoredMeta.engineVersion !== compact.version) {
+      throw new Error('Compact QuickJS checkpoint engine version mismatch');
+    }
     const wasmStart = performance.now();
-    await getCompiledAssets(options.loadAsset);
+    if (!compact) {
+      await getCompiledAssets(options.loadAsset);
+    }
     const wasmCompileMs = Math.round(performance.now() - wasmStart);
     const vmBootStart = performance.now();
-    const vm = await restoreWorkflowVM(
-      options.existingSnapshot.data,
-      readClock,
-      interruptBudget
-    );
+    const compactRealm = compact
+      ? await openCompactRealm({
+          engine: compact,
+          getNowMs: readClock,
+          interruptBudget,
+          hostCallbacks,
+          workflowCode,
+          workflowId,
+        })
+      : undefined;
+    const vm =
+      compactRealm?.vm ??
+      (await restoreWorkflowVM(
+        options.existingSnapshot.data,
+        readClock,
+        interruptBudget
+      ));
     try {
       // Host-side serde for the restored heap: re-adopt the capture
       // root the ORIGINAL boot created before any user code ran — its
@@ -3433,19 +4105,28 @@ export async function startQuickJSWorkflow(
       // so this works across snapshot generations). The handle is kept
       // so a follow-up save can export it again (see makeLiveSession's
       // snapshot()).
-      const serdeRoot = adoptSerdeRoot(vm, restoredMeta.serdeRootPtr);
+      const serdeRoot =
+        compactRealm?.serdeRoot ??
+        adoptSerdeRoot(vm, restoredMeta.serdeRootPtr!);
+      // Re-register every host callback from the shared list — host
+      // functions are referenced from the WASM heap by name and the
+      // host-side registry is empty in a fresh process. A compact realm
+      // arrives with them bound.
+      if (compactRealm) {
+        compactRealm.checkpoint.restore(
+          options.existingSnapshot.data,
+          serdeRoot
+        );
+      } else {
+        for (const callback of hostCallbacks) {
+          vm.registerHostCallback(callback.name, callback.fn(vm));
+        }
+      }
       const serde = createQuickJSSerde(
         vm,
         serdeRoot,
         options.existingSnapshot.inlineState ?? new QuickJSInlineState(true)
       );
-
-      // Re-register every host callback from the shared list — host
-      // functions are referenced from the WASM heap by name and the
-      // host-side registry is empty in a fresh process.
-      for (const callback of hostCallbacks) {
-        vm.registerHostCallback(callback.name, callback.fn(vm));
-      }
 
       // A start({ hook }) run's heap must have booted with the start Hook
       // binding (and the run's __startHook). One captured by an older engine
@@ -3525,9 +4206,9 @@ export async function startQuickJSWorkflow(
           rngDraws,
           lastUlid,
           clockMs: vmNowMs,
-          engineVersion: quickjsWasiVersion,
+          engineVersion: compact?.version ?? quickjsWasiVersion,
         }),
-        () => exportSerdeRoot(vm, serdeRoot),
+        () => (compactRealm ? 0 : exportSerdeRoot(vm, serdeRoot)),
         historicalAttributeIds,
         () => lastUlid,
         () => clockReads,
@@ -3540,7 +4221,8 @@ export async function startQuickJSWorkflow(
           vmBootMs,
           replayMs,
           eventsReplayed: events.length,
-        }
+        },
+        compactRealm && (() => compactRealm.checkpoint.write(serdeRoot))
       );
     } catch (err) {
       // Any throw before the session takes ownership would leak the
@@ -3571,7 +4253,7 @@ export async function startQuickJSWorkflow(
   let baselineSerdeRootPtr: number | undefined;
   let baselineMode: QuickJSBaselineMode = 'disabled';
   let baselineMs = 0;
-  if (isQuickJSBaselineSnapshotEnabled()) {
+  if (!options.compactEngine && isQuickJSBaselineSnapshotEnabled()) {
     const hadBaseline = baselines.byKey.has(workflowCode);
     const baselineStart = performance.now();
     try {
@@ -3601,6 +4283,19 @@ export async function startQuickJSWorkflow(
     }
   }
   const vmBootStart = performance.now();
+  const compactRealm = options.compactEngine
+    ? await openCompactRealm({
+        engine: options.compactEngine,
+        getNowMs: readClock,
+        interruptBudget,
+        hostCallbacks,
+        workflowCode,
+        workflowId,
+        evaluatedIn: isQuickJSBaselineSnapshotEnabled()
+          ? { ...process.env }
+          : undefined,
+      })
+    : undefined;
   let vm: QuickJS;
   if (baselineSnapshot) {
     const assets = await getCompiledAssets();
@@ -3612,7 +4307,7 @@ export async function startQuickJSWorkflow(
       wasi: makeDeterministicClockWasi(readClock),
     });
   } else {
-    vm = await initWorkflowVM(readClock, interruptBudget);
+    vm = compactRealm?.vm ?? (await initWorkflowVM(readClock, interruptBudget));
   }
 
   // Host-side serde: captures the VM's intrinsics (bootstrap included)
@@ -3628,9 +4323,10 @@ export async function startQuickJSWorkflow(
   // lifetime) so a per-run snapshot save can export its token into the
   // snapshot metadata — the restore path above re-adopts it by pointer.
   const serdeRoot =
-    baselineSnapshot && baselineSerdeRootPtr !== undefined
+    compactRealm?.serdeRoot ??
+    (baselineSnapshot && baselineSerdeRootPtr !== undefined
       ? adoptSerdeRoot(vm, baselineSerdeRootPtr)
-      : captureSerdeRoot(vm);
+      : captureSerdeRoot(vm));
   const serde = createQuickJSSerde(vm, serdeRoot);
 
   // Any throw between here and the terminal paths (which dispose the VM
@@ -3664,10 +4360,9 @@ export async function startQuickJSWorkflow(
     // list, so the two can't drift). Covers the seeded Math.random, the
     // seeded nanoid generator, the deterministic ULID generator for
     // correlationIds (see the ULID machinery in the enclosing scope), and
-    // the attribute-write validator.
-    for (const callback of hostCallbacks) {
-      using fnHandle = vm.newFunction(callback.name, callback.fn(vm));
-      callback.install(vm, fnHandle);
+    // the attribute-write validator. A compact realm has them already.
+    if (!compactRealm) {
+      installHostCallbacks(vm, hostCallbacks);
     }
 
     // `process.env`: parity with the node:vm engine, which exposes a frozen
@@ -3677,8 +4372,11 @@ export async function startQuickJSWorkflow(
     // after user code, and a guest-source injection would execute through
     // potentially patched globals (JSON.parse, Object.freeze), visible
     // to module-scope wrappers only on the restore path, diverging
-    // replays.
-    serde.installProcessEnv(process.env);
+    // replays. An evaluated compact image was built in this environment, and
+    // module scope may hold a reference to it.
+    if (compactRealm?.bundle !== 'evaluated') {
+      serde.installProcessEnv(process.env);
+    }
 
     // Execute the workflow bundle: use the workflowId as the eval filename
     // so QuickJS stack traces reference the workflow name, enabling source map
@@ -3692,9 +4390,13 @@ export async function startQuickJSWorkflow(
     // observationally identical to re-running it (the run-seeded host
     // fns registered above rebind the SAME names the restored heap's
     // function objects dispatch through).
-    if (!baselineSnapshot) {
+    if (!baselineSnapshot && compactRealm?.bundle !== 'evaluated') {
       try {
-        vm.evalCode(workflowCode, workflowId || 'workflow.js').dispose();
+        if (compactRealm?.bundle === 'compiled') {
+          (vm as ContinuationVM).runContinuationCode().dispose();
+        } else {
+          vm.evalCode(workflowCode, workflowId || 'workflow.js').dispose();
+        }
       } catch (err) {
         return makeSettledSession(
           extractError(vm, err, 'Workflow evaluation failed')
@@ -3900,9 +4602,9 @@ export async function startQuickJSWorkflow(
         rngDraws,
         lastUlid,
         clockMs: vmNowMs,
-        engineVersion: quickjsWasiVersion,
+        engineVersion: options.compactEngine?.version ?? quickjsWasiVersion,
       }),
-      () => exportSerdeRoot(vm, serdeRoot),
+      () => (compactRealm ? 0 : exportSerdeRoot(vm, serdeRoot)),
       historicalAttributeIds,
       () => lastUlid,
       () => clockReads,
@@ -3915,7 +4617,8 @@ export async function startQuickJSWorkflow(
         vmBootMs,
         replayMs,
         eventsReplayed: events.length,
-      }
+      },
+      compactRealm && (() => compactRealm.checkpoint.write(serdeRoot))
     );
   } catch (err) {
     try {
@@ -3989,7 +4692,8 @@ function makeLiveSession(
   getClockReads: () => number,
   requireEventClaims?: boolean,
   encryptionKey?: DecryptionKey,
-  phases?: QuickJSStartupPhases
+  phases?: QuickJSStartupPhases,
+  writeCompactCheckpoint?: () => Uint8Array
 ): QuickJSWorkflowSession {
   const result = checkWorkflowState(vm, serde, { keepAliveOnSuspend: true });
   let alive = !!result.suspended;
@@ -4012,7 +4716,9 @@ function makeLiveSession(
     },
     get linearMemoryBytes() {
       // Allocator counters can shrink; snapshots include all WASM pages.
-      return alive ? vm.getLinearMemorySize() : 0;
+      const getSize = (vm as unknown as { getLinearMemorySize?: () => number })
+        .getLinearMemorySize;
+      return alive && typeof getSize === 'function' ? getSize.call(vm) : 0;
     },
     result,
     ...(phases ? { phases } : {}),
@@ -4102,8 +4808,18 @@ function makeLiveSession(
       // Export the serde root BEFORE capturing memory: exporting pins
       // the handle's box in a survival table that must be part of the
       // image for a restore's adoptSerdeRoot to find it.
-      const state = { ...getSnapshotState(), serdeRootPtr: pinSerdeRoot() };
-      return { data: vm.snapshotBytes(), ...state };
+      const state = {
+        ...getSnapshotState(),
+        serdeRootPtr: writeCompactCheckpoint ? 0 : pinSerdeRoot(),
+      };
+      const snapFn = (vm as unknown as { snapshotBytes?: () => Uint8Array })
+        .snapshotBytes;
+      const data = writeCompactCheckpoint
+        ? writeCompactCheckpoint()
+        : typeof snapFn === 'function'
+          ? snapFn.call(vm)
+          : QuickJS.serializeSnapshot(vm.snapshot());
+      return { data, ...state };
     },
     memoryUsage(): QuickJSMemoryUsage {
       if (!alive) {

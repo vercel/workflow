@@ -34,6 +34,10 @@
       "types": "./dist/runtime.d.ts",
       "default": "./dist/runtime.js"
     },
+    "./runtime/compact-quickjs": {
+      "types": "./dist/runtime/compact-quickjs.d.ts",
+      "default": "./dist/runtime/compact-quickjs.js"
+    },
     "./runtime/run": {
       "types": "./dist/runtime/run.d.ts",
       "default": "./dist/runtime/run.js"

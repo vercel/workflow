@@ -28,7 +28,7 @@ export async function nestedStepFunctionExpressionWorkflow(
     'use step';
     return `${label}:${n + 1}`;
   };
-  const anonymous = async function () {
+  const anonymous = async () => {
     'use step';
     return n * 2;
   };

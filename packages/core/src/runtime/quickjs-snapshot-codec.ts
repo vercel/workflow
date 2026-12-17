@@ -184,6 +184,7 @@ export async function sealSnapshot(params: {
   metadata: SnapshotMetadata;
   encryptionKey: RunPayloadKeys | undefined;
   dictionary?: SnapshotDictionary;
+  zstdLevel?: number;
 }): Promise<Uint8Array> {
   const digest = params.metadata.baselineDigest;
   if (digest !== undefined && params.dictionary?.digest !== digest) {
@@ -214,6 +215,7 @@ export async function sealSnapshot(params: {
         })
       : ((await compress(frame, true, undefined, {
           preferAsync: true,
+          zstdLevel: params.zstdLevel,
         })) as Uint8Array);
   return (await encryptSerializedData(
     compressed,

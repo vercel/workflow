@@ -81,7 +81,35 @@ export const WORKFLOW_CLASS_REGISTRY = Symbol.for('workflow-class-registry');
 
 export const ABORT_STREAM_NAME = Symbol.for('WORKFLOW_ABORT_STREAM_NAME');
 export const ABORT_HOOK_TOKEN = Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN');
+export const ABORT_CORRELATION_ID = Symbol.for('WORKFLOW_ABORT_CORRELATION_ID');
 export const ABORT_LISTENER_ATTACHED = Symbol.for(
   'WORKFLOW_ABORT_LISTENER_ATTACHED'
 );
 export const ABORT_READER_CANCEL = Symbol.for('WORKFLOW_ABORT_READER_CANCEL');
+export const WORKFLOW_TRACKED_PROMISE = Symbol.for(
+  'workflow.experimental.trackedPromise'
+);
+export const WORKFLOW_TRACKED_HOOK = Symbol.for(
+  'workflow.experimental.trackedHook'
+);
+export const WORKFLOW_TRACKED_HOOK_ITER = Symbol.for(
+  'workflow.experimental.trackedHookIter'
+);
+export const NODE_CONTINUATION_PROGRAMS = Symbol.for(
+  'workflow.experimental.nodeContinuationPrograms'
+);
+export const NODE_CONTINUATION_CLOSURES = Symbol.for(
+  'workflow.experimental.nodeContinuationClosures'
+);
+export const NODE_CONTINUATION_CLASSES = Symbol.for(
+  'workflow.experimental.nodeContinuationClasses'
+);
+export const NODE_CONTINUATION_ASYNC_GEN = Symbol.for(
+  'workflow.experimental.nodeContinuationAsyncGen'
+);
+export const NODE_CONTINUATION_BOUND = Symbol.for(
+  'workflow.experimental.nodeContinuationBound'
+);
+export const WORKFLOW_ZOD_FROM_JSON_SCHEMA = Symbol.for(
+  'workflow.experimental.zodFromJSONSchema'
+);

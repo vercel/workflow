@@ -20,6 +20,7 @@ import {
 import {
   type Event,
   IN_BAND_SEQ_AT_RUN_CREATION,
+  type SnapshotMetadata,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   slotToEventId,
   startHookId,
@@ -39,6 +40,7 @@ import {
   type HeldMessage,
 } from '../../test-support/append-only-world.js';
 import { expectAcknowledged } from '../../test-support/orchestrator-harness.js';
+import * as continuationRuntime from '../node-continuation.js';
 import { getWorld, setWorld } from '../world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
@@ -973,6 +975,78 @@ async function outputOf(world: AppendOnlyWorld, runId: string) {
     []
   );
 }
+
+it('cold-restores a bound start hook after an early payload', async () => {
+  vi.stubEnv('WORKFLOW_NODE_CONTINUATIONS', '1');
+  vi.stubEnv('WORKFLOW_SNAPSHOT_ALLOW_UNENCRYPTED', '1');
+  vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', '0');
+  const debug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+  const decode = vi.spyOn(continuationRuntime, 'decodeContinuationFrame');
+  const code = `
+    const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+    const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("start_hook_spec9_step");
+    async function workflow() {
+      console.debug('start-hook-entry');
+      const payload = await createHook({token:${JSON.stringify(TOKEN)}});
+      return { message: payload.message, count: await step(1) };
+    }
+    workflow[Symbol.for('workflow.experimental.nodeContinuation')] = {
+      start: () => ({}), stepIds: {work:'start_hook_spec9_step'},
+      states: [
+        {run: () => {
+          console.debug('start-hook-entry');
+          return {kind:'suspended', pc:1, locals:{}, step:'@workflow/hook', args:[{token:${JSON.stringify(TOKEN)}}]};
+        }},
+        {run: (_, reply) => {
+          if (!reply.ok) throw reply.error;
+          return {kind:'suspended',pc:2,locals:{message:reply.value.message},step:'work',args:[1]};
+        }},
+        {run: ({message}, reply) => {
+          if (!reply.ok) throw reply.error;
+          return {kind:'completed',value:{message,count:reply.value}};
+        }},
+      ],
+    };
+    globalThis.__private_workflows = new Map([["workflow", workflow]]);
+  `;
+  const { world, runId, hookId } = await admittedWithEarlyPayload(code, 'node');
+  let saved: { data: Uint8Array; metadata: SnapshotMetadata } | null = null;
+  const snapshots = {
+    async load() {
+      return saved;
+    },
+    async save(_run: string, data: Uint8Array, metadata: SnapshotMetadata) {
+      saved = { data, metadata };
+    },
+    async delete() {
+      saved = null;
+    },
+  };
+  setWorld({ ...(await getWorld()), experimental_snapshots: snapshots });
+  try {
+    await world.runUntilIdle();
+    expect(await outputOf(world, runId)).toEqual({
+      message: 'early',
+      count: 2,
+    });
+    expect(
+      world.events.some(
+        (event) =>
+          event.eventType === 'hook_created' && event.correlationId === hookId
+      )
+    ).toBe(false);
+    expect(
+      debug.mock.calls.filter(([message]) => message === 'start-hook-entry')
+    ).toHaveLength(1);
+    expect(
+      decode.mock.results.some(
+        (result) => result.type === 'return' && result.value.step === 'work'
+      )
+    ).toBe(true);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 
 describe.each([
   'node',
