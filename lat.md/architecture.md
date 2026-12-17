@@ -57,6 +57,10 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Built-in retry semantics for step functions with [[packages/errors/src/index.ts#FatalError|`FatalError`]]/[[packages/errors/src/index.ts#RetryableError|`RetryableError`]] controls
 - Standard JavaScript async patterns work: `Promise.all()`, `Promise.race()`, etc.
 
+## QuickJS inline retry leases
+
+After a tail restore, [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts]] reads pre-checkpoint lock metadata once before retrying unfinished inline steps. [[packages/core/src/runtime/spec9/step-delivery.ts#lockLostAtRetry]] then sees slots acquired before the cursor. Ordinary resumes skip this read.
+
 ## QuickJS delivery clock
 
 [[packages/core/src/runtime/start.ts]] stamps a delivery clock only when the run records QuickJS as its engine. [[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] defers buffered payload timestamps until claimed for those runs. Older histories and unstamped runs still advance on read.
