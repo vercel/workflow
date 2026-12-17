@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getWaitContinuationMaxDelaySeconds } from '../wait-continuation.js';
 import {
+  coalescedTimerHorizonMs,
   createWaitTimerSender,
   LOCK_TIMER_GRID_MS,
   LOCK_TIMER_MARGIN_MS,
@@ -153,6 +154,35 @@ describe('nearDueTimerIdempotencyKey', () => {
     expect(
       nearDueTimerIdempotencyKey({ ...base, correlationId: 'wait_b' })
     ).not.toBe(key);
+  });
+});
+
+describe('coalescedTimerHorizonMs', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("covers a rate call's early timer and the near-due window", () => {
+    // The in-process window a rate call's timer arrives early by (5s), plus
+    // the near-due window that allows for a timer delivered early (5s).
+    expect(coalescedTimerHorizonMs()).toBe(10_000);
+    // Every early delay `waitTimerDelaySeconds` picks comes due within it.
+    for (const remainingMs of [5_001, 6_500, 10_000, 3_600_000]) {
+      const delayMs =
+        waitTimerDelaySeconds({ kind: 'rate', remainingMs, windowMs: 5_000 }) *
+        1000;
+      expect(remainingMs - delayMs).toBeLessThanOrEqual(
+        coalescedTimerHorizonMs()
+      );
+    }
+  });
+
+  it('follows the configured windows', () => {
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_RATE_WAIT_MS', '0');
+    expect(coalescedTimerHorizonMs()).toBe(5_000);
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_RATE_WAIT_MS', '20000');
+    vi.stubEnv('WORKFLOW_NEAR_ELAPSED_WAIT_THRESHOLD_SECONDS', '8');
+    expect(coalescedTimerHorizonMs()).toBe(28_000);
   });
 });
 
@@ -412,6 +442,23 @@ describe('createWaitTimerSender', () => {
       delaySeconds: ok.seconds,
       nearDue: false,
     });
+  });
+
+  it('sends a released wait again, for its new deadline', async () => {
+    const call = wait('rate');
+    const { timers, queued } = sender();
+    await timers.sendAll([call]);
+    // Reserved again with a later slot: the claim was for the old one.
+    const again = { ...call, resumeAtMs: call.resumeAtMs + 60_000 };
+    await timers.sendAll([again]);
+    expect(queued).toHaveLength(1);
+    timers.release(call.correlationId);
+    expect(timers.claimed(call.correlationId)).toBe(false);
+    await timers.sendAll([again]);
+    expect(queued.map((timer) => timer.key)).toEqual([
+      waitTimerMessage({ ...call, nowMs: NOW_MS }).idempotencyKey,
+      waitTimerMessage({ ...again, nowMs: NOW_MS }).idempotencyKey,
+    ]);
   });
 
   it("re-arms the timer delivery's own wait under the next attempt's key", async () => {
