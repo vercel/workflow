@@ -39,6 +39,18 @@
  * parent gets one no-op wake. That is at most one wake per outstanding sleep,
  * and a wait due minutes out is inert to spec 9's run-ahead.
  *
+ * A child can also stall without ever finishing: nothing re-drives a run
+ * whose only wake message (the timer of a sleep or of a queued rate limit
+ * call, say) was lost, so it would stay `running` and hold its parent open
+ * for good. The read that follows a safety-net wake therefore asks the step
+ * to re-kick stalled children ({@link ReadFinishedOptions.kickStalled}): the
+ * step sends a plain orchestrator wake to each child that is still not
+ * finished and has shown no activity for a while (`rekickRunIfStalled` in
+ * `runs.ts`). Whether a read follows a safety wake depends only on which
+ * promise won the race below, which every replay reproduces from the log, so
+ * the argument is deterministic; the clock, the idle check and the queue
+ * send all happen inside the step.
+ *
  * This module is evaluated inside the workflow VM (it is imported by
  * `run.ts`, which is compiled into the workflow bundle), so it must stay free
  * of runtime imports. It reaches the orchestrator through the same
@@ -77,14 +89,33 @@ export interface ChildRunCompletionPayload {
 
 /**
  * Delay of the n-th safety-net re-check of pending children: 5 minutes after
- * the parent starts waiting, then doubling, capped at 6 hours. A check costs
+ * the parent starts waiting, then doubling, capped at 1 hour. A check costs
  * one sleep and one step, so a child that runs for a day costs its parent
- * about a dozen of each, and a lost notification is noticed within one
- * interval.
+ * about 27 of each (four while the delay doubles, then one an hour), and a
+ * lost notification, or a child that stalled, is noticed within one interval:
+ * an hour at most, however late in the wait it happens.
  */
 export function safetyCheckDelayMs(index: number): number {
-  return Math.min(5 * 60_000 * 2 ** index, 6 * 60 * 60_000);
+  return Math.min(5 * 60_000 * 2 ** index, 60 * 60_000);
 }
+
+/** Options of the batched status read (`Run.readFinishedRunIds`). */
+export interface ReadFinishedOptions {
+  /**
+   * Also send a wake to each run that is not finished and looks stalled. Set
+   * only on the read that follows a safety-net wake.
+   */
+  kickStalled?: boolean;
+}
+
+/**
+ * The batched status read. Called with the run ids alone except after a
+ * safety-net wake, so the step input of every other read is unchanged.
+ */
+export type ReadFinished = (
+  runIds: string[],
+  options?: ReadFinishedOptions
+) => Promise<string[]>;
 
 export function childRunCompletionToken(parentRunId: string): string {
   return `${CHILD_RUN_COMPLETION_TOKEN_PREFIX}${parentRunId}`;
@@ -130,6 +161,11 @@ interface Dispatcher {
   /** The outstanding safety-net sleep, kept across dispatch loops. */
   safety: Promise<void> | undefined;
   safetyIndex: number;
+  /**
+   * A safety-net sleep fired since the last status read: that read also
+   * re-kicks stalled children.
+   */
+  kickStalled: boolean;
 }
 
 type CreateHook = (
@@ -152,7 +188,7 @@ export function awaitChildRunCompletion<T>(
   childRunId: string,
   parentRunId: string | undefined,
   readValue: () => Promise<T>,
-  readFinished: (runIds: string[]) => Promise<string[]>
+  readFinished: ReadFinished
 ): Promise<T> | undefined {
   if (!parentRunId) return undefined;
   const g = globalThis as Record<symbol, unknown>;
@@ -182,6 +218,7 @@ export function awaitChildRunCompletion<T>(
       conflicted: false,
       safety: undefined,
       safetyIndex: 0,
+      kickStalled: false,
     };
     g[DISPATCHER] = d;
   }
@@ -293,7 +330,7 @@ async function dispatch(
   parentRunId: string,
   createHook: CreateHook,
   sleep: Sleep,
-  readFinished: (runIds: string[]) => Promise<string[]>
+  readFinished: ReadFinished
 ): Promise<void> {
   // One hook for the rest of the run, opened by the first await. It is not
   // disposed between waits: re-registering it would cost a serial
@@ -328,7 +365,14 @@ async function dispatch(
     while (d.waiting.size > 0 && !d.conflicted) {
       if (d.toCheck.length > 0) {
         const runIds = d.toCheck.splice(0);
-        for (const runId of await readFinished(runIds)) release(d, runId);
+        // After a safety-net wake the read also re-kicks stalled children.
+        // An ordinary read passes the ids alone, as it always did.
+        const kickStalled = d.kickStalled;
+        d.kickStalled = false;
+        const finished = kickStalled
+          ? await readFinished(runIds, { kickStalled: true })
+          : await readFinished(runIds);
+        for (const runId of finished) release(d, runId);
         continue;
       }
       arm(d, hook);
@@ -359,9 +403,12 @@ async function dispatch(
       ]);
       d.wake = undefined;
       if (wakeup === 'safety') {
-        // A notification may have been lost: read every pending child again.
+        // A notification may have been lost, or a child may have stalled:
+        // read every pending child again, and have that read wake the ones
+        // that show no activity.
         if (d.safety === safety) d.safety = undefined;
         d.safetyIndex++;
+        d.kickStalled = true;
         d.toCheck.push(...d.waiting.keys());
       }
     }
@@ -376,6 +423,9 @@ async function dispatch(
   } finally {
     // The hook stays open, but nothing waits on it between waits.
     disarm(d, hook);
+    // A safety wake whose read never ran (the last child was released at
+    // the same moment) must not turn a later wait's first read into a kick.
+    d.kickStalled = false;
     d.running = false;
   }
 }

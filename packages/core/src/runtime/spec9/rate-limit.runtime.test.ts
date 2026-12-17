@@ -23,6 +23,7 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
+import { reenqueueRun } from '../runs.js';
 import { setWorld } from '../world.js';
 import { InBandWriter } from './in-band-writer.js';
 
@@ -268,6 +269,66 @@ describe.each(
     const last = eventsOf(world, 'rate_acquired').at(-1);
     expect(dataOf(last)?.createdSlot).toEqual(expect.any(Number));
   }, 60_000);
+
+  // What the parent's safety-net re-kick relies on (`rekickRunIfStalled`): a
+  // run whose only wake (the queued call's timer) was lost is re-driven by
+  // nothing else, and the wake it gets carries no state. So the delivery has
+  // to find the overdue call itself, including when it comes from the
+  // process that suspended the run and knows its next timer (the no-op
+  // check). Within the grace the call goes ahead on its slot; hours late it
+  // is reserved again, and still gets through.
+  it.each([
+    ['within its grace', 1_000],
+    ['hours past its slot', 8.5 * 3_600_000],
+  ])(
+    'goes ahead on a plain wake when its timer was lost, %s',
+    async (_name, lateMs) => {
+      const { world, runId } = await setupOrchestratorRun(
+        sequential,
+        [2],
+        {
+          runSpecVersion: SPEC_VERSION_RATE_LIMITS,
+        },
+        engine
+      );
+      const isTimer = (held: HeldMessage) =>
+        (held.message as { waitContinuation?: unknown }).waitContinuation !==
+        undefined;
+      // Up to the second call's wait, with only its timer left in the queue.
+      for (
+        let i = 0;
+        i < 20 && world.held.some((held) => !isTimer(held));
+        i++
+      ) {
+        await world.deliver(world.held.find((held) => !isTimer(held))!);
+      }
+      const [waiting] = eventsOf(world, 'rate_created');
+      expect(eventsOf(world, 'rate_created')).toHaveLength(1);
+      expect(eventsOf(world, 'rate_acquired')).toHaveLength(1);
+      expect(world.held.length).toBeGreaterThan(0);
+      // The timer is lost, and the slot passes with nothing to wake the run.
+      world.held.length = 0;
+      const slot = new Date(dataOf(waiting)?.acquireAt as Date).getTime();
+      vi.setSystemTime(slot + lateMs);
+
+      await reenqueueRun(world.asWorld(), runId);
+      expect(world.held).toHaveLength(1);
+      expect(world.held[0]?.message).toEqual({
+        runId,
+        requestedAt: expect.any(Date),
+        runSpecVersion: SPEC_VERSION_RATE_LIMITS,
+      });
+      await world.runOnClock();
+
+      const acquired = eventsOf(world, 'rate_acquired').filter(
+        (event) => event.correlationId === waiting!.correlationId
+      );
+      expect(acquired).toHaveLength(1);
+      expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+      expect((await runResult(world)) as number[]).toHaveLength(2);
+    },
+    60_000
+  );
 
   it('rejects a call whose slot is past its maxWait, reserving nothing', async () => {
     const { world } = await setupOrchestratorRun(

@@ -18,6 +18,7 @@ The runtime reads these variables where workflows execute. Set them on the deplo
 | [`WORKFLOW_RETURN_VALUE_WAIT_MS`](#workflow_return_value_wait_ms) | `50000` ms | Longest a single wait for a terminal run status may block |
 | [`WORKFLOW_RETURN_VALUE_MAX_LONG_POLLS`](#workflow_return_value_max_long_polls) | `10` | Waits before `Run.returnValue` falls back to interval polling |
 | [`WORKFLOW_CHILD_RUN_COMPLETION_HOOK`](#workflow_child_run_completion_hook) | enabled | Parent waits on a child run through a hook instead of polling |
+| [`WORKFLOW_CHILD_KICK_IDLE_MS`](#workflow_child_kick_idle_ms) | `300000` ms | How long a child run shows no activity before its waiting parent wakes it |
 
 ### `WORKFLOW_RETURN_VALUE_POLL_INTERVAL_MS`
 
@@ -66,6 +67,16 @@ Whether, inside a workflow, awaiting `returnValue` of a run that workflow starte
 Set to `0` or `false` to stop `start()` from marking new child runs for the hook, so their parents poll `returnValue` inside a step on the variables above.
 
 Read by the deployment calling `start()` from a workflow. A child already marked keeps resuming its parent, so a parent waiting on it is never stranded.
+
+### `WORKFLOW_CHILD_KICK_IDLE_MS`
+
+- Default: `300000` (5 minutes)
+
+How long, in milliseconds, a child run must have recorded no event before the parent waiting on it sends it a wake at a [safety-net check](/cookbook/advanced/child-workflows#stalled-children). The wake makes the child replay, so a child whose own wake-up was lost resumes; a child with nothing to do is unaffected. A child in a `sleep()` or waiting for a rate limit slot is not counted as idle until that wait has been due for this long.
+
+Change it when: children legitimately record nothing for long stretches (waiting on a hook, say) and the extra replay per check matters. Raise it, at the cost of noticing a stalled child later. Set to `0` to turn the wake off.
+
+Read by the parent's deployment.
 
 ## Replay and queue delivery
 

@@ -94,9 +94,15 @@ A parent is notified **immediately** only when the child's own runtime records i
 | Canceled by any other tool that writes the cancellation to the World or its backend directly, without the SDK | At the next safety-net check |
 | The child's invocation crashed after recording its outcome but before resuming the parent | At the next safety-net check |
 
-The safety net: while a parent waits on children, it keeps one sleep open and, when it fires, reads every child it is still waiting on. The first check runs 5 minutes after the parent starts waiting, then the interval doubles up to every 6 hours. A missed notification therefore delays the parent but never strands it. Each check costs the parent one sleep and one step, so a child that runs for a day adds about a dozen of each.
+The safety net: while a parent waits on children, it keeps one sleep open and, when it fires, reads every child it is still waiting on. The first check runs 5 minutes after the parent starts waiting, then the interval doubles up to every hour. A missed notification therefore delays the parent but never strands it. Each check costs the parent one sleep and one step, so a child that runs for a day adds about 27 of each.
 
 If a parent must react to a cancellation faster than that, cancel children through the SDK.
+
+### Stalled children
+
+A safety-net check also wakes children that look stalled. A child that is still running and has recorded no event for 5 minutes ([`WORKFLOW_CHILD_KICK_IDLE_MS`](/docs/configuration/runtime-tuning#workflow_child_kick_idle_ms)) is sent a wake, which makes it replay and continue with whatever is due. This covers a child whose own wake-up was lost, such as the timer of a `sleep()`, which would otherwise stay `running` and hold its parent open.
+
+The wake is harmless for a child that is waiting by design: it replays, finds nothing to do, and suspends again. A child in a `sleep()` or waiting for a rate limit slot is left alone until that wait is overdue. Each wake is logged as a `Re-kicked stalled child run` warning on the parent's deployment.
 
 ### When `returnValue` polls instead
 
