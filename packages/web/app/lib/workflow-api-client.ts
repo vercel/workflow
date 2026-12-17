@@ -36,6 +36,7 @@ export {
 export {
   getErrorMessage,
   getErrorTitle,
+  isHookListRunIdRequired,
   unwrapServerActionResult,
   WorkflowWebAPIError,
 } from './client/workflow-errors';

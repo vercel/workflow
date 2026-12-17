@@ -39,6 +39,7 @@ import {
   fetchHookToken,
   getErrorMessage,
   getErrorTitle,
+  isHookListRunIdRequired,
   resumeHook,
   useWorkflowHooks,
 } from '~/lib/workflow-api-client';
@@ -274,7 +275,10 @@ export function HooksTable({
         </div>
       </div>
       {error ? (
-        <Alert variant="destructive">
+        // A refused run-less listing is expected, not a failure.
+        <Alert
+          variant={isHookListRunIdRequired(error) ? 'default' : 'destructive'}
+        >
           <AlertCircle className="h-4 w-4" />
           <AlertTitle>{getErrorTitle(error, 'Error loading hooks')}</AlertTitle>
           <AlertDescription>{getErrorMessage(error)}</AlertDescription>
