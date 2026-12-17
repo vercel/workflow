@@ -158,6 +158,50 @@ describe('an abandoned call whose run comes to claim it', () => {
   });
 });
 
+// Calls on one key may ask for different concurrency: each is admitted
+// against its own limit, and the line stops at the first head that does not
+// fit under its own, so that a call with a small limit is not starved by
+// calls with larger ones. An abandoned call is such a head like any other.
+describe('an abandoned call that asked for a smaller concurrency than the calls around it', () => {
+  it('characterization (pre-existing): at the head, it keeps a waiter behind it from a free slot that waiter would fit in, until the holder releases', () => {
+    const key = new Key();
+    const two = { concurrency: 2 };
+    // A holds one of two slots. B asks for the key to itself, so it waits,
+    // and B gives up on that call.
+    expect(key.acquire('A', 'a', T0, two).status).toBe('held');
+    expect(key.acquire('B', 'stale', T0 + 1, { concurrency: 1 }).status).toBe(
+      'queued'
+    );
+    // One slot is free and C would fit in it, but the line stops at B's call.
+    expect(key.acquire('C', 'c', T0 + 2, two).status).toBe('queued');
+    expect(key.acquire('C', 'c', T0 + 60 * 60_000 - 1, two).status).toBe(
+      'queued'
+    );
+
+    // A's release hands a slot to each of them in the same write: C does
+    // not wait for B to claim and release.
+    const now = T0 + 60 * 60_000 - 1;
+    key.release('A', 'a', now);
+    expect(key.handoffs).toEqual(['B#stale', 'C#c']);
+    expect(key.acquire('C', 'c', now, two).status).toBe('held');
+    key.claimAndRelease('B', 'stale', now);
+    expect(key.status('C', 'c')).toBe('held');
+  });
+
+  it.each([
+    2, 3,
+  ])('control: a call that asks for concurrency %d takes the free slot at once, so it is never a head that blocks', (concurrency) => {
+    const key = new Key();
+    const two = { concurrency: 2 };
+    expect(key.acquire('A', 'a', T0, two).status).toBe('held');
+    expect(key.acquire('B', 'b', T0 + 1, { concurrency }).status).toBe('held');
+    // The key is full now; C gets the slot as soon as B gives its own back.
+    expect(key.acquire('C', 'c', T0 + 2, two).status).toBe('queued');
+    key.release('B', 'b', T0 + 3);
+    expect(key.handoffs).toEqual(['C#c']);
+  });
+});
+
 describe('an abandoned call whose run ends', () => {
   it('before the grant: its place is dropped and the release goes straight to the next waiter', () => {
     const key = staleCallsAhead(1);

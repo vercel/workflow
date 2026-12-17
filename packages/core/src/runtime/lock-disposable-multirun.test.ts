@@ -220,6 +220,50 @@ describe.each([
     expect(Date.now()).toBe(clock);
   }, 30_000);
 
+  // Calls on one key may ask for different concurrency. That is unusual but
+  // allowed: each call is admitted against its own limit, and the line
+  // stops at the first head that does not fit under its own. The rule is
+  // not new in #6109, and it is what keeps a call with a small limit from
+  // being starved by calls with larger ones. What giving up adds is that
+  // the head holding up the line can be a call nobody wants any more.
+  it('characterization (pre-existing): a stale call that asked for concurrency 1 keeps C from the free second slot while A holds the first, and the release of A grants both at once', async () => {
+    const key = 'mixed-concurrency';
+    const two = { concurrency: 2 };
+    await start('A', key, 'holder', { ...two, gate: `${key}:a` });
+    await wrote('A', 'lock_acquired');
+    // B wants the key to itself, has to wait for A, and gives up.
+    await start('B', key, 'gives-up', { concurrency: 1, after: 'sleep 1h' });
+    await wrote('B', 'wait_created');
+    await advanceUntil(() => seen('B', 'wait_completed').length > 0, 10_000);
+    // One of the two slots is free, and C asks for one of two.
+    await start('C', key, 'waiter', two);
+    await wrote('C', 'lock_created');
+    await settle();
+    expect(seen('C', 'lock_acquired')).toEqual([]);
+
+    // C asks again at its backstop, more than once, and is refused each
+    // time: the line stops at B's call for as long as A holds.
+    await advanceUntil(
+      () => seen('C', 'lock_acquired:refused').length >= 2,
+      10 * 60_000
+    );
+    expect(seen('C', 'lock_acquired')).toEqual([]);
+    expect(seen('B', 'lock_acquired')).toEqual([]);
+
+    const clock = Date.now();
+    gate(`${key}:a`).open();
+    await wrote('C', 'run_completed');
+    await wrote('B', 'lock_released');
+    await settle();
+
+    // One write frees the head and the waiter behind it: C does not wait
+    // for B to claim its stale call and give it back.
+    expect(seen('A', 'lock_released')[0]?.handoffs).toEqual(['B', 'C']);
+    expect(lockEventsOf('B')).toEqual(['B lock_acquired', 'B lock_released']);
+    expect(lockEventsOf('C')).toEqual(['C lock_acquired', 'C lock_released']);
+    expect(Date.now()).toBe(clock);
+  }, 30_000);
+
   it('B holds the key and gave up on a second call for it: its release hands the slot to its own stale call, which the same delivery releases, and C is granted', async () => {
     const key = 'self-handoff';
     await start('B', key, 'holds-and-gives-up', { gate: `${key}:b` });
