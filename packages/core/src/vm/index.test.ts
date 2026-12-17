@@ -629,6 +629,7 @@ describe('Temporal.Now', () => {
       expect(
         Math.abs(host.Temporal.Now.instant().epochMilliseconds - Date.now())
       ).toBeLessThan(60_000);
+      expect(vm.runInContext('Temporal.Now', context)).not.toBe(Temporal.Now);
     });
 
     it('pins every clock-reading function the engine ships', () => {
@@ -649,6 +650,27 @@ describe('Temporal.Now', () => {
         context
       );
       expect(leaks).toEqual([]);
+    });
+
+    it('allows the host Temporal clock to advance independently', async () => {
+      const timers = await import('node:timers/promises');
+
+      const { context } = createContext({
+        seed,
+        fixedTimestamp,
+      });
+
+      const before = Temporal.Now.instant().epochMilliseconds;
+
+      await timers.setTimeout(50);
+
+      const after = Temporal.Now.instant().epochMilliseconds;
+
+      expect(after).toBeGreaterThan(before);
+
+      expect(
+        vm.runInContext('Temporal.Now.instant().epochMilliseconds', context)
+      ).toBe(fixedTimestamp);
     });
   });
 });
