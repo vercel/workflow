@@ -4,4 +4,4 @@
 '@workflow/cli': patch
 ---
 
-Unlock time-window presets up to 30 days in `@workflow/web` runs listing regardless of plan lookback, and document 180-day runs-list lookback (max 30-day span, all statuses) with plan-gated terminal run details.
+Unlock time-window presets up to 30 days in `@workflow/web` for listing runs across all statuses, align `@workflow/web` trace copy with runtime-storage reads, and document the 180-day runs-listing horizon (up to 30 days per query) in `@workflow/world` and `@workflow/cli`.
