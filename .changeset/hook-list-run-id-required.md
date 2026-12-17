@@ -3,4 +3,4 @@
 '@workflow/web': patch
 ---
 
-Explain a hook listing refused for lacking a run id (`hook-list-run-id-required`) instead of reporting it as a failure
+Remove the project-wide Hooks tab from the web UI, and have `workflow inspect hooks` say to pass `--runId` when the backend lists hooks only per run

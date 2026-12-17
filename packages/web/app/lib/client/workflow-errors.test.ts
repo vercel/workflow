@@ -3,7 +3,6 @@ import {
   createWorkflowAPIError,
   getErrorMessage,
   getErrorTitle,
-  isHookListRunIdRequired,
   isObservabilityUpgradeRequired,
   unwrapOrThrow,
   WorkflowWebAPIError,
@@ -67,37 +66,6 @@ describe('unwrapOrThrow', () => {
     );
     expect(getErrorMessage(error)).toBe(
       'This workflow observability data is outside your current plan window. Upgrade Observability Plus to view up to 30 days of workflow data.'
-    );
-  });
-
-  it('explains a refused run-less hook listing instead of showing a failure', () => {
-    const error = createWorkflowAPIError({
-      message: 'Listing hooks without a runId is no longer supported',
-      layer: 'API',
-      request: {
-        operation: 'fetchHooks',
-        params: {},
-        status: 400,
-        code: 'hook-list-run-id-required',
-      },
-    });
-
-    expect(isHookListRunIdRequired(error)).toBe(true);
-    expect(getErrorTitle(error, 'Error loading hooks')).toBe(
-      'Hooks are listed per run'
-    );
-    expect(getErrorMessage(error)).toBe(
-      "This project's hooks can only be listed for one run at a time. Open a run to see its hooks."
-    );
-
-    const other = createWorkflowAPIError({
-      message: 'bad',
-      layer: 'API',
-      request: { operation: 'fetchHooks', params: {}, status: 400 },
-    });
-    expect(isHookListRunIdRequired(other)).toBe(false);
-    expect(getErrorTitle(other, 'Error loading hooks')).toBe(
-      'Error loading hooks'
     );
   });
 });

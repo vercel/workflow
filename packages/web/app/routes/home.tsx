@@ -1,6 +1,5 @@
 import { ErrorBoundary as ErrorBoundaryComponent } from '@workflow/web-shared';
 import { useNavigate } from 'react-router';
-import { HooksTable } from '~/components/hooks-table';
 import { RunsTable } from '~/components/runs-table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '~/components/ui/tabs';
 import { WorkflowsList } from '~/components/workflows-list';
@@ -12,15 +11,17 @@ export default function Home() {
   const { serverConfig } = useServerConfig();
   const [searchParams, updateSearchParams] = useOptimisticSearchParams();
 
-  const sidebar = searchParams.get('sidebar');
-  const hookId = searchParams.get('hookId');
-  const tab = searchParams.get('tab') || 'runs';
+  // The project-wide Hooks tab is gone (a run's hooks show in its trace), so an
+  // old `?tab=hooks` link lands on Runs.
+  const requestedTab = searchParams.get('tab');
+  const tab =
+    requestedTab === 'workflows' || requestedTab === 'runs'
+      ? requestedTab
+      : 'runs';
 
   const setTab = (value: string) => {
     updateSearchParams({ tab: value }, { replace: true });
   };
-
-  const selectedHookId = sidebar === 'hook' && hookId ? hookId : undefined;
 
   // Only show workflows tab for local backend
   const isLocalBackend =
@@ -35,20 +36,11 @@ export default function Home() {
     }
   };
 
-  const handleHookSelect = (hookId: string, runId?: string) => {
-    if (hookId) {
-      navigate(`/run/${runId}?sidebar=hook&hookId=${hookId}`);
-    } else {
-      navigate(`/run/${runId}`);
-    }
-  };
-
   return (
     <div className="max-w-7xl mx-auto px-4">
       <Tabs value={tab} onValueChange={setTab} className="w-full">
         <TabsList className="mb-4">
           <TabsTrigger value="runs">Runs</TabsTrigger>
-          <TabsTrigger value="hooks">Hooks</TabsTrigger>
           {isLocalBackend && (
             <TabsTrigger value="workflows">Workflows</TabsTrigger>
           )}
@@ -56,14 +48,6 @@ export default function Home() {
         <TabsContent value="runs">
           <ErrorBoundaryComponent title="Failed to load workflow runs">
             <RunsTable onRunClick={handleRunClick} />
-          </ErrorBoundaryComponent>
-        </TabsContent>
-        <TabsContent value="hooks">
-          <ErrorBoundaryComponent title="Failed to load hooks">
-            <HooksTable
-              onHookClick={handleHookSelect}
-              selectedHookId={selectedHookId}
-            />
           </ErrorBoundaryComponent>
         </TabsContent>
         {isLocalBackend && (

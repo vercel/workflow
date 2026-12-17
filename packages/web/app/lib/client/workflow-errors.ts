@@ -6,10 +6,6 @@ const OBSERVABILITY_UPGRADE_REQUIRED_CODE = 'observability-upgrade-required';
 const OBSERVABILITY_UPGRADE_REQUIRED_MESSAGE =
   'This workflow observability data is outside your current plan window. Upgrade Observability Plus to view up to 30 days of workflow data.';
 const OBSERVABILITY_UPGRADE_REQUIRED_TITLE = 'Upgrade Observability Plus';
-const HOOK_LIST_RUN_ID_REQUIRED_CODE = 'hook-list-run-id-required';
-const HOOK_LIST_RUN_ID_REQUIRED_TITLE = 'Hooks are listed per run';
-const HOOK_LIST_RUN_ID_REQUIRED_MESSAGE =
-  "This project's hooks can only be listed for one run at a time. Open a run to see its hooks.";
 
 /**
  *  Error instance for API and server-side errors.
@@ -67,18 +63,6 @@ export function isObservabilityUpgradeRequired(error: unknown): boolean {
   );
 }
 
-/**
- * The backend lists this project's hooks only for a run
- * (`hook-list-run-id-required`), so a listing without a runId was refused.
- */
-export function isHookListRunIdRequired(error: unknown): boolean {
-  return (
-    error instanceof WorkflowWebAPIError &&
-    error.request?.status === 400 &&
-    error.request?.code === HOOK_LIST_RUN_ID_REQUIRED_CODE
-  );
-}
-
 /** A usage read the backend couldn't do this time (`USAGE_READ_FAILED`). */
 export function isUsageReadFailed(error: unknown): boolean {
   return (
@@ -94,9 +78,6 @@ export function getErrorTitle(
   if (isObservabilityUpgradeRequired(error)) {
     return OBSERVABILITY_UPGRADE_REQUIRED_TITLE;
   }
-  if (isHookListRunIdRequired(error)) {
-    return HOOK_LIST_RUN_ID_REQUIRED_TITLE;
-  }
   return fallback;
 }
 
@@ -107,9 +88,6 @@ export function getErrorTitle(
 export const getErrorMessage = (error: Error | WorkflowWebAPIError): string => {
   if (isObservabilityUpgradeRequired(error)) {
     return OBSERVABILITY_UPGRADE_REQUIRED_MESSAGE;
-  }
-  if (isHookListRunIdRequired(error)) {
-    return HOOK_LIST_RUN_ID_REQUIRED_MESSAGE;
   }
 
   if ('layer' in error && error.layer) {
