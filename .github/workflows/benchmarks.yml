@@ -113,7 +113,7 @@ jobs:
       !contains(github.event.pull_request.labels.*.name, 'workflow-server-test') &&
       (needs.ci-scope.outputs.fast-path != 'true' ||
       github.event_name == 'workflow_dispatch')
-    timeout-minutes: 60
+    timeout-minutes: 330
     permissions:
       id-token: write
       contents: read
@@ -173,6 +173,10 @@ jobs:
           # See: https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/trusted-sources
         # A failed engine still lets the other one run and upload its results.
         run: |
+          if [[ "$GITHUB_REF_NAME" == "nate/quickjs-followup-trial" ]]; then
+            BENCH_TRIAL=1 pnpm vitest run packages/core/e2e/benchmark.test.ts -t 'balanced engine trial' --reporter=verbose
+            exit $?
+          fi
           status=0
           BENCH_VM=node pnpm vitest run packages/core/e2e/benchmark.test.ts || status=$?
           if [[ "$BENCH_COMPARE" == "1" ]]; then
@@ -186,7 +190,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-results-${{ matrix.target.app }}-${{ matrix.target.world }}
-          path: bench-results-*.json
+          path: |
+            bench-results-*.json
+            trial-*.jsonl
           if-no-files-found: ignore
 
   # Phase 3: Update the PR comment with the results (collapsing history)
