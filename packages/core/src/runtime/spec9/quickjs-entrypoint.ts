@@ -5137,7 +5137,7 @@ async function runQuickJSDelivery(
       //   `MAX_IN_BAND_CREATION_BATCH_EVENTS` (64) and
       //   `MAX_IN_BAND_CREATION_BATCH_BYTES`.
       // - Once all inline starts have committed (typically chunk 0; or
-      //   immediately under turbo optimistic start for a single batch),
+      //   immediately under turbo if all inline starts fit the first batch),
       //   inline bodies launch while later chunks commit behind them.
       // - Each chunk's background step messages go out as soon as that chunk
       //   commits, and inline outcomes wait on `creationBatchesQueuing` so
@@ -5272,8 +5272,14 @@ async function runQuickJSDelivery(
           trackCreationInFlight(settleConflictedSteps(conflicted));
         };
 
-        if (canStartOptimistically && chunks.length === 1) {
-          const chunk = chunks[0];
+        // Inline members lead the first chunk. Background-only chunks
+        // don't change whether those bodies can start optimistically.
+        let optimisticCommit: Promise<void> | undefined;
+        if (
+          canStartOptimistically &&
+          chunks[0].items.length >= inlineCreations.length
+        ) {
+          const chunk = chunks.shift()!;
           const postSentAtMs = Date.now();
           const batchPromise = writeCreationBatch(chunk.events).then(
             (written) => {
@@ -5334,7 +5340,8 @@ async function runQuickJSDelivery(
             }
           );
           batchPromise.catch(() => {});
-          trackCreationInFlight(batchPromise.then(() => {}));
+          optimisticCommit = batchPromise.then(() => {});
+          trackCreationInFlight(optimisticCommit);
           batchedStartAfters = new Map();
           for (const { step } of inlineCreations) {
             const p = batchPromise.then((map) => {
@@ -5350,9 +5357,10 @@ async function runQuickJSDelivery(
             p.catch(() => {});
             batchedStartAfters.set(step.correlationId, p);
           }
-        } else {
+        }
+        if (chunks.length > 0) {
           batchedCommittedStarts = new Map();
-          batchedStartAfters = new Map();
+          batchedStartAfters ??= new Map();
           let resolveQueued!: () => void;
           const queuedPromise = new Promise<void>((resolve) => {
             resolveQueued = resolve;
@@ -5368,8 +5376,12 @@ async function runQuickJSDelivery(
           firstBatchDone.catch(() => {});
 
           const runChunks = (async () => {
-            let inlineRemaining = inlineCreations.length;
+            let inlineRemaining = optimisticCommit ? 0 : inlineCreations.length;
             try {
+              // Preserve the writer fence and stop on first-batch failure.
+              // The queue barrier above also keeps fast inline outcomes
+              // behind the remaining background creations.
+              if (optimisticCommit) await optimisticCommit;
               for (let c = 0; c < chunks.length; c++) {
                 const chunk = chunks[c];
                 const postSentAtMs = Date.now();
@@ -5453,7 +5465,7 @@ async function runQuickJSDelivery(
             }
           })();
           trackCreationInFlight(runChunks);
-          await firstBatchDone;
+          if (!optimisticCommit) await firstBatchDone;
         }
       }
 
