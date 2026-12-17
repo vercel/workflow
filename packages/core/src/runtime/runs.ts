@@ -691,6 +691,9 @@ export function getChildKickIdleMs(): number {
   });
 }
 
+/** How many of a run's newest events are read to find open timed waits. */
+const TAIL_WAIT_SCAN_LIMIT = 20;
+
 /**
  * When the wait a run's newest event opened is due, for the waits whose
  * deadline that event carries: a `sleep()` (`wait_created.resumeAt`) and a
@@ -718,7 +721,7 @@ function tailWaitDueAtMs(event: Event | undefined): number | undefined {
  * `running` for good.
  *
  * Activity is the run's newest event, read from the tail of its log (one
- * small read). The run entity's `updatedAt` only moves on lifecycle events,
+ * small read of the newest few events). The run entity's `updatedAt` only moves on lifecycle events,
  * so it says nothing about a run that is busy writing step events.
  *
  * A run that is idle by design costs one wake per call: the wake replays the
@@ -754,7 +757,7 @@ export async function rekickRunIfStalled(
   try {
     const tail = await world.events.list({
       runId: run.runId,
-      pagination: { sortOrder: 'desc', limit: 1 },
+      pagination: { sortOrder: 'desc', limit: TAIL_WAIT_SCAN_LIMIT },
       resolveData: 'none',
     });
     const last = tail.data[0];
@@ -764,10 +767,19 @@ export async function rekickRunIfStalled(
     const idleMs = Number.isFinite(lastEventAtMs)
       ? nowMs - lastEventAtMs
       : Number.POSITIVE_INFINITY;
-    // A timed wait is only overdue from its deadline on.
+    // A timed wait is only overdue from its deadline on. Waits opened
+    // together (a sleep raced against a rate limit call, say) sit at the tail
+    // as a group, and the earliest deadline among them is the one that can
+    // already be lost; the newest alone would hide it behind a later one.
+    let earliestDueAtMs: number | undefined;
+    for (const event of tail.data) {
+      const dueAtMs = tailWaitDueAtMs(event);
+      if (dueAtMs === undefined) break;
+      earliestDueAtMs = Math.min(earliestDueAtMs ?? dueAtMs, dueAtMs);
+    }
     const stalledMs = Math.min(
       idleMs,
-      nowMs - (tailWaitDueAtMs(last) ?? Number.NEGATIVE_INFINITY)
+      nowMs - (earliestDueAtMs ?? Number.NEGATIVE_INFINITY)
     );
     if (stalledMs < idleThresholdMs) return false;
 

@@ -90,6 +90,8 @@ describe('Run.readFinishedRunIds re-kicking stalled children (kickStalled)', () 
     status: string;
     /** The run's newest event, or none for a run with an empty log. */
     last?: { eventType: string; createdAt: Date; eventData?: object };
+    /** The run's newest events, newest first; overrides `last`. */
+    tail?: { eventType: string; createdAt: Date; eventData?: object }[];
     run?: Record<string, unknown>;
   };
 
@@ -105,9 +107,14 @@ describe('Run.readFinishedRunIds re-kicking stalled children (kickStalled)', () 
       ...children[runId]!.run,
     }));
     const list = vi.fn(async ({ runId }: { runId: string }) => {
-      const last = children[runId]!.last;
+      const child = children[runId]!;
+      const tail = child.tail ?? (child.last ? [child.last] : []);
       return {
-        data: last ? [{ eventId: 'evnt_tail', runId, ...last }] : [],
+        data: tail.map((event, i) => ({
+          eventId: `evnt_tail_${i}`,
+          runId,
+          ...event,
+        })),
         cursor: null,
         hasMore: false,
       };
@@ -160,7 +167,7 @@ describe('Run.readFinishedRunIds re-kicking stalled children (kickStalled)', () 
     expect(list.mock.calls.map((call) => call[0])).toEqual(
       ['wrun_busy', 'wrun_stalled', 'wrun_pending'].map((runId) => ({
         runId,
-        pagination: { sortOrder: 'desc', limit: 1 },
+        pagination: { sortOrder: 'desc', limit: 20 },
         resolveData: 'none',
       }))
     );
@@ -283,6 +290,53 @@ describe('Run.readFinishedRunIds re-kicking stalled children (kickStalled)', () 
     );
 
     expect(kickedRunIds(queue)).toEqual(['wrun_overdue', 'wrun_rate_overdue']);
+  });
+
+  it('goes by the earliest deadline among the timed waits opened together at the tail', async () => {
+    vi.spyOn(runtimeLogger, 'warn').mockImplementation(() => {});
+    const wait = (eventType: string, dueAt: Date) => ({
+      eventType,
+      createdAt: ago(120 * MINUTE),
+      eventData:
+        eventType === 'wait_created'
+          ? { resumeAt: dueAt }
+          : { acquireAt: dueAt },
+    });
+    const { queue } = childWorld({
+      // An overdue rate wait hidden behind a later sleep opened after it.
+      wrun_hidden_overdue: {
+        status: 'running',
+        tail: [
+          wait('wait_created', new Date(NOW + 60 * MINUTE)),
+          wait('rate_created', ago(6 * MINUTE)),
+        ],
+      },
+      // Both waits still ahead: idle by design.
+      wrun_both_ahead: {
+        status: 'running',
+        tail: [
+          wait('wait_created', new Date(NOW + 60 * MINUTE)),
+          wait('wait_created', new Date(NOW + 30 * MINUTE)),
+        ],
+      },
+      // The older wait sits behind another event, so it is not part of the
+      // group at the tail and its deadline is not read.
+      wrun_older_behind_step: {
+        status: 'running',
+        tail: [
+          wait('wait_created', new Date(NOW + 60 * MINUTE)),
+          { eventType: 'step_completed', createdAt: ago(121 * MINUTE) },
+          wait('wait_created', ago(100 * MINUTE)),
+        ],
+      },
+    });
+
+    await Run.readFinishedRunIds(
+      ['wrun_hidden_overdue', 'wrun_both_ahead', 'wrun_older_behind_step'],
+      { kickStalled: true }
+    );
+
+    expect(kickedRunIds(queue)).toEqual(['wrun_hidden_overdue']);
   });
 
   it('swallows a failed kick: the read still reports, and the other children are woken', async () => {
