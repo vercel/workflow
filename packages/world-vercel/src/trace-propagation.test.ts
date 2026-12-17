@@ -9,7 +9,7 @@ import {
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
 import { NODE_HTTP_ENV_VAR } from '@workflow/world';
-import { encode } from 'cbor-x';
+import { decode, encode } from 'cbor-x';
 import { MockAgent } from 'undici';
 import {
   afterAll,
@@ -22,6 +22,7 @@ import {
   vi,
 } from 'vitest';
 import { z } from 'zod';
+import { createCancellationJobs } from './cancellation-jobs.js';
 import {
   createHookReceivedPreloadEventV4,
   getWorkflowRunEventsV4,
@@ -159,6 +160,69 @@ describe('makeRequest trace propagation', () => {
       `00-${clientSpan?.spanContext().traceId}-${clientSpan?.spanContext().spanId}-01`
     );
   });
+});
+
+it('propagates client spans on cancellation job submission, status and streaming reads', async () => {
+  const jobId = 'wrun_01K4BZQ5T2J8HXFM6WD3PNAVCE';
+  const snapshot = {
+    jobId,
+    status: 'pending',
+    sequence: 0,
+    total: null,
+    processed: 0,
+    cancelled: 0,
+    alreadyCancelled: 0,
+    notCancellable: 0,
+    notFound: 0,
+    failed: 0,
+    truncated: false,
+  };
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json(snapshot, { status: 202 }))
+    .mockResolvedValueOnce(cborResponse(snapshot))
+    .mockResolvedValueOnce(
+      new Response(`${JSON.stringify(snapshot)}\n`, {
+        headers: { 'content-type': 'application/x-ndjson' },
+      })
+    );
+  vi.stubGlobal('fetch', fetch);
+  const jobs = createCancellationJobs({ token: 'test-token' });
+  const input = {
+    workflowName: 'workflow//./orders//submit',
+    limit: 50_000,
+    idempotencyKey: 'e04a56ef-6bf0-494b-9bb2-5b0ad67e1028',
+  };
+  expect(await jobs.start(input)).toEqual(snapshot);
+  expect(await jobs.get(jobId)).toEqual(snapshot);
+  for await (const row of jobs.stream(jobId, {
+    after: -1,
+    signal: new AbortController().signal,
+  })) {
+    expect(row).toEqual(snapshot);
+  }
+  const [[post], [get], [streamUrl, init]] = fetch.mock.calls;
+  expect(post.method).toBe('POST');
+  expect(post.url).toMatch(/\/v4\/runs\/cancel\/jobs$/);
+  expect(decode(new Uint8Array(await post.arrayBuffer()))).toEqual(input);
+  expect(get.url).toBe(`${post.url}/${jobId}`);
+  expect(streamUrl).toBe(`${get.url}/stream`);
+  const spans = exporter
+    .getFinishedSpans()
+    .filter((span) => span.name.startsWith('http '));
+  expect(spans.map(({ name }) => name)).toEqual([
+    'http POST',
+    'http GET',
+    'http GET',
+  ]);
+  for (const [index, headers] of [
+    post.headers,
+    get.headers,
+    init.headers,
+  ].entries()) {
+    const { traceId, spanId } = spans[index].spanContext();
+    expect(headers.get('traceparent')).toBe(`00-${traceId}-${spanId}-01`);
+  }
 });
 
 describe('v4 event requests (fetchV4) trace propagation', () => {

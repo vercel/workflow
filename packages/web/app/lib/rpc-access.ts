@@ -26,6 +26,7 @@ export interface WebAuthContext {
 export const WRITE_RPC_METHODS: ReadonlySet<string> = new Set([
   'cancelRun',
   'bulkCancelRuns',
+  'startCancellationJob',
   'recreateRun',
   'reenqueueRun',
   'wakeUpRun',

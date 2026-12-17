@@ -38,6 +38,15 @@ export {
   validateAttributeChanges,
   validateAttributeEventDataSize,
 } from './attributes.js';
+export type * from './cancellation-jobs.js';
+export {
+  CANCELLATION_JOB_MAX_LIMIT,
+  CANCELLATION_JOB_MAX_RUN_IDS,
+  CancellationJobIdSchema,
+  CancellationJobRequestSchema,
+  CancellationJobSnapshotSchema,
+  isTerminalCancellationJob,
+} from './cancellation-jobs.js';
 export {
   parseWorldCapabilities,
   WorldCapabilitiesSchema,

@@ -80,6 +80,14 @@ The [Worlds page](https://workflow-sdk.dev/worlds) lists maintainer-curated
 third-party Worlds, including self-hosted and managed options. Submit your World
 by updating the [Worlds Manifest](https://github.com/vercel/workflow/blob/main/worlds-manifest.json).
 
+## Cancel runs in the background
+
+On Vercel, `await startCancellationJob({ workflowName })` from `workflow/api`
+submits a server-side job for pending and running runs with that exact name
+created in the last 30 days. Save `job.jobId` and use `getCancellationJob(jobId)`
+to check `getStatus()` or follow progress with `getReadable()` from another
+process in the same environment. See [deferred cancellation jobs](https://workflow-sdk.dev/docs/foundations/cancellation#deferred-cancellation-jobs).
+
 ## Community
 
 The Workflow SDK community lives on

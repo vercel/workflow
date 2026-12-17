@@ -100,6 +100,14 @@ async function orchestratorForSpecVersion(
 
 export { WorkflowSuspension } from './global.js';
 export {
+  type CancellationJob,
+  type CancellationJobSnapshot,
+  type CancellationJobStreamOptions,
+  getCancellationJobInWorld as getCancellationJob,
+  type StartCancellationJobRequest,
+  startCancellationJobInWorld as startCancellationJob,
+} from './runtime/cancellation-job.js';
+export {
   type HealthCheckOptions,
   type HealthCheckResult,
   healthCheck,

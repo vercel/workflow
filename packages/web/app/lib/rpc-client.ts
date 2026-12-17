@@ -193,6 +193,14 @@ export async function bulkCancelRuns(
   return rpc('bulkCancelRuns', { worldEnv, runIds });
 }
 
+export async function startCancellationJob(params: {
+  target: string;
+  workflowName: string;
+  idempotencyKey: string;
+}): Promise<ServerActionResult<string>> {
+  return rpc('startCancellationJob', params);
+}
+
 export async function recreateRun(
   worldEnv: EnvMap,
   runId: string,

@@ -2,6 +2,12 @@
 
 Core runtime package for [Workflow SDK](https://workflow-sdk.dev).
 
+`startCancellationJob(world, request)` and `getCancellationJob(world, jobId)` in
+`@workflow/core/runtime` return a handle for the World's server-side cancellation
+job. `getStatus()` reads a fresh snapshot. `getReadable({ after, signal })`
+reconnects from the last delivered sequence. Neither method enumerates runs or
+executes cancellation on the caller's deployment.
+
 The first QuickJS run reads the engine and its four extensions through the
 flow route's asset loader, verifies their SHA-256 digests, and compiles them
 once per process. If the route files are missing or stale, the runtime tries

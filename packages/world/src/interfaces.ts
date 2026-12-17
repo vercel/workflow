@@ -3,6 +3,7 @@ import type {
   AttributeChange,
   ExperimentalSetAttributesResult,
 } from './attributes.js';
+import type { CancellationJobs } from './cancellation-jobs.js';
 import type {
   BatchEventRequest,
   CreateEventBatchParams,
@@ -1103,6 +1104,9 @@ export interface World extends Queue, Streamer, Storage {
    * resolution path.
    */
   analytics?: Analytics;
+
+  /** Optional server-side batch cancellation. There is no client-side fallback. */
+  cancellationJobs?: CancellationJobs;
 
   /**
    * The Workflow protocol spec version this World implements, and the version

@@ -1,6 +1,7 @@
 import type { World } from '@workflow/world';
 import { mintedSpecVersion } from '@workflow/world';
 import { createAnalytics } from './analytics.js';
+import { createCancellationJobs } from './cancellation-jobs.js';
 import { createRunId, describeRun, regionForRunId } from './create-run-id.js';
 import { uploadDynamicWorkflowCode } from './dynamic-code.js';
 import { createGetEncryptionKeyForRun } from './encryption.js';
@@ -184,6 +185,7 @@ export function createWorld(config?: APIConfig): World {
     ...createQueue(config),
     locks: { tick: createLockTick(config) },
     ...createStorage(config),
+    cancellationJobs: createCancellationJobs(config),
     analytics,
     // Deprecated: run usage under its old name, while the flag is on.
     ...(usage && {

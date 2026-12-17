@@ -38,6 +38,10 @@
       "types": "./dist/runtime/run.d.ts",
       "default": "./dist/runtime/run.js"
     },
+    "./runtime/cancellation-job": {
+      "types": "./dist/runtime/cancellation-job.d.ts",
+      "default": "./dist/runtime/cancellation-job.js"
+    },
     "./runtime/delete-runs": {
       "types": "./dist/runtime/delete-runs.d.ts",
       "default": "./dist/runtime/delete-runs.js"

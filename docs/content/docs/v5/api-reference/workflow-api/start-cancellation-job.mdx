@@ -1,0 +1,170 @@
+---
+title: startCancellationJob
+description: Start a server-side deferred cancellation job to cancel many workflow runs in the background.
+type: reference
+summary: Use startCancellationJob to cancel up to 100,000 active runs by exact workflow name or up to 10,000 explicit run IDs and follow resumable progress.
+prerequisites:
+  - /docs/foundations/cancellation
+related:
+  - /docs/api-reference/workflow-api/get-cancellation-job
+  - /docs/api-reference/workflow-api/get-run
+  - /docs/configuration/cli-and-web-ui
+---
+
+Starts a server-side cancellation job and returns a `CancellationJob` handle with its `jobId`. The job runs on the backend outside your deployment and continues after your request exits.
+
+<Callout type="warn">
+`startCancellationJob` is a runtime function that must be called from outside a workflow function.
+</Callout>
+
+```typescript lineNumbers
+import { startCancellationJob } from "workflow/api";
+
+const job = await startCancellationJob({
+  workflowName: "workflow//./orders//submit",
+  limit: 50_000,
+  cancelReason: "Retiring an import",
+}); // [!code highlight]
+
+console.log(job.jobId);
+
+for await (const snapshot of job.getReadable()) {
+  console.log(snapshot.status, snapshot.processed, snapshot.total);
+}
+```
+
+## How it works
+
+On Vercel, a deferred cancellation job is orchestrated by a durable workflow running on Vercel's backend infrastructure rather than inside your project's functions:
+
+1. **Admission**: `startCancellationJob()` submits a strict selector (`workflowName` or `runIds`) and an `idempotencyKey` UUID to the backend, which returns `202 Accepted` with a `jobId` (the backend workflow run ID) and initial snapshot.
+2. **Paged execution**: The server-side workflow freezes matching runs in bounded pages, verifies each target against authoritative run storage, and cancels them using the same guarded `run_cancelled` transition as synchronous cancellation — without invoking your deployment or consuming your project's execution rate limits.
+3. **Checkpoints and durable stream**: After each page, the job records a cumulative snapshot (`sequence`, outcome counts, and status) and publishes it to a durable stream. `job.getReadable()` replays and follows those snapshots, reconnecting automatically from the last seen sequence after network interruptions. Closing or aborting a reader stops only the client subscription, not the job.
+
+<Callout type="warn">
+Durable bulk cancellation is implemented using Workflows internally. If deferred cancellation jobs are unavailable or not making progress — for example, during a Vercel Workflows outage — fall back to cancelling runs synchronously in smaller batches directly with the existing cancel API: [`run.cancel()`](/docs/api-reference/workflow-api/get-run#cancel-a-run), [`world.runs.cancelMany()`](/docs/api-reference/workflow-runtime/world/storage#cancelling-runs), or [`workflow cancel`](/docs/configuration/cli-and-web-ui#bulk-cancel) without `--deferred`.
+</Callout>
+
+## API signature
+
+### Parameters
+
+<TSDoc
+definition={`
+import { startCancellationJob } from "workflow/api";
+export default startCancellationJob;`}
+showSections={["parameters"]}
+/>
+
+#### StartCancellationJobRequest
+
+<TSDoc
+definition={`
+import type { StartCancellationJobRequest } from "workflow/api";
+export default StartCancellationJobRequest;`}
+/>
+
+Pass exactly one selector mode — extra or unsupported filters are rejected rather than ignored:
+
+- **By workflow name** (`workflowName` + optional `limit`): Targets `pending` and `running` runs matching the exact `workflowName` (1–255 characters, such as `workflow//./orders//submit` from `workflow inspect runs --json`) created in the trailing 30 days up to submission in the current environment. `limit` accepts `1`–`100,000` and defaults to `100,000`.
+- **By explicit run IDs** (`runIds`): Targets `1`–`10,000` unique `wrun_` run IDs. Omit `workflowName` and `limit`.
+
+Optional fields shared by both modes:
+
+- `idempotencyKey`: A UUID for safely retrying the same submission across calls. When omitted, the SDK generates one UUID per call. Reusing an `idempotencyKey` with a different selector or parameters fails with a conflict error.
+- `cancelReason`: Optional free-text reason (up to 512 characters) recorded on each `run_cancelled` event.
+
+### Returns
+
+Returns a `Promise<CancellationJob>`:
+
+<TSDoc
+definition={`
+import type { CancellationJob } from "workflow/api";
+export default CancellationJob;`}
+/>
+
+#### CancellationJobSnapshot
+
+Every status response and stream item is a cumulative snapshot (not a delta):
+
+<TSDoc
+definition={`
+import type { CancellationJobSnapshot } from "workflow/api";
+export default CancellationJobSnapshot;`}
+/>
+
+| Field | Meaning |
+| --- | --- |
+| `jobId` | Backend job identifier (`wrun_` ULID). Save it to reattach with [`getCancellationJob()`](/docs/api-reference/workflow-api/get-cancellation-job). |
+| `status` | `'pending'`, `'running'`, `'completed'`, or `'failed'`. `'completed'` means the job finished scanning; check `failed` and `truncated` before assuming every target was cancelled. |
+| `sequence` | Monotonically increasing checkpoint number starting at `0`. Pass it as `after` to resume streaming. |
+| `total` | Known upfront for `runIds`, or `null` during a `workflowName` scan until the job finishes enumerating candidates. |
+| `processed` | Total candidate runs handled across checkpointed pages (`cancelled + alreadyCancelled + notCancellable + notFound + failed`). |
+| `cancelled` | Runs transitioned to `cancelled` by this job. |
+| `alreadyCancelled` | Runs that were already in `cancelled` state. |
+| `notCancellable` | Runs already in another terminal state (`completed` or `failed`). |
+| `notFound` | Runs missing, expired, or no longer matching the authorized name/window when verified. |
+| `failed` | Runs whose cancellation failed after retries. |
+| `truncated` | `true` when additional matching runs remained after reaching `limit`. |
+| `error` | Safe failure summary when `status` is `'failed'`. |
+
+#### CancellationJobStreamOptions
+
+<TSDoc
+definition={`
+import type { CancellationJobStreamOptions } from "workflow/api";
+export default CancellationJobStreamOptions;`}
+/>
+
+## Examples
+
+### Cancel by explicit run IDs with an idempotency key
+
+{/* @skip-typecheck: abbreviated usage; the run IDs are the reader's own */}
+```typescript lineNumbers
+import { startCancellationJob } from "workflow/api";
+
+const idempotencyKey = crypto.randomUUID();
+const job = await startCancellationJob({
+  idempotencyKey,
+  runIds: [runIdA, runIdB],
+  cancelReason: "Duplicate batch",
+});
+
+console.log(job.jobId, job.initialStatus?.total);
+```
+
+### Stop watching without stopping the job
+
+```typescript lineNumbers
+import { startCancellationJob } from "workflow/api";
+
+const job = await startCancellationJob({
+  workflowName: "workflow//./orders//submit",
+});
+
+const controller = new AbortController();
+setTimeout(() => controller.abort(), 10_000);
+
+try {
+  for await (const update of job.getReadable({ signal: controller.signal })) {
+    console.log(update.processed, update.cancelled);
+  }
+} catch {
+  // Reading stopped; the job keeps running on the server.
+  // Reattach later with getCancellationJob(job.jobId).
+}
+```
+
+## Errors
+
+- Throws a `FatalError` when the configured World does not support deferred cancellation jobs. The SDK does not silently fall back to a client-side cancellation loop.
+- Throws a validation error when `workflowName` is blank, `runIds` is empty/duplicated/over 10,000, `limit` is outside `1`–`100,000`, `idempotencyKey` is not a UUID, or unsupported fields are included.
+- Throws a conflict error if an `idempotencyKey` is reused for a different cancellation request.
+
+## Related functions
+
+- [`getCancellationJob()`](/docs/api-reference/workflow-api/get-cancellation-job): Reattach to an existing cancellation job by `jobId`.
+- [`getRun()`](/docs/api-reference/workflow-api/get-run#cancel-a-run): Synchronously cancel a single workflow run with `run.cancel()`.
+- [Cancellation](/docs/foundations/cancellation#deferred-cancellation-jobs): Conceptual overview and CLI/Web UI usage.

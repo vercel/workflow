@@ -366,6 +366,43 @@ When a run is canceled:
 Run cancellation does **not** automatically abort any outstanding `AbortSignal`s. Steps that are currently executing will run to completion. If you need in-flight cancellation of specific operations, use `AbortSignal`.
 </Callout>
 
+### Deferred cancellation jobs
+
+On Vercel, use [`startCancellationJob()`](/docs/api-reference/workflow-api/start-cancellation-job) from server code to cancel large numbers of runs without keeping your process open. Save the returned `jobId` to check status or resume streaming later with [`getCancellationJob()`](/docs/api-reference/workflow-api/get-cancellation-job) in the same project and environment.
+
+At a high level, the backend orchestrates the batch as a server-side workflow on Vercel's infrastructure — outside your deployment, functions, and customer execution rate limits. It freezes matching runs in bounded pages, verifies each run against authoritative storage, cancels them through the same `run_cancelled` transition, checkpoints cumulative counts after each page, and publishes updates over a resumable durable stream.
+
+<Callout type="warn">
+Durable bulk cancellation is implemented using Workflows internally. If deferred cancellation jobs aren't working — for example, during a Vercel Workflows outage — fall back to cancelling runs synchronously in smaller batches directly with the existing cancel API: [`run.cancel()`](/docs/api-reference/workflow-api/get-run#cancel-a-run), [`world.runs.cancelMany()`](/docs/api-reference/workflow-runtime/world/storage#cancelling-runs), or [`workflow cancel`](/docs/configuration/cli-and-web-ui#bulk-cancel) without `--deferred`.
+</Callout>
+
+```typescript lineNumbers
+import { startCancellationJob, getCancellationJob } from "workflow/api";
+
+const job = await startCancellationJob({
+  workflowName: "workflow//./orders//submit",
+  limit: 50_000,
+  cancelReason: "Retiring an import",
+});
+console.log(job.jobId);
+
+// In another request, use the saved ID.
+const handle = getCancellationJob(job.jobId);
+const current = await handle.getStatus();
+console.log(current.status, current.processed, current.total);
+for await (const update of handle.getReadable({ after: current.sequence })) {
+  console.log(update.status, update.processed, update.total);
+}
+```
+
+- Use the exact `workflowName` from `workflow inspect runs --json`. The job selects pending and running runs created in the 30 days up to submission. `limit` defaults to 100,000 and accepts 1–100,000.
+- To select specific runs instead, pass `runIds` with 1–10,000 unique run IDs. Omit `workflowName` and `limit`. Neither mode accepts other filters.
+- `cancelReason` accepts up to 512 characters. To retry a submission across calls, pass the same `idempotencyKey` UUID and request each time. Otherwise, the SDK generates a UUID per call.
+
+`getReadable()` replays cumulative snapshots and follows live progress until `completed` or `failed`. Pass `after` to skip sequences you've already processed. The reader reconnects after interruptions. Pass an `AbortSignal` as `signal` to stop reading without stopping the job.
+
+`total` is `null` until the job counts the selected runs. Check `truncated` for additional matches beyond the limit and `failed` for individual failures, even when the job completed. See the [`startCancellationJob()`](/docs/api-reference/workflow-api/start-cancellation-job) and [`getCancellationJob()`](/docs/api-reference/workflow-api/get-cancellation-job) API references, or [start or watch a job from the CLI](/docs/configuration/cli-and-web-ui#start-or-watch-a-deferred-cancellation-job). Worlds without job support reject deferred cancellation.
+
 ## AbortSignal vs. run cancellation
 
 | | AbortSignal | Run Cancellation |

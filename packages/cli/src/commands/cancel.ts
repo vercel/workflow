@@ -1,7 +1,9 @@
-import readline from 'node:readline';
 import { Args, Flags } from '@oclif/core';
 import { cancelRun } from '@workflow/core/runtime';
-import { WorkflowRunStatusSchema } from '@workflow/world';
+import {
+  CANCELLATION_JOB_MAX_LIMIT,
+  WorkflowRunStatusSchema,
+} from '@workflow/world';
 import chalk from 'chalk';
 import { BaseCommand } from '../base.js';
 import {
@@ -12,7 +14,12 @@ import {
   performBulkCancel,
   validateBulkCancelLimit,
 } from '../lib/bulk-cancel.js';
+import {
+  cancellationJobAction,
+  performCancellationJob,
+} from '../lib/cancellation-job.js';
 import { logger } from '../lib/config/log.js';
+import { createPromptConfirm } from '../lib/delete.js';
 import { parseAttributeFilters } from '../lib/inspect/attribute-filter.js';
 import { reportCommandError } from '../lib/inspect/errors.js';
 import { targetFlags } from '../lib/inspect/flags.js';
@@ -30,6 +37,8 @@ export default class Cancel extends BaseCommand {
     '$ workflow cancel --status=running --workflowName=myWorkflow',
     '$ workflow cancel --attribute campaignRunId=cmp_123',
     '$ workflow cancel --status=running -y',
+    '$ workflow cancel --deferred -n workflow//./workflows/order//processOrder --backend vercel --watch',
+    '$ workflow cancel --job <job-id> --backend vercel --watch',
   ];
 
   /**
@@ -81,10 +90,30 @@ export default class Cancel extends BaseCommand {
       helpLabel: '--attribute',
       helpValue: 'KEY=VALUE',
     }),
+    deferred: Flags.boolean({
+      description:
+        'Start a server-side cancellation job for an exact -n name (pending and running runs created in the last 30 days)',
+      helpGroup: 'Cancellation Jobs',
+    }),
+    job: Flags.string({
+      description:
+        'Check an existing cancellation job without submitting another one',
+      helpGroup: 'Cancellation Jobs',
+      helpValue: 'JOB_ID',
+    }),
+    watch: Flags.boolean({
+      description:
+        'Follow --deferred or --job progress until completion (one snapshot per line with --json)',
+      helpGroup: 'Cancellation Jobs',
+    }),
+    'idempotency-key': Flags.string({
+      description: 'Reuse a UUID to retry the same --deferred submission',
+      helpGroup: 'Cancellation Jobs',
+      helpValue: 'UUID',
+    }),
     limit: Flags.integer({
-      description: `Max runs to cancel in bulk mode (${BULK_CANCEL_MIN_LIMIT}-${BULK_CANCEL_MAX_LIMIT})`,
+      description: `Max runs to cancel (${BULK_CANCEL_MIN_LIMIT}-${BULK_CANCEL_MAX_LIMIT}, default 50; with --deferred: 1-${CANCELLATION_JOB_MAX_LIMIT}, default ${CANCELLATION_JOB_MAX_LIMIT})`,
       required: false,
-      default: 50,
       helpGroup: 'Bulk Cancel',
       helpLabel: '--limit',
       helpValue: 'NUMBER',
@@ -102,6 +131,28 @@ export default class Cancel extends BaseCommand {
   public async run(): Promise<void> {
     const { flags, args } = await this.parse(Cancel);
     this.backend = flags.backend;
+    const connect = async () => {
+      const world = await setupCliWorld(flags, this.config.version);
+      if (!world) {
+        throw new Error(
+          'Failed to connect to backend. Check your configuration.'
+        );
+      }
+      return world;
+    };
+    const action = cancellationJobAction(args.runId, flags);
+    if (action) {
+      process.exitCode = await performCancellationJob({
+        action,
+        world: await connect(),
+        backend: flags.backend,
+        confirm: flags.confirm,
+        watch: flags.watch,
+        json: flags.json,
+        promptConfirm: promptOnTerminal(process.stderr),
+      });
+      return;
+    }
 
     // Validate flags before any backend setup, so invalid arguments fail fast
     // instead of costing an auth and project lookup first. Scope is checked
@@ -148,12 +199,7 @@ export default class Cancel extends BaseCommand {
       }
     }
 
-    const world = await setupCliWorld(flags, this.config.version);
-    if (!world) {
-      throw new Error(
-        'Failed to connect to backend. Check your configuration.'
-      );
-    }
+    const world = await connect();
 
     // Single-run cancel (existing behavior)
     if (args.runId) {
@@ -176,7 +222,7 @@ export default class Cancel extends BaseCommand {
       limit,
       confirm: flags.confirm,
       logger,
-      promptConfirm,
+      promptConfirm: promptOnTerminal(process.stdout),
     });
 
     if (exitCode !== 0) {
@@ -185,21 +231,8 @@ export default class Cancel extends BaseCommand {
   }
 }
 
-async function promptConfirm(message: string): Promise<boolean> {
-  // Non-TTY: abort since user cannot confirm interactively (use -y/--confirm to skip prompt)
-  if (!process.stdin.isTTY) {
-    return false;
-  }
-
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-  });
-
-  return new Promise<boolean>((resolve) => {
-    rl.question(`${message} [y/N] `, (answer) => {
-      rl.close();
-      resolve(answer.trim().toLowerCase() === 'y');
-    });
-  });
+function promptOnTerminal(output: NodeJS.WritableStream) {
+  return process.stdin.isTTY
+    ? createPromptConfirm(process.stdin, output)
+    : undefined;
 }

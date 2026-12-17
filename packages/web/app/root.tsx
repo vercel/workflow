@@ -32,11 +32,17 @@ import './globals.css';
 // load context by the embedded handler; "" when served standalone at the root.
 export async function loader({ context }: Route.LoaderArgs) {
   const serverConfig = await getPublicServerConfig();
-  return { serverConfig, basename: context?.basename ?? '' };
+  return {
+    serverConfig: {
+      ...serverConfig,
+      readOnly: context?.auth?.access === 'read',
+    },
+    basename: context?.basename ?? '',
+  };
 }
 
-// The loader's data is process-wide: it depends on the server's environment
-// and the embed mount path, never on the URL. Without this, every search param
+// The loader's data depends on server configuration, request access and
+// the embed mount path, never on the URL. Without this, every search param
 // change (switching tabs, opening a side panel) and every client-side page
 // change waits on a server round trip to re-run it before the next view
 // renders. Keep the default after mutations and explicit revalidation, where

@@ -1,0 +1,102 @@
+---
+title: getCancellationJob
+description: Reattach to an existing server-side cancellation job to inspect its status or stream live progress.
+type: reference
+summary: Use getCancellationJob with a saved jobId to check status or resume streaming progress from a deferred cancellation job.
+prerequisites:
+  - /docs/foundations/cancellation
+related:
+  - /docs/api-reference/workflow-api/start-cancellation-job
+  - /docs/api-reference/workflow-api/get-run
+  - /docs/configuration/cli-and-web-ui
+---
+
+Returns a `CancellationJob` handle for an existing deferred cancellation job without submitting a new cancellation request. Use this to check status or resume streaming progress from another request, process, or CLI invocation in the same project and environment.
+
+<Callout type="warn">
+`getCancellationJob` is a runtime function that must be called from outside a workflow function.
+</Callout>
+
+```typescript lineNumbers
+import { getCancellationJob } from "workflow/api";
+
+const job = getCancellationJob("wrun_01ARZ3NDEKTSV4RRFFQ69G5FAV"); // [!code highlight]
+const current = await job.getStatus();
+
+console.log(current.status, current.processed, current.total);
+
+if (current.status === "pending" || current.status === "running") {
+  for await (const update of job.getReadable({ after: current.sequence })) {
+    console.log(update.status, update.processed, update.cancelled);
+  }
+}
+```
+
+## API signature
+
+### Parameters
+
+<TSDoc
+definition={`
+import { getCancellationJob } from "workflow/api";
+export default getCancellationJob;`}
+showSections={["parameters"]}
+/>
+
+`jobId` must be a valid cancellation job ID (`wrun_` followed by a 26-character ULID) created in the same project and environment.
+
+### Returns
+
+Returns a [`CancellationJob`](/docs/api-reference/workflow-api/start-cancellation-job#returns) handle:
+
+<TSDoc
+definition={`
+import type { CancellationJob } from "workflow/api";
+export default CancellationJob;`}
+/>
+
+When reattaching with `getCancellationJob()`, `initialStatus` is `undefined`. Call `job.getStatus()` for the latest [`CancellationJobSnapshot`](/docs/api-reference/workflow-api/start-cancellation-job#cancellationjobsnapshot) or `job.getReadable()` to replay and follow progress over the durable stream.
+
+## Resuming a progress stream
+
+Pass the last `sequence` you already processed as `after` (exclusive) to skip earlier checkpoints and receive only newer cumulative snapshots:
+
+```typescript lineNumbers
+import { getCancellationJob } from "workflow/api";
+
+export async function GET(request: Request) {
+  const url = new URL(request.url);
+  const jobId = url.searchParams.get("jobId") ?? "";
+  const after = Number(url.searchParams.get("after") ?? "-1");
+
+  const job = getCancellationJob(jobId);
+  const stream = job.getReadable({ after, signal: request.signal });
+
+  const encoder = new TextEncoder();
+  const body = stream.pipeThrough(
+    new TransformStream({
+      transform(snapshot, controller) {
+        controller.enqueue(encoder.encode(`${JSON.stringify(snapshot)}\n`));
+      },
+    })
+  );
+
+  return new Response(body, {
+    headers: { "content-type": "application/x-ndjson; charset=utf-8" },
+  });
+}
+```
+
+- Omitting `after` (or passing `-1`) replays from sequence `0`.
+- `getReadable()` automatically reconnects after transient transport failures or bounded server stream cutoffs and suppresses duplicate sequence numbers.
+- Passing `signal` stops the client reader when the caller disconnects while leaving the backend job running.
+
+## Errors
+
+- Throws a validation error immediately if `jobId` is not a valid `wrun_` ULID.
+- Rejects on `getStatus()` or `getReadable()` with a `FatalError` if the configured World does not support deferred cancellation jobs, or with a not-found error if the job does not exist in the current project and environment (or its 7-day retention window expired).
+
+## Related functions
+
+- [`startCancellationJob()`](/docs/api-reference/workflow-api/start-cancellation-job): Start a deferred cancellation job and read how server-side execution and outage fallbacks work.
+- [`getRun()`](/docs/api-reference/workflow-api/get-run#cancel-a-run): Synchronously cancel a single workflow run with `run.cancel()`.
