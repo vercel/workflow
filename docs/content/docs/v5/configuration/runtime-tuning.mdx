@@ -73,6 +73,7 @@ Read by the deployment calling `start()` from a workflow. A child already marked
 | --- | --- | --- |
 | [`WORKFLOW_REPLAY_TIMEOUT_MS`](#workflow_replay_timeout_ms) | `240000` ms | Replay and orchestration time budget per handler invocation |
 | [`WORKFLOW_REPLAY_TIMEOUT_MAX_RETRIES`](#workflow_replay_timeout_max_retries) | `3` | Replay timeouts before the run fails with `REPLAY_TIMEOUT` |
+| [`WORKFLOW_DELIVERY_WATCHDOG_MS`](#workflow_delivery_watchdog_ms) | replay timeout + `30000` ms | Time one queue delivery may go without making progress, outside step bodies, before it is abandoned and redelivered |
 | [`WORKFLOW_MAX_QUEUE_DELIVERIES`](#workflow_max_queue_deliveries) | `48` | Orchestrator delivery attempts before a run fails |
 | [`WORKFLOW_QUEUE_AUTH`](#workflow_queue_auth) | `on` | Local and loopback Worlds only: flow route accepts only the app's own deliveries |
 | [`WORKFLOW_MAX_EVENTS`](#workflow_max_events) | `25000`\* | Local World event limit and default `events.list()` page size |
@@ -100,6 +101,24 @@ Does not include time spent inside inline `"use step"` bodies. Steps are bounded
 - Default: `3`
 
 Queue deliveries that may hit the replay timeout before the run is failed with `REPLAY_TIMEOUT`.
+
+### `WORKFLOW_DELIVERY_WATCHDOG_MS`
+
+- Default: [`WORKFLOW_REPLAY_TIMEOUT_MS`](#workflow_replay_timeout_ms) plus `30000` (`270000`)
+
+Time, in milliseconds, one queue delivery may go without making progress before the runtime abandons it and the queue delivers the message again. `0` disables the watchdog. Values above `2147483647` are read as `2147483647`.
+
+A delivery that awaits something that never settles (a request to the workflow backend that is never answered, for example) would otherwise hold its queue message until the platform ends the function, and the run would resume many minutes late. The watchdog ends such a delivery on a timer: it rejects with `DeliveryStalledError`, logs which operation was still pending, and the queue delivers the message again. On Vercel the message is released for redelivery within seconds. Other Worlds redeliver it as they do any failed delivery, on their usual backoff. The run is not failed.
+
+The limit is on inactivity, not on the delivery's length. Every operation of the runtime that completes successfully (an event write, a queue send, a replay) starts the count again, so a delivery that runs many steps inline is not abandoned for the time its writes add up to. An operation that fails does not: a delivery that only retries against a backend that is down is abandoned once the limit passes.
+
+Like the replay timeout, the count does not include time spent inside `"use step"` bodies, so a step may run for as long as the platform lets the function live. It also excludes the time a delivery deliberately waits in process (for a sleep that is about to elapse, a rate limit slot, a throttled write's `Retry-After`, or another delivery of the same run that is executing in the same process). The writes that record a step's start and its result do count.
+
+The default follows the replay timeout so that a slow replay is ended by the replay timeout first. Setting this below [`WORKFLOW_REPLAY_TIMEOUT_MS`](#workflow_replay_timeout_ms) gives that up: a slow replay is then redelivered instead of counted as a replay timeout.
+
+An abandoned delivery is a failed delivery attempt. It counts toward [`WORKFLOW_MAX_QUEUE_DELIVERIES`](#workflow_max_queue_deliveries). It is never itself a replay timeout, but [`WORKFLOW_REPLAY_TIMEOUT_MAX_RETRIES`](#workflow_replay_timeout_max_retries) is compared against the same attempt count, so a message that already stalled several times has fewer replay timeout retries left.
+
+A step whose result could not be recorded before its delivery was abandoned runs again on the redelivery, as it does after any failed delivery, so steps must be idempotent.
 
 ### `WORKFLOW_MAX_QUEUE_DELIVERIES`
 

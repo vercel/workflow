@@ -1515,6 +1515,63 @@ export class InBandSupersededError extends WorkflowWorldError {
 }
 
 /**
+ * Thrown to reject a queue delivery that stopped making progress: no
+ * operation of it completed for the delivery watchdog's limit of "SDK time"
+ * (wall time, less the time spent in user step bodies and other waits that
+ * are long on purpose), so some await in the runtime or the World never
+ * settled, or every attempt of something it retried failed.
+ *
+ * The delivery is retried by the queue: the error is retryable, and the run
+ * is not failed. world-vercel redelivers within seconds; other Worlds on
+ * their ordinary backoff. It counts as a delivery attempt, so a stall that
+ * repeats ends at the max-deliveries cap, and it is not a replay timeout.
+ *
+ * `pendingOperation` names the operation that started last and had not
+ * settled when the watchdog fired, which is the await that hung.
+ */
+export class DeliveryStalledError extends WorkflowError {
+  /** Always retried: nothing about the run is known to be wrong. */
+  readonly retryable = true;
+  readonly runId?: string;
+  /** What the delivery was for: `workflow`, `step`, or another message kind. */
+  readonly deliveryKind: string;
+  /** SDK time since the delivery last made progress, in ms. */
+  readonly elapsedMs: number;
+  /** The inactivity limit it exceeded, in ms. */
+  readonly limitMs: number;
+  /** The operation that started last and had not settled. */
+  readonly pendingOperation?: string;
+
+  constructor(options: {
+    runId?: string;
+    deliveryKind: string;
+    elapsedMs: number;
+    limitMs: number;
+    pendingOperation?: string;
+  }) {
+    super(
+      `Queue delivery (${options.deliveryKind})${
+        options.runId ? ` of run "${options.runId}"` : ''
+      } made no progress for ${Math.round(options.elapsedMs)}ms of SDK time (limit ${options.limitMs}ms)${
+        options.pendingOperation
+          ? `; last operation still pending: ${options.pendingOperation}`
+          : ''
+      }. The delivery was abandoned and the queue will redeliver the message.`
+    );
+    this.name = 'DeliveryStalledError';
+    this.runId = options.runId;
+    this.deliveryKind = options.deliveryKind;
+    this.elapsedMs = options.elapsedMs;
+    this.limitMs = options.limitMs;
+    this.pendingOperation = options.pendingOperation;
+  }
+
+  static is(value: unknown): value is DeliveryStalledError {
+    return isError(value) && value.name === 'DeliveryStalledError';
+  }
+}
+
+/**
  * Thrown when awaiting `run.returnValue` on a workflow run that was cancelled.
  *
  * This error indicates that the workflow was explicitly cancelled (via

@@ -86,6 +86,7 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import type { EventTypeSchema } from '@workflow/world';
+import { abandonedDeliveryCheck, pauseDeliveryWatch } from '@workflow/world';
 import type { z } from 'zod';
 import { getDeadline } from './get-deadline.js';
 
@@ -638,7 +639,15 @@ export function createThrottleWaiter(
       `[workflow] Throttled (429) ${target}; retrying in-process in ${waitMs / 1000}s`
     );
     await beforeWait?.();
-    await sleep(waitMs, signal);
+    // Long on purpose (up to the invocation's remaining time for a step's
+    // outcome write): not time the delivery watchdog counts. Abandoning the
+    // delivery here would run a finished step body again on redelivery.
+    const resumeDeliveryWatch = pauseDeliveryWatch('throttle-wait');
+    try {
+      await sleep(waitMs, signal);
+    } finally {
+      resumeDeliveryWatch();
+    }
   };
 }
 
@@ -770,6 +779,13 @@ function createNoWriteWaiter(
  * event type (a 429 is a definitive no-write; see the module comment) within
  * the event type's ThrottleBudget. Other definitive responses run/throw on the
  * first attempt, preserving existing behavior.
+ *
+ * No attempt starts once the queue delivery that began this write was
+ * abandoned by the delivery watchdog: the write then fails with the
+ * delivery's `DeliveryStalledError` instead of waiting or re-sending. An
+ * attempt already on the wire finishes. The runtime refuses an abandoned
+ * delivery's writes before they get here; this covers the attempts that start
+ * later, after one that was in flight at the abandonment failed.
  */
 export async function withEventPostRetry<T>(
   fn: () => Promise<T>,
@@ -782,11 +798,18 @@ export async function withEventPostRetry<T>(
   // full transient-blip allowance (and vice versa).
   const waitOutNoWrite = createNoWriteWaiter(eventType, options);
   let retried = false;
+  // The delivery this write belongs to, captured now: every later attempt
+  // is checked against it.
+  const assertDeliveryLive = abandonedDeliveryCheck();
   for (let attempt = 0; ; ) {
+    // Before every attempt, so also after every wait below.
+    assertDeliveryLive();
     try {
       return await fn();
     } catch (err) {
       if (err instanceof AfterCommitError) throw err;
+      // Abandoned while the attempt was in flight: no wait, no re-send.
+      assertDeliveryLive();
       if (
         options?.resolvedHookResume === true &&
         retried &&

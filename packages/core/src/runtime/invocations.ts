@@ -16,6 +16,12 @@ import {
 import { z } from 'zod';
 import * as Attribute from '../telemetry/semantic-conventions.js';
 import { trace } from '../telemetry.js';
+import {
+  JOINED_EXECUTION,
+  liveDelivery,
+  pauseDeliveryWatchdog,
+  untilDeliveryAbandoned,
+} from './delivery-watchdog.js';
 import { specVersionForRunWrite } from './run-spec-version.js';
 
 /** Runner protocol, not a hook-specific World operation. */
@@ -87,7 +93,7 @@ export async function handleInvocation(
       throw error;
     }
   }
-  await world.events.create(
+  await liveDelivery(world).events.create(
     runId,
     {
       eventType: 'hook_received',
@@ -202,27 +208,50 @@ export function withRunInputs(world: World) {
           if (!input.requestId)
             throw new WorkflowRuntimeError('Invocation requestId is required');
           const requestId = input.requestId;
-          const decision = current.admission.then(() =>
-            trace('workflow.invoke.receive', async (span) => {
-              span?.setAttributes({
-                ...Attribute.WorkflowRunId(input.runId),
-                'workflow.invocation.id': requestId,
+          // What this delivery shares with the others of its run (its place
+          // in the admission chain here, the run's execution below) settles
+          // as a failure if the delivery watchdog abandons it. Otherwise a
+          // hung write would hold the chain, and a hung execution would be
+          // joined by its own redelivery, for as long as the process lives.
+          // Its wait for the admissions ahead of it is theirs to make
+          // progress in: each has its own watchdog.
+          const resumeWatchdog = pauseDeliveryWatchdog(JOINED_EXECUTION);
+          const decision = untilDeliveryAbandoned(
+            current.admission.then(() => {
+              resumeWatchdog();
+              return trace('workflow.invoke.receive', async (span) => {
+                span?.setAttributes({
+                  ...Attribute.WorkflowRunId(input.runId),
+                  'workflow.invocation.id': requestId,
+                });
+                const result = await handleInvocation(
+                  world,
+                  input.runId,
+                  requestId,
+                  input.input
+                );
+                if (result.status === 'accepted') current.activity.notify();
+                return result;
               });
-              const result = await handleInvocation(
-                world,
-                input.runId,
-                requestId,
-                input.input
-              );
-              if (result.status === 'accepted') current.activity.notify();
-              return result;
             })
           );
           current.admission = decision.catch(() => {});
           return await decision;
         }
-        if (current.execution) return await current.execution;
-        const execution = handler(message, metadata, current.activity);
+        if (current.execution) {
+          // The executing delivery's watchdog covers this wait, pauses
+          // included. If that delivery is abandoned this one fails with its
+          // error and is redelivered too.
+          const resumeWatchdog = pauseDeliveryWatchdog(JOINED_EXECUTION);
+          try {
+            return await current.execution;
+          } finally {
+            resumeWatchdog();
+          }
+        }
+        const execution = untilDeliveryAbandoned(
+          handler(message, metadata, current.activity)
+        );
         current.execution = execution;
         try {
           return await execution;

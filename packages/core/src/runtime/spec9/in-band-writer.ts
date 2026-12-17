@@ -1,4 +1,5 @@
 import {
+  DeliveryStalledError,
   EntityConflictError,
   InBandSupersededError,
   RUN_ERROR_CODES,
@@ -19,7 +20,11 @@ import type {
   LockTickRef,
   World,
 } from '@workflow/world';
-import { eventIdToSlot, IN_BAND_SEQ_AT_RUN_CREATION } from '@workflow/world';
+import {
+  deliveryAbandonedSignal,
+  eventIdToSlot,
+  IN_BAND_SEQ_AT_RUN_CREATION,
+} from '@workflow/world';
 import { isRetryableWorldError } from '../../classify-error.js';
 import { runtimeLogger } from '../../logger.js';
 import {
@@ -28,6 +33,7 @@ import {
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
 } from '../constants.js';
+import { liveDelivery } from '../delivery-watchdog.js';
 import { assertWorldSupportsInBandFence } from '../world-compatibility.js';
 import { creationBatchBytes } from './step-wait-creation.js';
 
@@ -447,6 +453,8 @@ export class InBandWriter {
   ): Promise<R> {
     let error = firstError;
     let delayMs: number | undefined = firstDelayMs;
+    // The delivery this write belongs to, captured before the backoff.
+    const abandoned = deliveryAbandonedSignal();
     for (let attempt = 1; delayMs !== undefined; attempt++) {
       this.worldErrorStats.resends++;
       runtimeLogger.warn('In-band write failed; sending it again', {
@@ -458,9 +466,14 @@ export class InBandWriter {
         status: (error as { status?: unknown }).status,
       });
       await new Promise((resolve) => setTimeout(resolve, delayMs));
-      // Stopped meanwhile (`halt`), or the timer fired late (a busy event
-      // loop) past the window or the deadline: nothing more goes out.
-      if (this.stopped || !this.mayResendAt(Date.now(), firstFailureAtMs)) {
+      // Stopped meanwhile (`halt`), its delivery abandoned during the
+      // backoff, or the timer fired late (a busy event loop) past the window
+      // or the deadline: nothing more goes out.
+      if (
+        this.stopped ||
+        abandoned?.aborted ||
+        !this.mayResendAt(Date.now(), firstFailureAtMs)
+      ) {
         break;
       }
       try {
@@ -501,6 +514,12 @@ export class InBandWriter {
   ): number | undefined {
     const policy = this.options.resend;
     if (!policy || this.stopped) return undefined;
+    // Refused in this process because its delivery was abandoned (see
+    // `liveDelivery`): nothing was sent, and nothing will be let through.
+    if (DeliveryStalledError.is(error)) return undefined;
+    // Failed for its own reasons, but its delivery was abandoned meanwhile:
+    // an abandoned delivery starts no new request.
+    if (deliveryAbandonedSignal()?.aborted) return undefined;
     // Only a write whose outcome is unknown: a definite refusal (a 429
     // included, which world-vercel has already waited out) committed
     // nothing, and its caller handles it.
@@ -930,7 +949,7 @@ export class InBandWriter {
         this.beginSend([data]);
         const request = { ...params, ...position, ...fence };
         const call = (): Promise<EventResult<T['eventType']>> =>
-          this.world.events.create(this.runId, data, request);
+          liveDelivery(this.world).events.create(this.runId, data, request);
         let written: EventResult<T['eventType']>;
         try {
           written = await call();
@@ -1155,7 +1174,7 @@ export class InBandWriter {
           ...this.fenceParams(),
         };
         const call = () =>
-          this.world.events.createBatch!.call(
+          liveDelivery(this.world).events.createBatch!.call(
             this.world.events,
             this.runId,
             events,
@@ -1402,7 +1421,12 @@ export class InBandWriter {
         this.beginSend(events.map(({ event }) => event));
         const request = { ...params, ...position, ...this.fenceParams() };
         const call = () =>
-          createBatch.call(this.world.events, this.runId, events, request);
+          createBatch.call(
+            liveDelivery(this.world).events,
+            this.runId,
+            events,
+            request
+          );
         let result: EventBatchResult;
         try {
           result = await call();

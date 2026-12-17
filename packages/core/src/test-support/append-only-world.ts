@@ -465,6 +465,19 @@ export class AppendOnlyWorld {
        */
       beforeList?: (params: ListEventsParams) => void | Promise<void>;
       /**
+       * Called before every `runs.get`. A test awaits in it to hold the read
+       * back.
+       */
+      beforeRunGet?: () => void | Promise<void>;
+      /**
+       * Called before every `queue` send, before anything is held. A test
+       * awaits in it to hold the send back.
+       */
+      beforeQueue?: (
+        queueName: string,
+        message: unknown
+      ) => void | Promise<void>;
+      /**
        * How long the queue deduplicates an idempotency key after the send
        * that made it held a message, in ms of the (possibly faked) system
        * clock, whether that message is still held, being delivered, or was
@@ -1901,11 +1914,13 @@ export class AppendOnlyWorld {
       events,
       runs: {
         async get() {
+          await self.options.beforeRunGet?.();
           if (!self.run) throw new Error('no run');
           return self.run;
         },
       },
       async queue(queueName: string, message: unknown, opts?: object) {
+        await self.options.beforeQueue?.(queueName, message);
         // Counted once the call returns: the timer is out in the queue.
         const out = <R>(result: R): R => {
           if ((message as { waitContinuation?: unknown }).waitContinuation) {

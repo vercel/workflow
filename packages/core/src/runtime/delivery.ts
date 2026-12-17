@@ -48,6 +48,7 @@ import {
   isDynamicWorkflowsEnabled,
   isVmRetentionEnabled,
 } from './constants.js';
+import { liveDelivery } from './delivery-watchdog.js';
 import {
   type DynamicWorkflowMetadata,
   dynamicWorkflowName,
@@ -480,7 +481,7 @@ export async function recordFatalRunError({
       globalThis,
       (workflowRun?.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
     );
-    const written = await world.events.create(
+    const written = await liveDelivery(world).events.create(
       runId,
       {
         eventType: 'run_failed',

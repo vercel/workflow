@@ -1,5 +1,6 @@
 import '../../../test-utils/vercel-request-context.js';
 import {
+  DeliveryStalledError,
   EntityConflictError,
   PreconditionFailedError,
   RUN_ERROR_CODES,
@@ -271,6 +272,58 @@ describe('workflowEntrypoint replay guards', () => {
   const mustNotRun = `async function workflow() {
         throw new Error('workflow code must not execute');
       }${getWorkflowTransformCode('workflow')}`;
+
+  // The delivery watchdog (runtime/delivery-watchdog.ts) on the spec 8
+  // orchestrator: an await the World never settles rejects the delivery, on
+  // any attempt, and never fails the run (it is not a replay timeout).
+  it.each([
+    ['a first delivery', 1],
+    ['a delivery past the replay-timeout retry cap', 5],
+  ])('rejects %s whose run read is never answered, without failing the run', async (_name, attempt) => {
+    vi.stubEnv('WORKFLOW_DELIVERY_WATCHDOG_MS', '300');
+    const logged = vi
+      .spyOn(runtimeLogger, 'error')
+      .mockImplementation(() => {});
+    try {
+      const workflowRun = { ...(await misroutedRun()), runId: 'wrun_stalled' };
+      const createdEvents: unknown[] = [];
+      const queueCalls: QueueCall[] = [];
+      const startedAt = Date.now();
+
+      const failure = await runWorkflowHandlerWithEvents(
+        mustNotRun,
+        workflowRun,
+        [],
+        {
+          attempt,
+          createdEvents,
+          queueCalls,
+          runsGet: () => new Promise<WorkflowRun>(() => {}),
+        }
+      ).then(
+        () => undefined,
+        (error: unknown) => error
+      );
+
+      expect(DeliveryStalledError.is(failure)).toBe(true);
+      expect(failure).toMatchObject({
+        runId: 'wrun_stalled',
+        deliveryKind: 'workflow',
+        limitMs: 300,
+      });
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
+      expect(createdEvents).toEqual([]);
+      expect(queueCalls).toEqual([]);
+      expect(
+        logged.mock.calls.filter(([message]) =>
+          String(message).startsWith('Queue delivery stalled')
+        )
+      ).toHaveLength(1);
+    } finally {
+      logged.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('re-routes a flow replay delivered to a different deployment', async () => {
     const workflowRun = await misroutedRun();

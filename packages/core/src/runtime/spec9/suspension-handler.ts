@@ -28,9 +28,9 @@ import { runtimeLogger } from '../../logger.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { lockSpecVersionMessage } from '../../workflow/lock-call.js';
 import { rateLimitSpecVersionMessage } from '../../workflow/rate-limit-call.js';
-
 import type { PendingQueueDrain } from '../../workflow.js';
 import type { SuspensionSerializationBlocker } from '../delivery.js';
+import { liveDelivery } from '../delivery-watchdog.js';
 import {
   absorbSkippedSlotReport,
   type EventCreator,
@@ -225,7 +225,9 @@ export async function handleSuspension({
   const reporter = replayRecoveryReporter ?? ReplayRecoveryReporter.inert();
   const createEvent = (data: CreateEventRequest, params?: CreateEventParams) =>
     reporter.withEventCreate(params, (p) =>
-      writeEvent ? writeEvent(data, p) : world.events.create(runId, data, p)
+      writeEvent
+        ? writeEvent(data, p)
+        : liveDelivery(world).events.create(runId, data, p)
     );
   // Adds the optimistic-concurrency guard when the caller supplied a loaded
   // event log; without one it creates directly (callers with no replay

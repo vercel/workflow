@@ -1,5 +1,6 @@
 import { types } from 'node:util';
 import {
+  DeliveryStalledError,
   FatalError,
   LockLostError,
   RetryableError,
@@ -64,6 +65,7 @@ import {
   DEFAULT_STEP_MAX_RETRIES,
   isOptimisticInlineStartExplicitlyDisabled,
 } from '../constants.js';
+import { assertDeliveryLive, enterStepBody } from '../delivery-watchdog.js';
 import { getPortLazy } from '../get-port-lazy.js';
 import { memoizeEncryptionKey } from '../helpers.js';
 import {
@@ -1076,6 +1078,13 @@ export async function executeStep(
         span?.setAttributes(attributes);
       };
 
+      // A handler the delivery watchdog abandoned starts no body: the
+      // redelivery owns the step now.
+      assertDeliveryLive();
+      // Set as the body is entered: holds the delivery watchdog while user
+      // code runs, and released in the `finally` below. The claim write
+      // before the body and the outcome write after it are not held.
+      let leaveStepBody: (() => void) | undefined;
       let stepExecutionStatus: 'ok' | 'error' = 'ok';
       const stepExecutionStartTime = performance.now();
       try {
@@ -1116,6 +1125,9 @@ export async function executeStep(
               runSpecVersion: params.runSpecVersion,
             },
             () => {
+              // Ahead of T7 below, which stays the last clock reading before
+              // user code.
+              leaveStepBody = enterStepBody(workflowRunId);
               // The last instant before user code: T7 of the resume window.
               reportResumeTtr();
               world.telemetry?.recordStepExecution?.(stepId);
@@ -1130,6 +1142,7 @@ export async function executeStep(
         userCodeError = err;
         userCodeFailed = true;
       } finally {
+        leaveStepBody?.();
         markStepBodyReturned(streamStates);
         void recordStepExecutionDuration(
           performance.now() - stepExecutionStartTime,
@@ -1252,6 +1265,8 @@ export async function executeStep(
       // The run's log could not be read to rebuild this step's frozen state
       // input: retry the delivery, not the user's step (its body has not run).
       if (WorkflowStateRecoveryError.is(err)) throw err;
+      // The delivery was abandoned by its watchdog: not a failure of the step.
+      if (DeliveryStalledError.is(err)) throw err;
       if (preCompletionOps.length > 0) {
         await Promise.all(preCompletionOps).catch(() => {});
       }

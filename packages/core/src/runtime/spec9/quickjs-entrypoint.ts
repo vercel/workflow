@@ -29,7 +29,6 @@ import {
   WorkflowRuntimeError,
   WorkflowWorldError,
 } from '@workflow/errors';
-
 import { timerDelayMs } from '@workflow/utils';
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
@@ -86,6 +85,7 @@ import {
   MAX_IN_BAND_CREATION_BATCH_EVENTS,
   neverAllowsSpeculativeDecisions,
 } from '../constants.js';
+import { pauseDeliveryWatchdog } from '../delivery-watchdog.js';
 import { maybeWarnApproachingEventLimit } from '../event-limit-warning.js';
 import { getPortLazy } from '../get-port-lazy.js';
 import {
@@ -4082,6 +4082,7 @@ async function runQuickJSDelivery(
     await armWaitTimers(timers);
     const untilMs = slotMs + RATE_SLOT_MARGIN_MS;
     wfdiag('rate_slot_wait', { waitMs: untilMs - now });
+    const resumeWatchdog = pauseDeliveryWatchdog('rate-slot-wait');
     budget.pause();
     try {
       while (Date.now() < untilMs) {
@@ -4094,6 +4095,7 @@ async function runQuickJSDelivery(
         if (fedEventCount !== fedBefore || sleepDue) break;
       }
     } finally {
+      resumeWatchdog();
       budget.resume();
     }
     return true;
@@ -4145,6 +4147,7 @@ async function runQuickJSDelivery(
       parentSpan?.setAttributes(lingerTimes.add(kind, ms));
       return ms;
     };
+    const resumeWatchdog = pauseDeliveryWatchdog('linger');
     budget.pause();
     try {
       while (Date.now() < untilMs) {
@@ -4182,6 +4185,7 @@ async function runQuickJSDelivery(
         }
       }
     } finally {
+      resumeWatchdog();
       budget.resume();
     }
     wfdiag('linger', {

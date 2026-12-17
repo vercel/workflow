@@ -1,5 +1,6 @@
 import {
   CorruptedEventLogError,
+  DeliveryStalledError,
   DynamicWorkflowsNotEnabledError,
   EncryptionKeyLookupError,
   MaxEventsExceededError,
@@ -105,6 +106,11 @@ export function isWorldContractError(err: unknown): err is WorkflowWorldError {
  */
 export function isRetryableWorldError(err: unknown): boolean {
   if (ThrottleError.is(err)) {
+    return true;
+  }
+  // A write refused because its delivery was abandoned by the delivery
+  // watchdog: the redelivery owns the run, so nothing here may fail it.
+  if (DeliveryStalledError.is(err)) {
     return true;
   }
   if (StreamError.is(err)) {

@@ -21,7 +21,6 @@ import {
   RunExpiredError,
   WorkflowNotRegisteredError,
 } from '@workflow/errors';
-
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type Event,
@@ -49,6 +48,7 @@ import * as Attribute from '../../telemetry/semantic-conventions.js';
 import { serializeTraceCarrier, trace } from '../../telemetry.js';
 import { afterRunCompleted, afterRunFailed } from '../after-terminal-write.js';
 import { isQuickJSBaselineSnapshotEnabled } from '../constants.js';
+import { liveDelivery } from '../delivery-watchdog.js';
 import { maybeWarnApproachingEventLimit } from '../event-limit-warning.js';
 import { getPortLazy } from '../get-port-lazy.js';
 import {
@@ -637,9 +637,9 @@ export async function runWorkflowWithQuickJS(params: {
   const writeEvent: EventCreator = (data, eventParams) =>
     params.replayRecoveryReporter
       ? params.replayRecoveryReporter.withEventCreate(eventParams, (p) =>
-          world.events.create(runId, data, p)
+          liveDelivery(world).events.create(runId, data, p)
         )
-      : world.events.create(runId, data, eventParams);
+      : liveDelivery(world).events.create(runId, data, eventParams);
   const createEvent: EventCreator = async (data, eventParams) => {
     const result = await writeEvent(data, {
       // Returned replay events only feed the log; read them the way replay
