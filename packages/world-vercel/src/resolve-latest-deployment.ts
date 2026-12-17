@@ -15,7 +15,11 @@ import { getVercelOidcToken } from '@vercel/oidc';
 import * as z from 'zod';
 import { missingDeploymentIdMessage } from './deployment-id.js';
 import { getDispatcher } from './http-client.js';
-import { instrumentedFetch, resolveVercelApiToken } from './http-core.js';
+import {
+  getRequestTimeoutMs,
+  instrumentedFetch,
+  resolveVercelApiToken,
+} from './http-core.js';
 import { type APIConfig, getVercelApiUrl } from './utils.js';
 
 const ResolveLatestDeploymentResponseSchema = z.object({
@@ -62,6 +66,24 @@ async function resolveDeploymentIdentityToken(
   }
 
   return resolveVercelApiToken(config);
+}
+
+/**
+ * Deadlines for a Vercel API lookup. There is no whole-request timeout: the
+ * shared RetryAgent retries transient failures and 5xx underneath the one
+ * call. Each wait that can hang with no progress is bounded instead, by a
+ * timer that ends the wait itself rather than by an abort the request may
+ * never see: the wait for a response (across those retries), and each silence
+ * while the body is read. A lookup that gets no answer then fails as a
+ * retryable timeout instead of holding its caller.
+ */
+function vercelApiDeadlines() {
+  const requestTimeoutMs = getRequestTimeoutMs();
+  return {
+    timeoutMs: null,
+    responseTimeoutMs: requestTimeoutMs,
+    bodyIdleTimeoutMs: requestTimeoutMs,
+  };
 }
 
 const authorizationHeaders = (token: string | null): Headers =>
@@ -115,7 +137,7 @@ async function findSourceDeployment(
     headers: authorizationHeaders(token),
     dispatcher: getDispatcher(config),
     peerService: 'vercel-api',
-    timeoutMs: null,
+    ...vercelApiDeadlines(),
     buildError: async (res) => {
       const body = await res.text().catch(() => '');
       return new Error(
@@ -196,9 +218,7 @@ export function createResolveLatestDeploymentId(
       headers: authorizationHeaders(token),
       dispatcher: getDispatcher(config),
       peerService: 'vercel-api',
-      // Preserve the prior no-timeout behavior for this Vercel-API call; the
-      // shared RetryAgent still handles transient/5xx retries.
-      timeoutMs: null,
+      ...vercelApiDeadlines(),
       buildError: async (res) => {
         let body: string;
         try {

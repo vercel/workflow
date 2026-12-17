@@ -24,7 +24,7 @@ import {
   parseRetryAfter,
   validateHttpUrl,
 } from './http-core.js';
-import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
+import { isDeadlineError, startDeadline } from './response-deadline.js';
 import {
   ErrorType,
   getSpanKind,
@@ -458,31 +458,32 @@ export async function makeRequest<T>({
         });
         const fetchStart = Date.now();
         let response: Response;
-        // Ends the wait for response headers at the request deadline itself,
-        // not only through `signal`. As on the events path (#6059), an abort
-        // has been seen not to end a held request in production: the wait then
-        // lasted until the function's `maxDuration`, and a caller awaiting it
-        // beside an events read (the spec 9 setup's `runs.get`) was held with
-        // it. Racing the timer settles the wait even when the abort is lost.
-        let headersDeadline: ReturnType<typeof setTimeout> | undefined;
-        const headersDeadlineExpired = new Promise<never>(
-          (_resolve, reject) => {
-            const timeoutMs = getRequestTimeoutMs();
-            headersDeadline = setTimeout(
-              () =>
-                reject(
-                  Object.assign(
-                    new Error(
-                      `No response within the ${timeoutMs}ms request deadline`
-                    ),
-                    { name: 'TimeoutError', code: RESPONSE_DEADLINE_CODE }
-                  )
-                ),
-              timeoutMs
-            );
-            headersDeadline.unref?.();
-          }
+        // Ends the wait at the request deadline itself, not only through
+        // `signal`. As on the events path (#6059), an abort has been seen not
+        // to end a held request in production: the wait then lasted until the
+        // function's `maxDuration`, and a caller awaiting it beside an events
+        // read (the spec 9 setup's `runs.get`) was held with it. Racing the
+        // timer settles the wait even when the abort is lost.
+        //
+        // Like `signal`, the deadline covers the whole attempt: it keeps
+        // running while the body is read, where a stalled stream would
+        // otherwise wait on the same abort.
+        const requestTimeoutMs = getRequestTimeoutMs();
+        const requestDeadline = startDeadline(
+          requestTimeoutMs,
+          () =>
+            `No complete response within the ${requestTimeoutMs}ms request deadline`
         );
+        /** The deadline ended a body read: the request's own timeout error. */
+        const bodyTimeoutError = (cause: unknown) => {
+          const timeoutError = new WorkflowWorldError(
+            `${method} ${endpoint} timed out after ${Date.now() - fetchStart}ms reading the response body`,
+            { url, code: 'TIMEOUT', cause }
+          );
+          span?.setAttributes({ ...ErrorType('TIMEOUT') });
+          span?.recordException?.(timeoutError);
+          return timeoutError;
+        };
         try {
           const pending = nodeAgents
             ? nodeHttpFetch(url, {
@@ -505,7 +506,7 @@ export async function makeRequest<T>({
                 } as any
               );
           try {
-            response = await Promise.race([pending, headersDeadlineExpired]);
+            response = await requestDeadline.race(pending);
           } catch (error) {
             // A response that arrives after the deadline is released unread.
             pending.then(
@@ -513,10 +514,9 @@ export async function makeRequest<T>({
               () => undefined
             );
             throw error;
-          } finally {
-            clearTimeout(headersDeadline);
           }
         } catch (error) {
+          requestDeadline.clear();
           const elapsed = Date.now() - fetchStart;
           // AbortSignal.timeout() surfaces as a DOMException with name
           // 'TimeoutError'. Map to WorkflowWorldError so existing catch
@@ -578,7 +578,9 @@ export async function makeRequest<T>({
             code?: string;
             error?: string;
             details?: unknown;
-          } = await parseResponseBody(response)
+          } = await requestDeadline
+            .race(parseResponseBody(response))
+            .finally(() => requestDeadline.clear())
             .then(
               (r) =>
                 r.data as {
@@ -626,7 +628,9 @@ export async function makeRequest<T>({
         // Parse the response body (CBOR or JSON) with tracing
         try {
           parseResult = await trace('world.parse', async (parseSpan) => {
-            const result = await parseResponseBody(response);
+            const result = await requestDeadline.race(
+              parseResponseBody(response)
+            );
             // Extract format and size from debug context for attributes
             const contentType = response.headers.get('Content-Type') || '';
             const isCbor = contentType.includes('application/cbor');
@@ -636,8 +640,14 @@ export async function makeRequest<T>({
             return result;
           });
           // Body read and decoded successfully.
+          requestDeadline.clear();
           break;
         } catch (error) {
+          requestDeadline.clear();
+          // The request deadline ran out on the body. Another attempt would
+          // wait a whole deadline again, so this surfaces as the timeout it
+          // is and the caller's retry policy decides.
+          if (isDeadlineError(error)) throw bodyTimeoutError(error);
           if (canRetryRead && attempt < MAX_BODY_PARSE_RETRIES) {
             const backoffMs = BODY_PARSE_RETRY_BASE_MS * 2 ** attempt;
             span?.setAttributes({

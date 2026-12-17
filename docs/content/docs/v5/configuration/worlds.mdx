@@ -351,7 +351,9 @@ Platform-provided values such as `VERCEL_DEPLOYMENT_ID`, `VERCEL_PROJECT_ID`, an
 - Default: `60000`
 - Clamp: `10000` to `120000` (values outside are clamped, with a warning)
 - Per-request timeout for Vercel World HTTP calls to its backend.
-- Event reads and writes apply it to the wait for a response only, measured from when the request is issued, so a large event log page that keeps streaming is not cut off.
+- Event reads and writes, stream writes, the run-key fetch and the deployment lookup apply it to each wait that can stall instead of to the whole request: the wait for a response, measured from when the request is issued, and each silence while the response body is read. A large event log page that keeps streaming is not cut off.
+- A live stream read applies it to the wait for the response only. Snapshot saves and loads wait up to twice this value for a response.
+- Each of these waits ends at its deadline even when the request cannot be canceled, and the request fails with a retryable timeout error.
 - At the `10000` floor the run-status long poll disables itself, because its budget is this value minus 10s of headroom.
 
 ### `WORKFLOW_STREAMS_TRANSPORT`
@@ -409,6 +411,7 @@ Platform-provided values such as `VERCEL_DEPLOYMENT_ID`, `VERCEL_PROJECT_ID`, an
 - CLI flag: none
 - Default: `30000`
 - Total deadline for one request the Vercel World's queue client makes, measured from the moment it is handed to the transport, so it also covers time the request spends waiting for a free connection.
+- The call fails at the deadline even when the request cannot be canceled, for example because it never got a connection.
 - Clamped to `[5000, 120000]`.
 - This is the only request path the World cannot bound with `WORKFLOW_REQUEST_TIMEOUT_MS`, because the queue client makes its own calls and accepts no override for them. Without a deadline here, a queue acknowledgement that never completes holds the invocation until the platform kills it, and a killed invocation never acknowledges, so the message is redelivered.
 - Keep it below the queue's visibility-renewal interval (60 seconds) so a failed call has room to surface and be retried before the message lease lapses.

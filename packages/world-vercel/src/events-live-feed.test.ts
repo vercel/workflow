@@ -19,6 +19,7 @@ import {
   cursorAfterSlot,
   LiveFeedError,
   type ReadEventsAfter,
+  SUBSCRIBE_ACK_TIMEOUT_CODE,
   SUBSCRIBE_FRAME_TYPE,
   subscribeRunEvents,
 } from './events-live-feed.js';
@@ -227,6 +228,54 @@ describe('subscribeRunEvents', () => {
     expect(onError).toHaveBeenCalledTimes(1);
     expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(LiveFeedError);
     expect(events).toHaveLength(0);
+  });
+
+  // The silence watchdog starts with the ack, so a subscription the backend
+  // never acks needs a deadline of its own, measured from `subscribe`.
+  it('ends a feed whose subscription is never acked', async () => {
+    vi.stubEnv('WORKFLOW_REQUEST_TIMEOUT_MS', '10000');
+    const { onError, socket } = await subscribed(2);
+    await vi.advanceTimersByTimeAsync(9_990);
+    expect(onError).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]?.[0]).toMatchObject({
+      name: 'LiveFeedError',
+      code: SUBSCRIBE_ACK_TIMEOUT_CODE,
+    });
+    // The feed is over: a late ack and a push change nothing.
+    socket.deliver(pushed(3));
+    await tick();
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends a feed whose socket never opens', async () => {
+    vi.stubEnv('WORKFLOW_REQUEST_TIMEOUT_MS', '10000');
+    const onError = vi.fn();
+    subscribeRunEvents(RUN, 2, () => {}, { onError }, CONFIG);
+    await settle(() => sockets.length > 0, 'socket constructed');
+    // Never opened: the subscribe frame is never even sent.
+    // The transport's own handshake deadline ends the socket in the same tick.
+    Object.assign(sockets[0] as object, { terminate() {} });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]?.[0]).toMatchObject({
+      code: SUBSCRIBE_ACK_TIMEOUT_CODE,
+    });
+  });
+
+  it('disarms the ack deadline once the subscription is acked', async () => {
+    vi.stubEnv('WORKFLOW_REQUEST_TIMEOUT_MS', '10000');
+    const { onError, socket, meta } = await subscribed(2);
+    socket.deliver(
+      encodeFrame(
+        { reqId: meta?.reqId, type: 'subscribe_ack', status: 200 },
+        EMPTY
+      )
+    );
+    await tick();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it('reports a refused subscription through onError', async () => {

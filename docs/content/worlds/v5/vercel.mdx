@@ -450,7 +450,15 @@ If a workflow sleeps longer than this, the runtime schedules another continuatio
 
 Per-request timeout, in milliseconds, for Vercel World HTTP calls to its backend. Clamped to `10000`-`120000`; a value outside that range is pulled into it and warns once.
 
-Below the floor the deadline starts canceling requests that would have succeeded, since a cold route or a large event page can take seconds, and a canceled request is redriven through the queue rather than making progress. The ceiling matches the longest a backend route holds a response. Requests that legitimately outlast it (stream reads and writes, event batches) opt out of the deadline entirely rather than relying on this value.
+Below the floor the deadline starts canceling requests that would have succeeded, since a cold route or a large event page can take seconds, and a canceled request is redriven through the queue rather than making progress. The ceiling matches the longest a backend route holds a response.
+
+Requests that can legitimately outlast it are not cut off while they make progress. Instead of a deadline on the whole request, they apply this value to each wait that can stall: the wait for a response, and each silence while a response body is read.
+
+- Event reads and writes, stream writes, the run-key fetch and the deployment lookup apply it that way.
+- A live stream read applies it to the wait for the response only. Once open, the read can stay idle as long as the stream does.
+- Snapshot saves and loads wait up to twice this value for a response, because they can transfer tens of megabytes.
+
+Every one of these waits ends at its deadline even when the request cannot be canceled, for example because it is still waiting for a connection. The request fails with a timeout error and is retried the way any other transport failure is.
 
 The same deadline bounds the [events WebSocket](#event-writes-over-websocket): opening the socket, including resolving the token it is opened with, and each event write over it.
 
@@ -529,6 +537,8 @@ Has no effect when [`WORKFLOW_NODE_HTTP`](#workflow_node_http) is enabled (only 
 - Default: `30000`
 
 Total deadline, in milliseconds, for one request the Vercel World's queue client makes, measured from the moment it is handed to the transport, so it also covers time the request spends waiting for a free connection. Clamped to `5000`-`120000`.
+
+The call fails at the deadline even when the request cannot be canceled, for example because it never got a connection.
 
 Keep it below the queue's visibility-renewal interval (60 seconds) so a failed call has room to surface and be retried before the message lease lapses.
 

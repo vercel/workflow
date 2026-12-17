@@ -82,6 +82,7 @@ import {
   recordInBandRefusal,
   withHttpClientSpan,
 } from './http-core.js';
+import { isDeadlineError, withDeadline } from './response-deadline.js';
 import { hasSerializedDataFormatPrefix } from './serialized-data.js';
 import { deserializeStep, StepWireSchema } from './steps.js';
 import {
@@ -194,10 +195,20 @@ async function fetchV4(
     return response;
   }
   const reader = response.body.getReader();
+  // The longest silence allowed between body chunks. The events agent arms
+  // the same bound on the socket (EVENTS_REQUEST_TIMEOUT_MS), but that timer
+  // and the caller's abort both depend on the transport ending the stream.
+  // Racing each read ends the wait even when neither does. It bounds
+  // silence, not the body: a large page that keeps streaming is unaffected.
+  const bodyIdleMs = getRequestTimeoutMs();
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        const chunk = await reader.read();
+        const chunk = await withDeadline(
+          reader.read(),
+          bodyIdleMs,
+          `v4 ${opName}: no response body data within the ${bodyIdleMs}ms body deadline`
+        );
         if (chunk.done) {
           noteEventsTransportOutcome(dispatcher);
           controller.close();
@@ -205,6 +216,12 @@ async function fetchV4(
           controller.enqueue(chunk.value);
         }
       } catch (cause) {
+        if (isDeadlineError(cause)) {
+          // Only now, with the wait already ended: cancelling first would
+          // settle the pending read as a clean end of stream. Best effort,
+          // since the stream may be as unresponsive as its request.
+          void reader.cancel(cause).catch(() => undefined);
+        }
         noteEventsTransportOutcome(dispatcher, cause);
         // A body read can fail after response headers have arrived. Classify
         // every such failure as transport unless it has the shape of a
