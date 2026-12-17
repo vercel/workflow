@@ -7,6 +7,7 @@
         "dist",
         "src/version.ts",
         "src/runtime/quickjs-assets.generated.ts",
+        "src/runtime/quickjs-compact-assets.generated.ts",
         "src/runtime/quickjs-state.generated.ts"
       ]
     }
