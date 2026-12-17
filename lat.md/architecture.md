@@ -69,6 +69,8 @@ Design notes live as markdown next to the code they describe, not in the docs si
 
 [[packages/core/src/runtime/quickjs-runtime.ts#REPLAY_HELPERS_JS]] compiles state inspection, open-hook enumeration and pending operation projection once per VM. [[packages/core/src/runtime/quickjs-runtime.ts#openReplayHelpers]] replaces tables whose source hash is missing or differs on restore.
 
+[[packages/core/src/runtime/quickjs-runtime.ts#VM_BOOTSTRAP]] shares one pending promise per hook, as [[packages/core/src/workflow/hook.ts#createCreateHook]] does on Node. Delivery or release clears it. Already buffered payloads are claimed individually.
+
 [[packages/core/src/runtime/quickjs-runtime.ts#dumpPendingOps]] reads projected metadata separately from raw values. Suspension and terminal drain share the serialized byte cache so a getter cannot change an already captured input.
 
 [[packages/core/scripts/build-quickjs-assets.js]] bundles [[packages/core/src/runtime/quickjs-state-guest.ts]] into the private serde root. The guest uses [[packages/core/src/serialization/state-refs.ts#StateContext]] so frozen identity, source strings and patches survive snapshots. Only step inputs opt into record writes; standalone outputs stay self-contained.

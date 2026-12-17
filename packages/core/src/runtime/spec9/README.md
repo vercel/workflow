@@ -1527,6 +1527,7 @@ The end-of-run drain skips `hook_disposed` for non-retained hooks, since the ter
 
 #### Hook edge cases
 
+- On both engines, awaits waiting for the next payload on one hook share its pending promise. A later await waits for another payload. Payloads already buffered before the awaits are claimed one at a time.
 - A 409 on the `hook_received` write is passed through as retryable rather than mapped to `HookNotFoundError`, since it committed nothing. A resume to an ended run is refused and surfaces as `HookNotFoundError`.
 - Linger is skipped when no time is left before the inline deadline minus the margin, so a late delivery does not hold the invocation.
 - An older SDK's `resumeHook()` on a spec 9 run is accepted out-of-band by world-vercel and sends an unstamped wake; on the Local and Postgres Worlds it fails with `RunNotSupportedError` ([Older SDK after a rollback](#older-sdk-after-a-rollback)).
