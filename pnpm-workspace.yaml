@@ -11,7 +11,7 @@ catalog:
   "@types/json-schema": ^7.0.15
   "@types/node": 22.19.21
   "@vercel/functions": ^3.11.4
-  "@vercel/oidc": 6.0.3
+  "@vercel/oidc": 6.0.4
   "@vercel/queue": 0.11.1
   "@vitest/coverage-v8": ^5.1.2
   ai: 6.0.343

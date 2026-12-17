@@ -32,8 +32,8 @@ catalogs:
       specifier: ^3.11.4
       version: 3.11.4
     '@vercel/oidc':
-      specifier: 6.0.3
-      version: 6.0.3
+      specifier: 6.0.4
+      version: 6.0.4
     '@vercel/queue':
       specifier: 0.11.1
       version: 0.11.1
@@ -1671,7 +1671,7 @@ importers:
         version: 3.11.4(@aws-sdk/credential-provider-web-identity@3.972.88)(ws@8.23.1)
       '@vercel/oidc':
         specifier: 'catalog:'
-        version: 6.0.3
+        version: 6.0.4
       '@vercel/queue':
         specifier: 'catalog:'
         version: 0.11.1(@opentelemetry/api@1.9.1)
@@ -10991,8 +10991,8 @@ packages:
     resolution: {integrity: sha512-lDKpcgVemApinr+DfFd3LYUac9yarx+Q/I0yJpdSfTdYQMK/Qso7BBYIc1YIgo6czRnpBi3hZTGBrmOrm/A+Xg==}
     engines: {node: '>= 20'}
 
-  '@vercel/oidc@6.0.3':
-    resolution: {integrity: sha512-fZ1vuZwhE7QKQgMJyyS4gb/cE8nWrQx1GdANKe6IoflYa0LwzC6PvUW2F3tWQkWMgKoEQ31ouZP6ZugBhKVsaA==}
+  '@vercel/oidc@6.0.4':
+    resolution: {integrity: sha512-hB5/ECra9GkJ4hVlw4aAglLe5B6HTMBcRAJqGUmWD3SoEuSksrKwjajAmnWguNPxMMioMuXN2H6rFlahV4AcaQ==}
     engines: {node: '>= 22'}
 
   '@vercel/otel@1.14.2':
@@ -27829,7 +27829,7 @@ snapshots:
       '@vercel/cli-config': 0.4.0
       '@vercel/cli-exec': 1.0.1
 
-  '@vercel/oidc@6.0.3':
+  '@vercel/oidc@6.0.4':
     dependencies:
       '@vercel/cli-config': 0.6.1
       '@vercel/cli-exec': 2.0.2
