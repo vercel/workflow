@@ -70,6 +70,8 @@ The adapter compares exact encoded snapshots before reusing a handle and gives c
 
 The [[crates/bench/live-serialization.mjs|live codec adapter]] uses [[crates/payload/src/devalue.rs#decode_live]] for workflow inputs, step inputs, results and hook receipts. [[crates/payload/src/devalue/write.rs#encode_invocation]] writes a marked argument vector, captures and receiver. The SDK owns state contexts, identity-bearing graphs, thrown step errors, compression and encryption.
 
+[[crates/bench/web-values.mjs|Guest web bindings]] schedule HTTP body reads as steps. [[crates/payload/src/devalue.rs#validate_web]] checks headers, body references and stream descriptors. [[packages/core/src/serialization.ts#getStepReducers]] starts the native pipe; [[packages/core/src/serialization.ts#getStepRevivers]] reopens handles with the owning run, deployment, public key, flush state and run-ready barrier. Replay never opens a reader.
+
 [[crates/payload/src/devalue/write.rs#encode_live]] preserves SDK step and workflow references, registered classes and instances, error values and undefined fields. Rust compares the captured environment and bound arguments as data. The [[crates/bench/sdk-values.mjs|realm adapter]] resolves classes locally. Step references become proxies in the workflow and registered bodies in a step, through [[packages/core/src/serialization.ts#getStepRevivers]]. The bundle's [[packages/core/src/runtime/child-run-completion.ts#awaitChildRunCompletion]] shares one system hook across awaited children.
 
 [[crates/core/src/spec9/dispatch.rs#creations]] reserves no inline capacity for a step with unserializable arguments. [[packages/core/src/runtime/spec9/step-wait-creation.ts#finalizeUnserializableStep]] writes a placeholder and failure after the ordinary creations. Only the placeholder admits an attempt-one failure without a recorded start.
@@ -82,11 +84,11 @@ The [[crates/bench/live-serialization.mjs|live codec adapter]] uses [[crates/pay
 
 [[packages/core/src/runtime.ts#workflowEntrypoint]] consults [[packages/core/src/runtime/experimental-core.ts#experimentalCore]] at route creation. The default remains TypeScript. Explicit Rust selections require a matching preloaded host and a spec 9–11 delivery.
 
-The [[crates/bench/workbench-preload.mjs|Node preload]] shares a lazy registration across bundled SDK copies. The [[crates/bench/workbench-host.mjs|local host]] runs the same Rust adapters as the simulator against the app's workflow code, registered steps and SQLite World. It requires a Node-stamped run; `WORKFLOW_EXPERIMENTAL_CORE` selects a binding independently of the VM.
+The [[crates/bench/workbench-preload.mjs|Node preload]] shares a lazy registration across bundled SDK copies. The [[crates/bench/workbench-host.mjs|local host]] runs the same Rust adapters as the simulator against the app's workflow code, registered steps and SQLite World. The [[crates/bench/live-vm.mjs|scoped VM adapter]] keeps the Node delivery loop while the run's stamp selects Node or QuickJS independently of the Rust binding.
 
-The host reuses [[packages/core/src/workflow.ts#compileWorkflowBundle|SDK-compiled scripts]] in fresh contexts. Running the guest bootstrap separately preserves the source-map positions. The [[crates/bench/guest.mjs|guest]] rebuilds nested step errors in its own realm and forwards uncaught rejections to the SDK's fenced failure path.
+The host reuses [[packages/core/src/workflow.ts#compileWorkflowBundle|SDK-compiled scripts]] for Node and caches QuickJS bytecode separately. Each guest evaluates the bundle with its original filename and offsets in a fresh realm. The [[crates/bench/guest.mjs|guest]] rebuilds nested step errors and forwards uncaught rejections to the SDK's fenced failure path.
 
-[[crates/core/src/spec9/hooks.rs#HookInterest]] carries optional metadata and creation options by operation ID. [[crates/core/src/spec9/live.rs#decide]] supplies metadata only for uncommitted creations and keeps disposals in the terminal drain so retained tokens can be released early.
+[[crates/core/src/spec9/hooks.rs#HookInterest]] carries optional metadata and creation options by operation ID. Replay checks whether the recorded hook is public or private. [[crates/core/src/spec9/live.rs#decide]] supplies metadata only for uncommitted creations and keeps disposals in the terminal drain so retained tokens can be released early.
 
 ### Rust run-ahead and recovery
 

@@ -7,7 +7,10 @@ import {
   bindStateContext,
   StateContext,
 } from '../../packages/core/dist/serialization/state-refs.js';
-import { dehydrateWorkflowReturnValue } from '../../packages/core/dist/serialization.js';
+import {
+  dehydrateWorkflowReturnValue,
+  getWorkflowRevivers,
+} from '../../packages/core/dist/serialization.js';
 import { replayWorkflow as reference } from '../../packages/core/dist/workflow.js';
 import { eventIdToSlot } from '../../packages/world/dist/index.js';
 import { nodeGuest, quickGuest } from './guest.mjs';
@@ -84,11 +87,15 @@ function drive(engine, guest, payloads, tag, message) {
   return payloads ? payloads.decision(value) : value;
 }
 
-function restoreHook(item, observed) {
+function restoreHook(item, observed, serializationGlobal) {
   if (item.tokenRetentionUntil !== undefined)
     item.tokenRetentionUntil = new Date(item.tokenRetentionUntil);
   if (item.observed) observed.add(item.correlationId);
   if (item.metadata?.$workflow === 'null') item.metadata = null;
+  if (item.metadata)
+    item.metadata = values.restore(item.metadata, () =>
+      getWorkflowRevivers(serializationGlobal)
+    );
   if (item.abortRequested)
     item.abortReason =
       item.abortReason?.$workflow === 'null'
@@ -102,7 +109,7 @@ function suspension(items, serializationGlobal) {
   for (const item of items) {
     if (item.type === 'rate') item.expiresAt = new Date(item.expiresAt);
     if (item.type === 'wait') item.resumeAt = new Date(item.resumeAt);
-    if (item.type === 'hook') restoreHook(item, observed);
+    if (item.type === 'hook') restoreHook(item, observed, serializationGlobal);
     if (item.type === 'attribute' && !item.allowReservedAttributes)
       delete item.allowReservedAttributes;
     queue.set(item.correlationId, item);
@@ -157,7 +164,12 @@ export async function replayWorkflow(options) {
   const { workflowRun, workflowCode, events, encryptionKey } = options;
   assert.equal(workflowCode, driver.code, 'unexpected simulator bundle');
   assert.equal(workflowRun.status, 'running');
-  assert.equal(workflowRun.executionContext.workflowVm, 'node');
+  // World Sim deliberately runs both guests against a Node-stamped log.
+  // A real workbench run must execute on the VM selected at admission.
+  assert.equal(
+    workflowRun.executionContext.workflowVm,
+    driver.localWorld ? driver.guest : 'node'
+  );
   // The SDK marks step inputs from a state-aware replay. The bridge returns
   // host-realm values, but the state binding must be local to this replay.
   const serializationGlobal = Object.create(globalThis);
@@ -176,7 +188,7 @@ export async function replayWorkflow(options) {
   const engine = driver.create();
   const payloads = driver.inlinePayloads ? null : new LivePayloads(engine);
   if (codec) codec.payloads = payloads;
-  const { history, argument } = await prepareHistory(
+  const { history, argument, metadata } = await prepareHistory(
     workflowRun,
     physical,
     physical.length,
@@ -185,13 +197,22 @@ export async function replayWorkflow(options) {
     options.startHook
   );
   const guest = await (driver.guest === 'quickjs' ? quickGuest : nodeGuest)(
-    bundleInput(history, argument),
+    bundleInput(history, argument, metadata),
     driver.program ??
-      driver.programFor(options.compiledWorkflowScripts.bundleScript),
+      driver.programFor(
+        options.compiledWorkflowScripts.bundleScript,
+        driver.guest,
+        workflowCode,
+        workflowRun.workflowName
+      ),
     () => driver.stats.workflowErrors++,
     tokenGenerator(history)
   );
   guests.add(guest);
+  if (driver.localWorld) {
+    assert.equal(guest.engine, driver.guest);
+    driver.stats.engine = guest.engine;
+  }
   function release() {
     if (codec?.payloads === payloads) codec.payloads = null;
     if (guests.delete(guest)) guest.dispose();

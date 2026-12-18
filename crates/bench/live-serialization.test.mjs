@@ -156,7 +156,7 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
           assert.equal(read[0], read[1]);
           for (const value of [
             shared,
-            new Date(0),
+            new Date(Number.NaN),
             -0,
             new Proxy({}, { ownKeys: required }),
             {
@@ -171,6 +171,112 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
             );
           }
           assert.equal(stats.codec.fallback, 6);
+        });
+      });
+
+      it(`${binding}: keeps HTTP body bytes, user stream ownership and framing in cold SDK frames`, async () => {
+        const global = Object.create(globalThis);
+        bindStateContext(global, new StateContext());
+        const vm = sdk.getWorkflowRevivers(global);
+        const request = vm.Request({
+          url: 'https://example.test/inbox',
+          method: 'POST',
+          // Shadow the host Request prototype's native-brand getter, just
+          // as the workflow VM's request class does.
+          signal: undefined,
+          headers: new Headers([
+            ['x-label', 'one'],
+            ['x-other', 'two'],
+          ]),
+          body: vm.ReadableStream({
+            name: 'strm_body',
+            type: 'bytes',
+            framing: 'framed-v1',
+          }),
+          duplex: 'half',
+          responseWritable: vm.WritableStream({
+            name: 'strm_reply',
+            runId: 'wrun_parent',
+            deploymentId: 'dpl_parent',
+            encryptionPublicKey: 'public-key',
+          }),
+        });
+        const expected = await sdk.dehydrateStepArguments(
+          invocation([request]),
+          runId,
+          undefined,
+          global
+        );
+        const projected = await delivery((codec) =>
+          codec.read(expected, true, undefined, required)
+        );
+        assert.equal(projected[0].data.body.data.framing, 'framed-v1');
+        assert.deepEqual(projected[0].data.responseWritable.data, {
+          name: 'strm_reply',
+          runId: 'wrun_parent',
+          deploymentId: 'dpl_parent',
+          encryptionPublicKey: 'public-key',
+        });
+        await delivery(async (codec) => {
+          assert.deepEqual(
+            await codec.write(
+              projected,
+              true,
+              false,
+              undefined,
+              required,
+              true
+            ),
+            expected
+          );
+        });
+        // A workflow-constructed response stores the initial bytes directly;
+        // its step receives a real Response, with no World stream to open.
+        const response = vm.Response({
+          url: '',
+          type: 'default',
+          status: 201,
+          statusText: 'Created',
+          redirected: false,
+          headers: new Headers([['content-type', 'text/plain']]),
+          body: vm.ReadableStream({
+            bodyInit: new TextEncoder().encode('café'),
+          }),
+        });
+        const input = await sdk.dehydrateStepArguments(
+          { ...invocation([]), thisVal: response },
+          runId,
+          undefined,
+          global
+        );
+        await delivery(async (_codec, stats) => {
+          const { thisVal } = await readStep(input);
+          assert.ok(thisVal instanceof Response);
+          assert.equal(thisVal.status, 201);
+          assert.equal(await thisVal.text(), 'café');
+          assert.equal(stats.codec.fallback, 0);
+        });
+      });
+
+      it(`${binding}: preserves ArrayBuffer identity as a type and millisecond dates across SDK reads`, async () => {
+        const data = {
+          timestamp: new Date(1700000000123),
+          bytes: new Uint8Array([0, 255, 9]).buffer,
+          empty: new ArrayBuffer(0),
+        };
+        const expected = await sdk.dehydrateStepReturnValue(data, runId);
+        await delivery(async (codec) => {
+          assert.deepEqual(
+            await codec.write(data, false, false, undefined, required),
+            expected
+          );
+        });
+        await delivery(async (codec) => {
+          const revived = sdkValues().restore(
+            await codec.read(expected, false, undefined, required)
+          );
+          assert.ok(revived.bytes instanceof ArrayBuffer);
+          assert.deepEqual(revived, data);
         });
       });
 

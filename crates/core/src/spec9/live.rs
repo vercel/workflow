@@ -81,6 +81,7 @@ pub enum Invocation<P> {
         abort_requested: bool,
         force: bool,
         is_system: bool,
+        is_webhook: bool,
         start_hook: bool,
         has_created_event: bool,
         has_conflict_awaiter: bool,
@@ -491,6 +492,7 @@ fn decide<P: Clone>(
                 abort_requested: abort.is_some(),
                 force: claim.hook_options.force,
                 is_system: claim.hook_options.is_system,
+                is_webhook: claim.hook_options.is_webhook,
                 metadata: if has_created_event {
                     None
                 } else {

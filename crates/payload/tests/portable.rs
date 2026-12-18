@@ -56,6 +56,24 @@ fn live_method_receivers_participate_in_replay_equality() {
 }
 
 #[test]
+fn stream_references_keep_foreign_owners_and_reject_ambiguous_framing() {
+    let writable = br#"devl[["WritableStream",1],{"name":2,"runId":3,"deploymentId":4,"encryptionPublicKey":5},"strm_out","wrun_parent","dpl_parent","owner-key"]"#;
+    let owner = decode_live(writable, false).unwrap();
+    assert_eq!(encode_live(&owner).unwrap(), writable);
+    let local = br#"devl[["WritableStream",1],{"name":2},"strm_out"]"#;
+    assert_ne!(decode_live(local, false).unwrap(), owner);
+    for invalid in [
+        r#"devl[["ReadableStream",1],{"bodyInit":2,"name":3},"body","strm_in"]"#,
+        r#"devl[["ReadableStream",1],{"name":2,"framing":3},"strm_in","framed-v1"]"#,
+        r#"devl[["ReadableStream",1],{"name":2,"type":3,"framing":4},"strm_in","bytes","unknown"]"#,
+        r#"devl[["WritableStream",1],{"name":2,"runId":3},"strm_out",false]"#,
+        r#"devl[["Headers",1],[[2]],"missing-value"]"#,
+    ] {
+        assert!(decode_live(invalid.as_bytes(), false).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn live_reads_do_not_turn_js_aliases_into_independent_objects() {
     let alias = br#"devl[[1,1],["Uint8Array",2],"."]"#;
     assert!(decode_live(alias, false).is_err());

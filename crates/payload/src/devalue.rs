@@ -92,15 +92,96 @@ fn live_reducer(ty: &str) -> bool {
                 | "AbortSignal"
                 | "AbortController"
                 | "DOMException"
+                | "ReadableStream"
+                | "WritableStream"
+                | "Headers"
+                | "Request"
+                | "Response"
+                | "ArrayBuffer"
         )
 }
 
+// Only the SDK's references cross replay. In particular, do not open the
+// stream or touch a forwarded owner's encryption material while decoding.
+fn validate_web(ty: &str, fields: &Object) -> Result<()> {
+    let text = |k: &str| fields.get(k).and_then(Node::text);
+    let named = text("name").is_some_and(|s| !s.is_empty());
+    let tagged = |k: &str, name: &str| {
+        matches!(fields.get(k),
+        Some(Node::Object(obj)) if obj.get("$workflow").and_then(Node::text) == Some("extension")
+            && obj.get("type").and_then(Node::text) == Some(name)
+            && obj.get("version") == Some(&Node::Int(1)))
+    };
+    match ty {
+        "ReadableStream" if fields.contains_key("bodyInit") => {
+            ensure!(fields.len() == 1, "ambiguous body reference");
+        }
+        "ReadableStream" => ensure!(
+            named
+                && (!fields.contains_key("type") || text("type") == Some("bytes"))
+                && (!fields.contains_key("framing")
+                    || (text("type") == Some("bytes")
+                        && matches!(text("framing"), Some("raw" | "framed-v1"))))
+                && matches!(fields.get("startIndex"), None | Some(Node::Int(_))),
+            "invalid readable stream"
+        ),
+        "WritableStream" => ensure!(
+            named
+                && ["runId", "deploymentId", "encryptionPublicKey"]
+                    .iter()
+                    .all(|k| !fields.contains_key(*k) || text(k).is_some()),
+            "invalid writable stream"
+        ),
+        "Request" | "Response" => {
+            ensure!(
+                text("url").is_some()
+                    && tagged("headers", "js.Headers")
+                    && (fields.get("body") == Some(&Node::Null)
+                        || tagged("body", "js.ReadableStream")),
+                "invalid HTTP body or headers"
+            );
+            if ty == "Request" {
+                ensure!(
+                    text("method").is_some()
+                        && (!fields.contains_key("responseWritable")
+                            || tagged("responseWritable", "js.WritableStream"))
+                        && (!fields.contains_key("signal") || tagged("signal", "js.AbortSignal")),
+                    "invalid request"
+                );
+            } else {
+                ensure!(
+                    matches!(fields.get("status"), Some(Node::Int(0 | 200..=599)))
+                        && text("statusText").is_some()
+                        && text("type").is_some()
+                        && matches!(fields.get("redirected"), Some(Node::Bool(_))),
+                    "invalid response"
+                );
+            }
+        }
+        _ => bail!("unsupported web descriptor"),
+    }
+    Ok(())
+}
+
 fn validate_reducer(ty: &str, data: &Node) -> Result<()> {
+    if ty == "Headers" {
+        ensure!(
+            matches!(data, Node::Array(entries) if entries.iter().all(|pair|
+            matches!(pair, Node::Array(values) if matches!(values.as_slice(), [Node::Text(_), Node::Text(_)])))),
+            "invalid HTTP headers"
+        );
+        return Ok(());
+    }
+    if ty == "ArrayBuffer" {
+        ensure!(matches!(data, Node::Bytes(_)), "invalid ArrayBuffer");
+        return Ok(());
+    }
     let Node::Object(fields) = data else {
         bail!("invalid reducer fields")
     };
     let text = |key: &str| fields.get(key).and_then(Node::text);
     match ty {
+        "ReadableStream" | "WritableStream" | "Request" | "Response" => validate_web(ty, fields)?,
         name if live_error(name) => ensure!(
             text("message").is_some()
                 && (name != "Error" || text("name").is_some())
@@ -269,7 +350,15 @@ impl<'a> Reader<'a> {
             }
             Node::Array(items) => match items.as_slice() {
                 [Node::Text(ty), value] if self.live && live_reducer(ty) => {
-                    let data = self.expand(reference(value)?, depth + 1)?;
+                    let mut data = self.expand(reference(value)?, depth + 1)?;
+                    if ty == "ArrayBuffer" {
+                        let raw = data.text().context("expected ArrayBuffer string")?;
+                        data = Node::Bytes(if raw == "." {
+                            vec![]
+                        } else {
+                            STANDARD.decode(raw)?
+                        });
+                    }
                     validate_reducer(ty, &data)?;
                     descriptor(ty, data)
                 }
@@ -315,9 +404,7 @@ impl<'a> Reader<'a> {
                     match ty.as_str() {
                         "Uint8Array" if data == "." => Node::Bytes(Vec::new()),
                         "Uint8Array" => Node::Bytes(STANDARD.decode(data)?),
-                        "Date" if !self.live => {
-                            Node::tagged("date", [("value", Node::Text(data.into()))])
-                        }
+                        "Date" => Node::tagged("date", [("value", Node::Text(data.into()))]),
                         "BigInt" if !self.live => {
                             Node::tagged("bigint", [("value", Node::Text(data.into()))])
                         }

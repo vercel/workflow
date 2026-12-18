@@ -60,6 +60,47 @@ export const lockCases = [
 ];
 
 export const cases = [
+  { title: 'start() runtime option: quickjs', guest: 'quickjs' },
+  ...[
+    'promiseRaceWorkflow',
+    'readableStreamWorkflow',
+    'hookWorkflow',
+    'sleepingWorkflow',
+    'workflowAndStepMetadataWorkflow',
+    'closureVariableWorkflow - nested step functions with closure variables',
+    'customSerializationWorkflow - custom class serialization with WORKFLOW_SERIALIZE/WORKFLOW_DESERIALIZE',
+  ].map((title) => ({
+    title: `${title} (QuickJS via start())`,
+    guest: 'quickjs',
+  })),
+  {
+    title:
+      'nested function calls preserve message and stack trace (QuickJS via start())',
+    guest: 'quickjs',
+    outcome: 'failed',
+  },
+  ...[
+    'readableStreamWorkflow',
+    'no startIndex (reads all chunks)',
+    'reads of a completed stream: startIndex, getTailIndex and getChunks',
+    'getTailIndex returns -1 before any chunks are written',
+    'outputStreamInsideStepWorkflow - getWritable() called inside step functions',
+    'utf8StreamWorkflow',
+    'distributedAbortController - manual abort triggers signal',
+    'distributedAbortController - TTL expiration triggers signal',
+    'distributedAbortController - reconnect to existing controller',
+    'workflowAndStepMetadataWorkflow',
+    'metadataFromHelperWorkflow - getWorkflowMetadata/getStepMetadata work from module-level helper (#1577)',
+    'webhookWorkflow',
+    'parallelStepsThenWebhookWorkflow - no hook_conflict from same-tick replay race',
+    'resume-or-start route pattern - resumeHook retried after start() reaches the new run',
+    'plainModuleDoneHook resumed via plain API route (o2flow shape)',
+    'addTenWorkflow via pages router',
+    'resilient start: addTenWorkflow completes when run_created returns 500',
+    'fetchWorkflow',
+  ].map((title) => ({ title })),
+  { title: 'writableForwardedFromWorkflowWorkflow', descendants: 1 },
+  { title: 'writableForwardedFromStepWorkflow', descendants: 1 },
   ...[
     'stepFunctionPassingWorkflow - step function references can be passed as arguments (without closure vars)',
     'stepFunctionWithClosureWorkflow - step function with closure variables passed as argument',

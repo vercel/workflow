@@ -2560,12 +2560,14 @@ export function getWorkflowReducers(
  * Reducers for serialization boundary from within the step execution
  * environment, passing return value to the workflow handler.
  *
+ * @internal The experimental host uses these same pipes for live stream handles.
+ *
  * @param global
  * @param ops
  * @param runId
  * @returns
  */
-function getStepReducers(
+export function getStepReducers(
   global: Record<string, any> = globalThis,
   ops: Promise<void>[],
   runId: string,

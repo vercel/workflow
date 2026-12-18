@@ -7,6 +7,12 @@ import { wasmPool } from './bridge.mjs';
 import { liveStats, simulatorHandler } from './live-host.mjs';
 
 const { compileBundle } = await import('./production.mjs');
+const { stripInlineSourceMap } = await import(
+  '../../packages/core/dist/source-map.js'
+);
+const { parseWorkflowName } = await import(
+  '../../packages/utils/dist/parse-name.js'
+);
 const { spec9Orchestrator } = await import(
   '../../packages/core/dist/runtime/spec9/delivery.js'
 );
@@ -23,15 +29,27 @@ export function createHost(name) {
   const create = binding(name, process.env.WORKFLOW_CORE_BINARY);
   const evidence = process.env.WORKFLOW_CORE_EVIDENCE;
   const programs = new WeakMap();
-  function programFor(script) {
-    let program = programs.get(script);
-    if (!program) {
-      program = compileBundle(script, 'node', { hostCodec: true });
-      programs.set(script, program);
+  function programFor(script, guest, code, workflowName) {
+    let pair = programs.get(script);
+    if (!pair) {
+      pair = {};
+      programs.set(script, pair);
     }
-    return program;
+    if (guest === 'quickjs') {
+      pair.quickjs ??= {
+        ...compileBundle(undefined, 'quickjs'),
+        quickScript: {
+          source: stripInlineSourceMap(code),
+          filename:
+            parseWorkflowName(workflowName)?.moduleSpecifier || workflowName,
+        },
+      };
+      return pair.quickjs;
+    }
+    pair.node ??= compileBundle(script, 'node', { hostCodec: true });
+    return pair.node;
   }
-  const driver = { create, programFor, guest: 'node', localWorld: true };
+  const driver = { create, programFor, localWorld: true };
   return {
     ...spec9Orchestrator,
     writeMaxDeliveriesFailure(...args) {
@@ -49,14 +67,15 @@ export function createHost(name) {
         message.runInput ??
         delivery.prefetchedRun ??
         (await world.runs.get(runId, { resolveData: 'none' }));
-      assert.equal(
-        run.executionContext?.workflowVm,
-        'node',
-        'expected a Node run'
+      const guest = run.executionContext?.workflowVm;
+      assert.ok(
+        guest === 'node' || guest === 'quickjs',
+        'expected a stamped VM'
       );
       const stats = liveStats();
       const execute = simulatorHandler(spec9Orchestrator.runDelivery, {
         ...driver,
+        guest,
         code: workflowCode,
         stats,
       });
@@ -66,7 +85,7 @@ export function createHost(name) {
         // it started. An SDK-only completion or warm-up cannot satisfy it.
         appendFileSync(
           evidence,
-          `${JSON.stringify({ name, runId, runSpecVersion, stats })}\n`
+          `${JSON.stringify({ name, runId, runSpecVersion, guest, stats })}\n`
         );
       }
       return result;

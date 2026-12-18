@@ -211,19 +211,20 @@ messages and World. This tests local execution with a checkout-provided
 bridge, not distribution of a Rust binary in an npm tarball.
 
 `WORKFLOW_EXPERIMENTAL_CORE` is separate from `WORKFLOW_VM`. The runner
-pins `WORKFLOW_VM=node` and sets `WORKFLOW_SPEC_VERSION` from
-`WORKFLOW_CORE_SPEC` (default 9) for both server and client. The default
-core (`typescript` or unset) uses normal SDK routing.
+defaults to `WORKFLOW_VM=node` and sets `WORKFLOW_SPEC_VERSION` from
+`WORKFLOW_CORE_SPEC` (default 9) for both server and client. An explicit
+`start({ runtime: 'quickjs' })` selects QuickJS for the life of that run.
+The default core (`typescript` or unset) uses normal SDK routing.
 An unknown selection, missing preload, unavailable binary or mismatched
 run cannot silently switch back to TypeScript.
 
-The [baseline](workbench-cases.mjs) selects 161 tests from the unchanged
+The [baseline](workbench-cases.mjs) selects 190 tests from the unchanged
 [SDK suite](../../packages/core/e2e/e2e.test.ts) on each binding and checks
-224 distinct runs, including the force-support probe.
+255 distinct runs, including the force-support probe.
 
 | Run spec | Existing tests | Verified runs | Coverage |
 | --- | ---: | ---: | --- |
-| 9 | 147 | 201 | Base execution, abort signals, step references and class serialization |
+| 9 | 176 | 232 | Base execution, signals, references, classes, streams and HTTP, including nine QuickJS cases |
 | 10 | 6 | 9 | Rate reservations, burst, sharing and max-wait refusals |
 | 11 | 8 | 14 | Lock concurrency, handoff, disposal, reclamation and lease loss |
 
@@ -232,14 +233,24 @@ reusable hooks, lifecycle callbacks, attributes, parallel branches, races
 and timers. Hook cases include competing owners, admission before run
 start, retention, explicit release and forced takeover. Child cases include
 step-backed owner accessors, signal delivery, failure, fan-out on a shared
-system hook and a 15-run recursive tree. The Node guest evaluates the SDK's
-compiled bundle separately from its own bootstrap, preserving the script
-filename and line offsets for the Next dev source-map assertions.
+system hook and a 15-run recursive tree. Stream cases cover named output,
+tail and chunk reads, forwarded writables and returned readable streams.
+Webhooks cover default, static and manual responses, alongside a real
+fetch and repeated webhook registration after parallel steps.
+
+The [VM adapter](live-vm.mjs) keeps the Node delivery loop for both guests.
+The [host](workbench-host.mjs) selects the guest from the run stamp and
+checks the actual engine on every replay. Node reuses the SDK script.
+QuickJS compiles the same source separately from the bootstrap with its
+original filename. This preserves line offsets for source maps. Each replay
+gets a fresh realm; compiled code is cached per engine.
 
 The runner compares the exact set of passing titles, including duplicate
 fixtures, and counts the starts associated with each title. It checks
 repeated tracking of the same parent, finds untracked descendants by
-`$rootRunId` in SQLite, and checks each expected terminal status. Two
+`$rootRunId` in SQLite, and checks each expected terminal status. A test
+that returns on the first chunk still requires terminal delivery evidence.
+The stored guest, selected guest and execution engine must agree. Two
 additional force-support probe runs race cancellation against completion;
 the runner identifies the pair by its shared token and checks each against
 its recorded outcome. Every run must have Rust starts and fenced write
@@ -327,8 +338,16 @@ keeps the last encoding pair up to 1 MiB per shape in each delivery.
 It checks exact bytes and returns independent mutable copies. The SDK
 compresses before encryption and authenticates before decompression and
 cache lookup. Keys remain on the host. Frozen state, shared objects,
-getters, streams and thrown step errors use their
+getters and thrown step errors use their
 existing SDK handlers. A marked step gets its own child state context.
+
+The [web bindings](web-values.mjs) expose inert references in the guest.
+Body reads schedule the SDK's built-in steps. A step returning a stream
+uses the SDK pipe exactly once; the Rust codec preserves its reference,
+byte framing and any forwarding target. Step hydration passes the native
+stream state and run-ready barrier to the SDK, so writes still flush and
+forward under the owner's encryption policy. A webhook's reply channel
+travels with the request until a step calls `respondWith()`.
 
 The [JS adapter](sdk-values.mjs) maps registered classes and instances,
 step and workflow references, error values and `undefined` to versioned

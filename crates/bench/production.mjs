@@ -3,6 +3,7 @@
 // not preordered turns. This adapter has no World or dispatch interface.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { getPortLazy } from '../../packages/core/dist/runtime/get-port-lazy.js';
 import { runIdCreatedAt } from '../../packages/core/dist/runtime/run-id-time.js';
 import { resolveRunStartHook } from '../../packages/core/dist/runtime/start-hook-binding.js';
 import { isUnserializableStepInputPlaceholder } from '../../packages/core/dist/runtime/unserializable-step.js';
@@ -14,11 +15,14 @@ import {
   hydrateWorkflowArguments,
   hydrateWorkflowReturnValue,
 } from '../../packages/core/dist/serialization.js';
+import { getWorkflowRunStreamId } from '../../packages/core/dist/util.js';
 import { resolveLockCall } from '../../packages/core/dist/workflow/lock-call.js';
 import { resolveRateLimitCall } from '../../packages/core/dist/workflow/rate-limit-call.js';
+import { createWorkflowBaseUrl } from '../../packages/utils/dist/index.js';
 import { compileGuest, nodeGuest, quickGuest } from './guest.mjs';
 import { portableValue, transfer } from './handles.mjs';
 import { sdkValues } from './sdk-values.mjs';
+import { installWeb } from './web-values.mjs';
 
 const require = createRequire(
   new URL('../../packages/core/package.json', import.meta.url)
@@ -50,6 +54,11 @@ const descriptors = Object.fromEntries(
     'WorkflowFunction',
     'AbortController',
     'AbortSignal',
+    'ReadableStream',
+    'WritableStream',
+    'Request',
+    'Response',
+    'Headers',
   ].map((name) => [
     name,
     (data) => ({
@@ -191,9 +200,9 @@ async function eventData(event, run, key, codec) {
         error: rejection(await hydrateStepError(data.error, runId, key)),
       };
     case 'hook_created':
-      assert.ok(!data.isWebhook, 'unsupported webhook');
       return {
         token,
+        isWebhook: data.isWebhook === true,
         tokenRetentionUntil:
           data.tokenRetentionUntil && milliseconds(data.tokenRetentionUntil),
       };
@@ -301,7 +310,21 @@ export async function prepareHistory(
     seq,
     events: rows,
   };
-  return { history, vm, argument: portableValue(values.project(args)) };
+  const metadata = {
+    workflowStartedAt: +(run.startedAt ?? epoch),
+    url: createWorkflowBaseUrl(
+      process.env.VERCEL_URL
+        ? `https://${process.env.VERCEL_URL}`
+        : `http://localhost:${(await getPortLazy()) ?? 3000}`
+    ),
+    features: { encryption: !!key },
+  };
+  return {
+    history,
+    vm,
+    metadata,
+    argument: portableValue(values.project(args)),
+  };
 }
 
 // Snapshots can be cloned and audited many times. Give each guest its own
@@ -331,11 +354,12 @@ export function tokenGenerator({ runId, workflowName, deploymentId, epoch }) {
   };
 }
 
-export function bundleInput(history, argument) {
+export function bundleInput(history, argument, metadata) {
   return [
     {
       workflowName: history.workflowName,
       workflowRunId: history.runId,
+      ...metadata,
       ...(history.startHook && { startToken: history.startHook.token }),
     },
     ...argument,
@@ -371,6 +395,9 @@ export async function prepareEvents(run, events, key, codec) {
 // Compile the SDK's listener and composite-signal semantics in the receiving
 // realm. Only the controller-to-engine binding is specific to the experiment.
 const guestBindings = `(() => {
+  // Same inert console as the SDK's QuickJS bootstrap. A cold replay
+  // must not repeat the workflow's console side effects.
+  globalThis.console ??= { log() {}, error() {}, warn() {}, info() {} };
   const ABORT_STREAM_NAME = Symbol.for('WORKFLOW_ABORT_STREAM_NAME');
   const ABORT_HOOK_TOKEN = Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN');
   ${createWorkflowAbortSignalClass}
@@ -380,6 +407,7 @@ const guestBindings = `(() => {
   globalThis.AbortSignal = createAbortSignalConstructor(TypeError, Signal);
   return {
     Signal,
+    web: (${installWeb})(globalThis.streamId),
     stepReducer: (${getStepFunctionReducer})().StepFunction,
     stepReviver: value => (${getStepFunctionReviver})().StepFunction(value),
   };
@@ -406,6 +434,7 @@ function resolveResource(raw) {
 
 export function compileBundle(bundle, vm, { hostCodec = false } = {}) {
   function invoke(context, ...args) {
+    context.workflowStartedAt = new Date(context.workflowStartedAt);
     globalThis[Symbol.for('WORKFLOW_CONTEXT')] = context;
     return globalThis.__private_workflows.get(context.workflowName)(...args);
   }
@@ -417,21 +446,27 @@ export function compileBundle(bundle, vm, { hostCodec = false } = {}) {
       guestBindings,
     }),
     resolveResource,
+    streamId: getWorkflowRunStreamId,
     vm,
   };
 }
 
-export async function audit({ history, argument, vm }, workflow, create) {
+export async function audit(
+  { history, argument, vm, metadata },
+  workflow,
+  create
+) {
   const session = create();
   const bundled = typeof workflow !== 'function';
   if (bundled) assert.equal(workflow.vm, vm, 'wrong bundle engine');
   const guest = await (vm === 'node' ? nodeGuest : quickGuest)(
-    bundled ? bundleInput(history, argument) : argument,
+    bundled ? bundleInput(history, argument, metadata) : argument,
     bundled
       ? workflow
       : {
           ...compileGuest(workflow, undefined, { shadow: vm, guestBindings }),
           resolveResource,
+          streamId: getWorkflowRunStreamId,
         },
     undefined,
     tokenGenerator(history)

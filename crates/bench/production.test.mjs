@@ -33,6 +33,19 @@ async function parallel(n) {
   return step('audit_save')(Date.now() - start >= 1000 ? a * 100 + b : -1);
 }
 
+async function readBody() {
+  const response = new Response('streamed résumé', {
+    status: 201,
+    headers: { 'x-sample': 'body' },
+  });
+  // Invoke the durable method with an explicit receiver so the same log
+  // can be produced by SDK versions with shadowing instance fields.
+  return {
+    status: response.status,
+    text: await Response.prototype.text.call(response),
+  };
+}
+
 async function boundCapture(offset) {
   const step = globalThis[Symbol.for('WORKFLOW_USE_STEP')];
   const add = step('audit_add', () => ({ offset })).bind({ base: 10 }, 3);
@@ -208,6 +221,13 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
         bodies++;
         return value;
       });
+      registerStepFunction(
+        '__builtin_response_text',
+        async function readText() {
+          bodies++;
+          return this.text();
+        }
+      );
       registerStepFunction('audit_add', async function add(a, b) {
         bodies++;
         const { closureVars } =
@@ -283,6 +303,34 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
       assert.deepEqual(run(true), run(false));
     });
     for (const vm of ['node', 'quickjs']) {
+      it(`${vm}: replays a durable body read without opening another reader`, async () => {
+        const { world, runId, start } = await setupOrchestratorRun(
+          code(readBody),
+          [],
+          {},
+          vm
+        );
+        await world.deliver(start);
+        await world.runOnClock();
+        assert.deepEqual(await runResult(world), {
+          status: 201,
+          text: 'streamed résumé',
+        });
+        const { snapshot } = await compare(readBody, world, runId);
+        const recorded = snapshot.history.events.find(
+          (e) =>
+            e.eventData?.stepName === '__builtin_response_text' &&
+            e.eventData.input
+        );
+        const receiver = recorded.eventData.input.data.thisVal;
+        assert.equal(receiver.type, 'js.Response');
+        receiver.data.body.data.bodyInit = 'different';
+        await assert.rejects(
+          audit(snapshot, readBody, bindings.napi),
+          /creation diverged/
+        );
+        assert.equal(bodies, 1);
+      });
       it(`${vm}: shadow checks bound receivers, partial arguments and captures without executing the step`, async () => {
         const { world, runId, start } = await setupOrchestratorRun(
           code(boundCapture),

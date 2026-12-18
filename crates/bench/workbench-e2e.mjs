@@ -77,14 +77,30 @@ function reached(run, deliveries) {
   });
 }
 
-function trackedRuns(db) {
+async function awaitTerminal(tracked, status) {
+  // Some SDK tests finish as soon as they read the first stream packet.
+  // The workflow still has to close its writers and commit its outcome.
+  const deadline = Date.now() + 30_000;
+  let pending = tracked;
+  while (Date.now() < deadline) {
+    pending = pending.filter(({ runId }) =>
+      ['pending', 'running'].includes(status.get(runId)?.status)
+    );
+    if (!pending.length) break;
+    await delay(100);
+  }
+}
+
+async function trackedRuns(db) {
   const sidecar = 'e2e-diagnostics-nextjs-turbopack-local.json';
   copyFileSync(sidecar, join(out, 'runs.json'));
   const tracked = JSON.parse(readFileSync(sidecar, 'utf8'));
   const runs = [];
   const status = db.prepare(
-    "SELECT status, json_extract(doc, '$.specVersion') AS version FROM runs WHERE run_id = ?"
+    `SELECT status, json_extract(doc, '$.specVersion') AS version,
+     json_extract(doc, '$.executionContext.workflowVm') AS guest FROM runs WHERE run_id = ?`
   );
+  await awaitTerminal(tracked, status);
   // The first concurrent force case to reach the shared capability probe
   // owns both starts in the sidecar. Its cleanup races resume with cancel.
   const probe =
@@ -116,8 +132,7 @@ function trackedRuns(db) {
     }
     run.tracks = 1;
     byId.set(run.runId, run);
-    const { status: actual, version } = status.get(run.runId);
-    assert.equal(version, spec, run.runId);
+    const { status: actual } = status.get(run.runId);
     runs.push(run);
     const match = probe.get(run.runId);
     if (match) {
@@ -150,7 +165,17 @@ function trackedRuns(db) {
   for (const [title, remaining] of outcomes)
     assert.equal(remaining.length, 0, `missing run for ${title}`);
   assert.equal(new Set(runs.map((r) => r.runId)).size, runs.length);
+  checkEngines(runs, status);
   return runs;
+}
+
+function checkEngines(runs, status) {
+  for (const run of runs) {
+    const { version, guest } = status.get(run.runId);
+    assert.equal(version, spec, run.runId);
+    assert.equal(guest, baseline.get(run.testName)?.guest ?? 'node', run.runId);
+    run.guest = guest;
+  }
 }
 
 function checkTracks(byId) {
@@ -166,6 +191,17 @@ function checkTracks(byId) {
       title
     );
   }
+}
+
+function checkDelivery(row, guest, runId) {
+  assert.equal(row.name, name);
+  assert.equal(row.runSpecVersion, spec);
+  assert.equal(row.guest, guest, `${runId}: wrong guest selection`);
+  if (row.stats.starts)
+    assert.equal(row.stats.engine, guest, `${runId}: wrong guest execution`);
+  assert.equal(row.stats.writerError, undefined);
+  assert.equal(row.stats.dispatchError, undefined);
+  assert.equal(row.stats.codec?.fallback ?? 0, 0, `${runId}: codec fallback`);
 }
 
 async function checkRuns() {
@@ -184,7 +220,7 @@ async function checkRuns() {
   });
   let runs;
   try {
-    runs = trackedRuns(db);
+    runs = await trackedRuns(db);
     writeFileSync(
       join(out, 'verified-runs.json'),
       JSON.stringify(runs, null, 2)
@@ -205,20 +241,10 @@ async function checkRuns() {
       break;
     await delay(100);
   }
-  for (const { runId, testName, outcome } of runs) {
+  for (const { runId, testName, outcome, guest } of runs) {
     const rows = deliveries.filter((d) => d.runId === runId);
     assert.ok(rows.length, `${testName}: no Rust deliveries for ${runId}`);
-    for (const row of rows) {
-      assert.equal(row.name, name);
-      assert.equal(row.runSpecVersion, spec);
-      assert.equal(row.stats.writerError, undefined);
-      assert.equal(row.stats.dispatchError, undefined);
-      assert.equal(
-        row.stats.codec?.fallback ?? 0,
-        0,
-        `${runId}: codec fallback`
-      );
-    }
+    for (const row of rows) checkDelivery(row, guest, runId);
     const count = (key) => rows.reduce((n, d) => n + d.stats[key], 0);
     assert.ok(
       count('starts') && count('writePlans'),

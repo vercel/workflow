@@ -102,6 +102,10 @@ null is a real payload. Rust buffers receipts until claimed and chooses
 among ready subscriptions by consumption order. An unclaimed payload does
 not advance the delivery clock. `advance` retains one-shot behavior.
 
+A public webhook and a private hook are different registrations even if
+their tokens match. Replay checks the persisted webhook flag, and live
+decisions carry it with the creation metadata. The host handles HTTP I/O.
+
 `History::start_hook` represents a hook created at admission. The first
 matching call consumes a normal ID draw but opens the admission ID. Rust
 parks receipts and takeovers for that ID even before `run_started`, and

@@ -19,6 +19,7 @@ function replace(parent, source, adapter) {
   adapters.set(`${parent}#${source}`, new URL(adapter, import.meta.url).href);
 }
 replace(delivery, '../../workflow.js', './live-workflow.mjs');
+replace(delivery, '../vm-mode.js', './live-vm.mjs');
 replace(delivery, './in-band-writer.js', './live-writer.mjs');
 replace(delivery, './step-wait-creation.js', './live-creation.mjs');
 replace(

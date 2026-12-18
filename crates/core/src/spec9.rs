@@ -119,6 +119,8 @@ pub enum Kind<P> {
     },
     HookCreated {
         token: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        is_webhook: bool,
         token_retention_until: Option<u64>,
     },
     HookConflict {
@@ -451,6 +453,11 @@ impl<P: Clone + Default + Eq> Replay<P> {
             if let Some((_, options)) = hooks.and_then(|h| h.options.iter().find(|(n, _)| *n == id))
             {
                 hook_options = options.clone();
+                if options.is_webhook
+                    && (options.force || options.is_system || options.min_retention_ms.is_some())
+                {
+                    return Err("invalid webhook options");
+                }
                 if options.abort_signal {
                     // The controller's stream and token share the first
                     // draw. The system hook itself consumes the next one.
@@ -809,8 +816,12 @@ impl<P: Clone + Default + Eq> Replay<P> {
                 let value = match kind {
                     Kind::HookCreated {
                         token: t,
+                        is_webhook,
                         token_retention_until,
-                    } if !claim.created && token == &t => {
+                    } if !claim.created
+                        && token == &t
+                        && is_webhook == claim.hook_options.is_webhook =>
+                    {
                         claim.created = true;
                         claim.token_retention_until = token_retention_until;
                         if claim.hook_options.abort_signal {

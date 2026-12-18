@@ -52,7 +52,12 @@ function portable(value, seen, depth = 0) {
 
 function container(value, seen, depth) {
   const proto = Object.getPrototypeOf(value);
-  if (proto === DOMException.prototype || types.isNativeError(value)) {
+  if (
+    proto === DOMException.prototype ||
+    types.isNativeError(value) ||
+    types.isArrayBuffer(value) ||
+    (types.isDate(value) && Number.isFinite(Date.prototype.getTime.call(value)))
+  ) {
     seen.needsProjection = true;
     return true;
   }
@@ -229,7 +234,18 @@ export async function dehydrateStepArguments(...params) {
 
 export async function hydrateStepArguments(...params) {
   const codec = deliveryCodec(currentDriver());
-  const [data, runId, key, ops, global, revivers, , , , context] = params;
+  const [
+    data,
+    runId,
+    key,
+    ops,
+    global,
+    revivers,
+    deploymentId,
+    streamStates,
+    runReadyBarrier,
+    context,
+  ] = params;
   if (!codec || global !== globalThis || Object.keys(revivers ?? {}).length)
     return sdk.hydrateStepArguments(...params);
   const args = await codec.read(data, true, key, () => undefined);
@@ -241,7 +257,16 @@ export async function hydrateStepArguments(...params) {
     thisVal: undefined,
     ...values.hydrate(
       args,
-      () => (bindings ??= sdk.getStepRevivers(global, ops, runId, key))
+      () =>
+        (bindings ??= sdk.getStepRevivers(
+          global,
+          ops,
+          runId,
+          key,
+          deploymentId,
+          streamStates,
+          runReadyBarrier
+        ))
     ),
     [STATE_REFS_FIELD]: 1,
   };
@@ -250,15 +275,61 @@ export async function hydrateStepArguments(...params) {
   return invocation;
 }
 
+// The native step owns the pipe. Register it once, with the same flush and
+// run-ready barriers as the SDK. Only its descriptor enters the Rust codec.
+function stepWebValue(value, params) {
+  const [, runId, key, ops, global, , framed, , ready, readback, framedAbort] =
+    params;
+  const reducers = sdk.getStepReducers(
+    global,
+    ops,
+    runId,
+    key,
+    framed,
+    ready,
+    readback,
+    framedAbort
+  );
+  const encode = (type, input) => values.tag(type, reducers[type](input));
+  if (value instanceof ReadableStream) return encode('ReadableStream', value);
+  if (value instanceof WritableStream) return encode('WritableStream', value);
+  if (value instanceof Headers) return encode('Headers', value);
+  const result = encode(
+    value instanceof Request ? 'Request' : 'Response',
+    value
+  );
+  const fields = result.data;
+  fields.headers = encode('Headers', fields.headers);
+  if (fields.body) fields.body = encode('ReadableStream', fields.body);
+  if (fields.responseWritable)
+    fields.responseWritable = encode('WritableStream', fields.responseWritable);
+  if (fields.signal)
+    fields.signal = values.tag(
+      'AbortSignal',
+      values.project(reducers.AbortSignal(fields.signal))
+    );
+  return result;
+}
+
+function reduceResult(value, params) {
+  if (!value || typeof value !== 'object' || types.isProxy(value)) return value;
+  if (
+    value instanceof ReadableStream ||
+    value instanceof WritableStream ||
+    value instanceof Request ||
+    value instanceof Response ||
+    value instanceof Headers
+  )
+    return stepWebValue(value, params);
+  return values.reduce(value);
+}
+
 export function dehydrateStepReturnValue(...params) {
   const codec = deliveryCodec(currentDriver());
   const [value, , key, , global, legacy, , compression] = params;
   if (!codec || global !== globalThis || legacy)
     return sdk.dehydrateStepReturnValue(...params);
-  const reduced =
-    value && typeof value === 'object' && !types.isProxy(value)
-      ? values.reduce(value)
-      : value;
+  const reduced = reduceResult(value, params);
   if (value === reduced && !types.isProxy(value) && values.unregistered(value))
     throw serializationFailure('step return value');
   return codec.write(

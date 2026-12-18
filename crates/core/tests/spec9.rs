@@ -1,8 +1,8 @@
 use workflow_sdk_core::{
     Call, Reply, Resolution,
     spec9::{
-        AttributeWriter, Clock, Event, History, HookEnd, HookInterest, HookOwner, Kind, Progress,
-        Replay, Resource, ResourceResult, StartHook, Status, consumption_order,
+        AttributeWriter, Clock, Event, History, HookEnd, HookInterest, HookOptions, HookOwner,
+        Kind, Progress, Replay, Resource, ResourceResult, StartHook, Status, consumption_order,
         live::{Decision, Input, Invocation, Repair, Session},
     },
 };
@@ -642,6 +642,54 @@ fn attribute_ack_matches_changes_and_flags_without_advancing_delivery_time() {
 }
 
 #[test]
+fn webhook_admission_is_part_of_replay_identity() {
+    for (requested, recorded) in [(true, false), (false, true), (true, true)] {
+        let mut history = log(Clock::Delivery);
+        let id = format!("hook_{}", history.first_ulid);
+        history.events.truncate(2);
+        history.events.push(event(
+            3,
+            Kind::HookCreated {
+                token: "endpoint".into(),
+                is_webhook: recorded,
+                token_retention_until: None,
+            },
+            Some(&id),
+        ));
+        history.seq = 3;
+        let mut session = Session::new(history).unwrap();
+        session.advance(Input::Start).unwrap();
+        let result = session.advance(Input::Reply(
+            Reply {
+                calls: vec![Call::Hook {
+                    token: "endpoint".into(),
+                }],
+                result: None,
+            },
+            HookInterest {
+                options: vec![(
+                    0,
+                    HookOptions {
+                        is_webhook: requested,
+                        ..Default::default()
+                    },
+                )],
+                payloads: vec![0],
+                ..Default::default()
+            },
+        ));
+        if requested != recorded {
+            assert!(matches!(result, Err(err) if err.slot == 3));
+        } else {
+            assert!(
+                matches!(result, Ok(Progress::Verified(Decision::Suspend(items)))
+                if matches!(items.as_slice(), [Invocation::Hook { is_webhook: true, has_created_event: true, .. }]))
+            );
+        }
+    }
+}
+
+#[test]
 fn live_hook_metadata_belongs_to_the_issued_operation_until_creation() {
     let mut history = log(Clock::Delivery);
     let first = format!("hook_{}", history.first_ulid);
@@ -687,6 +735,7 @@ fn live_hook_metadata_belongs_to_the_issued_operation_until_creation() {
         3,
         Kind::HookCreated {
             token: "alpha".into(),
+            is_webhook: false,
             token_retention_until: None,
         },
         Some(&first),
@@ -986,6 +1035,7 @@ fn registration_and_buffered_payloads_are_distinct_and_claimed_in_order() {
             3,
             Kind::HookCreated {
                 token: "review".into(),
+                is_webhook: false,
                 token_retention_until: None,
             },
             Some(&hook),

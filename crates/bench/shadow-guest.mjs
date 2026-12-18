@@ -53,17 +53,26 @@ export function installShadow({
 
   function createHook(input = {}) {
     if (!input.isSystem) protect();
-    const { metadata: data, experimental_force: force, isSystem } = input;
+    const {
+      metadata: data,
+      experimental_force: force,
+      isSystem,
+      isWebhook,
+    } = input;
     const token = hookToken(input);
     const bindsStart = bindStart(input);
-    if (input.isWebhook) throw Error('Unsupported webhook');
     const retention = input.minRetention ?? input.experimental_minRetention;
     const minRetentionMs =
       retention === undefined ? undefined : delay(retention);
     const id = issue({ Hook: { token } });
-    if (data !== undefined) metadata.set(id, snapshot(data));
-    if (force || isSystem || minRetentionMs !== undefined)
-      options.set(id, { force: !!force, isSystem: !!isSystem, minRetentionMs });
+    if (data !== undefined) metadata.set(id, snapshot(sdk.project(data)));
+    if (force || isSystem || isWebhook || minRetentionMs !== undefined)
+      options.set(id, {
+        force: !!force,
+        isSystem: !!isSystem,
+        isWebhook: !!isWebhook,
+        minRetentionMs,
+      });
     const state = { token, registered: bindsStart };
     hooks.set(id, state);
     const dispose = () => {

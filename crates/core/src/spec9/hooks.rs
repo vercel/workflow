@@ -22,6 +22,7 @@ pub struct StartHook {
 pub struct HookOptions {
     pub force: bool,
     pub is_system: bool,
+    pub is_webhook: bool,
     pub abort_signal: bool,
     pub min_retention_ms: Option<u64>,
 }

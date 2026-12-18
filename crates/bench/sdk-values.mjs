@@ -1,8 +1,15 @@
 // Compiled into the guest too. Only registered classes are revived, using the
 // receiving realm's registrations. A class ID never names a module to load.
-export function sdkValues({ Signal, stepReducer, stepReviver } = {}) {
+export function sdkValues({ Signal, stepReducer, stepReviver, web } = {}) {
   const stream = Symbol.for('WORKFLOW_ABORT_STREAM_NAME');
   const token = Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN');
+  const webTypes = new Set([
+    'js.Request',
+    'js.Response',
+    'js.Headers',
+    'js.ReadableStream',
+    'js.WritableStream',
+  ]);
   const errorTypes = new Set([
     'Error',
     'TypeError',
@@ -72,6 +79,25 @@ export function sdkValues({ Signal, stepReducer, stepReviver } = {}) {
     if (!value || typeof value !== 'object') return value;
     if (Object.hasOwn(value, stream)) return reduceAbort(value);
     const proto = Object.getPrototypeOf(value);
+    if (!proto || proto === Object.prototype || proto === Array.prototype)
+      return value;
+    return reduceObject(value, proto);
+  }
+
+  function reduceObject(value, proto) {
+    if (proto === Date.prototype)
+      return !Number.isFinite(Date.prototype.getTime.call(value))
+        ? value
+        : {
+            $workflow: 'date',
+            value: Date.prototype.toISOString.call(value),
+          };
+    if (proto === ArrayBuffer.prototype)
+      return tag('ArrayBuffer', new Uint8Array(value));
+    if (web) {
+      const reference = web.reduce(value, tag);
+      if (reference !== value) return reference;
+    }
     if (proto === globalThis.DOMException?.prototype)
       return tag(
         'DOMException',
@@ -85,8 +111,6 @@ export function sdkValues({ Signal, stepReducer, stepReviver } = {}) {
   }
 
   function reduceInstance(value, proto) {
-    if (!proto || proto === Object.prototype || proto === Array.prototype)
-      return value;
     const cls = Object.getOwnPropertyDescriptor(proto, 'constructor')?.value;
     const id = cls && Object.getOwnPropertyDescriptor(cls, 'classId')?.value;
     if (
@@ -182,9 +206,14 @@ export function sdkValues({ Signal, stepReducer, stepReviver } = {}) {
   }
 
   function revive(value, revivers) {
+    if (value?.$workflow === 'date') return new Date(value.value);
     if (value?.$workflow !== 'extension' || value.version !== 1) return value;
     const { data } = value;
+    if (webTypes.has(value.type))
+      return reviveWeb(value.type.slice(3), data, revivers);
     switch (value.type) {
+      case 'js.ArrayBuffer':
+        return new Uint8Array(data).buffer;
       case 'js.Undefined':
         return undefined;
       case 'js.AbortController':
@@ -210,10 +239,19 @@ export function sdkValues({ Signal, stepReducer, stepReviver } = {}) {
       case 'js.Instance':
         return reviveClass(value.type, data, revivers);
       default:
-        if (value.type.startsWith('js.') && errorTypes.has(value.type.slice(3)))
-          return reviveError(value.type.slice(3), data, revivers);
-        throw Error(`Unsupported SDK value ${value.type}`);
+        return reviveNamed(value.type, data, revivers);
     }
+  }
+
+  function reviveWeb(type, data, revivers) {
+    const fields = restore(data, revivers);
+    return revivers ? revivers()[type](fields) : web.revive(type, fields);
+  }
+
+  function reviveNamed(type, data, revivers) {
+    if (type.startsWith('js.') && errorTypes.has(type.slice(3)))
+      return reviveError(type.slice(3), data, revivers);
+    throw Error(`Unsupported SDK value ${type}`);
   }
 
   // Retain an own property with value undefined, distinct from a missing
@@ -245,6 +283,7 @@ export function sdkValues({ Signal, stepReducer, stepReviver } = {}) {
       reduced !== value &&
       (reduced.type === 'js.Instance' ||
         reduced.type === 'js.StepFunction' ||
+        webTypes.has(reduced.type) ||
         value instanceof Error)
     )
       reduced.data = mapTree(reduced.data, projectChild, depth + 1);
@@ -278,6 +317,7 @@ export function sdkValues({ Signal, stepReducer, stepReviver } = {}) {
   }
 
   return {
+    tag,
     reduce,
     project,
     restore,

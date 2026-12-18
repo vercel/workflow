@@ -158,7 +158,8 @@ list and writes the SDK's `args`, `closureVars`, `thisVal`, `stateRefs`
 envelope. The state marker shares the reference of an earlier numeric 1.
 `devalue::encode_live` and `devalue::decode_live` preserve undefined roots
 and edges, step and workflow references, class and instance descriptors,
-error subclasses, abort controllers, signals and `DOMException` values.
+error subclasses, dates, array buffers, abort controllers, signals and
+`DOMException` values.
 A step receiver and captured variables travel with the arguments for replay
 equality. Bound functions preserve even an explicitly undefined receiver.
 The [JS adapter](../bench/sdk-values.mjs) looks up the registered class
@@ -169,6 +170,11 @@ use a separate profile from ordinary portable application extensions.
 Shared containers, including aliases between arguments and captures, and
 other runtime-specific revivers use the SDK. Unmarked inputs also use
 the SDK, except for its explicit unexecutable step-input placeholder.
+
+An HTTP request or response preserves ordered header pairs and either a
+null body or a readable descriptor. A readable names a stream or carries
+an inline body, never both. Forwarded writables preserve the owner run,
+deployment and optional public key. Only the SDK host opens a stream.
 
 The native `storage` feature can wrap portable or opaque frames in `gzip` or `zstd` and then
 in `encr` (AES-256-GCM, fresh 12-byte nonce, ciphertext and 16-byte tag).

@@ -165,6 +165,9 @@ function install(
   });
   delete globalThis.generateToken;
   delete globalThis.resolveResource;
+  delete globalThis.streamId;
+  const reportFailure = globalThis.reportFailure;
+  delete globalThis.reportFailure;
   if (shadow) Date.now = () => now;
 
   function makeException({ name, message, lease }) {
@@ -258,7 +261,10 @@ function install(
     // Distinguish a rejected workflow from a failure in the host adapter
     // before forwarding the original thrown value to SDK error handling.
     if (failed && importWire) return { failure };
-    if (failed) throw failure;
+    if (failed) {
+      reportFailure?.();
+      throw failure;
+    }
     const reply = {
       Reply: { calls: calls.splice(0), result: snapshot(result) },
     };
@@ -335,7 +341,7 @@ const importActivation = new Script(
 );
 const reply = new Script('reply()');
 const bytecode = new WeakMap();
-let encoding;
+let webModules;
 
 export function nodeGuest(
   prefix,
@@ -348,9 +354,10 @@ export function nodeGuest(
       input: program.hostCodec ? prefix : portable(prefix, program.binary),
       generateToken,
       resolveResource: program.resolveResource,
+      streamId: program.streamId,
       // Full workbench bundles define stream subclasses and URL schemas at
       // module scope, even for workflows that never use a stream.
-      ...(program.bundled && {
+      ...((program.bundled || program.streamId) && {
         Headers,
         TextEncoder,
         TextDecoder,
@@ -378,6 +385,7 @@ export function nodeGuest(
       return copyWire(response);
     }
     return {
+      engine: 'node',
       runValue,
       runBinary: (message) =>
         transfer.encode(runValue(transfer.decode(message))),
@@ -385,6 +393,7 @@ export function nodeGuest(
     };
   }
   return {
+    engine: 'node',
     [program.binary ? 'runBinary' : 'runJSON'](message) {
       context.message = message;
       activate.runInContext(context);
@@ -413,23 +422,51 @@ export function installQuickGuest(vm, prefix, program) {
     bytecode.set(program, compiled);
   }
   vm.evalBytecode(compiled).dispose();
+  // Preserve source map offsets by compiling the actual Next.js script
+  // separately from the bootstrap, just like the SDK's Node script.
+  if (program.quickScript) {
+    const script = program.quickScript;
+    let code = bytecode.get(script);
+    if (!code) {
+      code = vm.compile(script.source, script.filename);
+      bytecode.set(script, code);
+    }
+    vm.evalBytecode(code).dispose();
+  }
 }
 
 export async function quickGuest(
   prefix,
   program = prefix === undefined ? reverseJoin : sequential,
-  _onWorkflowError,
+  onWorkflowError,
   generateToken
 ) {
-  if (program.bundled)
-    encoding ??= new WebAssembly.Module(
-      readFileSync(require.resolve('quickjs-wasi/encoding.so'))
-    );
+  if (program.streamId)
+    webModules ??= ['encoding', 'url', 'headers'].map((name) => ({
+      name,
+      wasm: new WebAssembly.Module(
+        readFileSync(require.resolve(`quickjs-wasi/${name}.so`))
+      ),
+    }));
   const vm = await QuickJS.create({
     wasm,
-    extensions: program.bundled ? [{ name: 'encoding', wasm: encoding }] : [],
+    extensions: program.streamId ? webModules : [],
   });
   try {
+    if (onWorkflowError)
+      vm.newFunction('reportFailure', () => {
+        onWorkflowError();
+        return vm.undefined;
+      }).consume((fn) => vm.global.setProp('reportFailure', fn));
+    if (program.streamId)
+      vm.newFunction('streamId', (runId, namespace) =>
+        vm.newString(
+          program.streamId(
+            runId.toString(),
+            namespace?.isUndefined ? undefined : namespace?.toString()
+          )
+        )
+      ).consume((fn) => vm.global.setProp('streamId', fn));
     if (program.resolveResource)
       vm.newFunction('resolveResource', (input) =>
         vm.newString(program.resolveResource(input.toString()))
@@ -446,6 +483,7 @@ export async function quickGuest(
   const apply = vm.global.getProp('activate');
   const finish = vm.global.getProp('reply');
   return {
+    engine: 'quickjs',
     [program.binary ? 'runBinary' : 'runJSON'](message) {
       const handle = program.binary
         ? vm.newUint8Array(message)

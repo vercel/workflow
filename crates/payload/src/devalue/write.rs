@@ -35,6 +35,16 @@ struct Flat<'a> {
 }
 
 impl<'a> Flat<'a> {
+    fn binary(&mut self, bytes: &[u8]) -> usize {
+        // A reducer must return a truthy string, even for zero bytes.
+        let text = if bytes.is_empty() {
+            ".".into()
+        } else {
+            STANDARD.encode(bytes)
+        };
+        self.scalar(Scalar::Text(Cow::Owned(text)))
+    }
+
     fn scalar(&mut self, key: Scalar<'a>) -> usize {
         let index = self.entries.len();
         *self.scalars.entry(key).or_insert_with_key(|key| {
@@ -73,13 +83,7 @@ impl<'a> Flat<'a> {
             Node::Text(v) => self.scalar(Scalar::Text(Cow::Borrowed(v))),
             Node::Bytes(bytes) => {
                 let index = self.reserve();
-                // A reducer must return a truthy string, even for zero bytes.
-                let text = if bytes.is_empty() {
-                    ".".into()
-                } else {
-                    STANDARD.encode(bytes)
-                };
-                let data = self.scalar(Scalar::Text(Cow::Owned(text)));
+                let data = self.binary(bytes);
                 self.entries[index] = format!(r#"["Uint8Array",{data}]"#);
                 index
             }
@@ -110,7 +114,11 @@ impl<'a> Flat<'a> {
                         );
                         let ty = ty.unwrap();
                         super::validate_reducer(ty, &obj["data"])?;
-                        format!(r#"["{ty}",{}]"#, self.visit(&obj["data"])?)
+                        let data = match (ty, &obj["data"]) {
+                            ("ArrayBuffer", Node::Bytes(bytes)) => self.binary(bytes),
+                            (_, data) => self.visit(data)?,
+                        };
+                        format!(r#"["{ty}",{data}]"#)
                     }
                     Some("extension") => {
                         let entry = self.reserve();
