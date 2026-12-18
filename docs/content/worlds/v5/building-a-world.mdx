@@ -691,7 +691,8 @@ export function createWorld(): World {
   return {
     ...base,
     streams: streamer.streams,
-    // The base World's flush interval applies to its own streamer.
+    // The runtime batches writes for this long before calling `streams`, so
+    // use your streamer's value rather than the one tuned for the base World.
     streamFlushIntervalMs: streamer.streamFlushIntervalMs,
     async close() {
       await base.close?.();
