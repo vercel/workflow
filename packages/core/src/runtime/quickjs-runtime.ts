@@ -1260,8 +1260,6 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
     getConflictResolvers: [],
   };
 
-  // Each await creates a new promise for the next payload.
-  // The correlationId stays the same — the resolver is replaced each time.
   function createHookPromise() {
     // A rejected registration can never receive a payload. The conflict
     // event may have been delivered on an earlier turn of this live VM.
@@ -1285,9 +1283,13 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
     if (hookState.forceClaimed) {
       return Promise.reject(hookState.forceClaimed);
     }
-    return new Promise(function(resolve, reject) {
-      globalThis.__resolvers[correlationId] = { resolve: resolve, reject: reject };
-    });
+    // As in workflow/hook.ts, share the next receipt across pending awaits.
+    // Delivery or release removes the entry, so a later await starts fresh.
+    var pending = globalThis.__resolvers[correlationId];
+    if (!pending) {
+      pending = globalThis.__resolvers[correlationId] = Promise.withResolvers();
+    }
+    return pending.promise;
   }
 
   function disposeHook() {
