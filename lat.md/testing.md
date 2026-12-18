@@ -6,6 +6,8 @@ Core package tests and end-to-end suites validate workflows through workbench ap
 
 Core package and end-to-end test commands cover local and deployed workbench applications.
 
+The spec 9 QuickJS runtime suites install their in-memory span processors in the OpenTelemetry SDK 2 provider constructor before exercising real deliveries.
+
 The [[packages/core/src/runtime/quickjs-snapshot-lifecycle.test.ts#invoke|QuickJS snapshot lifecycle harness]] awaits the promises passed to [[packages/core/src/runtime/wait-until.ts#safeWaitUntil]] before checking saves and deletes. The response can finish before compression or storage, so a timer cannot establish that those writes are complete.
 
 ```bash
