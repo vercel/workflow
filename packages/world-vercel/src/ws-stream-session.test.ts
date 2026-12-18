@@ -1,4 +1,8 @@
-import { FatalError, StreamError } from '@workflow/errors';
+import {
+  FatalError,
+  StreamError,
+  StreamWriteOutcomeUnknownError,
+} from '@workflow/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeFrame, encodeFrame } from './frames.js';
 import type { APIConfig } from './utils.js';
@@ -136,6 +140,12 @@ const { STREAM_WS_IDLE_REUSE_MS, resetIdleStreamSocketsForTest } = await import(
 const { DEFAULT_WS_MAX_MESSAGE_BYTES, MIN_WS_MAX_MESSAGE_BYTES } = await import(
   './ws-parts.js'
 );
+const { MAX_CHUNKS_PER_STREAM_WRITE } = await import('./stream-chunks.js');
+const {
+  STREAM_WRITE_RESEND_DEADLINE_MS,
+  STREAM_WRITE_RESEND_MAX_ATTEMPTS,
+  streamWriteResendDelayMs,
+} = await import('./ws-stream-session.js');
 
 async function decodeOne(raw: Uint8Array) {
   return decodeFrame(raw);
@@ -216,7 +226,7 @@ describe('v1 stream WebSocket writer lifecycle', () => {
     await session.close();
 
     expect(sockets).toHaveLength(0);
-    expect(writeHttp).toHaveBeenCalledWith(['one']);
+    expect(writeHttp.mock.calls.map((call) => call[0])).toContainEqual(['one']);
     expect(closeHttp).toHaveBeenCalledTimes(1);
   });
 
@@ -249,7 +259,9 @@ describe('v1 stream WebSocket writer lifecycle', () => {
       expect.objectContaining({
         'workflow.stream.ws.session_first_write': true,
         'workflow.stream.ws.http_group_ordinal': 1,
-      })
+      }),
+      expect.any(Function),
+      { chunkSeq: 0 }
     );
 
     writeHttp.mockImplementationOnce(
@@ -266,7 +278,8 @@ describe('v1 stream WebSocket writer lifecycle', () => {
       expect.objectContaining({
         'workflow.stream.ws.connect_after_http_group': 2,
       }),
-      expect.any(Function)
+      expect.any(Function),
+      { chunkSeq: 1 }
     );
     expect(sockets[0].sent).toHaveLength(0);
     releaseSecond?.();
@@ -321,8 +334,13 @@ describe('v1 stream WebSocket writer lifecycle', () => {
     const second = session.write(1, ['two']);
     await vi.waitFor(() => expect(sockets).toHaveLength(1));
     rejectSecond?.(error);
-    await expect(second).rejects.toBe(error);
-    await expect(session.write(2, ['three'])).rejects.toBe(error);
+    // Dispatched with no dedupe capability seen: not resent, and the writer
+    // fails with the distinct unknown-outcome error.
+    const failure = await second.catch((caught: unknown) => caught);
+    expect(StreamWriteOutcomeUnknownError.is(failure)).toBe(true);
+    expect((failure as Error).cause).toBe(error);
+    await expect(session.write(2, ['three'])).rejects.toBe(failure);
+    expect(writeHttp).toHaveBeenCalledTimes(2);
     expect(sockets[0].sent).toHaveLength(0);
     expect(sockets[0].closed).toContainEqual([
       1011,
@@ -368,7 +386,9 @@ describe('v1 stream WebSocket writer lifecycle', () => {
           'workflow.stream.ws.session_first_write': true,
           'workflow.stream.ws.connecting_at_write': true,
           'workflow.stream.ws.connection_attempt': 1,
-        })
+        }),
+        expect.any(Function),
+        { chunkSeq: 0 }
       )
     );
     await vi.waitFor(() => expect(sockets).toHaveLength(1));
@@ -445,7 +465,9 @@ describe('v1 stream WebSocket writer lifecycle', () => {
           'workflow.stream.ws.session_first_write': true,
           'workflow.stream.ws.connecting_at_write': false,
           'workflow.stream.ws.connect_deferred_at_write': true,
-        })
+        }),
+        expect.any(Function),
+        { chunkSeq: 0 }
       )
     );
     await first;
@@ -458,7 +480,7 @@ describe('v1 stream WebSocket writer lifecycle', () => {
     expect(writeHttp).toHaveBeenCalledTimes(3);
     expect(writeHttp.mock.calls[0]?.[0]).toEqual(['one']);
     expect(writeHttp.mock.calls[1]?.[0]).toEqual(['two']);
-    expect(writeHttp.mock.calls[2]).toEqual([['three']]);
+    expect(writeHttp.mock.calls[2]?.[0]).toEqual(['three']);
     expect(sockets[0].sent).toHaveLength(0);
     expect(sockets[0].closed).toContainEqual([1000, 'connect budget expired']);
     sockets[0].open();
@@ -561,6 +583,7 @@ describe('v1 stream WebSocket writer lifecycle', () => {
       reqId: 1,
       chunkSeq: 4,
       numChunks: 1,
+      writerId,
     });
     socket.reply(
       encodeFrame({ type: 'write_ack', reqId: 1 }, new Uint8Array())
@@ -627,7 +650,7 @@ describe('v1 stream WebSocket writer lifecycle', () => {
 
     expect(writeHttp).toHaveBeenCalledTimes(2);
     expect(writeHttp.mock.calls[0]?.[0]?.[0]).toBe(oversized);
-    expect(writeHttp.mock.calls[1]).toEqual([['later']]);
+    expect(writeHttp.mock.calls[1]?.[0]).toEqual(['later']);
     expect(sockets[0].sent).toHaveLength(0);
     expect(sockets[0].closed).toContainEqual([
       1000,
@@ -646,7 +669,10 @@ describe('v1 stream WebSocket writer lifecycle', () => {
     await session.write(0, ['one']);
     await session.write(1, ['two']);
 
-    expect(writeHttp.mock.calls).toEqual([[['one']], [['two']]]);
+    expect(writeHttp.mock.calls.map((call) => [call[0]])).toEqual([
+      [['one']],
+      [['two']],
+    ]);
     expect(socket.sent).toHaveLength(0);
   });
 
@@ -747,9 +773,17 @@ describe('v1 stream WebSocket writer lifecycle', () => {
 
     await expect(writing).rejects.toThrow(`(${status}): rejected`);
     await expect(queued).rejects.toThrow(`(${status}): rejected`);
+    // A 5xx append may have applied: with no dedupe capability seen it is not
+    // resent, and fails as an unknown outcome.
+    expect(
+      StreamWriteOutcomeUnknownError.is(await writing.catch((e: unknown) => e))
+    ).toBe(status >= 500);
     expect(socket.sent).toHaveLength(1);
     expect(sockets).toHaveLength(1);
-    expect(socket.closed).toContainEqual([1011, 'stream request failed']);
+    expect(socket.closed).toContainEqual([
+      1011,
+      status >= 500 ? 'unknown stream write outcome' : 'stream request failed',
+    ]);
     expect(writeHttp).not.toHaveBeenCalled();
     expect(closeHttp).not.toHaveBeenCalled();
     expect(writeSpans[0]).toMatchObject({
@@ -865,7 +899,7 @@ describe('v1 stream WebSocket writer lifecycle', () => {
 
     await session.write(0, ['one']);
     expect(sockets).toHaveLength(1);
-    expect(writeHttp).toHaveBeenCalledWith(['one']);
+    expect(writeHttp.mock.calls.map((call) => call[0])).toContainEqual(['one']);
   });
 
   it('forces reconnect when an idle drain outlives its grace', async () => {
@@ -982,15 +1016,24 @@ describe('v1 stream WebSocket writer lifecycle', () => {
     const { session, writeHttp, closeHttp } = makeSession();
     await vi.waitFor(() => expect(sockets).toHaveLength(1));
     sockets[0].emit('unexpected-response', {}, {});
-    const error = new Error('Stream write failed: HTTP 503');
-    writeHttp.mockRejectedValueOnce(error);
+    const error = Object.assign(new Error('Stream write failed: HTTP 503'), {
+      status: 503,
+    });
+    writeHttp.mockImplementationOnce(
+      async (_chunks, _attributes, dispatched) => {
+        dispatched?.();
+        throw error;
+      }
+    );
 
     // Its outcome is unknown, so no later write may apply ahead of a retry of
     // it; core's sink never reaches close() after a failed write either.
-    await expect(session.write(0, ['one'])).rejects.toBe(error);
-    await expect(session.write(1, ['two'])).rejects.toBe(error);
-    await expect(session.close()).rejects.toBe(error);
-    expect(writeHttp.mock.calls).toEqual([[['one']]]);
+    const failure = await session.write(0, ['one']).catch((e: unknown) => e);
+    expect(StreamWriteOutcomeUnknownError.is(failure)).toBe(true);
+    expect((failure as Error).cause).toBe(error);
+    await expect(session.write(1, ['two'])).rejects.toBe(failure);
+    await expect(session.close()).rejects.toBe(failure);
+    expect(writeHttp.mock.calls.map((call) => [call[0]])).toEqual([[['one']]]);
     expect(closeHttp).not.toHaveBeenCalled();
   });
 
@@ -1003,7 +1046,10 @@ describe('v1 stream WebSocket writer lifecycle', () => {
 
     await session.write(0, ['one']);
     await session.write(1, ['two']);
-    expect(writeHttp.mock.calls).toEqual([[['one']], [['two']]]);
+    expect(writeHttp.mock.calls.map((call) => [call[0]])).toEqual([
+      [['one']],
+      [['two']],
+    ]);
     expect(response.resume).toHaveBeenCalledTimes(1);
     expect(response.destroy).toHaveBeenCalledTimes(1);
     expect(sockets[0].closed).toContainEqual([1000, 'upgrade declined']);
@@ -1052,7 +1098,7 @@ describe('v1 stream WebSocket writer lifecycle', () => {
     socket.emit('error', new Error('released socket reset'));
     socket.emit('close', 1000);
     await session.write(1, ['two']);
-    expect(writeHttp).toHaveBeenCalledWith(['two']);
+    expect(writeHttp.mock.calls.map((call) => call[0])).toContainEqual(['two']);
     expect(closeHttp).not.toHaveBeenCalled();
     expect(socket.sent).toHaveLength(1);
     expect(sockets).toHaveLength(1);
@@ -1092,7 +1138,7 @@ describe('v1 stream WebSocket writer lifecycle', () => {
     await session.release?.();
     socket.emit('close', 1001);
     await session.write(0, ['one']);
-    expect(writeHttp).toHaveBeenCalledWith(['one']);
+    expect(writeHttp.mock.calls.map((call) => call[0])).toContainEqual(['one']);
     expect(sockets).toHaveLength(1);
   });
 
@@ -1140,7 +1186,7 @@ describe('v1 stream WebSocket writer lifecycle', () => {
     expect(replacement.closed).toHaveLength(0);
     expect(writeHttp).not.toHaveBeenCalled();
     await session.write(1, ['two']);
-    expect(writeHttp).toHaveBeenCalledWith(['two']);
+    expect(writeHttp.mock.calls.map((call) => call[0])).toContainEqual(['two']);
   });
 
   it('keeps a deferred session socket-free after release and reuse', async () => {
@@ -1212,6 +1258,7 @@ describe('v1 stream WebSocket throttling', () => {
       reqId: 2,
       chunkSeq: 3,
       numChunks: 1,
+      writerId,
     });
     expect(resent.body).toEqual(original.body);
 
@@ -1263,7 +1310,10 @@ describe('v1 stream WebSocket throttling', () => {
     await session.write(1, ['two']);
 
     expect(socket.sent).toHaveLength(1);
-    expect(writeHttp.mock.calls).toEqual([[['one']], [['two']]]);
+    expect(writeHttp.mock.calls.map((call) => [call[0]])).toEqual([
+      [['one']],
+      [['two']],
+    ]);
     expect(sockets).toHaveLength(1);
   });
 
@@ -1285,7 +1335,7 @@ describe('v1 stream WebSocket throttling', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     await failed;
 
-    expect(writeHttp.mock.calls).toEqual([[['one']]]);
+    expect(writeHttp.mock.calls.map((call) => [call[0]])).toEqual([[['one']]]);
     expect(socket.sent).toHaveLength(1);
   });
 
@@ -1350,7 +1400,10 @@ describe('v1 stream WebSocket throttling', () => {
 
     expect(socket.sent).toHaveLength(2);
     expect(socket.closed).toContainEqual([1000, 'stream request throttled']);
-    expect(writeHttp.mock.calls).toEqual([[['one']], [['two']]]);
+    expect(writeHttp.mock.calls.map((call) => [call[0]])).toEqual([
+      [['one']],
+      [['two']],
+    ]);
     expect(sockets).toHaveLength(1);
   });
 
@@ -1364,7 +1417,7 @@ describe('v1 stream WebSocket throttling', () => {
     await writing;
 
     expect(socket.sent).toHaveLength(1);
-    expect(writeHttp.mock.calls).toEqual([[['one']]]);
+    expect(writeHttp.mock.calls.map((call) => [call[0]])).toEqual([[['one']]]);
   });
 
   it('reconnects through a drain that arrives during the wait', async () => {
@@ -1390,6 +1443,7 @@ describe('v1 stream WebSocket throttling', () => {
       reqId: 2,
       chunkSeq: 3,
       numChunks: 1,
+      writerId,
     });
     reply(next, { type: 'write_ack', reqId: 2 });
     await writing;
@@ -1415,7 +1469,10 @@ describe('v1 stream WebSocket throttling', () => {
     await session.write(1, ['two']);
 
     expect(socket.sent).toHaveLength(1);
-    expect(writeHttp.mock.calls).toEqual([[['one']], [['two']]]);
+    expect(writeHttp.mock.calls.map((call) => [call[0]])).toEqual([
+      [['one']],
+      [['two']],
+    ]);
     expect(sockets).toHaveLength(1);
   });
 
@@ -1545,9 +1602,9 @@ describe('v1 stream WebSocket message byte budget', () => {
     const frames = await ackWrites(socket, session.write(7, chunks), 3);
 
     expect(frames.map((frame) => frame.meta)).toEqual([
-      { type: 'write', reqId: 1, chunkSeq: 7, numChunks: 2 },
-      { type: 'write', reqId: 2, chunkSeq: 9, numChunks: 2 },
-      { type: 'write', reqId: 3, chunkSeq: 11, numChunks: 1 },
+      { type: 'write', reqId: 1, chunkSeq: 7, numChunks: 2, writerId },
+      { type: 'write', reqId: 2, chunkSeq: 9, numChunks: 2, writerId },
+      { type: 'write', reqId: 3, chunkSeq: 11, numChunks: 1, writerId },
     ]);
     for (const raw of socket.sent) {
       expect(raw.byteLength).toBeLessThanOrEqual(LIMIT);
@@ -1632,7 +1689,7 @@ describe('v1 stream WebSocket message byte budget', () => {
     expect(fallback).toHaveLength(2);
     expect(fallback[0]).toBe(big);
     expect(fallback[1]).toBe('tail');
-    expect(writeHttp.mock.calls[1]).toEqual([['later']]);
+    expect(writeHttp.mock.calls[1]?.[0]).toEqual(['later']);
     expect(socket.closed).toContainEqual([1000, 'HTTP fallback before send']);
   });
 
@@ -1671,6 +1728,7 @@ describe('v1 stream WebSocket message byte budget', () => {
       reqId: 3,
       chunkSeq: 9,
       numChunks: 2,
+      writerId,
     });
     expect(sameBytes(resent.body, original.body)).toBe(true);
     socket.reply(
@@ -1965,7 +2023,10 @@ describe('v1 stream WebSocket reuse across writers', () => {
     );
     await expect(writing).rejects.toThrow('rejected');
     await first.session.release?.();
-    expect(socket.closed).toContainEqual([1011, 'stream request failed']);
+    expect(socket.closed).toContainEqual([
+      1011,
+      'unknown stream write outcome',
+    ]);
     await expectHttpWriter();
   });
 
@@ -1983,7 +2044,9 @@ describe('v1 stream WebSocket reuse across writers', () => {
     expect(second.writeHttp).not.toHaveBeenCalled();
     // The writer that released the socket keeps writing over HTTP.
     await first.session.write(1, ['four']);
-    expect(first.writeHttp).toHaveBeenCalledWith(['four']);
+    expect(first.writeHttp.mock.calls.map((call) => call[0])).toContainEqual([
+      'four',
+    ]);
     await expectHttpWriter();
   });
 
@@ -2083,3 +2146,394 @@ describe('v1 stream WebSocket reuse across writers', () => {
     await writing;
   });
 });
+
+describe('stream writer resend after an unknown outcome', () => {
+  const otherWriterId = 'wrtr_01ARZ3NDEKTSV4RRFFQ69G5FAW';
+
+  function reply(
+    socket: InstanceType<typeof FakeWebSocket>,
+    meta: Record<string, unknown>
+  ): void {
+    socket.reply(encodeFrame(meta, new Uint8Array()));
+  }
+
+  /**
+   * An open WS writer whose first write was acknowledged, with the backend's
+   * dedupe outcome when `dedupe` is set (the capability).
+   */
+  async function openWriter(dedupe: 'applied' | undefined, id = writerId) {
+    process.env.WORKFLOW_STREAMS_TRANSPORT = 'ws';
+    const made = makeSession(undefined, false, { id });
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = sockets[0];
+    socket.open();
+    const writing = made.session.write(0, ['zero']);
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
+    reply(socket, {
+      type: 'write_ack',
+      reqId: 1,
+      ...(dedupe ? { dedupe } : {}),
+    });
+    await writing;
+    return { ...made, socket };
+  }
+
+  /** Sends `chunks` as the writer's next write and loses its reply. */
+  async function loseReply(
+    writer: Awaited<ReturnType<typeof openWriter>>,
+    chunkSeq: number,
+    chunks: string[],
+    lose: (socket: InstanceType<typeof FakeWebSocket>) => void = (socket) =>
+      socket.emit('close', 1006)
+  ) {
+    const sentBefore = writer.socket.sent.length;
+    const writing = writer.session.write(chunkSeq, chunks);
+    await vi.waitFor(() =>
+      expect(writer.socket.sent).toHaveLength(sentBefore + 1)
+    );
+    const frame = await decodeOne(writer.socket.sent[sentBefore]);
+    lose(writer.socket);
+    return { writing, frame };
+  }
+
+  it('resends the lost write once, unchanged, and continues the writer', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const writer = await openWriter('applied');
+    writer.writeHttp.mockResolvedValueOnce({ dedupe: 'duplicate' });
+
+    const { writing, frame } = await loseReply(writer, 1, ['one', 'two']);
+    await writing;
+
+    expect(frame.meta).toMatchObject({ chunkSeq: 1, numChunks: 2, writerId });
+    expect(writer.writeHttp).toHaveBeenCalledTimes(1);
+    const [chunks, , , write] = writer.writeHttp.mock.calls[0];
+    expect(write).toEqual({ chunkSeq: 1, resend: true });
+    expect(
+      normalizeChunksForTest(chunks).map((c) => Buffer.from(c).toString())
+    ).toEqual(['one', 'two']);
+    expect(writer.socket.closed).toContainEqual([
+      1011,
+      'unknown stream write outcome',
+    ]);
+    expect(info).toHaveBeenCalledWith(
+      expect.stringContaining('resent-duplicate-acked'),
+      expect.objectContaining({ 'workflow.stream.chunk_seq': 1 })
+    );
+
+    // The writer reconnects for its next write, in the same sequence space.
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    const next = sockets[1];
+    next.open();
+    const third = writer.session.write(3, ['three']);
+    await vi.waitFor(() => expect(next.sent).toHaveLength(1));
+    expect((await decodeOne(next.sent[0])).meta).toMatchObject({
+      chunkSeq: 3,
+      writerId,
+    });
+    reply(next, { type: 'write_ack', reqId: 3, dedupe: 'applied' });
+    await third;
+  });
+
+  it.each([
+    [
+      'the socket errors',
+      (socket: InstanceType<typeof FakeWebSocket>) =>
+        socket.emit('error', new Error('ECONNRESET')),
+    ],
+    [
+      'a correlated 503 answers it',
+      (socket: InstanceType<typeof FakeWebSocket>) =>
+        socket.reply(
+          encodeFrame(
+            { type: 'error', reqId: 2, status: 503, message: 'deadline' },
+            new Uint8Array()
+          )
+        ),
+    ],
+  ])('resends when %s', async (_, lose) => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    const writer = await openWriter('applied');
+    writer.writeHttp.mockResolvedValueOnce({ dedupe: 'applied' });
+    const { writing } = await loseReply(writer, 1, ['one'], lose);
+    await writing;
+    expect(writer.writeHttp.mock.calls[0]?.[3]).toEqual({
+      chunkSeq: 1,
+      resend: true,
+    });
+  });
+
+  it('fails with StreamWriteOutcomeUnknownError when the backend never showed dedupe', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const writer = await openWriter(undefined);
+    const { writing } = await loseReply(writer, 1, ['one']);
+
+    const failure = await writing.catch((e: unknown) => e);
+    expect(StreamWriteOutcomeUnknownError.is(failure)).toBe(true);
+    expect(StreamError.is(failure)).toBe(true);
+    expect((failure as Error).message).toContain('closed before reply');
+    expect(writer.writeHttp).not.toHaveBeenCalled();
+    await expect(writer.session.write(2, ['two'])).rejects.toBe(failure);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('unsupported'),
+      expect.anything()
+    );
+  });
+
+  it('keeps a 409 on the resend fatal', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const writer = await openWriter('applied');
+    const unwritable = Object.assign(
+      new StreamError('Stream write failed: HTTP 409', { status: 409 }),
+      { fatal: true }
+    );
+    writer.writeHttp.mockRejectedValueOnce(unwritable);
+    const { writing } = await loseReply(writer, 1, ['one']);
+
+    await expect(writing).rejects.toBe(unwritable);
+    await expect(writer.session.write(2, ['two'])).rejects.toBe(unwritable);
+  });
+
+  /** Fake the resend backoff and its deadline clock from here on. */
+  function fakeResendClock() {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  }
+
+  it('retries a resend that fails transiently, with backoff, until one is acknowledged', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    const writer = await openWriter('applied');
+    const outage = Object.assign(new Error('Stream write failed: HTTP 503'), {
+      status: 503,
+    });
+    writer.writeHttp
+      .mockRejectedValueOnce(outage)
+      .mockRejectedValueOnce(new Error('socket hang up'))
+      .mockResolvedValueOnce({ dedupe: 'duplicate' });
+    const { writing } = await loseReply(writer, 1, ['one']);
+    fakeResendClock();
+    const settled = writing.then(() => 'ok');
+
+    // The first resend goes at once; each later one waits its backoff.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writer.writeHttp).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(streamWriteResendDelayMs(1) - 1);
+    expect(writer.writeHttp).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(writer.writeHttp).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(streamWriteResendDelayMs(2));
+    await expect(settled).resolves.toBe('ok');
+    expect(writer.writeHttp.mock.calls.map((call) => call[3])).toEqual(
+      Array.from({ length: 3 }, () => ({ chunkSeq: 1, resend: true }))
+    );
+  });
+
+  it('fails with StreamWriteOutcomeUnknownError once every resend is lost', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const writer = await openWriter('applied');
+    const lost = new Error('socket hang up');
+    writer.writeHttp.mockRejectedValue(lost);
+    const { writing } = await loseReply(writer, 1, ['one']);
+    fakeResendClock();
+    const failure = writing.catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(STREAM_WRITE_RESEND_DEADLINE_MS);
+
+    const error = await failure;
+    expect(StreamWriteOutcomeUnknownError.is(error)).toBe(true);
+    expect((error as Error).cause).toBe(lost);
+    expect(writer.writeHttp).toHaveBeenCalledTimes(
+      STREAM_WRITE_RESEND_MAX_ATTEMPTS
+    );
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('failed'),
+      expect.objectContaining({
+        'workflow.stream.write.resend_attempts':
+          STREAM_WRITE_RESEND_MAX_ATTEMPTS,
+      })
+    );
+    await expect(writer.session.write(2, ['two'])).rejects.toBe(error);
+  });
+
+  it('starts no resend past the deadline', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const writer = await openWriter('applied');
+    // One slow resend uses the whole budget, then fails without a response.
+    writer.writeHttp.mockImplementation(async () => {
+      await new Promise((resolve) =>
+        setTimeout(resolve, STREAM_WRITE_RESEND_DEADLINE_MS)
+      );
+      throw new Error('socket hang up');
+    });
+    const { writing } = await loseReply(writer, 1, ['one']);
+    fakeResendClock();
+    const failure = writing.catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(STREAM_WRITE_RESEND_DEADLINE_MS * 2);
+
+    expect(StreamWriteOutcomeUnknownError.is(await failure)).toBe(true);
+    expect(writer.writeHttp).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [400, 'overlaps a range its writer already applied'],
+    [412, 'cannot verify whether the resent write already applied'],
+    [404, 'run not found'],
+  ])('does not retry a resend refused with %i', async (status, message) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const writer = await openWriter('applied');
+    const refused = new StreamError(`Stream write failed: ${message}`, {
+      status,
+    });
+    writer.writeHttp.mockRejectedValue(refused);
+    const { writing } = await loseReply(writer, 1, ['one']);
+
+    const failure = await writing.catch((e: unknown) => e);
+    // The earlier attempt's outcome is still unknown.
+    expect(StreamWriteOutcomeUnknownError.is(failure)).toBe(true);
+    expect((failure as Error).cause).toBe(refused);
+    expect(writer.writeHttp).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends no later write until the retried one settles', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    const writer = await openWriter('applied');
+    writer.writeHttp
+      .mockRejectedValueOnce(new Error('socket hang up'))
+      .mockResolvedValueOnce({ dedupe: 'applied' });
+    const { writing } = await loseReply(writer, 1, ['one']);
+    const later = writer.session.write(2, ['two']);
+    fakeResendClock();
+    await vi.advanceTimersByTimeAsync(0);
+    // Only the first resend so far: the later write is queued behind it.
+    expect(writer.writeHttp.mock.calls.map((call) => call[3])).toEqual([
+      { chunkSeq: 1, resend: true },
+    ]);
+    await vi.advanceTimersByTimeAsync(streamWriteResendDelayMs(1));
+    await writing;
+    vi.useRealTimers();
+    // After the resend the writer reconnects; the later write waits for that
+    // decision and then goes over the new socket or HTTP, after the resend.
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    sockets[1].open();
+    await vi.waitFor(() => expect(sockets[1].sent).toHaveLength(1));
+    expect((await decodeOne(sockets[1].sent[0])).meta).toMatchObject({
+      chunkSeq: 2,
+    });
+    reply(sockets[1], { type: 'write_ack', reqId: 3, dedupe: 'applied' });
+    await later;
+  });
+
+  it('resends an HTTP group write that failed after dispatch', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    process.env.WORKFLOW_STREAMS_TRANSPORT = 'http';
+    const { session, writeHttp } = makeSession(undefined, true);
+    writeHttp.mockImplementationOnce(
+      async (_chunks, _attributes, dispatched) => {
+        dispatched?.();
+        return { dedupe: 'applied' as const };
+      }
+    );
+    await session.write(0, ['zero']);
+
+    const reset = Object.assign(new Error('other side closed'), {
+      code: 'UND_ERR_SOCKET',
+    });
+    writeHttp
+      .mockImplementationOnce(async (_chunks, _attributes, dispatched) => {
+        dispatched?.();
+        throw reset;
+      })
+      .mockResolvedValueOnce({ dedupe: 'duplicate' });
+    await session.write(1, ['one', 'two']);
+
+    expect(writeHttp.mock.calls.map((call) => [call[0], call[3]])).toEqual([
+      [['zero'], { chunkSeq: 0 }],
+      [['one', 'two'], { chunkSeq: 1 }],
+      [['one', 'two'], { chunkSeq: 1, resend: true }],
+    ]);
+    await session.write(3, ['three']);
+    expect(writeHttp.mock.calls.at(-1)?.[3]).toEqual({ chunkSeq: 3 });
+  });
+
+  it('pages an HTTP group so each request names its own writer range', async () => {
+    process.env.WORKFLOW_STREAMS_TRANSPORT = 'http';
+    const { session, writeHttp } = makeSession(undefined, true);
+    const chunks = Array.from(
+      { length: MAX_CHUNKS_PER_STREAM_WRITE + 1 },
+      (_, i) => `c${i}`
+    );
+    await session.write(5, chunks);
+    expect(writeHttp.mock.calls.map((call) => call[0].length)).toEqual([
+      MAX_CHUNKS_PER_STREAM_WRITE,
+      1,
+    ]);
+    expect(writeHttp.mock.calls.map((call) => call[3])).toEqual([
+      { chunkSeq: 5 },
+      { chunkSeq: 5 + MAX_CHUNKS_PER_STREAM_WRITE },
+    ]);
+  });
+
+  it('carries the capability with a pooled socket to the next writer', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    const first = await openWriter('applied');
+    await first.session.release?.();
+
+    // The next writer's first write goes over the pooled socket, in its own
+    // sequence space, and is lost before any ack of its own.
+    const second = makeSession(undefined, true, { id: otherWriterId });
+    second.writeHttp.mockResolvedValueOnce({ dedupe: 'applied' });
+    const writing = second.session.write(0, ['next']);
+    await vi.waitFor(() => expect(first.socket.sent).toHaveLength(2));
+    expect((await decodeOne(first.socket.sent[1])).meta).toMatchObject({
+      chunkSeq: 0,
+      writerId: otherWriterId,
+    });
+    first.socket.emit('close', 1006);
+    await writing;
+    expect(second.writeHttp.mock.calls[0]?.[3]).toEqual({
+      chunkSeq: 0,
+      resend: true,
+    });
+  });
+
+  it('ignores a delayed ws.send error callback from a timed-out retired socket', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    process.env.WORKFLOW_REQUEST_TIMEOUT_MS = '10000';
+    const { session, socket, writeHttp } = await openWriter('applied');
+
+    // Backpressured send: holds the callback until after timeout + recovery.
+    let delayedSendCallback: ((error?: Error) => void) | undefined;
+    socket.send = (frame, callback) => {
+      socket.sent.push(frame);
+      delayedSendCallback = callback;
+    };
+
+    writeHttp.mockResolvedValueOnce({ dedupe: 'applied' });
+    const writing = session.write(1, ['timed-out']);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await writing;
+    expect(delayedSendCallback).toBeDefined();
+
+    // The retired socket finishes tearing down and fires the stale send error.
+    delayedSendCallback?.(new Error('EPIPE'));
+
+    // Writer stays healthy and sends a subsequent write over the new socket.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(2);
+    sockets[1].open();
+    const next = session.write(2, ['after-stale-callback']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets[1].sent).toHaveLength(1);
+    const { meta } = await decodeOne(sockets[1].sent[0]);
+    reply(sockets[1], {
+      type: 'write_ack',
+      reqId: meta.reqId as number,
+      dedupe: 'applied',
+    });
+    await next;
+  });
+});
+
+function normalizeChunksForTest(chunks: (string | Uint8Array)[]) {
+  return chunks.map((chunk) =>
+    typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk
+  );
+}
