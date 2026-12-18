@@ -1,0 +1,379 @@
+//! Graphile Worker 0.16, ordinary SDK flow messages only. The Graphile
+//! lock and the SDK run lease are different: a redelivery reuses the job
+//! ID, but must fence its predecessor by a fresh lock holder.
+use std::{
+    sync::{Mutex, mpsc},
+    thread,
+    time::{Duration, SystemTime},
+};
+
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use postgres::{Row, Transaction};
+use serde_json::{Value, json};
+use workflow_sdk_payload::storage::SdkCodec;
+use workflow_sdk_world::{
+    Reader, Snapshot,
+    handoff::{self, Action, Delivery, Fence, Host, Outcome, World, Write},
+};
+use zeroize::Zeroizing;
+
+use super::{PostgresWorld, cbor};
+
+pub(super) fn topic(context: &Value) -> Result<String> {
+    match context.get("queueNamespace") {
+        None => Ok("__wkf_workflow_".to_owned()),
+        Some(value) => {
+            let ns = value.as_str().context("invalid queue namespace")?;
+            ensure!(
+                ns.starts_with(|c: char| c.is_ascii_lowercase())
+                    && ns
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
+                "invalid queue namespace"
+            );
+            Ok(format!("__{ns}_wkf_workflow_"))
+        }
+    }
+}
+
+pub(super) fn enqueue(
+    tx: &mut Transaction<'_>,
+    prefix: &str,
+    topic: &str,
+    name: &str,
+    body: &Value,
+    message: &str,
+    key: &str,
+) -> Result<()> {
+    let payload = json!({"id":name,"data":STANDARD.encode(serde_json::to_vec(body)?),
+        "messageId":message,"attempt":1,"jobKey":key,"prefix":topic});
+    // The SDK allows 49 delivery attempts plus 24 terminal write retries.
+    tx.query_one(
+        "SELECT graphile_worker.add_job(identifier => $1, payload => $2::json,
+         max_attempts => 73, job_key => $3, job_key_mode => 'preserve_run_at')",
+        &[&format!("{prefix}flows"), &payload, &key],
+    )?;
+    Ok(())
+}
+
+pub struct JobResult {
+    pub run_id: String,
+    /// Terminal duplicates are acknowledged without invoking the guest.
+    pub outcome: Option<Outcome>,
+}
+
+pub(super) struct Claim {
+    job: i64,
+    worker: String,
+    run: String,
+    message: String,
+    terminal: bool,
+}
+
+impl Claim {
+    /// Keep both rows locked until the event or acknowledgement commits.
+    pub(super) fn verify(&self, tx: &mut Transaction<'_>) -> Result<()> {
+        tx.query_opt(
+            "SELECT 1 FROM graphile_worker._private_jobs j
+             JOIN workflow.workflow_run_delivery_leases l ON l.owner_job_id=j.id
+             WHERE j.id=$1 AND j.locked_by=$2 AND l.run_id=$3 FOR UPDATE OF j,l",
+            &[&self.job, &self.worker, &self.run],
+        )?
+        .context("lost Postgres job or run lease")?;
+        Ok(())
+    }
+
+    fn renew(&self, db: &Mutex<&mut PostgresWorld>, stopped: mpsc::Receiver<()>) -> Result<()> {
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            stopped.recv_timeout(Duration::from_secs(10))
+        {
+            let renewed = db.lock().unwrap().db.execute(
+                "UPDATE graphile_worker._private_jobs SET locked_at=now() WHERE id=$1 AND locked_by=$2",
+                &[&self.job,&self.worker],
+            )?;
+            ensure!(renewed == 1, "lost Graphile job lock");
+        }
+        Ok(())
+    }
+}
+
+struct Leased<'a, 'b> {
+    world: &'a Mutex<&'b mut PostgresWorld>,
+    claim: &'a Claim,
+}
+
+impl Reader for Leased<'_, '_> {
+    fn snapshot(&mut self, id: &str, through: Option<u64>, codec: &SdkCodec) -> Result<Snapshot> {
+        self.world.lock().unwrap().snapshot(id, through, codec)
+    }
+}
+
+impl World for Leased<'_, '_> {
+    fn append(&mut self, fence: &Fence, write: &Write<'_>) -> Result<()> {
+        self.world
+            .lock()
+            .unwrap()
+            .write(fence, write, Some(self.claim))
+    }
+}
+
+impl Delivery for Leased<'_, '_> {
+    fn run_id(&self) -> &str {
+        &self.claim.run
+    }
+    fn message_id(&self) -> &str {
+        &self.claim.message
+    }
+}
+
+// A step, executor request or legacy hook input must stay available to
+// the original runner. A start's queued argument copy is never authoritative.
+fn flow(payload: &Value) -> Option<(&str, &str, String)> {
+    let message = payload["messageId"].as_str()?.strip_prefix("msg_")?;
+    if message.is_empty() {
+        return None;
+    }
+    let data = STANDARD.decode(payload["data"].as_str()?).ok()?;
+    let body: Value = serde_json::from_slice(&data).ok()?;
+    if ["stepId", "hookInput", "invoke", "waitId"]
+        .iter()
+        .any(|k| body.get(k).is_some())
+    {
+        return None;
+    }
+    let id = body["runId"].as_str()?;
+    if !id.starts_with("wrun_") {
+        return None;
+    }
+    Some((
+        payload["id"].as_str()?,
+        payload["messageId"].as_str()?,
+        id.into(),
+    ))
+}
+
+impl PostgresWorld {
+    fn claim(&mut self, names: &[String], topic: &str) -> Result<Option<Claim>> {
+        let task = format!("{}flows", self.prefix);
+        // Page past unsupported messages and held leases. Lock only one
+        // candidate at a time, and recheck availability and revision then.
+        let mut after: Option<(i16, SystemTime, i64)> = None;
+        loop {
+            let rows = self.db.query(
+                "SELECT j.id,j.revision,j.payload,j.priority,j.run_at
+                 FROM graphile_worker._private_jobs j
+                 JOIN graphile_worker._private_tasks t ON t.id=j.task_id
+                 WHERE t.identifier=$1 AND j.job_queue_id IS NULL AND j.flags IS NULL
+                   AND j.run_at<=now() AND j.attempts<j.max_attempts
+                   AND (j.is_available OR (j.locked_by LIKE 'sdk-rust:%' AND j.locked_at < now()-interval '300 seconds'))
+                   AND j.payload->>'id'=ANY($2::text[])
+                   AND COALESCE(j.payload->>'prefix','__wkf_workflow_')=$3
+                   AND ($4::smallint IS NULL OR (j.priority,j.run_at,j.id)>($4,$5,$6))
+                 ORDER BY j.priority,j.run_at,j.id LIMIT 32",
+                &[&task,&names,&topic,&after.map(|k|k.0),&after.map(|k|k.1),&after.map(|k|k.2)],
+            )?;
+            let more = rows.len() == 32;
+            for row in rows {
+                after = Some((
+                    row.try_get("priority")?,
+                    row.try_get("run_at")?,
+                    row.try_get("id")?,
+                ));
+                if let Some(claim) = self.try_claim(row, topic)? {
+                    return Ok(Some(claim));
+                }
+            }
+            if !more {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn try_claim(&mut self, candidate: Row, expected_topic: &str) -> Result<Option<Claim>> {
+        let payload: Value = candidate.try_get("payload")?;
+        let Some((name, message, run)) = flow(&payload) else {
+            return Ok(None);
+        };
+        let job: i64 = candidate.try_get("id")?;
+        let revision: i32 = candidate.try_get("revision")?;
+        let mut tx = self.db.transaction()?;
+        let Some(row) = tx.query_opt(
+            "SELECT r.status::text,r.execution_context_cbor,j.locked_by
+             FROM graphile_worker._private_jobs j JOIN workflow.workflow_runs r ON r.id=$3
+             WHERE j.id=$1 AND j.revision=$2 AND j.run_at<=now() AND j.attempts<j.max_attempts
+               AND (j.is_available OR (j.locked_by LIKE 'sdk-rust:%' AND j.locked_at < now()-interval '300 seconds'))
+               AND r.name=$4 AND r.app_prefix=$5 AND r.deployment_id=$6 AND r.job_prefix=$7
+               AND r.spec_version::integer BETWEEN 9 AND 11 AND r.start_hook_cbor IS NULL
+               AND r.expired_at IS NULL AND r.dynamic_workflow_code_cbor IS NULL
+               AND NOT (r.attributes ?| ARRAY['$parentRunId','$retention'])
+               AND NOT EXISTS(SELECT FROM workflow.workflow_invocations WHERE run_id=r.id)
+             FOR UPDATE OF j SKIP LOCKED",
+            &[&job,&revision,&run,&name,&self.app,&self.deployment,&self.prefix],
+        )? else {return Ok(None)};
+        let ctx = cbor::context(row.try_get("execution_context_cbor")?)?;
+        if topic(&ctx)? != expected_topic || ctx.get("completionParentRunId").is_some() {
+            return Ok(None);
+        }
+        let terminal = matches!(
+            row.try_get::<_, &str>("status")?,
+            "cancelled" | "completed" | "failed"
+        );
+        // A competing job remains queued. Never replace or discard messages
+        // a TypeScript worker already coalesced onto the lease.
+        if tx.execute(
+            "INSERT INTO workflow.workflow_run_delivery_leases AS l (run_id,owner_job_id)
+             VALUES ($1,$2) ON CONFLICT (run_id) DO UPDATE
+             SET owner_job_id=excluded.owner_job_id,claimed_at=now()
+             WHERE l.owner_job_id=$2 OR NOT EXISTS (
+                SELECT FROM graphile_worker._private_jobs owner WHERE owner.id=l.owner_job_id
+                AND (owner.locked_at IS NOT NULL OR owner.attempts<owner.max_attempts))",
+            &[&run, &job],
+        )? != 1
+        {
+            return Ok(None);
+        }
+        let worker = format!("sdk-rust:{}", ulid::Ulid::new());
+        // A Rust lock holder is unique to this claim. On takeover the
+        // predecessor cannot remove its own registration any more.
+        if let Some(previous) = row.try_get::<_, Option<&str>>("locked_by")? {
+            tx.execute(
+                "DELETE FROM workflow.workflow_job_lock_holders WHERE worker_id=$1",
+                &[&previous],
+            )?;
+        }
+        tx.execute(
+            "UPDATE graphile_worker._private_jobs SET locked_at=now(),locked_by=$2,attempts=attempts+1 WHERE id=$1",
+            &[&job,&worker],
+        )?;
+        tx.execute("INSERT INTO workflow.workflow_job_lock_holders (worker_id,renewed_at) VALUES ($1,now())", &[&worker])?;
+        tx.commit()?;
+        Ok(Some(Claim {
+            job,
+            worker,
+            run,
+            message: message.into(),
+            terminal,
+        }))
+    }
+
+    fn release(&mut self, claim: &Claim, result: Option<&JobResult>) -> Result<()> {
+        let mut tx = self.db.transaction()?;
+        claim.verify(&mut tx)?;
+        // A concurrent TypeScript runner can leave an ordinary wake and
+        // deferred starts on our lease. Re-publish them atomically with
+        // deleting the lease, even on a failed attempt.
+        tx.query_one(
+            "WITH released AS (
+               DELETE FROM workflow.workflow_run_delivery_leases WHERE run_id=$1 AND owner_job_id=$2
+               RETURNING wake,deferred
+             ), pending AS (
+               SELECT jsonb_array_elements(deferred || CASE WHEN wake IS NULL THEN '[]'::jsonb
+                 ELSE jsonb_build_array(wake) END) AS job FROM released
+             ) SELECT count(graphile_worker.add_job(identifier => job->>'task',
+                payload => (job->'payload')::json, job_key => job->>'jobKey',
+                max_attempts => (job->>'maxAttempts')::integer, job_key_mode => 'preserve_run_at'))
+               FROM pending",
+            &[&claim.run, &claim.job],
+        )?;
+        if let Some(done) = result {
+            if let Some(outcome) = &done.outcome {
+                if matches!(outcome.action, Action::Yielded) {
+                    let row = tx.query_one("SELECT name,spec_version::integer,execution_context_cbor FROM workflow.workflow_runs WHERE id=$1 FOR UPDATE", &[&claim.run])?;
+                    let name: &str = row.try_get("name")?;
+                    let version: i32 = row.try_get("spec_version")?;
+                    let topic = topic(&cbor::context(row.try_get("execution_context_cbor")?)?)?;
+                    let message = format!("msg_{}", ulid::Ulid::new());
+                    enqueue(
+                        &mut tx,
+                        &self.prefix,
+                        &topic,
+                        name,
+                        &json!({"runId":claim.run,"runSpecVersion":version}),
+                        &message,
+                        &message,
+                    )?;
+                } else if matches!(outcome.action, Action::Waiting(_)) {
+                    // Don't clear a newer resume's recovery marker.
+                    tx.query_one(
+                        "SELECT 1 FROM workflow.workflow_runs WHERE id=$1 FOR UPDATE",
+                        &[&claim.run],
+                    )?;
+                    tx.execute(
+                        "UPDATE workflow.workflow_runs SET wake_pending=false WHERE id=$1
+                         AND (SELECT id FROM workflow.workflow_events WHERE run_id=$1 ORDER BY id DESC LIMIT 1)=$2",
+                        &[&claim.run,&format!("evnt_{:026}",outcome.cursor.seq)],
+                    )?;
+                }
+            }
+            ensure!(
+                tx.execute(
+                    "DELETE FROM graphile_worker._private_jobs WHERE id=$1 AND locked_by=$2",
+                    &[&claim.job, &claim.worker]
+                )? == 1,
+                "lost Graphile acknowledgement"
+            );
+        } else {
+            // Keep the message ID across retries, but never store guest
+            // exception text (which can contain plaintext workflow data).
+            ensure!(
+                tx.execute(
+                    "UPDATE graphile_worker._private_jobs SET locked_at=NULL,locked_by=NULL,
+                 run_at=now()+make_interval(secs=>exp(least(attempts,10)::double precision)),
+                 last_error='SDK delivery failed' WHERE id=$1 AND locked_by=$2",
+                    &[&claim.job, &claim.worker],
+                )? == 1,
+                "lost Graphile retry"
+            );
+        }
+        tx.execute(
+            "DELETE FROM workflow.workflow_job_lock_holders WHERE worker_id=$1",
+            &[&claim.worker],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Claim at most one due flow from this deployment. No application
+    /// callback runs with a database transaction or connection mutex held.
+    pub fn work_once(
+        &mut self,
+        names: &[String],
+        namespace: Option<&str>,
+        max_steps: usize,
+        resolve: impl FnOnce(&str) -> Result<Option<[u8; 32]>>,
+        host: &mut impl Host,
+    ) -> Result<Option<JobResult>> {
+        ensure!(max_steps > 0, "expected a positive step limit");
+        let topic = topic(&namespace.map_or_else(|| json!({}), |ns| json!({"queueNamespace":ns})))?;
+        let Some(claim) = self.claim(names, &topic)? else {
+            return Ok(None);
+        };
+        let result = if claim.terminal {
+            Ok(None)
+        } else {
+            let world = Mutex::new(&mut *self);
+            thread::scope(|scope| {
+                let (stop, stopped) = mpsc::channel();
+                let renewal = scope.spawn(|| claim.renew(&world, stopped));
+                let delivery = resolve(&claim.run).and_then(|key| {
+                    let key = key.map(Zeroizing::new);
+                    let mut leased = Leased {
+                        world: &world,
+                        claim: &claim,
+                    };
+                    handoff::deliver_job(&mut leased, key.as_deref(), host, max_steps)
+                });
+                drop(stop);
+                renewal.join().unwrap()?;
+                delivery.map(Some)
+            })
+        }
+        .map(|outcome| JobResult {
+            run_id: claim.run.clone(),
+            outcome,
+        });
+        self.release(&claim, result.as_ref().ok())?;
+        result.map(Some)
+    }
+}

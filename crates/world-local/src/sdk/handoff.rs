@@ -57,7 +57,12 @@ impl World for Sqlite {
     fn append(&mut self, fence: &Fence, write: &Write<'_>) -> Result<()> {
         let id = &fence.run;
         let at = date(write.at)?;
-        let frame = bytes(&write.frame);
+        let frame = bytes(
+            write
+                .frame
+                .as_deref()
+                .context("unsupported SQLite action")?,
+        );
         let mut data = write.metadata(&fence.name);
         data[payload_field(write.event_type()).unwrap()] = frame.clone();
         let mut event = json!({"eventType":write.event_type(),"createdAt":at,"eventData":data});
@@ -130,7 +135,11 @@ impl World for Sqlite {
                     params![id, step, write.at, doc.to_string()],
                 )?;
             }
-            Change::Finish { id: step, name } => {
+            Change::Finish {
+                id: step,
+                name,
+                attempt: 1,
+            } => {
                 ensure!(tx.execute(
                     "UPDATE steps SET doc=json_set(doc,'$.status','completed','$.output',json(?1),
                      '$.updatedAt',json(?2),'$.completedAt',json(?2))
@@ -150,6 +159,7 @@ impl World for Sqlite {
                 tx.execute("DELETE FROM waits WHERE run_id=?", [id])?;
                 tx.execute("DELETE FROM snapshots WHERE run_id=?", [id])?;
             }
+            _ => anyhow::bail!("unsupported SQLite action"),
         }
         log::append_versioned(&tx, id, write.next.seq, write.version, event)?;
         ensure!(

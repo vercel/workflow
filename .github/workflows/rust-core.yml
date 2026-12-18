@@ -158,6 +158,27 @@ jobs:
               "$report" >> "$GITHUB_STEP_SUMMARY"
           done
 
+      - name: Start and consume Postgres jobs with the native worker
+        if: matrix.lane == 'python-sdk'
+        env:
+          WORKFLOW_TEST_POSTGRES_URL: postgres://world:world@127.0.0.1:5432/world?sslmode=disable
+        run: |
+          recordings=$(mktemp -d)
+          for guest in node quickjs; do
+            version=3.12
+            if [[ "$guest" == quickjs ]]; then version=3.14; fi
+            for spec in 9 10 11; do
+              flags=()
+              if [[ "$spec" == 10 ]]; then flags=(--encrypted); fi
+              WORKFLOW_VM="$guest" WORKFLOW_SPEC_VERSION="$spec" \
+                uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl \
+                --with 'psycopg[binary]==3.3.10' python -I -X faulthandler crates/python/check_postgres_worker.py \
+                "$recordings/$guest-$spec" "${flags[@]}" >> target/workflow-ci/postgres-worker.jsonl
+            done
+          done
+          jq -sr '"Postgres worker: \(map(.runs) | add) runs, \(map(.recovered) | add) recoveries, \(map(.stale_writes) | add) stale holders fenced."' \
+            target/workflow-ci/postgres-worker.jsonl >> "$GITHUB_STEP_SUMMARY"
+
       - name: Compare World Sim to both Rust bindings
         if: matrix.guest
         env:

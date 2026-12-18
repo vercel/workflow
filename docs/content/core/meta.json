@@ -15,6 +15,7 @@
     "python",
     "python-replay",
     "python-handoff",
+    "postgres-worker",
     "postgres"
   ]
 }

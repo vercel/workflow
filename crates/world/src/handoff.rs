@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use workflow_sdk_core::{
     Activation, Reply,
     spec9::{
-        HookInterest, Kind, Progress, Status,
+        Event, HookInterest, Kind, Progress, Status,
         live::{Decision, Input, Invocation, Session},
     },
 };
@@ -57,6 +57,8 @@ pub struct Cursor {
 pub struct Outcome {
     pub cursor: Cursor,
     pub action: Action,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub step_ids: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -64,6 +66,7 @@ pub enum Action {
     Received,
     Waiting(String),
     Step(String),
+    Yielded,
     Completed(Payload),
 }
 
@@ -79,6 +82,11 @@ pub struct Fence {
 
 #[derive(Clone, Copy)]
 pub enum Change<'a> {
+    Begin,
+    Register {
+        id: &'a str,
+        token: &'a str,
+    },
     Receipt {
         id: &'a str,
         token: &'a str,
@@ -89,9 +97,16 @@ pub enum Change<'a> {
         name: &'a str,
         owner: &'a str,
     },
+    Restart {
+        id: &'a str,
+        name: &'a str,
+        owner: &'a str,
+        attempt: u32,
+    },
     Finish {
         id: &'a str,
         name: &'a str,
+        attempt: u32,
     },
     Complete,
 }
@@ -101,7 +116,7 @@ pub enum Change<'a> {
 #[non_exhaustive]
 pub struct Write<'a> {
     pub change: Change<'a>,
-    pub frame: Vec<u8>,
+    pub frame: Option<Vec<u8>>,
     pub at: u64,
     pub version: u32,
     pub next: Cursor,
@@ -110,8 +125,10 @@ pub struct Write<'a> {
 impl Write<'_> {
     pub fn event_type(&self) -> &'static str {
         match self.change {
+            Change::Begin => "run_started",
+            Change::Register { .. } => "hook_created",
             Change::Receipt { .. } => "hook_received",
-            Change::Start { .. } => "step_started",
+            Change::Start { .. } | Change::Restart { .. } => "step_started",
             Change::Finish { .. } => "step_completed",
             Change::Complete => "run_completed",
         }
@@ -119,23 +136,35 @@ impl Write<'_> {
 
     pub fn correlation(&self) -> Option<&str> {
         match self.change {
-            Change::Receipt { id, .. } | Change::Start { id, .. } | Change::Finish { id, .. } => {
-                Some(id)
-            }
-            Change::Complete => None,
+            Change::Receipt { id, .. }
+            | Change::Register { id, .. }
+            | Change::Start { id, .. }
+            | Change::Restart { id, .. }
+            | Change::Finish { id, .. } => Some(id),
+            Change::Begin | Change::Complete => None,
         }
     }
 
-    pub fn digest(&self) -> String {
-        format!("{:x}", Sha256::digest(&self.frame))
+    pub fn digest(&self) -> Option<String> {
+        self.frame
+            .as_ref()
+            .map(|frame| format!("{:x}", Sha256::digest(frame)))
     }
 
     pub fn metadata(&self, workflow: &str) -> Value {
         match self.change {
+            Change::Begin => Value::Null,
+            Change::Register { token, .. } => json!({"token":token,"isWebhook":false}),
             Change::Receipt { token, .. } => json!({"token":token,"workflowName":workflow}),
             Change::Start { name, owner, .. } => json!({
                 "workflowName":workflow,"stepName":name,"attempt":1,"inline":true,"ownerMessageId":owner
             }),
+            Change::Restart {
+                name,
+                owner,
+                attempt,
+                ..
+            } => json!({"stepName":name,"attempt":attempt,"ownerMessageId":owner}),
             Change::Finish { name, .. } => json!({"workflowName":workflow,"stepName":name}),
             Change::Complete => json!({}),
         }
@@ -143,12 +172,19 @@ impl Write<'_> {
 }
 
 /// A World must reject both a stale in-band decision and an intervening
-/// external event. No transaction or delivery lock may span a host callback.
+/// external event. No database transaction may span a host callback.
 pub trait World: Reader {
     fn append(&mut self, fence: &Fence, write: &Write<'_>) -> Result<()>;
     fn event_limit(&self, _context: &Value) -> Option<u64> {
         None
     }
+}
+
+/// Only a World holding a fenced queue delivery can admit a pending run
+/// or retry an open step. A manual handoff never has this authority.
+pub trait Delivery: World {
+    fn run_id(&self) -> &str;
+    fn message_id(&self) -> &str;
 }
 
 fn now() -> Result<u64> {
@@ -187,14 +223,190 @@ pub fn deliver(
     key: Option<&[u8; 32]>,
     host: &mut impl Host,
 ) -> Result<Outcome> {
+    drive(
+        world,
+        &request.run_id,
+        Source::Manual {
+            expected: request.expected_seq,
+            receipt: request.receipt,
+        },
+        key,
+        host,
+    )
+}
+
+/// Drain a claimed queue message with one guest and one engine. After the
+/// initial snapshot only committed event pairs are fed back to replay.
+pub fn deliver_job(
+    world: &mut impl Delivery,
+    key: Option<&[u8; 32]>,
+    host: &mut impl Host,
+    max_steps: usize,
+) -> Result<Outcome> {
+    ensure!(max_steps > 0, "expected a positive step limit");
+    let run_id = world.run_id().to_owned();
+    let owner = world.message_id().to_owned();
+    drive(
+        world,
+        &run_id,
+        Source::Queue { owner, max_steps },
+        key,
+        host,
+    )
+}
+
+enum Source {
+    Manual {
+        expected: u64,
+        receipt: Option<Receipt>,
+    },
+    Queue {
+        owner: String,
+        max_steps: usize,
+    },
+}
+
+struct Writer<'a, W> {
+    world: &'a mut W,
+    fence: Fence,
+    latest: u64,
+    remaining: u64,
+}
+
+struct Step<'a> {
+    id: &'a str,
+    name: &'a str,
+    owner: &'a str,
+    attempt: u32,
+}
+
+impl<W: World> Writer<'_, W> {
+    fn append(&mut self, change: Change<'_>, frame: Option<Vec<u8>>) -> Result<u64> {
+        ensure!(self.remaining > 0, "SDK event limit reached");
+        let cursor = self.fence.cursor;
+        let next = Cursor {
+            seq: cursor.seq + 1,
+            seq_in_band: cursor.seq_in_band + u64::from(!matches!(change, Change::Receipt { .. })),
+        };
+        // The start timestamp was already projected into the initial history.
+        let at = if matches!(change, Change::Begin) {
+            self.latest
+        } else {
+            now()?.max(self.latest)
+        };
+        let version = match change {
+            Change::Begin | Change::Receipt { .. } => self.fence.version,
+            _ => 9,
+        };
+        self.world.append(
+            &self.fence,
+            &Write {
+                change,
+                frame,
+                next,
+                at,
+                version,
+            },
+        )?;
+        self.fence.cursor = next;
+        self.latest = at;
+        self.remaining -= 1;
+        Ok(at)
+    }
+
+    fn step(
+        &mut self,
+        codec: &SdkCodec,
+        host: &mut impl Host,
+        step: Step<'_>,
+        args: Payload,
+    ) -> Result<Input<Payload>> {
+        let Step {
+            id,
+            name,
+            owner,
+            attempt,
+        } = step;
+        ensure!(self.remaining > 2, "SDK event limit reached");
+        let after = self.fence.cursor.seq;
+        let args = checked(args)?;
+        let started = if attempt == 1 {
+            self.append(
+                Change::Start { id, name, owner },
+                Some(codec.encode(&args, true)?),
+            )?
+        } else {
+            self.append(
+                Change::Restart {
+                    id,
+                    name,
+                    owner,
+                    attempt,
+                },
+                None,
+            )?
+        };
+        let result = checked(host.execute(name, id, &args)?)?;
+        let finished = self.append(
+            Change::Finish { id, name, attempt },
+            Some(codec.encode(&result, false)?),
+        )?;
+        let event = |slot, created_at, kind| Event {
+            event_id: format!("evnt_{slot:026}"),
+            run_id: self.fence.run.clone(),
+            spec_version: 9,
+            created_at,
+            consumed_through: None,
+            correlation_id: Some(id.into()),
+            kind,
+        };
+        Ok(Input::Append {
+            after,
+            events: vec![
+                event(
+                    after + 1,
+                    started,
+                    Kind::StepStarted {
+                        step_name: Some(name.into()),
+                        inline: (attempt == 1).then_some(true),
+                        input: (attempt == 1).then_some(args),
+                        attempt,
+                    },
+                ),
+                event(
+                    after + 2,
+                    finished,
+                    Kind::StepCompleted {
+                        step_name: Some(name.into()),
+                        result,
+                    },
+                ),
+            ],
+        })
+    }
+}
+
+fn drive(
+    world: &mut impl World,
+    run_id: &str,
+    source: Source,
+    key: Option<&[u8; 32]>,
+    host: &mut impl Host,
+) -> Result<Outcome> {
     let codec = SdkCodec::new(key);
-    let loaded = world.snapshot(&request.run_id, None, &codec)?;
+    let loaded = world.snapshot(run_id, None, &codec)?;
     let codec = codec.with_compression(compression(&loaded.context));
-    let history = loaded.history;
+    let mut history = loaded.history;
+    let (job, receipt) = match source {
+        Source::Manual { expected, receipt } => {
+            ensure!(history.seq == expected, "stale SDK handoff; reload the run");
+            (None, receipt)
+        }
+        Source::Queue { owner, max_steps } => (Some((owner, max_steps)), None),
+    };
+    let begin = job.is_some() && loaded.expected_status == Some(Status::Pending);
     ensure!(
-        loaded.expected_status == Some(Status::Running)
-            && history.seq == request.expected_seq
-            && history.run_id == request.run_id,
+        (begin || loaded.expected_status == Some(Status::Running)) && history.run_id == run_id,
         "stale SDK handoff; reload the run"
     );
     ensure!(
@@ -202,19 +414,23 @@ pub fn deliver(
             && loaded.context.get("dynamicWorkflow").is_none(),
         "unsupported child or dynamic run"
     );
+    let started = (2..=history.seq).contains(&loaded.seq_in_band)
+        && history
+            .events
+            .iter()
+            .any(|e| matches!(e.kind, Kind::RunStarted));
     ensure!(
-        (2..=history.seq).contains(&loaded.seq_in_band)
-            && history
-                .events
-                .iter()
-                .any(|e| matches!(e.kind, Kind::RunStarted))
-            && !history.events.iter().any(|e| matches!(
-                e.kind,
-                Kind::HookCreated {
-                    token_retention_until: Some(_),
-                    ..
-                }
-            )),
+        (if begin {
+            history.seq == 1 && loaded.seq_in_band == 1
+        } else {
+            started
+        }) && !history.events.iter().any(|e| matches!(
+            e.kind,
+            Kind::HookCreated {
+                token_retention_until: Some(_),
+                ..
+            }
+        )),
         "expected a started run with ordinary hooks"
     );
     let count = history
@@ -230,13 +446,13 @@ pub fn deliver(
         .map_or(limit, |v| limit.min(v));
     let remaining = limit.saturating_sub(count);
     ensure!(remaining > 0, "SDK event limit reached");
-    let mut latest = history
+    let latest = history
         .events
         .iter()
         .map(|e| e.created_at)
         .max()
         .unwrap_or(history.epoch);
-    let mut fence = Fence {
+    let fence = Fence {
         run: history.run_id.clone(),
         name: history.workflow_name.clone(),
         deployment: history.deployment_id.clone(),
@@ -247,11 +463,37 @@ pub fn deliver(
             seq_in_band: loaded.seq_in_band,
         },
     };
+    let mut writer = Writer {
+        world,
+        fence,
+        latest,
+        remaining,
+    };
+    if begin {
+        // Validate the prospective history before writing anything, and
+        // confirm the start before the first guest activation.
+        ensure!(remaining > 1, "SDK event limit reached");
+        writer.latest = now()?.max(latest);
+        history.seq = 2;
+        history.events.push(Event {
+            event_id: format!("evnt_{:026}", 2),
+            run_id: history.run_id.clone(),
+            spec_version: history.spec_version,
+            created_at: writer.latest,
+            correlation_id: None,
+            consumed_through: None,
+            kind: Kind::RunStarted,
+        });
+    }
     let mut session = Session::one_shot(history)?;
-    host.initialize(&fence.name, &loaded.arguments)?;
+    if begin {
+        writer.append(Change::Begin, None)?;
+    }
+    host.initialize(&writer.fence.name, &loaded.arguments)?;
+    let mut step_ids = Vec::new();
     let mut input = Input::Start;
-    let decision = loop {
-        match session.advance_at(input, now()?.max(latest))? {
+    let action = loop {
+        let decision = match session.advance_at(input, now()?.max(writer.latest))? {
             Progress::Activate {
                 first_id,
                 turn,
@@ -261,94 +503,113 @@ pub fn deliver(
                 ..
             } => {
                 input = Input::Reply(host.activate(first_id, &turn)?, HookInterest::default());
+                continue;
             }
             Progress::Activate { .. } => bail!("unsupported SDK activation"),
-            Progress::Verified(decision) => break decision,
-        }
-    };
-    let mut append = |change: Change<'_>, frame| -> Result<()> {
-        let in_band = !matches!(change, Change::Receipt { .. });
-        let next = Cursor {
-            seq: fence.cursor.seq + 1,
-            seq_in_band: fence.cursor.seq_in_band + u64::from(in_band),
+            Progress::Verified(decision) => decision,
         };
-        latest = now()?.max(latest);
-        let write = Write {
-            change,
-            frame,
-            next,
-            at: latest,
-            version: if in_band { 9 } else { fence.version },
+        let invocation = match decision {
+            Decision::Suspend(mut items) if items.len() == 1 => items.pop().unwrap(),
+            Decision::Complete { output, drain } if drain.is_empty() && receipt.is_none() => {
+                let output = checked(output)?;
+                writer.append(Change::Complete, Some(codec.encode(&output, false)?))?;
+                break Action::Completed(output);
+            }
+            _ => bail!("unsupported SDK handoff decision"),
         };
-        world.append(&fence, &write)?;
-        fence.cursor = next;
-        Ok(())
-    };
-    let action = match decision {
-        Decision::Suspend(mut items) if items.len() == 1 => match items.pop().unwrap() {
+        match invocation {
+            Invocation::Hook {
+                correlation_id,
+                token,
+                has_created_event: false,
+                ..
+            } if job.is_some() => {
+                ensure!(writer.remaining > 1, "SDK event limit reached");
+                writer.append(
+                    Change::Register {
+                        id: &correlation_id,
+                        token: &token,
+                    },
+                    None,
+                )?;
+                break Action::Waiting(token);
+            }
             Invocation::Hook {
                 correlation_id,
                 token,
                 has_created_event: true,
                 ..
             } => {
-                if let Some(receipt) = request.receipt {
-                    ensure!(remaining > 1, "SDK event limit reached");
+                if let Some(receipt) = receipt {
+                    ensure!(writer.remaining > 1, "SDK event limit reached");
                     ensure!(
                         receipt.token == token && !receipt.resume_id.is_empty(),
                         "invalid hook receipt"
                     );
-                    append(
+                    writer.append(
                         Change::Receipt {
                             id: &correlation_id,
                             token: &token,
                             resume_id: &receipt.resume_id,
                         },
-                        codec.encode(&checked(receipt.value)?, false)?,
+                        Some(codec.encode(&checked(receipt.value)?, false)?),
                     )?;
-                    Action::Received
-                } else {
-                    Action::Waiting(token)
+                    break Action::Received;
                 }
+                break Action::Waiting(token);
             }
             Invocation::Step {
                 correlation_id,
                 step_name,
                 args,
-                has_created_event: false,
-            } if request.receipt.is_none() => {
-                ensure!(remaining > 2, "SDK event limit reached");
-                let args = checked(args)?;
-                let owner = format!("msg_{}", ulid::Ulid::new());
-                append(
-                    Change::Start {
+                has_created_event,
+            } if receipt.is_none() => {
+                let attempt = if !has_created_event {
+                    1
+                } else if let (Some((message, _)), Some((id, owner, previous))) =
+                    (&job, &loaded.last_owner)
+                {
+                    ensure!(
+                        id == &correlation_id && owner == message && *previous < i32::MAX as u32,
+                        "step belongs to another owner"
+                    );
+                    previous + 1
+                } else {
+                    bail!("expected a new serial step or a waiting hook")
+                };
+                let manual_id;
+                let owner = if let Some((owner, _)) = &job {
+                    owner
+                } else {
+                    manual_id = format!("msg_{}", ulid::Ulid::new());
+                    &manual_id
+                };
+                input = writer.step(
+                    &codec,
+                    host,
+                    Step {
                         id: &correlation_id,
                         name: &step_name,
-                        owner: &owner,
+                        owner,
+                        attempt,
                     },
-                    codec.encode(&args, true)?,
+                    args,
                 )?;
-                let result = checked(host.execute(&step_name, &correlation_id, &args)?)?;
-                append(
-                    Change::Finish {
-                        id: &correlation_id,
-                        name: &step_name,
-                    },
-                    codec.encode(&result, false)?,
-                )?;
-                Action::Step(correlation_id)
+                if let Some((_, limit)) = &job {
+                    step_ids.push(correlation_id);
+                    if step_ids.len() == *limit {
+                        break Action::Yielded;
+                    }
+                    continue;
+                }
+                break Action::Step(correlation_id);
             }
             _ => bail!("expected a new serial step or a waiting hook"),
-        },
-        Decision::Complete { output, drain } if drain.is_empty() && request.receipt.is_none() => {
-            let output = checked(output)?;
-            append(Change::Complete, codec.encode(&output, false)?)?;
-            Action::Completed(output)
         }
-        _ => bail!("unsupported SDK handoff decision"),
     };
     Ok(Outcome {
-        cursor: fence.cursor,
+        cursor: writer.fence.cursor,
         action,
+        step_ids,
     })
 }

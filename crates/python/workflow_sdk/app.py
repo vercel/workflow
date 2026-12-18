@@ -68,11 +68,12 @@ class ReplayReport:
 
 @dataclass(frozen=True)
 class PostgresWorld:
-    """Scope SDK replay and handoff to an existing Postgres deployment."""
+    """Scope SDK admission, queue delivery and replay to a Postgres deployment."""
 
     url: str = field(repr=False)
     job_prefix: str = "workflow_"
     deployment_id: str | None = None
+    namespace: str | None = None
 
 
 def _target(world: str | Path | PostgresWorld):
@@ -85,6 +86,17 @@ def _target(world: str | Path | PostgresWorld):
             )
         )
     return nullcontext(str(world))
+
+
+@dataclass(frozen=True)
+class JobResult:
+    """One acknowledged Postgres queue message, including terminal duplicates."""
+
+    run_id: str
+    status: str
+    step_ids: tuple[str, ...] = ()
+    output: Any = None
+    waiting_for: str | None = None
 
 
 @dataclass(frozen=True)
@@ -261,6 +273,73 @@ class WorkflowApp:
             return self.extensions.reduce(result)
         finally:
             _step_id.reset(token)
+
+    def start(
+        self,
+        world: PostgresWorld,
+        workflow: Callable,
+        *args,
+        runtime: str = "node",
+        spec_version: int = 9,
+        key_for_run: Callable[[str], bytes | None] | None = None,
+    ) -> str:
+        """Commit an SDK run and its first Graphile job atomically."""
+        _require_idle_thread()
+        if workflow not in self._names:
+            raise ValueError("workflow not registered with this app")
+        if not isinstance(world, PostgresWorld):
+            raise TypeError("expected a PostgresWorld")
+        with _target(world) as db:
+            return db.start(
+                self._names[workflow],
+                self.extensions.reduce(list(args)),
+                (runtime, spec_version, world.namespace),
+                key_for_run,
+            )
+
+    def work_once(
+        self,
+        world: PostgresWorld,
+        *,
+        max_steps: int = 32,
+        key_for_run: Callable[[str], bytes | None] | None = None,
+    ) -> JobResult | None:
+        """Drive one due, registered Graphile flow. Return None when idle."""
+        _require_idle_thread()
+        if not isinstance(world, PostgresWorld):
+            raise TypeError("expected a PostgresWorld")
+        if type(max_steps) is not int or max_steps <= 0:
+            raise ValueError("max_steps must be a positive integer")
+        with _target(world) as db, self._sdk_guest() as (initialize, callback):
+            frame = db.work_once(
+                list(self._workflows),
+                world.namespace,
+                max_steps,
+                (initialize, callback, self._execute_sdk_step),
+                key_for_run,
+            )
+        if frame is None:
+            return None
+        run_id, outcome = cbor2.loads(frame)
+        if outcome is None:
+            return JobResult(run_id, "ignored")
+        steps = tuple(outcome.get("step_ids", ()))
+        action = outcome["action"]
+        if action == "Yielded":
+            return JobResult(run_id, "yielded", steps)
+        if "Waiting" in action:
+            return JobResult(run_id, "waiting", steps, waiting_for=action["Waiting"])
+        if "Completed" in action:
+            output = action["Completed"]
+            return JobResult(
+                run_id,
+                "completed",
+                steps,
+                output=None
+                if output == {"$workflow": "null"}
+                else self.extensions.revive(output),
+            )
+        raise RuntimeError("unknown Postgres delivery outcome")
 
     def continue_run(
         self,

@@ -98,6 +98,10 @@ The Local World uses no additional authenticated data for these receipts.
 Ordinary step fields do not accept `encp`. This codec is independent
 of the experimental hybrid encryption profile.
 
+`SdkCodec::hook_public_key` exposes the 32-byte X25519 recipient for the
+run creation event. The Postgres producer stores the base64 public key.
+The run key stays with the host's resolver.
+
 `SdkCodec::encode` writes a marked invocation for step arguments and a
 `devl` value for results and same-run hook receipts. Set `with_compression`
 to a codec the original deployment supports. Compression precedes `encr`

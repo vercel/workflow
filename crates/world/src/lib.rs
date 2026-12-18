@@ -2,7 +2,7 @@
 pub mod handoff;
 mod history;
 
-pub use history::{Document, Run, SdkReplay, Snapshot, payload_field};
+pub use history::{Document, Run, SdkReplay, Snapshot, checked as portable_payload, payload_field};
 
 use anyhow::Result;
 use workflow_sdk_payload::storage::SdkCodec;

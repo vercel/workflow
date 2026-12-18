@@ -1,27 +1,53 @@
 # Postgres World for Workflow Core
 
-`workflow-sdk-world-postgres` is a native, synchronous Rust adapter for
-**existing** runs in the [TypeScript Postgres World](../../packages/world-postgres/).
-It supports read-only replay and the [serial handoff contract](../world/)
-without linking SQLite or a language runtime. The TypeScript SDK still owns
-migrations, run admission, workers and recovery.
+`workflow-sdk-world-postgres` is a native, synchronous Rust adapter for the
+[Postgres World](../../packages/world-postgres/). It starts static workflows,
+consumes ordinary Graphile flow jobs, verifies histories and implements the
+[serial handoff contract](../world/) without linking SQLite or a language
+runtime. Apply the shipping World and Graphile migrations before connecting.
 
 Use `PostgresWorld::connect(url, base_job_prefix, deployment_id)` or supply
 a connected `postgres::Client` to `PostgresWorld::new`. The URL constructor
 uses system TLS with certificate verification unless the URL explicitly
 sets `sslmode=disable`. Use `None` for an unpinned deployment. Import
 `Reader` to call `world.replay(run_id, through, key)`. Implement
-`handoff::Host` and pass `&mut world` to `handoff::deliver` for writes.
+`handoff::Host` to execute workflows and claimed steps.
 
-Pause the deployment's workers for handoff. Rust rejects a delivery lease
-but does not own one. The reader requires the current `workflow` schema,
+## Native queue
+
+`world.start(Start { workflow, arguments, runtime, spec_version, namespace }, resolve_key)`
+commits the run, slot counter, input event and first Graphile job atomically.
+Supply a positional array and a resolver from run ID to an optional 32-byte
+key. `runtime` selects the compatible TypeScript VM (`node` or `quickjs`).
+`world.work_once(&names, namespace, max_steps, resolve_key, &mut host)`
+claims one eligible message for a registered workflow or returns `None`.
+The [Python worker guide](../../docs/content/core/postgres-worker.mdx)
+walks through a complete delivery.
+
+The queue adapter targets Graphile Worker 0.16's default schema. It locks
+the job and claims the SDK delivery lease in one transaction. Writes,
+acknowledgement and retry check the job's lock holder. Renewal runs every
+10 seconds. A Rust job abandoned for five minutes is eligible for redelivery.
+Lease release requeues any messages left by a TypeScript runner. A callback
+error fails the delivery with backoff and propagates to the caller.
+
+Register only workflows with serial inline steps, one-shot hooks and
+successful completion. Use the original worker for other SDK operations.
+The native worker does not drive named queues, step messages or invoke mode.
+
+## Manual delivery
+
+Pause the deployment's workers for `handoff::deliver`. This path rejects
+existing delivery leases. The reader requires the current `workflow` schema,
 slot IDs, CBOR frames, and matching app, job and deployment stamps. The
 writer requires the standard `graphile_worker` schema. It checks both
 cursors, materializes the step or terminal state and updates a recovery
 job in one transaction. No transaction spans a guest or step callback.
 An interrupted inline claim can run again on the stock worker.
 
-See the [Python walkthrough](../../docs/content/core/postgres.mdx).
+See the [manual Python walkthrough](../../docs/content/core/postgres.mdx).
+
+## Integration checks
 To exercise the full integration fixture, use a fresh **test** database
 in `WORKFLOW_TEST_POSTGRES_URL` and an installed build of the workspace:
 
@@ -29,6 +55,7 @@ in `WORKFLOW_TEST_POSTGRES_URL` and an installed build of the workspace:
 pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim --filter=@workflow/world-postgres
 uv build --wheel --python 3.12 --out-dir target/python-wheels crates/python
 export WORKFLOW_VM=node WORKFLOW_SPEC_VERSION=9
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_postgres_worker.py target/pg-worker
 node crates/bench/postgres-handoff.mjs start target/pg-check --check
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_handoff.py target/pg-check --postgres
 node crates/bench/postgres-handoff.mjs finish target/pg-check --check

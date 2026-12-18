@@ -7,7 +7,7 @@ use minicbor::{
 };
 use serde_json::{Map, Value, json};
 use workflow_sdk_payload::MAX_BYTES;
-use workflow_sdk_world::{handoff::Write, payload_field};
+use workflow_sdk_world::payload_field;
 
 const UINT8: Tag = Tag::new(64);
 
@@ -112,22 +112,31 @@ pub fn frame(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out.into_writer())
 }
 
-pub fn encode(workflow: &str, write: &Write<'_>, encoded: &[u8]) -> Result<Vec<u8>> {
-    let fields = write.metadata(workflow);
+fn metadata(out: &mut Encoder<Vec<u8>>, fields: &Value, extra: u64) -> Result<()> {
     let fields = fields.as_object().context("invalid SDK metadata")?;
-    let mut out = Encoder::new(Vec::new());
-    out.map(fields.len() as u64 + 1)?;
+    out.map(fields.len() as u64 + extra)?;
     for (name, v) in fields {
         out.str(name)?;
         match v {
             Value::String(s) => out.str(s)?,
             Value::Bool(b) => out.bool(*b)?,
             Value::Number(n) => out.u64(n.as_u64().context("expected SDK integer")?)?,
+            Value::Object(_) => {
+                metadata(out, v, 0)?;
+                continue;
+            }
             _ => bail!("unsupported event metadata"),
         };
     }
-    out.str(payload_field(write.event_type()).context("missing SDK frame field")?)?;
-    let mut buf = out.into_writer();
-    buf.extend_from_slice(encoded);
-    Ok(buf)
+    Ok(())
+}
+
+pub fn encode(fields: &Value, frame: Option<(&str, &[u8])>) -> Result<Vec<u8>> {
+    let mut out = Encoder::new(Vec::new());
+    metadata(&mut out, fields, u64::from(frame.is_some()))?;
+    if let Some((key, encoded)) = frame {
+        out.str(key)?;
+        out.writer_mut().extend_from_slice(encoded);
+    }
+    Ok(out.into_writer())
 }

@@ -52,6 +52,7 @@ pub struct Snapshot {
     pub(crate) context: Value,
     pub(crate) seq_in_band: u64,
     pub(crate) expected_status: Option<Status>,
+    pub(crate) last_owner: Option<(String, String, u32)>,
 }
 
 pub struct Run {
@@ -103,7 +104,7 @@ pub(crate) fn portable(value: &Node) -> bool {
     }
 }
 
-pub(crate) fn checked(value: Payload) -> Result<Payload> {
+pub fn checked(value: Payload) -> Result<Payload> {
     ensure!(portable(value.node()?), "payload requires a JS reviver");
     Ok(value)
 }
@@ -246,6 +247,7 @@ impl Snapshot {
         ensure!(seq > 0 && seq <= last, "invalid SDK history prefix");
         let mut events = Vec::new();
         let mut initial = None;
+        let mut last_owner = None;
         for record in records {
             let slot = events.len() as u64 + 1;
             let doc = record.with_context(|| format!("slot {slot}"))?;
@@ -275,6 +277,26 @@ impl Snapshot {
                 );
                 initial = Some((args, clock, context.clone()));
             }
+            // Only an uninterrupted chain of starts from one inline owner
+            // is restartable. In particular, never adopt a queued attempt.
+            last_owner = match (
+                &doc.correlation_id,
+                doc.event_data["ownerMessageId"].as_str(),
+            ) {
+                (Some(id), Some(owner)) if doc.event_type == "step_started" => {
+                    let attempt = number(&doc.event_data["attempt"])?;
+                    let inline = attempt == 1 && doc.event_data["inline"] == true;
+                    let retry = last_owner.as_ref().is_some_and(
+                        |(previous_id, previous_owner, n): &(String, String, u32)| {
+                            previous_id == id
+                                && previous_owner == owner
+                                && n.checked_add(1) == Some(attempt)
+                        },
+                    );
+                    (inline || retry).then(|| (id.clone(), owner.into(), attempt))
+                }
+                _ => None,
+            };
             events.push(
                 doc.project(codec, &workflow_name, &deployment_id)
                     .with_context(|| format!("slot {slot}"))?,
@@ -316,6 +338,7 @@ impl Snapshot {
         Ok(Self {
             history,
             arguments,
+            last_owner,
             context,
             seq_in_band,
             expected_status,

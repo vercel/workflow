@@ -26,6 +26,8 @@ The independent [[docs/content/core|Workflow Core collection]] at `/core` teache
 
 [[crates/python/check_replay.py#check_guide]] runs the read-only example on a recorded SDK history. [[crates/python/check_handoff.py#check_guide]] runs the writable example on a disposable copy of a suspended run. The [[docs/content/core/postgres.mdx|Postgres walkthrough]] reuses the Local World workflow definitions with a scoped Postgres connection.
 
+[[crates/python/check_postgres_worker.py#check_guide]] executes the [[docs/content/core/postgres-worker.mdx|native Postgres worker example]] with the installed wheel against a migrated test database.
+
 ## Release-pinned docs
 
 Production docs describe what is published on npm, not what is on `main`, the way nextjs.org builds its docs. There is one copy of the docs per major (`/docs`, `/v4/docs`) plus `/canary/docs`; minors and patches get no copy of their own.

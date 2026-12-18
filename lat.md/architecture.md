@@ -72,11 +72,21 @@ The claim commits before the [[crates/world/src/handoff.rs#Host|host]] runs its 
 
 ### Rust Postgres World
 
-[[crates/world-postgres/src/lib.rs#PostgresWorld]] implements the native production history contract for existing slot-numbered runs. The app, effective queue prefix and deployment must match the stored stamps. TypeScript owns migrations, admission and delivery leases.
+[[crates/world-postgres/src/lib.rs#PostgresWorld]] implements the native production history contract for slot-numbered runs. The app, effective queue prefix and deployment must match the stored stamps. It uses the [[architecture#Architecture#Architecture notes#Postgres World migrations|shipping migrations]].
 
 The read-only repeatable-read snapshot pins the last event ID and the independent in-band counter. [[crates/world-postgres/src/cbor.rs#decode]] separates CBOR metadata from the typed byte frame. [[crates/bridge/src/python/postgres.rs#PostgresConnection]] lends a single connection across a Python call's actions without holding its mutex during callbacks.
 
-[[crates/world-postgres/src/write.rs#check]] advances the in-band counter conditionally before locking the run, then checks the physical tail in a fresh statement and refuses existing leases. [[crates/world-postgres/src/write.rs#materialize]] and [[crates/world-postgres/src/write.rs#wake]] update the entity and replace a Graphile job in the event transaction. Live-feed notifications follow commit. A restarted TypeScript worker can retry a claimed inline step directly.
+[[crates/world-postgres/src/write.rs#check]] advances the in-band counter conditionally before locking the run, then checks the physical tail in a fresh statement. Manual handoff refuses existing leases. [[crates/world-postgres/src/write.rs#materialize]] and [[crates/world-postgres/src/write.rs#wake]] update the entity and replace a Graphile job in the manual event transaction. Live-feed notifications follow commit.
+
+### Native Postgres job execution
+
+[[crates/world-postgres/src/start.rs#PostgresWorld#start]] commits a pending run, its first event, the in-band counter and a Graphile job atomically. The queue can rely on the stored input. Only the [[crates/payload/src/storage/sdk.rs#SdkCodec#hook_public_key|public hook recipient]] is persisted for encrypted runs.
+
+[[crates/world-postgres/src/queue.rs#PostgresWorld#work_once]] selects a due flow for the registered names and namespace. [[crates/world-postgres/src/queue.rs#PostgresWorld#try_claim]] commits the Graphile lock and run delivery lease together. The lock holder changes even on redelivery of the same job ID. [[crates/world-postgres/src/queue.rs#Claim#verify]] fences each write and acknowledgement while [[crates/world-postgres/src/queue.rs#Claim#renew]] keeps the job live during callbacks.
+
+[[crates/world/src/handoff.rs#deliver_job]] confirms a pending start before guest activation, registers one-shot hooks and retains the guest across serial steps. It feeds committed event pairs to the live session. Only the owning message can resume an uninterrupted chain of inline starts. [[crates/world-postgres/src/queue.rs#PostgresWorld#release]] restores messages left on the lease, queues a continuation at the body limit and acknowledges or reschedules the job in one transaction.
+
+[[crates/python/workflow_sdk/app.py#WorkflowApp#start]] and [[crates/python/workflow_sdk/app.py#WorkflowApp#work_once]] resolve optional per-run keys outside the guest. The worker reports an idle queue separately from an acknowledged terminal duplicate.
 
 ### Rust-driven simulator execution
 

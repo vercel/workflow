@@ -40,6 +40,13 @@ impl SdkCodec {
         self.storage.encrypted()
     }
 
+    /// Publish only the recipient, never the symmetric key, with run creation.
+    pub fn hook_public_key(&self) -> Option<[u8; 32]> {
+        self.recipient
+            .as_ref()
+            .map(|key| PublicKey::from(key).to_bytes())
+    }
+
     /// Preserve every argument and require the SDK envelope for step inputs.
     pub fn decode(&self, bytes: &[u8], invocation: bool) -> Result<Payload> {
         devalue::decode_live(&self.storage.unwrap(bytes)?, invocation)

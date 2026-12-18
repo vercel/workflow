@@ -23,3 +23,11 @@ completed step ID or terminal result. The host's `execute` callback runs
 between the claim and result transactions. Its correlation ID is the stable
 idempotency key. On failure discard the guest and reload. A committed open
 claim belongs to the original worker's recovery protocol.
+
+For queue-driven execution implement `handoff::Delivery` on a World that
+owns a message and checks its lease on every append. `handoff::deliver_job`
+also confirms pending starts and registers one-shot hooks. It keeps one live
+guest through serial steps, advancing it only with committed event pairs.
+A redelivery can retry an uninterrupted chain of inline starts stamped with
+its own message ID. The queue must durably schedule a continuation before
+acknowledging `Action::Yielded`.

@@ -11,10 +11,10 @@ use workflow_sdk_world_postgres::handoff as sdk;
 use super::Target;
 use super::callbacks::{activate, guest_error, node, project};
 
-struct Host {
-    initialize: Py<PyAny>,
-    callback: Py<PyAny>,
-    execute: Py<PyAny>,
+pub(super) struct Host {
+    pub(super) initialize: Py<PyAny>,
+    pub(super) callback: Py<PyAny>,
+    pub(super) execute: Py<PyAny>,
 }
 
 impl handoff::Host for Host {

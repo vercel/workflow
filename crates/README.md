@@ -15,7 +15,7 @@ use in-memory hosts and the SQLite Local World.
 | `go/session.go` | Drive one Go coroutine with `iter.Pull` through wazero or native cgo. |
 | [`workflow-sdk-world`](world/) | Normalize production events and drive replay and serial handoff over a native storage contract. |
 | `workflow-sdk-world-local` | Commit and recover turns, verify SDK histories and hand off running SDK workflows in SQLite. |
-| [`workflow-sdk-world-postgres`](world-postgres/) | Read and continue SDK histories against the Postgres schema and publish Graphile recovery jobs. |
+| [`workflow-sdk-world-postgres`](world-postgres/) | Admit static SDK runs, drive Graphile jobs under a run lease, verify histories and commit manual handoffs. |
 
 ## Embedding and Worlds
 
@@ -28,9 +28,9 @@ without opening a writer or invoking step bodies. An explicit
 hook, run serial inline steps and return the same run to TypeScript or
 complete it in Python.
 
-The [Postgres handoff](../docs/content/core/postgres.mdx) uses the same
-production contract with transactional event and queue writes. The remaining
-Postgres work includes admission and running the queue itself. The **Vercel**
+The [Postgres worker](../docs/content/core/postgres-worker.mdx) starts and
+consumes serial workflows directly from Rust. The [Postgres handoff](../docs/content/core/postgres.mdx)
+uses the same production contract with transactional event and queue writes. The **Vercel**
 World needs an authenticated transport that distinguishes explicit refusals
 from unknown write outcomes. Neither backend accepts the experimental turn log.
 

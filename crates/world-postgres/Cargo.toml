@@ -16,5 +16,6 @@ postgres = { version = "0.19", features = ["with-serde_json-1"] }
 postgres-native-tls = "0.5"
 serde_json.workspace = true
 ulid = "1"
+zeroize = "1"
 workflow-sdk-payload = { path = "../payload", features = ["sdk"] }
 workflow-sdk-world = { path = "../world" }

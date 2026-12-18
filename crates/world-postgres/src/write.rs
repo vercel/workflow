@@ -2,12 +2,17 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use postgres::Transaction;
 use serde_json::json;
-use workflow_sdk_world::handoff::{Change, Fence, World, Write};
+use workflow_sdk_world::{
+    handoff::{Change, Fence, World, Write},
+    payload_field,
+};
 
-use super::{PostgresWorld, cbor};
+use super::{
+    PostgresWorld, cbor,
+    queue::{self, Claim},
+};
 
 const STALE: &str = "stale SDK handoff; reload the run";
 
@@ -17,8 +22,12 @@ fn check(
     write: &Write<'_>,
     app: &str,
     prefix: &str,
+    claim: Option<&Claim>,
 ) -> Result<()> {
     let id = &fence.run;
+    if let Some(claim) = claim {
+        claim.verify(tx)?;
+    }
     let expected = i32::try_from(fence.cursor.seq_in_band)?;
     // The shipping writer locks the slots row before any entity. A receipt
     // is external: it locks only the run and hook, never advances this row.
@@ -35,11 +44,13 @@ fn check(
     let row = tx.query_opt(
         "SELECT execution_context_cbor FROM workflow.workflow_runs
          WHERE id=$1 AND name=$2 AND deployment_id=$3 AND spec_version::integer=$4
-         AND app_prefix=$5 AND job_prefix=$6 AND status='running' AND started_at IS NOT NULL
+         AND app_prefix=$5 AND job_prefix=$6
+         AND (($7 AND status='pending' AND started_at IS NULL)
+              OR (NOT $7 AND status='running' AND started_at IS NOT NULL))
          AND completed_at IS NULL AND expired_at IS NULL AND start_hook_cbor IS NULL
          AND dynamic_workflow_code_cbor IS NULL AND NOT (attributes ?| ARRAY['$retention','$parentRunId'])
          FOR UPDATE",
-        &[id,&fence.name,&fence.deployment,&i32::try_from(fence.version)?,&app,&prefix],
+        &[id,&fence.name,&fence.deployment,&i32::try_from(fence.version)?,&app,&prefix,&matches!(write.change,Change::Begin)],
     )?.context(STALE)?;
     ensure!(
         cbor::context(row.try_get(0)?)? == fence.context,
@@ -62,7 +73,7 @@ fn check(
         STALE
     );
     ensure!(
-        !row.try_get::<_, bool>(2)?,
+        claim.is_some() || !row.try_get::<_, bool>(2)?,
         "Postgres delivery lease already held"
     );
     ensure!(
@@ -76,11 +87,23 @@ fn materialize(
     tx: &mut Transaction<'_>,
     run: &str,
     change: Change<'_>,
-    frame: &[u8],
+    frame: Option<&[u8]>,
     at: SystemTime,
     version: i32,
 ) -> Result<()> {
     match change {
+        Change::Begin => {
+            tx.execute("UPDATE workflow.workflow_runs SET status='running',started_at=$2,updated_at=$2,wake_pending=true WHERE id=$1", &[&run,&at])?;
+        }
+        Change::Register { id, token } => {
+            ensure!(!token.is_empty(), "missing hook token");
+            tx.execute(
+                "INSERT INTO workflow.workflow_hooks (run_id,hook_id,token,owner_id,project_id,environment,
+                 created_at,spec_version,is_webhook,is_system,claims_token)
+                 VALUES ($1,$2,$3,'','','',$4,$5,false,false,true)",
+                &[&run,&id,&token,&at,&version],
+            )?;
+        }
         Change::Receipt { id, token, .. } => {
             tx.query_opt(
                 "SELECT hook_id FROM workflow.workflow_hooks WHERE run_id=$1 AND hook_id=$2
@@ -98,11 +121,20 @@ fn materialize(
                 &[&run,&id,&name,&frame,&version,&at],
             )?;
         }
-        Change::Finish { id, name } => {
+        Change::Restart {
+            id, name, attempt, ..
+        } => {
+            ensure!(tx.execute(
+                "UPDATE workflow.workflow_steps SET attempt=$4,updated_at=$5,started_at=$5
+                 WHERE run_id=$1 AND step_id=$2 AND step_name=$3 AND status='running' AND attempt=$4-1",
+                &[&run,&id,&name,&i32::try_from(attempt)?,&at],
+            )? == 1, "lost SDK step ownership");
+        }
+        Change::Finish { id, name, attempt } => {
             ensure!(tx.execute(
                 "UPDATE workflow.workflow_steps SET status='completed',output_cbor=$4,completed_at=$5,updated_at=$5
-                 WHERE run_id=$1 AND step_id=$2 AND step_name=$3 AND status='running' AND attempt=1",
-                &[&run,&id,&name,&frame,&at],
+                 WHERE run_id=$1 AND step_id=$2 AND step_name=$3 AND status='running' AND attempt=$6",
+                &[&run,&id,&name,&frame,&at,&i32::try_from(attempt)?],
             )? == 1, "lost SDK step ownership");
         }
         Change::Complete => {
@@ -147,45 +179,41 @@ fn wake(
         _ => format!("msg_{}", ulid::Ulid::new()),
     };
     let body = json!({"runId":fence.run,"runSpecVersion":fence.version,"wakeEventId":slot});
-    let topic = match fence.context.get("queueNamespace") {
-        None => "__wkf_workflow_".to_owned(),
-        Some(value) => {
-            let ns = value.as_str().context("invalid queue namespace")?;
-            ensure!(
-                ns.starts_with(|c: char| c.is_ascii_lowercase())
-                    && ns
-                        .bytes()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
-                "invalid queue namespace"
-            );
-            format!("__{ns}_wkf_workflow_")
-        }
-    };
-    let payload = json!({"id":fence.name,"data":STANDARD.encode(serde_json::to_vec(&body)?),
-        "messageId":message,"attempt":1,"jobKey":key,"prefix":topic});
+    let topic = queue::topic(&fence.context)?;
     tx.execute(
         "UPDATE workflow.workflow_runs SET wake_pending=true WHERE id=$1 AND NOT wake_pending",
         &[&fence.run],
     )?;
-    // Match the World queue's 49 delivery attempts plus 24 retry attempts.
-    tx.query_one(
-        "SELECT graphile_worker.add_job(identifier => $1, payload => $2::json,
-         max_attempts => 73, job_key => $3, job_key_mode => 'preserve_run_at')",
-        &[&format!("{prefix}flows"), &payload, &key],
-    )?;
-    Ok(())
+    queue::enqueue(tx, prefix, &topic, &fence.name, &body, &message, &key)
 }
 
 impl World for PostgresWorld {
     fn append(&mut self, fence: &Fence, write: &Write<'_>) -> Result<()> {
-        let frame = cbor::frame(&write.frame)?;
-        let data = cbor::encode(&fence.name, write, &frame)?;
+        self.write(fence, write, None)
+    }
+}
+
+impl PostgresWorld {
+    pub(super) fn write(
+        &mut self,
+        fence: &Fence,
+        write: &Write<'_>,
+        claim: Option<&Claim>,
+    ) -> Result<()> {
+        let frame = write.frame.as_deref().map(cbor::frame).transpose()?;
+        let data = match write.change {
+            Change::Begin => None,
+            _ => Some(cbor::encode(
+                &write.metadata(&fence.name),
+                payload_field(write.event_type()).zip(frame.as_deref()),
+            )?),
+        };
         let id = &fence.run;
         let slot = format!("evnt_{:026}", write.next.seq);
         let at = UNIX_EPOCH + Duration::from_millis(write.at);
         let version = i32::try_from(write.version)?;
         let (resume, digest) = if let Change::Receipt { resume_id, .. } = write.change {
-            (Some(resume_id), Some(write.digest()))
+            (Some(resume_id), write.digest())
         } else {
             (None, None)
         };
@@ -194,8 +222,8 @@ impl World for PostgresWorld {
             .build_transaction()
             .isolation_level(postgres::IsolationLevel::ReadCommitted)
             .start()?;
-        check(&mut tx, fence, write, &self.app, &self.prefix)?;
-        materialize(&mut tx, id, write.change, &frame, at, version)?;
+        check(&mut tx, fence, write, &self.app, &self.prefix, claim)?;
+        materialize(&mut tx, id, write.change, frame.as_deref(), at, version)?;
         // A concurrent out-of-band appender may occupy the predicted slot.
         // Never retry the insert alone: roll back the projection and fence.
         ensure!(tx.execute(
@@ -204,7 +232,11 @@ impl World for PostgresWorld {
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (run_id,id) DO NOTHING",
             &[id,&slot,&write.event_type(),&write.correlation(),&version,&at,&data,&resume,&digest],
         )? == 1, STALE);
-        wake(&mut tx, &self.prefix, fence, write.change, &slot)?;
+        // A leased job itself remains recoverable until the acknowledgement.
+        // An offline handoff needs a separate durable recovery wake.
+        if claim.is_none() {
+            wake(&mut tx, &self.prefix, fence, write.change, &slot)?;
+        }
         tx.commit()?;
         // LISTEN is a latency optimization. Notification failure cannot
         // turn an acknowledged transaction into an apparent refusal.

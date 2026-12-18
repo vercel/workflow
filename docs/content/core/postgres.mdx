@@ -5,7 +5,7 @@ description: Connect the Python SDK to an existing Postgres World and return a s
 
 `PostgresWorld` lets Python verify a TypeScript run or continue it in place. The Rust adapter reads the SDK's event log, commits each change with its queue message and leaves delivery to [Graphile Worker](/worlds/postgres). You can use the same workflow and step definitions as the [Local World handoff](/core/python-handoff).
 
-**Pause the target deployment's workers before calling `continue_run`.** This experimental adapter refuses a run with a delivery lease. It doesn't acquire a worker lease or stop other processes from starting. Read-only `replay` can run while workers are active.
+**Pause the target deployment's workers before calling `continue_run`.** Manual handoff refuses a run with a delivery lease and doesn't acquire one. For queued execution with multiple workers, use [the Postgres worker](/core/postgres-worker). Read-only `replay` can run while workers are active.
 
 ## Try a round trip
 
@@ -58,7 +58,7 @@ Pass the database URL, the application's **base** `job_prefix` (default `workflo
 
 Use a database with current migrations and the default `workflow` and `graphile_worker` schemas. The adapter requires slot-numbered histories with application and deployment stamps and CBOR columns. For encrypted runs, supply the 32-byte **run key** to both Python calls. Resolve it in the host before replay.
 
-The same [handoff limits](/core/python-handoff#supported-runs) apply: an existing ordinary hook, serial inline steps and successful completion. Start runs and operate the queue with the TypeScript SDK. `app.local()` uses a separate turn protocol.
+The same [handoff limits](/core/python-handoff#supported-runs) apply: an existing ordinary hook, serial inline steps and successful completion. You can also [start runs and claim messages from Python](/core/postgres-worker). `app.local()` uses a separate turn protocol.
 
 ## Implement the storage boundary
 
