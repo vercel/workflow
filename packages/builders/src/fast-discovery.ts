@@ -9,6 +9,7 @@ import { findUp } from 'find-up';
 import JSON5 from 'json5';
 import { ASSET_EXTENSIONS } from './asset-loaders.js';
 import { importParents } from './discover-entries-esbuild-plugin.js';
+import { ImportGraph, reachableFrom } from './import-graph.js';
 import {
   detectWorkflowPatterns,
   stripCommentsFromSource,
@@ -143,6 +144,7 @@ interface ImportResolution {
 
 interface FastDiscoverEntriesOptions {
   entryPoints: string[];
+  runtimeSerdeEntry?: string;
   state: DiscoveredEntries;
   defaultTsconfigPath: string | undefined;
   workingDir: string;
@@ -322,10 +324,6 @@ function isNodeModulesPath(filePath: string): boolean {
     normalizedPath.includes('/node_modules/') ||
     normalizedPath.includes('/.pnpm/')
   );
-}
-
-function addImportParent(parent: string, child: string): void {
-  importParents.addEdge(normalizePath(parent), normalizePath(child));
 }
 
 function extractImportSpecifiers(source: string): string[] {
@@ -763,6 +761,7 @@ async function findPackageInfo(
 
 export async function fastDiscoverEntries({
   entryPoints,
+  runtimeSerdeEntry,
   state,
   defaultTsconfigPath,
   workingDir,
@@ -781,6 +780,9 @@ export async function fastDiscoverEntries({
     string,
     Promise<PackageInfo | null>
   >();
+  // The shared importParents graph can retain edges from previous builds.
+  const imports = new ImportGraph();
+  const unfollowedImports: { importer: string; specifier: string }[] = [];
   const queuedFiles = new Set<string>();
   const processedFiles = new Set<string>();
   const queue: string[] = [];
@@ -1307,7 +1309,7 @@ export async function fastDiscoverEntries({
       specifier
     );
     if (resolved === UNFOLLOWED_PACKAGE) {
-      await discoverSerdeInUnfollowedPackage(filePath, specifier);
+      unfollowedImports.push({ importer: filePath, specifier });
       return;
     }
     if (!resolved) {
@@ -1334,11 +1336,12 @@ export async function fastDiscoverEntries({
       return;
     }
 
-    addImportParent(filePath, resolved);
+    const child = normalizePath(resolved);
+    importParents.addEdge(filePath, child);
     if (ASSET_EXTENSIONS.has(extname(resolved))) {
       // Inlined into the bundle as text: part of the graph the build
       // consumed, but nothing to scan.
-      processedFiles.add(normalizePath(resolved));
+      processedFiles.add(child);
       return;
     }
     // `enqueueFile` filters these too, but stopping here keeps a non-source
@@ -1347,6 +1350,7 @@ export async function fastDiscoverEntries({
       return;
     }
 
+    imports.addEdge(filePath, child);
     enqueueFile(resolved);
   };
 
@@ -1402,6 +1406,8 @@ export async function fastDiscoverEntries({
     enqueueFile(entryPoint);
   }
 
+  enqueueFile(runtimeSerdeEntry);
+
   const inFlight = new Set<Promise<void>>();
   const scheduleFiles = () => {
     while (
@@ -1425,6 +1431,38 @@ export async function fastDiscoverEntries({
     await Promise.race(inFlight);
     scheduleFiles();
   }
+
+  // Project entries include unrelated app files. Standalone serde discovery
+  // has no directives to filter by, so keep all its candidates.
+  const serdeReachability = () => {
+    const roots = new Set([
+      ...state.discoveredWorkflows,
+      ...state.discoveredSteps,
+    ]);
+    if (!roots.size) return processedFiles;
+
+    // A workspace symlink may resolve the SDK outside node_modules.
+    if (runtimeSerdeEntry) roots.add(normalizePath(runtimeSerdeEntry));
+    for (const entry of entryPoints) {
+      if (isNodeModulesPath(entry)) roots.add(normalizePath(entry));
+    }
+    const reached = reachableFrom(roots, (file) => imports.get(file));
+    for (const file of roots) reached.add(file);
+    return reached;
+  };
+  const reached = serdeReachability();
+  for (const file of state.discoveredSerdeFiles) {
+    if (!reached.has(file)) state.discoveredSerdeFiles.delete(file);
+  }
+
+  // Check only reachable importers before deduplicating by directory/specifier.
+  await Promise.all(
+    unfollowedImports
+      .filter(({ importer }) => reached.has(importer))
+      .map(({ importer, specifier }) =>
+        discoverSerdeInUnfollowedPackage(importer, specifier)
+      )
+  );
 
   state.discoveredFiles = processedFiles;
   state.unresolvedImportCandidates = unresolvedImportCandidates;

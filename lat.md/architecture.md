@@ -217,6 +217,11 @@ Each release carries a copy marker, the literal `__WORKFLOW_CORE_COPY__@<version
 
 The check covers the bundles a workflow builder writes itself. Output another bundler finishes, such as a Next.js app route that calls `start()`, is outside it; tooling that sees the whole deployment output can scan it for markers with the same helper.
 
+### Cross-context serde registration
+
+[[packages/builders/src/fast-discovery.ts#fastDiscoverEntries]] registers classes reachable from workflow, step or seeded runtime files in both bundles. A step can return a class the workflow never imports. With no directives, standalone discovery keeps all candidates.
+
+
 ### Step registrations under "sideEffects": false
 
 The flow route imports its step registrations module only for the registrations it runs, so every bundler in the chain must treat it as side-effectful even when the app's `package.json` says `"sideEffects": false`.
