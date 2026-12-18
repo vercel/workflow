@@ -1,0 +1,105 @@
+---
+title: Continue a TypeScript run in Python
+description: Resume a Local World hook, commit a Python step and let the TypeScript SDK finish the same run.
+---
+
+Use `WorkflowApp.continue_run` to take over a suspended TypeScript Local World run. In this example TypeScript reserves inventory, Python records approval and settles the order, and a fresh TypeScript worker returns the result. All three processes use the same run ID and event log.
+
+**Stop the other worker before each handoff.** Local World startup recovery assumes that inline steps from an earlier process have lost their owner. Don't start a second worker on the directory while a step is running.
+
+## Start in TypeScript
+
+[Build the Python wheel](/core/first-binding#build-the-bridge) and install the workspace dependencies with `pnpm install`. Use Node.js 24 and a new directory. From the checkout root:
+
+```bash
+pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim
+node crates/bench/handoff.mjs start target/sdk-handoff
+```
+
+The process exits after the first step completes and the approval hook is ready. It writes the run ID to `handoff.json` alongside `world.db`.
+
+## Commit one step in Python
+
+Save this as `handoff.py`. Register the same names, positional arguments and call order as the TypeScript workflow. The reservation body raises if Python tries to run it again.
+
+```python filename="handoff.py"
+import json
+import sys
+from pathlib import Path
+
+from workflow_sdk import HookReceipt, WorkflowApp, hook, step_id
+
+app = WorkflowApp()
+
+
+@app.step("step//./workflows/index//reserveInventory")
+def reserve(document):
+    raise AssertionError("the TypeScript worker already reserved inventory")
+
+
+@app.step("step//./workflows/index//settleOrder")
+async def settle(reservation, approved):
+    print("Executing", step_id())
+    assert approved
+    return f"python:{reservation}"
+
+
+@app.workflow("workflow//./workflows/index//approvalWorkflow")
+async def approval(document):
+    decision = hook(f"approval:{document}")
+    reservation = await reserve(document)
+    receipt = await decision
+    status = await settle(reservation, receipt["approved"])
+    return {"status": status, "reviewer": receipt["reviewer"]}
+
+
+directory = Path(sys.argv[1])
+run_id = json.loads((directory / "handoff.json").read_text())["typescript"]
+before = app.replay(directory, run_id)
+result = app.continue_run(
+    directory,
+    run_id,
+    expected_seq=before.seq,
+    receipt=HookReceipt(
+        "approval:typescript", {"approved": True, "reviewer": "ada"}, "review-1"
+    ),
+    max_steps=1,
+)
+print(result.status, result.seq, result.seq_in_band)
+```
+
+```bash
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl \
+  python -I handoff.py target/sdk-handoff
+```
+
+The program prints one step ID and `running 8 7`. The [read-only replay](/core/python-replay) observed five events. The receipt advanced the physical sequence to six. The step start and completion each advanced both counters. `max_steps=1` stops after committing the step result, before the next workflow decision.
+
+## Finish the run
+
+```bash
+node crates/bench/handoff.mjs finish target/sdk-handoff
+```
+
+The TypeScript worker recovers the active run, reads Python's recorded step result and completes at `9 8`. The command checks that the result contains `python:reserved:typescript` and that each step completed once.
+
+To finish in Python instead, repeat with a fresh directory and omit `max_steps`. The call returns `status="completed"` with the result in `output`. The TypeScript command can still read and verify it.
+
+## Choose a handoff boundary
+
+| Input | Behavior |
+| --- | --- |
+| `expected_seq` | Required physical position from a full read. An intervening event invalidates the decision, even when the in-band position hasn't moved. |
+| `receipt` | Supply the token, value and a unique resume ID for one waiting hook. Omit it if the sender already recorded the receipt. A blocked run returns the token in `waiting_for`. |
+| `max_steps` | Set a positive body limit, or use `0` with a receipt to commit only the receipt. `step_ids` lists the bodies this call committed. |
+| `key` | For encrypted runs pass the original 32-byte run key to both `replay` and `continue_run`. Keep it outside workflow code. |
+
+Each event commits separately. After a stale write or an exception, reload the history before deciding whether a receipt or step still needs work. A step start commits **before** its body runs. If the process stops or the body raises, Python refuses to take over that claim. Restart the original TypeScript worker to retry an interrupted step on an active run. Use `step_id()` as the idempotency key for external effects because the body can run again.
+
+## Supported runs
+
+Use an existing untagged, running Local World with the current SQLite schema, the delivery clock and [portable inputs and results](/core/python-replay#supported-histories). The writer handles one existing ordinary hook, one new inline step at a time, and successful completion. Its next action must fit one of those cases. Use the original worker for scheduling timers, concurrent work, existing step claims, child runs, retention policies or resource management.
+
+Use the same Local World settings in both processes. `WORKFLOW_MAX_EVENTS` sets the event ceiling for runs without a QuickJS snapshot exemption. `WORKFLOW_MAX_EVENTS_OVERRIDE` can lower it for any run. Python refuses a step if the budget can't fit its start, result and a terminal decision. Rust selects compression using the recorded deployment versions. Set `WORKFLOW_COMPRESSION_CODEC=gzip` to prefer gzip or `WORKFLOW_DISABLE_COMPRESSION=1` to disable compression on writes.
+
+When implementing another binding, keep the host in charge of dispatch. Drive a fresh live session from the full snapshot, commit the claim under both cursor checks, release the transaction, then invoke the body. [World fencing](/core/worlds) protects the log; it cannot make external effects atomic with a database write.

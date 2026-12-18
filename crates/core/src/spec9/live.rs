@@ -135,6 +135,7 @@ pub struct Session<P> {
     version: u32,
     awaiting_start: bool,
     interest: HookInterest<P>,
+    one_shot: bool,
     phase: Phase,
 }
 
@@ -161,8 +162,17 @@ impl<P: Clone + Default + Eq> Session<P> {
             version,
             awaiting_start: false,
             interest: HookInterest::default(),
+            one_shot: false,
             phase: Phase::Fresh,
         })
+    }
+
+    /// A host with one future per hook consumes the first receipt and
+    /// retires the operation. It cannot leave a losing branch behind.
+    pub fn one_shot(history: History<P>) -> Result<Self, Error> {
+        let mut session = Self::new(history)?;
+        session.one_shot = true;
+        Ok(session)
     }
 
     /// The Node delivery profile anchors new relative sleeps at the host
@@ -229,9 +239,15 @@ impl<P: Clone + Default + Eq> Session<P> {
             }
         };
         let hooks = &self.interest;
+        let one_shot = self.one_shot;
         let progress = self
             .replay
-            .drive(reply, Some(hooks), |state| decide(state, hooks))
+            .drive(reply, (!one_shot).then_some(hooks), |state| {
+                if one_shot && state.report.abandoned != 0 {
+                    return Err("one-shot guest abandoned an operation");
+                }
+                decide(state, hooks)
+            })
             .map_err(|reason| Error {
                 slot: self.replay.slot,
                 reason,

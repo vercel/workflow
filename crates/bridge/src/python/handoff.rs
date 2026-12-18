@@ -1,0 +1,65 @@
+//! The SQLite handoff owns both fences and the committed step claim.
+//! Reattach Python only for a guest activation or a claimed step body.
+use anyhow::Result;
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
+use workflow_sdk_core::{Activation, Reply};
+use workflow_sdk_payload::Payload;
+use workflow_sdk_world_local::sdk::handoff;
+
+use super::callbacks::{activate, guest_error, node, project};
+
+struct Host {
+    initialize: Py<PyAny>,
+    callback: Py<PyAny>,
+    execute: Py<PyAny>,
+}
+
+impl handoff::Host for Host {
+    fn initialize(&mut self, name: &str, arguments: &Payload) -> Result<()> {
+        Python::attach(|py| {
+            self.initialize
+                .call1(py, (name, project(py, arguments.node()?)?))?;
+            Ok(())
+        })
+    }
+
+    fn activate(&mut self, first_id: u32, turn: &Activation<Payload>) -> Result<Reply<Payload>> {
+        Python::attach(|py| Ok(activate(py, self.callback.bind(py), false, first_id, turn)?))
+    }
+
+    fn execute(&mut self, name: &str, correlation_id: &str, args: &Payload) -> Result<Payload> {
+        Python::attach(|py| {
+            let args = project(py, args.node()?)?;
+            let output = self.execute.call1(py, (name, correlation_id, args))?;
+            Payload::from_node(node(output.bind(py), 0)?)
+        })
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (directory, request, initialize, callback, execute, key=None))]
+pub(super) fn continue_local<'py>(
+    py: Python<'py>,
+    directory: &str,
+    request: &[u8],
+    initialize: Py<PyAny>,
+    callback: Py<PyAny>,
+    execute: Py<PyAny>,
+    key: Option<&[u8]>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let key = key
+        .map(<&[u8; 32]>::try_from)
+        .transpose()
+        .map_err(|_| PyValueError::new_err("expected a 32-byte run key"))?;
+    let mut host = Host {
+        initialize,
+        callback,
+        execute,
+    };
+    let outcome = py
+        .detach(|| handoff::deliver(directory, crate::decode(request)?, key, &mut host))
+        .map_err(guest_error)?;
+    let mut bytes = Vec::new();
+    crate::encode(&mut bytes, &outcome).map_err(guest_error)?;
+    Ok(PyBytes::new(py, &bytes))
+}

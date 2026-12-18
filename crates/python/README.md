@@ -55,6 +55,31 @@ physical cut, including the one before the recorded final result. Pass
 `--encrypted` to both the recorder and the example to use the public test
 key. Use a separate directory for each recording.
 
+## Continue a TypeScript run
+
+After building the wheel and the workspace packages above, run the three
+processes in order, using a new directory:
+
+```sh
+node crates/bench/handoff.mjs start target/sdk-handoff
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl \
+  python -I crates/python/examples/handoff.py target/sdk-handoff
+node crates/bench/handoff.mjs finish target/sdk-handoff
+```
+
+`app.continue_run(directory, run_id, expected_seq=report.seq, ...)` opens a
+live delivery against the production event log. Pass a `HookReceipt` for an
+existing one-shot hook, or omit it when the sender already committed the
+receipt. `max_steps=1` hands control back after the next serial step result.
+Without a limit Python can complete the workflow. For encrypted runs, supply
+`key=` on both calls. The wheel enables the `handoff` bridge feature separately
+from read-only `shadow` replay.
+
+Run only one worker on the directory. Python sets `step_id()` to the SDK
+step correlation ID. If execution stops after the claim, restart the original
+TypeScript worker for recovery. The [handoff guide](../../docs/content/core/python-handoff.mdx)
+covers supported decisions and failure handling.
+
 ## Low-level embedding
 
 The [adapter](workflow_sdk/runtime.py) runs a Python coroutine on an isolated asyncio

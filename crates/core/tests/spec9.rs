@@ -107,6 +107,57 @@ fn calls() -> Reply {
 }
 
 #[test]
+fn one_shot_handoff_cannot_abandon_a_recorded_step() {
+    let mut history = log(Clock::Delivery);
+    history.events.truncate(6);
+    history.seq = 6;
+    let mut session = Session::one_shot(history).unwrap();
+    session.advance(Input::Start).unwrap();
+    session
+        .advance(Input::Reply(calls(), HookInterest::default()))
+        .unwrap();
+    let result = Reply {
+        calls: vec![],
+        result: Some(7),
+    };
+    assert!(matches!(
+        session.advance(Input::Reply(result, HookInterest::default())),
+        Err(err) if err.reason == "one-shot guest abandoned an operation"
+    ));
+}
+
+#[test]
+fn an_orphan_release_uses_the_running_attempt_and_rejects_a_stale_one() {
+    for (attempt, valid) in [(None, true), (Some(1), true), (Some(2), false)] {
+        let mut history = log(Clock::Delivery);
+        history.events.truncate(4);
+        let key = history.events[2].correlation_id.clone();
+        history.events.push(event(
+            5,
+            Kind::StepRetrying {
+                step_name: Some("read".into()),
+                attempt,
+                retry_after: None,
+            },
+            key.as_deref(),
+        ));
+        history.seq = 5;
+        let mut replay = Replay::new(history).unwrap();
+        replay.advance(None).unwrap();
+        let outcome = replay.advance(Some(calls()));
+        if valid {
+            let Progress::Verified(report) = outcome.unwrap() else {
+                panic!("unexpected activation")
+            };
+            assert_eq!(report.retries, 1);
+            assert_eq!(report.pending[1].starts, 1);
+        } else {
+            assert!(matches!(outcome, Err(err) if err.reason == "retry diverged"));
+        }
+    }
+}
+
+#[test]
 fn displaced_outcome_rebases_only_across_an_inert_or_ordered_insert() {
     for case in [
         "inert",

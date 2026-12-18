@@ -3,6 +3,8 @@
 from .app import (
     Client,
     DeliverySession,
+    HandoffResult,
+    HookReceipt,
     ReplayReport,
     RetryableError,
     Run,
@@ -29,6 +31,8 @@ __all__ = [
     "Client",
     "DeliverySession",
     "Extensions",
+    "HandoffResult",
+    "HookReceipt",
     "LocalWorld",
     "Payload",
     "PayloadCodec",

@@ -13,6 +13,7 @@
     "conformance",
     "---Reference SDK---",
     "python",
-    "python-replay"
+    "python-replay",
+    "python-handoff"
   ]
 }

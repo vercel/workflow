@@ -22,6 +22,30 @@ the verified report agrees with `expected_status`. Proposals describe
 the guest at the selected boundary and are never dispatchable commits.
 See the [Python reader](../python/examples/replay.py).
 
+## SDK handoff
+
+[`sdk::handoff::deliver`](src/sdk/handoff.rs) drives one live action on an
+existing, untagged, running SDK history. Stop the original worker first.
+Supply the physical `expected_seq`, optional hook receipt and optional run
+key. Implement `Host` to initialize a workflow, drain each activation and
+execute a claimed step with its SDK correlation ID and positional arguments.
+Only `execute` may perform step side effects. See the [Python example](../python/examples/handoff.py).
+
+The writer opens the current schema without migrating it. Each event
+transaction checks both `seq_in_band` and `seq` under the SQLite write lock.
+It updates the event, cursors and materialized entities together. An external
+receipt advances only `seq` and claims `(run_id, resume_id)` with the payload
+digest. An inline claim and its result commit separately, each advancing both
+cursors. The guest and step body run outside transactions. Reload after every
+action, including an error that may have left a committed claim.
+
+The supported decisions are one existing ordinary hook, one new serial
+inline step and successful completion with no outstanding operations.
+The adapter refuses active step ownership, retained tokens, child runs,
+retention policies and locks. It leaves retries after an interrupted claim
+to the original SDK's Local World startup recovery. The turn APIs below
+use a separate log protocol.
+
 ## In-process bindings
 
 The `local` feature of `workflow-core-bridge` adds the World to a native

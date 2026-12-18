@@ -66,6 +66,26 @@ class ReplayReport:
     abandoned: int
 
 
+@dataclass(frozen=True)
+class HookReceipt:
+    token: str
+    value: Any
+    resume_id: str
+
+
+@dataclass(frozen=True)
+class HandoffResult:
+    """The last committed cursor and steps executed during this handoff."""
+
+    run_id: str
+    seq: int
+    seq_in_band: int
+    step_ids: tuple[str, ...]
+    status: str
+    output: Any = None
+    waiting_for: str | None = None
+
+
 def _require_idle_thread():
     try:
         asyncio.get_running_loop()
@@ -166,6 +186,18 @@ class WorkflowApp:
         with LocalWorld(workflow_core_bridge, Path(directory)) as world:
             yield Client(self, world)
 
+    @contextmanager
+    def _sdk_guest(self):
+        with _Guest(self.extensions, sdk_history=True) as guest:
+
+            def initialize(name, args):
+                workflow = self._workflows.get(name)
+                if workflow is None:
+                    raise LookupError(f"unregistered workflow: {name}")
+                guest.start(lambda cx: workflow(cx, *self.extensions.revive(args)))
+
+            yield initialize, guest._callback
+
     def replay(
         self,
         directory: str | Path,
@@ -182,16 +214,9 @@ class WorkflowApp:
         from . import workflow_core_bridge
 
         _require_idle_thread()
-        with _Guest(self.extensions, sdk_history=True) as guest:
-
-            def initialize(name, args):
-                workflow = self._workflows.get(name)
-                if workflow is None:
-                    raise LookupError(f"unregistered workflow: {name}")
-                guest.start(lambda cx: workflow(cx, *self.extensions.revive(args)))
-
+        with self._sdk_guest() as (initialize, callback):
             frame = workflow_core_bridge.replay_local(
-                str(directory), run_id, initialize, guest._callback, through, key
+                str(directory), run_id, initialize, callback, through, key
             )
         workflow_name, version, seq, report = cbor2.loads(frame)
         result = report.pop("result")
@@ -206,6 +231,92 @@ class WorkflowApp:
             else self.extensions.revive(result),
             **report,
         )
+
+    def _execute_sdk_step(self, name, correlation_id, args):
+        fn = self._steps[name]
+        token = _step_id.set(correlation_id)
+        try:
+            result = asyncio.run(fn(*args)) if iscoroutinefunction(fn) else fn(*args)
+            return self.extensions.reduce(result)
+        finally:
+            _step_id.reset(token)
+
+    def continue_run(
+        self,
+        directory: str | Path,
+        run_id: str,
+        *,
+        expected_seq: int,
+        receipt: HookReceipt | None = None,
+        max_steps: int | None = None,
+        key: bytes | None = None,
+    ) -> HandoffResult:
+        """Continue a paused TypeScript Local World run at an observed slot.
+
+        Stop the other worker first. A step limit returns control after
+        the last selected body commits, before the next workflow decision.
+        """
+        from . import workflow_core_bridge
+
+        _require_idle_thread()
+        if max_steps is not None and (
+            type(max_steps) is not int
+            or max_steps < 0
+            or (max_steps == 0 and receipt is None)
+        ):
+            raise ValueError(
+                "max_steps must be a positive integer or zero with a receipt"
+            )
+        steps = []
+        request = {"run_id": run_id, "expected_seq": expected_seq}
+        if receipt is not None:
+            request["receipt"] = {
+                "token": receipt.token,
+                "value": self.extensions.reduce(receipt.value),
+                "resume_id": receipt.resume_id,
+            }
+        while True:
+            with self._sdk_guest() as (initialize, callback):
+                frame = workflow_core_bridge.continue_local(
+                    str(directory),
+                    cbor2.dumps(request),
+                    initialize,
+                    callback,
+                    self._execute_sdk_step,
+                    key,
+                )
+            outcome = cbor2.loads(frame)
+            cursor, action = outcome["cursor"], outcome["action"]
+            if action == "Received":
+                del request["receipt"]
+            elif "Step" in action:
+                steps.append(action["Step"])
+            elif "Completed" in action:
+                result = action["Completed"]
+                return HandoffResult(
+                    run_id,
+                    **cursor,
+                    step_ids=tuple(steps),
+                    status="completed",
+                    output=None
+                    if result == {"$workflow": "null"}
+                    else self.extensions.revive(result),
+                )
+            elif "Waiting" in action:
+                return HandoffResult(
+                    run_id,
+                    **cursor,
+                    step_ids=tuple(steps),
+                    status="running",
+                    waiting_for=action["Waiting"],
+                )
+            else:
+                raise RuntimeError("unknown SDK handoff action")
+            if len(steps) == max_steps:
+                return HandoffResult(
+                    run_id, **cursor, step_ids=tuple(steps), status="running"
+                )
+            request["expected_seq"] = cursor["seq"]
 
 
 class Client:

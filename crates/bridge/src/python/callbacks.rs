@@ -46,7 +46,7 @@ pub(crate) fn project<'py>(py: Python<'py>, node: &Node) -> PyResult<Bound<'py, 
     }
 }
 
-fn node(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Node> {
+pub(super) fn node(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Node> {
     if depth > MAX_DEPTH * 2 + 1 {
         return Err(PyValueError::new_err("payload nested too deeply"));
     }

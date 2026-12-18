@@ -1,4 +1,4 @@
-//! Host-only reader for shipping SDK frames. The asymmetric `encp` format
+//! Host-only codec for shipping SDK frames. The asymmetric `encp` format
 //! is distinct from both same-run `encr` and the experimental hybrid format.
 use super::{Codec, Compression, decompress, open_body};
 use crate::{MAX_BYTES, Payload, devalue};
@@ -30,9 +30,25 @@ impl SdkCodec {
         }
     }
 
+    /// Only the writer needs the original deployment's decode capabilities.
+    pub fn with_compression(mut self, compression: Compression) -> Self {
+        self.storage.compression = compression;
+        self
+    }
+
     /// Preserve every argument and require the SDK envelope for step inputs.
     pub fn decode(&self, bytes: &[u8], invocation: bool) -> Result<Payload> {
         devalue::decode_live(&self.storage.unwrap(bytes)?, invocation)
+    }
+
+    /// Same-run writes use the SDK argument vector and value envelopes.
+    /// Sealed hook receipts remain a separate read path.
+    pub fn encode(&self, value: &Payload, invocation: bool) -> Result<Vec<u8>> {
+        self.storage.wrap(if invocation {
+            devalue::encode_invocation(value)?
+        } else {
+            devalue::encode_live(value)?
+        })
     }
 
     /// An external hook sender may have only the recipient's public key.

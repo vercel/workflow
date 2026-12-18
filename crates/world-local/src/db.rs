@@ -5,6 +5,13 @@ use rusqlite::{Connection, TransactionBehavior};
 
 include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 
+#[cfg(feature = "sdk")]
+pub(crate) fn check_writer_schema(db: &Connection) -> Result<()> {
+    let version: usize = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(version == MIGRATIONS.len(), "unsupported SDK writer schema");
+    Ok(())
+}
+
 pub fn open(dir: &Path) -> Result<Connection> {
     ensure!(!dir.as_os_str().is_empty(), "missing Local World directory");
     let path = dir.join("world.db");

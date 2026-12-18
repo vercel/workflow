@@ -83,4 +83,6 @@ The reader accepts untagged Local World runs recorded by Node or QuickJS with po
 
 For an encrypted run, pass the original 32-byte run key as `key=`. Rust authenticates same-run payloads and sealed hook receipts before decoding them. Keep key lookup in the host.
 
-JavaScript-specific objects, shared graphs, captured step environments, start hooks, reusable hook deliveries, terminal step errors, rate limits and locks are outside this reader's scope. Use the original SDK for those runs. Replay doesn't transfer ownership of a TypeScript run to the Python worker.
+JavaScript-specific objects, shared graphs, captured step environments, start hooks, reusable hook deliveries, terminal step errors, rate limits and locks are outside this reader's scope. Use the original SDK for those runs.
+
+After verifying a port, you can [hand a suspended run to Python](/core/python-handoff) for a narrower set of operations. Replay itself never transfers ownership.

@@ -13,7 +13,7 @@ use in-memory hosts and the SQLite Local World.
 | `bench/guest.mjs` | Run one JS implementation of steps, sleep, and the workflow. Only loading the guest and draining jobs differ between VMs. |
 | [`workflow_sdk`](python/) | Python wheel, workflow and step decorators, synchronous worker and isolated asyncio scheduler. |
 | `go/session.go` | Drive one Go coroutine with `iter.Pull` through wazero or native cgo. |
-| `workflow-sdk-world-local` | Commit and recover turns in the existing Local World SQLite schema. |
+| `workflow-sdk-world-local` | Commit and recover turns, verify SDK histories and hand off running SDK workflows in SQLite. |
 
 ## Embedding and Worlds
 
@@ -21,7 +21,10 @@ The [Workflow Core guides](../docs/content/core/index.mdx) cover the
 binding protocol, a runnable guest, scheduler integration and conformance.
 The [Python SDK](python/) runs the Rust Local World without Node.js. It
 can also [verify recorded TypeScript runs](python/README.md#replay-typescript-histories)
-without opening a writer or invoking step bodies.
+without opening a writer or invoking step bodies. An explicit
+[handoff](python/README.md#continue-a-typescript-run) can resume an ordinary
+hook, run serial inline steps and return the same run to TypeScript or
+complete it in Python.
 
 The next Rust World targets are **Postgres** and **Vercel**. Both need
 the production event contract, including in-band sequencing, admission,

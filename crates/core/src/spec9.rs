@@ -107,7 +107,9 @@ pub enum Kind<P> {
     },
     StepRetrying {
         step_name: Option<String>,
-        attempt: u32,
+        // Local World startup can release a dead inline owner without an
+        // attempt field. Only the currently running attempt can be released.
+        attempt: Option<u32>,
         retry_after: Option<u64>,
     },
     StepCompleted {
@@ -1051,7 +1053,9 @@ impl<P: Eq> Claim<P> {
                     retry_after,
                 },
             ) if !self.retrying && op.starts > 0 => {
-                if op.starts != attempt || step_name.as_ref().is_some_and(|n| n != name) {
+                if attempt.is_some_and(|n| op.starts != n)
+                    || step_name.as_ref().is_some_and(|n| n != name)
+                {
                     return Err("retry diverged");
                 }
                 self.retrying = true;

@@ -37,6 +37,6 @@ Select the receipt by operation ID with `{"receipt": 0}` in direct native delive
 
 ## Account for backend differences
 
-The Local World checks the full sequence, including external receipts. The production event protocol can fence workflow decisions on an in-band sequence, with separate rules for intervening events. A binding must use the policy of the protocol it targets.
+The turn protocol checks the full sequence, including external receipts. The production event protocol fences workflow decisions on an in-band sequence, with separate rules for intervening events. The [Python handoff](/core/python-handoff) checks both positions and requires a fresh delivery if either changed.
 
 The experimental Python worker supports the Rust Local World. The [Postgres World](/worlds/postgres) and [Vercel World](/worlds/vercel) use the production protocol. Sharing a database schema or payload format alone doesn't make their runs interchangeable.

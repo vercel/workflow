@@ -106,10 +106,12 @@ class WorkerTests(unittest.TestCase):
             other.run(run_id)
         self.assertEqual(self.client.run(run_id).output, 0)
 
-    def test_sdk_reader_never_creates_or_adopts_a_turn_run(self):
+    def test_sdk_history_paths_never_create_or_adopt_a_turn_run(self):
         missing = Path(self.directory) / "absent"
         with self.assertRaisesRegex(RuntimeError, "open database"):
             self.app.replay(missing, "unknown")
+        with self.assertRaisesRegex(RuntimeError, "open database"):
+            self.app.continue_run(missing, "unknown", expected_seq=1)
         self.assertFalse(missing.exists())
 
         @self.app.workflow("wait")
@@ -119,6 +121,8 @@ class WorkerTests(unittest.TestCase):
         run_id = self.client.start(wait, "wait")
         with self.assertRaisesRegex(RuntimeError, "TypeScript run not found"):
             self.app.replay(self.directory, run_id)
+        with self.assertRaisesRegex(RuntimeError, "TypeScript run not found"):
+            self.app.continue_run(self.directory, run_id, expected_seq=1)
         self.assertEqual(self.client.get(run_id).status, "pending")
 
     def test_receipt_during_step_fences_stale_output(self):

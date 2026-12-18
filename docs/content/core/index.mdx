@@ -6,7 +6,7 @@ description: Embed the Rust execution engine in a language runtime and build a d
 Workflow Core lets you implement durable workflows in another language. Your runtime runs application code. The Rust engine checks past decisions against recorded history and decides what work to commit next.
 
 <Callout type="warn">
-  Workflow Core and the Python package here are experimental. The examples use the turn protocol on the `experiment/workflow-core` branch. Its history format differs from the production TypeScript event log.
+  Workflow Core and the Python package here are experimental. Use the `experiment/workflow-core` branch. The binding tutorials use the turn protocol. The TypeScript interoperability guides use the SDK's production event log.
 </Callout>
 
 ## What you implement
@@ -31,4 +31,4 @@ The engine has no network or storage dependencies. Keep the guest and its engine
 
 To try the application API first, [run the Python SDK](/core/python) across two processes. The example uses a native wheel with the SQLite World built in.
 
-To check whether a port reproduces an existing workflow, [replay a TypeScript history in Python](/core/python-replay). This read-only path uses the production event format.
+To check a port, [replay a TypeScript history in Python](/core/python-replay). Then [hand a suspended run to Python](/core/python-handoff) and let either SDK finish it.

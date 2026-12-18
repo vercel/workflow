@@ -359,6 +359,8 @@ mod python {
     use super::*;
     use pyo3::{prelude::*, types::PyBytes};
     pub(crate) mod callbacks;
+    #[cfg(feature = "handoff")]
+    mod handoff;
     #[cfg(all(feature = "local", feature = "shadow"))]
     mod replay;
 
@@ -395,6 +397,8 @@ mod python {
         module.add_class::<local::python::LocalWorld>()?;
         #[cfg(all(feature = "local", feature = "shadow"))]
         module.add_function(wrap_pyfunction!(replay::replay_local, module)?)?;
+        #[cfg(feature = "handoff")]
+        module.add_function(wrap_pyfunction!(handoff::continue_local, module)?)?;
         Ok(())
     }
 }

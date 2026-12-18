@@ -106,6 +106,30 @@ jobs:
           jq -sr '"Python replay: \(map(.runs) | add) histories, \(map(.prefixes) | add) prefixes, \(map(.creations) | add) creation cuts."' \
             target/workflow-ci/python-replay.jsonl >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Hand off running SDK histories between TypeScript and Python
+        if: matrix.lane == 'python-sdk'
+        run: |
+          recordings=$(mktemp -d)
+          for guest in node quickjs; do
+            export WORKFLOW_VM="$guest"
+            version=3.12
+            if [[ "$guest" == quickjs ]]; then version=3.14; fi
+            python=(uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl python -I)
+            for spec in 9 10 11; do
+              export WORKFLOW_SPEC_VERSION="$spec"
+              data="$recordings/$guest-$spec"
+              flags=()
+              if [[ "$spec" == 10 ]]; then flags=(--encrypted); fi
+              node crates/bench/handoff.mjs start "$data" --check "${flags[@]}"
+              "${python[@]}" crates/python/check_handoff.py "$data" "${flags[@]}"
+              node crates/bench/handoff.mjs finish "$data" --check "${flags[@]}"
+              "${python[@]}" crates/python/check_handoff.py "$data" --verify "${flags[@]}" \
+                >> target/workflow-ci/python-handoff.jsonl
+            done
+          done
+          jq -sr '"Python handoff: \(map(.runs) | add) runs, \(map(.completed) | add) completed (including \(map(.recovered) | add) crash recoveries), \(map(.cancelled) | add) cancelled."' \
+            target/workflow-ci/python-handoff.jsonl >> "$GITHUB_STEP_SUMMARY"
+
       - name: Compare World Sim to both Rust bindings
         if: matrix.guest
         env:

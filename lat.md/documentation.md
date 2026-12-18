@@ -20,9 +20,11 @@ Package READMEs and public SDK documentation must describe their audience and cu
 
 ## Workflow Core guides
 
-The independent [[docs/content/core|Workflow Core collection]] at `/core` teaches language embedders the experimental turn protocol. Its guides and runnable Python examples follow the Rust bridge, outside the npm-pinned TypeScript docs.
+The independent [[docs/content/core|Workflow Core collection]] at `/core` teaches language embedders the experimental turn protocol and TypeScript event interoperability. Its Python examples follow the Rust bridge, outside the npm-pinned TypeScript docs.
 
 [[docs/lib/geistdocs/source.ts#coreSource]] supplies the sidebar, Markdown routes, search, sitemaps and `llms.txt`. [[docs/scripts/lint.ts#checkLinks]] checks Core links against the public URL space. The [[crates/python/tests/test_guides.py#GuideTests]] exercise the examples without a source-tree Python import.
+
+[[crates/python/check_replay.py#check_guide]] runs the read-only example on a recorded SDK history. [[crates/python/check_handoff.py#check_guide]] runs the writable example on a disposable copy of a suspended run.
 
 ## Release-pinned docs
 

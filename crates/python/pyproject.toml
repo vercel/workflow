@@ -20,5 +20,5 @@ python-source = "."
 bindings = "pyo3"
 profile = "workflow-python"
 no-default-features = true
-features = ["python", "local", "shadow"]
+features = ["python", "local", "shadow", "handoff"]
 locked = true

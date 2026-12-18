@@ -176,6 +176,13 @@ current hook subscriptions after every guest activation. A turbo delivery
 can start from `run_created` alone. Its next suffix must confirm `run_started`
 without starting the guest twice.
 
+Use `Session::one_shot` with an empty `HookInterest` for a guest that
+resolves one future per hook, such as the [Python handoff](../python/README.md#continue-a-typescript-run).
+The first receipt retires the operation. Returning while another operation
+is pending fails the decision. A Local World restart can release an orphan
+with a `step_retrying` event that omits the attempt number. Replay requires
+a running attempt and matches the number whenever supplied.
+
 `Decision::Suspend` lists active calls in guest issue order. A creation in
 the log sets `has_created_event`; it is still pending but must not be
 created again. `Decision::Complete` carries the result and any unrecorded

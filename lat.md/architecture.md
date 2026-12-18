@@ -60,6 +60,16 @@ The [[crates/bench/shadow-guest.mjs|guest controller]] changes its signal synchr
 
 [[crates/core/src/spec9.rs#AttributeWriter]] distinguishes workflow changes, which must match the guest call and resume it without advancing delivery time, from step writes, which identify a step attempt and consume no workflow ID.
 
+### Production Local World handoff
+
+[[crates/python/workflow_sdk/app.py#WorkflowApp#continue_run]] takes over a paused TypeScript Local World run. Each action uses a fresh [[crates/core/src/spec9/live.rs#Session|live session]] with one-shot hooks and a complete snapshot. The read-only replay report cannot dispatch work.
+
+[[crates/world-local/src/sdk/handoff.rs#deliver]] handles one existing ordinary hook, one new serial inline step or successful completion with no pending work. [[crates/world-local/src/sdk/handoff.rs#Fence#write]] checks both cursors inside each write transaction and commits event and entity changes together. Only the physical cursor advances for a receipt. A displaced decision requires a reload.
+
+[[crates/world-local/src/sdk/handoff.rs#step]] commits the inline owner before calling the host outside SQLite. The SDK correlation ID is the step's idempotency key. An interrupted claim stays running for [[packages/world-local/src/orphaned-steps.ts#releaseOrphanedSteps|TypeScript startup recovery]]. Its retry event can omit the attempt number. The guest never adopts an existing claim.
+
+[[crates/world-local/src/sdk/handoff.rs#compression]] selects a codec for the original deployment. [[crates/payload/src/storage/sdk.rs#SdkCodec#encode]] marks positional step inputs and wraps same-run payloads with compression before encryption. [[crates/world-local/src/sdk/handoff.rs#receive]] claims the resume ID and digest of the stored bytes atomically with the receipt.
+
 ### Rust-driven simulator execution
 
 [[crates/core/src/spec9/live.rs#Session]] drives one admitted delivery-clock run through the opt-in [[crates/bridge/src/live_payload.rs#Session#advance|simulator bridge]]. The SDK owns step execution and queue delivery. The World enforces the fence.

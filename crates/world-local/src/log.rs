@@ -14,10 +14,20 @@ use crate::{
     now,
 };
 
-pub fn append(db: &Connection, run: &str, seq: u64, mut doc: Value) -> Result<()> {
+pub fn append(db: &Connection, run: &str, seq: u64, doc: Value) -> Result<()> {
+    append_versioned(db, run, seq, SPEC, doc)
+}
+
+pub(super) fn append_versioned(
+    db: &Connection,
+    run: &str,
+    seq: u64,
+    version: u32,
+    mut doc: Value,
+) -> Result<()> {
     doc["eventId"] = json!(format!("evnt_{seq:026}"));
     doc["runId"] = json!(run);
-    doc["specVersion"] = json!(SPEC);
+    doc["specVersion"] = json!(version);
     db.execute(
         "INSERT INTO events(run_id,seq,event_type,correlation_id,doc) VALUES(?,?,?,?,?)",
         params![

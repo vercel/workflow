@@ -1,5 +1,6 @@
-//! Read-only adapter for TypeScript Local World histories. This does not
-//! open the turn writer, initialize storage or adopt the run.
+//! TypeScript Local World histories. `open` is always read-only. The
+//! opt-in handoff adapter uses the full snapshot and a separate writer.
+pub mod handoff;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -20,6 +21,14 @@ pub struct SdkReplay {
     pub seq: u64,
     pub expected_status: Option<Status>,
     pub engine: Replay<Payload>,
+}
+
+struct Loaded {
+    history: History<Payload>,
+    arguments: Payload,
+    context: Value,
+    seq_in_band: u64,
+    expected_status: Option<Status>,
 }
 
 #[derive(Deserialize)]
@@ -102,13 +111,19 @@ impl Document {
             },
             "step_retrying" => Kind::StepRetrying {
                 step_name: string("stepName")?,
-                attempt: number(&data["attempt"])?,
+                attempt: data.get("attempt").map(number).transpose()?,
                 retry_after: data.get("retryAfter").map(millis).transpose()?,
             },
             "hook_created" => {
                 ensure!(
                     data.get("isWebhook").is_none_or(|v| v == false),
                     "unsupported webhook"
+                );
+                ensure!(
+                    data.get("isSystem").is_none_or(|v| v == false)
+                        && data.get("force").is_none_or(|v| v == false)
+                        && data.get("forceClaimedFrom").is_none(),
+                    "unsupported system or forced hook"
                 );
                 Kind::HookCreated {
                     token: text(&data["token"])?.into(),
@@ -160,15 +175,33 @@ pub fn open(
         directory.as_ref().join("world.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    let loaded = load(&mut db, run_id, through, &codec, key.is_some())?;
+    Ok(SdkReplay {
+        workflow_name: loaded.history.workflow_name.clone(),
+        arguments: loaded.arguments,
+        spec_version: loaded.history.spec_version,
+        seq: loaded.history.seq,
+        expected_status: loaded.expected_status,
+        engine: Replay::new(loaded.history)?.with_recorded_waits(),
+    })
+}
+
+fn load(
+    db: &mut Connection,
+    run_id: &str,
+    through: Option<u64>,
+    codec: &SdkCodec,
+    encrypted: bool,
+) -> Result<Loaded> {
     let tx = db.transaction()?;
-    let (workflow_name, deployment_id, spec_version, last, status): (String, String, u32, u64, String) =
+    let (workflow_name, deployment_id, spec_version, last, status, seq_in_band): (String, String, u32, u64, String, u64) =
         tx.query_row(
-            "SELECT workflow_name, json_extract(doc,'$.deploymentId'), json_extract(doc,'$.specVersion'), seq, status
+            "SELECT workflow_name, json_extract(doc,'$.deploymentId'), json_extract(doc,'$.specVersion'), seq, status, seq_in_band
              FROM runs WHERE run_id=? AND tag IS NULL
              AND json_extract(doc,'$.runId')=run_id AND json_extract(doc,'$.workflowName')=workflow_name
              AND json_extract(doc,'$.executionContext.workflowCore') IS NULL",
             [run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         ).context("TypeScript run not found")?;
     let seq = through.unwrap_or(last);
     ensure!(seq > 0 && seq <= last, "invalid SDK history prefix");
@@ -190,9 +223,9 @@ pub fn open(
                 let data = &doc.event_data;
                 let context = &data["executionContext"];
                 ensure!(data.get("startHook").is_none(), "unsupported start hook");
-                if let Some(encrypted) = context["features"].get("encryption") {
+                if let Some(flag) = context["features"].get("encryption") {
                     ensure!(
-                        encrypted.as_bool() == Some(key.is_some()),
+                        flag.as_bool() == Some(encrypted),
                         "run encryption key mismatch"
                     );
                 }
@@ -211,16 +244,16 @@ pub fn open(
                     matches!(args.node()?, Node::Array(_)),
                     "expected SDK argument vector"
                 );
-                initial = Some((args, clock));
+                initial = Some((args, clock, context.clone()));
             }
             events.push(
-                doc.project(&codec, &workflow_name, &deployment_id)
+                doc.project(codec, &workflow_name, &deployment_id)
                     .with_context(|| format!("slot {slot}"))?,
             );
         }
     }
     tx.commit()?;
-    let (arguments, clock) = initial.context("missing SDK run creation")?;
+    let (arguments, clock, context) = initial.context("missing SDK run creation")?;
     let epoch = run_id
         .strip_prefix("wrun_")
         .and_then(|id| id.parse::<ulid::Ulid>().ok())
@@ -229,10 +262,10 @@ pub fn open(
         .unwrap_or(events[0].created_at);
     let first_ulid =
         first_ulid(run_id, &workflow_name, &deployment_id, epoch).map_err(anyhow::Error::msg)?;
-    let engine = Replay::new(History {
+    let history = History {
         run_id: run_id.into(),
         start_hook: None,
-        workflow_name: workflow_name.clone(),
+        workflow_name,
         deployment_id,
         spec_version,
         epoch,
@@ -240,8 +273,7 @@ pub fn open(
         clock,
         seq,
         events,
-    })?
-    .with_recorded_waits();
+    };
     let expected_status = if seq < last {
         None
     } else {
@@ -253,12 +285,11 @@ pub fn open(
             _ => bail!("unsupported SDK run status {status}"),
         })
     };
-    Ok(SdkReplay {
-        workflow_name,
+    Ok(Loaded {
+        history,
         arguments,
-        spec_version,
-        seq,
+        context,
+        seq_in_band,
         expected_status,
-        engine,
     })
 }
