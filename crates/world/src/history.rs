@@ -54,6 +54,7 @@ pub struct Snapshot {
     pub(crate) seq_in_band: u64,
     pub(crate) expected_status: Option<Status>,
     pub(crate) open_steps: HashMap<String, (String, u32)>,
+    retry_sends: HashMap<String, u64>,
 }
 
 pub struct Run {
@@ -234,6 +235,23 @@ impl Document {
 }
 
 impl Snapshot {
+    /// Only an orchestrator-stamped retry can have lost its first send.
+    /// Later attempts already own a message. Never resend beyond the
+    /// minimum deduplication window.
+    pub fn retry_resends(&self, now: u64) -> std::collections::HashSet<String> {
+        self.retry_sends
+            .iter()
+            .filter(|(_, at)| {
+                now.saturating_sub(**at) < workflow_sdk_core::spec9::dispatch::RESEND_MAX_AGE_MS
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn open_step_ids(&self) -> impl Iterator<Item = &str> {
+        self.open_steps.keys().map(String::as_str)
+    }
+
     pub fn into_replay(self) -> Result<SdkReplay> {
         Ok(SdkReplay {
             workflow_name: self.history.workflow_name.clone(),
@@ -265,6 +283,7 @@ impl Snapshot {
         let mut events = Vec::new();
         let mut initial = None;
         let mut open_steps = HashMap::<String, (String, u32)>::new();
+        let mut retry_sends = HashMap::new();
         for record in records {
             let slot = events.len() as u64 + 1;
             let doc = record.with_context(|| format!("slot {slot}"))?;
@@ -299,6 +318,7 @@ impl Snapshot {
             if let Some(id) = &doc.correlation_id {
                 match doc.event_type.as_str() {
                     "step_started" => {
+                        retry_sends.remove(id);
                         let previous = open_steps.remove(id);
                         if let Some(owner) = doc.event_data["ownerMessageId"].as_str() {
                             let attempt = number(&doc.event_data["attempt"])?;
@@ -313,6 +333,13 @@ impl Snapshot {
                     }
                     "step_created" | "step_completed" | "step_retrying" | "step_failed" => {
                         open_steps.remove(id);
+                        if doc.event_type == "step_retrying"
+                            && doc.event_data["creatorMessageId"].is_string()
+                        {
+                            retry_sends.insert(id.clone(), doc.created_at);
+                        } else {
+                            retry_sends.remove(id);
+                        }
                     }
                     _ => {}
                 }
@@ -360,6 +387,7 @@ impl Snapshot {
             history,
             arguments,
             open_steps,
+            retry_sends,
             context,
             seq_in_band,
             expected_status,

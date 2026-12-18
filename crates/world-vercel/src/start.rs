@@ -16,7 +16,7 @@ use workflow_sdk_world::{cbor, portable_payload};
 use super::{VercelWorld, WriteError, http::small_body};
 
 // Wire IDs are permanent. Zero is reserved for an unknown region.
-const REGIONS: [&str; 24] = [
+pub(super) const REGIONS: [&str; 24] = [
     "", "iad1", "sfo1", "pdx1", "cle1", "yul1", "gru1", "dub1", "lhr1", "cdg1", "fra1", "bru1",
     "arn1", "hel1", "zrh1", "cpt1", "dxb1", "bom1", "sin1", "hkg1", "hnd1", "icn1", "kix1", "syd1",
 ];
@@ -49,7 +49,7 @@ fn mint(region: &str) -> Result<String> {
     Ok(format!("wrun_{}", Ulid(next)))
 }
 
-fn region(id: &str) -> Result<&'static str> {
+pub(super) fn region(id: &str) -> Result<&'static str> {
     let ulid = id
         .strip_prefix("wrun_")
         .context("invalid run ID")?
@@ -75,7 +75,7 @@ pub struct Start<'a> {
     pub namespace: Option<&'a str>,
 }
 
-fn queue_name(workflow: &str, namespace: Option<&str>) -> Result<String> {
+pub(super) fn queue_name(workflow: &str, namespace: Option<&str>) -> Result<String> {
     ensure!(
         !workflow.is_empty()
             && workflow
@@ -148,7 +148,7 @@ impl VercelWorld {
         seed["environment"] = self.client.environment()?.into();
         let body = self.message(&id, &queue, spec_version, Some((&seed, &input)))?;
         self.create(&id, &meta, &input, 1)?;
-        self.publish(&id, &queue, &body)?;
+        self.publish(&id, &queue, &body, super::queue::Route::Flow, &[])?;
         Ok(id)
     }
 
@@ -167,7 +167,7 @@ impl VercelWorld {
             .transpose()?;
         let queue = queue_name(&run.workflow_name, namespace)?;
         let body = self.message(id, &queue, run.spec_version, None)?;
-        self.publish(id, &queue, &body)
+        self.publish(id, &queue, &body, super::queue::Route::Flow, &[])
     }
 
     fn message(
@@ -196,20 +196,30 @@ impl VercelWorld {
         Ok(out.into_writer())
     }
 
-    fn publish(&self, id: &str, queue: &str, body: &[u8]) -> Result<()> {
-        let topic = queue.replace(
-            |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
-            "-",
-        );
+    pub(super) fn publish(
+        &self,
+        id: &str,
+        queue: &str,
+        body: &[u8],
+        route: super::queue::Route<'_>,
+        extra: &[(&str, &str)],
+    ) -> Result<()> {
+        use super::queue::Route;
+        let topic = super::queue::topic(queue);
         let url = self
             .client
             .endpoint(&["queues-proxy", "api", "v3", "topic", &topic]);
-        let headers = [
+        let mut headers = vec![
             ("vqs-deployment-id", self.deployment()?),
             ("x-vercel-queue-region", region(id)?),
             ("x-vercel-workflow-run-id", id),
-            ("vqs-experimental-concurrency-key", id),
         ];
+        match route {
+            Route::Step(step) => headers.push(("x-vercel-workflow-step-id", step)),
+            Route::Flow => headers.push(("vqs-experimental-concurrency-key", id)),
+            Route::Intermediate => {}
+        }
+        headers.extend_from_slice(extra);
         let unknown = || WriteError::new(id, "queue", "outcome-unknown", None);
         let mut response = self
             .client

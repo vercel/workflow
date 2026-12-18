@@ -186,6 +186,55 @@ impl Client {
             .map_err(|_| anyhow::anyhow!("Vercel POST outcome unknown"))
     }
 
+    /// A receive takes a lease. Never replay it or a settlement as a GET,
+    /// and never include the receipt-bearing URL in a transport error.
+    pub fn receive(&self, url: &Url, extra: &[(&str, &str)]) -> Result<Response<Body>> {
+        let mut req = self
+            .agent
+            .post(url.as_str())
+            .header("accept", "multipart/mixed");
+        for (k, v) in &self.request_headers(true)? {
+            req = req.header(k, v);
+        }
+        for &(k, v) in extra {
+            req = req.header(k, v);
+        }
+        req.send_empty()
+            .map_err(|_| anyhow::anyhow!("Vercel queue receive failed"))
+    }
+
+    pub fn change_visibility(
+        &self,
+        url: &Url,
+        extra: &[(&str, &str)],
+        seconds: u32,
+    ) -> Result<Response<Body>> {
+        let mut req = self
+            .agent
+            .patch(url.as_str())
+            .header("content-type", "application/json");
+        for (k, v) in &self.request_headers(true)? {
+            req = req.header(k, v);
+        }
+        for &(k, v) in extra {
+            req = req.header(k, v);
+        }
+        req.send(format!("{{\"visibilityTimeoutSeconds\":{seconds}}}").as_bytes())
+            .map_err(|_| anyhow::anyhow!("Vercel queue visibility outcome unknown"))
+    }
+
+    pub fn acknowledge(&self, url: &Url, extra: &[(&str, &str)]) -> Result<Response<Body>> {
+        let mut req = self.agent.delete(url.as_str());
+        for (k, v) in &self.request_headers(true)? {
+            req = req.header(k, v);
+        }
+        for &(k, v) in extra {
+            req = req.header(k, v);
+        }
+        req.call()
+            .map_err(|_| anyhow::anyhow!("Vercel queue acknowledgement outcome unknown"))
+    }
+
     pub fn get<T>(
         &self,
         url: &Url,

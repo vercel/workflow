@@ -24,6 +24,7 @@ pub struct WriteError {
     pub operation: String,
     pub code: &'static str,
     pub status: Option<u16>,
+    pub retry_after_seconds: Option<u32>,
 }
 
 impl fmt::Display for WriteError {
@@ -48,6 +49,7 @@ impl WriteError {
             operation: op.to_owned(),
             code,
             status,
+            retry_after_seconds: None,
         }
     }
     pub(super) fn response(id: &str, op: &str, res: &mut Response<Body>) -> Self {
@@ -61,7 +63,14 @@ impl WriteError {
             400..=499 if status != 408 => "rejected",
             _ => "outcome-unknown",
         };
-        Self::new(id, op, code, Some(status))
+        let mut error = Self::new(id, op, code, Some(status));
+        error.retry_after_seconds = res
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()?.parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.ceil() as u32);
+        error
     }
 }
 
@@ -126,7 +135,7 @@ fn select(input: &mut Decoder<'_>, keys: &[&str]) -> Result<Value> {
     Ok(out)
 }
 
-fn confirmed(bytes: &[u8], id: &str, meta: &Value, slot: u64) -> Result<bool> {
+fn confirmed(bytes: &[u8], id: &str, meta: &Value, slot: u64) -> Result<Option<u64>> {
     let mut input = Decoder::new(bytes);
     let mut reply = select(
         &mut input,
@@ -171,11 +180,11 @@ fn confirmed(bytes: &[u8], id: &str, meta: &Value, slot: u64) -> Result<bool> {
             ensure!(run["status"] == "pending", "unexpected admission status");
         }
     }
-    Ok(contiguous)
+    Ok(reply["event"]["createdAt"].as_u64().filter(|_| contiguous))
 }
 
 impl VercelWorld {
-    pub(super) fn create(&self, id: &str, meta: &Value, payload: &[u8], slot: u64) -> Result<()> {
+    pub(super) fn create(&self, id: &str, meta: &Value, payload: &[u8], slot: u64) -> Result<u64> {
         let op = meta["eventType"].as_str().context("missing event type")?;
         let mut head = Encoder::new(Vec::new());
         cbor::metadata(&mut head, meta, 0)?;
@@ -200,10 +209,9 @@ impl VercelWorld {
         }
         let raw =
             small_body(&mut res, (2 * MAX_BYTES + MAX_METADATA) as u64).map_err(|_| unknown())?;
-        if !confirmed(&raw, id, meta, slot).map_err(|_| unknown())? {
-            return Err(WriteError::new(id, op, "reload-required", None).into());
-        }
-        Ok(())
+        confirmed(&raw, id, meta, slot)
+            .map_err(|_| unknown())?
+            .ok_or_else(|| WriteError::new(id, op, "reload-required", None).into())
     }
 }
 
@@ -221,6 +229,17 @@ impl World for VercelWorld {
         self.event_limit
     }
     fn append(&mut self, fence: &Fence, write: &Write<'_>) -> Result<()> {
+        self.write_event(fence, write, None).map(|_| ())
+    }
+}
+
+impl VercelWorld {
+    pub(super) fn write_event(
+        &self,
+        fence: &Fence,
+        write: &Write<'_>,
+        owner: Option<&str>,
+    ) -> Result<u64> {
         ensure!(
             self.deployment()? == fence.deployment,
             "wrong Vercel deployment"
@@ -236,6 +255,19 @@ impl World for VercelWorld {
             | Change::Reject { .. }
             | Change::Complete
             | Change::Fail => {}
+            Change::Restart { .. }
+            | Change::RetryStart { .. }
+            | Change::Arm { .. }
+            | Change::Elapsed { .. }
+                if owner.is_some() => {}
+            Change::Register { token, .. } if owner.is_some() => {
+                meta = json!({"hookToken":token,"hookIsWebhook":false});
+            }
+            Change::Retry { .. } if owner.is_some() => {
+                if write.in_band {
+                    meta["creatorMessageId"] = json!(owner);
+                }
+            }
             Change::Receipt {
                 token, resume_id, ..
             } => {
@@ -286,10 +318,18 @@ mod tests {
             cbor::metadata(&mut out, &reply, 0).unwrap();
             confirmed(&out.into_writer(), "wrun_1", &meta, slot)
         };
-        assert!(check(json!({"event":event}), 3).unwrap());
-        assert!(!check(json!({"event":event}), 4).unwrap());
-        assert!(!check(json!({"event":event,"hasMore":true}), 3).unwrap());
-        assert!(!check(json!({"event":event,"allocated":2}), 3).unwrap());
+        assert!(check(json!({"event":event}), 3).unwrap().is_some());
+        assert!(check(json!({"event":event}), 4).unwrap().is_none());
+        assert!(
+            check(json!({"event":event,"hasMore":true}), 3)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            check(json!({"event":event,"allocated":2}), 3)
+                .unwrap()
+                .is_none()
+        );
         let mut wrong = event;
         wrong["correlationId"] = "step_2".into();
         assert!(check(json!({"event":wrong}), 3).is_err());

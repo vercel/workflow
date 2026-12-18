@@ -26,8 +26,11 @@ import {
 import { createWorld } from '../../packages/world-vercel/dist/index.js';
 import { decode as decodeId } from '../../packages/world-vercel/dist/run-id/index.js';
 import { withBundle } from './scenario-book.mjs';
+import { queueFixture } from './vercel-queue.mjs';
 
-const [directory, command, ...args] = process.argv.slice(2);
+const [directory, ...argv] = process.argv.slice(2);
+const worker = argv[0] === '--worker';
+const [command, ...args] = worker ? argv.slice(1) : argv;
 const dataDir = resolve(directory);
 mkdirSync(dataDir);
 assert.ok(!process.env.WORKFLOW_EXPERIMENTAL_CORE);
@@ -107,6 +110,13 @@ const backend = {
   },
 };
 setWorld(backend);
+const broker = queueFixture({
+  deploymentId,
+  backend,
+  encrypted,
+  keyForRun,
+  spec,
+});
 const creations = new Map();
 const echoes = new Map();
 const deliveries = new Map();
@@ -187,7 +197,9 @@ function requestFor({ meta, body }) {
     ...eventData
   } = meta;
   assert.ok(occurredAt instanceof Date);
-  assert.equal(inBand, !['run_created', 'hook_received'].includes(eventType));
+  if (!worker || !eventType.startsWith('step_')) {
+    assert.equal(inBand, !['run_created', 'hook_received'].includes(eventType));
+  }
   assert.equal(typeof expectedSeqInBand, inBand ? 'number' : 'undefined');
   assert.equal(typeof maxSlot, inBand ? 'number' : 'undefined');
   assert.equal(skipPreload, eventType === 'run_started' ? true : undefined);
@@ -199,6 +211,12 @@ function requestFor({ meta, body }) {
     remoteRefBehavior,
     ['run_created', 'run_started'].includes(eventType) ? 'resolve' : 'lazy'
   );
+  if (eventType === 'hook_created') {
+    eventData.token = eventData.hookToken;
+    eventData.isWebhook = eventData.hookIsWebhook;
+    delete eventData.hookToken;
+    delete eventData.hookIsWebhook;
+  }
   if (eventType === 'hook_received') {
     eventData.token = eventData.hookToken;
     delete eventData.hookToken;
@@ -229,6 +247,11 @@ function requestFor({ meta, body }) {
 }
 
 function refuse(mode, res) {
+  if (mode === 'throttled') {
+    res.writeHead(429, { 'retry-after': '120.1' });
+    res.end();
+    return true;
+  }
   if (!['superseded', 'precondition', 'superseded-json'].includes(mode))
     return false;
   res.statusCode = 412;
@@ -270,7 +293,7 @@ function checkCreation(id, mode, event) {
   );
   assert.equal(
     event.eventData.executionContext.queueNamespace,
-    mode === 'deferred' ? 'billing' : undefined
+    mode === 'deferred' || mode === 'namespaced' ? 'billing' : undefined
   );
   creations.set(id, event.eventData);
 }
@@ -293,10 +316,19 @@ async function create(res, path, mode, raw) {
     assert.equal(writes.get(slot), 1);
     checkCreation(id, mode, event);
   }
-  if (type === 'step_started' && refuse(mode, res)) return;
+  if (
+    type === 'step_started' &&
+    (!worker || writes.get(slot) === 1) &&
+    refuse(mode, res)
+  )
+    return;
   let answer;
   try {
-    answer = await backend.events.create(id, event, params);
+    const stored =
+      mode === 'clock'
+        ? { ...params, occurredAt: new Date(params.occurredAt.getTime() + 200) }
+        : params;
+    answer = await backend.events.create(id, event, stored);
   } catch (error) {
     if (error.name !== 'InBandSupersededError') throw error;
     refuse('superseded', res);
@@ -311,10 +343,13 @@ async function create(res, path, mode, raw) {
   cbor(res, answer);
 }
 
-async function publish(req, res, path, mode, raw) {
-  const wrapped = decode(raw);
+function checkQueueRoute(req, path, mode, wrapped) {
   const { queueName, payload } = wrapped;
   const id = payload.runId;
+  if (mode === 'producer') {
+    assert.ok(payload.runInput || payload.stepId);
+    broker.add(payload.stepId ? 'ts-retry' : mode, wrapped, req.headers);
+  }
   if (mode === 'deferred')
     assert.ok(queueName.startsWith('__billing_wkf_workflow_'));
   assert.equal(wrapped.deploymentId, deploymentId);
@@ -324,19 +359,39 @@ async function publish(req, res, path, mode, raw) {
   );
   assert.equal(req.headers['content-type'], 'application/cbor');
   assert.equal(req.headers['vqs-deployment-id'], deploymentId);
-  assert.equal(req.headers['vqs-experimental-concurrency-key'], id);
+  const independent = payload.stepId || payload.waitContinuation?.resumeAtMs;
+  assert.equal(
+    req.headers['vqs-experimental-concurrency-key'],
+    independent ? undefined : id
+  );
   assert.equal(req.headers['x-vercel-workflow-run-id'], id);
   assert.equal(
     req.headers['x-vercel-queue-region'],
     decodeId(id.slice(5)).region
   );
+}
+
+function refuseSend(mode, payload, count) {
+  if (mode === 'lost-queue') return Boolean(payload.runInput);
+  if (mode === 'lost-timer')
+    return Boolean(payload.waitContinuation) && count === 2;
+  if (mode === 'lost-retry') return Boolean(payload.stepId) && count === 2;
+  if (mode === 'lost-wake') return count === 3;
+  return false;
+}
+
+async function publish(req, res, path, mode, raw) {
+  const wrapped = decode(raw);
+  const { queueName, payload } = wrapped;
+  const id = payload.runId;
+  checkQueueRoute(req, path, mode, wrapped);
   if (mode === 'peer') {
     assert.deepEqual(wrapped, echoes.get(id));
     echoes.delete(id);
-  } else {
+  } else if (mode !== 'producer') {
     deliveries.set(id, (deliveries.get(id) ?? 0) + 1);
     const input = creations.get(id);
-    assert.ok(input);
+    assert.ok(input || mode === 'ts-retry');
     if (payload.runInput) {
       assert.deepEqual(payload.runInput, {
         ...input,
@@ -345,9 +400,16 @@ async function publish(req, res, path, mode, raw) {
       });
     } else assert.equal(payload.runSpecVersion, spec);
     echoes.set(id, wrapped);
-    await peer.queue(queueName, payload, { deploymentId, specVersion: spec });
+    await peer.queue(queueName, payload, {
+      deploymentId,
+      specVersion: spec,
+      idempotencyKey: req.headers['vqs-idempotency-key'],
+      delaySeconds: Number(req.headers['vqs-delay-seconds']) || undefined,
+      retentionSeconds:
+        Number(req.headers['vqs-retention-seconds']) || undefined,
+    });
     assert.ok(!echoes.has(id));
-    if (mode === 'lost-queue' && payload.runInput) {
+    if (refuseSend(mode, payload, deliveries.get(id))) {
       res.writeHead(503);
       res.end('private queue response');
       return;
@@ -359,6 +421,7 @@ async function publish(req, res, path, mode, raw) {
       });
       assert.equal(await getRun(id).returnValue, 3);
     }
+    if (worker) broker.add(mode, wrapped, req.headers);
   }
   if (mode === 'deferred') {
     res.writeHead(202);
@@ -372,9 +435,17 @@ async function publish(req, res, path, mode, raw) {
 async function serve(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const [, mode, v1, workflow, ...path] = url.pathname.split('/');
+  if (worker && v1 === 'await-renewal') {
+    broker.renewals.set(mode, res);
+    return;
+  }
   assert.equal(`${v1}/${workflow}`, 'v1/workflow');
   assert.equal(req.headers.authorization, 'Bearer fixture-token');
-  if (mode !== 'peer') {
+  if (
+    mode !== 'peer' &&
+    mode !== 'producer' &&
+    !(mode === 'py-retry' && path[5] === 'consumer')
+  ) {
     assert.equal(
       req.headers.traceparent,
       '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01'
@@ -386,6 +457,8 @@ async function serve(req, res) {
     assert.equal(req.headers['x-vercel-team-id'], projectConfig.teamId);
     assert.equal(req.headers['x-vercel-environment'], 'preview');
   }
+  if (worker && path[0] === 'queues-proxy' && path[5] === 'consumer')
+    return broker.consume(req, res, path, mode);
   if (req.method === 'GET') return get(res, path, url, mode);
   assert.equal(req.method, 'POST');
   const raw = await buffer(req);
@@ -412,6 +485,102 @@ peer = createWorld({
 const timeout = setTimeout(() => {
   throw Error('Vercel write fixture timed out');
 }, 90000);
+
+async function checkWorker(workflowIds, parked) {
+  const producer = createWorld({
+    token: 'fixture-token',
+    projectConfig,
+    vercelApiUrl: `${origin}/producer`,
+  });
+  setWorld({
+    ...backend,
+    createRunId: producer.createRunId,
+    queue: producer.queue,
+    getEnvironment: () => projectConfig.environment,
+  });
+  const run = await start({ workflowId: workflowIds.sequence }, [2, false], {
+    deploymentId,
+    region: 'fra1',
+  });
+  const original = await broker.handoff(origin, run.runId);
+  // Let the stock SDK commit the inline attempt and publish the retry
+  // through its Vercel queue adapter, then switch hosts at the message.
+  setWorld({
+    ...backend,
+    createRunId: producer.createRunId,
+    getEnvironment: () => projectConfig.environment,
+    queue: (name, payload, options) =>
+      payload.stepId
+        ? producer.queue(name, payload, { ...options, deploymentId })
+        : local.queue(name, payload, options),
+  });
+  const retry = await start(
+    { workflowId: workflowIds.retryingWorkflow },
+    ['typescript'],
+    { deploymentId, region: 'fra1' }
+  );
+  const delivered = await parked.promise;
+  if (failure) throw failure;
+  assert.equal(delivered, 200);
+  assert.equal(await retry.status, 'running');
+  setWorld(backend);
+  const child = spawn(command, [...args, origin, run.runId, retry.runId], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const text = buffer(child.stdout);
+  const [status] = await once(child, 'exit');
+  if (failure) throw failure;
+  assert.equal(status, 0);
+  const report = JSON.parse((await text).toString());
+  const { data } = await backend.events.list({
+    runId: run.runId,
+    resolveData: 'all',
+    specVersion: spec,
+  });
+  const starts = data.filter((e) => e.eventType === 'step_started');
+  assert.deepEqual(
+    starts.map((e) => e.eventData.ownerMessageId),
+    [original, original]
+  );
+  assert.equal(await getRun(run.runId).returnValue, 20);
+  assert.equal(await getRun(report.completed).returnValue, 30);
+  assert.equal(await retry.returnValue, 'typescript:ok-on-attempt-3');
+  await broker.finishRetry(origin, report.retry, local);
+  assert.equal(
+    await getRun(report.retry).returnValue,
+    'python:ok-on-attempt-3'
+  );
+  for (const runId of [retry.runId, report.retry]) {
+    const { data, snapshot } = await backend.events.list({
+      runId,
+      specVersion: spec,
+      resolveData: 'all',
+      pagination: { sortOrder: 'asc' },
+    });
+    assert.equal(snapshot.seqInBand, 5);
+    assert.deepEqual(
+      data
+        .filter((e) => e.eventType === 'step_started')
+        .map((e) => e.eventData.attempt),
+      [1, 2, 3]
+    );
+    assert.equal(
+      new Set(data.slice(2, -1).map((e) => e.correlationId)).size,
+      1
+    );
+  }
+  assert.equal(broker.counts.coalesced, 2);
+  assert.equal(echoes.size, 0);
+  console.log(
+    JSON.stringify({
+      guest: process.env.WORKFLOW_VM,
+      spec,
+      encrypted,
+      ...broker.counts,
+      ...report.stats,
+    })
+  );
+}
 try {
   await withBundle(
     new URL('./end-to-end-workflows.ts', import.meta.url),
@@ -424,6 +593,7 @@ try {
         return result;
       });
       await local.start();
+      if (worker) return checkWorker(workflowIds, parked);
       const run = await start(
         { workflowId: workflowIds.approvalWorkflow },
         ['pause'],

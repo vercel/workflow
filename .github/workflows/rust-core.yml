@@ -100,7 +100,7 @@ jobs:
               python -I -m unittest discover -s crates/python/tests -v
           done
 
-      - name: Verify SQLite replay and Vercel World reads and writes
+      - name: Verify SQLite replay and Vercel World reads, writes and delivery
         if: matrix.lane == 'python-sdk'
         run: |
           pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim --filter=@workflow/world-postgres --filter=@workflow/world-vercel
@@ -126,6 +126,11 @@ jobs:
                 uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl \
                 python -I -X faulthandler crates/python/check_vercel_write.py \
                 >> target/workflow-ci/vercel-write.jsonl
+              WORKFLOW_VM="$guest" WORKFLOW_SPEC_VERSION="$spec" \
+                node crates/bench/vercel-write.mjs "$recordings/vercel-worker-$guest-$spec" --worker \
+                uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl \
+                python -I -X faulthandler crates/python/check_vercel_worker.py \
+                >> target/workflow-ci/vercel-worker.jsonl
             done
           done
           {
@@ -135,6 +140,8 @@ jobs:
               target/workflow-ci/vercel-replay.jsonl
             jq -sr '"Vercel writes: \(map(.runs) | add) runs, \(map(.events) | add) event requests, \(map(.refusals) | add) unsafe claims refused, \(map(.recoveries) | add) interrupted writes recovered."' \
               target/workflow-ci/vercel-write.jsonl
+            jq -sr '"Vercel queue fixture: \(map(.runs) | add) runs, \(map(.received) | add) deliveries, \(map(.handoffs) | add) handoffs, \(map(.coalesced) | add) coalescing conflicts, \(map(.lost) | add) stale holders fenced, \(map(.repaired) | add) interrupted sends repaired, \(map(.retry_crossings) | add) cross-language retries."' \
+              target/workflow-ci/vercel-worker.jsonl
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Hand off Local and Postgres histories between TypeScript and Python

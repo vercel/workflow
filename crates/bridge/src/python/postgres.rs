@@ -9,10 +9,8 @@ use workflow_sdk_world_postgres::{PostgresWorld, Start};
 
 use super::{
     callbacks::{guest_error, node},
-    handoff::Host,
+    worker::{self, Callbacks, Registry},
 };
-
-type Registry = (Vec<String>, std::collections::HashMap<String, (u32, u64)>);
 
 fn resolve(resolver: Option<Py<PyAny>>, id: &str) -> Result<Option<[u8; 32]>> {
     let Some(resolver) = resolver else {
@@ -84,47 +82,20 @@ impl PostgresConnection {
         registry: Registry,
         namespace: Option<&str>,
         limits: (usize, usize),
-        callbacks: (Py<PyAny>, Py<PyAny>, Py<PyAny>),
+        callbacks: Callbacks,
         resolver: Option<Py<PyAny>>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let (names, policies) = registry;
-        let (initialize, callback, execute) = callbacks;
-        let (max_steps, max_concurrency) = limits;
-        if !(1..=64).contains(&max_concurrency) {
-            return Err(PyValueError::new_err(
-                "max_concurrency must be between 1 and 64",
-            ));
-        }
-        let mut host = Host {
-            initialize,
-            callback,
-            execute,
-            max_concurrency,
-            policies,
-        };
-        let result = py
-            .detach(|| {
-                self.with_world(|world| {
-                    world.work_once(
-                        &names,
-                        namespace,
-                        max_steps,
-                        |id| resolve(resolver, id),
-                        &mut host,
-                    )
-                })
+        worker::work_once(py, registry, limits, callbacks, |names, max_steps, host| {
+            self.with_world(|world| {
+                world.work_once(
+                    names,
+                    namespace,
+                    max_steps,
+                    |id| resolve(resolver, id),
+                    host,
+                )
             })
-            .map_err(guest_error)?;
-        let Some(result) = result else {
-            return Ok(None);
-        };
-        let mut bytes = Vec::new();
-        crate::encode(
-            &mut bytes,
-            &(result.run_id, result.outcome, result.forwarded_until),
-        )
-        .map_err(guest_error)?;
-        Ok(Some(PyBytes::new(py, &bytes)))
+        })
     }
 }
 

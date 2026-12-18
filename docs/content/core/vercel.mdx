@@ -1,9 +1,9 @@
 ---
 title: Use the Vercel World from Python
-description: Start deployed workflows, verify recorded histories and continue a paused Vercel World run using the experimental Python SDK and Rust adapter.
+description: Start a deployed workflow, poll its queue from Python and verify a recorded run using the experimental Rust adapter.
 ---
 
-Use `VercelWorld` to start a deployed workflow by name or check a Python port against a recorded run. Rust handles the Vercel API, payloads and queue submission. The deployed SDK handles queue delivery.
+Use `VercelWorld` to start a deployed workflow by name, execute queued work in Python or check a port against a recorded run. Rust handles the Vercel API, queue leases and payloads. Your binding supplies the workflow coroutine and step bodies.
 
 ## Connect to a project
 
@@ -65,7 +65,68 @@ Use a registered Python workflow instead of a string if it has the same name on 
 
 Admission and queue submission are separate requests. A lost response can mean the server committed the write. Keep `error.run_id` and inspect `world.get_run(error.run_id)` before deciding what to do. If the run is still pending, call `world.wake_pending(error.run_id)` to send a wake for that same run. Calling `start` again would create a different run.
 
-`VercelWriteError.operation` identifies the event type or `queue`. `status` is the HTTP status when available. The adapter never automatically repeats a POST. A wake checks the recorded deployment and uses the original run's region and namespace.
+For a start, `VercelWriteError.operation` identifies the event type or `queue`. `status` is the HTTP status when available. The adapter never automatically repeats a POST. A wake checks the recorded deployment and uses the original run's region and namespace.
+
+## Poll the queue from Python
+
+Use a deployment with queue polling enabled for your worker. Match the producer's project, environment, deployment, region and namespace. Register the same names, positional arguments and behavior on every worker that can receive a message. Use a dedicated test queue for this example so another worker doesn't take the run first.
+
+```python filename="worker-vercel.py"
+import os
+from workflow_sdk import VercelWorld, WorkflowApp, sleep
+
+world = VercelWorld(
+    project_id=os.environ["WORKFLOW_PROJECT_ID"],
+    team_id=os.environ["WORKFLOW_TEAM_ID"],
+    environment=os.environ["WORKFLOW_ENVIRONMENT"],
+    deployment_id=os.environ["WORKFLOW_DEPLOYMENT_ID"],
+    token=os.environ["WORKFLOW_VERCEL_AUTH_TOKEN"],
+    region="fra1",
+    consumer_group="default",
+    visibility_timeout_seconds=30,
+)
+app = WorkflowApp()
+
+
+@app.step("step//./workflows/queue//increment")
+def increment(value):
+    return value + 1
+
+
+@app.workflow("workflow//./workflows/queue//sequence")
+async def sequence(count, timer):
+    value = 0
+    for _ in range(count):
+        value = await increment(value)
+    if timer:
+        await sleep(1000)
+        value = await increment(value)
+    return value
+
+
+job = app.work_once(world, max_steps=32, max_concurrency=8)
+if job is None:
+    print("idle")
+else:
+    print(job.run_id, job.status, job.output)
+```
+
+Run `start-vercel.py`, then `worker-vercel.py` with the same wheel. For the three increments above, expect the run ID followed by `completed 3`. A call polls the registered workflow topics in rotation and handles at most one message. It can pick up any eligible run. Back off on `None` and keep polling after a [nonterminal result](/core/postgres-worker#run-a-worker-loop). From an async application use `await asyncio.to_thread(app.work_once, world)`.
+
+The consumer group defaults to `default`. Workers sharing a subscription should use the same group. The visibility timeout defaults to 300 seconds and accepts 30–3,600 seconds. Rust renews the lease during callbacks. If renewal fails, the worker stops publishing results. A step may already have made an external change. Pass `step_id()` as the idempotency key for that change, including on retries.
+
+The worker supports serial steps and sleeps, [parallel step groups](/core/postgres-worker#run-steps-in-parallel), ordinary one-shot hooks, [step retries](/core/postgres-worker#retry-a-step) and terminal failures. The API resolves encrypted run keys automatically. Leave mixed groups, races, initial background steps, forced wakes, child runs, dynamic workflows, retention policies, rate limits and locks to a worker that supports them.
+
+## Implement the delivery boundary
+
+In a new binding, call `VercelWorld::work_once` with registered workflow names, `WorkerOptions` and a `handoff::Host`. Keep one client across polls. Release the language runtime lock while Rust waits for the queue. Reacquire it for guest and body callbacks.
+
+1. Treat queue data as routing information. The adapter loads the committed arguments and checks the run against the message. A terminal duplicate needs no guest or key.
+2. Create a fresh scheduler and coroutine on each `initialize` call. A single poll can initialize more than once: when another wake arrives during acknowledgement, Rust reloads the history and runs the guest again. Close the previous scheduler first. The step budget spans these replays.
+3. Execute bodies only after a confirmed start. An interrupted inline attempt belongs to the original message ID. A handoff keeps that ID but changes the lease receipt. At the step limit, `yielded` tells the host to keep polling.
+4. Return `JobResult` after Rust settles the delivery. The adapter publishes timers and retry messages before acknowledging their creator. A retry keeps its own message until the step settles, then wakes the workflow. A retry beyond the message's lifetime becomes a catchable `FatalError`.
+
+The experimental polling path is tested against a loopback queue with the TypeScript client. Live Vercel queue delivery has not been verified.
 
 ## Verify a run
 
@@ -118,6 +179,6 @@ The reader supports [portable SDK histories](/core/python-replay#supported-histo
 
 Pause the deployed worker before a [manual handoff](/core/python-handoff). Register the ported workflow and its real step bodies. Use a deployment-bound client and pass `expected_seq=report.seq` from a fresh full replay to `app.continue_run`. A pending run first commits `run_started`; the adapter reloads the server's start time before executing workflow code.
 
-The writer supports serial inline steps, a receipt for an existing ordinary hook, and terminal success or failure. `max_steps=1` returns control after one step commits. Keep timers, retries, concurrent operations, child runs, resource calls and retention policies on the original worker. `work_once` consumes Postgres jobs only.
+Manual handoff supports serial inline steps, a receipt for an existing ordinary hook, and terminal success or failure. `max_steps=1` returns control after one step commits. Use [queue polling](#poll-the-queue-from-python) for timers, retries and parallel step groups.
 
 For each in-band event, the server checks the snapshot's `expectedSeqInBand`. An external hook receipt advances only the physical position. A displaced, incomplete or unconfirmed claim stops the handoff before its body runs. After `in-band-superseded`, `reload-required` or `outcome-unknown`, replay the history again. A manual handoff cannot adopt an existing open step. Use `step_id()` to deduplicate external effects.

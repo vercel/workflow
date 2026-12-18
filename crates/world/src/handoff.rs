@@ -26,7 +26,7 @@ use crate::{Reader, history::checked};
 
 mod retry;
 mod steps;
-pub use retry::{PendingRetry, RetryMessage, RetryPolicy};
+pub use retry::{PendingRetry, RetryExpiry, RetryMessage, RetryPolicy};
 pub use steps::ConcurrentSteps;
 
 #[derive(Deserialize)]
@@ -82,6 +82,14 @@ pub enum StepOutcome {
 pub struct Cursor {
     pub seq: u64,
     pub seq_in_band: u64,
+}
+
+/// One settled delivery. Terminal duplicates and intermediate timer hops
+/// can be handled without running a guest.
+pub struct JobResult {
+    pub run_id: String,
+    pub outcome: Option<Outcome>,
+    pub forwarded_until: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -294,7 +302,18 @@ pub trait World: Reader {
         false
     }
     fn append(&mut self, fence: &Fence, write: &Write<'_>) -> Result<()>;
+    /// A remote store may assign a different time. Retained activations
+    /// must use the same timestamp as a cold read of the committed log.
+    fn append_at(&mut self, fence: &Fence, write: &Write<'_>) -> Result<u64> {
+        self.append(fence, write)?;
+        Ok(write.at)
+    }
     fn event_limit(&self, _context: &Value) -> Option<u64> {
+        None
+    }
+    /// Local durable queues have no expiry. A remote queue can bound
+    /// retries by the lifetime of a new or already leased step message.
+    fn retry_expiry(&self) -> Option<RetryExpiry> {
         None
     }
 }
@@ -420,7 +439,7 @@ impl<W: World> Writer<'_, W> {
             Change::Begin | Change::Receipt { .. } => self.fence.version,
             _ => 9,
         };
-        self.world.append(
+        let committed_at = self.world.append_at(
             &self.fence,
             &Write {
                 change,
@@ -432,9 +451,9 @@ impl<W: World> Writer<'_, W> {
             },
         )?;
         self.fence.cursor = next;
-        self.latest = at;
+        self.latest = self.latest.max(committed_at);
         self.remaining -= 1;
-        Ok(at)
+        Ok(committed_at)
     }
 
     fn elapsed(&mut self, id: String, resume_at: u64) -> Result<Input<Payload>> {
@@ -580,7 +599,16 @@ fn drive(
         });
     }
     if begin {
-        writer.append(Change::Begin, None)?;
+        let projected = writer.latest;
+        if writer.append(Change::Begin, None)? != projected {
+            // The prospective run_started was only valid for the projected
+            // clock. Reload before any application callback.
+            return Ok(Outcome {
+                cursor: writer.fence.cursor,
+                action: Action::Started,
+                step_ids: vec![],
+            });
+        }
     }
     host.initialize(&writer.fence.name, &loaded.arguments)?;
     let mut step_ids = Vec::new();

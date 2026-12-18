@@ -9,7 +9,10 @@ use workflow_sdk_core::spec9::{
 };
 use workflow_sdk_payload::{Payload, storage::SdkCodec};
 
-use super::{Change, Host, PendingRetry, RetryPolicy, StepOutcome, World, Writer, checked, retry};
+use super::{
+    Change, Host, PendingRetry, RetryExpiry, RetryPolicy, StepOutcome, World, Writer, checked,
+    retry,
+};
 
 /// Optional thread-safe body executor. The scheduler and the World stay
 /// on the calling thread. Setting the width to one uses `Host::execute`.
@@ -44,6 +47,7 @@ impl Completion {
         name: &str,
         attempt: u32,
         policy: Option<RetryPolicy>,
+        expiry: Option<RetryExpiry>,
         outcome: StepOutcome,
     ) -> Result<Self> {
         let step_name = Some(name.to_owned());
@@ -69,6 +73,7 @@ impl Completion {
                 name,
                 attempt,
                 policy.context("step has no retry policy")?,
+                expiry,
                 error,
             )?,
         };
@@ -238,6 +243,7 @@ impl<W: World> Writer<'_, W> {
                 },
             ));
         }
+        let expiry = self.world.retry_expiry();
         let mut finish = |step: &Step, result: Completion| -> Result<()> {
             events.push(result.commit(self, &step.id, &step.name, step.attempt)?);
             Ok(())
@@ -246,13 +252,13 @@ impl<W: World> Writer<'_, W> {
             let result = host.execute(&step.name, &step.id, step.attempt, &step.args)?;
             finish(
                 step,
-                Completion::encode(codec, &step.name, step.attempt, step.policy, result)?,
+                Completion::encode(codec, &step.name, step.attempt, step.policy, expiry, result)?,
             )?;
         } else {
             let executor = host
                 .concurrent_steps()
                 .context("missing concurrent step executor")?;
-            run_batch(executor, codec, batch, finish)?;
+            run_batch(executor, codec, batch, expiry, finish)?;
         }
         Ok(Input::Append { after, events })
     }
@@ -262,6 +268,7 @@ fn run_batch(
     executor: &dyn ConcurrentSteps,
     codec: &SdkCodec,
     batch: &[Step],
+    expiry: Option<RetryExpiry>,
     mut finish: impl FnMut(&Step, Completion) -> Result<()>,
 ) -> Result<()> {
     thread::scope(|scope| {
@@ -273,7 +280,14 @@ fn run_batch(
                 let result = executor
                     .execute_step(&step.name, &step.id, step.attempt, &step.args)
                     .and_then(|result| {
-                        Completion::encode(codec, &step.name, step.attempt, step.policy, result)
+                        Completion::encode(
+                            codec,
+                            &step.name,
+                            step.attempt,
+                            step.policy,
+                            expiry,
+                            result,
+                        )
                     });
                 // The writer drops the receiver on a rejected or uncertain write.
                 let _ = sender.send((step, result));

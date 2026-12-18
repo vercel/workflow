@@ -23,6 +23,11 @@ pub fn metadata(out: &mut Encoder<Vec<u8>>, fields: &Value, extra: u64) -> Resul
                 let ms = n.as_u64().context("invalid SDK date")?;
                 out.tag(Tag::new(1))?.f64(ms as f64 / 1000.0)?
             }
+            // cbor-x expands a 64-bit CBOR integer to BigInt. Queue timer
+            // fields are JS numbers (not Dates), including after 2038.
+            Value::Number(n) if matches!(name.as_str(), "resumeAtMs" | "hopAtMs") => {
+                out.f64(n.as_u64().context("expected SDK milliseconds")? as f64)?
+            }
             Value::Number(n) => out.u64(n.as_u64().context("expected SDK integer")?)?,
             Value::Object(_) => {
                 metadata(out, v, 0)?;

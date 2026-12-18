@@ -69,7 +69,14 @@ replace a registered callable for `start`. The Vercel API resolves the run
 key. A `VercelWriteError` carries the original `run_id`, `operation`, `code`
 and optional HTTP `status`. If admission or queue submission loses its reply,
 inspect that ID and call `world.wake_pending(run_id)` for a pending run.
-See the [Vercel World guide](../../docs/content/core/vercel.mdx).
+
+For polling, match the deployment, region, namespace and consumer group of
+the queue. `app.work_once(world)` returns `None` when idle or a `JobResult`
+for one delivery. Rust renews the receipt while Python runs. A lost lease
+stops new writes. Use `step_id()` to deduplicate external effects if a body
+runs again. Parallel step groups, ordinary hooks, sleeps and step retries
+use the same Python API as the Postgres worker. See the
+[Vercel worker example](../../docs/content/core/vercel.mdx#poll-the-queue-from-python).
 
 ## Continue a TypeScript run
 
@@ -114,7 +121,7 @@ functions, its own event loop. Use `max_concurrency=1` for serial access.
 Results commit in completion order, while `step_ids` and the values
 returned by `gather` follow dispatch and input order respectively.
 
-In Postgres jobs, `@app.step("send", retries=2, delay_ms=1000)` allows
+In queued SDK jobs, `@app.step("send", retries=2, delay_ms=1000)` allows
 two additional attempts when a body raises `RetryableError`. Inspect
 `step_attempt()` for the one-based attempt and `step_id()` for the stable
 key. Continue taking jobs after `retrying` (a scheduled attempt) and

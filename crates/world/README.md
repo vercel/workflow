@@ -26,7 +26,9 @@ idempotency key. On failure discard the guest and reload. A committed open
 claim belongs to the original worker's recovery protocol.
 
 `World::load_for_write` must return the same codec that authenticated
-the snapshot. A World that opts into `World::manual_begin` can also
+the snapshot. Override `World::append_at` if the store can assign a
+different timestamp: replay must observe the committed event time.
+A World that opts into `World::manual_begin` can also
 start an already admitted pending run. On `Action::Started` reload
 before activating the guest so it sees the committed clock.
 
@@ -36,8 +38,8 @@ also confirms pending starts, registers one-shot hooks and drives serial
 sleeps. It keeps one live guest through groups of steps, advancing it only
 with committed events.
 A redelivery can retry open inline claims stamped with its own message ID.
-Before acknowledging `Action::Yielded`, the queue must durably schedule a
-continuation with the same message identity, even if it uses a new job key.
+On `Action::Yielded`, arrange a durable continuation. Keep the same
+message identity while any open claims depend on it.
 
 ## Application failures
 
@@ -57,15 +59,17 @@ before replay. Keep the stored frame identical in the event and entity.
 For queue deliveries, implement `Host::retry_policy` with the step's
 additional attempts and delay in milliseconds. Return `StepOutcome::Retry`
 with a `RetryableError` payload. The driver stamps `retryAfter`, or wraps
-the error in a terminal `FatalError` when the budget is spent.
+the error in a terminal `FatalError` when the budget is spent or the
+deadline would exceed the safe lifetime supplied by `World::retry_expiry`.
 
 The first `Change::Retry` is in-band. Publish the step's keyed retry
 message with that write. On receipt supply `Delivery::retry_message`.
 The driver verifies the inline creation, identity and committed attempts
 before entering one body. `Write::in_band` is false for the background
 attempt and its outcome. Fence both cursors, but only advance the physical
-cursor. Keep the same message until the step settles, then atomically
-acknowledge it and queue an orchestrator wake.
+cursor. Keep the same message until the step settles. Queue an orchestrator
+wake before acknowledgement or in the same transaction. A redelivered
+settled step can repair a missing wake without repeating its body.
 
 ## Parallel steps
 
@@ -83,7 +87,9 @@ error stops publishing immediately. All threads finish before release.
 
 ## Timers
 
-Commit `Change::Arm` with a durable timer at the supplied deadline. A
+Commit `Change::Arm` and arrange a durable timer at the supplied deadline.
+`Continuation::parse` and `Continuation::next` share the timer wire
+contract, hop grid and early re-arm keys between JSON and CBOR queues. A
 queue message only requests a delivery. `Action::Sleeping` reports the
 recorded deadline even after a restart. Re-arm an early timer before
 acknowledging it. `Change::Elapsed` is an in-band transition: check the

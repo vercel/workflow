@@ -1,0 +1,412 @@
+"""Use the installed wheel as the polling worker of the loopback VQS fixture."""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest import TestCase
+from urllib.request import urlopen
+
+from workflow_sdk import (
+    FatalError,
+    RetryableError,
+    VercelWorld,
+    VercelWriteError,
+    WorkflowApp,
+    hook,
+    now_ms,
+    sleep,
+    step_attempt,
+    step_id,
+)
+
+origin, from_typescript, retry_id = sys.argv[1:]
+vm = os.environ["WORKFLOW_VM"]
+spec = int(os.environ["WORKFLOW_SPEC_VERSION"])
+check = TestCase()
+app = WorkflowApp()
+calls = []
+guests = []
+created = []
+
+
+def world(mode):
+    return VercelWorld(
+        project_id="prj_fixture",
+        team_id="team_fixture",
+        environment="preview",
+        deployment_id="dpl_fixture",
+        region="fra1",
+        token="fixture-token",
+        api_url=f"{origin}/{mode}",
+        visibility_timeout_seconds=30,
+        consumer_group="python" if mode == "namespaced" else "default",
+        namespace="billing" if mode == "namespaced" else None,
+        trace_context={
+            "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+        },
+    )
+
+
+def start(client, fn, *args):
+    rid = app.start(client, fn, *args, runtime=vm, spec_version=spec)
+    created.append(rid)
+    return rid
+
+
+@app.step("step//./workflows/queue//increment")
+def increment(value):
+    calls.append((step_id(), step_attempt()))
+    return value + 10
+
+
+@app.workflow("workflow//./workflows/queue//sequence")
+async def sequence(count, timer):
+    guests.append("sequence")
+    assert not timer
+    n = 0
+    for _ in range(count):
+        n = await increment(n)
+    return n
+
+
+@app.step("attempt", retries=2)
+def attempt(mode):
+    number = step_attempt()
+    calls.append((step_id(), number))
+    if mode == "retry" and number < 3:
+        raise RetryableError("retry me")
+    if mode == "abort" and number == 1:
+        raise OSError("private worker diagnostic")
+    if mode == "fatal":
+        raise FatalError("declined")
+    if mode in ("renew", "lost-lease") and number == 1:
+        # Finish only after the broker answers a real renewal, without
+        # sleeping in workflow code or guessing how slow the CI runner is.
+        with urlopen(f"{origin}/{mode}/await-renewal", timeout=20) as response:
+            assert response.read() == b"renewed"
+    return number
+
+
+@app.workflow("operation")
+async def operation(mode):
+    guests.append(mode)
+    return await attempt(mode)
+
+
+@app.workflow("join")
+async def join():
+    return await asyncio.gather(*(increment(i) for i in range(4)))
+
+
+@app.workflow("clock")
+async def clock():
+    started = now_ms()
+    await increment(0)
+    return [started, now_ms()]
+
+
+@app.step("step//./workflows/index//flakyStep", retries=2)
+def flaky(label):
+    calls.append((step_id(), step_attempt()))
+    if step_attempt() < 3:
+        raise RetryableError(f"{label} failed on attempt {step_attempt()}")
+    return f"{label}:ok-on-attempt-{step_attempt()}"
+
+
+@app.workflow("workflow//./workflows/index//retryingWorkflow")
+async def retrying(label):
+    return await flaky(label)
+
+
+def check_retry_crossings():
+    client = world("ts-retry")
+    before = app.replay(client, retry_id)
+    assert before.starts == 1 and before.retries == 1
+    time.sleep(max(0, before.pending[0]["retryAfter"] / 1000 - time.time() + 0.01))
+    second = app.work_once(client)
+    third = app.work_once(client)
+    assert second.status == "retrying" and third.status == "stepped"
+    assert second.step_ids == third.step_ids
+    assert app.work_once(client).output == "typescript:ok-on-attempt-3"
+    client = world("py-retry")
+    rid = start(client, retrying, "python")
+    assert app.work_once(client).status == "retrying"
+    return rid
+
+
+@app.workflow("approval")
+async def approval():
+    guests.append("approval")
+    return await hook("approve:queue")
+
+
+@app.workflow("bounded")
+async def bounded():
+    first = await increment(0)
+    answer = await hook("approve:bounded")
+    return await increment(await increment(first + answer))
+
+
+@app.workflow("wait")
+async def wait(ms):
+    guests.append("wait")
+    await sleep(ms)
+    return "awake"
+
+
+def check_handoff():
+    client = world("producer")
+    assert app.replay(client, from_typescript).status == "pending"
+    first = app.work_once(client, max_steps=1)
+    assert first.status == "yielded" and first.run_id == from_typescript
+    second = app.work_once(client)
+    assert second.output == 20 and second.step_ids != first.step_ids
+    assert app.replay(client, from_typescript).output == 20
+    assert app.work_once(client) is None
+    for mode in ("namespaced", "poison-copy", "rotate"):
+        client = world(mode)
+        rid = start(client, sequence, 3, False)
+        assert app.work_once(client, max_steps=1).status == "yielded"
+        result = app.work_once(client)
+        assert result.run_id == rid and result.output == 30
+        assert len(result.step_ids) == 2 and app.work_once(client) is None
+    return rid
+
+
+def check_deliveries():
+    client = world("clock")
+    rid = start(client, clock)
+    times = app.work_once(client).output
+    assert app.replay(client, rid).output == times
+    client = world("worker")
+    rid = start(client, join)
+    result = app.work_once(client, max_concurrency=2)
+    assert len(set(result.step_ids)) == 4 and result.output == [10, 11, 12, 13]
+    assert app.replay(client, rid).output == result.output
+    rid = start(client, operation, "fatal")
+    failed = app.work_once(client)
+    assert failed.status == "failed" and isinstance(failed.error, FatalError)
+    assert app.replay(client, rid).status == "failed"
+    rid = start(client, operation, "abort")
+    with check.assertRaisesRegex(OSError, "private worker diagnostic"):
+        app.work_once(client)
+    assert app.replay(client, rid).seq == 3
+    assert app.work_once(client).output == 2
+    assert calls[-2][0] == calls[-1][0]
+    rid = start(client, operation, "retry")
+    guests.clear()
+    first = app.work_once(client)
+    second = app.work_once(client)
+    third = app.work_once(client)
+    assert [first.status, second.status, third.status] == [
+        "retrying",
+        "retrying",
+        "stepped",
+    ]
+    assert first.step_ids == second.step_ids == third.step_ids
+    assert guests == ["retry"]
+    assert app.work_once(client).output == 3
+    assert app.replay(client, rid).retries == 2
+    assert app.work_once(client) is None
+
+
+def check_recovery():
+    # Fail each first send after the event committed. Only redelivery of
+    # the owning queue message can repair it.
+    for mode, fn, args in (
+        ("lost-retry", operation, ("retry",)),
+        ("lost-timer", wait, (60000,)),
+    ):
+        client = world(mode)
+        rid = start(client, fn, *args)
+        with check.assertRaises(VercelWriteError) as caught:
+            app.work_once(client)
+        assert caught.exception.operation == "queue"
+        before = app.replay(client, rid)
+        repaired = app.work_once(client)
+        assert not repaired.step_ids and app.replay(client, rid).seq == before.seq
+        if mode == "lost-retry":
+            assert (
+                repaired.status == "retrying"
+                and app.work_once(client).status == "retrying"
+            )
+            assert app.work_once(client).status == "stepped"
+            assert app.work_once(client).output == 3
+        else:
+            assert repaired.status == "sleeping"
+            assert app.work_once(client).wake_at_ms == repaired.wake_at_ms
+    # The second attempt would schedule a retry beyond the step message's
+    # remaining lifetime. Commit a catchable failure, not a stranded step.
+    client = world("expiry")
+    rid = start(client, operation, "retry")
+    assert app.work_once(client).status == "retrying"
+    assert app.work_once(client).status == "stepped"
+    failed = app.work_once(client)
+    assert isinstance(failed.error, FatalError) and "retention" in str(failed.error)
+    assert app.replay(client, rid).starts == 2
+    client = world("lost-wake")
+    rid = start(client, operation, "retry")
+    assert app.work_once(client).status == "retrying"
+    assert app.work_once(client).status == "retrying"
+    with check.assertRaises(VercelWriteError):
+        app.work_once(client)
+    before = len(calls)
+    assert app.work_once(client).status == "ignored"
+    assert app.work_once(client).output == 3
+    assert app.replay(client, rid).starts == 3 and len(calls) == before
+
+
+def check_timers():
+    client = world("timer")
+    rid = start(client, wait, 0)
+    assert app.work_once(client).status == "sleeping"
+    assert app.work_once(client).output == "awake"
+    assert app.replay(client, rid).output == "awake"
+    client = world("early")
+    rid = start(client, wait, 60000)
+    parked = app.work_once(client)
+    early = app.work_once(client)
+    assert early.status == "sleeping" and parked.wake_at_ms == early.wake_at_ms
+    assert app.replay(client, rid).seq == 3
+    client = world("long")
+    start(client, wait, 86_400_000)
+    parked = app.work_once(client)
+    guests.clear()
+    hop = app.work_once(client)
+    assert hop.status == "forwarded" and hop.wake_at_ms == parked.wake_at_ms
+    assert guests == []
+
+
+def check_settlement():
+    client = world("coalesced")
+    rid = start(client, approval)
+    guests.clear()
+    assert app.work_once(client).output == 42
+    assert guests == ["approval", "approval"]
+    assert app.replay(client, rid).output == 42
+    # One body before the conditional ack and one in the fresh guest
+    # together spend the delivery budget. The last needs a new receipt.
+    client = world("coalesced-budget")
+    rid = start(client, bounded)
+    first = app.work_once(client, max_steps=2)
+    assert first.status == "yielded" and len(first.step_ids) == 2
+    second = app.work_once(client)
+    assert second.output == 72 and len(second.step_ids) == 1
+    assert app.replay(client, rid).starts == 3
+    client = world("lost-ack")
+    rid = start(client, sequence, 1, False)
+    with check.assertRaises(VercelWriteError) as err:
+        app.work_once(client)
+    assert err.exception.operation == "acknowledge" and err.exception.run_id == rid
+    assert "private" not in str(err.exception)
+    before = len(calls)
+    assert app.work_once(client).status == "ignored" and len(calls) == before
+    assert app.work_once(client) is None
+    client = world("superseded")
+    rid = start(client, sequence, 1, False)
+    with check.assertRaises(VercelWriteError) as err:
+        app.work_once(client)
+    assert err.exception.code == "in-band-superseded" and len(calls) == before
+    assert app.work_once(client).output == 10
+    client = world("throttled")
+    start(client, sequence, 1, False)
+    with check.assertRaises(VercelWriteError) as err:
+        app.work_once(client)
+    assert err.exception.code == "throttled"
+    assert app.work_once(client).output == 10
+    for mode in (
+        "wrong-env",
+        "wrong-spec",
+        "wrong-topic",
+        "wrong-deployment",
+        "wrong-region",
+    ):
+        client = world(mode)
+        rid = start(client, sequence, 1, False)
+        with check.assertRaises(RuntimeError):
+            app.work_once(client)
+        assert app.replay(client, rid).status == "pending"
+
+
+def check_guide():
+    client = world("guide-worker")
+    rid = start(client, sequence, 3, False)
+    page = Path(__file__).resolve().parents[2] / "docs/content/core/vercel.mdx"
+    block = (
+        page.read_text()
+        .split('```python filename="worker-vercel.py"\n')[1]
+        .split("```")[0]
+    )
+    setup = """
+from functools import partial
+import sys
+import workflow_sdk
+workflow_sdk.VercelWorld = partial(workflow_sdk.VercelWorld, api_url=sys.argv[1],
+    trace_context={"traceparent":"00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"})
+"""
+    out = subprocess.check_output(
+        [sys.executable, "-I", "-", origin + "/guide-worker"],
+        input=setup + block,
+        text=True,
+        timeout=30,
+        env={
+            **os.environ,
+            "WORKFLOW_TEAM_ID": "team_fixture",
+            "WORKFLOW_PROJECT_ID": "prj_fixture",
+            "WORKFLOW_ENVIRONMENT": "preview",
+            "WORKFLOW_DEPLOYMENT_ID": "dpl_fixture",
+            "WORKFLOW_VERCEL_AUTH_TOKEN": "fixture-token",
+        },
+    )
+    assert out.strip() == f"{rid} completed 3"
+    assert app.work_once(client) is None
+
+
+def check_renewal():
+    renewed, lost = world("renew"), world("lost-lease")
+    start(renewed, operation, "renew")
+    rid = start(lost, operation, "lost-lease")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        live = pool.submit(app.work_once, renewed)
+        stale = pool.submit(app.work_once, lost)
+        assert live.result(timeout=25).output == 1
+        with check.assertRaises(VercelWriteError) as error:
+            stale.result(timeout=25)
+        assert (
+            error.exception.code == "lease-lost"
+            and error.exception.operation == "renew"
+        )
+    assert app.replay(lost, rid).seq == 3
+    assert app.work_once(lost).output == 2
+
+
+if __name__ == "__main__":
+    completed = check_handoff()
+    check_deliveries()
+    check_recovery()
+    check_timers()
+    check_settlement()
+    retry = check_retry_crossings()
+    check_guide()
+    slow = vm == "node" and spec == 9
+    if slow:
+        check_renewal()
+    print(
+        json.dumps(
+            {
+                "completed": completed,
+                "retry": retry,
+                "stats": {
+                    "runs": len(created) + 2,
+                    "lost": int(slow),
+                    "repaired": 3,
+                    "retry_crossings": 2,
+                },
+            }
+        )
+    )

@@ -116,13 +116,7 @@ fn send_retry(
     )
 }
 
-pub struct JobResult {
-    pub run_id: String,
-    /// Terminal duplicates and intermediate hops don't invoke the guest.
-    pub outcome: Option<Outcome>,
-    /// Final deadline of a long timer advanced without a delivery lease.
-    pub forwarded_until: Option<u64>,
-}
+pub use handoff::JobResult;
 
 enum Pickup {
     Leased(Claim),

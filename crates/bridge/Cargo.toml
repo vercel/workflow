@@ -19,7 +19,7 @@ dylink = []
 shadow = ["workflow-sdk-world-local?/sdk"]
 handoff = ["local", "workflow-sdk-world-local/sdk"]
 postgres = ["handoff", "shadow", "dep:workflow-sdk-world-postgres"]
-vercel = ["local", "shadow", "dep:workflow-sdk-world-vercel"]
+vercel = ["handoff", "shadow", "dep:workflow-sdk-world-vercel"]
 simulator = ["shadow"]
 local = ["dep:workflow-sdk-world-local"]
 

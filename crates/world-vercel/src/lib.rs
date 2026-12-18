@@ -1,6 +1,7 @@
 //! Project-scoped Vercel World for static SDK runs.
 mod frames;
 mod http;
+mod queue;
 mod start;
 mod write;
 
@@ -10,11 +11,13 @@ use minicbor::{Decoder, data::Type};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
+use std::sync::{Arc, atomic::AtomicUsize};
 use workflow_sdk_payload::storage::SdkCodec;
 use workflow_sdk_world::{Run, Snapshot, cbor};
 use zeroize::Zeroizing;
 
 pub use http::Config;
+pub use queue::{JobResult, WorkerOptions};
 pub use start::Start;
 pub use workflow_sdk_world::{Reader, handoff};
 pub use write::WriteError;
@@ -35,6 +38,7 @@ pub struct VercelWorld {
     client: http::Client,
     deployment: Option<String>,
     event_limit: Option<u64>,
+    next_topic: Arc<AtomicUsize>,
 }
 
 // A lazy read can still contain inline bytes. Skip them at the CBOR
@@ -78,6 +82,7 @@ impl VercelWorld {
             client: http::Client::new(config)?,
             deployment: None,
             event_limit: None,
+            next_topic: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -211,6 +216,18 @@ impl VercelWorld {
     ) -> Result<(Snapshot, Option<SdkCodec>)> {
         ensure!(through != Some(0), "invalid SDK history prefix");
         let (run, context) = self.metadata(id, writing)?;
+        self.load_events(run, context, through, supplied, writing)
+    }
+
+    fn load_events(
+        &mut self,
+        run: RunInfo,
+        context: Value,
+        through: Option<u64>,
+        supplied: &SdkCodec,
+        writing: bool,
+    ) -> Result<(Snapshot, Option<SdkCodec>)> {
+        let id = run.run_id.as_str();
         self.event_limit = None;
         let mut records = Vec::new();
         let mut cursors = HashSet::new();

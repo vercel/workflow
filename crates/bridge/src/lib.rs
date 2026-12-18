@@ -367,6 +367,8 @@ mod python {
     mod replay;
     #[cfg(feature = "vercel")]
     mod vercel;
+    #[cfg(any(feature = "vercel", feature = "postgres"))]
+    mod worker;
     #[cfg(any(feature = "handoff", all(feature = "local", feature = "shadow")))]
     #[derive(FromPyObject)]
     enum Target {

@@ -14,6 +14,27 @@ pub struct RetryPolicy {
     pub delay_ms: u64,
 }
 
+#[derive(Clone, Copy)]
+pub enum RetryExpiry {
+    /// The first retry creates a message after the body returns.
+    RetentionSeconds(u32),
+    /// A later retry keeps that same message and its original expiry.
+    AtMillis(u64),
+}
+
+impl RetryExpiry {
+    fn exceeded(self, now: u64, due: u64) -> bool {
+        match self {
+            Self::RetentionSeconds(seconds) => {
+                dispatch::retry_outlives_message(Some(now), seconds, due)
+            }
+            Self::AtMillis(at) => {
+                due > at.saturating_sub(u64::from(dispatch::RETRY_EXPIRY_SLACK_SECONDS) * 1000)
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RetryMessage {
     pub id: String,
@@ -32,9 +53,11 @@ pub(super) fn outcome(
     name: &str,
     attempt: u32,
     policy: RetryPolicy,
+    expiry: Option<RetryExpiry>,
     error: Payload,
 ) -> Result<(Kind<Payload>, Vec<u8>)> {
-    let due = now()?
+    let now = now()?;
+    let due = now
         .checked_add(policy.delay_ms)
         .filter(|at| *at <= 8_640_000_000_000_000)
         .context("invalid step retry deadline")?;
@@ -43,10 +66,16 @@ pub(super) fn outcome(
     cause["retryAfter"] = due.into();
     let step_name = Some(name.to_owned());
     let retries = policy.retries;
-    if attempt > retries {
+    if attempt > retries || expiry.is_some_and(|limit| limit.exceeded(now, due)) {
         let word = if retries == 1 { "retry" } else { "retries" };
         let reason = cause["message"].as_str().context("missing retry message")?;
-        let message = format!("Step \"{name}\" failed after {retries} {word}: {reason}");
+        let message = if attempt > retries {
+            format!("Step \"{name}\" failed after {retries} {word}: {reason}")
+        } else {
+            format!(
+                "Step \"{name}\" could not be retried: its next attempt is past the retention of its queue message: {reason}"
+            )
+        };
         let error = Payload::new(json!({"name":"FatalError","message":message,"cause":cause}))?;
         let frame = codec.encode_failure(&error)?;
         Ok((
@@ -168,7 +197,14 @@ impl<W: World> Writer<'_, W> {
                     None,
                 )?;
                 let result = host.execute(&name, &id, attempt, args)?;
-                let completion = Completion::encode(codec, &name, attempt, Some(policy), result)?;
+                let completion = Completion::encode(
+                    codec,
+                    &name,
+                    attempt,
+                    Some(policy),
+                    self.world.retry_expiry(),
+                    result,
+                )?;
                 let event = completion.commit(self, &id, &name, attempt)?;
                 step_ids.push(id.clone());
                 match event.kind {

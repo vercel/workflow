@@ -42,8 +42,7 @@ deployment. Call `start(Start { workflow, arguments, spec_version, runtime,
 region, namespace })` with a portable positional array. The adapter mints a
 region-tagged run ID, resolves the deployment's run key and confirms
 `run_created` before sending the initial CBOR message through the queue
-proxy. Only an explicit null key permits plaintext. The deployed SDK
-consumes the message.
+proxy. Only an explicit null key permits plaintext.
 
 Event creation and queue submission are independent requests. No POST is
 automatically repeated. Downcast a failed write to `WriteError` for its
@@ -58,11 +57,36 @@ terminal outcomes. In-band writes send the physical `maxSlot` and
 `expectedSeqInBand` from the loaded snapshot. A refused, displaced or
 unconfirmed claim never authorizes a step. Reload after any write failure.
 
+## Poll a deployment
+
+Use `world.work_once(&names, WorkerOptions::default(), &mut host)` with a
+`handoff::Host` and the registered workflow names. Reuse the deployment-bound
+client across calls. The default region is `iad1`, the consumer group is
+`default` and the visibility timeout is 300 seconds (30–3600). Match the
+producer's region and namespace. The client polls each distinct topic at
+most once until it gets a receipt. `None` means idle.
+
+Rust renews the receipt on a scoped thread, checks ownership before writes
+and stops renewal before settlement. The message ID owns inline attempts;
+the receipt identifies this delivery only. A coalesced wake reloads the log
+and reinitializes the host, sharing the original 32-step budget by default.
+At the limit the worker hands the message back. Near expiry it can instead
+publish a delayed continuation if no open claims require the original ID.
+
+The [shared driver](../world/) runs step groups, serial sleeps, ordinary
+one-shot hooks and promoted retries. A timer, keyed retry or workflow wake
+must be confirmed before its owner is acknowledged. Redelivery can repair
+a missing send from committed history. A step retry keeps its own message
+and must fit before expiry with a 30-minute margin. Child runs,
+dynamic code, forced wakes, resource calls and initial background dispatch
+are outside this worker's contract.
+
 ## Interoperability check
 
 From the checkout root with workspace dependencies installed, use a new
-recording directory. The loopback fixture runs the shipping hosted reader
-and the installed wheel against the same recorded events and test key.
+recording directory. The loopback fixture runs the shipping reader,
+queue client and installed wheel against the same events and test key.
+It does not use live Vercel infrastructure.
 
 ```sh
 pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim --filter=@workflow/world-vercel
@@ -70,4 +94,5 @@ uv build --wheel --python 3.12 --out-dir target/python-wheels crates/python
 WORKFLOW_VM=quickjs WORKFLOW_SPEC_VERSION=10 node crates/bench/record-typescript.mjs target/vercel-recording --encrypted
 node crates/bench/vercel-replay.mjs target/vercel-recording uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I crates/python/check_vercel.py
 WORKFLOW_VM=quickjs WORKFLOW_SPEC_VERSION=10 node crates/bench/vercel-write.mjs target/vercel-writes uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I crates/python/check_vercel_write.py
+WORKFLOW_VM=node WORKFLOW_SPEC_VERSION=9 node crates/bench/vercel-write.mjs target/vercel-worker --worker uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I crates/python/check_vercel_worker.py
 ```

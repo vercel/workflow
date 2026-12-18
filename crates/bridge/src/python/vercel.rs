@@ -1,11 +1,12 @@
 //! Keep the connection pool with the host. Network operations release the GIL.
 use std::collections::HashMap;
 
-use pyo3::prelude::*;
+use pyo3::{prelude::*, types::PyBytes};
 use workflow_sdk_payload::Payload;
-use workflow_sdk_world_vercel::{Config, Start, VercelWorld, WriteError};
+use workflow_sdk_world_vercel::{Config, Start, VercelWorld, WorkerOptions, WriteError};
 
 use super::callbacks::{guest_error, node};
+use super::worker::{self, Callbacks, Registry};
 
 pub(super) fn write_error(error: &WriteError) -> PyErr {
     Python::attach(|py| {
@@ -75,6 +76,30 @@ impl VercelConnection {
 
     fn wake_pending(&self, py: Python<'_>, id: &str) -> PyResult<()> {
         py.detach(|| self.0.wake_pending(id)).map_err(guest_error)
+    }
+
+    fn work_once<'py>(
+        &self,
+        py: Python<'py>,
+        registry: Registry,
+        routing: (&str, Option<&str>, &str, u32),
+        limits: (usize, usize),
+        callbacks: Callbacks,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let (region, namespace, consumer_group, visibility_timeout_seconds) = routing;
+        worker::work_once(py, registry, limits, callbacks, |names, max_steps, host| {
+            self.0.work_once(
+                names,
+                WorkerOptions {
+                    region,
+                    namespace,
+                    consumer_group,
+                    visibility_timeout_seconds,
+                    max_steps,
+                },
+                host,
+            )
+        })
     }
 
     fn get_run(&self, py: Python<'_>, id: &str) -> PyResult<(String, String, String, u32, String)> {

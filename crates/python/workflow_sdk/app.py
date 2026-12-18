@@ -2,7 +2,13 @@
 
 import asyncio
 from collections.abc import Callable
-from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    closing,
+    contextmanager,
+    nullcontext,
+)
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from functools import wraps
@@ -147,6 +153,8 @@ class VercelWorld:
         deployment_id: str | None = None,
         region: str = "iad1",
         namespace: str | None = None,
+        consumer_group: str = "default",
+        visibility_timeout_seconds: int = 300,
         token: str | None = None,
         api_url: str | None = None,
         trace_context: dict[str, str] | None = None,
@@ -156,6 +164,8 @@ class VercelWorld:
         self._deployment_id = deployment_id
         self.region = region
         self.namespace = namespace
+        self.consumer_group = consumer_group
+        self.visibility_timeout_seconds = visibility_timeout_seconds
         self._client = workflow_core_bridge.VercelConnection(
             project_id,
             team_id,
@@ -207,7 +217,7 @@ def _target(world: str | Path | PostgresWorld | VercelWorld):
 
 @dataclass(frozen=True)
 class JobResult:
-    """One acknowledged Postgres queue message, including terminal duplicates."""
+    """One queue delivery, including handoffs and terminal duplicates."""
 
     run_id: str
     status: str
@@ -357,12 +367,18 @@ class WorkflowApp:
 
     @contextmanager
     def _sdk_guest(self):
-        with _Guest(self.extensions, sdk_history=True) as guest:
+        with ExitStack() as stack:
+            guest = None
 
             def initialize(name, args):
+                nonlocal guest
                 workflow = self._workflows.get(name)
                 if workflow is None:
                     raise LookupError(f"unregistered workflow: {name}")
+                # Each coalesced rerun starts from the new committed prefix.
+                # Release the old coroutine and scheduler as a single unit.
+                stack.close()
+                guest = stack.enter_context(_Guest(self.extensions, sdk_history=True))
                 guest.start(lambda cx: workflow(cx, *self.extensions.revive(args)))
 
             def callback(first_id, now, jobs, rejected):
@@ -473,21 +489,21 @@ class WorkflowApp:
 
     def work_once(
         self,
-        world: PostgresWorld,
+        world: PostgresWorld | VercelWorld,
         *,
         max_steps: int = 32,
         max_concurrency: int = 8,
         key_for_run: Callable[[str], bytes | None] | None = None,
     ) -> JobResult | None:
-        """Drive one due, registered Graphile flow. Return None when idle.
+        """Drive one registered queue message. Return None when idle.
 
         max_steps bounds all body starts in this delivery. max_concurrency
         bounds one group of independent steps. Bodies may run on separate
         threads; the workflow itself stays on its private asyncio loop.
         """
         _require_idle_thread()
-        if not isinstance(world, PostgresWorld):
-            raise TypeError("expected a PostgresWorld")
+        if not isinstance(world, (PostgresWorld, VercelWorld)):
+            raise TypeError("expected a PostgresWorld or VercelWorld")
         if type(max_steps) is not int or max_steps <= 0:
             raise ValueError("max_steps must be a positive integer")
         if type(max_concurrency) is not int or not 1 <= max_concurrency <= 64:
@@ -502,13 +518,25 @@ class WorkflowApp:
             )
 
         with _target(world) as db, self._sdk_guest() as (initialize, callback):
-            frame = db.work_once(
-                (list(self._workflows), self._policies),
-                world.namespace,
-                (max_steps, max_concurrency),
-                (initialize, callback, execute),
-                key_for_run,
-            )
+            registry = (list(self._workflows), self._policies)
+            limits = (max_steps, max_concurrency)
+            callbacks = (initialize, callback, execute)
+            if isinstance(world, VercelWorld):
+                if not world.deployment_id:
+                    raise TypeError("VercelWorld is read-only without a deployment ID")
+                if key_for_run is not None:
+                    raise ValueError("VercelWorld resolves the deployment's run key")
+                routing = (
+                    world.region,
+                    world.namespace,
+                    world.consumer_group,
+                    world.visibility_timeout_seconds,
+                )
+                frame = db.work_once(registry, routing, limits, callbacks)
+            else:
+                frame = db.work_once(
+                    registry, world.namespace, limits, callbacks, key_for_run
+                )
         if frame is None:
             return None
         run_id, outcome, forwarded = cbor2.loads(frame)
@@ -548,7 +576,7 @@ class WorkflowApp:
                 if output == {"$workflow": "null"}
                 else self.extensions.revive(output),
             )
-        raise RuntimeError("unknown Postgres delivery outcome")
+        raise RuntimeError("unknown queue delivery outcome")
 
     def continue_run(
         self,

@@ -2,7 +2,7 @@
 
 One [Rust engine](core/) drives native Rust futures, JavaScript in `node:vm`
 and QuickJS, Python coroutines, and a cooperative Go runner. The experiments
-use in-memory hosts and the SQLite Local World.
+use in-memory hosts and native Local, Postgres and Vercel Worlds.
 
 | Component | Responsibility |
 | --- | --- |
@@ -15,7 +15,7 @@ use in-memory hosts and the SQLite Local World.
 | `go/session.go` | Drive one Go coroutine with `iter.Pull` through wazero or native cgo. |
 | [`workflow-sdk-world`](world/) | Normalize production events and drive replay, bounded inline step groups and serial handoff over a native storage contract. |
 | `workflow-sdk-world-local` | Commit and recover turns, verify SDK histories and hand off running SDK workflows in SQLite. |
-| [`workflow-sdk-world-vercel`](world-vercel/) | Start static Vercel runs, submit regional queue messages, verify histories and commit fenced manual handoffs. |
+| [`workflow-sdk-world-vercel`](world-vercel/) | Start static Vercel runs, poll regional queues under a receipt lease, verify histories and commit fenced manual handoffs. |
 | [`workflow-sdk-world-postgres`](world-postgres/) | Admit static SDK runs, schedule durable waits, drive Graphile jobs under a run lease, verify histories and commit manual handoffs. |
 
 ## Embedding and Worlds
@@ -31,9 +31,10 @@ complete it in Python.
 
 The [Postgres worker](../docs/content/core/postgres-worker.mdx) starts and
 executes workflows with serial and parallel inline steps from Rust. The [Postgres handoff](../docs/content/core/postgres.mdx)
-uses the same production contract with transactional event and queue writes. The **Vercel**
-World needs an authenticated transport that distinguishes explicit refusals
-from unknown write outcomes. Neither backend accepts the experimental turn log.
+uses the same production contract with transactional event and queue writes. The
+[Vercel worker](../docs/content/core/vercel.mdx#poll-the-queue-from-python)
+shares the delivery driver. It confirms event writes and queue sends separately
+before acknowledging the receipt. Neither backend accepts the experimental turn log.
 
 ## Run
 

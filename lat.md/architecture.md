@@ -88,6 +88,16 @@ The first message carries the same input bytes as the confirmed creation, plus t
 
 [[crates/world-vercel/src/lib.rs#VercelWorld#load]] requires stable positions for writes and retains the authenticated codec. [[crates/world/src/handoff.rs#drive]] reloads a manually started run before activation. The [[crates/world-vercel/src/write.rs|v5 writer]] sends the observed physical position and expected in-band count. [[crates/world-vercel/src/write.rs#confirmed]] refuses displaced, replayed, incomplete or mismatched receipts before authorizing a body. An external hook receipt advances only the physical cursor.
 
+### Native Vercel queue delivery
+
+[[crates/world-vercel/src/queue.rs#VercelWorld#work_once]] polls registered topics in rotation. The stable message ID owns inline claims. Only the current receipt can renew, release or acknowledge the delivery.
+
+[[crates/world-vercel/src/queue/message.rs#Envelope#parse]] accepts one bounded multipart message. [[crates/world-vercel/src/queue.rs#Leased]] checks the route against the run, ignores terminal duplicates and forwards intermediate timer hops before resolving keys. The committed log supplies inputs. The [[crates/world/src/handoff.rs#World|writer contract]] returns the stored event time. A changed start time requires reloading before activation.
+
+[[crates/world-vercel/src/queue/lease.rs#Lease]] joins the renewal thread before settlement. A failed renewal stops new writes. If the [[crates/world-vercel/src/queue/lease.rs#Ack|acknowledgement]] reports coalesced wakes, [[crates/world-vercel/src/queue.rs#VercelWorld#consume]] reloads under the same receipt and spends the remaining step budget. [[crates/python/workflow_sdk/app.py#WorkflowApp#_sdk_guest]] replaces the coroutine and scheduler together.
+
+[[crates/world-vercel/src/queue/send.rs#Message#retry_step]] publishes the first retry under the stable step key before acknowledgement. [[crates/world/src/history.rs#Snapshot#retry_resends]] limits repair to stamped promotions inside the deduplication window. Later attempts keep the same message. [[crates/world/src/handoff/retry.rs#RetryExpiry]] bounds retry deadlines by the queue lifetime. A settled retry sends an orchestrator wake, even on redelivery after a lost wake.
+
 ### Rust Postgres World
 
 [[crates/world-postgres/src/lib.rs#PostgresWorld]] implements the native production history contract for slot-numbered runs. The app, effective queue prefix and deployment must match the stored stamps. It uses the [[architecture#Architecture#Architecture notes#Postgres World migrations|shipping migrations]].
@@ -136,7 +146,7 @@ When the last allowed attempt crashes, the failed event names the refused next a
 
 [[crates/world/src/handoff.rs#drive]] parks a serial sleep on its committed deadline. [[crates/world-postgres/src/write.rs#materialize]] creates the wait row and [[crates/world-postgres/src/queue.rs#Claim#schedule]] schedules the first Graphile job in the event transaction. Completion requires the lease, both cursors and a due wait with the same deadline.
 
-The [[crates/world-postgres/src/queue/timer.rs#Target|timer sender]] uses the shared [[crates/core/src/spec9/dispatch/timers.rs#Timer#plan|deadline grid]] and the SDK's continuation keys. [[crates/world-postgres/src/queue.rs#PostgresWorld#try_claim]] advances intermediate hops under the job lock alone, without replaying the run. [[crates/world-postgres/src/queue.rs#Claim#park]] replaces an early final timer with a new attempt before acknowledging it. The Python [[crates/python/workflow_sdk/app.py#JobResult]] reports the final deadline for both parked and forwarded sleeps.
+The [[crates/world-postgres/src/queue/timer.rs#Target|Postgres sender]] and [[crates/world-vercel/src/queue/send.rs#Message#timer|Vercel sender]] use [[crates/world/src/timer.rs#Continuation#next]] for the shared [[crates/core/src/spec9/dispatch/timers.rs#Timer#plan|deadline grid]] and the SDK's continuation keys. [[crates/world-postgres/src/queue.rs#PostgresWorld#try_claim]] advances intermediate hops under the job lock alone, without replaying the run. [[crates/world-postgres/src/queue.rs#Claim#park]] replaces an early final timer with a new attempt before acknowledging it. The Python [[crates/python/workflow_sdk/app.py#JobResult]] reports the final deadline for both parked and forwarded sleeps.
 
 ### Rust-driven simulator execution
 

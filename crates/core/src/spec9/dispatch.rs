@@ -327,9 +327,14 @@ pub fn retention_seconds(max_retries: u32) -> u32 {
     if max_retries == 0 { 86_400 } else { 7 * 86_400 }
 }
 
+pub const RETRY_EXPIRY_SLACK_SECONDS: u32 = 30 * 60;
+
 pub fn retry_outlives_message(created_at: Option<u64>, retention: u32, retry_at: u64) -> bool {
     created_at.is_some_and(|start| {
-        retry_at > start.saturating_add(u64::from(retention.saturating_sub(1800)) * 1000)
+        retry_at
+            > start.saturating_add(
+                u64::from(retention.saturating_sub(RETRY_EXPIRY_SLACK_SECONDS)) * 1000,
+            )
     })
 }
 

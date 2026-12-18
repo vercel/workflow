@@ -39,4 +39,4 @@ Select the receipt by operation ID with `{"receipt": 0}` in direct native delive
 
 The turn protocol checks the full sequence, including external receipts. The production event protocol fences workflow decisions on an in-band sequence, with separate rules for intervening events. The [Python handoff](/core/python-handoff) checks both positions and requires a fresh delivery if either changed.
 
-The experimental Python turn worker supports the Rust Local World. The [Postgres worker](/core/postgres-worker) and [manual handoff](/core/postgres) use the SDK event protocol. The [Vercel World](/worlds/vercel) uses the production protocol and has its own transport. Sharing a payload format alone doesn't make runs interchangeable.
+The experimental Python turn worker supports the Rust Local World. The [Postgres worker](/core/postgres-worker), [Vercel queue worker](/core/vercel#poll-the-queue-from-python) and [manual handoff](/core/postgres) use the SDK event protocol. Sharing a payload format alone doesn't make runs interchangeable.
