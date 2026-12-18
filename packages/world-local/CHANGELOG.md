@@ -1,5 +1,19 @@
 # @workflow/world-local
 
+## 5.7.2
+
+### Patch Changes
+
+- [#6189](https://github.com/vercel/workflow/pull/6189) [`e4d407e`](https://github.com/vercel/workflow/commit/e4d407e334caedae03218dd844c9c2d5ab1568d4) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update `@vercel/queue` to 0.12.1
+
+- [#6124](https://github.com/vercel/workflow/pull/6124) [`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Name the URL of a failed local queue delivery, and suggest setting `PORT` when it got a 404
+
+- [#6172](https://github.com/vercel/workflow/pull/6172) [`8c470c9`](https://github.com/vercel/workflow/commit/8c470c9e260672fd0265ade66a1ff3f793f46a84) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix `experimental_rateLimit()` recording a granted call's `acquireAt` before the slot it was given
+- Updated dependencies [[`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93)]:
+  - @workflow/utils@5.2.2
+  - @workflow/errors@5.3.2
+  - @workflow/world@5.5.2
+
 ## 5.7.1
 
 ### Patch Changes

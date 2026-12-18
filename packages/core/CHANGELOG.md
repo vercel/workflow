@@ -1,5 +1,35 @@
 # @workflow/core
 
+## 5.13.1
+
+### Patch Changes
+
+- [#6201](https://github.com/vercel/workflow/pull/6201) [`040acc4`](https://github.com/vercel/workflow/commit/040acc416e0d90108e89f4649e7abc94edb87a18) Thanks [@pranaygp](https://github.com/pranaygp)! - Fix a spec 9 run parked on a queued `experimental_rateLimit()` call or a `sleep()` never being woken when the queue coalesced the wait's timer into a busy delivery whose next re-run found nothing new. Also arm a timer for the new slot of a rate limit call that the delivery which armed its first slot gets reserved again.
+
+- [#6124](https://github.com/vercel/workflow/pull/6124) [`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix webhook and workflow URLs pointing at the wrong port when the dev server process listens on more than one
+
+- [#6186](https://github.com/vercel/workflow/pull/6186) [`a4418d2`](https://github.com/vercel/workflow/commit/a4418d2c017df3a42b03b09b1c21527a560efa3e) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Prevent QuickJS from retrying an unfinished inline step under an expired lock acquired before a checkpoint.
+
+- [#6188](https://github.com/vercel/workflow/pull/6188) [`954282e`](https://github.com/vercel/workflow/commit/954282ea512c1f1dcaf6dfe6e44f1a8465f0c6a4) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Include an estimate of frozen state retained outside the VM when enforcing QuickJS parking limits.
+
+- [#6187](https://github.com/vercel/workflow/pull/6187) [`eb9eeeb`](https://github.com/vercel/workflow/commit/eb9eeeb793136774777503f08e409372fdc99ae1) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Start eligible QuickJS inline steps sooner when a parallel workflow creates more steps than fit in one batch.
+
+- [#6208](https://github.com/vercel/workflow/pull/6208) [`cccb0b5`](https://github.com/vercel/workflow/commit/cccb0b59bd7f6c5c88bcf5fbf5d7addbe6d9cdf2) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Fix `text()`, `json()`, `arrayBuffer()` and `bytes()` on requests and responses constructed inside Node workflows.
+
+- [#6195](https://github.com/vercel/workflow/pull/6195) [`3f39fbf`](https://github.com/vercel/workflow/commit/3f39fbf24a1612c723cf5e06d95c2d1b3ab772c0) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Reject later awaits of a conflicted hook on QuickJS instead of waiting for a payload that cannot arrive.
+
+- [#6191](https://github.com/vercel/workflow/pull/6191) [`00d15ac`](https://github.com/vercel/workflow/commit/00d15ace643d95c3c1692f2c1785d51eb284f592) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Fix QuickJS losing pending awaits when a workflow waits for the same hook more than once concurrently.
+
+- [#6193](https://github.com/vercel/workflow/pull/6193) [`d7419c0`](https://github.com/vercel/workflow/commit/d7419c008250771e5ab80a477777354d2687b578) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Prevent QuickJS from completing a sleep twice when a write leaves a gap in the event log the workflow has seen.
+
+- [#6194](https://github.com/vercel/workflow/pull/6194) [`f9164c5`](https://github.com/vercel/workflow/commit/f9164c52178eda33af9999ae46621b28a8490851) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Allow a QuickJS redelivery to start an inline step when a previous delivery stalls before committing the start.
+- Updated dependencies [[`e4d407e`](https://github.com/vercel/workflow/commit/e4d407e334caedae03218dd844c9c2d5ab1568d4), [`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93), [`8c470c9`](https://github.com/vercel/workflow/commit/8c470c9e260672fd0265ade66a1ff3f793f46a84), [`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93), [`5d7831c`](https://github.com/vercel/workflow/commit/5d7831cf71c641a49efb082e08a80fc69f4e7c44)]:
+  - @workflow/world-vercel@5.13.1
+  - @workflow/world-local@5.7.2
+  - @workflow/utils@5.2.2
+  - @workflow/errors@5.3.2
+  - @workflow/world@5.5.2
+
 ## 5.13.0
 
 ### Minor Changes
