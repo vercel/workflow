@@ -428,7 +428,7 @@
       "description": "DynamoDB for storage and streams, SQS for the queue and S3 for large payloads. Consumed by a worker in your app or by a Lambda function.",
       "repository": "https://github.com/JoaquinGiorgis/workflow-world-aws",
       "docs": "https://github.com/JoaquinGiorgis/workflow-world-aws#readme",
-      "features": [],
+      "features": ["encryption"],
       "env": {
         "WORKFLOW_TARGET_WORLD": "@joaquingiorgis/world-aws",
         "WORKFLOW_AWS_REGION": "us-east-1",
