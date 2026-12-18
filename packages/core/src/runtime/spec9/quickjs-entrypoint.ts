@@ -3515,6 +3515,65 @@ async function runQuickJSDelivery(
     );
     return cachedFullLog;
   };
+  // Lock calls have different correlation ids from the step. The step's
+  // own history cannot prove which slots were held when it was created.
+  // Read metadata only, once per delivery, and only for actual retries.
+  let loadedRetryLocks = false;
+  const loadRetryLocks = async () => {
+    if (
+      loadedRetryLocks ||
+      !existingSnapshot ||
+      params.preloadedEventsComplete ||
+      (workflowRun.specVersion ?? 0) < SPEC_VERSION_LOCKS
+    )
+      return;
+    const requested = new Set<string>();
+    let cursor: string | undefined;
+    let remaining = restoredEventCount;
+    while (remaining > 0) {
+      const pageCursor = cursor;
+      if (pageCursor !== undefined) requested.add(pageCursor);
+      const page = await readWithDeadline(
+        (signal) =>
+          world.events.list({
+            runId,
+            pagination: {
+              sortOrder: 'asc',
+              cursor: pageCursor,
+              limit: Math.min(1000, remaining),
+            },
+            resolveData: 'none',
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            ...(signal ? { signal } : {}),
+          }),
+        {
+          timeoutMs: getOrchestratorReadTimeoutMs(),
+          label: 'Inline retry lock history',
+          runId,
+          onTimeout: (error) => writer.noteWorldError(error),
+        }
+      );
+      for (const event of page.data) {
+        if (
+          event.eventType === 'lock_created' ||
+          event.eventType === 'lock_acquired' ||
+          event.eventType === 'lock_released'
+        ) {
+          preSnapshotEvents.set(event.eventId, event);
+        }
+        if (--remaining === 0) break;
+      }
+      if (remaining > 0 && !logReadGoesOn(runId, page, requested)) {
+        throw new WorkflowWorldError(
+          'Incomplete lock history for inline step retry',
+          { status: 503 }
+        );
+      }
+      cursor = page.cursor ?? undefined;
+    }
+    cachedFullLog = undefined;
+    loadedRetryLocks = true;
+  };
   const lostLockOf = (stepId: string): { lostLock?: LostLockSlot } => {
     const lostLock = lockLostAtRetry({
       events: fullLog(),
@@ -5076,6 +5135,8 @@ async function runQuickJSDelivery(
       const latencyStepId =
         inlineCandidates[0]?.correlationId ??
         resumedInline[0]?.step.correlationId;
+      if (resumedInline.some(({ state }) => state.starts > 0))
+        await loadRetryLocks();
       for (const { step, state } of resumedInline) {
         launchInline(step, {
           resume: state,

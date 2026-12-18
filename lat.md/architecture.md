@@ -110,6 +110,10 @@ Each Node workflow session has its own abort signal class and prototype, so a pr
 
 For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#LocalBuilder]] embeds QuickJS assets as base64 in the flow route and decodes them on demand to keep them out of the static manifest.
 
+## QuickJS inline retry leases
+
+After a tail restore, [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts]] reads pre-checkpoint lock metadata once before retrying unfinished inline steps. [[packages/core/src/runtime/spec9/step-delivery.ts#lockLostAtRetry]] then sees slots acquired before the cursor. Ordinary resumes skip this read.
+
 ## QuickJS run-ahead restart
 
 After a displaced write, [[packages/core/src/runtime/spec9/delivery.ts]] can reuse a parked prefix with a newly validated tail and fence. The restarted pass runs without speculation. Replay divergence still requires a full load.
