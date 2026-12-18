@@ -11,12 +11,16 @@ import {
   dehydrateWorkflowReturnValue,
   getWorkflowRevivers,
 } from '../../packages/core/dist/serialization.js';
+import { lockSpecVersionMessage } from '../../packages/core/dist/workflow/lock-call.js';
+import { rateLimitSpecVersionMessage } from '../../packages/core/dist/workflow/rate-limit-call.js';
 import { replayWorkflow as reference } from '../../packages/core/dist/workflow.js';
+import { FatalError } from '../../packages/errors/dist/index.js';
 import { eventIdToSlot } from '../../packages/world/dist/index.js';
 import { nodeGuest, quickGuest } from './guest.mjs';
 import { transfer } from './handles.mjs';
 import { LivePayloads } from './live-payload.mjs';
 import { deliveryCodec } from './live-serialization.mjs';
+import { stateGuest } from './live-state.mjs';
 import {
   bundleInput,
   prepareEvents,
@@ -26,6 +30,10 @@ import {
 import { sdkValues } from './sdk-values.mjs';
 
 const values = sdkValues();
+const versionMessages = {
+  10: rateLimitSpecVersionMessage,
+  11: lockSpecVersionMessage,
+};
 
 export {
   compileDynamicWorkflowBundle,
@@ -121,7 +129,7 @@ function suspension(items, serializationGlobal) {
 
 // Only rehydrate the changed suffix. A mark can pull an event ahead of the
 // first changed slot, so expand the cut backwards before ordering either view.
-async function repairViews(run, key, known, next, rebase, codec) {
+async function repairViews(run, key, known, next, rebase, codec, state) {
   const physical = (a, b) =>
     eventIdToSlot(a.eventId) - eventIdToSlot(b.eventId);
   const before = known.toSorted(physical);
@@ -153,8 +161,8 @@ async function repairViews(run, key, known, next, rebase, codec) {
     after: cut,
     aliases,
     admitted,
-    previous: await prepareEvents(run, before.slice(cut), key, codec),
-    corrected: await prepareEvents(run, changed, key, codec),
+    previous: await prepareEvents(run, before.slice(cut), key, codec, state),
+    corrected: await prepareEvents(run, changed, key, codec, state),
   };
 }
 
@@ -196,17 +204,21 @@ export async function replayWorkflow(options) {
     codec,
     options.startHook
   );
-  const guest = await (driver.guest === 'quickjs' ? quickGuest : nodeGuest)(
-    bundleInput(history, argument, metadata),
-    driver.program ??
-      driver.programFor(
-        options.compiledWorkflowScripts.bundleScript,
-        driver.guest,
-        workflowCode,
-        workflowRun.workflowName
-      ),
-    () => driver.stats.workflowErrors++,
-    tokenGenerator(history)
+  const guest = stateGuest(
+    await (driver.guest === 'quickjs' ? quickGuest : nodeGuest)(
+      bundleInput(history, argument, metadata),
+      driver.program ??
+        driver.programFor(
+          options.compiledWorkflowScripts.bundleScript,
+          driver.guest,
+          workflowCode,
+          workflowRun.workflowName
+        ),
+      () => driver.stats.workflowErrors++,
+      tokenGenerator(history)
+    ),
+    argument,
+    options.replayPayloadCache.stateContext
   );
   guests.add(guest);
   if (driver.localWorld) {
@@ -217,8 +229,10 @@ export async function replayWorkflow(options) {
     if (codec?.payloads === payloads) codec.payloads = null;
     if (guests.delete(guest)) guest.dispose();
   }
+  guest.observe(history.events);
   payloads?.events(history.events);
   const stats = driver.stats;
+  const state = { replay: options.replayPayloadCache.stateContext };
   function cold() {
     stats.restarts++;
     release();
@@ -237,8 +251,10 @@ export async function replayWorkflow(options) {
           known,
           next,
           rebase,
-          codec
+          codec,
+          state
         );
+        guest.observe(repair.corrected);
         payloads?.events(repair.previous);
         payloads?.events(repair.corrected);
         const decision = drive(engine, guest, payloads, 'LR', [
@@ -266,7 +282,14 @@ export async function replayWorkflow(options) {
       const after = known.length;
       known = next.slice();
       tail.sort((a, b) => eventIdToSlot(a.eventId) - eventIdToSlot(b.eventId));
-      const rows = await prepareEvents(workflowRun, tail, encryptionKey, codec);
+      const rows = await prepareEvents(
+        workflowRun,
+        tail,
+        encryptionKey,
+        codec,
+        state
+      );
+      guest.observe(rows);
       payloads?.events(rows);
       stats.resumes++;
       return resolve(
@@ -280,6 +303,12 @@ export async function replayWorkflow(options) {
     },
   };
   async function resolve(decision) {
+    if ('RequiresSpec' in decision) {
+      release();
+      stats.resourceRefusals++;
+      const message = versionMessages[decision.RequiresSpec];
+      throw new FatalError(message(workflowRun.specVersion));
+    }
     if ('Complete' in decision) {
       const { output: value, drain } = decision.Complete;
       const result = value?.$workflow === 'null' ? null : value;

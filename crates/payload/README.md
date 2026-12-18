@@ -176,6 +176,12 @@ null body or a readable descriptor. A readable names a stream or carries
 an inline body, never both. Forwarded writables preserve the owner run,
 deployment and optional public key. Only the SDK host opens a stream.
 
+`StateRefV1` carries full snapshots, references, changes and source
+records. `StateSrcV1` carries a source identity and a typed field path.
+The live codec validates identifiers and operation shapes. A run-scoped
+adapter resolves versions: decoding a frame alone does not fetch a log,
+publish a version or execute a patch.
+
 The native `storage` feature can wrap portable or opaque frames in `gzip` or `zstd` and then
 in `encr` (AES-256-GCM, fresh 12-byte nonce, ciphertext and 16-byte tag).
 Compression requires at least 1,024 bytes and a saving greater than 5% after

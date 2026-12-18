@@ -1,6 +1,11 @@
 // Existing Vitest titles, not replacement fixtures. A title normally names
 // one passing test and one completed run. Declare exceptions explicitly.
-export const rateCases = [
+export const spec10Cases = [
+  {
+    title: 'experimental_lock: fails a run created below spec 11',
+    outcome: 'failed',
+    resourceRefusal: true,
+  },
   {
     title:
       'experimental_rateLimit: calls on one key in a run are spaced period / limit apart',
@@ -60,6 +65,23 @@ export const lockCases = [
 ];
 
 export const cases = [
+  {
+    title:
+      'stateRefsWorkflow - workflow/state stored by reference through a retry, a replay and a wide fan-out',
+    queued: true,
+    state: true,
+  },
+  {
+    title:
+      'WorkflowNotRegisteredError fails the run when workflow does not exist',
+    outcome: 'failed',
+    missingWorkflow: true,
+  },
+  { title: 'StepNotRegisteredError fails the step but workflow can catch it' },
+  {
+    title: 'StepNotRegisteredError fails the run when not caught in workflow',
+    outcome: 'failed',
+  },
   { title: 'start() runtime option: quickjs', guest: 'quickjs' },
   ...[
     'promiseRaceWorkflow',

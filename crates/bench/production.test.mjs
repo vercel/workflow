@@ -46,6 +46,20 @@ async function readBody() {
   };
 }
 
+async function frozenChanges(text) {
+  const append = globalThis[Symbol.for('WORKFLOW_USE_STEP')]('audit_frozen');
+  const first = await append(null, 'first');
+  const second = await append(first, text);
+  const unchanged = await append(second, null);
+  return [
+    Object.isFrozen(first.items[0]),
+    first.items[0] === second.items[0],
+    unchanged === second,
+    first.items.length,
+    second.items[1].text,
+  ];
+}
+
 async function boundCapture(offset) {
   const step = globalThis[Symbol.for('WORKFLOW_USE_STEP')];
   const add = step('audit_add', () => ({ offset })).bind({ base: 10 }, 3);
@@ -217,6 +231,12 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
         bodies++;
         return n + 1;
       });
+      registerStepFunction('audit_frozen', async (input, text) => {
+        bodies++;
+        if (text === null) return input;
+        const items = [...(input?.items ?? []), Object.freeze({ text })];
+        return Object.freeze({ items: Object.freeze(items) });
+      });
       registerStepFunction('audit_save', async (value) => {
         bodies++;
         return value;
@@ -303,6 +323,34 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
       assert.deepEqual(run(true), run(false));
     });
     for (const vm of ['node', 'quickjs']) {
+      it(`${vm}: applies committed patches without losing identity or mutating the base`, async () => {
+        const text = 'shared run input '.repeat(24);
+        const { world, runId, start } = await setupOrchestratorRun(
+          code(frozenChanges),
+          [text],
+          {},
+          vm
+        );
+        await world.deliver(start);
+        await world.runOnClock();
+        assert.deepEqual(await runResult(world), [true, true, true, 1, text]);
+        const { snapshot } = await compare(frozenChanges, world, runId);
+        const outputs = snapshot.history.events
+          .filter((e) => e.eventType === 'step_completed')
+          .map((e) => e.eventData.result.data);
+        assert.deepEqual(
+          outputs.map((record) => record.kind),
+          ['full', 'patch', 'ref']
+        );
+        assert.equal(outputs[1].base, outputs[0].version);
+        assert.equal(outputs[2].version, outputs[1].version);
+        outputs[1].base = 'missing';
+        await assert.rejects(
+          audit(snapshot, frozenChanges, bindings.wasm),
+          /Missing workflow state base/
+        );
+        assert.equal(bodies, 3);
+      });
       it(`${vm}: replays a durable body read without opening another reader`, async () => {
         const { world, runId, start } = await setupOrchestratorRun(
           code(readBody),

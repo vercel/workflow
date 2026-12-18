@@ -801,6 +801,30 @@ fn a_prestart_failure_requires_the_unavailable_input_placeholder() {
 }
 
 #[test]
+fn live_refuses_a_lock_before_dispatch_on_a_rate_only_run() {
+    let mut history = log(Clock::Delivery);
+    history.spec_version = 10;
+    history.events.truncate(2);
+    history.seq = 2;
+    let mut session = Session::new(history).unwrap();
+    session.advance(Input::Start).unwrap();
+    let reply = Reply {
+        calls: vec![Call::Resource(Resource::Lock {
+            key: "private".into(),
+            concurrency: 1,
+            lease_ttl_ms: 60_000,
+            allow_reserved_key: false,
+        })],
+        result: None,
+    };
+    assert!(matches!(
+        session.advance(Input::Reply(reply, HookInterest::default())),
+        Ok(Progress::Verified(Decision::RequiresSpec(11)))
+    ));
+    assert!(session.advance(Input::Start).is_err());
+}
+
+#[test]
 fn release_uses_the_committed_slot_and_rejects_a_different_fence() {
     let mut history = log(Clock::Delivery);
     let key = format!("lock_{}", history.first_ulid);
@@ -999,15 +1023,22 @@ fn early_start_receipts_stay_ahead_of_takeover_without_moving_the_clock_on_loss(
     let mut calls = vec![Call::Hook {
         token: "inbox".into(),
     }];
-    for expected in [Some(10), Some(20), None] {
+    for (expected, source) in [(Some(10), Some(2)), (Some(20), Some(4)), (None, None)] {
         let interest = HookInterest {
             payloads: vec![1],
             ..Default::default()
         };
         let next = Input::Reply(reply(std::mem::take(&mut calls)), interest);
-        let Progress::Activate { turn, hook_end, .. } = session.advance(next).unwrap() else {
+        let Progress::Activate {
+            turn,
+            hook_end,
+            hook_slot,
+            ..
+        } = session.advance(next).unwrap()
+        else {
             panic!("missing start receipt");
         };
+        assert_eq!(hook_slot, source);
         assert_eq!(
             turn.jobs,
             [Resolution {

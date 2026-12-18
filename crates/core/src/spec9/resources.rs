@@ -28,6 +28,15 @@ pub enum Resource {
     },
 }
 
+impl Resource {
+    pub(super) fn minimum_spec(&self) -> u32 {
+        match self {
+            Self::Rate { .. } => 10,
+            Self::Lock { .. } | Self::Release { .. } => 11,
+        }
+    }
+}
+
 #[derive(Debug)]
 #[cfg_attr(
     feature = "serde",

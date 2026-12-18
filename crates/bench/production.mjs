@@ -8,6 +8,7 @@ import { runIdCreatedAt } from '../../packages/core/dist/runtime/run-id-time.js'
 import { resolveRunStartHook } from '../../packages/core/dist/runtime/start-hook-binding.js';
 import { isUnserializableStepInputPlaceholder } from '../../packages/core/dist/runtime/unserializable-step.js';
 import { createSeededNanoid } from '../../packages/core/dist/seeded-nanoid.js';
+import { StateContext } from '../../packages/core/dist/serialization/state-refs.js';
 import {
   hydrateStepArguments,
   hydrateStepError,
@@ -21,6 +22,7 @@ import { resolveRateLimitCall } from '../../packages/core/dist/workflow/rate-lim
 import { createWorkflowBaseUrl } from '../../packages/utils/dist/index.js';
 import { compileGuest, nodeGuest, quickGuest } from './guest.mjs';
 import { portableValue, transfer } from './handles.mjs';
+import { replayInput, stateGuest } from './live-state.mjs';
 import { sdkValues } from './sdk-values.mjs';
 import { installWeb } from './web-values.mjs';
 
@@ -29,6 +31,7 @@ const require = createRequire(
 );
 const { monotonicFactory } = require('ulid');
 const seedrandom = require('seedrandom');
+const { statePatchHelpers } = require('./dist/state.js');
 // These functions are source for the VM. Load the built module directly
 // so a test runner cannot rewrite their symbol references into host imports.
 const {
@@ -59,6 +62,8 @@ const descriptors = Object.fromEntries(
     'Request',
     'Response',
     'Headers',
+    'StateRefV1',
+    'StateSrcV1',
   ].map((name) => [
     name,
     (data) => ({
@@ -163,7 +168,11 @@ async function eventData(event, run, key, codec) {
           key,
           [],
           globalThis,
-          descriptors
+          descriptors,
+          undefined,
+          undefined,
+          undefined,
+          new StateContext()
         );
         if (isUnserializableStepInputPlaceholder(input))
           return values.unavailable();
@@ -286,7 +295,7 @@ export async function prepareHistory(
     ? codec.read(input, false, key, hydrate, true)
     : hydrate());
   assert.ok(Array.isArray(args), 'expected workflow argument list');
-  const rows = await prepareEvents(run, events, key, codec);
+  const rows = await prepareEvents(run, events, key, codec, { argument: args });
   const clock =
     vm === 'quickjs' && executionContext.quickjsClock !== 'delivery'
       ? 'read'
@@ -366,7 +375,7 @@ export function bundleInput(history, argument, metadata) {
   ];
 }
 
-export async function prepareEvents(run, events, key, codec) {
+export async function prepareEvents(run, events, key, codec, state) {
   const rows = [];
   for (const event of events) {
     const {
@@ -378,6 +387,13 @@ export async function prepareEvents(run, events, key, codec) {
       consumedThrough,
     } = event;
     const data = await eventData(event, run, key, codec);
+    if (data?.input !== undefined)
+      data.input = replayInput(
+        data.input,
+        rows,
+        state?.argument,
+        state?.replay
+      );
     rows.push({
       eventId,
       eventType,
@@ -395,6 +411,7 @@ export async function prepareEvents(run, events, key, codec) {
 // Compile the SDK's listener and composite-signal semantics in the receiving
 // realm. Only the controller-to-engine binding is specific to the experiment.
 const guestBindings = `(() => {
+  ${Object.values(statePatchHelpers).join('\n')}
   // Same inert console as the SDK's QuickJS bootstrap. A cold replay
   // must not repeat the workflow's console side effects.
   globalThis.console ??= { log() {}, error() {}, warn() {}, info() {} };
@@ -406,6 +423,7 @@ const guestBindings = `(() => {
   const Signal = createWorkflowAbortSignalClass();
   globalThis.AbortSignal = createAbortSignalConstructor(TypeError, Signal);
   return {
+    applyStateOps,
     Signal,
     web: (${installWeb})(globalThis.streamId),
     stepReducer: (${getStepFunctionReducer})().StepFunction,
@@ -436,7 +454,15 @@ export function compileBundle(bundle, vm, { hostCodec = false } = {}) {
   function invoke(context, ...args) {
     context.workflowStartedAt = new Date(context.workflowStartedAt);
     globalThis[Symbol.for('WORKFLOW_CONTEXT')] = context;
-    return globalThis.__private_workflows.get(context.workflowName)(...args);
+    const workflow = globalThis.__private_workflows?.get(context.workflowName);
+    if (typeof workflow !== 'function') {
+      const error = new Error(
+        `Workflow "${context.workflowName}" is not registered in the current deployment.`
+      );
+      error.name = 'WorkflowNotRegisteredError';
+      return Promise.reject(error);
+    }
+    return workflow(...args);
   }
   return {
     ...compileGuest(invoke, undefined, {
@@ -459,19 +485,23 @@ export async function audit(
   const session = create();
   const bundled = typeof workflow !== 'function';
   if (bundled) assert.equal(workflow.vm, vm, 'wrong bundle engine');
-  const guest = await (vm === 'node' ? nodeGuest : quickGuest)(
-    bundled ? bundleInput(history, argument, metadata) : argument,
-    bundled
-      ? workflow
-      : {
-          ...compileGuest(workflow, undefined, { shadow: vm, guestBindings }),
-          resolveResource,
-          streamId: getWorkflowRunStreamId,
-        },
-    undefined,
-    tokenGenerator(history)
+  const guest = stateGuest(
+    await (vm === 'node' ? nodeGuest : quickGuest)(
+      bundled ? bundleInput(history, argument, metadata) : argument,
+      bundled
+        ? workflow
+        : {
+            ...compileGuest(workflow, undefined, { shadow: vm, guestBindings }),
+            resolveResource,
+            streamId: getWorkflowRunStreamId,
+          },
+      undefined,
+      tokenGenerator(history)
+    ),
+    argument
   );
   try {
+    guest.observe(history.events);
     let input = transfer.encode([1, history]);
     while (true) {
       const frame = session.advance(Buffer.concat([Buffer.from('S'), input]));

@@ -18,15 +18,16 @@ import { buildAddon, buildWasm } from './bridge.mjs';
 import {
   cases as baseCases,
   lockCases,
-  rateCases,
+  spec10Cases,
 } from './workbench-cases.mjs';
+import { inspectState } from './workbench-state.mjs';
 
 const name = process.env.WORKFLOW_EXPERIMENTAL_CORE;
 assert.ok(name === 'rust-wasm' || name === 'rust-native', 'select a Rust core');
 assert.ok(process.env.WORKBENCH_APP_PATH, 'stage the Next workbench first');
 const app = resolve(process.env.WORKBENCH_APP_PATH);
 const spec = Number(process.env.WORKFLOW_CORE_SPEC ?? 9);
-const cases = { 9: baseCases, 10: rateCases, 11: lockCases }[spec];
+const cases = { 9: baseCases, 10: spec10Cases, 11: lockCases }[spec];
 assert.ok(cases, 'expected WORKFLOW_CORE_SPEC=9, 10 or 11');
 const out = resolve(
   'target/workflow-ci',
@@ -72,7 +73,10 @@ function reached(run, deliveries) {
   return deliveries.some(({ runId, stats }) => {
     if (runId !== run.runId) return false;
     if (outcome === 'cancelled') return stats.suspensions && stats.writePlans;
-    if (outcome === 'failed') return stats.userFailures;
+    if (outcome === 'failed')
+      return baseline.get(run.testName)?.missingWorkflow
+        ? stats.registrationFailures
+        : stats.userFailures;
     return stats.completions;
   });
 }
@@ -145,28 +149,33 @@ async function trackedRuns(db) {
     run.outcome = outcomes.get(run.testName)?.shift();
     assert.ok(run.outcome, `unexpected run for ${run.testName}`);
     assert.equal(actual, run.outcome, run.testName);
-    const { descendants } = baseline.get(run.testName);
-    if (descendants) {
-      const spawned = children.all(run.runId);
-      assert.equal(spawned.length, descendants, run.testName);
-      for (const child of spawned) {
-        assert.equal(child.status, 'completed', child.runId);
-        runs.push({
-          runId: child.runId,
-          testName: `${run.testName} (child)`,
-          outcome: child.status,
-        });
-      }
-    }
+    const { descendants, state } = baseline.get(run.testName);
+    if (state) run.state = await inspectState(db, run.runId);
+    if (descendants) runs.push(...childRuns(children, run, descendants));
   }
   assert.equal(probes.length, spec === 9 ? 2 : 0, 'force-claim probe count');
   assert.equal(probes[0], probes[1]);
   checkTracks(byId);
   for (const [title, remaining] of outcomes)
     assert.equal(remaining.length, 0, `missing run for ${title}`);
+  if (spec === 9)
+    runs.push(JSON.parse(readFileSync(join(out, 'retention.json'), 'utf8')));
   assert.equal(new Set(runs.map((r) => r.runId)).size, runs.length);
   checkEngines(runs, status);
   return runs;
+}
+
+function childRuns(children, run, expected) {
+  const spawned = children.all(run.runId);
+  assert.equal(spawned.length, expected, run.testName);
+  return spawned.map((child) => {
+    assert.equal(child.status, 'completed', child.runId);
+    return {
+      runId: child.runId,
+      testName: `${run.testName} (child)`,
+      outcome: child.status,
+    };
+  });
 }
 
 function checkEngines(runs, status) {
@@ -241,7 +250,8 @@ async function checkRuns() {
       break;
     await delay(100);
   }
-  for (const { runId, testName, outcome, guest } of runs) {
+  for (const run of runs) {
+    const { runId, testName, outcome, guest } = run;
     const rows = deliveries.filter((d) => d.runId === runId);
     assert.ok(rows.length, `${testName}: no Rust deliveries for ${runId}`);
     for (const row of rows) checkDelivery(row, guest, runId);
@@ -250,27 +260,7 @@ async function checkRuns() {
       count('starts') && count('writePlans'),
       `${runId}: missing Rust plans`
     );
-    const queued = baseline.get(testName)?.queued;
-    assert.equal(
-      count('completions'),
-      Number(outcome === 'completed'),
-      `${runId}: completion count`
-    );
-    assert.equal(
-      count('userFailures'),
-      Number(outcome === 'failed'),
-      `${runId}: failed write count`
-    );
-    assert.equal(
-      count('workflowErrors'),
-      Number(outcome === 'failed'),
-      `${runId}: guest throw count`
-    );
-    // The CLI cancels out of band after the test sees wait_created. Rust
-    // must have suspended this run, never completed or failed it.
-    if (outcome === 'cancelled') assert.ok(count('suspensions') > 0);
-    if (queued)
-      assert.ok(count('stepDecisions') > 0, `${runId}: no queued Rust step`);
+    checkOutcome(run, count);
     console.log(
       `${name} ${testName} ${runId}: ${outcome}, ${rows.length} deliveries, ${count('writePlans')} write plans`
     );
@@ -278,8 +268,45 @@ async function checkRuns() {
   if (process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(
       process.env.GITHUB_STEP_SUMMARY,
-      `### ${name} · Next.js / Local World · spec ${spec}\n\n${passed.length} tests passed, ${runs.length} verified Rust runs; ${report.numPendingTests} tests outside this baseline.\n\n${[...new Set(passed)].map((test) => `- ${test}`).join('\n')}\n`
+      `### ${name} · Next.js / Local World · spec ${spec}\n\n${passed.length} SDK tests passed${spec === 9 ? ' plus Local World zero retention' : ''}, ${runs.length} verified Rust runs; ${report.numPendingTests} tests outside this baseline.\n\n${[...new Set(passed)].map((test) => `- ${test}`).join('\n')}\n`
     );
+}
+
+function checkOutcome({ runId, testName, outcome, state }, count) {
+  const { queued, missingWorkflow, resourceRefusal } =
+    baseline.get(testName) ?? {};
+  assert.equal(
+    count('completions'),
+    Number(outcome === 'completed'),
+    `${runId}: completion count`
+  );
+  assert.equal(
+    count('userFailures'),
+    Number(outcome === 'failed' && !missingWorkflow),
+    `${runId}: failed write count`
+  );
+  assert.equal(
+    count('registrationFailures'),
+    Number(!!missingWorkflow),
+    `${runId}: registration failure count`
+  );
+  assert.equal(
+    count('workflowErrors'),
+    Number(outcome === 'failed' && !resourceRefusal),
+    `${runId}: guest throw count`
+  );
+  assert.equal(
+    count('resourceRefusals'),
+    Number(!!resourceRefusal),
+    `${runId}: spec refusal count`
+  );
+  // The CLI cancels out of band after the test sees wait_created. Rust
+  // must have suspended this run, never completed or failed it.
+  if (outcome === 'cancelled') assert.ok(count('suspensions') > 0);
+  if (queued)
+    assert.ok(count('stepDecisions') > 0, `${runId}: no queued Rust step`);
+  if (state)
+    assert.ok(count('stateRecoveries') > 0, `${runId}: no cold state recovery`);
 }
 
 async function ready(server) {
@@ -357,6 +384,16 @@ try {
       },
     }
   );
+  if (spec === 9)
+    execFileSync(
+      process.execPath,
+      ['crates/bench/workbench-retention.mjs', join(out, 'retention.json')],
+      {
+        stdio: 'inherit',
+        env,
+        timeout: 60_000,
+      }
+    );
   await checkRuns();
 } finally {
   server.kill('SIGTERM');

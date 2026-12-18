@@ -18,6 +18,7 @@ import {
   deliveryCodec,
   hydrateStepArguments,
 } from './live-serialization.mjs';
+import { replayInput, stateGuest } from './live-state.mjs';
 import { currentDriver, simulatorHandler } from './live-workflow.mjs';
 import { sdkValues } from './sdk-values.mjs';
 
@@ -109,6 +110,73 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
             assert.equal(stats.codec.decoded, 2);
           });
         }
+      });
+
+      it(`${binding}: writes the SDK's patch and sends only changes to the guest`, async () => {
+        const text = 'text from a consumed hook '.repeat(12);
+        const base = Object.freeze({
+          items: Object.freeze([Object.freeze({ text: 'base'.repeat(512) })]),
+        });
+        const next = Object.freeze({
+          items: Object.freeze([...base.items, Object.freeze({ text })]),
+        });
+        const context = () => {
+          let id = 0;
+          const state = new StateContext(() => `version-${++id}`);
+          state.addSource('hook:evnt_00000000000000000000000003', { text });
+          state.beginWrite();
+          state.reduce(base);
+          return state;
+        };
+        const write = (fn) =>
+          fn(
+            next,
+            runId,
+            undefined,
+            [],
+            globalThis,
+            false,
+            false,
+            false,
+            undefined,
+            [],
+            false,
+            context().forStep()
+          );
+        const expected = await write(sdk.dehydrateStepReturnValue);
+        const actual = await delivery(() => write(dehydrateStepReturnValue));
+        assert.deepEqual(actual, expected);
+        assert.ok(!Buffer.from(actual).includes(text));
+        assert.ok(actual.byteLength < 512);
+        await delivery(async (codec) => {
+          const record = await codec.read(actual, false, undefined, required);
+          assert.equal(record.data.kind, 'patch');
+          const guest = stateGuest(
+            { runValue: (frame) => frame.Activate.turn.jobs[0].value.data },
+            [],
+            context()
+          );
+          const out = guest.runValue({
+            Activate: { turn: { jobs: [{ id: 0, value: record }] } },
+          });
+          assert.equal(out.kind, 'patch');
+          assert.equal(out.ops[0].items[0].text, text);
+          assert.ok(!Object.hasOwn(out, 'value'));
+          // A patch on a step input carries throwaway IDs. Replay matches
+          // the guest's frozen tree without publishing its temporary version.
+          const live = context();
+          const [input] = replayInput([record], [], [], live);
+          assert.deepEqual(input.data, next);
+          assert.throws(
+            () =>
+              live.revive({
+                kind: 'ref',
+                logId: record.data.logId,
+                version: record.data.version,
+              }),
+            /Missing workflow state version/
+          );
+        });
       });
 
       it(`${binding}: keeps undefined distinct from null and missing fields across cold reads`, async () => {

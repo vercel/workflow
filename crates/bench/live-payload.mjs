@@ -216,7 +216,8 @@ export class LivePayloads {
   }
 
   decision(value) {
-    if (!this.#roots.length || value === 'Replay') return value;
+    if (!this.#roots.length || value === 'Replay' || value.RequiresSpec)
+      return value;
     const complete = value.Complete;
     if (complete) complete.output = this.unpack(complete.output);
     for (const item of complete?.drain ?? value.Suspend) {

@@ -1,6 +1,15 @@
 // Compiled into the guest too. Only registered classes are revived, using the
 // receiving realm's registrations. A class ID never names a module to load.
-export function sdkValues({ Signal, stepReducer, stepReviver, web } = {}) {
+export function sdkValues({
+  applyStateOps,
+  Signal,
+  stepReducer,
+  stepReviver,
+  web,
+  sourceRef,
+} = {}) {
+  const versions = new Map();
+  const identities = new WeakMap();
   const stream = Symbol.for('WORKFLOW_ABORT_STREAM_NAME');
   const token = Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN');
   const webTypes = new Set([
@@ -111,6 +120,8 @@ export function sdkValues({ Signal, stepReducer, stepReviver, web } = {}) {
   }
 
   function reduceInstance(value, proto) {
+    if (sourceRef && value instanceof sourceRef)
+      return tag('StateSrcV1', [value.id, value.path]);
     const cls = Object.getOwnPropertyDescriptor(proto, 'constructor')?.value;
     const id = cls && Object.getOwnPropertyDescriptor(cls, 'classId')?.value;
     if (
@@ -212,6 +223,12 @@ export function sdkValues({ Signal, stepReducer, stepReviver, web } = {}) {
     if (webTypes.has(value.type))
       return reviveWeb(value.type.slice(3), data, revivers);
     switch (value.type) {
+      case 'js.StateValue':
+        return reviveFrozen(data);
+      case 'js.StateRefV1':
+      case 'js.StateSrcV1':
+        if (!revivers) throw Error('State record outside a run context');
+        return revivers()[value.type.slice(3)](restore(data, revivers));
       case 'js.ArrayBuffer':
         return new Uint8Array(data).buffer;
       case 'js.Undefined':
@@ -293,11 +310,72 @@ export function sdkValues({ Signal, stepReducer, stepReviver, web } = {}) {
   const restore = (value, revivers) =>
     mapTree(value, (child) => revive(child, revivers));
 
+  function freeze(value) {
+    if (
+      value &&
+      typeof value === 'object' &&
+      !Object.isFrozen(value) &&
+      !ArrayBuffer.isView(value)
+    ) {
+      Object.freeze(value);
+      for (const child of Object.values(value)) freeze(child);
+    }
+    return value;
+  }
+
+  function reviveFrozen({ kind, logId, version, value, base, ops }) {
+    const previous = versions.get(version);
+    if (previous) {
+      if (identities.get(previous).logId !== logId)
+        throw Error('Wrong state log');
+      return previous;
+    }
+    let next;
+    if (kind === 'full') {
+      next = restore(value);
+    } else {
+      const prior = versions.get(base);
+      if (kind !== 'patch' || !prior || identities.get(prior).logId !== logId)
+        throw Error('Missing workflow state base');
+      next = applyStateOps(prior, restore(ops));
+    }
+    const frozen = freeze(next);
+    identities.set(frozen, { kind: 'ref', logId, version });
+    versions.set(version, frozen);
+    return frozen;
+  }
+
+  // A newly frozen tree has no durable ID yet. Its contents, not the
+  // host's eventual random input IDs, participate in replay equality.
+  function frozenTree(value, depth = 0) {
+    if (typeof value === 'function' || typeof value === 'symbol') return false;
+    if (!value || typeof value !== 'object') return true;
+    if (depth > 64 || !Object.isFrozen(value)) return false;
+    if (
+      !Array.isArray(value) &&
+      Object.getPrototypeOf(value) !== Object.prototype
+    )
+      return false;
+    return Object.keys(value).every((key) => {
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      return desc && 'value' in desc && frozenTree(desc.value, depth + 1);
+    });
+  }
+
+  function projectArgument(value) {
+    if (value && typeof value === 'object' && Object.isFrozen(value)) {
+      const ref = identities.get(value);
+      if (ref) return tag('StateRefV1', ref);
+      if (frozenTree(value)) return tag('Frozen', project(value));
+    }
+    return project(value);
+  }
+
   function invocation(args, receiver, closureVars) {
     const hasReceiver = receiver != null && receiver !== globalThis;
     // Give registered reducers (including abort signals) first refusal.
     // An instance left after projection has no portable representation.
-    const projected = project(args);
+    const projected = args.map(projectArgument);
     if (projected.some(unregistered)) return unavailable();
     if (!hasReceiver && closureVars === undefined) return projected;
     const thisVal = hasReceiver ? project(receiver) : undefined;
@@ -318,6 +396,7 @@ export function sdkValues({ Signal, stepReducer, stepReviver, web } = {}) {
 
   return {
     tag,
+    freeze,
     reduce,
     project,
     restore,

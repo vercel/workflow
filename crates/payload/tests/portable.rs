@@ -56,6 +56,36 @@ fn live_method_receivers_participate_in_replay_equality() {
 }
 
 #[test]
+fn live_state_preserves_source_paths_and_rejects_invalid_changes() {
+    let descriptor = |name: &str, data| {
+        json!({
+            "$workflow": "extension", "type": format!("js.{name}"), "version": 1, "data": data
+        })
+    };
+    let source = descriptor("StateSrcV1", json!(["hook:evnt_1", ["text", 0]]));
+    let patch =
+        |change| {
+            Payload::new(descriptor("StateRefV1", json!({
+        "kind": "patch", "logId": "chat", "version": "two", "base": "one", "ops": [change]
+    }))).unwrap()
+        };
+    let valid = patch(json!({"op":"append","path":["items"],"items":[source]}));
+    let bytes = encode_live(&valid).unwrap();
+    assert_eq!(decode_live(&bytes, false).unwrap(), valid);
+    assert!(decode(&bytes, Shape::Value).is_err());
+    for invalid in [
+        json!({"op":"set","path":[-1],"value":1}),
+        json!({"op":"append","path":[],"items":false}),
+        json!({"op":"order","path":[],"keys":[false]}),
+        json!({"op":"del","path":[]}),
+        json!({"op":"move","path":["items"]}),
+    ] {
+        assert!(encode_live(&patch(invalid)).is_err());
+    }
+    assert!(decode_live(br#"devl[["StateSrcV1",1],[2,3],"run",[4],-1]"#, false).is_err());
+}
+
+#[test]
 fn stream_references_keep_foreign_owners_and_reject_ambiguous_framing() {
     let writable = br#"devl[["WritableStream",1],{"name":2,"runId":3,"deploymentId":4,"encryptionPublicKey":5},"strm_out","wrun_parent","dpl_parent","owner-key"]"#;
     let owner = decode_live(writable, false).unwrap();

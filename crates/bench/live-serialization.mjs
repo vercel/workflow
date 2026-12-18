@@ -5,6 +5,7 @@ import { unserializableStepInputPlaceholder } from '../../packages/core/dist/run
 import { compress } from '../../packages/core/dist/serialization/compression.js';
 import { encrypt } from '../../packages/core/dist/serialization/encryption.js';
 import { formatSerializationError } from '../../packages/core/dist/serialization/errors.js';
+import { recoverStateContext } from '../../packages/core/dist/serialization/state-recovery.js';
 import {
   bindReplayInputStateContext,
   bindStateContextData,
@@ -16,6 +17,12 @@ import {
 import * as sdk from '../../packages/core/dist/serialization.js';
 import { SerializationError } from '../../packages/errors/dist/index.js';
 import { transfer } from './handles.mjs';
+import {
+  needsState,
+  stateReaders,
+  storeInput,
+  storeOutput,
+} from './live-state.mjs';
 import { currentDriver } from './live-workflow.mjs';
 import { sdkValues } from './sdk-values.mjs';
 
@@ -221,7 +228,7 @@ export async function dehydrateStepArguments(...params) {
       : input.args;
   if (isUnavailable(args)) throw serializationFailure('step arguments');
   const result = await codec.write(
-    args,
+    storeInput(args, context),
     true,
     compression,
     key,
@@ -251,6 +258,20 @@ export async function hydrateStepArguments(...params) {
   const args = await codec.read(data, true, key, () => undefined);
   if (args === undefined) return sdk.hydrateStepArguments(...params);
   if (isUnavailable(args)) return unserializableStepInputPlaceholder();
+  let parent = context ?? stateContextForData(data);
+  if (!parent && needsState(args)) {
+    const prepared = await sdk.prepareReplayPayload(data, key);
+    if (
+      prepared.data instanceof Uint8Array &&
+      new StateContext().needsRecovery(prepared.data.subarray(4))
+    ) {
+      parent = await recoverStateContext(runId, key, prepared.data);
+      currentDriver().stats.stateRecoveries++;
+    }
+  }
+  // Keep the identities read from an input and the versions made by the
+  // step private until its output is actually consumed by replay.
+  const stepState = (parent ?? new StateContext()).forStep();
   let bindings;
   const invocation = {
     closureVars: undefined,
@@ -258,20 +279,22 @@ export async function hydrateStepArguments(...params) {
     ...values.hydrate(
       args,
       () =>
-        (bindings ??= sdk.getStepRevivers(
-          global,
-          ops,
-          runId,
-          key,
-          deploymentId,
-          streamStates,
-          runReadyBarrier
-        ))
+        (bindings ??= {
+          ...sdk.getStepRevivers(
+            global,
+            ops,
+            runId,
+            key,
+            deploymentId,
+            streamStates,
+            runReadyBarrier
+          ),
+          ...stateReaders(stepState, true),
+        })
     ),
     [STATE_REFS_FIELD]: 1,
   };
-  const parent = context ?? stateContextForData(data) ?? new StateContext();
-  bindStateContextData(invocation, parent.forStep());
+  bindStateContextData(invocation, stepState);
   return invocation;
 }
 
@@ -329,7 +352,7 @@ export function dehydrateStepReturnValue(...params) {
   const [value, , key, , global, legacy, , compression] = params;
   if (!codec || global !== globalThis || legacy)
     return sdk.dehydrateStepReturnValue(...params);
-  const reduced = reduceResult(value, params);
+  const reduced = storeOutput(value, params[11]) ?? reduceResult(value, params);
   if (value === reduced && !types.isProxy(value) && values.unregistered(value))
     throw serializationFailure('step return value');
   return codec.write(

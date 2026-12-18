@@ -218,14 +218,15 @@ The default core (`typescript` or unset) uses normal SDK routing.
 An unknown selection, missing preload, unavailable binary or mismatched
 run cannot silently switch back to TypeScript.
 
-The [baseline](workbench-cases.mjs) selects 190 tests from the unchanged
-[SDK suite](../../packages/core/e2e/e2e.test.ts) on each binding and checks
-255 distinct runs, including the force-support probe.
+The [baseline](workbench-cases.mjs) selects 195 tests from the unchanged
+[SDK suite](../../packages/core/e2e/e2e.test.ts) on each binding. It checks
+261 distinct runs, including the force-support probe and a supplemental
+Local World retention check.
 
 | Run spec | Existing tests | Verified runs | Coverage |
 | --- | ---: | ---: | --- |
-| 9 | 176 | 232 | Base execution, signals, references, classes, streams and HTTP, including nine QuickJS cases |
-| 10 | 6 | 9 | Rate reservations, burst, sharing and max-wait refusals |
+| 9 | 180 | 237 | Base execution, signals, references, classes, streams, HTTP and frozen state, including nine QuickJS cases |
+| 10 | 7 | 10 | Rate reservations, burst, sharing, max-wait refusals and the below-spec lock refusal |
 | 11 | 8 | 14 | Lock concurrency, handoff, disposal, reclamation and lease loss |
 
 These tests cover step retries and catchability, uncaught failures, cancellation,
@@ -259,8 +260,21 @@ plans without codec fallback:
 - Successful runs require exactly one completion. The selected fan-out
   and retry cases must also exercise a queued step.
 - Expected failures require a guest rejection and an acknowledged
-  `run_failed` write with `USER_ERROR`. A bridge error cannot satisfy this.
+  `run_failed` with the expected code. Missing workflows require
+  `WORKFLOW_NOT_REGISTERED`. A below-spec lock call requires a Rust
+  capability refusal instead of a guest throw. Other failures require
+  `USER_ERROR`. A bridge error cannot satisfy these checks.
 - Cancellations require a Rust suspension without a completion or failure.
+
+The [state check](workbench-state.mjs) reads actual SQLite frames using
+the SDK reader. The eight-turn chat must retain one snapshot, seven patches,
+15 step-input references and a reference to the hook text. It checks a
+retry, eight fan-out readers and evidence of cold state recovery.
+
+The SDK's zero-retention case requires a deployed World. The separate
+[local check](workbench-retention.mjs) starts a padded run through the
+same Next.js server. It checks the expired-result error and the absence of
+run, step and event payloads. It does not count as a passing SDK test.
 
 A warm-up run cannot satisfy a missing case. The runner waits for the
 delivery of a race winner to finish draining its losing step. Server logs,
@@ -337,9 +351,16 @@ external hook payloads and read final results. Shadow replay uses the SDK.
 keeps the last encoding pair up to 1 MiB per shape in each delivery.
 It checks exact bytes and returns independent mutable copies. The SDK
 compresses before encryption and authenticates before decompression and
-cache lookup. Keys remain on the host. Frozen state, shared objects,
-getters and thrown step errors use their
-existing SDK handlers. A marked step gets its own child state context.
+cache lookup. Keys remain on the host. Shared graphs, getters and thrown
+step errors use the SDK handlers.
+
+The [state adapter](live-state.mjs) preserves deeply frozen plain step
+arguments and results. The Rust codec reads and writes `StateRefV1` and
+`StateSrcV1`. The SDK chooses snapshots and patches by JS object identity
+and rebuilds missing bases for cold queued steps. Step outputs become
+available to the replay only at their Rust activation. The guest applies
+changes to its own frozen versions and sends known values back by reference.
+Random IDs from fresh step inputs do not enter replay comparisons.
 
 The [web bindings](web-values.mjs) expose inert references in the guest.
 Body reads schedule the SDK's built-in steps. A step returning a stream

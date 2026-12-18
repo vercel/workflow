@@ -10,6 +10,9 @@ use super::{
 pub enum Decision<P> {
     /// A replacement log cannot extend this guest's observed decisions.
     Replay,
+    /// A capability refusal, not replay divergence. The delivery host
+    /// reports the SDK's user-facing error before any reservation write.
+    RequiresSpec(u32),
     Suspend(Vec<Invocation<P>>),
     /// The host records fire-and-forget calls through its terminal drain.
     /// These are never dispatched as live steps.
@@ -192,11 +195,19 @@ impl<P: Clone + Default + Eq> Session<P> {
                     self.replay.report.status = Status::Running;
                     self.awaiting_start = true;
                     self.phase = Phase::Guest;
-                    return Ok(self.replay.activate(1, vec![], false, None, None));
+                    return Ok(self.replay.activate(1, vec![], false, None, None, None));
                 }
                 None
             }
             (Phase::Guest, Input::Reply(reply, interest)) => {
+                for call in &reply.calls {
+                    if let crate::Call::Resource(resource) = call {
+                        let required = resource.minimum_spec();
+                        if self.version < required {
+                            return Ok(Progress::Verified(Decision::RequiresSpec(required)));
+                        }
+                    }
+                }
                 self.interest = interest;
                 Some(reply)
             }
@@ -228,7 +239,9 @@ impl<P: Clone + Default + Eq> Session<P> {
         self.phase = match &progress {
             Progress::Activate { .. } => Phase::Guest,
             Progress::Verified(Decision::Suspend(_)) => Phase::Suspended,
-            Progress::Verified(Decision::Complete { .. } | Decision::Replay) => Phase::Closed,
+            Progress::Verified(
+                Decision::Complete { .. } | Decision::Replay | Decision::RequiresSpec(_),
+            ) => Phase::Closed,
         };
         Ok(progress)
     }

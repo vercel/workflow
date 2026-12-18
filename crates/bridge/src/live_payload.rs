@@ -299,7 +299,11 @@ impl Session {
         };
         self.closed = matches!(
             step,
-            Progress::Verified(live::Decision::Complete { .. } | live::Decision::Replay)
+            Progress::Verified(
+                live::Decision::Complete { .. }
+                    | live::Decision::Replay
+                    | live::Decision::RequiresSpec(_)
+            )
         );
         progress(step, b'D')
     }

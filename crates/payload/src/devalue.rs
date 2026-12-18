@@ -98,7 +98,73 @@ fn live_reducer(ty: &str) -> bool {
                 | "Request"
                 | "Response"
                 | "ArrayBuffer"
+                | "StateRefV1"
+                | "StateSrcV1"
         )
+}
+
+fn valid_id(node: Option<&Node>) -> bool {
+    node.and_then(Node::text)
+        .is_some_and(|id| !id.is_empty() && id.encode_utf16().count() <= 256)
+}
+
+fn valid_path(node: &Node) -> bool {
+    matches!(node, Node::Array(parts) if parts.len() <= 64 && parts.iter().all(|part|
+        matches!(part, Node::Text(_) | Node::Int(0..))))
+}
+
+// References are scoped to a run by the delivery adapter. Validate their
+// durable shape without executing the patch or resolving an external ID.
+fn validate_state(fields: &Object) -> Result<()> {
+    let kind = fields.get("kind").and_then(Node::text);
+    if kind == Some("source") {
+        ensure!(
+            valid_id(fields.get("id")) && fields.contains_key("value"),
+            "invalid state source"
+        );
+        return Ok(());
+    }
+    ensure!(
+        valid_id(fields.get("logId")) && valid_id(fields.get("version")),
+        "invalid state version"
+    );
+    match kind {
+        Some("ref") => ensure!(fields.len() == 3, "invalid state reference"),
+        Some("full") => ensure!(fields.contains_key("value"), "missing state snapshot"),
+        Some("patch") => {
+            ensure!(valid_id(fields.get("base")), "invalid state base");
+            let Some(Node::Array(ops)) = fields.get("ops") else {
+                bail!("missing state changes")
+            };
+            for op in ops {
+                let Node::Object(change) = op else {
+                    bail!("invalid state change")
+                };
+                ensure!(
+                    change.get("path").is_some_and(valid_path),
+                    "invalid state path"
+                );
+                match change.get("op").and_then(Node::text) {
+                    Some("set") => ensure!(change.contains_key("value"), "missing state value"),
+                    Some("del") => ensure!(
+                        matches!(change.get("path"), Some(Node::Array(path)) if !path.is_empty()),
+                        "cannot delete state root"
+                    ),
+                    Some("append") => ensure!(
+                        matches!(change.get("items"), Some(Node::Array(_))),
+                        "invalid append"
+                    ),
+                    Some("order") => ensure!(
+                        matches!(change.get("keys"), Some(Node::Array(keys)) if keys.iter().all(|k| k.text().is_some())),
+                        "invalid state order"
+                    ),
+                    _ => bail!("unknown state change"),
+                }
+            }
+        }
+        _ => bail!("unknown state record"),
+    }
+    Ok(())
 }
 
 // Only the SDK's references cross replay. In particular, do not open the
@@ -164,6 +230,14 @@ fn validate_web(ty: &str, fields: &Object) -> Result<()> {
 }
 
 fn validate_reducer(ty: &str, data: &Node) -> Result<()> {
+    if ty == "StateSrcV1" {
+        ensure!(
+            matches!(data, Node::Array(items) if matches!(items.as_slice(),
+            [id, path] if valid_id(Some(id)) && valid_path(path))),
+            "invalid state source reference"
+        );
+        return Ok(());
+    }
     if ty == "Headers" {
         ensure!(
             matches!(data, Node::Array(entries) if entries.iter().all(|pair|
@@ -181,6 +255,7 @@ fn validate_reducer(ty: &str, data: &Node) -> Result<()> {
     };
     let text = |key: &str| fields.get(key).and_then(Node::text);
     match ty {
+        "StateRefV1" => validate_state(fields)?,
         "ReadableStream" | "WritableStream" | "Request" | "Response" => validate_web(ty, fields)?,
         name if live_error(name) => ensure!(
             text("message").is_some()

@@ -364,3 +364,13 @@ export function applyStateOps(base: unknown, ops: readonly StateOp[]): unknown {
   }
   return value;
 }
+
+/** @internal Pure dependencies of applyStateOps for the isolated replay guests. */
+export const statePatchHelpers = {
+  isPlainObject,
+  ownValue,
+  setOwn,
+  copyObject,
+  updateIn,
+  applyStateOps,
+};

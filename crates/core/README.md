@@ -102,6 +102,10 @@ null is a real payload. Rust buffers receipts until claimed and chooses
 among ready subscriptions by consumption order. An unclaimed payload does
 not advance the delivery clock. `advance` retains one-shot behavior.
 
+For a receipt, `Progress::Activate::hook_slot` names the original physical
+slot. A runtime can register source strings when it delivers the payload,
+even if an earlier pass parked it. State records remain opaque to replay.
+
 A public webhook and a private hook are different registrations even if
 their tokens match. Replay checks the persisted webhook flag, and live
 decisions carry it with the creation metadata. The host handles HTTP I/O.
@@ -134,6 +138,10 @@ key, fencing token and physical acquisition slot, and rejects a different
 token in the receipt. A terminal drain never submits a reservation or
 release: the World reclaims the run's slots. The turn-based Local World
 does not implement these production operations.
+
+A live request below the resource's minimum spec returns
+`Decision::RequiresSpec` and closes the session. The host reports the
+version requirement without submitting an unsupported write.
 
 Workflow attribute writes consume an operation ID. Replay compares the
 ordered changes and reserved-key flag, then acknowledges the write without

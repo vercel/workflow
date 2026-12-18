@@ -251,6 +251,10 @@ pub enum Progress<P, R = Report<P>> {
     /// step failure rejects that promise; the workflow can still recover.
     Activate {
         first_id: u32,
+        /// A hook's original receipt, even if its payload was claimed
+        /// later. Only delivered sources can back subsequent state changes.
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        hook_slot: Option<u64>,
         turn: Activation<P>,
         rejected: bool,
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
@@ -417,13 +421,15 @@ impl<P: Clone + Default + Eq> Replay<P> {
             Effect::Arm { id, .. } => (*id, "wait"),
             Effect::Listen { id, .. } => (*id, "hook"),
             Effect::SetAttributes { id, .. } => (*id, "attr"),
+            Effect::Resource { call, .. } if self.version < call.minimum_spec() => {
+                return Err("resource not supported by run spec");
+            }
             Effect::Resource { id, call } => (
                 *id,
                 match call {
-                    Resource::Rate { .. } if self.version >= 10 => "rate",
-                    Resource::Lock { .. } if self.version >= 11 => "lock",
-                    Resource::Release { .. } if self.version >= 11 => "lock_release",
-                    _ => return Err("resource not supported by run spec"),
+                    Resource::Rate { .. } => "rate",
+                    Resource::Lock { .. } => "lock",
+                    Resource::Release { .. } => "lock_release",
                 },
             ),
             _ => return Err("retry policy belongs to the production step owner"),
@@ -622,12 +628,14 @@ impl<P: Clone + Default + Eq> Replay<P> {
                         self.claims.remove(&delivery.resolution.id);
                         self.buffered.remove(delivery.resolution.id);
                     }
+                    let hook_slot = delivery.resolution.value.is_some().then_some(delivery.slot);
                     return Ok(self.activate(
                         delivery.slot,
                         vec![delivery.resolution],
                         false,
                         delivery.end,
                         None,
+                        hook_slot,
                     ));
                 }
             }
@@ -702,7 +710,14 @@ impl<P: Clone + Default + Eq> Replay<P> {
                     if let Some((job, outcome)) = self.resource(kind, event.correlation_id)? {
                         self.now = self.now.max(at);
                         if self.report.result.is_none() {
-                            return Ok(self.activate(slot, vec![job], false, None, Some(outcome)));
+                            return Ok(self.activate(
+                                slot,
+                                vec![job],
+                                false,
+                                None,
+                                Some(outcome),
+                                None,
+                            ));
                         }
                         self.report.inert += 1;
                     }
@@ -751,7 +766,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
             self.engine.now_ms = self.now;
             let activation = self.engine.resolve(&turn)?;
             if self.report.result.is_none() {
-                return Ok(self.activate(slot, activation.jobs, rejected, None, None));
+                return Ok(self.activate(slot, activation.jobs, rejected, None, None, None));
             }
             self.report.inert += 1;
         }
@@ -925,12 +940,14 @@ impl<P: Clone + Default + Eq> Replay<P> {
         rejected: bool,
         hook_end: Option<HookEnd>,
         resource: Option<ResourceResult>,
+        hook_slot: Option<u64>,
     ) -> Progress<P, R> {
         self.slot = slot;
         self.engine.now_ms = self.now;
         self.report.activations.push(slot);
         Progress::Activate {
             first_id: self.engine.next_id,
+            hook_slot,
             turn: Activation {
                 now_ms: self.now,
                 jobs,

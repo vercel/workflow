@@ -988,7 +988,8 @@ export class StateContext {
     return ops.map(replace);
   }
 
-  private resolveSourceRefs(v: unknown): unknown {
+  /** @internal Resolve a patch for a guest that has no access to the source index. */
+  resolveSourceRefs(v: unknown): unknown {
     if (v instanceof StateSourceRef) {
       const captured = this.sources.get(v.id);
       if (captured === undefined)

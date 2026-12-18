@@ -494,11 +494,8 @@ class SimulatorWriter {
           ...result,
           event: withWrittenEventData(event, data, accepted.fresh),
         };
-        if (
-          event.eventType === 'run_failed' &&
-          data.eventData.errorCode === 'USER_ERROR'
-        )
-          this.stats.userFailures++;
+        if (event.eventType === 'run_failed')
+          this.recordFailure(data.eventData.errorCode);
         this.onAccepted?.(result.event);
         for (const listener of this.listeners) listener();
       }
@@ -508,6 +505,11 @@ class SimulatorWriter {
       this.halt(error);
       throw error;
     }
+  }
+
+  recordFailure(code) {
+    if (code === 'USER_ERROR') this.stats.userFailures++;
+    if (code === 'WORKFLOW_NOT_REGISTERED') this.stats.registrationFailures++;
   }
 
   commitAhead({ ticket, batch, members }, answer) {
