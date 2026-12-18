@@ -144,16 +144,35 @@ function install(
   const subscriptions = shadow?.({ step, sleep, issue, request, snapshot });
   if (shadow) Date.now = () => now;
 
+  // Rebuild exceptions using the consuming realm's constructors. Only
+  // tagged causes are exceptions: a thrown object can have any field names.
+  function reviveFailure({ exception, thrown }) {
+    if (!exception) return thrown;
+    const { name, message, stack, cause, fatal } = exception;
+    const ctor =
+      name === 'FatalError'
+        ? (globalThis[Symbol.for('@workflow/errors//FatalError')] ?? Error)
+        : ({
+            TypeError,
+            RangeError,
+            SyntaxError,
+            ReferenceError,
+            EvalError,
+            URIError,
+          }[name] ?? Error);
+    const error = new ctor(message);
+    error.name = name;
+    if (stack !== undefined) error.stack = stack;
+    if (fatal !== undefined) error.fatal = fatal;
+    if (cause !== undefined) error.cause = reviveFailure(cause);
+    return error;
+  }
+
   function settlement(id, rejected) {
     const target = waiting.get(id);
     if (!shadow) return target;
     if (!rejected) return target.resolve;
-    return ({ exception, thrown }) => {
-      if (!exception) return target.reject(thrown);
-      const error = new Error(exception.message);
-      Object.assign(error, exception);
-      target.reject(error);
-    };
+    return (reason) => target.reject(reviveFailure(reason));
   }
 
   function start() {
@@ -190,6 +209,9 @@ function install(
   };
 
   globalThis.reply = () => {
+    // Distinguish a rejected workflow from a failure in the host adapter
+    // before forwarding the original thrown value to SDK error handling.
+    if (failed && importWire) return { failure };
     if (failed) throw failure;
     const reply = {
       Reply: { calls: calls.splice(0), result: snapshot(result) },
@@ -232,11 +254,15 @@ export function compileGuest(
   const codec = hostCodec ? copyWire.toString() : 'null';
   // Keep hoisted bundle declarations out of the bridge's global slots.
   // For example, the Next workbench includes a function named `input`.
-  const body = bundle ? `;(() => {\n${bundle}\n})();` : '';
+  // The Node workbench already has the SDK-compiled script. Evaluate it
+  // separately so its filename and source-map offsets stay intact.
+  const bundleScript = bundle instanceof Script ? bundle : undefined;
+  const body = typeof bundle === 'string' ? `;(() => {\n${bundle}\n})();` : '';
   const source = `${prelude}\n;(${install.toString()})(${program?.toString() ?? 'null'}, ${portableValue.toString()}, ${registration}, ${binary}, ${direct}, ${runtime}, ${codec});\n${body}`;
   return {
     source,
-    init: new Script(source),
+    init: new Script(source, { filename: 'workflow-guest.js' }),
+    bundleScript,
     binary,
     direct,
     hostCodec,
@@ -250,7 +276,8 @@ const reverseJoin = compileGuest(undefined, undefined, { binary: false });
 const sequential = compileGuest(workflow, undefined, { binary: false });
 const activate = new Script('activate(message)');
 const importActivation = new Script(
-  '{ const frame = message; delete globalThis.message; activate(frame); }'
+  '{ const frame = message; delete globalThis.message; activate(frame); }',
+  { filename: 'workflow-activation.js' }
 );
 const reply = new Script('reply()');
 const bytecode = new WeakMap();
@@ -258,7 +285,8 @@ let encoding;
 
 export function nodeGuest(
   prefix,
-  program = prefix === undefined ? reverseJoin : sequential
+  program = prefix === undefined ? reverseJoin : sequential,
+  onWorkflowError
 ) {
   const context = createContext(
     {
@@ -275,11 +303,17 @@ export function nodeGuest(
     { microtaskMode: 'afterEvaluate' }
   );
   program.init.runInContext(context);
+  program.bundleScript?.runInContext(context);
   if (program.hostCodec) {
     function runValue(message) {
       context.message = message;
       importActivation.runInContext(context);
-      return copyWire(reply.runInContext(context));
+      const response = reply.runInContext(context);
+      if (!Array.isArray(response)) {
+        onWorkflowError?.();
+        throw response.failure;
+      }
+      return copyWire(response);
     }
     return {
       runValue,

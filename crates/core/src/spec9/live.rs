@@ -46,6 +46,8 @@ pub enum Invocation<P> {
     Hook {
         correlation_id: String,
         token: String,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        metadata: Option<P>,
         has_created_event: bool,
         has_conflict_awaiter: bool,
         observed: bool,
@@ -61,7 +63,7 @@ pub enum Invocation<P> {
 #[derive(Debug)]
 pub enum Input<P> {
     Start,
-    Reply(Reply<P>, HookInterest),
+    Reply(Reply<P>, HookInterest<P>),
     Append { after: u64, events: Vec<Event<P>> },
     Repair(Repair<P>),
 }
@@ -94,7 +96,7 @@ pub struct Session<P> {
     run_id: String,
     version: u32,
     awaiting_start: bool,
-    interest: HookInterest,
+    interest: HookInterest<P>,
     phase: Phase,
 }
 
@@ -351,10 +353,18 @@ impl<P: Eq> Repair<P> {
 
 fn decide<P: Clone>(
     state: &mut Replay<P>,
-    hooks: &HookInterest,
+    hooks: &HookInterest<P>,
 ) -> Result<Decision<P>, &'static str> {
     if state.report.status != Status::Running {
         return Err("simulator run not running");
+    }
+    // A guest may report many pending hooks. Index by operation ID once,
+    // since a token can be reused after disposal and wire order can vary.
+    let mut metadata = std::collections::HashMap::with_capacity(hooks.metadata.len());
+    for (id, value) in &hooks.metadata {
+        if metadata.insert(*id, value).is_some() {
+            return Err("duplicate hook metadata");
+        }
     }
     let mut items = Vec::with_capacity(state.claims.len());
     for claim in state.claims.values() {
@@ -380,6 +390,11 @@ fn decide<P: Clone>(
                 correlation_id,
                 has_created_event,
                 token: token.clone(),
+                metadata: if has_created_event {
+                    None
+                } else {
+                    metadata.remove(id).cloned()
+                },
                 has_conflict_awaiter: hooks.registrations.contains(id),
                 observed: hooks.payloads.contains(id),
                 disposed: hooks.disposed.contains(id),

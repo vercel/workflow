@@ -22,8 +22,16 @@ function binding(name, path) {
 export function createHost(name) {
   const create = binding(name, process.env.WORKFLOW_CORE_BINARY);
   const evidence = process.env.WORKFLOW_CORE_EVIDENCE;
-  let code, program;
-  const driver = { create, guest: 'node', localWorld: true };
+  const programs = new WeakMap();
+  function programFor(script) {
+    let program = programs.get(script);
+    if (!program) {
+      program = compileBundle(script, 'node', { hostCodec: true });
+      programs.set(script, program);
+    }
+    return program;
+  }
+  const driver = { create, programFor, guest: 'node', localWorld: true };
   return {
     ...spec9Orchestrator,
     writeMaxDeliveriesFailure(...args) {
@@ -46,15 +54,10 @@ export function createHost(name) {
         'node',
         'expected a Node run'
       );
-      if (code !== workflowCode) {
-        program = compileBundle(workflowCode, 'node', { hostCodec: true });
-        code = workflowCode;
-      }
       const stats = liveStats();
       const execute = simulatorHandler(spec9Orchestrator.runDelivery, {
         ...driver,
-        code,
-        program,
+        code: workflowCode,
         stats,
       });
       const result = await execute(delivery);

@@ -639,6 +639,68 @@ fn attribute_ack_matches_changes_and_flags_without_advancing_delivery_time() {
 }
 
 #[test]
+fn live_hook_metadata_belongs_to_the_issued_operation_until_creation() {
+    let mut history = log(Clock::Delivery);
+    let first = format!("hook_{}", history.first_ulid);
+    history.events.truncate(2);
+    history.seq = 2;
+    let mut session = Session::new(history).unwrap();
+    session.advance(Input::Start).unwrap();
+    let reply = Reply {
+        calls: ["alpha", "beta"]
+            .map(|token| Call::Hook {
+                token: token.into(),
+            })
+            .into(),
+        result: None,
+    };
+    let interest = HookInterest {
+        payloads: vec![0, 1],
+        metadata: vec![(1, 42), (0, 17)],
+        ..Default::default()
+    };
+    let pending = |progress| {
+        let Progress::Verified(Decision::Suspend(items)) = progress else {
+            panic!("expected pending hooks")
+        };
+        items
+            .into_iter()
+            .map(|item| {
+                let Invocation::Hook {
+                    token, metadata, ..
+                } = item
+                else {
+                    panic!("expected a hook")
+                };
+                (token, metadata)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        pending(session.advance(Input::Reply(reply, interest)).unwrap()),
+        [("alpha".into(), Some(17)), ("beta".into(), Some(42))]
+    );
+    let created = event(
+        3,
+        Kind::HookCreated {
+            token: "alpha".into(),
+        },
+        Some(&first),
+    );
+    assert_eq!(
+        pending(
+            session
+                .advance(Input::Append {
+                    after: 2,
+                    events: vec![created]
+                })
+                .unwrap()
+        ),
+        [("alpha".into(), None), ("beta".into(), Some(42))]
+    );
+}
+
+#[test]
 fn registration_and_buffered_payloads_are_distinct_and_claimed_in_order() {
     let mut history = log(Clock::Delivery);
     let hook = format!("hook_{}", history.first_ulid);

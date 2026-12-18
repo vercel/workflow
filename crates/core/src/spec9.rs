@@ -376,7 +376,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
     pub fn advance_with_hooks(
         &mut self,
         reply: Option<Reply<P>>,
-        hooks: Option<HookInterest>,
+        hooks: Option<HookInterest<P>>,
     ) -> Result<Progress<P>, Error> {
         if self.closed {
             return Err(Error {
@@ -395,7 +395,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
     fn drive<R>(
         &mut self,
         reply: Option<Reply<P>>,
-        hooks: Option<&HookInterest>,
+        hooks: Option<&HookInterest<P>>,
         finish: impl FnOnce(&mut Self) -> Result<R, &'static str>,
     ) -> Result<Progress<P, R>, &'static str> {
         if let Some(reply) = reply {

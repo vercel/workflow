@@ -195,7 +195,8 @@ export class LivePayloads {
       if (bytes.length < threshold) return bytes;
       message = transfer.decode(bytes);
     }
-    const { Reply: reply } = message[1];
+    const { Reply: reply, Hooks: hooks } = message[1];
+    for (const entry of hooks?.metadata ?? []) entry[1] = this.pack(entry[1]);
     for (const call of reply.calls) {
       const step = call.Step ?? call.RetryingStep;
       if (step) step.input = this.pack(step.input);
@@ -216,6 +217,8 @@ export class LivePayloads {
     for (const item of complete?.drain ?? value.Suspend) {
       if (item.type === 'step') item.args = this.unpack(item.args);
       if (item.type === 'attribute') item.changes = this.unpack(item.changes);
+      if (item.type === 'hook' && item.metadata !== undefined)
+        item.metadata = this.unpack(item.metadata);
     }
     return value;
   }

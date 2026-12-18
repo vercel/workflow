@@ -24,11 +24,21 @@ const portable = (v) => (v === null ? { $workflow: 'null' } : portableValue(v));
 
 // A production step can reject with any value. Keep the JS exception
 // projection outside Rust, separate from a successful object of this shape.
-function rejection(value) {
+function rejection(value, depth = 0) {
   if (!(value instanceof Error)) return { thrown: portableValue(value) };
+  assert.ok(depth < 16, 'step error cause chain too deep');
   const { name, message, stack, cause } = value;
   assert.ok(
-    name === 'Error' || name === 'FatalError',
+    [
+      'Error',
+      'FatalError',
+      'TypeError',
+      'RangeError',
+      'SyntaxError',
+      'ReferenceError',
+      'EvalError',
+      'URIError',
+    ].includes(name),
     'unsupported error class'
   );
   return {
@@ -36,7 +46,7 @@ function rejection(value) {
       name,
       message,
       ...(stack !== undefined && { stack }),
-      ...(cause !== undefined && { cause: portableValue(cause) }),
+      ...(cause !== undefined && { cause: rejection(cause, depth + 1) }),
       ...(value.fatal !== undefined && { fatal: value.fatal }),
     },
   };

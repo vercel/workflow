@@ -1,0 +1,155 @@
+// Existing Vitest titles, not replacement fixtures. A title normally names
+// one passing test and one completed run. Declare exceptions explicitly.
+export const cases = [
+  { title: 'addTenWorkflow', copies: 2 },
+  { title: "deploymentId: 'latest' is a no-op in non-Vercel worlds" },
+  { title: 'stamps the spec version the lane runs at' },
+  { title: 'start() runtime option: node' },
+  { title: 'wellKnownAgentWorkflow (.well-known/agent)' },
+  { title: 'should work with react rendering in step' },
+  { title: 'importedStepOnlyWorkflow' },
+  { title: 'pathsAliasWorkflow - TypeScript path aliases resolve correctly' },
+  {
+    title:
+      'importMetaUrlWorkflow - import.meta.url is available in step bundles',
+  },
+  { title: 'nullByteWorkflow' },
+  { title: 'promiseAllWorkflow', queued: true },
+  { title: 'promiseAnyWorkflow' },
+  { title: 'promiseRaceWorkflow' },
+  { title: 'promiseRaceStressTestWorkflow', queued: true },
+  { title: 'parallelBranchesAdvanceIndependentlyWorkflow' },
+  { title: 'retainedInterleavingWorkflow' },
+  { title: 'sleepingWorkflow' },
+  { title: 'parallelSleepWorkflow' },
+  { title: 'sleepWinsRaceWorkflow' },
+  { title: 'stepWinsRaceWorkflow' },
+  {
+    title:
+      'sleepInLoopWorkflow - sleep inside loop with steps actually delays each iteration',
+  },
+  {
+    title:
+      'sleepWithSequentialStepsWorkflow - sequential steps work with concurrent sleep (control)',
+  },
+  {
+    title: 'cancelRun via CLI - cancelling a running workflow',
+    outcome: 'cancelled',
+  },
+
+  // Step retry policies, caught failures and uncaught throws.
+  { title: 'usingDisposalErrorWorkflow' },
+  {
+    title: 'nested function calls preserve message and stack trace',
+    outcome: 'failed',
+  },
+  {
+    title: 'cross-file imports preserve message and stack trace',
+    outcome: 'failed',
+  },
+  { title: 'regular Error retries until success', queued: true },
+  { title: 'FatalError fails immediately without retries', outcome: 'failed' },
+  { title: 'RetryableError respects custom retryAfter delay', queued: true },
+  { title: 'maxRetries=0 disables retries' },
+  { title: 'FatalError can be caught and detected with FatalError.is()' },
+  {
+    title:
+      'step throw round-trips FatalError with cause chain to workflow catch',
+  },
+  {
+    title:
+      'workflow throw round-trips FatalError + cause through run_failed event',
+    outcome: 'failed',
+  },
+  {
+    title: 'workflow throw of a non-Error value round-trips verbatim as cause',
+    outcome: 'failed',
+  },
+  {
+    title:
+      'step throw of a non-Error value preserves it as cause on the wrapping FatalError',
+  },
+  { title: 'basic step error preserves message and stack trace' },
+  {
+    title:
+      'cross-file step error preserves message and function names in stack',
+  },
+
+  // Registration, payload delivery, abandoned waiters and token reuse.
+  { title: 'hookWorkflow' },
+  { title: 'hookWorkflow is not resumable via public webhook endpoint' },
+  {
+    title:
+      'hookDisposeTestWorkflow - hook token reuse after explicit disposal while workflow still running',
+    runs: 2,
+  },
+  {
+    title:
+      'hookTokenReuseLoopWorkflow - same run recreates a hook with the same token after dispose()',
+  },
+  {
+    title:
+      'hookCleanupTestWorkflow - hook token reuse after workflow completion',
+    runs: 2,
+  },
+  {
+    title:
+      'hookGetConflictWorkflow - awaiting hook.getConflict() registers hook without payload',
+  },
+  {
+    title:
+      'hookGetConflictWithPriorStepWorkflow - hook.getConflict() does not block step execution',
+  },
+  {
+    title:
+      'hookGetConflictWithParallelStepWorkflow - hook.getConflict() does not block step execution',
+  },
+  {
+    title:
+      'hookGetConflictThenStepParallelWorkflow - hook.getConflict() continuation step runs alongside other steps',
+  },
+  {
+    title:
+      'hookRaceAfterLostRaceWorkflow - payload reaches the pending await after a hook lost a race to sleep',
+  },
+  {
+    title:
+      'hookRaceLoopAfterLostRacesWorkflow - payload reaches the pending await after several lost races, and the next await gets the next payload',
+  },
+  { title: 'hookWithSleepFinalStepWorkflow - step only on final payload' },
+  {
+    title: 'onRunCompleted receives the Run and can read its return value',
+    runs: 2,
+  },
+  {
+    title: 'onRunFailed receives the hydrated error with errorCode and cause',
+    // The observer completes; the target started afterwards fails.
+    outcomes: ['completed', 'failed'],
+  },
+
+  // Attribute writes, including the terminal drain and failed workflows.
+  { title: 'start: initial attributes are seeded on run creation' },
+  {
+    title:
+      'start: reserved-prefix initial attributes are seeded with allowReservedAttributes',
+  },
+  {
+    title:
+      'setAttributesWorkflow: workflow-body calls append native attr_set events and merge correctly',
+  },
+  {
+    title:
+      'setAttributesInsideStepWorkflow: step-body calls append attributed native events',
+  },
+  { title: 'fire-and-forget: void setAttributes lands without awaiting' },
+  { title: 'Promise.all of disjoint-key writes: every key lands' },
+  {
+    title:
+      'workflow throws after awaited setAttributes: attribute still persists on the failed run',
+    outcome: 'failed',
+  },
+  {
+    title:
+      'validation DX: invalid writes throw catchable FatalErrors naming rule and limit',
+  },
+];

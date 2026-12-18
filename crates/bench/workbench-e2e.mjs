@@ -14,6 +14,7 @@ import {
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildAddon, buildWasm } from './bridge.mjs';
+import { cases } from './workbench-cases.mjs';
 
 const name = process.env.WORKFLOW_EXPERIMENTAL_CORE;
 assert.ok(name === 'rust-wasm' || name === 'rust-native', 'select a Rust core');
@@ -31,6 +32,7 @@ const port = process.env.PORT || '3109';
 const origin = `http://localhost:${port}`;
 const env = {
   ...process.env,
+  NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --enable-source-maps`,
   WORKFLOW_TARGET_WORLD: 'local',
   WORKFLOW_LOCAL_DATA_DIR: join(app, '.next/workflow-data'),
   WORKFLOW_LOCAL_BASE_URL: origin,
@@ -48,16 +50,45 @@ delete env.WORKFLOW_EXPERIMENTAL_CORE;
 
 // Exact names, including both addTenWorkflow fixtures. Growing the
 // baseline requires a real run with Rust evidence for every added case.
-const expected = [
-  'addTenWorkflow',
-  'addTenWorkflow',
-  'promiseAllWorkflow',
-  'sleepingWorkflow',
-  'parallelSleepWorkflow',
-  'sleepWinsRaceWorkflow',
-  'stepWinsRaceWorkflow',
-];
-const pattern = `(?:^| )(?:${[...new Set(expected)].join('|')})$`;
+const baseline = new Map(cases.map((c) => [c.title, c]));
+assert.equal(baseline.size, cases.length, 'duplicate E2E case');
+const pattern = `(?:^| )(?:${cases.map(({ title }) => RegExp.escape(title)).join('|')})$`;
+
+function reached(run, deliveries) {
+  const { outcome } = run;
+  return deliveries.some(({ runId, stats }) => {
+    if (runId !== run.runId) return false;
+    if (outcome === 'cancelled') return stats.suspensions && stats.writePlans;
+    if (outcome === 'failed') return stats.userFailures;
+    return stats.completions;
+  });
+}
+
+function trackedRuns() {
+  const sidecar = 'e2e-diagnostics-nextjs-turbopack-local.json';
+  copyFileSync(sidecar, join(out, 'runs.json'));
+  const runs = JSON.parse(readFileSync(sidecar, 'utf8'));
+  // The diagnostics sidecar records each test's starts in order, even
+  // when the other tests' starts interleave with them.
+  const outcomes = new Map();
+  for (const {
+    title,
+    copies = 1,
+    runs = 1,
+    outcome = 'completed',
+    outcomes: ordered,
+  } of cases) {
+    outcomes.set(title, ordered?.slice() ?? Array(copies * runs).fill(outcome));
+  }
+  for (const run of runs) {
+    run.outcome = outcomes.get(run.testName)?.shift();
+    assert.ok(run.outcome, `unexpected run for ${run.testName}`);
+  }
+  for (const [title, remaining] of outcomes)
+    assert.equal(remaining.length, 0, `missing run for ${title}`);
+  assert.equal(new Set(runs.map((r) => r.runId)).size, runs.length);
+  return runs;
+}
 
 async function checkRuns() {
   const report = JSON.parse(readFileSync(join(out, 'vitest.json'), 'utf8'));
@@ -66,12 +97,11 @@ async function checkRuns() {
       .filter((t) => t.status === 'passed')
       .map((t) => t.title)
   );
+  const expected = cases.flatMap(({ title, copies = 1 }) =>
+    Array(copies).fill(title)
+  );
   assert.deepEqual(passed.sort(), expected.toSorted(), 'E2E baseline changed');
-  const sidecar = 'e2e-diagnostics-nextjs-turbopack-local.json';
-  copyFileSync(sidecar, join(out, 'runs.json'));
-  const runs = JSON.parse(readFileSync(sidecar, 'utf8'));
-  assert.deepEqual(runs.map((r) => r.testName).sort(), expected.toSorted());
-  assert.equal(new Set(runs.map((r) => r.runId)).size, expected.length);
+  const runs = trackedRuns();
   // A race winner can publish run_completed while the handler is still
   // draining a losing inline body. Wait for the actual delivery records.
   const deadline = Date.now() + 30_000;
@@ -81,14 +111,11 @@ async function checkRuns() {
       .split('\n')
       .slice(0, -1)
       .map(JSON.parse);
-    const completed = new Set(
-      deliveries.filter((d) => d.stats.completions).map((d) => d.runId)
-    );
-    if (runs.every((r) => completed.has(r.runId)) || Date.now() >= deadline)
+    if (runs.every((r) => reached(r, deliveries)) || Date.now() >= deadline)
       break;
     await delay(100);
   }
-  for (const { runId, testName } of runs) {
+  for (const { runId, testName, outcome } of runs) {
     const rows = deliveries.filter((d) => d.runId === runId);
     assert.ok(rows.length, `${testName}: no Rust deliveries for ${runId}`);
     for (const row of rows) {
@@ -106,17 +133,35 @@ async function checkRuns() {
       count('starts') && count('writePlans'),
       `${runId}: missing Rust plans`
     );
-    assert.equal(count('completions'), 1, `${runId}: missing Rust completion`);
-    if (testName === 'promiseAllWorkflow')
+    const { queued } = baseline.get(testName);
+    assert.equal(
+      count('completions'),
+      Number(outcome === 'completed'),
+      `${runId}: completion count`
+    );
+    assert.equal(
+      count('userFailures'),
+      Number(outcome === 'failed'),
+      `${runId}: failed write count`
+    );
+    assert.equal(
+      count('workflowErrors'),
+      Number(outcome === 'failed'),
+      `${runId}: guest throw count`
+    );
+    // The CLI cancels out of band after the test sees wait_created. Rust
+    // must have suspended this run, never completed or failed it.
+    if (outcome === 'cancelled') assert.ok(count('suspensions') > 0);
+    if (queued)
       assert.ok(count('stepDecisions') > 0, `${runId}: no queued Rust step`);
     console.log(
-      `${name} ${testName} ${runId}: ${rows.length} deliveries, ${count('writePlans')} write plans`
+      `${name} ${testName} ${runId}: ${outcome}, ${rows.length} deliveries, ${count('writePlans')} write plans`
     );
   }
   if (process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(
       process.env.GITHUB_STEP_SUMMARY,
-      `### ${name} · Next.js / Local World\n\n${runs.length} verified Rust runs; ${report.numPendingTests} tests outside this baseline.\n\n${[...new Set(passed)].map((test) => `- ${test}`).join('\n')}\n`
+      `### ${name} · Next.js / Local World\n\n${passed.length} tests passed, ${runs.length} verified Rust runs; ${report.numPendingTests} tests outside this baseline.\n\n${[...new Set(passed)].map((test) => `- ${test}`).join('\n')}\n`
     );
 }
 
@@ -184,7 +229,15 @@ try {
     {
       stdio: 'inherit',
       timeout: 300_000,
-      env: { ...env, APP_NAME: 'nextjs-turbopack', DEPLOYMENT_URL: origin },
+      env: {
+        ...env,
+        APP_NAME: 'nextjs-turbopack',
+        DEV_TEST_CONFIG: JSON.stringify({
+          name: 'nextjs-turbopack',
+          vm: 'node',
+        }),
+        DEPLOYMENT_URL: origin,
+      },
     }
   );
   await checkRuns();

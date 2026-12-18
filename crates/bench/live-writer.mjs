@@ -487,6 +487,11 @@ class SimulatorWriter {
           ...result,
           event: withWrittenEventData(event, data, accepted.fresh),
         };
+        if (
+          event.eventType === 'run_failed' &&
+          data.eventData.errorCode === 'USER_ERROR'
+        )
+          this.stats.userFailures++;
         this.onAccepted?.(result.event);
         for (const listener of this.listeners) listener();
       }

@@ -125,7 +125,7 @@ fn output<P: Serialize>(action: Action<P>, json: bool) -> Result<Vec<u8>> {
 #[serde(rename_all = "PascalCase")]
 struct GuestResponse<P> {
     reply: workflow_sdk_core::Reply<P>,
-    hooks: Option<HookInterest>,
+    hooks: Option<HookInterest<P>>,
 }
 
 #[cfg(feature = "shadow")]

@@ -128,6 +128,11 @@ created again. `Decision::Complete` carries the result and any unrecorded
 calls for the terminal drain. The host records these without dispatching
 bodies. A completed race leaves its recorded losers alone.
 
+The guest can attach a portable metadata snapshot to a hook by operation
+ID in `HookInterest`. The live decision returns it only for an uncommitted
+creation. A later owner of the same token has a different ID. Registration,
+payload waiting and disposal remain separate from the metadata.
+
 Resume a suspension with `Input::Append` and the previous **physical** slot
 count. Only the new slots cross the bridge. The host must check that the
 prior view still matches, use `Input::Repair` for a displaced write, and

@@ -4,12 +4,23 @@ use std::collections::{HashMap, VecDeque};
 /// Current guest subscriptions, separate from durable hook creations.
 /// Multiple concurrent awaits of the same hook share one subscription.
 #[derive(Default, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct HookInterest {
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound(deserialize = "P: serde::Deserialize<'de>"))
+)]
+pub struct HookInterest<P = i32> {
     pub registrations: Vec<u32>,
     pub payloads: Vec<u32>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub disposed: Vec<u32>,
+    /// Only used to create new hooks. Existing registrations keep the
+    /// metadata committed by the original delivery.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub metadata: Vec<(u32, P)>,
 }
 
 pub(super) struct Delivery<P> {
@@ -66,7 +77,7 @@ impl<P> Inbox<P> {
         self.0.remove(&Subscription::Payload(id));
     }
 
-    pub fn take(&mut self, interest: &HookInterest) -> Option<Delivery<P>> {
+    pub fn take(&mut self, interest: &HookInterest<P>) -> Option<Delivery<P>> {
         // Choose by consumption order, not by subscription order or slot:
         // a speculative mark can place a later slot first.
         let key = interest

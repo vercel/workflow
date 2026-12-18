@@ -109,8 +109,10 @@ mismatches and changed results must reject.
 **Scope:** the JS probe uses portable argument lists, including empty and
 multi-argument calls. It supports `Date.now()`, integer durations in ms,
 s, m, h and d, explicit reusable hooks, successful registration, attribute
-acknowledgments and a limited error projection (including retry exhaustion
-with a portable cause). On both engines the [guest adapter](shadow-guest.mjs)
+acknowledgments and a limited error projection. The guest reconstructs
+`FatalError` using the bundle's registered class and rebuilds nested
+built-in error causes in its own realm. A plain thrown value stays data.
+On both engines the [guest adapter](shadow-guest.mjs)
 shares the pending receipt across concurrent hook awaits. A subsequent
 await consumes the next receipt. The probe does not model arbitrary VM state, extra random or
 stream ID draws, hook conflicts or force claims, system hooks, uncaught run
@@ -210,15 +212,29 @@ client. The default (`typescript` or unset) uses normal SDK routing.
 An unknown selection, missing preload, unavailable binary or mismatched
 run cannot silently switch back to TypeScript.
 
-The first baseline selects the two `addTenWorkflow` fixtures,
-`promiseAllWorkflow`, `sleepingWorkflow`, `parallelSleepWorkflow`,
-`sleepWinsRaceWorkflow` and `stepWinsRaceWorkflow` from the unchanged
-[SDK suite](../../packages/core/e2e/e2e.test.ts). Each tracked run must
-have Rust starts, write plans and exactly one completion without codec
-fallback. Fan-out must exercise a queued step. A warm-up run cannot
-satisfy a missing case. The runner waits for the delivery of a
-race winner to finish draining its losing step. Server logs, Vitest JSON,
-tracked runs and per-delivery counters go to `target/workflow-ci/<binding>/`.
+The [baseline](workbench-cases.mjs) selects 60 tests from the unchanged
+[SDK suite](../../packages/core/e2e/e2e.test.ts) on each binding. They
+exercise 64 distinct runs, including hook observers and targets. They
+cover step retries and catchability, uncaught failures, CLI cancellation,
+reusable hooks with metadata and disposal, lifecycle callbacks, attributes,
+parallel branches, races and timers. The Node guest evaluates the SDK's
+compiled bundle separately from its own bootstrap, preserving the script
+filename and line offsets for the Next dev source-map assertions.
+
+The runner compares the exact set of passing titles, including duplicate
+fixtures, and counts the starts associated with each title. Every tracked
+run must have Rust starts and fenced write plans without codec fallback:
+
+- 56 successful runs require exactly one completion. The selected fan-out
+  and retry cases must also exercise a queued step.
+- Seven expected failures require a guest rejection and an acknowledged
+  `run_failed` write with `USER_ERROR`. A bridge error cannot satisfy this.
+- The CLI cancels one run after `wait_created`. Rust must have suspended
+  it without a completion or failure. The SDK test checks the cancellation.
+
+A warm-up run cannot satisfy a missing case. The runner waits for the
+delivery of a race winner to finish draining its losing step. Server logs,
+Vitest JSON, tracked runs and counters go to `target/workflow-ci/<binding>/`.
 
 ## Rust-driven simulator
 

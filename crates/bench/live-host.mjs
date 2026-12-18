@@ -73,6 +73,8 @@ export function liveStats() {
     restarts: 0,
     suspensions: 0,
     completions: 0,
+    workflowErrors: 0,
+    userFailures: 0,
     writePlans: 0,
     superseded: 0,
     redeliveries: 0,

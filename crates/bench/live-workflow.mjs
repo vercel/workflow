@@ -82,6 +82,8 @@ function suspension(items, serializationGlobal) {
   for (const item of items) {
     if (item.type === 'wait') item.resumeAt = new Date(item.resumeAt);
     if (item.type === 'hook' && item.observed) observed.add(item.correlationId);
+    if (item.type === 'hook' && item.metadata?.$workflow === 'null')
+      item.metadata = null;
     if (item.type === 'attribute' && !item.allowReservedAttributes)
       delete item.allowReservedAttributes;
     queue.set(item.correlationId, item);
@@ -165,7 +167,9 @@ export async function replayWorkflow(options) {
   );
   const guest = await (driver.guest === 'quickjs' ? quickGuest : nodeGuest)(
     [workflowRun.workflowName, ...argument],
-    driver.program
+    driver.program ??
+      driver.programFor(options.compiledWorkflowScripts.bundleScript),
+    () => driver.stats.workflowErrors++
   );
   guests.add(guest);
   function release() {

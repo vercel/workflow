@@ -2,14 +2,16 @@
 // promises. The Rust reader owns the durable order and buffered payloads.
 export function installShadow({ step, sleep, issue, request, snapshot }) {
   const hooks = new Map();
+  const metadata = new Map();
   const disposed = new Set();
   if (!Symbol.dispose)
     Object.defineProperty(Symbol, 'dispose', {
       value: Symbol('Symbol.dispose'),
     });
 
-  function createHook({ token }) {
+  function createHook({ token, metadata: data }) {
     const id = issue({ Hook: { token } });
+    if (data !== undefined) metadata.set(id, snapshot(data));
     const state = {};
     hooks.set(id, state);
     const dispose = () => {
@@ -69,13 +71,16 @@ export function installShadow({ step, sleep, issue, request, snapshot }) {
         if (state.registration) registrations.push(id);
         if (state.payload) payloads.push(id);
       }
-      return { registrations, payloads, disposed: [...disposed] };
+      const interest = { registrations, payloads, disposed: [...disposed] };
+      if (metadata.size) interest.metadata = [...metadata];
+      return interest;
     },
     settle(id, value) {
       const state = hooks.get(id);
       if (!state) return false;
       // A null payload has an explicit wire tag. Only a registration has
       // no payload. Drop the waiter before resuming the next iteration.
+      metadata.delete(id);
       if (value === undefined) {
         state.registered = true;
         state.registration.resolve(null);

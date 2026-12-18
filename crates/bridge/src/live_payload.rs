@@ -262,13 +262,11 @@ impl Session {
             [b'G', data @ ..] => {
                 let mut response = guest_response(data)?;
                 self.roots.reply(&mut response.reply)?;
-                (
-                    live::Input::Reply(
-                        response.reply,
-                        response.hooks.context("missing hook subscriptions")?,
-                    ),
-                    None,
-                )
+                let mut hooks = response.hooks.context("missing hook subscriptions")?;
+                for (_, value) in &mut hooks.metadata {
+                    self.roots.bind(value)?;
+                }
+                (live::Input::Reply(response.reply, hooks), None)
             }
             [b'A', data @ ..] => {
                 let (version, now, after, mut events): (u8, u64, u64, Vec<Event<Value>>) =

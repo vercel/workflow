@@ -348,7 +348,9 @@ The [[crates/bench/simulator.mjs|simulator differential]] runs the [[workbench/s
 
 Opt in with `e2e-rust-core` on a PR, manual dispatch or `[rust-ci]` on a push to `experiment/workflow-core`. [[packages/core/src/runtime/experimental-core.test.ts]] checks default routing, mismatched registrations, unsupported versions and failed loads. Each simulator lane audits the shipping VM's histories and then exercises the live Rust driver with that guest.
 
-[[crates/bench/workbench-e2e.mjs]] selects existing cases in [[packages/core/e2e/e2e.test.ts]] on spec 9 with Node. It matches passing tests and [[packages/core/e2e/utils.ts#writeDiagnosticsSidecar|tracked run IDs]] to binding-specific starts, fenced plans and completions, rejects codec fallbacks and requires a queued fan-out step. The [[crates/bench/README.md|runner guide]] documents staging and artifacts.
+[[crates/bench/workbench-e2e.mjs]] selects existing cases in [[packages/core/e2e/e2e.test.ts]] on spec 9 with Node. The [[crates/bench/workbench-cases.mjs|baseline]] declares title multiplicity and expected outcomes in each test's start order. It matches passing tests and [[packages/core/e2e/utils.ts#writeDiagnosticsSidecar|tracked run IDs]] to binding-specific starts and fenced plans. Codec fallbacks, missing runs or missing queue decisions fail the lane.
+
+The runner distinguishes successful completions, guest throws followed by acknowledged user failures and CLI cancellation after a suspension. [[crates/core/tests/spec9.rs#live_hook_metadata_belongs_to_the_issued_operation_until_creation]] checks partial registration and metadata ownership. The [[crates/bench/README.md|runner guide]] documents staging and artifacts.
 
 ### Optional checkpoint checks
 

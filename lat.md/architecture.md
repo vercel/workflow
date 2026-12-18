@@ -72,6 +72,10 @@ The [[crates/bench/live-serialization.mjs|live codec adapter]] uses [[crates/pay
 
 The [[crates/bench/workbench-preload.mjs|Node preload]] shares a lazy registration across bundled SDK copies. The [[crates/bench/workbench-host.mjs|local host]] runs the same Rust adapters as the simulator against the app's workflow code, registered steps and SQLite World. It requires a Node-stamped run; `WORKFLOW_EXPERIMENTAL_CORE` selects a binding independently of the VM.
 
+The host reuses [[packages/core/src/workflow.ts#compileWorkflowBundle|SDK-compiled scripts]] in fresh contexts. Running the guest bootstrap separately preserves the source-map positions. The [[crates/bench/guest.mjs|guest]] rebuilds nested step errors in its own realm and forwards uncaught rejections to the SDK's fenced failure path.
+
+[[crates/core/src/spec9/hooks.rs#HookInterest]] carries optional metadata by operation ID. [[crates/core/src/spec9/live.rs#decide]] supplies it to the host only for uncommitted hook creations, so token reuse cannot replace an earlier owner's metadata.
+
 ### Rust run-ahead and recovery
 
 [[crates/core/src/spec9/ahead.rs#boundary]] classifies a suspension using hook observation, external steps, near-due waits and the run's ordering mode. The [[crates/bench/live-ahead.mjs|adapter]] connects it to the SDK's asynchronous delivery loop.
