@@ -2,6 +2,7 @@ import { reactRouter } from '@react-router/dev/vite';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
 import { nodeRequireBanner } from './vite-plugin-node-require';
+import { relativeClientAssetUrls } from './vite-relative-asset-urls';
 
 // When `true`, we're building the `packages/web` project for deployment to
 // Vercel itself (as opposed to local development, publishing to npm, or being
@@ -38,6 +39,9 @@ export default defineConfig(({ command, isSsrBuild }) => ({
   // noExternal for dev so dependencies are loaded natively by Node.js.
   ssr: {
     noExternal: command === 'build' ? true : undefined,
+  },
+  experimental: {
+    renderBuiltUrl: relativeClientAssetUrls,
   },
   plugins: [tailwindcss(), reactRouter(), nodeRequireBanner()],
   resolve: {
