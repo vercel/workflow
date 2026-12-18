@@ -347,6 +347,8 @@ The cost is one more invocation, 1 s later (5 s on Vercel). On world-vercel the 
 
 In the [example above](#the-in-band-fence), if the stalled delivery A was inside an inline body when the redelivery B started, B finds that step started with no outcome and runs it again, so the body runs in both deliveries. The fence keeps the log to one writer; it does not stop a body from running twice. The exception is a `maxRetries: 0` step: B's attempt is past `maxRetries + 1`, so B fails the step without running the body. If A writes first instead, B's first write is refused, and a body B would start behind an awaited start never starts.
 
+In the same process, deliveries share a single flight for a running step body. When the body must wait for its creation-bearing `step_started`, both engines take that flight only after the write commits. If A stalls before the commit, B can still win the fence and run the step.
+
 #### Fence edge cases
 
 - **Refused turbo `run_started`.** Stops every later write and asks for a redelivery; the redelivery is not turbo.

@@ -84,6 +84,10 @@ pnpm run test:e2e
 
 [[packages/core/src/runtime/spec9/stray-inline-start.runtime.test.ts]] copies a real post-hook step start into an unresumed run. Both engines must report the stray event on all four replay attempts and fail the run in one delivery. Healthy controls exercise coalescing and live feeds.
 
+## Overlapping inline starts
+
+[[packages/core/src/runtime/spec9/fenced-overlap.runtime.test.ts]] holds a single inline start before commit. A second delivery in the same process must win the fence and enter the body. The stale delivery requests redelivery without running the body again.
+
 ## Speculative decisions
 
 The runtime tests compare external side effects, durable events, and replayed results while varying write and delivery order.
