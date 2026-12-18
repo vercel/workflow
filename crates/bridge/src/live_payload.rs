@@ -6,7 +6,7 @@ use workflow_sdk_core::{
     Call, Reply,
     spec9::{Event, History, Kind, Progress, live},
 };
-use workflow_sdk_payload::{MAX_DEPTH, Node, Payload, Shape, devalue};
+use workflow_sdk_payload::{MAX_DEPTH, Node, Payload, devalue};
 
 // Bound both the number of retained roots and their binding wire bytes.
 // Larger values still use the ordinary inline protocol.
@@ -134,7 +134,7 @@ impl Roots {
         let root = value.resident.as_ref().context("missing live payload")?;
         let frame = match (*role, value.logical()?) {
             (0, Node::Bytes(bytes)) => devalue::encode_bytes(bytes, false)?,
-            (0, _) => devalue::encode(root, Shape::Value)?,
+            (0, _) => devalue::encode_live(root)?,
             (1, Node::Array(_)) => devalue::encode_invocation(root)?,
             _ => bail!("expected argument list"),
         };
@@ -191,7 +191,8 @@ impl Roots {
                 | Kind::StepStarted { input: None, .. }
                 | Kind::StepRetrying { .. }
                 | Kind::HookCreated { .. }
-                | Kind::HookDisposed
+                | Kind::HookConflict { .. }
+                | Kind::HookDisposed { .. }
                 | Kind::WaitCreated { .. }
                 | Kind::WaitCompleted { .. }
                 | Kind::Noop => continue,

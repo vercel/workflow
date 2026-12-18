@@ -1,7 +1,7 @@
 use serde_json::json;
 use workflow_sdk_payload::{
     Payload,
-    devalue::{Shape, decode, decode_live, encode, encode_invocation},
+    devalue::{Shape, decode, decode_live, encode, encode_invocation, encode_live},
 };
 
 #[test]
@@ -24,6 +24,31 @@ fn live_invocations_require_the_marked_portable_envelope() {
     ] {
         assert!(decode_live(unsupported.as_bytes(), true).is_err());
     }
+}
+
+#[test]
+fn live_method_receivers_participate_in_replay_equality() {
+    let method = |run_id| {
+        format!(
+            r#"devl[{{"args":1,"closureVars":-1,"thisVal":2,"stateRefs":7}},[],["Instance",3],{{"classId":4,"data":5}},"class//@workflow/core/runtime/run@5//Run",{{"runId":6}},"{run_id}",1]"#
+        )
+    };
+    let first = method("wrun_owner");
+    let input = decode_live(first.as_bytes(), true).unwrap();
+    assert_eq!(encode_invocation(&input).unwrap(), first.as_bytes());
+    assert_ne!(
+        input,
+        decode_live(method("wrun_other").as_bytes(), true).unwrap()
+    );
+    assert!(decode_live(first.replace("//Run", "//Unknown").as_bytes(), true).is_err());
+
+    // The JS profile must not commandeer an application extension of the
+    // same name in any other language's durable profile.
+    let missing = decode_live(b"devl-1", false).unwrap();
+    assert_eq!(encode_live(&missing).unwrap(), b"devl-1");
+    let portable = encode(&missing, Shape::Value).unwrap();
+    assert_eq!(decode(&portable, Shape::Value).unwrap(), missing);
+    assert!(decode_live(&portable, false).is_err());
 }
 
 #[test]

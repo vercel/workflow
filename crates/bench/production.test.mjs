@@ -67,6 +67,18 @@ async function sequentialHook() {
   return [await hook, await hook];
 }
 
+async function repeatedConflict() {
+  const hook = globalThis[Symbol.for('WORKFLOW_CREATE_HOOK')]({
+    token: 'audit-taken',
+  });
+  const pending = hook.then(null, (error) => error);
+  const other = hook.then(null, (error) => error);
+  const first = await pending;
+  await globalThis[Symbol.for('WORKFLOW_USE_STEP')]('audit_save')(1);
+  const later = await hook.then(null, (error) => error);
+  return [first.name, first === (await other), first === later];
+}
+
 async function structured(input) {
   const step = globalThis[Symbol.for('WORKFLOW_USE_STEP')];
   const saved = await step('audit_save')(input);
@@ -207,7 +219,10 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
       const argument = { items: [bytes] };
       const run = (hostCodec) => {
         const program = compileBundle(code(changeBytes), 'node', { hostCodec });
-        const guest = nodeGuest(['workflow', argument], program);
+        const guest = nodeGuest(
+          [{ workflowName: 'workflow' }, argument],
+          program
+        );
         const activate = (jobs) => {
           const frame = transfer.encode({
             Activate: { first_id: 1, turn: { now_ms: 0, jobs } },
@@ -227,6 +242,22 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
       assert.deepEqual(run(true), run(false));
     });
     for (const vm of ['node', 'quickjs']) {
+      it(`${vm}: a conflict rejects pending and later payload awaits with the same error`, async () => {
+        const { world, runId, start } = await setupOrchestratorRun(
+          code(repeatedConflict),
+          [],
+          { takenHookTokens: ['audit-taken'] },
+          vm
+        );
+        await world.deliver(start);
+        await world.runOnClock();
+        assert.deepEqual(await runResult(world), [
+          'HookConflictError',
+          true,
+          true,
+        ]);
+        await compare(repeatedConflict, world, runId);
+      });
       it.each([
         false,
         true,

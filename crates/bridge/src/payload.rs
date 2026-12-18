@@ -22,7 +22,7 @@ pub fn exchange(engine: &mut Engine, message: &[u8]) -> Result<Vec<u8>> {
             let frame = if invocation {
                 workflow_sdk_payload::devalue::encode_invocation(&value)
             } else {
-                Format::Devl.encode(&value, Shape::Value)
+                workflow_sdk_payload::devalue::encode_live(&value)
             };
             let Ok(frame) = frame else {
                 return Ok(vec![b'U']);

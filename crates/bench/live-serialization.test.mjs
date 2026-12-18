@@ -108,6 +108,40 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
         }
       });
 
+      it(`${binding}: keeps undefined distinct from null and missing fields across cold reads`, async () => {
+        const args = [undefined, null, { value: undefined }, {}];
+        const global = Object.create(globalThis);
+        bindStateContext(global, new StateContext());
+        const expected = await sdk.dehydrateStepArguments(
+          invocation(args),
+          runId,
+          undefined,
+          global
+        );
+        const output = await sdk.dehydrateStepReturnValue(undefined, runId);
+        await delivery(async (codec) => {
+          assert.deepEqual(
+            await dehydrateStepArguments(
+              invocation(args),
+              runId,
+              undefined,
+              global
+            ),
+            expected
+          );
+          assert.deepEqual(
+            await codec.write(undefined, false, false, undefined, required),
+            output
+          );
+        });
+        await delivery(async (codec, stats) => {
+          assert.deepEqual((await readStep(expected)).args, args);
+          const value = await codec.read(output, false, undefined, required);
+          assert.equal(value.type, 'js.Undefined');
+          assert.equal(stats.codec.fallback, 0);
+        });
+      });
+
       it(`${binding}: routes JS identity, reducers and accessors back to the SDK`, async () => {
         const a = { shared: 1 };
         const shared = [a, a];

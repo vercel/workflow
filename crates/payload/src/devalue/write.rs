@@ -31,6 +31,7 @@ fn quote(text: &str) -> String {
 struct Flat<'a> {
     entries: Vec<String>,
     scalars: HashMap<Scalar<'a>, usize>,
+    live: bool,
 }
 
 impl<'a> Flat<'a> {
@@ -54,6 +55,13 @@ impl<'a> Flat<'a> {
         let index = self.entries.len();
         self.entries.push(String::new());
         index
+    }
+
+    fn edge(&mut self, node: &'a Node) -> Result<i64> {
+        if self.live && live_data(node, "js.Undefined") == Some(&Node::Null) {
+            return Ok(-1);
+        }
+        Ok(self.visit(node)? as i64)
     }
 
     fn visit(&mut self, node: &'a Node) -> Result<usize> {
@@ -82,7 +90,7 @@ impl<'a> Flat<'a> {
                     if i != 0 {
                         row.push(',');
                     }
-                    write!(row, "{}", self.visit(item)?)?;
+                    write!(row, "{}", self.edge(item)?)?;
                 }
                 row.push(']');
                 self.entries[index] = row;
@@ -91,6 +99,17 @@ impl<'a> Flat<'a> {
             Node::Object(obj) => {
                 let index = self.reserve();
                 let row = match obj.get("$workflow").and_then(Node::text) {
+                    Some("extension") if self.live => {
+                        let name = obj["type"].text().unwrap();
+                        let ty = name
+                            .strip_prefix("js.")
+                            .filter(|ty| matches!(*ty, "Instance" | "Class" | "WorkflowFunction"));
+                        ensure!(
+                            obj["version"] == Node::Int(1) && ty.is_some(),
+                            "unsupported live descriptor"
+                        );
+                        format!(r#"["{}",{}]"#, ty.unwrap(), self.visit(&obj["data"])?)
+                    }
                     Some("extension") => {
                         let entry = self.reserve();
                         let name = obj["type"].text().unwrap();
@@ -112,7 +131,7 @@ impl<'a> Flat<'a> {
                             if i != 0 {
                                 row.push(',');
                             }
-                            write!(row, "{}:{}", quote(key), self.visit(item)?)?;
+                            write!(row, "{}:{}", quote(key), self.edge(item)?)?;
                         }
                         row.push('}');
                         row
@@ -141,6 +160,32 @@ impl<'a> Flat<'a> {
     }
 }
 
+fn live_data<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
+    let Node::Object(fields) = node else {
+        return None;
+    };
+    (fields.get("$workflow").and_then(Node::text) == Some("extension")
+        && fields.get("type").and_then(Node::text) == Some(name)
+        && fields.get("version") == Some(&Node::Int(1)))
+    .then(|| &fields["data"])
+}
+
+pub fn encode_live(payload: &Payload) -> Result<Vec<u8>> {
+    let node = payload.node()?;
+    if let Node::Bytes(bytes) = node {
+        return encode_bytes(bytes, false);
+    }
+    if live_data(node, "js.Undefined") == Some(&Node::Null) {
+        return Ok(b"devl-1".to_vec());
+    }
+    let mut flat = Flat {
+        live: true,
+        ..Default::default()
+    };
+    flat.visit(node)?;
+    flat.finish()
+}
+
 /// The portable SDK shapes wrap a single argument.
 pub fn encode(payload: &Payload, shape: Shape) -> Result<Vec<u8>> {
     if let (Shape::Value, Node::Bytes(bytes)) = (shape, payload.node()?) {
@@ -164,15 +209,30 @@ pub fn encode_invocation(args: &Payload) -> Result<Vec<u8>> {
             return encode_bytes(bytes, true);
         }
     }
-    let mut flat = Flat::default();
+    let mut flat = Flat {
+        live: true,
+        ..Default::default()
+    };
     flat.reserve();
-    ensure!(
-        matches!(args.node()?, Node::Array(_)),
-        "expected step arguments"
-    );
-    flat.visit(args.node()?)?;
+    let (args, receiver) = match live_data(args.node()?, "js.Method") {
+        Some(Node::Object(fields))
+            if fields.len() == 2
+                && fields.contains_key("args")
+                && fields.contains_key("thisVal") =>
+        {
+            (&fields["args"], Some(&fields["thisVal"]))
+        }
+        _ => (args.node()?, None),
+    };
+    ensure!(matches!(args, Node::Array(_)), "expected step arguments");
+    flat.visit(args)?;
+    let this_val = match receiver {
+        Some(value) => flat.visit(value)?.to_string(),
+        None => "-1".into(),
+    };
     let marker = flat.scalar(Scalar::Int(1));
-    flat.entries[0] = format!(r#"{{"args":1,"closureVars":-1,"thisVal":-1,"stateRefs":{marker}}}"#);
+    flat.entries[0] =
+        format!(r#"{{"args":1,"closureVars":-1,"thisVal":{this_val},"stateRefs":{marker}}}"#);
     flat.finish()
 }
 

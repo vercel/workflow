@@ -350,7 +350,11 @@ Opt in with `e2e-rust-core` on a PR, manual dispatch or `[rust-ci]` on a push to
 
 [[crates/bench/workbench-e2e.mjs]] selects existing cases in [[packages/core/e2e/e2e.test.ts]] on spec 9 with Node. The [[crates/bench/workbench-cases.mjs|baseline]] declares title multiplicity and expected outcomes in each test's start order. It matches passing tests and [[packages/core/e2e/utils.ts#writeDiagnosticsSidecar|tracked run IDs]] to binding-specific starts and fenced plans. Codec fallbacks, missing runs or missing queue decisions fail the lane.
 
-The runner distinguishes successful completions, guest throws followed by acknowledged user failures and CLI cancellation after a suspension. [[crates/core/tests/spec9.rs#live_hook_metadata_belongs_to_the_issued_operation_until_creation]] checks partial registration and metadata ownership. The [[crates/bench/README.md|runner guide]] documents staging and artifacts.
+The runner checks each outcome against SQLite, including child runs found through root lineage and both runs of the force capability probe. Repeated parent tracking must match the declared multiplicity. A failed run requires both a guest throw and an acknowledged user failure; cancellation requires suspension. The [[crates/bench/README.md|runner guide]] documents staging and artifacts.
+
+[[crates/core/tests/spec9.rs#live_hook_metadata_belongs_to_the_issued_operation_until_creation]] checks partial registration and metadata ownership. [[crates/core/tests/spec9.rs#early_start_receipts_stay_ahead_of_takeover_without_moving_the_clock_on_loss]] checks late opening, and [[crates/core/tests/writer.rs#conflict_can_only_acknowledge_creation_of_the_same_hook]] checks the writer's correlation fence. [[crates/bench/production.test.mjs]] compares repeated conflict awaits across a step on both guests.
+
+[[crates/payload/tests/portable.rs#live_method_receivers_participate_in_replay_equality]] checks different owners cannot match the same recorded step. [[crates/bench/live-serialization.test.mjs]] compares undefined roots and fields with SDK frames and verifies cold hydration preserves missing fields and nulls.
 
 ### Optional checkpoint checks
 

@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { createContext, Script } from 'node:vm';
 import { portableValue, registry, transfer } from './handles.mjs';
+import { sdkValues } from './sdk-values.mjs';
 import { installShadow } from './shadow-guest.mjs';
 
 function portable(value, binary) {
@@ -57,7 +58,8 @@ function install(
   binary,
   direct,
   shadow,
-  importWire
+  importWire,
+  sdk
 ) {
   const wire =
     binary &&
@@ -141,7 +143,16 @@ function install(
   globalThis[Symbol.for('WORKFLOW_USE_STEP')] = (name) => (input) =>
     step(name, input);
   globalThis[Symbol.for('WORKFLOW_SLEEP')] = sleep;
-  const subscriptions = shadow?.({ step, sleep, issue, request, snapshot });
+  const subscriptions = shadow?.({
+    step,
+    sleep,
+    issue,
+    request,
+    snapshot,
+    sdk,
+    generateToken: globalThis.generateToken,
+  });
+  delete globalThis.generateToken;
   if (shadow) Date.now = () => now;
 
   // Rebuild exceptions using the consuming realm's constructors. Only
@@ -171,7 +182,7 @@ function install(
   function settlement(id, rejected) {
     const target = waiting.get(id);
     if (!shadow) return target;
-    if (!rejected) return target.resolve;
+    if (!rejected) return (value) => target.resolve(sdk.restore(value));
     return (reason) => target.reject(reviveFailure(reason));
   }
 
@@ -183,7 +194,7 @@ function install(
   }
 
   globalThis.activate = (message) => {
-    const { first_id, turn, rejected } = decode(message).Activate;
+    const { first_id, turn, rejected, hook_end } = decode(message).Activate;
     nextId = first_id;
     now = turn.now_ms;
     if (!started) {
@@ -191,7 +202,12 @@ function install(
       start().then(
         (value) => {
           // Wire null on a reply means "still blocked".
-          result = value === null ? { $workflow: 'null' } : value;
+          result =
+            value === null
+              ? { $workflow: 'null' }
+              : shadow
+                ? sdk.project(value)
+                : value;
         },
         (error) => {
           failed = true;
@@ -202,7 +218,7 @@ function install(
     for (const { id, value } of turn.jobs) {
       // Typed payloads expose a real null. Only timers have no value.
       const payload = unwrap(direct ? value : (value ?? undefined));
-      if (subscriptions?.settle(id, payload)) continue;
+      if (subscriptions?.settle(id, payload, hook_end)) continue;
       settlement(id, rejected)(payload);
       waiting.delete(id);
     }
@@ -258,7 +274,8 @@ export function compileGuest(
   // separately so its filename and source-map offsets stay intact.
   const bundleScript = bundle instanceof Script ? bundle : undefined;
   const body = typeof bundle === 'string' ? `;(() => {\n${bundle}\n})();` : '';
-  const source = `${prelude}\n;(${install.toString()})(${program?.toString() ?? 'null'}, ${portableValue.toString()}, ${registration}, ${binary}, ${direct}, ${runtime}, ${codec});\n${body}`;
+  const values = guestValues(shadow);
+  const source = `${prelude}\n;(${install.toString()})(${program?.toString() ?? 'null'}, ${portableValue.toString()}, ${registration}, ${binary}, ${direct}, ${runtime}, ${codec}, ${values});\n${body}`;
   return {
     source,
     init: new Script(source, { filename: 'workflow-guest.js' }),
@@ -269,6 +286,10 @@ export function compileGuest(
     handles,
     bundled: Boolean(bundle),
   };
+}
+
+function guestValues(shadow) {
+  return shadow ? `(${sdkValues.toString()})()` : 'null';
 }
 
 // Keep the numeric benchmark's direct string path as a transport control.
@@ -286,11 +307,13 @@ let encoding;
 export function nodeGuest(
   prefix,
   program = prefix === undefined ? reverseJoin : sequential,
-  onWorkflowError
+  onWorkflowError,
+  generateToken
 ) {
   const context = createContext(
     {
       input: program.hostCodec ? prefix : portable(prefix, program.binary),
+      generateToken,
       // Full workbench bundles define stream subclasses and URL schemas at
       // module scope, even for workflows that never use a stream.
       ...(program.bundled && {
@@ -355,7 +378,9 @@ export function installQuickGuest(vm, prefix, program) {
 
 export async function quickGuest(
   prefix,
-  program = prefix === undefined ? reverseJoin : sequential
+  program = prefix === undefined ? reverseJoin : sequential,
+  _onWorkflowError,
+  generateToken
 ) {
   if (program.bundled)
     encoding ??= new WebAssembly.Module(
@@ -366,6 +391,10 @@ export async function quickGuest(
     extensions: program.bundled ? [{ name: 'encoding', wasm: encoding }] : [],
   });
   try {
+    if (generateToken)
+      vm.newFunction('generateToken', () =>
+        vm.newString(generateToken())
+      ).consume((fn) => vm.global.setProp('generateToken', fn));
     installQuickGuest(vm, prefix, program);
   } catch (error) {
     vm.dispose();

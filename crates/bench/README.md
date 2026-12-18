@@ -108,14 +108,14 @@ mismatches and changed results must reject.
 
 **Scope:** the JS probe uses portable argument lists, including empty and
 multi-argument calls. It supports `Date.now()`, integer durations in ms,
-s, m, h and d, explicit reusable hooks, successful registration, attribute
+s, m, h and d, reusable hooks, registration outcomes, attribute
 acknowledgments and a limited error projection. The guest reconstructs
 `FatalError` using the bundle's registered class and rebuilds nested
 built-in error causes in its own realm. A plain thrown value stays data.
 On both engines the [guest adapter](shadow-guest.mjs)
 shares the pending receipt across concurrent hook awaits. A subsequent
 await consumes the next receipt. The probe does not model arbitrary VM state, extra random or
-stream ID draws, hook conflicts or force claims, system hooks, uncaught run
+stream ID draws, uncaught run
 failures, rate limits or locks. Specs 10 and 11 are tested on common events only.
 It reads a complete snapshot, with no incremental production-log restore.
 An unsupported or divergent history cannot yield a dispatchable decision.
@@ -212,29 +212,37 @@ client. The default (`typescript` or unset) uses normal SDK routing.
 An unknown selection, missing preload, unavailable binary or mismatched
 run cannot silently switch back to TypeScript.
 
-The [baseline](workbench-cases.mjs) selects 60 tests from the unchanged
-[SDK suite](../../packages/core/e2e/e2e.test.ts) on each binding. They
-exercise 64 distinct runs, including hook observers and targets. They
-cover step retries and catchability, uncaught failures, CLI cancellation,
-reusable hooks with metadata and disposal, lifecycle callbacks, attributes,
-parallel branches, races and timers. The Node guest evaluates the SDK's
+The [baseline](workbench-cases.mjs) selects 103 tests from the unchanged
+[SDK suite](../../packages/core/e2e/e2e.test.ts) on each binding and checks
+157 distinct runs, including the force-support probe. These tests
+cover step retries and catchability, uncaught failures, cancellation,
+reusable hooks, lifecycle callbacks, attributes, parallel branches, races
+and timers. Hook cases include competing owners, admission before run
+start, retention, explicit release and forced takeover. Child cases include
+step-backed owner accessors, signal delivery, failure, fan-out on a shared
+system hook and a 15-run recursive tree. The Node guest evaluates the SDK's
 compiled bundle separately from its own bootstrap, preserving the script
 filename and line offsets for the Next dev source-map assertions.
 
 The runner compares the exact set of passing titles, including duplicate
-fixtures, and counts the starts associated with each title. Every tracked
-run must have Rust starts and fenced write plans without codec fallback:
+fixtures, and counts the starts associated with each title. It checks
+repeated tracking of the same parent, finds untracked descendants by
+`$rootRunId` in SQLite, and checks each expected terminal status. Two
+additional force-support probe runs race cancellation against completion;
+the runner identifies the pair by its shared token and checks each against
+its recorded outcome. Every run must have Rust starts and fenced write
+plans without codec fallback:
 
-- 56 successful runs require exactly one completion. The selected fan-out
+- Successful runs require exactly one completion. The selected fan-out
   and retry cases must also exercise a queued step.
-- Seven expected failures require a guest rejection and an acknowledged
+- Expected failures require a guest rejection and an acknowledged
   `run_failed` write with `USER_ERROR`. A bridge error cannot satisfy this.
-- The CLI cancels one run after `wait_created`. Rust must have suspended
-  it without a completion or failure. The SDK test checks the cancellation.
+- Cancellations require a Rust suspension without a completion or failure.
 
 A warm-up run cannot satisfy a missing case. The runner waits for the
 delivery of a race winner to finish draining its losing step. Server logs,
-Vitest JSON, tracked runs and counters go to `target/workflow-ci/<binding>/`.
+Vitest JSON, tracked runs, `verified-runs.json` and delivery counters go
+to `target/workflow-ci/<binding>/`.
 
 ## Rust-driven simulator
 
@@ -285,8 +293,9 @@ and `LA` carries `[2, now, after, events]` for a strict suffix. The host's
 `now` anchors uncommitted sleeps without changing the guest clock. Rust returns `G`
 for another activation, `D` for a suspension or completion, and `E` on
 error. `LR` carries `[2, now, repair]` for a corrected view. If Rust returns
-`Replay`, the host replaces the guest and engine together. The live profile shares the portable
-value and operation limits of shadow replay and excludes start hooks.
+`Replay`, the host replaces the guest and engine together. The SDK admits
+start-hook candidates before Rust runs the guest. Rust binds a matching
+call once, buffers early receipts and orders takeovers after them.
 
 ### Live durable codec
 
@@ -304,8 +313,14 @@ keeps the last encoding pair up to 1 MiB per shape in each delivery.
 It checks exact bytes and returns independent mutable copies. The SDK
 compresses before encryption and authenticates before decompression and
 cache lookup. Keys remain on the host. Captured step environments, frozen
-state, shared objects, getters, classes, streams and step errors use their
+state, shared objects, getters, application classes, streams and step errors use their
 existing SDK handlers. A marked step gets its own child state context.
+
+The [JS adapter](sdk-values.mjs) maps `Run` instances, class receivers,
+workflow references and `undefined` to versioned descriptors. The Rust live
+codec reads and writes their SDK `devl` representations. Both realms use
+their own class registry. The bundle's `Run` methods still execute as steps,
+and its child dispatcher releases the pending receipt when it goes idle.
 
 `LI` prepares a large initial argument list and can register the same
 decoded tree before `LS`. `LX` serializes an existing reference directly

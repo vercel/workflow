@@ -4,6 +4,8 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { runIdCreatedAt } from '../../packages/core/dist/runtime/run-id-time.js';
+import { resolveRunStartHook } from '../../packages/core/dist/runtime/start-hook-binding.js';
+import { createSeededNanoid } from '../../packages/core/dist/seeded-nanoid.js';
 import {
   hydrateStepArguments,
   hydrateStepError,
@@ -13,6 +15,9 @@ import {
 } from '../../packages/core/dist/serialization.js';
 import { compileGuest, nodeGuest, quickGuest } from './guest.mjs';
 import { portableValue, transfer } from './handles.mjs';
+import { sdkValues } from './sdk-values.mjs';
+
+const values = sdkValues();
 
 const require = createRequire(
   new URL('../../packages/core/package.json', import.meta.url)
@@ -32,6 +37,7 @@ function rejection(value, depth = 0) {
     [
       'Error',
       'FatalError',
+      'WorkflowRunFailedError',
       'TypeError',
       'RangeError',
       'SyntaxError',
@@ -91,12 +97,10 @@ async function eventData(event, run, key, codec) {
           key
         );
         assert.ok(
-          closureVars === undefined &&
-            thisVal === undefined &&
-            Array.isArray(args),
+          closureVars === undefined && Array.isArray(args),
           'expected a portable step argument list'
         );
-        return args;
+        return values.invocation(args, thisVal);
       };
       const args = await (codec
         ? codec.read(data.input, true, key, fallback)
@@ -106,7 +110,7 @@ async function eventData(event, run, key, codec) {
     case 'step_completed':
       return {
         stepName,
-        result: portable(await read(data.result)),
+        result: portable(values.reduce(await read(data.result))),
       };
     case 'step_retrying':
       return {
@@ -121,16 +125,25 @@ async function eventData(event, run, key, codec) {
         error: rejection(await hydrateStepError(data.error, runId, key)),
       };
     case 'hook_created':
-      assert.ok(!data.isSystem && !data.isWebhook && !data.claimedFrom);
-      return { token };
+      assert.ok(!data.isWebhook, 'unsupported webhook');
+      return {
+        token,
+        tokenRetentionUntil:
+          data.tokenRetentionUntil && milliseconds(data.tokenRetentionUntil),
+      };
+    case 'hook_conflict':
+      return {
+        token,
+        conflictingRunId: data.conflictingRunId,
+        forceRefusedReason: data.forceRefusedReason,
+      };
     case 'hook_received':
       return {
         token,
         payload: portable(await read(data.payload)),
       };
     case 'hook_disposed':
-      assert.ok(!data.forceClaimedBy);
-      return;
+      return { forceClaimedBy: data.forceClaimedBy };
     case 'wait_created':
     case 'wait_completed':
       return { resumeAt: data.resumeAt && milliseconds(data.resumeAt) };
@@ -145,7 +158,14 @@ async function eventData(event, run, key, codec) {
   }
 }
 
-export async function prepareHistory(run, events, seq, key, codec) {
+export async function prepareHistory(
+  run,
+  events,
+  seq,
+  key,
+  codec,
+  startHook = resolveRunStartHook({ events, workflowRun: run })
+) {
   const { runId, workflowName, deploymentId, specVersion, executionContext } =
     run;
   const vm = executionContext.workflowVm;
@@ -167,6 +187,14 @@ export async function prepareHistory(run, events, seq, key, codec) {
       : 'delivery';
   const history = {
     runId,
+    ...(startHook && {
+      startHook: {
+        ...startHook,
+        tokenRetentionUntil:
+          startHook.tokenRetentionUntil &&
+          milliseconds(startHook.tokenRetentionUntil),
+      },
+    }),
     workflowName,
     deploymentId,
     specVersion,
@@ -177,6 +205,31 @@ export async function prepareHistory(run, events, seq, key, codec) {
     events: rows,
   };
   return { history, vm, argument: portableValue(args) };
+}
+
+// Snapshots can be cloned and audited many times. Give each guest its own
+// lazy generator, immediately after the draw for the first correlation.
+export function tokenGenerator({ runId, workflowName, deploymentId, epoch }) {
+  let generate;
+  return () => {
+    if (!generate) {
+      const random = seedrandom(`${runId}:${workflowName}:${deploymentId}`);
+      monotonicFactory(random)(Number(epoch));
+      generate = createSeededNanoid(random);
+    }
+    return generate();
+  };
+}
+
+export function bundleInput(history, argument) {
+  return [
+    {
+      workflowName: history.workflowName,
+      workflowRunId: history.runId,
+      ...(history.startHook && { startToken: history.startHook.token }),
+    },
+    ...argument,
+  ];
 }
 
 export async function prepareEvents(run, events, key, codec) {
@@ -206,8 +259,9 @@ export async function prepareEvents(run, events, key, codec) {
 }
 
 export function compileBundle(bundle, vm, { hostCodec = false } = {}) {
-  function invoke(name, ...args) {
-    return globalThis.__private_workflows.get(name)(...args);
+  function invoke(context, ...args) {
+    globalThis[Symbol.for('WORKFLOW_CONTEXT')] = context;
+    return globalThis.__private_workflows.get(context.workflowName)(...args);
   }
   return {
     ...compileGuest(invoke, undefined, { shadow: vm, bundle, hostCodec }),
@@ -220,8 +274,10 @@ export async function audit({ history, argument, vm }, workflow, create) {
   const bundled = typeof workflow !== 'function';
   if (bundled) assert.equal(workflow.vm, vm, 'wrong bundle engine');
   const guest = await (vm === 'node' ? nodeGuest : quickGuest)(
-    bundled ? [history.workflowName, ...argument] : argument,
-    bundled ? workflow : compileGuest(workflow, undefined, { shadow: vm })
+    bundled ? bundleInput(history, argument) : argument,
+    bundled ? workflow : compileGuest(workflow, undefined, { shadow: vm }),
+    undefined,
+    tokenGenerator(history)
   );
   try {
     let input = transfer.encode([1, history]);

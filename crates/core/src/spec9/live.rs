@@ -48,6 +48,11 @@ pub enum Invocation<P> {
         token: String,
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         metadata: Option<P>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        token_retention_until: Option<u64>,
+        force: bool,
+        is_system: bool,
+        start_hook: bool,
         has_created_event: bool,
         has_conflict_awaiter: bool,
         observed: bool,
@@ -146,6 +151,7 @@ impl<P: Clone + Default + Eq> Session<P> {
                 // Turbo admits run_created while run_started is in flight.
                 // Activate once here; its later confirmation is structural.
                 if self.replay.events.len() == 1
+                    && self.replay.start_hook.is_none()
                     && matches!(
                         self.replay.events[0].as_ref().map(|e| &e.kind),
                         Some(Kind::RunCreated { .. })
@@ -156,7 +162,7 @@ impl<P: Clone + Default + Eq> Session<P> {
                     self.replay.report.status = Status::Running;
                     self.awaiting_start = true;
                     self.phase = Phase::Guest;
-                    return Ok(self.replay.activate(1, vec![], false));
+                    return Ok(self.replay.activate(1, vec![], false, None));
                 }
                 None
             }
@@ -341,7 +347,7 @@ impl<P: Eq> Repair<P> {
                 && !(admitted.contains(&(self.after + i as u64 + 1))
                     && matches!(
                         event.kind,
-                        Kind::Noop | Kind::HookReceived { .. } | Kind::HookDisposed
+                        Kind::Noop | Kind::HookReceived { .. } | Kind::HookDisposed { .. }
                     ))
             {
                 return Ok(None);
@@ -370,8 +376,10 @@ fn decide<P: Clone>(
     for claim in state.claims.values() {
         let correlation_id = claim.operation.correlation_id.clone();
         let has_created_event = claim.created;
-        // Recorded losers remain in the log; only new calls need a drain.
-        if has_created_event && state.report.result.is_some() {
+        // The terminal write releases ordinary hooks. Disposed hooks may
+        // need an earlier release (retention or a later same-token claim).
+        let disposed = matches!(&claim.operation.effect, Effect::Listen { id, .. } if hooks.disposed.contains(id));
+        if has_created_event && state.report.result.is_some() && !disposed {
             continue;
         }
         let item = match &claim.operation.effect {
@@ -387,9 +395,16 @@ fn decide<P: Clone>(
                 resume_at: *deadline_ms,
             },
             Effect::Listen { id, token } => Invocation::Hook {
+                start_hook: state
+                    .start_hook
+                    .as_ref()
+                    .is_some_and(|s| s.hook_id == correlation_id),
                 correlation_id,
                 has_created_event,
                 token: token.clone(),
+                token_retention_until: claim.token_retention_until,
+                force: claim.hook_options.force,
+                is_system: claim.hook_options.is_system,
                 metadata: if has_created_event {
                     None
                 } else {
@@ -397,7 +412,7 @@ fn decide<P: Clone>(
                 },
                 has_conflict_awaiter: hooks.registrations.contains(id),
                 observed: hooks.payloads.contains(id),
-                disposed: hooks.disposed.contains(id),
+                disposed,
             },
             Effect::SetAttributes {
                 changes,

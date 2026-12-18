@@ -8,7 +8,7 @@ use crate::{Budget, MAX_BYTES, Node, Object, Payload};
 
 mod write;
 pub use crate::Shape;
-pub use write::{encode, encode_bytes, encode_invocation};
+pub use write::{encode, encode_bytes, encode_invocation, encode_live};
 
 const CLASS_PREFIX: &str = "workflow/extension/v1/";
 
@@ -52,10 +52,26 @@ pub fn decode(frame: &[u8], shape: Shape) -> Result<Payload> {
     expand(&flat, root, false)
 }
 
-/// Read a JS value, leaving class revival, state records, shared objects and
-/// captured step environments to their owning runtime. A step invocation
-/// must have the full marked envelope written by `encode_invocation`.
+// Live JS descriptors have a separate codec profile. Ordinary portable
+// extension names, even identical ones, still use CLASS_PREFIX.
+fn descriptor(name: &str, data: Node) -> Node {
+    Node::tagged(
+        "extension",
+        [
+            ("type", Node::Text(format!("js.{name}"))),
+            ("version", Node::Int(1)),
+            ("data", data),
+        ],
+    )
+}
+
+/// Preserve SDK function and class descriptors for their owning runtime.
+/// A step invocation must have the full marked envelope; its receiver is
+/// part of replay equality, just like its arguments.
 pub fn decode_live(frame: &[u8], invocation: bool) -> Result<Payload> {
+    if !invocation && frame == b"devl-1" {
+        return Payload::from_node(descriptor("Undefined", Node::Null));
+    }
     let flat = parse(frame)?;
     if !invocation {
         return expand(&flat, 0, true);
@@ -64,9 +80,7 @@ pub fn decode_live(frame: &[u8], invocation: bool) -> Result<Payload> {
         bail!("expected step envelope")
     };
     ensure!(
-        fields.len() == 4
-            && fields.get("closureVars") == Some(&Node::Int(-1))
-            && fields.get("thisVal") == Some(&Node::Int(-1)),
+        fields.len() == 4 && fields.get("closureVars") == Some(&Node::Int(-1)),
         "unsupported step environment"
     );
     let marker = reference(fields.get("stateRefs").context("missing state marker")?)?;
@@ -75,22 +89,29 @@ pub fn decode_live(frame: &[u8], invocation: bool) -> Result<Payload> {
         "invalid state marker"
     );
     let args = reference(fields.get("args").context("missing step args")?)?;
-    let payload = expand(&flat, args, true)?;
+    let mut reader = Reader::new(&flat, true);
+    let args = reader.expand(args, 0)?;
+    ensure!(matches!(args, Node::Array(_)), "expected step arguments");
+    let receiver = fields.get("thisVal").context("missing receiver")?;
+    if *receiver == Node::Int(-1) {
+        return Payload::from_node(args);
+    }
+    let this_val = reader.expand(reference(receiver)?, 0)?;
     ensure!(
-        matches!(payload.node()?, Node::Array(_)),
-        "expected step arguments"
+        matches!(&this_val, Node::Object(o) if matches!(o.get("type").and_then(Node::text), Some("js.Instance" | "js.Class")) && o.contains_key("$workflow")),
+        "unsupported step receiver"
     );
-    Ok(payload)
+    Payload::from_node(descriptor(
+        "Method",
+        Node::Object(Object::from([
+            ("args".into(), args),
+            ("thisVal".into(), this_val),
+        ])),
+    ))
 }
 
 fn expand(flat: &[Node], index: usize, live: bool) -> Result<Payload> {
-    let mut reader = Reader {
-        flat,
-        seen: vec![false; flat.len()],
-        budget: Budget(MAX_BYTES),
-        live,
-    };
-    Payload::from_node(reader.expand(index, 0)?)
+    Payload::from_node(Reader::new(flat, live).expand(index, 0)?)
 }
 
 struct Reader<'a> {
@@ -100,7 +121,24 @@ struct Reader<'a> {
     live: bool,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(flat: &'a [Node], live: bool) -> Self {
+        Self {
+            flat,
+            seen: vec![false; flat.len()],
+            budget: Budget(MAX_BYTES),
+            live,
+        }
+    }
+
+    fn edge(&mut self, node: &Node, depth: usize) -> Result<Node> {
+        if self.live && *node == Node::Int(-1) {
+            self.budget.node(depth)?;
+            return Ok(descriptor("Undefined", Node::Null));
+        }
+        self.expand(reference(node)?, depth)
+    }
+
     fn expand(&mut self, index: usize, depth: usize) -> Result<Node> {
         self.budget.node(depth)?;
         let item = self.flat.get(index).context("invalid devalue reference")?;
@@ -116,11 +154,40 @@ impl Reader<'_> {
                 let mut out = Object::new();
                 for (key, value) in obj {
                     self.budget.charge(key.len())?;
-                    out.insert(key.clone(), self.expand(reference(value)?, depth + 1)?);
+                    out.insert(key.clone(), self.edge(value, depth + 1)?);
                 }
                 Node::Object(out)
             }
             Node::Array(items) => match items.as_slice() {
+                [Node::Text(ty), value]
+                    if self.live
+                        && matches!(ty.as_str(), "Instance" | "Class" | "WorkflowFunction") =>
+                {
+                    let data = self.expand(reference(value)?, depth + 1)?;
+                    let Node::Object(fields) = &data else {
+                        bail!("invalid reducer fields")
+                    };
+                    if ty == "WorkflowFunction" {
+                        ensure!(
+                            fields.len() == 1
+                                && fields.get("workflowId").and_then(Node::text).is_some(),
+                            "invalid workflow function"
+                        );
+                    } else {
+                        let id = fields
+                            .get("classId")
+                            .and_then(Node::text)
+                            .context("missing class id")?;
+                        ensure!(
+                            id.starts_with("class//")
+                                && id.ends_with("//Run")
+                                && fields.len() == if ty == "Class" { 1 } else { 2 }
+                                && (ty == "Class" || fields.contains_key("data")),
+                            "unsupported live class"
+                        );
+                    }
+                    descriptor(ty, data)
+                }
                 [Node::Text(ty), value] if ty == "Instance" && !self.live => {
                     let Some(Node::Object(entry)) = self.flat.get(reference(value)?) else {
                         bail!("invalid instance")
@@ -175,7 +242,7 @@ impl Reader<'_> {
                 _ => {
                     let mut out = Vec::new();
                     for child in items {
-                        out.push(self.expand(reference(child)?, depth + 1)?);
+                        out.push(self.edge(child, depth + 1)?);
                     }
                     Node::Array(out)
                 }

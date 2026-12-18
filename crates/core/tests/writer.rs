@@ -173,6 +173,34 @@ fn accepted(ticket: u64, name: &str, slot: u64, has_more: bool) -> Input {
 }
 
 #[test]
+fn conflict_can_only_acknowledge_creation_of_the_same_hook() {
+    for (request, correlation, valid) in [
+        ("hook_created", "one", true),
+        ("hook_created", "two", false),
+        ("hook_disposed", "one", false),
+    ] {
+        let mut writer = Writer::default();
+        writer.advance(load(3, 3)).unwrap();
+        let ticket = queue(&mut writer, request, false);
+        plan(&mut writer, ticket);
+        let result = writer.advance(Input::Accepted {
+            ticket,
+            slot: Some(4),
+            key: Some(Key {
+                event_type: "hook_conflict".into(),
+                correlation_id: Some(correlation.into()),
+            }),
+            allocated: Some(1),
+            has_more: false,
+        });
+        assert_eq!(result.is_ok(), valid);
+        if let Ok(view) = result {
+            assert_eq!(view.expected, Some(4));
+        }
+    }
+}
+
+#[test]
 fn out_of_band_slots_and_feed_echoes_do_not_change_the_fence() {
     let mut writer = Writer::default();
     writer.advance(load(5, 3)).unwrap();

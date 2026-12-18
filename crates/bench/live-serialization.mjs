@@ -14,6 +14,9 @@ import {
 import * as sdk from '../../packages/core/dist/serialization.js';
 import { transfer } from './handles.mjs';
 import { currentDriver } from './live-workflow.mjs';
+import { sdkValues } from './sdk-values.mjs';
+
+const values = sdkValues();
 
 export {
   cancelAbortReaders,
@@ -24,12 +27,15 @@ export {
 // to use the fast path. A repeated object can carry observable JS identity.
 function portable(value, seen, depth = 0) {
   if (depth > 64) return false;
+  if (value === undefined) {
+    seen.hasUndefined = true;
+    return true;
+  }
   if (value === null || typeof value === 'boolean') return true;
   if (typeof value === 'string') return value.isWellFormed();
   if (typeof value === 'number')
     return Math.abs(value) <= Number.MAX_SAFE_INTEGER && !Object.is(value, -0);
   if (typeof value !== 'object' || types.isProxy(value)) return false;
-  seen ??= new Set();
   if (seen.has(value) || Object.hasOwn(value, 'constructor')) return false;
   seen.add(value);
   return container(value, seen, depth);
@@ -56,7 +62,11 @@ function members(value, seen, depth, array) {
   if (array && keys.length !== value.length) return false;
   for (const [i, key] of keys.entries()) {
     if (array && key !== String(i)) return false;
-    if (!key.isWellFormed() || key === '__proto__' || key === '$workflow')
+    if (
+      !key.isWellFormed() ||
+      key === '__proto__' ||
+      (key === '$workflow' && !seen.projected)
+    )
       return false;
     const desc = Object.getOwnPropertyDescriptor(value, key);
     if (!('value' in desc) || !portable(desc.value, seen, depth + 1))
@@ -101,8 +111,18 @@ class DeliveryCodec {
     return fn();
   }
 
-  async write(value, invocation, compression, key, fallback) {
-    if (!portable(value)) return this.fallback(fallback);
+  async write(
+    value,
+    invocation,
+    compression,
+    key,
+    fallback,
+    projected = false
+  ) {
+    const seen = new Set();
+    seen.projected = projected;
+    if (!portable(value, seen)) return this.fallback(fallback);
+    if (seen.hasUndefined) value = values.project(value);
     const packed = transfer.encode([1, invocation, value]);
     const pair = this.#pairs.get(invocation);
     let raw;
@@ -181,8 +201,14 @@ export async function dehydrateStepArguments(...params) {
     input.thisVal !== undefined
   )
     return sdk.dehydrateStepArguments(...params);
-  const result = await codec.write(input.args, true, compression, key, () =>
-    sdk.dehydrateStepArguments(...params)
+  const args = input.args;
+  const result = await codec.write(
+    args,
+    true,
+    compression,
+    key,
+    () => sdk.dehydrateStepArguments(...params),
+    true
   );
   bindReplayInputStateContext(result, context);
   return result;
@@ -196,9 +222,9 @@ export async function hydrateStepArguments(...params) {
   const args = await codec.read(data, true, key, () => undefined);
   if (args === undefined) return sdk.hydrateStepArguments(...params);
   const invocation = {
-    args,
     closureVars: undefined,
     thisVal: undefined,
+    ...values.hydrate(args),
     [STATE_REFS_FIELD]: 1,
   };
   const parent = context ?? stateContextForData(data) ?? new StateContext();
@@ -211,7 +237,16 @@ export function dehydrateStepReturnValue(...params) {
   const [value, , key, , global, legacy, , compression] = params;
   if (!codec || global !== globalThis || legacy)
     return sdk.dehydrateStepReturnValue(...params);
-  return codec.write(value, false, compression, key, () =>
-    sdk.dehydrateStepReturnValue(...params)
+  const reduced =
+    value && typeof value === 'object' && !types.isProxy(value)
+      ? values.reduce(value)
+      : value;
+  return codec.write(
+    reduced,
+    false,
+    compression,
+    key,
+    () => sdk.dehydrateStepReturnValue(...params),
+    reduced !== value
   );
 }

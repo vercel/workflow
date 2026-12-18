@@ -44,6 +44,10 @@ The guest issues calls before the adapter matches them to production correlation
 
 The [[crates/bench/shadow-guest.mjs|guest]] reports [[crates/core/src/spec9/hooks.rs#HookInterest]] after each drain. [[crates/core/src/spec9/hooks.rs#Inbox]] holds registration outcomes separately from payloads until claimed. A race can leave a recorded loser outstanding when the guest finishes. Ordinary turn execution still requires complete settlement.
 
+[[crates/core/src/spec9/hooks.rs#StartHook]] identifies an admission-time registration. [[crates/core/src/spec9.rs#Replay]] consumes a normal draw for its first matching call but binds the admission ID, including parked pre-start receipts. Later calls use fresh IDs. The SDK handles admission and victim wakes.
+
+[[crates/core/src/spec9/hooks.rs#HookEnd]] carries a conflict or forced takeover separately from user data. A conflict settles registration with the owner when the guest can construct it. A takeover leaves earlier payloads deliverable and never advances delivery time. The guest reuses the same rejection across later awaits.
+
 [[crates/core/src/spec9.rs#AttributeWriter]] distinguishes workflow changes, which must match the guest call and resume it without advancing delivery time, from step writes, which identify a step attempt and consume no workflow ID.
 
 ### Rust-driven simulator execution
@@ -62,6 +66,8 @@ The adapter compares exact encoded snapshots before reusing a handle and gives c
 
 The [[crates/bench/live-serialization.mjs|live codec adapter]] uses [[crates/payload/src/devalue.rs#decode_live]] for portable workflow inputs, step inputs, results and hook receipts. [[crates/payload/src/devalue/write.rs#encode_invocation]] writes the marked argument vector. The SDK owns state contexts, captured environments, identity-bearing graphs, error objects, compression and encryption.
 
+[[crates/payload/src/devalue/write.rs#encode_live]] preserves SDK workflow references, run handles and undefined values. The [[crates/bench/sdk-values.mjs|realm adapter]] revives registered run classes locally. Step receiver identity participates in replay equality, so owner accessors and child reads target the recorded run. The bundle's [[packages/core/src/runtime/child-run-completion.ts#awaitChildRunCompletion]] shares one system hook across awaited children.
+
 [[crates/bridge/src/live_payload.rs#Roots#initial]] can register a large argument list as it is decoded. [[crates/bridge/src/live_payload.rs#Roots#serialize]] encodes a matching root or byte leaf directly. For each shape, a delivery can reuse its last binding and plaintext pair by exact byte comparison. Authentication still precedes reuse, and each read creates fresh mutable values.
 
 [[crates/core/src/spec9.rs#Replay]] keeps correlation IDs for duplicate detection and indexes open calls by guest issue order. A partial commit marks only the creations that landed. [[crates/core/src/spec9/order.rs#consumption_order]] checks physical suffixes. A changed prefix without a verified repair requires a fresh engine and guest. The physical slot count is independent of the writer's in-band position.
@@ -74,7 +80,7 @@ The [[crates/bench/workbench-preload.mjs|Node preload]] shares a lazy registrati
 
 The host reuses [[packages/core/src/workflow.ts#compileWorkflowBundle|SDK-compiled scripts]] in fresh contexts. Running the guest bootstrap separately preserves the source-map positions. The [[crates/bench/guest.mjs|guest]] rebuilds nested step errors in its own realm and forwards uncaught rejections to the SDK's fenced failure path.
 
-[[crates/core/src/spec9/hooks.rs#HookInterest]] carries optional metadata by operation ID. [[crates/core/src/spec9/live.rs#decide]] supplies it to the host only for uncommitted hook creations, so token reuse cannot replace an earlier owner's metadata.
+[[crates/core/src/spec9/hooks.rs#HookInterest]] carries optional metadata and creation options by operation ID. [[crates/core/src/spec9/live.rs#decide]] supplies metadata only for uncommitted creations and keeps disposals in the terminal drain so retained tokens can be released early.
 
 ### Rust run-ahead and recovery
 

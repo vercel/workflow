@@ -7,8 +7,8 @@ mod hooks;
 pub mod live;
 mod order;
 pub mod writer;
-pub use hooks::HookInterest;
 use hooks::Inbox;
+pub use hooks::{HookEnd, HookInterest, HookOptions, HookOwner, StartHook};
 pub use order::consumption_order;
 
 use super::{Activation, Effect, Engine, Job, Pending, Reply, Resolution, Turn};
@@ -27,6 +27,7 @@ use std::{
 )]
 pub struct History<P> {
     pub run_id: String,
+    pub start_hook: Option<StartHook>,
     pub workflow_name: String,
     pub deployment_id: String,
     pub spec_version: u32,
@@ -114,12 +115,20 @@ pub enum Kind<P> {
     },
     HookCreated {
         token: String,
+        token_retention_until: Option<u64>,
+    },
+    HookConflict {
+        token: String,
+        conflicting_run_id: Option<String>,
+        force_refused_reason: Option<String>,
     },
     HookReceived {
         token: Option<String>,
         payload: P,
     },
-    HookDisposed,
+    HookDisposed {
+        force_claimed_by: Option<HookOwner>,
+    },
     WaitCreated {
         resume_at: u64,
     },
@@ -208,6 +217,8 @@ pub enum Progress<P, R = Report<P>> {
         first_id: u32,
         turn: Activation<P>,
         rejected: bool,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        hook_end: Option<HookEnd>,
     },
     Verified(R),
 }
@@ -216,6 +227,8 @@ struct Claim<P> {
     operation: Operation<P>,
     created: bool,
     retrying: bool,
+    hook_options: HookOptions,
+    token_retention_until: Option<u64>,
 }
 
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -247,6 +260,9 @@ pub struct Replay<P> {
     issued: HashMap<String, u32>,
     claims: BTreeMap<u32, Claim<P>>,
     buffered: Inbox<P>,
+    start_hook: Option<StartHook>,
+    start_bound: bool,
+    start_taken: bool,
     clock: Clock,
     // The Node host computes a new relative sleep against delivery time.
     // Only live sessions opt in. Shadow replay still checks exact deadlines.
@@ -266,6 +282,14 @@ impl<P: Clone + Default + Eq> Replay<P> {
             || history.seq != history.events.len() as u64
         {
             return Err(invalid("unsupported or incomplete run"));
+        }
+        if let Some(start) = &history.start_hook {
+            if start.token.is_empty()
+                || start.hook_id.strip_prefix("hook_") != history.run_id.strip_prefix("wrun_")
+                || !start.hook_id.starts_with("hook_")
+            {
+                return Err(invalid("invalid start hook"));
+            }
         }
         let next: [u8; 26] = history
             .first_ulid
@@ -325,6 +349,9 @@ impl<P: Clone + Default + Eq> Replay<P> {
             issued: HashMap::new(),
             claims: BTreeMap::new(),
             buffered: Inbox::default(),
+            start_hook: history.start_hook,
+            start_bound: false,
+            start_taken: false,
             clock: history.clock,
             sleep_origin: None,
             now: history.epoch,
@@ -337,7 +364,11 @@ impl<P: Clone + Default + Eq> Replay<P> {
         })
     }
 
-    fn issue(&mut self, effect: Effect<P>) -> Result<(), &'static str> {
+    fn issue(
+        &mut self,
+        effect: Effect<P>,
+        hooks: Option<&HookInterest<P>>,
+    ) -> Result<(), &'static str> {
         let (id, prefix) = match &effect {
             Effect::Step { id, .. } => (*id, "step"),
             Effect::Arm { id, .. } => (*id, "wait"),
@@ -345,8 +376,43 @@ impl<P: Clone + Default + Eq> Replay<P> {
             Effect::SetAttributes { id, .. } => (*id, "attr"),
             _ => return Err("retry policy belongs to the production step owner"),
         };
-        let correlation_id = format!("{prefix}_{}", std::str::from_utf8(&self.next).unwrap());
+        let mut correlation_id = format!("{prefix}_{}", std::str::from_utf8(&self.next).unwrap());
         increment(&mut self.next)?;
+        let mut created = false;
+        let mut hook_options = HookOptions::default();
+        let mut token_retention_until = None;
+        if let Effect::Listen { token, .. } = &effect {
+            if let Some((_, options)) = hooks.and_then(|h| h.options.iter().find(|(n, _)| *n == id))
+            {
+                hook_options = options.clone();
+                if let Some(ms) = options.min_retention_ms {
+                    token_retention_until = Some(
+                        self.sleep_origin
+                            .unwrap_or(self.now)
+                            .checked_add(ms)
+                            .ok_or("hook retention overflow")?,
+                    );
+                }
+            }
+            if let Some(start) = &self.start_hook {
+                // Opening consumes one draw even though admission supplied
+                // the identity. Only the first matching call binds.
+                if !self.start_bound && token == &start.token {
+                    self.start_bound = true;
+                    self.buffered.bind_start(id);
+                    correlation_id.clone_from(&start.hook_id);
+                    created = true;
+                    token_retention_until = start.token_retention_until;
+                    if self.start_taken {
+                        self.issued.insert(correlation_id, id);
+                        return Ok(());
+                    }
+                } else if correlation_id == start.hook_id {
+                    correlation_id = format!("hook_{}", std::str::from_utf8(&self.next).unwrap());
+                    increment(&mut self.next)?;
+                }
+            }
+        }
         let operation = Operation {
             correlation_id: correlation_id.clone(),
             effect,
@@ -358,8 +424,10 @@ impl<P: Clone + Default + Eq> Replay<P> {
             id,
             Claim {
                 operation,
-                created: false,
+                created,
                 retrying: false,
+                hook_options,
+                token_retention_until,
             },
         );
         Ok(())
@@ -406,7 +474,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
                 .engine
                 .schedule(reply.calls, self.sleep_origin.unwrap_or(self.now))?
             {
-                self.issue(effect)?
+                self.issue(effect, hooks)?
             }
             if reply.result.is_none() && self.engine.pending.is_empty() {
                 return Err("guest blocked without a pending operation");
@@ -439,7 +507,16 @@ impl<P: Clone + Default + Eq> Replay<P> {
             {
                 if let Some(delivery) = hooks.and_then(|interest| self.buffered.take(interest)) {
                     self.now = self.now.max(delivery.at);
-                    return Ok(self.activate(delivery.slot, vec![delivery.resolution], false));
+                    if delivery.end.is_some() {
+                        self.engine.pending.remove(&delivery.resolution.id);
+                        self.buffered.remove(delivery.resolution.id);
+                    }
+                    return Ok(self.activate(
+                        delivery.slot,
+                        vec![delivery.resolution],
+                        false,
+                        delivery.end,
+                    ));
                 }
             }
             let Some(&slot) = self.report.order.get(self.position) else {
@@ -454,13 +531,48 @@ impl<P: Clone + Default + Eq> Replay<P> {
             };
             check_inbox = matches!(
                 event.kind,
-                Kind::HookCreated { .. } | Kind::HookReceived { .. }
+                Kind::HookCreated { .. }
+                    | Kind::HookReceived { .. }
+                    | Kind::HookConflict { .. }
+                    | Kind::HookDisposed { .. }
             );
             self.slot = slot;
             if matches!(event.kind, Kind::Noop) {
                 continue;
             }
             let at = event.created_at;
+            if let Some(start) = &self.start_hook {
+                if !self.start_bound && event.correlation_id.as_ref() == Some(&start.hook_id) {
+                    if self.start_taken {
+                        return Err("start hook already taken");
+                    }
+                    let (value, end, time) = match event.kind {
+                        Kind::HookReceived { token, payload }
+                            if token.as_ref().is_none_or(|t| t == &start.token) =>
+                        {
+                            (Some(payload), None, at)
+                        }
+                        Kind::HookDisposed {
+                            force_claimed_by: Some(owner),
+                        } => {
+                            self.start_taken = true;
+                            (None, Some(HookEnd::Taken(owner)), 0)
+                        }
+                        _ => return Err("unexpected unopened start hook event"),
+                    };
+                    self.buffered.push(
+                        self.offset + self.position as u64,
+                        slot,
+                        time,
+                        Resolution {
+                            id: u32::MAX,
+                            value,
+                        },
+                        end,
+                    );
+                    continue;
+                }
+            }
             let rejected = matches!(event.kind, Kind::StepFailed { .. });
             let job = match event.kind {
                 Kind::RunCreated { .. } if self.report.status == Status::Pending => continue,
@@ -506,7 +618,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
             self.engine.now_ms = self.now;
             let activation = self.engine.resolve(&turn)?;
             if self.report.result.is_none() {
-                return Ok(self.activate(slot, activation.jobs, rejected));
+                return Ok(self.activate(slot, activation.jobs, rejected, None));
             }
             self.report.inert += 1;
         }
@@ -553,17 +665,60 @@ impl<P: Clone + Default + Eq> Replay<P> {
             return Ok(None);
         };
         if let Effect::Listen { id, ref token } = claim.operation.effect {
-            if matches!(kind, Kind::HookDisposed) && claim.created {
+            if matches!(
+                kind,
+                Kind::HookDisposed {
+                    force_claimed_by: None
+                }
+            ) && claim.created
+            {
                 self.engine.pending.remove(&id);
                 self.buffered.remove(id);
                 self.claims.remove(&id);
                 return Ok(None);
             }
             if reusable {
+                let mut end = None;
+                let mut time = at;
                 let value = match kind {
-                    Kind::HookCreated { token: t } if !claim.created && token == &t => {
+                    Kind::HookCreated {
+                        token: t,
+                        token_retention_until,
+                    } if !claim.created && token == &t => {
                         claim.created = true;
+                        claim.token_retention_until = token_retention_until;
                         self.now = self.now.max(at);
+                        None
+                    }
+                    Kind::HookConflict {
+                        token: t,
+                        conflicting_run_id,
+                        force_refused_reason,
+                    } if !claim.created && token == &t => {
+                        end = Some(HookEnd::Conflict {
+                            conflicting_run_id,
+                            unsupported_force: claim.hook_options.force
+                                && force_refused_reason.is_none(),
+                        });
+                        self.now = self.now.max(at);
+                        None
+                    }
+                    Kind::HookDisposed {
+                        force_claimed_by: Some(owner),
+                    } => {
+                        // The takeover may precede the creation journal.
+                        // It settles registration but never advances Date.now().
+                        if !claim.created {
+                            self.buffered.push(
+                                self.offset + self.position as u64,
+                                self.slot,
+                                0,
+                                Resolution { id, value: None },
+                                None,
+                            );
+                        }
+                        time = 0;
+                        end = Some(HookEnd::Taken(owner));
                         None
                     }
                     Kind::HookReceived { token: t, payload }
@@ -573,11 +728,15 @@ impl<P: Clone + Default + Eq> Replay<P> {
                     }
                     _ => return Err("unexpected hook lifecycle or token"),
                 };
+                if end.is_some() {
+                    self.claims.remove(&id);
+                }
                 self.buffered.push(
                     self.offset + self.position as u64,
                     self.slot,
-                    at,
+                    time,
                     Resolution { id, value },
+                    end,
                 );
                 return Ok(None);
             }
@@ -624,6 +783,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
         slot: u64,
         jobs: Vec<Resolution<P>>,
         rejected: bool,
+        hook_end: Option<HookEnd>,
     ) -> Progress<P, R> {
         self.slot = slot;
         self.engine.now_ms = self.now;
@@ -635,6 +795,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
                 jobs,
             },
             rejected,
+            hook_end,
         }
     }
 }
@@ -763,7 +924,7 @@ impl<P: Eq> Claim<P> {
             {
                 return Ok(Some(Job::Timer { id: *id }));
             }
-            (Effect::Listen { token, .. }, Kind::HookCreated { token: t })
+            (Effect::Listen { token, .. }, Kind::HookCreated { token: t, .. })
                 if !self.created && token == &t =>
             {
                 self.created = true

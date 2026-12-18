@@ -441,7 +441,14 @@ impl Writer {
                     return Err("expected batch receipt");
                 };
                 if key.is_some() != slot.is_some()
-                    || key.as_ref().is_some_and(|k| k != &intent.key)
+                    || key.as_ref().is_some_and(|k| {
+                        // The World journals a conflict in place of creation.
+                        k != &intent.key
+                            && !(intent.key.event_type == "hook_created"
+                                && k.event_type == "hook_conflict"
+                                && k.correlation_id.is_some()
+                                && k.correlation_id == intent.key.correlation_id)
+                    })
                     || slot.is_some_and(|n| !(1..=MAX_SLOT).contains(&n))
                 {
                     return Err("invalid write receipt");

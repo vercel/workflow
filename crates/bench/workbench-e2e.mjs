@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildAddon, buildWasm } from './bridge.mjs';
 import { cases } from './workbench-cases.mjs';
@@ -38,6 +39,7 @@ const env = {
   WORKFLOW_LOCAL_BASE_URL: origin,
   WORKFLOW_SPEC_VERSION: '9',
   WORKFLOW_VM: 'node',
+  WORKFLOW_E2E_EXPECT_START_HOOK: '1',
   WORKFLOW_PUBLIC_MANIFEST: '1',
   WORKFLOW_MAX_INLINE_STEPS: '2',
   WORKFLOW_OPTIMISTIC_INLINE_START: '0',
@@ -64,10 +66,21 @@ function reached(run, deliveries) {
   });
 }
 
-function trackedRuns() {
+function trackedRuns(db) {
   const sidecar = 'e2e-diagnostics-nextjs-turbopack-local.json';
   copyFileSync(sidecar, join(out, 'runs.json'));
-  const runs = JSON.parse(readFileSync(sidecar, 'utf8'));
+  const tracked = JSON.parse(readFileSync(sidecar, 'utf8'));
+  const runs = [];
+  const status = db.prepare('SELECT status FROM runs WHERE run_id = ?');
+  // The first concurrent force case to reach the shared capability probe
+  // owns both starts in the sidecar. Its cleanup races resume with cancel.
+  const probe =
+    db.prepare(`SELECT json_extract(doc, '$.eventData.token') AS token
+    FROM events WHERE run_id = ? AND event_type = 'hook_created'
+    AND json_extract(doc, '$.eventData.token') GLOB 'force-probe-*'`);
+  const probes = [];
+  const children = db.prepare(`SELECT run_id AS runId, status FROM runs
+    WHERE json_extract(doc, '$.attributes.$rootRunId') = ?`);
   // The diagnostics sidecar records each test's starts in order, even
   // when the other tests' starts interleave with them.
   const outcomes = new Map();
@@ -80,14 +93,65 @@ function trackedRuns() {
   } of cases) {
     outcomes.set(title, ordered?.slice() ?? Array(copies * runs).fill(outcome));
   }
-  for (const run of runs) {
+  const byId = new Map();
+  for (const run of tracked) {
+    const prior = byId.get(run.runId);
+    if (prior) {
+      assert.equal(prior.testName, run.testName);
+      prior.tracks++;
+      continue;
+    }
+    run.tracks = 1;
+    byId.set(run.runId, run);
+    const { status: actual } = status.get(run.runId);
+    runs.push(run);
+    const match = probe.get(run.runId);
+    if (match) {
+      probes.push(match.token);
+      assert.ok(['completed', 'cancelled'].includes(actual));
+      run.outcome = actual;
+      run.testName = 'force-claim capability probe';
+      continue;
+    }
     run.outcome = outcomes.get(run.testName)?.shift();
     assert.ok(run.outcome, `unexpected run for ${run.testName}`);
+    assert.equal(actual, run.outcome, run.testName);
+    const { descendants } = baseline.get(run.testName);
+    if (descendants) {
+      const spawned = children.all(run.runId);
+      assert.equal(spawned.length, descendants, run.testName);
+      for (const child of spawned) {
+        assert.equal(child.status, 'completed', child.runId);
+        runs.push({
+          runId: child.runId,
+          testName: `${run.testName} (child)`,
+          outcome: child.status,
+        });
+      }
+    }
   }
+  assert.equal(probes.length, 2, 'expected both force-claim probe runs');
+  assert.equal(probes[0], probes[1]);
+  checkTracks(byId);
   for (const [title, remaining] of outcomes)
     assert.equal(remaining.length, 0, `missing run for ${title}`);
   assert.equal(new Set(runs.map((r) => r.runId)).size, runs.length);
   return runs;
+}
+
+function checkTracks(byId) {
+  // Some child tests both startTracked() and explicitly trackRun() the
+  // same parent. Check every expected occurrence without counting it twice.
+  for (const [title, group] of Object.entries(
+    Object.groupBy(byId.values(), (r) => r.testName)
+  )) {
+    const tracks = baseline.get(title)?.tracks ?? 1;
+    assert.deepEqual(
+      group.map((r) => r.tracks),
+      Array.isArray(tracks) ? tracks : group.map(() => tracks),
+      title
+    );
+  }
 }
 
 async function checkRuns() {
@@ -101,7 +165,19 @@ async function checkRuns() {
     Array(copies).fill(title)
   );
   assert.deepEqual(passed.sort(), expected.toSorted(), 'E2E baseline changed');
-  const runs = trackedRuns();
+  const db = new DatabaseSync(join(env.WORKFLOW_LOCAL_DATA_DIR, 'world.db'), {
+    readOnly: true,
+  });
+  let runs;
+  try {
+    runs = trackedRuns(db);
+    writeFileSync(
+      join(out, 'verified-runs.json'),
+      JSON.stringify(runs, null, 2)
+    );
+  } finally {
+    db.close();
+  }
   // A race winner can publish run_completed while the handler is still
   // draining a losing inline body. Wait for the actual delivery records.
   const deadline = Date.now() + 30_000;
@@ -133,7 +209,7 @@ async function checkRuns() {
       count('starts') && count('writePlans'),
       `${runId}: missing Rust plans`
     );
-    const { queued } = baseline.get(testName);
+    const queued = baseline.get(testName)?.queued;
     assert.equal(
       count('completions'),
       Number(outcome === 'completed'),

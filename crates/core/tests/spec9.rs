@@ -1,8 +1,8 @@
 use workflow_sdk_core::{
     Call, Reply, Resolution,
     spec9::{
-        AttributeWriter, Clock, Event, History, HookInterest, Kind, Progress, Replay, Status,
-        consumption_order,
+        AttributeWriter, Clock, Event, History, HookEnd, HookInterest, HookOwner, Kind, Progress,
+        Replay, StartHook, Status, consumption_order,
         live::{Decision, Input, Invocation, Repair, Session},
     },
 };
@@ -81,6 +81,7 @@ fn log(clock: Clock) -> History<i32> {
     events[7].created_at = 4;
     History {
         run_id: "run".into(),
+        start_hook: None,
         spec_version: 11,
         workflow_name: "join".into(),
         deployment_id: "build".into(),
@@ -528,6 +529,7 @@ fn claims_follow_guest_issue_order_and_sealed_slots_never_move_the_clock() {
                 first_id: 2,
                 turn,
                 rejected: false,
+                ..
             }) = replay.advance(Some(reply))
             else {
                 panic!("expected result")
@@ -684,6 +686,7 @@ fn live_hook_metadata_belongs_to_the_issued_operation_until_creation() {
         3,
         Kind::HookCreated {
             token: "alpha".into(),
+            token_retention_until: None,
         },
         Some(&first),
     );
@@ -701,6 +704,103 @@ fn live_hook_metadata_belongs_to_the_issued_operation_until_creation() {
 }
 
 #[test]
+fn early_start_receipts_stay_ahead_of_takeover_without_moving_the_clock_on_loss() {
+    let mut history = log(Clock::Delivery);
+    history.run_id = "wrun_owner".into();
+    history.start_hook = Some(StartHook {
+        hook_id: "hook_owner".into(),
+        token: "inbox".into(),
+        token_retention_until: None,
+    });
+    history.events.truncate(1);
+    let owner = HookOwner {
+        run_id: "wrun_other".into(),
+        hook_id: Some("hook_other".into()),
+    };
+    history.events.extend([
+        event(
+            2,
+            Kind::HookReceived {
+                token: None,
+                payload: 10,
+            },
+            Some("hook_owner"),
+        ),
+        event(3, Kind::RunStarted, None),
+        event(
+            4,
+            Kind::HookReceived {
+                token: None,
+                payload: 20,
+            },
+            Some("hook_owner"),
+        ),
+        event(
+            5,
+            Kind::HookDisposed {
+                force_claimed_by: Some(owner.clone()),
+            },
+            Some("hook_owner"),
+        ),
+        event(
+            6,
+            Kind::WaitCreated { resume_at: 7 },
+            Some(&format!("wait_{}", history.first_ulid)),
+        ),
+        event(
+            7,
+            Kind::WaitCompleted { resume_at: Some(7) },
+            Some(&format!("wait_{}", history.first_ulid)),
+        ),
+    ]);
+    history.seq = history.events.len() as u64;
+    for row in &mut history.events {
+        row.run_id.clone_from(&history.run_id);
+    }
+    history.events[4].created_at = 100;
+    let mut session = Session::new(history).unwrap();
+    session.advance(Input::Start).unwrap();
+    let reply = |calls| Reply {
+        calls,
+        result: None,
+    };
+    let wait = Input::Reply(
+        reply(vec![Call::Sleep { delay_ms: 6 }]),
+        HookInterest::default(),
+    );
+    assert!(matches!(
+        session.advance(wait),
+        Ok(Progress::Activate { .. })
+    ));
+    let mut calls = vec![Call::Hook {
+        token: "inbox".into(),
+    }];
+    for expected in [Some(10), Some(20), None] {
+        let interest = HookInterest {
+            payloads: vec![1],
+            ..Default::default()
+        };
+        let next = Input::Reply(reply(std::mem::take(&mut calls)), interest);
+        let Progress::Activate { turn, hook_end, .. } = session.advance(next).unwrap() else {
+            panic!("missing start receipt");
+        };
+        assert_eq!(
+            turn.jobs,
+            [Resolution {
+                id: 1,
+                value: expected
+            }]
+        );
+        assert_eq!(turn.now_ms, 7);
+        if expected.is_some() {
+            assert!(hook_end.is_none());
+        } else {
+            assert!(matches!(hook_end, Some(HookEnd::Taken(by)) if by == owner));
+        }
+    }
+}
+
+#[test]
 fn registration_and_buffered_payloads_are_distinct_and_claimed_in_order() {
     let mut history = log(Clock::Delivery);
     let hook = format!("hook_{}", history.first_ulid);
@@ -711,6 +811,7 @@ fn registration_and_buffered_payloads_are_distinct_and_claimed_in_order() {
             3,
             Kind::HookCreated {
                 token: "review".into(),
+                token_retention_until: None,
             },
             Some(&hook),
         ),

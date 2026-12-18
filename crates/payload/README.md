@@ -156,10 +156,13 @@ step invocations write base64 straight into their destination frame.
 For live JS calls, `devalue::encode_invocation` takes the complete argument
 list and writes the SDK's `args`, `closureVars`, `thisVal`, `stateRefs`
 envelope. The state marker shares the reference of an earlier numeric 1.
-`devalue::decode_live` rejects shared containers, captured environments,
-unmarked inputs and runtime-specific revivers so the adapter can use the
-SDK for those cases. The single-argument shapes remain available to other
-language bindings.
+`devalue::encode_live` and `devalue::decode_live` preserve undefined roots
+and edges, workflow function references and SDK `Run` descriptors. A step
+receiver travels with its arguments for replay equality. The [JS adapter](../bench/sdk-values.mjs)
+looks up the registered class in the receiving realm. These live descriptors
+use a separate profile from ordinary portable application extensions.
+Shared containers, captured environments, unmarked inputs and other
+runtime-specific revivers use the SDK.
 
 The native `storage` feature can wrap portable or opaque frames in `gzip` or `zstd` and then
 in `encr` (AES-256-GCM, fresh 12-byte nonce, ciphertext and 16-byte tag).

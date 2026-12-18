@@ -14,7 +14,12 @@ import { nodeGuest, quickGuest } from './guest.mjs';
 import { transfer } from './handles.mjs';
 import { LivePayloads } from './live-payload.mjs';
 import { deliveryCodec } from './live-serialization.mjs';
-import { prepareEvents, prepareHistory } from './production.mjs';
+import {
+  bundleInput,
+  prepareEvents,
+  prepareHistory,
+  tokenGenerator,
+} from './production.mjs';
 
 export {
   compileDynamicWorkflowBundle,
@@ -81,6 +86,8 @@ function suspension(items, serializationGlobal) {
   const observed = new Set();
   for (const item of items) {
     if (item.type === 'wait') item.resumeAt = new Date(item.resumeAt);
+    if (item.tokenRetentionUntil !== undefined)
+      item.tokenRetentionUntil = new Date(item.tokenRetentionUntil);
     if (item.type === 'hook' && item.observed) observed.add(item.correlationId);
     if (item.type === 'hook' && item.metadata?.$workflow === 'null')
       item.metadata = null;
@@ -139,7 +146,6 @@ export async function replayWorkflow(options) {
   assert.equal(workflowCode, driver.code, 'unexpected simulator bundle');
   assert.equal(workflowRun.status, 'running');
   assert.equal(workflowRun.executionContext.workflowVm, 'node');
-  assert.ok(!options.startHook, 'unsupported start hook');
   // The SDK marks step inputs from a state-aware replay. The bridge returns
   // host-realm values, but the state binding must be local to this replay.
   const serializationGlobal = Object.create(globalThis);
@@ -163,13 +169,15 @@ export async function replayWorkflow(options) {
     physical,
     physical.length,
     encryptionKey,
-    codec
+    codec,
+    options.startHook
   );
   const guest = await (driver.guest === 'quickjs' ? quickGuest : nodeGuest)(
-    [workflowRun.workflowName, ...argument],
+    bundleInput(history, argument),
     driver.program ??
       driver.programFor(options.compiledWorkflowScripts.bundleScript),
-    () => driver.stats.workflowErrors++
+    () => driver.stats.workflowErrors++,
+    tokenGenerator(history)
   );
   guests.add(guest);
   function release() {
@@ -253,7 +261,7 @@ export async function replayWorkflow(options) {
           true
         );
       const output = await (codec
-        ? codec.write(result, false, true, encryptionKey, fallback)
+        ? codec.write(result, false, true, encryptionKey, fallback, true)
         : fallback());
       if (drain.length)
         await options.drainPendingQueue(

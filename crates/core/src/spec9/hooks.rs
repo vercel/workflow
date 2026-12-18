@@ -1,6 +1,56 @@
 use super::Resolution;
 use std::collections::{HashMap, VecDeque};
 
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
+pub struct StartHook {
+    pub hook_id: String,
+    pub token: String,
+    pub token_retention_until: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default, rename_all = "camelCase")
+)]
+pub struct HookOptions {
+    pub force: bool,
+    pub is_system: bool,
+    pub min_retention_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
+pub struct HookOwner {
+    pub run_id: String,
+    pub hook_id: Option<String>,
+}
+
+/// Control information, never confused with a user's payload.
+#[derive(Debug)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "camelCase", rename_all_fields = "camelCase")
+)]
+pub enum HookEnd {
+    Conflict {
+        conflicting_run_id: Option<String>,
+        unsupported_force: bool,
+    },
+    Taken(HookOwner),
+}
+
 /// Current guest subscriptions, separate from durable hook creations.
 /// Multiple concurrent awaits of the same hook share one subscription.
 #[derive(Default, Debug)]
@@ -21,6 +71,11 @@ pub struct HookInterest<P = i32> {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub metadata: Vec<(u32, P)>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub options: Vec<(u32, HookOptions)>,
 }
 
 pub(super) struct Delivery<P> {
@@ -28,12 +83,14 @@ pub(super) struct Delivery<P> {
     pub slot: u64,
     pub at: u64,
     pub resolution: Resolution<P>,
+    pub end: Option<HookEnd>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Subscription {
     Registration(u32),
     Payload(u32),
+    End(u32),
 }
 
 /// A buffered payload can be claimed much later than its physical slot.
@@ -58,8 +115,17 @@ impl<P> Inbox<P> {
         }
     }
 
-    pub fn push(&mut self, order: u64, slot: u64, at: u64, resolution: Resolution<P>) {
-        let key = if resolution.value.is_some() {
+    pub fn push(
+        &mut self,
+        order: u64,
+        slot: u64,
+        at: u64,
+        resolution: Resolution<P>,
+        end: Option<HookEnd>,
+    ) {
+        let key = if end.is_some() {
+            Subscription::End(resolution.id)
+        } else if resolution.value.is_some() {
             Subscription::Payload(resolution.id)
         } else {
             Subscription::Registration(resolution.id)
@@ -69,12 +135,27 @@ impl<P> Inbox<P> {
             slot,
             at,
             resolution,
+            end,
         });
+    }
+
+    // A start hook can receive payloads or be taken before its first
+    // createHook call. Preserve the original consumption ranks on binding.
+    pub fn bind_start(&mut self, id: u32) {
+        for key in [Subscription::Payload, Subscription::End] {
+            if let Some(mut parked) = self.0.remove(&key(u32::MAX)) {
+                for delivery in &mut parked {
+                    delivery.resolution.id = id;
+                }
+                self.0.insert(key(id), parked);
+            }
+        }
     }
 
     pub fn remove(&mut self, id: u32) {
         self.0.remove(&Subscription::Registration(id));
         self.0.remove(&Subscription::Payload(id));
+        self.0.remove(&Subscription::End(id));
     }
 
     pub fn take(&mut self, interest: &HookInterest<P>) -> Option<Delivery<P>> {
@@ -86,6 +167,14 @@ impl<P> Inbox<P> {
             .copied()
             .map(Subscription::Registration)
             .chain(interest.payloads.iter().copied().map(Subscription::Payload))
+            .chain(
+                interest
+                    .registrations
+                    .iter()
+                    .chain(&interest.payloads)
+                    .copied()
+                    .map(Subscription::End),
+            )
             .filter_map(|key| Some((self.0.get(&key)?.front()?.order, key)))
             .min_by_key(|(order, _)| *order)?
             .1;

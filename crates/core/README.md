@@ -99,6 +99,19 @@ null is a real payload. Rust buffers receipts until claimed and chooses
 among ready subscriptions by consumption order. An unclaimed payload does
 not advance the delivery clock. `advance` retains one-shot behavior.
 
+`History::start_hook` represents a hook created at admission. The first
+matching call consumes a normal ID draw but opens the admission ID. Rust
+parks receipts and takeovers for that ID even before `run_started`, and
+binds them in consumption order if the guest ever opens it. Subsequent
+claims for the token are ordinary registrations.
+
+`Progress::Activate::hook_end` carries conflict or takeover details outside
+the payload. A conflict names the owner for registration and rejects payload
+waits. A takeover follows all earlier receipts, leaves registration successful
+and does not advance the delivery clock. The guest retains the rejection for
+later awaits. The writer accepts `hook_conflict` as the receipt of a
+`hook_created` only for the same correlation.
+
 Workflow attribute writes consume an operation ID. Replay compares the
 ordered changes and reserved-key flag, then acknowledges the write without
 advancing the delivery clock. A step's write checks its owning step and
@@ -125,7 +138,8 @@ without starting the guest twice.
 `Decision::Suspend` lists active calls in guest issue order. A creation in
 the log sets `has_created_event`; it is still pending but must not be
 created again. `Decision::Complete` carries the result and any unrecorded
-calls for the terminal drain. The host records these without dispatching
+calls for the terminal drain, plus disposals that may release a retained
+token or precede a new claim. The host records these without dispatching
 bodies. A completed race leaves its recorded losers alone.
 
 The guest can attach a portable metadata snapshot to a hook by operation
