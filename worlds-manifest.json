@@ -550,6 +550,34 @@
       "services": [],
       "requiresCredentials": true,
       "credentialsNote": "Requires a Supabase project with the better-supabase workflow-sdk and jobs blocks installed (Postgres, Supabase Queues, Vault)"
+    },
+    {
+      "id": "better-world-redis",
+      "type": "community",
+      "package": "better-world-redis",
+      "name": "Redis (better-world-redis)",
+      "description": "Redis World with a durable queue, progress streams and shared rate limits on a single Redis primary.",
+      "repository": "https://github.com/victor-teles/worlds-redis",
+      "docs": "https://github.com/victor-teles/worlds-redis#readme",
+      "example": "https://github.com/victor-teles/worlds-redis/tree/main/examples/hono-orders",
+      "features": ["encryption"],
+      "env": {
+        "WORKFLOW_TARGET_WORLD": "better-world-redis",
+        "WORKFLOW_REDIS_URL": "redis://localhost:6379"
+      },
+      "services": [
+        {
+          "name": "redis",
+          "image": "redis:7-alpine",
+          "ports": ["6379:6379"],
+          "healthCheck": {
+            "cmd": "redis-cli ping",
+            "interval": "10s",
+            "timeout": "5s",
+            "retries": 5
+          }
+        }
+      ]
     }
   ]
 }
