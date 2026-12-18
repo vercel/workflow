@@ -5,17 +5,92 @@ with the live Rust experiment using one compiled workflow bundle and the
 same in-memory World. It measures completed workflows, including real step
 bodies and delivery through the SDK's queue handler.
 
+## QuickJS activation transport
+
+Both live guests now use the host's binding CBOR codec. QuickJS-WASI
+copies projected values through temporary handles. The adapter packs a
+single ordinary resolution or a single step without hook interest into
+a tuple for the VM crossing, then reconstructs the full Rust message.
+The durable codec, Rust protocol and guest drain boundaries stay the same.
+
+```sh
+node crates/bench/end-to-end.mjs --quickjs-guest-codec > guest.json
+node crates/bench/end-to-end.mjs > host.json
+jq -es 'map({system, hashes, settings, iterations, warmups, profiles, processes,
+  runs: [.runs[] | {guest, binding, results: (.results | map_values({
+    work, probes: [.probes[]? | {calls, bytesIn, bytesOut, stats, activations}]
+  }))}]}) | .[0] == .[1]' guest.json host.json
+```
+
+### Matched results with the host codec
+
+The QuickJS guest spent most of its cold replay time handling activations.
+Moving its wire codec to the host and using tuples cut median wake-to-body
+time by 34% with Wasm and 35% with native Rust. The full timer finished
+19% and 17% sooner, respectively. The shipping QuickJS stack still woke
+sooner and finished the fan-out faster.
+
+Apple M3 Max, macOS arm64, Node 24.24.0, Rust 1.93.1, SDK base `5740909a2`.
+The pair used the same compiled bundle (`11d309f2704a`), Wasm and napi-rs
+binaries. Each run measured 2,160 workflows, 60 per cell in three processes.
+Work fingerprints matched, including event order and serialized outputs
+for each stack. All 216 Rust probes per run matched on decisions, activation
+counts and Rust traffic by route. No portable case fell back to the SDK.
+
+**Default path, p50 / p95 in ms**. Peak RSS is the median high-water mark
+of an entire worker in MiB. These are single-workflow measurements with
+an in-memory World. Both Rust guests use the Node delivery loop; the SDK
+controls use their own orchestrators.
+
+| Guest / engine | One | Chain | Fan-out | Hook | Binary | Full timer | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Node / SDK | 2.55 / 3.11 | 40.43 / 55.29 | 14.40 / 16.90 | 6.44 / 7.43 | 4.71 / 6.72 | 210.87 / 282.41 | 317.8 |
+| Node / Wasm | 1.69 / 3.08 | 5.97 / 7.86 | 10.78 / 13.63 | 2.96 / 4.56 | 3.84 / 5.46 | 32.32 / 42.93 | 445.7 |
+| Node / Native | 1.51 / 3.18 | 6.10 / 7.61 | 10.72 / 14.14 | 2.89 / 4.58 | 3.68 / 5.68 | 33.51 / 41.46 | 397.1 |
+| QuickJS / SDK | 2.53 / 4.57 | 10.50 / 13.88 | 13.33 / 19.68 | 5.05 / 7.26 | 5.51 / 6.71 | 46.81 / 68.17 | 454.3 |
+| QuickJS / Wasm | 3.02 / 4.99 | 8.00 / 10.22 | 15.53 / 20.78 | 5.42 / 7.48 | 5.19 / 6.98 | 38.37 / 58.28 | 476.6 |
+| QuickJS / Native | 2.99 / 5.10 | 7.81 / 10.56 | 15.90 / 21.61 | 5.44 / 7.40 | 5.22 / 6.71 | 38.82 / 57.78 | 431.0 |
+
+**QuickJS, guest CBOR → host CBOR**, medians in ms. The shipping control
+does not change transport. All six optimized timer worker medians for
+the wake were between 7.47 and 8.30 ms, versus 11.68–12.05 ms before.
+
+| Engine | Chain | Fan-out | Full timer | Timer CPU | Wake → body |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SDK | 10.56 → 10.50 | 12.83 → 13.33 | 46.14 → 46.81 | 54.91 → 53.54 | 4.90 → 5.08 |
+| Wasm | 9.24 → 8.00 | 17.04 → 15.53 | 47.43 → 38.37 | 53.83 → 46.52 | 12.00 → 7.94 |
+| Native | 9.45 → 7.81 | 17.12 → 15.90 | 46.93 → 38.82 | 52.60 → 45.90 | 11.77 → 7.71 |
+
+**Wake probes**, median ms across nine extra deliveries per row and
+transport. The unchanged Node/native path gives a same-orchestrator
+comparison. These counters exclude history projection and other host
+work; they do not sum to the primary timing.
+
+| Guest / engine | VM setup | 102 guest activations | Rust calls | Host CBOR |
+| --- | ---: | ---: | ---: | ---: |
+| Node / Native | 0.61 → 0.62 | 0.95 → 0.95 | 0.71 → 0.73 | 0.83 → 0.87 |
+| QuickJS / Wasm | 2.22 → 1.75 | 6.21 → 2.03 | 0.77 → 0.77 | 0.62 → 0.89 |
+| QuickJS / Native | 2.18 → 1.74 | 6.18 → 2.07 | 0.72 → 0.71 | 0.62 → 0.88 |
+
+Fan-out created three fresh guests per workflow. With the host codec,
+QuickJS/native spent 4.90 ms setting them up and 1.90 ms in 27 activations.
+Node/native spent 1.41 and 0.44 ms respectively. Rust calls took 0.72 and
+0.60 ms. Setup is the largest measured difference between these two paths.
+Memory is another tradeoff: both Node/Rust workers peaked above the shipping
+Node worker despite a similar latency for the two Rust bindings.
+
 ## Durable codec
 
-The default live adapters use Rust for portable `devl` serialization
-and hydration. `--sdk-codec` uses the TypeScript serializer while keeping
+This comparison holds the QuickJS activation codec in the guest. The
+live adapters use Rust for portable `devl` serialization and hydration.
+`--sdk-codec` uses the TypeScript serializer while keeping
 the same Rust scheduler, guest, handle table and writer. Both runs use
 the SDK's compression, encryption and state contexts. All workload checks
 run after timing, including the SDK's final result reader.
 
 ```sh
-node crates/bench/end-to-end.mjs --sdk-codec > sdk-codec.json
-node crates/bench/end-to-end.mjs > rust-codec.json
+node crates/bench/end-to-end.mjs --quickjs-guest-codec --sdk-codec > sdk-codec.json
+node crates/bench/end-to-end.mjs --quickjs-guest-codec > rust-codec.json
 jq -es 'map([.runs[] | {guest, binding, work: (.results | map_values(.work))}])
   | .[0] == .[1]' sdk-codec.json rust-codec.json
 ```
@@ -29,8 +104,8 @@ the workflow result. The portable fixtures must not fall back. Inspect
 
 ### Matched results
 
-Apple M3 Max, macOS arm64, Node 24.24.0, Rust 1.93.1. Each path ran
-2,160 timed workflows in 18 processes, with five warm-ups and 20 samples
+Commit `f73cfaffa`, Apple M3 Max, macOS arm64, Node 24.24.0, Rust 1.93.1.
+Each path ran 2,160 timed workflows in 18 processes, with five warm-ups and 20 samples
 per case and process. Both reports used the same bundle and Rust binaries.
 Their per-variant work fingerprints matched. All 216 separate Rust probes
 per path also matched on scheduler counts. No portable case fell back.
@@ -38,17 +113,18 @@ per path also matched on scheduler counts. No portable case fell back.
 **Median milliseconds, SDK codec → Rust codec** (60 samples per cell).
 The SDK rows repeat the unchanged shipping controls. Each Rust row holds
 the delivery loop, guest and binding fixed. The Rust path includes the
-delivery-local cache. Small differences are inconclusive given variations
-in the controls.
+delivery-local cache. The unchanged Node SDK timer median moved by 19%.
+These measurements describe whole runs; they cannot isolate how much of
+each latency change came from the serializer.
 
 | Guest / engine | One | Chain | Fan-out | Hook | Binary | Full timer |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Node / SDK | 2.72 → 2.80 | 35.02 → 33.92 | 14.48 → 13.77 | 6.66 → 6.30 | 4.95 → 4.74 | 189.78 → 186.10 |
-| Node / Wasm | 1.79 → 1.69 | 7.85 → 6.00 | 12.75 → 10.58 | 3.06 → 2.64 | 4.33 → 3.82 | 41.66 → 32.22 |
-| Node / Native | 1.83 → 1.52 | 7.99 → 5.88 | 12.38 → 10.42 | 3.13 → 2.70 | 4.10 → 3.89 | 40.93 → 32.09 |
-| QuickJS / SDK | 2.90 → 2.63 | 10.90 → 10.68 | 13.82 → 12.92 | 5.32 → 4.93 | 5.56 → 5.62 | 48.69 → 48.20 |
-| QuickJS / Wasm | 3.15 → 2.97 | 10.40 → 8.33 | 17.77 → 15.74 | 5.88 → 5.49 | 6.19 → 5.26 | 55.84 → 45.40 |
-| QuickJS / Native | 2.86 → 2.83 | 10.09 → 8.34 | 16.95 → 14.84 | 5.20 → 4.80 | 5.95 → 5.06 | 57.25 → 45.96 |
+| Node / SDK | 2.46 → 2.54 | 43.93 → 35.48 | 14.62 → 13.68 | 6.13 → 6.71 | 4.55 → 4.52 | 241.41 → 194.87 |
+| Node / Wasm | 1.82 → 1.57 | 7.68 → 6.10 | 11.78 → 10.86 | 2.73 → 2.84 | 4.24 → 3.73 | 38.66 → 32.55 |
+| Node / Native | 1.49 → 1.51 | 7.14 → 6.05 | 11.62 → 10.40 | 2.83 → 2.58 | 4.21 → 3.74 | 38.47 → 31.63 |
+| QuickJS / SDK | 2.35 → 2.83 | 10.47 → 11.30 | 13.25 → 13.30 | 4.75 → 5.64 | 5.21 → 5.64 | 47.15 → 47.58 |
+| QuickJS / Wasm | 3.44 → 3.55 | 10.94 → 9.59 | 18.42 → 17.89 | 6.43 → 6.93 | 6.21 → 6.17 | 56.01 → 50.68 |
+| QuickJS / Native | 3.70 → 3.41 | 11.26 → 9.78 | 18.74 → 18.20 | 6.15 → 6.75 | 6.51 → 5.93 | 54.11 → 49.29 |
 
 **Timer workflow and memory, SDK codec → Rust codec**. Times are ms.
 Peak RSS is the median process high-water mark across all six cases.
@@ -56,12 +132,12 @@ Shipping QuickJS still enters the final step soonest on a cold wake.
 
 | Guest / engine | Timer p95 | Timer CPU | Timer runs/s | Wake → body | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Node / SDK | 253.38 → 296.97 | 85.60 → 94.22 | 5.1 → 4.7 | 9.93 → 9.08 | 321.9 → 320.1 |
-| Node / Wasm | 65.30 → 41.66 | 52.02 → 39.15 | 22.6 → 30.2 | 6.76 → 5.47 | 436.5 → 411.5 |
-| Node / Native | 62.41 → 41.23 | 48.75 → 38.16 | 23.7 → 30.5 | 6.33 → 5.52 | 422.6 → 391.9 |
-| QuickJS / SDK | 70.30 → 68.32 | 57.35 → 57.14 | 19.0 → 19.5 | 5.37 → 5.01 | 432.5 → 429.1 |
-| QuickJS / Wasm | 79.73 → 63.80 | 67.46 → 52.34 | 16.9 → 20.6 | 12.82 → 11.34 | 442.5 → 430.8 |
-| QuickJS / Native | 79.11 → 64.54 | 64.41 → 51.41 | 16.8 → 20.5 | 12.72 → 11.29 | 433.8 → 412.4 |
+| Node / SDK | 296.85 → 270.57 | 149.19 → 95.82 | 4.1 → 4.9 | 13.16 → 10.50 | 321.7 → 316.0 |
+| Node / Wasm | 60.98 → 41.07 | 48.10 → 39.92 | 24.2 → 29.6 | 6.30 → 5.59 | 468.2 → 449.4 |
+| Node / Native | 61.33 → 38.36 | 47.38 → 37.88 | 24.2 → 30.5 | 6.18 → 5.38 | 416.9 → 399.0 |
+| QuickJS / SDK | 67.98 → 67.97 | 57.22 → 54.67 | 19.8 → 19.7 | 4.91 → 5.17 | 434.5 → 445.6 |
+| QuickJS / Wasm | 79.35 → 68.04 | 66.57 → 58.21 | 16.7 → 18.7 | 13.19 → 12.70 | 459.0 → 460.7 |
+| QuickJS / Native | 76.06 → 69.12 | 62.29 → 55.51 | 17.4 → 19.0 | 12.77 → 12.22 | 428.1 → 437.2 |
 
 **Binding traffic per workflow**, identical for both guests and bindings.
 The last three columns count operations on the Rust codec path only.
@@ -71,7 +147,7 @@ The last three columns count operations on the Rust codec path only.
 | One | 24 → 27 | 3,207 → 3,313 | 2 | 1 | 1 / 3 |
 | Chain | 214 → 255 | 34,563 → 36,413 | 40 | 1 | 1 / 60 |
 | Fan-out | 204 → 348 | 63,843 → 72,222 | 41 | 103 | 0 / 4 |
-| Hook | 49 → 59 | 9,123 → 9,811 | 5 | 5 | 0 / 6 |
+| Hook | 49 → 59 | 9,554 → 10,242 | 5 | 5 | 0 / 6 |
 | Binary | 25 → 27 | 68,960 → 331,290 | 2 | 1 | 1 / 3 |
 | Timer | 1,151 → 1,555 | 263,563 → 282,789 | 202 | 202 | 1 / 303 |
 
@@ -88,7 +164,7 @@ control keeps the durable frames entirely outside this boundary.
 
 This earlier comparison holds durable serialization in TypeScript. It
 measures how much of the *execution* traffic handles remove. Reproduce
-it with `--sdk-codec` on both sides.
+it with `--sdk-codec --quickjs-guest-codec` on both sides.
 
 For a 64 KiB echo, handles reduced total traffic from 461,920 to 68,960
 bytes (85%). The bytes cross the Rust binding once. Median latency fell
@@ -103,9 +179,9 @@ and copies between guest and host remain inside the wall-clock interval.
 
 ```sh
 BENCH_BINARY_SIZES=1024,4096,65536,262144 node crates/bench/end-to-end.mjs \
-  --sdk-codec --inline-payloads > inline.json
+  --sdk-codec --quickjs-guest-codec --inline-payloads > inline.json
 BENCH_BINARY_SIZES=1024,4096,65536,262144 node crates/bench/end-to-end.mjs \
-  --sdk-codec > handles.json
+  --sdk-codec --quickjs-guest-codec > handles.json
 ```
 
 Both runs used the same bundle and Rust binaries on an Apple M3 Max,
@@ -171,7 +247,8 @@ the paired size sweeps above to evaluate the handle change itself.
 ## Six-workload baseline
 
 The measurements in this section predate live payload registration.
-Use `--sdk-codec --inline-payloads` to reproduce that transfer path.
+Use `--sdk-codec --quickjs-guest-codec --inline-payloads` to reproduce that
+transfer path.
 
 The Node guest with native Rust had the lowest median for all six full
 workflows in this run. Wasm was within 4% of native on fan-out and within
@@ -387,7 +464,13 @@ pnpm exec turbo run build --filter=@workflow/world-sim --filter=workflow
 node crates/bench/end-to-end.mjs --check
 mkdir -p target/workflow-bench
 node crates/bench/end-to-end.mjs > target/workflow-bench/end-to-end.json
+node crates/bench/end-to-end-report.mjs target/workflow-bench/end-to-end.json
 ```
+
+The opt-in `benchmark-check` job runs the full measurement. It publishes
+the Markdown summary and uploads `benchmark.json` in the
+`rust-core-benchmark-check` artifact. The wall times are descriptive;
+the same correctness checks gate every timed and instrumented run.
 
 `--check` runs one warm-up and one measured sample per case plus one bridge
 probe per Rust case. The full run defaults to `BENCH_PROCESSES=3`,
@@ -406,16 +489,16 @@ variants:
   instead of using `LT` tuples for common operations.
 - `--all-decisions`: send repeated pure decisions, empty wait scans and
   reads without speculative overlap across the bridge.
-- `--guest-codec`: load CBOR into each Node guest instead of sharing the
-  host codec and copying projected values between realms. QuickJS always
-  uses its guest codec.
+- `--quickjs-guest-codec`: load CBOR into each QuickJS guest and relay
+  binary frames instead of copying projected values through QuickJS-WASI.
+- `--guest-codec`: use the guest codec on both Node and QuickJS.
 - `--inline-payloads`: send full values for every live payload slot, including
   repeated binary inputs, results and guest activations.
 - `--sdk-codec`: use TypeScript for durable `devl` frames. This is
   independent of `--guest-codec`, which controls activation CBOR.
-- Pass all six for the indexed control. `--full-scan` implies all six
-  and also projects every step event on each scheduling pass and opens
-  the writer eagerly.
+- `--full-scan`: enable `--fresh --named-frames --all-decisions --guest-codec
+  --inline-payloads --sdk-codec`, project every step event on each scheduling
+  pass and open the writer eagerly. Use just the six flags for the indexed control.
 
 For example, to see the cold timer delivery and memory figures without
 printing every sample:
@@ -507,10 +590,20 @@ The Rust workers make extra validated runs after timing:
   `sessionKinds` counts the first route of each logical session;
   `dispatch` counts requests, bytes and projected rows by queue command.
 - `codecMs` times the host's binding CBOR encoder and decoder. This includes
-  activation decoding and reply encoding when Node shares the host codec.
+  activation decoding and reply encoding when the guest uses the host codec.
   It excludes guest-realm codecs, SDK durable serialization, indexing
   private binary views, realm copies and frame assembly. Its scope changes
-  with `--guest-codec`.
+  with `--guest-codec` and `--quickjs-guest-codec`.
+- `guestSetupMs` covers fresh VM creation through bootstrap, argument
+  import and bundle evaluation. `guestRunMs` covers the guest entry points,
+  realm copies, job drains and reply extraction. `guestDisposeMs` times
+  teardown. Each guest must be disposed and each activation must have a
+  matching Rust reply call. With inline payloads the binary entry point
+  can include host codec work, so these counters can overlap.
+- `wake` records counter deltas within one timer probe, from wake to the
+  first body entry. After *n* committed steps, it requires one fresh VM and
+  *n* + 2 activations: start, all *n* settlements and the timer. Its `ms`
+  includes probe overhead. Use `timerToBodyMs` for primary wake latency.
 - `controlMs` measures warmed transport using the same ordered input and
   response lengths. The simulator-only `LC` route accepts a big-endian
   response length followed by padding and allocates a zeroed response.

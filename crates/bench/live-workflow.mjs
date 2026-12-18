@@ -204,8 +204,10 @@ export async function replayWorkflow(options) {
     codec,
     options.startHook
   );
+  const factory = driver.guest === 'quickjs' ? quickGuest : nodeGuest;
+  const createGuest = driver.wrapGuest?.(factory) ?? factory;
   const guest = stateGuest(
-    await (driver.guest === 'quickjs' ? quickGuest : nodeGuest)(
+    await createGuest(
       bundleInput(history, argument, metadata),
       driver.program ??
         driver.programFor(
@@ -221,10 +223,8 @@ export async function replayWorkflow(options) {
     options.replayPayloadCache.stateContext
   );
   guests.add(guest);
-  if (driver.localWorld) {
-    assert.equal(guest.engine, driver.guest);
-    driver.stats.engine = guest.engine;
-  }
+  assert.equal(guest.engine, driver.guest);
+  if (driver.localWorld) driver.stats.engine = guest.engine;
   function release() {
     if (codec?.payloads === payloads) codec.payloads = null;
     if (guests.delete(guest)) guest.dispose();

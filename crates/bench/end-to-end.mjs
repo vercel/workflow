@@ -12,9 +12,11 @@ import { withBundle } from './scenario-book.mjs';
 
 const check = process.argv.includes('--check');
 const fullScan = process.argv.includes('--full-scan');
+const hostCodec = !fullScan && !process.argv.includes('--guest-codec');
 const options = {
   fullScan,
-  hostCodec: !fullScan && !process.argv.includes('--guest-codec'),
+  hostCodec,
+  quickHostCodec: hostCodec && !process.argv.includes('--quickjs-guest-codec'),
   inlinePayloads: fullScan || process.argv.includes('--inline-payloads'),
   sdkCodec: fullScan || process.argv.includes('--sdk-codec'),
   fresh: fullScan || process.argv.includes('--fresh'),
@@ -116,10 +118,21 @@ function summary({ guest, binding }, runs) {
         'setupMs',
         'releaseMs',
         'codecMs',
+        'guests',
+        'activations',
+        'guestSetupMs',
+        'guestRunMs',
+        'guestDisposeMs',
       ];
       stats.bridge = Object.fromEntries(
         fields.map((k) => [k, medianOf(probes, k)])
       );
+      if (probes[0].wake) {
+        const wakes = probes.map((p) => p.wake);
+        stats.wake = Object.fromEntries(
+          Object.keys(wakes[0]).map((k) => [k, medianOf(wakes, k)])
+        );
+      }
     }
     cases[name] = stats;
     console.error(

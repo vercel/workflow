@@ -108,9 +108,12 @@ jobs:
           pnpm exec vitest run --no-file-parallelism crates/bench/{production,batches,live-payload,live-serialization}.test.mjs
           node crates/bench/payloads.mjs
 
-      - name: Check all six end-to-end variants without timing thresholds
+      - name: Measure and verify all six end-to-end variants
         if: matrix.lane == 'benchmark-check'
-        run: node crates/bench/end-to-end.mjs --check
+        run: |
+          mkdir -p target/workflow-ci
+          node crates/bench/end-to-end.mjs > target/workflow-ci/benchmark.json
+          node crates/bench/end-to-end-report.mjs target/workflow-ci/benchmark.json >> "$GITHUB_STEP_SUMMARY"
 
       - name: Stage Next.js Turbopack
         id: stage
@@ -129,7 +132,7 @@ jobs:
           done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && (matrix.guest || matrix.core)
+        if: always() && (matrix.guest || matrix.core || matrix.lane == 'benchmark-check')
         with:
           name: rust-core-${{ matrix.lane }}
           path: target/workflow-ci/

@@ -15,7 +15,7 @@ import {
   setupOrchestratorRun,
 } from '../../packages/core/src/test-support/orchestrator-harness.ts';
 import { loadBindings } from './bridge.mjs';
-import { nodeGuest } from './guest.mjs';
+import { nodeGuest, quickGuest } from './guest.mjs';
 import { transfer } from './handles.mjs';
 import { audit, compileBundle, prepareHistory } from './production.mjs';
 
@@ -190,6 +190,10 @@ async function compare(fn, world, runId, end = world.seq) {
   const wasm = await audit(snapshot, fn, bindings.wasm);
   const native = await audit(snapshot, fn, bindings.napi);
   assert.deepEqual(wasm, native);
+  // Replay the same cuts through the live guest transport too, including
+  // receipts, rejected jobs and resource decisions that need full frames.
+  const program = compileBundle(code(fn), snapshot.vm, { hostCodec: true });
+  assert.deepEqual(await audit(snapshot, program, bindings.wasm), wasm);
   assert.deepEqual(
     wasm.order,
     consumptionOrder(events).map((e) => Number(e.eventId.slice(5)))
@@ -295,34 +299,42 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
       vi.useRealTimers();
       vi.unstubAllEnvs();
     });
-    it('keeps Node arguments and activations local when the host owns CBOR', () => {
-      const bytes = new Uint8Array([7]);
-      const argument = { items: [bytes] };
-      const run = (hostCodec) => {
-        const program = compileBundle(code(changeBytes), 'node', { hostCodec });
-        const guest = nodeGuest(
-          [{ workflowName: 'workflow' }, argument],
-          program
-        );
-        const activate = (jobs) => {
-          const frame = transfer.encode({
-            Activate: { first_id: 1, turn: { now_ms: 0, jobs } },
-          });
-          return Buffer.from(guest.runBinary(frame));
-        };
-        const start = activate([]);
-        const end = activate([{ id: 1, value: argument }]);
-        assert.equal(bytes[0], 7);
-        const [, { Reply }] = transfer.decode(end);
-        assert.equal(Reply.result.local, true);
-        assert.equal(Reply.result.original, 7);
-        assert.equal(Reply.result.input.items[0][0], 8);
-        assert.equal(Reply.result.received.items[0][0], 8);
-        return [start, end];
-      };
-      assert.deepEqual(run(true), run(false));
-    });
     for (const vm of ['node', 'quickjs']) {
+      it(`${vm}: matches guest CBOR bytes without sharing mutable arguments or activations`, async () => {
+        const bytes = new Uint8Array([7]);
+        const argument = { items: [bytes] };
+        const run = async (hostCodec) => {
+          const program = compileBundle(code(changeBytes), vm, { hostCodec });
+          const guest = await (vm === 'node' ? nodeGuest : quickGuest)(
+            [{ workflowName: 'workflow' }, argument],
+            program
+          );
+          const activate = (jobs) => {
+            const frame = {
+              Activate: { first_id: 1, turn: { now_ms: 0, jobs } },
+            };
+            return Buffer.from(
+              hostCodec
+                ? transfer.encode(guest.runValue(frame))
+                : guest.runBinary(transfer.encode(frame))
+            );
+          };
+          try {
+            const start = activate([]);
+            const end = activate([{ id: 1, value: argument }]);
+            assert.equal(bytes[0], 7);
+            const [, { Reply }] = transfer.decode(end);
+            assert.equal(Reply.result.local, true);
+            assert.equal(Reply.result.original, 7);
+            assert.equal(Reply.result.input.items[0][0], 8);
+            assert.equal(Reply.result.received.items[0][0], 8);
+            return [start, end];
+          } finally {
+            guest.dispose();
+          }
+        };
+        assert.deepEqual(await run(true), await run(false));
+      });
       it(`${vm}: applies committed patches without losing identity or mutating the base`, async () => {
         const text = 'shared run input '.repeat(24);
         const { world, runId, start } = await setupOrchestratorRun(

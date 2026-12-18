@@ -37,7 +37,7 @@ export function createHost(name) {
     }
     if (guest === 'quickjs') {
       pair.quickjs ??= {
-        ...compileBundle(undefined, 'quickjs'),
+        ...compileBundle(undefined, 'quickjs', { hostCodec: true }),
         quickScript: {
           source: stripInlineSourceMap(code),
           filename:

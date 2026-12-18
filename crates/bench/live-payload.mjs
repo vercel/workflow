@@ -171,7 +171,7 @@ export class LivePayloads {
   }
 
   #activate(guest, frame) {
-    // QuickJS and the guest-codec control normally relay CBOR directly.
+    // The guest-codec control normally relays CBOR directly.
     // Only re-encode an activation when it actually contains a reference.
     if (!guest.runValue && !this.#roots.length) return frame;
     const activation = transfer.decode(frame);

@@ -45,7 +45,7 @@ async function loadDriver() {
   if (!live) return;
   const { compileBundle } = await import('./production.mjs');
   const program = compileBundle(workflowCode, 'node', {
-    hostCodec: guest === 'node' && config.hostCodec,
+    hostCodec: guest === 'quickjs' ? config.quickHostCodec : config.hostCodec,
   });
   const base = {
     program,
@@ -214,20 +214,22 @@ async function validate(world, runId, test, bodies, deliveries, stats) {
   };
 }
 
-async function execute(test, create, observeDispatch) {
+async function execute(test, overrides, wake) {
   const clock = createVirtualClock();
   const world = createSimWorld({ clock });
   const stats = live?.liveStats();
   const handler = live
-    ? live.simulatorHandler(POST, { ...driver, stats, create, observeDispatch })
+    ? live.simulatorHandler(POST, { ...driver, stats, ...overrides })
     : POST;
   world.registerHandler(WORKFLOW_QUEUE_PREFIX, handler);
   const bodies = [];
   let timerStart, timerToBodyMs, timerMs;
   world.telemetry = {
     recordStepExecution(id) {
-      if (timerStart !== undefined)
-        timerToBodyMs ??= performance.now() - timerStart;
+      if (timerStart !== undefined && timerToBodyMs === undefined) {
+        timerToBodyMs = performance.now() - timerStart;
+        wake?.end(timerToBodyMs);
+      }
       bodies.push(id);
     },
   };
@@ -251,7 +253,10 @@ async function execute(test, create, observeDispatch) {
         key: message.idempotencyKey,
         at: message.readyAtMs,
       });
-      if (waitContinuation) timerStart = performance.now();
+      if (waitContinuation) {
+        wake?.begin();
+        timerStart = performance.now();
+      }
       await deliver(world, message);
       if (waitContinuation) timerMs = performance.now() - timerStart;
       if (test.id === 'hook' && deliveries.length === 1) {
@@ -312,6 +317,60 @@ function measureTransport(session, sizes) {
   return (performance.now() - start) / loops;
 }
 
+// Measure the actual guest entry point, inside the state and payload
+// adapters. A binary guest also runs its own wire codec in this interval.
+function guestProbe(create, trace) {
+  return async (...params) => {
+    const start = performance.now();
+    const vm = await create(...params);
+    trace.guestSetupMs += performance.now() - start;
+    trace.guests++;
+    for (const entry of ['runValue', 'runBinary']) {
+      const run = vm[entry];
+      if (!run) continue;
+      vm[entry] = (input) => {
+        const at = performance.now();
+        const reply = run(input);
+        trace.guestRunMs += performance.now() - at;
+        trace.activations++;
+        return reply;
+      };
+    }
+    const dispose = vm.dispose;
+    vm.dispose = () => {
+      const at = performance.now();
+      dispose();
+      trace.guestDisposeMs += performance.now() - at;
+      trace.disposals++;
+    };
+    return vm;
+  };
+}
+
+// Exclude the original delivery and the final step and completion. Measure
+// deltas within one sample rather than subtracting unrelated medians.
+function wakeProbe(trace) {
+  const fields = [
+    'guests',
+    'activations',
+    'guestSetupMs',
+    'guestRunMs',
+    'advanceMs',
+    'codecMs',
+  ];
+  let before;
+  return {
+    begin() {
+      before = fields.map((key) => trace[key]);
+    },
+    end(ms) {
+      trace.wake = { ms };
+      for (const [i, key] of fields.entries())
+        trace.wake[key] = trace[key] - before[i];
+    },
+  };
+}
+
 // Profiling is a separate pass: per-frame timestamps, codec wrappers and
 // the control loop never contribute to the end-to-end samples.
 async function profile(test, work) {
@@ -324,6 +383,12 @@ async function profile(test, work) {
     releaseMs: 0,
     advanceMs: 0,
     codecMs: 0,
+    guests: 0,
+    activations: 0,
+    disposals: 0,
+    guestSetupMs: 0,
+    guestRunMs: 0,
+    guestDisposeMs: 0,
     bytesIn: 0,
     bytesOut: 0,
     routes: {},
@@ -382,8 +447,21 @@ async function profile(test, work) {
     };
   }
   try {
-    const result = await execute(test, create, observeDispatch);
+    const wrapGuest = (create) => guestProbe(create, trace);
+    const result = await execute(
+      test,
+      { create, wrapGuest, observeDispatch },
+      wakeProbe(trace)
+    );
     assert.deepEqual(result.work, work);
+    assert.equal(trace.guests, result.stats.starts);
+    assert.equal(trace.disposals, trace.guests);
+    assert.equal(trace.activations, trace.routes.LG.calls);
+    if (test.id.startsWith('timer')) {
+      assert.equal(trace.wake.guests, 1);
+      // Initial activation, all committed increments, then the timer.
+      assert.equal(trace.wake.activations, test.args[0] + 2);
+    }
     assert.equal(
       Object.values(trace.dispatch).reduce((n, d) => n + d.bytes, 0),
       trace.routes.LQ.bytes
@@ -421,13 +499,13 @@ for (const test of cases) {
   const rows = [];
   let work;
   for (let i = 0; i < warmups; i++) {
-    const current = await execute(test, driver?.create);
+    const current = await execute(test);
     work ??= current.work;
     assert.deepEqual(current.work, work);
   }
   const before = memory();
   for (let i = 0; i < iterations; i++) {
-    const current = await execute(test, driver?.create);
+    const current = await execute(test);
     assert.deepEqual(current.work, work);
     rows.push(current.sample);
   }

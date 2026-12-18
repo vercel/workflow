@@ -430,7 +430,7 @@ async function compare(spec, options, program, code) {
   return row;
 }
 
-const rows = await withScenarios(compare, { hostCodec: guest === 'node' });
+const rows = await withScenarios(compare, { hostCodec: true });
 const failures = rows.filter(
   (r) =>
     r.referenceError ||

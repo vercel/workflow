@@ -62,7 +62,7 @@ The [[crates/bench/live-workflow.mjs|delivery adapter]] pairs Rust with a Node o
 
 Each simulator delivery has exclusive bridge sessions until its handler settles. The [[crates/bench/bridge.mjs|Wasm pool]] copies replies out of linear memory and drops the [[crates/bridge/src/lib.rs#Engine]] and frame before reuse. It bounds both idle count and memory per instance. Overlapping deliveries never share a live writer, timer claims, guest realm or replay state.
 
-The live [[crates/bench/guest.mjs|Node guest]] shares the host's CBOR codec. Each side copies projected arguments, activations and replies into its own realm, including nested byte arrays. QuickJS encodes in the VM. Both paths use the same Rust frames.
+Both live [[crates/bench/guest.mjs|guests]] share the host's CBOR codec. Node copies projected values into the receiving realm. QuickJS-WASI copies them through temporary handles, using tuples for simple settlements and single-step replies without hook interest. The host reconstructs the same Rust frames before advancing. Neither realm shares mutable bytes with the other.
 
 The [[crates/bench/live-payload.mjs|live adapter]] registers large binary trees with [[crates/bridge/src/live_payload.rs#Roots#register]]. A reference belongs to one replay session and can select a binary leaf by array or insertion-order map position. [[crates/bridge/src/live_payload.rs#Value#logical]] resolves it to immutable content for equality, including against inline history and both sides of a speculative repair.
 

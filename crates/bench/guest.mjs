@@ -36,6 +36,31 @@ export async function workflow(count) {
   return save(value);
 }
 
+// QuickJS-WASI already copies values into a separate Wasm heap. A flat
+// array avoids creating and walking control objects property by property
+// for a single resolution or step. Other turns use the complete message.
+function quickWire() {
+  return {
+    input: (value) => value,
+    activation(message) {
+      if (!Array.isArray(message)) return message.Activate;
+      const [first_id, now_ms, id, value] = message;
+      return { first_id, turn: { now_ms, jobs: [{ id, value }] } };
+    },
+    reply(message) {
+      const { calls, result } = message.Reply;
+      const step = calls.length === 1 && calls[0].Step;
+      if (
+        step &&
+        result === null &&
+        Object.values(message.Hooks).every((v) => v.length === 0)
+      )
+        return [step.name, step.input];
+      return [2, message];
+    },
+  };
+}
+
 // Copy the already projected wire tree using the receiving realm's
 // constructors. Only the Node host and its VM share an isolate. Never pass
 // application classes to this function in place of a portable snapshot.
@@ -77,7 +102,7 @@ function install(
   // Copy the host view into the guest realm. Retained user values cannot
   // alias a bridge output buffer, even after the next WASM memory growth.
   function decode(input) {
-    if (importWire) return importWire(input);
+    if (importWire) return importWire.input(input);
     if (direct) return input;
     if (!binary) return JSON.parse(input);
     return wire.decode(
@@ -227,7 +252,9 @@ function install(
 
   globalThis.activate = (message) => {
     const { first_id, turn, rejected, hook_end, resource } =
-      decode(message).Activate;
+      importWire?.activation
+        ? importWire.activation(message)
+        : decode(message).Activate;
     nextId = first_id;
     now = turn.now_ms;
     if (!started) {
@@ -260,8 +287,8 @@ function install(
   globalThis.reply = () => {
     // Distinguish a rejected workflow from a failure in the host adapter
     // before forwarding the original thrown value to SDK error handling.
-    if (failed && importWire) return { failure };
     if (failed) {
+      if (importWire?.failure) return importWire.failure(failure);
       reportFailure?.();
       throw failure;
     }
@@ -270,7 +297,7 @@ function install(
     };
     if (subscriptions) reply.Hooks = subscriptions.interest();
     if (direct) return reply;
-    if (importWire) return [2, reply];
+    if (importWire) return importWire.reply(reply);
     return binary ? wire.encode([2, reply]) : JSON.stringify(reply);
   };
 }
@@ -297,14 +324,13 @@ export function compileGuest(
 ) {
   if (handles && !direct) throw new Error('Handles require typed calls');
   if (direct && binary) throw new Error('Choose one guest transport');
-  if (hostCodec && (!binary || !bundle))
-    throw Error('Shared Node codec requires a binary workflow bundle');
+  if (hostCodec && (!binary || !shadow))
+    throw Error('Shared codec requires a binary SDK guest');
   const prelude = binary && !hostCodec ? guestCodec() : '';
   const registration = configure
     ? `${registry.toString()},${configure.toString()}`
     : 'null,null';
   const runtime = shadow ? installShadow.toString() : 'null';
-  const codec = hostCodec ? copyWire.toString() : 'null';
   // Keep hoisted bundle declarations out of the bridge's global slots.
   // For example, the Next workbench includes a function named `input`.
   // The Node workbench already has the SDK-compiled script. Evaluate it
@@ -312,9 +338,19 @@ export function compileGuest(
   const bundleScript = bundle instanceof Script ? bundle : undefined;
   const body = typeof bundle === 'string' ? `;(() => {\n${bundle}\n})();` : '';
   const values = guestValues(shadow, guestBindings);
-  const source = `${prelude}\n;(${install.toString()})(${program?.toString() ?? 'null'}, ${portableValue.toString()}, ${registration}, ${binary}, ${direct}, ${runtime}, ${codec}, ${values});\n${body}`;
+  const render = (codec) =>
+    `${prelude}\n;(${install.toString()})(${program?.toString() ?? 'null'}, ${portableValue.toString()}, ${registration}, ${binary}, ${direct}, ${runtime}, ${codec}, ${values});\n${body}`;
+  const source = render(
+    hostCodec
+      ? `({
+    input: ${copyWire},
+    reply: value => [2, value],
+    failure: failure => ({ failure }),
+  })`
+      : 'null'
+  );
   return {
-    source,
+    source: hostCodec ? render(`(${quickWire})()`) : source,
     init: new Script(source, { filename: 'workflow-guest.js' }),
     bundleScript,
     binary,
@@ -403,15 +439,16 @@ export function nodeGuest(
   };
 }
 
+function quickInput(vm, prefix, program) {
+  if (program.hostCodec) return vm.hostToHandle(prefix);
+  if (program.direct) return vm.newNumber(prefix);
+  const initial = portable(prefix, program.binary);
+  return program.binary ? vm.newUint8Array(initial) : vm.newString(initial);
+}
+
 export function installQuickGuest(vm, prefix, program) {
-  if (program.hostCodec) throw Error('Shared codec requires a Node guest');
-  const initial = program.direct ? prefix : portable(prefix, program.binary);
-  if (initial !== undefined) {
-    const input = program.direct
-      ? vm.newNumber(initial)
-      : program.binary
-        ? vm.newUint8Array(initial)
-        : vm.newString(initial);
+  if (prefix !== undefined) {
+    const input = quickInput(vm, prefix, program);
     input.consume((handle) => vm.global.setProp('input', handle));
   }
   // Code is immutable for a compiled guest and the WASM module is pinned.
@@ -433,6 +470,36 @@ export function installQuickGuest(vm, prefix, program) {
     }
     vm.evalBytecode(code).dispose();
   }
+}
+
+function quickTurn(message) {
+  const { first_id, turn, rejected, hook_slot, hook_end, resource } =
+    message.Activate;
+  if (
+    turn.jobs.length !== 1 ||
+    rejected ||
+    hook_slot !== undefined ||
+    hook_end ||
+    resource
+  )
+    return message;
+  const [{ id, value }] = turn.jobs;
+  return [first_id, turn.now_ms, id, value];
+}
+
+function quickReply(reply) {
+  // Full replies start with the protocol version. The short form starts
+  // with a step name, and never omits a live hook subscription.
+  if (reply[0] === 2) return reply;
+  const [name, input] = reply;
+  if (typeof name !== 'string') throw Error('Invalid QuickJS reply');
+  return [
+    2,
+    {
+      Reply: { calls: [{ Step: { name, input } }], result: null },
+      Hooks: { registrations: [], payloads: [], disposed: [] },
+    },
+  ];
 }
 
 export async function quickGuest(
@@ -482,26 +549,44 @@ export async function quickGuest(
   }
   const apply = vm.global.getProp('activate');
   const finish = vm.global.getProp('reply');
+  function run(handle) {
+    handle.consume((input) =>
+      vm.callFunction(apply, vm.undefined, input).dispose()
+    );
+    // QuickJS-WASI drains the entire queue when no job limit is given.
+    vm.executePendingJobs();
+    return vm.callFunction(finish, vm.undefined);
+  }
+  function dispose() {
+    apply.dispose();
+    finish.dispose();
+    vm.dispose();
+  }
+  if (program.hostCodec) {
+    function runValue(message) {
+      const reply = run(vm.hostToHandle(quickTurn(message))).consume((handle) =>
+        vm.dump(handle)
+      );
+      return quickReply(reply);
+    }
+    return {
+      engine: 'quickjs',
+      runValue,
+      runBinary: (message) =>
+        transfer.encode(runValue(transfer.decode(message))),
+      dispose,
+    };
+  }
   return {
     engine: 'quickjs',
     [program.binary ? 'runBinary' : 'runJSON'](message) {
       const handle = program.binary
         ? vm.newUint8Array(message)
         : vm.newString(message);
-      handle.consume((input) =>
-        vm.callFunction(apply, vm.undefined, input).dispose()
+      return run(handle).consume((s) =>
+        program.binary ? s.toUint8Array() : s.toString()
       );
-      while (vm.executePendingJobs() > 0) {
-        // Drain only after all the resolutions for this turn are visible.
-      }
-      return vm
-        .callFunction(finish, vm.undefined)
-        .consume((s) => (program.binary ? s.toUint8Array() : s.toString()));
     },
-    dispose() {
-      apply.dispose();
-      finish.dispose();
-      vm.dispose();
-    },
+    dispose,
   };
 }

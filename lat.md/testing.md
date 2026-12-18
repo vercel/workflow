@@ -260,13 +260,13 @@ The `--history` mode measures setup, sequential activations, retained timer deli
 
 [[crates/bench/end-to-end-worker.mjs]] times start through queue drain using [[packages/world-sim/src/drive.ts#deliver]] and virtual deadlines. It checks outputs, event and message identities, body entries and [[packages/world-sim/src/invariants.ts#checkInvariants|World invariants]] after timing. The timer case also measures the wake through step entry.
 
-Separate passes record session construction, bridge calls, bytes and host codec time. A size-matched transport control excludes decisions and decoding. [[crates/bench/end-to-end.md]] defines the throughput and process-memory boundaries.
+Separate passes record session construction, bridge calls, bytes, host codec, VM setup, activation and teardown times. Each timer probe measures from wake to the final body entry and checks a fresh guest drains the entire committed prefix. A size-matched transport control excludes decisions and decoding. [[crates/bench/end-to-end.md]] defines the throughput and process-memory boundaries.
 
 The `--full-scan` control projects complete step histories and opens writers eagerly. [[crates/core/tests/dispatch.rs#incremental_steps_retain_retry_ownership_and_reject_stale_cursors]] checks the indexed path across retry, duplicate completion, invalid offsets and replacement. [[crates/bench/batches.test.mjs]] replaces a terminal event at the same slot and verifies the step reopens on both bindings.
 
 `--fresh`, `--named-frames` and `--all-decisions` independently disable Wasm reuse, compact writer frames and redundant-call elimination. [[crates/bench/batches.test.mjs]] checks overlapping claims, exceptions, stale sessions, output ownership and eviction after linear memory grows.
 
-`--guest-codec` moves CBOR back into each Node realm. [[crates/bench/production.test.mjs]] compares the reply bytes to the host codec path and checks that mutating arguments and step results leaves the original bytes intact.
+`--guest-codec` moves CBOR into both guest VMs. `--quickjs-guest-codec` changes only QuickJS. [[crates/bench/production.test.mjs]] compares the reply bytes to the host codec path, checks mutation isolation and replays the same shipping histories through both transports.
 
 `BENCH_BINARY_SIZES` sweeps the same step at different byte lengths. `--inline-payloads` disables registration for a matched control. [[crates/bench/live-payload.test.mjs]] checks value equality across representations, changed inputs, mutation isolation, invalid paths, stale namespaces and inline fallback on both bindings.
 
@@ -344,7 +344,9 @@ The [[crates/bench/simulator.mjs|simulator differential]] runs the [[workbench/s
 
 ### Opt-in Rust CI and workbench tests
 
-[[.github/workflows/rust-core.yml]] separates conformance, two simulator guests, serialization, benchmark correctness and two staged Next.js Local World jobs. The matrix reports failures independently of the required E2E check.
+[[.github/workflows/rust-core.yml]] separates conformance, two simulator guests, serialization, delivery benchmarks and two staged Next.js Local World jobs. The matrix reports failures independently of the required E2E check.
+
+The benchmark job runs the full [[testing#Testing#Rust execution benchmark#End-to-end Rust delivery measurements|six-stack measurement]], publishes [[crates/bench/end-to-end-report.mjs|latency, memory and wake profiles]] and uploads raw JSON. Correctness gates the job; runner timings have no pass threshold.
 
 Opt in with `e2e-rust-core` on a PR, manual dispatch or `[rust-ci]` on a push to `experiment/workflow-core`. [[packages/core/src/runtime/experimental-core.test.ts]] checks default routing, mismatched registrations, unsupported versions and failed loads. Each simulator lane audits the shipping VM's histories and then exercises the live Rust driver with that guest.
 

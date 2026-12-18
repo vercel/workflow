@@ -182,7 +182,8 @@ in. Failures are visible but outside the regular required E2E check.
   Node delivery host.
 - Serialization, replay, handle and batch parity, including the SQLite
   payload round trips.
-- Six-stack end-to-end correctness (`--check`), without timing thresholds.
+- Six-stack [delivery measurements](end-to-end.md), with a job summary
+  and raw `benchmark.json`. Correctness gates the job; timing does not.
 - Staged Next.js Turbopack on the shipping SQLite Local World, one job per
   Rust binding with the Node guest.
 
@@ -301,11 +302,14 @@ Native `close` drops the engine without waiting for V8 to collect its
 wrapper. Guest VMs are always fresh. This is logical session isolation,
 not erasure of the bytes in the Rust allocator.
 
-The live Node guest uses the host's CBOR encoder and decoder rather than
-loading the codec in every VM. The [guest adapter](guest.mjs) copies the
-projected argument and activation trees into the VM and copies each reply
-back before encoding. Objects, arrays and bytes use the receiving realm's
-constructors. QuickJS uses its own codec. Both send the same Rust frames.
+Both live guests use the host's CBOR encoder and decoder. The
+[guest adapter](guest.mjs) copies projected arguments, activations and
+replies between realms. Node uses the receiving realm's constructors.
+QuickJS-WASI copies the values through temporary handles. A successful
+single settlement and a lone step with no hook interest can cross the
+QuickJS boundary as tuples. Rejections, hook receipts, resource decisions
+and replies carrying subscriptions keep their full control data. Both
+guests send the same Rust frames.
 
 ```sh
 pnpm exec turbo run build --filter=@workflow/world-sim --filter=workflow
@@ -413,8 +417,8 @@ It compares exact bytes before reusing a root or a byte string within it.
 For example, a step that returns a binary argument unchanged can refer to
 the bytes inside the already registered argument list. Each materialization
 copies mutable bytes. The host expands references before guest execution,
-World writes and queue publication. QuickJS still receives CBOR. The
-benchmark counts Rust bridge bytes, not copies within a VM.
+World writes and queue publication. The benchmark counts Rust bridge
+bytes, not copies within a VM.
 
 Each replay engine can hold 32 roots and 4 MiB of encoded snapshots.
 The adapter falls back to inline values when a new root would exceed
