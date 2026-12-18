@@ -1337,8 +1337,8 @@ export class StreamError extends WorkflowWorldError {
  * a later write could land ahead of the unknown one, or duplicate it.
  *
  * Worlds that can deduplicate a resend recover from this themselves; this
- * error means they could not (the backend does not support it, or the resend
- * failed too). Callers that need the stream complete can restart it, retry
+ * error means they could not (the backend does not support it, or the
+ * resends failed too). Callers that need the stream complete can restart it, retry
  * the step, or fall back to another transport. A `StreamError`, so
  * `StreamError.is()` matches it.
  */

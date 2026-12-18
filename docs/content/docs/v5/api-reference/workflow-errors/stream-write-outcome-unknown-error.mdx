@@ -10,7 +10,7 @@ related:
 
 `StreamWriteOutcomeUnknownError` is thrown by a stream writer when a write's connection closed or failed before the backend replied, so whether its chunks were stored is unknown, and the World could not settle it. The writer fails, since a later write could otherwise land ahead of the unknown one or duplicate it.
 
-Worlds that can deduplicate a resent write recover from this themselves (the [Vercel World](/worlds/vercel#unknown-write-outcomes) does when its backend supports it). You only see this error when the World could not: the backend does not support deduplication, or the resend failed too.
+Worlds that can deduplicate a resent write recover from this themselves (the [Vercel World](/worlds/vercel#unknown-write-outcomes) does when its backend supports it). You only see this error when the World could not: the backend does not support deduplication, or its resends failed too.
 
 It is a `StreamError`, so `StreamError.is()` also matches it. A step that lets it propagate is retried with a new writer, which writes its chunks again. To avoid repeated chunks, restart the stream from a known point instead, or fall back to non-streamed output:
 
