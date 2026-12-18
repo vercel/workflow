@@ -1,15 +1,15 @@
 {
-  "lastUpdated": "2026-12-17T21:57:57.183Z",
-  "commit": "26463c4cb16a012bbe6ce3bbca70bb77d9479919",
+  "lastUpdated": "2026-12-18T00:27:15.114Z",
+  "commit": "a4418d2c017df3a42b03b09b1c21527a560efa3e",
   "branch": "main",
   "type": "e2e",
   "worlds": {
     "local": {
       "status": "passing",
-      "total": 7525,
-      "passed": 6722,
+      "total": 7296,
+      "passed": 6529,
       "failed": 0,
-      "skipped": 803,
+      "skipped": 767,
       "frameworks": {},
       "progress": 89
     },
