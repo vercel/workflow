@@ -78,6 +78,10 @@ jobs:
         run: |
           mkdir -p target/workflow-ci
           status=0
+          # Verify the shipping VM's actual history and each withheld
+          # creation, then drive the book live on the Node delivery loop.
+          WORKFLOW_VM="$WORKFLOW_SIM_GUEST" node crates/bench/simulator.mjs --wall-ms=10000 \
+            > target/workflow-ci/shadow.json || status=1
           for book in scenarios queue-cases interruptions speculation; do
             if [[ "$book" == scenarios ]]; then
               unset WORKFLOW_SIM_SCENARIOS
@@ -85,6 +89,9 @@ jobs:
               export WORKFLOW_SIM_SCENARIOS="crates/bench/$book.mjs"
             fi
             node crates/bench/live-simulator.mjs --wall-ms=10000 > "target/workflow-ci/$book.json" || status=1
+          done
+          for report in target/workflow-ci/*.json; do
+            echo "- $(basename "$report" .json): $(jq length "$report") cases" >> "$GITHUB_STEP_SUMMARY"
           done
           exit "$status"
 

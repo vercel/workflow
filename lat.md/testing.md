@@ -346,9 +346,9 @@ The [[crates/bench/simulator.mjs|simulator differential]] runs the [[workbench/s
 
 [[.github/workflows/rust-core.yml]] separates conformance, two simulator guests, serialization, benchmark correctness and two staged Next.js Local World jobs. The matrix reports failures independently of the required E2E check.
 
-Opt in with `e2e-rust-core` on a PR, manual dispatch or `[rust-ci]` on a push to `experiment/workflow-core`. [[packages/core/src/runtime/experimental-core.test.ts]] checks default routing, mismatched registrations, unsupported versions and failed loads.
+Opt in with `e2e-rust-core` on a PR, manual dispatch or `[rust-ci]` on a push to `experiment/workflow-core`. [[packages/core/src/runtime/experimental-core.test.ts]] checks default routing, mismatched registrations, unsupported versions and failed loads. Each simulator lane audits the shipping VM's histories and then exercises the live Rust driver with that guest.
 
-[[crates/bench/workbench-e2e.mjs]] selects existing cases in [[packages/core/e2e/e2e.test.ts]] on spec 9 with Node. It matches [[packages/core/e2e/utils.ts#writeDiagnosticsSidecar|tracked run IDs]] to binding-specific starts, fenced plans and completions. A warm-up or a skipped fixture cannot stand in for a tested run. The [[crates/bench/README.md|runner guide]] documents staging and artifacts.
+[[crates/bench/workbench-e2e.mjs]] selects existing cases in [[packages/core/e2e/e2e.test.ts]] on spec 9 with Node. It matches passing tests and [[packages/core/e2e/utils.ts#writeDiagnosticsSidecar|tracked run IDs]] to binding-specific starts, fenced plans and completions, rejects codec fallbacks and requires a queued fan-out step. The [[crates/bench/README.md|runner guide]] documents staging and artifacts.
 
 ### Optional checkpoint checks
 

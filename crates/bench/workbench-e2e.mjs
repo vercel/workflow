@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import {
+  appendFileSync,
   closeSync,
   copyFileSync,
   mkdirSync,
@@ -59,6 +60,13 @@ const expected = [
 const pattern = `(?:^| )(?:${[...new Set(expected)].join('|')})$`;
 
 async function checkRuns() {
+  const report = JSON.parse(readFileSync(join(out, 'vitest.json'), 'utf8'));
+  const passed = report.testResults.flatMap((suite) =>
+    suite.assertionResults
+      .filter((t) => t.status === 'passed')
+      .map((t) => t.title)
+  );
+  assert.deepEqual(passed.sort(), expected.toSorted(), 'E2E baseline changed');
   const sidecar = 'e2e-diagnostics-nextjs-turbopack-local.json';
   copyFileSync(sidecar, join(out, 'runs.json'));
   const runs = JSON.parse(readFileSync(sidecar, 'utf8'));
@@ -87,6 +95,11 @@ async function checkRuns() {
       assert.equal(row.name, name);
       assert.equal(row.stats.writerError, undefined);
       assert.equal(row.stats.dispatchError, undefined);
+      assert.equal(
+        row.stats.codec?.fallback ?? 0,
+        0,
+        `${runId}: codec fallback`
+      );
     }
     const count = (key) => rows.reduce((n, d) => n + d.stats[key], 0);
     assert.ok(
@@ -94,10 +107,17 @@ async function checkRuns() {
       `${runId}: missing Rust plans`
     );
     assert.equal(count('completions'), 1, `${runId}: missing Rust completion`);
+    if (testName === 'promiseAllWorkflow')
+      assert.ok(count('stepDecisions') > 0, `${runId}: no queued Rust step`);
     console.log(
       `${name} ${testName} ${runId}: ${rows.length} deliveries, ${count('writePlans')} write plans`
     );
   }
+  if (process.env.GITHUB_STEP_SUMMARY)
+    appendFileSync(
+      process.env.GITHUB_STEP_SUMMARY,
+      `### ${name} · Next.js / Local World\n\n${runs.length} verified Rust runs; ${report.numPendingTests} tests outside this baseline.\n\n${[...new Set(passed)].map((test) => `- ${test}`).join('\n')}\n`
+    );
 }
 
 async function ready(server) {

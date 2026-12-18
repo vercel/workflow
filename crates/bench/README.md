@@ -156,14 +156,13 @@ leaves a running prefix, the runner seeds a fresh SDK World and redelivers
 it without the script. It checks the prefix is intact and records the cut
 as `restartedFrom`. That diagnostic never erases the original failure.
 
-On the local 45-case book, Node passed all scenarios and both Rust bindings
-matched all 151 withheld creations. QuickJS had five reference failures
-even without Rust: three held-writer overlaps exceeded the wall budget,
-`stale-read-step-count-fork-fenced` observed an extra refusal and
-`writers-scripted-tempo` missed a completion notification. The QuickJS
-shadow checks matched all available histories, including the recovery
-of `run-ahead-fenced-overlap` from five committed slots. This covers
-reconstruction, not live scheduling or write-fence parity.
+The shipping simulator gate runs the complete scenario book on Node and
+QuickJS. The experimental lanes also replay the history produced by each
+shipping orchestrator through both Rust bindings. The 46-case book yielded
+152 withheld creation boundaries on each VM. In `hook-concurrent-awaits`
+the first two pending awaits share `null` before the next consumes `42`.
+These checks cover reconstruction. The live differential below also
+compares scheduling and write fences.
 
 ## Workbench E2E
 
@@ -174,9 +173,10 @@ dispatch. Before the workflow lands on the default branch, a push to
 in. Failures are visible but outside the regular required E2E check.
 
 - Rust tests and conformance across Rust, JavaScript, Python and Go.
-- World Sim, one job each for the Node and QuickJS guests. Each runs the
-  whole book, queue cases, interrupted writes and speculation on **both**
-  bindings against the shipping Node delivery host.
+- World Sim, one job each for the Node and QuickJS guests. Each checks
+  the shipping VM's history, then runs the whole book, queue cases,
+  interrupted writes and speculation live on **both** bindings under the
+  Node delivery host.
 - Serialization, replay, handle and batch parity, including the SQLite
   payload round trips.
 - Six-stack end-to-end correctness (`--check`), without timing thresholds.
@@ -214,8 +214,9 @@ The first baseline selects the two `addTenWorkflow` fixtures,
 `promiseAllWorkflow`, `sleepingWorkflow`, `parallelSleepWorkflow`,
 `sleepWinsRaceWorkflow` and `stepWinsRaceWorkflow` from the unchanged
 [SDK suite](../../packages/core/e2e/e2e.test.ts). Each tracked run must
-have Rust starts, write plans and exactly one completion. A warm-up run
-cannot satisfy a missing case. The runner waits for the delivery of a
+have Rust starts, write plans and exactly one completion without codec
+fallback. Fan-out must exercise a queued step. A warm-up run cannot
+satisfy a missing case. The runner waits for the delivery of a
 race winner to finish draining its losing step. Server logs, Vitest JSON,
 tracked runs and per-delivery counters go to `target/workflow-ci/<binding>/`.
 
@@ -387,13 +388,9 @@ The [scenario fix](https://github.com/vercel/workflow/pull/6192) arms the
 completion watch in `writers-scripted-tempo` before releasing the writer.
 The default scenario book now runs from the same checkout as the runtime.
 
-With the watch armed before release, all 45 scenarios passed for both
-guests and both bindings: 43 completed, one stalled as expected and one
-was cancelled. Per combination the comparison covered 434 committed slots,
-99 body entries, 360 in-band write attempts and eight supersession refusals.
-Including the 43 cold completion checks, Rust supplied 403 write plans.
-There were 81 retained resumes (including one repair) and 12 returns to
-cold replay. The [speculation book](speculation.mjs) separately forces a
+The 46 shipping scenarios plus the queue, interruption and speculation
+books cover 70 cases per guest and binding. The
+[speculation book](speculation.mjs) separately forces a
 hook receipt into the predicted slot of a step. With speculation disabled
 the hook wins; with a mark, the step wins despite committing later. A
 buffered, unobserved receipt also permits a repair without a mark.
