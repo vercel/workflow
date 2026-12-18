@@ -127,6 +127,7 @@ To add encryption support to a custom `World`:
 1. Implement `getEncryptionKeyForRun()` on your `World` class, handling both call shapes
 2. Return the raw 32-byte key as a `Uint8Array`, or `undefined` to store that run unencrypted. The core runtime uses the key for AES-256-GCM operations
 3. Ensure the same key is returned for the same run ID across invocations and processes, in both call shapes. A run is started by one process, executed by workers, resumed by others, and read by the web UI and the CLI
+4. Store the run's `encryptionPublicKey` from `run_created`, or from a `run_started` that creates the run when the `run_created` write failed, and return it on the run. Other runs seal their writes to this run with it
 
 The runtime relies on these properties of the key function:
 
