@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import cbor2
-import wasmtime
 
 type Payload = (
     None | bool | int | float | str | bytes | list[Payload] | dict[str, Payload]
@@ -160,6 +159,8 @@ class Wasm:
     """Share compiled code, never a run's WebAssembly memory."""
 
     def __init__(self, wasm: Path):
+        import wasmtime
+
         self.engine = wasmtime.Engine()
         self.module = wasmtime.Module.from_file(self.engine, wasm)
 
@@ -169,6 +170,8 @@ class Wasm:
 
 class _WasmSession:
     def __init__(self, core: Wasm):
+        import wasmtime
+
         self.store = wasmtime.Store(core.engine)
         instance = wasmtime.Instance(self.store, core.module, [])
         exports = instance.exports(self.store)

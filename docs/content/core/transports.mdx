@@ -1,0 +1,57 @@
+---
+title: Choose a binding transport
+description: Connect a native or WebAssembly host to Workflow Core and manage frame lifetimes.
+---
+
+Start with the [CBOR exchange](/core/first-binding) if your runtime can pass byte arrays. The same versioned messages work across different transports. Choose a typed interface when your host can supply the scheduler callback directly.
+
+| Host | Entry point | Ownership |
+| --- | --- | --- |
+| Rust | `workflow_sdk_core::Engine::advance` | Own an `Engine<P>` per session. The payload type needs `Clone`, `Eq` and `Default`. |
+| Node.js | napi-rs `Session.advance` | Keep one native session per run and use the returned buffer. |
+| Python | PyO3 `Session.advance` or `Session.drive` | `advance` returns bytes. `drive` invokes your scheduler synchronously until commit. |
+| C-compatible runtimes | `workflow_new`, `workflow_advance`, `workflow_free` | The session owns the response. Copy it before the next call or free. |
+| WebAssembly | `reserve`, `advance`, `output` | Give each session an exclusive instance. Linear memory can grow during any call. |
+
+## WebAssembly
+
+From the [experiment checkout](/core/first-binding#build-the-bridge), build the portable library:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo build --locked --release --target wasm32-unknown-unknown \
+  --no-default-features -p workflow-core-bridge
+```
+
+Load `target/wasm32-unknown-unknown/release/workflow_core_bridge.wasm` in your runtime. You can share the compiled module between runs. For each exchange:
+
+1. Call `reserve(input_length)` to get a byte offset.
+2. Acquire the current memory view and write the input at that offset.
+3. Call `advance()` with no arguments to get the output length.
+4. Call `output()` for the output offset. Reacquire the memory view and copy the response.
+
+The portable module runs the scheduler and codecs. Your host supplies persistence and I/O.
+
+## Native C ABI
+
+Build the native library with `cargo build --locked --release -p workflow-core-bridge --no-default-features --features ffi`. Declare the following functions using the platform C calling convention:
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct Session Session;
+typedef struct { const uint8_t *data; size_t len; } Frame;
+
+Session *workflow_new(void);
+Frame workflow_advance(Session *session, const uint8_t *data, size_t len);
+void workflow_free(Session *session);
+```
+
+Supply a live session and a readable, non-null input pointer. Serialize calls on each session. Never release the returned buffer with the host allocator. Free the session once after dropping all borrowed views.
+
+## Typed callbacks
+
+The Python callback receives `(first_id, now_ms, jobs)` where each job is an `(id, value)` pair. Return `(calls, done, result)` synchronously. `done=True` can carry `None`. The Rust driver handles each replay round and returns the final `H` frame.
+
+Keep the guest scheduler on a thread that can drain it without re-entering the engine. A pull interface lets a host such as Go handle each activation after returning from native code.

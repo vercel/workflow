@@ -1,0 +1,24 @@
+[build-system]
+requires = ["maturin>=1.12,<2"]
+build-backend = "maturin"
+
+[project]
+name = "workflow-sdk"
+version = "0.1.0a1"
+description = "Experimental Python SDK for Workflow Core"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+dependencies = ["cbor2>=6.3,<7"]
+
+[project.optional-dependencies]
+wasm = ["wasmtime>=51,<52"]
+
+[tool.maturin]
+manifest-path = "../bridge/Cargo.toml"
+module-name = "workflow_sdk.workflow_core_bridge"
+python-source = "."
+bindings = "pyo3"
+profile = "workflow-python"
+no-default-features = true
+features = ["python", "local"]
+locked = true

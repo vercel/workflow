@@ -4,7 +4,13 @@ import {
   type GeistdocsSourceBundle,
 } from '@vercel/geistdocs/source';
 import type { Node, Root } from 'fumadocs-core/page-tree';
-import { v4docs, v5docs, worldsV4Docs, worldsV5Docs } from '@/.source/server';
+import {
+  coreDocs,
+  v4docs,
+  v5docs,
+  worldsV4Docs,
+  worldsV5Docs,
+} from '@/.source/server';
 import { config } from './config';
 import { hasPathPrefix, replacePathPrefix } from './path-prefix';
 import { resolveSectionChildren } from './section-children';
@@ -315,10 +321,19 @@ export const v4WorldsSourceBundle: GeistdocsSourceBundle = {
 export const worldsSource = worldsSourceBundle.source;
 export const v4WorldsSource = v4WorldsBundleRaw.source;
 
+export const coreSource = createSource({
+  config,
+  docs: coreDocs,
+  baseUrl: '/core',
+  id: 'core',
+  label: 'Workflow Core',
+});
+
 export const currentSources = [
   geistdocsSource,
   cookbookSource,
   worldsSourceBundle,
+  coreSource,
 ];
 export const allSources = [
   geistdocsSource,
@@ -327,6 +342,7 @@ export const allSources = [
   v4CookbookSource,
   worldsSourceBundle,
   v4WorldsSourceBundle,
+  coreSource,
 ];
 
 export const source = versionedSources.current.source;

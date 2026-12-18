@@ -43,3 +43,9 @@ strip = "symbols"
 [profile.workflow-bench]
 inherits = "release"
 opt-level = 3
+
+# Stripping all symbols can leave a misaligned Mach-O string table that
+# macOS rejects when Python imports the extension. Keep this wheel-specific.
+[profile.workflow-python]
+inherits = "release"
+strip = "none"

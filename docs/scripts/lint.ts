@@ -14,6 +14,7 @@ import {
 } from '../lib/geistdocs/cookbook-source';
 import { resolveSectionChildren } from '../lib/geistdocs/section-children';
 import {
+  coreSource,
   source,
   v4Source,
   v4WorldsSource,
@@ -320,15 +321,17 @@ function checkFrontmatterRefs(
 }
 
 async function checkLinks() {
-  const [v4Pages, v5Pages, worldsV4Pages, worldsV5Pages, shared] =
+  const [v4Pages, v5Pages, worldsV4Pages, worldsV5Pages, corePages, shared] =
     await Promise.all([
       loadPages(v4Source),
       loadPages(source),
       loadPages(v4WorldsSource),
       loadPages(worldsSource),
+      loadPages(coreSource.source),
       getSharedUrls(),
     ]);
 
+  for (const { page, hashes } of corePages) shared.set(page.url, { hashes });
   const { v4Space, v5Space } = buildSpaces(
     v4Pages,
     v5Pages,
@@ -351,7 +354,7 @@ async function checkLinks() {
         markdown,
         checkRelativePaths: 'as-url',
       }),
-      validateFiles(toFileObjects(v5Pages), {
+      validateFiles(toFileObjects([...v5Pages, ...corePages]), {
         scanned: v5Space,
         markdown,
         checkRelativePaths: 'as-url',
@@ -384,6 +387,7 @@ async function checkLinks() {
   }[] = [];
   checkFrontmatterRefs(v4Pages, v4Space, frontmatterErrors);
   checkFrontmatterRefs(v5Pages, v5Space, frontmatterErrors);
+  checkFrontmatterRefs(corePages, v5Space, frontmatterErrors);
   checkFrontmatterRefs(worldsV4Pages, v4Space, frontmatterErrors);
   checkFrontmatterRefs(worldsV5Pages, v5Space, frontmatterErrors);
 
@@ -399,6 +403,7 @@ async function checkLinks() {
   checkSectionCards(v4Pages, v5Pages);
   await checkMetaEntriesResolve();
   await checkPublicSiteContent([
+    ...corePages,
     ...v4Pages,
     ...v5Pages,
     ...worldsV4Pages,
@@ -420,7 +425,11 @@ async function checkLinks() {
 async function checkPublicSiteContent(pages: LoadedPage[]) {
   const errors: { sourcePath: string; reason: string }[] = [];
 
-  for (const contentRoot of ['content/docs', 'content/worlds']) {
+  for (const contentRoot of [
+    'content/docs',
+    'content/worlds',
+    'content/core',
+  ]) {
     for (const dir of await findDirs(
       join(DOCS_DIR, contentRoot),
       'changelog'
@@ -498,7 +507,7 @@ function stripVersion(url: string): string {
 function getSitePathHrefs(raw: string): string[] {
   const hrefs: string[] = [];
   const re =
-    /(?:\]\(|\[[^\]\n]+\]:\s*|(?:href|src)=["'])(\/(?:v4\/)?(?:docs|worlds)[^\s)"'#?]*)/g;
+    /(?:\]\(|\[[^\]\n]+\]:\s*|(?:href|src)=["'])(\/(?:v4\/)?(?:docs|worlds|core)[^\s)"'#?]*)/g;
   for (const match of raw.matchAll(re)) hrefs.push(match[1]);
   return hrefs;
 }
@@ -656,6 +665,7 @@ async function unresolvedMetaEntries(metaPath: string): Promise<string[]> {
 async function checkMetaEntriesResolve() {
   const errors: { sourcePath: string; entry: string }[] = [];
   const contentRoots = [
+    join(DOCS_DIR, 'content/core'),
     join(DOCS_DIR, 'content/docs'),
     join(DOCS_DIR, 'content/worlds'),
   ];
@@ -744,6 +754,7 @@ function isKnownInternalPath(href: string) {
 
   return (
     KNOWN_APP_PATHS.has(pathname) ||
+    coreSource.source.getPageByHref(pathname) !== undefined ||
     source.getPageByHref(pathname) !== undefined ||
     worldsSource.getPageByHref(pathname) !== undefined
   );

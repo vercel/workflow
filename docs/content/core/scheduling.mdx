@@ -1,0 +1,30 @@
+---
+title: Integrate a language scheduler
+description: Resolve promises, futures or coroutines in the order required for deterministic replay.
+---
+
+Give each workflow a private ready queue and a table of unresolved operations. One activation defines which results become visible together, even when the host fetched several turns in one request.
+
+## Process an activation
+
+1. Set the workflow clock to `turn.now_ms` and the new call counter to `first_id`.
+2. Resolve every job by ID in the supplied order. Queue the resulting callbacks without running them yet.
+3. Drain all ready tasks, including callbacks scheduled by callbacks. Stop when the queue is empty. Don't poll the network or wait for a host timer.
+4. Return the calls in issue order and the root task's completion state. Keep unresolved futures for the next activation.
+
+For every step call, snapshot its input immediately. Store the new future under `first_id + index`, where `index` starts at zero for this reply. Return that future to the application. The [host](/core/worlds) runs the step body after commit.
+
+## Keep equal timestamps separate
+
+Consider a workflow waiting for `first` while a callback on `stop` sets a flag. After `first` resolves, the workflow yields to ready callbacks once, then saves the flag.
+
+| Delivery schedule | Value sent to `save` |
+| --- | --- |
+| Resolve `first` and `stop` in one activation at 10 ms | `1` |
+| Resolve `first` at 10 ms, drain, then resolve `stop` at 10 ms | `0` |
+
+Draining between jobs breaks the first case. Merging adjacent turns breaks the second. Both can produce a plausible final result, so compare the actual commands in your [conformance tests](/core/conformance).
+
+## Keep side effects outside replay
+
+Use a durable sleep for elapsed time. A scheduler yield such as Python's `asyncio.sleep(0)` only advances ready callbacks. Use steps for network calls, random values and filesystem access. A guest exception invalidates the current delivery. A step exception belongs in a [failure job](/core/protocol#calls-effects-and-jobs).

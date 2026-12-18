@@ -1,0 +1,42 @@
+---
+title: Connect a binding to a World
+description: Commit decisions with a sequence check, recover pending work and resume one-shot hooks.
+---
+
+A World stores runs and their decisions. Your host uses that durable state to decide which step to dispatch or which workflow to wake. The Rust Local World provides a SQLite implementation of the experimental turn protocol.
+
+## Commit before dispatch
+
+1. Read the run's input, ordered records, pending operations, unconsumed hook receipts and current sequence in one consistent snapshot.
+2. Release the read transaction. Choose a live turn and [drive the engine](/core/protocol).
+3. Atomically check the expected sequence, append the complete record and update pending work and run status. Persist turns that produce no effects.
+4. After commit, dispatch new work. After a crash, discover unfinished work from durable state.
+
+If the sequence changed, discard the proposed decision and guest, then reload. If the write response was lost, check what committed before retrying. A process can fail after executing an external side effect but before recording its result. Give the external system a stable idempotency key such as the run ID and operation ID.
+
+## Use the native Local World
+
+The native World request format is the byte `W`, the version byte `1` and a CBOR map with a string `op`. Decode the response as a CBOR value. The table lists the operations needed for a basic worker.
+
+| Operation | Inputs | Result |
+| --- | --- | --- |
+| `start` | `workflow_name`, `input` | `run_id` |
+| `active_runs` | None | IDs of pending and running Core runs |
+| `work` | `run_id` | Workflow name, status, `seq`, `now_ms`, pending effects, receipt IDs, result and terminal outcome |
+| `load` | `run_id` | Full snapshot including the input, history and receipts |
+| `commit` | `run_id`, `expected_seq`, `record` | `seq` and `seq_in_band` |
+| `resume` | `run_id`, `token`, `resume_id`, `value` | Receipt sequence |
+
+Use `work` to discover a committed step without copying the replay prefix into your language. For direct native delivery, Rust prepares the turn, runs the guest callback outside the storage lock and checks the sequence again before committing.
+
+## Resume a hook
+
+Persist the value with `resume`. Reuse the same `resume_id` for retries of that request. The same token and value return the original receipt sequence. A different value for that ID fails.
+
+Select the receipt by operation ID with `{"receipt": 0}` in direct native delivery. Rust resolves the stored value. A caller-supplied hook value can't replace the receipt. The workflow can continue once the receipt becomes part of a committed turn.
+
+## Account for backend differences
+
+The Local World checks the full sequence, including external receipts. The production event protocol can fence workflow decisions on an in-band sequence, with separate rules for intervening events. A binding must use the policy of the protocol it targets.
+
+The experimental Python worker supports the Rust Local World. The [Postgres World](/worlds/postgres) and [Vercel World](/worlds/vercel) use the production protocol. Sharing a database schema or payload format alone doesn't make their runs interchangeable.

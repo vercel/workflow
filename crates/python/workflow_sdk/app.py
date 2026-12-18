@@ -1,0 +1,272 @@
+"""Workflow registration and synchronous delivery of committed work."""
+
+import asyncio
+from collections.abc import Callable
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import wraps
+from inspect import iscoroutinefunction
+from pathlib import Path
+from typing import Any, Protocol
+
+from .runtime import Extensions, LocalWorld, Workflow
+
+
+class DeliverySession(Protocol):
+    """Commit a host-selected turn or reject it at a stale sequence."""
+
+    def deliver(self, *, jobs, expected_seq: int) -> dict: ...
+
+
+class World(Protocol):
+    """Host operations used by the turn-based Python worker."""
+
+    def request(self, op: str, **fields) -> Any: ...
+
+    def session(
+        self, run_id, workflow_name, workflow, *, extensions
+    ) -> AbstractContextManager[DeliverySession]: ...
+
+
+class RetryableError(Exception):
+    """Ask the engine to apply the step's recorded retry policy."""
+
+
+@dataclass(frozen=True)
+class Run:
+    id: str
+    status: str
+    output: Any = None
+    error: str | None = None
+    hooks: tuple[str, ...] = ()
+    wake_at_ms: int | None = None
+
+
+_active = ContextVar[tuple["WorkflowApp", Workflow]]("workflow")
+_step_id = ContextVar[str]("step_id")
+
+
+def _context():
+    active = _active.get(None)
+    if active is None:
+        raise RuntimeError("expected an active workflow")
+    return active
+
+
+def step_id() -> str:
+    """Stable idempotency key across attempts of the same step."""
+    key = _step_id.get(None)
+    if key is None:
+        raise RuntimeError("expected an executing step")
+    return key
+
+
+def hook(token: str):
+    return _context()[1].hook(token)
+
+
+def sleep(delay_ms: int):
+    return _context()[1].sleep(delay_ms)
+
+
+def now_ms() -> int:
+    return _context()[1].now_ms
+
+
+class WorkflowApp:
+    """A registry of stable workflow and step names for one application."""
+
+    def __init__(self, *, extensions: Extensions | None = None):
+        self.extensions = extensions or Extensions()
+        self._workflows = {}
+        self._names = {}
+        self._steps = {}
+
+    def workflow(self, name: str):
+        def register(fn):
+            if not iscoroutinefunction(fn):
+                raise TypeError("a workflow must be an async function")
+            if not name or name in self._workflows or fn in self._names:
+                raise ValueError(f"missing or duplicate workflow name: {name!r}")
+
+            async def invoke(cx, value):
+                token = _active.set((self, cx))
+                try:
+                    return await fn(value)
+                finally:
+                    _active.reset(token)
+
+            self._workflows[name] = invoke
+            self._names[fn] = name
+            return fn
+
+        return register
+
+    def step(self, name: str, *, retries: int = 0, delay_ms: int = 0):
+        if retries < 0 or delay_ms < 0:
+            raise ValueError("negative retry policy")
+
+        def register(fn):
+            if not name or name in self._steps:
+                raise ValueError(f"missing or duplicate step name: {name!r}")
+            self._steps[name] = fn
+
+            @wraps(fn)
+            def schedule(value):
+                app, cx = _context()
+                if app is not self:
+                    raise RuntimeError("step belongs to another workflow app")
+                if retries:
+                    return cx.retrying_step(name, value, retries, delay_ms)
+                return cx.step(name, value)
+
+            return schedule
+
+        return register
+
+    @contextmanager
+    def local(self, directory: str | Path):
+        """Open the Rust SQLite World bundled in the Python wheel."""
+        from . import workflow_core_bridge
+
+        with LocalWorld(workflow_core_bridge, Path(directory)) as world:
+            yield Client(self, world)
+
+
+class Client:
+    """Drive one run on a thread without another running event loop."""
+
+    def __init__(self, app: WorkflowApp, world: World):
+        self._app = app
+        self._world = world
+
+    def start(self, workflow: Callable, value: Any) -> str:
+        name = self._app._names.get(workflow)
+        if name is None:
+            raise ValueError("workflow not registered with this app")
+        return self._world.request(
+            "start", workflow_name=name, input=self._app.extensions.reduce(value)
+        )["run_id"]
+
+    def resume(self, run_id: str, token: str, value: Any, *, resume_id: str) -> None:
+        self._world.request(
+            "resume",
+            run_id=run_id,
+            token=token,
+            resume_id=resume_id,
+            value=self._app.extensions.reduce(value),
+        )
+
+    def active_runs(self) -> list[str]:
+        return self._world.request("active_runs")
+
+    def get(self, run_id: str) -> Run:
+        return self._view(run_id, self._world.request("work", run_id=run_id))
+
+    def _revive(self, value):
+        if value == {"$workflow": "null"}:
+            return None
+        return self._app.extensions.revive(value)
+
+    def _view(self, run_id, state):
+        hooks = []
+        deadlines = []
+        for effect in state["pending"]:
+            if "Listen" in effect:
+                hooks.append(effect["Listen"]["token"])
+            elif timer := effect.get("Arm") or effect.get("RetryAt"):
+                deadlines.append(timer["deadline_ms"])
+        error = None
+        if state["status"] == "failed":
+            error = state["terminal"]["Failed"]["reason"]
+        return Run(
+            run_id,
+            state["status"],
+            self._revive(state["result"]),
+            error,
+            tuple(hooks),
+            min(deadlines, default=None),
+        )
+
+    def _step(self, run_id, effect):
+        op = effect.get("Attempt") or effect["Step"]
+        step = op.get("step", op)
+        fn = self._app._steps.get(step["name"])
+        if fn is None:
+            raise LookupError(f"unregistered step: {step['name']}")
+        value = self._revive(step["input"])
+        token = _step_id.set(f"{run_id}:{op['id']}")
+        try:
+            output = asyncio.run(fn(value)) if iscoroutinefunction(fn) else fn(value)
+        except Exception as exc:  # noqa: BLE001 - convert user step errors into durable jobs
+            return {
+                "AttemptFailed": {
+                    "id": op["id"],
+                    "attempt": op.get("attempt", 1),
+                    "retryable": isinstance(exc, RetryableError),
+                    "reason": str(exc) or type(exc).__name__,
+                }
+            }
+        finally:
+            _step_id.reset(token)
+        job = {"id": op["id"], "value": self._app.extensions.reduce(output)}
+        if "Attempt" in effect:
+            return {"AttemptSucceeded": {**job, "attempt": op["attempt"]}}
+        return {"Step": job}
+
+    def _next(self, run_id, state):
+        # Consume durable receipts in arrival order. Each host-selected
+        # resolution occupies its own turn, including control-only jobs.
+        if state["receipts"]:
+            return {"receipt": state["receipts"][0]}
+        for effect in state["pending"]:
+            if "Step" in effect or "Attempt" in effect:
+                return self._step(run_id, effect)
+            timer = effect.get("Arm") or effect.get("RetryAt")
+            if timer and state["now_ms"] >= timer["deadline_ms"]:
+                if "RetryAt" in effect:
+                    return {
+                        "RetryDue": {"id": timer["id"], "attempt": timer["attempt"]}
+                    }
+                return {"Timer": {"id": timer["id"]}}
+        return None
+
+    def run(self, run_id: str) -> Run:
+        """Drive ready work until a hook, future deadline or terminal outcome."""
+        return self._drive(run_id, cancel=False)
+
+    def cancel(self, run_id: str) -> Run:
+        return self._drive(run_id, cancel=True)
+
+    def _drive(self, run_id, *, cancel):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError("use asyncio.to_thread to drive a workflow")
+        state = self._world.request("work", run_id=run_id)
+        active = ("pending", "running")
+        if state["status"] not in active:
+            return self._view(run_id, state)
+        name = state["workflow_name"]
+        workflow = self._app._workflows.get(name)
+        if workflow is None:
+            raise LookupError(f"unregistered workflow: {name}")
+        with self._world.session(
+            run_id, name, workflow, extensions=self._app.extensions
+        ) as session:
+            while state["status"] in active:
+                if cancel:
+                    jobs = [{"Cancel": {}}]
+                elif state["status"] == "pending":
+                    jobs = []
+                else:
+                    job = self._next(run_id, state)
+                    if job is None:
+                        break
+                    jobs = [job]
+                session.deliver(jobs=jobs, expected_seq=state["seq"])
+                state = self._world.request("work", run_id=run_id)
+        return self._view(run_id, state)

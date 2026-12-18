@@ -1,0 +1,79 @@
+---
+title: Run a Python workflow
+description: Build the native Python wheel, pause for approval and resume a durable run in a second process.
+---
+
+Use the experimental `workflow_sdk` package to run Python coroutines on the Rust core. The wheel includes a native PyO3 binding and a SQLite World. For the separately distributed Python SDK on Vercel, see [Python on Vercel](/docs/getting-started/python).
+
+## Build and run
+
+[Build the wheel](/core/first-binding#build-the-bridge) from the experiment checkout. Save this program as `approval.py` in the checkout root:
+
+```python filename="approval.py"
+import sys
+from uuid import uuid4
+from workflow_sdk import WorkflowApp, hook, step_id
+
+app = WorkflowApp()
+
+
+@app.step("quote")
+def quote(amount):
+    print("Quoting", step_id())
+    return amount + 2
+
+
+@app.workflow("checkout")
+async def checkout(order):
+    total = await quote(order["amount"])
+    approved = await hook(order["token"])
+    return total if approved else None
+
+
+with app.local(".workflow-data/python-approval") as client:
+    if len(sys.argv) == 1:
+        order = {"amount": 40, "token": str(uuid4())}
+        run_id = client.start(checkout, order)
+    else:
+        run_id = sys.argv[1]
+        run = client.get(run_id)
+        if run.hooks:
+            client.resume(run_id, run.hooks[0], True, resume_id="approval-1")
+    run = client.run(run_id)
+    print(run.id, run.status, run.output)
+```
+
+```bash
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I approval.py
+```
+
+The first process prints `Quoting` and a run ID followed by `running None`. Copy the run ID from the last line. Use the same directory when you start the next process:
+
+```bash
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I approval.py YOUR_RUN_ID
+```
+
+The second process prints the run ID followed by `completed 42`. The workflow runs again, but `quote` doesn't print a second time. Rust replays its committed result.
+
+## Register workflows and steps
+
+Use stable names for `@app.workflow` and `@app.step`. Each function accepts one value. Use a dictionary for several fields. A workflow must be asynchronous. Step bodies can be synchronous or asynchronous and can perform I/O.
+
+`@app.step("send", retries=2, delay_ms=1000)` allows two additional attempts. Raise `RetryableError` in the body to request a retry. Any other step exception fails the run. An unhandled workflow exception aborts the delivery and propagates to the caller. Fix the workflow before trying again.
+
+Inside a step, pass `step_id()` to external services as the idempotency key. The key stays the same across attempts. A crash after a side effect but before commit can cause a step to run again.
+
+## Drive the worker
+
+| Call | Behavior |
+| --- | --- |
+| `client.start(workflow, value)` | Store the input and return a pending run ID. |
+| `client.run(run_id)` | Execute ready work until completion, failure, cancellation or a wait. Return a `Run`. |
+| `client.get(run_id)` | Read status, output, error, hook tokens and the earliest `wake_at_ms`. |
+| `client.resume(run_id, token, value, resume_id=...)` | Persist a one-shot receipt. Call `run` to deliver it. |
+| `client.active_runs()` | Discover pending and running Core runs in this World. |
+| `client.cancel(run_id)` | Commit cancellation or return the existing terminal outcome. |
+
+Use `await sleep(ms)` and `now_ms()` from `workflow_sdk` for durable waits and logical time. Schedule another `run` call at or after `wake_at_ms` (Unix milliseconds). The local worker processes ready operations serially and starts no background service.
+
+Drive each run from one worker at a time. The client runs a private asyncio loop for workflow code. From a running event loop, call `await asyncio.to_thread(client.run, run_id)`. Always check `run.status`: a completed workflow can return `None`.

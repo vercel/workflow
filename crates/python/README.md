@@ -1,6 +1,36 @@
-# Python execution experiment
+# Python SDK for Workflow Core
 
-The [adapter](workflow_sdk.py) runs a Python coroutine on an isolated asyncio
+The experimental `workflow-sdk` wheel bundles the native PyO3 bridge
+and Rust SQLite World. It uses CPython 3.12+ and `cbor2`. Build it from
+the repository root with Rust, a C compiler and `uv`:
+
+```sh
+uv build --wheel --python 3.12 --out-dir target/python-wheels crates/python
+uv run --no-project --isolated --with target/python-wheels/*.whl python -I crates/python/examples/approval.py
+uv run --no-project --isolated --with target/python-wheels/*.whl python -I crates/python/examples/approval.py YOUR_RUN_ID
+```
+
+The first process prints the quote's idempotency key and the blocked run
+ID. The second persists approval and completes with `42` without running
+the quote body again. Both use `.workflow-data/python-approval/world.db` relative to the current
+directory. The [Python guide](../../docs/content/core/python.mdx) explains
+the API. The experimental turn log is separate from production histories.
+
+`WorkflowApp` registers named workflows and steps. `app.local(directory)`
+opens a client. A different host can supply the `World` and
+`DeliverySession` protocols to `Client(app, world)`. Run one worker at
+a time per run. The worker is synchronous, processes ready work serially,
+and returns when the run blocks. The caller schedules the next wake.
+Step bodies must handle repeat delivery using `step_id()`.
+
+```sh
+uv run --no-project --isolated --with target/python-wheels/*.whl \
+  python -I -m unittest discover -s crates/python/tests -v
+```
+
+## Low-level embedding
+
+The [adapter](workflow_sdk/runtime.py) runs a Python coroutine on an isolated asyncio
 loop. The [runner](bench.py) loads the same WASM artifact as Node with Wasmtime,
 or calls Rust through a native PyO3 module. Both accept CBOR deliveries and
 return CBOR commits. A binary field arrives as `bytes`. Rust owns the payload

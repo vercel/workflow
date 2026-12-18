@@ -18,6 +18,12 @@ Package READMEs and public SDK documentation must describe their audience and cu
 - When modifying skill files in [[skills/|`skills/`]], always bump the `version` field in the frontmatter metadata
 - [[skills/|`skills/`]] holds skills published for SDK users. Skills for contributors working in this repository live in [[.agents/skills/|`.agents/skills/`]] and are not published. Read [[.agents/skills/web-guidelines/SKILL.md|`web-guidelines`]] before changing [[packages/web|`packages/web`]] or [[packages/web-shared|`packages/web-shared`]].
 
+## Workflow Core guides
+
+The independent [[docs/content/core|Workflow Core collection]] at `/core` teaches language embedders the experimental turn protocol. Its guides and runnable Python examples follow the Rust bridge, outside the npm-pinned TypeScript docs.
+
+[[docs/lib/geistdocs/source.ts#coreSource]] supplies the sidebar, Markdown routes, search, sitemaps and `llms.txt`. [[docs/scripts/lint.ts#checkLinks]] checks Core links against the public URL space. The [[crates/python/tests/test_guides.py#GuideTests]] exercise the examples without a source-tree Python import.
+
 ## Release-pinned docs
 
 Production docs describe what is published on npm, not what is on `main`, the way nextjs.org builds its docs. There is one copy of the docs per major (`/docs`, `/v4/docs`) plus `/canary/docs`; minors and patches get no copy of their own.

@@ -57,6 +57,43 @@ pub struct Snapshot {
     pub receipts: Vec<Job<Payload>>,
 }
 
+/// What a worker needs to select its next delivery. Keep the input, replay
+/// prefix and receipt payloads in Rust, even after a process restart.
+#[derive(Debug, Serialize)]
+pub struct Work {
+    pub workflow_name: String,
+    pub status: String,
+    pub seq: u64,
+    pub now_ms: u64,
+    pub pending: Vec<Effect<Payload>>,
+    pub receipts: Vec<u32>,
+    pub result: Option<Payload>,
+    pub terminal: Option<workflow_sdk_core::Terminal>,
+}
+
+impl Snapshot {
+    pub fn into_work(mut self) -> Result<Work> {
+        let last = self.history.pop();
+        Ok(Work {
+            workflow_name: self.workflow_name,
+            status: self.status,
+            seq: self.seq,
+            now_ms: self.now_ms,
+            pending: self.pending,
+            receipts: self
+                .receipts
+                .into_iter()
+                .map(|job| match job {
+                    Job::Hook { id, .. } => Ok(id),
+                    _ => anyhow::bail!("expected a durable hook receipt"),
+                })
+                .collect::<Result<_>>()?,
+            result: last.as_ref().and_then(|record| record.result.clone()),
+            terminal: last.and_then(|record| record.terminal),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Cursor {
     pub seq: u64,
@@ -374,6 +411,9 @@ pub enum Request {
     Load {
         run_id: String,
     },
+    Work {
+        run_id: String,
+    },
     LoadAfter {
         run_id: String,
         after: Position,
@@ -417,6 +457,7 @@ pub enum Response {
     ActiveRuns(Vec<String>),
     Started { run_id: String },
     Loaded(Snapshot),
+    Work(Work),
     Suffix(Suffix),
     Checkpoint(Position),
     Stored { stored_bytes: usize },
@@ -457,6 +498,7 @@ impl Request {
                 run_id: world.start(&workflow_name, input)?,
             },
             Self::Load { run_id } => Response::Loaded(world.load(&run_id)?),
+            Self::Work { run_id } => Response::Work(world.load(&run_id)?.into_work()?),
             Self::LoadAfter { run_id, after } => {
                 Response::Suffix(world.load_after(&run_id, &after)?)
             }

@@ -1,0 +1,27 @@
+---
+title: Recover a suspended workflow
+description: Restart from committed turns and optionally restore a matching guest and engine checkpoint.
+---
+
+Implement full replay before adding a cache. A worker with the workflow code, input and committed history can resume a run after losing all process-local state.
+
+## Restart from history
+
+Create a new guest and engine. Send `Deliver` with every committed record in order and one live turn. Process each `G` activation normally, including scheduler drains. Rust compares the generated effects with history and returns only the new `H` record.
+
+If replay diverges, discard both halves of the session. Check the first mismatched turn for a changed step name, input, call order, deadline or activation boundary. Use the workflow build and extension mappings that match the run.
+
+## Keep an active pair in memory
+
+After a successful commit, keep both the guest and the engine to avoid replaying the prefix. Send the next `Deliver` with an empty `history`. A stale commit, an invalid resolution or a guest exception invalidates the pair. Release both when the run ends.
+
+## Add optional checkpoints
+
+A checkpoint can reduce recovery time when the language runtime can capture a continuation. It must cover the guest's tasks, the scheduler, retained payloads and the Rust engine at the same suspended decision.
+
+1. Capture the pair and bind it to the run ID, runtime build, payload format and exact committed prefix.
+2. Publish the checkpoint only after the matching decision commits.
+3. Verify all identities on restore. A matching event count alone doesn't prove that two histories are the same.
+4. Send `Resume` with `after` equal to the number of complete decisions captured, the later committed records as `history`, and one live `turn`.
+
+If the checkpoint is missing, corrupt or incompatible, replay from the beginning. A runtime bootstrap that initializes a blank VM has no run state and can't replace replay.

@@ -1,0 +1,17 @@
+{
+  "title": "Workflow Core",
+  "pages": [
+    "index",
+    "---Build a binding---",
+    "first-binding",
+    "transports",
+    "protocol",
+    "scheduling",
+    "payloads",
+    "worlds",
+    "recovery",
+    "conformance",
+    "---Reference SDK---",
+    "python"
+  ]
+}

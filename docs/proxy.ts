@@ -14,6 +14,7 @@ const proxy = createProxy({
   ],
   markdownRoutes: [
     { from: '/docs/*path', to: '/[lang]/llms.mdx/docs/*path' },
+    { from: '/core/*path', to: '/[lang]/llms.mdx/core/*path' },
     { from: '/cookbook/*path', to: '/[lang]/llms.mdx/cookbook/*path' },
     { from: '/v4/docs/*path', to: '/[lang]/llms.mdx/v4/docs/*path' },
     {

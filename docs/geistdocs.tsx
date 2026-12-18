@@ -27,6 +27,10 @@ export const nav: { label: string; href: string; preview?: boolean }[] = [
     href: '/worlds',
   },
   {
+    label: 'Core',
+    href: '/core',
+  },
+  {
     label: 'Changelog',
     href: '/changelog',
   },

@@ -25,6 +25,13 @@ not the workflow itself.
 Await dependent writes in order; independent handles coordinate through
 SQLite and the log cursor.
 
+`work` takes a `run_id` and returns `workflow_name`, `status`, `seq`,
+`now_ms`, pending effects, unconsumed receipt IDs in arrival order and the
+terminal result or failure. Rust reconstructs the snapshot but sends
+neither the workflow input nor the replay log to the worker. Select hook
+receipts by ID and submit the observed `seq` as `expected_seq`. This is a
+read, not an exclusive claim on step execution.
+
 ## Direct native delivery
 
 `LocalWorld::prepare` reads one snapshot and moves its history into a

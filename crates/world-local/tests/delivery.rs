@@ -37,6 +37,10 @@ fn only_durable_receipts_can_be_selected_and_retries_keep_the_original_input() -
     let receipt = || Dispatch::Receipt { receipt: 0 };
     assert!(world.prepare(request(&id, vec![receipt()])).is_err());
     let seq = world.resume(&id, "approval", "one", 42)?;
+    let work = world.load(&id)?.into_work()?;
+    assert_eq!(work.seq, seq);
+    assert_eq!(work.receipts, [0]);
+    assert_eq!(work.pending, start.effects);
     assert!(
         world
             .prepare(request(&id, vec![receipt(), receipt()]))
@@ -101,7 +105,10 @@ fn only_durable_receipts_can_be_selected_and_retries_keep_the_original_input() -
     )?;
     assert_eq!(done.result, Some(Payload::default()));
     assert!(world.prepare(job(Job::Cancel {})).is_err());
-    assert_eq!(world.load(&id)?.status, "completed");
+    let work = world.load(&id)?.into_work()?;
+    assert_eq!(work.status, "completed");
+    assert!(work.receipts.is_empty() && work.pending.is_empty());
+    assert_eq!(work.result, done.result);
     Ok(())
 }
 

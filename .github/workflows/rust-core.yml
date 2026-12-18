@@ -28,6 +28,7 @@ jobs:
       matrix:
         include:
           - lane: conformance
+          - lane: python-sdk
           - lane: simulator-node
             guest: node
           - lane: simulator-quickjs
@@ -53,16 +54,18 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
 
       - name: Build SDK and test dependencies
-        if: matrix.lane != 'conformance'
+        if: matrix.lane != 'conformance' && matrix.lane != 'python-sdk'
         run: pnpm exec turbo run build --filter=@workflow/world-sim --filter=workflow --filter=@workflow/next
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        if: matrix.lane == 'conformance'
+        if: matrix.lane == 'conformance' || matrix.lane == 'python-sdk'
         timeout-minutes: 3
         with:
           version: '0.13.5'
           enable-cache: true
-          cache-dependency-glob: crates/python/bench.py
+          cache-dependency-glob: |
+            crates/python/bench.py
+            crates/python/pyproject.toml
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         if: matrix.lane == 'conformance'
         with:
@@ -73,6 +76,15 @@ jobs:
         run: |
           cargo test --locked --all-features -p workflow-sdk-core -p workflow-sdk-rs -p workflow-sdk-payload -p workflow-sdk-world-local
           node crates/bench/run.mjs --check --python --go
+
+      - name: Build and exercise the Python wheel
+        if: matrix.lane == 'python-sdk'
+        run: |
+          uv build --wheel --python 3.12 --out-dir target/workflow-ci crates/python
+          for version in 3.12 3.14; do
+            uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl \
+              python -I -m unittest discover -s crates/python/tests -v
+          done
 
       - name: Compare World Sim to both Rust bindings
         if: matrix.guest
@@ -132,7 +144,7 @@ jobs:
           done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && (matrix.guest || matrix.core || matrix.lane == 'benchmark-check')
+        if: always() && (matrix.guest || matrix.core || matrix.lane == 'benchmark-check' || matrix.lane == 'python-sdk')
         with:
           name: rust-core-${{ matrix.lane }}
           path: target/workflow-ci/

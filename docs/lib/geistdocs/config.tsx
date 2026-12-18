@@ -34,6 +34,7 @@ export const config = defineConfig({
   webmcp: { enabled: true },
   content: [
     { id: 'docs', label: 'Docs', dir: 'content/docs/v5', route: '/docs' },
+    { id: 'core', label: 'Workflow Core', dir: 'content/core', route: '/core' },
     {
       id: 'cookbook',
       label: 'Cookbook',

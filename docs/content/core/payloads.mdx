@@ -1,0 +1,52 @@
+---
+title: Map language values to payloads
+description: Preserve binary data, null values and custom types while keeping serialization independent of deterministic replay.
+---
+
+Convert language values to immutable snapshots when a workflow issues a call. The engine compares snapshots during replay. A mutation after a call must never change a recorded input or an upcoming retry.
+
+## Choose a representation
+
+The bridge accepts null, booleans, strings, finite numbers, byte strings, arrays and objects with string keys. Use integers between `-(2^53 - 1)` and `2^53 - 1` for portable numeric values. Encode binary fields as CBOR byte strings. Preserve object insertion order on the binding boundary.
+
+The control protocol and stored bytes serve different purposes. The Local World defaults to `devl` for stored payloads. The experimental `cbor` storage format represents bytes directly and uses canonical map ordering. Decode stored frames before comparing logical values. When using encryption, the host compresses before encrypting and authenticates before decoding. Keep keys outside the deterministic guest.
+
+## Represent null and suspension
+
+| Location | Meaning |
+| --- | --- |
+| `Reply.result` set to null | The root task is blocked. |
+| `Reply.result` set to `{"$workflow": "null"}` | The root task returned a null value. |
+| Null inside an array or object | An ordinary null field. |
+| Timer resolution with no value | Resume the pending sleep without a payload. |
+
+## Register a custom type
+
+Use the same type name and version in every binding. A reducer converts the instance to portable data. A reviver reconstructs a local object only for a registered pair.
+
+```python
+from dataclasses import dataclass
+from workflow_sdk import Extensions, PayloadCodec, workflow_core_bridge
+
+
+@dataclass
+class Invoice:
+    cents: int
+
+
+types = Extensions()
+types.register("example.Invoice", 1, Invoice,
+               lambda obj: {"cents": obj.cents},
+               lambda data: Invoice(**data))
+codec = PayloadCodec(workflow_core_bridge.Session(), types)
+frame = codec.encode(Invoice(4200), format="cbor")
+assert codec.decode(frame) == Invoice(4200)
+```
+
+The binding representation is `{"$workflow":"extension","type":"example.Invoice","version":1,"data":{"cents":4200}}`. The durable CBOR codec uses tag `60000` with `[type, version, data]`. Use 1–255 ASCII letters, digits, periods, hyphens or underscores for the type name and an unsigned 32-bit version.
+
+Forward unknown types as descriptors. Never import a class based on a type name supplied in a payload. For the [Python worker](/core/python), pass the same registry to `WorkflowApp(extensions=types)` when starting and reopening a run.
+
+## Manage opaque handles
+
+A native callback can forward a payload without inspecting it. Treat an activation handle as a borrow. Submit it during the callback and release the borrow before returning. To retain a value across activations, take an owned copy or retain it in a host-managed arena. Include that arena when [checkpointing](/core/recovery).

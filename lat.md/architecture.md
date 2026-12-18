@@ -28,7 +28,7 @@ Replay validates each turn's decisions and exposes only the live commit to the h
 
 The core has no default dependencies. Optional Serde derives let the bridge accept typed control messages. [[crates/bench/bridge.mjs]] relays CBOR between Rust and [[crates/bench/guest.mjs]] as byte arrays. QuickJS caches compiled bytecode, never a guest realm. The integer benchmarks retain a JSON control path. Control encoding is independent of durable payload encoding.
 
-[[crates/python/workflow_sdk.py#Session#deliver]] drives a private asyncio loop through Wasmtime or PyO3. [[crates/python/workflow_sdk.py#Workflow#_activate]] sets the logical time and resolves every job before draining ready callbacks. Only the Rust core decides which turns to replay.
+[[crates/python/workflow_sdk/runtime.py#Session#deliver]] drives a private asyncio loop through Wasmtime or PyO3. [[crates/python/workflow_sdk/runtime.py#Workflow#_activate]] sets the logical time and resolves every job before draining ready callbacks. Only the Rust core decides which turns to replay.
 
 The Go host in [[crates/go/session.go#Session#Deliver]] resumes a cooperative coroutine after resolving the entire activation. It uses [[crates/go/bridge.go#wasmSession#Advance|wazero]] or the native [[crates/bridge/src/ffi.rs#workflow_advance|C ABI]]. Each run owns its session and borrows one response frame at a time.
 
@@ -192,7 +192,7 @@ The engine compares opaque handles. Rust owns materialized values through [[crat
 
 [[crates/payload/src/lib.rs#Format]] selects the default SDK-compatible [[crates/payload/src/devalue/write.rs#encode|devalue subset]] or [[crates/payload/src/cbor.rs#encode|versioned CBOR]]. [[crates/payload/src/cbor.rs#decode]] validates the argument shape and bounds nested values. [[crates/payload/src/storage.rs#Codec#encode]] optionally compresses then encrypts. [[crates/payload/src/storage.rs#Codec#decode]] authenticates before inflating.
 
-[[crates/payload/src/extension.rs#validate]] checks extension identity and schema version independently of class availability. The shared codec maps one descriptor to [[crates/payload/src/cbor.rs#EXTENSION_TAG]] or the SDK instance reducer. [[crates/bench/handles.mjs]], [[crates/python/workflow_sdk.py#Extensions]] and [[crates/payload/src/extension.rs]] own type mappings. Unregistered application types can pass through as data.
+[[crates/payload/src/extension.rs#validate]] checks extension identity and schema version independently of class availability. The shared codec maps one descriptor to [[crates/payload/src/cbor.rs#EXTENSION_TAG]] or the SDK instance reducer. [[crates/bench/handles.mjs]], [[crates/python/workflow_sdk/runtime.py#Extensions]] and [[crates/payload/src/extension.rs]] own type mappings. Unregistered application types can pass through as data.
 
 [[crates/world-local/src/lib.rs#LocalWorld#configure]] sets the native handle's codec. The host provides the same 32-byte run key and format after reopening. [[crates/world-local/src/lib.rs#Run#get]] checks the format. [[crates/world-local/src/lib.rs#Run#input]] authenticates protected input on cold loads and unbound writes. Retry input checks and receipt deduplication use the inner value because ciphertext changes with each nonce.
 
@@ -218,9 +218,17 @@ The optional native `local` feature routes Node, Python and Go requests through 
 
 [[crates/world-local/src/delivery.rs#Fence#commit]] consumes the full snapshot sequence and delegates to the existing optimistic write transaction. Only committed effects, cursor and outcome return to the host. A newer receipt invalidates the fence even when it does not advance the in-band cursor.
 
+### Python SDK worker
+
+[[crates/python/workflow_sdk/app.py#WorkflowApp]] registers named coroutines and step bodies. [[crates/python/workflow_sdk/app.py#Client]] runs ready work outside the guest through the [[crates/python/workflow_sdk/app.py#World]] and [[crates/python/workflow_sdk/app.py#DeliverySession]] protocols.
+
+[[crates/world-local/src/lib.rs#Snapshot#into_work]] projects committed pending effects, receipt IDs, logical time, sequence and outcome without sending history across the binding. [[crates/python/workflow_sdk/app.py#Client#_drive]] selects one job per turn, retaining a guest until a wait or terminal outcome. The caller drives another delivery after a deadline or receipt.
+
+The sequence fence protects commits, not external side effects. [[crates/python/workflow_sdk/app.py#step_id]] combines the run and operation IDs for idempotency across repeated deliveries. Step exceptions become failure jobs, with only [[crates/python/workflow_sdk/app.py#RetryableError]] requesting another attempt. Workflow exceptions abort delivery.
+
 ### Incremental SQLite delivery
 
-[[crates/python/workflow_sdk.py#LocalSession]] and [[crates/go/direct.go#LocalSession]] keep one guest and Rust engine across committed turns. Only the first delivery replays history. The execution core has no storage dependency.
+[[crates/python/workflow_sdk/runtime.py#LocalSession]] and [[crates/go/direct.go#LocalSession]] keep one guest and Rust engine across committed turns. Only the first delivery replays history. The execution core has no storage dependency.
 
 [[crates/world-local/src/delivery.rs#Retained#prepare]] checks the same connection and codec generation, workflow, authenticated input envelope and in-band cursor. [[crates/world-local/src/log.rs#tail]] reads the contiguous suffix after the last full sequence. Only out-of-band hook receipts may extend the prefix. The host selects receipt order and grouping; unselected values survive the next commit.
 

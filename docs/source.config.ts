@@ -18,6 +18,17 @@ const docsSchema = geistdocsFrontmatterSchema.extend({
   manualCards: z.boolean().optional(),
 });
 
+// Workflow Core follows its own binding protocol, independent of the
+// TypeScript SDK's major version and release-pinned content.
+export const coreDocs = defineDocs({
+  dir: 'content/core',
+  docs: {
+    schema: docsSchema,
+    postprocess: { includeProcessedMarkdown: true },
+  },
+  meta: { schema: geistdocsMetaSchema },
+});
+
 export const v4docs = defineDocs({
   dir: 'content/docs/v4',
   docs: {

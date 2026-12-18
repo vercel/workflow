@@ -1,0 +1,32 @@
+---
+title: Workflow Core
+description: Embed the Rust execution engine in a language runtime and build a durable workflow SDK.
+---
+
+Workflow Core lets you implement durable workflows in another language. Your runtime runs application code. The Rust engine checks past decisions against recorded history and decides what work to commit next.
+
+<Callout type="warn">
+  Workflow Core and the Python package here are experimental. The examples use the turn protocol on the `experiment/workflow-core` branch. Its history format differs from the production TypeScript event log.
+</Callout>
+
+## What you implement
+
+Suppose a workflow calls `await quote(40)`. The workflow can restart many times before it returns. Your binding must reconstruct the suspended call on each replay without charging the customer again.
+
+| Component | Responsibility |
+| --- | --- |
+| Language guest | Create an awaitable for `quote`, report the call, then resume the awaitable when its result arrives. |
+| Rust engine | Assign operation IDs, check call order and inputs, compute deadlines and decide retries. |
+| Host | Load history, drive the guest, commit decisions and dispatch step bodies. |
+| World | Persist runs, reject stale writes and make committed work discoverable after a crash. |
+
+The engine has no network or storage dependencies. Keep the guest and its engine together for as long as you retain a run. Two simultaneous deliveries need separate pairs.
+
+## Where to start
+
+1. [Build your first binding](/core/first-binding) and replay a completed step in a fresh process-local session.
+2. [Choose a transport](/core/transports) and implement the [control protocol](/core/protocol).
+3. Integrate your [scheduler](/core/scheduling), [payload types](/core/payloads) and [World](/core/worlds).
+4. Verify [restart behavior](/core/recovery) with the [conformance checks](/core/conformance).
+
+To try the application API first, [run the Python SDK](/core/python) across two processes. The example uses a native wheel with the SQLite World built in.

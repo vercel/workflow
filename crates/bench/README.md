@@ -170,12 +170,15 @@ compares scheduling and write fences.
 ## Workbench E2E
 
 The [experimental CI workflow](../../.github/workflows/rust-core.yml) runs
-seven independent jobs. Opt in with the `e2e-rust-core` PR label or manual
+eight independent jobs. Opt in with the `e2e-rust-core` PR label or manual
 dispatch. Before the workflow lands on the default branch, a push to
 `experiment/workflow-core` whose tip commit contains `[rust-ci]` also opts
 in. Failures are visible but outside the regular required E2E check.
 
 - Rust tests and conformance across Rust, JavaScript, Python and Go.
+- A [Python wheel](../python/README.md) built once and tested in isolated
+  CPython 3.12 and 3.14 environments. Download `rust-core-python-sdk` for
+  the Linux build.
 - World Sim, one job each for the Node and QuickJS guests. Each checks
   the shipping VM's history, then runs the whole book, queue cases,
   interrupted writes and speculation live on **both** bindings under the

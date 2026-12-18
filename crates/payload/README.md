@@ -57,7 +57,7 @@ the data is any portable value, including nested extensions. For example:
 ```
 
 The Rust [Extension trait](src/extension.rs), [JS registry](../bench/handles.mjs)
-and [Python registry](../python/workflow_sdk.py) bind a specific name and
+and [Python registry](../python/workflow_sdk/runtime.py) bind a specific name and
 version to a reducer and reviver. JS defaults to the SDK's two serialization
 symbols. Unknown application types and versions travel as descriptors.
 Unknown CBOR tags are rejected. A stored name never triggers a dynamic import.

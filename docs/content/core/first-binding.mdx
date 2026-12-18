@@ -1,0 +1,89 @@
+---
+title: Build your first binding
+description: Exchange CBOR frames with Rust, commit a step and replay its result without re-executing the body.
+---
+
+Build a binding for a two-state workflow. It requests `increment(41)`, waits for the result and returns `42`. Use Python to see every message before adapting the loop to your language.
+
+## Build the bridge
+
+Use a stable Rust toolchain, a C compiler, [uv](https://docs.astral.sh/uv/) and CPython 3.12 or newer. Run these commands in a shell with Bash-compatible glob expansion:
+
+```bash
+git clone --branch experiment/workflow-core --single-branch https://github.com/vercel/workflow.git
+cd workflow
+uv build --wheel --python 3.12 --out-dir target/python-wheels crates/python
+```
+
+The wheel includes the native bridge and `cbor2` as a dependency. You don't need Node.js, a TypeScript project or a WebAssembly runtime.
+
+## Drive a delivery
+
+Save the following as `binding.py`. The `exchange` function is the transport boundary. Port that function first, then replace the two-state guest with your language's scheduler.
+
+```python filename="binding.py"
+import cbor2
+from workflow_sdk import workflow_core_bridge
+
+
+def exchange(session, message):
+    frame = session.advance(cbor2.dumps([2, message]))
+    if frame[:1] == b"E":
+        raise RuntimeError(frame[1:].decode())
+    return frame[:1], cbor2.loads(frame[1:])
+
+
+def deliver(history, turn):
+    # Start cold on every delivery so the second one exercises replay.
+    session = workflow_core_bridge.Session()
+    waiting = None
+    message = {"Deliver": {"history": history, "turn": turn}}
+    while True:
+        tag, body = exchange(session, message)
+        if tag == b"H":
+            return body
+        assert tag == b"G"
+        activation = body["Activate"]
+        jobs = activation["turn"]["jobs"]
+        if waiting is None:
+            assert not jobs
+            waiting = activation["first_id"]
+            calls = [{"Step": {"name": "increment", "input": 41}}]
+            result = None
+        else:
+            assert len(jobs) == 1 and jobs[0]["id"] == waiting
+            calls = []
+            result = jobs[0]["value"]
+        message = {"Reply": {"calls": calls, "result": result}}
+
+
+history = []
+record = deliver(history, {"now_ms": 100, "jobs": []})
+history.append(record)
+step = record["effects"][0]["Step"]
+assert step["name"] == "increment"
+print("Executing", step["name"])
+value = step["input"] + 1
+job = {"Step": {"id": step["id"], "value": value}}
+done = deliver(history, {"now_ms": 110, "jobs": [job]})
+history.append(done)
+assert done["effects"] == []
+print("Result", done["result"])
+```
+
+Run the file from the checkout root:
+
+```bash
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I binding.py
+```
+
+```text
+Executing increment
+Result 42
+```
+
+## Why the step runs once
+
+The second engine asks the guest to issue `increment(41)` again. Rust checks that call against the first record, then delivers the result to the guest. Only the live turn produces a new `H` record. Dispatching a `Reply` instead would run the step again during replay.
+
+The list in this example stands in for a World. Replace `history.append` with a [conditional durable commit](/core/worlds) before executing real side effects. The example assumes a single numeric result. The [protocol reference](/core/protocol) covers null results, errors and control messages.

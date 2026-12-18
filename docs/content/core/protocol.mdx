@@ -1,0 +1,47 @@
+---
+title: Control protocol
+description: Reference for the version 2 CBOR delivery and reply messages, commit records and operation IDs.
+---
+
+Send a CBOR array `[2, message]` to the experimental bridge. Encode each message as a map with one case-sensitive key. Version `2` selects the control protocol, independent of the durable payload codec or a World event specification.
+
+## Requests
+
+| Message | Fields |
+| --- | --- |
+| `Deliver` | `history`: committed records in order. `turn`: one new turn. Use an empty history for a retained pair. |
+| `Reply` | `calls`: requests in issue order. `result`: null when blocked, otherwise the final payload. |
+| `Resume` | `after`: number of complete decisions in a restored checkpoint. `history`: verified suffix. `turn`: one new turn. |
+
+A turn contains an integer `now_ms` and an ordered `jobs` array. Start with an empty array. Later turns require at least one job. Time can stay equal across adjacent turns but must never decrease.
+
+## Responses
+
+Read the first byte before decoding the remaining bytes.
+
+| ASCII byte | Remaining bytes | Next action |
+| --- | --- | --- |
+| `G` | CBOR `{"Activate": {"first_id": 0, "turn": {"now_ms": 100, "jobs": []}}}` for an initial activation | Run the guest and send one `Reply`. |
+| `H` | CBOR record with `turn`, `effects`, `result` and optional `terminal` | Commit the complete record, then dispatch its effects. |
+| `E` | UTF-8 error text | Discard the session. Diagnose invalid input or divergence before replaying with a new pair. |
+
+Each activation job has `id` and `value`. Correlate the first new call with `first_id`, then increment by one per call. The engine assigns IDs to effects. A guest can emit zero calls and stay blocked if it still has pending work.
+
+## Calls, effects and jobs
+
+| Guest call | Committed effect | Host job |
+| --- | --- | --- |
+| `Step {name, input}` | `Step {id, name, input}` | `Step {id, value}` |
+| `Sleep {delay_ms}` | `Arm {id, deadline_ms}` | `Timer {id}` at or after the deadline |
+| `Hook {token}` | `Listen {id, token}` | `Hook {id, value}` from a durable receipt |
+| `RetryingStep {name, input, max_retries, delay_ms}` | `Attempt {id, attempt, step}` | `AttemptSucceeded {id, attempt, value}` |
+
+`max_retries` counts additional attempts after attempt `1`. To report a step exception, submit `AttemptFailed {id, attempt, retryable, reason}`. Use attempt `1` for a regular step. Rust either commits `RetryAt {id, attempt, deadline_ms}` or a terminal `Failed {id, attempt, reason}`. For a scheduled retry, submit `RetryDue {id, attempt}` when due. Dispatch the next `Attempt` only after commit.
+
+`AttemptFailed`, `RetryDue` and `Cancel {}` each occupy a separate turn. Rust handles these jobs without calling the guest for that turn. A cancelled run has `terminal: "Cancelled"`.
+
+## Completion
+
+A workflow can return only after its pending calls settle. To return a null payload instead of blocking, set `result` to `{"$workflow": "null"}`. A terminal failure or cancellation also ends the run with a null `result`. Check `terminal` before deciding to suspend.
+
+Never include a completed or terminal record in a new delivery's history. Read that run's outcome from the World.

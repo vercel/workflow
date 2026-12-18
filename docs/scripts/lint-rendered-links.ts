@@ -1,6 +1,6 @@
 import { fetchWithTrustedSources } from '../../scripts/trusted-sources-headers.mjs';
 
-const PAGE_PATHS = ['/', '/docs', '/worlds'];
+const PAGE_PATHS = ['/', '/docs', '/worlds', '/core'];
 const CONCURRENCY = 8;
 const REQUEST_TIMEOUT_MS = 15_000;
 

@@ -11,9 +11,22 @@ use in-memory hosts and the SQLite Local World.
 | `workflow-sdk-rs` (import `workflow_sdk`) | Poll a Rust workflow future against the typed core API. `examples/bench.rs` is the native consumer and scripted control. |
 | `workflow-core-bridge` | Exchange CBOR control messages, nested binary values and opaque frame handles through napi-rs, raw WASM, PyO3 and a C ABI. Each session owns a native object or a fresh WASM instance. |
 | `bench/guest.mjs` | Run one JS implementation of steps, sleep, and the workflow. Only loading the guest and draining jobs differ between VMs. |
-| `python/workflow_sdk.py` | Resolve futures and drain an isolated asyncio loop once per activation, using the core's logical clock. |
+| [`workflow_sdk`](python/) | Python wheel, workflow and step decorators, synchronous worker and isolated asyncio scheduler. |
 | `go/session.go` | Drive one Go coroutine with `iter.Pull` through wazero or native cgo. |
 | `workflow-sdk-world-local` | Commit and recover turns in the existing Local World SQLite schema. |
+
+## Embedding and Worlds
+
+The [Workflow Core guides](../docs/content/core/index.mdx) cover the
+binding protocol, a runnable guest, scheduler integration and conformance.
+The [Python SDK](python/) runs the Rust Local World without Node.js.
+
+The next Rust World targets are **Postgres** and **Vercel**. Both need
+the production event contract, including in-band sequencing, admission,
+durable queues and atomic receipt deduplication. Postgres needs transactional
+event and queue writes across workers. Vercel needs an authenticated
+transport that distinguishes explicit refusals from unknown write outcomes.
+Neither backend accepts the experimental turn log as a production history.
 
 ## Run
 

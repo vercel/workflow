@@ -7,6 +7,12 @@ import { Frame, mapSlots, payloadOp, transfer } from './handles.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
 export function build(name, args, env = process.env) {
+  // Apple's loader can reject stripped Mach-O string tables. Keep the
+  // native bridge loadable with the same workaround as the Python wheel.
+  const keepSymbols =
+    process.platform === 'darwin' &&
+    name === 'workflow_core_bridge' &&
+    !args.includes('wasm32-unknown-unknown');
   const messages = execFileSync(
     'cargo',
     [
@@ -14,6 +20,12 @@ export function build(name, args, env = process.env) {
       '--locked',
       '--profile',
       'workflow-bench',
+      ...(keepSymbols
+        ? [
+            '--config',
+            'profile.workflow-bench.package.workflow-core-bridge.strip="none"',
+          ]
+        : []),
       '--message-format=json-render-diagnostics',
       ...args,
     ],
