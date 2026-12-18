@@ -43,6 +43,7 @@ const color = args.includes('--no-color')
     ? true
     : undefined;
 const reportOnly = args.includes('--report-only');
+const expectedVm = process.env.WORKFLOW_VM;
 const summaryFile = pathValue('--summary-file');
 const detailFile = pathValue('--detail-file');
 // Names the summary's heading for CI output.
@@ -110,6 +111,14 @@ for (const spec of selected) {
     handler,
     workflowIds: bundle.workflowIds,
   });
+  // Check the persisted choice, not just the environment of the test runner.
+  const recordedVm = result.run?.executionContext?.workflowVm;
+  if (expectedVm && recordedVm !== expectedVm) {
+    result.ok = false;
+    result.problems.push(
+      `Expected workflow VM ${expectedVm}, recorded ${recordedVm ?? 'none'}`
+    );
+  }
   results.push(result);
   console.log(renderScenario(result, { verbose, color }));
   console.log('');

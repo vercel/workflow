@@ -310,6 +310,25 @@ describe.each([
   });
 
   describe('hook resume', () => {
+    it('shares a pending payload across awaits and takes the next one on reuse', async () => {
+      const code = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+        async function workflow(token) {
+          const hook = createHook({ token });
+          const [a, b] = await Promise.all([hook, hook]);
+          return [a, b, await hook];
+        }${transform('workflow')}`;
+      const { world, runId } = await setup(code, [TOKEN]);
+      await world.runUntilIdle();
+
+      // Commit both receipts before delivering either wake.
+      await resumeHook(TOKEN, null);
+      await resumeHook(TOKEN, 42);
+      await world.runUntilIdle();
+
+      expect(await output(world, runId)).toEqual([null, null, 42]);
+      expect(await coldReplay(world, runId, code)).toEqual([null, null, 42]);
+    });
+
     it('runs each step once when resumes arrive while its orchestrator delivery runs (coalescing queue)', async () => {
       const code = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
         const handle = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("hw_handle");
@@ -689,6 +708,9 @@ describe.each([
 
         const slot = (type: string) =>
           world.events.findIndex((e) => e.eventType === type);
+        // While a missing slot keeps the completion out of the VM, the
+        // delivery still knows its own write committed.
+        expect(eventsOf(world, 'wait_completed')).toHaveLength(1);
         expect(slot('hook_received')).toBeLessThan(slot('wait_completed'));
         const result = await output(world, runId);
         // The hook resolved first in the log, so it won the race.

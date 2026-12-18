@@ -26,13 +26,16 @@ export const scenario: ScenarioSpec = {
       approved: true,
       reviewer: 'hopper',
     });
+    // release() yields a turn. The workflow can finish before it returns.
+    const done = sim.until({ eventType: 'run_completed', phase: 'after' });
     await wf.release();
+    await done;
 
-    await sim.until({ eventType: 'run_completed', phase: 'after' });
     const order = sim.world.events().map((e) => e.eventType);
     sim.check(
       'hook_received precedes step_completed',
-      order.indexOf('hook_received') < order.indexOf('step_completed')
+      order.includes('hook_received') &&
+        order.indexOf('hook_received') < order.indexOf('step_completed')
     );
   },
   expect: {

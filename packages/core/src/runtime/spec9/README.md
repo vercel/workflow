@@ -347,6 +347,8 @@ The cost is one more invocation, 1 s later (5 s on Vercel). On world-vercel the 
 
 In the [example above](#the-in-band-fence), if the stalled delivery A was inside an inline body when the redelivery B started, B finds that step started with no outcome and runs it again, so the body runs in both deliveries. The fence keeps the log to one writer; it does not stop a body from running twice. The exception is a `maxRetries: 0` step: B's attempt is past `maxRetries + 1`, so B fails the step without running the body. If A writes first instead, B's first write is refused, and a body B would start behind an awaited start never starts.
 
+In the same process, deliveries share a single flight for a running step body. When the body must wait for its creation-bearing `step_started`, both engines take that flight only after the write commits. If A stalls before the commit, B can still win the fence and run the step.
+
 #### Fence edge cases
 
 - **Refused turbo `run_started`.** Stops every later write and asks for a redelivery; the redelivery is not turbo.
@@ -1515,7 +1517,7 @@ The orchestrator runs ahead only at an inert boundary. A run that allows specula
 
 #### Hook conflicts
 
-A `hook_created` for a token another run holds is answered with a `hook_conflict` event in the creator's log. The workflow observes it on its next pass: an awaited payload rejects, and `hook.getConflict()` resolves with the conflicting run. While a suspension has a hook creation with a conflict awaiter, no inline step starts. Each conflicting hook id gets one in-place continuation per delivery; after that the delivery hands off, and a fresh delivery of the same message consumes it.
+A `hook_created` for a token another run holds is answered with a `hook_conflict` event in the creator's log. The workflow observes it on its next pass: pending and future payload awaits reject with the same error, and `hook.getConflict()` resolves with the conflicting run. While a suspension has a hook creation with a conflict awaiter, no inline step starts. Each conflicting hook id gets one in-place continuation per delivery; after that the delivery hands off, and a fresh delivery of the same message consumes it.
 
 #### Force-claim
 
@@ -1527,6 +1529,7 @@ The end-of-run drain skips `hook_disposed` for non-retained hooks, since the ter
 
 #### Hook edge cases
 
+- On both engines, awaits waiting for the next payload on one hook share its pending promise. A later await waits for another payload. Payloads already buffered before the awaits are claimed one at a time.
 - A 409 on the `hook_received` write is passed through as retryable rather than mapped to `HookNotFoundError`, since it committed nothing. A resume to an ended run is refused and surfaces as `HookNotFoundError`.
 - Linger is skipped when no time is left before the inline deadline minus the margin, so a late delivery does not hold the invocation.
 - An older SDK's `resumeHook()` on a spec 9 run is accepted out-of-band by world-vercel and sends an unstamped wake; on the Local and Postgres Worlds it fails with `RunNotSupportedError` ([Older SDK after a rollback](#older-sdk-after-a-rollback)).
@@ -1534,6 +1537,8 @@ The end-of-run drain skips `hook_disposed` for non-retained hooks, since the ter
 ### Timers and waits
 
 On spec 9 the orchestrator writes both events of a sleep in-band: `wait_created` when the workflow reaches `sleep()`, and `wait_completed` at the top of a pass once the wait is due. Between the two, a timer message wakes the run. A timer is a delayed orchestrator message carrying `waitContinuation`, the wait it is for, and every timer carries an idempotency key ([Timer keys](#timer-keys)).
+
+QuickJS remembers a `wait_completed` it committed before starting the VM even when the write did not return every event below it. The live loop reads the missing events before delivering the completion, without writing it again.
 
 #### Who arms a timer
 
@@ -1800,7 +1805,7 @@ The World frees a held slot when its lease runs out and may hand it to the next 
 
 - **In the workflow** (`workflow/lock-lease.ts`, `lockLeaseLost`): the workflow keeps the slots it holds (`WorkflowOrchestratorContext.heldLockLeases`), from the call's resolution with its slot until the workflow calls `release()` (or `await using` ends). A new step (`useStep`), `sleep()`, `createHook()`/`createWebhook()` and awaiting a hook's next payload (SDK system hooks excepted: an `AbortController`'s, a child run's completion hook; awaiting a child's `returnValue` still reads the child with steps, and its safety-net `sleep()` is protected, so that await rejects with `LockLostError` once the lease has passed), `experimental_rateLimit()` and `experimental_lock()` check first: if the workflow clock has reached the `leaseExpiresAt` of any held slot, the call throws (`createHook`) or rejects with `LockLostError`, naming the first such slot in acquisition order, before it draws a correlation id or queues anything. So no event is written, the id sequence is as if the call was never made, and a replay throws at the same call. Releasing is always allowed and resolves with the World's `{ released: false, leaseExpired: true }`; a released slot never triggers the rule. A run may end holding an expired slot: its end reclaims it.
 - **The clock** is the workflow's deterministic clock, `Date.now()` in the VM. On node it is read on the host (`WorkflowOrchestratorContext.now`). On QuickJS the guest checks `__lockLeaseLost` with `__lockLeases` in the heap, so snapshots keep it. The check reads the VM clock under the run's recorded rule (see [One engine per run](#one-engine-per-run)) and counts as a clock read for the run-ahead gate. The wall clock of the delivery never decides it.
-- **Step retries** (`lockLostAtRetry` in `step-delivery.ts`): a retry that starts after the lease would run the step's protected code without the lock, so it is not run. Retries are decided outside the workflow, on the step's own message, after a full log read: when the attempt is above 1, the run held a slot at the step's creation (its `step_created`, or an inline step's creation-bearing `step_started`), the log has no `lock_released` for that slot, and its `leaseExpiresAt` is at or before the deciding process's clock, `decideStepDelivery` fails the step (`reason: 'lock-lost'`, `failStepForLostLock`) with a serialized `LockLostError`, without running the body, and wakes the orchestrator; the workflow's `await` of the step rejects with it. The orchestrator's own re-run of an open inline step after an attempt that left no outcome (attempt above 1) makes the same check on its replayed log, on both engines (`InlineStepSpec.lostLock`, `executeStep`'s `lostLock`). A QuickJS delivery resumed from a snapshot whose log was read from the snapshot's cursor on sees only the events it loaded, so a slot acquired below the cursor is not seen there and that re-run goes ahead; the step message's retries always read the full log. The wall clock is fine here: the decision is recorded as the step's `step_failed`, and replays read that. A step's first attempt always runs, however late its message is delivered.
+- **Step retries** (`lockLostAtRetry` in `step-delivery.ts`): if a slot held at step creation has expired and has no `lock_released`, a retry records `step_failed` with `LockLostError` instead of running the body. The wall clock decides this outside the workflow; replay reads the recorded outcome. The first attempt still runs, however late its message arrives. Step messages read the whole log. When an inline attempt left no outcome, both engines apply the same rule before rerunning it. A QuickJS tail restore reads the missing prefix's metadata once for these retries and retains only lock events.
 
 `lock-lease.runtime.test.ts` covers the rule on both engines against the append-only World, `lock-lease-world-local.test.ts` on world-local, and world-postgres's `test/lock-lease.test.ts` on Postgres.
 

@@ -448,6 +448,8 @@ See [What a snapshot contains](/docs/advanced/quickjs-runtime#what-a-snapshot-co
 
 Memory each function instance spends keeping suspended QuickJS heaps, so the next invocation for a run on the same instance restores from memory instead of snapshot storage or a full replay. At most 16 runs are kept, and a heap over 16 MB is never kept. The least recently used run is dropped first. A non-negative integer in bytes; `0` disables the cache. An invalid value uses the default. The cache is also off for runs whose [`WORKFLOW_SNAPSHOT_THRESHOLD`](#workflow_snapshot_threshold) is `0`.
 
+Both limits include the heap and an estimate of the host's copy of frozen state, based on the size of the decrypted records and source payloads. These estimates don't include all JavaScript object overhead, so leave room for other process memory.
+
 Change it when: function instances run close to their memory limit. Lower it, or set `0`.
 
 See [In-process snapshot cache](/docs/advanced/quickjs-runtime#in-process-snapshot-cache).
@@ -456,7 +458,7 @@ See [In-process snapshot cache](/docs/advanced/quickjs-runtime#in-process-snapsh
 
 - Default: disabled
 
-Set `1` to experimentally keep a suspended VM alive instead of copying its heap for RAM-only parking. The next delivery on that instance must validate the log position and take exclusive ownership. Persistent snapshots still use serialized bytes. The parked-cache budget counts linear memory, not the extra host objects a live session retains.
+Set `1` to experimentally keep a suspended VM alive instead of copying its heap for RAM-only parking. The next delivery on that instance must validate the log position and take exclusive ownership. Persistent snapshots still use serialized bytes.
 
 ### `WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS`
 

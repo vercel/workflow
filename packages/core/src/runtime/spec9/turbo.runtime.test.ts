@@ -803,17 +803,21 @@ describe.each([
   });
 });
 
-// The node engine only: QuickJS writes a suspension's creations through its
-// own path (`spec9/quickjs-entrypoint.ts`), which commits them first.
-describe('turbo fan-out on the node engine', () => {
+describe.each([
+  'node',
+  'quickjs',
+] as const)('turbo fan-out on the %s engine', (engine) => {
   beforeEach(() => {
-    currentEngine = 'node';
+    currentEngine = engine;
   });
 
   const BRANCHES = 8;
   const SUM = BRANCHES * (BRANCHES - 1);
 
-  it("starts a fan-out's inline bodies before its creations commit, and its background steps only after", async () => {
+  it.each([
+    BRANCHES,
+    100,
+  ])('starts inline bodies before creations commit, and background steps only after (%i branches)', async (width) => {
     // Hold the creation batch until an inline body has run: the body can
     // only run first if it does not wait for its creation to commit.
     let release: () => void = () => {};
@@ -824,7 +828,7 @@ describe('turbo fan-out on the node engine', () => {
       setTimeout(resolve, 2_000).unref?.();
     });
     let stepMessagesAtFirstBody = -1;
-    const { world, start } = await setup(fanOut, [BRANCHES], {
+    const { world, start } = await setup(fanOut, [width], {
       fence: true,
       async beforeCreate(data, _params, source) {
         if (source?.batch && data.eventType === 'step_created') await held;
@@ -836,9 +840,9 @@ describe('turbo fan-out on the node engine', () => {
     };
 
     await world.deliver(start);
-    await world.runUntilIdle();
+    await world.runUntilIdle(4 * width);
 
-    expect(await runResult(world)).toBe(SUM);
+    expect(await runResult(world)).toBe(width * (width - 1));
     // The first body ran before any step's creation was durable, and before
     // any background step's message went out.
     expect(
@@ -847,12 +851,12 @@ describe('turbo fan-out on the node engine', () => {
     expect(bodies[0]?.listCalls).toBe(0);
     expect(stepMessagesAtFirstBody).toBe(0);
     // Every branch ran once: 3 inline, the rest from their messages.
-    expect(bodies).toHaveLength(BRANCHES);
-    expect(stepMessagesOf(world)).toHaveLength(BRANCHES - 3);
+    expect(bodies).toHaveLength(width);
+    expect(stepMessagesOf(world)).toHaveLength(width - 3);
     // Every write still lands after run_started, in decision order.
     const order = types(world.events);
     expect(order.indexOf('run_started')).toBe(1);
-    expect(order.filter((t) => t === 'step_completed')).toHaveLength(BRANCHES);
+    expect(order.filter((t) => t === 'step_completed')).toHaveLength(width);
   });
 
   it('commits a fan-out first when one of its inline steps allows no retries', async () => {
@@ -901,9 +905,12 @@ describe('turbo fan-out on the node engine', () => {
     expect(bodies[0]?.eventTypes).toContain('step_created');
   });
 
-  it('redelivers and completes when the creation batch an inline body started ahead of fails', async () => {
+  it.each([
+    BRANCHES,
+    100,
+  ])('redelivers and completes when the creation batch an inline body started ahead of fails (%i branches)', async (width) => {
     let refused = false;
-    const { world, start } = await setup(fanOut, [BRANCHES], {
+    const { world, start } = await setup(fanOut, [width], {
       fence: true,
       beforeCreate(data, _params, source) {
         if (source?.batch && data.eventType === 'step_created' && !refused) {
@@ -916,17 +923,17 @@ describe('turbo fan-out on the node engine', () => {
     // The failed batch fails the delivery once its bodies settled; the
     // queue redelivers it, and the redelivery decides from the log.
     await expect(world.deliver(start)).rejects.toThrow('unavailable');
-    await world.runUntilIdle();
+    await world.runUntilIdle(4 * width);
 
     expect(refused).toBe(true);
     expect(world.deliveries[1]?.deliveryCount).toBe(2);
-    expect(await runResult(world)).toBe(SUM);
+    expect(await runResult(world)).toBe(width * (width - 1));
     // Each branch completed exactly once in the log, whatever ran twice.
     const completed = world.events.filter(
       (e) => e.eventType === 'step_completed'
     );
-    expect(new Set(completed.map((e) => e.correlationId)).size).toBe(BRANCHES);
-    expect(completed).toHaveLength(BRANCHES);
+    expect(new Set(completed.map((e) => e.correlationId)).size).toBe(width);
+    expect(completed).toHaveLength(width);
   });
 });
 
