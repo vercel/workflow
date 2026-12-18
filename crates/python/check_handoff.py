@@ -28,6 +28,19 @@ def receipt(name):
     )
 
 
+def inspect_sqlite_claim(directory, correlation):
+    # This process has no Rust World open. The stdlib and the wheel link
+    # separate SQLite libraries, whose POSIX lock tables do not coordinate
+    # when they open the same WAL file in one process.
+    with closing(sqlite3.connect(directory / "world.db", timeout=1)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT doc FROM steps WHERE step_id=?", (correlation,)
+        ).fetchone()
+        assert json.loads(row[0])["status"] == "running"
+        db.rollback()
+
+
 def application(
     directory,
     executed,
@@ -58,13 +71,19 @@ def application(
                     (step_id(),),
                 ).fetchone() == ("running",)
         else:
-            with closing(sqlite3.connect(directory / "world.db", timeout=1)) as db:
-                db.execute("BEGIN IMMEDIATE")
-                row = db.execute(
-                    "SELECT doc FROM steps WHERE step_id=?", (step_id(),)
-                ).fetchone()
-                assert json.loads(row[0])["status"] == "running"
-                db.rollback()
+            await asyncio.to_thread(
+                subprocess.run,
+                [
+                    sys.executable,
+                    "-I",
+                    __file__,
+                    directory,
+                    "--inspect-claim",
+                    step_id(),
+                ],
+                check=True,
+                timeout=15,
+            )
         if crash:
             os._exit(23)
         if reservation == "reserved:cancelled":
@@ -306,8 +325,12 @@ def main():
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--crash", action="store_true")
     parser.add_argument("--postgres", action="store_true")
+    parser.add_argument("--inspect-claim")
     options = parser.parse_args()
     directory = options.directory
+    if options.inspect_claim:
+        inspect_sqlite_claim(directory, options.inspect_claim)
+        return
     ids = json.loads((directory / "handoff.json").read_text())
     if options.postgres:
         scope = json.loads((directory / "postgres.json").read_text())

@@ -52,7 +52,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U world -d world"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 8
@@ -142,7 +142,7 @@ jobs:
               export WORKFLOW_VM="$guest"
               version=3.12
               if [[ "$guest" == quickjs ]]; then version=3.14; fi
-              python=(uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl "${deps[@]}" python -I crates/python/check_handoff.py "${backend[@]}")
+              python=(uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl "${deps[@]}" python -I -X faulthandler crates/python/check_handoff.py "${backend[@]}")
               for spec in 9 10 11; do
                 export WORKFLOW_SPEC_VERSION="$spec"
                 data="$recordings/$world-$guest-$spec"
